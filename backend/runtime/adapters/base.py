@@ -98,6 +98,7 @@ class RuntimeTurn:
     web_mcp: bool = False
     # Main chat can reuse its app MCP; plugin-only subprocesses use a separate server.
     app_mcp_web: bool = False
+    subtask_id: int | None = None
     app_mcp_context: str = ""
     safety_hook_url: str = ""
     safety_secret: str = field(default="", repr=False)

@@ -10,6 +10,7 @@ export type AppEvent = {
   type:
     | "sync"
     | "offline"
+    | "server_restarting"
     | "subtasks"
     | "subtask_progress"
     | "subtask_delta"
@@ -51,6 +52,8 @@ export type AppEvent = {
 };
 export type SubscribeEvents = (fn: (event: AppEvent) => void) => () => void;
 
+const RESTART_TIMEOUT_MS = 30_000;
+
 export function useEvents(enabled: boolean, api: (path: string, options?: RequestInit) => Promise<Response>): SubscribeEvents {
   const listeners = useRef(new Set<(event: AppEvent) => void>());
   const subscribe = useCallback<SubscribeEvents>((fn) => {
@@ -62,7 +65,9 @@ export function useEvents(enabled: boolean, api: (path: string, options?: Reques
     if (!enabled) return;
     const abort = new AbortController();
     let timer: number | undefined;
+    let restartTimer: number | undefined;
     let backoff = 1000;
+    let restarting = false;
     function publish(event: AppEvent) {
       for (const listener of listeners.current) listener(event);
     }
@@ -72,22 +77,42 @@ export function useEvents(enabled: boolean, api: (path: string, options?: Reques
           headers: { Accept: "text/event-stream" }, signal: abort.signal,
         });
         for await (const event of readEvents(response)) {
-          backoff = 1000;
+          if (abort.signal.aborted) return;
+          if (event.type === "server_restarting") {
+            // Repeated drain responses share the same deadline until a fresh sync.
+            if (restartTimer === undefined) {
+              restarting = true;
+              backoff = 500;
+              restartTimer = window.setTimeout(() => {
+                restarting = false;
+                publish({ type: "offline" });
+              }, RESTART_TIMEOUT_MS);
+              publish(event);
+            }
+            break;
+          }
+          if (event.type === "sync") {
+            window.clearTimeout(restartTimer);
+            restartTimer = undefined;
+            restarting = false;
+          }
+          if (!restarting) backoff = 1000;
           publish(event);
         }
       } catch {
         // Reconnect and ask consumers to reconcile persisted state.
       }
       if (!abort.signal.aborted) {
-        publish({ type: "offline" });
+        if (!restarting) publish({ type: "offline" });
         timer = window.setTimeout(connect, backoff);
-        backoff = Math.min(backoff * 2, 15000);
+        backoff = Math.min(backoff * 2, restarting ? 5000 : 15000);
       }
     }
     void connect();
     return () => {
       abort.abort();
       window.clearTimeout(timer);
+      window.clearTimeout(restartTimer);
     };
   }, [enabled, api]);
 

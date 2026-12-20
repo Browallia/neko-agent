@@ -2,17 +2,44 @@
 
 import asyncio
 from fnmatch import fnmatchcase
-from threading import Lock
+from threading import Event, Lock
 from typing import Any
 
 _subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
 _lock = Lock()
+shutdown_event = Event()
+RESTARTING = {"type": "server_restarting"}
+
+
+def begin_shutdown():
+    with _lock:
+        if shutdown_event.is_set():
+            return
+        shutdown_event.set()
+        for loop, queue in _subscribers:
+            try:
+                loop.call_soon_threadsafe(_deliver, queue, RESTARTING)
+            except RuntimeError:
+                pass
+        _subscribers.clear()
+
+
+def is_shutting_down():
+    return shutdown_event.is_set()
+
+
+def reset_shutdown():
+    with _lock:
+        shutdown_event.clear()
 
 
 def subscribe():
     entry = (asyncio.get_running_loop(), asyncio.Queue(maxsize=256))
     with _lock:
-        _subscribers.add(entry)
+        if shutdown_event.is_set():
+            entry[1].put_nowait(RESTARTING)
+        else:
+            _subscribers.add(entry)
     return entry
 
 
@@ -24,7 +51,10 @@ def unsubscribe(entry):
 def _deliver(queue, event):
     if queue.qsize() >= 200 and event["type"] in ("chat_delta", "chat_status"):
         return
-    if queue.full():
+    if event is RESTARTING:
+        while not queue.empty():
+            queue.get_nowait()
+    elif queue.full():
         while not queue.empty():
             queue.get_nowait()
         queue.put_nowait({"type": "sync"})
@@ -32,16 +62,15 @@ def _deliver(queue, event):
 
 
 def publish(kind: str, subject: int | str | None = None, payload: dict[str, Any] | None = None):
-    with _lock:
-        subscribers = tuple(_subscribers)
     event: dict[str, Any] = {"type": kind, "id": subject}
     if payload:
         event.update(payload)
-    for loop, queue in subscribers:
-        try:
-            loop.call_soon_threadsafe(_deliver, queue, event)
-        except RuntimeError:
-            unsubscribe((loop, queue))
+    with _lock:
+        for loop, queue in tuple(_subscribers):
+            try:
+                loop.call_soon_threadsafe(_deliver, queue, event)
+            except RuntimeError:
+                _subscribers.discard((loop, queue))
 
 
 _domain_listeners: dict[object, tuple] = {}

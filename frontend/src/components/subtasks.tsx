@@ -447,6 +447,10 @@ export function useSubtasks(
       }
     }
     const unsubscribe = subscribe((event) => {
+      if (event.type === "server_restarting") {
+        setWarning("服务正在平滑重启，正在等待恢复…");
+        return;
+      }
       if (event.type === "offline") {
         setWarning("后台状态同步中断，正在重连…");
         return;

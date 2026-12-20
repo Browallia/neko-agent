@@ -22,7 +22,12 @@ from backend.runtime.adapters.base import (
     RuntimeHealth,
     RuntimeTurn,
 )
-from backend.runtime.adapters.process import JsonRpcChannel, cli_env, managed_process
+from backend.runtime.adapters.process import (
+    JsonRpcChannel,
+    cli_env,
+    managed_process,
+    subtask_env,
+)
 from backend.runtime.app_mcp import APP_MCP_NAME, codex_app_mcp_args
 from backend.runtime.step_summary import summarize_step
 from backend.runtime.web_cli import MCP_NAME, codex_mcp_args
@@ -383,7 +388,7 @@ class CodexAppServerAdapter:
                     web_tools=app_web,
                 )
             )
-        base_env = self._env()
+        base_env = {**self._env(), **subtask_env(turn.subtask_id)}
         workdir = await asyncio.to_thread(os.path.abspath, turn.workdir or "/")
         control = turn.control
         midloop = turn.midloop_steer if not control and not use_bridge else None
