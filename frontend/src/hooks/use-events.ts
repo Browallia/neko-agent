@@ -37,6 +37,10 @@ export type AppEvent = {
   delta?: string;
   offset?: number;
   status?: string;
+  supports_safe_interrupt?: boolean;
+  safe_point?: boolean;
+  interrupt_pending?: boolean;
+  waiting_for_tool?: boolean;
   tool_result?: { subtask?: Subtask };
   tool_call?: import("../lib/chat-types").ToolTrace;
   event?: "call" | "result";

@@ -466,7 +466,7 @@ def test_detached_chat_keeps_running_unless_explicitly_stopped(agent_home, monke
 
     def run(turn, prompt, provider, model, *, images):
         assert release.wait(5)
-        observed_cancellation.append(get_current_cancel_token().is_cancelled)
+        observed_cancellation.append(get_current_cancel_token().is_safe_interrupt_requested)
         for _ in range(270):
             yield {"status": "处理中"}
         yield {"delta": "完整答复"}

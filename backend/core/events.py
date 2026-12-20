@@ -23,6 +23,8 @@ def unsubscribe(entry):
 
 def _deliver(queue, event):
     if queue.full():
+        if event["type"] == "chat_delta":
+            return  # Periodic/history sync and chat_done carry the authoritative text.
         while not queue.empty():
             queue.get_nowait()
         queue.put_nowait({"type": "sync"})

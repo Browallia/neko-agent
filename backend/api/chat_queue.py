@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 MAX_BATCH_CHARS = 4000
 DELTA_INTERVAL = 0.04
 FAILED_REPLY = "主 Agent 执行异常，请检查服务日志。"
+SAFE_INTERRUPT_PROVIDERS = {"codex", "deepseek", "ollama"}
 RESTARTED_REPLY = "服务重启，原回复已中断。"
 
 
@@ -120,16 +121,22 @@ def claim_batch(resolve_provider: Callable[[str], str]):
 class ChatExecution:
     message_id: int
     cancel_token: StreamCancelToken
+    supports_safe_interrupt: bool
     partial_reply: str = ""
     status: str = ""
     offset: int = 0
 
+    @property
+    def safe_point(self):
+        return self.supports_safe_interrupt and not self.cancel_token.in_tool
+
 
 class MainChatScheduler:
-    def __init__(self, resolve_provider, generate, resume):
+    def __init__(self, resolve_provider, generate, resume, continuation_provider):
         self.resolve_provider = resolve_provider
         self.generate = generate
         self.resume = resume
+        self.continuation_provider = continuation_provider
         self.wake = asyncio.Event()
         self.compaction_lock = Lock()
         self.queue_lock = Lock()
@@ -181,29 +188,43 @@ class MainChatScheduler:
             batch = claim_batch(self.resolve_provider)
             if batch:
                 turns, images, provider, meta = batch
-                return turns, lambda: self.generate(turns, provider, images, meta), meta, None
+                return turns, lambda: self.generate(turns, provider, images, meta), meta, None, provider
             if persistent and continuations.has_ready() and (ready := continuations.next_turn(main_chat=True)):
                 plan, turn = ready
-                return [turn], lambda: self.resume(turn), {}, plan
+                provider = self.resolve_provider(self.continuation_provider())
+                return [turn], lambda: self.resume(turn, provider), {}, plan, provider
         return None
 
     async def stop(self):
         self.closing = True
         self.wake.set()
         if self.current:
-            await asyncio.to_thread(self.current.cancel_token.cancel)
+            await asyncio.to_thread(self.interrupt, self.current, "stop")
         if self.task is not None:
             await self.task
 
-    async def execute(self, turns, generate, meta, plan):
+    @staticmethod
+    def interrupt(execution, reason):
+        broker = get_approval_broker()
+        token = execution.cancel_token
+        # Latch before releasing approval waiters, so resumed code cannot start a tool.
+        def cancel_approvals():
+            broker.cancel_for_message(execution.message_id, "用户已打断当前回复")
+
+        if execution.supports_safe_interrupt:
+            return token.request_safe_interrupt(reason, before_interrupt=cancel_approvals)
+        cancel_approvals()
+        return False
+
+    async def execute(self, turns, generate, meta, plan, provider):
         turn = turns[-1]
         mid = turn["id"]
         merged_ids = [item["id"] for item in turns[:-1]]
         token = StreamCancelToken()
         token.add_callback(lambda: get_approval_broker().cancel_for_message(mid, "用户停止了当前回复"))
-        execution = self.current = ChatExecution(mid, token)
+        execution = self.current = ChatExecution(mid, token, provider in SAFE_INTERRUPT_PROVIDERS)
         if self.closing:
-            token.cancel()
+            self.interrupt(execution, "stop")
         loop = asyncio.get_running_loop()
         delta_lock = Lock()
         deltas = []
@@ -236,10 +257,12 @@ class MainChatScheduler:
             flush()
             if "status" in payload:
                 execution.status = payload["status"]
-                events.publish("chat_status", mid, payload)
+                events.publish("chat_status", mid, {
+                    **payload, "safe_point": execution.safe_point,
+                })
             elif "tool_call" in payload or "tool_result" in payload:
                 action = "call" if "tool_call" in payload else "result"
-                events.publish("chat_tool", mid, {**payload, "event": action})
+                events.publish("chat_tool", mid, {**payload, "event": action, "safe_point": execution.safe_point})
             elif not ("approval_required" in payload or "approval_resolved" in payload):
                 events.publish("chat_status", mid, payload)
             push_legacy(payload)
@@ -265,11 +288,9 @@ class MainChatScheduler:
             try:
                 with safety_context(SafetyContext(
                     scope_type="main_chat", message_id=mid, session_key="main", turn_key=f"msg:{mid}",
-                    workdir=str(config.PROJECT_ROOT), adapter="main_chat", emit_event=emit, cancel_token=token,
+                    workdir=str(config.PROJECT_ROOT), adapter=provider, emit_event=emit, cancel_token=token,
                 )):
                     for payload in generate():
-                        if token.is_cancelled:
-                            break
                         emit(payload)
             except Exception:
                 logger.exception("Chat generation failed for message %s", mid)
@@ -277,7 +298,7 @@ class MainChatScheduler:
             finally:
                 set_current_cancel_token(None)
 
-            stopped = token.is_cancelled
+            stopped = not turn.get("_completed") and (token.is_cancelled or token.is_safe_interrupt_requested)
             if plan is not None:
                 continuations.finish_delivery(plan, mid, error or turn.get("_continuation_error"), stopped=stopped)
             with storage.database() as db:
@@ -300,6 +321,7 @@ class MainChatScheduler:
         events.publish("chat_started", mid, {
             "turn": {k: v for k, v in turn.items() if not k.startswith("_")},
             "merged_ids": merged_ids, "batch_size": len(turns),
+            "supports_safe_interrupt": execution.supports_safe_interrupt,
         })
         resolved, final_turn = None, None
         try:

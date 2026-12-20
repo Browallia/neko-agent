@@ -764,6 +764,9 @@ function App() {
   const visible = active.slice(-limit);
   const [indexing, setIndexing] = useState(false);
   const [stoppingId, setStoppingId] = useState<number>();
+  const [supportsSafeInterrupt, setSupportsSafeInterrupt] = useState(false);
+  const [waitingForTool, setWaitingForTool] = useState(false);
+  const latestQueued = active.filter((turn) => turn.queue_state === "queued").at(-1);
   const chatRefresh = useRef<AbortController | null>(null);
   const [liveStatus, setLiveStatus] = useState<string>("");
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
@@ -1015,7 +1018,12 @@ function App() {
     const unsubscribe = subscribeEvents((event) => {
       if (event.type === "approval_required" || event.type === "approval_resolved") {
         if (event.approval) {
-          setApprovals((prev) => upsertApproval(prev, event.approval!));
+          const item = event.approval;
+          setApprovals((prev) => upsertApproval(prev, item));
+          if (item.scope_type === "main_chat" && item.message_id === activeStreamId.current) {
+            setLiveStatus(event.type === "approval_required" ? `等待安全确认：${item.action_summary}`
+              : item.status === "approved" ? "已确认，继续执行…" : "安全审批已结束");
+          }
         } else {
           void refreshApprovals();
         }
@@ -1446,7 +1454,9 @@ function App() {
       activeStreamId.current = generating;
       setGeneratingId(generating);
       setLiveStatus(page.partial_reply?.status ?? "");
-      setStoppingId((current) => current === generating ? current : undefined);
+      setSupportsSafeInterrupt(Boolean(page.supports_safe_interrupt));
+      setWaitingForTool(Boolean(page.interrupt_pending && !page.safe_point));
+      setStoppingId((current) => page.interrupt_pending || current === generating ? generating : undefined);
       setTurns((current) =>
         reconcileChatHistory(current, page.messages, page.queued_message_ids ?? [], page.partial_reply));
     } catch {
@@ -1456,10 +1466,15 @@ function App() {
     }
   }, [api]);
 
-  async function stopChat(id: number) {
+  async function stopChat(id: number, reason: "stop" | "steer" = "stop") {
     setStoppingId(id);
     try {
-      await api(`chat/${id}/cancel`, { method: "POST" });
+      const result = await (await api(`chat/${id}/cancel?mode=safe_point&reason=${reason}`, {
+        method: "POST",
+      })).json();
+      if (activeStreamId.current !== id) return;
+      setWaitingForTool(Boolean(result.waiting_for_tool));
+      if (!result.supports_safe_interrupt) setStoppingId(undefined);
     } catch (e) {
       setStoppingId(undefined);
       setError(String(e));
@@ -1507,6 +1522,8 @@ function App() {
         if (type === "chat_started") {
           activeStreamId.current = id;
           setGeneratingId(id);
+          setSupportsSafeInterrupt(Boolean(event.supports_safe_interrupt));
+          setWaitingForTool(false);
           setLiveStatus("");
           if (turn) setTurns((current) => startChatTurn(current, turn, event.merged_ids ?? []));
         }
@@ -1514,6 +1531,8 @@ function App() {
           if (activeStreamId.current === id) {
             activeStreamId.current = undefined;
             setGeneratingId(undefined);
+            setSupportsSafeInterrupt(false);
+            setWaitingForTool(false);
             setLiveStatus("");
           }
           setStoppingId((current) => current === id ? undefined : current);
@@ -1528,7 +1547,8 @@ function App() {
           void refreshLibrary().catch(() => {});
         }
         // Reconcile after a transition that invalidated an in-flight history fetch.
-        if (chatRefresh.current || type === "chat_queue_removed") void refreshChat();
+        if (chatRefresh.current || type === "chat_queue_removed" ||
+            (type === "chat_started" && event.merged_ids?.length)) void refreshChat();
       }
       if (type === "chat_delta" && typeof id === "number" && event.delta && event.offset !== undefined) {
         const { delta, offset } = event;
@@ -1536,6 +1556,11 @@ function App() {
       }
       if (id === activeStreamId.current && typeof id === "number") {
         if (event.status) setLiveStatus(event.status);
+        if (event.safe_point) setWaitingForTool(false);
+        if (event.interrupt_pending) {
+          setStoppingId(id);
+          setWaitingForTool(Boolean(event.waiting_for_tool));
+        }
         if (event.decision) {
           setTurns((current) => current.map((item) => item.id === id ? { ...item, decision: event.decision } : item));
         }
@@ -3036,6 +3061,17 @@ function App() {
                                 <button type="button" aria-label="撤回排队消息" onClick={() => void withdrawChat(t.id)}>
                                   <X size={14} />
                                 </button>
+                                {t.id === latestQueued?.id && generatingId !== undefined && (
+                                  supportsSafeInterrupt ? (
+                                    <button type="button" className="dc-inline-link"
+                                      disabled={stoppingId === generatingId}
+                                      onClick={() => void stopChat(generatingId, "steer")}>
+                                      {stoppingId === generatingId
+                                        ? (waitingForTool ? "等待当前工具完成后停止…" : "正在停止…")
+                                        : "提前打断"}
+                                    </button>
+                                  ) : <span>本轮结束后自动合并处理</span>
+                                )}
                               </div>
                             )}
                           </div>
@@ -3064,15 +3100,17 @@ function App() {
                                     <Markdown text={streamedReply.display} />
                                   )}
                                   <CatThinking liveStatus={generatingId === t.id ? liveStatus : ""} />
-                                  <button
+                                  {supportsSafeInterrupt && !latestQueued && <button
                                     type="button"
                                     className="dc-inline-link stop-reply-btn"
                                     disabled={stoppingId === t.id}
                                     onClick={() => void stopChat(t.id)}
                                   >
                                     <CircleStop />
-                                    {stoppingId === t.id ? "正在停止…" : "停止回复"}
-                                  </button>
+                                    {stoppingId === t.id
+                                      ? (waitingForTool ? "等待当前工具完成后停止…" : "正在停止…")
+                                      : "停止回复"}
+                                  </button>}
                                 </>
                               ) : streamedReply.display ? (
                                 <Markdown text={streamedReply.display} />

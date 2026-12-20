@@ -61,7 +61,7 @@ def add_turn(db, text="问个问题", decision=None):
         ("http://localhost, https://external.invalid", False),
     ],
 )
-def test_r1_local_context_endpoint_checks_origin(client, monkeypatch, origin, allowed):
+def test_r1_local_context_endpoint_checks_origin(agent_home, client, monkeypatch, origin, allowed):
     monkeypatch.setattr(compaction, "compact_session", lambda **kw: {"ok": True})
     result = client.post("/api/context/compact", headers={"Origin": origin})
     assert result.status_code == (200 if allowed else 403)

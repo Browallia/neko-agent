@@ -1355,6 +1355,36 @@ def _relevant_profile(text: str, budget: int) -> str:
     return "\n".join(part for _, part in sorted(selected))
 
 
+def interrupted_tool_facts(raw_reply, raw_tools):
+    """Render successful write receipts separately from potentially truncated prose."""
+    if not raw_tools or (
+        len(raw_reply) >= 120 and not (
+            raw_reply.endswith(("（已停止回复）", "（已于安全点停止，后续已转向你的新消息）"))
+            or raw_reply.startswith("已停止继续生成。中断前已完成：")
+            or "服务重启，原回复已中断" in raw_reply
+        )
+    ):
+        return ""
+    from backend.agent.tool_schemas import is_write
+
+    try:
+        calls = json.loads(raw_tools)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(calls, list):
+        return ""
+    details = []
+    for call in calls:
+        if not isinstance(call, dict) or call.get("ok") is not True or not is_write(call):
+            continue
+        summary = " ".join(redact_secrets(str(call.get("summary") or "已成功")).split())[:160]
+        task = f"（子任务 #{call['subtask_id']}）" if isinstance(call.get("subtask_id"), int) else ""
+        details.append(f"{call['name']} -> {summary}{task}")
+    if not details:
+        return ""
+    return "[已执行工具记录：" + "；".join(dict.fromkeys(details)) + "；请勿重复执行相同写入或派活]"
+
+
 def context_messages(
     db,
     system,
@@ -1394,7 +1424,7 @@ def context_messages(
         # after a manual /compact.
         after_rows = db.execute(
             f"""SELECT m.id, m.content, m.reply, m.quoted_role, m.quoted_text,
-                      m.callback_subtask_id, m.decision
+                      m.callback_subtask_id, m.decision, m.tool_calls
                FROM messages m
                WHERE m.id > ? AND m.id < ? AND coalesce(m.system_record, 0)=0
                  AND m.queue_state NOT IN ('queued', 'running') {batch_filter}
@@ -1405,7 +1435,7 @@ def context_messages(
         if len(after_rows) < min_recent_turns:
             recent = db.execute(
                 f"""SELECT m.id, m.content, m.reply, m.quoted_role, m.quoted_text,
-                          m.callback_subtask_id, m.decision
+                          m.callback_subtask_id, m.decision, m.tool_calls
                    FROM messages m
                    WHERE m.id < ? AND coalesce(m.system_record, 0)=0
                  AND m.queue_state NOT IN ('queued', 'running') {batch_filter}
@@ -1418,7 +1448,7 @@ def context_messages(
     else:
         recent = db.execute(
             f"""SELECT m.id, m.content, m.reply, m.quoted_role, m.quoted_text,
-                      m.callback_subtask_id, m.decision
+                      m.callback_subtask_id, m.decision, m.tool_calls
                FROM messages m
                WHERE m.id < ? AND coalesce(m.system_record, 0)=0
                  AND m.queue_state NOT IN ('queued', 'running') {batch_filter}
@@ -1562,10 +1592,12 @@ def context_messages(
             user = f"（引用{q_author}：{quoted[:200]}）\n{user}"
         messages.append({"role": "user", "content": user[:max_turn_chars]})
         assistant_msg = f"{raw_reply}\n{dec_hint}".strip() if dec_hint else raw_reply
-        if assistant_msg:
-            messages.append(
-                {"role": "assistant", "content": assistant_msg[:max_turn_chars]}
-            )
+        facts = interrupted_tool_facts(raw_reply, row["tool_calls"])
+        if assistant_msg or facts:
+            messages.append({
+                "role": "assistant",
+                "content": "\n".join(filter(None, (assistant_msg[:max_turn_chars], facts))),
+            })
     messages.append({"role": "user", "content": text})
     return messages
 

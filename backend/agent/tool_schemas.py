@@ -608,3 +608,28 @@ TOOL_HINTS = {
     "check_cli": ("核验", "登录状态", "授权", "检查 cli"),
     "update_profile": ("画像", "记住", "个人"),
 }
+
+
+WRITE_TOOLS = {
+    "manage_todo",
+    "toggle_todo",
+    *PREFERENCE_TOOLS,
+    "log_record",
+    "save_to_wiki",
+    "manage_space",
+    "manage_echo",
+    "manage_schedule",
+    "dispatch_subtask",
+    "schedule_continuation",
+    "cancel_continuation",
+    "cancel_subtask",
+    "retry_subtask",
+}
+
+
+def is_write(call):
+    if call.get("name") == "update_profile":
+        return True
+    name, arguments = call.get("name"), call.get("arguments")
+    action = arguments.get("action") if isinstance(arguments, dict) else None
+    return isinstance(name, str) and name in WRITE_TOOLS and action not in ("list", "get", "read", "view")

@@ -37,7 +37,7 @@ from backend.knowledge.router import LABELS, SECRET
 from backend.plugins import manager as plugins
 from backend.plugins.secrets import redact_data
 from backend.runtime import aux_llm, codex_catalog, mcp_tools, subtasks
-from backend.runtime.adapters.process import run_async_stream
+from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
 from backend.runtime.local_tools import ToolRegistry
 from backend.runtime.web_tools import WEB_TOOLS, WebTools
 
@@ -124,6 +124,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
       - {"tool_result": {"id": str, "name": str, "ok": bool, "summary": str, "subtask": dict | None}}
       - {"finish": {"reply": str, "tool_calls": list[dict], "subtasks": list[dict]}}
     """
+    token = get_current_cancel_token()
     local_model = provider == "ollama"
     if images and not text_for_model.strip():
         text_for_model = "请描述这张图片。" if len(images) == 1 else "请分别描述这些图片。"
@@ -300,6 +301,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
     external_loaded = False
 
     for round_idx in range(MAX_TOOL_ROUNDS):
+        if token and token.is_safe_interrupt_requested:
+            return
         round_content = ""
         round_tool_calls: list[dict] = []
         round_tool_errors: list[dict] = []
@@ -445,6 +448,9 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
                             )
                             propose_memory(db, turn["domain"])
 
+        if token and token.is_safe_interrupt_requested:
+            return
+
         if not round_tool_calls and round_tool_errors and round_idx < MAX_TOOL_ROUNDS - 1:
             errors_text = "；".join(
                 err.get("error") or "无效工具请求" for err in round_tool_errors
@@ -491,6 +497,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
             for tc in round_tool_calls
             if (tc.get("function") or {}).get("name") == "present_options"
         ]
+        if token and token.is_safe_interrupt_requested:
+            return
         if cards and not choice:
             round_tool_calls = cards[:1]
         if any(
@@ -551,65 +559,71 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
                     "arguments": parsed_args,
                 }
             }
-            started_tool = time.monotonic()
-            if fn_name == "search_tools":
-                if not external_loaded and not local_model:
-                    async def discover(cancel):
-                        from backend.runtime.adapters.process import wait_or_cancel
+            if token and not token.enter_tool(tc_id):
+                return
+            try:
+                started_tool = time.monotonic()
+                if fn_name == "search_tools":
+                    if not external_loaded and not local_model:
+                        async def discover(cancel):
+                            from backend.runtime.adapters.process import wait_or_cancel
 
-                        yield await wait_or_cancel(mcp_tools.mount(external_tools), cancel)
+                            yield await wait_or_cancel(mcp_tools.mount(external_tools), cancel)
 
-                    with closing(run_async_stream(discover)) as stream:
-                        for _ in stream:
-                            pass
-                    external_loaded = True
-                query = str(parsed_args.get("query", ""))[:250]
-                terms = set(retrieval.tokenize(query))
-                candidates = []
-                plugin_tools = plugins.schemas()
-                search_pool = plugin_tools if local_model else TOOLS + external_tools.schemas() + plugin_tools
-                for schema in search_pool:
-                    fn = schema["function"]
-                    name = fn["name"]
-                    if name in blocked or name in selected_tools or (choice and name == "present_options"):
-                        continue
-                    score = len(terms.intersection(retrieval.tokenize(name + " " + fn["description"])))
-                    if score:
-                        candidates.append((score, name, fn["description"]))
-                found = sorted(candidates, reverse=True)[:5]
-                selected_tools.update(name for _, name, _ in found)
-                result_obj = {"ok": True, "tools": [
-                    {"name": name, "description": description} for _, name, description in found
-                ]}
-                ok, summary, subtask_row = True, f"找到 {len(found)} 项工具", None
-            elif fn_name in WEB_TOOLS:
-                if web_registry.get(fn_name):
-                    async def invoke_web(cancel, call=tc):
-                        from backend.runtime.adapters.process import wait_or_cancel
+                        with closing(run_async_stream(discover)) as stream:
+                            for _ in stream:
+                                pass
+                        external_loaded = True
+                    query = str(parsed_args.get("query", ""))[:250]
+                    terms = set(retrieval.tokenize(query))
+                    candidates = []
+                    plugin_tools = plugins.schemas()
+                    search_pool = plugin_tools if local_model else TOOLS + external_tools.schemas() + plugin_tools
+                    for schema in search_pool:
+                        fn = schema["function"]
+                        name = fn["name"]
+                        if name in blocked or name in selected_tools or (choice and name == "present_options"):
+                            continue
+                        score = len(terms.intersection(retrieval.tokenize(name + " " + fn["description"])))
+                        if score:
+                            candidates.append((score, name, fn["description"]))
+                    found = sorted(candidates, reverse=True)[:5]
+                    selected_tools.update(name for _, name, _ in found)
+                    result_obj = {"ok": True, "tools": [
+                        {"name": name, "description": description} for _, name, description in found
+                    ]}
+                    ok, summary, subtask_row = True, f"找到 {len(found)} 项工具", None
+                elif fn_name in WEB_TOOLS:
+                    if web_registry.get(fn_name):
+                        async def invoke_web(cancel, call=tc):
+                            from backend.runtime.adapters.process import wait_or_cancel
 
-                        yield await wait_or_cancel(web_registry.execute(call), cancel)
+                            yield await wait_or_cancel(web_registry.execute(call), cancel)
 
-                    with closing(run_async_stream(invoke_web)) as stream:
-                        raw = next(stream, "")
-                    try:
-                        result_obj = {"ok": True, **json.loads(raw)}
-                    except (ValueError, TypeError):
-                        result_obj = {"ok": False, "error": raw or "联网工具无返回"}
+                        with closing(run_async_stream(invoke_web)) as stream:
+                            raw = next(stream, "")
+                        try:
+                            result_obj = {"ok": True, **json.loads(raw)}
+                        except (ValueError, TypeError):
+                            result_obj = {"ok": False, "error": raw or "联网工具无返回"}
+                    else:
+                        result_obj = {"ok": False, "error": "本轮未启用内置联网工具"}
+                    ok = result_obj["ok"]
+                    summary = "联网工具完成" if ok else "联网工具失败"
+                    subtask_row = None
+                elif external_tools.get(fn_name):
+                    async def invoke(cancel, call=tc):
+                        yield await external_tools.execute(call, cancel_event=cancel)
+
+                    with closing(run_async_stream(invoke)) as stream:
+                        result = next(stream, "")
+                    ok = bool(result) and not result.startswith("工具错误")
+                    result_obj, summary, subtask_row = {"ok": ok, "result": result}, "MCP 工具", None
                 else:
-                    result_obj = {"ok": False, "error": "本轮未启用内置联网工具"}
-                ok = result_obj["ok"]
-                summary = "联网工具完成" if ok else "联网工具失败"
-                subtask_row = None
-            elif external_tools.get(fn_name):
-                async def invoke(cancel, call=tc):
-                    yield await external_tools.execute(call, cancel_event=cancel)
-
-                with closing(run_async_stream(invoke)) as stream:
-                    result = next(stream, "")
-                ok = bool(result) and not result.startswith("工具错误")
-                result_obj, summary, subtask_row = {"ok": ok, "result": result}, "MCP 工具", None
-            else:
-                ok, result_obj, summary, subtask_row = execute_tool(fn_name, parsed_args, turn)
+                    ok, result_obj, summary, subtask_row = execute_tool(fn_name, parsed_args, turn)
+            finally:
+                if token:
+                    token.exit_tool(tc_id)
             telemetry.tool(started_tool, ok)
             if fn_name == "check_cli" and "state" not in result_obj:
                 result_obj.update(

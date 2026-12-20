@@ -7,7 +7,7 @@ from backend.agent import cli_chat, reply_sanitizer
 from backend.core import telemetry
 from backend.core.storage import count_tokens
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, get_adapter
-from backend.runtime.adapters.process import run_async_stream
+from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
 from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
@@ -43,16 +43,21 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
             return adapter.stream(turn, cancel)
         return stream_with_web(adapter, turn, web_settings, cancel, prepare=prepare)
 
+    token = get_current_cancel_token()
     chunks = []
     calls = []
+    tool_calls_started = False
     reported = None
     reason = None
     try:
-        with closing(run_async_stream(stream)) as events:
+        with closing(run_async_stream(stream, interrupt_stream=True)) as events:
             for event in events:
                 if event.kind == "delta":
                     chunks.append(event.value)
+                    if token and not tool_calls_started:
+                        yield {"delta": event.value, "live": True}
                 elif event.kind == "tool_calls":
+                    tool_calls_started = True
                     calls = event.value
                 elif event.kind == "usage":
                     reported = event.value
@@ -65,6 +70,8 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
             str(msg["tool_calls"]) for msg in messages if msg.get("tool_calls")
         ] + [str(call["function"]) for call in calls]
         count_tokens(provider, reported, *inputs, *tool_texts, "".join(chunks))
+    if token and token.is_safe_interrupt_requested:
+        return
     tool_errors = []
     if provider != "ollama" and web_settings is not None:
         allowed = {tool["function"]["name"] for tool in schemas or []}
@@ -94,7 +101,7 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
     content = "".join(chunks)
     if not calls and not tool_errors:
         content = reply_sanitizer.sanitize_reply(content)
-        if content:
+        if content and not token:
             yield {"delta": content}
     yield {
         "round_end": {
@@ -102,5 +109,6 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
             "tool_calls": calls,
             "tool_errors": tool_errors,
             "finish_reason": reason,
+            "streamed": bool(chunks and token),
         }
     }

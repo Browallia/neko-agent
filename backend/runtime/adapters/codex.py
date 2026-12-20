@@ -9,7 +9,8 @@ import shlex
 import time
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import nullcontext, suppress
+from contextlib import ExitStack, nullcontext, suppress
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,8 @@ from backend.runtime.web_cli import MCP_NAME, codex_mcp_args
 from backend.runtime.web_routing import NativeSearchFailure
 
 logger = logging.getLogger(__name__)
+
+SAFE_INTERRUPT_TIMEOUT = 2.0
 
 _KNOWN_COMMANDS = {
     "git",
@@ -117,8 +120,6 @@ async def _next_notification_or_steer(
     """Wait for the next JSON-RPC notification, waking early if steer_event fires."""
     if steer_event is None:
         return await rpc.next_notification(cancel_event), False
-    if steer_event.is_set():
-        return None, True
     notif_task = asyncio.create_task(rpc.next_notification(cancel_event))
     steer_task = asyncio.create_task(steer_event.wait())
     try:
@@ -138,6 +139,35 @@ async def _next_notification_or_steer(
                 task.cancel()
         await asyncio.gather(notif_task, steer_task, return_exceptions=True)
         raise
+
+
+class _MainTurnNotifications:
+    def __init__(self, rpc, cancel_event, wake):
+        self.rpc = rpc
+        self.cancel_event = cancel_event
+        self.wake = wake
+        self.reader = None
+
+    async def next(self, *, allow_interrupt):
+        if self.reader is None:
+            self.reader = asyncio.create_task(self.rpc.next_notification(self.cancel_event))
+        if allow_interrupt:
+            wake = asyncio.create_task(self.wake.wait())
+            try:
+                await asyncio.wait((self.reader, wake), return_when=asyncio.FIRST_COMPLETED)
+                if not self.reader.done():
+                    return None, True
+            finally:
+                wake.cancel()
+                await asyncio.gather(wake, return_exceptions=True)
+        packet = await self.reader
+        self.reader = None
+        return packet, False
+
+    async def close(self):
+        if self.reader is not None:
+            self.reader.cancel()
+            await asyncio.gather(self.reader, return_exceptions=True)
 
 
 _NON_FINAL_PHASES = frozenset({"commentary", "analysis", "thinking", "reasoning", "intermediate"})
@@ -333,6 +363,7 @@ class CodexAppServerAdapter:
         base_env = self._env()
         workdir = await asyncio.to_thread(os.path.abspath, turn.workdir or "/")
         control = turn.control
+        safe_interrupt = turn.safe_interrupt
 
         async with (
             codex_deepseek.bridge(model, argv, base_env, allow_tools=allow_native_tools)
@@ -436,15 +467,47 @@ class CodexAppServerAdapter:
                     usage: dict[str, int] = {}
                     first_step_usage: dict[str, int] | None = None
                     steer_sent = False
+                    interrupt_sent = False
+                    interrupt_deadline = None
+                    active_tools = set()
+                    wake_interrupt = asyncio.Event()
+                    loop = asyncio.get_running_loop()
+                    main_notifications = _MainTurnNotifications(rpc, cancel_event, wake_interrupt) if safe_interrupt else None
 
+                    hooks = ExitStack()
+                    if safe_interrupt:
+                        hooks.enter_context(safe_interrupt.safe_interrupt_hook(
+                            partial(loop.call_soon_threadsafe, wake_interrupt.set)
+                        ))
                     try:
                         while True:
-                            packet, steered_now = await _next_notification_or_steer(
-                                rpc,
-                                cancel_event,
-                                control.steer_event if (control and not steer_sent) else None,
-                            )
+                            try:
+                                async with asyncio.timeout_at(interrupt_deadline if not active_tools else None):
+                                    if main_notifications:
+                                        packet, steered_now = await main_notifications.next(
+                                            allow_interrupt=not interrupt_sent and not active_tools,
+                                        )
+                                    else:
+                                        signal = control.steer_event if control and not steer_sent else None
+                                        packet, steered_now = await _next_notification_or_steer(rpc, cancel_event, signal)
+                            except TimeoutError:
+                                if not interrupt_sent or active_tools:
+                                    raise
+                                logger.warning("Codex did not acknowledge turn interruption")
+                                return
                             if steered_now:
+                                if main_notifications:
+                                    interrupt_sent = True
+                                    if not turn_id:
+                                        return
+                                    interrupt_deadline = loop.time() + SAFE_INTERRUPT_TIMEOUT
+                                    try:
+                                        async with asyncio.timeout_at(interrupt_deadline):
+                                            await rpc.send_request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
+                                    except (OSError, TimeoutError, RuntimeFailure):
+                                        logger.warning("Could not send Codex turn interruption")
+                                        return
+                                    continue
                                 steer_sent = True
                                 if turn_id:
                                     with suppress(OSError, ValueError, RuntimeError, TimeoutError, RuntimeFailure):
@@ -529,6 +592,10 @@ class CodexAppServerAdapter:
                                 kind = ("web" if item.get("server") == MCP_NAME else _codex_step_kind(itype))
                                 if kind:
                                     item_id = item.get("id")
+                                    if safe_interrupt and kind not in ("thinking", "reasoning", "plan"):
+                                        tool_id = str(item_id)
+                                        active_tools.add(tool_id)
+                                        safe_interrupt.enter_tool(tool_id, already_started=True)
                                     if item_id is not None:
                                         item_started[str(item_id)] = time.monotonic()
                                     if kind not in ("thinking", "reasoning", "plan"):
@@ -542,6 +609,12 @@ class CodexAppServerAdapter:
                                 item = params.get("item") or {}
                                 itype = item.get("type", "")
                                 item_id = item.get("id")
+                                tool_id = str(item_id)
+                                if safe_interrupt and tool_id in active_tools:
+                                    active_tools.remove(tool_id)
+                                    safe_interrupt.exit_tool(tool_id)
+                                    if interrupt_sent and not active_tools:
+                                        interrupt_deadline = loop.time() + SAFE_INTERRUPT_TIMEOUT
                                 if itype in ("agentMessage", "agent_message"):
                                     prev_phase = (
                                         item_phases.get(str(item_id))
@@ -664,6 +737,10 @@ class CodexAppServerAdapter:
                                         total_tokens,
                                         usage_meta,
                                     )
+                                if safe_interrupt and safe_interrupt.is_safe_interrupt_requested:
+                                    if status in ("completed", "interrupted"):
+                                        safe_interrupt.interrupt_confirmed = True
+                                    return
                                 if status == "interrupted":
                                     if steer_sent and control is not None:
                                         await control.complete_turn(
@@ -718,6 +795,8 @@ class CodexAppServerAdapter:
                                 )
                                 return
                     except asyncio.CancelledError:
+                        if main_notifications:
+                            raise
                         with suppress(OSError, ValueError, RuntimeError, TimeoutError):
                             async with asyncio.timeout(0.4):
                                 if turn_id:
@@ -726,3 +805,10 @@ class CodexAppServerAdapter:
                                         {"threadId": thread_id, "turnId": turn_id},
                                     )
                         raise
+                    finally:
+                        hooks.close()
+                        if main_notifications:
+                            await main_notifications.close()
+                        if safe_interrupt:
+                            for tool_id in active_tools:
+                                safe_interrupt.exit_tool(tool_id)

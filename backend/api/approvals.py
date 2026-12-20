@@ -1,8 +1,4 @@
-"""Lock-free approval resolution API and loopback-only PreToolUse safety hook endpoint.
-
-IMPORTANT: None of these routes may depend on `ordered_chat`, because main-chat tool
-execution holds `ordered_chat` while waiting for `/api/approvals/{id}/resolve`.
-"""
+"""Approval resolution API and loopback-only PreToolUse safety hook endpoint."""
 
 from __future__ import annotations
 
@@ -110,6 +106,14 @@ async def internal_pre_tool(request: Request, body: PreToolHookBody):
         source=source,
     )
 
+    token = None
+    scheduler = getattr(request.app.state, "main_chat", None)
+    execution = scheduler.current if scheduler else None
+    if body.scope_type == "main_chat" and execution and body.message_id == execution.message_id:
+        token = execution.cancel_token
+        if token.is_safe_interrupt_requested:
+            return {"decision": "deny", "status": "cancelled", "reason": "用户已打断当前回复"}
+
     if decision.level in ("L0", "L1"):
         return {
             "decision": "allow",
@@ -127,6 +131,7 @@ async def internal_pre_tool(request: Request, body: PreToolHookBody):
         turn_key=body.turn_key,
         workdir=body.cwd,
         adapter=body.adapter,
+        cancel_token=token,
     )
 
     if decision.level == "L3":
@@ -150,13 +155,13 @@ async def internal_pre_tool(request: Request, body: PreToolHookBody):
         ctx=ctx,
         ttl_override=body.ttl_override,
     )
-    if not grant.approved:
+    if not grant.approved or (token and token.is_safe_interrupt_requested):
         return {
             "decision": "deny",
             "risk_level": "L2",
             "rule_id": decision.rule_id,
             "approval_id": grant.approval_id,
-            "status": grant.status,
+            "status": "cancelled" if token and token.is_safe_interrupt_requested else grant.status,
             "reason": grant.reason or "用户拒绝执行该操作",
         }
 

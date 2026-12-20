@@ -37,6 +37,7 @@ from backend.agent import (
     preferences,
     reply_sanitizer,
 )
+from backend.agent.tool_schemas import is_write
 from backend.api import approvals as approvals_api
 from backend.api import artifacts as artifacts_api
 from backend.api import chat_queue
@@ -98,6 +99,7 @@ from backend.runtime import (
     quotas,
     subtasks,
 )
+from backend.runtime.adapters.process import get_current_cancel_token
 from backend.safety.broker import get_approval_broker
 
 logger = logging.getLogger(__name__)
@@ -280,8 +282,14 @@ def get_context_state():
 
 
 @app.post("/api/context/compact")
-def compact_context_now():
-    return compaction.compact_session(mode="manual", force=True, use_llm=True)
+def compact_context_now(request: Request):
+    scheduler = from_thread.run_sync(chat_scheduler, request.app)
+    with scheduler.compaction_lock:
+        with database() as db:
+            running = db.execute("SELECT 1 FROM messages WHERE queue_state='running' LIMIT 1").fetchone()
+        if running:
+            raise HTTPException(409, "当前回复生成中，请稍后再压缩上下文")
+        return compaction.compact_session(mode="manual", force=True, use_llm=True)
 
 
 # Bound multipart parsing (including temporary files) before FastAPI reads the body.
@@ -441,6 +449,9 @@ def messages(
             )],
             "partial_reply": {"id": execution.message_id, "text": execution.partial_reply,
                               "status": execution.status} if execution else None,
+            "supports_safe_interrupt": bool(execution and execution.supports_safe_interrupt),
+            "interrupt_pending": bool(execution and execution.cancel_token.is_safe_interrupt_requested),
+            "safe_point": bool(execution and execution.safe_point),
             "model": resolved_model(auto_provider, "", settings, routes=routes),
             "auto_provider": auto_provider,
             "provider_efforts": public["provider_efforts"],
@@ -697,29 +708,6 @@ PROMISE = re.compile(
     rf"(?!的|(?:了)?(?:{_PREFERENCE_TARGET}|配置|设置|偏好)的)"
     r"(?![^。！？；.!?;，,\n]*[？?]|[^。！？；.!?;，,\n]*(?:吗|么|没有)[ \t]*(?:[。！.!]|$))",
 )
-WRITE_TOOLS = {
-    "manage_todo",
-    "toggle_todo",
-    *agent.PREFERENCE_TOOLS,
-    "log_record",
-    "save_to_wiki",
-    "manage_space",
-    "manage_echo",
-    "manage_schedule",
-    "dispatch_subtask",
-    "schedule_continuation",
-    "cancel_continuation",
-    "cancel_subtask",
-    "retry_subtask",
-}
-
-
-def is_write(call):
-    if call.get("name") == "update_profile":
-        return True
-    return call.get("name") in WRITE_TOOLS and (call.get("arguments") or {}).get(
-        "action"
-    ) not in ("list", "get", "read", "view")
 
 
 def preference_outcomes(writes):
@@ -784,7 +772,10 @@ def verified_claim(claim, writes, outcomes):
 def guarded_stream(run, prompt):
     """Stream live deltas immediately (low TTFT) and run deterministic post-write verification."""
     trace = []
+    token = get_current_cancel_token()
     for attempt in range(2):
+        if token and token.is_safe_interrupt_requested:
+            return
         finish = None
         streamed_live = False
         for event in run(prompt):
@@ -797,7 +788,7 @@ def guarded_stream(run, prompt):
                     yield {"delta": event["delta"], "live": True}
             else:
                 yield event
-        if finish is None:
+        if finish is None or (token and token.is_safe_interrupt_requested):
             return
         raw_reply = finish["reply"]
         pending = reply_sanitizer.sanitize_reply(raw_reply)
@@ -1025,13 +1016,25 @@ def generate_events(turn, cloud, provider, *, images=()):
                     runtime_trace.save(db, effective_provider, model, outcome, turn_id=turn["id"])
             except sqlite3.Error:
                 logger.warning("Could not persist chat trace")
-        from backend.runtime.adapters.process import get_current_cancel_token
-
-        cancel_tok = get_current_cancel_token()
-        if cancel_tok is not None and cancel_tok.is_cancelled and not completed:
-            return
+        token = get_current_cancel_token()
+        stopped = bool(token and (token.is_cancelled or token.is_safe_interrupt_requested))
+        if stopped and not completed:
+            decision_card = None
+            if live_chunks:
+                suffix = (
+                    "已于安全点停止，后续已转向你的新消息"
+                    if token.interrupt_reason == "steer" else "已停止回复"
+                )
+                answer = "".join(live_chunks) + f"\n\n（{suffix}）"
+                streamed_failure = f"\n\n（{suffix}）"
+            else:
+                summaries = [call["summary"] for call in tool_calls_trace if call["ok"] and call["summary"]]
+                answer = (
+                    "已停止继续生成。中断前已完成：" + "；".join(summaries)
+                    if summaries else "已停止回复。"
+                )
         choice = turn.get("_preference_choice")
-        if decision_card is None and answer:
+        if not stopped and decision_card is None and answer:
             cleaned, extracted = decisions.extract_from_text(answer)
             if choice and extracted:
                 answer = cleaned or "已收到你的选择，未重复发卡。"
@@ -1043,7 +1046,8 @@ def generate_events(turn, cloud, provider, *, images=()):
                 decision_card = extracted
                 yield {"decision": decision_card}
         if (
-            choice
+            not stopped
+            and choice
             and choice["choice"] == "remember"
             and not any(
                 is_write(c) and c.get("ok") and c.get("name") in agent.PREFERENCE_TOOLS
@@ -1107,6 +1111,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                     "summary": subtasks.safe_detail(decision_card["questions"][0]["prompt"]),
                 })
         if completed:
+            turn["_completed"] = True
             turn["_decision_applied"] = True
         if (
             completed
@@ -1120,8 +1125,7 @@ def generate_events(turn, cloud, provider, *, images=()):
     yield {"delta": turn["reply"]}
 
 
-def continuation_reply(turn):
-    provider = selection()[0]
+def continuation_reply(turn, provider):
     effective_provider = _effective_auto_provider() if provider == "auto" else provider
     cloud = effective_provider == "deepseek" and bool(config.DEEPSEEK_API_KEY)
     if offline(provider) or (effective_provider == "deepseek" and not cloud):
@@ -1154,7 +1158,7 @@ def queued_reply(turns, provider, images, meta):
 def new_chat_scheduler():
     return chat_queue.MainChatScheduler(
         lambda provider: _effective_auto_provider() if provider == "auto" else provider,
-        queued_reply, continuation_reply,
+        queued_reply, continuation_reply, lambda: selection()[0],
     )
 
 
@@ -1178,12 +1182,26 @@ def send(body: Chat, request: Request):
 
 
 @app.post("/api/chat/{message_id}/cancel")
-async def cancel_chat(message_id: int, request: Request):
-    execution = chat_scheduler(request.app).current
+async def cancel_chat(
+    message_id: int, request: Request, mode: Literal["safe_point", "force"] = "safe_point",
+    reason: Literal["stop", "steer"] = "stop",
+):
+    scheduler = chat_scheduler(request.app)
+    execution = scheduler.current
     if execution is None or execution.message_id != message_id:
         raise HTTPException(404, "当前回复已结束")
-    await asyncio.to_thread(execution.cancel_token.cancel)
-    return {"ok": True}
+    # Legacy force requests use the same safe-point protocol.
+    waiting = await asyncio.to_thread(scheduler.interrupt, execution, reason)
+    if execution.supports_safe_interrupt and scheduler.current is execution:
+        events.publish("chat_status", message_id, {
+            "interrupt_pending": True, "safe_point": execution.safe_point,
+            "waiting_for_tool": waiting,
+        })
+    return {
+        "ok": True,
+        "supports_safe_interrupt": execution.supports_safe_interrupt,
+        "waiting_for_tool": waiting,
+    }
 
 
 @app.delete("/api/chat/queue/{message_id}")
@@ -1413,12 +1431,7 @@ def respond(
             storage.sync_message_fts(db, mid, text, reply)
             turn = fetch_turn(db, mid)
     elif is_compact_cmd:
-        with scheduler.compaction_lock:
-            with database() as db:
-                running = db.execute("SELECT 1 FROM messages WHERE queue_state='running' LIMIT 1").fetchone()
-            if running:
-                raise HTTPException(409, "当前回复生成中，请稍后再压缩上下文")
-            res = compaction.compact_session(mode="manual", force=True, use_llm=True)
+        res = compact_context_now(request)
         comp = res.get("compaction")
         reply = res["message"] + (
             f"\n\n{comp['summary']}" if comp and comp.get("summary") else ""

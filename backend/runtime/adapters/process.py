@@ -9,7 +9,14 @@ import queue
 import signal
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import (
+    aclosing,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -304,12 +311,7 @@ class JsonRpcChannel:
         *,
         cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
-        self._seq += 1
-        seq = self._seq
-        await send_jsonl(
-            self.proc,
-            {**self.version, "id": seq, "method": method, "params": params or {}},
-        )
+        seq = await self.send_request(method, params)
         while True:
             packet = await read_jsonl(self.proc, cancel_event, self.idle_timeout, self.on_idle, is_idle_paused=self.is_idle_paused)
             if "method" in packet and "id" in packet:
@@ -325,6 +327,15 @@ class JsonRpcChannel:
                 if len(self._notifications) >= self.max_queued:
                     self._notifications.pop(0)
                 self._notifications.append(packet)
+
+    async def send_request(self, method: str, params: dict[str, Any] | None = None) -> int:
+        self._seq += 1
+        seq = self._seq
+        await send_jsonl(
+            self.proc,
+            {**self.version, "id": seq, "method": method, "params": params or {}},
+        )
+        return seq
 
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         await send_jsonl(
@@ -367,6 +378,71 @@ class StreamCancelToken:
         self._lock = threading.Lock()
         self._cancelled = False
         self._callbacks: list[Callable[[], None]] = []
+        self._safe_reason: str | None = None
+        self._tools: set[str] = set()
+        self._interrupt_armed = False
+        self._safe_hook: Callable[[], None] | None = None
+        self.interrupt_confirmed = False
+
+    @property
+    def is_safe_interrupt_requested(self) -> bool:
+        with self._lock:
+            return self._safe_reason is not None
+
+    @property
+    def interrupt_reason(self) -> str | None:
+        with self._lock:
+            return self._safe_reason
+
+    @property
+    def in_tool(self) -> bool:
+        with self._lock:
+            return bool(self._tools)
+
+    def request_safe_interrupt(self, reason: str = "", *, before_interrupt=None) -> bool:
+        """Latch the request and wake the runtime only when its active tools are done."""
+        with self._lock:
+            if self._safe_reason is not None:
+                return bool(self._tools)
+            self._safe_reason = reason
+        try:
+            if before_interrupt:
+                before_interrupt()
+        finally:
+            with self._lock:
+                self._interrupt_armed = True
+                waiting = bool(self._tools)
+                hook = self._safe_hook if not waiting else None
+            if hook:
+                hook()
+        return waiting
+
+    @contextmanager
+    def safe_interrupt_hook(self, hook):
+        with self._lock:
+            self._safe_hook = hook
+            ready = self._interrupt_armed and not self._tools
+        try:
+            if ready:
+                hook()
+            yield
+        finally:
+            with self._lock:
+                self._safe_hook = None
+
+    def enter_tool(self, tool_id: str, *, already_started: bool = False) -> bool:
+        with self._lock:
+            if self._safe_reason is not None and not already_started:
+                return False
+            self._tools.add(tool_id)
+            return True
+
+    def exit_tool(self, tool_id: str) -> None:
+        with self._lock:
+            self._tools.discard(tool_id)
+            hook = self._safe_hook if self._interrupt_armed and not self._tools else None
+        if hook:
+            hook()
 
     @property
     def is_cancelled(self) -> bool:
@@ -412,6 +488,7 @@ def run_async_stream(
     factory: Callable[[asyncio.Event], AsyncIterator[Any]],
     *,
     cancel_token: StreamCancelToken | None = None,
+    interrupt_stream: bool = False,
 ) -> Iterator[Any]:
     """Bridge an async generator to a synchronous iterator with thread-safe cancellation.
 
@@ -452,13 +529,15 @@ def run_async_stream(
                     cancel.set()
             loop_ready.set()
             try:
-                if cancel.is_set():
-                    return
-                async with aclosing(factory(cancel)) as events:
-                    async for item in events:
-                        if token is not None and token.is_cancelled:
-                            break
-                        out_q.put(("item", item))
+                interrupt = token.safe_interrupt_hook(_trigger_cancel) if token and interrupt_stream else nullcontext()
+                with interrupt:
+                    if cancel.is_set() or (token and interrupt_stream and token.is_safe_interrupt_requested):
+                        return
+                    async with aclosing(factory(cancel)) as events:
+                        async for item in events:
+                            if token is not None and token.is_cancelled:
+                                break
+                            out_q.put(("item", item))
             except asyncio.CancelledError:
                 pass
             except BaseException as exc:  # noqa: BLE001
@@ -474,7 +553,7 @@ def run_async_stream(
         finally:
             loop_ready.set()
 
-    thread = threading.Thread(target=runner, name="runtime-stream-bridge", daemon=True)
+    thread = threading.Thread(target=copy_context().run, args=(runner,), name="runtime-stream-bridge", daemon=True)
     thread.start()
     try:
         while True:
