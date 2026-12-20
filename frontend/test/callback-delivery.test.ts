@@ -153,7 +153,13 @@ test("new and historical continuations render as a folded system event", async (
   const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
   assert.match(main, /isContinuation && <ContinuationBanner turn=\{t\}/);
   assert.match(main, /!isContinuation && !isCallback && !isUiCardOnly/);
+  assert.match(main, /<CallbackDelivery key=\{task\.id\} id=\{task\.id\} meta=\{task\.callback_meta\}/);
   assert.match(main, /reportPath=\{task\.report_path\} reportChars=\{task\.report_chars\}/);
+
+  const { plan_id: _missingId, ...incompleteMeta } = continuation_meta;
+  const incompleteTurn = { content: "续跑指令", continuation_meta: incompleteMeta } as Turn;
+  await act(() => root.render(createElement(ContinuationBanner, { turn: incompleteTurn })));
+  assert.equal(container.querySelector("summary span")?.textContent, "自动续跑 · #81（已完成）");
 });
 
 test("a superseded callback renders as a closed card beside the new pending decision", async (t) => {
@@ -167,7 +173,10 @@ test("a superseded callback renders as a closed card beside the new pending deci
     questions: [{ id: "q", prompt: "继续吗？", options: [{ id: "yes", label: "继续" }] }],
   };
   const old = { id: 20, callback_subtask_id: 81, decision } as Turn;
-  const current = { id: 21, decision, continuation_meta: { hop_count: 1, subtasks: [{ id: 81 }] } } as Turn;
+  const current = {
+    id: 21, decision,
+    continuation_meta: { status: "triggered", completed_at: "2026-01-01", hop_count: 1, subtasks: [{ id: 81 }] },
+  } as Turn;
   const unrelated = { id: 22, callback_subtask_id: 82, decision } as Turn;
   const takeovers = continuationTakeovers([old, current, unrelated]);
   assert.equal(latestPendingDecision([old], takeovers), undefined);

@@ -12,8 +12,9 @@ export function decisionDismissMode(option: { label: string; action?: string }):
 export function continuationTakeovers(turns: Turn[]) {
   const takeovers = new Map<number, number>();
   for (const turn of turns) {
-    if (!turn.continuation_meta?.hop_count) continue;
-    for (const task of turn.continuation_meta.subtasks) {
+    const meta = turn.continuation_meta;
+    if (meta?.status !== "triggered" || !meta.hop_count || !meta.completed_at) continue;
+    for (const task of meta.subtasks) {
       takeovers.set(task.id, Math.max(turn.id, takeovers.get(task.id) ?? 0));
     }
   }

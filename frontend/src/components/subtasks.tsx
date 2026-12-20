@@ -200,7 +200,7 @@ export function ContinuationBanner({ turn }: { turn: Pick<Turn, "content" | "con
   const status = meta?.status === "failed" ? "未完成" : meta?.status === "cancelled" ? "已停止" : "";
   const linked = tasks.slice(0, 2).map(task => `#${task.id}（${callbackLabels[task.callback_status]}）`).join("、");
   const label = [
-    `自动续跑 #${id}`, status,
+    id === undefined ? "自动续跑" : `自动续跑 #${id}`, status,
     linked && `${linked}${tasks.length > 2 ? ` 等 ${tasks.length} 项` : ""}`,
   ].filter(Boolean).join(" · ");
   const caption = <><RotateCcw aria-hidden="true" /><span>{label}</span></>;

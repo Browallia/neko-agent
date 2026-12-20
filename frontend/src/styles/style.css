@@ -1939,6 +1939,7 @@ details a {
   margin-top: 0;
 }
 .continuation-banner {
+  box-sizing: border-box;
   width: fit-content;
   max-width: 100%;
   margin: 0 auto 10px;
@@ -1965,12 +1966,15 @@ details a {
   flex: none;
 }
 .continuation-banner span {
+  min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
 .continuation-banner[open] > summary svg:last-child { transform: rotate(180deg); }
 .continuation-instruction {
+  box-sizing: border-box;
+  max-width: 100%;
   padding: 8px 10px 0;
   line-height: 1.6;
   white-space: pre-wrap;

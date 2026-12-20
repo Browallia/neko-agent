@@ -3204,7 +3204,7 @@ function App() {
                             />
                           )}
                           {t.continuation_meta?.subtasks.filter(task => !task.has_callback).map(task => (
-                            <CallbackDelivery key={task.id} id={task.id}
+                            <CallbackDelivery key={task.id} id={task.id} meta={task.callback_meta}
                               executionLabel={`查看 #${task.id} 执行轨迹`}
                               reportPath={task.report_path} reportChars={task.report_chars}
                               json={json} api={api} subscribe={subscribeEvents} blocked={changing}

@@ -1070,6 +1070,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         if notice:
             answer = notice + ("\n\n" + answer if answer else "")
         with database() as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute(
                 "UPDATE messages SET reply=?, tool_calls=?, decision=?, report_path=?, report_chars=? WHERE id=?",
                 (
