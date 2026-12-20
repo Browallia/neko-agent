@@ -14,7 +14,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-VERSION = "0.9.0"
+from backend.version import VERSION as VERSION
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TERMINAL = {"verified", "failed", "deferred_busy", "rolled_back"}
 

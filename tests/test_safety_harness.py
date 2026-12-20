@@ -316,15 +316,18 @@ def test_three_waiting_approval_subtasks_do_not_block_fourth_subtask(safety_env,
         try:
             # Wait for 4th task to run & complete WHILE first 3 are still waiting_approval!
             await asyncio.wait_for(fourth_done.wait(), timeout=5.0)
-            # Confirm the first 3 are indeed in waiting_approval
-            for tid in blocking_tids:
-                assert subtasks.detail(tid)["status"] == "waiting_approval"
-            # Wait briefly for 4th task to finish in DB
+            # The fourth task can start as soon as one approval releases a slot.
+            # Wait for the other status writes before checking all four states.
             for _ in range(30):
-                if subtasks.detail(fourth_tid)["status"] == "done":
+                if (
+                    subtasks.detail(fourth_tid)["status"] == "done"
+                    and all(subtasks.detail(tid)["status"] == "waiting_approval" for tid in blocking_tids)
+                ):
                     break
                 await asyncio.sleep(0.05)
             assert subtasks.detail(fourth_tid)["status"] == "done"
+            for tid in blocking_tids:
+                assert subtasks.detail(tid)["status"] == "waiting_approval"
 
             # Cancel one waiting_approval subtask and verify its approval is cancelled too
             cancel_tid = next(iter(blocking_tids))

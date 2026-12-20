@@ -33,6 +33,7 @@ from backend.plugins.sdk import NotificationMessage
 from backend.runtime import app_mcp, runners, subtasks
 from backend.safety.broker import get_approval_broker
 from backend.safety.policy import get_policy_engine
+from backend.version import VERSION
 
 NOTIFIER = "neko-test-notifier"
 KEY = "notifier-device-key-for-test-8475"
@@ -1573,7 +1574,7 @@ def test_registry_and_github_package_selection(root, monkeypatch):
     async def scenario():
         host = await start_host(root)
         try:
-            assert HOST_VERSION == "0.9.0"
+            assert HOST_VERSION == VERSION
             assert (await host.registry(str(registry)))[0]["id"] == EXTERNAL
             with pytest.raises(ValueError, match="SHA-256"):
                 await host.external("registry", str(registry), EXTERNAL)

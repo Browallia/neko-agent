@@ -9,7 +9,8 @@ from urllib.parse import urlsplit
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
-HOST_VERSION = "0.9.0"
+from backend.version import VERSION as HOST_VERSION
+
 WEBHOOK_DEFAULT_BODY_BYTES = 2 * 1024 * 1024
 WEBHOOK_MAX_BODY_BYTES = 10 * 1024 * 1024
 WEBHOOK_DEFAULT_RATE = 60
