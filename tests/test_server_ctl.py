@@ -81,6 +81,7 @@ def test_health_is_read_only_and_redacted(monkeypatch):
                 if full:
                     assert health.json().keys() == {
                         "status", "pid", "version", "started_at", "active_chat", "active_subtasks",
+                        "build_id", "db_schema_version", "busy_reasons",
                     }
                     assert health.json()["pid"] == os.getpid()
                 else:
@@ -276,7 +277,7 @@ def test_sigterm_releases_real_sse_connection(backend):
     backend.start([*RUNNER, "--timeout-graceful-shutdown", "30"])
     with backend.http.stream("GET", "/api/events", headers=backend.auth) as stream:
         events = stream.iter_lines()
-        assert next(events) == 'data: {"type":"sync"}'
+        assert json.loads(next(events).removeprefix('data: '))['type'] == 'sync'
         assert next(events) == ""
         start = time.monotonic()
         backend.old.terminate()

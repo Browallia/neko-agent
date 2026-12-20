@@ -10,6 +10,7 @@ from itertools import chain
 
 import httpx
 
+from backend.core import events
 from backend.runtime.adapters.openai_compat import OllamaAdapter
 from backend.safety.secret_detector import redact_secrets
 
@@ -160,8 +161,9 @@ async def worker():
     while True:
         delay = 30
         try:
-            if await asyncio.to_thread(refresh_batch, model):
-                delay = 0.1
+            with events.activity("semantic_index") as admitted:
+                if admitted and await asyncio.to_thread(refresh_batch, model):
+                    delay = 0.1
         except asyncio.CancelledError:
             raise
         except Exception:

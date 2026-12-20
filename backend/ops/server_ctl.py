@@ -17,7 +17,9 @@ from contextlib import ExitStack
 
 import httpx
 
+from backend.core import events
 from backend.ops import server_runtime as runtime
+from backend.ops import update_gate
 from backend.safety.secret_detector import redact_secrets
 
 POLL = 0.2
@@ -56,6 +58,11 @@ def validated_options(raw):
         if type(raw[key]) is not bool:
             raise RestartError(f"invalid {key}")
         options[key] = raw[key]
+    expected = raw.get("expected_version")
+    if expected is not None:
+        if not isinstance(expected, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", expected):
+            raise RestartError("invalid expected_version")
+        options["expected_version"] = expected
     return options
 
 
@@ -75,6 +82,14 @@ async def handle_control(path, policy, reader, writer):
         if payload.get("action") == "restart":
             options = validated_options(payload)
             response = await schedule(path, server, policy, options)
+        elif payload.get("action") == "quiesce":
+            transaction = update_gate.transaction(path)
+            if transaction.get("id") != payload.get("id") or transaction["status"] not in {
+                "draining", "rollback_draining", "cutover", "rolling_back", "failed",
+            }:
+                raise RestartError("no matching update in progress")
+            events.set_quiesced(payload["enabled"] is True)
+            response = {"status": "ok"}
         elif payload.get("action") == "stop":
             state = runtime.read_json(path / "restart_status.json")
             stop = state["status"] == "stopping" and state["id"] == payload.get("id")
@@ -99,6 +114,8 @@ async def handle_control(path, policy, reader, writer):
 
 
 async def schedule(path, server, policy, options):
+    if update_gate.withheld(path):
+        raise RestartError("an update cutover requires recovery")
     try:
         fd = runtime.lock_file(path / "restart.lock")
     except BlockingIOError as exc:
@@ -146,15 +163,24 @@ def probe(client, server):
     return None
 
 
-def wait_idle(client, server, seconds):
+def is_idle(health):
+    return (
+        health.get("active_chat") is False and health.get("active_subtasks") == 0
+        and not health.get("busy_reasons")
+    )
+
+
+def wait_idle(client, server, seconds, *, cancelled=lambda: False):
     deadline = time.monotonic() + seconds
     idle_since = None
     while True:
+        if cancelled():
+            raise RestartError("update cancelled")
         health = probe(client, server)
         if not runtime.same_instance(health, server):
             raise RestartError("old server failed its identity or health check")
         now = time.monotonic()
-        if health.get("active_chat") is False and health.get("active_subtasks") == 0:
+        if is_idle(health):
             idle_since = now if idle_since is None else idle_since
             if not seconds or now - idle_since >= IDLE_SETTLE:
                 return True
@@ -234,7 +260,15 @@ def is_replacement(server, old_pid, old_started_at):
     )
 
 
-def replacement(client, path, old, timeout, child=None):
+def matches_health(health, server, expected_version=None, expected_build=None):
+    return (
+        runtime.same_instance(health, server)
+        and (expected_version is None or health.get("version") == expected_version)
+        and (expected_build is None or health.get("build_id") == expected_build)
+    )
+
+
+def replacement(client, path, old, timeout, child=None, *, expected_version=None, expected_build=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if child is not None and child.poll() is not None:
@@ -248,23 +282,24 @@ def replacement(client, path, old, timeout, child=None):
             is_replacement(server, old["pid"], old["started_at"])
             and (child is None or server["pid"] == child.pid)
         ):
-            if runtime.same_instance(probe(client, server), server):
+            if matches_health(probe(client, server), server, expected_version, expected_build):
                 return server["pid"]
         time.sleep(POLL)
     raise RestartError("replacement did not pass /api/health before the deadline")
 
 
-def start_replacement(client, path, old, state, timeout):
+def start_replacement(client, path, old, state, timeout, **expected):
     update(path, state, "starting")
     with runtime.append_log(old["log_file"]) as log:
         offset = os.fstat(log.fileno()).st_size
         child = subprocess.Popen(
             old["argv"], cwd=old["cwd"], stdin=subprocess.DEVNULL, stdout=log,
             stderr=log, start_new_session=True, close_fds=True,
+            env={**os.environ, **old["update_env"]} if "update_env" in old else None,
         )
     try:
         update(path, state, "verifying", new_pid=child.pid)
-        return replacement(client, path, old, timeout, child)
+        return replacement(client, path, old, timeout, child, **expected)
     except (OSError, ValueError, KeyError, RestartError):
         if child.poll() is None:
             try:
@@ -309,36 +344,12 @@ def open_pidfd(pid):
         return None
 
 
-def run_restart(client, path, old, state, options, policy):
+def stop_standalone(path, old, state, options):
     timeout = options["timeout"]
-    try:
-        rollback = runtime.rollback_command() if policy[0] == "standalone" else None
-    except ValueError as exc:
-        raise RestartError(str(exc)) from exc
-    time.sleep(options["delay"])
     with ExitStack() as stack:
-        pidfd = open_pidfd(old["pid"]) if policy[0] == "standalone" else None
+        pidfd = open_pidfd(old["pid"])
         if pidfd is not None:
             stack.callback(os.close, pidfd)
-        if not runtime.same_instance(probe(client, old), old):
-            raise RestartError("old server failed its identity or health check")
-        if not options["force"]:
-            update(path, state, "draining")
-            if not wait_idle(client, old, options["wait_idle"]):
-                update(path, state, "deferred_busy", error="chat or subtasks did not become idle")
-                return
-        if policy[0] in {"hook", "supervised"}:
-            # A successor can finish verification if a supervisor removes the old cgroup.
-            update(path, state, "stopping", verify_by=time.time() + 2 * timeout)
-            if policy[0] == "hook":
-                run_hook(policy[1], old, timeout)
-            else:
-                request(old, {"action": "stop", "id": state["id"]})
-            update(path, state, "verifying")
-            pid = replacement(client, path, old, timeout)
-            update(path, state, "verified", new_pid=pid)
-            return
-
         if options["force_kill"] and (pidfd is None or not hasattr(signal, "pidfd_send_signal")):
             raise RestartError("--force-kill requires Linux pidfd support")
         if pidfd is not None:
@@ -361,15 +372,54 @@ def run_restart(client, path, old, state, options, policy):
             if not wait_stopped(old, exited, timeout):
                 raise RestartError("old server or listening port did not release after SIGKILL")
 
+
+def run_restart(client, path, old, state, options, policy, *, expected_version=None):
+    timeout = options["timeout"]
     try:
-        pid = start_replacement(client, path, old, state, timeout)
-    except (OSError, RestartError) as exc:
+        rollback = runtime.rollback_command()
+    except ValueError as exc:
+        raise RestartError(str(exc)) from exc
+    time.sleep(options["delay"])
+    old_health = probe(client, old)
+    if not runtime.same_instance(old_health, old):
+        raise RestartError("old server failed its identity or health check")
+    if not options["force"]:
+        update(path, state, "draining")
+        if not wait_idle(client, old, options["wait_idle"]):
+            update(path, state, "deferred_busy", error="application did not become idle")
+            return
+    if policy[0] == "standalone":
+        stop_standalone(path, old, state, options)
+
+    def restart(reference, version):
+        if policy[0] == "standalone":
+            return start_replacement(client, path, old, state, timeout, expected_version=version)
+        update(
+            path, state, "stopping", verify_by=time.time() + 2 * timeout,
+            expected_version=version, rollback_verification=rolled_back,
+        )
+        if policy[0] == "hook":
+            run_hook(policy[1], old, timeout)
+        elif runtime.has_identity(reference):
+            request(reference, {"action": "stop", "id": state["id"]})
+        update(path, state, "verifying")
+        return replacement(client, path, reference or old, timeout, expected_version=version)
+
+    rolled_back = False
+    try:
+        pid = restart(old, expected_version)
+    except (OSError, ValueError, KeyError, RestartError) as exc:
         if rollback is None:
             raise
         error = str(exc) if isinstance(exc, RestartError) else "could not start replacement"
         update(path, state, "rolling_back", error=error)
         run_hook(rollback, old, timeout)
-        pid = start_replacement(client, path, old, state, timeout)
+        rolled_back = True
+        try:
+            reference = runtime.read_json(path / "server.json")
+        except FileNotFoundError:
+            reference = None
+        pid = restart(reference, old_health.get("version"))
         update(path, state, "rolled_back", new_pid=pid)
     else:
         update(path, state, "verified", new_pid=pid)
@@ -387,7 +437,10 @@ def worker(path, options):
         # Use the original server's environment and resolved policy. The helper's parent may be gone.
         policy = json.loads(os.environ.pop("_NEKO_RESTART_POLICY"))
         with httpx.Client(timeout=1, trust_env=False) as client:
-            run_restart(client, path, old, state, options, policy)
+            run_restart(
+                client, path, old, state, options, policy,
+                expected_version=options.get("expected_version"),
+            )
     except (OSError, ValueError, KeyError, RestartError) as exc:
         error = str(exc) if isinstance(exc, RestartError) else f"restart failed ({type(exc).__name__})"
         update(path, state, "failed", error=error)
@@ -414,8 +467,9 @@ def reconcile_status(path):
         if not is_replacement(server, state["old_pid"], state["old_started_at"]):
             return
         with httpx.Client(timeout=1, trust_env=False) as client:
-            if runtime.same_instance(probe(client, server), server):
-                update(path, state, "verified", new_pid=server["pid"])
+            if matches_health(probe(client, server), server, state.get("expected_version")):
+                result = "rolled_back" if state.get("rollback_verification") else "verified"
+                update(path, state, result, new_pid=server["pid"])
     except FileNotFoundError:
         pass
     finally:
@@ -435,6 +489,7 @@ def main():
     restart.add_argument("--wait-idle", type=int, default=60)
     restart.add_argument("--delay", type=int, default=0)
     restart.add_argument("--timeout", type=int, default=30)
+    restart.add_argument("--expected-version")
     restart.add_argument("--force", action="store_true", help="skip waiting for idle")
     restart.add_argument("--force-kill", action="store_true", help="allow SIGKILL after a stop timeout")
     commands.add_parser("status")

@@ -1,0 +1,159 @@
+"""Version discovery and authenticated, explicitly requested updates."""
+
+import asyncio
+import os
+import random
+import time
+from collections.abc import Callable
+
+from fastapi import APIRouter, HTTPException, Request
+
+from backend.core import config, events
+from backend.ops import release, update_deploy, update_gate, updater
+from backend.version import DB_SCHEMA_VERSION, VERSION
+
+router = APIRouter()
+CHECK_INTERVAL = 6 * 3600
+CHECK_COOLDOWN = 30
+
+
+class Discovery:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.latest = None
+        self.etag = ""
+        self.checked_at = float("-inf")
+        self.error = None
+
+    async def check(self):
+        async with self.lock:
+            if not release.discovery_enabled() or time.monotonic() - self.checked_at < CHECK_COOLDOWN:
+                return
+            try:
+                latest, self.etag = await asyncio.to_thread(release.discover, self.etag or "")
+                if latest is not None:
+                    self.latest = latest
+                self.error = None
+            except updater.ERRORS as exc:
+                self.error = updater.safe_error(exc)
+            self.checked_at = time.monotonic()
+        events.publish("update_status")
+
+    async def watch_transaction(self):
+        path = config.ROOT / "runtime"
+        previous = None
+        while True:
+            delay = 5
+            try:
+                tx = update_gate.transaction(path)
+                marker = (tx.get("id"), tx.get("updated_at"), tx.get("status"))
+                if previous is not None and marker != previous:
+                    events.publish("update_status")
+                previous = marker
+                if tx and tx.get("status") not in updater.TERMINAL:
+                    delay = 1
+            except (OSError, ValueError):
+                pass
+            await asyncio.sleep(delay)
+
+    async def poll(self):
+        if not release.discovery_enabled():
+            return
+        await asyncio.sleep(120 + random.uniform(0, 60))
+        while True:
+            await self.check()
+            await asyncio.sleep(CHECK_INTERVAL + random.uniform(0, 600))
+
+
+def readonly():
+    configured = os.getenv("NEKO_UPDATE_READONLY")
+    if configured is None:
+        # systemd's default KillMode also terminates detached child processes.
+        return bool(os.getenv("INVOCATION_ID"))
+    return configured.lower() in {"1", "true", "yes"}
+
+
+def can_manage(request):
+    return request.app.state.authorize_update(request)
+
+
+def require_manage(request, *, write=False):
+    if not can_manage(request):
+        raise HTTPException(403, "更新操作需要本机访问或管理员令牌")
+    if write and readonly():
+        raise HTTPException(403, "当前服务要求从托管器外部使用更新 CLI")
+
+
+def discover_state(request):
+    return request.app.state.update_discovery
+
+
+def version_info(request):
+    mode = update_deploy.deployment(config.PROJECT_ROOT)
+    state = discover_state(request)
+    manifest = state.latest or {}
+    current = getattr(request.app.state, "server_launch", None) or {}
+    tx = updater.status(config.ROOT / "runtime")
+    allowed = can_manage(request)
+    return {
+        "current_version": VERSION,
+        "build_id": request.app.state.build_id,
+        "db_schema_version": DB_SCHEMA_VERSION,
+        "deploy_mode": mode,
+        "latest_version": manifest.get("version"),
+        "policy": {"mode": "notify" if release.discovery_enabled() else "off"},
+        "update_available": bool(manifest) and not updater.version_not_newer(manifest["version"], VERSION),
+        "can_check": allowed and release.discovery_enabled(),
+        "can_apply": (
+            allowed and not readonly() and release.discovery_enabled()
+            and mode != "external" and current.get("policy", (None,))[0] in {"standalone", "hook", "supervised"}
+            and not manifest.get("breaking") and not manifest.get("requires_manual_upgrade")
+        ),
+        "pending_update": {key: tx[key] for key in ("status", "target_version", "error", "rollback_error") if key in tx},
+        "last_error": state.error,
+    }
+
+
+@router.get("/api/version")
+def version(request: Request):
+    return version_info(request)
+
+
+@router.post("/api/system/update/check")
+async def check(request: Request):
+    require_manage(request)
+    await discover_state(request).check()
+    return version_info(request)
+
+
+def action(operation: Callable, *args, **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except updater.ERRORS as exc:
+        raise HTTPException(409, updater.safe_error(exc)) from None
+
+
+@router.post("/api/system/update/apply", status_code=202)
+def apply(request: Request):
+    require_manage(request, write=True)
+    state = discover_state(request)
+    if not version_info(request)["can_apply"]:
+        raise HTTPException(409, "当前安装不支持网页更新")
+    if state.error:
+        raise HTTPException(409, "最近一次版本检查失败，请重新检查")
+    if not state.latest or updater.version_not_newer(state.latest["version"], VERSION):
+        raise HTTPException(409, "请先检查是否有新版本")
+    tx = action(
+        updater.launch, config.ROOT / "runtime", config.PROJECT_ROOT, "apply",
+        expected=state.latest["version"],
+    )
+    events.publish("update_status")
+    return {"status": tx["status"], "target_version": state.latest["version"]}
+
+
+@router.post("/api/system/update/cancel", status_code=202)
+def cancel(request: Request):
+    require_manage(request, write=True)
+    result = action(updater.cancel, config.ROOT / "runtime")
+    events.publish("update_status")
+    return result

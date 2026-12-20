@@ -99,6 +99,11 @@ def write_json(path, value):
             out.flush()
             os.fsync(out.fileno())
             temp.replace(path)
+            parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
         finally:
             temp.unlink(missing_ok=True)
 

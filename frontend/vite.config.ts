@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { defineConfig } from "vite";
 
@@ -7,14 +8,21 @@ export default defineConfig({
     {
       name: "neko-release-metadata",
       apply: "build",
-      transformIndexHtml() {
-        const { VITE_NEKO_VERSION: version, VITE_NEKO_BUILD_ID: buildId } = process.env;
-        if (version && buildId) {
+      transformIndexHtml: {
+        order: "post",
+        async handler(html, context) {
+          const { version: sourceVersion } = JSON.parse(
+            await readFile(new URL("./package.json", import.meta.url), "utf8"),
+          ) as { version: string };
+          const version = process.env.VITE_NEKO_VERSION || sourceVersion;
+          const hash = createHash("sha256").update(html);
+          for (const name of Object.keys(context.bundle ?? {}).sort()) hash.update(name);
+          const buildId = process.env.VITE_NEKO_BUILD_ID || `${version}+${hash.digest("hex").slice(0, 12)}`;
           return [
             { tag: "meta", attrs: { name: "neko-version", content: version } },
             { tag: "meta", attrs: { name: "neko-build-id", content: buildId } },
           ];
-        }
+        },
       },
     },
     {

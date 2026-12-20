@@ -1,0 +1,202 @@
+"""Validate and stage Phase 1 Release artifacts."""
+
+import gzip
+import hashlib
+import http.client
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import PurePosixPath
+from urllib.parse import urljoin
+
+from backend.core import public_network
+
+RELEASES = "https://github.com/Browallia/neko-agent/releases"
+DEFAULT_MANIFEST = f"{RELEASES}/latest/download/release-manifest.json"
+VERSION_PATTERN = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
+SHA256 = re.compile(r"[0-9a-f]{64}")
+MAX_DOWNLOAD = 64 << 20
+MAX_EXPANDED = 256 << 20
+MAX_FILES = 8192
+
+
+class UpdateError(ValueError):
+    pass
+
+
+def version_key(version):
+    if not isinstance(version, str) or len(version) > 40 or not re.fullmatch(VERSION_PATTERN, version):
+        raise UpdateError("invalid stable Release version")
+    return tuple(map(int, version.split(".")))
+
+
+def manifest_url():
+    return os.getenv("NEKO_UPDATE_MANIFEST_URL") or DEFAULT_MANIFEST
+
+
+def discovery_enabled():
+    return os.getenv("NEKO_UPDATE_ENABLED", "1").lower() not in {"0", "false", "off"}
+
+
+def fetch(url, limit, *, etag=None):
+    for attempt in range(3):
+        try:
+            return public_network.download(url, limit, etag=etag, prefer_ipv4=attempt != 0)
+        except (OSError, http.client.HTTPException):
+            if attempt == 2:
+                raise UpdateError("Release download failed") from None
+
+
+def validate_manifest(raw, source):
+    if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int or raw["schema_version"] != 1:
+        raise UpdateError("unsupported Release manifest schema")
+    version = raw.get("version")
+    version_key(version)
+    tag = f"v{version}"
+    if raw.get("tag") != tag or raw.get("channel") != "stable":
+        raise UpdateError("Release tag or channel does not match the manifest")
+    artifact = raw.get("artifact")
+    if not isinstance(artifact, dict):
+        raise UpdateError("Release artifact is missing")
+    name = f"neko-agent-{tag}.tar.gz"
+    url = artifact.get("url")
+    parsed = public_network.https_url(url)
+    if (
+        parsed.path.rsplit("/", 1)[-1] != name or url != raw.get("tarball_url")
+        or (source == DEFAULT_MANIFEST and url != f"{RELEASES}/download/{tag}/{name}")
+    ):
+        raise UpdateError("invalid Release artifact URL")
+    for digest in (artifact.get("sha256"), raw.get("deps_sha256")):
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            raise UpdateError("invalid Release SHA-256")
+    if raw.get("sha256") != artifact["sha256"]:
+        raise UpdateError("Release SHA-256 fields disagree")
+    size = artifact.get("size")
+    schema = raw.get("db_schema_version")
+    minimum = raw.get("min_python")
+    if type(size) is not int or not 0 < size <= MAX_DOWNLOAD:
+        raise UpdateError("invalid Release artifact size")
+    if type(schema) is not int or not 1 <= schema <= 2**31 - 1:
+        raise UpdateError("invalid Release database schema version")
+    if not isinstance(minimum, str) or not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}", minimum):
+        raise UpdateError("invalid Release minimum Python version")
+    return raw
+
+
+def discover(etag=""):
+    source = manifest_url()
+    data, new_etag = fetch(source, 64 << 10, etag=etag)
+    if data is None:
+        return None, new_etag
+    try:
+        return validate_manifest(json.loads(data), source), new_etag
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        raise UpdateError("Release manifest is not valid JSON") from None
+
+
+def artifact_bytes(manifest):
+    artifact = manifest["artifact"]
+    name = f'neko-agent-{manifest["tag"]}.tar.gz'
+    sums = fetch(urljoin(artifact["url"], "SHA256SUMS.txt"), 64 << 10).decode("ascii")
+    matches = [
+        fields[0] for line in sums.splitlines() if len(fields := line.split()) == 2
+        and fields[1].removeprefix("*") == name
+    ]
+    if matches != [artifact["sha256"]]:
+        raise UpdateError("Release SHA-256 does not match SHA256SUMS.txt")
+    data = fetch(artifact["url"], artifact["size"])
+    if len(data) != artifact["size"] or hashlib.sha256(data).hexdigest() != artifact["sha256"]:
+        raise UpdateError("Release artifact size or SHA-256 did not match")
+    return data
+
+
+def unpack(data, target):
+    # Bound the entire gzip stream, including metadata records parsed by tarfile.
+    with tempfile.TemporaryFile() as expanded, gzip.GzipFile(fileobj=io.BytesIO(data)) as zipped:
+        remaining = MAX_EXPANDED
+        while chunk := zipped.read(min(1 << 20, remaining + 1)):
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise UpdateError("unpacked Release exceeds size limit")
+            expanded.write(chunk)
+        expanded.seek(0)
+        with tarfile.open(fileobj=expanded, mode="r:") as archive:
+            seen = set()
+            for count, member in enumerate(archive, 1):
+                path = PurePosixPath(member.name)
+                if (
+                    count > MAX_FILES or path.is_absolute() or ".." in path.parts
+                    or not path.parts or "\\" in member.name or len(member.name) > 4096
+                    or any(part in {".git", ".venv", ".env", ".neko-venv"} for part in path.parts)
+                    or path in seen or not (member.isdir() or member.type in tarfile.REGULAR_TYPES)
+                    or member.issparse()
+                ):
+                    raise UpdateError("unsafe Release archive member")
+                seen.add(path)
+                dst = target.joinpath(*path.parts)
+                if member.isdir():
+                    dst.mkdir(parents=True, exist_ok=True)
+                else:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.extractfile(member) as source, dst.open("xb") as output:
+                        shutil.copyfileobj(source, output)
+                    dst.chmod(0o700 if member.mode & 0o111 else 0o600)
+
+
+def digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def validate_slot(slot, manifest):
+    metadata = json.loads((slot / "RELEASE_META.json").read_bytes())
+    if not isinstance(metadata, dict) or any(metadata.get(key) != manifest[key] for key in ("version", "deps_sha256", "db_schema_version")):
+        raise UpdateError("Release metadata differs from manifest")
+    if not isinstance(metadata.get("git_sha"), str) or not re.fullmatch(r"[0-9a-f]{40}", metadata["git_sha"]):
+        raise UpdateError("Release commit identity is missing")
+    if metadata.get("build_id") != f'{manifest["version"]}+{metadata["git_sha"][:12]}':
+        raise UpdateError("Release build identity differs from its commit")
+    if digest(slot / "requirements.txt") != manifest["deps_sha256"]:
+        raise UpdateError("Release requirements SHA-256 did not match")
+    if not (slot / "frontend/dist/index.html").is_file() or not os.access(slot / "start.sh", os.X_OK):
+        raise UpdateError("Release is missing its frontend or executable launcher")
+    return metadata
+
+
+def run(argv, *, cwd=None, env=None, capture=False, timeout=300):
+    try:
+        return subprocess.run(
+            argv, check=True, cwd=cwd, env=env, timeout=timeout, text=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else None,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise UpdateError(f"{os.path.basename(argv[0])} command failed during update") from None
+
+
+def prepare_venv(path, requirements):
+    python = path / "bin/python"
+    if path.exists() or path.is_symlink():
+        if path.is_symlink() or not path.is_dir():
+            raise UpdateError("dependency cache must be a local directory")
+        if (path / ".neko-ready").is_file():
+            if not os.access(python, os.X_OK):
+                raise UpdateError("dependency cache is incomplete")
+            return python
+        shutil.rmtree(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        # Install at the final pathname because executable scripts contain absolute shebangs.
+        run([sys.executable, "-m", "venv", str(path)])
+        run([str(python), "-m", "pip", "install", "-r", str(requirements)])
+        run([str(python), "-m", "pip", "check"])
+        (path / ".neko-ready").touch()
+    except BaseException:
+        shutil.rmtree(path, ignore_errors=True)
+        raise
+    return python

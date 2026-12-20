@@ -2,19 +2,17 @@
 
 import gzip
 import hashlib
-import http.client
 import io
 import json
 import os
 import re
-import socket
 import stat
 import tarfile
 import zlib
 from pathlib import Path, PurePosixPath
 from urllib.parse import urljoin, urlsplit
 
-from backend.core.public_network import is_public_address
+from backend.core import public_network
 from backend.plugins import docs
 from backend.plugins.manifest import (
     PLUGIN_ID,
@@ -45,61 +43,17 @@ def require(condition, message):
 
 
 def https_url(url):
-    require(
-        len(url) <= 4096
-        and not any(char.isspace() or ord(char) < 32 or char == "\\" for char in url),
-        "插件下载地址无效",
-    )
-    parsed = urlsplit(url)
-    require(
-        parsed.scheme == "https"
-        and parsed.hostname
-        and parsed.port in (None, 443)
-        and not parsed.username
-        and not parsed.password
-        and not parsed.fragment,
-        "插件下载源必须是公开的 HTTPS 地址",
-    )
-    return parsed
+    try:
+        return public_network.https_url(url)
+    except ValueError as exc:
+        raise SourceError(f"插件{exc}") from exc
 
 
 def download(url, limit):
-    for _ in range(6):
-        parsed = https_url(url)
-        addresses = socket.getaddrinfo(parsed.hostname, 443, type=socket.SOCK_STREAM)
-        require(
-            addresses and all(is_public_address(row[4][0]) for row in addresses),
-            "插件下载源禁止访问非公开地址",
-        )
-        # Connect to the checked IP while retaining the original hostname for TLS.
-        connection = http.client.HTTPSConnection(parsed.hostname, timeout=10)
-        ips = [row[4][0] for row in addresses]
-        address = next((ip for ip in ips if ":" not in ip), ips[0])
-        connection._create_connection = (
-            lambda _target, timeout, source_address, *, address=address: (
-                socket.create_connection((address, 443), timeout, source_address)
-            )
-        )
-        try:
-            path = parsed.path or "/"
-            if parsed.query:
-                path += "?" + parsed.query
-            connection.request(
-                "GET", path, headers={"User-Agent": "Neko-Plugin-Installer"}
-            )
-            response = connection.getresponse()
-            if response.status in {301, 302, 303, 307, 308}:
-                location = response.getheader("Location")
-                require(location, "无效的插件下载跳转")
-                url = urljoin(url, location)
-                continue
-            require(response.status == 200, f"插件下载失败（HTTP {response.status}）")
-            data = response.read(limit + 1)
-            require(len(data) <= limit, "插件下载超过大小限制")
-            return data
-        finally:
-            connection.close()
-    raise SourceError("插件下载跳转过多")
+    try:
+        return public_network.download(url, limit, user_agent="Neko-Plugin-Installer")
+    except ValueError as exc:
+        raise SourceError(f"插件{exc}") from exc
 
 
 def safe_file(path, limit, *, dir_fd=None):

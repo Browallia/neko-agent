@@ -9,6 +9,7 @@ import type { Subtask } from "../components/subtasks";
 export type AppEvent = {
   type:
     | "sync"
+    | "update_status"
     | "offline"
     | "server_restarting"
     | "subtasks"
@@ -30,6 +31,7 @@ export type AppEvent = {
     | "chat_done"
     | "approval_required"
     | "approval_resolved";
+  build_id?: string;
   id?: number | string;
   approval?: ApprovalItem;
   turn?: Turn;
@@ -54,7 +56,8 @@ export type SubscribeEvents = (fn: (event: AppEvent) => void) => () => void;
 
 const RESTART_TIMEOUT_MS = 30_000;
 
-export function useEvents(enabled: boolean, api: (path: string, options?: RequestInit) => Promise<Response>): SubscribeEvents {
+export function useEvents(enabled: boolean, api: (path: string, options?: RequestInit) => Promise<Response>,
+  onBuild?: (build?: string | null) => void): SubscribeEvents {
   const listeners = useRef(new Set<(event: AppEvent) => void>());
   const subscribe = useCallback<SubscribeEvents>((fn) => {
     listeners.current.add(fn);
@@ -76,6 +79,7 @@ export function useEvents(enabled: boolean, api: (path: string, options?: Reques
         const response = await api("events", {
           headers: { Accept: "text/event-stream" }, signal: abort.signal,
         });
+        onBuild?.(response.headers.get("X-Neko-Build"));
         for await (const event of readEvents(response)) {
           if (abort.signal.aborted) return;
           if (event.type === "server_restarting") {
@@ -92,6 +96,7 @@ export function useEvents(enabled: boolean, api: (path: string, options?: Reques
             break;
           }
           if (event.type === "sync") {
+            onBuild?.(event.build_id);
             window.clearTimeout(restartTimer);
             restartTimer = undefined;
             restarting = false;
@@ -114,7 +119,7 @@ export function useEvents(enabled: boolean, api: (path: string, options?: Reques
       window.clearTimeout(timer);
       window.clearTimeout(restartTimer);
     };
-  }, [enabled, api]);
+  }, [enabled, api, onBuild]);
 
   return subscribe;
 }
