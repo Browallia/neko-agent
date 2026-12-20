@@ -1,6 +1,7 @@
 """Durable scheduling and delivery state for main-chat continuations."""
 
 import json
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -18,6 +19,14 @@ MAX_CHAIN_PLANS = 8
 STOPPED_ERROR = "用户已停止当前回复。"
 MISSING_TURN_ERROR = "续跑关联消息已不存在。"
 TaskId = Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
+_ACTIVE = "(status='pending' OR (status='triggered' AND completed_at IS NULL))"
+
+
+@dataclass(frozen=True)
+class TerminalClaimResult:
+    triggered_plan_ids: tuple[int, ...] = ()
+    pending_plan_ids: tuple[int, ...] = ()
+    failed_plan_ids: tuple[int, ...] = ()
 
 
 class Schedule(BaseModel):
@@ -126,6 +135,8 @@ def schedule(source_message_id: int, body: Schedule):
 
 
 def cancel(plan_id: int):
+    from backend.runtime import subtasks
+
     with storage.database() as db:
         row = db.execute(
             """UPDATE continuation_plans SET status='cancelled',updated_at=?
@@ -133,6 +144,7 @@ def cancel(plan_id: int):
             (_now(), plan_id),
         ).fetchone()
         if row:
+            subtasks.release_deferred_callbacks(db, plan_task_ids(row))
             return _public(row)
         if db.execute(
             "SELECT 1 FROM continuation_plans WHERE id=?", (plan_id,)
@@ -153,10 +165,67 @@ def listing():
 
 def _dependencies(db, serialized):
     return db.execute(
-        """SELECT id,title,status,result,error,report_path,runner_meta FROM subtasks
+        """SELECT id,status FROM subtasks
            WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id""",
         (serialized,),
     ).fetchall()
+
+
+def plan_task_ids(plan):
+    return _decode_dependencies(plan["wait_for_subtask_ids"]) or []
+
+
+def active_claims_for_subtask(db, subtask_id):
+    return db.execute(
+        f"""SELECT id,status FROM continuation_plans WHERE {_ACTIVE}
+            AND EXISTS(SELECT 1 FROM json_each(
+                           CASE WHEN json_valid(wait_for_subtask_ids) THEN wait_for_subtask_ids ELSE '[]' END)
+                       WHERE type='integer' AND value=?) ORDER BY id""",
+        (subtask_id,),
+    ).fetchall()
+
+
+def has_claimed_callback(db, subtask_id, callback_id):
+    return db.execute(
+        """SELECT 1 FROM continuation_plans WHERE triggered_at IS NOT NULL AND message_id>?
+           AND EXISTS(SELECT 1 FROM json_each(
+               CASE WHEN json_valid(wait_for_subtask_ids) THEN wait_for_subtask_ids ELSE '[]' END
+           ) WHERE type='integer' AND value=?) LIMIT 1""",
+        (callback_id, subtask_id),
+    ).fetchone() is not None
+
+
+def _close_callback_decisions(db, plan, mid=None):
+    from backend.runtime.subtasks import notify_callback_updated
+
+    ids = plan_task_ids(plan)
+    for row in db.execute(
+        """SELECT id,callback_subtask_id,decision FROM messages WHERE callback_subtask_id IN
+             (SELECT value FROM json_each(?)) AND decision IS NOT NULL AND (? IS NULL OR id<?)""",
+        (json.dumps(ids), mid, mid),
+    ).fetchall():
+        try:
+            decision = json.loads(row["decision"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(decision, dict):
+            continue
+        summary = "已由自动续跑接管处理"
+        resolution = decision.get("resolution")
+        if decision.get("status") == "pending":
+            decision.update(status="resolved", resolution={
+                "mode": "dismiss", "answers": [], "summary": summary,
+                "resolved_at": _now(), "reply_message_id": mid,
+            })
+        elif (mid is not None and isinstance(resolution, dict)
+              and resolution.get("summary") == summary and resolution.get("reply_message_id") is None):
+            resolution["reply_message_id"] = mid
+        else:
+            continue
+        db.execute("UPDATE messages SET decision=? WHERE id=?",
+                   (json.dumps(decision, ensure_ascii=False), row["id"]))
+        db.notify("message", row["id"])
+        notify_callback_updated(db, row["callback_subtask_id"], row["id"])
 
 
 def _insert_message(db, plan, content, reply):
@@ -171,6 +240,8 @@ def _insert_message(db, plan, content, reply):
 
 
 def _fail_pending(db, plan, error):
+    from backend.runtime import subtasks
+
     stamp = _now()
     changed = db.execute(
         """UPDATE continuation_plans SET status='failed',error=?,updated_at=?,completed_at=?
@@ -178,7 +249,9 @@ def _fail_pending(db, plan, error):
         (error, stamp, stamp, plan["id"]),
     )
     if changed.rowcount:
-        mid = _insert_message(db, plan, "", f"自动续跑 #{plan['id']} 未执行。{error}")
+        summary = subtasks.release_deferred_callbacks(db, plan_task_ids(plan), inline=True)
+        reply = f"自动续跑 #{plan['id']} 未执行。{error}"
+        mid = _insert_message(db, plan, "", reply + (f"\n\n{summary}" if summary else ""))
         db.execute(
             "UPDATE continuation_plans SET message_id=? WHERE id=?", (mid, plan["id"])
         )
@@ -186,18 +259,18 @@ def _fail_pending(db, plan, error):
 
 
 def _evaluate(db, plan):
-    from backend.runtime.subtasks import dependency_digest
+    from backend.runtime.subtasks import dependency_delivery_rows, dependency_digest
 
     ids = _decode_dependencies(plan["wait_for_subtask_ids"])
     if ids is None:
         _fail_pending(db, plan, "前置子任务编号列表损坏。")
-        return
+        return "failed"
     rows = _dependencies(db, json.dumps(ids))
     if len(rows) != len(ids):
         _fail_pending(db, plan, "部分前置子任务已不存在。")
-        return
+        return "failed"
     if any(row["status"] not in TERMINAL for row in rows):
-        return
+        return "pending"
     bad = [
         f"#{row['id']}（{row['status']}）" for row in rows if row["status"] != "done"
     ]
@@ -205,16 +278,18 @@ def _evaluate(db, plan):
         _fail_pending(
             db, plan, f"要求前置子任务全部成功，未成功任务为 {'、'.join(bad)}。"
         )
-        return
+        return "failed"
     if plan["hop_count"] >= plan["max_hops"]:
         _fail_pending(db, plan, f"已达到 {plan['max_hops']} 跳上限。")
-        return
+        return "failed"
     stamp = _now()
     db.execute(
         """UPDATE continuation_plans SET status='triggered',hop_count=hop_count+1,
              triggered_at=?,updated_at=?,dependency_context=? WHERE id=? AND status='pending'""",
-        (stamp, stamp, dependency_digest(rows, include_error=True), plan["id"]),
+        (stamp, stamp, dependency_digest(dependency_delivery_rows(db, ids), include_error=True), plan["id"]),
     )
+    _close_callback_decisions(db, plan)
+    return "triggered"
 
 
 def on_terminal(db, subtask_id):
@@ -229,17 +304,45 @@ def on_terminal(db, subtask_id):
            )""",
         (subtask_id,),
     ).fetchall()
+    claims = {"triggered": [], "pending": [], "failed": []}
     for plan in plans:
-        _evaluate(db, plan)
+        claims[_evaluate(db, plan)].append(plan["id"])
+    return TerminalClaimResult(**{f"{status}_plan_ids": tuple(ids) for status, ids in claims.items()})
 
 
 def recover():
+    from backend.runtime import subtasks
+
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
         for plan in db.execute(
             "SELECT * FROM continuation_plans WHERE status='pending'"
         ).fetchall():
             _evaluate(db, plan)
+        for plan in db.execute(f"SELECT * FROM continuation_plans {_READY} AND message_id IS NOT NULL").fetchall():
+            mid = plan["message_id"]
+            turn = storage.fetch_turn(db, mid)
+            if turn is None:
+                _settle_missing_turn(db, plan, mid)
+            elif turn["reply"] or turn["decision"]:
+                settle_delivery(db, plan["id"], mid)
+            else:
+                _close_callback_decisions(db, plan, mid)
+        for plan in db.execute(
+            """SELECT DISTINCT plan.id,plan.message_id,plan.wait_for_subtask_ids
+               FROM messages AS callback
+               JOIN continuation_plans AS plan ON plan.message_id>callback.id
+               JOIN messages AS delivery ON delivery.id=plan.message_id
+               JOIN json_each(CASE WHEN json_valid(plan.wait_for_subtask_ids)
+                                   THEN plan.wait_for_subtask_ids ELSE '[]' END) AS dependency
+                    ON dependency.type='integer' AND dependency.value=callback.callback_subtask_id
+               WHERE plan.triggered_at IS NOT NULL AND plan.completed_at IS NOT NULL
+                 AND json_extract(CASE WHEN json_valid(callback.decision)
+                                       THEN callback.decision END, '$.status')='pending'
+               ORDER BY plan.message_id"""
+        ).fetchall():
+            _close_callback_decisions(db, plan, plan["message_id"])
+        subtasks.recover_deferred_callbacks(db)
 
 
 _READY = "WHERE status='triggered' AND completed_at IS NULL"
@@ -255,6 +358,8 @@ def has_ready():
 
 def next_turn():
     """Called under the main-chat lock. Reuse any turn created before a restart."""
+    from backend.runtime import subtasks
+
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
         for plan in db.execute(
@@ -271,12 +376,16 @@ def next_turn():
                 )
             turn = storage.fetch_turn(db, mid)
             if turn is None:
-                _settle_missing_turn(db, plan["id"], mid)
+                _settle_missing_turn(db, plan, mid)
                 continue
             if turn["reply"] or turn["decision"]:
-                _settle(db, plan["id"])
+                settle_delivery(db, plan["id"], mid)
                 continue
+            _close_callback_decisions(db, plan, mid)
             turn["_continuation_context"] = plan["dependency_context"]
+            turn["_continuation_delivery_attempts"] = subtasks.continuation_delivery_attempts(
+                db, plan_task_ids(plan)
+            )
             return plan["id"], turn
     return None
 
@@ -294,30 +403,51 @@ def _settle(db, plan_id, error=None, *, stopped=False):
     )
 
 
-def _settle_missing_turn(db, plan_id, mid, *, stopped=False):
+def _settle_missing_turn(db, plan, mid, *, stopped=False):
+    from backend.runtime import subtasks
+
     # SQLite can reuse the deleted message ID when the next turn is inserted.
     db.execute("DELETE FROM search WHERE rowid=?", (mid,))
-    db.execute("UPDATE continuation_plans SET message_id=NULL WHERE id=?", (plan_id,))
-    _settle(db, plan_id, MISSING_TURN_ERROR, stopped=stopped)
+    db.execute("UPDATE continuation_plans SET message_id=NULL WHERE id=?", (plan["id"],))
+    _settle(db, plan["id"], MISSING_TURN_ERROR, stopped=stopped)
+    subtasks.release_deferred_callbacks(db, plan_task_ids(plan))
+
+
+def settle_delivery(db, plan_id, mid, error=None, *, stopped=False, attempts=None):
+    from backend.runtime import subtasks
+
+    plan = db.execute(
+        f"SELECT * FROM continuation_plans {_READY} AND id=? AND message_id=?", (plan_id, mid),
+    ).fetchone()
+    if plan is None:
+        return
+    turn = db.execute("SELECT reply,decision FROM messages WHERE id=?", (mid,)).fetchone()
+    if turn is None:
+        _settle_missing_turn(db, plan, mid, stopped=stopped)
+        return
+    reply = turn["reply"] or ""
+    if not reply.strip() and not turn["decision"] and not stopped:
+        error = error or "主 Agent 未生成回复。"
+    _settle(db, plan_id, error, stopped=stopped)
+    if error or stopped:
+        summary = subtasks.release_deferred_callbacks(db, plan_task_ids(plan), inline=True)
+        notice = "已停止回复。" if stopped else f"自动续跑未完成。{error}"
+        updated_reply = "\n\n".join(filter(None, (reply.strip() or notice, summary)))
+        if updated_reply != reply:
+            db.execute("UPDATE messages SET reply=? WHERE id=?", (updated_reply, mid))
+            storage.sync_message_fts(db, mid)
+    else:
+        subtasks.complete_continuation_delivery(db, plan_task_ids(plan), attempts)
+    if turn["decision"] or reply.strip() or not (error or stopped):
+        _close_callback_decisions(db, plan, mid)
 
 
 def finish_delivery(plan_id, mid, error=None, *, stopped=False):
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
-        turn = storage.fetch_turn(db, mid)
-        if turn is None:
-            _settle_missing_turn(db, plan_id, mid, stopped=stopped)
-            return None
-        if not turn["reply"] and not turn["decision"]:
-            if stopped:
-                reply = "已停止回复。"
-            else:
-                error = error or "主 Agent 未生成回复。"
-                reply = f"自动续跑未完成。{error}"
-            db.execute(
-                "UPDATE messages SET reply=? WHERE id=?",
-                (reply, mid),
-            )
-            storage.sync_message_fts(db, mid)
-        _settle(db, plan_id, error, stopped=stopped)
-        return storage.fetch_turn(db, mid)
+        settle_delivery(db, plan_id, mid, error, stopped=stopped)
+        if db.execute(
+            "SELECT 1 FROM continuation_plans WHERE id=? AND message_id=?", (plan_id, mid),
+        ).fetchone():
+            return storage.fetch_turn(db, mid)
+    return None

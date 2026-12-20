@@ -44,7 +44,9 @@ const loader = registerHooks({
     };
   },
 });
-const { CallbackBanner, CallbackDelivery } = await import("../src/components/subtasks.tsx");
+const { CallbackBanner, CallbackDelivery, ContinuationBanner, isContinuationTurn } =
+  await import("../src/components/subtasks.tsx");
+const { DecisionCard } = await import("../src/components/decision-card.tsx");
 loader.deregister();
 
 test("callback banner uses semantic statuses and keeps failures off the success icon", async (t) => {
@@ -121,6 +123,61 @@ test("callback details fold, open the linked execution drawer, and show a readab
   await act(async () => reportButton.click());
   assert.equal(calls[1], "subtasks/81/report?file=" + filename);
   assert.match(window.document.querySelector(".subtask-report-viewer header")!.textContent, /subtask-81-attempt-1-report\.md/);
+});
+
+test("new and historical continuations render as a folded system event", async (t) => {
+  const container = window.document.createElement("div");
+  const root = createRoot(container);
+  t.after(() => act(() => root.unmount()));
+  const content = "【自动续跑 #18】\n核查报告。\n确认交付。";
+  const continuation_meta = {
+    plan_id: 18, trigger_mode: "all_done", status: "triggered",
+    hop_count: 1, max_hops: 5,
+    subtasks: [{ id: 81, title: "核验缓存", status: "done", callback_status: "done" }],
+  } satisfies NonNullable<Turn["continuation_meta"]>;
+  for (const current of [undefined, continuation_meta]) {
+    const turn = { content, continuation_meta: current };
+    assert.equal(isContinuationTurn(turn), true);
+    await act(() => root.render(createElement(ContinuationBanner, { key: String(Boolean(current)), turn })));
+    const details = container.querySelector<HTMLDetailsElement>("details.continuation-banner")!;
+    assert.equal(details.open, false);
+    assert.match(details.querySelector("summary")!.textContent, /自动续跑 #18/);
+    assert.doesNotMatch(details.querySelector("summary")!.textContent, /核查报告/);
+    if (current) assert.match(details.querySelector("summary")!.textContent, /#81（已完成）/);
+    details.querySelector("summary")!.click();
+    assert.equal(details.open, true);
+    assert.equal(details.querySelector(".continuation-instruction")!.textContent, "核查报告。\n确认交付。");
+    assert.equal(container.querySelector(".mine-row, [aria-label='引用我的消息']"), null);
+  }
+  assert.equal(isContinuationTurn({ content: "用户发起的新请求" }), false);
+  const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+  assert.match(main, /isContinuation && <ContinuationBanner turn=\{t\}/);
+  assert.match(main, /!isContinuation && !isCallback && !isUiCardOnly/);
+  assert.match(main, /reportPath=\{task\.report_path\} reportChars=\{task\.report_chars\}/);
+});
+
+test("a superseded callback renders as a closed card beside the new pending decision", async (t) => {
+  const { continuationTakeovers, decisionForTurn, latestPendingDecision } =
+    await import("../src/lib/decision-ui.ts");
+  const container = window.document.createElement("div");
+  const root = createRoot(container);
+  t.after(() => act(() => root.unmount()));
+  const decision = {
+    title: "后续操作", status: "pending" as const,
+    questions: [{ id: "q", prompt: "继续吗？", options: [{ id: "yes", label: "继续" }] }],
+  };
+  const old = { id: 20, callback_subtask_id: 81, decision } as Turn;
+  const current = { id: 21, decision, continuation_meta: { hop_count: 1, subtasks: [{ id: 81 }] } } as Turn;
+  const unrelated = { id: 22, callback_subtask_id: 82, decision } as Turn;
+  const takeovers = continuationTakeovers([old, current, unrelated]);
+  assert.equal(latestPendingDecision([old], takeovers), undefined);
+  assert.equal(latestPendingDecision([old, current], takeovers)?.id, 21);
+  assert.equal(latestPendingDecision([old, current, unrelated], takeovers)?.id, 22);
+  await act(() => root.render([old, current].map(turn => createElement(DecisionCard, {
+    key: turn.id, turnId: turn.id, decision: decisionForTurn(turn, takeovers)!,
+  }))));
+  assert.equal(container.querySelector(".dc-closed")?.textContent, "已由自动续跑接管处理展开查看");
+  assert.equal(container.querySelectorAll(".dc-card.pending").length, 1);
 });
 
 test("message events insert the initial callback and polish the existing turn", () => {

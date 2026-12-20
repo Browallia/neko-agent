@@ -53,7 +53,7 @@ import { todoReminderLabel } from "./lib/todo-reminders";
 import { installAppViewport } from "./lib/app-viewport";
 import { installChatScroll } from "./lib/chat-scroll";
 import { createPwaInstall } from "./lib/pwa-install";
-import { dismissDecision, latestPendingDecision, type DismissMode } from "./lib/decision-ui";
+import { continuationTakeovers, decisionForTurn, dismissDecision, latestPendingDecision, type DismissMode } from "./lib/decision-ui";
 import { MessageAttachments } from "./components/chat-attachment";
 import { CatThinking } from "./components/cat-thinking";
 import { dismissDialog, DialogClose, ModalDialog, SheetHandle } from "./components/modal-dialog";
@@ -129,6 +129,8 @@ import { WebSearchSettings, type WebSearchPreferences } from "./components/web-s
 import {
   CallbackBanner,
   CallbackDelivery,
+  ContinuationBanner,
+  isContinuationTurn,
   TaskCard,
   ReportChip,
   pending,
@@ -761,7 +763,8 @@ function App() {
   const canFallback = fallback && !explicitCloud;
   const blocked = busy || changing;
   const active = useMemo(() => turns.filter((t) => !t.filed), [turns]);
-  const pendingDecision = latestPendingDecision(active);
+  const takeovers = useMemo(() => continuationTakeovers(turns), [turns]);
+  const pendingDecision = latestPendingDecision(active, takeovers);
   const visible = active.slice(-limit);
   const [indexing, setIndexing] = useState(false);
   const [streamId, setStreamId] = useState<number>();
@@ -2190,6 +2193,7 @@ function App() {
   }
 
   function quoteButton(t: Turn, role: Quote["quoted_role"]) {
+    if (role === "user" && isContinuationTurn(t)) return null;
     const text = role === "assistant" ? t.reply : t.content || "［附件］";
     if (!text.trim()) return null;
     return (
@@ -3055,6 +3059,8 @@ function App() {
                     Boolean(t.callback_subtask_id) &&
                     !t.content &&
                     !t.attachment;
+                  const isContinuation = isContinuationTurn(t);
+                  const turnDecision = decisionForTurn(t, takeovers);
                   const turnSubtasks: Subtask[] = [];
                   const seenSub = new Set<number>();
                   for (const s of t.subtasks || []) {
@@ -3118,7 +3124,8 @@ function App() {
                       }
                     >
                       {show && <time>{stamp(t.created_at)}</time>}
-                      {!isCallback && !isUiCardOnly && (
+                      {isContinuation && <ContinuationBanner turn={t} />}
+                      {!isContinuation && !isCallback && !isUiCardOnly && (
                         <div className="mine-row">
                           <div className="actions">
                             {quoteButton(t, "user")}
@@ -3196,10 +3203,21 @@ function App() {
                               act={(action, body) => mutate(`subtasks/${t.callback_subtask_id}/${action}`, body ?? {}, "POST")}
                             />
                           )}
-                          {t.decision && (
+                          {t.continuation_meta?.subtasks.filter(task => !task.has_callback).map(task => (
+                            <CallbackDelivery key={task.id} id={task.id}
+                              executionLabel={`查看 #${task.id} 执行轨迹`}
+                              reportPath={task.report_path} reportChars={task.report_chars}
+                              json={json} api={api} subscribe={subscribeEvents} blocked={changing}
+                              source={queue.tasks[task.id]} routes={allSubtaskRoutes}
+                              approvals={approvals.filter(a => a.subtask_id === task.id)}
+                              onResolveApproval={resolveApproval}
+                              act={(action, body) => mutate(`subtasks/${task.id}/${action}`, body ?? {}, "POST")}
+                            />
+                          ))}
+                          {turnDecision && (
                             <DecisionCard
                               turnId={t.id}
-                              decision={t.decision}
+                              decision={turnDecision}
                               disabled={
                                 blocked ||
                                 !model ||

@@ -9,10 +9,34 @@ export function decisionDismissMode(option: { label: string; action?: string }):
   if (/^(暂不处理|先收尾|知道了|先保持现状)$/.test(label)) return "dismiss";
 }
 
-export function latestPendingDecision(turns: Turn[]) {
+export function continuationTakeovers(turns: Turn[]) {
+  const takeovers = new Map<number, number>();
+  for (const turn of turns) {
+    if (!turn.continuation_meta?.hop_count) continue;
+    for (const task of turn.continuation_meta.subtasks) {
+      takeovers.set(task.id, Math.max(turn.id, takeovers.get(task.id) ?? 0));
+    }
+  }
+  return takeovers;
+}
+
+export function decisionForTurn(turn: Turn, takeovers: ReadonlyMap<number, number>) {
+  const decision = turn.decision;
+  const takeover = turn.callback_subtask_id ? takeovers.get(turn.callback_subtask_id) : undefined;
+  if (decision?.status === "pending" && takeover && takeover > turn.id) {
+    return {
+      ...decision,
+      status: "resolved" as const,
+      resolution: { mode: "dismiss" as const, answers: [], summary: "已由自动续跑接管处理", reply_message_id: takeover },
+    };
+  }
+  return decision;
+}
+
+export function latestPendingDecision(turns: Turn[], takeovers = continuationTakeovers(turns)) {
   for (let index = turns.length - 1; index >= 0; index--) {
     const turn = turns[index];
-    if (!turn.filed && turn.decision?.status === "pending") return turn;
+    if (!turn.filed && decisionForTurn(turn, takeovers)?.status === "pending") return turn;
   }
 }
 

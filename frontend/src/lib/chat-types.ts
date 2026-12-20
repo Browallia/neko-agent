@@ -149,6 +149,25 @@ export type CallbackMeta = {
   pending_wrapup?: boolean;
 };
 
+export type ContinuationMeta = {
+  plan_id: number;
+  trigger_mode: "all_done" | "all_succeeded";
+  hop_count: number;
+  max_hops: number;
+  status: "pending" | "triggered" | "failed" | "cancelled";
+  completed_at?: string | null;
+  subtasks: {
+    id: number;
+    title: string | null;
+    status: Subtask["status"];
+    callback_status: CallbackStatus;
+    callback_meta?: CallbackMeta;
+    report_path?: string | null;
+    report_chars?: number | null;
+    has_callback?: boolean;
+  }[];
+};
+
 export type PluginViewMode = "declarative" | "sandbox_html";
 
 export type PluginViewKpiItem = {
@@ -250,6 +269,7 @@ export type PluginViewCardData = {
 };
 
 export type Turn = {
+  continuation_meta?: ContinuationMeta | null;
   morning_briefing?: MorningBriefing | null;
   ui_cards?: PluginViewCardData[];
   guardian?: { message: string; title: string; wiki_page_id?: number };
