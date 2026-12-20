@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from backend import app as web
 from backend.agent import cli_chat, decisions, harness, reply_sanitizer
 from backend.core import config, events, storage
+from backend.knowledge import organizer
 from backend.knowledge.router import SECRET
 from backend.runtime import closeout, runners, step_summary, subtask_review, subtasks
 from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure
@@ -121,7 +122,7 @@ def test_partial_child_notifies_once_and_next_attempt_does_not_inherit_it(monkey
     _init_env(monkeypatch, tmp_path)
     monkeypatch.setattr(events, "has_domain_listeners", lambda: True)
     monkeypatch.setattr(subtasks.semantic_router, "classify_subtask_completion", lambda _: None)
-    monkeypatch.setattr(web.organizer, "submit_subtask_wiki", lambda _: None)
+    monkeypatch.setattr(organizer, "submit_subtask_wiki", lambda _: None)
     monkeypatch.setattr(subtask_review.aux_llm, "routes", lambda: [])
     delivered = []
 
@@ -185,7 +186,7 @@ def test_main_knock_notifies_once_after_decision_is_persisted(monkeypatch, tmp_p
     monkeypatch.setattr(web, "offline", lambda _: False)
     monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test-key")
     monkeypatch.setattr(web.agent, "run_deepseek_turn", fake_run)
-    monkeypatch.setattr(web.organizer, "submit", lambda _: None)
+    monkeypatch.setattr(organizer, "submit", lambda _: None)
     monkeypatch.setattr(events, "emit_domain_event", capture)
     client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 12345))
     response = client.post(
@@ -428,7 +429,7 @@ def test_main_chat_long_reply_archives_to_memory_reports_and_returns_structured_
     monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test-key")
     monkeypatch.setattr(web, "_effective_auto_provider", lambda: "deepseek")
     monkeypatch.setattr(web.agent, "run_deepseek_turn", lambda turn, prompt: fake_run_turn(turn, prompt, "deepseek", "default"))
-    monkeypatch.setattr(web.organizer, "submit", lambda turn: None)
+    monkeypatch.setattr(organizer, "submit", lambda turn: None)
 
     client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 12345))
     headers = {"Authorization": "Bearer main-report-token", "Origin": "http://localhost", "Accept": "text/event-stream"}
@@ -496,7 +497,7 @@ def test_main_chat_short_reply_is_not_archived(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test-key")
     monkeypatch.setattr(web, "_effective_auto_provider", lambda: "deepseek")
     monkeypatch.setattr(web.agent, "run_deepseek_turn", fake_short)
-    monkeypatch.setattr(web.organizer, "submit", lambda turn: None)
+    monkeypatch.setattr(organizer, "submit", lambda turn: None)
 
     client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 12345))
     res = client.post(

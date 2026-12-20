@@ -78,6 +78,7 @@ def _organize(mid):
                 (mid, mid),
             ).fetchone()
         )
+        turn["content"] = storage.merged_user_content(db, mid, turn["content"])
     safe_turn = redact_secret_fields({key: turn[key] for key in ("content", "reply", "quoted_text")})
     raw_summary = deepseek.summarize(
         safe_turn,

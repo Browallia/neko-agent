@@ -70,8 +70,11 @@ def build_system_prompt(domain: str | None) -> str:
         + f"\n\n---\n## 本轮动态上下文\n当前时间：{now_str}｜当前场景：{scene_label}。"
     )
 
-def run_deepseek_turn(turn: dict, text_for_model: str):
-    yield from run_turn(turn, text_for_model, "deepseek", deepseek.active_model())
+def run_deepseek_turn(turn: dict, text_for_model: str, *, steer_hook=None):
+    yield from run_turn(
+        turn, text_for_model, "deepseek", turn.get("_model") or deepseek.active_model(),
+        steer_hook=steer_hook,
+    )
 
 
 _CONFIRM_REQUEST = re.compile(
@@ -115,7 +118,7 @@ def recover_decision(answer: str) -> dict | None:
         return None
 
 
-def run_turn(turn, text_for_model, provider, model, *, images=()):
+def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=None):
     """Generator running the shared tool-calling conversation loop.
 
     Yields event dicts:
@@ -124,6 +127,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
       - {"tool_result": {"id": str, "name": str, "ok": bool, "summary": str, "subtask": dict | None}}
       - {"finish": {"reply": str, "tool_calls": list[dict], "subtasks": list[dict]}}
     """
+    execution = turn.get("_execution")
+    steer_hook = steer_hook or (execution.steer_hook if execution else None)
     local_model = provider == "ollama"
     if images and not text_for_model.strip():
         text_for_model = "请描述这张图片。" if len(images) == 1 else "请分别描述这些图片。"
@@ -211,7 +216,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
             rf"(?<![A-Za-z0-9_.+-]){re.escape(program)}(?![A-Za-z0-9_.+-])", context
         )
     ]
-    request = turn["content"].strip()
+    request = (turn.get("_batch_request") or turn["content"]).strip()
     followup = bool(
         re.fullmatch(
             r"(?:请|你|快|现在|赶紧|帮我|再|直接|去|倒是)*(?:核对|核实|验证|确认)(?:一下|下|啊|呀|吧|呢|了吗|了没|了嘛|[！!。？?\s])*",
@@ -285,6 +290,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
     selected_tools = CORE_TOOLS | {
         name for name, cues in TOOL_HINTS.items() if any(cue in request for cue in cues)
     }
+    if provider == "deepseek" and steer_hook and not any(cue in request for cue in TOOL_HINTS["manage_todo"]):
+        selected_tools.discard("manage_todo")
     if approved:
         selected_tools.add("check_cli")
     if choice:
@@ -298,12 +305,15 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
     external_tools = ToolRegistry(subtasks.safe_detail)
     external_loaded = False
 
-    for round_idx in range(MAX_TOOL_ROUNDS):
+    round_limit = MAX_TOOL_ROUNDS
+    for round_idx in range(MAX_TOOL_ROUNDS + 4):
+        if round_idx >= round_limit:
+            break
         round_content = ""
         round_tool_calls: list[dict] = []
         round_tool_errors: list[dict] = []
         # On the final round, omit tools to force a final natural-language answer.
-        if round_idx < MAX_TOOL_ROUNDS - 1:
+        if round_idx < round_limit - 1:
             round_tools = [
                 schema for schema in TOOLS + external_tools.schemas() + plugins.schemas()
                 if schema["function"]["name"] in selected_tools
@@ -339,7 +349,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
             round_tools = [
                 t for t in round_tools or [] if t["function"]["name"] in local_allowed
             ]
-        if round_idx < MAX_TOOL_ROUNDS - 1 and not (provider == "ollama" and images):
+        if round_idx < round_limit - 1 and not (provider == "ollama" and images):
             round_tools = (round_tools or []) + web_registry.schemas()
         mcp_ctx = None
         if provider in ("codex", "claude") and round_tools is not None:
@@ -367,11 +377,16 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
             images=images if not cli_session_state.get("session_id") else (),
             web_settings=web_settings,
             mcp_turn_ctx=mcp_ctx,
+            **({"steer_hook": steer_hook} if provider == "codex" and steer_hook else {}),
         )
         with closing(stream):
             for ev in stream:
                 if "status" in ev:
                     yield ev
+                elif "steered" in ev:
+                    turn["id"] = steer_hook.reply_id()
+                    decision_card = None
+                    mcp_body_fallback = ""
                 elif "mcp_tool_event" in ev:
                     item = ev["mcp_tool_event"]
                     tc_id = item.get("id") or f"mcp_{len(tool_trace)}"
@@ -444,7 +459,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
                             )
                             propose_memory(db, turn["domain"])
 
-        if not round_tool_calls and round_tool_errors and round_idx < MAX_TOOL_ROUNDS - 1:
+        if not round_tool_calls and round_tool_errors and round_idx < round_limit - 1:
             errors_text = "；".join(
                 err.get("error") or "无效工具请求" for err in round_tool_errors
             )
@@ -679,6 +694,25 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
                 err.get("error") or "无效工具请求" for err in round_tool_errors
             )
             messages.append({"role": "user", "content": f"系统提示：{errors_text}"})
+        if steer_hook and provider in ("deepseek", "ollama") and round_idx + 1 < MAX_TOOL_ROUNDS + 4:
+            claimed = steer_hook.claim()
+            if claimed:
+                new_text = "\n\n".join(message.text for message in claimed if message.text)
+                if messages[-1]["role"] == "user":
+                    messages[-1]["content"] += "\n\n" + new_text
+                else:
+                    messages.append({"role": "user", "content": new_text})
+                turn["id"] = claimed[-1].id
+                full_answer = ""
+                if execution:
+                    execution.steered_texts.extend(message.text for message in claimed)
+                selected_tools |= {
+                    name for name, cues in TOOL_HINTS.items() if any(cue in new_text for cue in cues)
+                }
+                direct = followup = guard_answer = False
+                round_limit = MAX_TOOL_ROUNDS + 4
+                yield {"status": "收到新消息，调整执行方向…"}
+
 
     if not full_answer and not decision_card and guard_answer:
         full_answer = "未取得可核验的操作结果。"

@@ -6,20 +6,20 @@
   border-radius: 8px;
 }
 
-.chat-pending {
+.chat-failed {
   margin: 0;
   padding: 0.3rem 0.8rem;
   list-style: none;
   font-size: 0.85rem;
 }
 
-.chat-pending li {
+.chat-failed li {
   display: flex;
   align-items: center;
   gap: 0.5rem;
 }
 
-.chat-pending span {
+.chat-failed span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

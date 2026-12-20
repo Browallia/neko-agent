@@ -1,7 +1,6 @@
 """Lock-free approval resolution API and loopback-only PreToolUse safety hook endpoint.
 
-IMPORTANT: None of these routes may depend on `ordered_chat`, because main-chat tool
-execution holds `ordered_chat` while waiting for `/api/approvals/{id}/resolve`.
+Approval resolution runs independently of the main-chat worker.
 """
 
 from __future__ import annotations
@@ -144,12 +143,26 @@ async def internal_pre_tool(request: Request, body: PreToolHookBody):
             "reason": f"安全策略禁止执行：{decision.summary}",
         }
 
-    grant = await broker.request_and_wait(
-        tool_name,
-        decision,
-        ctx=ctx,
-        ttl_override=body.ttl_override,
-    )
+    execution = getattr(request.app.state, "chat_execution", None)
+    if execution and ctx.scope_type == "main_chat" and ctx.message_id in (
+        execution.root_message_id, execution.reply_message_id,
+    ):
+        ctx.message_id = execution.reply_message_id
+        ctx.turn_key = f"msg:{execution.root_message_id}"
+        ctx.cancel_token = execution.cancel_token
+        ctx.emit_event = execution.emit
+    else:
+        execution = None
+    try:
+        grant = await broker.request_and_wait(
+            tool_name,
+            decision,
+            ctx=ctx,
+            ttl_override=body.ttl_override,
+        )
+    finally:
+        if execution and execution.steer_hook:
+            execution.steer_hook.notify()
     if not grant.approved:
         return {
             "decision": "deny",

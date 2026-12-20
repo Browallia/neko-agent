@@ -3,17 +3,18 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import closing
-from dataclasses import dataclass
-from threading import Event
+from dataclasses import dataclass, field
+from threading import Event, Lock, RLock, Timer
 
-from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from backend.core import config, events, storage
 from backend.core.storage import database, fetch_turn
 from backend.knowledge import organizer
+from backend.runtime.adapters.base import MidLoopSteerHook, SteerMessage
 from backend.runtime.adapters.process import StreamCancelToken, set_current_cancel_token
 from backend.safety.broker import get_approval_broker
 from backend.safety.policy import SafetyContext, safety_context
@@ -36,13 +37,6 @@ def attachment_mime(data: bytes) -> str:
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
     return "application/octet-stream"
-
-
-@dataclass
-class ChatExecution:
-    message_id: int
-    cancel_token: StreamCancelToken
-    worker: asyncio.Future
 
 
 class ChatResponse(StreamingResponse):
@@ -71,134 +65,446 @@ def chat_lock(app):
     return lock
 
 
-async def ordered_chat(request: Request):
-    lock = chat_lock(request.app)
-    await lock.acquire()
-    request.state.chat_lock = lock
-    try:
-        if await request.is_disconnected():
-            raise HTTPException(499, "客户端已断开连接")
-        yield
-    finally:
-        if not getattr(request.state, "chat_lock_transferred", False):
-            lock.release()
+class ChatLiveBuffer:
+    def __init__(self, mid):
+        self.lock = Lock()
+        self.timer = None
+        self.reset(mid)
+
+    def reset(self, mid):
+        with self.lock:
+            if self.timer is not None:
+                self.timer.cancel()
+                self.timer = None
+            self.mid = mid
+            self.pending = []
+            self.text = ""
+            self.seq = 0
+            self.status = ""
+
+    def append(self, delta):
+        with self.lock:
+            self.pending.append(delta)
+            if self.timer is None:
+                timer = Timer(0.08, lambda: self._flush_timer(timer))
+                timer.daemon = True
+                self.timer = timer
+                timer.start()
+
+    def _flush(self):
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        if self.pending:
+            delta = "".join(self.pending)
+            self.pending.clear()
+            self.seq += 1
+            self.text = (self.text + delta)[:200_000]
+            events.publish("chat_delta", self.mid, {"seq": self.seq, "delta": delta})
+
+    def _flush_timer(self, timer):
+        with self.lock:
+            if self.timer is timer:
+                self._flush()
+
+    def flush(self):
+        with self.lock:
+            self._flush()
+
+    def set_status(self, status):
+        with self.lock:
+            if self.status != status:
+                self.status = status
+                events.publish("chat_status", self.mid, {"status": status})
+
+    def snapshot(self):
+        with self.lock:
+            # Snapshot the same text prefix as the published sequence.
+            return {
+                "generating_message_id": self.mid,
+                "generating_reply": self.text,
+                "generating_delta_seq": self.seq,
+                "generating_status": self.status,
+            }
 
 
-def start_chat(app, lock, turn, reply_events, resolution, emit, *, complete=None):
-    loop = asyncio.get_running_loop()
-    cancel_token = StreamCancelToken()
-    mid = turn["id"]
-    cancel_token.add_callback(
-        lambda: get_approval_broker().cancel_for_message(mid, "用户停止了当前回复")
+@dataclass
+class QueuedMeta:
+    provider: str
+    model: str
+    cloud: bool
+    decision: tuple[dict, str] | None = None
+    legacy: object = None
+
+    @property
+    def key(self):
+        return self.provider, self.model, self.cloud
+
+
+@dataclass
+class ChatExecution:
+    root_message_id: int
+    reply_message_id: int
+    meta: QueuedMeta | None
+    cancel_token: StreamCancelToken = field(default_factory=StreamCancelToken)
+    worker: asyncio.Future | None = None
+    safety: SafetyContext | None = None
+    emit: Callable[[dict], None] | None = None
+    steer_hook: MidLoopSteerHook | None = None
+    steered_texts: list[str] = field(default_factory=list)
+    association_lock: RLock = field(default_factory=RLock)
+
+    def __post_init__(self):
+        self.live_buffer = ChatLiveBuffer(self.reply_message_id)
+
+    @property
+    def message_id(self):
+        return self.reply_message_id
+
+
+def recover_chat_state():
+    with database() as db:
+        rows = db.execute(
+            """UPDATE messages SET steer_status='done',
+               reply=CASE WHEN reply='' AND decision IS NULL THEN '服务重启，回复已中断。' ELSE reply END
+               WHERE steer_status='running' RETURNING id"""
+        ).fetchall()
+        for row in rows:
+            storage.sync_message_fts(db, row["id"])
+
+
+def has_queued_user_messages():
+    with database() as db:
+        return db.execute("SELECT 1 FROM messages WHERE steer_status='queued' LIMIT 1").fetchone() is not None
+
+
+def _claim(db, ids, previous=None):
+    target = ids[-1]
+    for mid in ids:
+        status = "running" if mid == target else "merged"
+        changed = db.execute(
+            """UPDATE messages SET steer_status=?, merged_into_id=?
+               WHERE id=? AND steer_status='queued'""",
+            (status, target if status == "merged" else None, mid),
+        )
+        if changed.rowcount != 1:
+            raise RuntimeError("Chat queue changed during claim")
+    if previous is None:
+        return
+    changed = db.execute(
+        """UPDATE messages SET steer_status='merged', merged_into_id=?, reply='', ui_cards=NULL
+           WHERE id=? AND steer_status='running' RETURNING id""",
+        (target, previous),
+    ).fetchone()
+    if changed is None:
+        raise RuntimeError("Chat anchor changed during claim")
+    db.execute("UPDATE messages SET merged_into_id=? WHERE merged_into_id=?", (target, previous))
+    db.execute("UPDATE approvals SET message_id=? WHERE message_id=?", (target, previous))
+    db.execute(
+        """UPDATE subtasks SET anchor_message_id=?
+           WHERE anchor_message_id=? OR (message_id=? AND anchor_message_id IS NULL)""",
+        (target, previous, previous),
     )
+    storage.sync_message_fts(db, previous)
+
+
+class ChatScheduler:
+    def __init__(self, app, reply_events, default_meta, model_text):
+        self.app = app
+        self.reply_events = reply_events
+        self.default_meta = default_meta
+        self.model_text = model_text
+        self.admission = RLock()
+        self.queued_meta = {}
+        self.task = None
+        self.stopping = False
+
+    def kick(self):
+        execution = getattr(self.app.state, "chat_execution", None)
+        if execution is not None:
+            if execution.steer_hook is not None:
+                execution.steer_hook.notify()
+        elif not self.stopping and (self.task is None or self.task.done()):
+            self.task = asyncio.create_task(self._schedule())
+
+    def _prefix(self, db, execution=None):
+        rows = db.execute(
+            """SELECT m.id, (SELECT count(*) FROM attachments a
+                       WHERE a.message_id=m.id AND a.mime LIKE 'image/%') AS image_count
+               FROM messages m WHERE m.steer_status='queued' ORDER BY m.id"""
+        )
+        selected = []
+        image_count = 0
+        expected = execution.meta if execution else None
+        for row in rows:
+            mid = row["id"]
+            meta = self.queued_meta.get(mid)
+            if meta is None:
+                meta = self.default_meta(db, mid)
+            count = row["image_count"]
+            if expected is not None and (
+                meta.key != expected.key or meta.decision or expected.decision
+                or (selected and meta.legacy is not None)
+                or image_count + count > MAX_ATTACHMENTS
+                or (count and execution is not None and meta.provider != "codex")
+            ):
+                break
+            if selected and count and meta.provider == "ollama":
+                break
+            if image_count and meta.provider == "ollama":
+                break
+            selected.append((mid, meta))
+            image_count += count
+            expected = meta
+            if meta.decision or meta.legacy is not None:
+                break
+        return selected
+
+    def _inputs(self, db, ids):
+        inputs = []
+        for mid in ids:
+            turn = fetch_turn(db, mid)
+            text = self.model_text(turn)
+            images = []
+            for item in db.execute(
+                "SELECT name,mime,file_path,data FROM attachments WHERE message_id=? ORDER BY id", (mid,)
+            ):
+                if item["mime"].startswith("image/") and item["data"]:
+                    images.append((item["mime"], bytes(item["data"])))
+                elif item["file_path"]:
+                    text += f"\n［附件：{item['name']}，路径：{item['file_path']}］"
+            inputs.append(SteerMessage(mid, text.strip(), images, turn["content"]))
+        return inputs
+
+    def _peek(self, execution):
+        if execution.cancel_token.is_cancelled or get_approval_broker().is_waiting_for_message(
+            execution.reply_message_id
+        ):
+            return []
+        with self.admission, database() as db:
+            if db.execute(
+                "SELECT 1 FROM approvals WHERE message_id=? AND status='pending' LIMIT 1",
+                (execution.reply_message_id,),
+            ).fetchone():
+                return []
+            return self._inputs(db, [mid for mid, _ in self._prefix(db, execution)])
+
+    def _commit(self, execution, ids):
+        previous = execution.reply_message_id
+        target = ids[-1]
+        with self.admission, execution.association_lock:
+            with database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                cards = fetch_turn(db, previous)["ui_cards"] + fetch_turn(db, target)["ui_cards"]
+                _claim(db, ids, previous)
+                if cards:
+                    db.execute(
+                        "UPDATE messages SET ui_cards=? WHERE id=?",
+                        (json.dumps(cards[:2], ensure_ascii=False), target),
+                    )
+                turn = fetch_turn(db, target)
+                merged_ids = [row["id"] for row in db.execute(
+                    "SELECT id FROM messages WHERE merged_into_id=? ORDER BY id", (target,)
+                )]
+            for mid in ids:
+                self.queued_meta.pop(mid, None)
+            execution.safety.message_id = target
+            execution.reply_message_id = target
+            execution.live_buffer.reset(target)
+            events.publish("chat_steered", target, {
+                "from_id": previous, "to_id": target, "claimed_ids": ids,
+                "merged_ids": merged_ids, "turn": turn,
+            })
+
+    async def _schedule(self):
+        lock = chat_lock(self.app)
+        await lock.acquire()
+        started = False
+        try:
+            if self.stopping:
+                return
+            with self.admission:
+                with database() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    prefix = self._prefix(db)
+                    if not prefix:
+                        return
+                    ids = [mid for mid, _ in prefix]
+                    meta = prefix[0][1]
+                    _claim(db, ids)
+                    turn = fetch_turn(db, ids[-1])
+                for mid in ids:
+                    self.queued_meta.pop(mid, None)
+                execution = ChatExecution(ids[0], ids[-1], meta)
+                if not meta.decision and (
+                    meta.provider in ("deepseek", "ollama")
+                    or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
+                ):
+                    execution.steer_hook = MidLoopSteerHook(
+                        lambda: self._peek(execution),
+                        lambda claimed: self._commit(execution, claimed),
+                        lambda: execution.reply_message_id,
+                    )
+                if meta.legacy is not None:
+                    meta.legacy.start(turn)
+
+                def replies():
+                    with database() as db:
+                        inputs = self._inputs(db, ids)
+                    yield from self.reply_events(turn, execution, inputs)
+
+                start_chat(
+                    self.app, lock, turn, replies, execution=execution, merged_ids=ids[:-1],
+                    legacy=meta.legacy,
+                )
+                started = True
+        finally:
+            if not started:
+                lock.release()
+
+
+def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), legacy=None, complete=None):
+    loop = asyncio.get_running_loop()
+    execution = execution or ChatExecution(turn["id"], turn["id"], None)
+    cancel_token = execution.cancel_token
+
+    def emit(payload):
+        with execution.association_lock:
+            mid = execution.reply_message_id
+            if "delta" in payload and payload["delta"]:
+                execution.live_buffer.append(payload["delta"])
+            status = payload.get("status")
+            if approval := payload.get("approval_required"):
+                status = f"等待安全确认：{approval['action_summary']}"
+            elif approval := payload.get("approval_resolved"):
+                status = "已确认，继续执行…" if approval["status"] == "approved" else "审批已结束，继续处理…"
+            if status:
+                execution.live_buffer.set_status(status)
+            subtask = (payload.get("tool_result") or {}).get("subtask")
+            meta = {key: payload[key] for key in (
+                "decision", "decision_resolved", "ui_card", "compacted", "approval_required", "approval_resolved",
+                "tool_call", "tool_result",
+            ) if key in payload}
+            if subtask:
+                meta["subtask"] = subtask
+            if meta:
+                events.publish("chat_meta", mid, meta)
+        if legacy is not None:
+            legacy.emit(payload)
 
     def produce():
         set_current_cancel_token(cancel_token)
-        sctx = SafetyContext(
+        sctx = execution.safety = SafetyContext(
             scope_type="main_chat",
-            message_id=mid,
+            message_id=execution.reply_message_id,
             session_key="main",
-            turn_key=f"msg:{mid}",
+            turn_key=f"msg:{execution.root_message_id}",
             workdir=str(config.PROJECT_ROOT),
             adapter="main_chat",
             emit_event=emit,
             cancel_token=cancel_token,
         )
+        error = None
         try:
-            error = None
-            try:
-                with safety_context(sctx), closing(reply_events(streaming=True)) as replies:
-                    for ev in replies:
-                        if cancel_token.is_cancelled:
-                            break
-                        emit(ev)
-            except Exception:
-                if not complete:
-                    raise
-                logger.exception("Continuation chat failed for message %s", mid)
-                error = "主 Agent 执行异常，请检查服务日志。"
-            stopped = cancel_token.is_cancelled
-            if complete:
-                final_turn = complete(error or turn.get("_continuation_error"), stopped=stopped)
-            else:
-                with database() as db:
-                    if stopped:
-                        changed = db.execute(
-                            "UPDATE messages SET reply=? WHERE id=? AND reply='' AND decision IS NULL",
-                            ("已停止回复。", mid),
-                        )
-                        if changed.rowcount:
-                            storage.sync_message_fts(db, mid)
-                    final_turn = fetch_turn(db, mid)
-            if final_turn is not None and turn.get("_organize"):
-                organizer.submit(final_turn)
-            return resolution(), final_turn
+            with safety_context(sctx), closing(reply_events()) as replies:
+                for ev in replies:
+                    if cancel_token.is_cancelled:
+                        break
+                    emit(ev)
+        except Exception:
+            logger.exception("Chat generation failed for message %s", execution.reply_message_id)
+            error = "主 Agent 执行异常，请检查服务日志。"
         finally:
             set_current_cancel_token(None)
-            emit(None)
+            execution.live_buffer.flush()
+        stopped = cancel_token.is_cancelled
+        mid = execution.reply_message_id
+        if complete:
+            final_turn = complete(error or turn.get("_continuation_error"), stopped=stopped)
+        else:
+            with database() as db:
+                fallback = "已停止回复。" if stopped else error
+                if fallback:
+                    changed = db.execute(
+                        "UPDATE messages SET reply=? WHERE id=? AND reply='' AND decision IS NULL",
+                        (fallback, mid),
+                    )
+                    if changed.rowcount:
+                        storage.sync_message_fts(db, mid)
+                db.execute("UPDATE messages SET steer_status='done' WHERE id=? AND steer_status='running'", (mid,))
+                final_turn = fetch_turn(db, mid)
+        if final_turn is not None and turn.get("_organize"):
+            organizer.submit(final_turn)
+        return final_turn
 
-    worker = loop.run_in_executor(None, produce)
-    app.state.chat_execution = ChatExecution(mid, cancel_token, worker)
-    events.publish("chat_started", mid)
+    cancel_token.add_callback(
+        lambda: get_approval_broker().cancel_for_message(execution.reply_message_id, "用户停止了当前回复")
+    )
+    execution.emit = emit
+    app.state.chat_execution = execution
+    events.publish("chat_started", execution.reply_message_id, {"turn": turn.copy(), "merged_ids": list(merged_ids)})
+    worker = execution.worker = loop.run_in_executor(None, produce)
 
     def finished(future):
         app.state.chat_execution = None
+        try:
+            final = future.result() if not future.cancelled() else None
+        except Exception:
+            logger.exception("Unable to finalize chat")
+            final = None
+        if legacy is not None:
+            legacy.finish(final)
+        events.publish("chat_done", execution.reply_message_id, {"turn": final})
         lock.release()
-        payload = None
-        if not future.cancelled():
-            if (exc := future.exception()) is not None:
-                logger.error("Chat generation failed for message %s", mid, exc_info=exc)
-            elif complete:
-                payload = {"turn": future.result()[1]}
-        if payload:
-            events.publish("chat_done", mid, payload)
-        else:
-            events.publish("chat_done", mid)
+        scheduler = getattr(app.state, "chat_scheduler", None)
+        if scheduler is not None:
+            scheduler.kick()
 
     worker.add_done_callback(finished)
     return worker
 
 
-def stream_reply(request, turn, reply_events, resolution):
-    loop = asyncio.get_running_loop()
-    ev_queue: asyncio.Queue[dict | None] = asyncio.Queue(maxsize=256)
-    detached = Event()
+class LegacyChatStream:
+    def __init__(self):
+        self.loop = asyncio.get_running_loop()
+        self.queue = asyncio.Queue(maxsize=256)
+        self.detached = Event()
 
-    def emit(payload):
-        if detached.is_set():
+    def start(self, turn):
+        self.queue.put_nowait({**turn, "reply": ""})
+
+    def emit(self, payload):
+        if self.detached.is_set():
             return
-        future = asyncio.run_coroutine_threadsafe(ev_queue.put(payload), loop)
+        try:
+            same_loop = asyncio.get_running_loop() is self.loop
+        except RuntimeError:
+            same_loop = False
+        if same_loop:
+            if not self.queue.full():
+                self.queue.put_nowait(payload)
+            return
+        future = asyncio.run_coroutine_threadsafe(self.queue.put(payload), self.loop)
         try:
             future.result(timeout=0.5)
         except FutureTimeout:
-            # A stalled socket can keep the connection open even after the phone sleeps.
-            detached.set()
+            self.detached.set()
             future.cancel()
 
-    worker = start_chat(request.app, request.state.chat_lock, turn, reply_events, resolution, emit)
-    request.state.chat_lock_transferred = True
+    def finish(self, turn):
+        if not self.detached.is_set():
+            asyncio.create_task(self.queue.put({"done": True, "turn": turn}))
 
-    def frame(payload):
-        return f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
-
-    async def body():
-        try:
-            while not detached.is_set():
+    def response(self):
+        async def body():
+            while not self.detached.is_set():
                 try:
-                    payload = await asyncio.wait_for(ev_queue.get(), timeout=HEARTBEAT_INTERVAL_SEC)
+                    payload = await asyncio.wait_for(self.queue.get(), timeout=HEARTBEAT_INTERVAL_SEC)
                 except TimeoutError:
                     yield ": keepalive\n\n"
                     continue
-                if payload is None:
-                    break
-                yield frame(payload)
-            if detached.is_set():
-                return
-            resolved, final_turn = await asyncio.shield(worker)
-            if resolved is not None:
-                yield frame({"decision_resolved": resolved})
-            yield frame({"done": True, "turn": final_turn})
-        finally:
-            detached.set()
+                yield f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                if payload.get("done") or payload.get("queued"):
+                    return
 
-    return ChatResponse(body(), detached)
+        return ChatResponse(body(), self.detached)

@@ -1,3 +1,5 @@
+import type { ChatSubmission, Turn } from "./chat-types";
+
 const MAX_ATTACHMENTS = 5;
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
@@ -21,100 +23,33 @@ export function appendAttachments(current: File[], chosen: File[]) {
   return { files, warning: warnings.join("。") };
 }
 
-export type ChatQueueState = {
-  running: boolean;
-  paused: boolean;
-};
 
-export class ChatQueue<T> {
-  private nextId = 0;
-  private running = false;
-  private paused = false;
-  private pending: { id: number; value: T; run: (value: T) => Promise<boolean | void> }[] = [];
-
-  private publish: (items: { id: number; value: T }[], state: ChatQueueState) => void;
-
-  constructor(publish: (items: { id: number; value: T }[], state: ChatQueueState) => void) {
-    this.publish = publish;
-  }
-
-  get isRunning() {
-    return this.running;
-  }
-
-  get isPaused() {
-    return this.paused;
-  }
-
-  enqueue(value: T, run: (value: T) => Promise<boolean | void>) {
-    this.pending.push({ id: ++this.nextId, value, run });
-    this.paused = false;
-    this.update();
-    void this.drain();
-  }
-
-  remove(id: number): T | undefined {
-    const idx = this.pending.findIndex((item) => item.id === id);
-    if (idx === -1) return undefined;
-    const [removed] = this.pending.splice(idx, 1);
-    if (this.pending.length === 0) this.paused = false;
-    this.update();
-    return removed.value;
-  }
-
-  pause() {
-    this.paused = true;
-    this.update();
-  }
-
-  resume() {
-    if (!this.paused) return;
-    this.paused = false;
-    this.update();
-    void this.drain();
-  }
-
-  clear() {
-    this.pending = [];
-    this.paused = false;
-    this.update();
-  }
-
-  private update() {
-    this.publish(
-      this.pending.map(({ id, value }) => ({ id, value })),
-      { running: this.running, paused: this.paused },
-    );
-  }
-
-  private async drain() {
-    if (this.running || this.paused) return;
-    this.running = true;
-    this.update();
-    try {
-      while (!this.paused && this.pending.length > 0) {
-        const item = this.pending.shift()!;
-        this.update();
-        let ok: boolean | void = true;
-        try {
-          ok = await item.run(item.value);
-        } catch {
-          ok = false;
-        }
-        if (ok === false) {
-          if (this.pending.length > 0) {
-            this.paused = true;
-          }
-          break;
-        }
-      }
-    } finally {
-      this.running = false;
-      if (this.pending.length === 0) this.paused = false;
-      this.update();
-      if (!this.paused && this.pending.length > 0) {
-        void this.drain();
-      }
+export async function postChat(
+  api: (path: string, options: RequestInit) => Promise<Response>,
+  { text, selected, attachments, reference, decisionReply }: ChatSubmission,
+): Promise<Turn> {
+  const form = new FormData();
+  if (attachments.length) {
+    const field = attachments.length === 1 ? "file" : "files";
+    for (const file of attachments) form.append(field, file);
+    form.append("text", text);
+    form.append("provider", selected);
+    if (reference) {
+      form.append("reply_to", String(reference.reply_to));
+      form.append("quoted_role", reference.quoted_role);
     }
   }
+  const response = await api(attachments.length ? "chat/upload" : "chat/send", {
+    method: "POST",
+    headers: attachments.length ? {} : { "Content-Type": "application/json" },
+    body: attachments.length ? form : JSON.stringify({
+      text,
+      provider: selected,
+      reply_to: reference?.reply_to,
+      quoted_role: reference?.quoted_role,
+      decision_reply: decisionReply,
+    }),
+  });
+  const { turn } = await response.json() as { turn: Turn };
+  return turn;
 }

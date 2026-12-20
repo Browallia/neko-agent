@@ -303,14 +303,14 @@ def classify_and_update_turn(
         if topics.private_turn(row):
             return None
         spaces = active_spaces(db)
-        user_text = row["content"] or ""
+        user_text = storage.merged_user_content(db, mid, row["content"] or "")
         assistant_text = row["reply"] or ""
         if row["quoted_text"]:
             user_text = f"引用：{row['quoted_text'][:500]}\n{user_text}"
 
     if SECRET.search(user_text + "\n" + assistant_text):
         return None
-    if is_pure_chitchat(row["content"]) and not (row["quoted_text"] or "").strip():
+    if is_pure_chitchat(user_text) and not (row["quoted_text"] or "").strip():
         return SemanticDecision(None, "high", "pure chitchat")
 
     decision = classify_turn_semantic(

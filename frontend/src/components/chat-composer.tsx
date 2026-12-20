@@ -11,22 +11,18 @@ type Props = {
   draft: string;
   disabled: boolean;
   input: RefObject<HTMLTextAreaElement | null>;
-  pendingChat: { id: number; value: ChatSubmission }[];
   failedChat: ChatSubmission[];
-  queuePaused?: boolean;
   onQuote: (quote?: Quote) => void;
   onFiles: (files: File[]) => void;
   onDraft: (text: string) => void;
   chooseAttachments: (files: File[]) => void;
-  removePending: (id: number) => void;
-  resumePending?: () => void;
   removeFailed: (index: number) => void;
   send: () => void;
 };
 
 export function ChatComposer({
-  quote, quotePreview, files, draft, disabled, input, pendingChat, failedChat, queuePaused,
-  onQuote, onFiles, onDraft, chooseAttachments, removePending, resumePending, removeFailed, send,
+  quote, quotePreview, files, draft, disabled, input, failedChat,
+  onQuote, onFiles, onDraft, chooseAttachments, removeFailed, send,
 }: Props) {
   const picker = useRef<HTMLInputElement>(null);
   return (
@@ -45,20 +41,8 @@ export function ChatComposer({
           </button>
         </div>
       )}
-      {(pendingChat.length > 0 || failedChat.length > 0) && (
-        <ul className="chat-pending" aria-live="polite">
-          {queuePaused && pendingChat.length > 0 && resumePending && (
-            <li>
-              <span>队列已暂停（{pendingChat.length} 条待发送）</span>
-              <button type="button" onClick={resumePending}>继续发送</button>
-            </li>
-          )}
-          {pendingChat.map(({ id, value }) => (
-            <li key={id}>
-              <span>待发送 · {value.text || value.attachments.map((file) => file.name).join("、")}</span>
-              <button aria-label="移除待发送消息" onClick={() => removePending(id)}><X size={16} /></button>
-            </li>
-          ))}
+      {failedChat.length > 0 && (
+        <ul className="chat-failed" aria-live="polite">
           {failedChat.map((value, index) => (
             <li key={index}>
               <span>发送未确认 · {value.text || value.attachments.map((file) => file.name).join("、")}</span>

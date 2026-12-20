@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from backend import app as web
 from backend.api import events as event_api
 from backend.core import config, events, storage
+from backend.knowledge import organizer
 from backend.runtime import app_mcp, continuations, subtasks
 from backend.runtime.adapters.process import get_current_cancel_token
 
@@ -25,8 +26,8 @@ def source(monkeypatch, tmp_path):
     monkeypatch.setattr(web, "FAST", "test-model")
     monkeypatch.setattr(web, "selection", lambda: ("ollama", "test-model"))
     monkeypatch.setattr(web.compaction, "maybe_auto_compact", lambda **_: None)
-    monkeypatch.setattr(web.organizer, "submit", lambda _: None)
-    monkeypatch.setattr(web.organizer, "submit_subtask_wiki", lambda _: None)
+    monkeypatch.setattr(organizer, "submit", lambda _: None)
+    monkeypatch.setattr(organizer, "submit_subtask_wiki", lambda _: None)
     monkeypatch.setattr(
         subtasks.semantic_router, "classify_subtask_completion", lambda _: None
     )
@@ -509,6 +510,7 @@ def test_continuation_waits_for_chat_lock_and_can_be_stopped(source, monkeypatch
                 ))
                 worker = None
                 try:
+                    assert (await event())["type"] == "chat_user_message"
                     manual_started = await event()
                     assert manual_started["type"] == "chat_started"
                     assert lock.locked()
@@ -520,6 +522,8 @@ def test_continuation_waits_for_chat_lock_and_can_be_stopped(source, monkeypatch
 
                     release_manual.set()
                     manual_done = await event()
+                    while manual_done["type"] == "chat_delta":
+                        manual_done = await event()
                     assert (manual_done["type"], manual_done["id"]) == (
                         "chat_done", manual_started["id"],
                     )

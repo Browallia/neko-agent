@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test, { type TestContext } from "node:test";
+import { applyChatEvent, chatCursorAfter, showsReply, snapshotCursor, snapshotTurns, upsertChatTurn } from "../src/lib/chat-timeline.ts";
+import { readEvents } from "../src/lib/event-stream.ts";
 import { Window } from "happy-dom";
 import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import ts from "typescript";
-import { appendAttachments } from "../src/lib/chat-input.ts";
+import { appendAttachments, postChat } from "../src/lib/chat-input.ts";
 
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -59,8 +61,8 @@ test("composer appends multiselect and repeated paste, limits count and removes 
   function Composer() {
     const [files, setFiles] = useState<File[]>([]);
     return createElement(ChatComposer, {
-      files, draft: "", disabled: false, input, quotePreview: null, pendingChat: [], failedChat: [],
-      onFiles: setFiles, onQuote() {}, onDraft() {}, removePending() {}, removeFailed() {}, send() {},
+      files, draft: "", disabled: false, input, quotePreview: null, failedChat: [],
+      onFiles: setFiles, onQuote() {}, onDraft() {}, removeFailed() {}, send() {},
       chooseAttachments(chosen) {
         const updated = appendAttachments(files, chosen);
         setFiles(updated.files);
@@ -100,7 +102,7 @@ test("composer appends multiselect and repeated paste, limits count and removes 
   assert.deepEqual(previews(), ["选图1.png", "粘贴1.png", "粘贴2.png", "粘贴3.png", "再选.png"]);
 });
 
-test("recovering a failed message restores every queued attachment", (t) => {
+test("recovering a failed message restores every attachment", (t) => {
   const { container, root } = mount(t);
   const attachments = [picture("one.png"), picture("two.png")];
   const onFiles = t.mock.fn();
@@ -108,10 +110,10 @@ test("recovering a failed message restores every queued attachment", (t) => {
   const submission = { text: "", selected: "auto", attachments };
   act(() => root.render(createElement(ChatComposer, {
     files: [], draft: "", disabled: false, input: { current: null }, quotePreview: null,
-    pendingChat: [{ id: 1, value: submission }], failedChat: [submission],
-    onFiles, onQuote() {}, onDraft() {}, chooseAttachments() {}, removePending() {}, removeFailed, send() {},
+    failedChat: [submission],
+    onFiles, onQuote() {}, onDraft() {}, chooseAttachments() {}, removeFailed, send() {},
   })));
-  assert.match(container.textContent!, /待发送 · one.png、two.png/);
+  assert.match(container.textContent!, /发送未确认 · one.png、two.png/);
   const restore = Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "恢复到输入框")!;
   act(() => restore.click());
   assert.deepEqual(onFiles.mock.calls[0].arguments, [attachments]);
@@ -145,4 +147,116 @@ test("message renders each thumbnail and opens the exact attachment, including l
   })));
   assert.equal(container.querySelectorAll(".message-attachments img").length, 1);
   assert.equal(api.mock.calls.at(-1)?.arguments[0], "messages/7/attachment");
+});
+
+function renderTurns(turns) {
+  return createElement("section", {}, turns.map((turn) => createElement(
+    "article", { key: turn.id, id: `turn${turn.id}` },
+    createElement("div", { className: "mine-row" }, turn.content),
+    showsReply(turn) && createElement("div", { className: "reply" }, turn.reply),
+  )));
+}
+
+function chatTurn(id, status, reply = "") {
+  return { id, content: `用户 ${id}`, steer_status: status, reply };
+}
+
+test("busy composer clears immediately and renders the acknowledged queued message as a user bubble", async (t) => {
+  const { root, container } = mount(t);
+  const ack = Promise.withResolvers<Response>();
+  const api = t.mock.fn(() => ack.promise);
+  const initial = chatTurn(10, "running", "正在生成");
+  function Chat() {
+    const [draft, setDraft] = useState("追加消息");
+    const [turns, setTurns] = useState([initial]);
+    return createElement("div", {}, renderTurns(turns), createElement(ChatComposer, {
+      files: [], draft, disabled: false, input: { current: null }, quotePreview: null, failedChat: [],
+      onFiles() {}, onQuote() {}, onDraft: setDraft, chooseAttachments() {}, removeFailed() {},
+      send() {
+        setDraft("");
+        void postChat(api, { text: draft, selected: "auto", attachments: [] })
+          .then((turn) => setTurns((current) => upsertChatTurn(current, turn)));
+      },
+    }));
+  }
+  act(() => root.render(createElement(Chat)));
+  const button = container.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!;
+  assert.equal(button.disabled, false);
+  act(() => button.click());
+  assert.equal(container.querySelector("textarea")!.value, "");
+  assert.equal(api.mock.calls.length, 1);
+  assert.equal(container.querySelector(".chat-pending"), null);
+  await act(async () => ack.resolve(Response.json({
+    turn: { ...chatTurn(11, "queued"), content: "追加消息" }, status: "queued",
+  })));
+  assert.equal(container.querySelector("#turn11 .mine-row")?.textContent, "追加消息");
+  assert.equal(container.querySelector("#turn11 .reply"), null);
+  assert.equal(container.querySelector("#turn10 .reply")?.textContent, "正在生成");
+});
+
+test("steer, delta and completion render the same bubbles as a saved snapshot", (t) => {
+  const { root, container } = mount(t);
+  let turns = [];
+  let cursor = { seq: 0, status: "" };
+  const first = chatTurn(10, "queued");
+  const second = chatTurn(11, "queued");
+  const done = chatTurn(11, "done", "最终回复");
+  for (const event of [
+    { type: "chat_user_message", id: 10, turn: first },
+    { type: "chat_started", id: 10 },
+    { type: "chat_user_message", id: 11, turn: second },
+    { type: "chat_steered", from_id: 10, to_id: 11, claimed_ids: [11] },
+    { type: "chat_delta", id: 11, seq: 1, delta: "最终" },
+    { type: "chat_done", id: 11, turn: done },
+  ]) {
+    turns = applyChatEvent(turns, cursor, event);
+    cursor = chatCursorAfter(cursor, event);
+  }
+  act(() => root.render(renderTurns(turns)));
+  assert.equal(container.querySelector("#turn10 .reply"), null);
+  assert.equal(container.querySelectorAll("#turn11 .reply").length, 1);
+  const live = container.innerHTML;
+  act(() => root.render(renderTurns(snapshotTurns([], {
+    messages: [{ ...first, steer_status: "merged", merged_into_id: 11 }, done],
+  }))));
+  assert.equal(container.innerHTML, live);
+});
+
+test("snapshot sequence deduplicates old delta frames", () => {
+  const page = {
+    messages: [chatTurn(11, "running")], generating_message_id: 11,
+    generating_reply: "你好", generating_delta_seq: 3,
+  };
+  const cursor = snapshotCursor(page);
+  const turns = snapshotTurns([], page);
+  assert.equal(applyChatEvent(turns, cursor, { type: "chat_delta", id: 11, seq: 2, delta: "重播" }), turns);
+  assert.equal(applyChatEvent(turns, cursor, { type: "chat_delta", id: 11, seq: 4, delta: "世界" })[0].reply, "你好世界");
+});
+
+test("a second tab builds its timeline from global SSE alone", async (t) => {
+  const { root, container } = mount(t);
+  const queued = chatTurn(11, "queued");
+  const done = chatTurn(11, "done", "收到！");
+  const frames = [
+    { type: "chat_user_message", id: 11, turn: queued },
+    { type: "chat_started", id: 11 },
+    { type: "chat_delta", id: 11, seq: 1, delta: "收到" },
+    { type: "chat_done", id: 11, turn: done },
+  ];
+  const tabA = t.mock.fn(async () => Response.json({ turn: queued, status: "started" }));
+  const tabB = t.mock.fn(async () => new Response(frames.map((event) => `data: ${JSON.stringify(event)}
+
+`).join("")));
+  await postChat(tabA, { text: queued.content, attachments: [], selected: "auto" });
+  let turns = [];
+  let cursor = { seq: 0, status: "" };
+  for await (const event of readEvents(await tabB("events"))) {
+    turns = applyChatEvent(turns, cursor, event);
+    cursor = chatCursorAfter(cursor, event);
+    if (event.type === "chat_delta") assert.equal(turns[0].reply, "收到");
+  }
+  act(() => root.render(renderTurns(turns)));
+  assert.equal(container.querySelector(".mine-row")?.textContent, queued.content);
+  assert.equal(container.querySelector(".reply")?.textContent, done.reply);
+  assert.deepEqual(tabB.mock.calls.map((call) => call.arguments), [["events"]]);
 });

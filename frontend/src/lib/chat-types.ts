@@ -250,6 +250,8 @@ export type PluginViewCardData = {
 };
 
 export type Turn = {
+  steer_status?: "queued" | "running" | "merged" | "done" | null;
+  merged_into_id?: number | null;
   morning_briefing?: MorningBriefing | null;
   ui_cards?: PluginViewCardData[];
   guardian?: { message: string; title: string; wiki_page_id?: number };

@@ -594,6 +594,7 @@ CORE_TOOLS = {
 }
 
 TOOL_HINTS = {
+    "manage_todo": ("待办", "提醒", "别忘", "to-do", "todo"),
     "cancel_continuation": ("续跑", "延续计划", "auto-continue"),
     "list_continuations": ("续跑", "延续计划", "auto-continue"),
     "manage_schedule": ("定时", "早报", "夜间", "dreaming", "每天"),

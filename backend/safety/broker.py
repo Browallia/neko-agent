@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from backend.core import config, events
-from backend.core.storage import database
+from backend.core.storage import database, reply_anchor
 from backend.safety.policy import (
     PolicyDecision,
     PolicyEngine,
@@ -287,6 +287,9 @@ class ApprovalBroker:
             else None
         )
         with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if ctx.scope_type == "main_chat" and ctx.message_id is not None:
+                ctx.message_id = reply_anchor(db, ctx.message_id)
             row = db.execute(
                 """INSERT INTO approvals(
                      id, scope_type, message_id, subtask_id, subtask_attempt,
@@ -365,7 +368,7 @@ class ApprovalBroker:
         decision_scope: DecisionScope,
         reason: str = "",
     ) -> dict[str, Any]:
-        """Resolve a pending approval from HTTP API (never blocks on ordered_chat)."""
+        """Resolve a pending approval independently of the active chat."""
         clean_reason = redact_preview((reason or "").strip(), max_len=500)
         with database() as db:
             row = db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
@@ -589,6 +592,9 @@ class ApprovalBroker:
 
         keepalive_task = asyncio.create_task(_keepalive()) if entered_subtask_wait else None
         cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+        token = eff_ctx.cancel_token
+        if token is not None and token.is_cancelled:
+            await asyncio.to_thread(self._finalize_terminal, approval_id, "cancelled", "用户停止了当前回复")
         grant: ApprovalGrant
         try:
             wait_set: set[asyncio.Future[Any]] = {future}
@@ -686,7 +692,7 @@ class ApprovalBroker:
         approval_id = record["id"]
 
         sync_event = threading.Event()
-        waiter = _Waiter(sync_event=sync_event, emit_event=eff_ctx.emit_event)
+        waiter = _Waiter(sync_event=sync_event, emit_event=eff_ctx.emit_event, message_id=eff_ctx.message_id)
         with self._lock:
             self._waiters[approval_id] = waiter
 

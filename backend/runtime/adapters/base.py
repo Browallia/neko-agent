@@ -40,6 +40,45 @@ class TurnControl:
 
 
 @dataclass(frozen=True)
+class SteerMessage:
+    id: int
+    text: str
+    images: Sequence[tuple[str, bytes]] = ()
+    content: str = ""
+
+
+@dataclass
+class MidLoopSteerHook:
+    peek_pending: Callable[[], list[SteerMessage]]
+    commit_claimed: Callable[[list[int]], None]
+    reply_id: Callable[[], int]
+    _wake: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = field(default=None, init=False)
+
+    def wake_event(self):
+        event = asyncio.Event()
+        self._wake = (asyncio.get_running_loop(), event)
+        # Check the durable inbox for messages that arrived before the runtime bound its event.
+        event.set()
+        return event
+
+    def notify(self):
+        wake = self._wake
+        if wake is not None:
+            loop, event = wake
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                # The native runtime's loop has already exited.
+                pass
+
+    def claim(self):
+        messages = self.peek_pending()
+        if messages:
+            self.commit_claimed([message.id for message in messages])
+        return messages
+
+
+@dataclass(frozen=True)
 class RuntimeTurn:
     """Unified execution request across API and native CLI runtimes."""
 
@@ -68,6 +107,7 @@ class RuntimeTurn:
     on_idle: Callable[[float], Awaitable[None]] | None = None
     is_idle_paused: Callable[[], bool] | None = field(default=None, repr=False)
     images: Sequence[tuple[str, bytes]] = field(default=(), repr=False)
+    midloop_steer: MidLoopSteerHook | None = field(default=None, repr=False)
     control: TurnControl | None = field(default=None, repr=False)
     fallback_prompt: str = field(default="", repr=False)
 

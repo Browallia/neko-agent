@@ -309,7 +309,7 @@ test("a briefing completion refreshes the library without global loading or erro
     let errors = [];
     let todos = [{ id: 42, status: "todo" }];
     const authGeneration = { current: 0 };
-    const activeStreamId = {};
+    const liveChatRef = { current: {} };
     const setChanging = (value) => changing.push(value);
     const setError = (value) => errors.push(value);
     const setTodos = (update) => todos = update(todos);

@@ -441,6 +441,8 @@ def enqueue_for_message(
     depends_on_json = json.dumps(dep_ids) if dep_ids else None
     stamp = now()
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        message_id = storage.reply_anchor(db, message_id)
         initial_progress = None
         if dep_ids:
             placeholders = ",".join("?" for _ in dep_ids)
@@ -1603,6 +1605,8 @@ def _queue_retry(
     db, row, provider, model, *, fresh=False, anchor_message_id=None,
     trigger=None, live_output="",
 ):
+    if anchor_message_id is not None:
+        anchor_message_id = storage.reply_anchor(db, anchor_message_id)
     context = _json_object(row["retry_context"])
     context.pop("handoff_prompt", None)
     previous_handoff = context.pop("failed_handoff", None)

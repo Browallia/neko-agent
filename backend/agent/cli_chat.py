@@ -499,6 +499,7 @@ def stream(
     images: Sequence[tuple[str, bytes]] = (),
     web_settings=None,
     mcp_turn_ctx: dict[str, Any] | None = None,
+    steer_hook=None,
 ) -> Iterator[dict[str, Any]]:
     """Stream one CLI-backed main-session round with native MCP, session persistence, and cancel safety."""
     adapter = get_adapter(provider)
@@ -565,7 +566,7 @@ def stream(
             safety_hook_url = hook_url()
             if turn_mid is not None:
                 def is_idle_paused() -> bool:
-                    return broker.is_waiting_for_message(turn_mid)
+                    return broker.is_waiting_for_message(steer_hook.reply_id() if steer_hook else turn_mid)
         except Exception:
             safety_hook_url = ""
             safety_secret = ""
@@ -661,6 +662,7 @@ def stream(
                 timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
                 idle_timeout=180.0 if provider in ("codex", "claude") else None,
                 is_idle_paused=is_idle_paused,
+                midloop_steer=steer_hook if provider == "codex" and not model.lower().startswith("deepseek") else None,
             )
             stream_it = (
                 stream_with_web(adapter, turn_req, web_settings, cancel_event, prepare=prepare)
@@ -690,6 +692,8 @@ def stream(
     streamed_live = False
     streamed_chunks: list[str] = []
     cancel_token = get_current_cancel_token()
+    native_session = ""
+    native_last_mid = turn_mid
     non_final_phases = {"commentary", "analysis", "thinking", "reasoning", "intermediate"}
 
     try:
@@ -712,7 +716,28 @@ def stream(
                 by_id.clear()
                 action_boundary = 0
                 used_native_tool = False
+            elif evt.kind == "steered":
+                action_boundary = len(segments)
+                by_id.clear()
+                raw_chunks.clear()
+                current_seg = None
+                explicit_reply_body = ""
+                if session_key and native_session:
+                    latest = steer_hook.reply_id()
+                    _, crossed = _collect_pending_callbacks(
+                        last_mid=native_last_mid or 0, current_mid=latest, seen_cb_revs={},
+                    )
+                    for callback_id in crossed:
+                        next_cb_revs.setdefault(callback_id, -1)
+                    native_last_mid = latest
+                    _save_native_session(
+                        provider, session_key, native_session, last_mid=native_last_mid,
+                        cb_revs=next_cb_revs if use_app_mcp else None,
+                    )
+                yield {"steered": True}
+                yield {"status": "收到新消息，调整执行方向…"}
             elif evt.kind == "session" and isinstance(evt.value, str):
+                native_session = evt.value
                 if session_state is not None:
                     session_state["session_id"] = evt.value
                 if session_key:
@@ -720,7 +745,7 @@ def stream(
                         provider,
                         session_key,
                         evt.value,
-                        last_mid=turn_mid,
+                        last_mid=native_last_mid,
                         cb_revs=next_cb_revs if use_app_mcp else None,
                     )
                 if evt.meta.get("resumed"):

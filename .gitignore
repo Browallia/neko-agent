@@ -101,6 +101,7 @@ tests/*
 !tests/test_r1_r7.py
 !tests/test_v2_harness_wiki.py
 !tests/test_chat_workflow.py
+!tests/test_midloop_steer.py
 !tests/test_agent_evals.py
 !tests/test_subtask_phase2_phase3.py
 !tests/test_semantic_routing.py

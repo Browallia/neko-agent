@@ -164,6 +164,7 @@ def previous_interrupted_images(db, before_id: int) -> list[tuple[str, bytes]]:
     row = db.execute(
         """SELECT id, reply FROM messages
            WHERE id < ? AND callback_subtask_id IS NULL AND coalesce(system_record, 0)=0
+             AND coalesce(steer_status, 'done') NOT IN ('queued', 'running', 'merged')
            ORDER BY id DESC LIMIT 1""",
         (before_id,),
     ).fetchone()
@@ -306,7 +307,9 @@ def _migrate_messages_nullable_domain(db):
                   system_record INTEGER NOT NULL DEFAULT 0,
                   morning_briefing TEXT,
                   scheduled_briefing_day TEXT,
-                  ui_cards TEXT
+                  ui_cards TEXT,
+                  steer_status TEXT,
+                  merged_into_id INTEGER REFERENCES messages_new(id) ON DELETE SET NULL
                 )
             """)
             new_cols = {
@@ -680,9 +683,13 @@ def init():
             "morning_briefing": "TEXT",
             "scheduled_briefing_day": "TEXT",
             "ui_cards": "TEXT",
+            "steer_status": "TEXT",
+            "merged_into_id": "INTEGER REFERENCES messages(id) ON DELETE SET NULL",
         }.items():
             if name not in msg_cols:
                 db.execute(f"ALTER TABLE messages ADD COLUMN {name} {definition}")
+        db.execute("""CREATE INDEX IF NOT EXISTS idx_messages_steer_queue
+                      ON messages(id) WHERE steer_status='queued'""")
         db.execute("""
             CREATE TRIGGER IF NOT EXISTS bump_callback_revision
             AFTER UPDATE OF reply, decision ON messages
@@ -1279,12 +1286,23 @@ def fetch_turn(db, mid: int):
     return hydrate_turns(db, [row])[0]
 
 
+def reply_anchor(db, mid: int) -> int:
+    row = db.execute("SELECT merged_into_id FROM messages WHERE id=?", (mid,)).fetchone()
+    return row["merged_into_id"] if row and row["merged_into_id"] is not None else mid
+
+
+def merged_user_content(db, mid: int, content: str) -> str:
+    rows = db.execute("SELECT content FROM messages WHERE merged_into_id=? ORDER BY id", (mid,))
+    return "\n\n".join(part for part in [*(row["content"] for row in rows), content] if part)
+
+
 def append_message_ui_card(mid: int, card: dict, *, max_cards: int = 2) -> list[dict]:
     """Persist up to `max_cards` UI view cards onto a message row."""
     if not isinstance(card, dict) or not mid:
         return []
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
+        mid = reply_anchor(db, mid)
         row = db.execute("SELECT ui_cards FROM messages WHERE id=?", (mid,)).fetchone()
         if not row:
             return []
@@ -1384,9 +1402,11 @@ def context_messages(
                       m.callback_subtask_id, m.decision
                FROM messages m
                WHERE m.id > ? AND m.id < ? AND coalesce(m.system_record, 0)=0
+                 AND coalesce(m.steer_status, 'done') NOT IN ('queued', 'running')
+                 AND m.merged_into_id IS NOT ?
                  AND NOT (coalesce(m.filed, 0)=1 AND m.reply IN ('已加入待办。', '已写入记录。'))
                ORDER BY m.id DESC LIMIT ?""",
-            (compaction["upto_message_id"], before, recent_limit),
+            (compaction["upto_message_id"], before, before, recent_limit),
         ).fetchall()
         if len(after_rows) < min_recent_turns:
             recent = db.execute(
@@ -1394,9 +1414,11 @@ def context_messages(
                           m.callback_subtask_id, m.decision
                    FROM messages m
                    WHERE m.id < ? AND coalesce(m.system_record, 0)=0
+                     AND coalesce(m.steer_status, 'done') NOT IN ('queued', 'running')
+                     AND m.merged_into_id IS NOT ?
                      AND NOT (coalesce(m.filed, 0)=1 AND m.reply IN ('已加入待办。', '已写入记录。'))
                    ORDER BY m.id DESC LIMIT ?""",
-                (before, min_recent_turns),
+                (before, before, min_recent_turns),
             ).fetchall()
         else:
             recent = after_rows
@@ -1406,9 +1428,11 @@ def context_messages(
                       m.callback_subtask_id, m.decision
                FROM messages m
                WHERE m.id < ? AND coalesce(m.system_record, 0)=0
+                 AND coalesce(m.steer_status, 'done') NOT IN ('queued', 'running')
+                 AND m.merged_into_id IS NOT ?
                  AND NOT (coalesce(m.filed, 0)=1 AND m.reply IN ('已加入待办。', '已写入记录。'))
                ORDER BY m.id DESC LIMIT ?""",
-            (before, recent_limit),
+            (before, before, recent_limit),
         ).fetchall()
 
     recent_attachments: dict[int, list[sqlite3.Row]] = {}
@@ -1544,13 +1568,19 @@ def context_messages(
         if quoted:
             q_author = "助手" if row["quoted_role"] == "assistant" else "用户"
             user = f"（引用{q_author}：{quoted[:200]}）\n{user}"
-        messages.append({"role": "user", "content": user[:max_turn_chars]})
+        if messages[-1]["role"] == "user":
+            messages[-1]["content"] = (messages[-1]["content"] + "\n\n" + user)[:max_turn_chars]
+        else:
+            messages.append({"role": "user", "content": user[:max_turn_chars]})
         assistant_msg = f"{raw_reply}\n{dec_hint}".strip() if dec_hint else raw_reply
         if assistant_msg:
             messages.append(
                 {"role": "assistant", "content": assistant_msg[:max_turn_chars]}
             )
-    messages.append({"role": "user", "content": text})
+    if messages[-1]["role"] == "user":
+        messages[-1]["content"] += "\n\n" + text
+    else:
+        messages.append({"role": "user", "content": text})
     return messages
 
 

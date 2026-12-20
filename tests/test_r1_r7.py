@@ -1,6 +1,7 @@
 import asyncio
 import json
 import shutil
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -489,6 +490,17 @@ def test_r7_failed_decision_retries_only_without_writes(
         yield {"delta": "正在继续。"}
         raise OSError("synthetic model disconnect")
 
+    def wait_for_json_completion(response):
+        reply_id = response.json()["turn"]["id"]
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with storage.database() as db:
+                saved = storage.fetch_turn(db, reply_id)
+            if saved["steer_status"] == "done":
+                return reply_id
+            time.sleep(0.01)
+        pytest.fail("Decision turn did not leave the queue")
+
     monkeypatch.setattr(web.agent, "run_deepseek_turn", disconnected)
     failed = client.post("/api/chat/send", json=payload, headers=headers)
     assert failed.status_code == 200
@@ -497,7 +509,7 @@ def test_r7_failed_decision_retries_only_without_writes(
             any("decision_resolved" in e for e in sse_events(failed)) is write_applied
         )
     else:
-        assert ("resolved_decision_turn" in failed.json()) is write_applied
+        wait_for_json_completion(failed)
     with storage.database() as db:
         current = storage.fetch_turn(db, mid)["decision"]
     if write_applied:
@@ -516,10 +528,10 @@ def test_r7_failed_decision_retries_only_without_writes(
         )
         assert resolved["decision"]["resolution"]["reply_message_id"] == events[0]["id"]
     else:
-        resolved = retry.json()["resolved_decision_turn"]
-        assert (
-            resolved["decision"]["resolution"]["reply_message_id"] == retry.json()["id"]
-        )
+        reply_id = wait_for_json_completion(retry)
+        with storage.database() as db:
+            resolved = storage.fetch_turn(db, mid)
+        assert resolved["decision"]["resolution"]["reply_message_id"] == reply_id
     assert resolved["decision"]["status"] == "resolved"
     assert (
         client.post("/api/chat/send", json=payload, headers=headers).status_code == 409

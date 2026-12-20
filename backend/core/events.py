@@ -10,7 +10,7 @@ _lock = Lock()
 
 
 def subscribe():
-    entry = (asyncio.get_running_loop(), asyncio.Queue(maxsize=64))
+    entry = (asyncio.get_running_loop(), asyncio.Queue(maxsize=256))
     with _lock:
         _subscribers.add(entry)
     return entry
@@ -22,12 +22,13 @@ def unsubscribe(entry):
 
 
 def _deliver(queue, event):
+    if queue.qsize() >= 200 and event["type"] in ("chat_delta", "chat_status"):
+        return
     if queue.full():
         while not queue.empty():
             queue.get_nowait()
         queue.put_nowait({"type": "sync"})
-    else:
-        queue.put_nowait(event)
+    queue.put_nowait(event)
 
 
 def publish(kind: str, subject: int | str | None = None, payload: dict[str, Any] | None = None):

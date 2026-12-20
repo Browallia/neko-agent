@@ -4,6 +4,9 @@ type BriefingSection = MorningBriefing["sections"][number];
 
 export function mergeTurn(previous: Turn | undefined, incoming: Turn, streamingId?: number) {
   if (!previous) return incoming;
+  if (incoming.steer_status === "queued" && previous.steer_status !== "queued") return previous;
+  if (incoming.steer_status === "running" &&
+      (previous.steer_status === "merged" || previous.steer_status === "done")) return previous;
   if (incoming.callback_subtask_id &&
       (incoming.callback_revision ?? 0) < (previous.callback_revision ?? 0)) return previous;
   return incoming.id === streamingId

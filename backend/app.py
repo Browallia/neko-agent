@@ -50,11 +50,14 @@ from backend.api import topics as topics_api
 from backend.api.chat import (
     MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENTS,
+    ChatScheduler,
+    LegacyChatStream,
+    QueuedMeta,
     attachment_mime,
     chat_lock,
-    ordered_chat,
+    has_queued_user_messages,
+    recover_chat_state,
     start_chat,
-    stream_reply,
 )
 from backend.api.settings import (
     public_settings,
@@ -62,7 +65,7 @@ from backend.api.settings import (
     selection,
     validate_rules,
 )
-from backend.core import config, embeddings, storage, telemetry
+from backend.core import config, embeddings, events, storage, telemetry
 from backend.core.storage import (
     MEM,
     TURN_SQL,
@@ -82,7 +85,6 @@ from backend.core.storage import (
 from backend.knowledge import (
     dreaming,
     echoes,
-    organizer,
     routines,
     topics,
     wiki,
@@ -142,6 +144,8 @@ LAN = trusted_lan(os.getenv("AGENT_LAN", ""))
 async def lifespan(app):
     agy_catalog.warmup()
     init()
+    recover_chat_state()
+    scheduler = app.state.chat_scheduler = ChatScheduler(app, queued_chat_reply, recovered_chat_meta, model_text)
     preferences.read()
     get_approval_broker().recover()
     plugin_host = plugin_manager.PluginManager(config.ROOT, token=TOKEN, trusted_lan=LAN is not None)
@@ -162,21 +166,26 @@ async def lifespan(app):
         asyncio.create_task(subtasks.worker()),
         asyncio.create_task(embeddings.worker()),
     ]
+    scheduler.kick()
     continuation_task = asyncio.create_task(continuation_worker(app))
     try:
         yield
     finally:
+        scheduler.stopping = True
         continuation_task.cancel()
         await asyncio.gather(continuation_task, return_exceptions=True)
         execution = getattr(app.state, "chat_execution", None)
         if execution is not None:
             await asyncio.gather(asyncio.shield(execution.worker), return_exceptions=True)
+        if scheduler.task is not None:
+            await asyncio.gather(scheduler.task, return_exceptions=True)
         await providers.shutdown()
         for worker in workers:
             worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
         plugin_manager.set_host(None)
         await plugin_host.close()
+        app.state.chat_scheduler = None
 
 
 def authorize(request: Request):
@@ -406,8 +415,16 @@ def messages(
     request: Request,
     view: Literal["active", "history", "archive"] = "active", before: int | None = None
 ):
-    execution = getattr(request.app.state, "chat_execution", None)
-    with database() as db:
+    scheduler = get_chat_scheduler(request.app)
+    with scheduler.admission, database() as db:
+        db.execute("BEGIN")
+        execution = getattr(request.app.state, "chat_execution", None)
+        live = execution.live_buffer.snapshot() if execution else {
+            "generating_message_id": None,
+            "generating_reply": "",
+            "generating_delta_seq": 0,
+            "generating_status": "",
+        }
         where = {"active": "m.filed=0", "history": "1", "archive": "m.filed=1"}[view]
         rows = db.execute(
             TURN_SQL
@@ -415,6 +432,12 @@ def messages(
             (before, before),
         ).fetchall()
         turns = hydrate_turns(db, rows[::-1])
+    return {"messages": turns, **live, **chat_stats()}
+
+
+@app.get("/api/chat/stats")
+def chat_stats():
+    with database() as db:
         usage = {
             row["provider"]: dict(row) for row in db.execute("SELECT * FROM usage")
         }
@@ -430,8 +453,6 @@ def messages(
             dict.fromkeys([config.DEEPSEEK_MODEL, "deepseek-flash", "deepseek-chat"])
         )
         return {
-            "messages": turns,
-            "generating_message_id": execution.message_id if execution else None,
             "model": resolved_model(auto_provider, "", settings, routes=routes),
             "auto_provider": auto_provider,
             "provider_efforts": public["provider_efforts"],
@@ -538,7 +559,7 @@ def offline(provider):
     )
 
 
-def save(text, provider, attachments, reply_to, quoted_role):
+def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=None, decision_result=None):
     quoted_text = read_quote(reply_to, quoted_role) if reply_to else None
     routing_text = " ".join([text, *(name for name, _, _ in attachments)]) if attachments else text
     if not offline(provider):
@@ -555,9 +576,10 @@ def save(text, provider, attachments, reply_to, quoted_role):
             if domain is None and "daily" in active_ids and re.search("提醒我|待办|别忘了", routing_text):
                 domain = "daily"
             guard = evaluate_guardian(db, text, domain)
+            db.execute("BEGIN IMMEDIATE")
             mid = db.execute(
                 """INSERT INTO messages(domain,content,reply,created_at,archived,
-                reply_to,quoted_role,quoted_text,guardian) VALUES (?,?,'',?,0,?,?,?,?)""",
+                reply_to,quoted_role,quoted_text,guardian,steer_status) VALUES (?,?,'',?,0,?,?,?,?,'queued')""",
                 (
                     domain,
                     text,
@@ -570,6 +592,8 @@ def save(text, provider, attachments, reply_to, quoted_role):
             ).lastrowid
             storage.sync_message_fts(db, mid, text, "")
             storage.save_attachments(db, mid, attachments)
+            if decision_reply is not None:
+                decision_result.append(_commit_decision_reply(db, decision_reply, mid))
             return fetch_turn(db, mid), cloud
 
     domain = classify(routing_text)
@@ -619,6 +643,8 @@ def save(text, provider, attachments, reply_to, quoted_role):
             ),
         ).lastrowid
         storage.save_attachments(db, mid, attachments)
+        if decision_reply is not None:
+            decision_result.append(_commit_decision_reply(db, decision_reply, mid))
         topics.link(db, mid)
         parent = db.execute(
             "SELECT domain FROM messages WHERE id=(SELECT topic_parent FROM messages WHERE id=?)",
@@ -649,6 +675,8 @@ def save(text, provider, attachments, reply_to, quoted_role):
 
 
 def model_text(turn):
+    if "_batch_prompt" in turn:
+        return turn["_batch_prompt"]
     if "_continuation_context" in turn:
         return (
             f"{turn['content']}\n\n"
@@ -762,13 +790,14 @@ def verified_claim(claim, writes, outcomes):
     return bool(evidence) and all(c.get("ok") for c in evidence)
 
 
-def guarded_stream(run, prompt):
+def guarded_stream(run, prompt, *, steered_texts=None):
     """Stream live deltas immediately (low TTFT) and run deterministic post-write verification."""
     trace = []
     for attempt in range(2):
         finish = None
         streamed_live = False
-        for event in run(prompt):
+        attempt_prompt = "\n\n".join([prompt, *steered_texts]) if attempt and steered_texts else prompt
+        for event in run(attempt_prompt):
             if "finish" in event:
                 finish = event["finish"]
                 trace.extend(finish["tool_calls"])
@@ -840,17 +869,20 @@ def generate_events(turn, cloud, provider, *, images=()):
     if turn.get("subtask_id") and "_continuation_context" not in turn:
         yield {"delta": turn["reply"]}
         return
-    text = turn["content"]
+    text = model_text(turn)
     if not images and text and not turn["attachments"] and "_continuation_context" not in turn:
         with database() as db:
             images = storage.previous_interrupted_images(db, turn["id"])
-    effective_provider = (
-        _effective_auto_provider() if provider == "auto" else provider
-    )
+    execution = turn.get("_execution")
+
+    def reply_id():
+        return execution.reply_message_id if execution else turn["id"]
+
+    effective_provider = _effective_auto_provider() if provider == "auto" else provider
     can_see_image = effective_provider in ("agy", "codex", "claude", "ollama")
     if images and effective_provider == "codex":
         main_provider, override = selection()
-        selected_model = (
+        selected_model = turn.get("_model") or (
             (override if main_provider == "codex" else "")
             or get_settings().get("codex_model", "")
             or (subtasks.routes().get("codex") or [""])[0]
@@ -866,7 +898,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                 storage.sync_message_fts(db, turn["id"])
             return
         images = ()
-    if not text and not images and turn.get("attachment") and not offline(provider):
+    if not model_text(turn) and not images and turn.get("attachment") and not offline(provider):
         return
     local_model = bool(
         (text or images) and not offline(provider) and effective_provider == "ollama"
@@ -890,7 +922,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         try:
             if local_model:
                 main_provider, override = selection()
-                model = (
+                model = turn.get("_model") or (
                     (override if main_provider == "ollama" else "") or FAST or STRONG
                 )
 
@@ -905,14 +937,16 @@ def generate_events(turn, cloud, provider, *, images=()):
             elif effective_provider in ("agy", "codex", "claude"):
                 main_provider, override = selection()
                 cur_settings = get_settings()
-                model = resolved_model(
+                model = turn.get("_model") or resolved_model(
                     effective_provider, override if main_provider == effective_provider else "", cur_settings
                 )
 
                 def run(prompt):
-                    return agent.run_turn(turn, prompt, effective_provider, model, images=images)
+                    return agent.run_turn(
+                        turn, prompt, effective_provider, model, images=images,
+                    )
             else:
-                model = deepseek.active_model()
+                model = turn.get("_model") or deepseek.active_model()
 
                 def run(prompt):
                     return agent.run_deepseek_turn(turn, prompt)
@@ -926,7 +960,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                 yield {"compacted": auto_comp["compaction"]}
             streamed_live = False
             with telemetry.track(runtime_trace):
-                for ev in guarded_stream(run, prompt):
+                for ev in guarded_stream(run, prompt, steered_texts=execution.steered_texts if execution else None):
                     if "delta" in ev and ev.get("live"):
                         streamed_live = True
                         live_chunks.append(ev["delta"])
@@ -979,13 +1013,13 @@ def generate_events(turn, cloud, provider, *, images=()):
                         """SELECT status FROM approvals
                            WHERE message_id=? AND rowid>?
                            ORDER BY rowid DESC LIMIT 1""",
-                        (turn["id"], approval_checkpoint),
+                        (reply_id(), approval_checkpoint),
                     ).fetchone()
                 if approval and approval["status"] == "expired":
                     answer = "安全审批已过期，相关操作未执行。可点击重试并重新审批。"
                 elif isinstance(exc, (adapters.RuntimeIdleTimeout, TimeoutError, httpx.TimeoutException)):
                     if approval and approval["status"] == "pending":
-                        get_approval_broker().cancel_for_message(turn["id"], "执行超时，审批已取消")
+                        get_approval_broker().cancel_for_message(reply_id(), "执行超时，审批已取消")
                         answer = "等待安全审批期间执行超时，审批已取消。可点击重试。"
                     elif isinstance(exc, adapters.RuntimeIdleTimeout):
                         answer = "模型长时间无响应，已因静默超时结束本轮。可点击重试。"
@@ -1003,7 +1037,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         finally:
             try:
                 with database() as db:
-                    runtime_trace.save(db, effective_provider, model, outcome, turn_id=turn["id"])
+                    runtime_trace.save(db, effective_provider, model, outcome, turn_id=reply_id())
             except sqlite3.Error:
                 logger.warning("Could not persist chat trace")
         from backend.runtime.adapters.process import get_current_cancel_token
@@ -1050,11 +1084,11 @@ def generate_events(turn, cloud, provider, *, images=()):
             and reply_sanitizer.should_archive_main_reply(answer)
         ):
             try:
-                report_path = reply_sanitizer.save_main_report(turn["id"], answer)
+                report_path = reply_sanitizer.save_main_report(reply_id(), answer)
                 report_chars = len(answer)
                 answer = reply_sanitizer.summarize_main_reply(answer)
             except OSError:
-                logger.warning("Could not archive main-chat long reply for message %s", turn["id"])
+                logger.warning("Could not archive main-chat long reply for message %s", reply_id())
                 report_path = None
                 report_chars = None
         if answer and not streamed_live:
@@ -1076,14 +1110,14 @@ def generate_events(turn, cloud, provider, *, images=()):
                     else None,
                     report_path,
                     report_chars,
-                    turn["id"],
+                    reply_id(),
                 ),
             )
-            storage.sync_message_fts(db, turn["id"])
+            storage.sync_message_fts(db, reply_id())
             if decision_card and decision_card.get("status") == "pending" and decision_card.get("questions"):
                 title = decision_card["title"]
                 db.notify_domain("decision.required", {
-                    "message_id": turn["id"],
+                    "message_id": reply_id(),
                     "title": subtasks.safe_detail(title) if title != "请确认" else "主会话",
                     "summary": subtasks.safe_detail(decision_card["questions"][0]["prompt"]),
                 })
@@ -1113,8 +1147,7 @@ def continuation_reply(turn):
 
 def start_continuation_chat(app, lock, plan_id, turn):
     return start_chat(
-        app, lock, turn, lambda streaming: continuation_reply(turn),
-        lambda: None, lambda _: None,
+        app, lock, turn, lambda: continuation_reply(turn),
         complete=lambda error, *, stopped: continuations.finish_delivery(
             plan_id, turn["id"], error, stopped=stopped
         ),
@@ -1125,12 +1158,14 @@ async def continuation_worker(app):
     while True:
         try:
             # MCP tools can schedule from another process sharing this SQLite database.
-            if await asyncio.to_thread(continuations.has_ready):
+            if not has_queued_user_messages() and await asyncio.to_thread(continuations.has_ready):
                 lock = chat_lock(app)
                 await lock.acquire()
                 worker = None
                 try:
-                    ready = await asyncio.to_thread(continuations.next_turn)
+                    scheduler = get_chat_scheduler(app)
+                    with scheduler.admission:
+                        ready = None if has_queued_user_messages() else continuations.next_turn()
                     if ready:
                         plan_id, turn = ready
                         worker = start_continuation_chat(app, lock, plan_id, turn)
@@ -1144,7 +1179,7 @@ async def continuation_worker(app):
         await asyncio.sleep(0.5)
 
 
-@app.post("/api/chat/send", dependencies=[Depends(ordered_chat)])
+@app.post("/api/chat/send")
 def send(body: Chat, request: Request):
     return respond(
         request,
@@ -1159,14 +1194,14 @@ def send(body: Chat, request: Request):
 @app.post("/api/chat/{message_id}/cancel")
 async def cancel_chat(message_id: int, request: Request):
     execution = getattr(request.app.state, "chat_execution", None)
-    if execution is None or execution.message_id != message_id:
+    if execution is None or message_id not in (execution.root_message_id, execution.reply_message_id):
         raise HTTPException(404, "当前回复已结束")
     await asyncio.to_thread(execution.cancel_token.cancel)
     return {"ok": True}
 
 
-@app.post("/api/chat", dependencies=[Depends(ordered_chat)])
-@app.post("/api/chat/upload", dependencies=[Depends(ordered_chat)])
+@app.post("/api/chat")
+@app.post("/api/chat/upload")
 def upload(
     request: Request,
     file: Annotated[list[UploadFile] | None, File()] = None,
@@ -1271,34 +1306,32 @@ def _validate_decision_reply(decision_reply: DecisionReply) -> dict:
 
 
 def _commit_decision_reply(
-    decision_reply: DecisionReply, reply_message_id: int
+    db, decision_reply: DecisionReply, reply_message_id: int
 ) -> tuple[dict, str]:
     now = datetime.now().astimezone().isoformat(timespec="seconds")
-    with database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        row = db.execute(
-            "SELECT decision FROM messages WHERE id=?", (decision_reply.message_id,)
-        ).fetchone()
-        if not row or not row["decision"]:
-            raise HTTPException(404, "确认卡不存在")
-        current = json.loads(row["decision"])
-        try:
-            updated = decisions.validate_and_resolve(
-                current,
-                decision_reply.model_dump(),
-                reply_message_id=reply_message_id,
-                resolved_at=now,
-            )
-        except decisions.DecisionConflictError as exc:
-            raise HTTPException(409, str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        db.execute(
-            "UPDATE messages SET decision=? WHERE id=?",
-            (json.dumps(updated, ensure_ascii=False), decision_reply.message_id),
+    row = db.execute(
+        "SELECT decision FROM messages WHERE id=?", (decision_reply.message_id,)
+    ).fetchone()
+    if not row or not row["decision"]:
+        raise HTTPException(404, "确认卡不存在")
+    current = json.loads(row["decision"])
+    try:
+        updated = decisions.validate_and_resolve(
+            current,
+            decision_reply.model_dump(),
+            reply_message_id=reply_message_id,
+            resolved_at=now,
         )
-        db.notify("message", decision_reply.message_id)
-        return fetch_turn(db, decision_reply.message_id), row["decision"]
+    except decisions.DecisionConflictError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    db.execute(
+        "UPDATE messages SET decision=? WHERE id=?",
+        (json.dumps(updated, ensure_ascii=False), decision_reply.message_id),
+    )
+    db.notify("message", decision_reply.message_id)
+    return fetch_turn(db, decision_reply.message_id), row["decision"]
 
 
 def respond(
@@ -1402,64 +1435,143 @@ def respond(
         turn["subtask"] = task
         cloud = False
     else:
-        turn, cloud = save(text, provider, attachments, reply_to, quoted_role)
+        scheduler = get_chat_scheduler(request.app)
+        legacy = (
+            from_thread.run_sync(LegacyChatStream)
+            if "text/event-stream" in request.headers.get("accept", "") else None
+        )
+        with scheduler.admission:
+            busy = (
+                getattr(request.app.state, "chat_execution", None) is not None
+                or has_queued_user_messages()
+                or (getattr(request.app.state, "chat_lock", None) is not None
+                    and request.app.state.chat_lock.locked())
+            )
+            resolution = []
+            turn, cloud = save(
+                text, provider, attachments, reply_to, quoted_role,
+                decision_reply=decision_reply, decision_result=resolution,
+            )
+            resolved = resolution[0] if resolution else None
+            if turn.get("steer_status") == "queued":
+                meta = chat_meta(provider, cloud=cloud, decision=resolved)
+                meta.legacy = legacy if not busy else None
+                scheduler.queued_meta[turn["id"]] = meta
+                events.publish("chat_user_message", turn["id"], {"turn": turn})
+                if resolved:
+                    events.publish("chat_meta", turn["id"], {"decision_resolved": resolved[0]})
+            else:
+                meta = None
+        if meta is not None:
+            return from_thread.run_sync(accept_chat, scheduler, turn, legacy, busy)
+        if resolved:
+            turn["resolved_decision_turn"] = resolved[0]
 
-    resolved_turn, original_decision = (
-        _commit_decision_reply(decision_reply, turn["id"])
-        if decision_reply is not None
-        else (None, None)
-    )
+    events.publish("chat_user_message", turn["id"], {"turn": turn})
+    events.publish("chat_done", turn["id"], {"turn": turn})
+    if "text/event-stream" in request.headers.get("accept", ""):
+        return from_thread.run_sync(immediate_chat, turn)
+    # Keep the legacy top-level fields for immediate replies.
+    return {**turn, "turn": turn, "status": "started"}
 
-    if resolved_turn:
-        choice = decisions.preference_choice(resolved_turn)
+
+def chat_meta(provider="auto", *, cloud=None, decision=None):
+    effective = _effective_auto_provider() if provider == "auto" else provider
+    chosen, override = selection()
+    override = override if chosen == effective else ""
+    if effective == "deepseek":
+        model = deepseek.active_model()
+    elif effective == "ollama":
+        model = override or FAST or STRONG or ""
+    else:
+        model = resolved_model(effective, override, get_settings())
+    if cloud is None:
+        cloud = effective == "deepseek" and bool(config.DEEPSEEK_API_KEY)
+    return QueuedMeta(effective, model, cloud, decision)
+
+
+def recovered_chat_meta(db, mid):
+    source = db.execute(
+        """SELECT id FROM messages
+           WHERE CASE WHEN json_valid(decision)
+                 THEN json_extract(decision, '$.resolution.reply_message_id') = ? END
+           ORDER BY id DESC LIMIT 1""",
+        (mid,),
+    ).fetchone()
+    decision = None
+    if source is not None:
+        turn = fetch_turn(db, source["id"])
+        pending = {**turn["decision"], "status": "pending", "resolution": None}
+        decision = turn, json.dumps(pending, ensure_ascii=False)
+    return chat_meta(decision=decision)
+
+
+def get_chat_scheduler(app):
+    scheduler = getattr(app.state, "chat_scheduler", None)
+    if scheduler is None:
+        scheduler = app.state.chat_scheduler = ChatScheduler(app, queued_chat_reply, recovered_chat_meta, model_text)
+    return scheduler
+
+
+def immediate_chat(turn):
+    stream = LegacyChatStream()
+    stream.start(turn)
+    if turn.get("reply"):
+        stream.queue.put_nowait({"delta": turn["reply"]})
+    if resolved := turn.get("resolved_decision_turn"):
+        stream.queue.put_nowait({"decision_resolved": resolved})
+    stream.finish(turn)
+    return stream.response()
+
+
+def accept_chat(scheduler, turn, legacy, busy):
+    scheduler.kick()
+    if legacy is not None:
+        if busy:
+            legacy.start(turn)
+            legacy.queue.put_nowait({"queued": True, "turn": turn})
+        return legacy.response()
+    return {"turn": turn, "status": "queued" if busy else "started"}
+
+
+def queued_chat_reply(turn, execution, inputs):
+    meta = execution.meta
+    turn["_execution"] = execution
+    turn["_model"] = meta.model
+    turn["_batch_prompt"] = "\n\n".join(message.text for message in inputs if message.text)
+    turn["_batch_request"] = "\n\n".join(message.content for message in inputs if message.content)
+    images = [image for message in inputs for image in message.images]
+    resolved, original = meta.decision or (None, None)
+    if resolved:
+        choice = decisions.preference_choice(resolved)
         if choice:
             turn["_preference_choice"] = choice
+            del turn["_batch_prompt"]
+    try:
+        if meta.provider == "local":
+            notice = "当前没有可执行此消息的主聊模型。"
+            with database() as db:
+                db.execute("UPDATE messages SET reply=? WHERE id=?", (notice, turn["id"]))
+                storage.sync_message_fts(db, turn["id"])
+            yield {"delta": notice}
+        elif images:
+            yield from generate_events(turn, meta.cloud, meta.provider, images=images)
+        else:
+            yield from generate_events(turn, meta.cloud, meta.provider)
+        if resolved and turn.get("_decision_applied"):
+            yield {"decision_resolved": resolved}
+    finally:
+        if resolved and not turn.get("_decision_applied"):
+            with database() as db:
+                changed = db.execute(
+                    "UPDATE messages SET decision=? WHERE id=? AND decision=?",
+                    (original, resolved["id"], json.dumps(resolved["decision"], ensure_ascii=False)),
+                )
+                if changed.rowcount:
+                    db.notify("message", resolved["id"])
 
-    def reply_events(streaming=False):
-        nonlocal resolved_turn
-        try:
-            if streaming:
-                initial = {**turn, "reply": ""}
-                initial.pop("_preference_choice", None)
-                yield initial
-            images = [(mime, data) for _, mime, data in attachments if mime.startswith("image/")]
-            if images:
-                yield from generate_events(turn, cloud, provider, images=images)
-            else:
-                yield from generate_events(turn, cloud, provider)
-        finally:
-            if resolved_turn is not None and not turn.get("_decision_applied"):
-                with database() as db:
-                    db.execute(
-                        "UPDATE messages SET decision=? WHERE id=? AND decision=?",
-                        (
-                            original_decision,
-                            resolved_turn["id"],
-                            json.dumps(resolved_turn["decision"], ensure_ascii=False),
-                        ),
-                    )
-                    db.notify("message", resolved_turn["id"])
-                resolved_turn = None
 
-    if "text/event-stream" in request.headers.get("accept", ""):
-        return from_thread.run_sync(stream_reply, request, turn, reply_events, lambda: resolved_turn)
-
-    reply_chunks = []
-    for ev in reply_events():
-        if "delta" in ev:
-            reply_chunks.append(ev["delta"])
-    with database() as db:
-        final_turn = fetch_turn(db, turn["id"])
-    if turn.get("_organize"):
-        organizer.submit(final_turn)
-    if dispatch:
-        final_turn["subtask"] = task
-    if resolved_turn is not None:
-        final_turn["resolved_decision_turn"] = resolved_turn
-    if not final_turn["reply"] and reply_chunks:
-        final_turn["reply"] = "".join(reply_chunks)
-    return final_turn
-
+get_chat_scheduler(app)
 
 dist = config.PROJECT_ROOT / "frontend/dist"
 if dist.is_dir():

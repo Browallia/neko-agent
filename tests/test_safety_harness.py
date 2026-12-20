@@ -586,19 +586,12 @@ def test_stream_reply_emits_keepalive_heartbeat(safety_env, monkeypatch):
         yield {"delta": "完成"}
 
     async def collect():
-        from starlette.requests import Request
-
-        async def receive():
-            return {"type": "http.request"}
-
-        request = Request({"type": "http", "app": web.app}, receive)
-        order = chat_api.ordered_chat(request)
-        await anext(order)
-        try:
-            resp = chat_api.stream_reply(request, turn, slow_events, lambda: None)
-            return "".join([chunk async for chunk in resp.body_iterator])
-        finally:
-            await order.aclose()
+        lock = chat_api.chat_lock(web.app)
+        await lock.acquire()
+        stream = chat_api.LegacyChatStream()
+        stream.start(turn)
+        chat_api.start_chat(web.app, lock, turn, slow_events, legacy=stream)
+        return "".join([chunk async for chunk in stream.response().body_iterator])
 
     body = asyncio.run(collect())
     assert ": keepalive\n\n" in body

@@ -275,6 +275,11 @@ async def read_jsonl(
             return packet
 
 
+def _observe_rpc_read(task: asyncio.Task):
+    if not task.cancelled():
+        task.exception()
+
+
 class JsonRpcChannel:
     """Minimal newline-delimited JSON-RPC client over local stdio."""
 
@@ -296,6 +301,37 @@ class JsonRpcChannel:
         self.is_idle_paused = is_idle_paused
         self._seq = 0
         self._notifications: list[dict[str, Any]] = []
+        self._pending_read: asyncio.Task | None = None
+
+    def has_ready_notification(self) -> bool:
+        return bool(self._notifications or (self._pending_read and self._pending_read.done()))
+
+    async def _read(self, cancel_event: asyncio.Event | None) -> dict[str, Any]:
+        # A steer wake can cancel the notification waiter while stdout is delivering
+        # a packet. The next RPC or notification waiter must consume that same read.
+        while True:
+            if self._pending_read is None:
+                self._pending_read = asyncio.create_task(read_jsonl(
+                    self.proc, cancel_event, self.idle_timeout, self.on_idle,
+                    is_idle_paused=self.is_idle_paused,
+                ))
+                self._pending_read.add_done_callback(_observe_rpc_read)
+            task = self._pending_read
+            try:
+                packet = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.cancelled():
+                    raise
+                self._pending_read = None
+                if cancel_event is not None or asyncio.current_task().cancelling():
+                    raise
+                # turn/interrupt may take over a read whose previous token was cancelled.
+                continue
+            except Exception:
+                self._pending_read = None
+                raise
+            self._pending_read = None
+            return packet
 
     async def request(
         self,
@@ -311,7 +347,7 @@ class JsonRpcChannel:
             {**self.version, "id": seq, "method": method, "params": params or {}},
         )
         while True:
-            packet = await read_jsonl(self.proc, cancel_event, self.idle_timeout, self.on_idle, is_idle_paused=self.is_idle_paused)
+            packet = await self._read(cancel_event)
             if "method" in packet and "id" in packet:
                 await self.reject(packet)
             elif packet.get("id") == seq:
@@ -341,7 +377,7 @@ class JsonRpcChannel:
     ) -> dict[str, Any]:
         if self._notifications:
             return self._notifications.pop(0)
-        return await read_jsonl(self.proc, cancel_event, self.idle_timeout, self.on_idle, is_idle_paused=self.is_idle_paused)
+        return await self._read(cancel_event)
 
     async def reject(self, packet: dict[str, Any]) -> None:
         await send_jsonl(

@@ -149,6 +149,7 @@ async def stream_with_web(
                     "live_delta",
                     "tool_calls",
                     "turn_boundary",
+                    "steered",
                 ) or (
                     event.kind == "step"
                     and event.value.get("kind") not in ("thinking", "plan", "web")

@@ -8,6 +8,7 @@ import os
 import shlex
 import time
 import uuid
+from base64 import b64encode
 from collections.abc import AsyncIterator
 from contextlib import nullcontext, suppress
 from pathlib import Path
@@ -113,11 +114,13 @@ async def _next_notification_or_steer(
     rpc: JsonRpcChannel,
     cancel_event: asyncio.Event | None,
     steer_event: asyncio.Event | None,
+    *,
+    prioritize_notification: bool = False,
 ) -> tuple[dict[str, Any] | None, bool]:
     """Wait for the next JSON-RPC notification, waking early if steer_event fires."""
     if steer_event is None:
         return await rpc.next_notification(cancel_event), False
-    if steer_event.is_set():
+    if steer_event.is_set() and not prioritize_notification:
         return None, True
     notif_task = asyncio.create_task(rpc.next_notification(cancel_event))
     steer_task = asyncio.create_task(steer_event.wait())
@@ -125,6 +128,11 @@ async def _next_notification_or_steer(
         done, pending = await asyncio.wait(
             {notif_task, steer_task}, return_when=asyncio.FIRST_COMPLETED
         )
+        if (
+            prioritize_notification and notif_task in pending
+            and isinstance(rpc, JsonRpcChannel) and rpc.has_ready_notification()
+        ):
+            return await notif_task, False
         for task in pending:
             task.cancel()
         if pending:
@@ -333,6 +341,7 @@ class CodexAppServerAdapter:
         base_env = self._env()
         workdir = await asyncio.to_thread(os.path.abspath, turn.workdir or "/")
         control = turn.control
+        midloop = turn.midloop_steer if not control and not use_bridge else None
 
         async with (
             codex_deepseek.bridge(model, argv, base_env, allow_tools=allow_native_tools)
@@ -436,14 +445,62 @@ class CodexAppServerAdapter:
                     usage: dict[str, int] = {}
                     first_step_usage: dict[str, int] | None = None
                     steer_sent = False
+                    final_output = False
+                    steer_wake = midloop.wake_event() if midloop and turn_id else None
 
                     try:
                         while True:
                             packet, steered_now = await _next_notification_or_steer(
                                 rpc,
                                 cancel_event,
-                                control.steer_event if (control and not steer_sent) else None,
+                                (
+                                    control.steer_event if control and not steer_sent
+                                    else steer_wake if not final_output else None
+                                ),
+                                prioritize_notification=midloop is not None,
                             )
+                            if steered_now and midloop is not None:
+                                steer_wake.clear()
+                                pending = midloop.peek_pending()
+                                if not pending:
+                                    continue
+                                inputs = [{
+                                    "type": "text",
+                                    "text": "\n\n".join(message.text for message in pending if message.text),
+                                    "text_elements": [],
+                                }]
+                                inputs.extend(
+                                    {"type": "image", "url": f"data:{mime};base64,{b64encode(data).decode('ascii')}"}
+                                    for message in pending for mime, data in message.images
+                                )
+                                ids = [message.id for message in pending]
+                                try:
+                                    async with asyncio.timeout(2.0):
+                                        result = await rpc.request(
+                                            "turn/steer",
+                                            {
+                                                "threadId": thread_id,
+                                                "expectedTurnId": turn_id,
+                                                "input": inputs,
+                                            },
+                                            cancel_event=cancel_event,
+                                        )
+                                except (RuntimeFailure, OSError, TimeoutError):
+                                    steer_wake = None
+                                    continue
+                                if result.get("turnId") != turn_id:
+                                    steer_wake = None
+                                    continue
+                                midloop.commit_claimed(ids)
+                                turn_segments.clear()
+                                turn_by_id.clear()
+                                turn_action_boundary = 0
+                                turn_current_seg = None
+                                turn_chunks.clear()
+                                # Recheck for messages accepted during the RPC.
+                                steer_wake.set()
+                                yield RuntimeEvent("steered", ids)
+                                continue
                             if steered_now:
                                 steer_sent = True
                                 if turn_id:
@@ -479,6 +536,7 @@ class CodexAppServerAdapter:
                                     or (item_phases.get(item_id) if isinstance(item_id, str) else None)
                                 )
                                 if isinstance(delta, str) and delta:
+                                    final_output |= phase == "final_answer"
                                     if isinstance(item_id, str):
                                         streamed_items.add(item_id)
                                         if phase:
@@ -524,6 +582,7 @@ class CodexAppServerAdapter:
                                 if itype in ("agentMessage", "agent_message"):
                                     aid = item.get("id")
                                     aphase = _message_phase(item)
+                                    final_output |= aphase == "final_answer"
                                     if isinstance(aid, str) and isinstance(aphase, str) and aphase:
                                         item_phases[aid] = aphase
                                 kind = ("web" if item.get("server") == MCP_NAME else _codex_step_kind(itype))
@@ -549,6 +608,7 @@ class CodexAppServerAdapter:
                                         else None
                                     )
                                     aphase = _message_phase(item) or prev_phase
+                                    final_output |= aphase == "final_answer"
                                     if isinstance(item_id, str) and isinstance(aphase, str) and aphase:
                                         item_phases[item_id] = aphase
                                     if (

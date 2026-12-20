@@ -187,7 +187,8 @@ def context_state(db=None) -> dict:
         active_rows = conn.execute(
             """SELECT id, content, reply, tool_calls FROM messages
                WHERE filed=0 AND morning_briefing IS NULL
-                 AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'
+                 AND coalesce(steer_status,'done') NOT IN ('queued','running')
+                     AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'
                ORDER BY id ASC"""
         ).fetchall()
         uncompacted = [r for r in active_rows if r["id"] > upto]
@@ -391,6 +392,12 @@ def compact_session(
                 """SELECT id, domain, content, reply, archived, topic, created_at
                    FROM messages
                    WHERE filed=0 AND morning_briefing IS NULL AND id < ?
+                     AND coalesce(steer_status,'done') NOT IN ('queued','running')
+                     AND NOT EXISTS (
+                       SELECT 1 FROM messages pending
+                       WHERE pending.steer_status IN ('queued','running')
+                         AND pending.id <= max(messages.id, coalesce(messages.merged_into_id, messages.id))
+                     )
                      AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'
                    ORDER BY id ASC""",
                 (before_id,),
@@ -400,6 +407,12 @@ def compact_session(
                 """SELECT id, domain, content, reply, archived, topic, created_at
                    FROM messages
                    WHERE filed=0 AND morning_briefing IS NULL
+                     AND coalesce(steer_status,'done') NOT IN ('queued','running')
+                     AND NOT EXISTS (
+                       SELECT 1 FROM messages pending
+                       WHERE pending.steer_status IN ('queued','running')
+                         AND pending.id <= max(messages.id, coalesce(messages.merged_into_id, messages.id))
+                     )
                      AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'
                    ORDER BY id ASC"""
             ).fetchall()
@@ -515,6 +528,7 @@ def maybe_auto_compact(before_id: int | None = None, *, provider="", model="", i
             rows = db.execute(
                 """SELECT id, content, reply, tool_calls FROM messages
                    WHERE filed=0 AND morning_briefing IS NULL AND id > ? AND id < ?
+                     AND coalesce(steer_status,'done') NOT IN ('queued','running')
                      AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'""",
                 (upto, before_id),
             ).fetchall()
@@ -522,6 +536,7 @@ def maybe_auto_compact(before_id: int | None = None, *, provider="", model="", i
             rows = db.execute(
                 """SELECT id, content, reply, tool_calls FROM messages
                    WHERE filed=0 AND morning_briefing IS NULL AND id > ?
+                     AND coalesce(steer_status,'done') NOT IN ('queued','running')
                      AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'""",
                 (upto,),
             ).fetchall()
