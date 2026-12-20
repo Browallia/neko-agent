@@ -12,10 +12,11 @@ from pathlib import Path
 
 import httpx
 import pytest
+import uvicorn
 
 from backend import app as web
 from backend.core import events
-from backend.ops import server_ctl
+from backend.ops import server_ctl, server_runner
 from backend.ops import server_runtime as runtime
 
 REPO = Path(__file__).resolve().parents[1]
@@ -105,7 +106,7 @@ def test_shutdown_wakes_a_full_sse_queue_and_late_subscriber(monkeypatch):
     async def check():
         stream = (await stream_events()).body_iterator
         assert '"sync"' in await anext(stream)
-        for _ in range(64):
+        for _ in range(256):
             events.publish("message")
         await asyncio.sleep(0)
         events.begin_shutdown()
@@ -118,6 +119,68 @@ def test_shutdown_wakes_a_full_sse_queue_and_late_subscriber(monkeypatch):
             await anext(late)
 
     asyncio.run(check())
+
+
+def test_restarting_replaces_a_full_queue_with_one_event():
+    queue = asyncio.Queue(maxsize=1)
+    queue.put_nowait({"type": "message"})
+    events._deliver(queue, events.RESTARTING)
+    assert queue.get_nowait() is events.RESTARTING
+    assert queue.empty()
+
+
+@pytest.mark.parametrize("shutdown_before_subscribe", [False, True])
+def test_sse_shutdown_survives_state_reset(monkeypatch, shutdown_before_subscribe):
+    from backend.api.events import stream_events
+
+    monkeypatch.setattr(events, "shutdown_event", type(events.shutdown_event)())
+
+    def finish_lifespan():
+        events.begin_shutdown()
+        events.reset_shutdown()
+
+    async def check():
+        stream = (await stream_events()).body_iterator
+        if shutdown_before_subscribe:
+            events.begin_shutdown()
+            subscribe = events.subscribe
+
+            def subscribe_during_shutdown():
+                subscriber = subscribe()
+                events.reset_shutdown()
+                return subscriber
+
+            monkeypatch.setattr(events, "subscribe", subscribe_during_shutdown)
+        else:
+            assert '"sync"' in await anext(stream)
+            pending = asyncio.create_task(anext(stream))
+            await asyncio.sleep(0)
+            assert not pending.done()
+            await asyncio.to_thread(finish_lifespan)
+            assert '"server_restarting"' in await asyncio.wait_for(pending, 0.5)
+
+        frames = []
+        async with asyncio.timeout(0.5):
+            async for frame in stream:
+                frames.append(json.loads(frame.removeprefix("data: ")))
+        if shutdown_before_subscribe:
+            assert frames == [events.RESTARTING]
+        else:
+            assert frames == []
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("closed_loop", [False, True])
+def test_early_signal_notifies_shutdown_without_a_running_loop(monkeypatch, closed_loop):
+    monkeypatch.setattr(events, "shutdown_event", type(events.shutdown_event)())
+    server = server_runner.Server(uvicorn.Config(web.app), None, None, None)
+    if closed_loop:
+        server.loop = asyncio.new_event_loop()
+        server.loop.close()
+    server.handle_exit(signal.SIGTERM, None)
+    assert server.should_exit
+    assert events.is_shutting_down()
 
 
 class Backend:
@@ -222,6 +285,94 @@ def test_sigterm_releases_real_sse_connection(backend):
         assert time.monotonic() - start < 2
     assert not (backend.runtime / "server.json").exists()
     assert "timeout graceful shutdown exceeded" not in (backend.cwd / "initial.log").read_text()
+
+
+def test_missing_registration_pid_prevents_restart_and_is_cleaned_on_shutdown(backend):
+    old = backend.start()
+    record_path = backend.runtime / "server.json"
+    record = runtime.read_json(record_path)
+    del record["pid"]
+    runtime.write_json(record_path, record)
+
+    result = backend.ctl("restart", "--force")
+    assert result.returncode == 1
+    assert "missing a valid process identity" in result.stderr
+    assert backend.status() == {}
+    assert backend.health()["pid"] == old["pid"]
+
+    backend.old.terminate()
+    assert backend.old.wait(timeout=3) == 0
+    assert not record_path.exists()
+
+
+def test_idle_control_connection_does_not_block_other_clients(backend):
+    backend.start()
+    record = runtime.read_json(backend.runtime / "server.json")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as idle:
+        idle.connect(record["control_socket"])
+        with pytest.raises(server_ctl.RestartError, match="unknown control action"):
+            server_ctl.request(record, {"action": "unknown"})
+        idle.sendall(json.dumps({
+            "action": "unknown", "started_at": record["started_at"],
+        }).encode() + b"\n")
+        assert json.loads(idle.recv(4096)) == {"error": "unknown control action"}
+
+
+def test_busy_restart_records_deferral_and_returns_failure(backend):
+    old = backend.start([sys.executable, "-c", """
+from backend.ops.server_runner import main
+from backend.runtime import subtasks
+
+subtasks.active_count = lambda: 1
+main()
+"""])
+    assert old["active_subtasks"] == 1
+    result = backend.ctl("restart", "--wait-idle", "0")
+    assert result.returncode == 1
+    state = backend.status()
+    assert json.loads(result.stdout.splitlines()[-1]) == state
+    assert state["status"] == "deferred_busy"
+    assert state["old_pid"] == old["pid"]
+    assert state["new_pid"] is None
+    assert backend.ctl("status").returncode == 1
+    assert backend.health()["started_at"] == old["started_at"]
+
+
+def test_force_kill_replaces_a_server_that_ignores_sigterm(backend):
+    pidfd = server_ctl.open_pidfd(os.getpid())
+    if pidfd is not None:
+        os.close(pidfd)
+    if pidfd is None or not hasattr(signal, "pidfd_send_signal"):
+        pytest.skip("requires Linux pidfd support")
+    old = backend.start([sys.executable, "-c", """
+import signal
+from backend.ops.server_runner import Server, main
+
+handle_exit = Server.handle_exit
+
+def ignore_sigterm(self, sig, frame):
+    if sig != signal.SIGTERM:
+        handle_exit(self, sig, frame)
+
+Server.handle_exit = ignore_sigterm
+main()
+"""])
+    result = backend.ctl("restart", "--force", "--force-kill", "--timeout", "3")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert backend.old.wait(timeout=2) == -signal.SIGKILL
+    assert backend.status()["status"] == "verified"
+    assert backend.health()["pid"] != old["pid"]
+
+
+def test_force_kill_without_pidfd_never_requests_stop(tmp_path, monkeypatch):
+    record = {"pid": 99, "started_at": "original"}
+    monkeypatch.delenv("NEKO_ROLLBACK_CMD", raising=False)
+    monkeypatch.setattr(server_ctl, "open_pidfd", lambda _: None)
+    monkeypatch.setattr(server_ctl, "probe", lambda *_: record)
+    monkeypatch.setattr(server_ctl, "request", lambda *_: pytest.fail("unexpected stop request"))
+    options = {"delay": 0, "timeout": 1, "force": True, "force_kill": True}
+    with pytest.raises(server_ctl.RestartError, match="requires Linux pidfd support"):
+        server_ctl.run_restart(None, tmp_path, record, {}, options, ("standalone", []))
 
 
 def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
@@ -340,10 +491,93 @@ def test_idle_and_instance_checks(monkeypatch):
 def test_recognized_supervisor_requires_an_explicit_restart_policy(tmp_path, monkeypatch):
     monkeypatch.setenv("INVOCATION_ID", "example")
     monkeypatch.delenv("NEKO_RESTART_CMD", raising=False)
+    monkeypatch.delenv("NEKO_ROLLBACK_CMD", raising=False)
     monkeypatch.delenv("NEKO_RESTART_MODE", raising=False)
     assert runtime.launch_policy(tmp_path) == ("requires_policy", [])
     monkeypatch.setenv("NEKO_RESTART_MODE", "supervised")
     assert runtime.launch_policy(tmp_path) == ("supervised", [])
+
+
+@pytest.mark.parametrize("key", ["NEKO_RESTART_CMD", "NEKO_ROLLBACK_CMD"])
+@pytest.mark.parametrize("raw", ["", " \t ", '""', "'unclosed"])
+def test_invalid_environment_command_is_rejected(tmp_path, monkeypatch, key, raw):
+    monkeypatch.delenv("NEKO_RESTART_CMD", raising=False)
+    monkeypatch.delenv("NEKO_ROLLBACK_CMD", raising=False)
+    monkeypatch.setenv(key, raw)
+    with pytest.raises(ValueError, match=key):
+        runtime.launch_policy(tmp_path)
+
+
+@pytest.mark.parametrize(("content", "error"), [
+    ('server = ["not a table"]', "server must be a table"),
+    ('[server]\nrestart_cmd = ["not a string"]', r"server\.restart_cmd must be a command string"),
+    ('[server]\nrestart_cmd = "   "', r"server\.restart_cmd requires a nonempty executable"),
+])
+def test_invalid_server_config_is_rejected(tmp_path, content, error):
+    config = tmp_path / "config.toml"
+    config.write_text(content)
+    config.chmod(0o600)
+    with pytest.raises(ValueError, match=error):
+        runtime.launch_policy(tmp_path)
+
+
+@pytest.mark.parametrize(("old_pid", "new_pid"), [(1, 1), (42, 43)])
+def test_replacement_waits_for_new_registration_and_matching_health(
+    tmp_path, monkeypatch, old_pid, new_pid,
+):
+    old = {"pid": old_pid, "started_at": "old"}
+    new = {"pid": new_pid, "started_at": "new"}
+    records = [{"started_at": "new"}, old, {**old, "pid": new_pid}]
+    if old_pid != 1:
+        records.append({**new, "pid": old_pid})
+    registrations = iter([*records, new, new])
+    health = iter([old, new])
+    monkeypatch.setattr(runtime, "read_json", lambda _: next(registrations))
+    monkeypatch.setattr(server_ctl, "probe", lambda *_: next(health))
+    monkeypatch.setattr(server_ctl, "POLL", 0)
+    assert server_ctl.replacement(None, tmp_path, old, 1) == new_pid
+
+
+def test_missing_replacement_pid_times_out_and_cleans_up_child_group(tmp_path, monkeypatch):
+    log = tmp_path / "server.log"
+    old = {
+        "pid": 42, "started_at": "old", "argv": ["runner"],
+        "cwd": str(tmp_path), "log_file": str(log),
+    }
+    runtime.write_json(tmp_path / "server.json", {"started_at": "new"})
+    signals = []
+    waits = []
+
+    class Child:
+        pid = 43
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            if timeout is not None:
+                raise subprocess.TimeoutExpired(old["argv"], timeout)
+
+    monkeypatch.setattr(server_ctl, "POLL", 0.001)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_, **__: Child())
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: signals.append((pid, sig)))
+    state = {}
+    with pytest.raises(server_ctl.RestartError, match="replacement did not pass"):
+        server_ctl.start_replacement(None, tmp_path, old, state, 0.03)
+    assert signals == [(43, signal.SIGTERM), (43, signal.SIGKILL)]
+    assert waits == [0.03, None]
+    assert state["log_tail"] == []
+
+
+def test_port_available_requires_listener_release():
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("0.0.0.0", 0))
+        listener.listen(1)
+        server = {"host": "localhost", "port": listener.getsockname()[1]}
+        assert not server_ctl.port_available(server)
+    assert server_ctl.port_available(server)
 
 
 def test_external_restart_resumes_after_supervisor_stops_helper(tmp_path, monkeypatch):
@@ -353,9 +587,12 @@ def test_external_restart_resumes_after_supervisor_stops_helper(tmp_path, monkey
         "verify_by": time.time() + 30,
     }
     server = {"pid": 1, "started_at": "new"}
-    runtime.write_json(path / "server.json", server)
     runtime.write_json(path / "restart_status.json", state)
     monkeypatch.setattr(server_ctl, "probe", lambda *_: server)
+    runtime.write_json(path / "server.json", {"started_at": "new"})
+    server_ctl.reconcile_status(path)
+    assert runtime.read_json(path / "restart_status.json") == state
+    runtime.write_json(path / "server.json", server)
     server_ctl.reconcile_status(path)
     assert runtime.read_json(path / "restart_status.json")["status"] == "verified"
 

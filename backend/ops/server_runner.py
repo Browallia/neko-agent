@@ -22,6 +22,7 @@ class Server(uvicorn.Server):
         self.control_path = control_path
         self.runtime_path = runtime_path
         self.policy = policy
+        self.loop: asyncio.AbstractEventLoop | None = None
 
     async def serve(self, sockets=None):
         self.loop = asyncio.get_running_loop()
@@ -40,7 +41,14 @@ class Server(uvicorn.Server):
                 signal.signal(sig, handler)
 
     def handle_exit(self, sig, frame):
-        self.loop.call_soon_threadsafe(events.begin_shutdown)
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(events.begin_shutdown)
+            except RuntimeError:
+                events.begin_shutdown()
+        else:
+            events.begin_shutdown()
         super().handle_exit(sig, frame)
 
     async def startup(self, sockets=None):

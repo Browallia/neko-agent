@@ -143,7 +143,9 @@ LAN = trusted_lan(os.getenv("AGENT_LAN", ""))
 
 @asynccontextmanager
 async def lifespan(app):
-    events.shutdown_event.clear()
+    registered = getattr(app.state, "server_launch", None)
+    if registered is None:
+        events.reset_shutdown()
     app.state.started_at = server_runtime.timestamp()
     agy_catalog.warmup()
     init()
@@ -171,7 +173,6 @@ async def lifespan(app):
     ]
     scheduler.kick()
     continuation_task = asyncio.create_task(continuation_worker(app))
-    registered = getattr(app.state, "server_launch", None)
     try:
         with server_runtime.registration(config.ROOT, registered, app.state.started_at):
             yield
@@ -194,7 +195,8 @@ async def lifespan(app):
             await plugin_host.close()
             app.state.chat_scheduler = None
         finally:
-            events.shutdown_event.clear()
+            if registered is None:
+                events.reset_shutdown()
 
 
 def _valid_token(request: Request) -> bool:

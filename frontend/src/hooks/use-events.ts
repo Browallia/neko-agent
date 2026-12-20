@@ -52,6 +52,8 @@ export type AppEvent = {
 };
 export type SubscribeEvents = (fn: (event: AppEvent) => void) => () => void;
 
+const RESTART_TIMEOUT_MS = 30_000;
+
 export function useEvents(enabled: boolean, api: (path: string, options?: RequestInit) => Promise<Response>): SubscribeEvents {
   const listeners = useRef(new Set<(event: AppEvent) => void>());
   const subscribe = useCallback<SubscribeEvents>((fn) => {
@@ -63,6 +65,7 @@ export function useEvents(enabled: boolean, api: (path: string, options?: Reques
     if (!enabled) return;
     const abort = new AbortController();
     let timer: number | undefined;
+    let restartTimer: number | undefined;
     let backoff = 1000;
     let restarting = false;
     function publish(event: AppEvent) {
@@ -74,13 +77,25 @@ export function useEvents(enabled: boolean, api: (path: string, options?: Reques
           headers: { Accept: "text/event-stream" }, signal: abort.signal,
         });
         for await (const event of readEvents(response)) {
+          if (abort.signal.aborted) return;
           if (event.type === "server_restarting") {
-            restarting = true;
-            backoff = 500;
-            publish(event);
+            // Repeated drain responses share the same deadline until a fresh sync.
+            if (restartTimer === undefined) {
+              restarting = true;
+              backoff = 500;
+              restartTimer = window.setTimeout(() => {
+                restarting = false;
+                publish({ type: "offline" });
+              }, RESTART_TIMEOUT_MS);
+              publish(event);
+            }
             break;
           }
-          if (event.type === "sync") restarting = false;
+          if (event.type === "sync") {
+            window.clearTimeout(restartTimer);
+            restartTimer = undefined;
+            restarting = false;
+          }
           if (!restarting) backoff = 1000;
           publish(event);
         }
@@ -97,6 +112,7 @@ export function useEvents(enabled: boolean, api: (path: string, options?: Reques
     return () => {
       abort.abort();
       window.clearTimeout(timer);
+      window.clearTimeout(restartTimer);
     };
   }, [enabled, api]);
 

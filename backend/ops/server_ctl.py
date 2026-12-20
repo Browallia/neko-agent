@@ -7,7 +7,6 @@ import json
 import os
 import re
 import select
-import shlex
 import signal
 import socket
 import subprocess
@@ -67,7 +66,11 @@ async def handle_control(path, policy, reader, writer):
         if not isinstance(payload, dict):
             raise RestartError("invalid control request")
         server = runtime.read_json(path / "server.json")
-        if payload.get("started_at") != server["started_at"]:
+        if (
+            not runtime.has_identity(server)
+            or server["pid"] != os.getpid()
+            or payload.get("started_at") != server["started_at"]
+        ):
             raise RestartError("the server instance changed")
         if payload.get("action") == "restart":
             options = validated_options(payload)
@@ -172,16 +175,32 @@ def process_identity(pid):
 
 
 def port_available(server):
-    for family, kind, proto, _, address in socket.getaddrinfo(
-        server["host"], server["port"], type=socket.SOCK_STREAM,
-    ):
-        with socket.socket(family, kind, proto) as listener:
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    addresses = socket.getaddrinfo(
+        server["host"], server["port"], type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE,
+    )
+    with ExitStack() as stack:
+        listeners = []
+        for family, kind, proto, _, address in dict.fromkeys(addresses):
             try:
+                listener = stack.enter_context(socket.socket(family, kind, proto))
+            except OSError as exc:
+                if exc.errno in {errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT}:
+                    continue
+                return False
+            try:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if family == socket.AF_INET6:
+                    listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                 listener.bind(address)
             except OSError:
                 return False
-    return True
+            listeners.append(listener)
+        for listener in listeners:
+            try:
+                listener.listen(1)
+            except OSError:
+                return False
+        return bool(listeners)
 
 
 def wait_stopped(server, exited, timeout):
@@ -207,6 +226,14 @@ def run_hook(command, server, timeout):
         raise RestartError("could not execute configured command") from exc
 
 
+def is_replacement(server, old_pid, old_started_at):
+    return (
+        runtime.has_identity(server)
+        and server["started_at"] != old_started_at
+        and (server["pid"] != old_pid or old_pid == 1)
+    )
+
+
 def replacement(client, path, old, timeout, child=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -217,7 +244,10 @@ def replacement(client, path, old, timeout, child=None):
         except FileNotFoundError:
             time.sleep(POLL)
             continue
-        if server["pid"] != old["pid"] and (child is None or server["pid"] == child.pid):
+        if (
+            is_replacement(server, old["pid"], old["started_at"])
+            and (child is None or server["pid"] == child.pid)
+        ):
             if runtime.same_instance(probe(client, server), server):
                 return server["pid"]
         time.sleep(POLL)
@@ -235,13 +265,19 @@ def start_replacement(client, path, old, state, timeout):
     try:
         update(path, state, "verifying", new_pid=child.pid)
         return replacement(client, path, old, timeout, child)
-    except (OSError, RestartError):
+    except (OSError, ValueError, KeyError, RestartError):
         if child.poll() is None:
-            child.terminate()
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
             try:
                 child.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                child.kill()
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 child.wait()
         state["log_file"] = old["log_file"]
         state["log_tail"] = startup_diagnostics(old["log_file"], offset)
@@ -275,6 +311,10 @@ def open_pidfd(pid):
 
 def run_restart(client, path, old, state, options, policy):
     timeout = options["timeout"]
+    try:
+        rollback = runtime.rollback_command() if policy[0] == "standalone" else None
+    except ValueError as exc:
+        raise RestartError(str(exc)) from exc
     time.sleep(options["delay"])
     with ExitStack() as stack:
         pidfd = open_pidfd(old["pid"]) if policy[0] == "standalone" else None
@@ -324,12 +364,11 @@ def run_restart(client, path, old, state, options, policy):
     try:
         pid = start_replacement(client, path, old, state, timeout)
     except (OSError, RestartError) as exc:
-        rollback = os.getenv("NEKO_ROLLBACK_CMD")
-        if not rollback:
+        if rollback is None:
             raise
         error = str(exc) if isinstance(exc, RestartError) else "could not start replacement"
         update(path, state, "rolling_back", error=error)
-        run_hook(shlex.split(rollback), old, timeout)
+        run_hook(rollback, old, timeout)
         pid = start_replacement(client, path, old, state, timeout)
         update(path, state, "rolled_back", new_pid=pid)
     else:
@@ -341,7 +380,9 @@ def worker(path, options):
     try:
         old = runtime.read_json(path / "server.json")
         update(path, state, "scheduled", helper_pid=os.getpid())
-        if (old["pid"], old["started_at"]) != (state["old_pid"], state["old_started_at"]):
+        if not runtime.same_instance(old, {
+            "pid": state["old_pid"], "started_at": state["old_started_at"],
+        }):
             raise RestartError("the server instance changed before the restart began")
         # Use the original server's environment and resolved policy. The helper's parent may be gone.
         policy = json.loads(os.environ.pop("_NEKO_RESTART_POLICY"))
@@ -351,7 +392,7 @@ def worker(path, options):
         error = str(exc) if isinstance(exc, RestartError) else f"restart failed ({type(exc).__name__})"
         update(path, state, "failed", error=error)
         return 1
-    return 0
+    return int(state["status"] in {"failed", "deferred_busy", "rolled_back"})
 
 
 def reconcile_status(path):
@@ -370,8 +411,7 @@ def reconcile_status(path):
             update(path, state, "failed", error="external restart verification expired")
             return
         server = runtime.read_json(path / "server.json")
-        old_pid = state["old_pid"]
-        if server["started_at"] == state["old_started_at"] or (server["pid"] == old_pid != 1):
+        if not is_replacement(server, state["old_pid"], state["old_started_at"]):
             return
         with httpx.Client(timeout=1, trust_env=False) as client:
             if runtime.same_instance(probe(client, server), server):
@@ -415,6 +455,8 @@ def main():
         else:
             options = validated_options(vars(args))
             server = runtime.read_json(path / "server.json")
+            if not runtime.has_identity(server):
+                raise RestartError("server registration is missing a valid process identity")
             result = request(server, {"action": "restart", **options})
             if not (args.detach or os.getenv("NEKO_SUBTASK_ID")):
                 print(json.dumps(result), flush=True)

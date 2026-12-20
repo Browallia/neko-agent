@@ -115,15 +115,50 @@ def registration(root, launch, started_at):
     finally:
         try:
             current = read_json(path)
-            if same_instance(current, record):
+            if (
+                isinstance(current, dict)
+                and current.get("started_at") == started_at
+                and ("pid" not in current or current["pid"] == record["pid"])
+            ):
                 path.unlink(missing_ok=True)
         except FileNotFoundError:
             pass
 
 
+def has_identity(record):
+    return (
+        isinstance(record, dict)
+        and type(record.get("pid")) is int
+        and record["pid"] > 0
+        and isinstance(record.get("started_at"), str)
+        and bool(record["started_at"])
+    )
+
+
 def same_instance(actual, expected):
-    return bool(actual and actual.get("pid") == expected["pid"]
-                and actual.get("started_at") == expected["started_at"])
+    return (
+        has_identity(actual)
+        and has_identity(expected)
+        and actual["pid"] == expected["pid"]
+        and actual["started_at"] == expected["started_at"]
+    )
+
+
+def parse_command(raw, name):
+    if not isinstance(raw, str):
+        raise ValueError(f"{name} must be a command string")
+    try:
+        command = shlex.split(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} has invalid quoting") from exc
+    if not command or not command[0].strip():
+        raise ValueError(f"{name} requires a nonempty executable")
+    return command
+
+
+def rollback_command():
+    raw = os.getenv("NEKO_ROLLBACK_CMD")
+    return None if raw is None else parse_command(raw, "NEKO_ROLLBACK_CMD")
 
 
 def launch_policy(root):
@@ -131,9 +166,18 @@ def launch_policy(root):
     with private_config(root / "config.toml", secret=False) as source:
         if source is not None:
             server = tomllib.loads(source.read()).get("server", {})
-    raw = os.getenv("NEKO_RESTART_CMD") or server.get("restart_cmd", "")
-    if raw:
-        return "hook", shlex.split(raw)
+    if not isinstance(server, dict):
+        raise ValueError("config.toml server must be a table")
+    if "restart_cmd" in server:
+        configured = parse_command(server["restart_cmd"], "server.restart_cmd")
+    else:
+        configured = None
+    rollback_command()
+    raw = os.getenv("NEKO_RESTART_CMD")
+    if raw is not None:
+        return "hook", parse_command(raw, "NEKO_RESTART_CMD")
+    if configured is not None:
+        return "hook", configured
     setting = os.getenv("NEKO_RESTART_MODE", "auto")
     if setting == "supervised":
         return "supervised", []

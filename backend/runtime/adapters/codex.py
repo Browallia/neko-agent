@@ -22,7 +22,12 @@ from backend.runtime.adapters.base import (
     RuntimeHealth,
     RuntimeTurn,
 )
-from backend.runtime.adapters.process import JsonRpcChannel, cli_env, managed_process, subtask_env
+from backend.runtime.adapters.process import (
+    JsonRpcChannel,
+    cli_env,
+    managed_process,
+    subtask_env,
+)
 from backend.runtime.app_mcp import APP_MCP_NAME, codex_app_mcp_args
 from backend.runtime.step_summary import summarize_step
 from backend.runtime.web_cli import MCP_NAME, codex_mcp_args

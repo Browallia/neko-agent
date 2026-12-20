@@ -15,20 +15,20 @@ router = APIRouter()
 async def stream_events():
     async def stream():
         subscriber = events.subscribe()
+        queue = subscriber[1]
         try:
-            if not events.is_shutting_down():
+            if queue.empty():
                 yield 'data: {"type":"sync"}\n\n'
-            while not events.is_shutting_down():
+            while True:
                 try:
-                    event = await asyncio.wait_for(subscriber[1].get(), timeout=20)
+                    event = await asyncio.wait_for(queue.get(), timeout=20)
                 except TimeoutError:
                     if not events.is_shutting_down():
                         yield ": heartbeat\n\n"
-                else:
-                    if event is events.RESTARTING or events.is_shutting_down():
-                        break
-                    yield "data: " + json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n\n"
-            yield 'data: {"type":"server_restarting"}\n\n'
+                    continue
+                yield "data: " + json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n\n"
+                if event is events.RESTARTING:
+                    break
         finally:
             events.unsubscribe(subscriber)
 
