@@ -1,0 +1,190 @@
+.cat-thinking {
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.cat-thinking__row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-height: 30px;
+  padding: 1px 5px 1px 2px;
+  text-align: start;
+}
+
+.cat-thinking__toggle {
+  color: inherit;
+  font: inherit;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 180ms ease;
+}
+
+.cat-thinking__toggle:hover,
+.cat-thinking__toggle[aria-expanded="true"] {
+  background: var(--bg-hover);
+}
+
+.cat-thinking__toggle:focus-visible {
+  outline: 1px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.cat-thinking__caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  animation: cat-thinking-reveal 420ms var(--ease-out-soft) both;
+}
+
+.cat-thinking__icon {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  color: var(--accent-primary);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.35;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.cat-thinking__wash {
+  fill: var(--accent-soft);
+}
+
+.cat-thinking__cat-face {
+  fill: var(--bg-surface);
+}
+
+.cat-thinking__box-front {
+  fill: color-mix(in srgb, var(--accent-primary) 16%, var(--bg-surface));
+}
+
+.cat-thinking__chevron {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  opacity: .65;
+  transition: transform 220ms var(--ease-out-soft);
+}
+
+.cat-thinking__toggle[aria-expanded="true"] .cat-thinking__chevron {
+  transform: rotate(180deg);
+}
+
+.cat-thinking__detail {
+  display: block;
+  min-width: 0;
+  margin: 3px 0 1px 12px;
+  padding: 3px 0 3px 9px;
+  border-inline-start: 1px solid var(--border-default);
+  overflow-x: auto;
+  white-space: nowrap;
+  white-space-collapse: preserve-spaces;
+  scrollbar-width: thin;
+  animation: cat-thinking-reveal 240ms var(--ease-out-soft) both;
+}
+
+.cat-thinking__detail code {
+  font: 11px/1.5 ui-monospace, monospace;
+  white-space: inherit;
+}
+
+.cat-thinking__yarn-ball {
+  transform-origin: 13px 14.5px;
+  animation: cat-thinking-yarn 3.7s ease-in-out infinite;
+}
+
+.cat-thinking__paw-print {
+  transform-origin: 16px 22px;
+  animation: cat-thinking-paw 2.8s ease-in-out infinite;
+}
+
+.cat-thinking__fish-body {
+  transform-origin: 16px 16px;
+  animation: cat-thinking-fish 2.9s ease-in-out infinite;
+}
+
+.cat-thinking__ear-tips {
+  transform-origin: 16px 22px;
+  animation: cat-thinking-ears 3.3s ease-in-out infinite;
+}
+
+.cat-thinking__ear-signal {
+  transform-origin: 16px 15px;
+  animation: cat-thinking-signal 3.3s ease-out infinite;
+}
+
+.cat-thinking__tail-stroke {
+  transform-origin: 12px 25px;
+  animation: cat-thinking-tail 3.2s ease-in-out infinite;
+}
+
+.cat-thinking__box-head {
+  animation: cat-thinking-box 3.5s ease-in-out infinite;
+}
+
+@keyframes cat-thinking-reveal {
+  from { opacity: .25; transform: translateY(2px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes cat-thinking-yarn {
+  0%, 100% { transform: translateX(-.65px) rotate(-9deg); }
+  48% { transform: translate(1.6px, -.6px) rotate(14deg); }
+  72% { transform: translate(.2px, .35px) rotate(2deg); }
+}
+
+@keyframes cat-thinking-paw {
+  0%, 100% { opacity: .79; transform: translateY(.4px) scale(1.03, .96); }
+  45% { opacity: 1; transform: translateY(-1.2px) scale(.99, 1.02); }
+}
+
+@keyframes cat-thinking-fish {
+  0%, 100% { transform: translateX(-.7px) rotate(-8deg); }
+  50% { transform: translateX(.7px) rotate(8deg); }
+}
+
+@keyframes cat-thinking-ears {
+  0%, 27%, 51%, 100% { transform: none; }
+  33% { transform: skewX(-3deg); }
+  40% { transform: skewX(3deg); }
+  46% { transform: skewX(-1deg); }
+}
+
+@keyframes cat-thinking-signal {
+  0%, 25%, 100% { opacity: .22; transform: scale(1); }
+  39% { opacity: .64; transform: scale(1.06); }
+  65% { opacity: .08; transform: scale(1.14); }
+}
+
+@keyframes cat-thinking-tail {
+  0%, 100% { transform: rotate(-13deg); }
+  50% { transform: rotate(11deg); }
+}
+
+@keyframes cat-thinking-box {
+  0%, 100% { transform: translateY(2px); }
+  31% { transform: translateY(-2.7px); }
+  46% { transform: translateY(-1.1px); }
+  59% { transform: translateY(-1.6px); }
+  73% { transform: translateY(-.8px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cat-thinking *, .cat-thinking__toggle {
+    animation: none;
+    transition: none;
+  }
+
+  .cat-thinking__ear-signal {
+    opacity: .4;
+  }
+}

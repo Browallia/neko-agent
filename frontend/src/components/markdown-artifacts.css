@@ -1,0 +1,58 @@
+a.markdown-artifact-link {
+  display: inline;
+  color: var(--accent-primary);
+  font-weight: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 65%, transparent);
+  text-underline-offset: 0.16em;
+  overflow-wrap: anywhere;
+}
+
+a.markdown-artifact-link:hover {
+  text-decoration-color: currentColor;
+}
+
+.markdown-artifact-link .md-inline {
+  background: none;
+  color: inherit;
+  padding: 0;
+}
+
+.markdown-artifact-link:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.markdown-artifact-copy-buffer {
+  position: fixed;
+  inset: 0 auto auto 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+dialog.markdown-artifact-preview[open] {
+  height: var(--sheet-height);
+}
+
+.markdown-artifact-preview > header > div:first-child {
+  flex: 1 1 0px;
+}
+
+.markdown-artifact-preview > header h2,
+.markdown-artifact-preview > header small.markdown-artifact-path {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+@media (max-width: 767px) {
+  .markdown-artifact-preview > header > div:first-child {
+    flex: none;
+  }
+
+  dialog.markdown-artifact-preview .subtask-report-actions .dialog-close {
+    display: inline-flex;
+  }
+}

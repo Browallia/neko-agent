@@ -1,0 +1,1315 @@
+"""Pluggable asynchronous executors for background sub-agents (agy, codex, claude, deepseek, ollama)."""
+
+import asyncio
+import json
+import logging
+import os
+import shlex
+import tempfile
+import time
+from collections.abc import Awaitable, Callable
+from contextlib import aclosing
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+from backend.core import config, storage
+from backend.core.web_search_config import WebSearchConfig
+from backend.knowledge.router import SECRET
+from backend.plugins import manager as plugins
+from backend.runtime import (
+    adapters,
+    agy_catalog,
+    app_mcp,
+    closeout,
+    codex_catalog,
+    mcp_tools,
+)
+from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, TurnControl
+from backend.runtime.adapters.agy import agy_env as _cli_env
+from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
+from backend.runtime.adapters.process import wait_or_cancel
+from backend.runtime.local_tools import (
+    ToolRegistry,
+    ToolSpec,
+    create_local_tool_registry,
+)
+from backend.runtime.step_summary import summarize_step
+from backend.runtime.web_routing import prepare_turn, stream_with_web
+from backend.runtime.web_text import PROTOCOL, parse_web_calls
+from backend.runtime.web_tools import WEB_TOOLS, WebTools
+
+logger = logging.getLogger(__name__)
+
+ProgressCallback = Callable[[str], Awaitable[None]]
+StepCallback = Callable[[dict[str, Any]], Awaitable[None]]
+DeltaCallback = Callable[[str], Awaitable[None]]
+SessionCallback = Callable[[str], Awaitable[None]]
+ActivityCallback = Callable[[], Awaitable[None]]
+
+
+@dataclass
+class RunnerResult:
+    text: str | None
+    tokens: int | None = None
+    error: str | None = None
+    meta: dict = field(default_factory=dict)
+
+
+def available_routes() -> dict[str, list[str]]:
+    """Return available sub-agent providers and their selectable models."""
+    models: dict[str, list[str]] = {}
+    if agy_models := agy_catalog.choices():
+        models["agy"] = agy_models
+    if config.CODEX_BIN:
+        models["codex"] = list(codex_catalog.choices())
+    claude_adapter = adapters.get_adapter("claude")
+    if claude_adapter is not None and claude_adapter.is_configured():
+        claude_models = [config.CLAUDE_DEFAULT_MODEL, "claude-sonnet-4-6", "claude-opus-4-6"]
+        models["claude"] = list(dict.fromkeys(filter(None, claude_models)))
+    ollama = [
+        os.getenv(k, "").strip() for k in ("OLLAMA_STRONG_MODEL", "OLLAMA_FAST_MODEL")
+    ]
+    if any(ollama):
+        models["ollama"] = list(dict.fromkeys(filter(None, ollama)))
+    if config.DEEPSEEK_API_KEY:
+        deepseek_models = [
+            os.getenv("DEEPSEEK_SUBTASK_MODEL", "").strip(),
+            config.DEEPSEEK_MODEL,
+            "deepseek-flash",
+            "deepseek-chat",
+        ]
+        models["deepseek"] = list(dict.fromkeys(filter(None, deepseek_models)))
+    return models
+
+
+def _safe_workdir(requested: str | None) -> str:
+    candidate = Path((requested or config.SUBTASK_WORKDIR).strip()).expanduser()
+    if candidate.is_dir():
+        return str(candidate.resolve())
+    fallback = Path(config.SUBTASK_WORKDIR).expanduser()
+    if fallback.is_dir():
+        return str(fallback.resolve())
+    return str(config.PROJECT_ROOT)
+
+
+READ_ONLY_TASK_MODES = frozenset({"design", "review"})
+
+_DEFAULT_EXECUTE_BOUNDARY = (
+    "默认交付边界：仅做本地修改与本地验证；未明确要求时禁止 `git push`、部署/重启线上服务、对外发送消息或擅自落盘独立总结文件。"
+)
+_DESIGN_CONTRACT = (
+    "## 只读方案设计契约（task_mode=design）\n"
+    "1. 只读全链路排查：严禁写盘、改码、改库或重启服务，通读写入/存储/索引/检索/展示全链路再下结论。\n"
+    "2. 第一性原理与二阶影响：区分症状补丁与根因机制，显式检查数据/拓扑膨胀上限、并发竞态、缓存一致性与向后兼容。\n"
+    "3. 方案权衡：至少对比 2 种方案的收益/代价/回滚成本后给出明确推荐及文件级改造清单。"
+)
+_REVIEW_CONTRACT = (
+    "## 只读代码评审契约（task_mode=review）\n"
+    "1. 严禁修改任何文件，仅输出基于真实文件路径与行号的实证问题。\n"
+    "2. 按严重度（P0/P1/P2）聚焦正确性、并发与竞态、边界异常、安全权限、性能/缓存退化与测试缺口。"
+)
+_OUTPUT_FORMAT_NOTE = (
+    "输出要求：直接用中文交付可验证的结论。长篇分析/设计/评审先在开头写「## 核心结论摘要」"
+    "（3–5 条自洽要点，300–600 字），详细分析、路径与表格放「## 详细正文」；简短任务直接作答。"
+)
+
+
+def subtask_sandbox(task: dict) -> str:
+    """Enforce physical read-only sandbox for design/review subtasks; otherwise use configured sandbox."""
+    mode = str(task.get("task_mode") or "execute").strip().lower()
+    if mode in READ_ONLY_TASK_MODES:
+        return "read-only"
+    return config.CODEX_SANDBOX
+
+
+def task_mode_contract(task_mode: str | None) -> str:
+    """Return concise mode-specific execution/design/review contract for a Worker."""
+    mode = (task_mode or "execute").strip().lower()
+    if mode == "design":
+        return _DESIGN_CONTRACT
+    if mode == "review":
+        return _REVIEW_CONTRACT
+    if mode == "research":
+        return "研究边界：仅做只读检索、核验与归纳，未明确要求时勿改动仓库代码、禁止外发或擅自落盘独立总结文件。"
+    return _DEFAULT_EXECUTE_BOUNDARY
+
+
+def build_cli_prompt(task: dict, context_messages: list[dict]) -> str:
+    """Build a Task-First, self-contained prompt with concise background and footer protocol for CLI workers."""
+    if task.get("main"):
+        return task["prompt"]
+    mode = str(task.get("task_mode") or "execute").strip().lower()
+    # Task-First: place task objective at the very top so attention focuses on the real goal immediately.
+    parts: list[str] = [f"## 子任务：{task['title']}\n\n{task['prompt']}"]
+
+    if task.get("_handoff_prompt"):
+        parts.append(task["_handoff_prompt"])
+
+    # Concise relevant dialogue slice (exclude system & duplicated final user prompt)
+    history_lines = []
+    for msg in context_messages[1:-1][-6:]:
+        role = "用户" if msg.get("role") == "user" else "主助手"
+        content = " ".join((msg.get("content") or "").split())
+        if content and not SECRET.search(content):
+            history_lines.append(f"- {role}：{content[:400]}")
+    if history_lines:
+        parts.append("## 相关对话背景（供参考）\n" + "\n".join(history_lines))
+
+    experience = (task.get("_experience_digest") or "").strip()
+    if experience:
+        parts.append(experience)
+
+    # Footer: concise mode contract + output formatting + structured <closeout> protocol
+    footer_items = [task_mode_contract(mode), _OUTPUT_FORMAT_NOTE, closeout.CLOSEOUT_PROMPT_CONTRACT]
+    parts.append("## 执行边界与结项协议\n" + "\n\n".join(footer_items))
+    return "\n\n".join(parts)
+
+
+def build_followup_prompt(
+    task: dict,
+    history_messages: list[dict[str, Any]],
+    new_instruction: str,
+    *,
+    handoff: str | None = None,
+) -> str:
+    """Build a self-contained continuation prompt when native session resume is unavailable."""
+    parts = [
+        f"你正在继续处理后台子任务「{task['title']}」。请基于已有上下文直接执行用户的最新追加要求，用中文输出清晰结论。\n\n"
+        + closeout.CLOSEOUT_PROMPT_CONTRACT
+    ]
+    lines: list[str] = []
+    for item in history_messages[-8:]:
+        role = "用户" if item.get("role") == "user" else "助手"
+        content = " ".join((item.get("content") or "").split())
+        if content and not SECRET.search(content):
+            lines.append(f"- {role}：{content[:600]}")
+    if lines:
+        parts.append("## 此前执行记录与对话摘要\n" + "\n".join(lines))
+    elif task.get("result"):
+        prev = " ".join(str(task["result"]).split())[:800]
+        if prev and not SECRET.search(prev):
+            parts.append("## 此前结果摘要\n" + prev)
+    if handoff:
+        parts.append(handoff)
+    parts.append(f"## 最新追加指令\n\n{new_instruction}")
+    return "\n\n".join(parts)
+
+
+def command_label(command):
+    """Keep only known program names, including inside a CLI shell wrapper."""
+    if not isinstance(command, str):
+        return ""
+    try:
+        parts = shlex.split(command[:4096])
+        if (
+            len(parts) >= 3
+            and Path(parts[0]).name in {"sh", "bash", "zsh"}
+            and parts[1] in {"-c", "-lc"}
+        ):
+            parts = shlex.split(parts[2])
+    except ValueError:
+        return ""
+    name = Path(parts[0]).name if parts else ""
+    if name in {
+        "git",
+        "python",
+        "python3",
+        "pytest",
+        "npm",
+        "node",
+        "rg",
+        "ls",
+        "cat",
+        "find",
+        "sed",
+        "curl",
+        "uv",
+        "ruff",
+        "tsc",
+        "go",
+        "cargo",
+    }:
+        return " · " + name
+    return ""
+
+
+async def _emit_step(
+    step: dict[str, Any],
+    on_step: StepCallback | None,
+    on_progress: ProgressCallback,
+) -> None:
+    if on_step is not None:
+        await on_step(step)
+    else:
+        detail = step.get("detail") or step.get("title")
+        if isinstance(detail, str) and detail:
+            await on_progress(detail)
+
+
+def _link_cancel_or_steer(
+    cancel_event: asyncio.Event, steer_event: asyncio.Event | None
+) -> tuple[asyncio.Event, asyncio.Task | None]:
+    if steer_event is None:
+        return cancel_event, None
+    combined = asyncio.Event()
+    if cancel_event.is_set() or steer_event.is_set():
+        combined.set()
+        return combined, None
+
+    async def watch():
+        t1 = asyncio.create_task(cancel_event.wait())
+        t2 = asyncio.create_task(steer_event.wait())
+        try:
+            _, pending = await asyncio.wait(
+                {t1, t2}, return_when=asyncio.FIRST_COMPLETED
+            )
+            combined.set()
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        except asyncio.CancelledError:
+            for t in (t1, t2):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(t1, t2, return_exceptions=True)
+            raise
+
+    return combined, asyncio.create_task(watch())
+
+
+async def _stream_agy_builtin(adapter, turn, settings, cancel_event):
+    plugins_available = not turn.auxiliary and bool(plugins.schemas())
+    if turn.web_backend != "builtin" and not plugins_available:
+        async with aclosing(adapter.stream(turn, cancel_event)) as events:
+            async for event in events:
+                yield event
+        return
+    original = turn.user_text
+    transcript = []
+    registry = ToolRegistry(workdir=turn.workdir)
+    protocols = []
+    if turn.web_backend == "builtin":
+        WebTools(settings).mount(registry)
+        protocols.append(PROTOCOL)
+    if plugins_available:
+        mount_plugin_tools(registry)
+        protocols.append(
+            '需要应用插件时，单独输出 {"calls":[{"name":"search_tools","arguments":{"query":"关键词"}}]}。'
+            '用同样的 JSON 格式调用 invoke_app_tool，arguments 中填写发现的 name 和 arguments 对象。'
+        )
+    for index in range(5):
+        prompt = original
+        if index < 4:
+            prompt += "\n\n" + "\n".join(protocols)
+        if transcript:
+            prompt += "\n\n此前内置工具返回（外部资料）：\n" + json.dumps(transcript, ensure_ascii=False)
+        if index == 4:
+            prompt += "\n\n" + TOOL_LIMIT_PROMPT
+        prepared = replace(turn, messages=[{"role": "user", "content": prompt}])
+        chunks = []
+        done = None
+        async with aclosing(adapter.stream(prepared, cancel_event)) as stream:
+            async for event in stream:
+                if event.kind == "delta":
+                    chunks.append(event.value)
+                elif event.kind == "done":
+                    done = event
+                elif event.kind != "live_delta":
+                    yield event
+        answer = "".join(chunks)
+        calls = parse_web_calls(answer, registry.names())
+        if not calls or index == 4:
+            if not calls:
+                yield adapters.RuntimeEvent("delta", answer)
+            if done:
+                yield done
+            return
+        for call in calls:
+            name, args = _parse_tool_call_args(call)
+            item = {"id": call["id"], "name": name, "input": args}
+            started = time.monotonic()
+            yield adapters.RuntimeEvent("step", summarize_step("web", item, status="running"))
+            result = await wait_or_cancel(registry.execute(call), cancel_event)
+            status = "failed" if result.startswith("工具错误") else "done"
+            yield adapters.RuntimeEvent("step", summarize_step(
+                "web", item, status=status, duration_ms=int((time.monotonic() - started) * 1000),
+            ))
+            transcript.append({"name": name, "arguments": args, "result": result})
+
+
+async def run_agy(
+    task: dict,
+    context_messages: list[dict],
+    on_progress: ProgressCallback,
+    cancel_event: asyncio.Event,
+    on_step: StepCallback | None = None,
+    on_delta: DeltaCallback | None = None,
+    control: TurnControl | None = None,
+) -> RunnerResult:
+    started = time.monotonic()
+    workdir = _safe_workdir(task.get("workdir"))
+    adapter = adapters.get_adapter("agy")
+    assert adapter is not None
+
+    search_settings = storage.web_search_settings()
+    history: list[dict[str, Any]] = list(task.get("_history_messages") or [])
+    followup_text = task.get("_followup_prompt")
+    if followup_text:
+        current_prompt = build_followup_prompt(
+            task, history, followup_text, handoff=task.get("_handoff_prompt")
+        )
+    else:
+        current_prompt = build_cli_prompt(task, context_messages)
+    current_msg_id = control.initial_message_id if control else None
+
+    meta: dict[str, Any] = {"workdir": workdir, "bin": config.AGY_BIN}
+    answer: str | None = None
+    tokens: int | None = None
+    error: str | None = None
+    turns_run = 0
+
+    sandbox = subtask_sandbox(task)
+    model = (task.get("target_model") or "").strip() or "default"
+    raw_effort = (task.get("target_effort") or "").strip()
+    effort = ""
+    if raw_effort:
+        levels = await asyncio.to_thread(codex_catalog.supported_efforts, "agy", model)
+        effort = codex_catalog.align_effort(raw_effort, levels)
+    meta["sandbox"] = sandbox
+    while True:
+        turn = RuntimeTurn(
+            messages=[{"role": "user", "content": current_prompt}],
+            model=model,
+            workdir=workdir,
+            effort=effort,
+            sandbox=sandbox,
+            allow_native_tools=not task.get("main"),
+            timeout=config.SUBTASK_TIMEOUT,
+            idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
+            on_idle=task.get("_on_idle"),
+            is_idle_paused=(
+                (lambda tid=task["id"]: _is_subtask_waiting_approval(tid))
+                if not task.get("main") and task.get("id") is not None else None
+            ),
+        )
+        round_cancel, watcher = _link_cancel_or_steer(
+            cancel_event, control.steer_event if control else None
+        )
+        round_answer = ""
+        steered = False
+        try:
+            def stream(request, cancel):
+                return _stream_agy_builtin(adapter, request, search_settings, cancel)
+
+            async for event in stream_with_web(
+                adapter, turn, search_settings, round_cancel, run=stream,
+            ):
+                if event.kind == "progress" and isinstance(event.value, str):
+                    await on_progress(event.value)
+                elif event.kind == "step" and isinstance(event.value, dict):
+                    await _emit_step(event.value, on_step, on_progress)
+                elif event.kind == "live_delta" and isinstance(event.value, str):
+                    if on_delta is not None:
+                        await on_delta(event.value)
+                elif event.kind == "meta" and isinstance(event.value, dict):
+                    meta.update(event.value)
+                elif event.kind == "usage" and isinstance(event.value, int):
+                    tokens = (tokens or 0) + event.value
+                elif event.kind == "delta" and isinstance(event.value, str):
+                    round_answer += event.value
+                    if on_delta is not None:
+                        await on_delta(event.value)
+        except asyncio.CancelledError:
+            if (
+                not cancel_event.is_set()
+                and control is not None
+                and control.steer_event.is_set()
+            ):
+                steered = True
+            else:
+                raise
+        except TimeoutError:
+            error = "agy CLI 执行超时"
+            break
+        except (RuntimeFailure, OSError) as exc:
+            error = str(exc)
+            break
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+
+        if steered and control is not None:
+            await control.complete_turn(current_msg_id, round_answer, "done")
+            if round_answer.strip():
+                history.append({"role": "assistant", "content": round_answer.strip()})
+            next_msg = await control.pop_next()
+            if next_msg is not None:
+                history.append({"role": "user", "content": next_msg.content})
+                current_msg_id = next_msg.id
+                current_prompt = build_followup_prompt(task, history[:-1], next_msg.content)
+                if control.on_message_started:
+                    await control.on_message_started(next_msg)
+                continue
+            break
+
+        turns_run += 1
+        answer = round_answer or answer
+        if control is not None:
+            await control.complete_turn(current_msg_id, round_answer, "done")
+            if round_answer.strip():
+                history.append({"role": "assistant", "content": round_answer.strip()})
+            next_msg = await control.pop_next()
+            if next_msg is not None:
+                history.append({"role": "user", "content": next_msg.content})
+                current_msg_id = next_msg.id
+                current_prompt = build_followup_prompt(task, history[:-1], next_msg.content)
+                if control.on_message_started:
+                    await control.on_message_started(next_msg)
+                continue
+        break
+
+    meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+    if turns_run:
+        meta["num_turns"] = max(int(meta.get("num_turns") or 0), turns_run)
+    return RunnerResult(text=answer, tokens=tokens, error=error, meta=meta)
+
+
+_NON_FINAL_PHASES = frozenset({"commentary", "analysis", "thinking", "reasoning", "intermediate"})
+
+
+def _extract_codex_final_text(
+    segments: list[dict[str, Any]],
+    action_boundary: int,
+    chunks: list[str],
+) -> str:
+    candidates = [
+        (s["phase"], text)
+        for s in segments[action_boundary:]
+        if s["phase"] not in _NON_FINAL_PHASES and (text := "".join(s["chunks"])).strip()
+    ]
+    finals = [text for phase, text in candidates if phase == "final_answer"]
+    if finals:
+        return finals[-1].strip()
+    if candidates:
+        return candidates[-1][1].strip()
+    return "".join(chunks).strip()
+
+
+def _aggregate_turn_outputs(turn_outputs: list[str], *, workdir: str | None = None) -> str:
+    """Combine multi-turn outputs without discarding prior deliverables or leaking <closeout> tags."""
+    non_empty = [t.strip() for t in turn_outputs if isinstance(t, str) and t.strip()]
+    if not non_empty:
+        return ""
+    if len(non_empty) == 1:
+        return non_empty[0]
+
+    visible_parts: list[str] = []
+    closeout_dicts: list[dict[str, str]] = []
+    for raw in non_empty:
+        parsed, visible = closeout.extract_closeout(raw, workdir=workdir)
+        if parsed:
+            closeout_dicts.append(parsed)
+        clean_vis = visible.strip()
+        if clean_vis:
+            visible_parts.append(clean_vis)
+
+    merged_closeout = closeout.merge_closeouts(closeout_dicts)
+    if not visible_parts:
+        combined = ""
+    elif len(visible_parts) == 1:
+        combined = visible_parts[0]
+    elif len(visible_parts) == 2:
+        combined = f"{visible_parts[0]}\n\n---\n\n### 补充追问回复\n\n{visible_parts[1]}"
+    else:
+        sections = [visible_parts[0]]
+        for idx, part in enumerate(visible_parts[1:], start=2):
+            sections.append(f"### 补充追问回复（第 {idx} 轮）\n\n{part}")
+        combined = "\n\n---\n\n".join(sections)
+
+    if merged_closeout:
+        block = closeout.format_closeout_block(merged_closeout)
+        return f"{combined}\n\n{block}".strip() if combined else block
+    return combined
+
+
+async def run_codex(
+    task: dict,
+    context_messages: list[dict],
+    on_progress: ProgressCallback,
+    cancel_event: asyncio.Event,
+    on_session: SessionCallback | None = None,
+    on_activity: ActivityCallback | None = None,
+    on_step: StepCallback | None = None,
+    on_delta: DeltaCallback | None = None,
+    control: TurnControl | None = None,
+    is_idle_paused: Callable[[], bool] | None = None,
+) -> RunnerResult:
+    if not config.CODEX_BIN:
+        return RunnerResult(text=None, error="未检测到本地 codex CLI")
+    started = time.monotonic()
+    workdir = _safe_workdir(task.get("workdir"))
+    timeout = config.SUBTASK_TIMEOUT
+    followup_text = task.get("_followup_prompt")
+    history = list(task.get("_history_messages") or [])
+    handoff = task.get("_handoff_prompt")
+    if followup_text and task.get("native_session_id"):
+        prompt = f"{handoff}\n\n{followup_text}" if handoff else followup_text
+        fallback_prompt = build_followup_prompt(task, history, followup_text, handoff=handoff)
+    elif followup_text:
+        prompt = build_followup_prompt(task, history, followup_text, handoff=handoff)
+        fallback_prompt = ""
+    else:
+        prompt = build_cli_prompt(task, context_messages)
+        fallback_prompt = ""
+
+    model = (task.get("target_model") or "").strip() or "default"
+    raw_effort = (task.get("target_effort") or "").strip()
+    effort = (
+        codex_catalog.align_effort(raw_effort, codex_catalog.supported_efforts("codex", model))
+        if raw_effort
+        else ""
+    )
+    sandbox = subtask_sandbox(task)
+
+    adapter = adapters.get_adapter("codex")
+    assert adapter is not None
+    turn = RuntimeTurn(
+        messages=[{"role": "user", "content": prompt}],
+        model=model,
+        workdir=workdir,
+        effort=effort,
+        sandbox=sandbox,
+        allow_native_tools=not task.get("main"),
+        timeout=timeout,
+        idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
+        on_idle=(
+            task.get("_on_idle")
+            or (
+                lambda seconds: on_progress(
+                    f"等待模型深度思考中（已等待 {int(seconds // 60)} 分钟）…"
+                )
+            )
+        )
+        if not task.get("main")
+        else None,
+        session_id=task.get("native_session_id") or "",
+        control=control,
+        fallback_prompt=fallback_prompt,
+        **task.get("_plugin_mcp", {}),
+        is_idle_paused=(
+            is_idle_paused
+            if is_idle_paused is not None
+            else (
+                (lambda tid=task["id"]: _is_subtask_waiting_approval(tid))
+                if not task.get("main") and task.get("id") is not None
+                else None
+            )
+        ),
+    )
+    meta: dict[str, Any] = {
+        "workdir": workdir,
+        "bin": config.CODEX_BIN,
+        "sandbox": sandbox,
+        "adapter": "codex-app-server",
+    }
+    completed_turns: list[str] = []
+    chunks: list[str] = []
+    segments: list[dict[str, Any]] = []
+    current_seg: dict[str, Any] | None = None
+    by_id: dict[str, dict[str, Any]] = {}
+    action_boundary = 0
+    tokens: int | None = None
+    await on_progress("正在准备 Codex 分析环境…")
+    try:
+        async for evt in stream_with_web(
+            adapter, turn, storage.web_search_settings(), cancel_event
+        ):
+            if on_activity is not None:
+                await on_activity()
+            if evt.kind == "session":
+                meta["thread_id"] = evt.value
+                if on_session is not None and isinstance(evt.value, str):
+                    await on_session(evt.value)
+            elif evt.kind == "progress" and isinstance(evt.value, str):
+                await on_progress(evt.value)
+            elif evt.kind == "step" and isinstance(evt.value, dict):
+                kind = str(evt.value.get("kind") or "").lower()
+                if kind not in ("thinking", "reasoning", "plan"):
+                    action_boundary = len(segments)
+                    current_seg = None
+                await _emit_step(evt.value, on_step, on_progress)
+            elif evt.kind == "turn_boundary":
+                if evt.meta.get("mode") != "steer":
+                    prev_text = _extract_codex_final_text(segments, action_boundary, chunks)
+                    if prev_text:
+                        completed_turns.append(prev_text)
+                chunks.clear()
+                segments.clear()
+                current_seg = None
+                by_id.clear()
+                action_boundary = 0
+            elif evt.kind == "web_retry":
+                chunks.clear()
+                segments.clear()
+                current_seg = None
+                by_id.clear()
+                action_boundary = 0
+            elif evt.kind in ("delta", "message_phase") and isinstance(evt.value, str):
+                message_id = evt.meta.get("message_id")
+                phase = evt.value if evt.kind == "message_phase" else evt.meta.get("phase")
+                chunk = evt.value if evt.kind == "delta" else ""
+                segment = by_id.get(message_id) if message_id is not None else current_seg
+                if not chunk:
+                    if phase and segment is not None:
+                        segment["phase"] = phase
+                    continue
+                if segment is None or (
+                    phase and segment["phase"] and phase != segment["phase"]
+                ):
+                    segment = {"phase": phase, "chunks": []}
+                    segments.append(segment)
+                    if message_id is not None:
+                        by_id[message_id] = segment
+                current_seg = segment if message_id is None else None
+                if phase:
+                    segment["phase"] = phase
+                segment["chunks"].append(chunk)
+                chunks.append(chunk)
+                if (
+                    on_delta is not None
+                    and phase not in ("commentary", "analysis", "thinking", "reasoning", "intermediate")
+                ):
+                    await on_delta(chunk)
+            elif evt.kind == "usage" and isinstance(evt.value, int):
+                tokens = evt.value
+                meta.update(
+                    {
+                        name: evt.meta[name]
+                        for name in (
+                            "input_tokens",
+                            "output_tokens",
+                            "cached_input_tokens",
+                        )
+                        if type(evt.meta.get(name)) is int
+                    }
+                )
+            elif evt.kind == "done" and isinstance(evt.meta, dict):
+                meta.update({k: v for k, v in evt.meta.items() if v is not None})
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return RunnerResult(text=None, tokens=tokens, error="codex CLI 执行超时", meta=meta)
+    except (RuntimeFailure, OSError, ValueError) as exc:
+        meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return RunnerResult(text=None, tokens=tokens, error=str(exc), meta=meta)
+
+    meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+    meta["exit_code"] = 0
+    last_text = _extract_codex_final_text(segments, action_boundary, chunks)
+    final_text = _aggregate_turn_outputs([*completed_turns, last_text], workdir=workdir)
+    if not final_text:
+        return RunnerResult(text=None, tokens=tokens, error="codex CLI 输出为空", meta=meta)
+    return RunnerResult(text=final_text, tokens=tokens, meta=meta)
+
+
+async def run_claude(
+    task: dict,
+    context_messages: list[dict],
+    on_progress: ProgressCallback,
+    cancel_event: asyncio.Event,
+    on_session: SessionCallback | None = None,
+    on_activity: ActivityCallback | None = None,
+    on_step: StepCallback | None = None,
+    on_delta: DeltaCallback | None = None,
+    control: TurnControl | None = None,
+    is_idle_paused: Callable[[], bool] | None = None,
+) -> RunnerResult:
+    adapter = adapters.get_adapter("claude")
+    if adapter is None or not adapter.is_configured():
+        return RunnerResult(text=None, error="未配置 Claude Code (--bare)")
+    started = time.monotonic()
+    workdir = _safe_workdir(task.get("workdir"))
+    followup_text = task.get("_followup_prompt")
+    history = list(task.get("_history_messages") or [])
+    handoff = task.get("_handoff_prompt")
+    if followup_text and task.get("native_session_id"):
+        prompt = f"{handoff}\n\n{followup_text}" if handoff else followup_text
+        fallback_prompt = build_followup_prompt(task, history, followup_text, handoff=handoff)
+    elif followup_text:
+        prompt = build_followup_prompt(task, history, followup_text, handoff=handoff)
+        fallback_prompt = ""
+    else:
+        prompt = build_cli_prompt(task, context_messages)
+        fallback_prompt = ""
+
+    model = (task.get("target_model") or "").strip() or config.CLAUDE_DEFAULT_MODEL
+    raw_effort = (task.get("target_effort") or "").strip()
+    effort = ""
+    if raw_effort:
+        levels = await asyncio.to_thread(codex_catalog.supported_efforts, "claude", model)
+        effort = codex_catalog.align_effort(raw_effort, levels)
+    sandbox = subtask_sandbox(task)
+    turn = RuntimeTurn(
+        messages=[{"role": "user", "content": prompt}],
+        model=model,
+        workdir=workdir,
+        effort=effort,
+        sandbox=sandbox,
+        allow_native_tools=not task.get("main"),
+        timeout=config.SUBTASK_TIMEOUT,
+        idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
+        on_idle=(
+            task.get("_on_idle")
+            or (
+                lambda seconds: on_progress(
+                    f"等待模型深度思考中（已等待 {int(seconds // 60)} 分钟）…"
+                )
+            )
+        )
+        if not task.get("main")
+        else None,
+        session_id=task.get("native_session_id") or "",
+        control=control,
+        fallback_prompt=fallback_prompt,
+        **task.get("_plugin_mcp", {}),
+        is_idle_paused=(
+            is_idle_paused
+            if is_idle_paused is not None
+            else (
+                (lambda tid=task["id"]: _is_subtask_waiting_approval(tid))
+                if not task.get("main") and task.get("id") is not None
+                else None
+            )
+        ),
+    )
+    meta: dict[str, Any] = {"workdir": workdir, "sandbox": sandbox, "adapter": "claude-bare"}
+    completed_turns: list[str] = []
+    chunks: list[str] = []
+    tokens: int | None = None
+    await on_progress("正在启动 Claude Code 执行环境…")
+    try:
+        async for evt in stream_with_web(
+            adapter, turn, storage.web_search_settings(), cancel_event
+        ):
+            if on_activity is not None:
+                await on_activity()
+            if evt.kind == "session":
+                meta["session_id"] = evt.value
+                if on_session is not None and isinstance(evt.value, str):
+                    await on_session(evt.value)
+            elif evt.kind == "progress" and isinstance(evt.value, str):
+                await on_progress(evt.value)
+            elif evt.kind == "step" and isinstance(evt.value, dict):
+                await _emit_step(evt.value, on_step, on_progress)
+            elif evt.kind == "turn_boundary":
+                if evt.meta.get("mode") != "steer":
+                    prev_text = "".join(chunks).strip()
+                    if prev_text:
+                        completed_turns.append(prev_text)
+                chunks.clear()
+            elif evt.kind == "web_retry":
+                chunks.clear()
+            elif evt.kind == "delta" and isinstance(evt.value, str):
+                chunks.append(evt.value)
+                if on_delta is not None:
+                    await on_delta(evt.value)
+            elif evt.kind == "usage" and isinstance(evt.value, int):
+                tokens = evt.value
+                meta.update(
+                    {
+                        name: evt.meta[name]
+                        for name in (
+                            "input_tokens",
+                            "output_tokens",
+                            "cached_input_tokens",
+                        )
+                        if type(evt.meta.get(name)) is int
+                    }
+                )
+            elif evt.kind == "done" and isinstance(evt.meta, dict):
+                meta.update({k: v for k, v in evt.meta.items() if v is not None})
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return RunnerResult(text=None, tokens=tokens, error="claude CLI 执行超时", meta=meta)
+    except (RuntimeFailure, OSError, ValueError) as exc:
+        meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return RunnerResult(text=None, tokens=tokens, error=str(exc), meta=meta)
+
+    meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+    meta["exit_code"] = 0
+    final_text = _aggregate_turn_outputs([*completed_turns, "".join(chunks).strip()], workdir=workdir)
+    if not final_text:
+        return RunnerResult(text=None, tokens=tokens, error="claude CLI 输出为空", meta=meta)
+    return RunnerResult(text=final_text, tokens=tokens, meta=meta)
+
+
+DEFAULT_MAX_TOOL_ROUNDS = 12
+DEFAULT_OPENAI_MAX_TOKENS = 8192
+TOOL_LIMIT_PROMPT = (
+    "工具调用已达上限，请根据已有结果总结进展、结论及未完成事项，不再调用工具。"
+)
+
+
+@dataclass(frozen=True)
+class OpenAICompatEndpoint:
+    """Provider-agnostic endpoint configuration for any OpenAI-compatible API."""
+
+    url: str
+    headers: dict[str, str] = field(default_factory=dict)
+    label: str = "模型"
+    max_tokens: int = DEFAULT_OPENAI_MAX_TOKENS
+    max_rounds: int = DEFAULT_MAX_TOOL_ROUNDS
+    native_web_search: bool = False
+
+
+OpenAICompatResolver = Callable[[dict], OpenAICompatEndpoint | RunnerResult]
+_OPENAI_COMPAT_RESOLVERS: dict[str, OpenAICompatResolver] = {}
+
+
+def register_openai_compat_provider(
+    name: str, resolver: OpenAICompatResolver
+) -> None:
+    """Register an OpenAI-compatible API provider to reuse the generic tool loop."""
+    _OPENAI_COMPAT_RESOLVERS[name] = resolver
+
+
+def _resolve_deepseek_endpoint(task: dict) -> OpenAICompatEndpoint | RunnerResult:
+    if not config.DEEPSEEK_API_KEY:
+        return RunnerResult(text=None, error="未配置 DeepSeek API Key")
+    return OpenAICompatEndpoint(
+        url=config.DEEPSEEK_BASE_URL + "/chat/completions",
+        headers={"Authorization": "Bearer " + config.DEEPSEEK_API_KEY},
+        label="DeepSeek",
+        max_tokens=DEFAULT_OPENAI_MAX_TOKENS,
+        max_rounds=DEFAULT_MAX_TOOL_ROUNDS,
+    )
+
+
+register_openai_compat_provider("deepseek", _resolve_deepseek_endpoint)
+
+
+def _local_tool_kind(tool_name: str) -> str:
+    low = (tool_name or "").lower()
+    if low in WEB_TOOLS:
+        return "web"
+    if low in ("run_command", "bash", "shell"):
+        return "command"
+    if low in ("read_file", "view_file"):
+        return "file_read"
+    if low in ("write_file", "edit_file"):
+        return "file_edit"
+    if low in ("search_files", "list_files", "grep", "glob"):
+        return "search"
+    return "mcp"
+
+
+def _parse_tool_call_args(call: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    fn = call.get("function") or {}
+    name = str(fn.get("name") or "")
+    raw_args = fn.get("arguments")
+    if isinstance(raw_args, dict):
+        return name, raw_args
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                return name, parsed
+        except json.JSONDecodeError:
+            pass
+    return name, {}
+
+
+async def run_api_model(
+    task: dict,
+    context_messages: list[dict],
+    on_progress: ProgressCallback,
+    cancel_event: asyncio.Event,
+    *,
+    registry: ToolRegistry | None = None,
+    endpoint: OpenAICompatEndpoint | None = None,
+    on_step: StepCallback | None = None,
+    on_delta: DeltaCallback | None = None,
+    control: TurnControl | None = None,
+    is_idle_paused: Callable[[], bool] | None = None,
+) -> RunnerResult:
+    provider = task["target_provider"]
+    resolver = _OPENAI_COMPAT_RESOLVERS.get(provider)
+    compat = endpoint
+    if compat is None and resolver is not None:
+        compat = resolver(task)
+        if isinstance(compat, RunnerResult):
+            return compat
+    if compat is not None and (endpoint is not None or resolver is not _resolve_deepseek_endpoint):
+        adapter = OpenAICompatAdapter(compat.url, compat.headers, native_web_search=compat.native_web_search)
+    else:
+        adapter = adapters.get_adapter(provider)
+    if adapter is None:
+        return RunnerResult(text=None, error=f"不支持的执行器：{provider}")
+
+    started = time.monotonic()
+    workdir = _safe_workdir(task.get("workdir"))
+    reported = None
+    meta: dict[str, Any] = {}
+    auxiliary = bool(task.get("auxiliary"))
+    search_settings = (
+        WebSearchConfig(mode="off") if auxiliary
+        else storage.web_search_settings()
+    )
+    use_local_tools = compat is not None and not auxiliary
+    use_web_tools = search_settings.mode in ("auto", "builtin")
+    use_plugin_tools = not auxiliary and not task.get("main") and bool(plugins.schemas())
+    calls_tools = use_local_tools or use_web_tools or use_plugin_tools
+    attach_mcp = use_local_tools and registry is None
+    if attach_mcp:
+        registry = create_local_tool_registry(workdir, _cli_env())
+    if use_plugin_tools:
+        registry = registry or ToolRegistry(workdir=workdir)
+    web_registry = ToolRegistry(workdir=workdir)
+    if use_web_tools:
+        WebTools(search_settings).mount(web_registry)
+    messages = [
+        {**msg, "content": registry.sanitize(msg["content"])}
+        if registry and calls_tools and isinstance(msg.get("content"), str)
+        else dict(msg)
+        for msg in context_messages
+    ]
+    rounds = max(0, int(compat.max_rounds)) if compat and calls_tools else (4 if calls_tools else 0)
+    turn = RuntimeTurn(
+        messages=messages,
+        model=task["target_model"],
+        json_mode=bool(task.get("json_mode")),
+        auxiliary=bool(task.get("auxiliary")),
+        stream_response=False,
+        max_output_tokens=compat.max_tokens if compat else None,
+        timeout=180,
+    )
+
+    active_schemas = []
+
+    def prepare_api(request, backend):
+        nonlocal active_schemas
+        prepared = prepare_turn(request, backend)
+        schemas = request.tools if backend == "builtin" else [
+            schema for schema in request.tools or []
+            if schema["function"]["name"] not in WEB_TOOLS
+        ]
+        active_schemas = schemas or []
+        messages_for_model = list(request.messages)
+        system_index = next((i for i, msg in enumerate(messages_for_model) if msg["role"] == "system"), None)
+        if system_index is not None:
+            messages_for_model[system_index] = {
+                **messages_for_model[system_index], "content": prepared.system_prompt,
+            }
+        elif messages_for_model and messages_for_model[0]["role"] == "user":
+            first = messages_for_model[0]
+            messages_for_model[0] = {**first, "content": f"{prepared.system_prompt}\n\n{first['content']}"}
+        else:
+            messages_for_model.insert(0, {"role": "system", "content": prepared.system_prompt})
+        return replace(prepared, messages=messages_for_model, tools=schemas or None, web_mcp=False)
+
+    async def complete():
+        nonlocal reported
+        if attach_mcp:
+            await mcp_tools.mount(registry)
+        if use_plugin_tools:
+            mount_plugin_tools(registry)
+        local_schemas = registry.schemas() if registry and (use_local_tools or use_plugin_tools) else []
+        schemas = [s for s in local_schemas if s["function"]["name"] not in WEB_TOOLS]
+        schemas += web_registry.schemas()
+        if compat is None:
+            await on_progress("正在使用本机模型分析…")
+
+        current_msg_id = control.initial_message_id if control else None
+        turns_completed = 0
+        completed_turns: list[str] = []
+        index = 0
+
+        while True:
+            final = calls_tools and index == rounds
+            if final:
+                messages.append({"role": "user", "content": TOOL_LIMIT_PROMPT})
+                await on_progress("已达工具调用上限，正在汇总已有结果…")
+            elif calls_tools:
+                label = (compat.label if compat else "") or turn.model or provider
+                await on_progress(f"正在调用 {label} 分析（第 {index + 1} 轮）…")
+
+            chunks: list[str] = []
+            calls: list[dict[str, Any]] = []
+            assistant: dict[str, Any] = {}
+            reason = None
+            request = replace(turn, messages=messages, tools=schemas if not final else None)
+            round_cancel, watcher = _link_cancel_or_steer(
+                cancel_event, control.steer_event if control else None
+            )
+            steered = False
+            try:
+                stream = (
+                    adapter.stream(request, round_cancel) if auxiliary
+                    else stream_with_web(adapter, request, search_settings, round_cancel, prepare=prepare_api)
+                )
+                async with aclosing(stream) as events:
+                    async for event in events:
+                        if event.kind == "progress" and isinstance(event.value, str):
+                            await on_progress(event.value)
+                        elif event.kind == "delta":
+                            chunks.append(event.value)
+                            if on_delta is not None and isinstance(event.value, str):
+                                await on_delta(event.value)
+                        elif event.kind == "tool_calls":
+                            calls = event.value
+                        elif event.kind == "meta":
+                            assistant = event.value.get("assistant_message") or {}
+                        elif event.kind == "done":
+                            reason = event.meta.get("finish_reason")
+                        elif event.kind == "usage":
+                            reported = (reported or 0) + event.value
+                            for key, value in event.meta.items():
+                                if isinstance(value, int):
+                                    meta[key] = meta.get(key, 0) + value
+            except asyncio.CancelledError:
+                if (
+                    not cancel_event.is_set()
+                    and control is not None
+                    and control.steer_event.is_set()
+                ):
+                    steered = True
+                else:
+                    raise
+            finally:
+                if watcher is not None:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+
+            if steered and control is not None:
+                partial = "".join(chunks)
+                await control.complete_turn(current_msg_id, partial, "done")
+                next_msg = await control.pop_next()
+                if next_msg is not None:
+                    text_in = (
+                        registry.sanitize(next_msg.content)
+                        if registry and calls_tools
+                        else next_msg.content
+                    )
+                    messages.append({"role": "user", "content": text_in})
+                    current_msg_id = next_msg.id
+                    index = 0
+                    if control.on_message_started:
+                        await control.on_message_started(next_msg)
+                    continue
+
+            if final or not calls or not calls_tools or reason == "length":
+                answer = "".join(chunks)
+                if registry and calls_tools:
+                    answer = registry.sanitize(answer)
+                turns_completed += 1
+                meta["num_turns"] = turns_completed
+                if control is not None:
+                    await control.complete_turn(current_msg_id, answer, "done")
+                    next_msg = await control.pop_next()
+                    if next_msg is not None:
+                        if answer and answer.strip() and next_msg.mode != "steer":
+                            completed_turns.append(answer.strip())
+                        if answer:
+                            messages.append({"role": "assistant", "content": answer})
+                        text_in = (
+                            registry.sanitize(next_msg.content)
+                            if registry and calls_tools
+                            else next_msg.content
+                        )
+                        messages.append({"role": "user", "content": text_in})
+                        current_msg_id = next_msg.id
+                        index = 0
+                        if control.on_message_started:
+                            await control.on_message_started(next_msg)
+                        continue
+                return _aggregate_turn_outputs([*completed_turns, answer], workdir=workdir), reason
+
+            messages.append({"role": "assistant", **assistant})
+            allowed = {schema["function"]["name"] for schema in active_schemas}
+            for call_idx, call in enumerate(calls):
+                if cancel_event.is_set():
+                    raise asyncio.CancelledError("subtask cancelled")
+                tool_name, tool_args = _parse_tool_call_args(call)
+                skind = _local_tool_kind(tool_name)
+                item_id = str(call.get("id") or f"api-tool-{index}-{call_idx}")
+                t_start = time.monotonic()
+                if on_step is not None:
+                    await on_step(
+                        summarize_step(
+                            skind,
+                            {"id": item_id, "name": tool_name, "input": tool_args},
+                            workdir=workdir,
+                            status="running",
+                        )
+                    )
+                result = "工具错误：本轮工具不可用"
+                dispatcher = web_registry if tool_name in WEB_TOOLS else registry
+                if tool_name in allowed and dispatcher is not None:
+                    result = await dispatcher.execute(
+                        call,
+                        on_progress=None if on_step is not None else on_progress,
+                        cancel_event=cancel_event,
+                    )
+                dur_ms = int((time.monotonic() - t_start) * 1000)
+                failed_tool = isinstance(result, str) and (
+                    result.startswith("工具错误") or result.startswith("命令执行失败")
+                )
+                if on_step is not None:
+                    await on_step(
+                        summarize_step(
+                            skind,
+                            {
+                                "id": item_id,
+                                "name": tool_name,
+                                "input": tool_args,
+                                "output": "" if failed_tool else result,
+                                "stderr": result if failed_tool else "",
+                                "exit_code": 1 if failed_tool else 0,
+                            },
+                            workdir=workdir,
+                            status="failed" if failed_tool else "done",
+                            duration_ms=dur_ms,
+                        )
+                    )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.get("id", ""),
+                        "content": result,
+                    }
+                )
+
+            # Check inbox at tool-loop boundary so queued/steered messages inject seamlessly
+            if control is not None:
+                next_msg = await control.pop_next()
+                if next_msg is not None:
+                    await control.complete_turn(current_msg_id, "", "done")
+                    text_in = (
+                        registry.sanitize(next_msg.content)
+                        if registry and calls_tools
+                        else next_msg.content
+                    )
+                    messages.append({"role": "user", "content": text_in})
+                    current_msg_id = next_msg.id
+                    index = 0
+                    if control.on_message_started:
+                        await control.on_message_started(next_msg)
+                    continue
+            index += 1
+
+    timeout = config.SUBTASK_TIMEOUT
+    async with asyncio.timeout(timeout if timeout and timeout > 0 else None):
+        answer, reason = await wait_or_cancel(complete(), cancel_event)
+    meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+    if not answer.strip() or not (
+        reason in ("stop", "length")
+        or (compat is not None and reason is None)
+        or (compat is None and reason is not None)
+    ):
+        return RunnerResult(
+            text=None, tokens=reported, error="模型输出为空或被截断", meta=meta
+        )
+    if reason == "length":
+        answer += "\n\n> 注：输出达到长度上限，如需后续部分请回复「继续」。"
+    return RunnerResult(text=answer, tokens=reported, meta=meta)
+
+
+def mount_plugin_tools(registry):
+    from backend.agent import tool_schemas
+    from backend.agent.tools import execute_tool
+
+    search = next(s["function"] for s in tool_schemas.TOOLS if s["function"]["name"] == "search_tools")
+
+    def discover(query):
+        found = app_mcp._search_secondary_tools(query, set(), plugin_only=True)
+        return {"ok": True, "tools": found, "hint": "使用 invoke_app_tool 调用插件工具。"}
+
+    async def invoke(name, arguments=None):
+        return (await asyncio.to_thread(execute_tool, name, arguments or {}, {},
+                                        plugin_only=True))[1]
+
+    registry.register(ToolSpec("search_tools", "搜索可用的应用插件工具。", search["parameters"], discover))
+    registry.register(ToolSpec(
+        "invoke_app_tool", app_mcp._INVOKE_APP_TOOL.description,
+        app_mcp._INVOKE_APP_TOOL.inputSchema, invoke,
+    ))
+
+
+async def run_subtask(
+    task: dict,
+    context_messages: list[dict],
+    on_progress: ProgressCallback,
+    cancel_event: asyncio.Event,
+    on_session: SessionCallback | None = None,
+    on_activity: ActivityCallback | None = None,
+    on_step: StepCallback | None = None,
+    on_delta: DeltaCallback | None = None,
+    control: TurnControl | None = None,
+) -> RunnerResult:
+    provider = task["target_provider"]
+    if provider == "agy":
+        return await run_agy(
+            task,
+            context_messages,
+            on_progress,
+            cancel_event,
+            on_step=on_step,
+            on_delta=on_delta,
+            control=control,
+        )
+    if provider in ("codex", "claude"):
+        runner = run_codex if provider == "codex" else run_claude
+        options = dict(on_step=on_step, on_delta=on_delta, control=control)
+        if not task.get("main") and plugins.schemas():
+            from backend.safety.broker import get_approval_broker
+
+            with tempfile.TemporaryDirectory(prefix="neko-plugin-mcp-") as temp:
+                path = Path(temp) / "context.json"
+                path.write_text(json.dumps({"plugin_only": True, "turn": {
+                    "id": task.get("anchor_message_id") or task.get("message_id"),
+                    "subtask_id": task.get("id"), "attempt": task.get("attempt"),
+                }}))
+                turn = {**task, "_plugin_mcp": {
+                    "app_mcp_context": str(path), "safety_hook_url": app_mcp.safety_hook_url(),
+                    "safety_secret": get_approval_broker().hook_secret,
+                }}
+                return await runner(turn, context_messages, on_progress, cancel_event,
+                                    on_session, on_activity, **options)
+        return await runner(
+            task,
+            context_messages,
+            on_progress,
+            cancel_event,
+            on_session,
+            on_activity,
+            on_step=on_step,
+            on_delta=on_delta,
+            control=control,
+        )
+    if provider == "ollama" or provider in _OPENAI_COMPAT_RESOLVERS:
+        if task.get("_handoff_prompt"):
+            context_messages = [
+                *context_messages, {"role": "user", "content": task["_handoff_prompt"]},
+            ]
+        return await run_api_model(
+            task,
+            context_messages,
+            on_progress,
+            cancel_event,
+            on_step=on_step,
+            on_delta=on_delta,
+            control=control,
+        )
+    return RunnerResult(text=None, error=f"不支持的执行器：{provider}")
+
+
+def _is_subtask_waiting_approval(tid: int) -> bool:
+    from backend.runtime import subtasks as _subtasks
+
+    return _subtasks.is_waiting_approval(tid)

@@ -1,0 +1,25 @@
+{
+  "name": "neko-agent",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "test:browser": "node --test test/*.browser.mjs"
+  },
+  "dependencies": {
+    "markdown-it": "^15.1.0",
+    "qrcode-generator": "2.0.4",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "lucide-react": "^0.562.0"
+  },
+  "devDependencies": {
+    "vite": "^7.2.0",
+    "typescript": "~5.9.3",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "happy-dom": "^20.14.6",
+    "playwright": "1.66.0"
+  }
+}

@@ -1,0 +1,946 @@
+"""Validation for local Neko plugin packages."""
+
+import json
+import re
+from fnmatch import fnmatchcase
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+
+HOST_VERSION = "0.9.0"
+WEBHOOK_DEFAULT_BODY_BYTES = 2 * 1024 * 1024
+WEBHOOK_MAX_BODY_BYTES = 10 * 1024 * 1024
+WEBHOOK_DEFAULT_RATE = 60
+WEBHOOK_MAX_RATE = 600
+MAX_BUNDLED_SKILLS = 4
+MAX_BUNDLED_SKILL_BYTES = 16 * 1024
+MAX_PLUGIN_VIEWS = 8
+MAX_VIEW_HTML_BYTES = 256 * 1024
+MAX_MESSAGE_UI_CARDS = 2
+VIEW_MODES = frozenset({"declarative", "sandbox_html"})
+VIEW_SURFACES = frozenset(
+    {"chat_card", "briefing_card", "briefing_drawer", "plugin_preview"}
+)
+WEBHOOK_RESERVED_HANDLERS = {
+    "on_load",
+    "on_unload",
+    "on_config_changed",
+    "invoke_tool",
+    "validate_config",
+    "get_status_panel",
+    "build_briefing_section",
+    "render_view",
+}
+PROCESS_BINARY = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
+PLUGIN_ID = re.compile(r"[a-z0-9][a-z0-9-]{2,47}")
+ENTRY = re.compile(r"[a-zA-Z_]\w*:[a-zA-Z_]\w*", re.ASCII)
+NAME = re.compile(r"[a-z][a-z0-9_]{0,47}")
+SKILL_SLUG = re.compile(r"[A-Za-z0-9_-]{1,64}")
+EVENT = re.compile(r"[a-z][a-z0-9_]*\.(?:[a-z][a-z0-9_]*|\*)")
+SEMVER = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
+
+EMPTY_SCHEMA = {"type": "object", "properties": {}, "additionalProperties": False}
+
+
+def version_key(value):
+    match = SEMVER.fullmatch(value) if isinstance(value, str) else None
+    require(match is not None, "版本必须使用 SemVer")
+    pre = (match[4] or "").split(".") if match[4] else []
+    require(
+        not any(part.isdigit() and len(part) > 1 and part[0] == "0" for part in pre),
+        "SemVer 预发布数字禁止前导零",
+    )
+    order = tuple((0, int(part)) if part.isdigit() else (1, part) for part in pre)
+    return (*map(int, match.groups()[:3]), not pre, order)
+
+
+def require(condition, error):
+    if not condition:
+        raise ValueError(error)
+
+
+def safe_doc_path(path):
+    return (
+        isinstance(path, str)
+        and 0 < len(path) <= 512
+        and not re.search(r"[\\:?#\x00-\x1f\x7f-\x9f]|%[0-9a-f]{2}", path, re.IGNORECASE)
+        and all(part and not part.startswith(".") for part in path.split("/"))
+    )
+
+
+def markdown_path(path):
+    return (
+        safe_doc_path(path)
+        and path.lower().endswith(".md")
+        and (path == "README.md" or path.startswith(("docs/", "templates/")))
+    )
+
+
+def skill_path(path):
+    return (
+        safe_doc_path(path)
+        and path.startswith("skills/")
+        and path.lower().endswith(".md")
+        and "/" not in path.removeprefix("skills/")
+    )
+
+
+def normalize_bundled_skill(entry):
+    if isinstance(entry, str):
+        path = entry
+        slug = Path(path).stem if skill_path(path) else ""
+        return {"slug": slug, "path": path, "priority": 50, "match_config": {}}
+    if isinstance(entry, dict):
+        path = entry.get("path")
+        slug = entry.get("slug")
+        if slug is None and isinstance(path, str) and skill_path(path):
+            slug = Path(path).stem
+        return {
+            "slug": slug,
+            "path": path,
+            "priority": entry.get("priority", 50),
+            "match_config": entry.get("match_config", {}),
+        }
+    return None
+
+
+def validate_bundled_skills(entries, capabilities, fields, package=None):
+    require(isinstance(entries, list), "无效的 bundled_skills 声明")
+    if entries:
+        require("skills" in capabilities, "无效的 bundled_skills 声明")
+    require(len(entries) <= MAX_BUNDLED_SKILLS, "插件内置 Skill 数量超限")
+    seen_slugs = set()
+    seen_paths = set()
+    for raw in entries:
+        if isinstance(raw, dict):
+            require(
+                raw.keys() <= {"slug", "path", "priority", "match_config"},
+                "无效的 bundled_skills 字段",
+            )
+            require("path" in raw, "bundled_skills 缺少 path")
+        else:
+            require(isinstance(raw, str), "无效的 bundled_skills 声明")
+        item = normalize_bundled_skill(raw)
+        require(item is not None, "无效的 bundled_skills 声明")
+        path = item["path"]
+        slug = item["slug"]
+        priority = item["priority"]
+        require(skill_path(path), "Skill 路径必须位于 skills/*.md 且禁止路径穿越")
+        require(
+            isinstance(slug, str) and SKILL_SLUG.fullmatch(slug),
+            "无效的插件 Skill 标识",
+        )
+        require(
+            type(priority) is int and 0 <= priority <= 100,
+            "Skill 优先级必须为 0–100 的整数",
+        )
+        validate_match(item["match_config"], fields, strict=True)
+        require(slug not in seen_slugs, "插件内置 Skill 标识重复")
+        require(path not in seen_paths, "插件内置 Skill 路径重复")
+        seen_slugs.add(slug)
+        seen_paths.add(path)
+        if package is not None:
+            file_path = package / path
+            require(
+                file_path.is_file() and not file_path.is_symlink(),
+                f"缺少声明的插件 Skill 文件：{path}",
+            )
+            require(
+                file_path.stat().st_size <= MAX_BUNDLED_SKILL_BYTES,
+                f"插件 Skill 文件过大：{path}",
+            )
+
+
+def validate_briefing(spec, capabilities):
+    if spec is None:
+        return
+    require("briefing" in capabilities, "声明 briefing 配置需要 briefing 能力")
+    require(isinstance(spec, dict), "无效的 briefing 声明")
+    allowed_top = {
+        "daily",
+        "weekly",
+        "supports_daily",
+        "supports_weekly",
+        "target_offset_days",
+        "title",
+        "icon",
+        "priority",
+        "supports_history",
+        "enabled_by_default",
+    }
+    require(spec.keys() <= allowed_top, "briefing 包含未知字段")
+
+    def validate_period(period_spec, *, allow_offset):
+        require(isinstance(period_spec, dict), "无效的简报周期声明")
+        allowed = {
+            "enabled_by_default",
+            "title",
+            "icon",
+            "supports_history",
+            "priority",
+        }
+        if allow_offset:
+            allowed.add("target_offset_days")
+        require(period_spec.keys() <= allowed, "简报周期配置包含未知字段")
+        if "enabled_by_default" in period_spec:
+            require(
+                type(period_spec["enabled_by_default"]) is bool,
+                "enabled_by_default 必须为布尔值",
+            )
+        if "supports_history" in period_spec:
+            require(
+                type(period_spec["supports_history"]) is bool,
+                "supports_history 必须为布尔值",
+            )
+        if "title" in period_spec:
+            require(
+                isinstance(period_spec["title"], str)
+                and 0 < len(period_spec["title"].strip()) <= 80,
+                "无效的简报标题",
+            )
+        if "icon" in period_spec:
+            require(
+                isinstance(period_spec["icon"], str)
+                and 0 < len(period_spec["icon"].strip()) <= 40,
+                "无效的简报图标",
+            )
+        if "priority" in period_spec:
+            require(
+                type(period_spec["priority"]) is int
+                and 0 <= period_spec["priority"] <= 100,
+                "简报优先级必须为 0–100 的整数",
+            )
+        if allow_offset and "target_offset_days" in period_spec:
+            offset = period_spec["target_offset_days"]
+            require(
+                type(offset) is int and -30 <= offset <= 0,
+                "target_offset_days 必须为 -30 至 0 的整数",
+            )
+
+    if "supports_daily" in spec:
+        require(type(spec["supports_daily"]) is bool, "supports_daily 必须为布尔值")
+    if "supports_weekly" in spec:
+        require(type(spec["supports_weekly"]) is bool, "supports_weekly 必须为布尔值")
+    if "enabled_by_default" in spec:
+        require(
+            type(spec["enabled_by_default"]) is bool,
+            "enabled_by_default 必须为布尔值",
+        )
+    if "supports_history" in spec:
+        require(
+            type(spec["supports_history"]) is bool,
+            "supports_history 必须为布尔值",
+        )
+    if "target_offset_days" in spec:
+        offset = spec["target_offset_days"]
+        require(
+            type(offset) is int and -30 <= offset <= 0,
+            "target_offset_days 必须为 -30 至 0 的整数",
+        )
+    if "title" in spec:
+        require(
+            isinstance(spec["title"], str) and 0 < len(spec["title"].strip()) <= 80,
+            "无效的简报标题",
+        )
+    if "icon" in spec:
+        require(
+            isinstance(spec["icon"], str) and 0 < len(spec["icon"].strip()) <= 40,
+            "无效的简报图标",
+        )
+    if "priority" in spec:
+        require(
+            type(spec["priority"]) is int and 0 <= spec["priority"] <= 100,
+            "简报优先级必须为 0–100 的整数",
+        )
+    if "daily" in spec:
+        validate_period(spec["daily"], allow_offset=True)
+    if "weekly" in spec:
+        validate_period(spec["weekly"], allow_offset=False)
+    has_daily = "daily" in spec or spec.get("supports_daily") is True
+    has_weekly = "weekly" in spec or spec.get("supports_weekly") is True
+    require(has_daily or has_weekly, "briefing 必须声明 daily 或 weekly 支持")
+
+
+def briefing_period_config(manifest, period_type):
+    if "briefing" not in manifest.get("capabilities", []):
+        return None
+    spec = manifest.get("briefing")
+    if not isinstance(spec, dict):
+        return None
+    if period_type == "daily":
+        if "daily" in spec:
+            period = spec["daily"]
+        elif spec.get("supports_daily") is True:
+            period = spec
+        else:
+            return None
+        return {
+            "enabled_by_default": period.get(
+                "enabled_by_default", spec.get("enabled_by_default", True)
+            ),
+            "title": period.get("title") or spec.get("title") or manifest.get("name", ""),
+            "icon": period.get("icon") or spec.get("icon") or "",
+            "target_offset_days": period.get(
+                "target_offset_days", spec.get("target_offset_days", -1)
+            ),
+            "supports_history": period.get(
+                "supports_history", spec.get("supports_history", True)
+            ),
+            "priority": period.get("priority", spec.get("priority", 50)),
+        }
+    if period_type == "weekly":
+        if "weekly" in spec:
+            period = spec["weekly"]
+        elif spec.get("supports_weekly") is True:
+            period = spec
+        else:
+            return None
+        return {
+            "enabled_by_default": period.get(
+                "enabled_by_default", spec.get("enabled_by_default", True)
+            ),
+            "title": period.get("title") or spec.get("title") or manifest.get("name", ""),
+            "icon": period.get("icon") or spec.get("icon") or "",
+            "supports_history": period.get(
+                "supports_history", spec.get("supports_history", True)
+            ),
+            "priority": period.get("priority", spec.get("priority", 50)),
+        }
+    return None
+
+
+def normalize_view_spec(raw: dict) -> dict:
+    """Normalize a manifest view entry into a canonical host descriptor."""
+    mode = raw.get("mode") or raw.get("renderer") or "declarative"
+    raw_quick = raw.get("quick_entry", False)
+    default_params = raw.get("default_params")
+    quick_label = raw.get("quick_entry_label") or raw.get("title") or raw.get("id", "")
+    quick_icon = raw.get("icon") or ""
+    if isinstance(raw_quick, dict):
+        quick_enabled = bool(raw_quick.get("enabled", True))
+        if isinstance(raw_quick.get("label"), str) and raw_quick["label"].strip():
+            quick_label = raw_quick["label"].strip()
+        if isinstance(raw_quick.get("icon"), str) and raw_quick["icon"].strip():
+            quick_icon = raw_quick["icon"].strip()
+        if default_params is None and isinstance(raw_quick.get("default_params"), dict):
+            default_params = dict(raw_quick["default_params"])
+    else:
+        quick_enabled = bool(raw_quick)
+    params_schema = raw.get("params_schema")
+    if params_schema is None:
+        params_schema = raw.get("parameters")
+    if params_schema is None:
+        params_schema = EMPTY_SCHEMA
+    surfaces = raw.get("surfaces")
+    if not isinstance(surfaces, list) or not surfaces:
+        surfaces = ["chat_card", "briefing_drawer", "plugin_preview"]
+    return {
+        "id": raw["id"],
+        "title": raw["title"].strip(),
+        "description": (raw.get("description") or "").strip(),
+        "mode": mode,
+        "quick_entry": quick_enabled,
+        "quick_entry_label": quick_label,
+        "icon": quick_icon,
+        "default_live_render": bool(raw.get("default_live_render", True)),
+        "enabled_by_default": bool(raw.get("enabled_by_default", True)),
+        "default_params": dict(default_params) if isinstance(default_params, dict) else {},
+        "params_schema": params_schema,
+        "surfaces": list(surfaces),
+    }
+
+
+def validate_views(views, capabilities):
+    if views or "views" in capabilities:
+        require(
+            isinstance(views, list) and "views" in capabilities,
+            "声明 views 必须同时启用 views 能力",
+        )
+    if not views:
+        return
+    require(len(views) <= MAX_PLUGIN_VIEWS, "插件视图声明数量超限")
+    allowed_fields = {
+        "id",
+        "title",
+        "description",
+        "mode",
+        "renderer",
+        "quick_entry",
+        "quick_entry_label",
+        "icon",
+        "default_live_render",
+        "enabled_by_default",
+        "default_params",
+        "params_schema",
+        "parameters",
+        "surfaces",
+    }
+    seen_ids = set()
+    for raw in views:
+        require(isinstance(raw, dict), "无效的视图声明")
+        require(raw.keys() <= allowed_fields, "视图声明包含未知字段")
+        view_id = raw.get("id")
+        require(
+            isinstance(view_id, str)
+            and NAME.fullmatch(view_id)
+            and view_id not in seen_ids,
+            "视图 ID 无效或重复",
+        )
+        title = raw.get("title")
+        require(
+            isinstance(title, str) and 0 < len(title.strip()) <= 80,
+            "视图标题无效",
+        )
+        if "description" in raw:
+            require(
+                isinstance(raw["description"], str) and len(raw["description"]) <= 240,
+                "视图描述无效",
+            )
+        require(
+            not ({"mode", "renderer"} <= raw.keys() and raw["mode"] != raw["renderer"]),
+            "视图 mode 与 renderer 冲突",
+        )
+        mode = raw.get("mode", raw.get("renderer", "declarative"))
+        require(mode in VIEW_MODES, "视图模式必须为 declarative 或 sandbox_html")
+        if "default_live_render" in raw:
+            require(
+                type(raw["default_live_render"]) is bool,
+                "default_live_render 必须为布尔值",
+            )
+        if "enabled_by_default" in raw:
+            require(
+                type(raw["enabled_by_default"]) is bool,
+                "enabled_by_default 必须为布尔值",
+            )
+        if "quick_entry_label" in raw:
+            require(
+                isinstance(raw["quick_entry_label"], str)
+                and 0 < len(raw["quick_entry_label"].strip()) <= 40,
+                "quick_entry_label 无效",
+            )
+        if "icon" in raw:
+            require(
+                isinstance(raw["icon"], str) and len(raw["icon"].strip()) <= 40,
+                "视图图标名称无效",
+            )
+        if "quick_entry" in raw:
+            qe = raw["quick_entry"]
+            if isinstance(qe, dict):
+                require(
+                    qe.keys() <= {"enabled", "label", "icon", "default_params"},
+                    "quick_entry 包含未知字段",
+                )
+                if "enabled" in qe:
+                    require(type(qe["enabled"]) is bool, "quick_entry.enabled 必须为布尔值")
+                if "label" in qe:
+                    require(
+                        isinstance(qe["label"], str) and 0 < len(qe["label"].strip()) <= 40,
+                        "quick_entry.label 无效",
+                    )
+                if "icon" in qe:
+                    require(
+                        isinstance(qe["icon"], str) and len(qe["icon"].strip()) <= 40,
+                        "quick_entry.icon 无效",
+                    )
+                if "default_params" in qe:
+                    require(
+                        isinstance(qe["default_params"], dict),
+                        "quick_entry.default_params 必须为对象",
+                    )
+            else:
+                require(type(qe) is bool, "quick_entry 必须为布尔值或配置对象")
+        if "surfaces" in raw:
+            surfaces = raw["surfaces"]
+            require(
+                isinstance(surfaces, list)
+                and bool(surfaces)
+                and all(isinstance(s, str) and s in VIEW_SURFACES for s in surfaces)
+                and len(surfaces) == len(set(surfaces)),
+                "视图 surfaces 声明无效",
+            )
+        require(
+            not ({"params_schema", "parameters"} <= raw.keys()),
+            "视图不可同时声明 params_schema 与 parameters",
+        )
+        schema = raw.get("params_schema", raw.get("parameters", EMPTY_SCHEMA))
+        validate_schema(schema)
+        default_params = raw.get("default_params")
+        if default_params is None and isinstance(raw.get("quick_entry"), dict):
+            default_params = raw["quick_entry"].get("default_params")
+        if default_params is not None:
+            require(isinstance(default_params, dict), "default_params 必须为对象")
+            require(
+                Draft202012Validator(schema).is_valid(default_params),
+                "default_params 不符合 params_schema",
+            )
+        seen_ids.add(view_id)
+
+
+def https_url(url):
+    if (
+        not isinstance(url, str)
+        or len(url) > 2048
+        or not url.startswith("https://")
+        or re.search(r"[\\\s\x00-\x1f\x7f-\x9f]", url)
+    ):
+        return False
+    try:
+        parts = urlsplit(url)
+        return bool(
+            parts.hostname
+            and "%" not in parts.netloc
+            and parts.username is None
+            and parts.password is None
+            and (parts.port is None or parts.port > 0)
+        )
+    except ValueError:
+        return False
+
+
+def validate_match(condition, fields, *, strict=False):
+    require(
+        isinstance(condition, dict)
+        and all(
+            key in fields
+            and (
+                not strict
+                or (isinstance(fields[key], dict) and not fields[key].get("x-secret"))
+            )
+            and isinstance(values, list)
+            and values
+            and all(
+                type(value) in (str, bool, int, float)
+                and (not strict or Draft202012Validator(fields[key]).is_valid(value))
+                for value in values
+            )
+            for key, values in condition.items()
+        ),
+        "无效的配置匹配条件",
+    )
+
+
+def matches_config(condition, config):
+    for key, choices in condition.items():
+        value = config.get(key)
+        if not any(
+            value == choice and isinstance(value, bool) == isinstance(choice, bool)
+            for choice in choices
+        ):
+            return False
+    return True
+
+
+def validate_docs(docs, fields):
+    def label(value):
+        return isinstance(value, str) and 0 < len(value.strip()) <= 160
+
+    require(
+        isinstance(docs, dict)
+        and docs.keys() <= {"entry", "title", "topics", "quick_links"}
+        and markdown_path(docs.get("entry"))
+        and label(docs.get("title", "图文配置教程")),
+        "无效的插件文档入口",
+    )
+    topics = docs.get("topics", [])
+    links = docs.get("quick_links", [])
+    require(isinstance(topics, list) and len(topics) <= 12, "无效的文档主题列表")
+    require(isinstance(links, list) and len(links) <= 8, "无效的文档快捷链接列表")
+    ids = set()
+    for topic in topics:
+        require(
+            isinstance(topic, dict)
+            and topic.keys() <= {"id", "title", "path", "match_config"}
+            and isinstance(topic.get("id"), str)
+            and NAME.fullmatch(topic["id"])
+            and topic["id"] not in ids
+            and label(topic.get("title"))
+            and markdown_path(topic.get("path")),
+            "无效的插件文档主题",
+        )
+        validate_match(topic.get("match_config", {}), fields, strict=True)
+        ids.add(topic["id"])
+    for link in links:
+        require(
+            isinstance(link, dict)
+            and link.keys() <= {"label", "url", "match_config"}
+            and label(link.get("label"))
+            and https_url(link.get("url")),
+            "无效的插件文档快捷链接",
+        )
+        validate_match(link.get("match_config", {}), fields, strict=True)
+
+
+def validate_schema(schema, *, config=False):
+    require(
+        isinstance(schema, dict) and schema.get("type") == "object",
+        "Schema 必须声明 object",
+    )
+
+    # MVP accepts a self-contained schema. Ref resolution must never perform I/O.
+    def check_refs(node):
+        if isinstance(node, dict):
+            require(
+                not (node.keys() & {"$ref", "$dynamicRef", "$recursiveRef"}),
+                "Schema 禁止引用",
+            )
+            for item in node.values():
+                check_refs(item)
+        elif isinstance(node, list):
+            for item in node:
+                check_refs(item)
+
+    check_refs(schema)
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError:
+        raise ValueError("无效的 JSON Schema") from None
+    fields = schema.get("properties", {})
+    require(set(schema.get("required", [])) <= fields.keys(), "Schema 必填字段未声明")
+    if config:
+        for field, spec in fields.items():
+            require(
+                NAME.fullmatch(field)
+                and not field.endswith("_configured")
+                and isinstance(spec, dict)
+                and spec.get("type")
+                in ("string", "array", "integer", "number", "boolean"),
+                "无效的配置字段",
+            )
+            if spec.get("x-secret"):
+                require(
+                    spec.get("x-secret") is True
+                    and spec["type"] == "string"
+                    and "default" not in spec
+                    and "enum" not in spec
+                    and "const" not in spec,
+                    "Secret 字段必须是无预设值的字符串",
+                )
+            validate_match(spec.get("x-visible-when", {}), fields)
+            if "x-required-when" in spec:
+                require(spec["x-required-when"], "条件必填必须声明匹配条件")
+                validate_match(spec["x-required-when"], fields, strict=True)
+            if spec.get("x-widget") == "segmented":
+                require(
+                    spec.get("enum")
+                    and all(
+                        type(option) in (str, bool, int, float)
+                        for option in spec["enum"]
+                    ),
+                    "分段控件必须声明标量选项",
+                )
+            labels = spec.get("x-enum-labels", {})
+            require(
+                type(spec.get("x-collapsed", False)) is bool
+                and spec.get("x-tier", "primary") in ("primary", "advanced")
+                and isinstance(labels, dict)
+                and all(
+                    key in spec.get("enum", []) and isinstance(label, str)
+                    for key, label in labels.items()
+                ),
+                "无效的配置界面声明",
+            )
+            if "default" in spec:
+                require(
+                    Draft202012Validator(spec).is_valid(spec["default"]),
+                    "配置默认值无效",
+                )
+
+
+def validate_webhooks(webhooks, capabilities, permissions, fields):
+    if webhooks or "webhooks" in capabilities or "http:webhook" in permissions:
+        require(
+            webhooks
+            and "webhooks" in capabilities
+            and {"secrets:own", "http:webhook"} <= set(permissions),
+            "Webhook 必须同时声明端点、能力和权限",
+        )
+    endpoints = set()
+    required = {"endpoint", "methods", "auth", "handler"}
+    allowed = required | {"max_body_bytes", "rate_limit_per_min"}
+    for webhook in webhooks:
+        require(required <= webhook.keys() <= allowed, "Webhook 字段缺失或未知")
+        endpoint, handler = webhook["endpoint"], webhook["handler"]
+        require(
+            isinstance(endpoint, str)
+            and NAME.fullmatch(endpoint)
+            and endpoint not in endpoints
+            and webhook["methods"] == ["POST"]
+            and isinstance(handler, str)
+            and NAME.fullmatch(handler)
+            and handler not in WEBHOOK_RESERVED_HANDLERS,
+            "Webhook 端点、方法或处理器无效",
+        )
+        auth = webhook["auth"]
+        require(
+            isinstance(auth, dict)
+            and auth.keys() == {"type", "secret_field"}
+            and auth["type"] == "bearer_secret"
+            and isinstance(auth["secret_field"], str)
+            and fields.get(auth["secret_field"], {}).get("x-secret") is True,
+            "Webhook 必须使用声明的 Secret 字段鉴权",
+        )
+        size = webhook.get("max_body_bytes", WEBHOOK_DEFAULT_BODY_BYTES)
+        rate = webhook.get("rate_limit_per_min", WEBHOOK_DEFAULT_RATE)
+        require(
+            type(size) is int
+            and 1 <= size <= WEBHOOK_MAX_BODY_BYTES
+            and type(rate) is int
+            and 1 <= rate <= WEBHOOK_MAX_RATE,
+            "Webhook 请求体或限流上限无效",
+        )
+        endpoints.add(endpoint)
+
+
+def load_manifest(package: Path):
+    path = package / "plugin.json"
+    require(
+        not package.is_symlink() and path.is_file() and not path.is_symlink(),
+        "缺少有效插件清单",
+    )
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeError, ValueError):
+        raise ValueError("无法解析 plugin.json") from None
+    require(isinstance(manifest, dict), "清单必须是对象")
+    base = {
+        "schema_version",
+        "id",
+        "name",
+        "version",
+        "description",
+        "author",
+        "license",
+        "min_pa_version",
+        "runtime",
+        "capabilities",
+        "permissions",
+    }
+    extra = {
+        "repository",
+        "config_schema",
+        "channels",
+        "hooks",
+        "tools",
+        "ui_slots",
+        "webhooks",
+        "bundled_skills",
+        "briefing",
+        "views",
+        "i18n",
+        "docs",
+    }
+    require(base <= manifest.keys() <= base | extra, "清单字段缺失或未知")
+    require(manifest["schema_version"] == "1.0", "不支持的清单版本")
+    require(
+        isinstance(manifest["id"], str)
+        and PLUGIN_ID.fullmatch(manifest["id"])
+        and package.name == manifest["id"],
+        "插件 ID 无效或与目录名不一致",
+    )
+    for field in ("name", "description", "license"):
+        value = manifest[field]
+        require(
+            isinstance(value, str) and 0 < len(value.strip()) <= 160, f"无效的 {field}"
+        )
+    require(
+        isinstance(manifest["author"], dict)
+        and isinstance(manifest["author"].get("name"), str)
+        and manifest["author"]["name"].strip(),
+        "缺少插件作者",
+    )
+    version_key(manifest["version"])
+    require(
+        version_key(manifest["min_pa_version"]) <= version_key(HOST_VERSION),
+        "宿主版本过低",
+    )
+    runtime = manifest["runtime"]
+    require(
+        isinstance(runtime, dict) and runtime.get("type") == "python_inproc",
+        "当前宿主仅支持 python_inproc",
+    )
+    entry = runtime.get("entry", "")
+    require(isinstance(entry, str) and ENTRY.fullmatch(entry), "无效的 Python 入口")
+    timeout = runtime.get("timeout_sec", 15)
+    require(
+        type(timeout) in (int, float) and 1 <= timeout <= 120, "插件超时须为 1–120 秒"
+    )
+    capabilities, permissions = manifest["capabilities"], manifest["permissions"]
+    for values in (capabilities, permissions):
+        require(
+            isinstance(values, list)
+            and all(isinstance(v, str) for v in values)
+            and len(values) == len(set(values)),
+            "无效或重复的能力/权限声明",
+        )
+    extensions = {
+        "channels": "channel",
+        "hooks": "hooks",
+        "tools": "tools",
+        "ui_slots": "ui_slots",
+        "webhooks": "webhooks",
+        "bundled_skills": "skills",
+        "views": "views",
+    }
+    require(
+        set(capabilities) <= (set(extensions.values()) | {"service", "briefing"}),
+        "未知的插件能力",
+    )
+    for field, capability in extensions.items():
+        if field == "bundled_skills":
+            continue
+        values = manifest.get(field, [])
+        require(
+            isinstance(values, list)
+            and all(isinstance(v, dict) for v in values)
+            and (not values or capability in capabilities),
+            f"无效的 {field} 声明",
+        )
+    patterns = []
+    for permission in permissions:
+        if permission.startswith("events:subscribe:"):
+            pattern = permission.removeprefix("events:subscribe:")
+            require(EVENT.fullmatch(pattern), "无效的事件权限")
+            patterns.append(pattern)
+        else:
+            require(
+                permission
+                in {
+                    "network:outbound",
+                    "secrets:own",
+                    "storage:own",
+                    "host:info",
+                    "http:webhook",
+                }
+                or (
+                    "service" in capabilities
+                    and permission.startswith("process:spawn:")
+                    and PROCESS_BINARY.fullmatch(
+                        permission.removeprefix("process:spawn:")
+                    )
+                )
+                or re.fullmatch(r"network:outbound:(?:\*|[A-Za-z0-9.-]+)", permission),
+                "当前宿主不支持所声明的权限",
+            )
+    if "repository" in manifest:
+        require(
+            isinstance(manifest["repository"], str)
+            and re.fullmatch(r"https://[^\s]+", manifest["repository"]),
+            "无效的仓库 URL",
+        )
+    schema = manifest.get("config_schema", EMPTY_SCHEMA)
+    validate_schema(schema, config=True)
+    fields = schema.get("properties", {})
+    if "docs" in manifest:
+        validate_docs(manifest["docs"], fields)
+    if "bundled_skills" in manifest:
+        validate_bundled_skills(
+            manifest["bundled_skills"], capabilities, fields, package=package
+        )
+    if "briefing" in manifest:
+        validate_briefing(manifest["briefing"], capabilities)
+    elif "briefing" in capabilities:
+        raise ValueError("声明 briefing 能力必须提供 briefing 配置")
+    if "views" in manifest:
+        validate_views(manifest["views"], capabilities)
+    elif "views" in capabilities:
+        raise ValueError("声明 views 能力必须提供 views 配置")
+    require(
+        not any(s.get("x-secret") for s in schema.get("properties", {}).values())
+        or "secrets:own" in permissions,
+        "缺少 Secret 权限",
+    )
+    validate_webhooks(
+        manifest.get("webhooks", []),
+        capabilities,
+        permissions,
+        schema.get("properties", {}),
+    )
+    for channel in manifest.get("channels", []):
+        require(
+            isinstance(channel.get("id"), str)
+            and NAME.fullmatch(channel["id"])
+            and isinstance(channel.get("name"), str)
+            and type(channel.get("supports_test", False)) is bool,
+            "无效的通道声明",
+        )
+    require(
+        len({c["id"] for c in manifest.get("channels", [])})
+        == len(manifest.get("channels", [])),
+        "通道 ID 重复",
+    )
+    for hook in manifest.get("hooks", []):
+        event = hook.get("event")
+        require(
+            isinstance(event, str)
+            and EVENT.fullmatch(event)
+            and "*" not in event
+            and any(fnmatchcase(event, p) for p in patterns)
+            and isinstance(hook.get("handler"), str)
+            and NAME.fullmatch(hook["handler"])
+            and isinstance(hook.get("filter", {}), dict),
+            "无效或未授权的 Hook",
+        )
+    names = set()
+    for tool in manifest.get("tools", []):
+        name = tool.get("name")
+        if isinstance(name, str):
+            require(
+                len(f"plugin__{manifest['id']}__{name}") <= 64,
+                "插件工具全名最多 64 字符",
+            )
+        require(
+            isinstance(name, str)
+            and NAME.fullmatch(name)
+            and name not in names
+            and isinstance(tool.get("description"), str)
+            and tool["description"].strip()
+            and tool.get("risk_level") in ("L0", "L1", "L2")
+            and tool.get("exposure") == "secondary",
+            "无效的二级工具声明",
+        )
+        validate_schema(tool.get("parameters"))
+        names.add(name)
+    action_ids = set()
+    for slot in manifest.get("ui_slots", []):
+        actions = slot.get("actions", [])
+        require(
+            isinstance(slot.get("slot"), str)
+            and (
+                slot["slot"] != "settings.status_card"
+                or slot.get("renderer") == "status_panel"
+            )
+            and isinstance(actions, list)
+            and all(
+                isinstance(action, dict)
+                and isinstance(action.get("id"), str)
+                and NAME.fullmatch(action["id"])
+                and isinstance(action.get("label"), str)
+                and type(action.get("requires_configured", True)) is bool
+                and action["id"]
+                not in {"on_load", "on_unload", "on_config_changed", "get_status_panel"}
+                for action in actions
+            ),
+            "无效的 UI 扩展位",
+        )
+        for action in actions:
+            require(
+                not {"x-visible-when", "visible_when"} <= action.keys()
+                and action.get("tier", "primary") in ("primary", "secondary"),
+                "无效的动作界面声明",
+            )
+            validate_match(
+                action.get("x-visible-when", action.get("visible_when", {})),
+                fields,
+                strict=True,
+            )
+        if slot["slot"] in {"settings.panel", "settings.status_card"}:
+            for action in actions:
+                require(action["id"] not in action_ids, "插件动作 ID 重复")
+                action_ids.add(action["id"])
+    return manifest

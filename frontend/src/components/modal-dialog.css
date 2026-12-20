@@ -1,0 +1,105 @@
+dialog.modal-dialog {
+  outline: none;
+  overscroll-behavior: contain;
+  translate: 0 var(--sheet-offset, 0px);
+}
+
+dialog.modal-dialog::backdrop {
+  background: color-mix(in srgb, var(--bg-mask) var(--sheet-mask-strength, 100%), transparent);
+}
+
+dialog.modal-dialog[data-sheet-motion] {
+  animation: none;
+}
+
+dialog.modal-dialog[data-sheet-motion="returning"] {
+  transition: translate 300ms cubic-bezier(.22, 1.35, .44, 1);
+}
+
+dialog.modal-dialog[data-sheet-motion="closing"] {
+  transition: translate 220ms ease-in;
+}
+
+dialog.modal-dialog:is([data-sheet-motion="returning"], [data-sheet-motion="closing"])::backdrop {
+  transition: background-color 220ms ease;
+}
+
+dialog.modal-dialog .dialog-close {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  min-width: 0;
+  min-height: 0;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  background: transparent;
+}
+
+dialog.modal-dialog .dialog-close:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+dialog.modal-dialog .dialog-close svg {
+  width: 15px;
+  height: 15px;
+}
+
+.sheet-handle {
+  display: none;
+}
+
+.dialog-close:focus-visible,
+.sheet-handle:focus-visible {
+  outline: 1px solid var(--accent-primary);
+  outline-offset: 1px;
+}
+
+@media (max-width: 767px) {
+  dialog.modal-sheet[data-sheet-motion="dragging"],
+  dialog.modal-sheet[data-sheet-motion="closing"] {
+    user-select: none;
+  }
+
+  dialog.modal-sheet [data-sheet-header] {
+    padding-top: 18px;
+    touch-action: none;
+  }
+
+  .sheet-handle {
+    display: flex;
+    position: absolute;
+    top: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 64px;
+    height: 20px;
+    border: 0;
+    border-radius: var(--radius-pill);
+    padding: 0;
+    cursor: grab;
+  }
+
+  .sheet-handle > span {
+    width: 36px;
+    height: 4px;
+    border-radius: var(--radius-pill);
+    background: color-mix(in srgb, var(--text-secondary) 35%, transparent);
+  }
+
+  dialog.modal-sheet.execution.execution-3band[open] {
+    height: var(--sheet-height);
+    max-height: var(--sheet-height);
+  }
+}
+
+@media (max-width: 640px) {
+  dialog.modal-sheet .dialog-close {
+    display: none;
+  }
+}

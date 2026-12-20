@@ -1,0 +1,222 @@
+"""Detached post-turn organizer: semantic routing, topic linking, and Wiki distillation."""
+
+import json
+import logging
+import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
+
+from pydantic import BaseModel, ConfigDict
+
+from backend.agent import deepseek
+from backend.core import storage
+from backend.knowledge import semantic_router, topics, wiki_pipeline
+from backend.knowledge.router import SECRET
+from backend.runtime import aux_llm
+from backend.safety.secret_detector import redact_secret_fields
+
+logger = logging.getLogger(__name__)
+# Serialize follow-ups so recent() can see the preceding turn. Never wait for capacity.
+_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="turn-organizer")
+_capacity = BoundedSemaphore(32)
+_wiki_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wiki-ingest")
+_wiki_capacity = BoundedSemaphore(32)
+
+
+class Summary(BaseModel):
+    model_config = ConfigDict(strict=True)
+    domain: str | None = None
+    archived: bool = False
+    topic: dict[str, str] | None = None
+    parent: int | None = None
+    topic_id: int | None = None
+    new_topic: dict | None = None
+    wiki_worthy: bool = False
+    topic_hint: str = ""
+
+
+def submit(turn):
+    if not aux_llm.routes() or not _capacity.acquire(blocking=False):
+        return
+    try:
+        job = _pool.submit(organize, turn["id"])
+    except RuntimeError:  # shutting down
+        _capacity.release()
+        return
+    job.add_done_callback(lambda _: _capacity.release())
+
+
+def organize(mid):
+    try:
+        _organize(mid)
+    except Exception as exc:
+        # This detached job must never replace a successful answer or retry a write.
+        logger.debug("回合 #%s 整理跳过 (%s)", mid, type(exc).__name__)
+
+
+def _organize(mid):
+    # Step 1: Lightweight semantic space routing for unassigned turns (pushes SSE on match).
+    semantic_decision = semantic_router.classify_and_update_turn(mid)
+
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, mid)
+        if not turn or turn["filed"] or not turn["reply"]:
+            return
+        if topics.private_turn(turn):
+            return
+        spaces = semantic_router.active_spaces(db)
+        recent = topics.recent(db, mid)
+        space_topics = (
+            topics.recent_space_topics(db, turn["domain"]) if turn["domain"] else []
+        )
+        has_active_subtasks = bool(
+            db.execute(
+                """SELECT 1 FROM subtasks
+                   WHERE (message_id=? OR anchor_message_id=?)
+                     AND status IN ('queued', 'running')
+                   LIMIT 1""",
+                (mid, mid),
+            ).fetchone()
+        )
+    safe_turn = redact_secret_fields({key: turn[key] for key in ("content", "reply", "quoted_text")})
+    raw_summary = deepseek.summarize(
+        safe_turn,
+        safe_turn["reply"],
+        spaces=redact_secret_fields(spaces),
+        recent=redact_secret_fields(recent),
+        space_topics=redact_secret_fields(space_topics),
+    )
+    if not raw_summary:
+        return
+    result = Summary.model_validate(raw_summary)
+    if SECRET.search(result.model_dump_json()):
+        return
+    active_slugs = {s["slug"] for s in spaces}
+    if result.domain is not None and result.domain not in active_slugs:
+        result = result.model_copy(update={"domain": None})
+
+    with storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        current = storage.fetch_turn(db, mid)
+        if not current or any(
+            current[k] != turn[k]
+            for k in (
+                "content",
+                "reply",
+                "domain",
+                "archived",
+                "filed",
+                "topic",
+                "topic_parent",
+            )
+        ):
+            return
+        # Never overwrite user-locked domain, already-archived domain, or wait-for-subtask turn.
+        domain = current["domain"]
+        archived = bool(current["archived"])
+        if (
+            not current.get("domain_locked")
+            and not archived
+            and not has_active_subtasks
+            and semantic_decision is None
+            and result.archived
+            and result.domain in active_slugs
+        ):
+            domain = result.domain
+            archived = True
+            semantic_router.apply_domain_update(
+                db, mid, domain, sync_record=True, notify=True
+            )
+        parent = result.parent if result.parent in {r["id"] for r in recent} else None
+        topics.link(db, mid, {**(result.topic or {}), "parent": parent})
+        if domain:
+            topics.assign_or_create_topic(
+                db, mid, topic_id=result.topic_id, new_topic=result.new_topic
+            )
+        db.notify("message", mid)
+        if (
+            not archived
+            or not domain
+            or not result.wiki_worthy
+            or any(
+                call["name"] == "save_to_wiki" and call["ok"]
+                for call in turn["tool_calls"]
+            )
+        ):
+            return
+    _submit_wiki(_ingest_turn, mid, domain, result.topic_hint[:160], turn["reply"])
+
+
+def _ingest_turn(mid, domain, title, reply):
+    try:
+        with storage.database() as db:
+            wiki_pipeline.ingest_to_wiki(db, wiki_pipeline.WikiIngestRequest(
+                kind="turn", space_slug=domain, message_id=mid, title=title, content=reply,
+            ))
+    except Exception:
+        logger.warning("回合 #%s Wiki 沉淀失败", mid, exc_info=True)
+
+
+def _submit_wiki(fn, *args):
+    if not _wiki_capacity.acquire(blocking=False):
+        return
+    try:
+        job = _wiki_pool.submit(fn, *args)
+    except RuntimeError:
+        _wiki_capacity.release()
+        return
+    job.add_done_callback(lambda _: _wiki_capacity.release())
+
+
+def submit_subtask_wiki(tid: int, *, force: bool = False) -> None:
+    """Schedule detached subtask compilation via the configured auxiliary provider."""
+    if (force or not os.getenv("PYTEST_CURRENT_TEST")) and aux_llm.routes():
+        _submit_wiki(_compile_subtask_wiki_safe, tid)
+
+
+def _compile_subtask_wiki_safe(tid: int) -> None:
+    try:
+        compile_subtask_closeout_to_wiki(tid)
+    except Exception as exc:
+        logger.warning("子任务 #%s Wiki 沉淀失败 (%s)", tid, type(exc).__name__, exc_info=True)
+
+
+def compile_subtask_closeout_to_wiki(tid: int) -> dict | None:
+    """Distill a completed subtask's <closeout> into wiki_pages + memory/wiki + notes/index.md via aux_llm."""
+    with storage.database() as db:
+        row = db.execute(
+            """SELECT s.id, s.message_id, s.anchor_message_id, s.title, s.status,
+                      s.result, s.report_path, s.runner_meta,
+                      m.domain AS domain
+               FROM subtasks s
+               LEFT JOIN messages m ON m.id = coalesce(s.anchor_message_id, s.message_id)
+               WHERE s.id=?""",
+            (tid,),
+        ).fetchone()
+        if not row or row["status"] != "done":
+            return None
+        active_slugs = [s["slug"] for s in semantic_router.active_spaces(db)]
+        domain = row["domain"] if row["domain"] in active_slugs else next(iter(active_slugs), None)
+
+    from backend.runtime import closeout
+
+    parsed, content = closeout.extract_closeout(row["result"] or "")
+    meta = {}
+    if row["runner_meta"]:
+        try:
+            meta = json.loads(row["runner_meta"])
+        except (ValueError, TypeError):
+            pass
+    co = meta.get("closeout") if isinstance(meta, dict) else None
+    co = co if isinstance(co, dict) else parsed
+    if not row["report_path"] and not any(
+        (co or {}).get(key) for key in ("answer", "did", "artifacts", "pitfalls", "verified")
+    ):
+        return None
+
+    with storage.database() as db:
+        return wiki_pipeline.ingest_to_wiki(db, wiki_pipeline.WikiIngestRequest(
+            kind="subtask", space_slug=domain, title=row["title"], content=content,
+            message_id=row["anchor_message_id"] or row["message_id"],
+            subtask_id=tid, report_path=row["report_path"], closeout=co or {},
+        ))

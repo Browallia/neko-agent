@@ -1,0 +1,93 @@
+.auth-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 99px;
+  padding: 4px 9px;
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.auth-badge i {
+  background: currentColor;
+}
+.auth-badge.ready {
+  background: var(--domain-daily-bg);
+  color: var(--domain-daily);
+}
+.auth-badge:is(.logged_out, .unconfigured, .pending) {
+  background: var(--domain-life-bg);
+  color: var(--domain-life);
+}
+.connection {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.connection p {
+  margin: 4px 0 8px;
+}
+.connection .success {
+  color: var(--status-ok);
+}
+.connection svg.lucide {
+  width: 14px;
+  height: 14px;
+}
+.connection button {
+  font-size: 13px;
+}
+.connection .auth-disclosure {
+  width: 100%;
+  justify-content: space-between;
+  padding: 5px 0;
+}
+.auth-disclosure[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.connection a,
+.connection .auth-check {
+  color: var(--accent-hover);
+  padding-inline: 0;
+  text-decoration: none;
+}
+.connection .primary {
+  padding: 8px 14px;
+  margin: 4px 6px 4px 0;
+}
+.connection details {
+  margin: 8px 0;
+}
+.connection summary {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.connection code {
+  color: var(--text-secondary);
+  background: var(--bg-hover);
+}
+.connection .secret-form {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+.connection .secret-form input {
+  flex: 1 1 130px;
+  min-width: 0;
+  background: var(--bg-canvas);
+  font-size: 14px;
+}
+.connection .secret-form button {
+  flex: none;
+  margin: 0;
+}
+@media (max-width: 480px) {
+  .connection .secret-form input {
+    font-size: 16px;
+    flex-basis: 100%;
+  }
+}

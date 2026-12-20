@@ -1,0 +1,111 @@
+.space-icon[data-space-icon-tone="tech"] {
+  --space-icon-color: var(--dream-accent);
+}
+.space-icon[data-space-icon-tone="study"] {
+  --space-icon-color: var(--domain-daily);
+}
+.space-icon[data-space-icon-tone="work"] {
+  --space-icon-color: var(--domain-work);
+}
+.space-icon[data-space-icon-tone="finance"] {
+  --space-icon-color: var(--domain-stock);
+}
+.space-icon[data-space-icon-tone="life"] {
+  --space-icon-color: var(--domain-life);
+}
+svg.lucide.space-icon {
+  color: var(--space-icon-color);
+}
+.space-icon-trigger {
+  flex: none;
+  min-width: 32px;
+  min-height: 32px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+.space-icon-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+dialog.space-icon-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(480px, calc(100% - 28px));
+  height: auto;
+  max-height: min(580px, calc(var(--app-height, 100dvh) - 32px));
+  margin: auto;
+  padding: 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  overflow: hidden;
+  animation: none;
+}
+.space-icon-dialog-title,
+.space-icon-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.space-icon-dialog-title {
+  justify-content: space-between;
+}
+.space-icon-dialog-title h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.space-icon-search {
+  padding: 0 10px;
+  min-height: 38px;
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  background: var(--bg-surface);
+}
+.space-icon-search:focus-within {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 1px;
+}
+.space-icon-search input {
+  flex: 1;
+  font-size: 16px;
+  outline: none;
+}
+.space-icon-results {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 2px 4px;
+}
+.space-icon-results h3 {
+  color: var(--text-secondary);
+  font-size: 13px;
+  margin: 12px 0 6px;
+}
+.space-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(67px, 1fr));
+  gap: 5px;
+}
+.space-icon-grid button {
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  min-height: 54px;
+  padding: 5px 2px;
+  font-size: 12px;
+}
+.space-icon-grid button[aria-pressed="true"] {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--accent-primary);
+}
+@media (max-width: 1023px) {
+  .space-create .space-icon-trigger {
+    min-width: 36px;
+    min-height: 36px;
+  }
+}

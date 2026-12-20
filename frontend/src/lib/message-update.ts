@@ -1,0 +1,89 @@
+import type { MorningBriefing, Turn } from "./chat-types";
+
+type BriefingSection = MorningBriefing["sections"][number];
+
+export function mergeTurn(previous: Turn | undefined, incoming: Turn, streamingId?: number) {
+  if (!previous) return incoming;
+  if (incoming.callback_subtask_id &&
+      (incoming.callback_revision ?? 0) < (previous.callback_revision ?? 0)) return previous;
+  return incoming.id === streamingId
+    ? { ...incoming, reply: previous.reply, decision: previous.decision }
+    : incoming;
+}
+
+export function mergeMessageUpdate(turns: Turn[], updated: Turn, streamingId?: number, insertCallback = true) {
+  const next = turns.map((turn) => {
+    if (turn.id === updated.id) {
+      return mergeTurn(turn, updated, streamingId);
+    }
+    const briefing = turn.morning_briefing;
+    if (!briefing || updated.task_status === undefined) return turn;
+    const todos = briefing.sections.find((section) => section.kind === "todos");
+    const done = updated.task_status !== "todo";
+    const archived = updated.task_status === null;
+    if (!todos?.items.some((todo) =>
+      todo.id === updated.id && (todo.done !== done || Boolean(todo.archived) !== archived)
+    )) return turn;
+    const sections = briefing.sections.map((section) => section === todos ? {
+      ...todos,
+      items: todos.items.map((todo) => todo.id === updated.id ? { ...todo, done, archived } : todo),
+    } : section);
+    return { ...turn, morning_briefing: { ...briefing, sections } };
+  });
+  if ((updated.morning_briefing || (insertCallback && updated.callback_subtask_id))
+    && !turns.some((turn) => turn.id === updated.id)) {
+    next.push(updated);
+    next.sort((a, b) => a.id - b.id);
+  }
+  return next;
+}
+
+export function removeWikiFromBriefings(turns: Turn[], pageId: number): Turn[] {
+  return turns.map((turn) => {
+    const briefing = turn.morning_briefing;
+    if (!briefing) return turn;
+    let changed = false;
+    const sections: BriefingSection[] = [];
+    for (const section of briefing.sections) {
+      if (section.kind !== "wiki") {
+        sections.push(section);
+        continue;
+      }
+      const nextItems = section.items.filter((item) => item.id !== pageId);
+      if (nextItems.length === section.items.length) {
+        sections.push(section);
+        continue;
+      }
+      changed = true;
+      if (nextItems.length || section.curation) {
+        sections.push({ ...section, items: nextItems });
+      }
+    }
+    return changed ? { ...turn, morning_briefing: { ...briefing, sections } } : turn;
+  });
+}
+
+export function clearWikiCurationFromBriefings(turns: Turn[], sha?: string | null): Turn[] {
+  return turns.map((turn) => {
+    const briefing = turn.morning_briefing;
+    if (!briefing) return turn;
+    let changed = false;
+    const sections: BriefingSection[] = [];
+    for (const section of briefing.sections) {
+      if (section.kind !== "wiki" || !section.curation) {
+        sections.push(section);
+        continue;
+      }
+      if (sha && section.curation.rollback_sha && section.curation.rollback_sha !== sha) {
+        sections.push(section);
+        continue;
+      }
+      changed = true;
+      if (section.items.length) {
+        const { curation: _removed, ...rest } = section;
+        sections.push(rest);
+      }
+    }
+    return changed ? { ...turn, morning_briefing: { ...briefing, sections } } : turn;
+  });
+}

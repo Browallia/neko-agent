@@ -1,0 +1,143 @@
+"""Human editable routing rules. Parse only explicit assignments, never quoted history."""
+
+import re
+from threading import RLock
+
+from backend.core import storage
+from backend.knowledge.router import SECRET
+
+LOCK = RLock()
+HEADER = "# 路由偏好\n\n"
+KEYS = {
+    "main": r"主\s*(?:agent|助手|会话|模型)",
+    "code": r"写代码|编程|代码(?:任务|开发)?|开发任务",
+    "complex": r"复杂(?:任务|分析)?|深度分析|深入分析",
+    "simple": r"简单(?:任务|问题)?|轻量任务|小任务",
+}
+RULE = re.compile(
+    r"(?:[-*]\s*)?(?:(?:请|帮我|记住|以后|今后|默认|把|我希望|我习惯|让|都)\s*)*"
+    + "(?P<key>"
+    + "|".join(KEYS.values())
+    + ")"
+    + r"\s*(?:默认|都|优先|一律)?\s*(?:交给|切换到|使用|改用|设为|改成|用|走|选|[:：=])\s*"
+    r"(?P<target>[a-z0-9. _-]+)",
+    re.IGNORECASE,
+)
+
+
+def parse(text):
+    rules = {}
+    for part in re.split(r"[,，。；;\n、]", text):
+        match = RULE.fullmatch(part.strip())
+        if not match:
+            continue
+        key = next(
+            k for k, v in KEYS.items() if re.fullmatch(v, match["key"], re.IGNORECASE)
+        )
+        target = match["target"].strip().lower()
+        provider = next(
+            (
+                p
+                for p in ("agy", "codex", "claude", "deepseek", "ollama", "auto", "local")
+                if target == p or target.startswith((p + " ", p + "-"))
+            ),
+            None,
+        )
+        model = target.removeprefix(provider + " ").strip() if provider else target
+        if model == provider:
+            model = ""
+        if model in ("neon", "gemini neon", "gemini 4 neon"):
+            provider, model = "agy", "gemini-4-neon-high"
+        elif model == "gpt":
+            provider, model = "codex", "gpt-6.3-astra"
+        elif not provider and model.startswith(("gemini-", "gpt-")):
+            provider = "agy" if model.startswith("gemini-") else "codex"
+        if provider and (not model or re.fullmatch("[a-z0-9._-]+", model)):
+            rules[key] = (provider, model)
+    return rules
+
+
+def read():
+    path = storage.MEM / "instructions.md"
+    with LOCK:
+        if not path.exists():
+            storage.write(path, HEADER)
+        return path.read_text(encoding="utf8")
+
+
+def save(text):
+    if SECRET.search(text) or "\0" in text or len(text) > 16000:
+        raise ValueError("请移除敏感信息或缩短路由规则")
+    with LOCK:
+        storage.write(storage.MEM / "instructions.md", text)
+        if read() != text:
+            raise ValueError("路由规则回读不一致")
+
+
+def remember(rules):
+    with LOCK:
+        content = read().rstrip()
+        for key, (provider, model) in rules.items():
+            label = {
+                "main": "主 Agent",
+                "code": "写代码",
+                "simple": "简单任务",
+                "complex": "复杂分析",
+            }[key]
+            line = f"- {label}：{provider} {model}".rstrip()
+            content = re.sub(rf"(?m)^- {label}：.*\n?", "", content).rstrip()
+            content += "\n" + line
+        save(content + "\n")
+
+
+def validate_rules(rules):
+    from fastapi import HTTPException
+
+    from backend.runtime import subtasks
+
+    for key, (provider, model) in rules.items():
+        if not model and (
+            provider == "auto" or (provider == "local" and key == "main")
+        ):
+            continue
+        choices = subtasks.routes().get(provider, [])
+        if not choices or model and model not in choices:
+            raise HTTPException(400, f"执行器或模型不可用：{provider} {model}")
+
+
+def manage(args):
+    with LOCK:
+        text = read()
+        rules = parse(text)
+        action = args["action"]
+        if action == "list":
+            return rules
+        key = args["key"]
+        if key not in KEYS or action not in ("remove", "add", "replace", "upsert"):
+            raise ValueError("未知路由或操作")
+        if action != "upsert" and (key in rules) == (action == "add"):
+            raise ValueError("路由已存在或目标路由不存在，请核对范围后用 upsert")
+        # Remove even hand-written assignments, preserving neighboring rules.
+        content = "".join(
+            part
+            for part in re.split(r"([,，。；;\n、])", text)
+            if key not in parse(part)
+        )
+        if action != "remove":
+            target = (args["provider"], args.get("model") or "")
+            validate_rules({key: target})
+            label = {
+                "main": "主 Agent",
+                "code": "写代码",
+                "simple": "简单任务",
+                "complex": "复杂分析",
+            }[key]
+            content = (
+                content.rstrip()
+                + f"\n- {label}：{target[0]} {target[1]}".rstrip()
+                + "\n"
+            )
+            if parse(content).get(key) != target:
+                raise ValueError("无法解析路由")
+        save(content)
+        return parse(content)

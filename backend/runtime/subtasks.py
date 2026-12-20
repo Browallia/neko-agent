@@ -1,0 +1,2867 @@
+"""Durable dispatch inbox, concurrent multi-runner worker pool, and replayable status outbox."""
+
+import asyncio
+import json
+import logging
+import re
+import sqlite3
+import threading
+import time
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path as FilePath
+from typing import Annotated, Any, Literal
+
+import httpx
+from fastapi import APIRouter, HTTPException, Path, Query
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+
+from backend.agent import decisions, preferences, reply_sanitizer
+from backend.core import config, events, storage, telemetry
+from backend.core.storage import (
+    TURN_SQL,
+    add_usage,
+    context_messages,
+    database,
+    get_settings,
+    hydrate_turns,
+    propose_memory,
+)
+from backend.knowledge import semantic_router, topics
+from backend.knowledge.router import SECRET, classify, keyword_match
+from backend.plugins.secrets import redact as redact_plugin_secret
+from backend.runtime import (
+    agy_catalog,
+    closeout,
+    codex_catalog,
+    codex_deepseek,
+    continuations,
+    quotas,
+    runners,
+    step_summary,
+    subtask_fallback,
+)
+from backend.runtime.adapters.base import PendingMessage, TurnControl
+
+api = APIRouter(prefix="/api/subtasks")
+TaskId = Annotated[int, Path(gt=0, le=2**63 - 1)]
+logger = logging.getLogger(__name__)
+TASK_MODES = ("execute", "design", "review", "research")
+SYSTEM = (
+    "你是后台执行子任务的专家助手。请直接完成当前任务并输出最终中文结果，说明依据和不确定性，不要回复'已派发'。\n\n"
+    + closeout.CLOSEOUT_PROMPT_CONTRACT
+)
+
+
+def normalize_task_mode(raw: str | None) -> str:
+    mode = (raw or "execute").strip().lower()
+    return mode if mode in TASK_MODES else "execute"
+
+
+def normalize_task_kind(raw: str | None) -> str:
+    kind = (raw or "").strip().lower()
+    return kind if kind in ("simple", "complex", "code") else ""
+COMMAND = re.compile(r"^/(?:dispatch|派发)(?:\s+|$)", re.IGNORECASE)
+DEEP = re.compile(r"^(?:请)?(?:帮我)?(?:深度分析|深入分析|异步处理|后台分析|后台处理)")
+_SAFETY_DENIAL = re.compile(
+    r"(?:审批|安全策略|权限确认).{0,20}(?:拒绝|未批准|取消|超时)"
+    r"|(?:拒绝|未批准).{0,12}(?:审批|安全操作)"
+    r"|(?:approval|safety policy).{0,20}(?:denied|rejected|expired|cancelled)"
+    r"|(?:denied|rejected).{0,12}(?:approval|safety policy)",
+    re.IGNORECASE,
+)
+FAILURE_QUESTION = "后台任务未完成，接下来希望怎么处理？"
+FAILURE_CHOICES = "可用当前模型重试（也可指定其他模型），或暂不处理。"
+REPORT_LIMIT = 900
+
+
+TargetProvider = Literal["auto", "agy", "codex", "claude", "ollama", "deepseek"]
+
+
+class LiveStreamBuffer:
+    """In-memory ring buffer for live subtask output with ~250ms throttled SSE notifications."""
+
+    def __init__(self, tid: int, max_chars: int = 24000, throttle_sec: float = 0.25):
+        self.tid = tid
+        self.max_chars = max_chars
+        self.throttle_sec = throttle_sec
+        self._buf = ""
+        self._last_publish = 0.0
+        self._lock = threading.Lock()
+        self._timer: asyncio.TimerHandle | None = None
+
+    def append(self, chunk: str, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        if not chunk:
+            return
+        stamp = time.monotonic()
+        publish_now = False
+        delay = 0.0
+        with self._lock:
+            self._buf = (self._buf + chunk)[-self.max_chars :]
+            elapsed = stamp - self._last_publish
+            if elapsed >= self.throttle_sec:
+                self._last_publish = stamp
+                publish_now = True
+            else:
+                delay = max(0.01, self.throttle_sec - elapsed)
+        if publish_now:
+            events.publish("subtask_delta", self.tid)
+        elif loop is not None and not loop.is_closed():
+            def _schedule() -> None:
+                if self._timer is None or self._timer.cancelled():
+                    self._timer = loop.call_later(delay, self._flush_timer)
+
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(_schedule)
+
+    def _flush_timer(self) -> None:
+        self._timer = None
+        with self._lock:
+            self._last_publish = time.monotonic()
+        events.publish("subtask_delta", self.tid)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buf = ""
+            self._last_publish = time.monotonic()
+        events.publish("subtask_delta", self.tid)
+
+    def snapshot(self) -> str:
+        with self._lock:
+            return self._buf
+
+    def close(self) -> None:
+        if self._timer is not None:
+            with suppress(Exception):
+                self._timer.cancel()
+            self._timer = None
+
+
+@dataclass
+class ActiveSubtaskHandle:
+    tid: int
+    attempt: int
+    loop: asyncio.AbstractEventLoop
+    cancel_event: asyncio.Event
+    steer_event: asyncio.Event
+    inbox: asyncio.Queue[int]
+    live_buffer: LiveStreamBuffer
+
+
+# Runtime registry for in-flight tasks, cancellation, steer, inbox & live output.
+_active_handles: dict[int, ActiveSubtaskHandle] = {}
+_cancel_events: dict[int, tuple[int, asyncio.AbstractEventLoop, asyncio.Event]] = {}
+_running_tasks: dict[int, asyncio.Task] = {}
+_waiting_approval_lock = threading.Lock()
+_waiting_approval_counts: dict[int, int] = {}
+_waiting_approval_tids: set[int] = set()
+
+
+def is_waiting_approval(tid: int) -> bool:
+    with _waiting_approval_lock:
+        return tid in _waiting_approval_tids
+
+
+def _active_compute_count() -> int:
+    with _waiting_approval_lock:
+        waiting = set(_waiting_approval_tids)
+    return sum(1 for tid, t in _running_tasks.items() if not t.done() and tid not in waiting)
+
+
+def enter_waiting_approval(tid: int, attempt: int, approval_id: str, summary: str) -> None:
+    with _waiting_approval_lock:
+        _waiting_approval_counts[tid] = _waiting_approval_counts.get(tid, 0) + 1
+        _waiting_approval_tids.add(tid)
+    stamp = now()
+    progress = f"等待安全确认：{summary[:80]}"
+    with database() as db:
+        row = db.execute(
+            """UPDATE subtasks SET status='waiting_approval', progress=?, last_activity_at=?
+               WHERE id=? AND attempt=? AND status IN ('running', 'waiting_approval')
+               RETURNING *""",
+            (progress, stamp, tid, attempt),
+        ).fetchone()
+        if row:
+            event(db, row)
+    record_step(
+        tid,
+        attempt,
+        {
+            "item_id": f"approval-{approval_id}",
+            "kind": "approval",
+            "status": "running",
+            "title": f"等待确认：{summary[:100]}",
+            "summary": "高危操作已暂停，等待用户确认",
+        },
+    )
+
+
+def exit_waiting_approval(
+    tid: int, attempt: int, approval_id: str, outcome: str, summary: str
+) -> None:
+    with _waiting_approval_lock:
+        count = max(0, _waiting_approval_counts.get(tid, 1) - 1)
+        if count == 0:
+            _waiting_approval_counts.pop(tid, None)
+            _waiting_approval_tids.discard(tid)
+        else:
+            _waiting_approval_counts[tid] = count
+    stamp = now()
+    still_waiting = is_waiting_approval(tid)
+    approved = outcome == "approved"
+    if not still_waiting:
+        with database() as db:
+            row = db.execute(
+                """UPDATE subtasks SET status='running', progress=?, last_activity_at=?
+                   WHERE id=? AND attempt=? AND status='waiting_approval'
+                   RETURNING *""",
+                ("已确认，继续执行…" if approved else "操作未获批准，调整方案中…", stamp, tid, attempt),
+            ).fetchone()
+            if row:
+                event(db, row)
+    record_step(
+        tid,
+        attempt,
+        {
+            "item_id": f"approval-{approval_id}",
+            "kind": "approval",
+            "status": "done" if approved else "failed",
+            "title": f"{'已批准' if approved else '已拒绝'}：{summary[:100]}",
+            "summary": "用户已批准放行" if approved else summary[:120],
+        },
+    )
+
+
+def keepalive_waiting_approval(tid: int, attempt: int) -> None:
+    with database() as db:
+        db.execute(
+            "UPDATE subtasks SET last_activity_at=? WHERE id=? AND attempt=? AND status='waiting_approval'",
+            (now(), tid, attempt),
+        )
+
+
+def now():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def routes():
+    return runners.available_routes()
+
+
+class Dispatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    _fallback: str | None = PrivateAttr(None)
+    title: str | None = Field(None, min_length=1, max_length=120)
+    prompt: str = Field(min_length=1, max_length=12000)
+    target_provider: TargetProvider = "auto"
+    target_effort: str = Field("", max_length=32)
+    target_model: str | None = Field(None, min_length=1, max_length=160)
+    task_kind: Literal["simple", "complex", "code"] | None = None
+    task_mode: Literal["execute", "design", "review", "research"] = "execute"
+    workdir: str | None = Field(None, min_length=1, max_length=400)
+
+
+def resolve(provider, model=None, prompt="", kind=None):
+    return resolve_route(provider, model, prompt, kind)[:2]
+
+
+def is_runner_quota_exhausted(provider):
+    return quotas.is_runner_quota_exhausted(provider)
+
+
+def dispatch_preference(prompt, kind=None):
+    """Resolve only an already requested subtask, never a main chat message."""
+    rules = preferences.parse(preferences.read())
+    if kind in ("code", "simple", "complex"):
+        return rules.get(kind)
+    if re.search(
+        r"写代码|编程|代码|重构|修复|实现|脚本|开发|单元测试|python|typescript|bug|sql",
+        prompt,
+        re.IGNORECASE,
+    ):
+        key = "code"
+    elif re.search("简单|简短|轻量", prompt):
+        key = "simple"
+    elif len(prompt) > 240 or re.search(
+        "复杂|深度|深入|分析|调研|架构|研究|评估|复盘", prompt
+    ):
+        key = "complex"
+    else:
+        key = "simple"
+    return rules.get(key)
+
+
+def resolve_route(provider, model=None, prompt="", kind=None, effort="", *, allow_quota_fallback=True):
+    available = routes()
+    if provider == "auto" and prompt:
+        rule = dispatch_preference(prompt, kind)
+        if rule:
+            provider, selected = rule
+            model = model or selected or None
+    if provider == "auto":
+        preferred = "auto"
+        try:
+            preferred = get_settings().get("default_subtask_provider", "auto")
+        except (sqlite3.Error, OSError):
+            preferred = "auto"
+        if preferred in available:
+            provider = preferred
+        else:
+            order = ["agy", "codex", "ollama"]
+            if config.USE_DEEPSEEK:
+                order.append("deepseek")
+            provider = next((p for p in order if p in available), "ollama")
+    choices = available.get(provider)
+    if provider == "agy" and choices and model and model not in choices:
+        # An explicit choice may have come from the catalog before a process restart.
+        choices = [*choices, *agy_catalog.wait_for_cold_models()]
+    if not choices or (model and model not in choices):
+        raise HTTPException(400, "请配置子任务模型或选择可用的目标路由")
+    if provider == "codex" and (model or choices[0]) in codex_deepseek.MODELS:
+        if is_runner_quota_exhausted("deepseek"):
+            raise HTTPException(429, "DeepSeek 额度已耗尽")
+        return provider, model or choices[0], None
+    if is_runner_quota_exhausted(provider):
+        if not allow_quota_fallback:
+            raise HTTPException(429, "所选执行器额度已耗尽")
+        for backup in ("agy", "codex", "ollama", "deepseek"):
+            if backup == "deepseek" and not config.USE_DEEPSEEK:
+                continue
+            if backup in available and not is_runner_quota_exhausted(backup):
+                return backup, available[backup][0], provider
+        raise HTTPException(429, "当前执行器额度已耗尽，暂无可用备选")
+    return provider, model or choices[0], None
+
+
+def from_chat(text, provider, allow_deep_regex=True):
+    command = COMMAND.match(text)
+    if not command and (
+        not allow_deep_regex or provider == "local" or not DEEP.match(text)
+    ):
+        return None
+    prompt = text[command.end() :].strip() if command else text
+    route = "auto" if command else provider
+    if command:
+        parts = prompt.split(maxsplit=1)
+        if parts and parts[0].lower() in ("auto", "agy", "codex", "deepseek", "ollama"):
+            route = parts[0].lower()
+            prompt = parts[1] if len(parts) > 1 else ""
+        elif route == "local":
+            route = "auto"
+        if not prompt:
+            raise HTTPException(
+                400, "用法：/dispatch [agy|codex|deepseek|ollama|auto] 任务内容"
+            )
+    try:
+        target, model, fallback = resolve_route(route, prompt=prompt)
+    except HTTPException:
+        if command:
+            raise
+        return None
+    body = Dispatch(prompt=prompt, target_provider=target, target_model=model)
+    body._fallback = fallback
+    return body
+
+
+def event(db, row):
+    db.execute(
+        "INSERT OR REPLACE INTO subtask_events(subtask_id,attempt,status,created_at) VALUES(?,?,?,?)",
+        (row["id"], row["attempt"], row["status"], now()),
+    )
+
+    db.notify("subtasks")
+
+
+def notify_callback_updated(db, tid, mid):
+    # Reissue the current event without changing the original lifecycle timestamp.
+    updated = db.execute(
+        """INSERT OR REPLACE INTO subtask_events(subtask_id,attempt,status,created_at)
+           SELECT s.id,s.attempt,s.status,coalesce(e.created_at,s.last_activity_at,s.created_at)
+           FROM subtasks s LEFT JOIN subtask_events e
+             ON e.subtask_id=s.id AND e.attempt=s.attempt AND e.status=s.status
+           WHERE s.id=? AND s.result_message_id=?""",
+        (tid, mid),
+    )
+    if updated.rowcount:
+        db.notify("subtasks")
+
+
+def enqueue_for_message(
+    message_id: int,
+    domain: str | None,
+    prompt: str,
+    title: str | None = None,
+    target_provider: str = "auto",
+    target_model: str | None = None,
+    workdir: str | None = None,
+    delivery_mode: Literal["inline", "callback"] = "callback",
+    task_kind: str | None = None,
+    task_mode: str = "execute",
+    target_effort: str = "",
+    depends_on: list[int] | None = None,
+    on_dep_fail: str = "fail",
+):
+    """Create a subtask attached to an existing main-session message (used by Agent Tool Calling)."""
+    norm_mode = normalize_task_mode(task_mode)
+    norm_kind = normalize_task_kind(task_kind)
+    provider, model, fallback = resolve_route(
+        target_provider, target_model, prompt, norm_kind or None, target_effort
+    )
+    resolved_effort = codex_catalog.resolve_effort(
+        provider,
+        model,
+        "" if fallback else target_effort,
+        task_kind=norm_kind,
+        task_mode=norm_mode,
+    )
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
+        raise HTTPException(400, "子任务内容不能为空")
+    clean_title = (title or "").strip() or " ".join(clean_prompt.split())[:48]
+    if (
+        SECRET.search(clean_prompt)
+        or SECRET.search(clean_title)
+        or "\x00" in clean_prompt + clean_title
+    ):
+        raise HTTPException(400, "请移除敏感信息或无效字符")
+    dep_ids: list[int] = []
+    if depends_on:
+        seen_dep: set[int] = set()
+        for raw_dep in depends_on:
+            dep_id = int(raw_dep)
+            if dep_id <= 0:
+                raise HTTPException(400, "前置依赖子任务编号无效")
+            if dep_id not in seen_dep:
+                seen_dep.add(dep_id)
+                dep_ids.append(dep_id)
+    dep_policy = (on_dep_fail or "fail").strip().lower()
+    if dep_policy not in ("fail", "skip", "continue"):
+        raise HTTPException(400, "on_dep_fail 仅支持 fail / skip / continue")
+    depends_on_json = json.dumps(dep_ids) if dep_ids else None
+    stamp = now()
+    with database() as db:
+        initial_progress = None
+        if dep_ids:
+            placeholders = ",".join("?" for _ in dep_ids)
+            found_rows = db.execute(
+                f"SELECT id, status FROM subtasks WHERE id IN ({placeholders})",
+                tuple(dep_ids),
+            ).fetchall()
+            found_map = {r["id"]: r["status"] for r in found_rows}
+            missing = [d for d in dep_ids if d not in found_map]
+            if missing:
+                raise HTTPException(400, f"前置依赖子任务不存在：{missing}")
+            unfinished = [d for d in dep_ids if found_map[d] != "done"]
+            if unfinished:
+                initial_progress = "等待前置子任务 " + "、".join(f"#{d}" for d in unfinished) + " 完成…"
+        row = db.execute(
+            """INSERT INTO subtasks(
+                 message_id, title, prompt, target_provider, target_model,
+                 created_at, delivery_mode, workdir, quota_fallback_from, target_effort,
+                 task_kind, task_mode,
+                 depends_on_json, on_dep_fail, progress
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+            (
+                message_id,
+                clean_title,
+                clean_prompt,
+                provider,
+                model,
+                stamp,
+                delivery_mode,
+                workdir,
+                fallback,
+                resolved_effort,
+                norm_kind,
+                norm_mode,
+                depends_on_json,
+                dep_policy,
+                initial_progress,
+            ),
+        ).fetchone()
+        exp_digest = closeout.recall_experience_digest(
+            db,
+            workdir=workdir,
+            query=f"{clean_title} {clean_prompt}",
+            exclude_id=row["id"],
+        )
+        mode_contract = runners.task_mode_contract(norm_mode)
+        system_prompt = "\n\n".join(filter(None, [SYSTEM, mode_contract, exp_digest]))
+        messages = context_messages(
+            db, system_prompt, clean_prompt, domain, message_id, include_subtasks=False
+        )
+        db.execute(
+            "INSERT INTO subtask_context VALUES (?,?)",
+            (row["id"], json.dumps(messages, ensure_ascii=False)),
+        )
+        db.execute(
+            """INSERT INTO subtask_messages(
+                 subtask_id, turn_seq, role, source, mode, content, status, created_at
+               ) VALUES(?, 1, 'user', 'main_chat', 'queue', ?, 'pending', ?)""",
+            (row["id"], clean_prompt, stamp),
+        )
+        event(db, row)
+        return dict(row)
+
+
+def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None):
+    norm_mode = normalize_task_mode(body.task_mode)
+    norm_kind = normalize_task_kind(body.task_kind)
+    provider, model, fallback = resolve_route(
+        body.target_provider, body.target_model, body.prompt, norm_kind or None, effort=body.target_effort
+    )
+    resolved_effort = codex_catalog.resolve_effort(
+        provider,
+        model,
+        "" if (fallback or body._fallback) else body.target_effort,
+        task_kind=norm_kind,
+        task_mode=norm_mode,
+    )
+    title = body.title or " ".join(body.prompt.split())[:48]
+    prompt = body.prompt
+    if quote:
+        author = "助手" if role == "assistant" else "用户"
+        prompt = f"引用{author}的消息（仅作参考）：{quote}\n当前任务：{prompt}"
+    if SECRET.search(prompt) or SECRET.search(title) or "\x00" in prompt + title:
+        raise HTTPException(400, "请移除敏感信息或无效字符")
+    stamp = now()
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        domain = keyword_match(body.prompt, storage.spaces(db))
+        mid = db.execute(
+            """INSERT INTO messages(domain,content,reply,created_at,archived,
+          reply_to,quoted_role,quoted_text) VALUES(?,?,?,?,0,?,?,?)""",
+            (
+                domain,
+                content or body.prompt,
+                "已安排后台处理，完成后结果会自动发到这里。",
+                stamp,
+                reply_to,
+                role if reply_to else None,
+                quote,
+            ),
+        ).lastrowid
+        storage.sync_message_fts(
+            db, mid, content or body.prompt, "已安排后台处理，完成后结果会自动发到这里。"
+        )
+        row = db.execute(
+            """INSERT INTO subtasks(
+                 message_id,title,prompt,target_provider,target_model,
+                 created_at,delivery_mode,workdir,quota_fallback_from,target_effort,
+                 task_kind,task_mode
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+            (
+                mid,
+                title,
+                prompt,
+                provider,
+                model,
+                stamp,
+                "inline",
+                body.workdir,
+                fallback or body._fallback,
+                resolved_effort,
+                norm_kind,
+                norm_mode,
+            ),
+        ).fetchone()
+        exp_digest = closeout.recall_experience_digest(
+            db,
+            workdir=body.workdir,
+            query=f"{title} {prompt}",
+            exclude_id=row["id"],
+        )
+        mode_contract = runners.task_mode_contract(norm_mode)
+        system_prompt = "\n\n".join(filter(None, [SYSTEM, mode_contract, exp_digest]))
+        messages = context_messages(
+            db, system_prompt, prompt, domain, mid, include_subtasks=False
+        )
+        db.execute(
+            "INSERT INTO subtask_context VALUES (?,?)",
+            (row["id"], json.dumps(messages, ensure_ascii=False)),
+        )
+        db.execute(
+            """INSERT INTO subtask_messages(
+                 subtask_id, turn_seq, role, source, mode, content, status, created_at
+               ) VALUES(?, 1, 'user', 'main_chat', 'queue', ?, 'pending', ?)""",
+            (row["id"], prompt, stamp),
+        )
+        topics.link(db, mid)
+        event(db, row)
+        return dict(row)
+
+
+@api.post("", status_code=201)
+def create(body: Dispatch):
+    return enqueue(body)
+
+
+@api.get("")
+def listing(
+    before: int | None = Query(None, gt=0, le=2**63 - 1),
+    limit: int = Query(50, ge=1, le=100),
+    status: Literal["queued", "running", "waiting_approval", "done", "failed", "cancelled"] | None = None,
+    include_result_turn: bool = False,
+):
+    with database() as db:
+        db.execute("BEGIN")
+        cursor = db.execute(
+            "SELECT coalesce(max(id),0) FROM subtask_events"
+        ).fetchone()[0]
+        rows = db.execute(
+            """SELECT * FROM subtasks WHERE (? IS NULL OR id<?)
+          AND (? IS NULL OR status=?) ORDER BY id DESC LIMIT ?""",
+            (before, before, status, status, limit),
+        ).fetchall()
+        items = [_redact_subtask_item(dict(r)) for r in rows]
+        if include_result_turn:
+            turns = _event_turns(db, {row["result_message_id"] for row in rows if row["result_message_id"]})
+            for item in items:
+                if turn := turns.get(item["result_message_id"]):
+                    item["result_turn"] = turn
+        _attach_card_stats(db, items)
+        available = routes()
+        return {
+            "items": items,
+            "cursor": cursor,
+            "routes": available,
+            "provider_efforts": codex_catalog.all_supported_efforts(available),
+            "codex_efforts": codex_catalog.choices(),
+        }
+
+
+def _event_turns(db, ids):
+    if not ids:
+        return {}
+    params = ",".join("?" for _ in ids)
+    rows = db.execute(TURN_SQL + f"WHERE m.id IN ({params})", tuple(ids)).fetchall()
+    return {turn["id"]: turn for turn in hydrate_turns(db, rows)}
+
+
+@api.get("/events")
+def changes(after: int = Query(0, ge=0, le=2**63 - 1)):
+    # Each event carries its original state and the current projection for UI reconciliation.
+    with database() as db:
+        db.execute("BEGIN")
+        rows = db.execute(
+            """SELECT e.id AS event_id,e.status AS event_status,e.attempt AS event_attempt,
+          e.created_at AS event_time,s.* FROM subtask_events e JOIN subtasks s ON s.id=e.subtask_id
+          WHERE e.id>? ORDER BY e.id LIMIT 100""",
+            (after,),
+        ).fetchall()
+        if not rows:
+            return []
+        ids = {row["message_id"] for row in rows}
+        for row in rows:
+            if row["anchor_message_id"]:
+                ids.add(row["anchor_message_id"])
+            if row["result_message_id"]:
+                ids.add(row["result_message_id"])
+        turns = _event_turns(db, ids)
+        out = []
+        for row in rows:
+            anchor = row["anchor_message_id"] or row["message_id"]
+            item = dict(row, turn=turns.get(anchor))
+            if anchor != row["message_id"]:
+                item["origin_turn"] = turns.get(row["message_id"])
+            if row["result_message_id"] and row["result_message_id"] in turns:
+                item["result_turn"] = turns[row["result_message_id"]]
+            out.append(_redact_subtask_item(item))
+        _attach_card_stats(db, out)
+        return out
+
+
+def _extract_step_files(kind: str | None, title: str | None) -> list[str]:
+    if kind not in ("file_read", "file_edit") or not title:
+        return []
+    body = re.sub(r"^(?:读取|编辑|新建|删除)\s+", "", title.strip())
+    body = re.sub(r"\s+等\s+\d+\s+个文件$", "", body)
+    if not body or body == "文件":
+        return []
+    return [part.strip() for part in body.split(",") if part.strip()]
+
+
+def _step_files(step) -> list[str]:
+    if step["files_json"]:
+        return json.loads(step["files_json"])
+    return _extract_step_files(step["kind"], step["title"] or step["detail"])
+
+
+def _attach_card_stats(db, items: list[dict[str, Any]]) -> None:
+    if not items:
+        return
+    ids = list({item["id"] for item in items if isinstance(item.get("id"), int)})
+    if not ids:
+        return
+    placeholders = ",".join("?" for _ in ids)
+    rows = db.execute(
+        f"""SELECT subtask_id, attempt, kind, title, detail, files_json FROM subtask_steps
+           WHERE subtask_id IN ({placeholders})""",
+        tuple(ids),
+    ).fetchall()
+    attempt_map = {item["id"]: item.get("attempt", 1) for item in items}
+    counts: dict[int, int] = {}
+    files_map: dict[int, set[str]] = {}
+    for r in rows:
+        tid = r["subtask_id"]
+        if r["attempt"] != attempt_map.get(tid):
+            continue
+        counts[tid] = counts.get(tid, 0) + 1
+        for fp in _step_files(r):
+            files_map.setdefault(tid, set()).add(fp)
+    for item in items:
+        tid = item["id"]
+        item["step_count"] = counts.get(tid, 0)
+        item["files_count"] = len(files_map.get(tid, ()))
+
+
+@api.get("/{tid}")
+def detail(tid: TaskId):
+    with database() as db:
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        if not row:
+            raise HTTPException(404, "子任务不存在")
+        item = _redact_subtask_item(dict(row))
+        _attach_card_stats(db, [item])
+        return item
+
+
+@api.get("/{tid}/report")
+def report(tid: TaskId, file: str | None = Query(None)):
+    return _read_report(tid, file)
+
+
+def _read_report(tid: int, file: str | None, *, limit: int | None = None):
+    with database() as db:
+        row = db.execute(
+            "SELECT id,title,workdir,report_path,report_chars FROM subtasks WHERE id=?", (tid,)
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "报告不存在")
+    filename = (file or "").strip() or row["report_path"]
+    if not filename or not re.fullmatch(rf"subtask-{tid}-attempt-[1-9][0-9]*-[a-z0-9-]+\.md", filename):
+        raise HTTPException(404, "报告不存在")
+    folder = config.ROOT / "reports"
+    path = folder / filename
+    if folder.is_symlink() or path.is_symlink() or path.parent != folder:
+        raise HTTPException(404, "报告不存在")
+    try:
+        with path.open(encoding="utf8") as stream:
+            raw_content = stream.read() if limit is None else stream.read(limit)
+    except (OSError, UnicodeError):
+        raise HTTPException(404, "报告不存在") from None
+    workdir = row["workdir"]
+    content = safe_detail(raw_content, workdir) or ""
+    return {
+        "id": row["id"],
+        "title": safe_detail(row["title"], workdir) or row["title"],
+        "filename": filename,
+        "path": safe_detail(str(path), workdir) or filename,
+        "content": content,
+        "chars": len(content),
+    }
+
+
+def _long_report(text: str) -> bool:
+    return len(text) > REPORT_LIMIT or (
+        len(text) > 600 and len(re.findall(r"(?m)^#{2,3} ", text)) >= 3
+    )
+
+
+def _save_report(tid: int, attempt: int, text: str) -> str:
+    filename = f"subtask-{tid}-attempt-{attempt}-report.md"
+    folder = config.ROOT / "reports"
+    if folder.is_symlink():
+        raise OSError("报告目录不能是符号链接")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    storage.write(folder / filename, text)
+    return filename
+
+
+_STRICT_AUTH_REQUEST = re.compile(
+    r"^(?:等待|待)(?:你|用户|您)?(?:先|手动|完成)?(?:授权|登录|登陆)(?:[。！.!，,\s]|$)"
+    r"|^(?:授权|登录|登陆)(?:尚未完成|待确认|未完成|中，请|中,请|链接[：:])"
+    r"|^请(?:你|您)?(?:先)?(?:重新)?(?:登录|登陆)(?:以完成授权|后重试|后再试|[。！.!]|$)"
+    r"|^请(?:你|您)?(?:先)?(?:点击|扫码|前往|在浏览器中?|在手机上)[^。！？\n]{0,36}(?:授权|登录|登陆)"
+    r"|^(?:waiting for (?:your |user )?(?:authorization|login)|authorization[_ ]pending)(?:[.!,:\s]|$)"
+    r"|^please (?:log ?in|sign ?in|authorize|authenticate)(?:\s+(?:to continue|again|at https?://)|[.!]|$)",
+    re.IGNORECASE,
+)
+_CLI_AUTH_FAILURE = re.compile(
+    r"^(?:(?:[\w.-]+\s+CLI|CLI)(?:\s+(?:error|exited|failed))?\s*[:：]\s*"
+    r"(?:not (?:logged in|authenticated|authorized)|unauthorized|未登录|需要登录)"
+    r"|(?:error:\s*)?(?:not logged in[.!,:]?\s+(?:please )?run|please run)\s+[\w.-]+\s+(?:auth\s+)?login\b"
+    r"|(?:error:\s*)?not logged in[.!]?$)",
+    re.IGNORECASE,
+)
+_AUTH_DEVICE_PROMPT = re.compile(
+    r"(?:enter|use|copy|输入|复制).{0,32}(?:device code|one-time code|设备码|授权码)"
+    r"[：: \t]+(?:`?[A-Z0-9]{4}-[A-Z0-9]{4}`?|\d{4,8})(?![A-Z0-9-])"
+    r"|(?:open|visit|打开|前往)\s+https?://\S*(?:login|auth|device|activate)",
+    re.IGNORECASE,
+)
+_TEST_FAILURE = re.compile(
+    r"(?im)(?:^\s*(?:FAILED|FAIL)\s+\S+|\b(?:AssertionError|pytest)\b|^\s*Traceback \(most recent call last\)"
+    r"|\btest_[\w]+\s*(?:::|:)|\b[1-9]\d* failed\b)"
+)
+
+
+def waiting_for_auth(text):
+    target = (text or "").strip()
+    if _TEST_FAILURE.search(target):
+        return False
+    return bool(
+        _CLI_AUTH_FAILURE.search(target)
+        or _STRICT_AUTH_REQUEST.search(target)
+        or _AUTH_DEVICE_PROMPT.match(target)
+    )
+
+
+def is_waiting_for_auth(
+    status: str,
+    result: str | None,
+    error: str | None,
+    *,
+    report_path: str | None = None,
+) -> bool:
+    if status == "failed":
+        return waiting_for_auth((error or "").strip() or (result or "")[:900])
+    if status != "done":
+        return False
+    text = (result or "").strip()
+    if report_path or len(text) > 900:
+        return False
+    cleaned = re.sub(r"```[\s\S]*?```|`[^`\n]*`", " ", text).strip()
+    return bool(_STRICT_AUTH_REQUEST.search(cleaned) or _AUTH_DEVICE_PROMPT.match(cleaned))
+
+
+def safe_detail(text: str | None, workdir: str | None = None) -> str | None:
+    if not text:
+        return text
+    return step_summary.redact_sensitive(text, workdir)
+
+
+def _redact_subtask_item(item: dict[str, Any]) -> dict[str, Any]:
+    workdir = item.get("workdir")
+    fallback = _json_object(item.pop("retry_context", None)).get("fallback")
+    if fallback:
+        item["model_fallback"] = fallback
+    if runner_meta := item.get("runner_meta"):
+        public_meta = _json_object(runner_meta)
+        if public_meta.pop("callback_deliveries", None) is not None:
+            item["runner_meta"] = json.dumps(public_meta, ensure_ascii=False) if public_meta else None
+    for key in ("title", "prompt", "result", "error", "progress", "target_model"):
+        if item.get(key):
+            item[key] = safe_detail(item[key], workdir)
+    return item
+
+
+def _clean_visible_reply(text: str | None) -> tuple[dict[str, str] | None, str]:
+    if not text:
+        return None, ""
+    parsed, visible = closeout.extract_closeout(text)
+    if visible:
+        visible = reply_sanitizer.sanitize_reply(visible)
+    if not visible and parsed:
+        visible = closeout.format_closeout_receipt(parsed, full=True)
+    return parsed, (visible or "").strip()
+
+
+class SubtaskMessageBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    content: str = Field(min_length=1, max_length=4000)
+    mode: Literal["queue", "steer"] = "queue"
+
+
+def _ensure_initial_messages(db, row) -> None:
+    exists = db.execute(
+        "SELECT 1 FROM subtask_messages WHERE subtask_id=? LIMIT 1", (row["id"],)
+    ).fetchone()
+    if exists:
+        return
+    terminal = row["status"] in ("done", "failed", "cancelled")
+    db.execute(
+        """INSERT INTO subtask_messages(
+             subtask_id, turn_seq, role, source, mode, content, status, created_at, completed_at
+           ) VALUES(?, 1, 'user', 'main_chat', 'queue', ?, ?, ?, ?)""",
+        (
+            row["id"],
+            row["prompt"],
+            "done" if row["status"] == "done" else ("failed" if terminal else "pending"),
+            row["created_at"],
+            row["finished_at"] if terminal else None,
+        ),
+    )
+    if terminal and row["result"]:
+        db.execute(
+            """INSERT INTO subtask_messages(
+                 subtask_id, turn_seq, role, source, mode, content, status, created_at, completed_at
+               ) VALUES(?, 2, 'assistant', 'main_chat', 'queue', ?, 'done', ?, ?)""",
+            (
+                row["id"],
+                row["result"],
+                row["finished_at"] or row["created_at"],
+                row["finished_at"] or row["created_at"],
+            ),
+        )
+
+
+def send_message(
+    tid: int,
+    content: str,
+    *,
+    mode: Literal["queue", "steer"] = "queue",
+    source: Literal["main_chat", "drawer", "auto"] = "main_chat",
+    anchor_message_id: int | None = None,
+) -> dict[str, Any]:
+    """Unified service layer for appending/steering a running subtask or resuming a terminal subtask."""
+    clean = (content or "").strip()
+    if not clean:
+        raise HTTPException(400, "追加消息不能为空")
+    if len(clean) > 4000:
+        raise HTTPException(400, "追加消息长度不能超过 4000 字")
+    if mode not in ("queue", "steer"):
+        raise HTTPException(400, "无效的消息模式")
+    if SECRET.search(clean) or "\x00" in clean:
+        raise HTTPException(400, "请移除敏感信息或无效字符")
+
+    stamp = now()
+    action = "queued_pending"
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        if not row:
+            raise HTTPException(404, "子任务不存在")
+        _ensure_initial_messages(db, row)
+        next_seq = (
+            db.execute(
+                "SELECT coalesce(max(turn_seq), 0) FROM subtask_messages WHERE subtask_id=?",
+                (tid,),
+            ).fetchone()[0]
+            + 1
+        )
+        msg_row = db.execute(
+            """INSERT INTO subtask_messages(
+                 subtask_id, turn_seq, role, source, mode, content, status, created_at
+               ) VALUES(?, ?, 'user', ?, ?, ?, 'pending', ?) RETURNING *""",
+            (tid, next_seq, source, mode, clean, stamp),
+        ).fetchone()
+        subtask_dict = dict(row)
+        msg_dict = dict(msg_row)
+
+        if row["status"] == "running":
+            action = "steered" if mode == "steer" else "queued_live"
+            db.notify("subtask_progress", tid)
+        elif row["status"] == "queued":
+            action = "queued_pending"
+            db.notify("subtask_progress", tid)
+        else:
+            # Terminal subtask -> atomically wake up while preserving native_session_id
+            action = "resumed"
+            new_anchor = (
+                anchor_message_id
+                if (source == "main_chat" and anchor_message_id is not None and row["delivery_mode"] == "callback")
+                else None
+            )
+            if new_anchor is not None and not db.execute(
+                "SELECT 1 FROM messages WHERE id=?", (new_anchor,)
+            ).fetchone():
+                new_anchor = None
+            updated = db.execute(
+                """UPDATE subtasks SET status='queued', attempt=attempt+1,
+                     started_at=NULL, finished_at=NULL, error=NULL,
+                     progress='准备继续处理追问…', last_activity_at=?,
+                     anchor_message_id=coalesce(?, anchor_message_id)
+                   WHERE id=? AND attempt=? RETURNING *""",
+                (stamp, new_anchor, tid, row["attempt"]),
+            ).fetchone()
+            if not updated:
+                conflict(db, tid)
+            event(db, updated)
+            subtask_dict = dict(updated)
+
+    if action in ("steered", "queued_live"):
+        handle = _active_handles.get(tid)
+        if handle is not None and handle.attempt == subtask_dict["attempt"]:
+            def _deliver() -> None:
+                handle.inbox.put_nowait(msg_dict["id"])
+                if mode == "steer":
+                    handle.steer_event.set()
+
+            with suppress(RuntimeError):
+                handle.loop.call_soon_threadsafe(_deliver)
+
+    return {
+        "ok": True, "action": action, "message": msg_dict,
+        "subtask": _redact_subtask_item(subtask_dict),
+    }
+
+
+@api.post("/{tid}/messages", status_code=201)
+def post_message(tid: TaskId, body: SubtaskMessageBody):
+    return send_message(tid, body.content, mode=body.mode, source="drawer")
+
+
+def _compute_elapsed_ms(row: dict[str, Any], meta: dict[str, Any]) -> int | None:
+    if row["status"] in ("running", "waiting_approval") and row.get("started_at"):
+        try:
+            started = datetime.fromisoformat(row["started_at"])
+            delta = (datetime.now(started.tzinfo) - started).total_seconds() * 1000
+            return max(0, int(delta))
+        except ValueError:
+            pass
+    if isinstance(meta.get("duration_ms"), int) and meta["duration_ms"] >= 0:
+        return meta["duration_ms"]
+    if row.get("started_at") and row.get("finished_at"):
+        try:
+            s = datetime.fromisoformat(row["started_at"])
+            e = datetime.fromisoformat(row["finished_at"])
+            return max(0, int((e - s).total_seconds() * 1000))
+        except ValueError:
+            pass
+    return None
+
+
+def callback_status(row, data: dict[str, Any], *, report_path: str | None = None) -> str:
+    status = row["status"]
+    if is_waiting_for_auth(status, row["result"], row["error"], report_path=report_path):
+        return "waiting_auth"
+    if status in ("failed", "cancelled"):
+        return "failed"
+    status = data.get("status")
+    if status in ("partial", "blocked", "failed"):
+        return status
+    return "partial" if closeout.delivery_risk(data) else "done"
+
+
+def callback_metadata(row, meta: dict[str, Any], status: str) -> dict[str, Any]:
+    data = meta.get("closeout")
+    data = data if isinstance(data, dict) else {}
+    workdir = row["workdir"]
+
+    def items(key: str) -> list[str]:
+        raw = data.get(key)
+        if isinstance(raw, str):
+            separator = r"[；;\n]+|、|,(?=\s)" if key == "artifacts" else r"[；\n]+"
+            raw = re.split(separator, raw)
+        if not isinstance(raw, list):
+            return []
+        return [
+            safe for item in raw if isinstance(item, str)
+            and (safe := safe_detail(item.strip(), workdir))
+            and "[已隐藏" not in safe and not SECRET.search(safe)
+        ]
+
+    artifacts = items("artifacts")
+    verified = items("verified")
+    failed = closeout.verification_failed({
+        "verified": data.get("verified"),
+        "risk": closeout.delivery_risk(data, task_status=row["status"]),
+    })
+    return {
+        "subtask_id": row["id"],
+        "title": safe_detail(row["title"], workdir),
+        "executor": safe_detail(row["target_provider"], workdir),
+        "elapsed_ms": _compute_elapsed_ms(dict(row), meta),
+        "artifact_count": len(artifacts),
+        "artifacts": artifacts,
+        "verified": verified,
+        "verification_summary": (
+            "验证未通过" if failed
+            else "验证通过" if closeout.verification_passed(data)
+            else "有验证记录" if verified else ""
+        ),
+        "pending_wrapup": status == "partial" and closeout.has_async_wrapup(data),
+    }
+
+
+@api.get("/{tid}/execution")
+def execution(tid: TaskId):
+    with database() as db:
+        db.execute("BEGIN")
+        row = db.execute(
+            """SELECT id,status,attempt,title,prompt,result,error,created_at,started_at,
+            finished_at,tokens,estimated,target_provider,target_model,target_effort,
+            task_kind,task_mode,
+            quota_fallback_from,runner_meta,report_path,report_chars,last_activity_at,
+            workdir,progress,retry_context
+            FROM subtasks WHERE id=?""",
+            (tid,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "子任务不存在")
+        lifecycle_rows = db.execute(
+            """SELECT attempt,created_at,status FROM subtask_events WHERE subtask_id=?""",
+            (tid,),
+        ).fetchall()
+        step_rows = db.execute(
+            """SELECT id,attempt,created_at,updated_at,detail,item_id,kind,status AS step_status,
+                      title,summary,output_preview,duration_ms,files_json
+               FROM subtask_steps WHERE subtask_id=? ORDER BY id ASC""",
+            (tid,),
+        ).fetchall()
+        msg_rows = db.execute(
+            """SELECT id,subtask_id,turn_seq,role,source,mode,content,status,created_at,completed_at
+               FROM subtask_messages WHERE subtask_id=? ORDER BY turn_seq ASC, id ASC""",
+            (tid,),
+        ).fetchall()
+
+        task = dict(row)
+        workdir = task.get("workdir")
+        meta = _json_object(task.pop("runner_meta"))
+        if meta and task["status"] in ("done", "failed"):
+            task["metrics"] = {
+                key: meta[key]
+                for key in ("exit_code", "num_turns", "duration_ms")
+                if type(meta.get(key)) is int
+            }
+        if isinstance(meta.get("closeout"), dict):
+            task["closeout"] = {
+                k: (
+                    safe_detail(v, workdir)
+                    if isinstance(v, str)
+                    else (
+                        [safe_detail(x, workdir) if isinstance(x, str) else x for x in v]
+                        if isinstance(v, list)
+                        else v
+                    )
+                )
+                for k, v in meta["closeout"].items()
+            }
+        if isinstance(meta.get("reports"), list):
+            task["reports"] = meta["reports"]
+        task["waiting_auth"] = is_waiting_for_auth(
+            row["status"], row["result"], row["error"], report_path=row["report_path"]
+        )
+        _redact_subtask_item(task)
+        task.pop("workdir", None)
+        task["retry_model_selection"] = True
+
+        combined_steps: list[dict[str, Any]] = []
+        for ev in lifecycle_rows:
+            combined_steps.append(
+                {
+                    "attempt": ev["attempt"],
+                    "created_at": ev["created_at"],
+                    "updated_at": ev["created_at"],
+                    "status": ev["status"],
+                    "step_status": None,
+                    "detail": None,
+                    "item_id": None,
+                    "kind": None,
+                    "title": None,
+                    "summary": None,
+                    "output_preview": None,
+                    "duration_ms": None,
+                    "event_type": "lifecycle",
+                    "seq": 0,
+                }
+            )
+
+        step_counts = {
+            "total": 0,
+            "command": 0,
+            "file": 0,
+            "file_read": 0,
+            "file_edit": 0,
+            "search": 0,
+            "mcp": 0,
+            "thinking": 0,
+            "failed": 0,
+        }
+        files_touched: list[str] = []
+        seen_files: set[str] = set()
+        current_attempt = row["attempt"]
+
+        for sr in step_rows:
+            sd = dict(sr)
+            kind = sd.get("kind") or "message"
+            st = sd.get("step_status") or "done"
+            if sd["attempt"] == current_attempt:
+                step_counts["total"] += 1
+                if kind == "command":
+                    step_counts["command"] += 1
+                elif kind in ("file_read", "file_edit"):
+                    step_counts["file"] += 1
+                    step_counts[kind] += 1
+                    for fp in _step_files(sd):
+                        if fp not in seen_files:
+                            seen_files.add(fp)
+                            files_touched.append(fp)
+                elif kind in ("search", "web"):
+                    step_counts["search"] += 1
+                elif kind == "mcp":
+                    step_counts["mcp"] += 1
+                elif kind == "thinking":
+                    step_counts["thinking"] += 1
+                if st == "failed":
+                    step_counts["failed"] += 1
+
+            combined_steps.append(
+                {
+                    "attempt": sd["attempt"],
+                    "created_at": sd["created_at"],
+                    "updated_at": sd.get("updated_at") or sd["created_at"],
+                    "status": None,
+                    "step_status": sd.get("step_status"),
+                    "detail": step_summary.redact_sensitive(sd.get("detail"), workdir),
+                    "item_id": sd.get("item_id"),
+                    "kind": sd.get("kind"),
+                    "title": step_summary.redact_sensitive(sd.get("title"), workdir) if sd.get("title") else None,
+                    "summary": step_summary.redact_sensitive(sd.get("summary"), workdir) if sd.get("summary") else None,
+                    "output_preview": step_summary.redact_sensitive(sd.get("output_preview"), workdir)
+                    if sd.get("output_preview")
+                    else None,
+                    "duration_ms": sd.get("duration_ms"),
+                    "event_type": "step",
+                    "seq": sd["id"],
+                }
+            )
+
+        # Lifecycle events and progress can share a timestamp down to the second.
+        task["steps"] = sorted(
+            combined_steps,
+            key=lambda x: (
+                x["attempt"],
+                {"queued": 0, "running": 1, "waiting_approval": 1, None: 2}.get(x["status"], 3),
+                x["seq"],
+            ),
+        )
+
+        # Conversation thread messages (synthesize read-only history for legacy subtasks)
+        messages_out: list[dict[str, Any]] = []
+        if msg_rows:
+            for mr in msg_rows:
+                md = dict(mr)
+                raw_content = md["content"]
+                if md.get("role") == "assistant" and raw_content:
+                    _, raw_content = _clean_visible_reply(raw_content)
+                md["content"] = safe_detail(raw_content, workdir) or ""
+                messages_out.append(md)
+        else:
+            messages_out.append(
+                {
+                    "id": 0,
+                    "subtask_id": tid,
+                    "turn_seq": 1,
+                    "role": "user",
+                    "source": "main_chat",
+                    "mode": "queue",
+                    "content": task["prompt"],
+                    "status": "done" if row["status"] == "done" else ("failed" if row["status"] == "failed" else "processing"),
+                    "created_at": row["created_at"],
+                    "completed_at": row["finished_at"],
+                }
+            )
+            if task.get("result"):
+                messages_out.append(
+                    {
+                        "id": -1,
+                        "subtask_id": tid,
+                        "turn_seq": 2,
+                        "role": "assistant",
+                        "source": "main_chat",
+                        "mode": "queue",
+                        "content": task["result"],
+                        "status": "done",
+                        "created_at": row["finished_at"] or row["created_at"],
+                        "completed_at": row["finished_at"] or row["created_at"],
+                    }
+                )
+        task["messages"] = messages_out
+
+        # Live streaming buffer snapshot (in-memory only, zero DB polling spam)
+        handle = _active_handles.get(tid)
+        live_raw = handle.live_buffer.snapshot() if (handle and row["status"] in ("running", "waiting_approval")) else ""
+        task["live_output"] = step_summary.redact_sensitive(live_raw, workdir) if live_raw else ""
+
+        user_turns = sum(1 for m in messages_out if m["role"] == "user")
+        num_turns = meta.get("num_turns") if type(meta.get("num_turns")) is int else max(1, user_turns)
+        task["stats"] = {
+            "step_counts": step_counts,
+            "files_touched": files_touched[:20],
+            "files_count": len(files_touched),
+            "elapsed_ms": _compute_elapsed_ms(dict(row), meta),
+            "tokens": row["tokens"],
+            "input_tokens": meta.get("input_tokens") if type(meta.get("input_tokens")) is int else None,
+            "output_tokens": meta.get("output_tokens") if type(meta.get("output_tokens")) is int else None,
+            "cached_input_tokens": meta.get("cached_input_tokens")
+            if type(meta.get("cached_input_tokens")) is int
+            else None,
+            "num_turns": num_turns,
+        }
+        return task
+
+
+def record_step(tid: int, attempt: int, step: dict[str, Any]):
+    """Persist a structured step with in-place (subtask_id, attempt, item_id) Upsert & thinking coalescing."""
+    kind = step.get("kind") or "message"
+    status = step.get("status") or "running"
+    title = (step.get("title") or step.get("detail") or "").strip()[:200]
+    summary = (step.get("summary") or "").strip()[:160]
+    output_preview = step.get("output_preview")
+    if isinstance(output_preview, str):
+        output_preview = output_preview.strip()[:800] or None
+    else:
+        output_preview = None
+    duration_ms = step.get("duration_ms")
+    if not isinstance(duration_ms, int) or duration_ms < 0:
+        duration_ms = None
+    paths = step.get("files")
+    files_json = None
+    if isinstance(paths, list):
+        files = [safe_detail(path) for path in paths[:50] if isinstance(path, str) and path]
+        if files:
+            files_json = json.dumps(files, ensure_ascii=False)
+    item_id = step.get("item_id")
+    item_id = str(item_id).strip() if item_id is not None and str(item_id).strip() else None
+    detail_text = (step.get("detail") or title).strip()[:240]
+    if not detail_text:
+        return
+
+    progress_line = step_summary.format_progress_line(
+        {"kind": kind, "title": title, "detail": detail_text}
+    )
+    stamp = now()
+    with database() as db:
+        updated = db.execute(
+            "UPDATE subtasks SET progress=?,last_activity_at=? WHERE id=? AND attempt=? AND status IN ('running','waiting_approval')",
+            (progress_line, stamp, tid, attempt),
+        )
+        if not updated.rowcount:
+            return
+
+        # Coalesce consecutive no-summary thinking rows into a single row with cumulative duration
+        if kind == "thinking" and title == "深度思考" and not summary:
+            last = db.execute(
+                """SELECT id, item_id, duration_ms FROM subtask_steps
+                   WHERE subtask_id=? AND attempt=? ORDER BY id DESC LIMIT 1""",
+                (tid, attempt),
+            ).fetchone()
+            if last:
+                last_full = db.execute(
+                    "SELECT kind, title, summary FROM subtask_steps WHERE id=?",
+                    (last["id"],),
+                ).fetchone()
+                if (
+                    last_full
+                    and last_full["kind"] == "thinking"
+                    and last_full["title"] == "深度思考"
+                    and not (last_full["summary"] or "").strip()
+                ):
+                    if item_id is None or last["item_id"] != item_id:
+                        total_dur = (last["duration_ms"] or 0) + (duration_ms or 0)
+                        merged_dur = total_dur if total_dur > 0 else None
+                        merged_detail = (
+                            f"深度思考 · {step_summary._format_duration_brief(merged_dur)}"
+                            if merged_dur is not None
+                            else "深度思考"
+                        )
+                        db.execute(
+                            """UPDATE subtask_steps
+                               SET status=?, duration_ms=?, detail=?, updated_at=?
+                               WHERE id=?""",
+                            (status, merged_dur, merged_detail, stamp, last["id"]),
+                        )
+                        db.notify("subtask_progress", tid)
+                        return
+
+        if item_id is not None:
+            db.execute(
+                """INSERT INTO subtask_steps(
+                     subtask_id, attempt, created_at, detail,
+                     item_id, kind, status, title, summary, output_preview, duration_ms, updated_at, files_json
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(subtask_id, attempt, item_id) WHERE item_id IS NOT NULL
+                   DO UPDATE SET
+                     detail = excluded.detail,
+                     kind = coalesce(excluded.kind, subtask_steps.kind),
+                     status = coalesce(excluded.status, subtask_steps.status),
+                     title = CASE WHEN length(coalesce(excluded.title, '')) > 0 THEN excluded.title ELSE subtask_steps.title END,
+                     summary = CASE WHEN excluded.summary IS NOT NULL AND excluded.summary != '' THEN excluded.summary ELSE subtask_steps.summary END,
+                     output_preview = coalesce(excluded.output_preview, subtask_steps.output_preview),
+                     duration_ms = coalesce(excluded.duration_ms, subtask_steps.duration_ms),
+                     files_json = coalesce(excluded.files_json, subtask_steps.files_json),
+                     updated_at = excluded.updated_at""",
+                (
+                    tid,
+                    attempt,
+                    stamp,
+                    detail_text,
+                    item_id,
+                    kind,
+                    status,
+                    title,
+                    summary,
+                    output_preview,
+                    duration_ms,
+                    stamp,
+                    files_json,
+                ),
+            )
+        else:
+            db.execute(
+                """INSERT INTO subtask_steps(
+                     subtask_id, attempt, created_at, detail,
+                     item_id, kind, status, title, summary, output_preview, duration_ms, updated_at, files_json
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    tid,
+                    attempt,
+                    stamp,
+                    detail_text,
+                    None,
+                    kind,
+                    status,
+                    title,
+                    summary,
+                    output_preview,
+                    duration_ms,
+                    stamp,
+                    files_json,
+                ),
+            )
+        db.notify("subtask_progress", tid)
+
+
+def update_progress(tid: int, attempt: int, text: str):
+    """Record a redacted progress note (structured without crude colon truncation)."""
+    raw = (text or "").strip()
+    if not raw:
+        return
+    if raw.startswith("正在执行命令：") or raw.startswith("正在执行命令:"):
+        cmd_part = re.split(r"[:：]", raw, maxsplit=1)[1].strip()
+        step = step_summary.summarize_step("command", {"command": cmd_part}, status="running")
+        record_step(tid, attempt, step)
+        return
+    kind = "thinking" if "深度思考" in raw else "message"
+    cleaned = " ".join(step_summary.redact_sensitive(raw).split())[:200]
+    if not cleaned:
+        return
+    step = {
+        "item_id": None,
+        "kind": kind,
+        "status": "done" if kind == "message" else "running",
+        "title": cleaned,
+        "summary": "",
+        "output_preview": None,
+        "duration_ms": None,
+        "detail": cleaned,
+    }
+    record_step(tid, attempt, step)
+
+
+def update_activity(tid: int, attempt: int):
+    with database() as db:
+        db.execute(
+            "UPDATE subtasks SET last_activity_at=? WHERE id=? AND attempt=? AND status IN ('running','waiting_approval')",
+            (now(), tid, attempt),
+        )
+
+
+def save_native_session(tid: int, attempt: int, session_id: str):
+    with database() as db:
+        db.execute(
+            """UPDATE subtasks SET native_session_id=?
+               WHERE id=? AND attempt=? AND status IN ('running','waiting_approval')""",
+            (session_id, tid, attempt),
+        )
+
+
+def notify_terminal_plugin_hooks(db, row, meta=None, summary="", *, review_callback=False):
+    if not events.has_domain_listeners():
+        return
+    status = row["status"]
+    event_type = "subtask.completed" if status == "done" else "subtask.failed"
+    duration = _compute_elapsed_ms(dict(row), meta or {}) or 0
+    payload = {
+        "subtask_id": row["id"], "attempt": row["attempt"], "title": row["title"],
+        "provider": row["target_provider"], "duration_sec": duration / 1000,
+        "summary": summary[:500], "error": (row["error"] or "")[:500], "status": status,
+    }
+    if status == "done":
+        from backend.runtime.subtask_review import callback_attention_reason
+
+        closeout_data = (meta or {}).get("closeout") or {}
+        closeout_status = closeout_data.get("status") or "done"
+        attention_reason = callback_attention_reason(db, row, closeout_data, review_callback=review_callback)
+        attention_reason = (safe_detail(attention_reason, row["workdir"]) or "")[:180]
+        payload.update(
+            closeout_status=closeout_status,
+            needs_attention=bool(attention_reason),
+            attention_reason=attention_reason,
+        )
+    db.notify_domain(event_type, payload)
+
+
+def _json_object(raw: str | None) -> dict[str, Any]:
+    if raw:
+        with suppress(ValueError, TypeError):
+            context = json.loads(raw)
+            if isinstance(context, dict):
+                return context
+    return {}
+
+
+def _fallback_route(db, row, error, result=None) -> tuple[str, str] | None:
+    context = _json_object(row["retry_context"])
+    if context.get("fallback"):
+        return None
+    try:
+        candidates = subtask_fallback.parse_rules(storage.read_behavior()).get(row["target_model"], ())
+    except (OSError, UnicodeError):
+        logger.warning("读取子任务模型互备规则失败")
+        return None
+    if not candidates:
+        return None
+    if (
+        _SAFETY_DENIAL.search(error or result or "")
+        or is_waiting_for_auth("failed", result, error)
+        or db.execute(
+            """SELECT 1 FROM approvals WHERE subtask_id=? AND subtask_attempt=?
+               AND status IN ('pending','denied','expired','cancelled') LIMIT 1""",
+            (row["id"], row["attempt"]),
+        ).fetchone()
+        or db.execute(
+            """SELECT 1 FROM subtask_steps WHERE subtask_id=? AND attempt=?
+               AND kind='approval' AND status='failed' LIMIT 1""",
+            (row["id"], row["attempt"]),
+        ).fetchone()
+        or (row["started_at"] and db.execute(
+            """SELECT 1 FROM safety_audit_log WHERE subtask_id=? AND created_at>=?
+               AND outcome IN ('hard_denied','short_circuited') LIMIT 1""",
+            (row["id"], row["started_at"]),
+        ).fetchone())
+    ):
+        return None
+    available = routes()
+    for model in candidates:
+        provider = _model_provider(available, model, row["target_provider"])
+        if model != row["target_model"] and model not in context.get("previous_models", ()) and provider:
+            return provider, model
+    return None
+
+
+def _model_provider(available, model: str, current_provider: str) -> str | None:
+    if model in available.get(current_provider, ()):
+        return current_provider
+    matches = [provider for provider, models in available.items() if model in models]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _handoff_prompt(db, row, error, result, live_output="") -> str:
+    steps = db.execute(
+        """SELECT kind, title, detail, status, summary, output_preview, files_json FROM subtask_steps
+           WHERE subtask_id=? AND attempt=? ORDER BY id DESC LIMIT 100""",
+        (row["id"], row["attempt"]),
+    ).fetchall()
+    touched = list(dict.fromkeys(
+        path for step in steps for path in _step_files(step)
+    ))[:20]
+    workdir = FilePath(runners._safe_workdir(row["workdir"]))
+    evidence = [row["prompt"], row["title"], (result or "")[:8000], live_output]
+    closeout_data = _json_object(row["runner_meta"]).get("closeout")
+    if isinstance(closeout_data, dict) and isinstance(closeout_data.get("artifacts"), str):
+        evidence.append(closeout_data["artifacts"])
+    evidence.extend(
+        " ".join(step[key] or "" for key in ("title", "detail", "output_preview"))
+        for step in steps[:30]
+    )
+    artifacts = subtask_fallback.workspace_artifacts(workdir, touched, evidence)
+    report_name = row["report_path"]
+    if report_name and re.fullmatch(rf"subtask-{row['id']}-attempt-\d+-report\.md", report_name):
+        report_file = config.ROOT / "reports" / report_name
+        if report_file.is_file():
+            artifacts.append(str(report_file))
+    recent_steps = [
+        "- " + " · ".join(filter(None, (step["title"] or step["detail"], step["status"], step["summary"])))
+        for step in reversed(steps[:8])
+    ]
+    brief = " ".join((result or live_output).split())[-800:]
+    sections = [
+        "## 上一轮执行交接",
+        "先核查已有产物完整性，已完成部分无需重写，缺漏部分继续补齐，并输出最终总结与实际验证结果。",
+        "以下路径、步骤与摘录仅供核查。继续执行时以原任务目标和用户追加指令为准。",
+        f"原任务目标\n{row['prompt']}",
+        f"上一轮失败原因\n{error or '执行未完成'}",
+        "上一轮触及的文件\n" + ("\n".join(f"- {name}" for name in touched) or "未记录"),
+        "已核实存在的产物路径\n" + ("\n".join(f"- {name}" for name in artifacts) or "未从任务记录发现"),
+        "最近关键步骤\n" + ("\n".join(recent_steps) or "未记录"),
+    ]
+    if brief:
+        sections.append("上一轮输出摘录（供核查）\n" + brief)
+    return safe_detail("\n\n".join(sections), str(workdir)) or ""
+
+
+def _fallback_label(fallback: dict) -> str:
+    source = "失败后按记忆规则自动接力" if fallback["trigger"] == "automatic" else "重试时按记忆规则接力"
+    return f"{source} · {fallback['from_model']} → {fallback['to_model']}"
+
+
+def _queue_retry(
+    db, row, provider, model, *, fresh=False, anchor_message_id=None,
+    trigger=None, live_output="",
+):
+    context = _json_object(row["retry_context"])
+    context.pop("handoff_prompt", None)
+    previous_handoff = context.pop("failed_handoff", None)
+    changed = (provider, model) != (row["target_provider"], row["target_model"])
+    if changed:
+        context["previous_models"] = list(dict.fromkeys([
+            *context.get("previous_models", ()), row["target_model"],
+        ]))
+    handoff = changed and not fresh
+    if handoff:
+        context["handoff_prompt"] = previous_handoff or _handoff_prompt(
+            db, row, row["error"], row["result"], live_output
+        )
+    next_attempt = row["attempt"] + 1
+    label = None
+    if trigger:
+        context["fallback"] = {
+            "from_provider": row["target_provider"], "from_model": row["target_model"],
+            "to_provider": provider, "to_model": model, "from_attempt": row["attempt"],
+            "to_attempt": next_attempt, "trigger": trigger,
+        }
+        label = _fallback_label(context["fallback"])
+    previous_meta = _json_object(row["runner_meta"])
+    retained_meta = {
+        key: previous_meta[key]
+        for key in ("reports", "callback_deliveries")
+        if key in previous_meta and (key != "reports" or handoff)
+    }
+    next_effort = (
+        codex_catalog.resolve_effort(
+            provider,
+            model,
+            row["target_effort"] or "",
+            task_kind=row["task_kind"] if "task_kind" in row.keys() else "",
+            task_mode=row["task_mode"] if "task_mode" in row.keys() else "execute",
+        )
+        if changed
+        else (row["target_effort"] or "")
+    )
+    updated = db.execute(
+        """UPDATE subtasks SET status='queued', attempt=?, target_provider=?, target_model=?,
+           target_effort=?,
+           quota_fallback_from=CASE WHEN ? THEN NULL ELSE quota_fallback_from END,
+           started_at=NULL, finished_at=NULL, result=NULL, error=NULL, progress=?, runner_meta=?,
+           report_path=CASE WHEN ? THEN report_path ELSE NULL END,
+           report_chars=CASE WHEN ? THEN report_chars ELSE NULL END,
+           result_message_id=CASE WHEN ? THEN result_message_id ELSE NULL END,
+           anchor_message_id=coalesce(?, anchor_message_id), last_activity_at=NULL,
+           native_session_id=CASE WHEN ? THEN NULL ELSE native_session_id END, retry_context=?
+           WHERE id=? RETURNING *""",
+        (
+            next_attempt, provider, model, next_effort, changed, label,
+            json.dumps(retained_meta, ensure_ascii=False) if retained_meta else None,
+            handoff, handoff, trigger == "automatic", anchor_message_id, changed or fresh,
+            json.dumps(context, ensure_ascii=False), row["id"],
+        ),
+    ).fetchone()
+    db.execute(
+        """UPDATE subtask_messages SET status='pending', attempt=NULL, completed_at=NULL
+           WHERE subtask_id=? AND role='user'
+             AND (status='processing' OR (? AND status='failed' AND attempt=?))""",
+        (row["id"], handoff, row["attempt"]),
+    )
+    if label:
+        stamp = now()
+        summary = safe_detail(row["error"], row["workdir"]) or "上一轮执行未完成"
+        db.execute(
+            """INSERT INTO subtask_steps(
+                 subtask_id, attempt, created_at, updated_at, kind, status, detail, title, summary
+               ) VALUES(?, ?, ?, ?, 'model_fallback', 'done', ?, ?, ?)""",
+            (row["id"], next_attempt, stamp, stamp, label, label, summary[:240]),
+        )
+    if updated["delivery_mode"] == "callback":
+        event(db, updated)
+    else:
+        publish(db, updated, label or "已重新开始这项后台任务。")
+    return updated
+
+
+def finish(
+    tid, attempt, status, result=None, error=None, reported=None, meta=None,
+    *, auto_fallback=True, live_output="",
+):
+    if isinstance(result, str):
+        result = redact_plugin_secret(result)
+    if isinstance(error, str):
+        error = redact_plugin_secret(error)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        if not row or row["attempt"] != attempt or row["status"] not in ("running", "waiting_approval"):
+            return
+        workdir = row["workdir"]
+        parsed_closeout, visible_result = closeout.extract_closeout(result, workdir=workdir)
+        if visible_result:
+            visible_result = reply_sanitizer.sanitize_reply(visible_result)
+        result = visible_result if result is not None else None
+        if not result and parsed_closeout:
+            result = closeout.format_closeout_receipt(parsed_closeout, full=True)
+
+        new_report_path = None
+        new_report_chars = None
+        if status == "done" and result and _long_report(result):
+            new_report_path = _save_report(tid, attempt, result)
+            new_report_chars = len(result)
+        stored_report_path = new_report_path or row["report_path"]
+        stored_report_chars = new_report_chars if new_report_path else row["report_chars"]
+
+        if parsed_closeout or new_report_path:
+            delivery_reply = closeout.format_closeout_receipt(
+                parsed_closeout or {},
+                visible_result or (f"子任务失败：{error}" if status != "done" else ""),
+                has_report=bool(new_report_path),
+                task_status=status,
+            )
+        else:
+            delivery_reply = result or f"子任务失败：{error}"
+        delivery_reply = safe_detail(delivery_reply, workdir) or delivery_reply
+
+        texts = (
+            [m["content"] for m in task_messages(db, row)] + [result] if result else []
+        )
+        tokens, estimated = add_usage(db, row["target_provider"], reported, *texts)
+        merged_meta = _json_object(row["runner_meta"])
+        if isinstance(meta, dict):
+            merged_meta.update(meta)
+        # A resumed attempt can finish without a closeout of its own.
+        merged_meta.pop("closeout", None)
+        if parsed_closeout:
+            merged_meta["closeout"] = parsed_closeout
+        if new_report_path:
+            reports_hist = [
+                r for r in (merged_meta.get("reports") or []) if isinstance(r, dict)
+            ]
+            if not any(r.get("filename") == new_report_path for r in reports_hist):
+                reports_hist.append(
+                    {"attempt": attempt, "filename": new_report_path, "chars": new_report_chars}
+                )
+            merged_meta["reports"] = reports_hist
+        meta_json = json.dumps(merged_meta, ensure_ascii=False) if merged_meta else None
+        retry_context = _json_object(row["retry_context"])
+        if retry_context.pop("handoff_prompt", None):
+            stored_retry_context = json.dumps(retry_context, ensure_ascii=False)
+        else:
+            stored_retry_context = row["retry_context"]
+        finished_stamp = now()
+        updated = db.execute(
+            """UPDATE subtasks SET status=?,result=?,error=?,finished_at=?,
+          tokens=tokens+?,estimated=estimated+?,progress=NULL,runner_meta=?,
+          report_path=?,report_chars=?,retry_context=?
+          WHERE id=? RETURNING *""",
+            (
+                status,
+                result,
+                error,
+                finished_stamp,
+                tokens,
+                estimated,
+                meta_json,
+                stored_report_path,
+                stored_report_chars,
+                stored_retry_context,
+                tid,
+            ),
+        ).fetchone()
+        if meta:
+            duration = meta.get("duration_ms")
+            trace = telemetry.Trace()
+            if type(duration) is int and duration >= 0:
+                trace.started -= duration / 1000
+            trace.add_usage(meta)
+            trace.save(db, row["target_provider"], row["target_model"],
+                       "ok" if status == "done" else "failed", subtask_id=tid)
+        if status == "failed" and auto_fallback and row["status"] == "running":
+            route = _fallback_route(db, updated, error, result)
+            if route:
+                event(db, updated)
+                _queue_retry(db, updated, *route, trigger="automatic", live_output=live_output)
+                return
+        if status == "failed" and live_output:
+            retry_context["failed_handoff"] = _handoff_prompt(db, updated, error, result, live_output)
+            db.execute(
+                "UPDATE subtasks SET retry_context=? WHERE id=?",
+                (json.dumps(retry_context, ensure_ascii=False), tid),
+            )
+
+        fallback = retry_context.get("fallback")
+        if fallback and (row["target_provider"], row["target_model"]) == (
+            fallback["to_provider"], fallback["to_model"],
+        ):
+            delivery_reply += "\n\n" + _fallback_label(fallback)
+        failure_decision = None
+        if status == "failed" and not is_waiting_for_auth(status, result, error):
+            delivery_reply += f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}"
+            failure_decision, _ = decisions.normalize_decision({
+                "title": f"任务 #{tid} 下一步",
+                "question": FAILURE_QUESTION,
+                "allow_delegate": False,
+                "options": [
+                    {"label": f"用当前模型重试任务 #{tid}", "recommended": True},
+                    {"label": "指定其他模型", "description": "可在执行详情选择模型，或在自定义回复中填写模型名称"},
+                    {"label": "暂不处理", "action": "dismiss"},
+                ],
+            })
+        # Finalize any processing user message & ensure assistant reply is recorded once in subtask_messages
+        db.execute(
+            """UPDATE subtask_messages SET status=?, completed_at=?, attempt=coalesce(attempt, ?)
+               WHERE subtask_id=? AND role='user' AND status='processing'""",
+            ("done" if status == "done" else "failed", finished_stamp, attempt, tid),
+        )
+        attempt_user_msgs = db.execute(
+            """SELECT id, source, turn_seq FROM subtask_messages
+               WHERE subtask_id=? AND role='user' AND attempt=?
+               ORDER BY turn_seq ASC, id ASC""",
+            (tid, attempt),
+        ).fetchall()
+        last_user_msg = (
+            attempt_user_msgs[-1]
+            if attempt_user_msgs
+            else db.execute(
+                """SELECT id, source, turn_seq FROM subtask_messages
+                   WHERE subtask_id=? AND role='user' AND status IN ('processing', 'done')
+                   ORDER BY turn_seq DESC, id DESC LIMIT 1""",
+                (tid,),
+            ).fetchone()
+        )
+        if result and result.strip():
+            _insert_assistant_after_user(
+                db,
+                tid,
+                last_user_msg["id"] if last_user_msg else None,
+                result.strip(),
+                last_user_msg["source"] if last_user_msg else "main_chat",
+                finished_stamp,
+                attempt=attempt,
+            )
+
+        # Only stay isolated in drawer when this entire attempt originated purely from the drawer
+        # AND the main-chat task is not still awaiting its initial completion receipt.
+        if attempt_user_msgs:
+            all_drawer = all(m["source"] == "drawer" for m in attempt_user_msgs)
+        else:
+            all_drawer = bool(last_user_msg and last_user_msg["source"] == "drawer")
+        needs_initial_main_delivery = (
+            (updated["delivery_mode"] == "callback" and updated["result_message_id"] is None)
+            or (updated["delivery_mode"] != "callback" and (
+                attempt == 1 or (fallback and fallback["from_attempt"] == 1
+                                 and row["target_model"] == fallback["to_model"])
+            ))
+        )
+        drawer_only = all_drawer and not needs_initial_main_delivery
+
+        cb_mid = None
+        if drawer_only:
+            event(db, updated)
+        elif updated["delivery_mode"] == "callback":
+            src = db.execute(
+                "SELECT domain FROM messages WHERE id=?",
+                (updated["anchor_message_id"] or updated["message_id"],),
+            ).fetchone()
+            domain = src["domain"] if src else None
+            cb_status = callback_status(updated, parsed_closeout or {}, report_path=new_report_path)
+            cb_meta = callback_metadata(updated, merged_meta, cb_status)
+            state = {
+                "done": "后台已完成",
+                "partial": "后台任务部分完成（待收尾）" if cb_meta["pending_wrapup"] else "后台任务部分完成",
+                "blocked": "后台任务受阻",
+                "failed": "后台任务未完成",
+                "waiting_auth": "等待授权",
+            }[cb_status]
+            header = f"{state} · {cb_meta['title']}"
+            archived = (
+                1 if status == "done" and not SECRET.search(result or delivery_reply) else 0
+            )
+            cb_report_path = new_report_path or ""
+            cb_report_chars = new_report_chars if new_report_path else None
+            cb_mid = db.execute(
+                """INSERT INTO messages(
+                     domain, content, reply, created_at, archived,
+                     reply_to, quoted_role, quoted_text, callback_subtask_id,
+                     report_path, report_chars, decision
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    domain,
+                    "",
+                    delivery_reply,
+                    finished_stamp,
+                    archived,
+                    updated["anchor_message_id"] or updated["message_id"],
+                    "user",
+                    header,
+                    tid,
+                    cb_report_path,
+                    cb_report_chars,
+                    json.dumps(failure_decision, ensure_ascii=False) if failure_decision else None,
+                ),
+            ).lastrowid
+            storage.sync_message_fts(db, cb_mid, "", delivery_reply)
+            db.notify("message", cb_mid)
+            merged_meta.setdefault("callback_deliveries", {})[str(cb_mid)] = {
+                "status": cb_status, "meta": cb_meta,
+            }
+            updated = db.execute(
+                "UPDATE subtasks SET result_message_id=?, runner_meta=? WHERE id=? RETURNING *",
+                (cb_mid, json.dumps(merged_meta, ensure_ascii=False), tid),
+            ).fetchone()
+            if archived and domain:
+                propose_memory(db, domain)
+            event(db, updated)
+        else:
+            publish(db, updated, delivery_reply)
+
+        # Race guard: if a new pending user message arrived just before finish(), re-queue immediately
+        has_pending = db.execute(
+            "SELECT 1 FROM subtask_messages WHERE subtask_id=? AND role='user' AND status='pending' LIMIT 1",
+            (tid,),
+        ).fetchone()
+        should_classify = status == "done" and not drawer_only and not has_pending
+        if has_pending and status == "done":
+            requeued = db.execute(
+                """UPDATE subtasks SET status='queued', attempt=attempt+1,
+                     started_at=NULL, finished_at=NULL, progress='继续处理待注入消息…', last_activity_at=?
+                   WHERE id=? AND status='done' RETURNING *""",
+                (now(), tid),
+            ).fetchone()
+            if requeued:
+                event(db, requeued)
+
+        if status in {"done", "failed"} and not (status == "done" and has_pending):
+            notify_terminal_plugin_hooks(
+                db, updated, merged_meta, delivery_reply,
+                review_callback=cb_mid is not None and cb_status != "waiting_auth",
+            )
+        if status in continuations.TERMINAL and not (has_pending and status == "done"):
+            continuations.on_terminal(db, tid)
+
+    if cb_mid is not None:
+        try:
+            from backend.runtime import subtask_review
+
+            subtask_review.submit(tid, cb_mid, delivery={
+                "attempt": attempt,
+                "title": cb_meta["title"],
+                "status": status,
+                "waiting_auth": cb_status == "waiting_auth",
+                "error": safe_detail(error, workdir),
+                "closeout": parsed_closeout,
+                "report_path": new_report_path,
+                "result": safe_detail((result or "")[:1600], workdir),
+                "model_fallback": fallback,
+            })
+        except Exception as exc:
+            logger.debug("子任务 #%s Router 验收调度跳过 (%s)", tid, type(exc).__name__)
+    if should_classify:
+        try:
+            semantic_router.classify_subtask_completion(tid)
+        except Exception as exc:
+            logger.warning("子任务 #%s 语义归类跳过 (%s)", tid, type(exc).__name__)
+    if status == "done" and not has_pending:
+        try:
+            from backend.knowledge import organizer
+
+            organizer.submit_subtask_wiki(tid)
+        except Exception as exc:
+            logger.debug("子任务 #%s Wiki 自动沉淀调度跳过 (%s)", tid, type(exc).__name__)
+
+
+def publish(db, row, reply):
+    db.execute("UPDATE messages SET reply=? WHERE id=?", (reply, row["message_id"]))
+    storage.sync_message_fts(db, row["message_id"])
+    event(db, row)
+
+
+@api.post("/{tid}/cancel")
+def cancel(tid: TaskId):
+    with database() as db:
+        row = db.execute(
+            """UPDATE subtasks SET status='cancelled',finished_at=?,progress=NULL WHERE id=?
+          AND status IN ('queued','running','waiting_approval') RETURNING *""",
+            (now(), tid),
+        ).fetchone()
+        if not row:
+            conflict(db, tid)
+        if row["delivery_mode"] == "callback":
+            event(db, row)
+        else:
+            publish(db, row, "已停止这项后台任务。")
+        continuations.on_terminal(db, tid)
+        storage.friction(db, "cancel", row["target_provider"], "", row["title"])
+    from backend.safety.broker import get_approval_broker
+
+    get_approval_broker().cancel_for_subtask(tid, "子任务已停止")
+    with _waiting_approval_lock:
+        _waiting_approval_counts.pop(tid, None)
+        _waiting_approval_tids.discard(tid)
+    handle = _active_handles.get(tid)
+    if handle is not None and handle.attempt == row["attempt"]:
+        try:
+            handle.loop.call_soon_threadsafe(handle.cancel_event.set)
+        except RuntimeError:
+            if not handle.loop.is_closed():
+                raise
+    cancellation = _cancel_events.get(tid)
+    if cancellation is not None and cancellation[0] == row["attempt"]:
+        _, loop, cancel_event = cancellation
+        try:
+            loop.call_soon_threadsafe(cancel_event.set)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
+    return _redact_subtask_item(dict(row))
+
+
+def conflict(db, tid):
+    if not db.execute("SELECT 1 FROM subtasks WHERE id=?", (tid,)).fetchone():
+        raise HTTPException(404, "子任务不存在")
+    raise HTTPException(409, "当前状态不允许此操作")
+
+
+class RetryBody(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    fresh: bool | None = None
+    target_model: str | None = Field(None, min_length=1, max_length=160)
+    target_provider: TargetProvider | None = None
+
+
+def _retry(
+    tid: TaskId, fresh: bool = False, anchor_message_id: int | None = None,
+    target_model: str | None = None, target_provider: TargetProvider | None = None,
+):
+    with database() as db:
+        current = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        if not current:
+            raise HTTPException(404, "子任务不存在")
+        route = (
+            _fallback_route(db, current, current["error"], current["result"])
+            if current["status"] == "failed" and not fresh and target_model is None
+            and target_provider in (None, "auto") else None
+        )
+    if current["status"] not in ("cancelled", "failed"):
+        raise HTTPException(409, "当前状态不允许此操作")
+    trigger = "manual" if route else None
+    if not route:
+        provider = target_provider or current["target_provider"]
+        if provider == "auto":
+            provider = current["target_provider"]
+        model = target_model if target_model is not None else current["target_model"]
+        if target_model is not None and target_provider in (None, "auto"):
+            provider = _model_provider(routes(), model, provider)
+            if not provider:
+                raise HTTPException(400, "请选择当前可用且可唯一识别的模型")
+        changed = (provider, model) != (current["target_provider"], current["target_model"])
+        provider, model, _ = resolve_route(
+            provider, model, effort="" if changed else current["target_effort"],
+            allow_quota_fallback=False,
+        )
+        route = provider, model
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if anchor_message_id is not None and not db.execute(
+            "SELECT 1 FROM messages WHERE id=?", (anchor_message_id,)
+        ).fetchone():
+            raise HTTPException(404, "关联消息不存在")
+        row = db.execute(
+            "SELECT * FROM subtasks WHERE id=? AND attempt=? AND status=?",
+            (tid, current["attempt"], current["status"]),
+        ).fetchone()
+        if not row:
+            conflict(db, tid)
+        storage.friction(db, "retry", row["target_provider"], "", row["title"])
+        row = _queue_retry(
+            db, row, *route, fresh=fresh, anchor_message_id=anchor_message_id, trigger=trigger,
+        )
+    return _redact_subtask_item(dict(row))
+
+
+@api.post("/{tid}/retry")
+def retry(
+    tid: TaskId,
+    fresh: bool = False,
+    target_model: Annotated[str | None, Query(min_length=1, max_length=160)] = None,
+    target_provider: TargetProvider | None = None,
+    body: RetryBody | None = None,
+):
+    if body:
+        fresh = body.fresh if body.fresh is not None else fresh
+        target_model = body.target_model if body.target_model is not None else target_model
+        target_provider = body.target_provider if body.target_provider is not None else target_provider
+    return _retry(tid, fresh, target_model=target_model, target_provider=target_provider)
+
+
+def retry_for_turn(tid: TaskId, message_id: int, *, fresh=False, target_model=None):
+    current = detail(tid)
+    return _retry(
+        tid,
+        fresh=fresh,
+        anchor_message_id=message_id if current["delivery_mode"] == "callback" else None,
+        target_model=target_model,
+    )
+
+
+def reroute(db, row, route, effort):
+    provider, model, fallback = route
+    if not fallback:
+        return row
+    return db.execute(
+        """UPDATE subtasks SET target_provider=?,target_model=?,target_effort=?,quota_fallback_from=?,
+        native_session_id=CASE WHEN target_provider=? THEN native_session_id ELSE NULL END
+        WHERE id=? AND attempt=? AND status=? RETURNING *""",
+        (provider, model, effort, fallback, provider, row["id"], row["attempt"], row["status"]),
+    ).fetchone()
+
+
+def _parse_depends_on(raw: str | None) -> list[int]:
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+        if isinstance(items, list):
+            return [int(x) for x in items if isinstance(x, int) or (isinstance(x, str) and x.isdigit())]
+    except (ValueError, TypeError):
+        pass
+    return []
+
+
+def next_fallback_provider(current_provider: str) -> str | None:
+    """Resolve next configured fallback provider from ROOT/config.toml [subtasks].fallback_chain."""
+    toml_cfg = config.read_toml_config()
+    chain = (
+        (toml_cfg.get("subtasks") or {}).get("fallback_chain")
+        if isinstance(toml_cfg.get("subtasks"), dict)
+        else None
+    )
+    if not isinstance(chain, list) or not chain:
+        return None
+    avail = routes()
+    cur = (current_provider or "").strip().lower()
+    for item in chain:
+        cand = str(item or "").strip().lower()
+        if cand and cand != cur and cand in avail and not is_runner_quota_exhausted(cand):
+            return cand
+    return None
+
+
+def _dependency_digest(db, dep_ids: list[int]) -> str:
+    if not dep_ids:
+        return ""
+    placeholders = ",".join("?" for _ in dep_ids)
+    rows = db.execute(
+        f"""SELECT id, title, status, result, report_path, runner_meta
+            FROM subtasks WHERE id IN ({placeholders}) ORDER BY id ASC""",
+        tuple(dep_ids),
+    ).fetchall()
+    return dependency_digest(rows)
+
+
+def dependency_digest(rows, *, include_error=False):
+    if not rows:
+        return ""
+    lines = ["## 前置依赖子任务交付摘要"]
+    for r in rows:
+        meta = {}
+        if r["runner_meta"]:
+            try:
+                parsed = json.loads(r["runner_meta"])
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except (ValueError, TypeError):
+                meta = {}
+        co = meta.get("closeout") if isinstance(meta.get("closeout"), dict) else None
+        lines.append(f"### 子任务 #{r['id']}「{safe_detail(r['title'])}」[{r['status']}]")
+        if r["report_path"]:
+            lines.append(f"- 报告路径：{safe_detail(r['report_path'])}")
+        if include_error and r["error"]:
+            lines.append(f"- 错误：{safe_detail(r['error'])[:600]}")
+        if co:
+            if include_error and co.get("answer"):
+                lines.append(f"- 结果摘要：{safe_detail(str(co['answer']))[:600]}")
+            for key, label in (("did", "已完成"), ("verified", "已验证"), ("artifacts", "产物"), ("pitfalls", "注意事项"), ("next", "后续建议")):
+                val = co.get(key)
+                if val:
+                    val_str = "；".join(str(x) for x in val) if isinstance(val, list) else str(val)
+                    lines.append(f"- {label}：{safe_detail(val_str)[:400]}")
+        if r["result"] and (not co or (include_error and not co.get("answer"))):
+            lines.append(f"- 结果摘要：{safe_detail(r['result'])[:600]}")
+    return "\n".join(lines)
+
+
+def claim(exclude_ids: tuple[int, ...] = ()):
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        excluded = ",".join("?" for _ in exclude_ids)
+        skip = f"AND id NOT IN ({excluded})" if exclude_ids else ""
+        queued_rows = db.execute(
+            f"SELECT * FROM subtasks WHERE status='queued' {skip} ORDER BY id ASC LIMIT 32",
+            exclude_ids,
+        ).fetchall()
+        for candidate in queued_rows:
+            dep_ids = _parse_depends_on(candidate["depends_on_json"] if "depends_on_json" in candidate.keys() else None)
+            if dep_ids:
+                placeholders = ",".join("?" for _ in dep_ids)
+                dep_rows = db.execute(
+                    f"SELECT id, status FROM subtasks WHERE id IN ({placeholders})",
+                    tuple(dep_ids),
+                ).fetchall()
+                status_map = {r["id"]: r["status"] for r in dep_rows}
+                if any(status_map.get(d) in ("queued", "running", "waiting_approval") for d in dep_ids):
+                    continue
+                bad_deps = [d for d in dep_ids if status_map.get(d) in ("failed", "cancelled", None)]
+                if bad_deps:
+                    policy = (candidate["on_dep_fail"] if "on_dep_fail" in candidate.keys() else "fail") or "fail"
+                    if policy == "fail":
+                        err = f"前置子任务 #{bad_deps[0]} 未成功（{status_map.get(bad_deps[0]) or 'missing'}），已中止下游任务"
+                        failed_row = db.execute(
+                            """UPDATE subtasks SET status='failed', error=?, finished_at=?, progress=NULL
+                               WHERE id=? AND status='queued' RETURNING *""",
+                            (err, now(), candidate["id"]),
+                        ).fetchone()
+                        if failed_row:
+                            event(db, failed_row)
+                            notify_terminal_plugin_hooks(db, failed_row)
+                            continuations.on_terminal(db, failed_row["id"])
+                        continue
+                    if policy == "skip":
+                        err = f"前置子任务 #{bad_deps[0]} 未成功（{status_map.get(bad_deps[0]) or 'missing'}），已跳过下游任务"
+                        skipped_row = db.execute(
+                            """UPDATE subtasks SET status='cancelled', error=?, finished_at=?, progress=NULL
+                               WHERE id=? AND status='queued' RETURNING *""",
+                            (err, now(), candidate["id"]),
+                        ).fetchone()
+                        if skipped_row:
+                            event(db, skipped_row)
+                            continuations.on_terminal(db, skipped_row["id"])
+                        continue
+            row = db.execute(
+                """UPDATE subtasks SET status='running', started_at=?, last_activity_at=?,
+                   progress='正在准备开始…'
+                   WHERE id=? AND status='queued' RETURNING *""",
+                (now(), now(), candidate["id"]),
+            ).fetchone()
+            if row:
+                event(db, row)
+                return dict(row)
+        return None
+
+
+def recover():
+    # Startup runs once before serving requests. Requeue interrupted running work
+    # and fail lingering waiting_approval tasks (preserving native_session_id for retry).
+    with _waiting_approval_lock:
+        _waiting_approval_counts.clear()
+        _waiting_approval_tids.clear()
+    with database() as db:
+        waiting_rows = db.execute(
+            """UPDATE subtasks
+               SET status='failed',
+                   error='服务重启，原待确认操作已取消，可点击重试续接',
+                   progress=NULL,
+                   finished_at=?
+               WHERE status='waiting_approval' RETURNING *""",
+            (now(),),
+        ).fetchall()
+        for row in waiting_rows:
+            notify_terminal_plugin_hooks(db, row)
+            if row["delivery_mode"] == "callback":
+                event(db, row)
+            else:
+                publish(db, row, "服务重启，原待确认操作已取消，可点击重试续接。")
+        rows = db.execute("""UPDATE subtasks SET status='queued',started_at=NULL,progress=NULL,
+           last_activity_at=NULL,attempt=attempt+1
+           WHERE status='running' RETURNING *""").fetchall()
+        for row in rows:
+            if _json_object(row["retry_context"]).get("handoff_prompt"):
+                db.execute(
+                    """UPDATE subtask_messages SET status='pending', attempt=NULL, completed_at=NULL
+                       WHERE subtask_id=? AND role='user' AND status='processing'""",
+                    (row["id"],),
+                )
+            if row["delivery_mode"] == "callback":
+                event(db, row)
+            else:
+                publish(db, row, "服务重启，已自动重新排队处理。")
+
+
+def task_messages(db, task):
+    snapshot = db.execute(
+        "SELECT messages FROM subtask_context WHERE subtask_id=?", (task["id"],)
+    ).fetchone()
+    if snapshot:
+        base = json.loads(snapshot["messages"])
+    else:
+        # Tasks queued before the migration have no snapshot.
+        base = context_messages(
+            db,
+            SYSTEM,
+            task["prompt"],
+            classify(task["prompt"]),
+            task["message_id"],
+            include_subtasks=False,
+        )
+    extra = db.execute(
+        """SELECT turn_seq, role, content, status FROM subtask_messages
+           WHERE subtask_id=? AND turn_seq > 1 AND status IN ('done', 'processing')
+           ORDER BY turn_seq ASC, id ASC""",
+        (task["id"],),
+    ).fetchall()
+    for row in extra:
+        if row["role"] in ("user", "assistant") and row["content"]:
+            base.append({"role": row["role"], "content": row["content"]})
+    dep_ids = _parse_depends_on(task["depends_on_json"] if "depends_on_json" in task.keys() else None)
+    if dep_ids:
+        dep_digest = _dependency_digest(db, dep_ids)
+        if dep_digest:
+            if base and base[0].get("role") == "system":
+                base[0] = {**base[0], "content": base[0]["content"] + "\n\n" + dep_digest}
+            else:
+                base.insert(0, {"role": "system", "content": dep_digest})
+    return base
+
+
+def _promote_claimed_turn_seq(db, tid: int, msg_id: int, current_seq: int) -> int:
+    """If a steer message jumps ahead of earlier pending messages, move its turn_seq ahead so timeline stays chronological."""
+    min_pending = db.execute(
+        """SELECT min(turn_seq) FROM subtask_messages
+           WHERE subtask_id=? AND role='user' AND status='pending' AND id != ?""",
+        (tid, msg_id),
+    ).fetchone()[0]
+    if min_pending is not None and current_seq > min_pending:
+        db.execute(
+            """UPDATE subtask_messages SET turn_seq = turn_seq + 1
+               WHERE subtask_id=? AND turn_seq >= ? AND turn_seq < ?""",
+            (tid, min_pending, current_seq),
+        )
+        db.execute(
+            "UPDATE subtask_messages SET turn_seq=? WHERE id=?",
+            (min_pending, msg_id),
+        )
+        return min_pending
+    return current_seq
+
+
+def _insert_assistant_after_user(
+    db,
+    tid: int,
+    user_msg_id: int | None,
+    clean_reply: str,
+    source: str,
+    stamp: str,
+    *,
+    attempt: int | None = None,
+) -> None:
+    """Insert an assistant bubble immediately after its user turn (shifting later pending rows) without duplicates."""
+    reply = (clean_reply or "").strip()
+    if not reply:
+        return
+    if user_msg_id is not None:
+        u_row = db.execute(
+            "SELECT turn_seq, source FROM subtask_messages WHERE id=?", (user_msg_id,)
+        ).fetchone()
+        if u_row:
+            u_seq = u_row["turn_seq"]
+            existing = db.execute(
+                """SELECT id FROM subtask_messages
+                   WHERE subtask_id=? AND role='assistant' AND turn_seq > ?
+                     AND NOT EXISTS (
+                       SELECT 1 FROM subtask_messages u
+                       WHERE u.subtask_id=? AND u.role='user'
+                         AND u.turn_seq > ? AND u.turn_seq < subtask_messages.turn_seq
+                     )
+                   ORDER BY turn_seq ASC, id ASC LIMIT 1""",
+                (tid, u_seq, tid, u_seq),
+            ).fetchone()
+            if existing:
+                return
+            db.execute(
+                "UPDATE subtask_messages SET turn_seq = turn_seq + 1 WHERE subtask_id=? AND turn_seq > ?",
+                (tid, u_seq),
+            )
+            db.execute(
+                """INSERT INTO subtask_messages(
+                     subtask_id, turn_seq, role, source, mode, content, status, created_at, completed_at, attempt
+                   ) VALUES(?, ?, 'assistant', ?, 'queue', ?, 'done', ?, ?, ?)""",
+                (tid, u_seq + 1, u_row["source"] or source, reply, stamp, stamp, attempt),
+            )
+            return
+
+    last_msg = db.execute(
+        "SELECT role FROM subtask_messages WHERE subtask_id=? ORDER BY turn_seq DESC, id DESC LIMIT 1",
+        (tid,),
+    ).fetchone()
+    if last_msg and last_msg["role"] == "assistant":
+        return
+    next_seq = (
+        db.execute(
+            "SELECT coalesce(max(turn_seq), 0) FROM subtask_messages WHERE subtask_id=?",
+            (tid,),
+        ).fetchone()[0]
+        + 1
+    )
+    db.execute(
+        """INSERT INTO subtask_messages(
+             subtask_id, turn_seq, role, source, mode, content, status, created_at, completed_at, attempt
+           ) VALUES(?, ?, 'assistant', ?, 'queue', ?, 'done', ?, ?, ?)""",
+        (tid, next_seq, source, reply, stamp, stamp, attempt),
+    )
+
+
+def _claim_next_pending_message(tid: int, attempt: int | None = None) -> PendingMessage | None:
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            """SELECT id, turn_seq, content, mode, source FROM subtask_messages
+               WHERE subtask_id=? AND role='user' AND status='pending'
+               ORDER BY CASE WHEN mode='steer' THEN 0 ELSE 1 END, turn_seq ASC, id ASC
+               LIMIT 1""",
+            (tid,),
+        ).fetchone()
+        if not row:
+            return None
+        _promote_claimed_turn_seq(db, tid, row["id"], row["turn_seq"])
+        db.execute(
+            "UPDATE subtask_messages SET status='processing', attempt=coalesce(?, attempt) WHERE id=?",
+            (attempt, row["id"]),
+        )
+        db.notify("subtask_progress", tid)
+        return PendingMessage(
+            id=row["id"],
+            content=row["content"],
+            mode=row["mode"],
+            source=row["source"],
+        )
+
+
+def _complete_subtask_turn(
+    tid: int,
+    user_msg_id: int | None,
+    assistant_text: str,
+    status: str = "done",
+    attempt: int | None = None,
+) -> None:
+    stamp = now()
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        source = "main_chat"
+        if user_msg_id is not None:
+            row = db.execute(
+                "SELECT source FROM subtask_messages WHERE id=?", (user_msg_id,)
+            ).fetchone()
+            if row:
+                source = row["source"]
+            db.execute(
+                "UPDATE subtask_messages SET status=?, completed_at=?, attempt=coalesce(?, attempt) WHERE id=?",
+                (status, stamp, attempt, user_msg_id),
+            )
+        _, clean_reply = _clean_visible_reply(assistant_text)
+        if clean_reply:
+            _insert_assistant_after_user(
+                db, tid, user_msg_id, clean_reply, source, stamp, attempt=attempt
+            )
+        db.notify("subtask_progress", tid)
+
+
+def _has_pending_steer(tid: int) -> bool:
+    with database() as db:
+        row = db.execute(
+            """SELECT 1 FROM subtask_messages
+               WHERE subtask_id=? AND role='user' AND status='pending' AND mode='steer' LIMIT 1""",
+            (tid,),
+        ).fetchone()
+        return row is not None
+
+
+async def execute(task: dict):
+    tid, attempt = task["id"], task["attempt"]
+    loop = asyncio.get_running_loop()
+    cancel_event = asyncio.Event()
+    steer_event = asyncio.Event()
+    inbox: asyncio.Queue[int] = asyncio.Queue()
+    live_buffer = LiveStreamBuffer(tid)
+    handle = ActiveSubtaskHandle(
+        tid=tid,
+        attempt=attempt,
+        loop=loop,
+        cancel_event=cancel_event,
+        steer_event=steer_event,
+        inbox=inbox,
+        live_buffer=live_buffer,
+    )
+    cancellation = attempt, loop, cancel_event
+    _active_handles[tid] = handle
+    _cancel_events[tid] = cancellation
+    last_activity_write = time.monotonic()
+    current_session = task.get("native_session_id")
+
+    stall_warned = False
+
+    async def on_activity():
+        nonlocal last_activity_write, stall_warned
+        stall_warned = False
+        stamp = time.monotonic()
+        if stamp - last_activity_write < 20:
+            return
+        await asyncio.to_thread(update_activity, tid, attempt)
+        last_activity_write = stamp
+
+    async def on_idle_watchdog(elapsed: float):
+        nonlocal stall_warned
+        warn_at = config.SUBTASK_STALL_WARN_SECONDS
+        if warn_at > 0 and elapsed >= warn_at and not stall_warned:
+            stall_warned = True
+            tail_live = live_buffer.snapshot()[-400:]
+            recent_step_titles: list[str] = []
+            try:
+                with database() as wdb:
+                    srows = wdb.execute(
+                        """SELECT title, detail FROM subtask_steps
+                           WHERE subtask_id=? AND attempt=? ORDER BY id DESC LIMIT 3""",
+                        (tid, attempt),
+                    ).fetchall()
+                    recent_step_titles = [
+                        (r["title"] or r["detail"] or "")[:60]
+                        for r in reversed(srows)
+                        if (r["title"] or r["detail"])
+                    ]
+            except sqlite3.Error:
+                pass
+            summary_msg = f"已静默 {int(elapsed)} 秒（第 1 阶段告警）"
+            if recent_step_titles:
+                summary_msg += "｜最近步骤：" + " → ".join(recent_step_titles)
+            await asyncio.to_thread(
+                record_step,
+                tid,
+                attempt,
+                {
+                    "item_id": f"watchdog-{attempt}-{int(elapsed)}",
+                    "kind": "watchdog",
+                    "status": "running",
+                    "title": f"静默告警（{int(elapsed)}s）",
+                    "summary": summary_msg,
+                    "output_preview": (
+                        step_summary.redact_sensitive(tail_live, task.get("workdir"))
+                        if tail_live
+                        else ""
+                    ),
+                },
+            )
+            events.publish("subtask_stalled_warning", tid)
+            events.emit_domain_event("subtask.stalled", {
+                "subtask_id": tid, "attempt": attempt, "title": task["title"],
+                "idle_sec": int(elapsed),
+            })
+            await on_progress(
+                f"⚠️ 已静默 {int(elapsed)} 秒，持续监测中（{config.SUBTASK_IDLE_TIMEOUT}s 超时硬停）…"
+            )
+            return
+        await on_progress(f"等待模型深度思考中（已等待 {max(1, int(elapsed // 60))} 分钟）…")
+
+    async def on_session(session_id: str):
+        nonlocal current_session
+        if not session_id or session_id == current_session:
+            return
+        await asyncio.to_thread(save_native_session, tid, attempt, session_id)
+        current_session = session_id
+
+    async def on_progress(text: str):
+        try:
+            await on_activity()
+            await asyncio.to_thread(update_progress, tid, attempt, text)
+        except (sqlite3.Error, OSError) as exc:
+            logger.debug("更新子任务进度失败 (%s)", exc)
+
+    async def on_step(step: dict[str, Any]):
+        try:
+            await on_activity()
+            await asyncio.to_thread(record_step, tid, attempt, step)
+        except (sqlite3.Error, OSError) as exc:
+            logger.debug("更新子任务步骤失败 (%s)", exc)
+
+    async def on_delta(chunk: str):
+        live_buffer.append(chunk, loop)
+
+    async def pop_next_message() -> PendingMessage | None:
+        while not inbox.empty():
+            with suppress(asyncio.QueueEmpty):
+                inbox.get_nowait()
+        msg = await asyncio.to_thread(_claim_next_pending_message, tid, attempt)
+        if not await asyncio.to_thread(_has_pending_steer, tid):
+            steer_event.clear()
+        return msg
+
+    async def complete_turn(user_msg_id: int | None, assistant_text: str, status: str = "done") -> None:
+        await asyncio.to_thread(_complete_subtask_turn, tid, user_msg_id, assistant_text, status, attempt)
+        live_buffer.reset()
+
+    async def on_message_started(msg: PendingMessage) -> None:
+        live_buffer.reset()
+        prefix = "立即纠偏" if msg.mode == "steer" else "顺延追加"
+        await on_step(
+            step_summary.summarize_step(
+                "message",
+                {
+                    "id": f"msg-{msg.id}",
+                    "title": f"{prefix}：{msg.content[:80]}",
+                    "summary": "开始处理",
+                },
+                workdir=task.get("workdir"),
+                status="done",
+            )
+        )
+
+    async def watch_db_cancel():
+        while not cancel_event.is_set():
+            await asyncio.sleep(0.5)
+            try:
+                current = await asyncio.to_thread(detail, tid)
+                if current["status"] not in ("running", "waiting_approval") or current["attempt"] != attempt:
+                    cancel_event.set()
+                    return
+            except (sqlite3.Error, HTTPException, OSError):
+                return
+
+    watcher = asyncio.create_task(watch_db_cancel())
+    result = reported = meta = None
+    error = None
+    auto_fallback = True
+    try:
+        # Quota refresh may invoke CLIs. Never block the event loop on it.
+        route = await asyncio.to_thread(
+            resolve_route,
+            task["target_provider"],
+            task["target_model"],
+            effort=task.get("target_effort", ""),
+            allow_quota_fallback=task.get("retry_context") is None,
+        )
+        reroute_effort = ""
+        if route[2]:
+            reroute_effort = await asyncio.to_thread(
+                codex_catalog.resolve_effort,
+                route[0],
+                route[1],
+                task.get("target_effort", ""),
+                task_kind=task.get("task_kind", ""),
+                task_mode=task.get("task_mode", "execute"),
+            )
+        initial_msg_id: int | None = None
+        with database() as db:
+            updated = reroute(db, task, route, reroute_effort)
+            if updated is None:
+                return
+            task = dict(updated)
+            task["_handoff_prompt"] = _json_object(task.get("retry_context")).get("handoff_prompt")
+            current_session = task.get("native_session_id")
+            _ensure_initial_messages(db, updated)
+            # Claim initial or follow-up pending user message for this attempt
+            pending_row = db.execute(
+                """SELECT id, turn_seq, content, mode, source FROM subtask_messages
+                   WHERE subtask_id=? AND role='user' AND status='pending'
+                   ORDER BY CASE WHEN mode='steer' THEN 0 ELSE 1 END, turn_seq ASC, id ASC
+                   LIMIT 1""",
+                (tid,),
+            ).fetchone()
+            if pending_row:
+                initial_msg_id = pending_row["id"]
+                claimed_seq = _promote_claimed_turn_seq(
+                    db, tid, initial_msg_id, pending_row["turn_seq"]
+                )
+                db.execute(
+                    "UPDATE subtask_messages SET status='processing', attempt=? WHERE id=?",
+                    (attempt, initial_msg_id),
+                )
+                if claimed_seq > 1:
+                    prior_rows = db.execute(
+                        """SELECT role, content FROM subtask_messages
+                           WHERE subtask_id=? AND turn_seq < ? AND status='done'
+                           ORDER BY turn_seq ASC, id ASC""",
+                        (tid, claimed_seq),
+                    ).fetchall()
+                    task["_followup_prompt"] = pending_row["content"]
+                    task["_history_messages"] = [dict(r) for r in prior_rows]
+            msgs = task_messages(db, task)
+            task["_on_idle"] = on_idle_watchdog
+            task["_experience_digest"] = closeout.recall_experience_digest(
+                db,
+                workdir=task.get("workdir"),
+                query=f"{task.get('title', '')} {task.get('prompt', '')}",
+                exclude_id=tid,
+            )
+
+        control = TurnControl(
+            steer_event=steer_event,
+            pop_next=pop_next_message,
+            complete_turn=complete_turn,
+            initial_message_id=initial_msg_id,
+            on_message_started=on_message_started,
+        )
+        from backend.safety.broker import get_approval_broker
+        from backend.safety.policy import SafetyContext, safety_context
+
+        get_approval_broker().register_subtask_hooks(
+            on_enter=enter_waiting_approval,
+            on_exit=exit_waiting_approval,
+            on_keepalive=keepalive_waiting_approval,
+        )
+        sctx = SafetyContext(
+            scope_type="subtask",
+            message_id=task.get("anchor_message_id") or task.get("message_id"),
+            subtask_id=tid,
+            subtask_attempt=attempt,
+            session_key=f"subtask:{tid}",
+            turn_key=f"subtask:{tid}:{attempt}",
+            workdir=task.get("workdir"),
+            adapter=task["target_provider"],
+            cancel_event=cancel_event,
+        )
+        with safety_context(sctx):
+            res = await runners.run_subtask(
+                task,
+                msgs,
+                on_progress,
+                cancel_event,
+                on_session,
+                on_activity,
+                on_step=on_step,
+                on_delta=on_delta,
+                control=control,
+            )
+        result = res.text
+        reported = res.tokens
+        error = res.error
+        meta = res.meta
+        if not error and (not isinstance(result, str) or not result.strip()):
+            result = None
+            error = "模型输出为空或被截断"
+    except asyncio.CancelledError:
+        if cancel_event.is_set():
+            return
+        raise
+    except (TimeoutError, httpx.TimeoutException):
+        error = "模型请求超时"
+    except runners.RuntimeFailure as exc:
+        error = str(exc) or "模型服务执行失败"
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        error = f"模型服务返回 HTTP {code}"
+        auto_fallback = code >= 500 or code in (408, 429)
+    except HTTPException as exc:
+        error = str(exc.detail)
+        auto_fallback = exc.status_code == 429
+    except (
+        httpx.HTTPError,
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+        OSError,
+    ) as exc:
+        logger.warning("子任务 %s 调用失败 (%s: %s)", tid, type(exc).__name__, exc)
+        error = f"执行失败（{type(exc).__name__}），请检查配置、连接或本地 CLI 状态"
+        auto_fallback = isinstance(exc, (httpx.HTTPError, OSError))
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        live_output = live_buffer.snapshot()[-4000:]
+        live_buffer.close()
+        if _active_handles.get(tid) is handle:
+            _active_handles.pop(tid, None)
+        if _cancel_events.get(tid) is cancellation:
+            _cancel_events.pop(tid, None)
+
+    if cancel_event.is_set():
+        return
+    await asyncio.to_thread(
+        finish,
+        tid,
+        attempt,
+        "failed" if error else "done",
+        result,
+        error,
+        reported,
+        meta,
+        auto_fallback=auto_fallback,
+        live_output=live_output,
+    )
+
+
+async def _run_and_guard(task: dict):
+    tid = task["id"]
+    try:
+        await execute(task)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("子任务 %s 处理异常", tid)
+        while True:
+            try:
+                await asyncio.to_thread(
+                    finish,
+                    task["id"],
+                    task["attempt"],
+                    "failed",
+                    None,
+                    "后台处理异常",
+                    auto_fallback=False,
+                )
+                break
+            except sqlite3.OperationalError:
+                logger.exception("暂时无法写入子任务状态，稍后重试")
+                await asyncio.sleep(2)
+    finally:
+        with _waiting_approval_lock:
+            _waiting_approval_counts.pop(tid, None)
+            _waiting_approval_tids.discard(tid)
+        _running_tasks.pop(tid, None)
+
+
+async def worker():
+    try:
+        while True:
+            # Clean finished references
+            for tid, t in list(_running_tasks.items()):
+                if t.done():
+                    _running_tasks.pop(tid, None)
+            claimed_any = False
+            while _active_compute_count() < config.SUBTASK_CONCURRENCY:
+                try:
+                    task = await asyncio.to_thread(claim, tuple(_running_tasks))
+                except Exception:
+                    logger.exception("领取子任务失败")
+                    break
+                if not task:
+                    break
+                claimed_any = True
+                _running_tasks[task["id"]] = asyncio.create_task(_run_and_guard(task))
+            await asyncio.sleep(0.15 if claimed_any else 0.4)
+    except asyncio.CancelledError:
+        for handle in list(_active_handles.values()):
+            handle.cancel_event.set()
+        for _, _, ev in list(_cancel_events.values()):
+            ev.set()
+        pending = list(_running_tasks.values())
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        _running_tasks.clear()
+        _active_handles.clear()
+        _cancel_events.clear()
+        raise
+
+
+def _register_safety_hooks() -> None:
+    from backend.safety.broker import get_approval_broker
+
+    get_approval_broker().register_subtask_hooks(
+        on_enter=enter_waiting_approval,
+        on_exit=exit_waiting_approval,
+        on_keepalive=keepalive_waiting_approval,
+    )
+
+
+_register_safety_hooks()

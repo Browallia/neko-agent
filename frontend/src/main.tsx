@@ -1,0 +1,4403 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  Workflow,
+  ArrowUpRight,
+  LayoutDashboard,
+  MessageCircleHeart,
+  MoonStar,
+  Sun,
+  Monitor,
+  Moon,
+  PanelLeftClose,
+  History,
+  Archive,
+  Clock3,
+  RefreshCw,
+  Search,
+  Check,
+  CheckCircle2,
+  CheckSquare,
+  ChevronRight,
+  AlertCircle,
+  CircleStop,
+  Square as SquareIcon,
+  Sparkles,
+  Plus,
+  Copy,
+  Reply,
+  BookmarkPlus,
+  ArchiveRestore,
+  Feather,
+  Cloud,
+  Laptop,
+  ChevronDown,
+  ArrowDown,
+  X,
+  Loader2,
+  LogOut,
+  Trash2,
+  Terminal,
+  Send,
+  SlidersHorizontal,
+  UserRound,
+} from "lucide-react";
+import "./styles/style.css";
+import { ChatComposer } from "./components/chat-composer";
+import { PluginNav, PluginsView, usePluginCatalog } from "./components/plugins";
+import { isPluginHash, usePluginHistory } from "./hooks/use-plugin-history";
+import { PendingDecision } from "./components/pending-decision";
+import { clearAgentToken, readAgentToken, saveAgentToken, throwIfAgentAuthFailed } from "./lib/agent-token";
+import { todoReminderLabel } from "./lib/todo-reminders";
+import { installAppViewport } from "./lib/app-viewport";
+import { installChatScroll } from "./lib/chat-scroll";
+import { createPwaInstall } from "./lib/pwa-install";
+import { dismissDecision, latestPendingDecision, type DismissMode } from "./lib/decision-ui";
+import { MessageAttachments } from "./components/chat-attachment";
+import { CatThinking } from "./components/cat-thinking";
+import { dismissDialog, DialogClose, ModalDialog, SheetHandle } from "./components/modal-dialog";
+import { PwaInstallButton } from "./components/pwa-install-button";
+import { SpaceIcon, SpaceIconPicker } from "./components/space-icon-picker";
+import { useEvents } from "./hooks/use-events";
+import { readEvents } from "./lib/event-stream";
+import type { ChatSubmission, MessageAttachment, Quote, ToolTrace, Turn , BriefingPluginSection, PluginViewCardData} from "./lib/chat-types";
+import { appendAttachments, ChatQueue } from "./lib/chat-input";
+import { RuntimeUsage } from "./components/runtime-usage";
+import { useConnections } from "./components/connections";
+import {
+  BriefingDetails,
+  Library,
+  Quick,
+  SpaceManagement,
+  TurnToolbar,
+  type Space,
+  type SpaceSuggestion,
+  type Destination,
+  type Card,
+} from "./components/library";
+import {
+  SkillsManager,
+  type SkillDetail,
+  type SkillPayload,
+  type SkillSummary,
+} from "./components/skills";
+import { Gauges, type Quotas } from "./components/insights";
+import { DreamReportView } from "./components/dream-report";
+import { MorningBriefingCard } from "./components/morning-briefing-card";
+import { BriefingHistoryPanel } from "./components/briefing-history-panel";
+import { PluginViewCard, type ViewRenderFetcher } from "./components/plugin-view-card";
+import { ChatStatusBar } from "./components/chat-status-bar";
+import { BriefingTopButton, type BriefingShortcut } from "./components/briefing-top-button";
+import { todoDisplayDetail, todoDisplaySummary } from "./lib/todo-display";
+import { clearWikiCurationFromBriefings, mergeMessageUpdate, mergeTurn, removeWikiFromBriefings } from "./lib/message-update";
+import { ScheduleTimeEditor } from "./components/schedule-time-editor";
+import { SpaceTopicsView } from "./components/space-topics";
+import type { DreamEntry, ProposalResolution, SpaceTopicsResponse } from "./lib/dream-types";
+import {
+  ContextCompactControl,
+  HandoffBanner,
+  type ContextState,
+} from "./components/context-compact";
+import { useTextSetting } from "./components/text-setting";
+import { Markdown } from "./components/markdown";
+import { OpenMarkdownArtifact } from "./components/artifact-links";
+import { MarkdownArtifactPreview, type MarkdownArtifact } from "./components/markdown-artifact-preview";
+import { ShieldAlert } from "lucide-react";
+import { ApprovalCard } from "./components/approval-card";
+import {
+  upsertApproval,
+  type ApprovalDecisionScope,
+  type ApprovalItem,
+} from "./lib/approval-types";
+import {
+  DecisionCard,
+  cleanStreamingDecisionText,
+  type DecisionReplyPayload,
+} from "./components/decision-card";
+import {
+  PROVIDER_META,
+  PROVIDER_ORDER,
+  formatModelDisplay,
+  type ProviderKey,
+} from "./lib/model-meta";
+import { EffortQuickTrigger, EffortSelector, MainEffortControl, type MainEffortProps, type ProviderEfforts } from "./components/codex-effort";
+import { ModelPicker, PROVIDER_ICONS } from "./components/model-picker";
+import { QuotaRingsWidget } from "./components/quota-rings";
+import { CustomSelect } from "./components/ui-select";
+import { WebSearchSettings, type WebSearchPreferences } from "./components/web-search-settings";
+import {
+  CallbackBanner,
+  CallbackDelivery,
+  TaskCard,
+  ReportChip,
+  pending,
+  runnerLabels,
+  useSubtasks,
+  type Subtask,
+} from "./components/subtasks";
+
+type SpaceScene = { slug: string; name: string; sample: string; icon?: string | null };
+const defaults: Record<string, SpaceScene> = {
+  life: { slug: "life", name: "生活", sample: "午饭花了 38 元" },
+  daily: { slug: "daily", name: "日常", sample: "明天记得去取快递" },
+  work: { slug: "work", name: "工作", sample: "帮我派一个子任务调研当前项目架构" },
+  stock: { slug: "stock", name: "股票", sample: "宁德时代 300750 放观察池" },
+};
+type Scene = string;
+const tone = (slug?: string | null) =>
+  slug && Object.hasOwn(defaults, slug) ? slug : "custom-space";
+type TodoItem = {
+  id: number;
+  content: string;
+  summary?: string | null;
+  created_at: string;
+  domain?: Scene | null;
+  space_slug?: string | null;
+  space_name?: string | null;
+  status: "todo" | "done";
+  due_at: string | null;
+};
+type JobKind = "morning" | "dreaming" | "weekly_briefing";
+type Job = {
+  id: number;
+  kind: JobKind;
+  at: string;
+  weekday?: number | null;
+  enabled: number;
+  last_run: string;
+  result: string;
+};
+type DreamStatus = {
+  running: boolean;
+  schedule_id?: number | null;
+  trigger?: "manual" | "scheduled" | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  last_run?: string | null;
+  last_status: "idle" | "running" | "done" | "error";
+  summary?: string;
+  error?: string;
+};
+type Settings = WebSearchPreferences & {
+  main_effort?: string;
+  codex_effort?: string;
+  effective_effort?: string;
+  effective_provider?: string;
+  effective_model?: string;
+  main_provider: string;
+  default_subtask_provider: string;
+  include_profile_in_cloud: string;
+  deepseek_model: string;
+};
+type Stats = {
+  codex_efforts?: Record<string, string[]>;
+  auto_provider?: string;
+  provider_efforts?: ProviderEfforts;
+  model: string;
+  cloud: boolean;
+  models: Record<string, string | null>;
+  deepseek_models?: string[];
+  subtask_routes?: Record<string, string[]>;
+  settings?: Settings;
+  usage: Record<string, { tokens: number; estimated: number }>;
+  remaining: number | null;
+  context_state?: ContextState;
+};
+
+const providers: Record<string, string> = {
+  auto: "智能自动",
+  agy: "AGY",
+  codex: "Codex",
+  claude: "Claude",
+  local: "本地规则",
+  deepseek: "DeepSeek",
+  ollama: "Ollama",
+};
+const kinds: Record<JobKind, string> = {
+  morning: "每日早报",
+  weekly_briefing: "每周报告",
+  dreaming: "Dreaming 夜间整理",
+};
+const WEEKDAY_OPTIONS = [
+  { value: "0", label: "每周一" },
+  { value: "1", label: "每周二" },
+  { value: "2", label: "每周三" },
+  { value: "3", label: "每周四" },
+  { value: "4", label: "每周五" },
+  { value: "5", label: "每周六" },
+  { value: "6", label: "每周日" },
+];
+
+type View = Scene | "主会话" | "历史" | "归档摘要" | "插件";
+type Panel = "子任务" | "Dreaming 记忆" | "定时任务" | "模型与额度";
+const themes = {
+  light: ["浅色", Sun],
+  dark: ["深色", Moon],
+  system: ["跟随系统", Monitor],
+} as const;
+const avatar = "./avatar.png";
+
+function stamp(date: string) {
+  const d = new Date(date);
+  return (
+    (d.toDateString() === new Date().toDateString()
+      ? "今天"
+      : d.toLocaleDateString("zh-CN")) +
+    " " +
+    d.toLocaleTimeString("zh-CN", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    })
+  );
+}
+function source(t: Turn) {
+  if (t.callback_subtask_id) return "子任务回传";
+  return t.subtask_id ? "派发任务" : t.is_task ? "日常待办" : "主会话";
+}
+
+function excerpt(text: string, limit: number) {
+  const sentence = text
+    .trim()
+    .split(/(?<=[。！？!?])|\n/, 1)[0]
+    .trim();
+  const chars = Array.from(sentence);
+  return chars.length > limit ? chars.slice(0, limit).join("") + "…" : sentence;
+}
+
+function tag(t: Turn) {
+  const s = t.content;
+  switch (t.domain) {
+    case "stock":
+      return s.match(/\d{5,6}|[A-Z]{2,5}/)?.[0];
+    case "daily":
+      if (t.is_task) return t.task_status === "done" ? "已完成" : "待办";
+      return /提醒|待办|记得|别忘|计划|安排|打卡|每天|每周|闹钟|明天|后天|下周|今晚/.test(
+        s,
+      )
+        ? "待办"
+        : "";
+    case "work":
+      return s.match(
+        /(?:今天|明天|明早|周[一二三四五六日]|下周|今晚)(?:[零一二三四五六七八九十\d]+点)?|项目|会议|评审|交付|调研/,
+      )?.[0];
+    case "life": {
+      const m = s.match(
+        /(?:花了?|支出|消费|支付|付款|¥|￥)\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*[元块]/,
+      );
+      return m
+        ? "¥" + Number(m[1] || m[2]).toFixed(2)
+        : /健康|跑步|睡眠|运动|体重|血压/.test(s)
+          ? "健康"
+          : /爸爸|妈妈|家人|父母/.test(s)
+            ? "家人"
+            : "";
+    }
+  }
+}
+
+function Welcome({
+  fill,
+  scenes,
+  domains,
+}: {
+  fill: (text: string) => void;
+  scenes: typeof defaults;
+  domains: string[];
+}) {
+  const now = new Date(),
+    minutes = now.getHours() * 60 + now.getMinutes();
+  const [art, title] =
+    minutes < 300 || minutes >= 1140
+      ? ["lamp", "晚安前，把今天轻轻收好吧。"]
+      : minutes < 690
+        ? ["listen", "早安，今天也慢慢来。"]
+        : ["curled", "午后好，有什么想随手记下的吗？"];
+  return (
+    <section className="welcome">
+      <img className={art} src={"./" + art + ".png"} alt="" />
+      <h1>{title}</h1>
+      <p>
+        和 Neko 随手说一句，即可自动归类、沉淀 Wiki，或交给后台执行器深度调研。
+      </p>
+      <div className="examples">
+        {domains.map((key) => {
+          const scene = scenes[key];
+          return (
+            <button
+              className={tone(key)}
+              key={key}
+              title={scene.name}
+              onClick={() => fill(scene.sample)}
+            >
+              <SpaceIcon space={scene} />
+              {scene.sample}
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function QuoteBlock({ value }: { value: Turn | Quote }) {
+  if (!value.quoted_text) return null;
+  return (
+    <blockquote className="quote">
+      <b>{value.quoted_role === "assistant" ? "助手" : "我"}</b>
+      <span>{value.quoted_text}</span>
+    </blockquote>
+  );
+}
+
+const TOOL_HUMAN: Record<string, { pending: string; done: string }> = {
+  dispatch_subtask: {
+    pending: "派发后台任务…",
+    done: "已派发后台任务",
+  },
+  list_subtasks: {
+    pending: "查看后台任务…",
+    done: "已查看后台任务",
+  },
+  get_subtask_result: {
+    pending: "读取任务结果…",
+    done: "已读取任务结果",
+  },
+  cancel_subtask: {
+    pending: "取消后台任务…",
+    done: "已取消后台任务",
+  },
+  retry_subtask: {
+    pending: "重试后台任务…",
+    done: "已重试后台任务",
+  },
+  search_memory: {
+    pending: "检索历史记忆…",
+    done: "已检索历史记忆",
+  },
+  list_todos: {
+    pending: "查看待办…",
+    done: "已查看待办",
+  },
+  toggle_todo: {
+    pending: "更新待办状态…",
+    done: "已更新待办",
+  },
+  manage_schedule: {
+    pending: "管理定时任务…",
+    done: "已更新定时任务",
+  },
+  update_profile: {
+    pending: "更新个人画像…",
+    done: "已更新个人画像",
+  },
+  manage_space: {
+    pending: "管理空间…",
+    done: "已更新空间",
+  },
+  assign_space: {
+    pending: "归类空间…",
+    done: "已归类空间",
+  },
+  read_wiki: {
+    pending: "查阅 Wiki…",
+    done: "已查阅 Wiki",
+  },
+  read_skill: {
+    pending: "读取 Skill…",
+    done: "已读取 Skill",
+  },
+  save_to_wiki: {
+    pending: "写入 Wiki…",
+    done: "已写入 Wiki",
+  },
+  manage_echo: {
+    pending: "处理决策复盘…",
+    done: "已预约复盘",
+  },
+  present_options: {
+    pending: "整理确认选项…",
+    done: "已生成确认选项",
+  },
+};
+
+function humanToolLine(tc: ToolTrace): string {
+  const mapped = TOOL_HUMAN[tc.name];
+  if (tc.pending) {
+    return mapped?.pending || "执行中…";
+  }
+  if (tc.name === "dispatch_subtask") {
+    const title =
+      typeof tc.arguments?.title === "string" ? tc.arguments.title.trim() : "";
+    if (tc.ok === false) return "派发后台任务失败";
+    return title ? `已派发后台调研 · ${title}` : "已派发后台任务";
+  }
+  const summary = (tc.summary || "").trim();
+  if (
+    summary &&
+    !/^(dispatch_subtask|read_wiki|read_skill|save_to_wiki|manage_space|manage_echo|search_memory|list_subtasks|get_subtask_result|cancel_subtask|retry_subtask|list_todos|toggle_todo|manage_schedule|update_profile)\b/i.test(
+      summary,
+    ) &&
+    !/子任务 #\d+\s*\(/.test(summary)
+  ) {
+    return summary
+      .replace(/收入专页/g, "写入 Wiki")
+      .replace(/读取专页/g, "查阅 Wiki")
+      .replace(/决策回音/g, "决策复盘");
+  }
+  if (tc.ok === false) {
+    return (mapped?.done || "操作") + "失败";
+  }
+  return mapped?.done || "已完成";
+}
+
+function isTransitionalReply(
+  t: Turn,
+  turnSubtasks: Subtask[],
+  isInlineOnlySubtask: boolean,
+): boolean {
+  if (turnSubtasks.some(pending)) return true;
+  if (isInlineOnlySubtask && turnSubtasks[0]?.status !== "done") return true;
+  const reply = (t.reply || "").trim();
+  if (!reply && !t.decision) return true;
+  if (!reply && t.decision) return false;
+  return /^(已派发子任务|已安排后台处理|已停止这项后台任务|已重新开始|已重新派发|子任务已取消|服务重启|回复已中断)/.test(
+    reply,
+  );
+}
+
+function ToolChips({ items }: { items: ToolTrace[] }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!items.length) return null;
+  const active = items.find((tc) => tc.pending);
+  const hasErr = items.some((tc) => tc.ok === false);
+  const headline = active
+    ? humanToolLine(active)
+    : items.length === 1
+      ? humanToolLine(items[0])
+      : `${humanToolLine(items[items.length - 1])}（共 ${items.length} 步）`;
+
+  return (
+    <div
+      className={
+        "tool-trace " +
+        (active ? "pending" : hasErr ? "err" : "ok") +
+        (expanded ? " expanded" : "")
+      }
+    >
+      <button
+        type="button"
+        className="tool-trace-bar"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+      >
+        <span className="tool-trace-icon" aria-hidden="true">
+          {active ? (
+            <span className="subtask-pulse-dot" />
+          ) : hasErr ? (
+            <AlertCircle />
+          ) : (
+            <CheckCircle2 />
+          )}
+        </span>
+        <span className="tool-trace-text">{headline}</span>
+        {items.length > 1 && (
+          <ChevronRight className="tool-trace-chevron" aria-hidden="true" />
+        )}
+      </button>
+      {expanded && items.length > 1 && (
+        <div className="tool-trace-list">
+          {items.map((tc, idx) => (
+            <div
+              key={tc.id || idx}
+              className={
+                "tool-trace-row " +
+                (tc.pending ? "pending" : tc.ok === false ? "err" : "ok")
+              }
+            >
+              {tc.pending ? (
+                <Loader2 className="spin" />
+              ) : tc.ok === false ? (
+                <AlertCircle />
+              ) : (
+                <Check />
+              )}
+              <span>{humanToolLine(tc)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function App() {
+  const [theme, setTheme] = useState<keyof typeof themes>(
+    localStorage.theme || "light",
+  );
+  const [view, setView] = useState<View>(() => isPluginHash(window.location.hash) ? "插件" : "主会话");
+  const pluginNavigationGuard = useRef<((hash: string) => boolean) | null>(null);
+  const [panel, setPanel] = useState<Panel>();
+  const [collapsed, setCollapsed] = useState(localStorage.rail === "true");
+  const [mobile, setMobile] = useState(false);
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState("");
+  const [taskFilter, setTaskFilter] = useState<
+    "all" | "active" | "done" | "error"
+  >("all");
+  const [limit, setLimit] = useState(100);
+  const [target, setTarget] = useState<number>();
+  const [briefingDate, setBriefingDate] = useState<string>(() => new Date().toLocaleDateString("sv-SE"));
+  const [hasMorningSchedule, setHasMorningSchedule] = useState(false);
+  const targetRef = useRef<number | undefined>(undefined);
+  targetRef.current = target;
+  const scrolledTargetRef = useRef<number | undefined>(undefined);
+  const fetchedMissingTargetRef = useRef<number | undefined>(undefined);
+  const [toast, setToast] = useState<{ message: string; undo?: () => void }>();
+  const [changing, setChanging] = useState(false);
+  const [fallback, setFallback] = useState(localStorage.fallback !== "false");
+  const [runningJobId, setRunningJobId] = useState<number | null>(null);
+  const [dreamStatus, setDreamStatus] = useState<DreamStatus>({
+    running: false,
+    last_status: "idle",
+    summary: "",
+    error: "",
+  });
+  const [dreamPhase, setDreamPhase] = useState<"idle" | "running" | "done">(
+    "idle",
+  );
+  const [dreamLeaving, setDreamLeaving] = useState(false);
+  const [dreamNotice, setDreamNotice] = useState<{
+    kind: "done" | "error";
+    text: string;
+  } | null>(null);
+  const manualDreamingRef = useRef(false);
+  const prevDreamRunningRef = useRef(false);
+  const isDreaming = dreamPhase === "running" || dreamStatus.running;
+  const chat = view === "主会话";
+  const archive = view === "归档摘要";
+  const plugins = view === "插件";
+  const [spaces, setSpaces] = useState<Space[]>([]);
+  const [spaceName, setSpaceName] = useState<string>();
+  const [newSpaceIcon, setNewSpaceIcon] = useState("");
+  const [spaceSuggestions, setSpaceSuggestions] = useState<SpaceSuggestion[]>([]);
+  const [spaceAction, setSpaceAction] = useState("");
+  const spaceActionPending = useRef(false);
+  const newSpaceButton = useRef<HTMLButtonElement>(null);
+  const [cards, setCards] = useState<Card[]>([]);
+  const [morningTime, setMorningTime] = useState<string | null>(null);
+  const briefingDetails = useRef<HTMLDivElement>(null);
+  const morningSchedule = useRef<HTMLDivElement>(null);
+  const [scheduleJump, setScheduleJump] = useState(false);
+  const [proposalJump, setProposalJump] = useState(false);
+  const [dest, setDest] = useState<Destination>({ tab: "记忆" });
+  const [dreamDetailsOpen, setDreamDetailsOpen] = useState(false);
+  const domains = spaces.length
+    ? spaces.filter((s) => !s.archived).map((s) => s.slug)
+    : Object.keys(defaults);
+  const scenes: Record<string, SpaceScene> = Object.fromEntries(
+    spaces.map((s) => [
+      s.slug,
+      {
+        slug: s.slug,
+        name: s.name,
+        icon: s.icon,
+        sample: Object.hasOwn(defaults, s.slug) ? defaults[s.slug].sample : "记录" + s.name + "的进展",
+      },
+    ]),
+  );
+  for (const key of domains) scenes[key] ??= defaults[key];
+  const category = domains.find((d) => d === view);
+  const currentSpace = spaces.find((space) => space.slug === category);
+
+  const [locked, setLocked] = useState(false);
+  const [hasAgentToken, setHasAgentToken] = useState(() => Boolean(readAgentToken()));
+  const authGeneration = useRef(0);
+  const [usageRefreshKey, setUsageRefreshKey] = useState(0);
+  const drawer = useRef<HTMLDialogElement>(null);
+  const drawerBody = useRef<HTMLElement>(null);
+  const jumpToDreamReport = useRef(false);
+  const panelRef = useRef<Panel | undefined>(panel);
+  panelRef.current = panel;
+  const chatQueueRef = useRef<ChatQueue<ChatSubmission> | null>(null);
+  const [artifactPath, openMarkdownArtifact] = useState("");
+  const lockSession = useCallback(() => {
+    authGeneration.current++;
+    clearAgentToken();
+    setHasAgentToken(false);
+    chatQueueRef.current?.pause();
+    dismissDialog(drawer.current);
+    openMarkdownArtifact("");
+    setMobile(false);
+    setLocked(true);
+  }, []);
+  const api = useCallback(async (path: string, options: RequestInit = {}) => {
+    const token = readAgentToken();
+    const response = await fetch("./api/" + path, {
+      ...options,
+      cache: "no-store",
+      headers: {
+        Authorization: "Bearer " + token,
+        ...options.headers,
+      },
+    });
+    throwIfAgentAuthFailed(response, token, lockSession);
+    if (!response.ok) {
+      const detail = (await response.json().catch(() => ({}))).detail;
+      throw Error(
+        typeof detail === "string" ? detail : "请求失败，请检查服务并重试",
+      );
+    }
+    return response;
+  }, [lockSession]);
+  const readMarkdownArtifact = useCallback(async (path: string, signal: AbortSignal): Promise<MarkdownArtifact> => {
+    const query = new URLSearchParams({ path });
+    const response = await api("artifacts/markdown?" + query, { signal });
+    return response.json();
+  }, [api]);
+
+  // Drawer extra state
+  const profile = useTextSetting("profile", api, setToast);
+  const behavior = useTextSetting("behavior", api, setToast);
+  const [skillsList, setSkillsList] = useState<SkillSummary[]>([]);
+  const [skillsLoading, setSkillsLoading] = useState(false);
+  const [todos, setTodos] = useState<TodoItem[]>([]);
+  const [newTaskProvider, setNewTaskProvider] = useState("auto");
+  const [taskEffort, setTaskEffort] = useState("");
+  const [newTaskModel, setNewTaskModel] = useState("");
+  const [newTaskTitle, setNewTaskTitle] = useState("");
+  const [newTaskPrompt, setNewTaskPrompt] = useState("");
+  const [newJobKind, setNewJobKind] = useState<JobKind>("morning");
+  const [newJobWeekday, setNewJobWeekday] = useState<number>(0);
+  const [submittingDecisionId, setSubmittingDecisionId] = useState<number>();
+  const [dismissingDecisionId, setDismissingDecisionId] = useState<number>();
+  const dismissingDecision = useRef<number | undefined>(undefined);
+  const [decisionTarget, setDecisionTarget] = useState<number>();
+  const [quotasLoading, setQuotasLoading] = useState(false);
+  const [compactOpen, setCompactOpen] = useState(false);
+  const [compacting, setCompacting] = useState(false);
+  const [dismissedHandoffId, setDismissedHandoffId] = useState<number>();
+
+  useEffect(() => {
+    localStorage.theme = theme;
+    const system = matchMedia("(prefers-color-scheme:dark)");
+    function apply() {
+      const dark = theme === "system" ? system.matches : theme === "dark";
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      document
+        .querySelector('meta[name="theme-color"]')
+        ?.setAttribute("content", dark ? "#1c1917" : "#faf6f0");
+    }
+    apply();
+    system.addEventListener("change", apply);
+    return () => system.removeEventListener("change", apply);
+  }, [theme]);
+
+  useEffect(() => {
+    if (toast) {
+      const timer = setTimeout(() => setToast(undefined), 2600);
+      return () => clearTimeout(timer);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    function escape(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setMobile(false);
+      }
+    }
+    const desktop = matchMedia("(min-width:1024px)");
+    const closeNav = () => setMobile(false);
+    desktop.addEventListener("change", closeNav);
+    document.addEventListener("keydown", escape);
+    return () => {
+      desktop.removeEventListener("change", closeNav);
+      document.removeEventListener("keydown", escape);
+    };
+  }, []);
+
+  const [stats, setStats] = useState<Stats>();
+  const provider = stats?.settings?.main_provider || "auto";
+  const [instructions, setInstructions] = useState("");
+  const [quotas, setQuotas] = useState<Quotas>();
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [schedulesLoaded, setSchedulesLoaded] = useState(false);
+  const [files, setFiles] = useState<File[]>([]);
+  const [preview, setPreview] = useState<{ url: string; name: string }>();
+  useEffect(
+    () => () => {
+      if (preview) URL.revokeObjectURL(preview.url);
+    },
+    [preview],
+  );
+
+  const model = provider === "auto" ? stats?.model : stats?.models[provider];
+  const cloud = provider === "auto" ? stats?.cloud : provider === "deepseek";
+  const [turns, setTurns] = useState<Turn[]>([]);
+  const [quote, setQuote] = useState<Quote>();
+  const [draft, setDraft] = useState("");
+  const [dreams, setDreams] = useState<DreamEntry[]>([]);
+  const dreamsRequest = useRef(0);
+  const proposalPending = useRef(false);
+  const [resolvingProposal, setResolvingProposal] = useState<ProposalResolution | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const input = useRef<HTMLTextAreaElement>(null);
+  const feed = useRef<HTMLElement>(null);
+  const thread = useRef<HTMLElement>(null);
+  const chatScroll = useRef<ReturnType<typeof installChatScroll>>(null);
+  const [showReturnButton, setShowReturnButton] = useState(false);
+
+  const remaining = stats?.remaining;
+  const local = stats?.models.ollama ? "ollama" : "local";
+  const explicitRoute =
+    /^\/(?:dispatch|派发)\s+(agy|codex|deepseek|ollama|auto)(?:\s|$)/i
+      .exec(draft.trim())?.[1]
+      ?.toLowerCase();
+  const explicitCloud = explicitRoute === "deepseek";
+  const useCloud = explicitRoute ? explicitCloud : cloud;
+  const exhausted = useCloud && remaining === 0;
+  const canFallback = fallback && !explicitCloud;
+  const blocked = busy || changing;
+  const active = useMemo(() => turns.filter((t) => !t.filed), [turns]);
+  const pendingDecision = latestPendingDecision(active);
+  const visible = active.slice(-limit);
+  const [indexing, setIndexing] = useState(false);
+  const [streamId, setStreamId] = useState<number>();
+  const [generatingId, setGeneratingId] = useState<number>();
+  const [stoppingId, setStoppingId] = useState<number>();
+  const chatConnection = useRef<AbortController | null>(null);
+  const chatRefresh = useRef<AbortController | null>(null);
+  const [liveStatus, setLiveStatus] = useState<string>("");
+  const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
+  const [approvalModalOpen, setApprovalModalOpen] = useState(false);
+  const activeStreamId = useRef<number | undefined>(undefined);
+  const thinkingId = streamId ?? generatingId;
+  const summaries = useMemo(
+    () =>
+      turns.filter(
+        (t) =>
+          t.id !== thinkingId &&
+          (t.content.trim() || t.attachment || t.reply.trim() || Boolean(t.decision)),
+      ),
+    [turns, thinkingId],
+  );
+  const records = archive ? summaries : turns;
+  const filterKey = archive ? source : (t: Turn) => t.domain;
+  const filters = !chat && !category && !plugins
+    ? Array.from(new Set(records.map(filterKey).filter(Boolean) as string[]))
+    : [];
+  if (archive && records.some((t) => t.filed)) filters.push("已收起");
+  const selectedFilter = filters.includes(filter) ? filter : "";
+  const matching = chat || category || plugins ? [] : records.filter((t) =>
+    (!selectedFilter || (archive && selectedFilter === "已收起" ? t.filed : filterKey(t) === selectedFilter)) &&
+    [t.content, t.reply, t.attachment, tag(t)].join(" ").toLowerCase().includes(search.trim().toLowerCase()),
+  ).reverse();
+
+  const json = async (path: string) => (await api(path)).json();
+  const ready = Boolean(stats) && !locked;
+  const subscribeEvents = useEvents(ready, api);
+  const pluginDirectory = usePluginCatalog(ready, api, subscribeEvents);
+  const [quickEntryBusy, setQuickEntryBusy] = useState<string>("");
+  const [quickEntryError, setQuickEntryError] = useState("");
+  const [detailViewCard, setDetailViewCard] = useState<PluginViewCardData | null>(null);
+  const [detailViewLoading, setDetailViewLoading] = useState(false);
+  const [detailViewError, setDetailViewError] = useState("");
+  const detailViewModal = useRef<HTMLDialogElement>(null);
+
+  const renderPluginView = useCallback<ViewRenderFetcher>(
+    async (pluginId, viewId, params, opts) => {
+      const response = await api(`plugins/${pluginId}/views/${viewId}/render`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          params: params ?? {},
+          theme:
+            opts?.theme ??
+            (document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light"),
+          viewport: opts?.viewport ?? (window.innerWidth <= 640 ? "mobile" : "desktop"),
+          surface: opts?.surface ?? "chat_card",
+          allow_disabled: opts?.allow_disabled ?? false,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data?.detail || "视图渲染失败");
+      }
+      return data.view as PluginViewCardData;
+    },
+    [api],
+  );
+
+  const quickEntries = useMemo(() => {
+    const items = pluginDirectory.catalog?.items ?? [];
+    const list: {
+      key: string;
+      pluginId: string;
+      pluginName: string;
+      viewId: string;
+      label: string;
+      defaultParams: Record<string, unknown>;
+    }[] = [];
+    for (const plugin of items) {
+      if (!plugin.enabled || plugin.status !== "active") continue;
+      for (const v of plugin.views ?? []) {
+        if (!v.ready || !v.enabled || !v.quick_entry_active) continue;
+        list.push({
+          key: `${plugin.manifest.id}:${v.id}`,
+          pluginId: plugin.manifest.id,
+          pluginName: plugin.manifest.name,
+          viewId: v.id,
+          label: v.quick_entry_label || v.title,
+          defaultParams: v.default_params ?? {},
+        });
+      }
+    }
+    return list;
+  }, [pluginDirectory.catalog]);
+
+  async function openQuickEntry(entry: (typeof quickEntries)[number]) {
+    if (quickEntryBusy) return;
+    setQuickEntryBusy(entry.key);
+    setQuickEntryError("");
+    try {
+      const card = await renderPluginView(
+        entry.pluginId,
+        entry.viewId,
+        entry.defaultParams,
+        { surface: "briefing_drawer" },
+      );
+      if (drawer.current?.open && panelRef.current === "Dreaming 记忆") {
+        setDetailViewError("");
+        setDetailViewCard({ ...card, live_render: true, rendered: true });
+      }
+    } catch (err) {
+      if (drawer.current?.open && panelRef.current === "Dreaming 记忆") {
+        setQuickEntryError(err instanceof Error ? err.message : "打开看板失败");
+      }
+    } finally {
+      setQuickEntryBusy("");
+    }
+  }
+
+  async function openBriefingPluginDetail(section: BriefingPluginSection) {
+    if (!section.detail_view?.view_id) return;
+    setDetailViewError("");
+    setDetailViewLoading(true);
+    setDetailViewCard({
+      plugin_id: section.plugin_id,
+      plugin_name: section.plugin_name,
+      view_id: section.detail_view.view_id,
+      title: section.detail_view.label || section.title,
+      subtitle: section.subtitle,
+      mode: "declarative",
+      params: section.detail_view.params ?? {},
+      live_render: true,
+      rendered: false,
+    });
+    try {
+      const card = await renderPluginView(
+        section.plugin_id,
+        section.detail_view.view_id,
+        section.detail_view.params ?? {},
+        { surface: "briefing_drawer" },
+      );
+      setDetailViewCard({ ...card, live_render: true, rendered: true });
+    } catch (err) {
+      setDetailViewError(err instanceof Error ? err.message : "无法加载详细看板");
+    } finally {
+      setDetailViewLoading(false);
+    }
+  }
+  const [spaceData, setSpaceData] = useState<SpaceTopicsResponse | null>(null);
+  const [spaceError, setSpaceError] = useState("");
+  useEffect(() => {
+    if (!ready || !category) return;
+    let timer: number | undefined;
+    let abort: AbortController | undefined;
+    const params = new URLSearchParams({ q: search.trim() });
+    const path = `spaces/${encodeURIComponent(category)}/topics?${params}`;
+    const refresh = () => {
+      window.clearTimeout(timer);
+      abort?.abort();
+      timer = window.setTimeout(async () => {
+        const signal = (abort = new AbortController()).signal;
+        try {
+          const data = await (await api(path, { signal })).json();
+          if (!signal.aborted) {
+            setSpaceData(data);
+            setSpaceError("");
+          }
+        } catch (error) {
+          if (!signal.aborted) setSpaceError((error as Error).message);
+        }
+      }, 100);
+    };
+    setSpaceError("");
+    refresh();
+    const unsubscribe = subscribeEvents(({ type }) => {
+      if (["sync", "topics", "message", "subtasks", "dreaming", "briefing"].includes(type)) refresh();
+    });
+    return () => {
+      unsubscribe();
+      window.clearTimeout(timer);
+      abort?.abort();
+    };
+  }, [api, category, ready, search, subscribeEvents]);
+  useEffect(() => {
+    if (panel !== "Dreaming 记忆" || !jumpToDreamReport.current || !dreams.length) return;
+    jumpToDreamReport.current = false;
+    document.getElementById("recent-dreams")?.scrollIntoView({ block: "start" });
+  }, [panel, dest, dreams.length]);
+  const pendingApprovals = useMemo(
+    () => approvals.filter((a) => a.status === "pending"),
+    [approvals],
+  );
+  const refreshApprovals = useCallback(async () => {
+    try {
+      const data = await (await api("approvals?status=pending&limit=50")).json();
+      if (Array.isArray(data?.items)) {
+        setApprovals((prev) => {
+          const resolved = prev.filter((item) => item.status !== "pending").slice(0, 20);
+          let merged = resolved;
+          for (const item of data.items as ApprovalItem[]) {
+            merged = upsertApproval(merged, item);
+          }
+          return merged;
+        });
+      }
+    } catch {
+      /* ignore transient fetch failure */
+    }
+  }, [api]);
+
+  const resolveApproval = useCallback(
+    async (
+      approvalId: string,
+      payload: { decision: ApprovalDecisionScope; reason: string },
+    ) => {
+      try {
+        const resp = await api(`approvals/${encodeURIComponent(approvalId)}/resolve`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await resp.json();
+        if (data?.approval) {
+          setApprovals((prev) => upsertApproval(prev, data.approval as ApprovalItem));
+        } else {
+          await refreshApprovals();
+        }
+      } catch (err) {
+        // Reconcile stale/expired/already-resolved cards on 409 or network errors.
+        void refreshApprovals();
+        throw err;
+      }
+    },
+    [api, refreshApprovals],
+  );
+
+  useEffect(() => {
+    if (approvalModalOpen && pendingApprovals.length === 0) {
+      setApprovalModalOpen(false);
+    }
+  }, [approvalModalOpen, pendingApprovals.length]);
+
+  useEffect(() => {
+    if (!ready) return;
+    void refreshApprovals();
+    function onVisible() {
+      if (document.visibilityState === "visible") {
+        void refreshApprovals();
+      }
+    }
+    document.addEventListener("visibilitychange", onVisible);
+    const unsubscribe = subscribeEvents((event) => {
+      if (event.type === "approval_required" || event.type === "approval_resolved") {
+        if (event.approval) {
+          setApprovals((prev) => upsertApproval(prev, event.approval!));
+        } else {
+          void refreshApprovals();
+        }
+      } else if (event.type === "sync") {
+        void refreshApprovals();
+      }
+    });
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      unsubscribe();
+    };
+  }, [ready, subscribeEvents, refreshApprovals]);
+  const queue = useSubtasks(ready, json, subscribeEvents, (rows) => {
+    if (!rows.length) return;
+    const updates: Turn[] = [];
+    for (const row of rows) {
+      if (row.turn) updates.push(row.turn);
+      if (row.origin_turn) updates.push(row.origin_turn);
+      if (row.result_turn) updates.push(row.result_turn);
+    }
+    if (updates.length) {
+      setTurns((current) => {
+        const byId = new Map(current.map((turn) => [turn.id, turn]));
+        for (const turn of updates) {
+          byId.set(turn.id, mergeTurn(byId.get(turn.id), turn, activeStreamId.current));
+        }
+        return Array.from(byId.values()).sort((a, b) => a.id - b.id);
+      });
+    }
+    if (rows.some((row) => !pending(row))) {
+      json("messages")
+        .then(setStats)
+        .catch(() => {});
+    }
+  });
+
+  const tasks = Object.values(queue.tasks).sort((a, b) => b.id - a.id);
+  const pendingCount = tasks.filter(pending).length;
+  const pendingTaskTurnIds = useMemo(() => {
+    const ids = new Set<number>();
+    function mark(task: Subtask) {
+      if (!pending(task)) return;
+      for (const id of [task.message_id, task.anchor_message_id, task.result_message_id]) {
+        if (id != null) ids.add(id);
+      }
+    }
+    Object.values(queue.tasks).forEach(mark);
+    for (const turn of turns) {
+      for (const task of turn.subtasks || []) {
+        if (!queue.tasks[task.id]) mark(task);
+      }
+    }
+    return ids;
+  }, [queue.tasks, turns]);
+  const filteredTasks = tasks.filter((t) => {
+    if (taskFilter === "active") return pending(t);
+    if (taskFilter === "done") return t.status === "done";
+    if (taskFilter === "error")
+      return t.status === "failed" || t.status === "cancelled";
+    return true;
+  });
+
+  function taskCard(task: Subtask, inDrawer = false) {
+    return (
+      <TaskCard
+        key={task.id}
+        task={task}
+        blocked={changing}
+        json={json}
+        api={api}
+        subscribe={subscribeEvents}
+        approvals={approvals.filter((a) => a.subtask_id === task.id)}
+        onResolveApproval={resolveApproval}
+        routes={allSubtaskRoutes}
+        act={(action, body) =>
+          mutate("subtasks/" + task.id + "/" + action, body ?? {}, "POST")
+        }
+        onLocate={
+          inDrawer
+            ? () => {
+                dismissDialog(drawer.current);
+                go("主会话", task.result_message_id || task.anchor_message_id || task.message_id);
+              }
+            : undefined
+        }
+      />
+    );
+  }
+
+  function syncDreamStatus(next?: DreamStatus | null) {
+    if (!next) return;
+    setDreamStatus(next);
+    if (manualDreamingRef.current) return;
+    if (next.running) {
+      prevDreamRunningRef.current = true;
+      setDreamLeaving(false);
+      setDreamPhase("running");
+    } else if (prevDreamRunningRef.current) {
+      prevDreamRunningRef.current = false;
+      void refreshDreamResults(false);
+      if (next.last_status === "done" && next.trigger !== "scheduled") {
+        setDreamLeaving(false);
+        setDreamPhase("done");
+        setDreamNotice({
+          kind: "done",
+          text: next.summary || "记忆与简报已更新",
+        });
+      } else {
+        setDreamPhase("idle");
+      }
+    }
+  }
+
+  async function refreshDreams() {
+    const sequence = ++dreamsRequest.current;
+    const generation = authGeneration.current;
+    const next: DreamEntry[] = await json("dreams");
+    if (sequence === dreamsRequest.current && generation === authGeneration.current) {
+      setDreams(next);
+    }
+  }
+
+  async function refreshDreamResults(includeStatus = true) {
+    const [, , nextStatus] = await Promise.all([
+      refreshSchedules(),
+      refreshDreams(),
+      includeStatus ? json("dreaming/status").catch(() => null) : Promise.resolve(null),
+    ]);
+    if (nextStatus) setDreamStatus(nextStatus);
+    if (panel === "Dreaming 记忆") {
+      const [todoData, skillData] = await Promise.all([
+        json("tasks?status=all"),
+        json("skills").catch(() => null),
+      ]);
+      setTodos(todoData);
+      if (skillData) setSkillsList(skillData);
+    }
+    await refreshLibrary();
+  }
+
+  async function refreshSkills() {
+    try {
+      setSkillsList(await json("skills"));
+    } catch {
+      // Ignore transient refresh failure; drawer open will surface errors explicitly.
+    }
+  }
+
+  async function loadSkillDetail(slug: string): Promise<SkillDetail> {
+    return await json("skills/" + encodeURIComponent(slug));
+  }
+
+  async function saveSkill(
+    slug: string,
+    payload: SkillPayload,
+  ): Promise<SkillDetail> {
+    const updated: SkillDetail = await (
+      await api("skills/" + encodeURIComponent(slug), {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      })
+    ).json();
+    setSkillsList((current) => {
+      const summary: SkillSummary = {
+        slug: updated.slug,
+        title: updated.title,
+        trigger: updated.trigger,
+        executor: updated.executor,
+        updated_at: updated.updated_at,
+      };
+      return [summary, ...current.filter((item) => item.slug !== slug)];
+    });
+    setToast({ message: `已保存 Skill「${updated.title}」` });
+    return updated;
+  }
+
+  async function deleteSkill(slug: string, title: string): Promise<void> {
+    await api("skills/" + encodeURIComponent(slug), { method: "DELETE" });
+    await refreshSkills();
+    setToast({ message: `已删除 Skill「${title}」` });
+  }
+
+  async function togglePluginSkill(slug: string, enabled: boolean): Promise<SkillDetail> {
+    const updated: SkillDetail = await (
+      await api("skills/" + encodeURIComponent(slug) + "/toggle", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      })
+    ).json();
+    await refreshSkills();
+    setToast({
+      message: `${enabled ? "已启用" : "已停用"}插件 Skill「${updated.title}」`,
+    });
+    return updated;
+  }
+
+  async function clonePluginSkill(slug: string): Promise<SkillDetail> {
+    const created: SkillDetail = await (
+      await api("skills/" + encodeURIComponent(slug) + "/clone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      })
+    ).json();
+    await refreshSkills();
+    setToast({ message: `已复制为自定义 Skill「${created.title}」` });
+    return created;
+  }
+
+  async function deleteBriefingWiki(pageId: number): Promise<boolean> {
+    try {
+      await api("wiki/" + pageId, { method: "DELETE" });
+      setTurns((current) => removeWikiFromBriefings(current, pageId));
+      void refreshLibrary().catch(() => {});
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function rollbackBriefingWiki(sha: string): Promise<boolean> {
+    try {
+      await api("dreaming/wiki/rollback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sha }),
+      });
+      setTurns((current) => clearWikiCurationFromBriefings(current, sha));
+      void refreshLibrary().catch(() => {});
+      void refreshChat().catch(() => {});
+      setToast({ message: "已回滚昨夜 Wiki 整理" });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  const libraryRequest = useRef(0);
+  const libraryApplied = useRef(0);
+  async function refreshLibrary() {
+    const sequence = ++libraryRequest.current;
+    const generation = authGeneration.current;
+    const [next, brief, todoData] = await Promise.all([
+      json("spaces?include_archived=1"),
+      json("briefing"),
+      json("tasks?status=all").catch(() => null),
+    ]);
+    if (generation !== authGeneration.current || sequence <= libraryApplied.current) return;
+    libraryApplied.current = sequence;
+    setSpaces(next);
+    if (Array.isArray(todoData)) setTodos(todoData);
+    setCards((brief.cards as Card[]).flatMap((card) => {
+      if (card.kind === "echo") return [];
+      if (card.kind !== "rhythm") return [card];
+      return card.health_tags?.length ? [{ ...card, text: card.health_tags.join(" · ") }] : [];
+    }));
+    if (typeof brief.date === "string" && brief.date) setBriefingDate(brief.date);
+    setHasMorningSchedule(Boolean(brief.morning_enabled));
+    setMorningTime(brief.morning_enabled ? brief.morning_briefing.scheduled_at : null);
+    if (brief.dreaming) syncDreamStatus(brief.dreaming);
+  }
+
+  async function resolveProposal(id: string, action: ProposalResolution["action"]) {
+    if (proposalPending.current) return false;
+    proposalPending.current = true;
+    setResolvingProposal({ id, action });
+    setError("");
+    const generation = authGeneration.current;
+    try {
+      const response = await api("proposals/" + encodeURIComponent(id) + "/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      const result = await response.json();
+      if (generation !== authGeneration.current) return false;
+      const updates = await Promise.allSettled([
+        refreshDreams(),
+        result.space ? load() : refreshLibrary(),
+        refreshSkills(),
+        ...(action === "accept" ? [profile.load(), behavior.load()] : []),
+      ]);
+      if (generation !== authGeneration.current) return false;
+      if (updates.some((update) => update.status === "rejected")) {
+        setError("提案已处理，部分数据刷新失败。请重新打开 Dreaming 记忆查看。");
+      }
+      return true;
+    } catch (e) {
+      if (generation === authGeneration.current) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+      return false;
+    } finally {
+      proposalPending.current = false;
+      setResolvingProposal(null);
+    }
+  }
+
+  async function request(
+    path: string,
+    method = "GET",
+    body?: object,
+    onError = (message: string) => setError(message),
+  ) {
+    try {
+      const response = await api(path, {
+        method,
+        headers: body ? { "Content-Type": "application/json" } : {},
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const result =
+        response.status === 204 ? { ok: true } : await response.json();
+      if (method !== "GET" && path !== "spaces/suggest") {
+        if (path.startsWith("spaces") || result?.space) {
+          if (
+            category &&
+            path === "spaces/" + encodeURIComponent(category) &&
+            (method === "DELETE" || result.archived)
+          ) {
+            go("主会话");
+          }
+          await load();
+        } else {
+          await refreshLibrary();
+          if (path.startsWith("tasks")) {
+            setTodos(await json("tasks?status=all"));
+          }
+          if (path.startsWith("skills")) {
+            await refreshSkills();
+          }
+        }
+      }
+      return result;
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    }
+  }
+  async function spaceRequest(
+    path: string,
+    action: string,
+    method: string,
+    body?: object,
+    onError = (message: string) => setToast({ message }),
+  ) {
+    if (spaceActionPending.current) return;
+    spaceActionPending.current = true;
+    setSpaceAction(action);
+    try {
+      return await request(path, method, body, onError);
+    } finally {
+      spaceActionPending.current = false;
+      setSpaceAction("");
+    }
+  }
+  function visit(d: Destination) {
+    if (panel !== "Dreaming 记忆") open("Dreaming 记忆");
+    jumpToDreamReport.current = Boolean(d.dreamDay);
+    setDreamDetailsOpen(Boolean(d.dreamDay));
+    setDest(d);
+    drawerBody.current?.scrollTo(0, 0);
+  }
+  async function load() {
+    const generation = authGeneration.current;
+    try {
+      let page = await json("messages?view=history");
+      if (generation !== authGeneration.current) return;
+      setStats(page);
+      setTurns(page.messages);
+      setGeneratingId(page.generating_message_id ?? undefined);
+      setLocked(false);
+      setError("");
+      setIndexing(true);
+      await refreshLibrary();
+      const pages: Turn[][] = [];
+      while (page.messages.length === 100) {
+        page = await json(
+          "messages?view=history&before=" + page.messages[0].id,
+        );
+        pages.push(page.messages);
+      }
+      const earlier = pages.reverse().flat();
+      if (earlier.length) setTurns((current) => earlier.concat(current));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setIndexing(false);
+    }
+  }
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  async function refreshQuotas(silent = false) {
+    if (!silent) setQuotasLoading(true);
+    try {
+      const data = await json("quotas");
+      setQuotas(data);
+    } catch {
+      setQuotas((prev) => prev ?? {});
+    } finally {
+      if (!silent) setQuotasLoading(false);
+    }
+  }
+
+  const accounts = useConnections(
+    api,
+    async () => {
+      const current = await json("messages");
+      setStats(current);
+      await refreshQuotas(false);
+    },
+    panel === "模型与额度",
+  );
+  const refreshChat = useCallback(async () => {
+    chatRefresh.current?.abort();
+    const request = new AbortController();
+    chatRefresh.current = request;
+    const streamAtFetch = activeStreamId.current;
+    try {
+      const page = await (await api("messages?view=history", { signal: request.signal })).json();
+      if (request.signal.aborted) return;
+      const generating = page.generating_message_id ?? undefined;
+      const latest: Turn[] = page.messages;
+      if (
+        streamAtFetch !== undefined &&
+        activeStreamId.current === streamAtFetch &&
+        generating !== streamAtFetch &&
+        latest.some((turn) => turn.id === streamAtFetch)
+      ) {
+        // The persisted terminal state can also release a stale mobile connection.
+        activeStreamId.current = undefined;
+        setStreamId(undefined);
+        chatConnection.current?.abort();
+      }
+      setGeneratingId(generating);
+      setStoppingId((current) => current === generating ? current : undefined);
+      setTurns((current) => {
+        const byId = new Map(current.map((turn) => [turn.id, turn]));
+        for (const turn of latest) {
+          if (turn.id !== activeStreamId.current || !byId.has(turn.id)) {
+            byId.set(turn.id, mergeTurn(byId.get(turn.id), turn));
+          }
+        }
+        return [...byId.values()].sort((a, b) => a.id - b.id);
+      });
+    } catch {
+      // Global event reconnect and foreground refresh also reconcile the saved state.
+    }
+  }, [api]);
+
+  async function stopChat(id: number) {
+    setStoppingId(id);
+    try {
+      await api(`chat/${id}/cancel`, { method: "POST" });
+    } catch (e) {
+      setStoppingId(undefined);
+      setError(String(e));
+      void refreshChat();
+    }
+  }
+
+  useEffect(() => {
+    if (!ready) return;
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refreshChat();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("online", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("online", onVisible);
+      chatRefresh.current?.abort();
+    };
+  }, [ready, refreshChat]);
+
+  useEffect(() => {
+    if (!ready || generatingId === undefined) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshChat();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [ready, generatingId, refreshChat]);
+
+  useEffect(() => {
+    if (!ready) return;
+    const messageRequests = new Map<number, object>();
+    const unsubscribe = subscribeEvents(({ type, id, turn }) => {
+      if (type === "chat_done" && turn && (!archive || turn.archived)) {
+        setTurns((current) => [...current.filter((item) => item.id !== turn.id), turn]
+          .sort((a, b) => a.id - b.id));
+      }
+      if (type === "sync" || type === "chat_started" || type === "chat_done") void refreshChat();
+      if (type === "sync" || type === "quotas") void refreshQuotas(true);
+      if (type === "sync" || type === "skills" || type === "plugins") {
+        if (panelRef.current === "Dreaming 记忆") {
+          void refreshSkills();
+        }
+      }
+      if (type === "sync" || type === "briefing" || type === "topics") {
+        void refreshLibrary().catch(() => {});
+        if (panelRef.current === "定时任务") {
+          void refreshSchedules().catch(() => {});
+        }
+        if (panelRef.current === "Dreaming 记忆") {
+          void refreshDreams().catch(() => {});
+        }
+      }
+      if ((type === "sync" || type === "dreaming") && !manualDreamingRef.current) {
+        json("dreaming/status").then(syncDreamStatus).catch(() => {});
+      }
+      if (type === "message" && typeof id === "number") {
+        const generation = authGeneration.current;
+        const request = {};
+        messageRequests.set(id, request);
+        json("messages/" + id).then((updated: Turn) => {
+          if (generation !== authGeneration.current || messageRequests.get(id) !== request) return;
+          setTurns((current) => mergeMessageUpdate(current, updated, activeStreamId.current, !archive || Boolean(updated.archived)));
+        }).catch(() => {}).finally(() => {
+          if (messageRequests.get(id) === request) messageRequests.delete(id);
+        });
+      }
+    });
+    return () => {
+      messageRequests.clear();
+      unsubscribe();
+    };
+  }, [archive, ready, refreshChat, subscribeEvents]);
+
+  useEffect(() => {
+    if (dreamPhase !== "done") {
+      setDreamLeaving(false);
+      return;
+    }
+    const fadeTimer = window.setTimeout(() => setDreamLeaving(true), 3900);
+    const hideTimer = window.setTimeout(() => {
+      setDreamPhase("idle");
+      setDreamLeaving(false);
+    }, 4200);
+    return () => {
+      window.clearTimeout(fadeTimer);
+      window.clearTimeout(hideTimer);
+    };
+  }, [dreamPhase, dreamStatus.finished_at]);
+
+  const hasChatThread = chat && !locked && active.length > 0;
+  useLayoutEffect(() => {
+    if (!hasChatThread || !feed.current || !thread.current) {
+      setShowReturnButton(false);
+      return;
+    }
+    const initialId = targetRef.current ? "turn" + targetRef.current : undefined;
+    const controller = installChatScroll(
+      feed.current,
+      thread.current,
+      setShowReturnButton,
+      initialId ? { initialTargetId: initialId } : undefined,
+    );
+    chatScroll.current = controller;
+    return () => {
+      controller.dispose();
+      chatScroll.current = null;
+    };
+  }, [hasChatThread]);
+
+  useLayoutEffect(() => {
+    if (view !== "主会话" && feed.current) feed.current.scrollTop = 0;
+  }, [view]);
+
+  useEffect(() => {
+    if (!target || view !== "主会话") return;
+    const idx = active.findIndex((turn) => turn.id === target);
+    if (idx < 0) {
+      // Target is not yet in active: if initial pagination is still running, wait for it;
+      // otherwise fetch the single turn on demand (e.g. an older or filed record).
+      if (indexing || fetchedMissingTargetRef.current === target) return;
+      fetchedMissingTargetRef.current = target;
+      const targetId = target;
+      const generation = authGeneration.current;
+      void json("messages/" + targetId)
+        .then((fetched: Turn) => {
+          if (generation !== authGeneration.current) return;
+          if (fetched.filed) {
+            setToast({ message: "该记录已归档，未在主会话显示" });
+            setTarget(undefined);
+            return;
+          }
+          setTurns((current) => {
+            if (current.some((item) => item.id === fetched.id)) return current;
+            return [...current, fetched].sort((a, b) => a.id - b.id);
+          });
+        })
+        .catch(() => {
+          if (generation === authGeneration.current && targetRef.current === targetId) {
+            setTarget(undefined);
+          }
+        });
+      return;
+    }
+    const neededLimit = active.length - idx;
+    if (neededLimit > limit) {
+      setLimit(Math.max(100, neededLimit));
+      return;
+    }
+    const elementId = "turn" + target;
+    const behavior: ScrollBehavior = matchMedia("(prefers-reduced-motion:reduce)").matches
+      ? "instant"
+      : "smooth";
+    if (scrolledTargetRef.current !== target) {
+      const scrolled = chatScroll.current?.scrollToTurn(elementId, behavior);
+      if (scrolled) {
+        scrolledTargetRef.current = target;
+      } else {
+        const item = document.getElementById(elementId);
+        if (item) {
+          item.scrollIntoView({ block: "center", behavior });
+          scrolledTargetRef.current = target;
+        }
+      }
+    }
+    const timer = window.setTimeout(() => {
+      setTarget((cur) => (cur === target ? undefined : cur));
+      if (scrolledTargetRef.current === target) scrolledTargetRef.current = undefined;
+    }, 1700);
+    return () => window.clearTimeout(timer);
+  }, [target, view, active, limit, indexing, hasChatThread]);
+
+  useEffect(() => {
+    if (decisionTarget === undefined) return;
+    const idx = active.findIndex((turn) => turn.id === decisionTarget);
+    if (idx >= 0 && active.length - idx > limit) {
+      setLimit(Math.max(100, active.length - idx));
+      return;
+    }
+    const behavior: ScrollBehavior = matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? "instant"
+      : "smooth";
+    const elementId = `decision-${decisionTarget}`;
+    if (!chatScroll.current?.scrollToTurn(elementId, behavior)) {
+      document.getElementById(elementId)?.scrollIntoView({ block: "center", behavior });
+    }
+    setDecisionTarget(undefined);
+  }, [decisionTarget, active, limit]);
+
+  useEffect(() => {
+    if (!input.current) return;
+    input.current.style.height = "auto";
+    input.current.style.height = input.current.scrollHeight + "px";
+  }, [draft, chat]);
+
+  const writePluginHistory = usePluginHistory(view, "插件", "主会话", (next, hash) => {
+    if (view === "插件" && pluginNavigationGuard.current?.(hash) === false) return false;
+    if (next !== view) showView(next);
+    return true;
+  });
+
+  const writePluginHash = useCallback((hash: string, replace?: boolean) => {
+    writePluginHistory("插件", hash, replace);
+  }, [writePluginHistory]);
+
+  function go(next: View, id?: number) {
+    const hash = next === "插件" ? "#plugins" : view === "插件" ? "" : window.location.hash;
+    if (view === "插件" && pluginNavigationGuard.current?.(hash) === false) return;
+    if (view !== next || hash !== window.location.hash) {
+      writePluginHistory(next, hash, view !== "插件" && next !== "插件");
+    }
+    showView(next, id);
+  }
+
+  function showView(next: View, id?: number) {
+    if (next !== view) setSpaceData(null);
+    setMobile(false);
+    setSearch("");
+    setFilter("");
+    const index = id ? active.findIndex((turn) => turn.id === id) : -1;
+    setLimit(index >= 0 ? Math.max(100, active.length - index) : 100);
+    scrolledTargetRef.current = undefined;
+    fetchedMissingTargetRef.current = undefined;
+    setView(next);
+    setTarget(id);
+    document.title = "Neko · " + (scenes[next as Scene]?.name || next);
+  }
+
+  const schedulesRequest = useRef(0);
+  async function refreshSchedules() {
+    const sequence = ++schedulesRequest.current;
+    const generation = authGeneration.current;
+    try {
+      const nextJobs = await json("schedules");
+      if (sequence === schedulesRequest.current && generation === authGeneration.current) {
+        setJobs(nextJobs);
+      }
+    } catch (error) {
+      if (sequence === schedulesRequest.current && generation === authGeneration.current) {
+        setScheduleJump(false);
+      }
+      throw error;
+    } finally {
+      if (sequence === schedulesRequest.current && generation === authGeneration.current) {
+        setSchedulesLoaded(true);
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (panel !== "定时任务" || !scheduleJump || !schedulesLoaded) return;
+    const input = morningSchedule.current?.querySelector("input");
+    input?.scrollIntoView({ block: "nearest" });
+    input?.focus({ preventScroll: true });
+    setScheduleJump(false);
+  }, [panel, scheduleJump, schedulesLoaded]);
+
+  useEffect(() => {
+    if (panel !== "Dreaming 记忆" || !proposalJump || !briefingDetails.current) return;
+    briefingDetails.current.scrollIntoView({ block: "start" });
+    briefingDetails.current.focus({ preventScroll: true });
+    setProposalJump(false);
+  }, [panel, proposalJump, cards]);
+
+  async function refreshPanel(next: Panel) {
+    if (next === "子任务") {
+      const page = await json("subtasks?limit=100&include_result_turn=true");
+      queue.merge(page.items, true);
+      return;
+    }
+    if (next === "模型与额度") {
+      setInstructions((await json("instructions")).content);
+      setStats(await json("messages"));
+    } else {
+      await refreshSchedules();
+      if (next === "Dreaming 记忆") {
+        setSkillsLoading(true);
+        try {
+          const [, todoData, skillData] = await Promise.all([
+            refreshDreams(),
+            json("tasks?status=all"),
+            json("skills"),
+          ]);
+          await refreshLibrary();
+          setTodos(todoData);
+          setSkillsList(skillData);
+        } finally {
+          setSkillsLoading(false);
+        }
+      }
+    }
+  }
+
+  function open(next: Panel) {
+    jumpToDreamReport.current = false;
+    setScheduleJump(false);
+    setProposalJump(false);
+    setDreamDetailsOpen(false);
+    setMobile(false);
+    setPanel(next);
+    if (next === "模型与额度") {
+      setUsageRefreshKey((k) => k + 1);
+    }
+    if (next === "Dreaming 记忆") {
+      void profile.load();
+      void behavior.load();
+    }
+    setDest({ tab: "记忆" });
+    setError("");
+    refreshPanel(next).catch((e) => setError(String(e)));
+  }
+
+  async function compactNow() {
+    if (compacting || busy) return;
+    setCompacting(true);
+    setError("");
+    try {
+      const res = await (
+        await api("context/compact", { method: "POST" })
+      ).json();
+      if (res.state) {
+        setStats((prev) =>
+          prev ? { ...prev, context_state: res.state } : prev,
+        );
+      }
+      setToast({ message: res.message || "上下文已压缩" });
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setCompacting(false);
+    }
+  }
+
+  async function choose(key: ProviderKey, selectedModel?: string) {
+    const patch: Record<string, string> = { main_provider: key };
+    if (selectedModel && PROVIDER_META[key].multiModel) {
+      patch[key + "_model"] = selectedModel;
+    }
+    const ok = await mutate("settings", patch, "PUT");
+    if (ok) {
+      setDismissedHandoffId(undefined);
+      if (!active.length) {
+        const meta = PROVIDER_META[key];
+        const fmt = selectedModel
+          ? formatModelDisplay(key, selectedModel)
+          : null;
+        const label =
+          fmt && fmt.raw !== "default"
+            ? `${meta.name} · ${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`
+            : meta.name;
+        setToast({ message: `已切换至 ${label}` });
+      }
+    }
+  }
+
+  async function mutate(path: string, body?: object, method = "PATCH", fromMorningBriefing = false) {
+    const generation = authGeneration.current;
+    if (!fromMorningBriefing) {
+      setChanging(true);
+      setError("");
+    }
+    try {
+      const response = await api(path, {
+        method,
+        headers: body ? { "Content-Type": "application/json" } : {},
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (path.startsWith("messages")) {
+        const changed: Turn = await response.json();
+        setTurns((current) =>
+          current.map((t) => (t.id === changed.id ? changed : t)),
+        );
+        await refreshLibrary();
+        if (panel === "Dreaming 记忆") {
+          setTodos(await json("tasks?status=all"));
+        }
+      } else if (path.startsWith("subtasks/")) {
+        queue.merge([await response.json()], true);
+      } else if (path === "subtasks" && method === "POST") {
+        const created: Subtask = await response.json();
+        queue.merge([created], true);
+        // Fetch linked turn so main session shows it immediately
+        const page = await json("messages?view=active");
+        setStats(page);
+        setTurns((current) => {
+          const byId = new Map(current.map((t) => [t.id, t]));
+          for (const t of page.messages) byId.set(t.id, t);
+          return Array.from(byId.values()).sort((a, b) => a.id - b.id);
+        });
+      } else if (path.startsWith("tasks/")) {
+        const res = await response.json();
+        if (generation !== authGeneration.current) return false;
+        if (res.turn) {
+          setTurns((current) => mergeMessageUpdate(current, res.turn, activeStreamId.current));
+        }
+        setTodos((current) =>
+          current.map((item) =>
+            item.id === res.id ? { ...item, status: res.status } : item,
+          ),
+        );
+        void refreshLibrary().catch(() => {});
+      } else if (path === "settings" || path === "instructions") {
+        if (path === "instructions") setToast({ message: "路由规则已保存" });
+        if (panel === "模型与额度")
+          setInstructions((await json("instructions")).content);
+        await response.json();
+        setStats(await json("messages"));
+      } else if (panel) {
+        await refreshPanel(panel);
+      }
+      if (path === "tasks" || path.startsWith("schedules")) await refreshLibrary();
+      return true;
+    } catch (e) {
+      if (!fromMorningBriefing) setError(String(e));
+      return false;
+    } finally {
+      if (!fromMorningBriefing) setChanging(false);
+    }
+  }
+
+  async function change(t: Turn, patch: { domain?: Scene | ""; filed?: boolean }) {
+    const path = "messages/" + t.id;
+    if (await mutate(path, patch)) {
+      const nextDomain = patch.domain;
+      const changingDomain = nextDomain !== undefined;
+      const prevDomain = t.archived && t.domain ? t.domain : "";
+      setToast({
+        message: changingDomain
+          ? nextDomain === ""
+            ? "已设为仅聊天"
+            : t.archived
+              ? "已归入「" + (scenes[nextDomain]?.name || nextDomain) + "」"
+              : "已记入分类记忆"
+          : patch.filed
+            ? "已归档此轮对话"
+            : "已移回会话",
+        undo: () => {
+          setToast(undefined);
+          mutate(
+            path,
+            changingDomain ? { domain: prevDomain } : { filed: !!t.filed },
+          );
+        },
+      });
+    }
+  }
+
+  const [pendingChat, setPendingChat] = useState<{ id: number; value: ChatSubmission }[]>([]);
+  const [queuePaused, setQueuePaused] = useState(false);
+  const pendingDecisionIds = useRef<Set<number>>(new Set());
+  const [chatQueue] = useState(
+    () =>
+      new ChatQueue<ChatSubmission>((items, state) => {
+        setPendingChat(items);
+        setBusy(state.running);
+        setQueuePaused(state.paused);
+      }),
+  );
+  chatQueueRef.current = chatQueue;
+  const [failedChat, setFailedChat] = useState<ChatSubmission[]>([]);
+
+  async function closeDecision(id: number, mode: DismissMode) {
+    if (dismissingDecision.current !== undefined || pendingDecisionIds.current.has(id)) return;
+    dismissingDecision.current = id;
+    setDismissingDecisionId(id);
+    try {
+      const updated = await dismissDecision(api, id, mode);
+      setTurns((current) => current.map((turn) =>
+        turn.id === id ? { ...turn, decision: updated.decision } : turn,
+      ));
+    } catch (error) {
+      setToast({ message: error instanceof Error ? error.message : "关闭确认卡失败" });
+    } finally {
+      dismissingDecision.current = undefined;
+      setDismissingDecisionId(undefined);
+    }
+  }
+
+  function chooseAttachments(chosen: File[]) {
+    const result = appendAttachments(files, chosen);
+    setFiles(result.files);
+    setError(result.warning);
+  }
+
+  function send(override?: { text: string; decision_reply?: DecisionReplyPayload }) {
+    const text = (override ? override.text : draft).trim();
+    const attachments = override ? [] : files;
+    if ((!text && !attachments.length) || changing || (exhausted && !canFallback) || !model)
+      return;
+    const decisionReply = override?.decision_reply;
+    if (decisionReply) {
+      if (pendingDecisionIds.current.has(decisionReply.message_id) ||
+          dismissingDecision.current === decisionReply.message_id) return;
+      pendingDecisionIds.current.add(decisionReply.message_id);
+      setSubmittingDecisionId(decisionReply.message_id);
+    }
+    const reference = override ? undefined : quote;
+    if (!override) {
+      chatScroll.current?.scrollToBottom("instant");
+      setDraft("");
+      setFiles([]);
+      setQuote(undefined);
+    }
+    chatQueue.enqueue(
+      {
+        text,
+        attachments,
+        reference,
+        selected: exhausted ? local : provider,
+        decisionReply,
+      },
+      (item) => runChatRef.current(item),
+    );
+  }
+
+  async function runChat({ text, selected, attachments, reference, decisionReply }: ChatSubmission): Promise<boolean> {
+    setError("");
+    if (decisionReply) setSubmittingDecisionId(decisionReply.message_id);
+    let accepted = false;
+    const connection = new AbortController();
+    chatConnection.current = connection;
+    let savedId = 0;
+    let isDirectSubtask = false;
+    try {
+      const form = new FormData();
+      if (attachments.length) {
+        const field = attachments.length === 1 ? "file" : "files";
+        for (const file of attachments) form.append(field, file);
+        form.append("text", text);
+        form.append("provider", selected);
+        if (reference) {
+          form.append("reply_to", String(reference.reply_to));
+          form.append("quoted_role", reference.quoted_role);
+        }
+      }
+      const response = await api(attachments.length ? "chat/upload" : "chat/send", {
+        method: "POST",
+        signal: connection.signal,
+        headers: {
+          ...(!attachments.length ? { "Content-Type": "application/json" } : {}),
+          Accept: "text/event-stream",
+        },
+        body: attachments.length
+          ? form
+          : JSON.stringify({
+              text,
+              provider: selected,
+              reply_to: reference?.reply_to,
+              quoted_role: reference?.quoted_role,
+              ...(decisionReply
+                ? { decision_reply: decisionReply }
+                : {}),
+            }),
+      });
+      accepted = true;
+      for await (const event of readEvents(response)) {
+          if (event.id) {
+            savedId = event.id;
+            activeStreamId.current = event.id;
+            setStreamId(event.id);
+            setGeneratingId(event.id);
+            if (event.subtask) {
+              isDirectSubtask = true;
+              queue.merge([event.subtask], true);
+              event.reply = "已安排后台处理，完成后结果会自动发到这里。";
+              event.subtasks = [event.subtask];
+            }
+            setTurns((current) =>
+              current.some((turn) => turn.id === event.id)
+                ? current
+                : [...current, event],
+            );
+          }
+          if (event.decision_resolved) {
+            const resolvedTurn: Turn = event.decision_resolved;
+            setSubmittingDecisionId(undefined);
+            setTurns((current) =>
+              current.map((t) =>
+                t.id === resolvedTurn.id ? resolvedTurn : t,
+              ),
+            );
+          }
+          if (event.decision) {
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === savedId ? { ...t, decision: event.decision } : t,
+              ),
+            );
+          }
+          if (event.ui_card) {
+            const incoming = event.ui_card as PluginViewCardData;
+            setTurns((prev) =>
+              prev.map((t) => {
+                if (t.id !== savedId) return t;
+                const existing = (t.ui_cards || []).filter(
+                  (c) => !(c.plugin_id === incoming.plugin_id && c.view_id === incoming.view_id),
+                );
+                return { ...t, ui_cards: [...existing, incoming].slice(0, 2) };
+              }),
+            );
+          }
+          if (event.tool_result) {
+            const tr = event.tool_result;
+            if (tr.subtask) {
+              queue.merge([tr.subtask], true);
+              setTurns((prev) =>
+                prev.map((t) =>
+                  t.id === savedId
+                    ? {
+                        ...t,
+                        subtask_id: t.subtask_id || tr.subtask.id,
+                        subtasks: [
+                          ...(t.subtasks || []).filter(
+                            (s) => s.id !== tr.subtask.id,
+                          ),
+                          tr.subtask,
+                        ],
+                      }
+                    : t,
+                ),
+              );
+            }
+          }
+          if (event.status && typeof event.status === "string") {
+            setLiveStatus(event.status);
+          }
+          if (event.approval_required) {
+            const item = event.approval_required as ApprovalItem;
+            setApprovals((prev) => upsertApproval(prev, item));
+            setLiveStatus(`等待安全确认：${item.action_summary}`);
+          }
+          if (event.approval_resolved) {
+            const item = event.approval_resolved as ApprovalItem;
+            setApprovals((prev) => upsertApproval(prev, item));
+            setLiveStatus(item.status === "approved" ? "已确认，继续执行…" : "已拒绝，调整方案中…");
+          }
+          if (event.compacted) {
+            setToast({
+              message: `上下文较长，已自动压缩早期 ${event.compacted.source_count} 轮摘要`,
+            });
+          }
+          if (event.delta && !isDirectSubtask) {
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === savedId ? { ...t, reply: t.reply + event.delta } : t,
+              ),
+            );
+          }
+          if (event.done) {
+            if (
+              event.turn?.tool_calls?.some(
+                (t: ToolTrace) => t.name === "manage_space",
+              )
+            )
+              void load();
+            setGeneratingId((current) => current === savedId ? undefined : current);
+            setStoppingId((current) => current === savedId ? undefined : current);
+            if (event.turn) {
+              setTurns((prev) =>
+                prev.map((t) => (t.id === event.turn.id ? event.turn : t)),
+              );
+            }
+            break;
+          }
+      }
+      return true;
+    } catch (e) {
+      if (accepted) return true;
+      if (!decisionReply) {
+        setFailedChat((current) => [...current, { text, selected, attachments, reference }]);
+      }
+      setError(String(e));
+      return false;
+    } finally {
+      chatConnection.current = null;
+      activeStreamId.current = undefined;
+      setStreamId(undefined);
+      if (savedId) {
+        setGeneratingId((current) => (current === savedId ? undefined : current));
+        setStoppingId((current) => (current === savedId ? undefined : current));
+      }
+      setLiveStatus("");
+      if (decisionReply) {
+        pendingDecisionIds.current.delete(decisionReply.message_id);
+      }
+      const nextDecisionId = pendingDecisionIds.current.values().next().value;
+      setSubmittingDecisionId(nextDecisionId);
+      if (accepted) void refreshChat();
+      json("messages")
+        .then(setStats)
+        .catch((e) => setError(String(e)));
+      refreshQuotas(true);
+      refreshLibrary().catch((e) => setError(String(e)));
+    }
+  }
+  const runChatRef = useRef(runChat);
+  runChatRef.current = runChat;
+
+  async function openAttachment(path: string, item: MessageAttachment) {
+    try {
+      const blob = await (await api(path)).blob();
+      const url = URL.createObjectURL(blob);
+      if (item.mime?.startsWith("image/")) setPreview({ url, name: item.name });
+      else {
+        const link = document.createElement("a");
+        link.download = item.name;
+        link.href = url;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+      }
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  function quoteButton(t: Turn, role: Quote["quoted_role"]) {
+    const text = role === "assistant" ? t.reply : t.content || "［附件］";
+    if (!text.trim()) return null;
+    return (
+      <button
+        aria-label={role === "assistant" ? "引用助手回复" : "引用我的消息"}
+        disabled={blocked}
+        onClick={() => {
+          setQuote({ reply_to: t.id, quoted_role: role, quoted_text: text });
+          if (!chat) go("主会话");
+          requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+        }}
+      >
+        <Reply />
+        {chat ? "引用" : role === "assistant" ? "引用回复" : "引用原文"}
+      </button>
+    );
+  }
+
+  function showTurnSpace(t: Turn) {
+    return streamId !== t.id && !pendingTaskTurnIds.has(t.id);
+  }
+
+  function controls(t: Turn, showKnowledge = false) {
+    const leftSlot = (
+      <div className={"turn-meta-left " + tone(t.domain)}>
+        {showTurnSpace(t) && (
+          <CustomSelect
+            className="turn-space"
+            disabled={blocked}
+            ariaLabel="修改分类"
+            placeholder="仅聊天"
+            value={t.archived && t.domain ? t.domain : ""}
+            options={[
+              { value: "", label: "仅聊天" },
+              ...domains.map((d) => ({
+                value: d,
+                label: scenes[d].name,
+                dotColor: `var(--domain-${tone(d)}, var(--accent-primary))`,
+              })),
+            ]}
+            onChange={(domain) => change(t, { domain: domain as Scene | "" })}
+          />
+        )}
+        {t.is_task ? (
+          <button
+            className={"todo-pill " + (t.task_status === "done" ? "done" : "")}
+            disabled={blocked}
+            onClick={() =>
+              mutate("tasks/" + t.id, { done: t.task_status !== "done" })
+            }
+          >
+            {t.task_status === "done" ? <CheckSquare /> : <SquareIcon />}
+            {t.task_status === "done" ? "已完成" : "待办"}
+          </button>
+        ) : t.archived && tag(t) ? (
+          <code>{tag(t)}</code>
+        ) : null}
+      </div>
+    );
+    const rightSlot = (
+      <>
+        {!chat && t.content && quoteButton(t, "user")}
+        {quoteButton(t, "assistant")}
+        {!t.archived && (
+          <button
+            disabled={blocked}
+            onClick={() => change(t, { domain: t.domain || domains[0] || "daily" })}
+          >
+            <BookmarkPlus />
+            记住
+          </button>
+        )}
+        <button
+          disabled={blocked}
+          onClick={() => change(t, { filed: !t.filed })}
+        >
+          {t.filed ? (
+            <>
+              <ArchiveRestore />
+              移回会话
+            </>
+          ) : (
+            <>
+              <Archive />
+              归档此轮
+            </>
+          )}
+        </button>
+        {t.reply.trim() && (
+          <button
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(t.reply);
+                setToast({ message: "已复制内容" });
+              } catch {
+                setError("无法访问剪贴板，请手动复制");
+              }
+            }}
+          >
+            <Copy />
+            复制
+          </button>
+        )}
+      </>
+    );
+    return (
+      <TurnToolbar
+        turn={t}
+        visit={visit}
+        request={request}
+        showKnowledge={showKnowledge}
+        leftSlot={leftSlot}
+        rightSlot={rightSlot}
+      />
+    );
+  }
+
+  const firstMorningJob = jobs.find((job) => job.kind === "morning" && job.enabled)
+    ?? jobs.find((job) => job.kind === "morning");
+  const dreamJob =
+    jobs.find((j) => j.kind === "dreaming" && j.enabled) ||
+    jobs.find((j) => j.kind === "dreaming");
+  const lastDreamRun = dreamJob?.last_run || dreamStatus.last_run;
+
+  async function runSchedule(j: Job) {
+    const isDream = j.kind === "dreaming";
+    if (runningJobId === j.id || (isDream && isDreaming)) return;
+    setRunningJobId(j.id);
+    setError("");
+    const startedMs = Date.now();
+    if (isDream) {
+      manualDreamingRef.current = true;
+      prevDreamRunningRef.current = true;
+      setDreamLeaving(false);
+      setDreamNotice(null);
+      setDreamPhase("running");
+      setDreamStatus((prev) => ({
+        ...prev,
+        running: true,
+        schedule_id: j.id,
+        trigger: "manual",
+        last_status: "running",
+        error: "",
+      }));
+    }
+    try {
+      const response = await api("schedules/" + j.id + "/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const updated = await response.json();
+      if (isDream) {
+        const elapsed = Date.now() - startedMs;
+        if (elapsed < 450) {
+          await new Promise((resolve) => setTimeout(resolve, 450 - elapsed));
+        }
+      }
+      if (isDream) {
+        await refreshDreamResults(true);
+        prevDreamRunningRef.current = false;
+        const summary = updated?.dreaming?.summary || "记忆与简报已更新";
+        if (updated?.dreaming) setDreamStatus(updated.dreaming);
+        setDreamLeaving(false);
+        setDreamPhase("done");
+        setDreamNotice({ kind: "done", text: summary });
+        if (!panel) {
+          setToast({ message: "Dreaming 整理完成 · " + summary });
+        }
+      } else {
+        if (updated.message_id) {
+          const turn: Turn = await json("messages/" + updated.message_id);
+          setTurns((current) => mergeMessageUpdate(current, turn, activeStreamId.current));
+          dismissDialog(drawer.current);
+          go("主会话", turn.id);
+        }
+        setToast({ message: "晨间简报已发到主会话" });
+        void refreshLibrary().catch(() => {});
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (isDream && msg.includes("正在整理中")) {
+        prevDreamRunningRef.current = true;
+        setDreamPhase("running");
+        const st = await json("dreaming/status").catch(() => null);
+        if (st) setDreamStatus(st);
+      } else {
+        if (isDream) {
+          prevDreamRunningRef.current = false;
+          setDreamPhase("idle");
+          setDreamStatus((prev) => ({
+            ...prev,
+            running: false,
+            last_status: "error",
+            error: msg,
+          }));
+          setDreamNotice({ kind: "error", text: msg });
+        }
+        setError(msg);
+      }
+    } finally {
+      if (isDream) manualDreamingRef.current = false;
+      setRunningJobId(null);
+    }
+  }
+
+  function jobButtons(j: Job) {
+    const isThisDream = j.kind === "dreaming";
+    const isJobRunning =
+      runningJobId === j.id || (isThisDream && isDreaming);
+    const runLabel = isJobRunning
+      ? isThisDream
+        ? "整理中…"
+        : "运行中…"
+      : panel === "定时任务"
+        ? "立即运行"
+        : "立即整理";
+    return (
+      <div className="row">
+        <button
+          type="button"
+          disabled={blocked || isJobRunning}
+          aria-busy={isJobRunning || undefined}
+          className={"pill" + (isJobRunning ? " is-running" : "")}
+          onClick={() => runSchedule(j)}
+        >
+          {isJobRunning && <Loader2 className="spin" />}
+          {runLabel}
+        </button>
+        <button
+          type="button"
+          disabled={blocked || isJobRunning}
+          onClick={() => mutate("schedules/" + j.id, { enabled: !j.enabled })}
+        >
+          {j.enabled ? "暂停" : "开启"}
+        </button>
+        {panel === "定时任务" && (
+          <button
+            type="button"
+            disabled={blocked || isJobRunning}
+            className="danger-btn"
+            aria-label="删除定时任务"
+            onClick={() => mutate("schedules/" + j.id, undefined, "DELETE")}
+          >
+            <Trash2 />
+            删除
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  function nav(name: View | Panel, icon: ReactNode, count?: number) {
+    const domain = domains.find((d) => d === name);
+    const label = domain ? scenes[domain].name : name;
+    return (
+      <button
+        key={name}
+        className={domain ? `nav space-nav ${tone(domain)}` : name === "主会话" ? "nav primary-nav" : "nav"}
+        title={label}
+        aria-label={label}
+        aria-current={(panel ?? view) === name ? "page" : undefined}
+        onClick={() =>
+          name === "Dreaming 记忆" ||
+          name === "子任务" ||
+          name === "定时任务" ||
+          name === "模型与额度"
+            ? open(name)
+            : go(name)
+        }
+      >
+        {icon}
+        <span>{label}</span>
+        {count !== undefined && <small>{count}</small>}
+      </button>
+    );
+  }
+
+  function models() {
+    return (
+      <>
+        {PROVIDER_ORDER.map(
+          (key) => {
+            const value = key === "auto" ? stats?.model : stats?.models[key];
+            const meta = PROVIDER_META[key];
+            const fmt =
+              value && meta.multiModel
+                ? formatModelDisplay(key, value)
+                : null;
+            const Icon = PROVIDER_ICONS[key];
+            return (
+              <button
+                className="choice"
+                key={key}
+                disabled={!value || blocked}
+                aria-pressed={provider === key}
+                onClick={() => choose(key)}
+              >
+                <span
+                  className="choice-icon"
+                  style={{
+                    color: value ? meta.color : undefined,
+                    background: value ? meta.soft : undefined,
+                  }}
+                >
+                  <Icon />
+                </span>
+                <span>
+                  {meta.name}
+                  <small>
+                    {meta.tagline} ·{" "}
+                    {fmt
+                      ? fmt.raw === "default"
+                        ? "CLI 默认"
+                        : `${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`
+                      : value || "未配置"}
+                  </small>
+                </span>
+                {provider === key && <Check />}
+              </button>
+            );
+          },
+        )}
+      </>
+    );
+  }
+
+  const toggle = () => {
+    if (matchMedia("(min-width:1024px)").matches) {
+      localStorage.rail = String(!collapsed);
+      setCollapsed(!collapsed);
+    } else setMobile(!mobile);
+  };
+
+  const warning = error && (
+    <div role="alert">
+      {error}
+      <button aria-label="清除提示" onClick={() => setError("")}>
+        <X />
+      </button>
+    </div>
+  );
+
+  const brand = (
+    <button className="brand" aria-label="打开侧边栏" onClick={toggle}>
+      <img src={avatar} alt="" />
+    </button>
+  );
+
+  const title = category ? scenes[category].name : view;
+  const allSubtaskRoutes = stats?.subtask_routes ?? queue.routes;
+
+  const providerEfforts = stats?.provider_efforts ?? queue.providerEfforts;
+  const codexEfforts = stats?.codex_efforts ?? queue.codexEfforts;
+  function effortLevels(key: string | undefined, modelId: string | null | undefined) {
+    if (!key || !modelId) return undefined;
+    return providerEfforts[key]?.[modelId] ?? (key === "codex" ? codexEfforts[modelId] : undefined);
+  }
+  const effectiveProvider = stats?.settings?.effective_provider
+    ?? (provider === "auto" ? stats?.auto_provider : provider);
+  const effectiveModel = stats?.settings?.effective_model ?? model;
+  const mainEffort: MainEffortProps = {
+    provider: effectiveProvider,
+    model: effectiveModel,
+    automatic: provider === "auto",
+    options: effortLevels(effectiveProvider, effectiveModel),
+    value: stats?.settings?.effective_effort ?? stats?.settings?.codex_effort,
+    onChange: (main_effort) => mutate("settings", { main_effort }, "PUT"),
+    disabled: blocked,
+  };
+  const taskLevels = effortLevels(newTaskProvider, newTaskModel || allSubtaskRoutes[newTaskProvider]?.[0]);
+
+  const selectableModels = useMemo<Record<string, string[]>>(
+    () => ({
+      agy: allSubtaskRoutes.agy || [],
+      codex: allSubtaskRoutes.codex || [],
+      claude: allSubtaskRoutes.claude || [],
+      deepseek: stats?.deepseek_models?.length
+        ? stats.deepseek_models
+        : allSubtaskRoutes.deepseek || [],
+    }),
+    [allSubtaskRoutes, stats?.deepseek_models],
+  );
+
+  const navBody = (
+    <>
+      <div className="logo">
+        {brand}
+        <strong>Neko</strong>
+        <button aria-label="收起侧边栏" onClick={toggle}>
+          {mobile ? <X /> : <PanelLeftClose />}
+        </button>
+      </div>
+      <nav>
+        {nav("主会话", <MessageCircleHeart aria-hidden="true" />)}
+        <PluginNav catalog={pluginDirectory.catalog} loadError={pluginDirectory.loadError}
+          active={plugins && !panel} onClick={() => go("插件")} />
+        <div className="space-heading">
+          <h4>自动归类</h4>
+          <div className="space-controls">
+            <button
+              ref={newSpaceButton}
+              type="button"
+              title="新建空间"
+              aria-label="新建空间"
+              aria-expanded={spaceName !== undefined}
+              disabled={!spaces.length || !!spaceAction}
+              onClick={() => {
+                setSpaceName(spaceName === undefined ? "" : undefined);
+                setNewSpaceIcon("");
+              }}
+            >
+              <Plus />
+            </button>
+            <button
+              type="button"
+              title="从近期会话与子任务归纳空间"
+              aria-label="归纳空间"
+              aria-busy={spaceAction === "suggest"}
+              disabled={!spaces.length || !!spaceAction}
+              onClick={async () => {
+                setSpaceName(undefined);
+                const result = await spaceRequest(
+                  "spaces/suggest",
+                  "suggest",
+                  "POST",
+                );
+                if (result) {
+                  setSpaceSuggestions(result.suggestions);
+                  if (!result.suggestions.length) {
+                    setToast({ message: "暂未发现新的空间建议" });
+                  }
+                }
+              }}
+            >
+              {spaceAction === "suggest" ? (
+                <Loader2 className="spin" />
+              ) : (
+                <Sparkles />
+              )}
+            </button>
+          </div>
+        </div>
+        {spaceName !== undefined && (
+          <form
+            className="space-create"
+            onKeyDown={(e) => {
+              if (e.key !== "Escape") return;
+              e.stopPropagation();
+              if (e.nativeEvent.isComposing || spaceAction) return;
+              e.preventDefault();
+              setSpaceName(undefined);
+              newSpaceButton.current?.focus();
+            }}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const name = spaceName.trim();
+              if (
+                name &&
+                (await spaceRequest("spaces", "create", "POST", { name, icon: newSpaceIcon }))
+              ) {
+                setSpaceName(undefined);
+                setToast({ message: `已创建空间「${name}」` });
+              }
+            }}
+          >
+            <input
+              autoFocus
+              aria-label="空间名称"
+              placeholder="新空间名称"
+              maxLength={40}
+              value={spaceName}
+              onChange={(e) => setSpaceName(e.target.value)}
+              readOnly={spaceAction === "create"}
+            />
+            <SpaceIconPicker
+              space={{ icon: newSpaceIcon }}
+              disabled={!!spaceAction}
+              onSelect={setNewSpaceIcon}
+            />
+            <button aria-label="创建空间" disabled={!spaceName.trim() || !!spaceAction}>
+              <Check />
+            </button>
+          </form>
+        )}
+        {!!spaceSuggestions.length && (
+          <section className="space-suggestions" aria-label="空间建议">
+            <div className="space-suggestion-heading">
+              <b>空间建议</b>
+              <button type="button" aria-label="关闭空间建议" onClick={() => setSpaceSuggestions([])}>
+                <X />
+              </button>
+            </div>
+            {spaceSuggestions.map((suggestion) => (
+              <div className="space-suggestion" key={suggestion.slug}>
+                <b>{suggestion.name}</b>
+                <p>{suggestion.reason} · 匹配 {suggestion.count} 条记录</p>
+                <button
+                  type="button"
+                  className="pill"
+                  disabled={!!spaceAction}
+                  aria-label={`采纳空间建议「${suggestion.name}」`}
+                  onClick={async () => {
+                    const result = await spaceRequest("spaces/apply", suggestion.slug, "POST", suggestion);
+                    if (result) {
+                      setSpaceSuggestions((current) => current.filter((s) => s.slug !== suggestion.slug));
+                      setToast({ message: `已创建「${suggestion.name}」，归类 ${result.count} 条记录` });
+                    }
+                  }}
+                >
+                  {spaceAction === suggestion.slug ? "采纳中…" : "采纳"}
+                </button>
+              </div>
+            ))}
+          </section>
+        )}
+        {domains.map((d) =>
+          nav(d, <SpaceIcon space={scenes[d]} />, spaces.find((s) => s.slug === d)?.topic_count ?? 0),
+        )}
+        <h4>记忆与后台</h4>
+        {nav("子任务", <Workflow aria-hidden="true" />, tasks.filter(pending).length)}
+        {nav("Dreaming 记忆", <MoonStar aria-hidden="true" />)}
+        {nav("定时任务", <Clock3 aria-hidden="true" />)}
+        {nav("历史", <History aria-hidden="true" />)}
+        {nav("归档摘要", <Archive aria-hidden="true" />, summaries.length)}
+      </nav>
+      <QuotaRingsWidget
+        quotas={quotas}
+        loading={quotasLoading}
+        modelsByProvider={stats?.models}
+        subtaskRoutes={allSubtaskRoutes}
+        collapsed={collapsed}
+        onOpenDrawer={() => {
+          open("模型与额度");
+          requestAnimationFrame(() =>
+            document.getElementById("limits")?.scrollIntoView(),
+          );
+        }}
+        onRefresh={() => refreshQuotas(false)}
+      />
+      <div className="themes" role="group" aria-label="外观主题">
+        {(Object.keys(themes) as (keyof typeof themes)[]).map((k) => {
+          const [label, Icon] = themes[k];
+          return (
+            <button
+              key={k}
+              title={label}
+              aria-label={"外观主题：" + label}
+              aria-pressed={theme === k}
+              onClick={() => setTheme(k)}
+            >
+              <Icon />
+            </button>
+          );
+        })}
+      </div>
+      <PwaInstallButton install={pwaInstall} />
+      {hasAgentToken && (
+        <button type="button" className="nav" title="退出登录" aria-label="退出登录"
+          onClick={lockSession}>
+          <LogOut />
+          <span>退出登录</span>
+        </button>
+      )}
+    </>
+  );
+
+  const activeSubtaskModels =
+    newTaskProvider !== "auto" ? allSubtaskRoutes[newTaskProvider] || [] : [];
+
+  const spaceNameMap = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const [slug, scene] of Object.entries(scenes)) {
+      map[slug] = scene.name;
+    }
+    for (const sp of spaces) {
+      map[sp.slug] = sp.name;
+    }
+    return map;
+  }, [scenes, spaces]);
+
+  const briefingShortcut = useMemo<BriefingShortcut | null>(() => {
+    let latestBriefingTurn: Turn | null = null;
+    for (let i = active.length - 1; i >= 0; i--) {
+      if (active[i].morning_briefing) {
+        latestBriefingTurn = active[i];
+        break;
+      }
+    }
+    if (latestBriefingTurn?.morning_briefing) {
+      const mb = latestBriefingTurn.morning_briefing;
+      const isToday = mb.date === briefingDate;
+      const hasAttention = mb.sections.some(
+        (sec) =>
+          (sec.kind === "proposals" && sec.count > 0) ||
+          (sec.kind === "wiki" && sec.items.length > 0),
+      );
+      return {
+        turnId: latestBriefingTurn.id,
+        isToday,
+        hasAttention,
+        date: mb.date,
+      };
+    }
+    if (hasMorningSchedule || morningTime) {
+      return {
+        turnId: null,
+        isToday: false,
+        hasAttention: false,
+        date: null,
+      };
+    }
+    return null;
+  }, [active, briefingDate, hasMorningSchedule, morningTime]);
+
+  return (
+    <div
+      className={
+        "shell " + (collapsed ? "rail " : "") + (mobile ? "mobile" : "")
+      }
+    >
+      <OpenMarkdownArtifact.Provider value={openMarkdownArtifact}>
+      {!locked && (
+        <>
+          <aside>{navBody}</aside>
+          {mobile && (
+            <button
+              className="mask"
+              aria-label="关闭导航"
+              onClick={() => setMobile(false)}
+            />
+          )}
+        </>
+      )}
+      <div className="workspace" inert={mobile}>
+        <header className={category ? `space-page-header ${tone(category)}` : ""}>
+          {!locked && brand}
+          {!locked && chat ? (
+            <>
+              <ModelPicker
+                provider={provider}
+                currentModel={model}
+                autoModel={stats?.model}
+                modelsByProvider={stats?.models || {}}
+                selectableModels={selectableModels}
+                autoProvider={stats?.auto_provider}
+                mainEffort={mainEffort}
+                disabled={blocked}
+                onSelect={choose}
+              />
+              <EffortQuickTrigger {...mainEffort} />
+            </>
+          ) : (
+            <>
+              {category && <SpaceIcon space={scenes[category]} />}
+              <h2 title={category ? title : undefined}>{locked ? "Neko" : title}</h2>
+            </>
+          )}
+          {!locked && (
+            <>
+              <div className="spacer" />
+              {pendingApprovals.length > 0 && (
+                <button
+                  type="button"
+                  className="approval-top-pill"
+                  aria-label={`${pendingApprovals.length} 项操作等待安全确认`}
+                  onClick={() => setApprovalModalOpen(true)}
+                >
+                  <span className="approval-pulse-dot" aria-hidden="true" />
+                  <ShieldAlert size={14} aria-hidden="true" />
+                  <span className="approval-top-label">待确认</span> ({pendingApprovals.length})
+                </button>
+              )}
+              {pendingCount > 0 && (
+                <button
+                  className="pill active-tasks-pill"
+                  aria-label={`${pendingCount} 项后台处理中，查看详情`}
+                  onClick={() => open("子任务")}
+                >
+                  <Loader2 className="spin" />
+                  {pendingCount}<span>项后台处理中</span>
+                </button>
+              )}
+              {!chat && (
+                <button className="pill" onClick={() => go("主会话")}>
+                  回到主会话 <ArrowUpRight />
+                </button>
+              )}
+              {chat && (
+                <BriefingTopButton
+                  briefing={briefingShortcut}
+                  onJump={(id) => go("主会话", id)}
+                  onOpenSettings={() => {
+                    setSchedulesLoaded(false);
+                    open("定时任务");
+                    setScheduleJump(true);
+                  }}
+                />
+              )}
+              {chat && (
+                <ContextCompactControl
+                  state={stats?.context_state}
+                  open={compactOpen}
+                  onOpenChange={setCompactOpen}
+                  compacting={compacting}
+                  disabled={busy}
+                  onCompact={compactNow}
+                />
+              )}
+              <button
+                className={"moon" + (isDreaming ? " is-dreaming" : "")}
+                aria-label={
+                  isDreaming ? "正在做梦 · 查看 Dreaming 记忆" : "Dreaming 记忆"
+                }
+                title={isDreaming ? "正在做梦 💭" : "Dreaming 记忆"}
+                onClick={() => open("Dreaming 记忆")}
+              >
+                <MoonStar />
+                {isDreaming && <span className="moon-dot" aria-hidden="true" />}
+              </button>
+            </>
+          )}
+        </header>
+        {chat && !locked && (
+          <ChatStatusBar
+            todos={todos}
+            spaceNames={spaceNameMap}
+            todayIso={briefingDate}
+            onCompleteTodo={(id) => mutate("tasks/" + id, { done: true }, "PATCH", true)}
+            onLocateTodo={(id) => go("主会话", id)}
+          />
+        )}
+        {!panel && warning}
+        {chat && !locked && dreamPhase !== "idle" && (
+          <div
+            className={
+              "dream-status-wrap " +
+              dreamPhase +
+              (dreamLeaving ? " leaving" : "")
+            }
+            aria-live="polite"
+          >
+            <button
+              type="button"
+              className={"dream-status-pill " + dreamPhase}
+              onClick={() => open("Dreaming 记忆")}
+            >
+              <span className="dream-status-indicator" aria-hidden="true">
+                {dreamPhase === "running" ? (
+                  <span className="dream-status-dot" />
+                ) : (
+                  <CheckCircle2 />
+                )}
+              </span>
+              <span className="dream-status-label">
+                {dreamPhase === "running" ? "正在做梦 💭" : "梦境整理完成"}
+              </span>
+              <span className="dream-status-detail">
+                {dreamPhase === "running"
+                  ? "正在整理近期记忆与简报…"
+                  : dreamStatus.summary || "已更新近期整理与简报"}
+              </span>
+              <ChevronRight className="dream-status-arrow" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+        <main ref={feed} className={chat ? "chat" : ""} id={chat ? "chat-feed" : undefined}>
+          {locked ? (
+            <form
+              className="login card"
+              onSubmit={(e) => {
+                e.preventDefault();
+                authGeneration.current++;
+                saveAgentToken(String(new FormData(e.currentTarget).get("key") || "").trim());
+                setHasAgentToken(true);
+                load();
+              }}
+            >
+              <img src={avatar} width="80" alt="Neko" />
+              <h2>访问主会话</h2>
+              <input
+                name="key"
+                type="password"
+                required
+                placeholder="访问令牌"
+              />
+              <button className="primary">进入</button>
+            </form>
+          ) : plugins ? (
+            <PluginsView api={api} directory={pluginDirectory} navigationGuard={pluginNavigationGuard}
+              writeHash={writePluginHash} />
+          ) : chat ? (
+            !active.length ? (
+              <>
+                <Welcome
+                  scenes={scenes}
+                  domains={domains}
+                  fill={(text) => {
+                    if (!draft) setDraft(text);
+                    else setToast({ message: "已为你保留当前草稿" });
+                    input.current?.focus({ preventScroll: true });
+                  }}
+                />
+              </>
+            ) : (
+              <section ref={thread} className="thread" aria-live="polite">
+                {active.length > limit && (
+                  <button
+                    className="pill older"
+                    onClick={() => setLimit(limit + 100)}
+                  >
+                    加载更早记录
+                  </button>
+                )}
+                {visible.map((t, i) => {
+                  const prev = visible[i - 1],
+                    date = new Date(t.created_at);
+                  const show =
+                    !prev ||
+                    date.toDateString() !==
+                      new Date(prev.created_at).toDateString() ||
+                    +date - Date.parse(prev.created_at) > 1800000;
+                  if (t.morning_briefing) {
+                    return (
+                      <article key={t.id} id={"turn" + t.id} data-turn-id={t.id} className={target === t.id ? "flash" : undefined}>
+                        {show && <time>{stamp(t.created_at)}</time>}
+                        <MorningBriefingCard
+                          briefing={t.morning_briefing}
+                          scheduledAt={morningTime}
+                          editSchedule={() => {
+                            setSchedulesLoaded(false);
+                            open("定时任务");
+                            setScheduleJump(true);
+                          }}
+                          finishTodo={(id) => mutate("tasks/" + id, { done: true }, "PATCH", true)}
+                          openSpace={(slug) => go(slug)}
+                          openEcho={(id) => visit({ tab: "复盘", echo: id })}
+                          openDreaming={() => visit({
+                            tab: "记忆", dreamDay: t.morning_briefing?.date,
+                          })}
+                          openProposals={() => {
+                            visit({ tab: "记忆" });
+                            setProposalJump(true);
+                          }}
+                          openWiki={(id) => visit({ tab: "Wiki", page: id })}
+                          deleteWiki={deleteBriefingWiki}
+                          rollbackWiki={rollbackBriefingWiki}
+                          askPrompt={(prompt) => {
+                            setDraft(prompt);
+                            input.current?.focus();
+                          }}
+                          openPluginDetail={(sec) => void openBriefingPluginDetail(sec)}
+                        />
+                      </article>
+                    );
+                  }
+                  const isUiCardOnly =
+                    Boolean(t.ui_cards?.length) &&
+                    !t.content &&
+                    !t.attachment &&
+                    !t.callback_subtask_id;
+                  const isCallback =
+                    Boolean(t.callback_subtask_id) &&
+                    !t.content &&
+                    !t.attachment;
+                  const turnSubtasks: Subtask[] = [];
+                  const seenSub = new Set<number>();
+                  for (const s of t.subtasks || []) {
+                    const live = queue.tasks[s.id] || s;
+                    if ((live.anchor_message_id || live.message_id) === t.id) {
+                      turnSubtasks.push(live);
+                      seenSub.add(live.id);
+                    }
+                  }
+                  for (const s of Object.values(queue.tasks)) {
+                    if (s.anchor_message_id === t.id && !seenSub.has(s.id)) {
+                      turnSubtasks.push(s);
+                      seenSub.add(s.id);
+                    }
+                  }
+                  if (t.subtask_id && !seenSub.has(t.subtask_id)) {
+                    const live = queue.tasks[t.subtask_id];
+                    if (live && (live.anchor_message_id || live.message_id) === t.id) {
+                      turnSubtasks.push(live);
+                      seenSub.add(live.id);
+                    }
+                  }
+                  const subtaskRefs = new Map(
+                    (t.subtask_refs || [])
+                      .filter(ref => (queue.tasks[ref.id]?.anchor_message_id || ref.anchor_message_id) !== t.id)
+                      .map(ref => [ref.id, ref]),
+                  );
+                  for (const s of Object.values(queue.tasks)) {
+                    if (s.message_id === t.id && s.anchor_message_id && s.anchor_message_id !== t.id) {
+                      subtaskRefs.set(s.id, { id: s.id, anchor_message_id: s.anchor_message_id, title: s.title });
+                    }
+                  }
+                  const isInlineOnlySubtask =
+                    turnSubtasks.length === 1 &&
+                    turnSubtasks[0].delivery_mode !== "callback" &&
+                    !t.tool_calls?.length;
+                  const isStreaming = thinkingId === t.id;
+                  const showControls =
+                    !isStreaming && !(isInlineOnlySubtask && pending(turnSubtasks[0]));
+                  const toolsToShow = (t.tool_calls || []).filter(
+                    (tc) =>
+                      !(
+                        tc.name === "present_options" &&
+                        !tc.pending &&
+                        tc.ok !== false
+                      ),
+                  );
+                  const streamedReply =
+                    streamId === t.id && !t.decision
+                      ? cleanStreamingDecisionText(t.reply)
+                      : { display: t.reply, hasPendingBlock: false };
+
+                  return (
+                    <article
+                      key={t.id}
+                      id={"turn" + t.id}
+                      data-turn-id={t.id}
+                      className={
+                        (target === t.id ? "flash " : "") +
+                        (isCallback ? "callback-turn" : "")
+                      }
+                    >
+                      {show && <time>{stamp(t.created_at)}</time>}
+                      {!isCallback && !isUiCardOnly && (
+                        <div className="mine-row">
+                          <div className="actions">
+                            {quoteButton(t, "user")}
+                          </div>
+                          <div className="mine">
+                            <QuoteBlock value={t} />
+                            <Markdown text={t.content} inline />
+                            <MessageAttachments turn={t} api={api} open={openAttachment} />
+                          </div>
+                        </div>
+                      )}
+                      <div className="reply">
+                        <img src={avatar} alt="助手" />
+                        <div className="reply-body">
+                          {isCallback && (
+                            <CallbackBanner status={t.callback_status} meta={t.callback_meta} quotedText={t.quoted_text} />
+                          )}
+                          {!isStreaming && <ToolChips items={toolsToShow} />}
+                          {isInlineOnlySubtask ? (
+                            <>
+                              {taskCard(turnSubtasks[0])}
+                              {turnSubtasks[0].status === "done" &&
+                                turnSubtasks[0].result && (
+                                  <Markdown text={turnSubtasks[0].report_path ? t.reply : turnSubtasks[0].result} />
+                                )}
+                            </>
+                          ) : (
+                            <>
+                              {isStreaming ? (
+                                <>
+                                  {streamedReply.display && (
+                                    <Markdown text={streamedReply.display} />
+                                  )}
+                                  <CatThinking liveStatus={streamId === t.id ? liveStatus : ""} />
+                                  <button
+                                    type="button"
+                                    className="dc-inline-link stop-reply-btn"
+                                    disabled={stoppingId === t.id}
+                                    onClick={() => void stopChat(t.id)}
+                                  >
+                                    <CircleStop />
+                                    {stoppingId === t.id ? "正在停止…" : "停止回复"}
+                                  </button>
+                                </>
+                              ) : streamedReply.display ? (
+                                <Markdown text={streamedReply.display} />
+                              ) : t.decision ? null : (
+                                "回复已中断"
+                              )}
+                              {approvals
+                                .filter((a) => a.scope_type === "main_chat" && a.message_id === t.id)
+                                .map((a) => (
+                                  <ApprovalCard
+                                    key={a.id}
+                                    item={a}
+                                    onResolve={resolveApproval}
+                                  />
+                                ))}
+                              {!isStreaming && streamedReply.hasPendingBlock && !t.decision && (
+                                <div className="dc-streaming-hint">
+                                  <Loader2 className="spin" />
+                                  <span>正在整理确认选项…</span>
+                                </div>
+                              )}
+                            </>
+                          )}
+                          {isCallback && t.callback_subtask_id && (
+                            <CallbackDelivery id={t.callback_subtask_id} meta={t.callback_meta}
+                              reportPath={t.subtask_report_path} reportChars={t.subtask_report_chars}
+                              json={json} api={api} subscribe={subscribeEvents} blocked={changing}
+                              source={queue.tasks[t.callback_subtask_id]}
+                              routes={allSubtaskRoutes}
+                              approvals={approvals.filter((a) => a.subtask_id === t.callback_subtask_id)}
+                              onResolveApproval={resolveApproval}
+                              act={(action, body) => mutate(`subtasks/${t.callback_subtask_id}/${action}`, body ?? {}, "POST")}
+                            />
+                          )}
+                          {t.decision && (
+                            <DecisionCard
+                              turnId={t.id}
+                              decision={t.decision}
+                              disabled={
+                                blocked ||
+                                !model ||
+                                (exhausted && !canFallback)
+                              }
+                              submitting={submittingDecisionId === t.id || dismissingDecisionId === t.id}
+                              onSubmit={(text, decision_reply) =>
+                                send({ text, decision_reply })
+                              }
+                              onDismiss={(mode) => void closeDecision(t.id, mode)}
+                            />
+                          )}
+                          {!!t.ui_cards?.length && (
+                            <div className="pvc-ui-cards" aria-label="插件看板">
+                              {t.ui_cards.slice(0, 2).map((card) => (
+                                <PluginViewCard
+                                  key={`${card.plugin_id}:${card.view_id}`}
+                                  card={card}
+                                  renderView={renderPluginView}
+                                  surface="chat_card"
+                                  onAsk={(prompt) => {
+                                    setDraft(prompt);
+                                    input.current?.focus();
+                                  }}
+                                />
+                              ))}
+                            </div>
+                          )}
+                          {!isInlineOnlySubtask && turnSubtasks.map((s) => taskCard(s))}
+                          {!isCallback && t.report_path && (
+                            <ReportChip id={t.id} endpoint={`messages/${t.id}/report`}
+                              filename={t.report_path} chars={t.report_chars}
+                              fallbackTitle="完整回复报告" json={json} />
+                          )}
+                          {[...subtaskRefs.values()].map(ref => (
+                            <button key={ref.id} type="button" className="subtask-moved-ref"
+                              onClick={() => go("主会话", ref.anchor_message_id)}>
+                              子任务 #{ref.id} 已在新回复中继续 · 点击跳转 <ArrowUpRight />
+                            </button>
+                          ))}
+                          {showControls && controls(
+                            t,
+                            !isTransitionalReply(
+                              t,
+                              turnSubtasks,
+                              isInlineOnlySubtask,
+                            ),
+                          )}
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </section>
+            )
+          ) : (
+            <section className="list">
+              <div className={category ? "space-toolbar" : undefined}>
+                <label className="search">
+                  <Search />
+                  <input
+                    type="search"
+                    aria-label={category ? "搜索空间记录" : undefined}
+                    placeholder={"搜索" + title + "记录"}
+                    value={search}
+                    onChange={(e) => {
+                      setSearch(e.target.value);
+                      setLimit(100);
+                    }}
+                  />
+                </label>
+                {currentSpace && (
+                  <SpaceManagement
+                    key={currentSpace.slug}
+                    space={currentSpace}
+                    canDelete={domains.length > 1}
+                    busy={!!spaceAction}
+                    request={spaceRequest}
+                    notify={(message) => setToast({ message })}
+                  />
+                )}
+              </div>
+              {category ? (
+                <SpaceTopicsView
+                  data={spaceData?.space_slug === category ? spaceData : null}
+                  error={spaceError}
+                  searched={!!search.trim()}
+                  locate={(id) => go("主会话", id)}
+                  quote={async (id) => {
+                    try {
+                      const turn: Turn = await json("messages/" + id);
+                      setQuote({ reply_to: id, quoted_role: "user", quoted_text: turn.content || "［附件］" });
+                      go("主会话");
+                      requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+                    } catch (error) {
+                      setToast({ message: (error as Error).message });
+                    }
+                  }}
+                  toggle={(id, done) => mutate("tasks/" + id, { done })}
+                  update={async (id, patch) => Boolean(await request("topics/" + id, "PATCH", patch))}
+                />
+              ) : (
+                <>
+                  {filters.length > 0 && (
+                    <div className="filters">
+                      {["", ...filters].map((k) => (
+                        <button
+                          key={k}
+                          className="pill"
+                          aria-pressed={selectedFilter === k}
+                          onClick={() => {
+                            setFilter(k);
+                            setLimit(100);
+                          }}
+                        >
+                          {scenes[k as Scene]?.name || k || "全部"}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {!matching.length && !indexing && (
+                    <div className="empty">
+                      <img
+                        src={search || selectedFilter ? "./search-empty.png" : "./empty.png"}
+                        alt=""
+                      />
+                      {search || selectedFilter
+                        ? "没有匹配的记录"
+                        : "暂无" + title + "记录"}
+                    </div>
+                  )}
+                  {indexing && <p>正在查找更早记录…</p>}
+                  {matching.slice(0, limit).map((t) => (
+                    <article className={"card " + tone(t.domain)} key={t.id}>
+                      <div className="row">
+                        {archive ? (
+                          source(t) + (t.filed ? " · 已收起" : "")
+                        ) : t.filed ? (
+                          "已收起"
+                        ) : (
+                          source(t)
+                        )}
+                        <time>{stamp(t.created_at)}</time>
+                      </div>
+                      {archive ? (
+                        <details>
+                          <summary>
+                            <span>
+                              {excerpt(t.content || t.quoted_text || "", 48) ||
+                                t.attachment}
+                              {t.reply && <small>{excerpt(t.reply, 80)}</small>}
+                            </span>
+                            <ChevronDown />
+                          </summary>
+                          {(t.content || t.attachment) && (
+                            <div className="text">
+                              <QuoteBlock value={t} />
+                              <Markdown text={t.content} inline />
+                              <MessageAttachments turn={t} api={api} open={openAttachment} />
+                            </div>
+                          )}
+                          <div className="text">
+                            {t.reply && <Markdown text={t.reply} />}
+                            {t.callback_subtask_id && t.subtask_report_path && (
+                              <ReportChip id={t.callback_subtask_id} filename={t.subtask_report_path}
+                                chars={t.subtask_report_chars} fallbackTitle="后台任务完整报告" json={json} />
+                            )}
+                            {!t.subtask_report_path && t.report_path && (
+                              <ReportChip id={t.id} endpoint={`messages/${t.id}/report`}
+                                filename={t.report_path} chars={t.report_chars}
+                                fallbackTitle="完整回复报告" json={json} />
+                            )}
+                            {t.decision && (
+                              <DecisionCard
+                                turnId={t.id}
+                                decision={t.decision}
+                                readOnly
+                              />
+                            )}
+                          </div>
+                        </details>
+                      ) : (
+                        <>
+                          {(t.content || t.attachment) && (
+                            <div className="text">
+                              <QuoteBlock value={t} />
+                              <Markdown text={t.content} inline />
+                              <MessageAttachments turn={t} api={api} open={openAttachment} />
+                            </div>
+                          )}
+                          {(t.reply || t.decision) && (
+                              <div className="text">
+                                {t.reply && <Markdown text={t.reply} />}
+                                {t.callback_subtask_id && t.subtask_report_path && (
+                                  <ReportChip id={t.callback_subtask_id} filename={t.subtask_report_path}
+                                    chars={t.subtask_report_chars} fallbackTitle="后台任务完整报告" json={json} />
+                                )}
+                                {!t.subtask_report_path && t.report_path && (
+                                  <ReportChip id={t.id} endpoint={`messages/${t.id}/report`}
+                                    filename={t.report_path} chars={t.report_chars}
+                                    fallbackTitle="完整回复报告" json={json} />
+                                )}
+                                {t.decision && (
+                                  <DecisionCard
+                                    turnId={t.id}
+                                    decision={t.decision}
+                                    readOnly
+                                  />
+                                )}
+                              </div>
+                            )}
+                        </>
+                      )}
+                      <div className="row">
+                            {controls(t, Boolean(t.reply.trim()))}
+                            {t.content && (
+                              <details>
+                                <summary>对我的原话操作</summary>
+                                <Quick
+                                  turn={t}
+                                  role="user"
+                                  visit={visit}
+                                  request={request}
+                                />
+                              </details>
+                            )}
+                        {!t.filed ? (
+                          <button
+                            className="locate"
+                            onClick={() => go("主会话", t.id)}
+                          >
+                            定位原文 <ArrowUpRight />
+                          </button>
+                        ) : null}
+                      </div>
+                    </article>
+                  ))}
+                  {matching.length > limit && (
+                    <button className="pill" onClick={() => setLimit(limit + 100)}>
+                      加载更早记录
+                    </button>
+                  )}
+                </>
+              )}
+            </section>
+          )}
+        </main>
+        {hasChatThread && (
+          <div className="chat-return" inert={!showReturnButton}>
+            <button
+              type="button"
+              aria-label="回到底部"
+              aria-controls="chat-feed"
+              onClick={() => chatScroll.current?.scrollToBottom(
+                matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+              )}
+            >
+              <ArrowDown aria-hidden="true" />
+            </button>
+          </div>
+        )}
+        {chat && !locked && (
+          <footer>
+            {stats?.context_state?.handoff &&
+              !stats.context_state.handoff.consumed &&
+              dismissedHandoffId !== stats.context_state.handoff.id && (
+                <HandoffBanner
+                  handoff={stats.context_state.handoff}
+                  compaction={stats.context_state.compaction}
+                  keepRecent={stats.context_state.keep_recent_turns}
+                  onInspectSummary={() => setCompactOpen(true)}
+                  onDismiss={() =>
+                    setDismissedHandoffId(stats.context_state?.handoff?.id)
+                  }
+                />
+              )}
+            {exhausted && (
+              <div className="warning">
+                云端预算已用完
+                {canFallback ? "，将使用本机模型" : "，草稿已保留"}
+                <button
+                  onClick={() => {
+                    choose(local);
+                    if (explicitCloud)
+                      setDraft(
+                        draft
+                          .trimStart()
+                          .replace(
+                            /^\/(?:dispatch|派发)\s+(?:deepseek|auto)\b/i,
+                            "/dispatch agy",
+                          ),
+                      );
+                  }}
+                >
+                  切到本机模型
+                </button>
+              </div>
+            )}
+            {pendingDecision && (
+              <PendingDecision
+                summary={pendingDecision.decision?.questions[0]?.prompt || pendingDecision.decision?.title || "请确认"}
+                disabled={dismissingDecisionId !== undefined || pendingDecisionIds.current.has(pendingDecision.id)}
+                onLocate={() => {
+                  const index = active.indexOf(pendingDecision);
+                  setLimit(Math.max(limit, active.length - index));
+                  setDecisionTarget(pendingDecision.id);
+                }}
+                onCancel={() => void closeDecision(pendingDecision.id, "cancel")}
+              />
+            )}
+            <ChatComposer
+              quote={quote} quotePreview={quote && <QuoteBlock value={quote} />}
+              files={files} draft={draft}
+              disabled={changing || !model || Boolean(exhausted && !canFallback)}
+              input={input} pendingChat={pendingChat} failedChat={failedChat}
+              queuePaused={queuePaused}
+              onQuote={setQuote} onFiles={setFiles} onDraft={setDraft}
+              chooseAttachments={chooseAttachments}
+              removePending={(id) => {
+                const removed = chatQueue.remove(id);
+                if (removed?.decisionReply) {
+                  pendingDecisionIds.current.delete(removed.decisionReply.message_id);
+                  const nextDecisionId = pendingDecisionIds.current.values().next().value;
+                  setSubmittingDecisionId(nextDecisionId);
+                }
+              }}
+              resumePending={() => chatQueue.resume()}
+              removeFailed={(index) => setFailedChat((current) => current.filter((_, i) => i !== index))}
+              send={send}
+            />
+          </footer>
+        )}
+      </div>
+      <ModalDialog
+        ref={detailViewModal}
+        className="app-drawer"
+        open={Boolean(detailViewCard)}
+        sheet
+        aria-label={detailViewCard?.title || "插件看板详情"}
+        onDismiss={() => {
+          setDetailViewCard(null);
+          setDetailViewError("");
+        }}
+      >
+        <header data-sheet-header>
+          <SheetHandle />
+          <h2>{detailViewCard?.title || "插件看板详情"}</h2>
+          <div className="spacer" />
+          <DialogClose />
+        </header>
+        <section className="app-drawer-body">
+          {detailViewError ? (
+            <p className="pvc-error" role="alert">{detailViewError}</p>
+          ) : detailViewLoading && detailViewCard && !detailViewCard.rendered ? (
+            <p className="pvc-empty">正在加载看板…</p>
+          ) : detailViewCard ? (
+            <PluginViewCard
+              card={detailViewCard}
+              renderView={renderPluginView}
+              surface="briefing_drawer"
+              onAsk={(prompt) => {
+                dismissDialog(detailViewModal.current);
+                dismissDialog(drawer.current);
+                setDraft(prompt);
+                input.current?.focus();
+              }}
+            />
+          ) : null}
+        </section>
+      </ModalDialog>
+      {toast && (
+        <div role="status">
+          {toast.message}
+          {toast.undo && (
+            <button disabled={blocked} onClick={toast.undo}>
+              撤销
+            </button>
+          )}
+        </div>
+      )}
+      <ModalDialog
+        ref={drawer}
+        className="app-drawer"
+        open={Boolean(panel)}
+        sheet
+        aria-label={panel}
+        onDismiss={() => {
+          setPanel(undefined);
+          setQuickEntryError("");
+        }}
+      >
+        <header data-sheet-header>
+          <SheetHandle />
+          <h2>{panel}</h2>
+          <div className="spacer" />
+          <DialogClose />
+        </header>
+        <section className="app-drawer-body" key={panel} ref={drawerBody}>
+          {warning}
+          {panel === "子任务" && (
+            <>
+              <form
+                className="card"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const prompt = newTaskPrompt.trim();
+                  if (!prompt) return;
+                  const payload: Record<string, any> = {
+                    prompt,
+                    target_provider: newTaskProvider,
+                  };
+                  if (newTaskTitle.trim()) payload.title = newTaskTitle.trim();
+                  if (newTaskModel) payload.target_model = newTaskModel;
+                  if (taskLevels?.length) {
+                    payload.target_effort = taskLevels.includes(taskEffort) ? taskEffort : "";
+                  }
+                  const ok = await mutate("subtasks", payload, "POST");
+                  if (ok) {
+                    setNewTaskTitle("");
+                    setNewTaskPrompt("");
+                    setToast({ message: "已加入后台处理队列" });
+                  }
+                }}
+              >
+                <strong>新建后台任务</strong>
+                <div className="drawer-select-stack">
+                  <CustomSelect
+                    ariaLabel="执行器"
+                    value={newTaskProvider}
+                    options={[
+                      {
+                        value: "auto",
+                        label: "智能自动",
+                        badge: "优先本机 CLI",
+                        badgeTone: "default",
+                        description: "依据路由记忆与可用执行器自动选择",
+                      },
+                      ...Object.keys(allSubtaskRoutes).map((key) => {
+                        const meta = PROVIDER_META[key as ProviderKey];
+                        return {
+                          value: key,
+                          label: runnerLabels[key] || key,
+                          dotColor: meta?.color,
+                          description: allSubtaskRoutes[key]?.[0]
+                            ? `默认模型：${allSubtaskRoutes[key][0]}`
+                            : undefined,
+                        };
+                      }),
+                    ]}
+                    onChange={(val) => {
+                      setNewTaskProvider(val);
+                      setNewTaskModel("");
+                      setTaskEffort("");
+                    }}
+                  />
+                  {activeSubtaskModels.length > 0 && (
+                    <CustomSelect
+                      ariaLabel="子任务模型"
+                      value={newTaskModel}
+                      options={[
+                        {
+                          value: "",
+                          label: "默认模型",
+                          badge: activeSubtaskModels[0],
+                          badgeTone: "default",
+                          description: "跟随该执行器的首选模型",
+                        },
+                        ...activeSubtaskModels.map((m) => {
+                          const fmt = formatModelDisplay(newTaskProvider, m);
+                          return {
+                            value: m,
+                            label: fmt.title,
+                            badge: fmt.tier,
+                            badgeTone: fmt.tierTone,
+                            description: fmt.description,
+                            meta: fmt.raw !== "default" ? fmt.raw : undefined,
+                          };
+                        }),
+                      ]}
+                      onChange={(val) => {
+                        if (val !== newTaskModel) setTaskEffort("");
+                        setNewTaskModel(val);
+                      }}
+                    />
+                  )}
+                  <EffortSelector
+                    options={taskLevels}
+                    value={taskEffort}
+                    onChange={setTaskEffort}
+                  />
+                </div>
+                <input
+                  type="text"
+                  placeholder="任务标题（可选）"
+                  maxLength={100}
+                  value={newTaskTitle}
+                  onChange={(e) => setNewTaskTitle(e.target.value)}
+                />
+                <textarea
+                  rows={3}
+                  className="drawer-textarea"
+                  placeholder="写下想交给后台深入调研或处理的事项…"
+                  value={newTaskPrompt}
+                  onChange={(e) => setNewTaskPrompt(e.target.value)}
+                  required
+                />
+                <button
+                  className="primary"
+                  type="submit"
+                  disabled={
+                    changing ||
+                    !newTaskPrompt.trim() ||
+                    !Object.keys(allSubtaskRoutes).length
+                  }
+                >
+                  <Send />
+                  开始处理
+                </button>
+              </form>
+              <div className="card">
+                <small>或在对话框快捷填入：</small>
+                <div
+                  className="filters"
+                  style={{ marginTop: 8, marginBottom: 0 }}
+                >
+                  {Object.entries(allSubtaskRoutes).map(
+                    ([route, routeModels]) => (
+                      <button
+                        key={route}
+                        className="pill"
+                        disabled={busy || files.length > 0}
+                        onClick={() => {
+                          dismissDialog(drawer.current);
+                          go("主会话");
+                          setDraft(
+                            "/dispatch " +
+                              route +
+                              " " +
+                              draft.replace(
+                                /^\/(?:dispatch|派发)\s+(?:agy|codex|ollama|deepseek|auto)\s+/i,
+                                "",
+                              ),
+                          );
+                          requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+                        }}
+                      >
+                        <Terminal />
+                        {runnerLabels[route] || route} ({routeModels[0]})
+                      </button>
+                    ),
+                  )}
+                </div>
+              </div>
+              {queue.warning && <p role="alert">{queue.warning}</p>}
+              <div className="filters">
+                {(
+                  [
+                    ["all", `全部 (${tasks.length})`],
+                    ["active", `进行中 (${tasks.filter(pending).length})`],
+                    [
+                      "done",
+                      `已完成 (${tasks.filter((t) => t.status === "done").length})`,
+                    ],
+                    [
+                      "error",
+                      `失败/取消 (${tasks.filter((t) => t.status === "failed" || t.status === "cancelled").length})`,
+                    ],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    className="pill"
+                    aria-pressed={taskFilter === k}
+                    onClick={() => setTaskFilter(k)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {filteredTasks.length ? (
+                filteredTasks.map((t) => taskCard(t, true))
+              ) : (
+                <p>这里还没有后台任务</p>
+              )}
+            </>
+          )}
+          {panel === "模型与额度" && stats && (
+            <>
+              <div className="row model-nav">
+                <h3>主会话模型</h3>
+                <button
+                  className="pill"
+                  onClick={() =>
+                    document.getElementById("limits")?.scrollIntoView()
+                  }
+                >
+                  账号与额度
+                </button>
+                <button
+                  className="pill"
+                  onClick={() =>
+                    document.getElementById("routing")?.scrollIntoView()
+                  }
+                >
+                  路由规则
+                </button>
+              </div>
+              <div className="card">{models()}</div>
+              <RuntimeUsage api={api} refreshKey={usageRefreshKey} />
+              {PROVIDER_META[provider as ProviderKey]?.multiModel &&
+                stats.models[provider] && (
+                  <div className="card drawer-field-card">
+                    <div className="drawer-field-head">
+                      <span
+                        className="ui-dot"
+                        style={{
+                          background:
+                            PROVIDER_META[provider as ProviderKey]?.color,
+                        }}
+                      />
+                      <b>{providers[provider]} 主模型</b>
+                    </div>
+                    <CustomSelect
+                      ariaLabel="主模型"
+                      disabled={blocked}
+                      value={stats.models[provider] || ""}
+                      options={(selectableModels[provider] || []).map((m) => {
+                        const fmt = formatModelDisplay(provider, m);
+                        return {
+                          value: m,
+                          label: fmt.title,
+                          badge: fmt.tier,
+                          badgeTone: fmt.tierTone,
+                          description: fmt.description,
+                          meta: fmt.raw !== "default" ? fmt.raw : undefined,
+                        };
+                      })}
+                      onChange={(val) => choose(provider as ProviderKey, val)}
+                    />
+                  </div>
+                )}
+              <div className="card drawer-field-card">
+                <MainEffortControl {...mainEffort} />
+              </div>
+              <div className="row section-head-row" id="limits">
+                <h3>账号与额度</h3>
+                <button
+                  type="button"
+                  className="pill refresh-pill"
+                  disabled={quotasLoading || accounts.checking}
+                  onClick={() => void accounts.check()}
+                >
+                  <RefreshCw className={quotasLoading ? "spin" : ""} />
+                  刷新
+                </button>
+              </div>
+              {accounts.error && <p role="alert">{accounts.error}</p>}
+              {!window.isSecureContext && (
+                <p>
+                  当前连接未加密。请在服务器本机或 HTTPS 页面输入密钥和授权码。
+                </p>
+              )}
+              <Gauges
+                accounts={accounts}
+                ollama={stats.models.ollama}
+                data={quotas}
+                usage={stats.usage}
+              />
+              <h3 id="routing">路由规则 (instructions.md)</h3>
+              <div className="card">
+                <b>instructions.md</b>
+                <p>
+                  可在对话里指定偏好，例如「简单任务走 DeepSeek，复杂分析走
+                  AGY，写代码走 Codex」。自动派发会优先读取这里的规则。
+                </p>
+                <textarea
+                  className="drawer-textarea"
+                  aria-label="路由规则"
+                  value={instructions}
+                  onChange={(e) => setInstructions(e.target.value)}
+                  rows={7}
+                />
+                <button
+                  className="pill"
+                  disabled={blocked}
+                  onClick={() =>
+                    mutate("instructions", { content: instructions }, "PUT")
+                  }
+                >
+                  保存路由规则
+                </button>
+              </div>
+              <h3>后台执行器</h3>
+              <div className="card drawer-field-card">
+                <b>默认子任务路由</b>
+                <p>路由规则未命中时使用，手动指定执行器可覆盖默认设置。</p>
+                <CustomSelect
+                  ariaLabel="默认子任务路由"
+                  disabled={blocked}
+                  value={stats.settings?.default_subtask_provider || "auto"}
+                  options={[
+                    {
+                      value: "auto",
+                      label: "自动 · 按可用执行器选择",
+                      badge: "默认",
+                      badgeTone: "default",
+                    },
+                    ...Object.keys(allSubtaskRoutes).map((k) => {
+                      const meta = PROVIDER_META[k as ProviderKey];
+                      return {
+                        value: k,
+                        label: runnerLabels[k] || k,
+                        dotColor: meta?.color,
+                        description: allSubtaskRoutes[k]?.[0]
+                          ? `默认：${allSubtaskRoutes[k][0]}`
+                          : undefined,
+                      };
+                    }),
+                  ]}
+                  onChange={(val) =>
+                    mutate("settings", { default_subtask_provider: val }, "PUT")
+                  }
+                />
+                <div className="engine-list">
+                  {(["agy", "codex", "deepseek", "ollama"] as const).map(
+                    (k) => {
+                      const avail = Boolean(allSubtaskRoutes[k]?.length);
+                      return (
+                        <div key={k} className="row engine-row">
+                          <span className={"dot " + (avail ? "ok" : "off")} />
+                          <span>{runnerLabels[k]}</span>
+                          <small style={{ marginLeft: "auto" }}>
+                            {avail
+                              ? `已就绪 · ${allSubtaskRoutes[k][0]}`
+                              : "未配置"}
+                          </small>
+                        </div>
+                      );
+                    },
+                  )}
+                </div>
+              </div>
+              <h3>联网搜索</h3>
+              {stats.settings && <WebSearchSettings
+                settings={stats.settings}
+                busy={changing}
+                save={(patch) => mutate("settings", patch, "PUT")}
+              />}
+              <h3>上下文与隐私</h3>
+              <div className="card">
+                <p>
+                  AGY、Codex 和 DeepSeek
+                  会接收最近多轮对话、核心记忆摘要及最近子任务状态，并通过工具调用执行你的指令。
+                </p>
+                <label className="row">
+                  <input
+                    type="checkbox"
+                    checked={
+                      stats.settings?.include_profile_in_cloud === "true"
+                    }
+                    onChange={(e) =>
+                      mutate(
+                        "settings",
+                        { include_profile_in_cloud: e.target.checked },
+                        "PUT",
+                      )
+                    }
+                  />
+                  云端对话附带个人画像 (profile.md)
+                </label>
+              </div>
+              {remaining != null && (
+                <div className="card">
+                  <b>DeepSeek 本地预算策略</b>
+                  <label className="row">
+                    <input
+                      type="checkbox"
+                      checked={fallback}
+                      onChange={(e) => {
+                        setFallback(e.target.checked);
+                        localStorage.fallback = String(e.target.checked);
+                      }}
+                    />
+                    用完时自动切回本机模型
+                  </label>
+                </div>
+              )}
+            </>
+          )}
+          {panel === "定时任务" && (
+            <>
+              <p>按服务器本地时间每日运行，错过时当天补跑。</p>
+              {schedulesLoaded && !firstMorningJob && (
+                <div className="card" ref={morningSchedule}>
+                  <b>每日早报</b>
+                  <ScheduleTimeEditor creating label="早报时间"
+                    initialTime="09:00"
+                    action="启用每日早报" disabled={blocked}
+                    save={(at) => mutate("schedules", { kind: "morning", at }, "POST")} />
+                </div>
+              )}
+              <form
+                className="card"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const data = new FormData(e.currentTarget);
+                  const payload: Record<string, unknown> = {
+                    kind: newJobKind,
+                    at: data.get("at"),
+                  };
+                  if (newJobKind === "weekly_briefing") {
+                    payload.weekday = newJobWeekday;
+                  }
+                  mutate("schedules", payload, "POST");
+                }}
+              >
+                <CustomSelect
+                  ariaLabel="任务类型"
+                  value={newJobKind}
+                  options={Object.entries(kinds).map(([k, v]) => ({
+                    value: k,
+                    label: v,
+                  }))}
+                  onChange={(val) => setNewJobKind(val as JobKind)}
+                />
+                {newJobKind === "weekly_briefing" && (
+                  <CustomSelect
+                    ariaLabel="周报星期"
+                    value={String(newJobWeekday)}
+                    options={WEEKDAY_OPTIONS}
+                    onChange={(val) => setNewJobWeekday(Number(val))}
+                  />
+                )}
+                <input
+                  type="time"
+                  name="at"
+                  aria-label="执行时间"
+                  required
+                  defaultValue="08:00"
+                />
+                <button className="primary" disabled={blocked}>
+                  创建任务
+                </button>
+              </form>
+              {jobs.map((j) => (
+                <div className="card" key={j.id} ref={j.id === firstMorningJob?.id ? morningSchedule : undefined}>
+                  <b>
+                    {kinds[j.kind] || j.kind}
+                    {j.kind === "weekly_briefing" &&
+                      ` · ${WEEKDAY_OPTIONS[j.weekday ?? 0]?.label || "每周一"}`}
+                  </b>
+                  {j.kind === "weekly_briefing" && (
+                    <CustomSelect
+                      ariaLabel="修改周报星期"
+                      value={String(j.weekday ?? 0)}
+                      options={WEEKDAY_OPTIONS}
+                      onChange={(val) =>
+                        void mutate("schedules/" + j.id, { weekday: Number(val) })
+                      }
+                    />
+                  )}
+                  <ScheduleTimeEditor initialTime={j.at} label={(kinds[j.kind] || j.kind) + "执行时间"}
+                    action="保存时间" disabled={blocked || runningJobId === j.id || (j.kind === "dreaming" && isDreaming)}
+                    save={(at) => mutate("schedules/" + j.id, { at })} />
+                  <p>{j.enabled ? "已开启" : "已暂停"}</p>
+                  {jobButtons(j)}
+                  {j.last_run ? (
+                    <details>
+                      <summary>最近结果 · {stamp(j.last_run)}</summary>
+                      <div className="text">
+                        <Markdown text={j.result} />
+                      </div>
+                    </details>
+                  ) : (
+                    <p>尚未运行</p>
+                  )}
+                </div>
+              ))}
+            </>
+          )}
+          {panel === "Dreaming 记忆" && (
+            <>
+              {quickEntries.length > 0 && (
+                <>
+                  <div className="plugin-quick-entry-bar" role="group" aria-label="插件看板快捷入口">
+                    {quickEntries.map((entry) => (
+                      <button
+                        key={entry.key}
+                        type="button"
+                        className="plugin-quick-entry-btn"
+                        disabled={Boolean(quickEntryBusy)}
+                        onClick={() => void openQuickEntry(entry)}
+                        title={`${entry.pluginName} · ${entry.label}`}
+                      >
+                        {quickEntryBusy === entry.key ? (
+                          <Loader2 className="spin" aria-hidden="true" />
+                        ) : (
+                          <LayoutDashboard aria-hidden="true" />
+                        )}
+                        <span>{entry.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                  {quickEntryError && <p className="pvc-error" role="alert">{quickEntryError}</p>}
+                </>
+              )}
+              <Library
+                spaces={spaces}
+                request={request}
+                dest={dest}
+                visit={visit}
+                locate={(id) => {
+                  openMarkdownArtifact("");
+                  dismissDialog(drawer.current);
+                  go("主会话", id);
+                }}
+              >
+                {(space, clearSpace) => {
+                  const spaceTodos = todos.filter((item) => {
+                    const slug = item.space_slug || item.domain;
+                    return !space || !slug || slug === space;
+                  });
+                  return <>
+                    {!!cards.length && (
+                      <div ref={briefingDetails} tabIndex={-1}>
+                        <BriefingDetails cards={cards} resolveProposal={resolveProposal}
+                          resolving={resolvingProposal} visit={visit} onNotify={(message) => setToast({ message })} />
+                      </div>
+                    )}
+                    <div className={"dream" + (isDreaming ? " is-dreaming" : "")}>
+                      <img className={isDreaming ? "thinking" : ""} src="./dream.png" alt="" />
+                      <div className="dream-body">
+                        <b>
+                          {isDreaming
+                            ? "正在做梦 💭 · 整理记忆中…"
+                            : dreamJob
+                              ? dreamJob.enabled
+                                ? "每日 " + dreamJob.at + " Dreaming 整理"
+                                : "Dreaming 夜间整理已暂停"
+                              : "尚未开启 Dreaming 夜间整理"}
+                        </b>
+                        {lastDreamRun && (
+                          <p>最近整理 · {stamp(lastDreamRun)}</p>
+                        )}
+                        {dreamJob ? (
+                          jobButtons(dreamJob)
+                        ) : (
+                          <button
+                            disabled={blocked}
+                            className="pill"
+                            onClick={() =>
+                              mutate(
+                                "schedules",
+                                { kind: "dreaming", at: "03:00" },
+                                "POST",
+                              )
+                            }
+                          >
+                            开启每日 03:00 整理
+                          </button>
+                        )}
+                        {!isDreaming && dreamNotice && (
+                          <div className={"dream-feedback " + dreamNotice.kind}>
+                            {dreamNotice.kind === "done" ? (
+                              <CheckCircle2 />
+                            ) : (
+                              <AlertCircle />
+                            )}
+                            <span>
+                              {dreamNotice.kind === "done"
+                                ? "刚刚完成 · " + dreamNotice.text
+                                : dreamNotice.text}
+                            </span>
+                            {dreamNotice.kind === "done" && dreams.length > 0 && (
+                              <button
+                                type="button"
+                                className="dream-jump"
+                                onClick={() => {
+                                  clearSpace();
+                                  visit({ tab: "记忆", dreamDay: dreams[0].day });
+                                }}
+                              >
+                                查看结果
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <h3>每日 / 每周简报回看</h3>
+                    <BriefingHistoryPanel
+                      todayIso={briefingDate}
+                      fetchJson={json}
+                      postJson={async (p, body) =>
+                        (
+                          await api(p, {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify(body),
+                          })
+                        ).json()
+                      }
+                      onAskPrompt={(prompt) => {
+                        dismissDialog(drawer.current);
+                        setDraft(prompt);
+                        input.current?.focus();
+                      }}
+                      onOpenDetail={(sec) => {
+                        dismissDialog(drawer.current);
+                        void openBriefingPluginDetail(sec);
+                      }}
+                    />
+
+                    <DreamReportView
+                      entries={dreams}
+                      day={dest.dreamDay}
+                      space={space}
+                      spaceName={spaces.find((item) => item.slug === space)?.name}
+                      clearSpace={clearSpace}
+                      expanded={dreamDetailsOpen}
+                      toggleExpanded={() => setDreamDetailsOpen((open) => !open)}
+                      select={(dreamDay) => {
+                        setDreamDetailsOpen(false);
+                        setDest({ tab: "记忆", dreamDay });
+                      }}
+                      locate={(id) => { dismissDialog(drawer.current); go("主会话", id); }}
+                      enter={(space) => { dismissDialog(drawer.current); go(space); }}
+                      toggle={(id, done) => mutate("tasks/" + id, { done })}
+                      todoStates={new Map(todos.map((item) => [item.id, item.status === "done"]))}
+                      resolveProposal={resolveProposal}
+                      resolving={resolvingProposal}
+                    />
+
+                    <h3>
+                      <UserRound
+                        style={{ width: 15, height: 15, verticalAlign: -2 }}
+                      />{" "}
+                      个人画像 (profile.md)
+                    </h3>
+                    <div className="card">
+                      {profile.editor}
+                    </div>
+
+                    <h3>
+                      <SlidersHorizontal
+                        style={{ width: 15, height: 15, verticalAlign: -2 }}
+                      />{" "}
+                      交互行为规则 (behavior.md)
+                    </h3>
+                    <div className="card">
+                      <p className="drawer-card-hint">
+                        常驻系统提示词，控制回复风格与提醒边界。
+                      </p>
+                      {behavior.editor}
+                    </div>
+
+                    <h3>
+                      <Sparkles
+                        style={{ width: 15, height: 15, verticalAlign: -2 }}
+                      />{" "}
+                      Skills
+                      {skillsList.length > 0 && ` · ${skillsList.length} 项`}
+                    </h3>
+                    <SkillsManager
+                      skills={skillsList}
+                      loading={skillsLoading}
+                      onLoadDetail={loadSkillDetail}
+                      onSave={saveSkill}
+                      onDelete={deleteSkill}
+                      onTogglePluginSkill={togglePluginSkill}
+                      onClonePluginSkill={clonePluginSkill}
+                    />
+
+                    <h3>
+                      日常待办 ·{" "}
+                      {spaceTodos.filter((t) => t.status === "todo").length} 项未完成
+                    </h3>
+                    <div className="card">
+                      {spaceTodos.length ? (
+                        spaceTodos.map((item) => (
+                          <div key={item.id} className="todo-row">
+                            <button
+                              className={
+                                "todo-pill " +
+                                (item.status === "done" ? "done" : "")
+                              }
+                              disabled={changing}
+                              onClick={() =>
+                                mutate("tasks/" + item.id, {
+                                  done: item.status !== "done",
+                                })
+                              }
+                            >
+                              {item.status === "done" ? (
+                                <CheckSquare />
+                              ) : (
+                                <SquareIcon />
+                              )}
+                            </button>
+                            <span
+                              className={
+                                "todo-row-text " +
+                                (item.status === "done" ? "todo-done-text" : "")
+                              }
+                              title={item.content}
+                            >
+                              <span>{todoDisplaySummary(item)}</span>
+                              {todoDisplayDetail(item) && (
+                                <small className="todo-row-detail">{todoDisplayDetail(item)}</small>
+                              )}
+                            </span>
+                            {item.due_at && (
+                              <time className="todo-reminder" dateTime={item.due_at}>
+                                {todoReminderLabel(item.due_at)}
+                              </time>
+                            )}
+                          </div>
+                        ))
+                      ) : (
+                        <p>暂无待办事项</p>
+                      )}
+                    </div>
+
+                  </>;
+                }}
+              </Library>
+            </>
+          )}
+        </section>
+      </ModalDialog>
+      {approvalModalOpen && pendingApprovals.length > 0 && (
+        <ModalDialog
+          className="approval-modal"
+          sheet
+          aria-label="待确认高危操作队列"
+          onDismiss={() => setApprovalModalOpen(false)}
+        >
+          <header className="approval-modal-head" data-sheet-header>
+            <SheetHandle />
+            <strong>
+              <ShieldAlert size={16} aria-hidden="true" />
+              待确认高危操作（{pendingApprovals.length}）
+            </strong>
+            <DialogClose />
+          </header>
+          <div className="approval-modal-body">
+            {pendingApprovals.map((item) => (
+              <ApprovalCard
+                key={item.id}
+                item={item}
+                compact
+                onResolve={async (id, payload) => {
+                  await resolveApproval(id, payload);
+                  if (pendingApprovals.length <= 1) {
+                    setApprovalModalOpen(false);
+                  }
+                }}
+              />
+            ))}
+          </div>
+        </ModalDialog>
+      )}
+      {preview && (
+        <ModalDialog
+          className="preview"
+          aria-label="附件预览"
+          onDismiss={() => setPreview(undefined)}
+        >
+          <div className="preview-head"><DialogClose label="关闭预览" /></div>
+          <img src={preview.url} alt={preview.name} />
+          <a href={preview.url} download={preview.name}>
+            下载原图
+          </a>
+        </ModalDialog>
+      )}
+      {!locked && artifactPath && (
+        <MarkdownArtifactPreview key={artifactPath} path={artifactPath}
+          read={readMarkdownArtifact} close={() => openMarkdownArtifact("")} />
+      )}
+      </OpenMarkdownArtifact.Provider>
+    </div>
+  );
+}
+const pwaInstall = createPwaInstall(window);
+function updateStandaloneMode() {
+  document.documentElement.classList.toggle("is-standalone", pwaInstall.isStandalone());
+}
+updateStandaloneMode();
+pwaInstall.subscribe(updateStandaloneMode);
+
+const disposeAppViewport = installAppViewport(window);
+import.meta.hot?.dispose(pwaInstall.dispose);
+import.meta.hot?.dispose(disposeAppViewport);
+createRoot(document.getElementById("root")!).render(<App />);
+
+if (import.meta.env.PROD && "serviceWorker" in navigator) {
+  void navigator.serviceWorker.register("/sw.js").catch((error: unknown) => {
+    console.warn("Service worker registration failed", error);
+  });
+}

@@ -1,0 +1,366 @@
+"""Provider diagnostics and short-lived sign-in sessions. Never expose CLI output."""
+
+import asyncio
+import json
+import os
+import re
+import secrets
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Lock
+from typing import Literal
+
+import httpx
+from fastapi import APIRouter, HTTPException, Response
+from pydantic import BaseModel, ConfigDict, SecretStr
+
+from backend.core import config
+from backend.runtime import quotas, runners
+
+api = APIRouter(prefix="/api/providers")
+Provider = Literal["agy", "codex"]
+KEY = "DEEPSEEK_API_KEY"
+_credentials = Lock()
+_LOGIN_TIMEOUT = 180
+_PROBE_ERRORS = (
+    OSError,
+    httpx.HTTPError,
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+)
+
+
+class Credentials(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    api_key: SecretStr
+
+
+class Login(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["browser", "api_key", "code"] = "browser"
+    api_key: SecretStr | None = None
+    code: SecretStr | None = None
+    session_id: str | None = None
+
+
+def checked(value: SecretStr | None):
+    key = value.get_secret_value().strip() if value else ""
+    if not re.fullmatch(r"sk-[a-zA-Z0-9_-]{12,300}", key):
+        raise HTTPException(422, "请检查 API Key 格式")
+    return key
+
+
+def persist(value: str):
+    """Serialize only the commit. A failed verification cannot overwrite a working key."""
+    with _credentials:
+        root = config.ROOT.resolve()
+        if root.is_relative_to(config.PROJECT_ROOT):
+            raise HTTPException(409, "请将 AGENT_HOME 设在项目目录之外")
+        path = root / "secrets.json"
+        try:
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            data = config.read_secrets()
+            if value:
+                data[KEY] = value
+            else:
+                data.pop(KEY, None)
+            if data:
+                with tempfile.NamedTemporaryFile(
+                    dir=root,
+                    mode="w",
+                    encoding="utf8",
+                    prefix=".secrets.",
+                    delete=False,
+                ) as f:
+                    temp = Path(f.name)
+                    try:
+                        os.chmod(temp, 0o600)
+                        json.dump(data, f)
+                        f.flush()
+                        os.fsync(f.fileno())
+                        temp.replace(path)
+                    finally:
+                        temp.unlink(missing_ok=True)
+            else:
+                path.unlink(missing_ok=True)
+        except (ValueError, OSError):
+            raise HTTPException(500, "无法更新本机凭证文件，请检查权限与格式") from None
+        config.activate_deepseek(value)
+        quotas.invalidate()
+        return key_status()
+
+
+def key_status():
+    key = config.DEEPSEEK_API_KEY
+    return {
+        "status": "ready" if key else "unconfigured",
+        "masked_key": "sk-••••" + key[-4:] if len(key) > 8 else "••••" if key else "",
+        "saved": bool(config.read_secrets().get(KEY)),
+    }
+
+
+def check_deepseek():
+    with _credentials:
+        status = key_status()
+        key = config.DEEPSEEK_API_KEY
+    if key:
+        try:
+            status["balance"] = quotas.deepseek(key)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (401, 403):
+                status.update(status="unconfigured", notice="密钥未通过验证，请更换")
+            else:
+                status["notice"] = "暂时无法验证余额，请稍后重试"
+        except _PROBE_ERRORS:
+            status["notice"] = "暂时无法验证余额，请稍后重试"
+    return status
+
+
+@api.post("/deepseek/key")
+def bind(body: Credentials, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    key = checked(body.api_key)
+    try:
+        balance = quotas.deepseek(key)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403):
+            raise HTTPException(400, "DeepSeek 拒绝了该密钥，原配置未变") from None
+        raise HTTPException(502, "暂时无法验证密钥，原配置未变") from None
+    except _PROBE_ERRORS:
+        raise HTTPException(502, "无法验证余额，请检查网络和服务地址") from None
+    return {**persist(key), "balance": balance}
+
+
+@api.delete("/deepseek/key")
+def unbind(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return persist("")
+
+
+def binary(provider):
+    return config.AGY_BIN if provider == "agy" else config.CODEX_BIN
+
+
+def cli_env():
+    env = runners._cli_env()
+    for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY"):
+        env.pop(key, None)
+    return env
+
+
+def probe(provider):
+    exe = binary(provider)
+    status = {"command": f"{provider} login", "status": "not_installed"}
+    if not exe:
+        return status
+    if provider == "codex":
+        from backend.runtime.adapters import get_adapter
+
+        adapter = get_adapter("codex")
+        if adapter is not None:
+            try:
+                health = asyncio.run(adapter.probe_health())
+                if health.available:
+                    status["status"] = "ready"
+                    return status
+            except (OSError, ValueError, RuntimeError):
+                pass
+    try:
+        env = cli_env()
+        if provider == "codex":
+            env["CODEX_HOME"] = str(config.resolve_codex_home())
+        check = subprocess.run(
+            [exe, "login", "--status" if provider == "agy" else "status"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=5,
+            check=False,
+        )
+        status["status"] = "ready" if check.returncode == 0 else "logged_out"
+    except FileNotFoundError:
+        pass
+    except (OSError, subprocess.SubprocessError):
+        status.update(status="logged_out", notice="未能完成检测，请稍后重试")
+    return status
+
+
+@dataclass
+class Session:
+    proc: asyncio.subprocess.Process
+    session_id: str
+    waiter: asyncio.Task | None = None
+
+
+_sessions: dict[str, Session] = {}
+_locks = {name: asyncio.Lock() for name in ("agy", "codex")}
+
+
+async def stop(proc):
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    await proc.wait()
+
+
+async def watch(provider, session):
+    try:
+        async with asyncio.timeout(_LOGIN_TIMEOUT):
+            # communicate() would close the stdin used by the code exchange.
+            if session.proc.stdout:
+                while await session.proc.stdout.read(4096):
+                    pass
+            await session.proc.wait()
+    except (TimeoutError, OSError):
+        pass
+    finally:
+        await stop(session.proc)
+        if _sessions.get(provider) is session:
+            del _sessions[provider]
+        await asyncio.to_thread(quotas.invalidate)
+
+
+async def shutdown():
+    sessions = list(_sessions.values())
+    for session in sessions:
+        await stop(session.proc)
+    await asyncio.gather(
+        *(s.waiter for s in sessions if s.waiter), return_exceptions=True
+    )
+    _sessions.clear()
+
+
+@api.get("/auth")
+async def auth(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    agy, codex, deepseek = await asyncio.gather(
+        asyncio.to_thread(probe, "agy"),
+        asyncio.to_thread(probe, "codex"),
+        asyncio.to_thread(check_deepseek),
+    )
+    await asyncio.to_thread(quotas.invalidate)
+    return {
+        "agy": dict(agy, pending="agy" in _sessions),
+        "codex": dict(codex, pending="codex" in _sessions),
+        "deepseek": deepseek,
+    }
+
+
+def codex_key(key):
+    try:
+        result = subprocess.run(
+            [config.CODEX_BIN, "login", "--with-api-key"],
+            input=key + "\n",
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=cli_env(),
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise HTTPException(502, "Codex 登录未完成，请检查 CLI") from None
+    if result.returncode:
+        raise HTTPException(400, "Codex 未接受此密钥，请检查后重试")
+
+
+async def read_url(proc):
+    # AGY writes a URL followed by a prompt that may have no trailing newline.
+    async with asyncio.timeout(10):
+        for _ in range(40):
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            match = re.search(rb"https://[^\s\x00-\x1f<>\"]+", line)
+            if match:
+                return match[0].decode("ascii")
+    raise ValueError("missing sign-in URL")
+
+
+async def submit_code(session, body):
+    if not session or not secrets.compare_digest(
+        session.session_id.encode(), (body.session_id or "").encode()
+    ):
+        raise HTTPException(409, "授权会话已失效，请重新获取链接")
+    code = body.code.get_secret_value().strip()
+    if not re.fullmatch(r"[!-~]{1,2048}", code):
+        raise HTTPException(422, "授权码格式无效")
+    try:
+        session.proc.stdin.write((code + "\n").encode())
+        await session.proc.stdin.drain()
+        session.proc.stdin.close()
+        await asyncio.wait_for(asyncio.shield(session.waiter), timeout=15)
+    except (OSError, TimeoutError):
+        await stop(session.proc)
+        raise HTTPException(502, "授权未完成，请重新登录") from None
+    if session.proc.returncode:
+        raise HTTPException(400, "授权码无效或已过期，请重新登录")
+
+
+@api.post("/{provider}/login")
+async def login(provider: Provider, body: Login, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    exe = binary(provider)
+    if not exe:
+        raise HTTPException(409, "请先安装对应 CLI")
+    async with _locks[provider]:
+        current = _sessions.get(provider)
+        if (
+            body.mode == "code"
+            and provider != "agy"
+            or body.mode == "api_key"
+            and provider != "codex"
+        ):
+            raise HTTPException(422, "不支持此登录方式")
+        if body.mode == "code" and body.code is not None:
+            await submit_code(current, body)
+        elif current:
+            raise HTTPException(409, "已有登录正在进行，请完成登录或等待三分钟后再试")
+        elif body.mode == "api_key":
+            await asyncio.to_thread(codex_key, checked(body.api_key))
+        else:
+            manual = body.mode == "code"
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    exe,
+                    "login",
+                    *(["--no-browser"] if manual else []),
+                    stdin=subprocess.PIPE if manual else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE if manual else subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT,
+                    env=cli_env(),
+                    start_new_session=True,
+                )
+            except OSError:
+                raise HTTPException(502, "无法启动登录，请检查 CLI") from None
+            session = Session(proc, secrets.token_hex(16))
+            result = {"pending": True, "command": provider + " login"}
+            if manual:
+                try:
+                    result.update(
+                        auth_url=await read_url(proc), session_id=session.session_id
+                    )
+                except (
+                    TimeoutError,
+                    ValueError,
+                    OSError,
+                    asyncio.CancelledError,
+                ) as exc:
+                    await stop(proc)
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    raise HTTPException(
+                        502, "未获取到授权链接，请尝试终端登录"
+                    ) from None
+            _sessions[provider] = session
+            session.waiter = asyncio.create_task(watch(provider, session))
+            return result
+        await asyncio.to_thread(quotas.invalidate)
+        return await asyncio.to_thread(probe, provider)

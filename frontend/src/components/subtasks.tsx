@@ -1,0 +1,1281 @@
+import { createPortal } from "react-dom";
+import "./execution.css";
+import { DialogClose, ModalDialog, SheetHandle } from "./modal-dialog";
+import { effortLabel, type ProviderEfforts } from "./codex-effort";
+import type { SubscribeEvents } from "../hooks/use-events";
+import type { CallbackMeta, CallbackStatus, Turn } from "../lib/chat-types";
+import { readAgentToken, throwIfAgentAuthFailed } from "../lib/agent-token";
+import {
+  buildCardStatsText,
+  buildDrawerMessagePayload,
+  buildReportEndpoint,
+  safeSnapshot,
+  createOptimisticMessage,
+  formatCacheHitRate,
+  formatElapsedMs,
+  formatModelFallback,
+  formatStepDuration,
+  formatTokensCompact,
+  isStepDefaultExpanded,
+  mergeExecutionSteps,
+  mergeThreadMessages,
+  stepKindMeta,
+  type SubtaskMessage,
+  type SubtaskModelFallback,
+  type SubtaskStats,
+  type SubtaskStep,
+} from "../lib/subtask-ui";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  AlertCircle,
+  ArrowUpRight,
+  Check,
+  CheckCircle2,
+  Clock3,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  FileText,
+  Pause,
+  Play,
+  RotateCcw,
+  Send,
+  Slash,
+  Square,
+} from "lucide-react";
+import { formatModelDisplay } from "../lib/model-meta";
+import { Markdown } from "./markdown";
+import { ApprovalCard } from "./approval-card";
+import type { ApprovalDecisionScope, ApprovalItem } from "../lib/approval-types";
+
+export const statusLabels = {
+  queued: "排队中",
+  running: "处理中",
+  waiting_approval: "待确认",
+  done: "已完成",
+  failed: "未完成",
+  cancelled: "已停止",
+} as const;
+
+export const runnerLabels: Record<string, string> = {
+  auto: "智能自动",
+  agy: "AGY",
+  codex: "Codex",
+  claude: "Claude",
+  deepseek: "DeepSeek",
+  ollama: "Ollama",
+  local: "本地规则",
+};
+
+export function formatRunnerName(provider: string, model?: string | null): string {
+  const base = runnerLabels[provider] || provider;
+  const cleanModel = (model || "").trim();
+  if (!cleanModel || cleanModel === "default") {
+    return base;
+  }
+  const fmt = formatModelDisplay(provider, cleanModel);
+  if (fmt.raw === "default") {
+    return base;
+  }
+  return `${base} · ${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`;
+}
+
+export function humanizeProgress(progress?: string | null): string {
+  const raw = (progress || "").trim();
+  if (!raw) return "执行分析中…";
+  if (/执行步骤\s*[:：]\s*tool|step_update|tool_call|tool_use/i.test(raw)) {
+    return "调用工具…";
+  }
+  if (/执行步骤\s*[:：]\s*(thinking|thought|reasoning)/i.test(raw)) {
+    return "深度推理中…";
+  }
+  if (/正在启动\s*(agy|codex)\s*cli/i.test(raw)) {
+    return "准备执行环境…";
+  }
+  if (/(agy|codex)\s*会话已(就绪|启动)/i.test(raw)) {
+    return "检索上下文…";
+  }
+  if (/^(正在生成回复|codex 输出)[:：]/i.test(raw)) {
+    return "生成分析结果…";
+  }
+  return raw;
+}
+
+export type Subtask = {
+  quota_fallback_from?: string;
+  model_fallback?: SubtaskModelFallback;
+  id: number;
+  message_id: number;
+  anchor_message_id?: number | null;
+  turn?: Turn;
+  origin_turn?: Turn;
+  result_turn?: Turn;
+  title: string;
+  prompt: string;
+  target_provider: string;
+  target_model: string;
+  target_effort?: string;
+  status: keyof typeof statusLabels;
+  result: string | null;
+  report_path?: string | null;
+  report_chars?: number | null;
+  error: string | null;
+  attempt: number;
+  tokens: number;
+  estimated: number;
+  created_at: string;
+  started_at?: string | null;
+  finished_at: string | null;
+  delivery_mode?: string;
+  workdir?: string | null;
+  progress?: string | null;
+  runner_meta?: string | null;
+  result_message_id?: number | null;
+  step_count?: number;
+  files_count?: number;
+};
+
+export function pending(task: Subtask) {
+  return task.status === "queued" || task.status === "running" || task.status === "waiting_approval";
+}
+
+type Report = {
+  id: number;
+  title: string;
+  filename: string;
+  path: string;
+  content: string;
+  chars: number;
+};
+
+export function ReportChip({ id, filename, chars, json, endpoint, fallbackTitle }: {
+  id: number;
+  filename?: string | null;
+  chars?: number | null;
+  json: (path: string) => Promise<any>;
+  endpoint?: string;
+  fallbackTitle?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  if (!filename) return null;
+  const reportEndpoint = buildReportEndpoint(id, filename, endpoint);
+  const size = chars != null && chars >= 1000
+    ? `约 ${(chars / 1000).toLocaleString("zh-CN", { maximumFractionDigits: 1 })}k 字`
+    : chars != null ? `${chars.toLocaleString("zh-CN")} 字` : "";
+  return <>
+    <button type="button" className="subtask-report-chip" title={filename} onClick={() => setOpen(true)}>
+      <FileText aria-hidden="true" />
+      <span>阅读完整报告</span>
+      {size && <small>· {size}</small>}
+    </button>
+    {open && createPortal(
+      <ReportViewer endpoint={reportEndpoint} fallbackTitle={fallbackTitle} json={json} close={() => setOpen(false)} />,
+      document.body,
+    )}
+  </>;
+}
+
+const callbackLabels: Record<CallbackStatus, string> = {
+  done: "已完成",
+  partial: "部分完成",
+  failed: "未完成",
+  blocked: "受阻",
+  waiting_auth: "等待授权",
+};
+
+export function CallbackBanner({ status, meta, quotedText }: {
+  status?: CallbackStatus;
+  meta?: CallbackMeta;
+  quotedText?: string | null;
+}) {
+  const prefix = quotedText?.split(" · ", 1)[0] || "";
+  const state = status ?? (
+    prefix.startsWith("等待授权") ? "waiting_auth"
+      : prefix.includes("部分完成") ? "partial"
+        : prefix.includes("受阻") ? "blocked"
+          : /未完成|失败/.test(prefix) ? "failed" : "done"
+  );
+  const Icon = state === "done" ? CheckCircle2 : state === "waiting_auth" ? Clock3 : AlertCircle;
+  const label = [callbackLabels[state], meta?.pending_wrapup && "待收尾", meta?.title].filter(Boolean).join(" · ");
+  return <div className={`callback-banner ${state}`}>
+    <Icon aria-hidden="true" />
+    <span>{label}</span>
+  </div>;
+}
+
+export function CallbackDelivery({ meta, reportPath, reportChars, ...drawerProps }:
+  ExecutionDrawerProps & { meta?: CallbackMeta; reportPath?: string | null; reportChars?: number | null }
+) {
+  const [open, setOpen] = useState(false);
+  const artifacts = meta?.artifacts ?? [];
+  const verified = meta?.verified ?? [];
+  const count = meta?.artifact_count ?? artifacts.length;
+  const summary = [
+    meta?.executor && formatRunnerName(meta.executor),
+    formatElapsedMs(meta?.elapsed_ms),
+    count > 0 && `${count} 项产物`,
+    meta?.verification_summary,
+  ].filter(Boolean).join(" · ");
+  return <div className="callback-delivery">
+    {summary && <details className="callback-details">
+      <summary aria-label={`执行与交付明细 · ${summary}`}>
+        <span>{summary}</span><ChevronDown aria-hidden="true" />
+      </summary>
+      <div className="callback-details-body">
+        {artifacts.length > 0 && <>
+          <strong>产物</strong>
+          <ul>{artifacts.map((item, index) => <li key={index}>{item}</li>)}</ul>
+          {artifacts.length < count && <small>展示前 {artifacts.length} 项产物</small>}
+        </>}
+        {verified.length > 0 && <>
+          <strong>验证</strong>
+          <ul>{verified.map((item, index) => <li key={index}>{item}</li>)}</ul>
+        </>}
+        {!artifacts.length && !verified.length && <span>无产物或验证记录</span>}
+      </div>
+    </details>}
+    <button type="button" className="callback-execution" onClick={() => setOpen(true)}>
+      查看执行轨迹 <ArrowUpRight aria-hidden="true" />
+    </button>
+    <ReportChip id={drawerProps.id} filename={reportPath} chars={reportChars}
+      fallbackTitle="后台任务完整报告" json={drawerProps.json} />
+    {open && createPortal(
+      <ExecutionDrawer {...drawerProps} close={() => setOpen(false)} />,
+      document.body,
+    )}
+  </div>;
+}
+
+function ReportViewer({ endpoint, fallbackTitle, json, close }: {
+  endpoint: string;
+  fallbackTitle?: string;
+  json: (path: string) => Promise<Report>;
+  close: () => void;
+}) {
+  const titleId = useId();
+  const read = useRef(json);
+  read.current = json;
+  const [report, setReport] = useState<Report>();
+  const [error, setError] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let closed = false;
+    read.current(endpoint)
+      .then((data) => { if (!closed) setReport(data); })
+      .catch(() => { if (!closed) setError(true); });
+    return () => { closed = true; };
+  }, [endpoint]);
+
+  function download() {
+    if (!report) return;
+    const blob = new Blob([report.content], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = report.filename;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  return <ModalDialog sheet className="drawer subtask-report-viewer"
+    aria-labelledby={titleId}
+    onDismiss={close}>
+    <header data-sheet-header>
+      <div>
+        <h2 id={titleId}>{report?.title || fallbackTitle || "完整报告"}</h2>
+        {report && <small>{report.filename} · {report.chars.toLocaleString()} 字</small>}
+      </div>
+      <SheetHandle />
+      <div className="subtask-report-actions">
+        <button type="button" disabled={!report} onClick={async () => {
+          if (!report) return;
+          try { await navigator.clipboard.writeText(report.content); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* unavailable */ }
+        }}>{copied ? <Check /> : <Copy />}{copied ? "已复制" : "复制 Markdown"}</button>
+        <button type="button" disabled={!report} onClick={download}><Download />下载 .md</button>
+        <DialogClose label="关闭报告" />
+      </div>
+    </header>
+    <div className="subtask-report-content">
+      {error ? <p role="alert">报告暂时无法读取。</p> : report ? <Markdown text={report.content} /> : <p>正在读取报告…</p>}
+    </div>
+  </ModalDialog>;
+}
+
+type Page = {
+  items: Subtask[];
+  routes: Record<string, string[]>;
+  codex_efforts?: Record<string, string[]>;
+  provider_efforts?: ProviderEfforts;
+  cursor: number;
+};
+
+export function useSubtasks(
+  enabled: boolean,
+  json: (path: string) => Promise<any>,
+  subscribe: SubscribeEvents,
+  sync: (tasks: Subtask[]) => void,
+) {
+  const [tasks, setTasks] = useState<Record<number, Subtask>>({});
+  const [providerEfforts, setProviderEfforts] = useState<ProviderEfforts>({});
+  const [codexEfforts, setCodexEfforts] = useState<Record<string, string[]>>({});
+  const [routes, setRoutes] = useState<Page["routes"]>({});
+  const [warning, setWarning] = useState("");
+  const latest = useRef(tasks);
+  const jsonRef = useRef(json);
+  const syncRef = useRef(sync);
+  jsonRef.current = json;
+  syncRef.current = sync;
+
+  const merge = useCallback((rows: Subtask[], force = false) => {
+    if (!rows.length) return;
+    const next = { ...latest.current };
+    const accepted: Subtask[] = [];
+    for (const row of rows) {
+      const old = next[row.id];
+      if (
+        !force &&
+        old &&
+        (old.attempt > row.attempt ||
+          (old.attempt === row.attempt &&
+            old.status !== row.status &&
+            (!pending(old) || row.status === "queued")))
+      ) {
+        continue;
+      }
+      next[row.id] = row;
+      accepted.push(row);
+    }
+    latest.current = next;
+    setTasks(next);
+    if (accepted.length) syncRef.current(accepted);
+  }, []);
+
+  useEffect(() => {
+    if (!enabled) return;
+    let closed = false;
+    let cursor: number | undefined;
+    let syncing = false;
+    let dirty = false;
+    let syncProgress = false;
+    const progress = new Set<number>();
+
+    async function reconcile() {
+      if (syncing) return;
+      syncing = true;
+      do {
+        dirty = false;
+        await reconcileOnce();
+      } while (!closed && dirty);
+      syncing = false;
+    }
+
+    async function reconcileOnce() {
+      try {
+        if (cursor === undefined) {
+          let page: Page = await jsonRef.current("subtasks?limit=100");
+          const initial = page.cursor;
+          const rows = [...page.items];
+          while (!closed && page.items.length === 100) {
+            page = await jsonRef.current(
+              "subtasks?limit=100&before=" + page.items[99].id,
+            );
+            rows.push(...page.items);
+          }
+          if (closed) return;
+          setRoutes(page.routes);
+          setCodexEfforts(page.codex_efforts ?? {});
+          setProviderEfforts(page.provider_efforts ?? {});
+          merge(rows, true);
+          cursor = initial;
+        }
+        let events: (Subtask & { event_id: number })[];
+        do {
+          events = await jsonRef.current("subtasks/events?after=" + cursor);
+          if (closed) return;
+          if (events.length) {
+            merge(events);
+            cursor = events.at(-1)!.event_id;
+          }
+        } while (events.length === 100);
+
+        const ids = new Set(progress);
+        progress.clear();
+        if (syncProgress) {
+          syncProgress = false;
+          for (const task of Object.values(latest.current)) {
+            if (task.status === "running" || task.status === "waiting_approval") ids.add(task.id);
+          }
+        }
+        if (ids.size) {
+          const updated = await Promise.all(
+            Array.from(ids, (id) => jsonRef.current("subtasks/" + id).catch(() => null)),
+          );
+          const valid = updated.filter(Boolean) as Subtask[];
+          if (valid.length && !closed) merge(valid);
+        }
+        setWarning("");
+      } catch {
+        if (!closed) setWarning("后台状态同步中断，正在重连…");
+      }
+    }
+    const unsubscribe = subscribe((event) => {
+      if (event.type === "offline") {
+        setWarning("后台状态同步中断，正在重连…");
+        return;
+      }
+      if (event.type === "sync") syncProgress = true;
+      else if (event.type === "subtask_progress" && typeof event.id === "number") progress.add(event.id);
+      else if (event.type !== "subtasks") return;
+      dirty = true;
+      void reconcile();
+    });
+    void reconcile();
+    return () => {
+      closed = true;
+      unsubscribe();
+    };
+  }, [enabled, merge, subscribe]);
+
+  return { tasks, routes, codexEfforts, providerEfforts, merge, warning };
+}
+
+function useLiveElapsed(startedAt?: string | null, active = false): number | null {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active || !startedAt) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [active, startedAt]);
+  if (!active || !startedAt) return null;
+  const startMs = Date.parse(startedAt);
+  if (Number.isNaN(startMs)) return null;
+  return Math.max(0, nowMs - startMs);
+}
+
+function formatDuration(task: Subtask, liveMs: number | null): string | null {
+  if (task.status === "running" && liveMs !== null) {
+    return formatElapsedMs(liveMs);
+  }
+  let ms = 0;
+  if (task.runner_meta) {
+    try {
+      const meta = JSON.parse(task.runner_meta);
+      if (typeof meta.duration_ms === "number" && meta.duration_ms > 0) {
+        ms = meta.duration_ms;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  if (!ms && task.started_at && task.finished_at) {
+    ms = Date.parse(task.finished_at) - Date.parse(task.started_at);
+  }
+  if (ms <= 0) return null;
+  return formatElapsedMs(ms);
+}
+
+export function TaskCard({
+  task,
+  blocked,
+  act,
+  onLocate,
+  json,
+  api,
+  subscribe,
+  routes,
+  approvals = [],
+  onResolveApproval,
+}: {
+  task: Subtask;
+  blocked: boolean;
+  act: (action: "retry" | "cancel", body?: { target_model: string; target_provider: string }) => void;
+  routes: Record<string, string[]>;
+  onLocate?: () => void;
+  json: (path: string) => Promise<Execution>;
+  api?: (path: string, options?: RequestInit) => Promise<Response>;
+  subscribe?: SubscribeEvents;
+  approvals?: ApprovalItem[];
+  onResolveApproval?: (
+    approvalId: string,
+    payload: { decision: ApprovalDecisionScope; reason: string },
+  ) => Promise<void>;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  const { status } = task;
+  const isActive = pending(task);
+  const liveMs = useLiveElapsed(task.started_at, status === "running" || status === "waiting_approval");
+  const duration = formatDuration(task, liveMs);
+  const runnerName = formatRunnerName(task.target_provider, task.target_model);
+  const statsText = buildCardStatsText(task);
+
+  const pendingApprovals = approvals.filter((a) => a.status === "pending");
+  const actionLine =
+    status === "waiting_approval" || pendingApprovals.length > 0
+      ? `需安全确认：${pendingApprovals[0]?.action_summary || humanizeProgress(safeSnapshot(task.progress))}`
+      : status === "queued"
+        ? "正在排队准备…"
+        : status === "running"
+          ? humanizeProgress(safeSnapshot(task.progress))
+        : status === "done"
+          ? (task.progress ? safeSnapshot(task.progress) : "已完成 · 点击查看轨迹与续聊")
+          : status === "failed"
+            ? safeSnapshot(task.error) || "执行未完成 · 点击查看错误详情"
+            : "任务已停止 · 点击继续对话或重试";
+
+  return (
+    <div className={"subtask-capsule subtask-card-2row " + status}>
+      <div
+        className="subtask-bar subtask-bar-2row"
+        role="button"
+        tabIndex={0}
+        aria-haspopup="dialog"
+        onClick={() => setExpanded((v) => !v)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setExpanded((v) => !v);
+          }
+        }}
+      >
+        <div className="subtask-card-main">
+          <div className="subtask-card-row1">
+            <span className={"subtask-indicator " + status} aria-hidden="true">
+              {isActive ? (
+                <span className="subtask-pulse-dot" />
+              ) : status === "done" ? (
+                <CheckCircle2 />
+              ) : status === "failed" ? (
+                <AlertCircle />
+              ) : (
+                <Slash />
+              )}
+            </span>
+            <span className="subtask-title">{safeSnapshot(task.title)}</span>
+            {(status === "waiting_approval" || pendingApprovals.length > 0) && (
+              <span className="subtask-waiting-badge">待确认</span>
+            )}
+            <span className="subtask-model-tag">{runnerName}</span>
+            {duration && (
+              <span className={"subtask-duration" + (status === "running" ? " live" : "")}>
+                {duration}
+              </span>
+            )}
+          </div>
+          <div className="subtask-card-row2">
+            <span className="subtask-action-line">{actionLine}</span>
+            {statsText && <span className="subtask-stats-line">{statsText}</span>}
+          </div>
+          {task.model_fallback && <p className="subtask-note">{formatModelFallback(task.model_fallback)}</p>}
+        </div>
+
+        <span
+          className="subtask-bar-right"
+          onClick={(e) => { if (e.target !== e.currentTarget) e.stopPropagation(); }}
+        >
+          {isActive && (
+            <button
+              type="button"
+              className="subtask-stop-btn"
+              disabled={blocked}
+              onClick={() => act("cancel")}
+            >
+              <Square fill="currentColor" />
+              停止
+            </button>
+          )}
+          {(status === "failed" || status === "cancelled") && (
+            <button
+              type="button"
+              className="subtask-retry-btn"
+              disabled={blocked}
+              onClick={() => act("retry")}
+            >
+              <RotateCcw />
+              重试
+            </button>
+          )}
+        </span>
+
+        <ChevronRight className="subtask-chevron" aria-hidden="true" />
+      </div>
+
+      {task.report_path && <ReportChip id={task.id} filename={task.report_path} chars={task.report_chars} json={json} />}
+
+      {onResolveApproval && pendingApprovals.length > 0 && !expanded && (
+        <div className="subtask-inline-approval">
+          {pendingApprovals.map((item) => (
+            <ApprovalCard
+              key={item.id}
+              item={item}
+              compact
+              onResolve={onResolveApproval}
+            />
+          ))}
+        </div>
+      )}
+
+      {expanded && createPortal(
+        <ExecutionDrawer id={task.id} source={task} json={json} api={api} subscribe={subscribe} act={act} blocked={blocked}
+          close={() => setExpanded(false)} onLocate={onLocate}
+          approvals={approvals} onResolveApproval={onResolveApproval} routes={routes} />,
+        document.body,
+      )}
+    </div>
+  );
+}
+
+export type Execution = Subtask & {
+  retry_model_selection?: boolean;
+  metrics?: { exit_code?: number; num_turns?: number; duration_ms?: number };
+  waiting_auth: boolean;
+  steps: SubtaskStep[];
+  messages?: SubtaskMessage[];
+  live_output?: string;
+  stats?: SubtaskStats;
+};
+
+type ExecutionDrawerProps = {
+  id: number;
+  source?: Subtask;
+  json: (path: string) => Promise<Execution>;
+  api?: (path: string, options?: RequestInit) => Promise<Response>;
+  subscribe?: SubscribeEvents;
+  act: (action: "retry" | "cancel", body?: { target_model: string; target_provider: string }) => void;
+  routes: Record<string, string[]>;
+  blocked: boolean;
+  onLocate?: () => void;
+  approvals?: ApprovalItem[];
+  onResolveApproval?: (
+    approvalId: string,
+    payload: { decision: ApprovalDecisionScope; reason: string },
+  ) => Promise<void>;
+};
+
+function ExecutionDrawer({
+  id, source, json, api, subscribe, act, blocked, close, onLocate, approvals = [], onResolveApproval, routes,
+}: ExecutionDrawerProps & { close: () => void }) {
+  const liveBoxRef = useRef<HTMLPreElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const stickBottomRef = useRef(false);
+  const read = useRef(json);
+  read.current = json;
+
+  const [snapshot, setTask] = useState<Execution>();
+  const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [followLive, setFollowLive] = useState(true);
+  const [retryRoute, setRetryRoute] = useState("");
+  const retryModels = Object.entries(routes).flatMap(([provider, models]) =>
+    models.map((model) => ({ provider, model, key: JSON.stringify([provider, model]) })),
+  );
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+
+  // Direct drawer chat state
+  const [draft, setDraft] = useState("");
+  const [sendMode, setSendMode] = useState<"queue" | "steer">("queue");
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState("");
+  const [optimisticMsgs, setOptimisticMsgs] = useState<SubtaskMessage[]>([]);
+
+  const refreshRef = useRef<() => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    let closed = false;
+    let timer: number | undefined;
+    let inFlight = false;
+    let queued = false;
+
+    async function refresh() {
+      if (inFlight) {
+        queued = true;
+        return;
+      }
+      inFlight = true;
+      window.clearTimeout(timer);
+      try {
+        const next = await read.current("subtasks/" + id + "/execution");
+        if (closed) return;
+        if (next.id !== id || !Array.isArray(next.steps)) throw Error();
+        setTask(next);
+        setFailed(false);
+        if (pending(next)) {
+          // 5s fallback sync (SSE events drive immediate updates)
+          timer = window.setTimeout(() => { void refresh(); }, 5000);
+        }
+      } catch {
+        if (closed) return;
+        setFailed(true);
+        timer = window.setTimeout(() => { void refresh(); }, 5000);
+      } finally {
+        inFlight = false;
+        if (queued && !closed) {
+          queued = false;
+          void refresh();
+        }
+      }
+    }
+
+    refreshRef.current = refresh;
+    void refresh();
+
+    const unsubscribe = subscribe
+      ? subscribe((event) => {
+          if (closed) return;
+          if (
+            event.type === "sync" ||
+            event.type === "subtasks" ||
+            ((event.type === "subtask_progress" || event.type === "subtask_delta") &&
+              event.id === id) ||
+            ((event.type === "approval_required" || event.type === "approval_resolved") &&
+              event.approval?.subtask_id === id)
+          ) {
+            void refresh();
+          }
+        })
+      : undefined;
+
+    return () => {
+      closed = true;
+      window.clearTimeout(timer);
+      unsubscribe?.();
+    };
+  }, [id, source?.attempt, source?.status, subscribe]);
+
+  const task: Execution | undefined = snapshot || (source && {
+    ...source,
+    waiting_auth: false,
+    steps: [],
+    messages: [],
+    live_output: "",
+  });
+
+  const isActive = Boolean(task && pending(task));
+  const liveMs = useLiveElapsed(task?.started_at, task?.status === "running");
+
+  // Auto-scroll live output buffer when followLive is enabled
+  useEffect(() => {
+    if (followLive && liveBoxRef.current && task?.live_output) {
+      liveBoxRef.current.scrollTop = liveBoxRef.current.scrollHeight;
+    }
+  }, [task?.live_output, followLive]);
+
+  const mergedSteps = useMemo(() => mergeExecutionSteps(task?.steps || []), [task?.steps]);
+  const threadMessages = useMemo(
+    () => mergeThreadMessages(task?.messages || [], optimisticMsgs),
+    [task?.messages, optimisticMsgs],
+  );
+
+  // Reset transient drawer state when switching to another subtask
+  useEffect(() => {
+    setTask(undefined);
+    setFailed(false);
+    setDraft("");
+    setSendError("");
+    setOptimisticMsgs([]);
+  }, [id]);
+
+  // Keep thread visible after sending a direct drawer message or receiving new replies near bottom
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !threadMessages.length) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+    if (stickBottomRef.current || nearBottom) {
+      stickBottomRef.current = false;
+      requestAnimationFrame(() => {
+        if (scrollRef.current) {
+          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
+      });
+    }
+  }, [threadMessages.length]);
+
+  // Prune optimistic bubbles once reconciled by server
+  useEffect(() => {
+    if (!optimisticMsgs.length || !task?.messages?.length) return;
+    const serverSet = new Set(
+      task.messages
+        .filter((m) => m.role === "user")
+        .map((m) => `${m.mode}:${m.content.trim()}`),
+    );
+    setOptimisticMsgs((prev) =>
+      prev.filter((m) => !serverSet.has(`${m.mode}:${m.content.trim()}`)),
+    );
+  }, [task?.messages, optimisticMsgs.length]);
+
+  if (!task) return <ModalDialog sheet className="drawer execution execution-3band"
+    aria-label="后台任务执行记录" onDismiss={close}>
+    <header className="execution-header" data-sheet-header>
+      <strong>#{id} 执行记录</strong>
+      <DialogClose label="关闭执行记录" />
+    </header>
+    <p className="execution-empty-msg">
+      {failed ? "暂时无法读取执行记录，正在自动重试…" : "正在读取执行记录…"}
+    </p>
+  </ModalDialog>;
+
+  const runnerName = formatRunnerName(task.target_provider, task.target_model);
+  const effort = effortLabel(task.target_effort || "");
+  const stats = task.stats;
+  const elapsedDisplay = formatElapsedMs(
+    task.status === "running" && liveMs !== null
+      ? liveMs
+      : stats?.elapsed_ms ?? task.metrics?.duration_ms ?? null,
+  );
+  const cacheRate = formatCacheHitRate(stats?.input_tokens, stats?.cached_input_tokens);
+
+  const toggleStep = (key: string, currentExpanded: boolean) => {
+    setExpandedSteps((prev) => ({ ...prev, [key]: !currentExpanded }));
+  };
+
+  async function submitDrawerMessage() {
+    const payload = buildDrawerMessagePayload(draft, sendMode, isActive);
+    if (!payload || sending) return;
+    setSendError("");
+    setSending(true);
+    const nextSeq = (threadMessages.at(-1)?.turn_seq || 0) + 1;
+    const optimistic = createOptimisticMessage(id, payload.content, payload.mode, nextSeq);
+    stickBottomRef.current = true;
+    setOptimisticMsgs((prev) => [...prev, optimistic]);
+    setDraft("");
+
+    try {
+      const token = readAgentToken();
+      const fetcher = api
+        ? api(`subtasks/${id}/messages`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          })
+        : fetch(`./api/subtasks/${id}/messages`, {
+            method: "POST",
+            cache: "no-store",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: "Bearer " + token,
+            },
+            body: JSON.stringify(payload),
+          }).then(async (res) => {
+            throwIfAgentAuthFailed(res, token);
+            if (!res.ok) {
+              const err = await res.json().catch(() => ({}));
+              throw Error(typeof err.detail === "string" ? err.detail : "发送失败");
+            }
+            return res;
+          });
+      await fetcher;
+      await refreshRef.current();
+    } catch (err) {
+      setOptimisticMsgs((prev) => prev.filter((m) => m.id !== optimistic.id));
+      setDraft(payload.content);
+      setSendError(err instanceof Error ? err.message : "消息发送失败，请重试");
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <ModalDialog
+      sheet
+      className="drawer execution execution-3band"
+      aria-label="后台任务执行记录"
+      onDismiss={close}
+    >
+      {/* Fixed Header */}
+      <header className="execution-header" data-sheet-header>
+        <SheetHandle />
+        <div className="execution-title-wrap">
+          <strong className="execution-title">#{task.id} {task.title}</strong>
+          <span className={"execution-status-pill " + task.status}>
+            {task.waiting_auth ? "等待授权" : statusLabels[task.status]}
+          </span>
+        </div>
+        <div className="execution-header-actions">
+          {isActive ? (
+            <button
+              type="button"
+              className="subtask-stop-btn"
+              disabled={blocked}
+              onClick={() => act("cancel")}
+            >
+              <Square fill="currentColor" />
+              停止
+            </button>
+          ) : (task.status === "failed" || task.status === "cancelled") ? (
+            <button
+              type="button"
+              className="subtask-retry-btn"
+              disabled={blocked}
+              onClick={() => act("retry")}
+            >
+              <RotateCcw />
+              重试
+            </button>
+          ) : null}
+          <DialogClose label="关闭执行记录" />
+        </div>
+      </header>
+
+      {onResolveApproval && approvals.some((a) => a.status === "pending") && (
+        <div className="subtask-approval-banner">
+          {approvals
+            .filter((a) => a.status === "pending")
+            .map((item) => (
+              <ApprovalCard
+                key={item.id}
+                item={item}
+                compact
+                onResolve={onResolveApproval}
+              />
+            ))}
+        </div>
+      )}
+
+      {/* Scrollable Middle Area (4 Separated Blocks) */}
+      <div className="execution-scroll" ref={scrollRef}>
+        {failed && !snapshot ? (
+          <p className="execution-empty-msg">暂时无法读取执行记录，正在自动重试…</p>
+        ) : (
+          <div className="subtask-detail execution-blocks">
+            {/* Block 1: Top Stats Strip */}
+            <section className="exec-kpi-strip" aria-label="执行统计">
+              <div className="exec-kpi-item">
+                <span className="exec-kpi-label">执行器</span>
+                <strong className="exec-kpi-val">
+                  {runnerName}{effort ? ` · ${effort}` : ""}
+                </strong>
+              </div>
+              {elapsedDisplay && (
+                <div className="exec-kpi-item">
+                  <span className="exec-kpi-label">耗时</span>
+                  <strong className="exec-kpi-val">{elapsedDisplay}</strong>
+                </div>
+              )}
+              <div className="exec-kpi-item">
+                <span className="exec-kpi-label">步骤 / 轮次</span>
+                <strong className="exec-kpi-val">
+                  {stats?.step_counts.total ?? mergedSteps.filter((s) => !s.status).length} 步
+                  {" · "}
+                  {stats?.num_turns ?? task.metrics?.num_turns ?? 1} 轮
+                </strong>
+              </div>
+              {stats && (stats.step_counts.command > 0 || stats.step_counts.file > 0 || stats.step_counts.search > 0) && (
+                <div className="exec-kpi-item">
+                  <span className="exec-kpi-label">分类</span>
+                  <strong className="exec-kpi-val">
+                    {[
+                      stats.step_counts.command ? `命令 ${stats.step_counts.command}` : "",
+                      stats.step_counts.file ? `文件 ${stats.files_count || stats.step_counts.file}` : "",
+                      stats.step_counts.search ? `检索 ${stats.step_counts.search}` : "",
+                    ].filter(Boolean).join(" / ")}
+                  </strong>
+                </div>
+              )}
+              {(task.tokens > 0 || cacheRate) && (
+                <div className="exec-kpi-item">
+                  <span className="exec-kpi-label">Token / 缓存</span>
+                  <strong className="exec-kpi-val">
+                    {formatTokensCompact(task.tokens) || "0 tok"}
+                    {cacheRate ? ` · 命中 ${cacheRate}` : ""}
+                  </strong>
+                </div>
+              )}
+            </section>
+
+            {task.quota_fallback_from && (
+              <p className="subtask-note">
+                {runnerLabels[task.quota_fallback_from] || task.quota_fallback_from}{" "}
+                额度暂满，已自动切换至 {runnerName}
+              </p>
+            )}
+            {task.model_fallback && (
+              <p className="subtask-note">{formatModelFallback(task.model_fallback)}</p>
+            )}
+
+            {task.error && <p className="subtask-error">{task.error}</p>}
+            {task.status === "failed" && !task.waiting_auth && task.retry_model_selection && retryModels.length > 0 && (
+              <form className="execution-retry-model" onSubmit={(event) => {
+                event.preventDefault();
+                const route = retryModels.find((option) => option.key === retryRoute);
+                if (route) act("retry", { target_model: route.model, target_provider: route.provider });
+              }}>
+                <select aria-label="指定重试模型" value={retryRoute} onChange={(event) => setRetryRoute(event.target.value)}>
+                  <option value="">指定重试模型</option>
+                  {retryModels.map(({ provider, model, key }) => (
+                    <option key={key} value={key}>{runnerLabels[provider] || provider} · {model}</option>
+                  ))}
+                </select>
+                <button className="subtask-retry-btn" type="submit" disabled={!retryRoute || blocked}>用所选模型重试</button>
+              </form>
+            )}
+
+            {/* Block 2: Live Stream Output (when running) OR Final Result + Report Chip (when done) */}
+            {isActive ? (
+              <section className="subtask-section exec-live-section">
+                <div className="exec-section-head">
+                  <small className="subtask-section-label">
+                    实时输出流{task.progress ? ` · ${humanizeProgress(task.progress)}` : ""}
+                  </small>
+                  <button
+                    type="button"
+                    className="exec-follow-btn"
+                    onClick={() => setFollowLive((v) => !v)}
+                  >
+                    {followLive ? <Pause size={12} /> : <Play size={12} />}
+                    {followLive ? "暂停跟随" : "自动滚底"}
+                  </button>
+                </div>
+                <pre ref={liveBoxRef} className="exec-live-output">
+                  {task.live_output || "等待模型输出流式正文…"}
+                </pre>
+              </section>
+            ) : task.result ? (
+              <section className="subtask-section">
+                <div className="exec-section-head">
+                  <small className="subtask-section-label">最终结论</small>
+                  <div className="subtask-detail-actions">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(task.result || "");
+                          setCopied(true);
+                          setTimeout(() => setCopied(false), 1500);
+                        } catch {
+                          /* ignore */
+                        }
+                      }}
+                    >
+                      {copied ? <Check /> : <Copy />}
+                      {copied ? "已复制" : "复制结果"}
+                    </button>
+                    {onLocate && (
+                      <button type="button" onClick={() => { close(); onLocate(); }}>
+                        <ArrowUpRight />
+                        回到对话
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {task.report_path && (
+                  <ReportChip id={task.id} filename={task.report_path} chars={task.report_chars} json={json} />
+                )}
+                <div className="subtask-result">
+                  <Markdown text={task.result} />
+                </div>
+              </section>
+            ) : onLocate ? (
+              <div className="subtask-detail-actions">
+                <button type="button" onClick={() => { close(); onLocate(); }}>
+                  <ArrowUpRight />
+                  回到对话
+                </button>
+              </div>
+            ) : null}
+
+            {/* Block 3: Expandable Merged Trajectory List */}
+            <section className="subtask-section">
+              <div className="exec-section-head">
+                <small className="subtask-section-label">执行轨迹 · 按步骤合并（最新在前）</small>
+                {stats && stats.step_counts.failed > 0 && (
+                  <span className="exec-failed-badge">{stats.step_counts.failed} 项异常</span>
+                )}
+              </div>
+              {!failed && !mergedSteps.some((step) => step.detail || step.title) && (
+                <p className="exec-muted-hint">
+                  {isActive ? "等待执行器上报步骤…" : "未保存详细步骤，仅显示状态节点。"}
+                </p>
+              )}
+              <ol className="exec-trace-list">
+                {mergedSteps.slice().reverse().map((step, index) => {
+                  const key = `${step.attempt}-${step.item_id || step.seq || index}-${step.status || "step"}`;
+                  if (step.status) {
+                    const label =
+                      task.waiting_auth &&
+                      step.attempt === task.attempt &&
+                      ["failed", "done"].includes(step.status)
+                        ? "等待授权"
+                        : statusLabels[step.status];
+                    return (
+                      <li key={key} className="exec-trace-lifecycle">
+                        <span className={"exec-life-dot " + step.status} />
+                        <span className="exec-life-label">
+                          {task.attempt > 1 ? `第 ${step.attempt} 次 · ` : ""}
+                          {label}
+                        </span>
+                        <time>{new Date(step.created_at).toLocaleTimeString("zh-CN")}</time>
+                      </li>
+                    );
+                  }
+
+                  const meta = stepKindMeta(step.kind);
+                  const stepSt = step.step_status || "done";
+                  const hasPreview = Boolean(step.output_preview);
+                  const isOpen =
+                    key in expandedSteps
+                      ? expandedSteps[key]
+                      : isStepDefaultExpanded(step);
+                  const durText = formatStepDuration(step.duration_ms);
+                  const titleText = step.title || step.detail || "执行步骤";
+
+                  return (
+                    <li key={key} className={"exec-step-card " + stepSt}>
+                      <div
+                        className={"exec-step-row" + (hasPreview ? " clickable" : "")}
+                        role={hasPreview ? "button" : undefined}
+                        tabIndex={hasPreview ? 0 : undefined}
+                        aria-expanded={hasPreview ? isOpen : undefined}
+                        onClick={() => hasPreview && toggleStep(key, isOpen)}
+                        onKeyDown={(e) => {
+                          if (!hasPreview) return;
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            toggleStep(key, isOpen);
+                          }
+                        }}
+                      >
+                        <span className={"exec-step-icon " + (step.kind || "message")} title={meta.label}>
+                          {meta.symbol}
+                        </span>
+                        <span className="exec-step-title">{titleText}</span>
+                        {step.summary && step.summary !== titleText && (
+                          <span className="exec-step-summary">{step.summary}</span>
+                        )}
+                        {durText && !step.summary?.includes(durText) && (
+                          <span className="exec-step-dur">{durText}</span>
+                        )}
+                        <span className={"exec-step-state " + stepSt}>
+                          {stepSt === "running" ? "进行中" : stepSt === "failed" ? "失败" : "完成"}
+                        </span>
+                        {hasPreview && (
+                          <span className="exec-step-caret" aria-hidden="true">
+                            {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                          </span>
+                        )}
+                      </div>
+                      {hasPreview && isOpen && (
+                        <pre className={"exec-step-preview" + (stepSt === "failed" ? " error" : "")}>
+                          {step.output_preview}
+                        </pre>
+                      )}
+                    </li>
+                  );
+                })}
+              </ol>
+            </section>
+
+            {/* Block 4: Multi-Turn Conversation Thread */}
+            {threadMessages.length > 0 && (
+              <section className="subtask-section exec-thread-section">
+                <small className="subtask-section-label">
+                  任务对话线程（抽屉直聊不刷屏主会话）
+                </small>
+                <div className="exec-thread-list">
+                  {threadMessages.map((msg) => (
+                    <div
+                      key={`${msg.id}-${msg.turn_seq}`}
+                      className={`exec-msg-bubble ${msg.role} ${msg.status}`}
+                    >
+                      <div className="exec-msg-meta">
+                        <span className="exec-msg-role">
+                          {msg.role === "user" ? "你" : "子任务助手"}
+                        </span>
+                        {msg.role === "user" && msg.turn_seq > 1 && (
+                          <span className={"exec-msg-mode " + msg.mode}>
+                            {msg.mode === "steer" ? "立即纠偏" : "顺延追加"}
+                          </span>
+                        )}
+                        {msg.role === "user" && msg.status !== "done" && (
+                          <span className={"exec-msg-status " + msg.status}>
+                            {msg.status === "pending"
+                              ? "待注入"
+                              : msg.status === "processing"
+                                ? "执行中"
+                                : "失败"}
+                          </span>
+                        )}
+                        <time>{new Date(msg.created_at).toLocaleTimeString("zh-CN")}</time>
+                      </div>
+                      <div className="exec-msg-body">
+                        {msg.role === "assistant" ? (
+                          <Markdown text={msg.content} />
+                        ) : (
+                          msg.content
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Fixed Bottom Bar: Direct Drawer Chat Composer */}
+      <footer className="execution-composer">
+        {isActive && (
+          <div className="exec-mode-bar" role="radiogroup" aria-label="注入模式">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={sendMode === "queue"}
+              className={"exec-mode-pill" + (sendMode === "queue" ? " active" : "")}
+              onClick={() => setSendMode("queue")}
+            >
+              顺延追加 (queue)
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={sendMode === "steer"}
+              className={"exec-mode-pill steer" + (sendMode === "steer" ? " active" : "")}
+              onClick={() => setSendMode("steer")}
+            >
+              立即纠偏 (steer)
+            </button>
+          </div>
+        )}
+        {sendError && <p className="exec-send-error" role="alert">{sendError}</p>}
+        <form
+          className="exec-input-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitDrawerMessage();
+          }}
+        >
+          <textarea
+            rows={1}
+            value={draft}
+            disabled={sending}
+            placeholder={
+              isActive
+                ? "向运行中的任务补充说明或纠偏…"
+                : "基于当前上下文继续追问或执行…"
+            }
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void submitDrawerMessage();
+              }
+            }}
+          />
+          <button
+            type="submit"
+            className="exec-send-btn"
+            disabled={sending || !draft.trim()}
+            aria-label="发送给子任务"
+          >
+            <Send size={15} aria-hidden="true" />
+            <span>{isActive ? (sendMode === "steer" ? "纠偏" : "追加") : "续聊"}</span>
+          </button>
+        </form>
+      </footer>
+    </ModalDialog>
+  );
+}

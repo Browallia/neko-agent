@@ -1,0 +1,894 @@
+"""Streaming CLI runtime bridge with native stdio MCP, persistent sessions, and graceful fallback."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sqlite3
+import tempfile
+import time
+import uuid
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from backend.agent.reply_sanitizer import sanitize_reply
+from backend.core import config, storage, telemetry
+from backend.core.storage import count_tokens
+from backend.knowledge.router import SECRET
+from backend.runtime import runners
+from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, get_adapter
+from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
+from backend.runtime.web_routing import prepare_turn, stream_with_web
+from backend.runtime.web_tools import WEB_TOOLS
+
+_MCP_PROTOCOL = (
+    "应用内操作（待办、Wiki、派发/查询子任务、复盘、画像/规则、选项卡片）均已通过 `neko_app` MCP 工具原生提供，请直接调用；"
+    "低频工具可先 `search_tools` 再 `invoke_app_tool`。\n"
+    "凡是给用户 2–3 个可选择的下一步方案、确认项或分叉路径（如「接下来你希望…」「要我先做 A 还是 B」），"
+    "必须调用 `present_options`，严禁只在纯文本里手写 `1. / 2.` 编号列表。"
+    "用 `body` 正文和 `options` 合一交付，最稳妥项置顶并标 `recommended: true`，正文不要重复罗列选项。"
+    "纯闲聊或无下一步选择时直接回复，首字即面向用户的正式中文回复。"
+)
+
+_TOOL_PROTOCOL = """你正在驱动「Neko」主会话。本机只读命令可用原生工具；改码、构建、测试或深度排查必须派发后台子任务。
+Neko 应用内操作通过下方 JSON 工具协议完成：
+- 如需调用应用工具，请**仅输出一个 JSON 对象**（不含代码围栏或额外解释）：
+  {"calls":[{"name":"工具名","arguments":{}}]}
+- 收到结果后继续调用或直接用自然中文回复用户。
+- 不需要调用工具时，首字即面向用户的正式中文回复，不要包 JSON，也不要输出内部草稿。"""
+
+_DYNAMIC_SEP = "\n\n---\n## 本轮动态上下文\n"
+
+
+def _mcp_reply_body(item: dict[str, Any]) -> str:
+    if item.get("kind") == "reply_user" or (
+        item.get("name") == "present_options"
+        and item.get("decision")
+        and str((item.get("arguments") or {}).get("body") or "").strip()
+    ):
+        return str(item.get("body") or "")
+    return ""
+
+
+def _split_system(system: str) -> tuple[str, str]:
+    if _DYNAMIC_SEP in system:
+        static, dynamic = system.split(_DYNAMIC_SEP, 1)
+        return static.strip(), dynamic.strip()
+    return system.strip(), ""
+
+
+def run_sync(coro):
+    """Bridge the synchronous tool loop even when embedded in an async caller."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+async def invoke(provider: str, model: str, prompt: str, effort: str = ""):
+    async def ignore(_):
+        pass
+
+    with tempfile.TemporaryDirectory(prefix="myagent-chat-") as cwd:
+        return await runners.run_subtask(
+            {
+                "main": True,
+                "workdir": cwd,
+                "target_provider": provider,
+                "target_model": model,
+                "target_effort": effort,
+                "prompt": prompt,
+            },
+            [],
+            ignore,
+            asyncio.Event(),
+        )
+
+
+def clear_native_session(provider: str = "codex") -> None:
+    """Invalidate persisted native CLI thread continuity (e.g. on compaction or model switch)."""
+    if provider not in ("codex", "claude"):
+        return
+    try:
+        storage.set_settings(
+            {
+                f"{provider}_main_thread_id": "",
+                f"{provider}_main_thread_key": "",
+                f"{provider}_main_thread_last_mid": "",
+                f"{provider}_main_thread_cb_revs": "",
+            }
+        )
+    except (OSError, sqlite3.Error):
+        pass
+
+
+def _parse_cb_revs(raw: str) -> dict[int, int]:
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return {int(k): int(v) for k, v in obj.items()}
+    except (ValueError, TypeError):
+        pass
+    return {}
+
+
+def _load_native_session_meta(provider: str, key: str) -> tuple[str, int, dict[int, int]]:
+    try:
+        settings = storage.get_settings()
+        if settings.get(f"{provider}_main_thread_key") == key:
+            sid = settings.get(f"{provider}_main_thread_id", "")
+            raw_mid = str(settings.get(f"{provider}_main_thread_last_mid", "") or "").strip()
+            last_mid = int(raw_mid) if raw_mid.isdecimal() else 0
+            cb_revs = _parse_cb_revs(settings.get(f"{provider}_main_thread_cb_revs", ""))
+            return sid, last_mid, cb_revs
+    except (OSError, sqlite3.Error, ValueError):
+        pass
+    return "", 0, {}
+
+
+def _load_native_session(provider: str, key: str) -> str:
+    sid, _, _ = _load_native_session_meta(provider, key)
+    return sid
+
+
+def _save_native_session(
+    provider: str,
+    key: str,
+    session_id: str,
+    last_mid: int | None = None,
+    cb_revs: dict[int, int] | None = None,
+) -> None:
+    if not session_id:
+        return
+    try:
+        patch = {
+            f"{provider}_main_thread_id": session_id,
+            f"{provider}_main_thread_key": key,
+        }
+        if last_mid is not None:
+            patch[f"{provider}_main_thread_last_mid"] = str(int(last_mid))
+        if cb_revs is not None:
+            # Retain only the latest 32 tracked callback revisions to keep settings compact.
+            trimmed = dict(sorted(cb_revs.items())[-32:])
+            patch[f"{provider}_main_thread_cb_revs"] = json.dumps(trimmed, separators=(",", ":"))
+        storage.set_settings(patch)
+    except (OSError, sqlite3.Error):
+        pass
+
+
+def _collect_pending_callbacks(
+    *,
+    last_mid: int,
+    current_mid: int | None,
+    seen_cb_revs: dict[int, int],
+) -> tuple[list[dict[str, Any]], dict[int, int]]:
+    """Fetch all subtask callbacks arriving after `last_mid` or updated (polished) since last seen."""
+    from backend.agent.decisions import format_context_hint
+    from backend.runtime import subtasks as _subtasks
+
+    updated_revs = dict(seen_cb_revs)
+    callbacks: list[dict[str, Any]] = []
+    if current_mid is None:
+        return callbacks, updated_revs
+    try:
+        with storage.database() as db:
+            if seen_cb_revs:
+                tracked_ids = list(seen_cb_revs.keys())
+                placeholders = ",".join("?" for _ in tracked_ids)
+                rows = db.execute(
+                    f"""SELECT id, reply, quoted_text, callback_subtask_id,
+                              coalesce(callback_revision, 0) AS callback_revision, decision
+                       FROM messages
+                       WHERE callback_subtask_id IS NOT NULL
+                         AND id < ?
+                         AND (id > ? OR id IN ({placeholders}))
+                       ORDER BY id ASC""",
+                    (current_mid, last_mid, *tracked_ids),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """SELECT id, reply, quoted_text, callback_subtask_id,
+                              coalesce(callback_revision, 0) AS callback_revision, decision
+                       FROM messages
+                       WHERE callback_subtask_id IS NOT NULL
+                         AND id > ? AND id < ?
+                       ORDER BY id ASC""",
+                    (last_mid, current_mid),
+                ).fetchall()
+    except (OSError, sqlite3.Error):
+        return callbacks, updated_revs
+
+    for row in rows:
+        mid = int(row["id"])
+        rev = int(row["callback_revision"] or 0)
+        is_new = mid > last_mid
+        is_polished = (mid in seen_cb_revs) and (rev > seen_cb_revs[mid])
+        updated_revs[mid] = rev
+        if not (is_new or is_polished):
+            continue
+        raw_reply = (row["reply"] or "").strip()
+        if not raw_reply:
+            continue
+        safe_reply = _subtasks.safe_detail(raw_reply)[:1200]
+        header = _subtasks.safe_detail(row["quoted_text"]) or f"子任务 #{row['callback_subtask_id']}"
+        suffix = "（已润色更新）" if is_polished and not is_new else ""
+        dec_hint = ""
+        if row["decision"]:
+            try:
+                dec_hint = format_context_hint(json.loads(row["decision"]))
+            except (ValueError, TypeError):
+                dec_hint = ""
+        body = f"【后台子任务回传 · {header}{suffix}】\n{safe_reply}"
+        if dec_hint:
+            body += f"\n{_subtasks.safe_detail(dec_hint)}"
+        callbacks.append({"role": "assistant", "content": body})
+    return callbacks, updated_revs
+
+
+def _cold_stats_header(provider: str, model: str, turn_mid: int | None) -> str:
+    """Build a compact 1-line cold numeric header (ctx / active subtasks / turn)."""
+    try:
+        from backend.agent import compaction as _compaction
+
+        with storage.database() as db:
+            window = _compaction.context_window(provider, model)
+            real_in = _compaction.latest_native_input_tokens(db, provider)
+            active_subs = db.execute(
+                "SELECT count(*) FROM subtasks WHERE status IN ('queued','running','waiting_approval')"
+            ).fetchone()[0]
+        rotate_cap = _compaction.native_rotation_limit(window)
+        ctx_str = f"{real_in // 1000}k/{rotate_cap // 1000}k" if real_in > 0 else f"fresh/{rotate_cap // 1000}k"
+        turn_str = f"#{turn_mid}" if turn_mid is not None else "-"
+        return f"[ctx:{ctx_str} | active_subtasks:{active_subs} | turn:{turn_str}]"
+    except Exception:
+        return ""
+
+
+def _wrap_turn_context(user_text: str, sys_dynamic: str, cold_header: str = "") -> str:
+    """Prepend volatile per-turn context in a compact <turn_context> block so system prefix stays cache-hot."""
+    parts = [p.strip() for p in (cold_header, sys_dynamic) if p and p.strip()]
+    if not parts:
+        return user_text
+    ctx_block = "<turn_context>\n" + "\n".join(parts) + "\n</turn_context>"
+    return f"{ctx_block}\n\n{user_text}" if user_text else ctx_block
+
+
+def _strip_fence(text: str) -> str:
+    body = text.strip()
+    if body.startswith("```"):
+        first_nl = body.find("\n")
+        if first_nl != -1:
+            body = body[first_nl + 1 :]
+        body = body.removesuffix("```")
+    return body.strip()
+
+
+def _parse_protocol_json(raw: str) -> dict[str, Any] | None:
+    body = _strip_fence(raw)
+    if not body.startswith("{"):
+        return None
+    try:
+        obj = json.loads(body)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if "calls" in obj or "answer" in obj:
+        return obj
+    return None
+
+
+def _format_dialogue_transcript(dialogue: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for msg in dialogue:
+        role = msg.get("role")
+        content = str(msg.get("content") or "").strip()
+        if not content:
+            continue
+        label = {"user": "用户", "assistant": "助手", "tool": "工具结果"}.get(role, str(role))
+        lines.append(f"[{label}]\n{content}")
+    return "\n\n".join(lines)
+
+
+def _build_mcp_payload(
+    messages: list[dict[str, Any]],
+    *,
+    incremental: bool,
+    pending_callbacks: list[dict[str, Any]] | None = None,
+    cold_header: str = "",
+) -> tuple[str, str, str, str]:
+    """Build (system_static, system_dynamic, user_payload, fallback_prompt) for native MCP mode.
+
+    Volatile `sys_dynamic` + `cold_header` are wrapped in `<turn_context>` inside user_payload /
+    fallback_prompt so that native CLI `developerInstructions` / `--system-prompt` stays 100% static
+    across turns and preserves KV Prefix Cache.
+    """
+    system_prompt = ""
+    dialogue: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg.get("role") == "system" and not system_prompt:
+            system_prompt = str(msg.get("content") or "")
+        else:
+            dialogue.append(msg)
+
+    sys_static, sys_dynamic = _split_system(system_prompt)
+    sys_static = "\n\n".join(filter(None, [sys_static, _MCP_PROTOCOL]))
+
+    # Full prompt used on fresh threads or when native session resume fails.
+    if len(dialogue) <= 1:
+        full_user = str(dialogue[-1].get("content") or "") if dialogue else ""
+    else:
+        history = _format_dialogue_transcript(dialogue[:-1])
+        latest = str(dialogue[-1].get("content") or "")
+        full_user = f"## 近期对话上下文\n{history}\n\n## 当前用户消息\n{latest}"
+
+    wrapped_full = _wrap_turn_context(full_user, sys_dynamic, cold_header)
+
+    if incremental and dialogue:
+        if pending_callbacks is not None:
+            inc_tail = [*pending_callbacks, dialogue[-1]]
+        else:
+            # Fallback heuristic when DB watermark is unavailable: trailing callbacks before latest turn.
+            inc_tail = [dialogue[-1]]
+            for msg in reversed(dialogue[:-1]):
+                if msg.get("role") == "assistant" and str(msg.get("content") or "").startswith("【后台子任务回传"):
+                    inc_tail.append(msg)
+                else:
+                    break
+            inc_tail.reverse()
+        if len(inc_tail) == 1:
+            inc_user = str(inc_tail[0].get("content") or "")
+        else:
+            inc_user = _format_dialogue_transcript(inc_tail)
+        wrapped_inc = _wrap_turn_context(inc_user, sys_dynamic, cold_header)
+        return sys_static, sys_dynamic, wrapped_inc, wrapped_full
+
+    return sys_static, sys_dynamic, wrapped_full, wrapped_full
+
+
+def _build_round_payload(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    *,
+    is_followup_round: bool,
+) -> tuple[str, str, str]:
+    """Legacy JSON tool bridge payload for adapters without native MCP support."""
+    system_prompt = ""
+    dialogue: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg.get("role") == "system" and not system_prompt:
+            system_prompt = str(msg.get("content") or "")
+        else:
+            dialogue.append(msg)
+
+    sys_static, sys_dynamic = _split_system(system_prompt)
+    sys_static = "\n\n".join(filter(None, [sys_static, _TOOL_PROTOCOL]))
+    if is_followup_round:
+        tail: list[dict[str, Any]] = []
+        for msg in reversed(dialogue):
+            if msg.get("role") == "tool":
+                tail.append(msg)
+            elif not tail and msg.get("role") == "user":
+                tail.append(msg)
+                break
+            else:
+                break
+        tail.reverse()
+        user_payload = json.dumps(
+            {
+                "tools": tools or [],
+                "followup": tail,
+                "instruction": "请根据最新工具返回结果或系统提示继续调用必要工具，或直接用自然中文答复用户。",
+            },
+            ensure_ascii=False,
+        )
+    else:
+        user_payload = json.dumps(
+            {"tools": tools or [], "messages": dialogue},
+            ensure_ascii=False,
+        )
+    return sys_static, sys_dynamic, user_payload
+
+
+def _validate_calls(
+    raw_calls: list[Any], tools: list[dict[str, Any]] | None, msg_count: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    calls: list[dict[str, Any]] = []
+    invalid: list[dict[str, Any]] = []
+    allowed = {tool["function"]["name"] for tool in tools or []}
+    for i, call in enumerate(raw_calls or []):
+        call_id = f"cli_{msg_count}_{i}"
+        if (
+            not isinstance(call, dict)
+            or not isinstance(call.get("name"), str)
+            or not call.get("name", "").strip()
+            or not isinstance(call.get("arguments", {}), dict)
+        ):
+            invalid.append(
+                {
+                    "id": call_id,
+                    "name": call.get("name") if isinstance(call, dict) else "",
+                    "error": "工具调用格式无效，请提供合法的 name 和 JSON 对象 arguments。",
+                }
+            )
+            continue
+        name = call["name"].strip()
+        if name not in allowed:
+            hint = "如需低频或外部工具，请先调用 search_tools。" if "search_tools" in allowed else ""
+            invalid.append(
+                {
+                    "id": call_id,
+                    "name": name,
+                    "error": f"工具「{name}」不在本轮可用工具中，请只调用本轮提供的工具。{hint}",
+                }
+            )
+            continue
+        calls.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(
+                        call.get("arguments", {}), ensure_ascii=False
+                    ),
+                },
+            }
+        )
+    return calls, invalid
+
+
+def _write_mcp_context(mcp_turn_ctx: dict[str, Any]) -> tuple[Path, Path]:
+    ctx_dir = config.router_workspace() / ".mcp_turns"
+    ctx_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    ctx_path = ctx_dir / f"ctx-{token}.json"
+    events_path = ctx_dir / f"events-{token}.jsonl"
+
+    fd_ev = os.open(str(events_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.close(fd_ev)
+
+    payload = {**mcp_turn_ctx, "events_file": str(events_path)}
+    fd_ctx = os.open(str(ctx_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd_ctx, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+    return ctx_path, events_path
+
+
+def _drain_mcp_events(events_path: Path | None, offset: int) -> tuple[list[dict[str, Any]], int]:
+    if events_path is None or not events_path.is_file():
+        return [], offset
+    out: list[dict[str, Any]] = []
+    try:
+        with open(events_path, encoding="utf-8") as fh:
+            fh.seek(offset)
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                    if isinstance(item, dict):
+                        out.append(item)
+                except json.JSONDecodeError:
+                    continue
+            offset = fh.tell()
+    except OSError:
+        pass
+    return out, offset
+
+
+def stream(
+    provider: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    effort: str = "",
+    *,
+    prefix_hash: str = "",
+    session_state: dict[str, str] | None = None,
+    images: Sequence[tuple[str, bytes]] = (),
+    web_settings=None,
+    mcp_turn_ctx: dict[str, Any] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Stream one CLI-backed main-session round with native MCP, session persistence, and cancel safety."""
+    adapter = get_adapter(provider)
+    if adapter is None:
+        raise ValueError(f"不支持的执行器：{provider}")
+
+    use_app_mcp = bool(getattr(adapter, "supports_mcp", False) and mcp_turn_ctx is not None)
+    in_turn_session = (session_state or {}).get("session_id", "")
+    is_followup_round = bool(in_turn_session)
+
+    session_key = (
+        f"{provider}|{model}|{effort}|{prefix_hash}|mcp={int(use_app_mcp)}"
+        if prefix_hash
+        else ""
+    )
+    loaded_session, last_mid, seen_cb_revs = (
+        _load_native_session_meta(provider, session_key)
+        if (not in_turn_session and session_key and provider in ("codex", "claude"))
+        else ("", 0, {})
+    )
+    active_session = in_turn_session or loaded_session
+    cross_turn_resume = bool(loaded_session and not in_turn_session)
+    allow_native_tools = provider in ("codex", "claude")
+
+    active_tools = tools
+    full_system = user_payload = ""
+
+    ctx_path: Path | None = None
+    events_path: Path | None = None
+    safety_hook_url = ""
+    safety_secret = ""
+    turn_mid = (mcp_turn_ctx or {}).get("turn", {}).get("id")
+    pending_callbacks: list[dict[str, Any]] | None = None
+    next_cb_revs: dict[int, int] = dict(seen_cb_revs)
+    if use_app_mcp and provider in ("codex", "claude") and turn_mid is not None:
+        if cross_turn_resume and last_mid > 0:
+            pending_callbacks, next_cb_revs = _collect_pending_callbacks(
+                last_mid=last_mid,
+                current_mid=turn_mid,
+                seen_cb_revs=seen_cb_revs,
+            )
+        else:
+            # On fresh thread, record revisions of already-included callbacks so later polish updates are caught.
+            _, next_cb_revs = _collect_pending_callbacks(
+                last_mid=0,
+                current_mid=turn_mid,
+                seen_cb_revs={},
+            )
+    cold_header = (
+        _cold_stats_header(provider, model, turn_mid)
+        if (use_app_mcp and provider in ("codex", "claude") and turn_mid is not None)
+        else ""
+    )
+    is_idle_paused = None
+    if use_app_mcp and mcp_turn_ctx is not None:
+        ctx_path, events_path = _write_mcp_context(mcp_turn_ctx)
+        try:
+            from backend.safety.broker import get_approval_broker
+
+            broker = get_approval_broker()
+            safety_secret = broker.hook_secret
+            from backend.runtime.app_mcp import safety_hook_url as hook_url
+
+            safety_hook_url = hook_url()
+            if turn_mid is not None:
+                def is_idle_paused() -> bool:
+                    return broker.is_waiting_for_message(turn_mid)
+        except Exception:
+            safety_hook_url = ""
+            safety_secret = ""
+
+    def prepare(turn, backend):
+        nonlocal active_tools, full_system, user_payload
+        if use_app_mcp:
+            sys_static, sys_dynamic, payload, fallback = _build_mcp_payload(
+                messages,
+                incremental=cross_turn_resume,
+                pending_callbacks=pending_callbacks,
+                cold_header=cold_header,
+            )
+            # Only system_static goes to developerInstructions / --system-prompt; sys_dynamic is in <turn_context>.
+            turn = replace(turn, system_static=sys_static, system_dynamic="")
+            if backend:
+                turn = prepare_turn(turn, backend)
+            full_system, user_payload = turn.system_static, payload
+            return replace(
+                turn,
+                messages=[{"role": "user", "content": payload}],
+                fallback_prompt=fallback,
+                web_mcp=(backend == "builtin"),
+                app_mcp_context=str(ctx_path) if ctx_path else "",
+                safety_hook_url=safety_hook_url,
+                safety_secret=safety_secret,
+            )
+
+        active_tools = (
+            tools
+            if backend in ("", "builtin")
+            else [tool for tool in tools or [] if tool["function"]["name"] not in WEB_TOOLS]
+        )
+        sys_static, sys_dynamic, payload = _build_round_payload(
+            messages, active_tools, is_followup_round=is_followup_round
+        )
+        _, _, fallback = _build_round_payload(
+            messages, active_tools, is_followup_round=False
+        )
+        if provider in ("codex", "claude") and sys_dynamic:
+            payload = _wrap_turn_context(payload, sys_dynamic)
+            fallback = _wrap_turn_context(fallback, sys_dynamic)
+            turn = replace(turn, system_static=sys_static, system_dynamic="")
+        else:
+            turn = replace(turn, system_static=sys_static, system_dynamic=sys_dynamic)
+        if backend:
+            turn = prepare_turn(turn, backend)
+        if provider == "agy":
+            payload = turn.system_prompt + "\n" + json.dumps(
+                {"tools": active_tools or [], "messages": messages}, ensure_ascii=False
+            )
+            fallback = ""
+            turn = replace(turn, system_static="", system_dynamic="")
+        full_system, user_payload = turn.system_prompt, payload
+        return replace(
+            turn,
+            messages=[{"role": "user", "content": payload}],
+            fallback_prompt=fallback,
+            web_mcp=False,
+        )
+
+    def _format_step_status(step: dict[str, Any]) -> str:
+        kind = str(step.get("kind") or "").lower()
+        if kind == "web":
+            return "正在联网检索…"
+        title = str(step.get("title") or step.get("detail") or "").strip()
+        if not title:
+            title = {
+                "command": "正在执行本机命令…",
+                "search": "正在检索信息…",
+                "file_read": "正在读取文件…",
+                "file_edit": "正在修改文件…",
+                "mcp": "正在调用应用工具…",
+                "thinking": "正在深度思考…",
+                "plan": "正在整理步骤…",
+            }.get(kind, "正在处理中…")
+        clean = SECRET.sub("[已脱敏]", " ".join(title.splitlines())).strip()
+        return clean[:96]
+
+    workdir = str(config.router_workspace())
+
+    def factory(cancel_event: asyncio.Event):
+        async def _gen():
+            turn_req = RuntimeTurn(
+                messages=[],
+                model=model or "default",
+                workdir=workdir,
+                effort=effort,
+                session_id=active_session,
+                sandbox="read-only",
+                allow_native_tools=allow_native_tools,
+                images=images,
+                timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
+                idle_timeout=180.0 if provider in ("codex", "claude") else None,
+                is_idle_paused=is_idle_paused,
+            )
+            stream_it = (
+                stream_with_web(adapter, turn_req, web_settings, cancel_event, prepare=prepare)
+                if web_settings is not None
+                else adapter.stream(prepare(turn_req, ""), cancel_event)
+            )
+            async with aclosing(stream_it) as events:
+                async for evt in events:
+                    yield evt
+
+        return _gen()
+
+    raw_chunks: list[str] = []
+    segments: list[dict[str, Any]] = []
+    current_seg: dict[str, Any] | None = None
+    by_id: dict[str, dict[str, Any]] = {}
+    last_status = ""
+    action_boundary = 0
+    used_native_tool = False
+    native_tool_steps = 0
+    slow_hint_sent = False
+    turn_started = time.monotonic()
+    reported_tokens: int | None = None
+    events_offset = 0
+    explicit_reply_body: str = ""
+    mcp_tool_count = 0
+    streamed_live = False
+    streamed_chunks: list[str] = []
+    cancel_token = get_current_cancel_token()
+    non_final_phases = {"commentary", "analysis", "thinking", "reasoning", "intermediate"}
+
+    try:
+        for evt in run_async_stream(factory):
+            if cancel_token is not None and cancel_token.is_cancelled:
+                return
+            if use_app_mcp and events_path is not None:
+                mcp_evts, events_offset = _drain_mcp_events(events_path, events_offset)
+                for item in mcp_evts:
+                    mcp_tool_count += 1
+                    explicit_reply_body = _mcp_reply_body(item) or explicit_reply_body
+                    yield {"mcp_tool_event": item}
+
+            if evt.kind == "web_retry":
+                segments.clear()
+                raw_chunks.clear()
+                streamed_chunks.clear()
+                streamed_live = False
+                current_seg = None
+                by_id.clear()
+                action_boundary = 0
+                used_native_tool = False
+            elif evt.kind == "session" and isinstance(evt.value, str):
+                if session_state is not None:
+                    session_state["session_id"] = evt.value
+                if session_key:
+                    _save_native_session(
+                        provider,
+                        session_key,
+                        evt.value,
+                        last_mid=turn_mid,
+                        cb_revs=next_cb_revs if use_app_mcp else None,
+                    )
+                if evt.meta.get("resumed"):
+                    telemetry.record_harness(native_session_resumed=True)
+            elif evt.kind == "usage" and isinstance(evt.value, int):
+                reported_tokens = evt.value
+                telemetry.usage(evt.meta)
+            elif evt.kind == "progress" and isinstance(evt.value, str) and evt.value.strip():
+                status_line = SECRET.sub("[已脱敏]", evt.value.strip())[:96]
+                if status_line and status_line != last_status:
+                    last_status = status_line
+                    yield {"status": status_line}
+            elif evt.kind == "step" and isinstance(evt.value, dict):
+                kind = str(evt.value.get("kind") or "").lower()
+                if kind not in ("thinking", "reasoning", "plan"):
+                    action_boundary = len(segments)
+                    used_native_tool = True
+                    current_seg = None
+                    if evt.value.get("status") in ("done", "failed"):
+                        native_tool_steps += 1
+                    if (
+                        not slow_hint_sent
+                        and (native_tool_steps >= 4 or time.monotonic() - turn_started >= 20.0)
+                    ):
+                        slow_hint_sent = True
+                        last_status = "耗时较长，可随时转后台子任务继续…"
+                        yield {"status": last_status}
+                status_line = _format_step_status(evt.value)
+                if status_line and status_line != last_status:
+                    last_status = status_line
+                    yield {"status": status_line}
+            elif evt.kind in ("delta", "message_phase") and isinstance(evt.value, str):
+                message_id = evt.meta.get("message_id")
+                phase = evt.value if evt.kind == "message_phase" else evt.meta.get("phase")
+                chunk = evt.value if evt.kind == "delta" else ""
+                segment = by_id.get(message_id) if message_id is not None else current_seg
+                if not chunk:
+                    if phase and segment is not None:
+                        segment["phase"] = phase
+                    continue
+                raw_chunks.append(chunk)
+                if segment is None or (
+                    phase and segment["phase"] and phase != segment["phase"]
+                ):
+                    segment = {"phase": phase, "chunks": []}
+                    segments.append(segment)
+                    if message_id is not None:
+                        by_id[message_id] = segment
+                current_seg = segment if message_id is None else None
+                if phase:
+                    segment["phase"] = phase
+                segment["chunks"].append(chunk)
+                if phase in non_final_phases:
+                    if last_status != "正在分析并执行…":
+                        last_status = "正在分析并执行…"
+                        yield {"status": last_status}
+                elif use_app_mcp and not explicit_reply_body and (
+                    phase == "final_answer" or (phase is None and provider == "claude")
+                ):
+                    # True streaming: in MCP mode text is never JSON tool calls, so forward live.
+                    streamed_live = True
+                    streamed_chunks.append(chunk)
+                    yield {"delta": chunk, "live": True}
+
+        if use_app_mcp and events_path is not None:
+            mcp_evts, events_offset = _drain_mcp_events(events_path, events_offset)
+            for item in mcp_evts:
+                mcp_tool_count += 1
+                explicit_reply_body = _mcp_reply_body(item) or explicit_reply_body
+                yield {"mcp_tool_event": item}
+    finally:
+        for path in (ctx_path, events_path):
+            if path is not None:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    if cancel_token is not None and cancel_token.is_cancelled:
+        return
+
+    full_raw = "".join(raw_chunks)
+    count_tokens(provider, reported_tokens, full_system, user_payload, full_raw)
+
+    if use_app_mcp and explicit_reply_body:
+        # A complete tool reply supersedes subsequent draft text.
+        if not streamed_live:
+            yield {"delta": explicit_reply_body}
+        yield {
+            "round_end": {
+                "content": explicit_reply_body,
+                "tool_calls": [],
+                "topic": None,
+                "casual": False,
+                "streamed": streamed_live,
+                "explicit_reply": True,
+            }
+        }
+        return
+
+    candidates = [
+        (s["phase"], text)
+        for s in segments[action_boundary:]
+        if s["phase"] not in non_final_phases and (text := "".join(s["chunks"])).strip()
+    ]
+    finals = [text for phase, text in candidates if phase == "final_answer"]
+    if not candidates:
+        if use_app_mcp and mcp_tool_count > 0:
+            # Tools executed via MCP without a complete reply or trailing prose.
+            yield {
+                "round_end": {
+                    "content": "",
+                    "tool_calls": [],
+                    "topic": None,
+                    "casual": False,
+                    "streamed": False,
+                }
+            }
+            return
+        if used_native_tool:
+            raise RuntimeFailure(f"{provider} 执行工具后中断，未返回最终答复，请重试")
+        if segments:
+            raise RuntimeFailure(f"{provider} 仅输出了过程独白，未返回最终答复，请重试")
+        raise ValueError(f"{provider} CLI 未返回有效回复")
+
+    raw_final = finals[-1] if finals else candidates[-1][1]
+    final_text = sanitize_reply(raw_final)
+    if final_text != raw_final.strip():
+        telemetry.record_harness(sanitizer_hit=True)
+    if not final_text:
+        raise RuntimeFailure(f"{provider} 未返回最终答复，请重试")
+
+    if not use_app_mcp:
+        stripped = final_text.lstrip()
+        if provider == "agy" or (stripped and stripped[0] in ("{", "`")):
+            obj = _parse_protocol_json(final_text)
+            if obj is None and provider == "agy":
+                obj = {"answer": final_text}
+            if obj is not None:
+                calls, tool_errors = _validate_calls(
+                    obj.get("calls") or [], active_tools, len(messages)
+                )
+                if not calls and not tool_errors:
+                    answer = obj.get("answer")
+                    if not isinstance(answer, str) or not answer.strip():
+                        raise ValueError("缺少主会话回复")
+                    cleaned_answer = sanitize_reply(answer)
+                    if cleaned_answer != answer.strip():
+                        telemetry.record_harness(sanitizer_hit=True)
+                    yield {"delta": cleaned_answer}
+                yield {
+                    "round_end": {
+                        "tool_calls": calls,
+                        "tool_errors": tool_errors,
+                        "topic": obj.get("topic"),
+                        "casual": "topic" in obj and obj["topic"] is None,
+                    }
+                }
+                return
+
+    if not streamed_live:
+        yield {"delta": final_text}
+    yield {
+        "round_end": {
+            "content": final_text,
+            "tool_calls": [],
+            "topic": None,
+            "casual": False,
+            "streamed": streamed_live and ("".join(streamed_chunks).strip() == final_text),
+        }
+    }

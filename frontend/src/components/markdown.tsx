@@ -1,0 +1,242 @@
+import { createElement, Fragment, memo, useRef, useState, type ReactNode } from "react";
+import MarkdownIt, { type Token } from "markdown-it";
+import { Check, Copy } from "lucide-react";
+import { localMarkdownPath, markdownLinkPath } from "../lib/markdown-artifacts";
+import { ArtifactText, MarkdownArtifactLink } from "./artifact-links";
+
+function isWebLink(href: string) {
+  try {
+    const { protocol } = new URL(href);
+    return protocol === "https:" || protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function CodeBlock({ lang, code, threshold }: { lang: string; code: string; threshold?: number }) {
+  const [expanded, setExpanded] = useState(false);
+  const [selectionHint, setSelectionHint] = useState(false);
+  const content = useRef<HTMLElement>(null);
+  const long = threshold !== undefined && code.split("\n").length > threshold;
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="md-code">
+      <div className="md-code-head">
+        <span>{lang || "code"}</span>
+        <button
+          type="button"
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(code);
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1500);
+            } catch {
+              if (threshold === undefined || !content.current) return;
+              setExpanded(true);
+              const range = document.createRange();
+              range.selectNodeContents(content.current);
+              const selection = window.getSelection();
+              selection?.removeAllRanges();
+              selection?.addRange(range);
+              setSelectionHint(true);
+            }
+          }}
+        >
+          {copied ? <Check /> : <Copy />}
+          {copied ? "已复制" : "复制"}
+        </button>
+      </div>
+      {long && <button type="button" className="pill" aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}>{expanded ? "收起代码" : "展开全部"}</button>}
+      {selectionHint && <small role="status">剪贴板不可用，请手动复制</small>}
+      <pre className={long && !expanded ? "md-code-preview" : undefined}>
+        <code ref={content}>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+const parser = new MarkdownIt({ html: false, linkify: true }).disable("image");
+parser.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
+parser.validateLink = (url) =>
+  (/^https?:\/\//i.test(url) && isWebLink(url)) || Boolean(markdownLinkPath(url));
+
+type TutorialMarkdown = {
+  renderImage: (src: string, alt: string) => ReactNode;
+  onRelativeLink: (href: string) => (() => void) | undefined;
+  collapsibleCodeThreshold: number;
+};
+
+const tutorialParser = new MarkdownIt({ html: false, linkify: true });
+tutorialParser.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
+tutorialParser.validateLink = (href) => !/^(?:javascript|vbscript|data|file):/i.test(href);
+
+function secureWebLink(href: string) {
+  if (!href.startsWith("https://") || /[\\\s\u0000-\u001f\u007f-\u009f]/.test(href)) return false;
+  try {
+    const url = new URL(href);
+    return !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+// Chat replies sometimes indent a fence beyond CommonMark's three spaces.
+// Handle only those openers here, leaving normal list/quote parsing intact.
+parser.block.ruler.before(
+  "code",
+  "indentedFence",
+  (state, start, end, silent) => {
+    const indent = state.sCount[start];
+    if (indent - state.blkIndent < 4) return false;
+    const line = (i: number) =>
+      state.src.slice(state.bMarks[i] + state.tShift[i], state.eMarks[i]);
+    const match = /^(`{3,}|~{3,})(.*)$/.exec(line(start));
+    if (!match || (match[1][0] === "`" && match[2].includes("`"))) return false;
+    if (silent) return true;
+    const closes = (value: string) =>
+      value.startsWith(match[1]) &&
+      (match[1][0] === "`" ? /^`+\s*$/.test(value) : /^~+\s*$/.test(value));
+    let i = start + 1;
+    while (i < end && !closes(line(i))) i++;
+    const token = state.push("fence", "code", 0);
+    token.info = match[2];
+    token.content = state.getLines(start + 1, i, indent, true);
+    state.line = Math.min(i + 1, end);
+    return true;
+  },
+  { alt: ["paragraph"] },
+);
+
+const classes: Record<string, string> = {
+  p: "md-p",
+  ul: "md-list",
+  ol: "md-list",
+  blockquote: "md-quote",
+};
+
+// Only emit known elements and attributes. Source HTML stays in text nodes.
+function renderTokens(tokens: Token[], linkArtifacts = true, tutorial?: TutorialMarkdown): ReactNode[] {
+  let index = 0;
+  function read(linkArtifacts: boolean): ReactNode[] {
+    const nodes: ReactNode[] = [];
+    while (index < tokens.length) {
+      const key = index;
+      const token = tokens[index++];
+      if (token.nesting === -1) break;
+      const { tag, content } = token;
+      if (token.nesting === 1) {
+        const children = read(linkArtifacts && tag !== "a");
+        if (token.hidden) {
+          nodes.push(<Fragment key={key}>{children}</Fragment>);
+        } else if (tag === "a") {
+          const href = String(token.attrGet("href") || "");
+          const path = linkArtifacts && markdownLinkPath(href);
+          const navigate = tutorial?.onRelativeLink(href);
+          nodes.push(
+            (tutorial ? secureWebLink(href) : isWebLink(href)) ? (
+              <a
+                key={key}
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {children}
+              </a>
+            ) : navigate ? (
+              <button key={key} className="plugin-doc-link" type="button" onClick={navigate}>{children}</button>
+            ) : path ? (
+              <MarkdownArtifactLink key={key} path={path}>{children}</MarkdownArtifactLink>
+            ) : (
+              <Fragment key={key}>{children}</Fragment>
+            ),
+          );
+        } else if (tag === "table") {
+          nodes.push(
+            <div className="md-table-wrap" key={key}>
+              <table className="md-table">{children}</table>
+            </div>,
+          );
+        } else if (/^h[1-6]$/.test(tag)) {
+          nodes.push(
+            createElement(
+              tag,
+              { key, className: "md-h md-h" + Math.min(4, Number(tag[1])) },
+              children,
+            ),
+          );
+        } else if (tag === "td" || tag === "th") {
+          const align = String(token.attrGet("style")).split(":")[1];
+          const style =
+            align === "center" || align === "right" || align === "left"
+              ? { textAlign: align }
+              : undefined;
+          nodes.push(createElement(tag, { key, style }, children));
+        } else if (
+          /^(p|ol|ul|li|blockquote|strong|em|s|thead|tbody|tr)$/.test(tag)
+        ) {
+          const start = tag === "ol" ? token.attrGet("start") : null;
+          nodes.push(
+            createElement(
+              tag === "s" ? "del" : tag,
+              {
+                key,
+                className: classes[tag],
+                start: start ?? undefined,
+              },
+              children,
+            ),
+          );
+        } else {
+          nodes.push(<Fragment key={key}>{children}</Fragment>);
+        }
+      } else if (token.type === "image" && tutorial) {
+        const alt = token.children?.map((child) => child.content).join("") || content;
+        nodes.push(<Fragment key={key}>{tutorial.renderImage(String(token.attrGet("src") ?? ""), alt)}</Fragment>);
+      } else if (token.children) {
+        nodes.push(
+          <Fragment key={key}>{renderTokens(token.children, linkArtifacts, tutorial)}</Fragment>,
+        );
+      } else if (token.type === "fence" || token.type === "code_block") {
+        nodes.push(
+          <CodeBlock
+            key={key}
+            threshold={tutorial?.collapsibleCodeThreshold}
+            lang={token.info.trim().split(/\s+/)[0]}
+            code={content.replace(/\n$/, "")}
+          />,
+        );
+      } else if (token.type === "code_inline") {
+        const path = linkArtifacts && localMarkdownPath(content);
+        const code = <code className="md-inline" key={key}>{content}</code>;
+        nodes.push(path
+          ? <MarkdownArtifactLink key={key} path={path}>{code}</MarkdownArtifactLink>
+          : code);
+      } else if (token.type === "softbreak" || token.type === "hardbreak") {
+        nodes.push(<br key={key} />);
+      } else if (token.type === "hr") {
+        nodes.push(<hr className="md-hr" key={key} />);
+      } else {
+        nodes.push(linkArtifacts && token.type === "text"
+          ? <ArtifactText key={key} text={content} />
+          : content);
+      }
+    }
+    return nodes;
+  }
+  return read(linkArtifacts);
+}
+
+export const Markdown = memo(function Markdown({ text, inline = false, tutorial }: {
+  text: string;
+  inline?: boolean;
+  tutorial?: TutorialMarkdown;
+}) {
+  if (tutorial) return text ? <div className="md">
+    {renderTokens(tutorialParser.parse(text, {}), false, tutorial)}
+  </div> : null;
+  if (inline) return /\.md\b/i.test(text) ? renderTokens(parser.parseInline(text, {})) : text;
+  return text ? (
+    <div className="md">{renderTokens(parser.parse(text, {}))}</div>
+  ) : null;
+});

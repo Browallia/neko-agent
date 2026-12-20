@@ -1,0 +1,548 @@
+import asyncio
+import json
+import logging
+import sqlite3
+from datetime import date as Date
+from datetime import datetime, timedelta
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+
+from backend.core import events, storage, todos
+from backend.core.storage import database, propose_memory
+from backend.knowledge import dreaming, topics
+
+logger = logging.getLogger(__name__)
+api = APIRouter(prefix="/api")
+
+
+class Health(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    date: Date = Field(default_factory=Date.today)
+    steps: int | None = Field(None, ge=0, le=1000000, strict=True)
+    sleep_hours: float | None = Field(None, ge=0, le=24, strict=True)
+    heart_rate: int | None = Field(None, gt=0, le=300, strict=True)
+
+
+@api.post("/health/apple")
+def ingest(body: Health):
+    if body.steps is body.sleep_hours is body.heart_rate is None:
+        raise HTTPException(422, "请至少提供一项健康指标")
+    day = body.date.isoformat()
+    with database() as db:
+        db.execute(
+            """INSERT INTO health(day,steps,sleep_hours,heart_rate) VALUES (?,?,?,?)
+        ON CONFLICT(day) DO UPDATE SET steps=coalesce(excluded.steps,steps),
+        sleep_hours=coalesce(excluded.sleep_hours,sleep_hours),
+        heart_rate=coalesce(excluded.heart_rate,heart_rate)""",
+            (day, body.steps, body.sleep_hours, body.heart_rate),
+        )
+        row = db.execute("SELECT * FROM health WHERE day=?", (day,)).fetchone()
+        metrics = [
+            ("steps", "步数", "步"),
+            ("sleep_hours", "睡眠", "小时"),
+            ("heart_rate", "心率", "次/分"),
+        ]
+        content = "Apple Health · " + "，".join(
+            f"{label} {row[key]} {unit}"
+            for key, label, unit in metrics
+            if row[key] is not None
+        )
+        db.execute("UPDATE health SET content=? WHERE day=?", (content, day))
+        propose_memory(db, "life")
+        return {"date": day, "content": content}
+
+
+ScheduleTime = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
+
+
+class Schedule(BaseModel):
+    kind: Literal["morning", "dreaming", "weekly_briefing"]
+    at: ScheduleTime
+    weekday: int | None = Field(default=None, ge=0, le=6, strict=True)
+
+    @model_validator(mode="after")
+    def normalize_weekday(self):
+        if self.kind == "weekly_briefing":
+            if self.weekday is None:
+                self.weekday = 0
+        elif self.weekday is not None:
+            raise ValueError("仅周报任务支持设置 weekday")
+        return self
+
+
+class SchedulePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    at: ScheduleTime | None = None
+    enabled: StrictBool | None = None
+    weekday: int | None = Field(default=None, ge=0, le=6, strict=True)
+
+    @model_validator(mode="after")
+    def require_changes(self):
+        changes = self.model_dump(exclude_none=True)
+        if not changes or changes.keys() != self.model_fields_set:
+            raise ValueError("请提供有效的 at、enabled 或 weekday")
+        return self
+
+
+@api.get("/schedules")
+def schedules():
+    with database() as db:
+        return db.execute("SELECT * FROM schedules ORDER BY at,id").fetchall()
+
+
+@api.post("/schedules")
+def create(body: Schedule):
+    with database() as db:
+        try:
+            row = db.execute(
+                "INSERT INTO schedules(kind,at,weekday) VALUES (?,?,?) RETURNING *",
+                (body.kind, body.at, body.weekday),
+            ).fetchone()
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "该时刻已有同类任务") from None
+        if row["kind"] in ("morning", "weekly_briefing"):
+            db.notify("briefing")
+        return row
+
+
+@api.patch("/schedules/{sid}")
+def update_schedule(sid: int, body: SchedulePatch):
+    with database() as db:
+        existing = db.execute("SELECT kind FROM schedules WHERE id=?", (sid,)).fetchone()
+        if not existing:
+            raise HTTPException(404, "任务不存在")
+        if body.weekday is not None and existing["kind"] != "weekly_briefing":
+            raise HTTPException(422, "仅周报任务支持修改 weekday")
+        try:
+            row = db.execute(
+                """UPDATE schedules
+                   SET at=coalesce(?,at),
+                       enabled=coalesce(?,enabled),
+                       weekday=coalesce(?,weekday)
+                   WHERE id=? RETURNING *""",
+                (body.at, body.enabled, body.weekday, sid),
+            ).fetchone()
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "该时刻已有同类任务") from None
+        if row["kind"] in ("morning", "weekly_briefing"):
+            db.notify("briefing")
+        return row
+
+
+@api.delete("/schedules/{sid}")
+def delete_schedule(sid: int):
+    with database() as db:
+        row = db.execute(
+            "DELETE FROM schedules WHERE id=? RETURNING kind", (sid,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "任务不存在")
+        if row["kind"] in ("morning", "weekly_briefing"):
+            db.notify("briefing")
+        return {"deleted": sid}
+
+
+def excerpt(text):
+    return " ".join(text.split())[:100]
+
+
+def digest(db, now):
+    day = now.date().isoformat()
+    since = (now.date() - timedelta(days=1)).isoformat()
+    from backend.core import todos as _todos
+
+    tasks = db.execute("""SELECT content, summary FROM tasks JOIN messages ON source_msg_id=id
+                        WHERE status='todo' ORDER BY id DESC LIMIT 10""").fetchall()
+    lines = [
+        f"# {day} · 每日早报",
+        "",
+        "## 待办",
+    ]
+    lines.extend([f"- {_todos.summarize_todo(r[0], r[1]) or excerpt(r[0])}" for r in tasks] or ["暂无待办"])
+    for key, label in storage.labels(db, active=True).items():
+        rows = db.execute(
+            """SELECT content,reply,archived,id,created_at FROM memory_entries WHERE domain=?
+                AND substr(created_at,1,10) BETWEEN ? AND ? ORDER BY created_at DESC,id DESC""",
+            (key, since, day),
+        ).fetchall()
+        notes = list(
+            dict.fromkeys(
+                excerpt(r["content"])
+                if r["id"]
+                else f"{r['created_at']} {r['content']}"
+                for r in rows
+                if r["archived"]
+            )
+        )
+        rows = [r for r in rows if r["id"]]
+        if rows:
+            lines.extend(
+                ["", f"## {label} · {len(rows)} 轮对话，{len(notes)} 条去重记录"]
+            )
+            lines.extend("- " + note for note in notes[:5])
+    return (
+        "\n".join(lines)
+        + "\n\n## 今日简报\n"
+        + "\n".join("- " + c["text"] for c in dreaming.cards(db, now.date()))
+    )
+
+
+def morning_events(db, day, digest_text):
+    # Untimed reminders use a task/day key. Timed tasks stay in the digest and
+    # receive a separate reminder from the due-time scheduler.
+    from backend.core import todos as _todos
+
+    tasks = db.execute("""SELECT source_msg_id AS task_id, content, summary, domain
+        FROM tasks JOIN messages ON source_msg_id=id
+        WHERE status='todo' AND due_at IS NULL ORDER BY id DESC LIMIT 10""").fetchall()
+    todo_count = db.execute("SELECT count(*) FROM tasks WHERE status='todo'").fetchone()[0]
+    echoes = db.execute("""SELECT id AS echo_id, decision_quote, due_date, space_slug
+        FROM decision_echoes WHERE status='pending' AND due_date<=?
+        ORDER BY due_date,id LIMIT 10""", (day,)).fetchall()
+    return [
+        *(("todo.due", {**dict(row), "content": excerpt(row["content"]),
+                        "summary": _todos.summarize_todo(row["content"], row["summary"]),
+                        "day": day, "due_at": None}) for row in tasks),
+        *(("echo.due", {**dict(row), "decision_quote": excerpt(row["decision_quote"])})
+          for row in echoes),
+        ("briefing.morning", {"day": day, "todo_count": todo_count,
+                              "due_echo_count": len(echoes), "digest": digest_text}),
+    ]
+
+
+def _dream(now, at, manual):
+    reclassified = dreaming.reclassify_unassigned_turns(now=now)
+    dreaming.cluster_all_spaces(now=now, status_window=dreaming.TOPIC_ACTIVITY_WINDOW)
+    with database() as db:
+        briefing_day = (
+            now.date().isoformat() if manual else dreaming.briefing_day_for(now, at, db)
+        )
+    dreaming.discover_spaces(briefing_day, now=now)
+    conflicts, conflict_data, skills = dreaming.discover_skills(briefing_day) or (
+        "",
+        [],
+        [],
+    )
+    verified = dreaming.verify_lint()
+    try:
+        with database() as db:
+            dreaming.curate_wiki(db, today=now, scope="recent")
+    except Exception:
+        logger.exception("Dreaming Wiki 夜间整理跳过")
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            dreaming.extract_wiki_relations(db)
+        except Exception:
+            logger.exception("Dreaming Wiki 语义关系抽取跳过")
+        topics.close_finished_topics(db, now.isoformat(timespec="seconds"))
+        review_data = dreaming.collect_review_delta(db, now.date())
+    with database() as db:
+        report = dreaming.build_dream_report(
+            db,
+            now,
+            review_data=review_data,
+            reclassified=reclassified,
+            verified_lint=verified,
+            conflicts_text=conflicts,
+        )
+    summary = report["headline"]
+    if reclassified:
+        summary += f" · 整理并归类了 {len(reclassified)} 条未归类对话"
+    return report, summary, briefing_day, conflict_data, skills
+
+
+def _due(job, now):
+    if not job["enabled"]:
+        return False
+    if job["kind"] == "weekly_briefing":
+        target_weekday = job["weekday"] if job["weekday"] is not None else 0
+        if now.weekday() != target_weekday:
+            return False
+    return (
+        job["at"] <= now.strftime("%H:%M")
+        and job["last_scheduled_day"] != now.date().isoformat()
+    )
+
+
+def _publish_morning_message(db, now, scheduled_day=None, *, plugin_sections=None):
+    message_id = db.execute(
+        """INSERT INTO messages(content,reply,created_at,archived,system_record,
+                                morning_briefing,scheduled_briefing_day)
+           VALUES ('','',?,0,1,?,?)""",
+        (
+            now.isoformat(timespec="seconds"),
+            json.dumps(
+                dreaming.morning_message(db, now, plugin_sections=plugin_sections),
+                ensure_ascii=False,
+            ),
+            scheduled_day,
+        ),
+    ).lastrowid
+    db.notify("message", message_id)
+    return message_id
+
+
+def _publish_weekly_message(db, now, *, week_key=None, plugin_sections=None):
+    payload = dreaming.weekly_message(
+        db, now, week_key=week_key, plugin_sections=plugin_sections
+    )
+    message_id = db.execute(
+        """INSERT INTO messages(content,reply,created_at,archived,system_record,
+                                morning_briefing,scheduled_briefing_day)
+           VALUES ('','',?,0,1,?,NULL)""",
+        (
+            now.isoformat(timespec="seconds"),
+            json.dumps(payload, ensure_ascii=False),
+        ),
+    ).lastrowid
+    db.notify("message", message_id)
+    return message_id, payload
+
+
+def run(sid, manual=False, now=None):
+    now = now or datetime.now().astimezone()
+    with database() as db:
+        probe = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
+        if not probe:
+            raise HTTPException(404, "任务不存在")
+        if not manual and not _due(probe, now):
+            return
+        is_dream = probe["kind"] == "dreaming"
+        is_weekly = probe["kind"] == "weekly_briefing"
+
+    if is_dream and not dreaming.begin_run(
+        sid,
+        trigger="manual" if manual else "scheduled",
+        started_at=now.isoformat(timespec="seconds"),
+    ):
+        if manual:
+            raise HTTPException(409, "Dreaming 正在整理中，请稍候")
+        return
+
+    domain_events = []
+    message_id = None
+    plugin_sections = []
+    tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
+    try:
+        if is_dream:
+            report, summary, briefing_day, conflicts, skills = _dream(
+                now, probe["at"], manual
+            )
+            result = dreaming.render_dream_markdown(report)
+        elif is_weekly:
+            week_key = dreaming.previous_completed_week_key(now.date())
+            week_key, start_date, end_date = dreaming._iso_week_bounds(week_key)
+            plugin_sections = dreaming._collect_plugin_sections_sync(
+                period_type="weekly",
+                period_key=week_key,
+                start_date=start_date,
+                end_date=end_date,
+                timezone_name=tz_name,
+            )
+        else:
+            day = now.date().isoformat()
+            yesterday = (now.date() - timedelta(days=1)).isoformat()
+            plugin_sections = dreaming._collect_plugin_sections_sync(
+                period_type="daily",
+                period_key=day,
+                start_date=yesterday,
+                end_date=yesterday,
+                timezone_name=tz_name,
+                base_date=day,
+            )
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            job = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
+            if not job:
+                raise HTTPException(404, "任务不存在")
+            if not manual and not _due(job, now):
+                if is_dream:
+                    dreaming.abort_run()
+                return
+            if is_dream:
+                dreaming.write_report(report, result)
+                dreaming.queue_summary(
+                    db,
+                    briefing_day,
+                    summary,
+                    dreaming.report_highlights(report, manual),
+                    conflicts,
+                    skills,
+                )
+            elif is_weekly:
+                message_id, weekly_payload = _publish_weekly_message(
+                    db, now, week_key=week_key, plugin_sections=plugin_sections
+                )
+                lines = [
+                    f"# {weekly_payload['period_key']} · 每周报告（{weekly_payload['start_date']} – {weekly_payload['end_date']}）",
+                    "",
+                    weekly_payload["headline"],
+                ]
+                for sec in plugin_sections:
+                    lines.append(f"- {sec['title']}：{sec.get('summary') or sec.get('subtitle') or '已更新'}")
+                result = "\n".join(lines)
+                if events.has_domain_listeners():
+                    domain_events = [
+                        (
+                            "briefing.weekly_ready",
+                            {
+                                "week": weekly_payload["period_key"],
+                                "start_date": weekly_payload["start_date"],
+                                "end_date": weekly_payload["end_date"],
+                                "headline": weekly_payload["headline"],
+                                "plugin_sections_count": len(plugin_sections),
+                            },
+                        )
+                    ]
+            else:
+                result = digest(db, now)
+                day = now.date().isoformat()
+                dreaming.save_daily_briefing_snapshot(
+                    db, now, plugin_sections=plugin_sections
+                )
+                if manual:
+                    db.execute(
+                        """INSERT INTO settings(key,value) VALUES (?,?)
+                           ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                        (storage.MORNING_MANUAL_DAY_KEY, day),
+                    )
+                if manual or not db.execute(
+                    "SELECT 1 FROM messages WHERE scheduled_briefing_day=?", (day,)
+                ).fetchone():
+                    message_id = _publish_morning_message(
+                        db,
+                        now,
+                        None if manual else day,
+                        plugin_sections=plugin_sections,
+                    )
+                if events.has_domain_listeners():
+                    domain_events = morning_events(db, day, result)
+            row = db.execute(
+                """UPDATE schedules SET result=?,last_run=?,last_scheduled_day=?
+                   WHERE id=? RETURNING *""",
+                (
+                    result,
+                    now.isoformat(timespec="seconds"),
+                    now.date().isoformat()
+                    if not manual
+                    else job["last_scheduled_day"],
+                    sid,
+                ),
+            ).fetchone()
+        data = dict(row)
+        if message_id is not None:
+            data["message_id"] = message_id
+        if is_dream:
+            data["dreaming"] = dreaming.finish_run(
+                sid,
+                finished_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                last_run=data["last_run"],
+                summary=summary,
+            )
+            events.publish("topics")
+            domain_events.append(("dreaming.report_ready", {
+                "day": briefing_day, "summary": summary, "skills_count": len(skills),
+                "conflicts_count": len(conflicts),
+            }))
+        events.publish("briefing")
+        for event_type, payload in domain_events:
+            events.emit_domain_event(event_type, payload)
+        return data
+    except Exception as exc:
+        if is_dream:
+            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            dreaming.fail_run(
+                sid,
+                finished_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                error=str(detail),
+            )
+        raise
+
+
+@api.post("/schedules/{sid}/run")
+def run_now(sid: int, feed_only: bool = False):
+    if not feed_only:
+        return run(sid, manual=True)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job = db.execute("SELECT kind FROM schedules WHERE id=?", (sid,)).fetchone()
+        if not job:
+            raise HTTPException(404, "任务不存在")
+        if job["kind"] != "morning":
+            raise HTTPException(422, "仅晨间简报支持只发到主会话")
+        now_local = datetime.now().astimezone()
+        day = now_local.date().isoformat()
+        yesterday = (now_local.date() - timedelta(days=1)).isoformat()
+        tz_name = getattr(now_local.tzinfo, "key", None) or now_local.tzname() or "UTC"
+        feed_plugins = dreaming._collect_plugin_sections_sync(
+            period_type="daily",
+            period_key=day,
+            start_date=yesterday,
+            end_date=yesterday,
+            timezone_name=tz_name,
+            base_date=day,
+        )
+        message_id = _publish_morning_message(
+            db, now_local, plugin_sections=feed_plugins
+        )
+    return {"message_id": message_id}
+
+
+def tick(now):
+    for job in schedules():
+        if _due(job, now):
+            try:
+                run(job["id"], now=now)
+            except Exception:
+                logger.exception("定时任务执行失败")
+
+
+def publish_minute(now, previous):
+    events.publish("quotas")
+    with database() as db:
+        at = dreaming.briefing_time(db)
+    new_day = previous is not None and previous.date() != now.date()
+    prior_time = previous.strftime("%H:%M") if previous and not new_day else ""
+    crossed = previous is not None and prior_time < at <= now.strftime("%H:%M")
+    if crossed or new_day:
+        events.publish("briefing")
+
+
+async def scheduler():
+    previous = None
+    while True:
+        now = datetime.now().astimezone()
+        minute = now.replace(second=0, microsecond=0)
+        try:
+            if minute != previous:
+                await asyncio.to_thread(publish_minute, minute, previous)
+                previous = minute
+            await asyncio.to_thread(tick, now)
+        except Exception:
+            logger.exception("读取定时任务失败")
+        await asyncio.sleep(30)
+
+
+def clean_completed_todos(today: Date):
+    with database() as db:
+        todos.purge_completed(db, today)
+
+
+async def todo_scheduler():
+    last_cleanup = None
+    while True:
+        now = datetime.now()
+        try:
+            await asyncio.to_thread(todos.dispatch_due, now)
+        except Exception:
+            logger.exception("待办提醒检查失败")
+        if now.date() != last_cleanup:
+            try:
+                await asyncio.to_thread(clean_completed_todos, now.date())
+                last_cleanup = now.date()
+            except Exception:
+                logger.exception("已完成待办清理失败")
+        await asyncio.sleep(todos.POLL_SECONDS)

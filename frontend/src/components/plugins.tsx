@@ -1,0 +1,780 @@
+import { BookOpen, Puzzle } from "lucide-react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from "react";
+import { isPluginHash } from "../hooks/use-plugin-history";
+import type { SubscribeEvents } from "../hooks/use-events";
+import type { StatusPanel } from "./plugin-status-panel";
+import { matchesConfig, type DocsMeta, type Match } from "./plugin-docs-drawer";
+import { PluginConfigPage, PluginHealth, PluginSwitch, PluginTabs, dirty, effectiveConfig,
+  emptyPatch, permissionLabel } from "./plugin-config-page";
+import "./plugins.css";
+
+export type Scalar = string | boolean | number;
+export type Value = Scalar | Scalar[];
+export type EnumLabels = Record<string, string>;
+export type Field = {
+  type: "string" | "boolean" | "integer" | "number" | "array";
+  title?: string;
+  description?: string;
+  default?: Value;
+  enum?: Scalar[];
+  minimum?: number;
+  maximum?: number;
+  maxLength?: number;
+  pattern?: string;
+  items?: { enum?: Scalar[]; "x-enum-labels"?: EnumLabels };
+  "x-secret"?: boolean;
+  "x-widget"?: string;
+  "x-group"?: string;
+  "x-collapsed"?: boolean;
+  "x-placeholder"?: string;
+  "x-visible-when"?: Match;
+  "x-required-when"?: Match;
+  "x-tier"?: "primary" | "advanced";
+  "x-enum-labels"?: EnumLabels;
+};
+type PluginAction = {
+  id: string;
+  style?: string;
+  "x-visible-when"?: Match;
+  visible_when?: Match;
+  tier?: "primary" | "secondary";
+};
+export type PluginViewItemPref = {
+  enabled: boolean;
+  live_render: boolean;
+  quick_entry: boolean;
+};
+
+export type PluginViewMeta = {
+  id: string;
+  title: string;
+  description?: string;
+  mode: "declarative" | "sandbox_html";
+  quick_entry: boolean;
+  quick_entry_label?: string;
+  icon?: string;
+  default_live_render: boolean;
+  enabled_by_default?: boolean;
+  default_params?: Record<string, unknown>;
+  surfaces?: string[];
+  enabled: boolean;
+  live_render: boolean;
+  quick_entry_active: boolean;
+  quick_entry_pref: boolean;
+  ready: boolean;
+};
+
+export type PluginHostPreferences = {
+  briefing: {
+    daily_enabled: boolean;
+    weekly_enabled: boolean;
+    density: "compact" | "detailed";
+    show_metrics: boolean;
+    show_highlights: boolean;
+    show_alerts: boolean;
+    show_sparkline: boolean;
+  };
+  views: {
+    quick_entry_enabled: boolean;
+    default_renderer: "auto" | "declarative" | "sandbox_html";
+    items?: Record<string, PluginViewItemPref>;
+  };
+};
+export type PluginBundledSkillItem = {
+  slug: string;
+  local_slug: string;
+  title: string;
+  trigger: string;
+  executor: string;
+  priority: number;
+  enabled: boolean;
+  active: boolean;
+  overridden_by_user: boolean;
+};
+export type Plugin = {
+  manifest: {
+    id: string;
+    name: string;
+    version: string;
+    description: string;
+    permissions: string[];
+    capabilities?: string[];
+    briefing?: {
+      daily?: { enabled_by_default?: boolean; title?: string; target_offset_days?: number; supports_history?: boolean };
+      weekly?: { enabled_by_default?: boolean; title?: string; supports_history?: boolean };
+      supports_daily?: boolean;
+      supports_weekly?: boolean;
+    };
+    bundled_skills?: (string | { slug?: string; path: string; priority?: number })[];
+    views?: {
+      id: string;
+      title?: string;
+      description?: string;
+      mode?: "declarative" | "sandbox_html";
+      renderer?: "declarative" | "sandbox_html";
+      quick_entry?: boolean | { enabled?: boolean; label?: string; icon?: string; default_params?: Record<string, unknown> };
+      default_live_render?: boolean;
+      default_params?: Record<string, unknown>;
+    }[];
+    ui_slots?: { actions?: PluginAction[] }[];
+    config_schema?: { properties?: Record<string, Field>; required?: string[] };
+  };
+  config: Record<string, Value>;
+  host_preferences?: PluginHostPreferences;
+  bundled_skills?: PluginBundledSkillItem[];
+  views?: PluginViewMeta[];
+  has_docs?: boolean;
+  docs_meta?: DocsMeta;
+  enabled: boolean;
+  status: "disabled" | "needs_config" | "active" | "degraded";
+  trust_level: "official" | "local";
+  requires_trust: boolean;
+  fingerprint: string;
+  update_source: SourceKind | null;
+  status_panel: StatusPanel | null;
+  actions: Record<string, string>;
+  actions_without_config: string[];
+  missing: string[];
+};
+type AvailablePlugin = Pick<Plugin["manifest"], "id" | "name" | "version" | "description">;
+type SourceKind = "github" | "registry" | "local" | "archive";
+type MarketSource = SourceKind | "official";
+type RegistryEntry = AvailablePlugin & { latest_version?: string; min_pa_version?: string | null };
+type Catalog = { items: Plugin[]; available: AvailablePlugin[]; default_registry_url?: string };
+export type Api = (path: string, options?: RequestInit) => Promise<Response>;
+export type Patch = { config: Record<string, Value>; clear_secrets: string[] };
+export function usePluginCatalog(enabled: boolean, api: Api, subscribeEvents: SubscribeEvents) {
+  const [catalog, setCatalog] = useState<Catalog>();
+  const [loadError, setLoadError] = useState("");
+  const scheduleRef = useRef<() => void>(() => {});
+  const refresh = useCallback(() => scheduleRef.current(), []);
+
+  useEffect(() => {
+    if (!enabled) {
+      setCatalog(undefined);
+      setLoadError("");
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let request: AbortController | undefined;
+    function schedule() {
+      if (timer !== undefined) return;
+      timer = setTimeout(async () => {
+        timer = undefined;
+        request?.abort();
+        const controller = new AbortController();
+        request = controller;
+        try {
+          const response = await api("plugins", { signal: controller.signal });
+          const data: Catalog = await response.json();
+          if (controller.signal.aborted) return;
+          setCatalog(data);
+          setLoadError("");
+        } catch (err) {
+          if (!controller.signal.aborted) {
+            setLoadError(err instanceof Error ? err.message : "插件请求失败");
+          }
+        }
+      }, 100);
+    }
+    scheduleRef.current = schedule;
+    schedule();
+    const unsubscribe = subscribeEvents(({ type }) => {
+      if (type === "plugins" || type === "skills" || type === "sync") schedule();
+    });
+    return () => {
+      unsubscribe();
+      clearTimeout(timer);
+      request?.abort();
+      scheduleRef.current = () => {};
+    };
+  }, [api, enabled, subscribeEvents]);
+
+  return { catalog, setCatalog, loadError, refresh };
+}
+
+export function PluginNav({ catalog, loadError, active, onClick }: {
+  catalog?: Catalog;
+  loadError: string;
+  active: boolean;
+  onClick: () => void;
+}) {
+  const installed = catalog?.items.length ?? 0;
+  const enabled = catalog?.items.filter((item) => item.enabled).length ?? 0;
+  const summary = catalog ? `已安装 ${installed} · 启用 ${enabled}`
+    : loadError ? "暂无法读取状态" : "正在读取状态";
+  const attention = catalog?.items.some((item) => item.status === "needs_config" || item.status === "degraded");
+  const notice = loadError ? "状态更新失败" : attention ? "有插件待配置或运行异常" : "";
+  const description = catalog && notice ? `${summary}，${notice}` : summary;
+
+  return (
+    <button className="nav primary-nav plugin-nav" type="button" aria-label={`插件中心，${description}`}
+      title={`插件中心 · ${description}`} aria-current={active ? "page" : undefined} onClick={onClick}>
+      <Puzzle aria-hidden="true" />
+      <span aria-hidden="true">插件中心</span>
+      {installed > 0 && (
+        <small className="plugin-nav-status" data-enabled={enabled > 0 || undefined} aria-hidden="true">
+          <span>{enabled > 0 ? `${enabled} 启用` : `已装 ${installed}`}</span>
+        </small>
+      )}
+    </button>
+  );
+}
+
+const sourceLabels: Record<SourceKind, string> = {
+  github: "GitHub 仓库",
+  registry: "自定义插件索引",
+  local: "本地目录",
+  archive: "本地 tar.gz 归档",
+};
+
+function jsonPost(body: object): RequestInit {
+  return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+}
+
+function confirmTrust(item: Plugin) {
+  const permissions = item.manifest.permissions.map((permission) => `• ${permissionLabel(permission)}（${permission}）`);
+  return window.confirm(
+    `「${item.manifest.name}」会在 Neko 宿主进程中执行。\n权限\n${permissions.join("\n") || "无"}\nSHA-256 指纹：${item.fingerprint}\n确认信任并启用？`,
+  );
+}
+
+function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installExternal }: {
+  api: Api;
+  busy: boolean;
+  defaultRegistry?: string;
+  installedIds: Set<string>;
+  installExternal: (kind: SourceKind, address: string, id: string | null) => Promise<void>;
+}) {
+  const sourceId = useId();
+  const [source, setSource] = useState<MarketSource>("official");
+  const [location, setLocation] = useState("");
+  const [pluginId, setPluginId] = useState("");
+  const [entries, setEntries] = useState<{ address: string; items: RegistryEntry[] }>();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const mode = source === "official" && !defaultRegistry ? "registry" : source;
+  const kind = mode === "official" ? "registry" : mode;
+  const address = mode === "official" ? defaultRegistry ?? "" : location.trim();
+  const items = entries?.address === address ? entries.items : undefined;
+
+  const request = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => request.current?.abort(), []);
+
+  async function perform(operation: (signal: AbortSignal) => Promise<void>, reading = false) {
+    if (request.current || busy) return;
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
+    setPending(true);
+    setError("");
+    try {
+      await operation(signal);
+    } catch (err) {
+      if (signal.aborted) return;
+      const detail = err instanceof Error ? err.message : "插件请求失败";
+      setError(reading && mode === "official"
+        ? `暂时无法读取官方插件市场（${detail}）。可在来源中切换到自定义索引或本地目录。`
+        : detail);
+    } finally {
+      if (!signal.aborted) {
+        request.current = null;
+        setPending(false);
+      }
+    }
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (kind === "registry") {
+      void perform(async (signal) => {
+        const response = await api("plugins/registry", { ...jsonPost({ location: address }), signal });
+        const items = await response.json();
+        if (!signal.aborted) setEntries({ address, items });
+      }, true);
+    } else {
+      void perform(() => installExternal(kind, address, pluginId.trim() || null));
+    }
+  }
+
+  const inputLabels = {
+    github: "仓库 URL",
+    registry: "索引 URL 或宿主机文件",
+    local: "宿主机目录",
+    archive: "宿主机归档文件",
+  };
+  const placeholders = {
+    github: "https://github.com/owner/repo",
+    registry: "https://example.org/registry.json",
+    local: "/path/to/plugin",
+    archive: "/path/to/plugin.tar.gz",
+  };
+
+  return (
+    <form onSubmit={submit}>
+      <fieldset className="plugin-group plugin-external" disabled={busy || pending}>
+        <legend>官方插件市场</legend>
+        <div className="plugin-field">
+          <label htmlFor={sourceId}>来源</label>
+          <select id={sourceId} value={mode} onChange={(event) => {
+            setSource(event.target.value as MarketSource);
+            setLocation("");
+            setPluginId("");
+            setEntries(undefined);
+            setError("");
+          }}>
+            {defaultRegistry && <option value="official">官方插件源</option>}
+            {Object.entries(sourceLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select>
+        </div>
+        {mode !== "official" && (
+          <label className="plugin-field">{inputLabels[kind]}
+            <input required value={location} maxLength={2048} placeholder={placeholders[kind]}
+              onChange={(event) => {
+                setLocation(event.target.value);
+                setEntries(undefined);
+                setError("");
+              }} />
+          </label>
+        )}
+        {kind !== "registry" && (
+          <label className="plugin-field">插件 ID（多插件来源必填）
+            <input value={pluginId} maxLength={48} onChange={(event) => setPluginId(event.target.value)} />
+          </label>
+        )}
+        <button className="primary" type="submit" disabled={!address}>
+          {kind !== "registry" ? "安装" : items ? "刷新插件列表" : mode === "official" ? "浏览官方插件" : "读取索引"}
+        </button>
+        {pending && <small role="status">正在处理…</small>}
+        {error && <p className="plugin-feedback" role="alert">{error}</p>}
+        {items?.length === 0 && <small>索引中暂无插件</small>}
+        {!!items?.length && (
+          <ul className="plugin-grid" aria-label="索引插件">
+            {items.map((item) => (
+              <li key={item.id} className="plugin-market-item">
+                <strong>{item.name}</strong>
+                {item.description && <p>{item.description}</p>}
+                <small>v{item.latest_version ?? item.version} · 最低宿主版本 {item.min_pa_version || "未声明"}</small>
+                {installedIds.has(item.id) ? <small>已安装</small> : (
+                  <button type="button" className="pill" aria-label={`安装 ${item.name}`}
+                    onClick={() => void perform(() => installExternal(kind, address, item.id))}>
+                    安装
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </fieldset>
+    </form>
+  );
+}
+
+function pluginFromHash(hash: string) {
+  if (!hash.startsWith("#plugins/")) return "";
+  try {
+    return decodeURIComponent(hash.slice("#plugins/".length));
+  } catch {
+    return "";
+  }
+}
+
+function pluginHash(id: string) {
+  return id ? "#plugins/" + encodeURIComponent(id) : "#plugins";
+}
+
+type HubTab = "installed" | "market";
+
+function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
+  focusOnReturn }: {
+  catalog: Catalog;
+  busy: boolean;
+  api: Api;
+  open: (id: string, docs?: boolean) => void;
+  toggle: (item: Plugin) => void;
+  install: (id: string) => void;
+  installExternal: (kind: SourceKind, address: string, id: string | null) => Promise<void>;
+  focusOnReturn: boolean;
+}) {
+  const [tab, setTab] = useState<HubTab>("installed");
+  const prefix = useId();
+  const hub = useRef<HTMLElement>(null);
+  const enabled = catalog.items.filter((item) => item.enabled).length;
+  const needsConfig = catalog.items.filter((item) => item.status === "needs_config").length;
+  function changeTab(next: HubTab) {
+    if (!busy) setTab(next);
+  }
+
+  useEffect(() => {
+    if (!focusOnReturn) return;
+    hub.current?.closest("main")?.scrollTo(0, 0);
+    hub.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
+  }, [focusOnReturn]);
+
+  return <section ref={hub} className="plugin-hub">
+    <header className="plugin-hub-header">
+      <PluginTabs label="插件中心分区" prefix={prefix} active={tab} setActive={changeTab} tabs={[
+        { id: "installed", label: `已安装 (${catalog.items.length})` }, { id: "market", label: "插件市场" },
+      ]} />
+      {tab === "installed" && <div className="plugin-hub-controls">
+        {catalog.items.length > 0 && <small>{enabled} 个已启用 · {needsConfig} 个待配置</small>}
+        <button type="button" className="pill" disabled={busy} onClick={() => changeTab("market")}>+ 安装插件</button>
+      </div>}
+    </header>
+    <div role="tabpanel" id={prefix + tab + "-panel"} aria-labelledby={prefix + tab}>
+      {tab === "installed" ? (catalog.items.length === 0 ?
+        <div className="plugin-group plugin-hub-empty">
+          <Puzzle size={26} aria-hidden="true" />
+          <p>还没有安装插件</p>
+          <button type="button" className="primary" disabled={busy} onClick={() => changeTab("market")}>浏览插件市场</button>
+        </div> :
+        <ul className="plugin-grid">
+          {catalog.items.map((item) => <li key={item.manifest.id} className="plugin-group plugin-tile">
+            <div className="plugin-tile-heading">
+              <Puzzle size={20} aria-hidden="true" />
+              <div><h3>{item.manifest.name}</h3><small>v{item.manifest.version}</small></div>
+              <PluginSwitch plugin={item} disabled={busy} toggle={() => toggle(item)} />
+            </div>
+            <PluginHealth plugin={item} />
+            <p className="plugin-tile-summary">{item.status_panel?.summary || item.manifest.description}</p>
+            <div className="plugin-actions">
+              <button className={item.status === "needs_config" ? "primary plugin-select" : "pill plugin-select"}
+                type="button" disabled={busy} onClick={() => open(item.manifest.id)}>
+                {item.status === "needs_config" ? "去配置" : "配置"}
+              </button>
+              {item.has_docs && item.docs_meta && <button type="button" className="pill plugin-hub-tutorial"
+                disabled={busy} onClick={() => open(item.manifest.id, true)}>
+                <BookOpen size={15} aria-hidden="true" /> 教程
+              </button>}
+            </div>
+          </li>)}
+        </ul>) : <div className="plugin-market">
+        {catalog.available.length > 0 && <section aria-labelledby={prefix + "-available"}>
+          <h3 id={prefix + "-available"}>内置可安装</h3>
+          <ul className="plugin-grid">
+            {catalog.available.map((item) => <li key={item.id} className="plugin-group plugin-tile">
+              <div className="plugin-tile-heading">
+                <Puzzle size={20} aria-hidden="true" />
+                <div><h3>{item.name}</h3><small>内置 · v{item.version}</small></div>
+              </div>
+              <p className="plugin-tile-summary">{item.description}</p>
+              <button className="pill" type="button" disabled={busy} aria-label={`安装 ${item.name}`}
+                onClick={() => install(item.id)}>安装</button>
+            </li>)}
+          </ul>
+        </section>}
+        <ExternalInstaller api={api} busy={busy} defaultRegistry={catalog.default_registry_url}
+          installedIds={new Set(catalog.items.map((item) => item.manifest.id))}
+          installExternal={installExternal} />
+      </div>}
+    </div>
+  </section>;
+}
+
+export function PluginsView({ api, directory, navigationGuard, writeHash }: {
+  api: Api;
+  directory: ReturnType<typeof usePluginCatalog>;
+  navigationGuard: RefObject<((hash: string) => boolean) | null>;
+  writeHash: (hash: string, replace?: boolean) => void;
+}) {
+  const { catalog, setCatalog, loadError, refresh } = directory;
+  const [selected, setSelected] = useState(() => pluginFromHash(window.location.hash));
+  const [busy, setBusy] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  const [formVersion, setFormVersion] = useState(0);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState("");
+  const [blockedAction, setBlockedAction] = useState(false);
+  const [actionCopies, setActionCopies] = useState<{ id: string; items: unknown }>();
+  const [draft, setDraft] = useState<{ fingerprint: string; patch: Patch }>();
+  const [openDocs, setOpenDocs] = useState(false);
+  const focusHub = useRef(false);
+
+  const plugin = catalog?.items.find((item) => item.manifest.id === selected);
+  const patch = draft && draft.fingerprint === plugin?.fingerprint ? draft.patch : emptyPatch;
+  const hasDraft = dirty(patch);
+  const config = effectiveConfig(plugin, patch);
+
+  useLayoutEffect(() => {
+    if (request.current?.signal.aborted) {
+      request.current = null;
+      setBusy(false);
+    }
+    return () => request.current?.abort();
+  }, [selected, plugin?.fingerprint]);
+  useEffect(() => {
+    if (!hasDraft) setBlockedAction(false);
+  }, [hasDraft]);
+
+  const select = useCallback((id: string, docs = false) => {
+    request.current?.abort();
+    request.current = null;
+    setBusy(false);
+    focusHub.current = !id;
+    setSelected(id);
+    setDraft(undefined);
+    setOpenDocs(docs);
+    setBlockedAction(false);
+    setActionCopies(undefined);
+    setError("");
+    setStatus("");
+  }, []);
+
+  function open(id: string, docs = false) {
+    writeHash(pluginHash(id));
+    select(id, docs);
+  }
+
+  const confirmLeave = useCallback(() => !hasDraft
+    || window.confirm("当前配置有未保存改动，离开将丢失修改，确定离开？"), [hasDraft]);
+
+  function returnToHub() {
+    writeHash(pluginHash(""), true);
+    select("");
+  }
+
+  useLayoutEffect(() => {
+    navigationGuard.current = (hash) => {
+      const next = pluginFromHash(hash);
+      if (isPluginHash(hash) && next === selected) return true;
+      if (request.current || !confirmLeave()) return false;
+      select(next);
+      return true;
+    };
+    return () => { navigationGuard.current = null; };
+  }, [confirmLeave, navigationGuard, select, selected]);
+
+  useLayoutEffect(() => {
+    if (catalog && selected && !plugin) {
+      writeHash(pluginHash(""), true);
+      select("");
+    }
+  }, [catalog, plugin, select, selected, writeHash]);
+
+  useEffect(() => {
+    if (!hasDraft) return;
+    function onUnload(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    window.addEventListener("beforeunload", onUnload);
+    return () => window.removeEventListener("beforeunload", onUnload);
+  }, [hasDraft]);
+
+  useEffect(() => {
+    if (status !== "配置已保存") return;
+    const timer = setTimeout(() => setStatus(""), 3000);
+    return () => clearTimeout(timer);
+  }, [status]);
+
+  async function mutate(run: (signal: AbortSignal) => Promise<void>, showError = true) {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
+    setBusy(true);
+    setStatus("");
+    setError("");
+    setActionCopies(undefined);
+    setBlockedAction(false);
+    try {
+      await run(signal);
+    } catch (err) {
+      if (signal.aborted) return;
+      if (showError) setError(err instanceof Error ? err.message : "插件请求失败");
+      throw err;
+    } finally {
+      if (!signal.aborted) {
+        request.current = null;
+        setBusy(false);
+      }
+    }
+  }
+
+  function update(id: string, suffix: string, options: RequestInit) {
+    return mutate(async (signal) => {
+      const response = await api("plugins/" + encodeURIComponent(id) + suffix, { ...options, signal });
+      if (signal.aborted) return;
+      if (options.method === "DELETE") {
+        setCatalog((previous) => previous && {
+          ...previous, items: previous.items.filter((item) => item.manifest.id !== id),
+        });
+        returnToHub();
+        setStatus("插件已卸载");
+        refresh();
+        return;
+      }
+      const result = await response.json();
+      if (signal.aborted) return;
+      if (suffix.startsWith("/actions/")) {
+        refresh();
+        if (result?.ok === false) throw Error(result.error || result.message || "插件动作执行失败");
+        if (Array.isArray(result?.data?.copy_items)) setActionCopies({ id, items: result.data.copy_items });
+        setStatus(result?.message || (result?.skipped_reason ? "操作已跳过" : "操作已完成"));
+        return;
+      }
+      setCatalog((previous) => {
+        if (!previous) return previous;
+        const items = previous.items.some((item) => item.manifest.id === id)
+          ? previous.items.map((item) => item.manifest.id === id ? result : item)
+          : [...previous.items, result];
+        return { ...previous, items, available: previous.available.filter((item) => item.id !== id) };
+      });
+      if (suffix === "/update") setStatus(result.fingerprint === plugin?.fingerprint
+        ? "插件已是来源中的当前版本" : "插件已更新，请确认信任后启用");
+      if (suffix === "/config") {
+        resetDraft();
+        setStatus("配置已保存");
+      }
+      if (suffix === "/preferences") {
+        setStatus("展示偏好已保存");
+      }
+      if (suffix === "/install") {
+        open(id);
+        setStatus("插件已安装");
+        refresh();
+      }
+    });
+  }
+
+  function installExternal(kind: SourceKind, location: string, pluginId: string | null) {
+    return mutate(async (signal) => {
+      const response = await api("plugins/install", { ...jsonPost({ kind, location, plugin_id: pluginId }), signal });
+      let item: Plugin = await response.json();
+      if (signal.aborted) return;
+      let enableError: string | undefined;
+      if (kind === "registry" && item.requires_trust && confirmTrust(item)) {
+        try {
+          const enabled = await api("plugins/" + encodeURIComponent(item.manifest.id) + "/enable",
+            { ...jsonPost({ fingerprint: item.fingerprint }), signal });
+          item = await enabled.json();
+        } catch (err) {
+          enableError = err instanceof Error ? err.message : "启用失败";
+        }
+      }
+      if (signal.aborted) return;
+      setCatalog((previous) => previous && {
+        ...previous,
+        items: [...previous.items.filter((existing) => existing.manifest.id !== item.manifest.id), item],
+        available: previous.available.filter((available) => available.id !== item.manifest.id),
+      });
+      open(item.manifest.id);
+      if (enableError) setError("插件已安装，启用失败：" + enableError);
+      else setStatus(item.enabled ? "插件已安装并启用" : "插件已安装，可在配置页启用");
+      refresh();
+    }, false);
+  }
+
+  function resetDraft() {
+    setDraft(undefined);
+    setBlockedAction(false);
+    setError("");
+    setFormVersion((version) => version + 1);
+  }
+
+  function toggle(item: Plugin) {
+    if (!item.enabled && item.requires_trust && !confirmTrust(item)) return;
+    const options = item.enabled ? { method: "POST" } : jsonPost({ fingerprint: item.fingerprint });
+    void update(item.manifest.id, item.enabled ? "/disable" : "/enable", options).catch(() => {});
+  }
+
+  function uninstall(item: Plugin) {
+    if (!confirmLeave() || !window.confirm(`卸载「${item.manifest.name}」并清除其凭证？普通配置将保留。`)) return;
+    void update(item.manifest.id, "", { method: "DELETE" }).catch(() => {});
+  }
+
+  const feedback = error ? <p className="plugin-feedback" role="alert">{error}</p>
+    : status ? <p className="plugin-feedback" role="status">{status}</p> : null;
+  const actionSpecs = new Map(plugin?.manifest.ui_slots?.flatMap((slot) =>
+    slot.actions?.map((action) => [action.id, action] as const) ?? []));
+  function canAct(id: string) {
+    if (!plugin?.enabled || busy || !Object.hasOwn(plugin.actions, id)) return false;
+    const action = actionSpecs.get(id);
+    return matchesConfig(action?.["x-visible-when"] ?? action?.visible_when, config)
+      && (dirty(patch) || !plugin.missing.length || plugin.actions_without_config.includes(id));
+  }
+  function runAction(id: string) {
+    if (!canAct(id)) return;
+    if (dirty(patch)) {
+      setStatus("");
+      setError("");
+      setBlockedAction(true);
+      return;
+    }
+    void update(selected, "/actions/" + encodeURIComponent(id), { method: "POST" }).catch(() => {});
+  }
+  function actionButtons(tier: "primary" | "secondary") {
+    const buttons = Object.entries(plugin?.actions ?? {}).filter(([id]) => {
+      const action = actionSpecs.get(id);
+      return (action?.tier ?? "primary") === tier
+        && matchesConfig(action?.["x-visible-when"] ?? action?.visible_when, config);
+    }).map(([id, label]) => (
+      <button key={id} className={actionSpecs.get(id)?.style === "primary" ? "primary" : "pill"} type="button"
+        disabled={!canAct(id)} onClick={() => runAction(id)}>{label}</button>
+    ));
+    return buttons.length ? buttons : null;
+  }
+
+  return (
+    <section className="plugins-view" aria-label="插件工作台">
+      {loadError && (
+        <p className="plugin-feedback" role="alert">
+          {loadError} <button type="button" className="pill" onClick={refresh}>重试</button>
+        </p>
+      )}
+      {!plugin && feedback}
+      {!catalog && !loadError && <p role="status">正在加载插件…</p>}
+      {catalog && (plugin ? <PluginConfigPage key={selected + ":" + plugin.fingerprint}
+        plugin={plugin} api={api} busy={busy} leave={() => {
+          if (!request.current && confirmLeave()) returnToHub();
+        }}
+        toggle={() => toggle(plugin)} initiallyOpenDocs={openDocs}
+        patch={patch} setPatch={(change) => setDraft((previous) => ({
+          fingerprint: plugin.fingerprint,
+          patch: change(previous?.fingerprint === plugin.fingerprint ? previous.patch : emptyPatch),
+        }))}
+        reset={resetDraft} formVersion={formVersion}
+        save={(patch) => update(selected, "/config", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        })}
+        savePreferences={(prefsPatch) => update(selected, "/preferences", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(prefsPatch),
+        })}
+        toggleBundledSkill={(canonicalSlug, enabled) => mutate(async (signal) => {
+          await api("skills/" + encodeURIComponent(canonicalSlug) + "/toggle", {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled }),
+            signal,
+          });
+          if (signal.aborted) return;
+          setCatalog((previous) => previous && {
+            ...previous,
+            items: previous.items.map((item) => item.manifest.id !== selected ? item : {
+              ...item,
+              bundled_skills: item.bundled_skills?.map((sk) =>
+                sk.slug === canonicalSlug ? { ...sk, enabled } : sk,
+              ),
+            }),
+          });
+          setStatus(enabled ? "已启用插件内置 Skill" : "已停用插件内置 Skill");
+        })}
+        primary={actionButtons("primary")} secondary={actionButtons("secondary")}
+        feedback={feedback} blockedAction={blockedAction && hasDraft}
+        actionCopies={actionCopies?.id === selected ? actionCopies.items : undefined}
+        runAction={runAction} canAct={canAct}
+        source={plugin.update_source ? sourceLabels[plugin.update_source] : plugin.trust_level === "official" ? "内置" : "本地"}
+        update={() => {
+          if (confirmLeave()) void update(selected, "/update", { method: "POST" }).catch(() => {});
+        }}
+        uninstall={() => uninstall(plugin)} /> :
+        <PluginHub catalog={catalog} busy={busy} api={api}
+          open={open} toggle={toggle} focusOnReturn={focusHub.current} installExternal={installExternal}
+          install={(id) => void update(id, "/install", { method: "POST" }).catch(() => {})} />)}
+    </section>
+  );
+}

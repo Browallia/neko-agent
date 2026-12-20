@@ -1,0 +1,146 @@
+"""Transport-neutral contracts for pluggable LLM/CLI runtime adapters."""
+
+from __future__ import annotations
+
+import asyncio
+from base64 import b64encode
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+
+class RuntimeFailure(ValueError):
+    """Raised when a runtime adapter fails to complete a turn."""
+
+
+class RuntimeIdleTimeout(RuntimeFailure):
+    """Raised when the native runtime stops emitting stdout frames."""
+
+
+@dataclass(frozen=True)
+class PendingMessage:
+    """A follow-up user message queued or steered into a running subtask."""
+
+    id: int
+    content: str
+    mode: Literal["queue", "steer"] = "queue"
+    source: str = "main_chat"
+
+
+@dataclass
+class TurnControl:
+    """Live multi-turn inbox and soft-interrupt controller for active subtasks."""
+
+    steer_event: asyncio.Event
+    pop_next: Callable[[], Awaitable[PendingMessage | None]]
+    complete_turn: Callable[[int | None, str, str], Awaitable[None]]
+    initial_message_id: int | None = None
+    on_message_started: Callable[[PendingMessage], Awaitable[None]] | None = None
+
+
+@dataclass(frozen=True)
+class RuntimeTurn:
+    """Unified execution request across API and native CLI runtimes."""
+
+    messages: list[dict[str, Any]]
+    model: str = "default"
+    workdir: str = "/"
+    system_static: str = ""
+    system_dynamic: str = ""
+    tools: list[dict[str, Any]] | None = None
+    effort: str = ""
+    session_id: str = ""
+    sandbox: str = "read-only"
+    json_mode: bool = False
+    allow_native_tools: bool = False
+    auxiliary: bool = False
+    web_backend: str = ""
+    web_mcp: bool = False
+    app_mcp_context: str = ""
+    safety_hook_url: str = ""
+    safety_secret: str = field(default="", repr=False)
+    require_session: bool = False
+    stream_response: bool = True
+    max_output_tokens: int | None = None
+    timeout: float | None = 180.0
+    idle_timeout: float | None = None
+    on_idle: Callable[[float], Awaitable[None]] | None = None
+    is_idle_paused: Callable[[], bool] | None = field(default=None, repr=False)
+    images: Sequence[tuple[str, bytes]] = field(default=(), repr=False)
+    control: TurnControl | None = field(default=None, repr=False)
+    fallback_prompt: str = field(default="", repr=False)
+
+    @property
+    def encoded_images(self) -> list[tuple[str, str]]:
+        return [(mime, b64encode(data).decode("ascii")) for mime, data in self.images]
+
+    @property
+    def timeout_seconds(self) -> float | None:
+        return self.timeout if self.timeout is not None and self.timeout > 0 else None
+
+    def timeout_context(self) -> asyncio.Timeout | nullcontext[None]:
+        seconds = self.timeout_seconds
+        return asyncio.timeout(seconds) if seconds is not None else nullcontext()
+
+    @property
+    def system_prompt(self) -> str:
+        parts = [p.strip() for p in (self.system_static, self.system_dynamic) if p and p.strip()]
+        if parts:
+            return "\n\n".join(parts)
+        for msg in self.messages:
+            if msg.get("role") == "system" and isinstance(msg.get("content"), str):
+                return msg["content"]
+        return ""
+
+    @property
+    def user_text(self) -> str:
+        for msg in reversed(self.messages):
+            if msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                return msg["content"]
+        return self.messages[-1]["content"] if self.messages else ""
+
+
+@dataclass(frozen=True)
+class RuntimeEvent:
+    """Normalized streaming event emitted by any runtime adapter.
+
+    Kinds:
+      - "session": native session/thread id (str)
+      - "delta": incremental assistant text chunk (str), optionally grouped by meta["message_id"]
+      - "message_phase": late phase classification for meta["message_id"] (str)
+      - "live_delta": draft incremental preview chunk (does not alter final response)
+      - "progress": human-readable background step status (str)
+      - "step": structured redacted step dict (item_id, kind, status, title, summary, output_preview, duration_ms)
+      - "turn_boundary": marker when a live multi-turn subtask switches to the next user message
+      - "tool_calls": list of OpenAI-format tool calls at round end
+      - "usage": token count (int) or usage dict
+      - "meta": metadata dict update
+      - "done": completion marker (optional finish_reason in meta)
+    """
+
+    kind: str
+    value: Any = None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RuntimeHealth:
+    """Health and authentication probe snapshot for a runtime."""
+
+    available: bool
+    status: str  # "ready" | "not_installed" | "not_logged_in" | "unconfigured" | "unavailable"
+    detail: str = ""
+    auth_required: bool = False
+
+
+class RuntimeAdapter(Protocol):
+    name: str
+
+    def is_configured(self) -> bool: ...
+
+    async def probe_health(self) -> RuntimeHealth: ...
+
+    def stream(
+        self, turn: RuntimeTurn, cancel_event: asyncio.Event | None = None
+    ) -> AsyncIterator[RuntimeEvent]: ...

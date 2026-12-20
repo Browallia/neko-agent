@@ -1,0 +1,393 @@
+import { useId, useRef, useState } from "react";
+import { CalendarRange, ChevronDown, ChevronRight, RotateCcw, Sunrise, Trash2 } from "lucide-react";
+import type { BriefingPluginSection, MorningBriefing } from "../lib/chat-types";
+import { todoDisplayDetail, todoDisplaySummary } from "../lib/todo-display";
+import { BriefingPluginSections } from "./briefing-plugin-sections";
+import "./morning-briefing-card.css";
+
+type Props = {
+  briefing: MorningBriefing;
+  scheduledAt: string | null;
+  editSchedule: () => void;
+  finishTodo: (id: number) => Promise<boolean>;
+  openSpace: (slug: string) => void;
+  openEcho: (id: number) => void;
+  openDreaming: () => void;
+  openProposals: () => void;
+  openWiki?: (id: number) => void;
+  deleteWiki?: (id: number) => Promise<boolean>;
+  rollbackWiki?: (sha: string) => Promise<boolean>;
+  askPrompt?: (prompt: string) => void;
+  openPluginDetail?: (section: BriefingPluginSection) => void;
+};
+
+const dateFormat = new Intl.DateTimeFormat("zh-CN", {
+  month: "long", day: "numeric", weekday: "short", timeZone: "UTC",
+});
+const collapsedWikiLimit = 2;
+
+function spaceTone(slug: string): string {
+  if (slug === "life" || slug === "daily" || slug === "work" || slug === "stock") return slug;
+  return "custom";
+}
+
+export function MorningBriefingCard({
+  briefing, scheduledAt, editSchedule, finishTodo, openSpace, openEcho,
+  openDreaming, openProposals, openWiki, deleteWiki, rollbackWiki,
+  askPrompt, openPluginDetail,
+}: Props) {
+  const { date, sections } = briefing;
+  const titleId = useId();
+  const wikiListId = useId();
+  const [saving, setSaving] = useState<ReadonlySet<number>>(new Set());
+  const [error, setError] = useState("");
+  const inFlight = useRef(new Set<number>());
+
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [deletingIds, setDeletingIds] = useState<ReadonlySet<number>>(new Set());
+  const [removedWikiIds, setRemovedWikiIds] = useState<ReadonlySet<number>>(new Set());
+  const [wikiExpanded, setWikiExpanded] = useState(false);
+  const [wikiError, setWikiError] = useState("");
+  const deletingRef = useRef(new Set<number>());
+
+  const [confirmRollback, setConfirmRollback] = useState(false);
+  const [rollingBack, setRollingBack] = useState(false);
+  const [rolledBackSha, setRolledBackSha] = useState<string | null>(null);
+
+  async function complete(id: number) {
+    if (inFlight.current.has(id)) return;
+    inFlight.current.add(id);
+    setSaving(new Set(inFlight.current));
+    setError("");
+    try {
+      if (!await finishTodo(id)) setError("待办未能完成，请重试");
+    } catch {
+      setError("待办未能完成，请重试");
+    } finally {
+      inFlight.current.delete(id);
+      setSaving(new Set(inFlight.current));
+    }
+  }
+
+  async function handleDeleteWiki(id: number) {
+    if (!deleteWiki || deletingRef.current.has(id)) return;
+    deletingRef.current.add(id);
+    setDeletingIds(new Set(deletingRef.current));
+    setWikiError("");
+    try {
+      const ok = await deleteWiki(id);
+      if (ok) {
+        setConfirmDeleteId((cur) => (cur === id ? null : cur));
+        setRemovedWikiIds((cur) => new Set(cur).add(id));
+      } else {
+        setWikiError("Wiki 页面未能删除，请重试");
+      }
+    } catch {
+      setWikiError("Wiki 页面未能删除，请重试");
+    } finally {
+      deletingRef.current.delete(id);
+      setDeletingIds(new Set(deletingRef.current));
+    }
+  }
+
+  async function handleRollbackWiki(sha: string) {
+    if (!rollbackWiki || rollingBack) return;
+    setRollingBack(true);
+    setWikiError("");
+    try {
+      const ok = await rollbackWiki(sha);
+      if (ok) {
+        setConfirmRollback(false);
+        setRolledBackSha(sha);
+      } else {
+        setWikiError("回滚失败，请稍后重试");
+      }
+    } catch {
+      setWikiError("回滚失败，请稍后重试");
+    } finally {
+      setRollingBack(false);
+    }
+  }
+
+  const content = sections.map((section) => {
+    switch (section.kind) {
+      case "todos":
+        if (!section.items.length) return null;
+        return (
+          <section className="morning-section" key={section.kind}>
+            <h3>今日待办 <span className="morning-todo-count">
+              {section.items.filter((todo) => !todo.archived && !todo.done && !saving.has(todo.id)).length} 项
+            </span></h3>
+            <ul>
+              {section.items.map((todo) => {
+                const checked = Boolean(todo.archived || todo.done || saving.has(todo.id));
+                const due = todo.due_at;
+                const overdue = due && due.slice(0, 10) < date;
+                const summary = todoDisplaySummary(todo);
+                const detail = todoDisplayDetail(todo);
+                return (
+                  <li key={todo.id}>
+                    <label className={todo.archived ? "morning-todo morning-todo-archived" : "morning-todo"}>
+                      <input type="checkbox" checked={checked} disabled={checked}
+                        onChange={todo.archived ? undefined : () => void complete(todo.id)} />
+                      <span>
+                        <span className="morning-todo-content">{summary}</span>
+                        {detail && <small className="morning-todo-detail">{detail}</small>}
+                        {todo.archived && <small>已归档</small>}
+                      </span>
+                      {due && (
+                        <time className={overdue && !todo.archived ? "morning-todo-overdue" : undefined}
+                          dateTime={due.replace(" ", "T")}>
+                          {overdue ? due.slice(5, 10) + " " : ""}{due.slice(11, 16)}
+                        </time>
+                      )}
+                    </label>
+                  </li>
+                );
+              })}
+            </ul>
+            {error && <p className="morning-error" role="alert">{error}</p>}
+          </section>
+        );
+      case "topics":
+        if (!section.items.length) return null;
+        return (
+          <section className="morning-section morning-topics-section" key={section.kind}>
+            <h3>近期进展</h3>
+            <ul>
+              {section.items.map((topic) => (
+                <li key={topic.topic_id}>
+                  <button type="button" className="morning-topic" onClick={() => openSpace(topic.space_slug)}>
+                    <span className="morning-topic-label">
+                      <small>{topic.space_label}</small>{" "}
+                      <span>{topic.title}</span>
+                    </span>
+                    <ChevronRight aria-hidden="true" />
+                  </button>
+                  {topic.summary && <p className="morning-topic-summary" title={topic.summary}>{topic.summary}</p>}
+                </li>
+              ))}
+            </ul>
+          </section>
+        );
+      case "wiki": {
+        const wikiItems = section.items.filter((item) => !removedWikiIds.has(item.id));
+        const extraCount = wikiItems.length - collapsedWikiLimit;
+        const visibleItems = wikiExpanded ? wikiItems : wikiItems.slice(0, collapsedWikiLimit);
+        const curation = section.curation;
+        const hasCuration = Boolean(
+          curation && (curation.merged_count > 0 || curation.pruned_count > 0),
+        );
+        if (!visibleItems.length && !hasCuration) return null;
+
+        const curationParts: string[] = [];
+        if (curation?.merged_count) curationParts.push(`合并 ${curation.merged_count} 篇`);
+        if (curation?.pruned_count) curationParts.push(`清理 ${curation.pruned_count} 篇`);
+        const sha = curation?.rollback_sha || null;
+        const isRolledBack = Boolean(sha && rolledBackSha === sha);
+
+        return (
+          <section className="morning-section morning-wiki-section" key={section.kind}>
+            <div className="morning-wiki-header">
+              <h3>
+                知识沉淀
+                {wikiItems.length > 0 && (
+                  <span className="morning-wiki-pill">{wikiItems.length} 篇</span>
+                )}
+              </h3>
+            </div>
+            {hasCuration && (
+              <div className="morning-wiki-curation" role="status">
+                <span className="morning-wiki-curation-text">
+                  昨夜 Dreaming {curationParts.join(" · ")}
+                </span>
+                {sha && rollbackWiki && (
+                  <div className="morning-wiki-curation-actions">
+                    {isRolledBack ? (
+                      <span className="morning-wiki-done-tag">已回滚</span>
+                    ) : confirmRollback ? (
+                      <>
+                        <button
+                          type="button"
+                          className="morning-wiki-confirm-btn"
+                          disabled={rollingBack}
+                          onClick={() => void handleRollbackWiki(sha)}
+                        >
+                          {rollingBack ? "回滚中…" : "确认回滚"}
+                        </button>
+                        <button
+                          type="button"
+                          className="morning-wiki-cancel-btn"
+                          disabled={rollingBack}
+                          onClick={() => setConfirmRollback(false)}
+                        >
+                          取消
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="morning-wiki-rollback-btn"
+                        onClick={() => setConfirmRollback(true)}
+                      >
+                        <RotateCcw aria-hidden="true" />
+                        <span>回滚</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+            {visibleItems.length > 0 && (
+              <ul className="morning-wiki-list" id={wikiListId}>
+                {visibleItems.map((item) => {
+                  const tone = spaceTone(item.space_slug);
+                  const confirming = confirmDeleteId === item.id;
+                  const deleting = deletingIds.has(item.id);
+                  return (
+                    <li
+                      key={item.id}
+                      className={deleting ? "morning-wiki-item morning-wiki-item-busy" : "morning-wiki-item"}
+                    >
+                      <div className="morning-wiki-row">
+                        <button
+                          type="button"
+                          className="morning-wiki-open"
+                          onClick={() => openWiki?.(item.id)}
+                          disabled={!openWiki}
+                        >
+                          <span className="morning-wiki-title-line">
+                            <span className={`morning-wiki-space morning-wiki-space-${tone}`}>
+                              <span className="morning-wiki-dot" aria-hidden="true" />
+                              {item.space_name}
+                            </span>
+                            <span className="morning-wiki-title">{item.title}</span>
+                          </span>
+                          {(item.evolution_delta || item.summary) && (
+                            <span className="morning-wiki-summary" title={item.evolution_delta || item.summary}>
+                              {item.evolution_delta || item.summary}
+                            </span>
+                          )}
+                          {item.review_after && <span className="morning-wiki-summary">
+                            复核已到期 · {item.review_after}{item.as_of && ` · 基准 ${item.as_of}`}
+                          </span>}
+                          {item.conflict_note && <span className="morning-wiki-summary">待核对 · {item.conflict_note}</span>}
+                        </button>
+                        {deleteWiki && (
+                          <div className="morning-wiki-actions">
+                            {confirming ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="morning-wiki-confirm-delete"
+                                  disabled={deleting}
+                                  onClick={() => void handleDeleteWiki(item.id)}
+                                >
+                                  {deleting ? "删除中…" : "确认删除"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="morning-wiki-cancel-btn"
+                                  disabled={deleting}
+                                  onClick={() => setConfirmDeleteId(null)}
+                                >
+                                  取消
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="morning-wiki-delete-btn"
+                                aria-label={`删除 ${item.title}`}
+                                title="删除此 Wiki 专页"
+                                onClick={() => setConfirmDeleteId(item.id)}
+                              >
+                                <Trash2 aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {extraCount > 0 && (
+              <button
+                type="button"
+                className="morning-wiki-toggle"
+                aria-expanded={wikiExpanded}
+                aria-controls={wikiListId}
+                onClick={() => {
+                  setWikiExpanded(!wikiExpanded);
+                  if (wikiExpanded) setConfirmDeleteId(null);
+                }}
+              >
+                {wikiExpanded ? "收起" : `展开其余 ${extraCount} 篇`}
+                <ChevronDown aria-hidden="true" />
+              </button>
+            )}
+            {wikiError && <p className="morning-error" role="alert">{wikiError}</p>}
+          </section>
+        );
+      }
+      case "echoes":
+        if (!section.items.length) return null;
+        return (
+          <button key={section.kind} type="button" className="morning-reminder"
+            onClick={() => openEcho(section.items[0].id)}>
+            {section.items.length} 条复盘到期 <ChevronRight aria-hidden="true" />
+          </button>
+        );
+      case "proposals":
+        if (!section.count) return null;
+        return (
+          <button key={section.kind} type="button" className="morning-reminder" onClick={openProposals}>
+            {section.count} 条提案待确认 <ChevronRight aria-hidden="true" />
+          </button>
+        );
+      case "plugin_sections":
+        if (!section.items.length) return null;
+        return (
+          <section className="morning-section morning-plugin-section" key={section.kind}>
+            <BriefingPluginSections
+              items={section.items}
+              onAsk={askPrompt}
+              onOpenDetail={openPluginDetail}
+            />
+          </section>
+        );
+      default:
+        return null;
+    }
+  }).filter((section) => section !== null);
+
+  const isWeekly = briefing.period_type === "weekly";
+  const periodLabel = isWeekly
+    ? `每周报告 · ${briefing.period_key || date}${briefing.start_date && briefing.end_date ? ` (${briefing.start_date.slice(5)}–${briefing.end_date.slice(5)})` : ""}`
+    : null;
+
+  return (
+    <section className={"morning-briefing" + (isWeekly ? " is-weekly" : "")} aria-labelledby={titleId}>
+      <h2 id={titleId}>
+        {isWeekly ? <CalendarRange aria-hidden="true" /> : <Sunrise aria-hidden="true" />}
+        {isWeekly ? (
+          <span>{periodLabel}</span>
+        ) : (
+          <span>晨间简报 · <time dateTime={date}>{dateFormat.format(new Date(date)).replace(/\s*(周.)/, " $1")}</time></span>
+        )}
+      </h2>
+      {isWeekly && briefing.headline && (
+        <p className="morning-weekly-headline">{briefing.headline}</p>
+      )}
+      {content.length ? content : <p className="morning-empty">{isWeekly ? "本周暂无汇总事项" : "今日暂无待办或跟进事项"}</p>}
+      <footer className="morning-footer">
+        <button type="button" onClick={openDreaming}>查看完整 Dreaming</button>
+        <button type="button" onClick={editSchedule}>
+          {scheduledAt ? `每日 ${scheduledAt} 推送 · ` : ""}调整时间
+        </button>
+      </footer>
+    </section>
+  );
+}

@@ -1,0 +1,507 @@
+"""Process-group lifecycle, JSON-RPC stdio transport, and thread-safe cancel bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import queue
+import signal
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import aclosing, asynccontextmanager, suppress
+from pathlib import Path
+from typing import Any, TypeVar
+
+from backend.runtime.adapters.base import RuntimeFailure, RuntimeIdleTimeout
+
+_SAFE_ENV_KEYS = {
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "NO_COLOR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+}
+
+
+def cli_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a sanitized child environment that never leaks host secrets."""
+    env = {k: v for k, v in os.environ.items() if k in _SAFE_ENV_KEYS}
+    local_bin = str(Path.home() / ".local" / "bin")
+    path = env.get("PATH", "")
+    if local_bin not in path.split(":"):
+        env["PATH"] = f"{local_bin}:{path}" if path else local_bin
+    env.setdefault("NO_COLOR", "1")
+    if extra:
+        env.update(extra)
+    return env
+
+
+T = TypeVar("T")
+
+
+async def wait_or_cancel(operation: Awaitable[T], cancel_event: asyncio.Event | None) -> T:
+    if cancel_event is None:
+        return await operation
+    pending = asyncio.ensure_future(operation)
+    cancelled = asyncio.create_task(cancel_event.wait())
+    try:
+        await asyncio.wait((pending, cancelled), return_when=asyncio.FIRST_COMPLETED)
+        if cancel_event.is_set():
+            raise asyncio.CancelledError("runtime cancelled")
+        return pending.result()
+    finally:
+        pending.cancel()
+        cancelled.cancel()
+        await asyncio.gather(pending, cancelled, return_exceptions=True)
+
+
+async def terminate_process_group(
+    proc: asyncio.subprocess.Process, *, grace: float = 0.8
+) -> None:
+    """Reclaim a child process and its entire process group without leaving zombies."""
+    if proc.stdin is not None:
+        with suppress(OSError, RuntimeError):
+            proc.stdin.close()
+    if proc.returncode is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            with suppress(ProcessLookupError):
+                proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=grace)
+        except TimeoutError:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+            with suppress(OSError):
+                await proc.wait()
+    else:
+        # Even if leader exited, reap any lingering descendants in the same process group.
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    for pipe in (proc.stdout, None if hasattr(proc, "stderr_tail") else proc.stderr):
+        if pipe is not None:
+            with suppress(OSError, RuntimeError):
+                while await pipe.read(65536):
+                    pass
+
+
+@asynccontextmanager
+async def managed_process(
+    argv: list[str] | tuple[str, ...],
+    cwd: str,
+    env: dict[str, str] | None = None,
+    *,
+    stderr: int = asyncio.subprocess.DEVNULL,
+    capture_stderr: bool = False,
+    limit: int = 4 * 1024 * 1024,
+) -> AsyncIterator[asyncio.subprocess.Process]:
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        cwd=cwd,
+        env=env,
+        start_new_session=True,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE if capture_stderr else stderr,
+        limit=limit,
+    )
+    stderr_task = None
+    if capture_stderr and proc.stderr is not None:
+        proc.stderr_tail = bytearray()
+
+        async def drain_stderr() -> None:
+            while chunk := await proc.stderr.read(4096):
+                proc.stderr_tail.extend(chunk)
+                del proc.stderr_tail[:-2048]
+
+        stderr_task = asyncio.create_task(drain_stderr())
+    try:
+        yield proc
+    finally:
+        await terminate_process_group(proc)
+        if stderr_task is not None:
+            stderr_task.cancel()
+            await asyncio.gather(stderr_task, return_exceptions=True)
+
+
+def _stderr_suffix(proc: asyncio.subprocess.Process) -> str:
+    from backend.runtime import step_summary
+
+    tail = getattr(proc, "stderr_tail", b"")
+    text = bytes(tail).decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    lines = [step_summary.redact_sensitive(line) for line in text.splitlines()[-5:]]
+    return "；错误输出：" + " | ".join(lines)[-500:]
+
+
+async def send_jsonl(proc: asyncio.subprocess.Process, payload: dict[str, Any]) -> None:
+    if proc.stdin is None:
+        raise RuntimeFailure("Subprocess stdin is unavailable")
+    proc.stdin.write(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
+    await proc.stdin.drain()
+
+
+async def read_stdout_line(
+    proc: asyncio.subprocess.Process,
+    cancel_event: asyncio.Event | None = None,
+    idle_timeout: float | None = None,
+    on_idle: Callable[[float], Awaitable[None]] | None = None,
+    idle_interval: float = 60,
+    is_idle_paused: Callable[[], bool] | None = None,
+    *,
+    allow_eof: bool = False,
+) -> bytes:
+    if proc.stdout is None:
+        raise RuntimeFailure("Subprocess stdout is unavailable")
+    if cancel_event is not None and cancel_event.is_set():
+        raise asyncio.CancelledError("runtime cancelled")
+    loop = asyncio.get_running_loop()
+    last_tick = loop.time()
+    elapsed = 0.0
+    next_probe = idle_interval if on_idle and idle_interval > 0 else None
+    read_task = asyncio.create_task(proc.stdout.readline())
+    exit_task = asyncio.create_task(proc.wait()) if not allow_eof and hasattr(proc, "wait") else None
+    cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event else None
+    tasks = [task for task in (read_task, exit_task, cancel_task) if task is not None]
+    try:
+        while True:
+            paused = bool(is_idle_paused()) if is_idle_paused is not None else False
+            remaining = (
+                None
+                if paused or not (idle_timeout and idle_timeout > 0)
+                else idle_timeout - elapsed
+            )
+            if remaining is not None and remaining <= 0:
+                raise RuntimeIdleTimeout(
+                    f"模型长时间无响应（已静默 {idle_timeout:g} 秒），已自动终止，可点击重试续接"
+                    + _stderr_suffix(proc)
+                )
+            delay = remaining
+            if not paused and next_probe is not None:
+                probe_delay = max(0, next_probe - elapsed)
+                delay = min(delay, probe_delay) if delay is not None else probe_delay
+            if is_idle_paused is not None:
+                poll = 0.25 if paused else 0.5
+                delay = min(delay, poll) if delay is not None else poll
+            done, _ = await asyncio.wait(tasks, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+            now_t = loop.time()
+            dt = max(0.0, now_t - last_tick)
+            last_tick = now_t
+            if not paused and not (is_idle_paused() if is_idle_paused is not None else False):
+                elapsed += dt
+            if cancel_task and (cancel_task in done or cancel_event.is_set()):
+                raise asyncio.CancelledError("runtime cancelled")
+            if read_task in done:
+                line = read_task.result()
+                break
+            if not allow_eof and (
+                (exit_task is not None and exit_task in done)
+                or getattr(proc, "returncode", None) is not None
+            ):
+                raise RuntimeFailure(
+                    f"模型进程意外退出（退出码 {proc.returncode}）" + _stderr_suffix(proc)
+                )
+            paused_now = bool(is_idle_paused()) if is_idle_paused is not None else False
+            if not paused_now and idle_timeout and idle_timeout > 0 and elapsed >= idle_timeout:
+                raise RuntimeIdleTimeout(
+                    f"模型长时间无响应（已静默 {idle_timeout:g} 秒），已自动终止，可点击重试续接"
+                    + _stderr_suffix(proc)
+                )
+            if not paused_now and next_probe is not None and elapsed >= next_probe:
+                await on_idle(elapsed)
+                next_probe += idle_interval
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    if not line and not allow_eof:
+        if exit_task is not None:
+            await proc.wait()
+        raise RuntimeFailure(
+            f"模型进程已结束（退出码 {getattr(proc, 'returncode', '?')}）" + _stderr_suffix(proc)
+        )
+    return line
+
+
+async def read_jsonl(
+    proc: asyncio.subprocess.Process,
+    cancel_event: asyncio.Event | None = None,
+    idle_timeout: float | None = None,
+    on_idle: Callable[[float], Awaitable[None]] | None = None,
+    idle_interval: float = 60,
+    is_idle_paused: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    while True:
+        line = await read_stdout_line(
+            proc, cancel_event, idle_timeout, on_idle, idle_interval, is_idle_paused
+        )
+        text = line.decode("utf-8", errors="replace").strip()
+        if not text:
+            continue
+        try:
+            packet = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(packet, dict):
+            return packet
+
+
+class JsonRpcChannel:
+    """Minimal newline-delimited JSON-RPC client over local stdio."""
+
+    def __init__(
+        self,
+        proc: asyncio.subprocess.Process,
+        *,
+        version: bool = False,
+        max_queued: int = 2000,
+        idle_timeout: float | None = None,
+        on_idle: Callable[[float], Awaitable[None]] | None = None,
+        is_idle_paused: Callable[[], bool] | None = None,
+    ):
+        self.proc = proc
+        self.version = {"jsonrpc": "2.0"} if version else {}
+        self.max_queued = max_queued
+        self.idle_timeout = idle_timeout
+        self.on_idle = on_idle
+        self.is_idle_paused = is_idle_paused
+        self._seq = 0
+        self._notifications: list[dict[str, Any]] = []
+
+    async def request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> dict[str, Any]:
+        self._seq += 1
+        seq = self._seq
+        await send_jsonl(
+            self.proc,
+            {**self.version, "id": seq, "method": method, "params": params or {}},
+        )
+        while True:
+            packet = await read_jsonl(self.proc, cancel_event, self.idle_timeout, self.on_idle, is_idle_paused=self.is_idle_paused)
+            if "method" in packet and "id" in packet:
+                await self.reject(packet)
+            elif packet.get("id") == seq:
+                if "error" in packet:
+                    err = packet["error"]
+                    msg = err.get("message") if isinstance(err, dict) else str(err)
+                    raise RuntimeFailure(f"{method} failed: {msg}")
+                result = packet.get("result")
+                return result if isinstance(result, dict) else {}
+            elif "method" in packet:
+                if len(self._notifications) >= self.max_queued:
+                    self._notifications.pop(0)
+                self._notifications.append(packet)
+
+    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        await send_jsonl(
+            self.proc,
+            {**self.version, "method": method, "params": params or {}},
+        )
+
+    def drain_notifications(self) -> list[dict[str, Any]]:
+        queued, self._notifications = self._notifications, []
+        return queued
+
+    async def next_notification(
+        self, cancel_event: asyncio.Event | None = None
+    ) -> dict[str, Any]:
+        if self._notifications:
+            return self._notifications.pop(0)
+        return await read_jsonl(self.proc, cancel_event, self.idle_timeout, self.on_idle, is_idle_paused=self.is_idle_paused)
+
+    async def reject(self, packet: dict[str, Any]) -> None:
+        await send_jsonl(
+            self.proc,
+            {
+                **self.version,
+                "id": packet["id"],
+                "error": {
+                    "code": -32601,
+                    "message": "Host does not grant this request",
+                },
+            },
+        )
+
+
+_CURRENT_CANCEL_TOKEN: threading.local = threading.local()
+
+
+class StreamCancelToken:
+    """Thread-safe cancellation token bridging explicit stop requests to async runtime loops."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._callbacks: list[Callable[[], None]] = []
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancelled
+
+    def add_callback(self, cb: Callable[[], None]) -> None:
+        call_now = False
+        with self._lock:
+            if self._cancelled:
+                call_now = True
+            else:
+                self._callbacks.append(cb)
+        if call_now:
+            with suppress(Exception):
+                cb()
+
+    def remove_callback(self, cb: Callable[[], None]) -> None:
+        with self._lock:
+            if cb in self._callbacks:
+                self._callbacks.remove(cb)
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self._cancelled:
+                return
+            self._cancelled = True
+            callbacks = list(self._callbacks)
+            self._callbacks.clear()
+        for cb in callbacks:
+            with suppress(Exception):
+                cb()
+
+
+def set_current_cancel_token(token: StreamCancelToken | None) -> None:
+    _CURRENT_CANCEL_TOKEN.token = token
+
+
+def get_current_cancel_token() -> StreamCancelToken | None:
+    return getattr(_CURRENT_CANCEL_TOKEN, "token", None)
+
+
+def run_async_stream(
+    factory: Callable[[asyncio.Event], AsyncIterator[Any]],
+    *,
+    cancel_token: StreamCancelToken | None = None,
+) -> Iterator[Any]:
+    """Bridge an async generator to a synchronous iterator with thread-safe cancellation.
+
+    If the synchronous consumer closes early or its cancellation token fires,
+    signals `cancel_event` via `loop.call_soon_threadsafe` immediately so
+    child process groups terminate promptly without waiting for the next token.
+    """
+    token = cancel_token or get_current_cancel_token()
+    out_q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=256)
+    loop_ready = threading.Event()
+    state: dict[str, Any] = {"loop": None, "cancel": None}
+
+    def _trigger_cancel() -> None:
+        loop = state.get("loop")
+        cancel = state.get("cancel")
+        if loop is not None and cancel is not None and not loop.is_closed():
+            with suppress(RuntimeError):
+                def cancel_drive():
+                    if cancel.is_set():
+                        return
+                    cancel.set()
+                    task = state.get("task")
+                    if task is not None and not task.done():
+                        task.cancel()
+
+                loop.call_soon_threadsafe(cancel_drive)
+
+    def runner() -> None:
+        async def drive() -> None:
+            loop = asyncio.get_running_loop()
+            cancel = asyncio.Event()
+            state["loop"] = loop
+            state["cancel"] = cancel
+            state["task"] = asyncio.current_task()
+            if token is not None:
+                token.add_callback(_trigger_cancel)
+                if token.is_cancelled:
+                    cancel.set()
+            loop_ready.set()
+            try:
+                if cancel.is_set():
+                    return
+                async with aclosing(factory(cancel)) as events:
+                    async for item in events:
+                        if token is not None and token.is_cancelled:
+                            break
+                        out_q.put(("item", item))
+            except asyncio.CancelledError:
+                pass
+            except BaseException as exc:  # noqa: BLE001
+                if not (token is not None and token.is_cancelled):
+                    out_q.put(("err", exc))
+            finally:
+                if token is not None:
+                    token.remove_callback(_trigger_cancel)
+                out_q.put(("done", None))
+
+        try:
+            asyncio.run(drive())
+        finally:
+            loop_ready.set()
+
+    thread = threading.Thread(target=runner, name="runtime-stream-bridge", daemon=True)
+    thread.start()
+    try:
+        while True:
+            if token is not None and token.is_cancelled:
+                break
+            try:
+                kind, payload = out_q.get(timeout=0.1)
+            except queue.Empty:
+                if not thread.is_alive():
+                    break
+                continue
+            if kind == "item":
+                yield payload
+            elif kind == "err":
+                raise payload
+            else:
+                break
+    finally:
+        loop_ready.wait(timeout=1.0)
+        _trigger_cancel()
+        while thread.is_alive():
+            try:
+                kind, _ = out_q.get(timeout=0.05)
+                if kind == "done":
+                    break
+            except queue.Empty:
+                thread.join(timeout=0.1)
+                if not thread.is_alive():
+                    break
+        thread.join(timeout=3.0)

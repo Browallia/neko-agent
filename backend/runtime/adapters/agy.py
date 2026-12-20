@@ -1,0 +1,402 @@
+"""Adapter for AGY stream-json output."""
+
+import asyncio
+import json
+import os
+import time
+from contextlib import nullcontext
+from pathlib import Path
+
+from backend.core import config
+from backend.runtime import codex_catalog
+from backend.runtime.adapters.base import (
+    RuntimeEvent,
+    RuntimeFailure,
+    RuntimeHealth,
+    RuntimeTurn,
+)
+from backend.runtime.adapters.process import (
+    JsonRpcChannel,
+    _stderr_suffix,
+    managed_process,
+    read_stdout_line,
+    wait_or_cancel,
+)
+from backend.runtime.step_summary import summarize_step
+from backend.runtime.web_routing import NativeSearchFailure, search_rejected
+
+
+def agy_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for key in (
+        "AGENT_TOKEN", "PERSONAL_AGENT_TOKEN", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY",
+        "WEB_SEARCH_TAVILY_API_KEY", "WEB_SEARCH_BRAVE_API_KEY",
+    ):
+        env.pop(key, None)
+    local_bin = str(Path.home() / ".local/bin")
+    path = env.get("PATH", "")
+    if local_bin not in path.split(":"):
+        env["PATH"] = f"{local_bin}:{path}" if path else local_bin
+    env.setdefault("NO_COLOR", "1")
+    return env
+
+
+def _human_agy_progress(step_type: str, su: dict, has_delta: bool) -> str:
+    st = (step_type or "").lower()
+    if st == "agent_response":
+        return "生成分析结果…" if has_delta else "整理回复…"
+    if st in ("thinking", "thought", "reasoning"):
+        return "深度推理中…"
+    if st in ("plan", "planning"):
+        return "规划执行步骤…"
+    if "tool" in st or "function" in st or "call" in st:
+        raw_tool = str(
+            su.get("tool_name")
+            or su.get("name")
+            or (su.get("tool_call") or {}).get("name")
+            or ""
+        ).lower()
+        if raw_tool in {
+            "read_file",
+            "write_file",
+            "edit_file",
+            "run_command",
+            "list_dir",
+            "grep_search",
+            "search_web",
+            "view_file",
+        }:
+            return "调用工具 · " + raw_tool
+        if any(
+            k in raw_tool for k in ("web", "search", "fetch", "browse", "url", "http")
+        ):
+            return "联网检索资料…"
+        if any(k in raw_tool for k in ("read", "grep", "find", "list", "view", "glob")):
+            return "检索上下文…"
+        if any(
+            k in raw_tool for k in ("run", "cmd", "command", "bash", "shell", "exec")
+        ):
+            return "执行环境检查…"
+        if any(k in raw_tool for k in ("write", "edit", "patch", "create")):
+            return "生成与整理内容…"
+        return "调用工具…"
+    return "执行分析中…"
+
+
+
+def _agy_step_kind(step_type: str, update: dict) -> str | None:
+    st = (step_type or "").lower()
+    if not st or st in ("user_input", "agent_response"):
+        return None
+    if st in ("thinking", "thought", "reasoning"):
+        return "thinking"
+    if st in ("plan", "planning"):
+        return "plan"
+    raw_tool = str(
+        update.get("tool_name")
+        or update.get("name")
+        or (update.get("tool_call") or {}).get("name")
+        or ""
+    ).lower()
+    if any(k in raw_tool for k in ("run", "cmd", "command", "bash", "shell", "exec")):
+        return "command"
+    if any(k in raw_tool for k in ("write", "edit", "patch", "create")):
+        return "file_edit"
+    if any(k in raw_tool for k in ("web", "fetch", "browse", "url", "http")):
+        return "web"
+    if any(k in raw_tool for k in ("read", "view", "cat")):
+        return "file_read"
+    if any(k in raw_tool for k in ("grep", "find", "list", "glob", "search")):
+        return "search"
+    if "tool" in st or "function" in st or "call" in st or raw_tool:
+        return "mcp"
+    return "message"
+
+
+def _agy_step_item(update: dict) -> dict:
+    tc = update.get("tool_call") if isinstance(update.get("tool_call"), dict) else {}
+    args = (
+        update.get("arguments")
+        or update.get("input")
+        or tc.get("arguments")
+        or tc.get("input")
+        or {}
+    )
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            args = {}
+    if not isinstance(args, dict):
+        args = {}
+    return {
+        "id": update.get("step_id") or tc.get("id"),
+        "name": update.get("tool_name") or update.get("name") or tc.get("name") or "",
+        "input": args,
+        "command": update.get("command") or args.get("command") or args.get("cmd"),
+        "path": update.get("path") or args.get("path") or args.get("file_path"),
+        "query": update.get("query") or args.get("query") or args.get("pattern"),
+        "summary": update.get("summary") or update.get("thought") or update.get("thinking") or "",
+        "output": update.get("output") or update.get("result") or "",
+        "stderr": update.get("stderr") or update.get("error") or "",
+        "exit_code": update.get("exit_code", update.get("exitCode")),
+        "status": update.get("status"),
+    }
+
+
+class AgyAdapter:
+    name = "agy"
+    native_web_search = True
+    supports_mcp = False
+
+    def is_configured(self) -> bool:
+        return bool(config.AGY_BIN)
+
+    async def probe_health(self) -> RuntimeHealth:
+        if self.is_configured():
+            return RuntimeHealth(True, "ready", "AGY CLI 已配置")
+        return RuntimeHealth(False, "not_installed", "未检测到本地 agy CLI")
+
+    async def _image_reply(self, turn, cancel_event):
+        async with (
+            turn.timeout_context(),
+            managed_process([config.AGY_BIN, "acp", "--sandbox"], turn.workdir,
+                            agy_env(), capture_stderr=True) as proc,
+        ):
+            rpc = JsonRpcChannel(proc, version=True)
+            response = await rpc.request(
+                "initialize", {"protocolVersion": 1, "clientCapabilities": {}},
+                cancel_event=cancel_event,
+            )
+            if not response.get("agentCapabilities", {}).get("promptCapabilities", {}).get("image"):
+                raise RuntimeFailure("当前 AGY CLI 不支持图片输入")
+            session = await rpc.request(
+                "session/new", {"cwd": turn.workdir, "mcpServers": []}, cancel_event=cancel_event,
+            )
+            session_id = session.get("sessionId")
+            if not session_id:
+                raise RuntimeFailure("AGY 未返回会话编号")
+            yield RuntimeEvent("session", session_id)
+            modes = session.get("modes") or {}
+            plan = next((mode["id"] for mode in modes.get("availableModes", [])
+                         if mode.get("id") == "plan"), None)
+            if plan and modes.get("currentModeId") != plan:
+                await rpc.request("session/set_mode", {"sessionId": session_id, "modeId": plan},
+                                  cancel_event=cancel_event)
+            elif not plan and modes.get("currentModeId") != "plan":
+                raise RuntimeFailure("AGY 图片会话未提供只读规划模式")
+            if turn.model not in ("", "default"):
+                models = session.get("models") or {}
+                available = next((model["modelId"] for model in models.get("availableModels", [])
+                                  if model.get("modelId") == turn.model), None)
+                if available and available != models.get("currentModelId"):
+                    await rpc.request("session/set_model", {"sessionId": session_id, "modelId": available},
+                                      cancel_event=cancel_event)
+                elif not available and models.get("currentModelId") != turn.model:
+                    raise RuntimeFailure("AGY 图片会话未提供所选模型，请选择默认模型")
+            prompt_result = await rpc.request("session/prompt", {
+                "sessionId": session_id,
+                "prompt": [
+                    {"type": "text", "text": turn.user_text},
+                    *[
+                        {"type": "image", "mimeType": mime, "data": data}
+                        for mime, data in turn.encoded_images
+                    ],
+                ],
+            }, cancel_event=cancel_event)
+            emitted_text = False
+            usage_meta: dict[str, int] = {}
+            for packet in rpc.drain_notifications():
+                if packet.get("method") != "session/update":
+                    continue
+                update = (packet.get("params") or {}).get("update") or {}
+                if update.get("sessionUpdate") == "agent_message_chunk":
+                    content = update.get("content") or {}
+                    if content.get("type") == "text" and isinstance(content.get("text"), str) and content["text"]:
+                        emitted_text = True
+                        yield RuntimeEvent("delta", content["text"])
+                if isinstance(update.get("usage"), dict):
+                    usage_meta.update(
+                        {k: v for k, v in update["usage"].items() if isinstance(v, int)}
+                    )
+            if isinstance(prompt_result, dict):
+                if isinstance(prompt_result.get("usage"), dict):
+                    usage_meta.update(
+                        {k: v for k, v in prompt_result["usage"].items() if isinstance(v, int)}
+                    )
+                if not emitted_text:
+                    fallback = ""
+                    if isinstance(prompt_result.get("response"), str):
+                        fallback = prompt_result["response"]
+                    elif isinstance(prompt_result.get("text"), str):
+                        fallback = prompt_result["text"]
+                    elif isinstance(prompt_result.get("content"), list):
+                        fallback = "".join(
+                            block.get("text", "")
+                            for block in prompt_result["content"]
+                            if isinstance(block, dict) and block.get("type") == "text"
+                        )
+                    if fallback.strip():
+                        emitted_text = True
+                        yield RuntimeEvent("delta", fallback)
+            if usage_meta:
+                inp = usage_meta.get("input_tokens") or usage_meta.get("inputTokens") or usage_meta.get("prompt_tokens")
+                out = usage_meta.get("output_tokens") or usage_meta.get("outputTokens") or usage_meta.get("completion_tokens")
+                cached = usage_meta.get("cached_input_tokens") or usage_meta.get("cachedInputTokens")
+                total = usage_meta.get("total_tokens") or usage_meta.get("totalTokens")
+                if total is None and isinstance(inp, int) and isinstance(out, int):
+                    total = inp + out
+                norm_meta: dict[str, int] = {}
+                if isinstance(inp, int):
+                    norm_meta["input_tokens"] = inp
+                if isinstance(out, int):
+                    norm_meta["output_tokens"] = out
+                if isinstance(cached, int):
+                    norm_meta["cached_input_tokens"] = cached
+                if isinstance(total, int):
+                    yield RuntimeEvent("usage", total, norm_meta)
+            yield RuntimeEvent("done")
+
+    async def stream(self, turn: RuntimeTurn, cancel_event: asyncio.Event | None = None):
+        if not self.is_configured():
+            raise RuntimeFailure("未检测到本地 agy CLI")
+        if turn.images:
+            async for event in self._image_reply(turn, cancel_event):
+                yield event
+            return
+
+        read_only = (not turn.allow_native_tools) or turn.sandbox == "read-only"
+        cmd = [
+            config.AGY_BIN, "--mode", "plan" if read_only else "auto",
+            "--output-format", "stream-json",
+        ]
+        if turn.timeout_seconds is not None:
+            cmd.extend(["--print-timeout", f"{turn.timeout_seconds:g}s"])
+        if turn.model and turn.model != "default":
+            cmd.extend(["--model", turn.model])
+        raw_effort = (turn.effort or "").strip()
+        if raw_effort:
+            levels = await asyncio.to_thread(
+                codex_catalog.supported_efforts, "agy", turn.model or "default"
+            )
+            aligned_effort = codex_catalog.align_effort(raw_effort, levels)
+            if aligned_effort:
+                cmd.extend(["--effort", aligned_effort])
+        if read_only:
+            cmd.extend(["--disable-slash-commands", "--sandbox"])
+        if turn.web_backend in ("builtin", "off"):
+            cmd.extend(["--settings", json.dumps({
+                "permissions": {"deny": ["read_url(*)", "execute_url(*)"]},
+            })])
+        prompt = turn.user_text
+        if turn.system_static and turn.system_prompt:
+            prompt = turn.system_prompt + "\n\n" + prompt
+        cmd.extend(["--print", prompt])
+
+        response = ""
+        fallback = ""
+        chunks: list[str] = []
+        raw_lines: list[str] = []
+        meta = {}
+        usage = {}
+        last_step = None
+        step_started: dict[str, float] = {}
+        yield RuntimeEvent("progress", "正在准备分析环境…")
+        timeout = turn.timeout_seconds
+        async with (
+            asyncio.timeout(timeout + 15) if timeout is not None else nullcontext(),
+            managed_process(cmd, turn.workdir, agy_env(), capture_stderr=True) as proc,
+        ):
+            assert proc.stdout is not None
+            assert proc.stdin is not None
+            proc.stdin.close()
+            while raw := await read_stdout_line(
+                proc, cancel_event, turn.idle_timeout, turn.on_idle,
+                is_idle_paused=turn.is_idle_paused, allow_eof=True,
+            ):
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                raw_lines.append(line)
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if isinstance(event.get("response"), str):
+                    fallback = event["response"]
+                match event.get("event"):
+                    case "init":
+                        meta["conversation_id"] = event.get("conversation_id")
+                        yield RuntimeEvent("progress", "已就绪，正在分析任务…")
+                    case "step_update":
+                        update = event.get("step_update") or {}
+                        delta = update.get("text_delta")
+                        if isinstance(delta, str) and delta:
+                            chunks.append(delta)
+                            yield RuntimeEvent("live_delta", delta)
+                        kind = update.get("step_type")
+                        if kind and kind != "user_input":
+                            skind = _agy_step_kind(kind, update)
+                            if skind:
+                                sid = str(update.get("step_id") or f"agy-{kind}-{len(step_started)}")
+                                raw_st = str(update.get("status") or "").lower()
+                                st = (
+                                    "failed"
+                                    if raw_st in ("failed", "error")
+                                    else ("done" if raw_st in ("completed", "done", "success", "ok") else "running")
+                                )
+                                dur_ms = None
+                                if st == "running":
+                                    step_started.setdefault(sid, time.monotonic())
+                                elif sid in step_started:
+                                    dur_ms = int((time.monotonic() - step_started.pop(sid)) * 1000)
+                                item_payload = _agy_step_item(update)
+                                item_payload["id"] = sid
+                                step_obj = summarize_step(
+                                    skind,
+                                    item_payload,
+                                    workdir=turn.workdir,
+                                    status=st,
+                                    duration_ms=dur_ms,
+                                )
+                                step_key = (sid, step_obj["status"], step_obj["title"], step_obj["summary"])
+                                if step_key != last_step:
+                                    last_step = step_key
+                                    yield RuntimeEvent("step", step_obj)
+                                if skind == "web" and st == "failed" and turn.web_backend == "native":
+                                    raise NativeSearchFailure("AGY 原生搜索失败")
+                            else:
+                                label = _human_agy_progress(kind, update, bool(chunks))
+                                step_key = (update.get("step_id"), label)
+                                if step_key != last_step:
+                                    last_step = step_key
+                                    yield RuntimeEvent("progress", label)
+                    case "result":
+                        result = event.get("result") or {}
+                        meta.update(
+                            conversation_id=result.get("conversation_id") or meta.get("conversation_id"),
+                            status=result.get("status"),
+                            num_turns=result.get("num_turns"),
+                        )
+                        response = result.get("response")
+                        usage = result.get("usage") or {}
+            exit_code = await wait_or_cancel(proc.wait(), cancel_event)
+            meta["exit_code"] = exit_code
+            if turn.web_backend == "native" and exit_code:
+                detail = RuntimeFailure(_stderr_suffix(proc))
+                if search_rejected(detail):
+                    raise NativeSearchFailure("AGY 上游拒绝原生搜索")
+            if isinstance(usage.get("total_tokens"), int):
+                yield RuntimeEvent("usage", usage["total_tokens"])
+            yield RuntimeEvent("meta", meta)
+            answer = (response if isinstance(response, str) else "") or "".join(chunks)
+            answer = answer.strip() or fallback.strip()
+            if not answer and exit_code == 0:
+                answer = "\n".join(raw_lines).strip()
+            if not answer or (exit_code != 0 and not turn.allow_native_tools):
+                detail = f"agy CLI 退出码 {exit_code}" + _stderr_suffix(proc) if exit_code else "agy CLI 输出为空"
+                raise RuntimeFailure(detail)
+        yield RuntimeEvent("delta", answer)
+        yield RuntimeEvent("done")

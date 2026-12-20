@@ -1,0 +1,83 @@
+"""Portable web-search configuration shared by settings and runtime tools."""
+
+import os
+from dataclasses import dataclass, field
+from typing import Literal, get_args
+from urllib.parse import urlsplit
+
+from backend.core.config import read_toml_config
+
+SearchMode = Literal["auto", "native", "builtin", "off"]
+SearchProvider = Literal["duckduckgo", "searxng", "tavily", "brave"]
+
+DEFAULTS = dict(
+    web_search_mode="auto",
+    web_search_provider="duckduckgo",
+    web_search_searxng_base_url="",
+    web_search_tavily_api_key="",
+    web_search_brave_api_key="",
+)
+
+
+def searxng_url(value: str) -> str:
+    url = urlsplit(value)
+    if (
+        url.scheme not in ("http", "https")
+        or not url.hostname
+        or url.username is not None
+        or url.query
+        or url.fragment
+        or any(char.isspace() or char == "\\" for char in value)
+        or url.port == 0
+    ):
+        raise ValueError("SearXNG base URL 必须是有效的 HTTP(S) 地址")
+    return value.rstrip("/")
+
+
+@dataclass(frozen=True)
+class WebSearchConfig:
+    mode: str = "auto"
+    provider: str = "duckduckgo"
+    searxng_base_url: str = ""
+    tavily_api_key: str = field(default="", repr=False)
+    brave_api_key: str = field(default="", repr=False)
+
+    @classmethod
+    def parse(cls, settings: dict) -> "WebSearchConfig":
+        def string(key: str) -> str:
+            value = settings.get(key)
+            return value.strip() if isinstance(value, str) else ""
+
+        mode = string("web_search_mode")
+        provider = string("web_search_provider")
+        return cls(
+            mode=mode if mode in get_args(SearchMode) else "auto",
+            provider=provider if provider in get_args(SearchProvider) else "duckduckgo",
+            searxng_base_url=string("web_search_searxng_base_url"),
+            tavily_api_key=string("web_search_tavily_api_key"),
+            brave_api_key=string("web_search_brave_api_key"),
+        )
+
+
+def configured_defaults() -> dict:
+    table = read_toml_config().get("web_search", {})
+    if not isinstance(table, dict):
+        table = {}
+    fields = {}
+    for key, default in DEFAULTS.items():
+        candidate = table.get(key.removeprefix("web_search_"), default)
+        fields[key] = os.getenv(
+            key.upper(), candidate if isinstance(candidate, str) else default
+        ).strip()
+    parsed = WebSearchConfig.parse(fields)
+    return dict(
+        fields, web_search_mode=parsed.mode, web_search_provider=parsed.provider
+    )
+
+
+def openai_compat_native_search() -> bool:
+    override = os.getenv("WEB_SEARCH_OPENAI_COMPAT_NATIVE")
+    if override is not None:
+        return override.strip().lower() in ("true", "1")
+    table = read_toml_config().get("web_search")
+    return isinstance(table, dict) and table.get("openai_compat_native") is True

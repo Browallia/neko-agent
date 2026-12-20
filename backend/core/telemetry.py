@@ -1,0 +1,150 @@
+"""Structured local runtime traces. Store identifiers and numeric metrics only."""
+
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_trace = ContextVar("chat_trace", default=None)
+
+
+def ensure_schema(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS runtime_traces(
+        id INTEGER PRIMARY KEY, turn_id INTEGER, subtask_id INTEGER,
+        provider TEXT NOT NULL, model TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        total_ms INTEGER NOT NULL, ttft_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+        cached_input_tokens INTEGER, tool_calls INTEGER NOT NULL, tool_errors INTEGER NOT NULL,
+        tool_ms INTEGER NOT NULL, outcome TEXT NOT NULL,
+        first_step_cache_ratio REAL, app_tool_rounds INTEGER NOT NULL DEFAULT 0,
+        sanitizer_hit INTEGER NOT NULL DEFAULT 0, native_session_resumed INTEGER NOT NULL DEFAULT 0
+    )""")
+    cols = {r["name"] for r in db.execute("PRAGMA table_info(runtime_traces)")}
+    for name, definition in {
+        "first_step_cache_ratio": "REAL",
+        "app_tool_rounds": "INTEGER NOT NULL DEFAULT 0",
+        "sanitizer_hit": "INTEGER NOT NULL DEFAULT 0",
+        "native_session_resumed": "INTEGER NOT NULL DEFAULT 0",
+    }.items():
+        if name not in cols:
+            db.execute(f"ALTER TABLE runtime_traces ADD COLUMN {name} {definition}")
+    db.execute("CREATE INDEX IF NOT EXISTS runtime_traces_date ON runtime_traces(created_at)")
+
+
+class Trace:
+    def __init__(self):
+        self.started = time.monotonic()
+        self.ttft = None
+        self.tool_calls = 0
+        self.tool_errors = 0
+        self.tool_ms = 0
+        self.usage = {}
+        self.first_step_cache_ratio = None
+        self.app_tool_rounds = 0
+        self.sanitizer_hit = 0
+        self.native_session_resumed = 0
+
+    def delta(self):
+        if self.ttft is None:
+            self.ttft = int((time.monotonic() - self.started) * 1000)
+
+    def add_usage(self, meta):
+        if not isinstance(meta, dict):
+            return
+        for key in ("input_tokens", "output_tokens", "cached_input_tokens"):
+            value = meta.get(key)
+            if type(value) is int and value >= 0:
+                self.usage[key] = self.usage.get(key, 0) + value
+        if self.first_step_cache_ratio is None:
+            fs_in = meta.get("first_step_input_tokens")
+            fs_cached = meta.get("first_step_cached_input_tokens")
+            if type(fs_in) is int and fs_in > 0 and type(fs_cached) is int and fs_cached >= 0:
+                self.first_step_cache_ratio = round(min(1.0, fs_cached / fs_in), 4)
+            else:
+                in_tok = meta.get("input_tokens")
+                cached_tok = meta.get("cached_input_tokens")
+                if type(in_tok) is int and in_tok > 0 and type(cached_tok) is int and cached_tok >= 0:
+                    self.first_step_cache_ratio = round(min(1.0, cached_tok / in_tok), 4)
+
+    def record_harness(
+        self,
+        *,
+        app_tool_rounds: int = 0,
+        sanitizer_hit: bool = False,
+        native_session_resumed: bool = False,
+    ):
+        if app_tool_rounds > 0:
+            self.app_tool_rounds += app_tool_rounds
+        if sanitizer_hit:
+            self.sanitizer_hit = 1
+        if native_session_resumed:
+            self.native_session_resumed = 1
+
+    def tool(self, started, ok):
+        self.tool_calls += 1
+        self.tool_errors += int(not ok)
+        self.tool_ms += int((time.monotonic() - started) * 1000)
+
+    def save(self, db, provider, model, outcome, *, turn_id=None, subtask_id=None):
+        ensure_schema(db)
+        db.execute("""INSERT INTO runtime_traces(
+            turn_id,subtask_id,provider,model,total_ms,ttft_ms,input_tokens,
+            output_tokens,cached_input_tokens,tool_calls,tool_errors,tool_ms,outcome,
+            first_step_cache_ratio,app_tool_rounds,sanitizer_hit,native_session_resumed)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                turn_id, subtask_id, provider, model or "default",
+                int((time.monotonic() - self.started) * 1000), self.ttft,
+                self.usage.get("input_tokens"), self.usage.get("output_tokens"),
+                self.usage.get("cached_input_tokens"), self.tool_calls,
+                self.tool_errors, self.tool_ms, outcome,
+                self.first_step_cache_ratio, self.app_tool_rounds,
+                self.sanitizer_hit, self.native_session_resumed,
+        ))
+
+
+@contextmanager
+def track(trace):
+    token = _trace.set(trace)
+    try:
+        yield
+    finally:
+        _trace.reset(token)
+
+
+def usage(meta):
+    if trace := _trace.get():
+        trace.add_usage(meta)
+
+
+def tool(started, ok):
+    if trace := _trace.get():
+        trace.tool(started, ok)
+
+
+def record_harness(
+    *,
+    app_tool_rounds: int = 0,
+    sanitizer_hit: bool = False,
+    native_session_resumed: bool = False,
+):
+    if trace := _trace.get():
+        trace.record_harness(
+            app_tool_rounds=app_tool_rounds,
+            sanitizer_hit=sanitizer_hit,
+            native_session_resumed=native_session_resumed,
+        )
+
+
+def summary(db):
+    ensure_schema(db)
+    return [dict(row) for row in db.execute("""SELECT provider,
+        count(*) AS runs, sum(outcome!='ok') AS failed, cast(avg(ttft_ms) AS INTEGER) AS ttft_ms,
+        sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
+        sum(cached_input_tokens) AS cached_input_tokens,
+        sum(CASE WHEN cached_input_tokens IS NOT NULL THEN input_tokens END) AS cache_observed_input_tokens,
+        round(avg(first_step_cache_ratio), 4) AS avg_first_step_cache_ratio,
+        sum(app_tool_rounds) AS app_tool_rounds,
+        sum(sanitizer_hit) AS sanitizer_hits,
+        sum(native_session_resumed) AS native_session_resumes,
+        sum(tool_calls) AS tool_calls,
+        sum(tool_errors) AS tool_errors
+        FROM runtime_traces WHERE created_at >= datetime('now','-30 days')
+        GROUP BY provider ORDER BY provider""")]

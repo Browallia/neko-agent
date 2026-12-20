@@ -1,0 +1,126 @@
+"""Separate, atomic credential storage and in-process redaction."""
+
+import json
+import os
+import secrets
+import stat
+from contextlib import contextmanager
+from pathlib import Path
+
+from backend.plugins.manifest import PLUGIN_ID
+
+_values: dict[str, tuple[str, ...]] = {}
+
+
+def register(plugin_id, values):
+    if values:
+        _values[plugin_id] = tuple(values)
+    else:
+        _values.pop(plugin_id, None)
+
+
+def redact(text: str, extra=()) -> str:
+    values = {value for group in _values.copy().values() for value in group}
+    values.update(extra)
+    for value in sorted(values, key=len, reverse=True):
+        text = text.replace(value, "[已脱敏]")
+    return text
+
+
+def redact_data(value, extra=()):
+    if isinstance(value, str):
+        return redact(value, extra)
+    if isinstance(value, dict):
+        return {
+            redact(key, extra): redact_data(item, extra) for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [redact_data(item, extra) for item in value]
+    return value
+
+
+def contains(data, secret):
+    if isinstance(data, str):
+        return secret in data
+    if isinstance(data, dict):
+        return any(
+            secret in key or contains(value, secret) for key, value in data.items()
+        )
+    if isinstance(data, list):
+        return any(contains(value, secret) for value in data)
+    return False
+
+
+class SecretStore:
+    def __init__(self, root: Path):
+        self.path = root / "plugin_secrets"
+
+    @contextmanager
+    def directory(self):
+        self.path.mkdir(mode=0o700, exist_ok=True)
+        fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, 0o700)
+            yield fd
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def filename(plugin_id):
+        if not PLUGIN_ID.fullmatch(plugin_id):
+            raise ValueError("无效的插件 ID")
+        return f"{plugin_id}.json"
+
+    @staticmethod
+    def read_file(directory, name):
+        fd = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+        )
+        with os.fdopen(fd, encoding="utf-8") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("无效的插件凭证文件")
+            os.fchmod(file.fileno(), 0o600)
+            data = json.load(file)
+        if not isinstance(data, dict) or any(
+            not isinstance(v, str) or not v for v in data.values()
+        ):
+            raise ValueError("无效的插件凭证")
+        return data
+
+    def read(self, plugin_id):
+        name = self.filename(plugin_id)
+        with self.directory() as directory:
+            try:
+                return self.read_file(directory, name)
+            except FileNotFoundError:
+                return {}
+
+    def write(self, plugin_id, values):
+        name = self.filename(plugin_id)
+        with self.directory() as directory:
+            try:
+                self.read_file(directory, name)
+            except FileNotFoundError:
+                pass
+            if not values:
+                try:
+                    os.unlink(name, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+                return
+            temp = f".{name}.{secrets.token_hex(12)}"
+            try:
+                fd = os.open(
+                    temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    json.dump(values, file, ensure_ascii=False)
+                    file.flush()
+                    os.fsync(file.fileno())
+                os.replace(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
+            finally:
+                try:
+                    os.unlink(temp, dir_fd=directory)
+                except FileNotFoundError:
+                    pass

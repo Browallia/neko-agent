@@ -1,0 +1,8 @@
+fastapi>=0.123,<1
+uvicorn>=0.38,<1
+httpx>=0.28,<1
+python-dotenv>=1.0,<2
+python-multipart>=0.0.20,<1
+mcp>=1.20,<2
+beautifulsoup4>=4.12,<5
+jsonschema>=4.23,<5

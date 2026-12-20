@@ -1,0 +1,130 @@
+export type TopicStatus = "active" | "done" | "paused" | "archived";
+export const topicStatusLabels: Record<TopicStatus, string> = {
+  active: "进行中", done: "已完成", paused: "已暂停", archived: "已归档",
+};
+
+export type DreamStats = {
+  active_topics: number; open_todos: number; reclassified_turns: number; proposals: number;
+};
+export type DreamTopicLink = {
+  topic_id: number; title: string; space_slug: string; space_name: string; status: TopicStatus;
+};
+export type TopicTodo = {
+  message_id: number; content: string; summary?: string | null; due_at?: string | null;
+  status: "todo" | "done"; created_at: string;
+  archived?: boolean;
+};
+export type TopicTurn = {
+  id: number; content: string; reply_excerpt: string; created_at: string;
+  has_attachment: boolean; is_noise: boolean;
+};
+export type TopicSubtask = {
+  id: number; title: string; status: "queued" | "running" | "waiting_approval" | "done" | "failed" | "cancelled";
+  conclusion: string; message_id: number; anchor_message_id: number | null; result_message_id: number | null;
+};
+export type DreamTodoItem = TopicTodo & {
+  space_slug: string; space_name: string; topic_id: number | null; topic_title: string;
+};
+export type DreamTopicItem = DreamTopicLink & {
+  summary: string; key_conclusions: string[]; next_actions: string[];
+  latest_message_id: number | null; turn_count: number; subtask_count: number;
+  open_todo_count: number; last_activity_at?: string;
+};
+export type DreamInsightItem = { text: string; message_id: number; space_slug?: string };
+export type DreamProposalItem = {
+  id: string; kind: string; text: string; space_slug?: string;
+  status: "pending" | "accepted" | "rejected" | "review" | "unavailable";
+};
+export type ProposalResolution = { id: string; action: "accept" | "dismiss" | "ignore" };
+export type ResolveProposal = (id: string, action: ProposalResolution["action"]) => Promise<boolean>;
+export type DreamReport = {
+  version: 2; day: string; headline: string; stats: DreamStats; topics: DreamTopicItem[];
+  todos: DreamTodoItem[]; insights: DreamInsightItem[]; proposals: DreamProposalItem[];
+  brief_note: string; conflicts_text: string;
+};
+export type DreamEntry = { day: string; memory: string; report: DreamReport | null };
+export type SpaceTopic = {
+  id: number; space_slug: string; title: string; summary: string; progress: string;
+  conclusion: string; status: TopicStatus; pinned: boolean; locked: boolean;
+  last_activity_at: string; turn_count: number; todo_count: number;
+  open_todo_count: number; subtask_count: number;
+  turns: TopicTurn[]; subtasks: TopicSubtask[]; todos: TopicTodo[];
+};
+export type SpaceTopicsResponse = { space_slug: string; topics: SpaceTopic[]; ungrouped_turns: TopicTurn[] };
+
+export function spaceTone(slug: string) {
+  return ["daily", "work", "stock", "life"].includes(slug) ? slug : "custom-space";
+}
+
+export function shortDay(date: string) {
+  return date.slice(5, 10);
+}
+
+export function dreamMetrics(stats: DreamStats) {
+  return [
+    [stats.open_todos, "项待办"],
+    [stats.active_topics, "个主题"],
+    [stats.reclassified_turns, "条自动归类"],
+    [stats.proposals, "项待确认"],
+  ].flatMap(([count, unit]) => count ? [`${count} ${unit}`] : []);
+}
+
+export function filterDreamReport(report: DreamReport, space: string, now = Date.now()): DreamReport {
+  const cutoff = now - 48 * 60 * 60 * 1000;
+  const latestAllowed = now + 5 * 60 * 1000;
+  const topics = report.topics.filter((topic) => {
+    if (topic.status !== "active" || (space && topic.space_slug !== space)) return false;
+    const activity = Date.parse(topic.last_activity_at ?? "");
+    return activity >= cutoff && activity <= latestAllowed;
+  });
+  const matches = (item: { space_slug?: string }) => item.space_slug === space;
+  const todos = space ? report.todos.filter(matches) : report.todos;
+  const openTodos = space ? todos.filter((item) => !item.archived && item.status === "todo").length : report.stats.open_todos;
+  let headline = report.headline;
+  if (topics.length < report.topics.length) {
+    if (topics.length) {
+      const { title } = topics[0];
+      const summary = `${title} · ${topics.length} 个近期主题${openTodos ? ` · ${openTodos} 项待办` : ""}`;
+      headline = [...summary].length <= 40 ? summary : title;
+    } else {
+      headline = openTodos ? `${openTodos} 项待办待跟进` : "记忆已整理 · 暂无近期主题";
+    }
+  }
+  if (!space) return { ...report, headline, topics, stats: { ...report.stats, active_topics: topics.length } };
+  const insights = report.insights.filter(matches);
+  const proposals = report.proposals.filter(matches);
+  return {
+    ...report,
+    headline,
+    todos,
+    topics,
+    insights,
+    proposals,
+    stats: {
+      open_todos: openTodos,
+      active_topics: topics.length,
+      reclassified_turns: 0,
+      proposals: proposals.filter((item) => item.status === "pending").length,
+    },
+    brief_note: "",
+    conflicts_text: "",
+  };
+}
+
+export function dreamDetailsAvailable(report: DreamReport): boolean {
+  return Boolean(report.todos.length || report.topics.length || report.insights.length ||
+    report.proposals.length || report.conflicts_text || report.brief_note);
+}
+
+export function topicPreview({ conclusion, summary, progress }: Pick<SpaceTopic, "conclusion" | "summary" | "progress">) {
+  const maximum = 86;
+  const value = conclusion || summary || progress;
+  if (value.length <= maximum) return value;
+  const sentences = value.match(/[^。！？；!?]+[。！？；!?]+/gu) || [];
+  let preview = "";
+  for (const sentence of sentences) {
+    if ((preview + sentence).length > maximum) break;
+    preview += sentence;
+  }
+  return preview.trim() || summary || progress || value;
+}

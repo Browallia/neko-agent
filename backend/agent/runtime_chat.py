@@ -1,0 +1,106 @@
+"""Translate RuntimeAdapter events to the main conversation's round protocol."""
+
+from contextlib import closing
+from dataclasses import replace
+
+from backend.agent import cli_chat, reply_sanitizer
+from backend.core import telemetry
+from backend.core.storage import count_tokens
+from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, get_adapter
+from backend.runtime.adapters.process import run_async_stream
+from backend.runtime.web_routing import prepare_turn, stream_with_web
+from backend.runtime.web_tools import WEB_TOOLS
+
+
+def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None):
+    if provider in ("agy", "codex", "claude"):
+        yield from cli_chat.stream(
+            provider, model, messages, tools, effort,
+            prefix_hash=prefix_hash, session_state=session_state, images=images, web_settings=web_settings,
+            mcp_turn_ctx=mcp_turn_ctx,
+        )
+        return
+
+    adapter = get_adapter(provider)
+    if adapter is None:
+        raise RuntimeFailure(f"不支持的执行器：{provider}")
+    turn = RuntimeTurn(messages=messages, model=model, tools=tools, timeout=60, images=images)
+    schemas = tools
+
+    def prepare(request, backend):
+        nonlocal schemas
+        request = prepare_turn(request, backend)
+        schemas = tools if backend == "builtin" else [
+            tool for tool in tools or [] if tool["function"]["name"] not in WEB_TOOLS
+        ]
+        guidance = request.system_prompt
+        prepared = [msg for msg in messages if msg.get("role") != "system"]
+        prepared.insert(0, {"role": "system", "content": guidance})
+        return replace(request, messages=prepared, tools=schemas or None, web_mcp=False)
+
+    def stream(cancel):
+        if web_settings is None:
+            return adapter.stream(turn, cancel)
+        return stream_with_web(adapter, turn, web_settings, cancel, prepare=prepare)
+
+    chunks = []
+    calls = []
+    reported = None
+    reason = None
+    try:
+        with closing(run_async_stream(stream)) as events:
+            for event in events:
+                if event.kind == "delta":
+                    chunks.append(event.value)
+                elif event.kind == "tool_calls":
+                    calls = event.value
+                elif event.kind == "usage":
+                    reported = event.value
+                    telemetry.usage(event.meta)
+                elif event.kind == "done":
+                    reason = event.meta.get("finish_reason")
+    finally:
+        inputs = [msg["content"] for msg in messages if isinstance(msg.get("content"), str)]
+        tool_texts = [
+            str(msg["tool_calls"]) for msg in messages if msg.get("tool_calls")
+        ] + [str(call["function"]) for call in calls]
+        count_tokens(provider, reported, *inputs, *tool_texts, "".join(chunks))
+    tool_errors = []
+    if provider != "ollama" and web_settings is not None:
+        allowed = {tool["function"]["name"] for tool in schemas or []}
+        calls = [
+            call for call in calls
+            if (name := (call.get("function") or {}).get("name")) not in WEB_TOOLS or name in allowed
+        ]
+    if provider == "ollama":
+        allowed = {tool["function"]["name"] for tool in schemas or []}
+        cards = [call for call in calls if call["function"]["name"] == "present_options"]
+        if cards and "present_options" in allowed:
+            calls = cards[:1]
+        valid_calls = []
+        for idx, call in enumerate(calls):
+            name = (call.get("function") or {}).get("name") or ""
+            if name in allowed:
+                valid_calls.append(call)
+            else:
+                tool_errors.append(
+                    {
+                        "id": call.get("id") or f"ollama_err_{idx}",
+                        "name": name,
+                        "error": f"工具「{name}」不在本轮可用工具中，请只调用本轮提供的工具。",
+                    }
+                )
+        calls = valid_calls
+    content = "".join(chunks)
+    if not calls and not tool_errors:
+        content = reply_sanitizer.sanitize_reply(content)
+        if content:
+            yield {"delta": content}
+    yield {
+        "round_end": {
+            "content": content,
+            "tool_calls": calls,
+            "tool_errors": tool_errors,
+            "finish_reason": reason,
+        }
+    }

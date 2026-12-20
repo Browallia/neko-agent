@@ -1,0 +1,326 @@
+import asyncio
+import json
+from dataclasses import replace
+
+import httpx
+import pytest
+
+from backend.api.settings import SettingsPatch, public_settings
+from backend.core import storage, web_search_config
+from backend.core.web_search_config import WebSearchConfig
+from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure, RuntimeTurn
+from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
+from backend.runtime.web_routing import backend_for, prepare_turn, stream_with_web
+from backend.runtime.web_tools import MAX_TEXT, WebToolError, WebTools
+
+
+def test_search_settings_precedence_and_secrets(monkeypatch, tmp_path):
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        web_search_config,
+        "read_toml_config",
+        lambda: {
+            "web_search": {
+                "mode": "native",
+                "provider": "unknown",
+                "tavily_api_key": "file-key",
+            },
+        },
+    )
+    monkeypatch.setenv("WEB_SEARCH_MODE", "off")
+    storage.init()
+    assert storage.web_search_settings() == WebSearchConfig(
+        mode="off", tavily_api_key="file-key"
+    )
+    settings = storage.set_settings(
+        {
+            "web_search_mode": "builtin",
+            "web_search_provider": "brave",
+            "web_search_brave_api_key": "secret",
+        }
+    )
+    assert storage.web_search_settings().brave_api_key == "secret"
+    assert storage.web_search_settings().provider == "brave"
+    public = public_settings(settings, "auto", "")
+    assert public["web_search_brave_api_key_configured"] is True
+    assert "secret" not in json.dumps(public)
+    assert WebSearchConfig.parse({}) == WebSearchConfig()
+    with pytest.raises(ValueError):
+        SettingsPatch(web_search_mode="invalid")
+    assert (
+        web_search_config.searxng_url("http://localhost:8080/searx/")
+        == "http://localhost:8080/searx"
+    )
+    with pytest.raises(ValueError):
+        web_search_config.searxng_url("https://username:password@search.example")
+
+
+@pytest.mark.parametrize(
+    ("mode", "supported", "route"),
+    [
+        ("auto", True, "native"),
+        ("auto", False, "builtin"),
+        ("native", True, "native"),
+        ("native", False, "off"),
+        ("builtin", True, "builtin"),
+        ("builtin", False, "builtin"),
+        ("off", True, "off"),
+        ("off", False, "off"),
+    ],
+)
+def test_web_mode(mode, supported, route):
+    assert backend_for(mode, supported) == route
+    assert prepare_turn(RuntimeTurn(messages=[]), route).web_mcp is (route == "builtin")
+
+
+def test_native_rejection_cache_and_native_only():
+    attempted = []
+
+    class Adapter:
+        name = "test-web-search"
+        native_web_search = True
+
+        async def stream(self, turn, cancel=None):
+            attempted.append(turn.web_backend)
+            if turn.web_backend == "native":
+                yield RuntimeEvent("session", "rejected")
+                yield RuntimeEvent("step", {"kind": "thinking"})
+                raise RuntimeFailure("web_search is not supported by this endpoint")
+            yield RuntimeEvent("session", "healthy")
+            yield RuntimeEvent("done")
+
+    async def collect(mode):
+        return [
+            ev
+            async for ev in stream_with_web(
+                Adapter(),
+                RuntimeTurn(messages=[], model="some-model"),
+                WebSearchConfig(mode=mode),
+            )
+        ]
+
+    assert [
+        ev.value for ev in asyncio.run(collect("auto")) if ev.kind == "session"
+    ] == ["healthy"]
+    asyncio.run(collect("auto"))
+    assert attempted == ["native", "builtin", "builtin"]
+    with pytest.raises(RuntimeFailure, match="not supported"):
+        asyncio.run(collect("native"))
+    assert attempted[-1] == "native"
+
+
+def test_compat_native_rejects_then_resends_with_builtin_schemas(monkeypatch):
+    client = httpx.AsyncClient
+    bodies = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        bodies.append(body)
+        if "web_search_options" in body:
+            return httpx.Response(
+                400, json={"error": {"message": "Unknown field web_search_options"}}
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client(
+            transport=httpx.MockTransport(respond),
+            **kwargs,
+        ),
+    )
+    adapter = OpenAICompatAdapter(
+        "https://native.example/v1/chat/completions", native_web_search=True
+    )
+    turn = RuntimeTurn(
+        messages=[{"role": "user", "content": "Query"}],
+        model="arbitrary-model",
+        stream_response=False,
+    )
+    schema = {"type": "function", "function": {"name": "web_search"}}
+
+    def prepare(turn, backend):
+        return replace(
+            prepare_turn(turn, backend),
+            tools=[schema] if backend == "builtin" else None,
+        )
+
+    async def run():
+        return [
+            event.kind
+            async for event in stream_with_web(
+                adapter,
+                turn,
+                WebSearchConfig(),
+                prepare=prepare,
+            )
+        ]
+
+    assert asyncio.run(run()) == ["progress", "meta", "delta", "done"]
+    assert bodies[0]["web_search_options"] == {}
+    assert bodies[1]["tools"] == [schema]
+    assert "web_search_options" not in bodies[1]
+
+
+@pytest.mark.parametrize(
+    ("provider", "host"),
+    [
+        ("duckduckgo", "html.duckduckgo.com"),
+        ("searxng", "search.example"),
+        ("tavily", "api.tavily.com"),
+        ("brave", "api.search.brave.com"),
+    ],
+)
+def test_provider_adapters(provider, host):
+    url = "https://example.org/result"
+    row = {"title": "A <b>result</b>", "url": url, "content": "A snippet"}
+
+    def respond(request):
+        assert request.url.host == host
+        assert request.headers["Accept-Encoding"] == "identity"
+        if provider == "duckduckgo":
+            assert request.url.params["q"] == "test"
+            return httpx.Response(
+                200,
+                text="""
+                <div class="result"><a class="result__a"
+                href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fresult">A result</a>
+                <a class="result__snippet">A snippet</a></div>
+            """,
+            )
+        if provider == "searxng":
+            assert request.url.path == "/custom/search"
+            assert dict(request.url.params) == {"q": "test", "format": "json"}
+        elif provider == "tavily":
+            assert request.headers["Authorization"] == "Bearer tavily-test"
+            assert json.loads(request.content) == {"query": "test", "max_results": 1}
+        else:
+            assert request.headers["X-Subscription-Token"] == "brave-test"
+            assert request.url.params["count"] == "1"
+            return httpx.Response(200, json={"web": {"results": [row]}})
+        return httpx.Response(200, json={"results": [row]})
+
+    config = WebSearchConfig(
+        provider=provider,
+        searxng_base_url="https://search.example/custom/",
+        tavily_api_key="tavily-test",
+        brave_api_key="brave-test",
+    )
+    tools = WebTools(config, transport=httpx.MockTransport(respond))
+    results = asyncio.run(tools.search("test", 1))
+    assert results == {
+        "provider": provider,
+        "query": "test",
+        "results": [{"title": "A result", "url": url, "snippet": "A snippet"}],
+    }
+
+
+def test_fetch_pins_addresses_extracts_text_and_truncates(monkeypatch):
+    calls = []
+
+    async def resolve(self, hostname, *_args, **_kwargs):
+        calls.append(hostname)
+        return [(0, 0, 0, "", ("93.184.216.34", 443))]
+
+    def respond(request):
+        assert request.url.host == "93.184.216.34"
+        assert request.headers["host"] == "example.org"
+        assert request.extensions["sni_hostname"] == "example.org"
+        if request.url.path == "/":
+            return httpx.Response(302, headers={"Location": "/entry"})
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html; charset=utf-8"},
+            text="<title>Article</title><body><nav>menu</nav><main><script>script</script>"
+            "<style>style</style><p>Hello world!</p><p>"
+            + "a" * MAX_TEXT
+            + "</p></main></body>",
+        )
+
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", resolve)
+    tools = WebTools(WebSearchConfig(), transport=httpx.MockTransport(respond))
+    page = asyncio.run(tools.fetch("https://example.org/"))
+    assert page["url"] == "https://example.org/entry"
+    assert page["title"] == "Article"
+    assert page["truncated"] and len(page["text"]) == MAX_TEXT
+    assert page["text"].startswith("Hello world!\n")
+    assert not any(word in page["text"] for word in ("script", "style", "menu"))
+    assert calls == ["example.org", "example.org"]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "127.0.0.1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "168.63.129.16",
+        "::ffff:127.0.0.1",
+    ],
+)
+def test_fetch_does_not_follow_redirect_to_nonpublic_address(monkeypatch, target):
+    async def resolve(self, hostname, *_args, **_kwargs):
+        address = "93.184.216.34" if hostname == "example.org" else target
+        return [(0, 0, 0, "", (address, 443))]
+
+    def respond(request):
+        assert request.headers["host"] == "example.org"
+        return httpx.Response(302, headers={"Location": "http://redirect.example/"})
+
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", resolve)
+    tools = WebTools(WebSearchConfig(), transport=httpx.MockTransport(respond))
+    with pytest.raises(WebToolError, match="禁止访问"):
+        asyncio.run(tools.fetch("https://example.org/"))
+
+
+def test_native_failure_resumes_without_replaying_commands():
+    class Adapter:
+        name = "resumable-web-search"
+        native_web_search = True
+
+        async def stream(self, turn, cancel=None):
+            if turn.web_backend == "native":
+                yield RuntimeEvent("session", "active-session")
+                yield RuntimeEvent("step", {"kind": "command", "status": "done"})
+                raise RuntimeFailure("web_search blocked")
+            assert turn.session_id == "active-session"
+            assert turn.require_session
+            assert turn.web_mcp
+            assert "勿重跑" in turn.user_text
+            yield RuntimeEvent("done")
+
+    async def run():
+        return [
+            event.kind
+            async for event in stream_with_web(
+                Adapter(),
+                RuntimeTurn(messages=[{"role": "user", "content": "initial"}]),
+                WebSearchConfig(),
+            )
+        ]
+
+    assert asyncio.run(run()) == ["session", "step", "progress", "web_retry", "done"]
+
+
+def test_duckduckgo_lite_fallback_after_html_challenge():
+    attempted = []
+
+    def respond(request):
+        attempted.append(request.url.host)
+        if request.url.host == "html.duckduckgo.com":
+            return httpx.Response(202, text='<form id="challenge-form"></form>')
+        return httpx.Response(
+            200,
+            text="""
+            <table><tr><td><a class="result-link" href="https://example.org">Example</a></td></tr>
+            <tr><td class="result-snippet">A snippet</td></tr></table>
+        """,
+        )
+
+    tools = WebTools(WebSearchConfig(), transport=httpx.MockTransport(respond))
+    results = asyncio.run(tools.search("test"))
+    assert attempted == ["html.duckduckgo.com", "lite.duckduckgo.com"]
+    assert results["results"] == [
+        {"title": "Example", "url": "https://example.org", "snippet": "A snippet"}
+    ]

@@ -1,0 +1,170 @@
+<div align="center">
+
+<img src="frontend/src/assets/avatar.png" alt="Neko Logo" width="88" />
+
+# Neko
+
+**可自部署的开源个人 AI 助手——把日常对话、本地长期记忆、后台多模型任务与开放插件装进同一个工作台**
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![React](https://img.shields.io/badge/Frontend-React_19_+_Vite-61DAFB?logo=react&logoColor=111)](frontend/package.json)
+[![Plugin Host](https://img.shields.io/badge/Plugin_Host-0.9.0-d97757)](https://github.com/Browallia/neko-plugins)
+
+在一个连贯的主会话里完成日常交流、待办跟进与晨间简报阅读；值得留存的个人偏好、研究笔记和项目决策会默认保存在本机，整理成可检索、可回溯的 SQLite 索引与 Living Wiki 知识库。遇到代码改动、测试评审或多步调研，可以直接交由后台并行调度 Codex、Claude Code、DeepSeek 或本机 Ollama 执行，不打断当前对话。基于 Plugin Host 0.9.0 开放插件架构，你还可以接入苹果健康、Bark 推送以及自定义看板与简报，让助手贴合自己的生活与工程节奏。
+
+[核心功能](#核心功能) · [快速开始](#快速开始) · [配置与测试](#常用配置与开发测试) · [插件市场](https://github.com/Browallia/neko-plugins)
+
+<br/>
+
+<img src="assets/screenshots/hero-showcase.png" alt="Neko 桌面端插件设置和 iOS 健康看板" width="96%" />
+
+</div>
+
+---
+
+## 核心功能
+
+### 本地记忆与知识库
+
+1. **原始会话**：历史消息和附件信息保存在 SQLite 中，原文以只读文件保存。
+2. **个人资料与交互规则**：分别保存在 `memory/profile.md` 和 `memory/behavior.md`。个人资料默认留在设备上。
+3. **知识库（Living Wiki）**：将值得长期保留的研究、规范和决策归入 Markdown 专页，相同主题会合并。自动整理会保留手工编辑的内容，知识库可通过本地 Git 快照恢复。
+4. **搜索与知识图谱**：支持中英文全文搜索、页面关联和知识图谱，可选用 Ollama 在本机按语义搜索。
+
+夜间整理（界面中的「Dreaming 记忆」）会先检查停滞事项、过期待办和失效的知识库链接，再找出重复条目和互相矛盾的记录。需要确认的事项会汇入晨间简报或每周回顾。
+
+<p align="center">
+  <img src="assets/screenshots/desktop-wiki-graph.png" alt="本地知识库的交互式知识图谱" width="94%" />
+</p>
+
+### 主会话与后台任务
+
+- 日常问答、待办和偏好设置在主会话中完成。修改代码、运行测试、评审和多步调研可以交给后台处理，期间仍可继续聊天。
+- 后台任务会推送进度和结果，隐藏令牌、邮箱和其他敏感信息。任务运行中可追加或修正指令，也可用 `/dispatch` 手动指定执行工具和模型。
+- 支持 Codex、Claude Code、DeepSeek、OpenAI 兼容接口和本机 Ollama。
+- 系统按操作风险决定是否放行、请求确认或直接阻止。iOS 用户可将网页应用添加到主屏幕。
+
+<p align="center">
+  <img src="assets/screenshots/desktop-subtask-orchestration.png" alt="主会话中的后台任务进度与结果" width="94%" />
+</p>
+
+### 插件平台（Plugin Host 0.9.0）
+
+[官方插件市场](https://github.com/Browallia/neko-plugins)提供苹果健康、Bark 推送等插件。宿主在安装和更新时校验包的 SHA-256 指纹，检查声明的权限，并分别保存各插件的密钥。
+
+- **插件技能（Skill）**：插件启用后可载入随包提供的操作说明，用户可单独启停或用本地同名技能覆盖。
+- **看板**：插件可用内置组件展示指标、双轴趋势图、堆叠条形图、热力图、提醒列表和数据表，也可用隔离且无法联网的 HTML 展示自定义图表。各视图可设置为立即显示或点击后加载，并在配置页预览。
+- **简报**：插件可在晨间简报和每周回顾中加入自己的内容，单个插件超时或失败时其余内容仍可生成。可按日期查看历史简报。
+
+例如，苹果健康插件可通过本地 Webhook 或 WebDAV 同步睡眠、静息心率、步数和心率变异性。顶部主图展示了桌面端的插件看板设置和 iOS 上的健康看板。
+
+---
+
+## 快速开始
+
+### 方式 A：交给编程助手安装
+
+如果你正在使用 **Claude Code**、**Codex CLI**、**Cursor** 或其他能运行终端命令的编程助手，可复制下面的安装指令：
+
+```text
+请帮我在当前工作目录部署并启动个人 AI 助手 Neko：
+
+1. 如果当前已在仓库目录内，直接使用。如果需要克隆，请使用 `https://github.com/Browallia/neko-agent.git`。
+2. 检查本机环境：确认 Python >= 3.11、Node.js >= 20、npm 与 git 可用；如有缺失请先提示我如何安装。
+3. 创建虚拟环境 `.venv` 并安装后端依赖：`python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`。
+4. 进入 `frontend/` 执行 `npm ci && npm run build` 构建前端静态资源。
+5. 如果根目录还没有 `.env`，从 `.env.example` 复制一份：
+   - 保留默认数据目录（用户主目录下的 `.myagent`）和监听地址 `127.0.0.1:8000`；
+   - 自动检测本机是否已安装并登录 `codex` / `claude` CLI，或运行着本机 Ollama（`http://127.0.0.1:11434`）；如果三者都没有，请询问我是否提供 `DEEPSEEK_API_KEY`（并把 `FAST_PROVIDER` 设为 `deepseek`），严禁把真实密钥打印到日志或提交进 Git；
+   - 如需局域网或反向代理访问，帮我生成一段高强度随机 `AGENT_TOKEN` 写入 `.env`（仅本地回环访问可留空）。
+6. 运行 `./start.sh` 启动服务（若 8000 端口被占用，改用 `PORT=8010 ./start.sh`），等待 `/docs` 或首页返回 HTTP 200。
+7. 完成后向我汇报：本地访问地址、当前使用的模型和服务，以及（如果设置了）`AGENT_TOKEN` 所在配置文件路径。
+```
+
+### 方式 B：手动 3 步本地启动
+
+**环境要求**：Python `3.11+`、Node.js `20+`（含 `npm`）、Git。
+
+```bash
+# 1. 克隆仓库并安装 Python 后端依赖
+git clone https://github.com/Browallia/neko-agent.git
+cd neko-agent
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+
+# 2. 复制最小环境变量模板（可先保持默认，启动后在「模型与额度」页面图形化配置密钥与 CLI）
+cp .env.example .env
+
+# 3. 启动服务（start.sh 会在 frontend/dist 缺失或前端源码更新时自动执行 npm ci && npm run build）
+./start.sh
+```
+
+启动完成后，浏览器打开 `http://127.0.0.1:8000` 即可使用（如需更换端口可执行 `PORT=8010 ./start.sh`）。
+
+> **接入模型提示**：
+> - 本机已登录 `codex` 或 `claude` CLI 时，Neko 会自动检测并纳入模型选择器；
+> - 使用 DeepSeek 或其他 OpenAI 兼容接口，可在 `.env` 中设置 `FAST_PROVIDER=deepseek` 与 `DEEPSEEK_API_KEY`，或启动后在左侧底部的「模型与额度」中填写；
+> - 使用纯离线模式时，启动本机 Ollama 并配置 `OLLAMA_FAST_MODEL`（可选配置 `OLLAMA_EMBED_MODEL=bge-m3` 启用本机语义搜索）。
+
+---
+
+## 常用配置与开发测试
+
+### 常用环境变量（`.env`）
+
+完整说明见 [`.env.example`](.env.example)，常用项如下：
+
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `AGENT_HOME` / `PERSONAL_AGENT_HOME` | 用户主目录下的 `.myagent` | 存放 SQLite、Markdown 知识库、技能与密钥 |
+| `AGENT_TOKEN` / `PERSONAL_AGENT_TOKEN` | 空 | 访问令牌。仅从本机 `127.0.0.1` 访问时可留空，通过代理或非受信网络访问时必填 |
+| `AGENT_LAN` | 空 | 可选，服务所在机器的内网地址和网络前缀长度（如 `192.168.1.100/24`） |
+| `FAST_PROVIDER` | `local` | 默认模型服务，可设为 `deepseek` 或 `local` |
+| `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` | — | DeepSeek 或 OpenAI 兼容接口密钥与地址（也可在界面中设置） |
+| `OLLAMA_URL` / `OLLAMA_EMBED_MODEL` | `http://127.0.0.1:11434` | 本机 Ollama 地址与可选本地向量模型（如 `bge-m3`） |
+| `SUBTASK_CONCURRENCY` | `3` | 可同时运行的后台任务上限 |
+| `PERSONAL_AGENT_PLUGIN_REGISTRY` | 官方 `neko-plugins` 索引 | 自定义插件市场 HTTPS 索引地址或本地索引路径 |
+
+### 仓库目录结构
+
+```text
+.
+├── start.sh                    # 一键启动脚本（按需构建前端，默认绑定 127.0.0.1:8000）
+├── requirements.txt            # Python 后端依赖（FastAPI / Uvicorn / HTTPX / MCP / jsonschema）
+├── pyproject.toml              # Ruff 与 Pytest 配置（Python 3.11+）
+├── .env.example                # 环境变量配置模板
+├── backend/
+│   ├── app.py                  # FastAPI 应用入口、鉴权与路由装配
+│   ├── api/                    # 主会话、消息、审批、插件、技能、待办和话题接口
+│   ├── core/                   # 配置、SQLite 存储、搜索和事件分发
+│   ├── agent/                  # 主会话、工具调用和上下文管理
+│   ├── runtime/                # 模型接入、后台任务、联网搜索和用量查询
+│   ├── knowledge/              # 知识库、Git 快照、夜间整理和简报
+│   ├── plugins/                # 插件安装、权限校验、看板、密钥和 Webhook
+│   └── safety/                 # 操作风险分级、审批和敏感信息处理
+├── frontend/                   # React 19、TypeScript 和 Vite 前端（可添加到主屏幕）
+├── tests/                      # 后端自动化测试套件
+└── assets/screenshots/         # README 展示截图（使用示例数据）
+```
+
+### 开发与测试命令
+
+```bash
+# 安装代码检查与测试依赖
+.venv/bin/python -m pip install ruff pytest
+
+# 后端静态检查与单元测试
+.venv/bin/ruff check backend tests
+.venv/bin/python -m pytest -q
+
+# 前端类型检查、构建与单元测试
+(cd frontend && npm run build && npm test)
+```
+
+---
+
+## 插件与贡献
+
+- **官方插件市场**：**[https://github.com/Browallia/neko-plugins](https://github.com/Browallia/neko-plugins)**（MIT 协议）——收录苹果健康、Bark 推送等官方与社区插件，以及插件清单（`manifest.json`）开发规范。
+- **参与贡献**：欢迎提交 Issue 反馈使用问题或发起 Pull Request。提交前请确保后端 `ruff check` / `pytest` 与前端 `npm run build` / `npm test` 全部通过，且不要在代码、测试或文档中引入真实密钥与本机绝对路径。

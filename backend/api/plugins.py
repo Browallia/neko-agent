@@ -1,0 +1,421 @@
+"""Plugin management, webhook ingress and authenticated native MCP bridge."""
+
+import asyncio
+import hmac
+import http.client
+import os
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.requests import ClientDisconnect
+
+from backend.plugins import installer, manager
+from backend.plugins.manifest import WEBHOOK_DEFAULT_BODY_BYTES, WEBHOOK_DEFAULT_RATE
+from backend.plugins.sdk import WebhookRequest
+from backend.plugins.secrets import redact_data
+from backend.runtime.app_mcp import PLUGIN_BRIDGE_PATH
+
+router = APIRouter()
+INTERNAL_PLUGIN_PATH = PLUGIN_BRIDGE_PATH
+WEBHOOK_PATH = "/api/plugins/{plugin_id}/webhooks/{endpoint}"
+WEBHOOK_HEADERS = ("accept", "content-type", "content-encoding", "user-agent")
+WEBHOOK_BODY_TIMEOUT = 30
+
+
+class ConfigPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    config: dict[str, Any] = Field(default_factory=dict)
+    clear_secrets: list[str] = Field(default_factory=list)
+
+
+class HostPreferencesPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    briefing: dict[str, Any] | None = None
+    views: dict[str, Any] | None = None
+
+
+class ViewRenderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    params: dict[str, Any] = Field(default_factory=dict)
+    theme: Literal["light", "dark"] = "light"
+    viewport: Literal["mobile", "desktop"] = "desktop"
+    surface: Literal[
+        "chat_card", "briefing_card", "briefing_drawer", "plugin_preview"
+    ] = "chat_card"
+    locale: str = Field(default="zh-CN", max_length=32)
+    pin_to_chat: bool = False
+    allow_disabled: bool = False
+
+
+class ExternalSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["github", "registry", "local", "archive"]
+    location: str = Field(min_length=1, max_length=2048)
+    plugin_id: str | None = Field(default=None, min_length=3, max_length=48)
+
+
+class RegistrySource(BaseModel):
+    location: str = Field(min_length=1, max_length=2048)
+
+
+class TrustConfirmation(BaseModel):
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+def get_host():
+    if service := manager.host():
+        return service
+    raise HTTPException(503, "插件宿主尚未启动")
+
+
+async def run(operation, *args, **kwargs):
+    try:
+        return await operation(*args, **kwargs)
+    except manager.PluginError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
+    except installer.SourceError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except (OSError, ValueError, http.client.HTTPException):
+        raise HTTPException(400, "插件文件或配置无效") from None
+
+
+@router.get("/api/plugins")
+async def list_plugins(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    service = get_host()
+    return {
+        "items": [service.public(item) for item in service.packages.values()],
+        "available": service.available(),
+        "default_registry_url": (
+            os.getenv("PERSONAL_AGENT_PLUGIN_REGISTRY", "").strip()
+            or installer.DEFAULT_PLUGIN_REGISTRY_URL
+        ),
+    }
+
+
+@router.post("/api/plugins/registry")
+async def registry(body: RegistrySource, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return await run(get_host().registry, body.location.strip())
+
+
+@router.post("/api/plugins/install", status_code=201)
+async def install_external(body: ExternalSource):
+    return await run(
+        get_host().external, body.kind, body.location.strip(), body.plugin_id
+    )
+
+
+@router.post("/api/plugins/{plugin_id}/update")
+async def update_external(plugin_id: str):
+    return await run(get_host().external, None, None, plugin_id, update=True)
+
+
+@router.get("/api/plugins/{plugin_id}")
+async def detail(plugin_id: str, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    service = get_host()
+    try:
+        return service.public(service.get(plugin_id))
+    except manager.PluginError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
+
+
+DOC_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+}
+
+
+@router.get("/api/plugins/{plugin_id}/docs")
+async def plugin_docs(
+    plugin_id: str, topic: str | None = None, path: str | None = None
+):
+    data = await run(get_host().read_doc, plugin_id, topic, path)
+    return JSONResponse(data, headers=DOC_HEADERS)
+
+
+@router.get("/api/plugins/{plugin_id}/docs/assets/{asset_path:path}")
+async def plugin_doc_asset(plugin_id: str, asset_path: str):
+    # ASGI has already URL-decoded the path used to look up the package file.
+    data, media_type = await run(get_host().read_doc_asset, plugin_id, asset_path)
+    return Response(
+        data,
+        media_type=media_type,
+        headers={**DOC_HEADERS, "Content-Disposition": "inline"},
+    )
+
+
+@router.patch("/api/plugins/{plugin_id}/config")
+async def configure(plugin_id: str, body: ConfigPatch):
+    return await run(get_host().configure, plugin_id, body.config, body.clear_secrets)
+
+
+@router.patch("/api/plugins/{plugin_id}/preferences")
+async def update_preferences(plugin_id: str, body: HostPreferencesPatch):
+    patch = body.model_dump(exclude_none=True)
+    return await run(get_host().update_host_preferences, plugin_id, patch)
+
+
+@router.post("/api/plugins/{plugin_id}/enable")
+async def enable(plugin_id: str, body: TrustConfirmation | None = None):
+    return await run(
+        get_host().enable,
+        plugin_id,
+        True,
+        body.fingerprint if body else None,
+        confirm=True,
+    )
+
+
+@router.post("/api/plugins/{plugin_id}/disable")
+async def disable(plugin_id: str):
+    return await run(get_host().enable, plugin_id, False)
+
+
+@router.post("/api/plugins/{plugin_id}/install", status_code=201)
+async def install(plugin_id: str):
+    return await run(get_host().install_builtin, plugin_id)
+
+
+@router.post("/api/plugins/{plugin_id}/reload")
+async def reload_plugin(plugin_id: str):
+    return await run(get_host().reload, plugin_id)
+
+
+@router.delete("/api/plugins/{plugin_id}", status_code=204)
+async def uninstall(plugin_id: str):
+    await run(get_host().uninstall, plugin_id)
+
+
+@router.post("/api/plugins/{plugin_id}/actions/{action}")
+async def action(plugin_id: str, action: str, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return await run(get_host().action, plugin_id, action)
+
+
+@router.post("/api/plugins/{plugin_id}/views/{view_id}/render")
+async def render_plugin_view(
+    plugin_id: str,
+    view_id: str,
+    body: ViewRenderRequest | None = None,
+    response: Response = None,
+):
+    import json
+    from datetime import datetime
+
+    from backend.core import events as core_events
+    from backend.core import storage
+
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
+    req = body or ViewRenderRequest()
+    payload = await run(
+        get_host().render_view,
+        plugin_id,
+        view_id,
+        req.params,
+        theme=req.theme,
+        viewport=req.viewport,
+        surface=req.surface,
+        locale=req.locale,
+        allow_disabled=req.allow_disabled,
+    )
+    if req.pin_to_chat:
+        now = datetime.now().isoformat(timespec="seconds")
+        summary = (
+            payload.get("fallback_markdown")
+            or f"已打开插件看板「{payload.get('title') or view_id}」"
+        )
+        with storage.database() as db:
+            cur = db.execute(
+                """INSERT INTO messages(content, reply, created_at, archived, system_record, ui_cards)
+                   VALUES ('', ?, ?, 0, 1, ?)""",
+                (
+                    summary[:400],
+                    now,
+                    json.dumps([payload], ensure_ascii=False),
+                ),
+            )
+            mid = int(cur.lastrowid)
+            turn = storage.fetch_turn(db, mid)
+        core_events.publish("sync")
+        return {"view": payload, "turn": turn}
+    return {"view": payload}
+
+
+def webhook_token(request: Request) -> bytes:
+    authorization = request.headers.getlist("authorization")
+    if authorization:
+        if len(authorization) == 1:
+            scheme, _, token = authorization[0].partition(" ")
+            if scheme.lower() == "bearer":
+                return token.encode("latin-1")
+        return b""
+    tokens = request.headers.getlist("x-plugin-token")
+    return tokens[0].encode("latin-1") if len(tokens) == 1 else b""
+
+
+def require_webhook_auth(authenticated: bool) -> None:
+    if not authenticated:
+        raise HTTPException(
+            401, "Webhook 凭证无效", headers={"WWW-Authenticate": "Bearer"}
+        )
+
+
+async def read_webhook_body(request: Request, limit: int) -> bytes:
+    length = request.headers.get("content-length", "").lstrip("0")
+    if (
+        length.isascii()
+        and length.isdecimal()
+        and (len(length) > len(str(limit)) or int(length) > limit)
+    ):
+        raise HTTPException(413, "Webhook 请求体过大")
+    body = bytearray()
+    try:
+        async with asyncio.timeout(WEBHOOK_BODY_TIMEOUT):
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > limit:
+                    raise HTTPException(413, "Webhook 请求体过大")
+                body.extend(chunk)
+    except TimeoutError:
+        raise HTTPException(408, "Webhook 请求体读取超时") from None
+    except ClientDisconnect:
+        raise HTTPException(400, "Webhook 请求未完整接收") from None
+    return bytes(body)
+
+
+async def receive_webhook(service, plugin_id, endpoint, request):
+    package, spec = service.get_webhook(plugin_id, endpoint)
+    instance = package.instance
+    secret_values = package.secrets
+    expected = service.webhook_secret(package, spec)
+    provided = webhook_token(request)
+    authenticated = hmac.compare_digest(provided, expected.encode())
+    limit = (
+        spec.get("rate_limit_per_min", WEBHOOK_DEFAULT_RATE)
+        if authenticated
+        else WEBHOOK_DEFAULT_RATE
+    )
+    retry_after = service.reserve_webhook(
+        plugin_id, endpoint, limit, authenticated=authenticated
+    )
+    if retry_after:
+        raise HTTPException(
+            429, "Webhook 请求过于频繁", headers={"Retry-After": str(retry_after)}
+        )
+    require_webhook_auth(authenticated)
+
+    reader = asyncio.create_task(
+        read_webhook_body(
+            request, spec.get("max_body_bytes", WEBHOOK_DEFAULT_BODY_BYTES)
+        )
+    )
+    with service.track_call(package, reader):
+        body = await reader
+    # Reading the body yields control to plugin management operations.
+    current, _ = service.get_webhook(plugin_id, endpoint)
+    if current is not package or current.instance is not instance:
+        raise manager.PluginError("插件已停用或重载", 409)
+    if package.secrets is not secret_values:
+        expected = service.webhook_secret(package, spec)
+        require_webhook_auth(hmac.compare_digest(provided, expected.encode()))
+
+    data = WebhookRequest(
+        endpoint=endpoint,
+        method=request.method,
+        query_params=dict(request.query_params),
+        headers_subset={
+            key: request.headers[key]
+            for key in WEBHOOK_HEADERS
+            if key in request.headers
+        },
+        body_bytes=body,
+        client_ip=request.client.host if request.client else None,
+    )
+
+    async def dispatch():
+        result = await getattr(instance, spec["handler"])(data)
+        return JSONResponse(
+            redact_data(result, extra=(expected,)),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    response = await service.perform(package, instance, dispatch)
+    if package.failures < manager.FAILURE_LIMIT:
+        service.note_result(package, True)
+    return response
+
+
+@router.post(WEBHOOK_PATH)
+async def webhook(plugin_id: str, endpoint: str, request: Request):
+    return await run(receive_webhook, get_host(), plugin_id, endpoint, request)
+
+
+@router.post(INTERNAL_PLUGIN_PATH)
+async def internal_mcp(request: Request):
+    from backend.agent.tools import execute_tool
+    from backend.safety.broker import get_approval_broker
+    from backend.safety.policy import SafetyContext, safety_context
+
+    if (
+        not request.client
+        or request.client.host not in {"127.0.0.1", "::1"}
+        or {"x-forwarded-for", "forwarded"}.intersection(request.headers)
+    ):
+        raise HTTPException(403, "仅允许本机回环调用")
+    provided = request.headers.get("x-pa-safety-secret", "")
+    expected = get_approval_broker().hook_secret
+    if not hmac.compare_digest(provided.encode(), expected.encode()):
+        raise HTTPException(403, "内部秘钥校验失败")
+    service = get_host()
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(400, "无效的 MCP 请求") from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "无效的 MCP 请求")
+    if body.get("operation") == "discover":
+        return {"schemas": service.schemas()}
+    name, args = body.get("name"), body.get("arguments")
+    if (
+        body.get("operation") != "invoke"
+        or not isinstance(name, str)
+        or not isinstance(args, dict)
+    ):
+        raise HTTPException(400, "无效的 MCP 调用")
+    if not service.binding(name):
+        return {"ok": False, "error": "插件工具已停用或不存在"}
+    args = redact_data(args)
+    subtask_id = body.get("subtask_id")
+    attempt = body.get("attempt")
+    message_id = body.get("message_id")
+    if type(subtask_id) is int and type(attempt) is int:
+        ctx = SafetyContext(
+            scope_type="subtask",
+            subtask_id=subtask_id,
+            subtask_attempt=attempt,
+            message_id=message_id,
+            session_key=f"subtask:{subtask_id}",
+            turn_key=f"subtask:{subtask_id}:{attempt}",
+        )
+    else:
+        ctx = SafetyContext(
+            scope_type="main_chat",
+            message_id=message_id,
+            session_key="main",
+            turn_key=f"msg:{message_id}",
+        )
+    bridge_turn = {"id": message_id} if type(message_id) is int else {}
+    with safety_context(ctx):
+        _, result, _, _ = await asyncio.to_thread(
+            execute_tool, name, args, bridge_turn, plugin_only=True
+        )
+    return result

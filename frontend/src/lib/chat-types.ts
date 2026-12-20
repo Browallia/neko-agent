@@ -1,0 +1,287 @@
+import type { DecisionData, DecisionReplyPayload } from "../components/decision-card";
+import type { Subtask } from "../components/subtasks";
+
+type Scene = string;
+
+export type Quote = {
+  reply_to: number;
+  quoted_role: "user" | "assistant";
+  quoted_text: string;
+};
+export type ToolTrace = {
+  id?: string;
+  name: string;
+  arguments?: Record<string, any>;
+  ok?: boolean;
+  summary?: string;
+  subtask_id?: number | null;
+  pending?: boolean;
+};
+export type ChatSubmission = {
+  text: string;
+  selected: string;
+  attachments: File[];
+  reference?: Quote;
+  decisionReply?: DecisionReplyPayload;
+};
+
+export type MessageAttachment = { id?: number; name: string; mime: string | null };
+
+export type BriefingTodo = {
+  id: number;
+  content: string;
+  summary?: string | null;
+  due_at: string | null;
+  domain?: string | null;
+  done: boolean;
+  archived?: boolean;
+};
+type BriefingTopic = { topic_id: number; space_slug: string; space_label: string; title: string; summary: string };
+export type BriefingWikiItem = {
+  id: number;
+  title: string;
+  summary?: string;
+  evolution_delta?: string;
+  as_of?: string;
+  review_after?: string;
+  conflict_note?: string;
+  space_slug: string;
+  space_name: string;
+  source?: string;
+  updated_at?: string;
+};
+export type BriefingWikiCuration = {
+  date?: string;
+  timestamp?: string;
+  rollback_sha?: string | null;
+  merged_count: number;
+  pruned_count: number;
+  merged?: { source_title: string; target_id?: number; target_title: string; reason?: string }[];
+  pruned?: { title: string; reason?: string }[];
+};
+
+export type BriefingTone = "ok" | "warn" | "danger" | "neutral" | "info";
+
+export type BriefingBadge = {
+  label: string;
+  tone?: BriefingTone;
+};
+
+export type BriefingMetric = {
+  label: string;
+  value: string;
+  delta?: string;
+  tone?: BriefingTone;
+};
+
+export type BriefingAlert = {
+  tone?: BriefingTone;
+  text: string;
+};
+
+export type BriefingSparkline = {
+  label?: string;
+  values: number[];
+  unit?: string;
+};
+
+export type BriefingDetailView = {
+  view_id: string;
+  params?: Record<string, unknown>;
+  label?: string;
+};
+
+export type BriefingPluginSection = {
+  plugin_id: string;
+  plugin_name?: string;
+  icon?: string;
+  section_id: string;
+  title: string;
+  subtitle?: string;
+  status?: "ok" | "empty" | "stale" | "error";
+  badge?: BriefingBadge | null;
+  summary?: string;
+  metrics?: BriefingMetric[];
+  highlights?: string[];
+  alerts?: BriefingAlert[];
+  sparkline?: BriefingSparkline | null;
+  detail_view?: BriefingDetailView | null;
+  ask_prompt?: string;
+  data_as_of?: string;
+  priority?: number;
+  display?: {
+    density?: "compact" | "detailed";
+    show_metrics?: boolean;
+    show_highlights?: boolean;
+    show_alerts?: boolean;
+    show_sparkline?: boolean;
+  };
+};
+
+export type MorningBriefing = {
+  date: string;
+  period_type?: "daily" | "weekly";
+  period_key?: string;
+  start_date?: string;
+  end_date?: string;
+  headline?: string;
+  sections: (
+    | { kind: "todos"; items: BriefingTodo[] }
+    | { kind: "topics"; items: BriefingTopic[] }
+    | { kind: "echoes"; items: { id: number }[] }
+    | { kind: "wiki"; items: BriefingWikiItem[]; curation?: BriefingWikiCuration }
+    | { kind: "proposals"; count: number }
+    | { kind: "plugin_sections"; items: BriefingPluginSection[] }
+  )[];
+};
+
+export type CallbackStatus = "done" | "partial" | "failed" | "blocked" | "waiting_auth";
+
+export type CallbackMeta = {
+  subtask_id: number;
+  title?: string | null;
+  executor?: string | null;
+  elapsed_ms?: number | null;
+  artifact_count?: number;
+  artifacts?: string[];
+  verified?: string[];
+  verification_summary?: string;
+  pending_wrapup?: boolean;
+};
+
+export type PluginViewMode = "declarative" | "sandbox_html";
+
+export type PluginViewKpiItem = {
+  label: string;
+  value: string;
+  unit?: string;
+  delta?: string;
+  tone?: BriefingTone;
+  sparkline?: number[];
+};
+
+export type PluginViewSeries = {
+  name: string;
+  kind?: "line" | "bar" | "area";
+  values: (number | null)[];
+  unit?: string;
+  tone?: BriefingTone;
+};
+
+export type PluginViewSegment = {
+  label: string;
+  value: number;
+  tone?: BriefingTone;
+  display?: string;
+};
+
+export type PluginViewBlock =
+  | {
+      type: "kpi_grid";
+      title?: string;
+      subtitle?: string;
+      columns?: number;
+      items: PluginViewKpiItem[];
+    }
+  | {
+      type: "bar_line_chart";
+      title?: string;
+      subtitle?: string;
+      labels: string[];
+      series: PluginViewSeries[];
+      unit?: string;
+      reference_band?: { min: number; max: number; label?: string };
+    }
+  | {
+      type: "stacked_bar";
+      title?: string;
+      subtitle?: string;
+      unit?: string;
+      segments?: PluginViewSegment[];
+      rows?: { label: string; total_label?: string; segments: PluginViewSegment[] }[];
+    }
+  | {
+      type: "heatmap_calendar";
+      title?: string;
+      subtitle?: string;
+      unit?: string;
+      cells: { date: string; value: number; level?: number; note?: string }[];
+    }
+  | {
+      type: "alert_list";
+      title?: string;
+      subtitle?: string;
+      items: { tone?: BriefingTone; title?: string; text: string; suggestion?: string }[];
+    }
+  | {
+      type: "data_table";
+      title?: string;
+      subtitle?: string;
+      columns: { key: string; label: string; align?: "left" | "right" | "center" }[];
+      rows: Record<string, string>[];
+      empty_text?: string;
+    };
+
+export type PluginViewSpec = {
+  blocks: PluginViewBlock[];
+  empty_message?: string;
+  disclaimer?: string;
+};
+
+export type PluginViewCardData = {
+  plugin_id: string;
+  plugin_name?: string;
+  view_id: string;
+  title: string;
+  subtitle?: string;
+  mode: PluginViewMode;
+  status?: "ok" | "empty" | "error";
+  spec?: PluginViewSpec | null;
+  html?: string;
+  height_hint?: number;
+  max_height?: number;
+  params?: Record<string, unknown>;
+  interactive_params?: Record<string, unknown>;
+  as_of?: string;
+  fallback_markdown?: string;
+  ask_prompt?: string;
+  live_render?: boolean;
+  rendered?: boolean;
+};
+
+export type Turn = {
+  morning_briefing?: MorningBriefing | null;
+  ui_cards?: PluginViewCardData[];
+  guardian?: { message: string; title: string; wiki_page_id?: number };
+  topic?: { title?: string; progress?: string; conclusion?: string };
+  topic_parent?: number;
+  reply_to: number | null;
+  quoted_role: Quote["quoted_role"] | null;
+  quoted_text: string | null;
+  id: number;
+  content: string;
+  domain: Scene | null;
+  reply: string;
+  created_at: string;
+  archived: number;
+  filed: number;
+  is_task: number;
+  task_status?: "todo" | "done" | null;
+  task_summary?: string | null;
+  subtask_id: number | null;
+  subtasks?: Subtask[];
+  subtask_refs?: { id: number; anchor_message_id: number; title: string }[];
+  tool_calls?: ToolTrace[];
+  decision?: DecisionData | null;
+  callback_subtask_id?: number | null;
+  callback_revision?: number;
+  callback_status?: CallbackStatus;
+  callback_meta?: CallbackMeta;
+  subtask_report_path?: string | null;
+  subtask_report_chars?: number | null;
+  report_path?: string | null;
+  report_chars?: number | null;
+  attachments?: MessageAttachment[];
+  attachment: string | null;
+  mime: string | null;
+};

@@ -1,0 +1,87 @@
+import { useState } from "react";
+
+export type WebSearchPreferences = {
+  web_search_mode?: string;
+  web_search_provider?: string;
+  web_search_searxng_base_url?: string;
+  web_search_tavily_api_key_configured?: boolean;
+  web_search_brave_api_key_configured?: boolean;
+};
+
+export function WebSearchSettings({
+  settings,
+  busy,
+  save,
+}: {
+  settings?: WebSearchPreferences;
+  busy: boolean;
+  save: (patch: Record<string, string>) => Promise<boolean>;
+}) {
+  const [mode, setMode] = useState(settings?.web_search_mode ?? "auto");
+  const [provider, setProvider] = useState(settings?.web_search_provider ?? "duckduckgo");
+  const [url, setUrl] = useState(settings?.web_search_searxng_base_url ?? "");
+  const [key, setKey] = useState("");
+  const keyField = provider === "tavily" ? "web_search_tavily_api_key" : "web_search_brave_api_key";
+  const hasKey = provider === "tavily"
+    ? settings?.web_search_tavily_api_key_configured
+    : settings?.web_search_brave_api_key_configured;
+  const editable = mode === "auto" || mode === "builtin";
+  const usesKey = provider === "tavily" || provider === "brave";
+
+  async function submit(clearKey = false) {
+    const patch: Record<string, string> = {
+      web_search_mode: mode,
+      web_search_provider: provider,
+    };
+    if (editable && provider === "searxng") patch.web_search_searxng_base_url = url.trim();
+    if (editable && usesKey && (key.trim() || clearKey)) patch[keyField] = clearKey ? "" : key.trim();
+    if (await save(patch)) setKey("");
+  }
+
+  return (
+    <form className="card web-search-settings" onSubmit={(event) => {
+      event.preventDefault();
+      void submit();
+    }}>
+      <label>
+        <span>联网模式</span>
+        <select value={mode} onChange={(event) => setMode(event.target.value)}>
+          <option value="auto">自动 · 原生优先</option>
+          <option value="native">仅原生</option>
+          <option value="builtin">仅内置</option>
+          <option value="off">关闭</option>
+        </select>
+      </label>
+      {editable && <>
+        <label>
+          <span>内置搜索</span>
+          <select value={provider} onChange={(event) => {
+            setProvider(event.target.value);
+            setKey("");
+          }}>
+            <option value="duckduckgo">DuckDuckGo · 无需密钥</option>
+            <option value="searxng">SearXNG</option>
+            <option value="tavily">Tavily</option>
+            <option value="brave">Brave</option>
+          </select>
+        </label>
+        {provider === "searxng" && <label>
+          <span>SearXNG 地址</span>
+          <input type="url" value={url} onChange={(event) => setUrl(event.target.value)}
+            placeholder="https://search.example.org" maxLength={2048} required />
+        </label>}
+        {usesKey && <label>
+          <span>API Key</span>
+          <input type="password" autoComplete="new-password" value={key}
+            maxLength={512} onChange={(event) => setKey(event.target.value)}
+            placeholder={hasKey ? "已配置，留空保留" : "输入 API Key"} />
+        </label>}
+      </>}
+      <div className="web-search-actions">
+        <button type="submit" className="primary" disabled={busy}>保存联网设置</button>
+        {editable && usesKey && hasKey &&
+          <button type="button" disabled={busy} onClick={() => void submit(true)}>清除密钥</button>}
+      </div>
+    </form>
+  );
+}

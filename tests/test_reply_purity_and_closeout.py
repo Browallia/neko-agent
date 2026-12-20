@@ -1,0 +1,723 @@
+"""Tests for reply purity sanitization, main-chat long-reply archiving, and subtask <closeout> loop."""
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import app as web
+from backend.agent import cli_chat, decisions, harness, reply_sanitizer
+from backend.core import config, events, storage
+from backend.knowledge.router import SECRET
+from backend.runtime import closeout, runners, step_summary, subtask_review, subtasks
+from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure
+
+
+def _init_env(monkeypatch, tmp_path, *, token="reply-purity-token"):
+    root = tmp_path / "agent"
+    monkeypatch.setattr(config, "ROOT", root)
+    monkeypatch.setattr(storage, "ROOT", root)
+    monkeypatch.setattr(storage, "MEM", root / "memory")
+    monkeypatch.setattr(web, "TOKEN", token)
+    storage.init()
+    return root
+
+
+@pytest.mark.parametrize("phrase", [
+    "复用现有 Bearer Token 鉴权",
+    "Use a Bearer token for authentication",
+    "Authorization: Bearer <token>",
+    "Authorization: Bearer abc123",
+    "Authorization: Bearer Token",
+    "Document Bearer authentication",
+])
+def test_bearer_concepts_survive_closeout_and_execution(phrase):
+    assert not SECRET.search(phrase)
+    assert subtasks.safe_detail(phrase) == phrase
+    assert step_summary.redact_sensitive(phrase) == phrase
+    closeout_data, _ = closeout.extract_closeout(f"<closeout>\nnext: {phrase}\n</closeout>")
+    assert closeout_data["next"] == phrase
+
+
+@pytest.mark.parametrize("phrase", [
+    "Authorization: Bearer qJ8kTm2zPv9LsW3h",
+    "Bearer dGhpcy1pcy1hLXJhbmRvbS10b2tlbg==",
+    "Bearer eW91.HJ1_AbCd.A1b2C3d4",
+])
+def test_bearer_credentials_stay_redacted(phrase):
+    assert SECRET.search(phrase)
+    assert subtasks.safe_detail(phrase) == "[已隐藏]"
+    assert "[已隐藏]" in step_summary.redact_sensitive(phrase)
+
+
+@pytest.mark.parametrize("next_step", ["", "无", "[已隐藏]", "查看完整报告与改动细节", "继续推进"])
+def test_successful_review_without_action_has_no_options(next_step):
+    assert subtask_review._default_options({"status": "done"}, {"next": next_step}) is None
+
+
+def test_review_options_contain_only_real_actions():
+    result = subtask_review._default_options(
+        {"status": "done"},
+        {"status": "done", "next": ["[已隐藏]", "查看完整报告与改动细节", "实现 Bearer Token 鉴权"]},
+    )
+    assert result is not None
+    assert result[0] == "子任务已交付，是否继续推进下一步？"
+    assert result[1] == [
+        {"label": "实现 Bearer Token 鉴权", "recommended": True},
+    ]
+
+
+def test_review_setting_enables_polish_unless_off():
+    assert subtask_review.should_review("auto")
+    assert subtask_review.should_review("always")
+    assert not subtask_review.should_review(" OFF ")
+
+
+@pytest.mark.parametrize("status", ["failed", "blocked"])
+def test_review_offers_recovery_for_incomplete_closeouts(status):
+    task = {"status": "done"}
+    closeout_data = {"status": status, "next": "取消确认"}
+    _, options = subtask_review._default_options(task, closeout_data)
+    assert options[0]["label"] == "重试该子任务"
+    assert all(opt["label"] != "取消确认" for opt in options)
+
+
+def test_partial_closeout_only_offers_options_when_concrete_actions_exist():
+    task = {"status": "done"}
+    no_action_closeout = {"status": "partial", "next": "取消确认"}
+    assert subtask_review._default_options(task, no_action_closeout) is None
+
+    actionable_closeout = {
+        "status": "partial",
+        "next": "补测移动端弱网重试；核验线上日志无报错；保留第三项不超限",
+    }
+    prompt, options = subtask_review._default_options(task, actionable_closeout)
+    assert "尚有收尾项待确认" in prompt
+    assert options == [
+        {"label": "补测移动端弱网重试", "recommended": True},
+        {"label": "核验线上日志无报错", "recommended": False},
+    ]
+
+
+def test_callback_keeps_long_artifact_details_in_full_report(monkeypatch, tmp_path):
+    root = _init_env(monkeypatch, tmp_path)
+    tid = _seed_subtask(str(tmp_path), "检查交付", "列出交付文件")
+    artifacts = "、".join(f"hub/generated/module_{i}/server.py" for i in range(100))
+    result = (
+        "<closeout>\nstatus: done\ndid: 已核对全部交付文件。\n"
+        f"artifacts: {artifacts}\nverified: 测试已通过。\n</closeout>"
+    )
+    subtasks.finish(tid, 1, "done", result=result)
+    with storage.database() as db:
+        task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        turn = storage.fetch_turn(db, task["result_message_id"])
+
+    assert turn["reply"] == "**结论**：已核对全部交付文件。"
+    assert artifacts in (root / "reports" / task["report_path"]).read_text()
+    assert json.loads(task["runner_meta"])["closeout"]["artifacts"] == artifacts
+
+
+def test_partial_child_notifies_once_and_next_attempt_does_not_inherit_it(monkeypatch, tmp_path):
+    _init_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(events, "has_domain_listeners", lambda: True)
+    monkeypatch.setattr(subtasks.semantic_router, "classify_subtask_completion", lambda _: None)
+    monkeypatch.setattr(web.organizer, "submit_subtask_wiki", lambda _: None)
+    monkeypatch.setattr(subtask_review.aux_llm, "routes", lambda: [])
+    delivered = []
+
+    def capture(event, data):
+        # The subscriber can read the terminal write as soon as the event is emitted.
+        with storage.database() as db:
+            assert db.execute("SELECT status FROM subtasks WHERE id=?", (data["subtask_id"],)).fetchone()[0] == "done"
+        delivered.append((event, data))
+
+    monkeypatch.setattr(events, "emit_domain_event", capture)
+    tid = _seed_subtask(str(tmp_path), "检查交付", "核对测试结果")
+    subtasks.finish(
+        tid, 1, "done",
+        result="<closeout>\nstatus: partial\nanswer: 配置已经更新。\nrisk: 尚待部署确认。\n</closeout>",
+        meta={"duration_ms": 2000},
+    )
+    cb_mid = subtasks.detail(tid)["result_message_id"]
+    assert subtask_review.review_subtask(tid, cb_mid, use_llm=False) is None
+    with storage.database() as db:
+        msg = db.execute("SELECT reply, decision FROM messages WHERE id=?", (cb_mid,)).fetchone()
+    assert "**部分完成**：尚待部署确认。" in msg["reply"]
+    assert msg["decision"] is None
+    [(event, data)] = delivered
+    assert event == "subtask.completed"
+    assert data["closeout_status"] == "partial"
+    assert data["needs_attention"] is True
+    assert data["attention_reason"] == "尚待部署确认。"
+    assert data["duration_sec"] == 2
+
+    subtasks.send_message(tid, "已确认，请继续。", source="drawer")
+    assert subtasks.claim()["id"] == tid
+    assert subtasks._claim_next_pending_message(tid, 2) is not None
+    subtasks.finish(tid, 2, "done", result="部署成功。", meta={"duration_ms": 1000})
+    assert len(delivered) == 2
+    event, data = delivered[-1]
+    assert event == "subtask.completed"
+    assert data["closeout_status"] == "done"
+    assert data["needs_attention"] is False
+    assert data["attention_reason"] == ""
+
+
+def test_main_knock_notifies_once_after_decision_is_persisted(monkeypatch, tmp_path):
+    _init_env(monkeypatch, tmp_path)
+    decision, _ = decisions.normalize_decision({
+        "title": "部署时间",
+        "question": "今天部署吗？",
+        "options": [{"label": "今天"}, {"label": "明天"}],
+    })
+
+    def fake_run(turn, prompt):
+        yield {"decision": decision}
+        yield {"finish": {"reply": "请选部署时间。", "tool_calls": [], "decision": decision}}
+
+    delivered = []
+
+    def capture(event, data):
+        with storage.database() as db:
+            assert storage.fetch_turn(db, data["message_id"])["decision"] == decision
+        delivered.append((event, data))
+
+    monkeypatch.setattr(web, "offline", lambda _: False)
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(web.agent, "run_deepseek_turn", fake_run)
+    monkeypatch.setattr(web.organizer, "submit", lambda _: None)
+    monkeypatch.setattr(events, "emit_domain_event", capture)
+    client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 12345))
+    response = client.post(
+        "/api/chat/send",
+        json={"text": "安排部署时间", "provider": "deepseek"},
+        headers={"Authorization": "Bearer reply-purity-token", "Accept": "text/event-stream"},
+    )
+    assert response.status_code == 200
+    [(event, data)] = delivered
+    assert event == "decision.required"
+    assert data["title"] == "部署时间"
+    assert data["summary"] == "今天部署吗？"
+
+
+# ---------------------------------------------------------------------------
+# 1. Reply purity sanitizer & anti-false-positive guarantees
+# ---------------------------------------------------------------------------
+
+
+def test_sanitize_reply_strips_id30_and_id32_style_draft_handoff_leaks():
+    leak_32 = (
+        "非常清晰完整了！我们来把所有核验过的一手信息做个干净利落的整理，直接回复用户：\n\n"
+        "1. **核心定位**：草稿要点一。\n"
+        "2. **配队推荐**：草稿要点二。\n\n"
+        "不需要调用其他应用工具，直接用清晰、利落的中文回复用户。"
+        "佩洛伊斯定位是以太·强攻驻场主 C，推荐围绕「1 强攻 + 1 击破 + 1 支援」配队。"
+    )
+    cleaned_32 = reply_sanitizer.sanitize_reply(leak_32)
+    assert cleaned_32 == "佩洛伊斯定位是以太·强攻驻场主 C，推荐围绕「1 强攻 + 1 击破 + 1 支援」配队。"
+
+    leak_30 = (
+        "先看一下归类：这次是元旦出行规划，不需要额外调用 assign_space。\n\n"
+        "来组织回复内容，保持温暖轻柔又实用的陪伴感：\n"
+        "1. 窑湖小镇\n"
+        "2. 宜兴竹海\n\n"
+        "检查格式规则：不要用 emoji 和 em dash。好了，直接输出。"
+        "宜兴冬天很适合度短假，建议第一晚逛窑湖小镇，第二天去大觉寺和竹海。"
+    )
+    cleaned_30 = reply_sanitizer.sanitize_reply(leak_30)
+    assert cleaned_30 == "宜兴冬天很适合度短假，建议第一晚逛窑湖小镇，第二天去大觉寺和竹海。"
+
+
+@pytest.mark.parametrize(
+    "pivot",
+    ["现在简洁回复用户即可。", "这里只需简明回复用户就好。", "这里直接回复用户即可。"],
+)
+def test_sanitize_reply_strips_id37_build_self_talk(pivot):
+    draft = (
+        "前端 `tsc --noEmit && vite build` 顺利通过，因为是纯前端构建产物更新，"
+        "后端服务无需重启，已经直接生效。"
+    )
+    answer = "已经修好并重新构建上线了…"
+    assert reply_sanitizer.sanitize_reply(draft + pivot + answer) == answer
+
+
+def test_sanitize_reply_strips_leading_cn_en_monologue_and_trailing_self_check():
+    cn_lead = (
+        "非常清晰完整了！我们来把核验过的信息整理一下，直接回复用户：\n\n"
+        "明天上海多云转晴，气温 6–14°C，出门带件薄羽绒即可。"
+    )
+    assert reply_sanitizer.sanitize_reply(cn_lead) == "明天上海多云转晴，气温 6–14°C，出门带件薄羽绒即可。"
+
+    en_lead = (
+        "Everything is verified. Let me organize the findings and reply directly to the user:\n\n"
+        "The migration finished cleanly with zero dropped rows."
+    )
+    assert reply_sanitizer.sanitize_reply(en_lead) == "The migration finished cleanly with zero dropped rows."
+
+    trailing = (
+        "已为你汇总本周 3 项核心待办。\n\n"
+        "检查格式规则：未使用 emoji，结构清晰。"
+    )
+    assert reply_sanitizer.sanitize_reply(trailing) == "已为你汇总本周 3 项核心待办。"
+
+
+def test_sanitize_reply_never_harms_normal_user_facing_prose_or_code_blocks():
+    polite_to_user = (
+        "非常清晰！我来帮你把这三件事整理成一份简短清单：\n\n"
+        "- 第一项：确认部署窗口\n"
+        "- 第二项：跑完回归测试"
+    )
+    assert reply_sanitizer.sanitize_reply(polite_to_user) == polite_to_user
+
+    discussing_prompts = (
+        "关于你在文档里提到的“直接回复用户”规则，建议按下面模板写：\n\n"
+        "```text\n"
+        "检查格式规则：无 emoji。好了，直接输出。\n"
+        "直接回复用户：请给出结论。\n"
+        "```\n\n"
+        "这样写能明确约束模型行为。"
+    )
+    assert reply_sanitizer.sanitize_reply(discussing_prompts) == discussing_prompts
+
+    quoted_build_pivot = (
+        "保留示例「构建已通过。现在简洁回复用户即可。」供核对。\n\n"
+        "```text\n这里只需简明回复用户就好。\n已经修好。\n```"
+    )
+    assert reply_sanitizer.sanitize_reply(quoted_build_pivot) == quoted_build_pivot
+
+    short_reply = "已加入待办。"
+    assert reply_sanitizer.sanitize_reply(short_reply) == short_reply
+
+    meta_only = "检查格式规则：无 emoji。"
+    # Safety invariant: never empty out a non-empty reply
+    assert reply_sanitizer.sanitize_reply(meta_only) == meta_only
+
+
+_RESEARCH_DRAFT = (
+    "完全看明白了！非常简洁干净。\n\n"
+    "- 草稿中重复列出了网页安装机制。\n\n"
+    "信息已经 100% 核实清楚，直接简明利落地回复用户，并在末尾顺带提供下一步选项。"
+    "按照系统规则，这里不需要弹 `present_options`（用户只是问实现机制），"
+    "用自然简洁的中文总结即可，最后一句轻提一下可以随时安排。"
+)
+_RESEARCH_ANSWER = (
+    "示例项目通过 Web App Manifest 提供网页安装入口。\n\n"
+    "### HTML 声明\n\n"
+    "- 页面通过 Manifest 链接提供安装配置。\n\n"
+    "### `/manifest.webmanifest` 核心配置\n```json\n{\n"
+    '  "display": "standalone"\n'
+    "}\n```\n\n{\n[\n]\n}\n\n"
+    "- 安装后以独立窗口打开。\n\n"
+    "### HTML 示例\n~~~html\n<div>\n### 围栏中的伪标题\n</div>\n~~~\n"
+)
+
+
+def test_research_draft_is_removed_without_changing_technical_discussion():
+    assert reply_sanitizer.sanitize_reply(_RESEARCH_DRAFT + _RESEARCH_ANSWER) == _RESEARCH_ANSWER.strip()
+    assert reply_sanitizer.sanitize_reply(
+        "完全看明白了！信息都已查清楚，现在直接回复用户。示例项目提供安装入口。"
+    ) == "示例项目提供安装入口。"
+    technical_answer = (
+        "这是 `present_options` 和 `dispatch_subtask` 的区别。"
+        "直接调用接口回复用户，需要先检查事件类型。\n"
+        "按照系统规则，这里不需要弹 `present_options`。"
+        "继续执行时要检查工具权限。\n"
+        "回归测试示例「开头。信息已核实清楚，直接回复用户。」应保留原样。"
+    )
+    assert reply_sanitizer.sanitize_reply(technical_answer) == technical_answer
+
+
+def test_summary_uses_prose_after_json_and_keeps_only_heading_for_code_only_section():
+    summary = reply_sanitizer.summarize_main_reply(_RESEARCH_ANSWER)
+    assert "- **`/manifest.webmanifest` 核心配置**：安装后以独立窗口打开。" in summary
+    assert summary.endswith("- **HTML 示例**")
+    assert not any(fragment in summary for fragment in ('{', '}', '"display"', '<div', '伪标题'))
+
+
+@pytest.mark.parametrize("has_final", [True, False])
+def test_cli_chat_keeps_only_final_after_last_tool(monkeypatch, tmp_path, has_final):
+    _init_env(monkeypatch, tmp_path)
+
+    class FakeAdapter:
+        async def stream(self, turn, cancel_event=None):
+            yield RuntimeEvent("delta", "工具前的未标记草稿。", {"message_id": "draft"})
+            yield RuntimeEvent("step", {"kind": "command", "title": "读取配置"})
+            if has_final:
+                yield RuntimeEvent("delta", "同一消息先发出过程评论。", {"message_id": "final", "phase": "commentary"})
+                yield RuntimeEvent("delta", _RESEARCH_DRAFT, {"message_id": "final", "phase": "final_answer"})
+            yield RuntimeEvent("delta", "工具之后的过程总结。", {"message_id": "progress"})
+            yield RuntimeEvent("message_phase", "commentary", {"message_id": "progress"})
+            if has_final:
+                yield RuntimeEvent("delta", _RESEARCH_ANSWER, {"message_id": "final"})
+                yield RuntimeEvent("message_phase", "final_answer", {"message_id": "final"})
+                yield RuntimeEvent("delta", "另一段过程消息。", {"message_id": "late", "phase": "commentary"})
+            yield RuntimeEvent("done")
+
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda provider: FakeAdapter())
+    events = cli_chat.stream("codex", "default", [{"role": "user", "content": "看看安装机制"}], [])
+    if has_final:
+        assert [ev["delta"] for ev in events if "delta" in ev] == [_RESEARCH_ANSWER.strip()]
+    else:
+        with pytest.raises(RuntimeFailure, match="未返回最终答复"):
+            list(events)
+
+
+def test_cli_chat_filters_analysis_phase_and_sanitizes_final_delta(monkeypatch, tmp_path):
+    _init_env(monkeypatch, tmp_path)
+
+    class _FakeAdapter:
+        async def stream(self, turn, cancel_event=None):
+            yield RuntimeEvent("delta", "internal plan", {"message_id": "m1", "phase": "analysis"})
+            yield RuntimeEvent(
+                "delta",
+                "非常清晰完整了！整理后直接回复用户：\n\n这是干净的对客结论。",
+                {"message_id": "m2", "phase": "final_answer"},
+            )
+            yield RuntimeEvent("done", None, {})
+
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda provider: _FakeAdapter())
+    events = list(
+        cli_chat.stream(
+            "codex",
+            "default",
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+            [],
+        )
+    )
+    deltas = [ev["delta"] for ev in events if "delta" in ev]
+    assert deltas == ["这是干净的对客结论。"]
+
+
+# ---------------------------------------------------------------------------
+# 2. Router/Worker prompt layering & main-chat long-reply auto-archive
+# ---------------------------------------------------------------------------
+
+
+def test_harness_prompt_enforces_router_worker_layering_and_purity(monkeypatch, tmp_path):
+    _init_env(monkeypatch, tmp_path)
+    static = harness.build_static_prefix()
+    assert "Router（薄而快）与 Worker（重而慢）硬分层" in static
+    assert "150–500 字" in static
+    assert "回复纯净红线（零自言自语）" in static
+    assert "第一字即面向用户的正式结论或正文" in static
+    assert "完成调研、查看机制、功能盘点" in static
+    assert "必须调用 `present_options`，严禁只在纯文本里手写 `1. / 2.` 编号列表" in static
+
+
+def test_main_chat_long_reply_archives_to_memory_reports_and_returns_structured_summary(
+    monkeypatch, tmp_path
+):
+    root = _init_env(monkeypatch, tmp_path, token="main-report-token")
+
+    long_clean = (_RESEARCH_ANSWER + "\n### 安装体验\n\n" + "安装入口随后可从菜单访问。" * 100).strip()
+    leaked_long = _RESEARCH_DRAFT + long_clean
+    assert len(long_clean) > reply_sanitizer.MAIN_CHAT_REPORT_LIMIT
+
+    def fake_run_turn(turn, prompt, provider, model, image=None):
+        yield {"delta": leaked_long}
+        yield {
+            "finish": {
+                "reply": leaked_long,
+                "tool_calls": [],
+                "subtasks": [],
+                "decision": None,
+            }
+        }
+
+    monkeypatch.setattr(web, "offline", lambda provider: False)
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(web, "_effective_auto_provider", lambda: "deepseek")
+    monkeypatch.setattr(web.agent, "run_deepseek_turn", lambda turn, prompt: fake_run_turn(turn, prompt, "deepseek", "default"))
+    monkeypatch.setattr(web.organizer, "submit", lambda turn: None)
+
+    client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 12345))
+    headers = {"Authorization": "Bearer main-report-token", "Origin": "http://localhost", "Accept": "text/event-stream"}
+    res = client.post("/api/chat/send", json={"text": "帮我看看网页安装机制", "provider": "deepseek"}, headers=headers)
+    assert res.status_code == 200
+
+    done_event = None
+    for line in res.text.splitlines():
+        if line.startswith("data: "):
+            payload = json.loads(line[6:])
+            if payload.get("done"):
+                done_event = payload
+    assert done_event is not None
+    turn = done_event["turn"]
+    mid = turn["id"]
+
+    expected_filename = f"message-{mid}-report.md"
+    assert turn["report_path"] == expected_filename
+    assert turn["report_chars"] == len(long_clean)
+    report_file = root / "memory" / "reports" / expected_filename
+    assert report_file.exists()
+    assert report_file.read_text(encoding="utf8") == long_clean
+
+    # Reply stored in DB & returned on done is a concise structured summary without self-talk or ellipsis
+    assert "非常清晰完整了" not in turn["reply"]
+    assert "不需要调用其他应用工具" not in turn["reply"]
+    assert "…" not in turn["reply"]
+    assert len(turn["reply"]) <= reply_sanitizer.MAIN_CHAT_SUMMARY_LIMIT + 40
+    assert "- **`/manifest.webmanifest` 核心配置**：安装后以独立窗口打开。" in turn["reply"]
+    assert "{" not in turn["reply"]
+    assert "HTML 示例" in turn["reply"]
+    frames = [json.loads(line[6:]) for line in res.text.splitlines() if line.startswith("data: ")]
+    assert [frame["delta"] for frame in frames if "delta" in frame] == [turn["reply"]]
+
+    # Authenticated report read API + path traversal / symlink protection
+    url = f"/api/messages/{mid}/report"
+    assert client.get(url).status_code == 401
+    r_ok = client.get(url, headers=headers)
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["filename"] == expected_filename
+    assert body["content"] == long_clean
+    assert body["chars"] == len(long_clean)
+
+    with storage.database() as db:
+        db.execute("UPDATE messages SET report_path='../secrets.json' WHERE id=?", (mid,))
+    assert client.get(url, headers=headers).status_code == 404
+
+    with storage.database() as db:
+        db.execute("UPDATE messages SET report_path=? WHERE id=?", (expected_filename, mid))
+    report_file.unlink()
+    report_file.symlink_to(root / "memory" / "profile.md")
+    assert client.get(url, headers=headers).status_code == 404
+
+
+def test_main_chat_short_reply_is_not_archived(monkeypatch, tmp_path):
+    root = _init_env(monkeypatch, tmp_path, token="short-token")
+
+    def fake_short(turn, prompt):
+        text = "已经帮你核对完毕，今天暂无到期待办。"
+        yield {"delta": text}
+        yield {"finish": {"reply": text, "tool_calls": [], "subtasks": [], "decision": None}}
+
+    monkeypatch.setattr(web, "offline", lambda provider: False)
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(web, "_effective_auto_provider", lambda: "deepseek")
+    monkeypatch.setattr(web.agent, "run_deepseek_turn", fake_short)
+    monkeypatch.setattr(web.organizer, "submit", lambda turn: None)
+
+    client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 12345))
+    res = client.post(
+        "/api/chat/send",
+        json={"text": "今天有什么待办", "provider": "deepseek"},
+        headers={"Authorization": "Bearer short-token", "Origin": "http://localhost", "Accept": "text/event-stream"},
+    )
+    assert res.status_code == 200
+    done_turn = [
+        json.loads(ln[6:])["turn"]
+        for ln in res.text.splitlines()
+        if ln.startswith("data: ") and json.loads(ln[6:]).get("done")
+    ][-1]
+    assert done_turn["report_path"] is None
+    assert done_turn["reply"] == "已经帮你核对完毕，今天暂无到期待办。"
+    assert not (root / "memory" / "reports").exists()
+
+
+# ---------------------------------------------------------------------------
+# 3. Subtask <closeout> parsing, receipt formatting & cross-task recall
+# ---------------------------------------------------------------------------
+
+
+def _seed_subtask(workdir: str, title: str, prompt: str, *, status: str = "running") -> int:
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(domain,content,reply,created_at,archived) VALUES('work',?,'','2026-12-17',0)",
+            (prompt,),
+        ).lastrowid
+        return db.execute(
+            """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,
+               created_at,status,delivery_mode,workdir)
+               VALUES(?,?,?,'codex','default','2026-12-17',?,'callback',?)""",
+            (mid, title, prompt, status, workdir),
+        ).lastrowid
+
+
+def test_closeout_parse_finish_persistence_receipt_and_graceful_fallback(monkeypatch, tmp_path):
+    _init_env(monkeypatch, tmp_path, token="closeout-token")
+    repo_dir = str(tmp_path / "repo-a")
+
+    # Case A: Subtask returns a structured <closeout> block
+    tid = _seed_subtask(repo_dir, "修复分页缓存", "排查并修复分页查询缓存失效问题")
+    raw_output = (
+        "已完成缓存键修复并补充了单元测试。\n\n"
+        "<closeout>\n"
+        "status: done\n"
+        "did: 修复了分页查询缓存键缺少过滤条件导致串页的问题\n"
+        "artifacts: backend/api/items.py, tests/test_pagination.py\n"
+        "verified: pytest tests/test_pagination.py -q (12 passed)\n"
+        "pitfalls: SQLite WAL 下并发写入需先 BEGIN IMMEDIATE 避免锁冲突\n"
+        "next: 可在灰度环境观察 24 小时缓存命中率\n"
+        "</closeout>"
+    )
+    subtasks.finish(tid, 1, "done", result=raw_output, meta={"duration_ms": 4200, "num_turns": 2})
+
+    with storage.database() as db:
+        task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        callback = storage.fetch_turn(db, task["result_message_id"])
+
+    meta = json.loads(task["runner_meta"])
+    assert meta["duration_ms"] == 4200
+    assert meta["closeout"]["status"] == "done"
+    assert "串页" in meta["closeout"]["did"]
+    assert "test_pagination.py" in meta["closeout"]["verified"]
+    assert "BEGIN IMMEDIATE" in meta["closeout"]["pitfalls"]
+    # Visible result strips raw <closeout> XML tags
+    assert "<closeout>" not in task["result"]
+    assert "已完成缓存键修复" in task["result"]
+    # Main-chat callback receipt is high-density structured summary
+    assert "**结论**：修复了分页查询缓存键缺少过滤条件导致串页的问题" in callback["reply"]
+    assert "**产物**" not in callback["reply"]
+    assert "**验证**" not in callback["reply"]
+    assert callback["callback_status"] == "done"
+    assert callback["callback_meta"] == {
+        "subtask_id": tid,
+        "title": "修复分页缓存",
+        "executor": "codex",
+        "elapsed_ms": 4200,
+        "artifact_count": 2,
+        "artifacts": ["backend/api/items.py", "tests/test_pagination.py"],
+        "verified": ["pytest tests/test_pagination.py -q (12 passed)"],
+        "verification_summary": "验证通过",
+        "pending_wrapup": False,
+    }
+    assert "SQLite WAL" not in callback["reply"]
+    assert "**可选下一步**：可在灰度环境观察" in callback["reply"]
+
+    # Execution API exposes closeout cleanly
+    client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 12345))
+    exec_res = client.get(
+        f"/api/subtasks/{tid}/execution",
+        headers={"Authorization": "Bearer closeout-token"},
+    )
+    assert exec_res.status_code == 200
+    assert exec_res.json()["closeout"]["did"] == meta["closeout"]["did"]
+
+    # Case B: Subtask WITHOUT <closeout> degrades smoothly without error
+    tid_plain = _seed_subtask(repo_dir, "普通检查", "检查配置文件")
+    subtasks.finish(tid_plain, 1, "done", result="配置项核对无误。")
+    with storage.database() as db:
+        plain_task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid_plain,)).fetchone()
+        plain_cb = db.execute("SELECT reply FROM messages WHERE id=?", (plain_task["result_message_id"],)).fetchone()[0]
+    assert plain_cb == "配置项核对无误。"
+    assert "closeout" not in json.loads(plain_task["runner_meta"])
+
+
+def test_cross_task_experience_silent_recall_matches_workdir_and_keywords(monkeypatch, tmp_path):
+    _init_env(monkeypatch, tmp_path)
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    # Seed 2 relevant finished tasks in repo_a and 1 unrelated task in repo_b
+    t1 = _seed_subtask(str(repo_a), "优化 SQLite 分页", "修复 SQLite 分页锁超时")
+    subtasks.finish(
+        t1,
+        1,
+        "done",
+        result=(
+            "修复完成。\n<closeout>\n"
+            "status: done\n"
+            "did: 为分页查询补充复合索引\n"
+            "verified: pytest tests/test_db.py -q 通过\n"
+            "pitfalls: SQLite 写事务必须使用 BEGIN IMMEDIATE 防止 database is locked\n"
+            "</closeout>"
+        ),
+    )
+
+    t2 = _seed_subtask(str(repo_a), "前端列表构建", "修复 Vite 打包分页组件告警")
+    subtasks.finish(
+        t2,
+        1,
+        "done",
+        result=(
+            "构建通过。\n<closeout>\n"
+            "status: done\n"
+            "did: 清理分页列表组件冗余依赖\n"
+            "verified: npm run build 通过\n"
+            "pitfalls: 打包前需同步更新 chat-types.ts 类型定义\n"
+            "</closeout>"
+        ),
+    )
+
+    t_other = _seed_subtask(str(repo_b), "园艺浇水计划", "整理阳台多肉植物养护日程")
+    subtasks.finish(
+        t_other,
+        1,
+        "done",
+        result=(
+            "整理完成。\n<closeout>\n"
+            "status: done\n"
+            "did: 生成冬季多肉浇水日程\n"
+            "verified: 核对气温预报\n"
+            "pitfalls: 低温低于 5 度需断水\n"
+            "</closeout>"
+        ),
+    )
+
+    # Recall for a new SQLite pagination task in repo_a
+    with storage.database() as db:
+        digest = closeout.recall_experience_digest(
+            db,
+            workdir=str(repo_a),
+            query="继续优化 SQLite 分页查询并发写入",
+        )
+    assert "近期相关子任务经验参考" in digest
+    assert "BEGIN IMMEDIATE" in digest
+    assert "test_db.py" in digest
+    assert "多肉" not in digest
+    assert len(digest) <= 520
+
+    # Verify silent injection in create_for_message() & build_cli_prompt()
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *a, **kw: ("codex", "default", None))
+    with storage.database() as db:
+        anchor_mid = db.execute(
+            "INSERT INTO messages(domain,content,reply,created_at,archived) VALUES('work','派活','','2026-12-17',0)"
+        ).lastrowid
+    created = subtasks.enqueue_for_message(
+        message_id=anchor_mid,
+        domain="work",
+        title="排查 SQLite 分页锁冲突",
+        prompt="检查 SQLite 分页并发写事务",
+        workdir=str(repo_a),
+    )
+    # User-facing prompt stays clean (silent injection)
+    assert "近期相关子任务经验参考" not in created["prompt"]
+    # Context snapshot carries recalled experience for API runners
+    with storage.database() as db:
+        ctx = json.loads(
+            db.execute("SELECT messages FROM subtask_context WHERE subtask_id=?", (created["id"],)).fetchone()[0]
+        )
+    assert "BEGIN IMMEDIATE" in ctx[0]["content"]
+
+    # CLI prompt includes both <closeout> contract and silent experience digest
+    cli_prompt = runners.build_cli_prompt(
+        {
+            "title": created["title"],
+            "prompt": created["prompt"],
+            "_experience_digest": digest,
+        },
+        ctx,
+    )
+    assert "<closeout>" in cli_prompt
+    assert "BEGIN IMMEDIATE" in cli_prompt
+
+
+def test_available_routes_decouples_hardcoded_internal_agy_models(monkeypatch):
+    monkeypatch.setattr(config, "AGY_BIN", "/usr/bin/agy")
+    monkeypatch.setattr(runners.agy_catalog, "_discovery", lambda binary: ((), None))
+    monkeypatch.setattr(config, "AGY_DEFAULT_MODEL", "default")
+    monkeypatch.setattr(config, "CODEX_BIN", "")
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "")
+    monkeypatch.delenv("AGY_MODELS", raising=False)
+    monkeypatch.setattr(config, "read_toml_config", lambda: {})
+
+    routes = runners.available_routes()
+    assert routes["agy"] == ["default"]
+    assert all("neon" not in m for m in routes["agy"])
+
+    monkeypatch.setenv("AGY_MODELS", "custom-a, custom-b")
+    routes_env = runners.available_routes()
+    assert routes_env["agy"] == ["default", "custom-a", "custom-b"]

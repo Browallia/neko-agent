@@ -1,0 +1,128 @@
+export type ApprovalDecisionScope = "once" | "session" | "rule" | "deny";
+export type ApprovalStatus =
+  | "pending"
+  | "approved"
+  | "denied"
+  | "expired"
+  | "cancelled";
+
+export type SuggestedRule = {
+  kind: string;
+  pattern: string;
+  category?: string;
+  label?: string;
+  match_key?: string;
+};
+
+export type ApprovalImpactScope = {
+  paths?: string[];
+  hosts?: string[];
+  reversible?: boolean;
+  adapter?: string;
+};
+
+export type ApprovalItem = {
+  id: string;
+  scope_type: "main_chat" | "subtask";
+  message_id?: number | null;
+  subtask_id?: number | null;
+  subtask_attempt?: number | null;
+  adapter: string;
+  risk_level: "L2" | "L3";
+  category: string;
+  tool_name: string;
+  action_summary: string;
+  command_preview?: string | null;
+  impact_scope?: ApprovalImpactScope | null;
+  rule_id: string;
+  fingerprint: string;
+  session_key: string;
+  suggested_rule?: SuggestedRule | null;
+  status: ApprovalStatus;
+  decision_scope?: ApprovalDecisionScope | null;
+  decision_reason?: string | null;
+  created_at: string;
+  expires_at: string;
+  resolved_at?: string | null;
+  consumed_at?: string | null;
+};
+
+const CATEGORY_LABELS: Record<string, string> = {
+  destructive_delete: "毁灭性删除",
+  prod_deploy: "强推 / 发布",
+  credential: "敏感凭证",
+  out_of_workspace: "越界写入",
+  system_modify: "系统配置修改",
+  outbound: "外部发送 / 写副作用",
+  space_delete: "删除空间",
+  schedule_change: "定时任务变更",
+  policy_change: "安全策略保护",
+  secret_access: "核心私钥保护",
+};
+
+export function categoryLabel(category?: string | null): string {
+  if (!category) return "高危操作";
+  return CATEGORY_LABELS[category] || category;
+}
+
+export function remainingSeconds(expiresAt?: string | null, nowMs = Date.now()): number {
+  if (!expiresAt) return 0;
+  const target = Date.parse(expiresAt);
+  if (Number.isNaN(target)) return 0;
+  return Math.max(0, Math.ceil((target - nowMs) / 1000));
+}
+
+export function formatCountdown(expiresAt?: string | null, nowMs = Date.now()): string {
+  const sec = remainingSeconds(expiresAt, nowMs);
+  if (sec <= 0) return "已超时";
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+export function formatApprovalReceipt(item: ApprovalItem): {
+  icon: "approved" | "denied" | "expired" | "cancelled";
+  label: string;
+  detail: string;
+} {
+  const target = item.action_summary || item.tool_name;
+  if (item.status === "approved") {
+    const scopeLabel =
+      item.decision_scope === "rule"
+        ? "已记住规则"
+        : item.decision_scope === "session"
+          ? "本会话放行"
+          : "已批准一次";
+    return { icon: "approved", label: scopeLabel, detail: target };
+  }
+  if (item.status === "denied") {
+    const detail = item.decision_reason
+      ? `${target} · 原因：${item.decision_reason}`
+      : target;
+    return { icon: "denied", label: "已拒绝", detail };
+  }
+  if (item.status === "expired") {
+    return { icon: "expired", label: "已超时自动拒绝", detail: target };
+  }
+  return { icon: "cancelled", label: "已取消", detail: target };
+}
+
+export function upsertApproval(list: ApprovalItem[], item: ApprovalItem): ApprovalItem[] {
+  const idx = list.findIndex((x) => x.id === item.id);
+  if (idx === -1) {
+    return [item, ...list];
+  }
+  const next = list.slice();
+  next[idx] = { ...next[idx], ...item };
+  return next;
+}
+
+export function buildResolvePayload(
+  decision: ApprovalDecisionScope,
+  reason?: string,
+): { decision: ApprovalDecisionScope; reason: string } {
+  return {
+    decision,
+    reason: (reason || "").trim().slice(0, 500),
+  };
+}

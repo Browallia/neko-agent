@@ -1,0 +1,104 @@
+{
+  "schema_version": "1.0",
+  "id": "neko-test-notifier",
+  "name": "Test notifier",
+  "version": "1.0.0",
+  "description": "Local test fixture for host notification, hook and tool lifecycles.",
+  "author": {
+    "name": "Tests"
+  },
+  "license": "MIT",
+  "min_pa_version": "0.7.0",
+  "runtime": {
+    "type": "python_inproc",
+    "entry": "plugin:TestNotifier"
+  },
+  "capabilities": [
+    "channel",
+    "hooks",
+    "tools",
+    "ui_slots"
+  ],
+  "permissions": [
+    "secrets:own",
+    "events:subscribe:subtask.*",
+    "events:subscribe:echo.due"
+  ],
+  "config_schema": {
+    "type": "object",
+    "required": [
+      "device_key"
+    ],
+    "properties": {
+      "server_url": {
+        "type": "string",
+        "pattern": "^https://",
+        "default": "https://notifier.invalid"
+      },
+      "device_key": {
+        "type": "string",
+        "x-secret": true,
+        "minLength": 8
+      },
+      "default_group": {
+        "type": "string",
+        "default": "Fixture"
+      }
+    }
+  },
+  "channels": [
+    {
+      "id": "test_notifier",
+      "name": "Test notifier",
+      "supports_test": true
+    }
+  ],
+  "hooks": [
+    {
+      "event": "subtask.completed",
+      "handler": "on_event"
+    },
+    {
+      "event": "echo.due",
+      "handler": "on_event"
+    }
+  ],
+  "tools": [
+    {
+      "name": "send_test_notification",
+      "description": "给手机发提醒，用于测试 iOS 提醒工具的发现与调用。",
+      "risk_level": "L0",
+      "exposure": "secondary",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "body"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "ui_slots": [
+    {
+      "slot": "settings.panel",
+      "actions": [
+        {
+          "id": "test_connection",
+          "label": "Send test notification"
+        }
+      ]
+    }
+  ]
+}

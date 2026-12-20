@@ -1,0 +1,398 @@
+"""Stdio MCP server exposing Neko application tools to native CLIs."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+import mcp.types as types
+from mcp.server import Server
+from mcp.server.stdio import stdio_server
+
+from backend.core import config, retrieval
+from backend.knowledge.router import SECRET
+
+APP_MCP_NAME = "neko_app"
+APP_MCP_ADAPTER = "app_mcp"
+PLUGIN_BRIDGE_PATH = "/internal/plugins/mcp"
+
+_INVOKE_APP_TOOL = types.Tool(
+    name="invoke_app_tool",
+    description="调用通过 search_tools 发现的低频应用工具（传入目标工具 name 与 arguments 对象）。",
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "目标工具名称"},
+            "arguments": {"type": "object", "description": "工具参数对象"},
+        },
+        "required": ["name"],
+    },
+)
+
+
+def app_mcp_server(
+    context_file: str,
+    *,
+    safety_hook_url: str = "",
+    safety_secret: str = "",
+) -> dict[str, Any]:
+    """Build stdio MCP server definition for Claude/Codex CLI processes."""
+    env: dict[str, str] = {
+        "PYTHONPATH": str(config.PROJECT_ROOT),
+        "PERSONAL_AGENT_HOME": str(config.ROOT),
+        "NEKO_APP_CONTEXT_FILE": str(context_file),
+    }
+    if safety_hook_url and safety_secret:
+        env["PA_SAFETY_HOOK_URL"] = safety_hook_url
+        env["PA_SAFETY_SECRET"] = safety_secret
+    return {
+        "command": sys.executable,
+        "args": ["-m", "backend.runtime.app_mcp"],
+        "env": env,
+    }
+
+
+def codex_app_mcp_args(
+    context_file: str,
+    *,
+    safety_hook_url: str = "",
+    safety_secret: str = "",
+) -> list[str]:
+    """Build Codex CLI -c mcp_servers.neko_app.* override flags."""
+    server = app_mcp_server(
+        context_file,
+        safety_hook_url=safety_hook_url,
+        safety_secret=safety_secret,
+    )
+    env_items = ", ".join(
+        f"{key} = {json.dumps(value)}" for key, value in server["env"].items()
+    )
+    prefix = f"mcp_servers.{APP_MCP_NAME}"
+    # Neko enforces its own tool policy, including approvals for high-risk actions.
+    # Let this server's tools reach Neko even when the Codex shell is read-only.
+    return [
+        "-c",
+        f"{prefix}.command={json.dumps(server['command'])}",
+        "-c",
+        f"{prefix}.args={json.dumps(server['args'])}",
+        "-c",
+        f"{prefix}.env={{ {env_items} }}",
+        "-c",
+        f'{prefix}.default_tools_approval_mode="approve"',
+    ]
+
+
+def _load_context() -> dict[str, Any]:
+    from backend.agent import tool_schemas
+    ctx_path = os.getenv("NEKO_APP_CONTEXT_FILE", "").strip()
+    if not ctx_path:
+        return {"turn": {}, "core_tools": sorted(tool_schemas.CORE_TOOLS), "blocked_tools": []}
+    try:
+        data = json.loads(Path(ctx_path).read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"turn": {}, "core_tools": sorted(tool_schemas.CORE_TOOLS), "blocked_tools": []}
+
+
+def _append_event(events_file: str, record: dict[str, Any]) -> None:
+    if not events_file:
+        return
+    try:
+        with open(events_file, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            fh.flush()
+    except OSError:
+        pass
+
+
+def _remote_safety_check(tool_name: str, tool_input: dict[str, Any], turn: dict[str, Any]) -> str:
+    """Return a refusal reason, or an empty string after approval in the web process."""
+    url = os.getenv("PA_SAFETY_HOOK_URL", "").strip()
+    secret = os.getenv("PA_SAFETY_SECRET", "").strip()
+    if not url or not secret:
+        return "安全审批服务未配置，已阻止高风险操作"
+    payload = json.dumps(
+        {
+            "tool_name": f"mcp_{APP_MCP_NAME}_{tool_name}",
+            "tool_input": tool_input,
+            "cwd": str(config.router_workspace()),
+            "adapter": APP_MCP_ADAPTER,
+            "scope_type": "main_chat",
+            "message_id": turn.get("id"),
+            "session_key": "main",
+            "turn_key": f"msg:{turn.get('id', 'main')}",
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method="POST",
+        headers={"Content-Type": "application/json", "X-PA-Safety-Secret": secret},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=660) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+        if result.get("decision") == "allow":
+            return ""
+        return str(result.get("reason") or "安全策略拒绝执行该操作")
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return "安全审批服务不可达，已阻止高风险操作"
+
+
+def safety_hook_url():
+    return os.getenv("PA_SAFETY_HOOK_URL", f"http://127.0.0.1:{os.getenv('PORT', '8000')}/internal/safety/pre-tool")
+
+
+def _plugin_rpc(payload, *, timeout):
+    url = os.getenv("PA_SAFETY_HOOK_URL", "")
+    secret = os.getenv("PA_SAFETY_SECRET", "")
+    if not url or not secret:
+        return {}
+    try:
+        parts = urlsplit(url)
+        if parts.hostname not in {"127.0.0.1", "::1", "localhost"} or parts.username:
+            return {}
+        endpoint = urlunsplit((parts.scheme, parts.netloc, PLUGIN_BRIDGE_PATH, "", ""))
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            response = client.post(endpoint, json=payload, headers={"X-PA-Safety-Secret": secret})
+            response.raise_for_status()
+            result = response.json()
+            return result if isinstance(result, dict) else {}
+    except (httpx.HTTPError, ValueError):
+        return {}
+
+
+def _plugin_schemas():
+    from backend.plugins import manager as plugins
+
+    if plugins.host():
+        return plugins.schemas()
+    return _plugin_rpc({"operation": "discover"}, timeout=2).get("schemas", [])
+
+
+def _search_secondary_tools(
+    query: str, blocked: set[str], *, plugin_only=False, plugin_schemas=None,
+) -> list[dict[str, Any]]:
+    from backend.agent import tool_schemas
+    terms = [t for t in query.lower().split() if t]
+    plugin_terms = set(retrieval.tokenize(query[:250]))
+    matches: list[tuple[int, dict[str, Any]]] = []
+    plugin_schemas = _plugin_schemas() if plugin_schemas is None else plugin_schemas
+    builtin_schemas = [] if plugin_only else tool_schemas.TOOLS
+    for schema in builtin_schemas + plugin_schemas:
+        fn = schema["function"]
+        name = fn["name"]
+        if name in blocked or name == "search_tools":
+            continue
+        hay = f"{name} {fn.get('description', '')}".lower()
+        score = sum(1 for t in terms if t in hay) if terms else 1
+        if schema in plugin_schemas and plugin_terms:
+            score = max(score, len(plugin_terms.intersection(retrieval.tokenize(hay))))
+        if score:
+            props = list((fn.get("parameters") or {}).get("properties", {}).keys())
+            matches.append(
+                (
+                    score,
+                    {
+                        "name": name,
+                        "description": fn.get("description", ""),
+                        "parameters": props,
+                    },
+                )
+            )
+    matches.sort(key=lambda item: (-item[0], item[1]["name"]))
+    return [item[1] for item in matches[:10]]
+
+
+def execute_mcp_call(
+    name: str,
+    arguments: dict[str, Any] | None,
+    ctx: dict[str, Any],
+) -> dict[str, Any]:
+    """Execute one MCP tool call synchronously and record telemetry/UI events."""
+    from backend.agent import decisions, reply_sanitizer, tool_schemas
+    from backend.agent.tools import execute_tool
+    args = arguments if isinstance(arguments, dict) else {}
+    turn = ctx.setdefault("turn", {})
+    if isinstance(turn.get("_known_tasks"), list):
+        turn["_known_tasks"] = set(turn["_known_tasks"])
+    if isinstance(turn.get("_checks"), list):
+        turn["_checks"] = [tuple(item) for item in turn["_checks"] if isinstance(item, (list, tuple)) and len(item) == 2]
+    blocked = set(ctx.get("blocked_tools") or [])
+    plugin_only = ctx.get("plugin_only") is True
+    events_file = str(ctx.get("events_file") or "")
+    call_id = f"mcp_{uuid.uuid4().hex[:10]}"
+
+    # Accept legacy calls without advertising a second option-card tool.
+    if name == "reply_user" and not plugin_only:
+        raw_body = str(args.get("body") or "").strip()
+        if not raw_body:
+            return {"ok": False, "error": "body 不能为空"}
+        if SECRET.search(raw_body):
+            return {"ok": False, "error": "正文包含敏感信息，未发送"}
+        body = reply_sanitizer.sanitize_reply(raw_body)
+        decision_card = None
+        if args.get("options") or args.get("questions") or args.get("preference_conflict"):
+            choice = (turn.get("_preference_choice") or {}).get("choice")
+            if choice:
+                return {"ok": False, "error": "用户已选择，不再重复发选项卡"}
+            decision_card, _ = decisions.normalize_decision({**args, "body": body})
+        summary = "已生成回复与推荐选项" if decision_card else "已生成回复"
+        _append_event(
+            events_file,
+            {
+                "id": call_id,
+                "kind": "reply_user",
+                "name": "reply_user",
+                "arguments": args,
+                "ok": True,
+                "summary": summary,
+                "body": body,
+                "decision": decision_card,
+                "subtask": None,
+            },
+        )
+        return {
+            "ok": True,
+            "delivered": True,
+            "has_options": bool(decision_card),
+            "instruction": "正文与选项已交付给用户，可直接结束本轮。",
+        }
+
+    if name == "invoke_app_tool":
+        target = str(args.get("name") or "").strip()
+        target_args = args.get("arguments")
+        if not target:
+            return {"ok": False, "error": "缺少目标工具 name"}
+        if not isinstance(target_args, dict):
+            target_args = {}
+        name = target
+        args = target_args
+
+    if name in blocked:
+        return {"ok": False, "error": f"工具「{name}」不适用于本轮"}
+
+    if name == "search_tools":
+        query = str(args.get("query") or "").strip()
+        found = _search_secondary_tools(query, blocked, plugin_only=plugin_only)
+        payload = {
+            "ok": True,
+            "tools": found,
+            "hint": "可通过 invoke_app_tool(name=..., arguments={...}) 调用以上工具。",
+        }
+        _append_event(
+            events_file,
+            {
+                "id": call_id,
+                "kind": "tool",
+                "name": "search_tools",
+                "arguments": args,
+                "ok": True,
+                "summary": f"找到 {len(found)} 项工具",
+                "subtask": None,
+                "decision": None,
+                "body": "",
+            },
+        )
+        return payload
+
+    valid_names = {s["function"]["name"] for s in tool_schemas.TOOLS}
+    if name not in valid_names or plugin_only:
+        from backend.plugins import manager as plugins
+
+        if plugins.host():
+            return execute_tool(name, args, turn, plugin_only=True)[1]
+        result = _plugin_rpc({
+            "operation": "invoke", "name": name, "arguments": args,
+            "message_id": turn.get("id"), "subtask_id": turn.get("subtask_id"),
+            "attempt": turn.get("attempt"),
+        }, timeout=660)
+        return result or {"ok": False, "error": f"插件工具不可用：{name}"}
+
+    ok, result_obj, summary, subtask_row = execute_tool(
+        name, args, turn, request_approval=_remote_safety_check
+    )
+    if name == "list_subtasks" and ok and isinstance(turn.get("_known_tasks"), set):
+        turn["_known_tasks"].update(item["id"] for item in result_obj.get("subtasks", []))
+    if subtask_row is not None and isinstance(turn.get("_known_tasks"), set):
+        turn["_known_tasks"].add(subtask_row["id"])
+
+    decision_card = result_obj.get("decision") if (name == "present_options" and ok) else None
+    body_text = (
+        str(result_obj.get("body") or result_obj.get("lead") or "")
+        if (name == "present_options" and ok)
+        else ""
+    )
+    _append_event(
+        events_file,
+        {
+            "id": call_id,
+            "kind": "tool",
+            "name": name,
+            "arguments": args,
+            "ok": ok,
+            "summary": summary,
+            "subtask": subtask_row,
+            "decision": decision_card,
+            "body": body_text,
+        },
+    )
+    return result_obj
+
+
+def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
+    from backend.agent import tool_schemas
+    if ctx.get("plugin_only"):
+        exposed = {"search_tools"}
+    else:
+        exposed = set(ctx.get("core_tools") or tool_schemas.CORE_TOOLS)
+        exposed.update(("cancel_continuation", "list_continuations"))
+    blocked = set(ctx.get("blocked_tools") or [])
+    tools: list[types.Tool] = []
+    for schema in tool_schemas.TOOLS:
+        fn = schema["function"]
+        name = fn["name"]
+        if name in exposed and name not in blocked:
+            tools.append(
+                types.Tool(
+                    name=name,
+                    description=fn["description"],
+                    inputSchema=fn["parameters"],
+                )
+            )
+    tools.append(_INVOKE_APP_TOOL)
+    return tools
+
+
+async def main() -> None:
+    ctx = _load_context()
+    server = Server(APP_MCP_NAME)
+
+    @server.list_tools()
+    async def list_tools() -> list[types.Tool]:
+        return list_mcp_tools(ctx)
+
+    @server.call_tool()
+    async def call_tool(name: str, arguments: dict):
+        result = await asyncio.to_thread(execute_mcp_call, name, arguments, ctx)
+        return result
+
+    async with stdio_server() as (read, write):
+        await server.run(read, write, server.create_initialization_options())
+
+
+if __name__ == "__main__":
+    os.environ.pop("ANTHROPIC_API_KEY", None)
+    asyncio.run(main())

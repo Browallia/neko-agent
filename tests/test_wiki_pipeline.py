@@ -1,0 +1,299 @@
+import json
+import sqlite3
+
+import pytest
+from test_semantic_routing import client, env_home  # noqa: F401
+
+from backend.agent import deepseek, tools
+from backend.core import storage
+from backend.knowledge import (
+    organizer,
+    semantic_router,
+    wiki,
+    wiki_engine,
+    wiki_pipeline,
+)
+from backend.runtime import aux_llm
+
+
+def test_wiki_schema_migrates_existing_rows(env_home):  # noqa: F811
+    db_path = env_home / "agent.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            """INSERT INTO wiki_pages(space_slug,slug,title,summary,conclusions,raw_refs_json)
+               VALUES ('work','old','旧专页','摘要','知识','["295-abcd.md"]')"""
+        )
+        for column in ("schema_version", "page_type", "entities_json", "sources_json",
+                       "as_of", "review_after", "edit_lock", "content_hash"):
+            db.execute(f"ALTER TABLE wiki_pages DROP COLUMN {column}")
+    storage.init()
+    storage.init()
+    with storage.database() as db:
+        page = wiki.page(db, 1)
+    assert page["schema_version"] == 2
+    assert page["page_type"] == "knowledge"
+    assert page["edit_lock"] == "none"
+    assert page["content_hash"] == ""
+    assert page["sources"] == [{
+        "kind": "raw_note", "label": "295-abcd.md", "path": "memory/raw/295-abcd.md", "message_id": 295,
+    }]
+
+
+def test_subtask_reports_merge_dedupe_and_rollback(env_home, client, monkeypatch):  # noqa: F811
+    reports = env_home / "reports"
+    reports.mkdir(exist_ok=True)
+    original = (
+        "# 数据对比\n\n" + ("第一部分论据。\n" * 360)
+        + "\n## 风险\n\n| 指标 | 值 |\n| --- | --- |\n| 中段风险 | 7 |\n"
+        + ("非关键记录\n" * 500) + "\n## 总结\n\n结尾展望"
+    )
+    for version in range(1, 4):
+        (reports / f"strategy-{version}.md").write_text(original + f" {version}")
+    seen = []
+    target_id = None
+
+    def complete(messages, *, structured, timeout, max_attempts):
+        data = json.loads(messages[1]["content"])
+        seen.append((timeout, data))
+        if structured:
+            return {"should_save": True, "target_page_id": target_id}
+        assert "中段风险" in data["result_preview"]
+        assert "结尾展望" in data["result_preview"]
+        assert len(data["result_preview"]) < 8000
+        meta = {
+            "title": '策略 "正文"', "page_type": "analysis", "entities": ["风险指标"],
+            "summary": "可独立阅读的速览", "as_of": "2026-Q4", "review_after": "2027-01-20",
+            "evolution_delta": "调整了风险假设", "discipline_rule": "保持可验证性",
+        }
+        body = (
+            '# 风险基准\n\n## 可比数据\n\n| 期 | 值 |\n| --- | --- |\n| Q4 | 7 |\n\n'
+            + "保留完整论据。\n" * 150
+            + '\n```md\n## 代码中的示例标题\n```\n\n最后一个证据。'
+        )
+        if "existing_page" in data:
+            assert "最后一个证据" in data["existing_page"]["conclusions"]
+            body += "\n\n### 最新变化\n\n更新风险区间。"
+        return f"<wiki_meta>{json.dumps(meta)}</wiki_meta>\n<wiki_body>\n{body}\n</wiki_body>"
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+
+    def ingest(version):
+        with storage.database() as db:
+            return wiki_pipeline.ingest_to_wiki(db, wiki_pipeline.WikiIngestRequest(
+                kind="subtask", space_slug="work", title='策略 "正文"',
+                report_path=f"strategy-{version}.md", subtask_id=version,
+            ))
+
+    first = ingest(1)
+    target_id = first["id"]
+    assert len(first["conclusions"]) > 900
+    assert first["conclusions"].startswith("### 风险基准\n\n#### 可比数据")
+    assert first["timeline"][0]["delta"].startswith("建页")
+    assert first["timeline"][0]["subtask_id"] == 1
+    assert first["sources"][0]["path"] == "reports/strategy-1.md"
+    assert not list((storage.MEM / "raw").glob("*.md"))
+    previous = wiki_engine.WikiGitRepo().snapshots()[0]["sha"]
+
+    updated = ingest(2)
+    assert updated["id"] == target_id
+    assert "最新变化" in updated["conclusions"]
+    assert updated["timeline"][-1]["delta"] == "调整了风险假设"
+    assert seen[-2][1]["existing_pages"][0]["id"] == target_id
+    assert ingest(2) == updated
+    assert len(seen) == 4
+
+    manual = client.put(f"/api/wiki/{target_id}", json={
+        "summary": "我写的摘要", "discipline_rule": "我写的纪律",
+        "as_of": "2026-12-20", "review_after": "2027-02-01",
+    }).json()
+    locked = ingest(3)
+    for key in ("summary", "conclusions", "discipline_rule", "as_of", "review_after", "content_hash", "source"):
+        assert locked[key] == manual[key]
+    assert locked["edit_lock"] == "manual_body"
+    assert locked["timeline"][-1]["kind"] == "auto_append"
+    assert len(locked["sources"]) == 3
+
+    locked_commit = wiki_engine.WikiGitRepo().snapshots()[0]["sha"]
+    assert client.delete(f"/api/wiki/{target_id}").status_code == 200
+    assert client.post("/api/wiki/rollback", json={"sha": locked_commit}).status_code == 200
+    assert client.get(f"/api/wiki/{target_id}").json() == locked
+    assert client.post("/api/wiki/rollback", json={"sha": previous}).status_code == 200
+    assert client.get(f"/api/wiki/{target_id}").json() == first
+
+
+def test_wiki_mirror_reads_legacy_sections_and_refs():
+    text = (
+        '---\nid: 17\nspace: work\nslug: legacy\ntitle: "旧专页"\n'
+        'raw_refs: ["12-abcd.md"]\n---\n\n# 旧专页\n\n## 摘要\n简述\n\n'
+        '## 核心结论\n第一段\n## 内容子标题\n第二段\n\n## 观点演进\n'
+        '- 2026-12-19 · 建页\n'
+    )
+    page = wiki_engine._parse_frontmatter_markdown(text)
+    assert page["conclusions"] == "第一段\n## 内容子标题\n第二段"
+    assert page["raw_refs"] == ["12-abcd.md"]
+    assert page["timeline"] == [{"at": "2026-12-19", "text": "建页"}]
+
+
+def test_turn_tool_and_echo_share_wiki_pipeline(env_home, client, monkeypatch):  # noqa: F811
+    known = tools.knowledge_tool("save_to_wiki", {
+        "title": "缓存架构", "summary": "约定两级缓存的边界", "conclusions": "### 分层\n\n以 L2 回源。",
+    }, {"domain": "work"})
+    with storage.database() as db:
+        mid = db.execute(
+            """INSERT INTO messages(domain,content,reply,created_at,archived)
+               VALUES ('work','缓存架构取舍','约定延迟预算',?,1)""",
+            (wiki.now(),),
+        ).lastrowid
+
+    monkeypatch.setattr(semantic_router, "classify_and_update_turn", lambda mid: None)
+    monkeypatch.setattr(deepseek, "summarize", lambda *a, **k: {
+        "wiki_worthy": True, "topic_hint": "缓存架构",
+    })
+
+    def complete(messages, *, structured, timeout, max_attempts):
+        payload = json.loads(messages[1]["content"])
+        assert payload["existing_pages"][0]["id"] == known["id"]
+        if structured:
+            return {"should_save": True, "target_page_id": known["id"]}
+        return json.dumps({
+            "summary": "两级缓存约定",
+            "conclusions": "### 分层\n\n以 L2 回源。\n\n### 延迟\n\n两层分别设定预算。",
+            "evolution_delta": "增加延迟预算",
+        })
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    monkeypatch.setattr(organizer, "_submit_wiki", lambda fn, *args: fn(*args))
+    organizer._organize(mid)
+    detail = tools.knowledge_tool("read_wiki", {"page_id": known["id"]}, {})
+    assert "### 延迟" in detail["conclusions"]
+    assert detail["sources"][-1]["message_id"] == mid
+    assert detail["timeline"][-1]["delta"] == "增加延迟预算"
+    hits = tools.knowledge_tool("read_wiki", {"query": "缓存", "space_slug": "work"}, {})
+    assert hits[0]["id"] == known["id"]
+    assert hits[0]["body_chars"] == len(detail["conclusions"])
+    assert "conclusions" not in hits[0] and "timeline" not in hits[0]
+    assert len(wiki.dump(hits).encode()) < 2000
+    assert "timeline" not in tools.knowledge_tool(
+        "read_wiki", {"page_id": known["id"], "include_timeline": False}, {},
+    )
+
+    with storage.database() as db:
+        automatic = wiki.compile_to_wiki(db, "独立工作专题", "work", "工作专题", source="subtask")
+    echo = client.post("/api/echoes", json={
+        "decision_quote": "检查缓存容量", "days": 1, "wiki_page_id": automatic["id"],
+    }).json()
+    response = client.patch(f"/api/echoes/{echo['id']}", json={
+        "actual_outcome": "容量充足", "reflection": "每周检查一次", "write_to_wiki": True,
+    })
+    assert response.status_code == 200
+    updated = wiki.read_page(automatic["id"])
+    assert updated["source"] == "subtask"
+    assert updated["timeline"][-1]["kind"] == "review"
+    assert "### 决策复盘" in updated["conclusions"]
+    assert "独立工作专题" in updated["conclusions"]
+
+
+def test_offline_mode_only_ingests_explicit_intent_or_discipline(env_home):  # noqa: F811
+    from backend.app import save
+
+    for text in ("普通长对话。" * 100, "财报估值与股票代码 MU", "请记入 Wiki：下季度复核缓存预算"):
+        save(text, "local", [], None, None)
+    pages = wiki.pages()
+    assert len(pages) == 1
+    assert pages[0]["source"] == "offline"
+    assert "缓存预算" in pages[0]["conclusions"]
+
+
+def test_rollback_keeps_edited_sections_and_restores_legacy_sources_and_links(env_home, client):  # noqa: F811
+    with storage.database() as db:
+        target = wiki.compile_to_wiki(db, "目标正文", "work", "目标")
+        legacy = wiki.compile_to_wiki(db, "原始正文", "work", "旧专页", summary="简述")
+    echo = client.post("/api/echoes", json={
+        "decision_quote": "核验旧资料", "days": 1, "wiki_page_id": legacy["id"],
+    }).json()
+    mirror = wiki.path(legacy)
+    other = wiki.path(target)
+    other.write_text(other.read_text().replace("待核对\n\n\n", "待核对\n新增待核对内容\n\n"))
+    lines = [
+        line for line in mirror.read_text().splitlines()
+        if not line.startswith(("id:", "sources:", "relations:"))
+    ]
+    links = [None, {"id": []}, {"id": target["id"]}, {"id": target["id"], "relation": {"bad": True}},
+             {"id": target["id"], "relation": "depends_on", "kind": [], "relation_label": []}]
+    lines.insert(1, f"relations: {wiki.dump(links)}")
+    mirror.write_text("\n".join(lines).replace("原始正文", "外部编辑后的正文") + "\n")
+    repo = wiki_engine.WikiGitRepo()
+    saved = repo.snapshot("legacy and externally edited")
+
+    assert client.delete(f"/api/wiki/{target['id']}").status_code == 200
+    response = client.post("/api/wiki/rollback", json={"sha": saved})
+    assert response.status_code == 200
+    assert response.json()["pages"] == 2
+    assert response.json()["head"] == repo.snapshots()[0]["sha"]
+    page = wiki.read_page(legacy["id"])
+    assert page["conclusions"] == "外部编辑后的正文"
+    assert page["sources"][0]["path"] == legacy["sources"][0]["path"]
+    assert [(link["id"], link["relation"]) for link in page["links"]] == [(target["id"], "depends_on")]
+    assert wiki.read_page(target["id"])["conflict_note"] == "新增待核对内容"
+    with storage.database() as db:
+        assert db.execute("SELECT wiki_page_id FROM decision_echoes WHERE id=?", (echo["id"],)).fetchone()[0] == legacy["id"]
+
+
+def test_failed_rollback_recovers_previous_mirror_and_database(env_home, client, monkeypatch):  # noqa: F811
+    with storage.database() as db:
+        page = wiki.compile_to_wiki(db, "原始正文", "work", "目标")
+    repo = wiki_engine.WikiGitRepo()
+    target = repo.snapshots()[0]["sha"]
+    assert client.put(f"/api/wiki/{page['id']}", json={"summary": "新摘要"}).status_code == 200
+    previous = wiki.path(page).read_bytes()
+
+    def fail(db):
+        db.execute("DELETE FROM wiki_pages")
+        raise sqlite3.IntegrityError("simulated restore failure")
+
+    monkeypatch.setattr(wiki_engine, "restore_db_from_vault", fail)
+    response = client.post("/api/wiki/rollback", json={"sha": target})
+    assert response.status_code == 500
+    assert "已恢复" in response.json()["detail"]
+    assert wiki.path(page).read_bytes() == previous
+    assert wiki.read_page(page["id"])["summary"] == "新摘要"
+
+
+def test_targeted_manual_distillation_preserves_concurrent_edit(env_home, monkeypatch):  # noqa: F811
+    with storage.database() as db:
+        page = wiki.compile_to_wiki(db, "原始正文", "work", "缓存架构")
+
+    def complete(messages, *, structured, timeout, max_attempts):
+        assert (structured, timeout, max_attempts) == (False, 75, 1)
+        with storage.database() as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE wiki_pages SET conclusions=? WHERE id=?", ("并发写入", page["id"]))
+        return {"body": "过期的融合结果"}
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    with storage.database() as db:
+        result = wiki_pipeline.ingest_to_wiki(db, wiki_pipeline.WikiIngestRequest(
+            kind="manual", wiki_page_id=page["id"], content="新增资料",
+        ))
+    assert result["conclusions"] == "并发写入"
+    assert result["timeline"][-1]["kind"] == "auto_append"
+    assert len(result["sources"]) == 2
+
+
+def test_ingest_rollback_removes_new_raw_file_and_preserves_snapshot(env_home):  # noqa: F811
+    with storage.database() as db:
+        original = wiki.compile_to_wiki(db, "已提交原件", "work", "缓存设计")
+    repo = wiki_engine.WikiGitRepo()
+    before = repo.snapshots()
+    mirror = wiki.path(original)
+    old_markdown = mirror.read_bytes()
+    raw = set((storage.MEM / "raw").iterdir())
+    with pytest.raises(RuntimeError, match="abort outer transaction"):
+        with storage.database() as db:
+            wiki.compile_to_wiki(db, "本次新增原件", "work", wiki_page_id=original["id"])
+            assert len(set((storage.MEM / "raw").iterdir()) - raw) == 1
+            raise RuntimeError("abort outer transaction")
+    assert set((storage.MEM / "raw").iterdir()) == raw
+    assert repo.snapshots() == before
+    assert mirror.read_bytes() == old_markdown
+    assert wiki.read_page(original["id"]) == original
