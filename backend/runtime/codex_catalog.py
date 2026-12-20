@@ -10,6 +10,7 @@ import tomllib
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from stat import S_ISREG
 from threading import Lock
 from time import monotonic
 
@@ -66,12 +67,19 @@ def _web_capabilities(path: Path, stamp: tuple[int, ...]) -> dict[str, bool]:
 
 def supports_web_search(codex_home: Path, settings: dict, model: str) -> bool | None:
     override = settings.get("model_catalog_json")
+    override = override.strip() if isinstance(override, str) else ""
+    if override:
+        try:
+            path = Path(override).expanduser()
+            stat = path.stat()
+        except (OSError, ValueError, RuntimeError):
+            pass
+        else:
+            if S_ISREG(stat.st_mode):
+                return _web_capabilities(path, _file_stamp(stat)).get(model)
+
+    path = codex_home / "models_cache.json"
     try:
-        path = (
-            Path(override).expanduser()
-            if isinstance(override, str) and override
-            else codex_home / "models_cache.json"
-        )
         return _web_capabilities(path, _file_stamp(path.stat())).get(model)
     except (OSError, ValueError, RuntimeError):
         return None

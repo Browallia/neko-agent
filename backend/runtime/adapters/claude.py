@@ -36,6 +36,7 @@ from backend.runtime.web_routing import (
 
 
 def _builtin_web_tool(name: str) -> bool:
+    name = (name or "").strip().lower()
     return name.startswith(f"mcp__{MCP_NAME}__") or name in (
         f"mcp__{APP_MCP_NAME}__web_search", f"mcp__{APP_MCP_NAME}__web_fetch",
     )
@@ -382,7 +383,9 @@ class ClaudeBareAdapter:
                                         workdir=workdir,
                                         status="running",
                                     )
-                                    yield RuntimeEvent("step", step)
+                                    yield RuntimeEvent(
+                                        "step", step, {"builtin_web": _builtin_web_tool(tname)}
+                                    )
                                 elif btype == "thinking":
                                     tid = f"claude-thinking-{turn_num}-{idx}"
                                     started_at = time.monotonic()
@@ -518,6 +521,9 @@ class ClaudeBareAdapter:
                                     )
                                     builtin_web = _builtin_web_tool(info["name"])
                                     yield RuntimeEvent("step", step, {"builtin_web": builtin_web})
+                                    # In hybrid, an individual failure leaves the model free to
+                                    # use the built-in tools in this turn. Turn-level rejection
+                                    # is handled by the result frame.
                                     if (
                                         is_err and info["kind"] == "web" and not builtin_web
                                         and turn.web_backend == "native"

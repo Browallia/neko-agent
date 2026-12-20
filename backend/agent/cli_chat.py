@@ -548,7 +548,7 @@ def stream(
 
     def prepare(turn, backend):
         nonlocal active_tools, full_system, user_payload, session_key, next_cb_revs
-        web_mcp = bool(backend == "hybrid" or (use_app_mcp and backend == "builtin"))
+        web_mcp = bool(supports_mcp and backend in ("builtin", "hybrid"))
         session_key = base_session_key
         if web_settings is not None:
             session_key += f"|web={web_settings.mode}:{backend}|web_mcp={int(web_mcp)}"
@@ -669,7 +669,8 @@ def stream(
             )
             async with aclosing(stream_it) as events:
                 async for evt in events:
-                    yield evt
+                    # A retry can change the session key before queued events are consumed.
+                    yield evt, session_key, next_cb_revs
 
         return _gen()
 
@@ -693,7 +694,7 @@ def stream(
     non_final_phases = {"commentary", "analysis", "thinking", "reasoning", "intermediate"}
 
     try:
-        for evt in run_async_stream(factory):
+        for evt, event_session_key, event_cb_revs in run_async_stream(factory):
             if cancel_token is not None and cancel_token.is_cancelled:
                 return
             if use_app_mcp and events_path is not None:
@@ -707,6 +708,10 @@ def stream(
                 # This thread is safe to continue within the turn, but its history
                 # started under a different web configuration.
                 retired_session = evt.value
+                if session_state is not None:
+                    session_state.pop("session_id", None)
+                    session_state.pop("session_key", None)
+                    session_state["retired_session"] = retired_session
                 if prefix_hash:
                     _save_native_session(provider, "", retired_session)
                 segments.clear()
@@ -720,15 +725,15 @@ def stream(
             elif evt.kind == "session" and isinstance(evt.value, str):
                 if session_state is not None:
                     session_state["session_id"] = evt.value
-                    session_state["session_key"] = session_key
+                    session_state["session_key"] = event_session_key
                     session_state["retired_session"] = retired_session
                 if prefix_hash and evt.value != retired_session:
                     _save_native_session(
                         provider,
-                        session_key,
+                        event_session_key,
                         evt.value,
                         last_mid=turn_mid,
-                        cb_revs=next_cb_revs if use_app_mcp else None,
+                        cb_revs=event_cb_revs if use_app_mcp else None,
                     )
                 if evt.meta.get("resumed"):
                     telemetry.record_harness(native_session_resumed=True)

@@ -92,6 +92,8 @@ def test_codex_capability_uses_config_and_catalog(monkeypatch, tmp_path):
     config_file.write_text('model = "example"\nmodel_provider = "openai"')
     assert adapter.native_web_capability(turn) == "yes"
     assert adapter.native_web_capability(replace(turn, model="default")) == "yes"
+    config_file.write_text('model = "  example  "\nmodel_provider = "openai"')
+    assert adapter.native_web_capability(replace(turn, model="default")) == "yes"
     official = adapter.web_capability_key()
     config_file.write_text('model_provider = "custom"')
     assert adapter.web_capability_key() != official
@@ -104,13 +106,21 @@ def test_codex_capability_uses_config_and_catalog(monkeypatch, tmp_path):
     config_file.write_text('openai_base_url = "https://example.com/v1"')
     assert adapter.native_web_capability(turn) == "unknown"
     override = tmp_path / "catalog.json"
-    config_file.write_text(f'model_catalog_json = "{override}"')
+    config_file.write_text('model_catalog_json = "   "')
+    assert adapter.native_web_capability(turn) == "yes"
+    config_file.write_text(f'model_catalog_json = "  {override}  "')
+    assert adapter.native_web_capability(turn) == "yes"
+    override.mkdir()
+    assert adapter.native_web_capability(turn) == "yes"
+    override.rmdir()
     catalog(override, supports_web_search=False)
     assert adapter.native_web_capability(turn) == "no"
     catalog(override, supports_web_search="true")
     assert adapter.native_web_capability(turn) == "unknown"
     override.write_text('{"models": null}')
     assert adapter.native_web_capability(turn) == "unknown"
+    override.unlink()
+    assert adapter.native_web_capability(turn) == "yes"
     assert adapter.native_web_capability(replace(turn, model="deepseek-chat")) == "no"
 
 
@@ -188,14 +198,76 @@ def test_hybrid_builtin_timeout_does_not_cache_native_rejection(monkeypatch):
     assert seen == ["hybrid", "hybrid"]
 
 
+@pytest.mark.parametrize("tool_name", [
+    "mcp__neko_app__web_search",
+    " MCP__NEKO_APP__WEB_SEARCH ",
+    " MCP__PERSONAL_AGENT_WEB__WEB_FETCH ",
+])
+def test_claude_hybrid_builtin_partial_events_then_timeout(monkeypatch, tmp_path, tool_name):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(config, "CLAUDE_BIN", "claude")
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "test")
+    monkeypatch.setattr(config, "ANTHROPIC_BASE_URL", "https://example.com")
+    monkeypatch.setattr(web_routing, "_rejected", {})
+    frames = iter([
+        {"type": "system", "subtype": "init", "session_id": "session"},
+        {"type": "stream_event", "event": {
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "search", "name": tool_name},
+        }},
+        {"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}},
+        {"type": "tool_result", "tool_use_id": "search", "content": "ok"},
+    ])
+    launches = []
+
+    @asynccontextmanager
+    async def process(argv, *_args, **_kwargs):
+        launches.append(argv)
+        yield None
+
+    async def send(*_args):
+        pass
+
+    async def read(*_args, **_kwargs):
+        frame = next(frames, None)
+        if frame is None:
+            raise TimeoutError("after built-in tool result")
+        return frame, False
+
+    monkeypatch.setattr(claude, "managed_process", process)
+    monkeypatch.setattr(claude, "send_jsonl", send)
+    monkeypatch.setattr(claude, "_read_frame_or_steer", read)
+    turn = RuntimeTurn(
+        messages=[{"role": "user", "content": "test"}], sandbox="read-only",
+        allow_native_tools=True, app_mcp_context="ctx.json",
+        app_mcp_web="neko_app" in tool_name.lower(),
+    )
+    steps = []
+
+    async def run():
+        async for event in web_routing.stream_with_web(
+            claude.ClaudeBareAdapter(), turn, WebSearchConfig(),
+        ):
+            if event.kind == "step":
+                steps.append((event.value["status"], event.meta.get("builtin_web")))
+
+    with pytest.raises(TimeoutError, match="after built-in tool result"):
+        asyncio.run(run())
+    assert steps == [("running", True), ("running", True), ("done", True)]
+    assert len(launches) == 1
+    assert web_routing._rejected == {}
+
+
 @pytest.mark.parametrize(("backend", "reuse"), [
-    ("native", True), ("off", True), ("builtin", True),
+    ("native", True), ("off", True), ("builtin", True), ("builtin", False),
     ("hybrid", True), ("hybrid", False),
 ])
 def test_codex_web_arguments_and_failed_item(monkeypatch, backend, reuse):
     monkeypatch.setattr(config, "CODEX_BIN", "codex")
     adapter = codex.CodexAppServerAdapter()
     monkeypatch.setattr(adapter, "_env", dict)
+    monkeypatch.setattr(adapter, "native_web_capability", lambda _: "unknown")
+    monkeypatch.setattr(web_routing, "_rejected", {})
     captured = []
 
     @asynccontextmanager
@@ -218,32 +290,56 @@ def test_codex_web_arguments_and_failed_item(monkeypatch, backend, reuse):
     async def initialize(*_args):
         return Rpc()
 
-    frames = iter([
-        {"method": "item/completed", "params": {
-            "item": {"type": "webSearch", "id": "web", "status": "failed"},
-        }},
+    notifications = []
+    if backend in ("native", "hybrid"):
+        notifications.extend([
+            {"method": "item/started", "params": {
+                "item": {"type": "webSearch", "id": "web"},
+            }},
+            {"method": "item/completed", "params": {
+                "item": {"type": "webSearch", "id": "web", "status": "failed"},
+            }},
+        ])
+    if backend == "hybrid":
+        notifications.append({"method": "item/completed", "params": {"item": {
+            "type": "mcpToolCall", "id": "fallback", "tool": "web_search",
+            "server": "neko_app" if reuse else "personal_agent_web",
+        }}})
+    notifications.append(
         {"method": "turn/completed", "params": {"turn": {"status": "completed"}}},
-    ] if backend in ("native", "hybrid") else [
-        {"method": "turn/completed", "params": {"turn": {"status": "completed"}}},
-    ])
+    )
+    frames = iter(notifications)
     monkeypatch.setattr(codex, "managed_process", process)
     monkeypatch.setattr(adapter, "_initialize", initialize)
+    app_context = "" if backend == "builtin" and not reuse else "ctx.json"
     turn = prepare_turn(RuntimeTurn(
         messages=[{"role": "user", "content": "test"}], sandbox="read-only",
-        allow_native_tools=True, app_mcp_context="ctx.json", app_mcp_web=reuse,
+        allow_native_tools=True, app_mcp_context=app_context, app_mcp_web=reuse,
     ), backend)
 
     async def run():
-        return [event async for event in adapter.stream(turn)]
+        events = (
+            web_routing.stream_with_web(adapter, turn, WebSearchConfig())
+            if backend == "hybrid" else adapter.stream(turn)
+        )
+        return [event async for event in events]
 
     if backend == "native":
         with pytest.raises(NativeSearchFailure):
             asyncio.run(run())
     else:
-        assert asyncio.run(run())[-1].kind == "done"
+        events = asyncio.run(run())
+        assert events[-1].kind == "done"
+        if backend == "hybrid":
+            failed, = [e for e in events if e.kind == "step" and e.value["status"] == "failed"]
+            assert failed.value["kind"] == "web" and not failed.meta["builtin_web"]
+            builtin, = [e for e in events if e.kind == "step" and e.meta["builtin_web"]]
+            assert builtin.value["status"] == "done"
+            assert not any(e.kind == "web_retry" for e in events)
+            assert web_routing._rejected == {}
     mode = "live" if backend in ("native", "hybrid") else "disabled"
     assert f'web_search="{mode}"' in captured
-    assert any(arg.startswith("mcp_servers.neko_app.command=") for arg in captured)
+    assert any(arg.startswith("mcp_servers.neko_app.command=") for arg in captured) is bool(app_context)
     approval = 'mcp_servers.personal_agent_web.default_tools_approval_mode="approve"'
     assert approval in codex_mcp_args()
     assert (approval in captured) is (turn.web_mcp and not reuse)
@@ -254,12 +350,14 @@ def test_codex_web_arguments_and_failed_item(monkeypatch, backend, reuse):
     ("native", True, "missing"), ("native", True, "builtin_error"),
     ("hybrid", True, "missing"), ("hybrid", False, "missing"),
     ("hybrid", True, "native_error"), ("hybrid", True, "top_error"),
-    ("builtin", True, "missing"), ("off", True, "missing"),
+    ("builtin", True, "missing"), ("builtin", False, "missing"), ("off", True, "missing"),
 ])
 def test_claude_web_arguments_and_stream_errors(monkeypatch, tmp_path, backend, reuse, result):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(config, "CLAUDE_BIN", "claude")
     monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "test")
+    monkeypatch.setattr(config, "ANTHROPIC_BASE_URL", "https://example.com")
+    monkeypatch.setattr(web_routing, "_rejected", {})
     captured = []
 
     @asynccontextmanager
@@ -280,6 +378,13 @@ def test_claude_web_arguments_and_stream_errors(monkeypatch, tmp_path, backend, 
             ]}},
             {"type": "tool_result", "tool_use_id": "tool", "is_error": True},
         ])
+    if result == "native_error":
+        frames.extend([
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "fallback", "name": "mcp__neko_app__web_search"},
+            ]}},
+            {"type": "tool_result", "tool_use_id": "fallback", "content": "ok"},
+        ])
     frames.append(
         {"type": "result", "is_error": True, "errors": ["400 Unsupported tool type: web_search"]}
         if result == "top_error" else
@@ -293,21 +398,37 @@ def test_claude_web_arguments_and_stream_errors(monkeypatch, tmp_path, backend, 
     monkeypatch.setattr(claude, "managed_process", process)
     monkeypatch.setattr(claude, "send_jsonl", send)
     monkeypatch.setattr(claude, "_read_frame_or_steer", read)
+    app_context = "" if backend == "builtin" and not reuse else "ctx.json"
     turn = prepare_turn(RuntimeTurn(
         messages=[{"role": "user", "content": "test"}], sandbox="read-only",
-        allow_native_tools=True, app_mcp_context="ctx.json", app_mcp_web=reuse,
+        allow_native_tools=True, app_mcp_context=app_context, app_mcp_web=reuse,
     ), backend)
 
     async def run():
-        return [event async for event in claude.ClaudeBareAdapter().stream(turn)]
+        adapter = claude.ClaudeBareAdapter()
+        events = (
+            web_routing.stream_with_web(adapter, turn, WebSearchConfig())
+            if result == "native_error" else adapter.stream(turn)
+        )
+        return [event async for event in events]
 
     if (backend, result) in (("native", "missing"), ("hybrid", "top_error")):
         with pytest.raises(NativeSearchFailure):
             asyncio.run(run())
     else:
-        assert asyncio.run(run())[-1].kind == "done"
+        events = asyncio.run(run())
+        assert events[-1].kind == "done"
+        if result == "native_error":
+            failed, = [e for e in events if e.kind == "step" and e.value["status"] == "failed"]
+            assert failed.value["kind"] == "web" and not failed.meta["builtin_web"]
+            assert any(
+                e.kind == "step" and e.meta["builtin_web"] and e.value["status"] == "done"
+                for e in events
+            )
+            assert not any(e.kind == "web_retry" for e in events)
+            assert web_routing._rejected == {}
     assert captured.count("--allowedTools") == 1
-    allowed = {"mcp__neko_app__*"}
+    allowed = {"mcp__neko_app__*"} if app_context else set()
     if backend in ("native", "hybrid"):
         allowed.update(("WebSearch", "WebFetch"))
     if turn.web_mcp and not reuse:
@@ -316,7 +437,10 @@ def test_claude_web_arguments_and_stream_errors(monkeypatch, tmp_path, backend, 
     assert ("WebSearch" in captured[captured.index("--tools") + 1]) is (backend in ("native", "hybrid"))
     servers = json.loads(captured[captured.index("--mcp-config") + 1])["mcpServers"]
     assert ("personal_agent_web" in servers) is (turn.web_mcp and not reuse)
-    assert ("NEKO_APP_WEB_TOOLS" in servers["neko_app"]["env"]) is (turn.web_mcp and reuse)
+    assert ("neko_app" in servers) is bool(app_context)
+    assert ("NEKO_APP_WEB_TOOLS" in servers.get("neko_app", {}).get("env", {})) is (
+        turn.web_mcp and reuse
+    )
 
 
 @pytest.mark.parametrize(("mode", "builtin"), [("auto", True), ("native", False), ("off", False)])
@@ -413,11 +537,27 @@ def test_openai_compat_web_request(monkeypatch, web_schemas, mode, opt_in, nativ
 
 @pytest.mark.parametrize("provider", ["codex", "claude"])
 @pytest.mark.parametrize("activity", [False, True])
-def test_main_session_tracks_mode_backend_and_retry(monkeypatch, settings_db, provider, activity):
+@pytest.mark.parametrize("use_app_mcp", [False, True])
+def test_main_session_tracks_mode_backend_and_retry(
+    monkeypatch, settings_db, web_schemas, provider, activity, use_app_mcp,
+):
     monkeypatch.setattr(web_routing, "_rejected", {})
     seen = []
     capability = "yes"
     reject = False
+    session_state = {}
+    saved = []
+    save = cli_chat._save_native_session
+
+    def record_session(provider, key, sid, **kwargs):
+        saved.append((key, sid, session_state.copy()))
+        save(provider, key, sid, **kwargs)
+
+    monkeypatch.setattr(cli_chat, "_save_native_session", record_session)
+
+    # Consume only after both attempts have queued their events.
+    bridge = cli_chat.run_async_stream
+    monkeypatch.setattr(cli_chat, "run_async_stream", lambda factory: list(bridge(factory)))
 
     async def stream(turn, _cancel):
         sid = turn.session_id or f"thread-{len(seen)}"
@@ -436,32 +576,54 @@ def test_main_session_tracks_mode_backend_and_retry(monkeypatch, settings_db, pr
     )
     monkeypatch.setattr(cli_chat, "get_adapter", lambda _: adapter)
 
-    def run(mode="auto"):
+    def run(mode="auto", state=None):
         list(cli_chat.stream(
-            provider, "example", [{"role": "user", "content": "test"}], [],
+            provider, "example", [{"role": "user", "content": "test"}], web_schemas,
             prefix_hash="prefix", web_settings=WebSearchConfig(mode=mode),
-            mcp_turn_ctx={},
+            mcp_turn_ctx={} if use_app_mcp else None, session_state=state,
         ))
 
     run()
     native_turn, native_sid = seen[-1]
     assert native_turn.web_backend == "native"
-    assert native_turn.app_mcp_context
+    assert bool(native_turn.app_mcp_context) is use_app_mcp
     assert not native_turn.web_mcp and not native_turn.app_mcp_web
+    if not use_app_mcp:
+        assert json.loads(native_turn.user_text)["tools"] == []
     run()
     assert seen[-1][0].session_id == native_sid
 
     capability = "unknown"
     reject = True
-    run()
+    run(state=session_state)
     hybrid_turn, hybrid_sid = seen[-2]
     retry_turn, builtin_sid = seen[-1]
     assert hybrid_turn.web_backend == "hybrid" and not hybrid_turn.session_id
     assert retry_turn.web_backend == "builtin"
     assert hybrid_turn.web_mcp and retry_turn.web_mcp
-    assert hybrid_turn.app_mcp_web and retry_turn.app_mcp_web
+    assert hybrid_turn.app_mcp_web is retry_turn.app_mcp_web is use_app_mcp
     assert retry_turn.session_id == (hybrid_sid if activity else "")
     assert retry_turn.require_session is activity
+    if activity:
+        assert "请继续当前用户任务" in retry_turn.user_text
+        assert retry_turn.fallback_prompt == ""
+        hybrid_save, retired_save = saved[-2:]
+        assert hybrid_save[0].endswith("|web=auto:hybrid|web_mcp=1")
+        assert hybrid_save[1] == hybrid_sid
+        assert retired_save == ("", hybrid_sid, {"retired_session": hybrid_sid})
+    if not use_app_mcp:
+        assert json.loads(hybrid_turn.user_text)["tools"] == []
+        if not activity:
+            assert json.loads(retry_turn.user_text)["tools"] == []
+    assert session_state["session_key"].endswith("|web=auto:builtin|web_mcp=1")
+
+    run(state=session_state)
+    followup, _ = seen[-1]
+    assert followup.session_id == builtin_sid
+    assert followup.web_backend == "builtin" and followup.web_mcp
+    if not use_app_mcp:
+        payload = json.loads(followup.user_text)
+        assert payload["tools"] == [] and "followup" in payload
 
     run()
     assert seen[-1][0].web_backend == "builtin"

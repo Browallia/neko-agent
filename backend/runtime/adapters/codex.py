@@ -210,6 +210,7 @@ class CodexAppServerAdapter:
             model = settings.get("model") or ""
             if not isinstance(model, str):
                 return "unknown"
+            model = model.strip()
         supported = codex_catalog.supports_web_search(home, settings, model)
         if supported is False:
             return "no"
@@ -660,6 +661,8 @@ class CodexAppServerAdapter:
                                             duration_ms=dur_ms,
                                         )
                                         yield RuntimeEvent("step", step, {"builtin_web": builtin_web})
+                                        # Hybrid can switch to built-in tools in the same turn
+                                        # after an item fails. Turn-level rejection is handled separately.
                                         if (
                                             kind == "web" and not builtin_web and st == "failed"
                                             and turn.web_backend == "native"
