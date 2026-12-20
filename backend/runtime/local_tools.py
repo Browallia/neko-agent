@@ -289,8 +289,6 @@ class ToolRegistry:
                     ):
                         return self.sanitize("工具错误：审批一次性令牌无效或已过期")
 
-                if getattr(ctx.cancel_token, "is_safe_interrupt_requested", False):
-                    return self.sanitize("工具错误：用户已打断当前回复")
             if on_progress is not None:
                 label = (
                     spec.progress(args)

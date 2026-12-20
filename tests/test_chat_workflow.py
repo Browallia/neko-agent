@@ -359,7 +359,7 @@ def test_submit_decision_after_closing(agent_home, monkeypatch, close_mode, repl
             dismiss_path = f"/api/messages/{mid}/decision/dismiss"
             closed = await client.post(dismiss_path, json={"mode": close_mode})
             assert closed.json()["decision"]["resolution"]["mode"] == close_mode
-            response = await client.post("/api/chat/send?sync=true", json=payload)
+            response = await client.post("/api/chat/send", json=payload)
             assert response.status_code == 200, response.text
             turn = response.json()
             resolved = turn["resolved_decision_turn"]["decision"]
@@ -407,7 +407,7 @@ def test_image_only_reaches_model_and_persists(agent_home, monkeypatch):
     assert observed == [("", "ollama", "test-vision", [("image/png", PNG)])]
 
 
-def test_legacy_followup_is_persisted_before_stream_and_sees_saved_reply(agent_home, monkeypatch):
+def test_followup_waits_for_active_stream_and_sees_saved_reply(agent_home, monkeypatch):
     started = threading.Event()
     release = threading.Event()
     order = []
@@ -439,7 +439,7 @@ def test_legacy_followup_is_persisted_before_stream_and_sees_saved_reply(agent_h
                 assert not followup.done()
                 assert order == ["第一条"]
                 with storage.database() as db:
-                    assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 2
+                    assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 1
             finally:
                 release.set()
             result, next_result = await asyncio.gather(first, followup)
@@ -466,7 +466,7 @@ def test_detached_chat_keeps_running_unless_explicitly_stopped(agent_home, monke
 
     def run(turn, prompt, provider, model, *, images):
         assert release.wait(5)
-        observed_cancellation.append(get_current_cancel_token().is_safe_interrupt_requested)
+        observed_cancellation.append(get_current_cancel_token().is_cancelled)
         for _ in range(270):
             yield {"status": "处理中"}
         yield {"delta": "完整答复"}
@@ -512,9 +512,6 @@ def test_detached_chat_keeps_running_unless_explicitly_stopped(agent_home, monke
             async with _client() as client:
                 await asyncio.wait_for(web.app(scope, receive, send), 2)
                 assert mid is not None
-                async with asyncio.timeout(2):
-                    while (await subscriber[1].get())["type"] != "chat_started":
-                        pass
                 page = (await client.get("/api/messages")).json()
                 assert page["generating_message_id"] == mid
                 assert page["messages"][0]["reply"] == ""
@@ -522,14 +519,15 @@ def test_detached_chat_keeps_running_unless_explicitly_stopped(agent_home, monke
                     "/api/chat/send", json={"text": "下一轮", "provider": "local"},
                 ))
                 await asyncio.sleep(0.04)
-                assert followup.done()
+                assert not followup.done()
                 if explicit_stop:
                     assert (await client.post(f"/api/chat/{mid}/cancel")).status_code == 200
                 release.set()
 
                 while True:
                     event = await asyncio.wait_for(subscriber[1].get(), 2)
-                    if event["type"] == "chat_done" and event["id"] == mid:
+                    if event["type"] == "chat_done":
+                        assert event["id"] == mid
                         break
                 assert (await asyncio.wait_for(followup, 2)).status_code == 200
                 page = (await client.get("/api/messages")).json()
@@ -1166,6 +1164,40 @@ def test_mcp_call_avoids_parameter_name_collisions_and_mounts_concurrently(agent
     asyncio.run(verify())
 
 
+def test_ordered_chat_skips_when_client_disconnected():
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.params import Depends
+
+    from backend.api.chat import ordered_chat
+
+    app = FastAPI()
+    ran = {"count": 0}
+
+    @app.post("/test", dependencies=[Depends(ordered_chat)])
+    async def endpoint():
+        ran["count"] += 1
+        return {"ok": True}
+
+    class FakeRequest:
+        def __init__(self):
+            self.app = app
+            self.state = SimpleNamespace()
+
+        async def is_disconnected(self):
+            return True
+
+    async def verify():
+        gen = ordered_chat(FakeRequest())
+        with pytest.raises(Exception) as exc_info:
+            await anext(gen)
+        assert getattr(exc_info.value, "status_code", None) == 499
+
+    asyncio.run(verify())
+    assert ran["count"] == 0
+
+
 def test_confirmed_entry_strips_bullet_prefix_and_claude_provider_allowed(agent_home):
     from datetime import date
 
@@ -1313,7 +1345,7 @@ def test_multipart_turn_stream_history_download_and_interrupted_followup(agent_h
                 assert db.execute("SELECT content FROM memory_entries WHERE id=?", (mid,)).fetchone()[0] == "附件 [note.txt], [same], [same]"
                 assert db.execute("SELECT count(*) FROM memory_entries WHERE id=?", (mid,)).fetchone()[0] == 1
                 db.execute("UPDATE messages SET reply='回复已中断' WHERE id=?", (mid,))
-            assert (await client.post("/api/chat/send?sync=true", json={"text": "继续看图"})).status_code == 200
+            assert (await client.post("/api/chat/send", json={"text": "继续看图"})).status_code == 200
 
     asyncio.run(verify())
     assert observed == [[("image/png", PNG), ("image/jpeg", JPEG)]] * 2

@@ -10,7 +10,7 @@ _lock = Lock()
 
 
 def subscribe():
-    entry = (asyncio.get_running_loop(), asyncio.Queue(maxsize=512))
+    entry = (asyncio.get_running_loop(), asyncio.Queue(maxsize=64))
     with _lock:
         _subscribers.add(entry)
     return entry
@@ -23,12 +23,11 @@ def unsubscribe(entry):
 
 def _deliver(queue, event):
     if queue.full():
-        if event["type"] == "chat_delta":
-            return  # Periodic/history sync and chat_done carry the authoritative text.
         while not queue.empty():
             queue.get_nowait()
         queue.put_nowait({"type": "sync"})
-    queue.put_nowait(event)
+    else:
+        queue.put_nowait(event)
 
 
 def publish(kind: str, subject: int | str | None = None, payload: dict[str, Any] | None = None):

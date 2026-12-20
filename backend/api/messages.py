@@ -69,8 +69,6 @@ def change(mid: int, body: Change):
         if not row:
             raise HTTPException(404, "消息不存在")
 
-        if row["queue_state"] == "queued":
-            raise HTTPException(409, "请等待消息开始处理")
         if row["morning_briefing"] is not None:
             raise HTTPException(422, "晨间简报不能归档或归类")
 

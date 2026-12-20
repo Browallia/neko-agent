@@ -186,7 +186,7 @@ def context_state(db=None) -> dict:
         upto = comp["upto_message_id"] if comp else 0
         active_rows = conn.execute(
             """SELECT id, content, reply, tool_calls FROM messages
-               WHERE filed=0 AND morning_briefing IS NULL AND queue_state NOT IN ('queued', 'running')
+               WHERE filed=0 AND morning_briefing IS NULL
                  AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'
                ORDER BY id ASC"""
         ).fetchall()
@@ -390,7 +390,7 @@ def compact_session(
             active = db.execute(
                 """SELECT id, domain, content, reply, archived, topic, created_at
                    FROM messages
-                   WHERE filed=0 AND morning_briefing IS NULL AND queue_state NOT IN ('queued', 'running') AND id < ?
+                   WHERE filed=0 AND morning_briefing IS NULL AND id < ?
                      AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'
                    ORDER BY id ASC""",
                 (before_id,),
@@ -399,7 +399,7 @@ def compact_session(
             active = db.execute(
                 """SELECT id, domain, content, reply, archived, topic, created_at
                    FROM messages
-                   WHERE filed=0 AND morning_briefing IS NULL AND queue_state NOT IN ('queued', 'running')
+                   WHERE filed=0 AND morning_briefing IS NULL
                      AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'
                    ORDER BY id ASC"""
             ).fetchall()
@@ -514,14 +514,14 @@ def maybe_auto_compact(before_id: int | None = None, *, provider="", model="", i
         if before_id is not None:
             rows = db.execute(
                 """SELECT id, content, reply, tool_calls FROM messages
-                   WHERE filed=0 AND morning_briefing IS NULL AND queue_state NOT IN ('queued', 'running') AND id > ? AND id < ?
+                   WHERE filed=0 AND morning_briefing IS NULL AND id > ? AND id < ?
                      AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'""",
                 (upto, before_id),
             ).fetchall()
         else:
             rows = db.execute(
                 """SELECT id, content, reply, tool_calls FROM messages
-                   WHERE filed=0 AND morning_briefing IS NULL AND queue_state NOT IN ('queued', 'running') AND id > ?
+                   WHERE filed=0 AND morning_briefing IS NULL AND id > ?
                      AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'""",
                 (upto,),
             ).fetchall()
@@ -560,14 +560,14 @@ def prepare_handoff(
         return None
     with storage.database() as db:
         active_count, max_id = db.execute(
-            "SELECT count(*), coalesce(max(id), 0) FROM messages WHERE filed=0 AND morning_briefing IS NULL AND queue_state NOT IN ('queued', 'running')"
+            "SELECT count(*), coalesce(max(id), 0) FROM messages WHERE filed=0 AND morning_briefing IS NULL"
         ).fetchone()
         if not active_count:
             return None
         comp = _latest_compaction(db)
         upto = comp["upto_message_id"] if comp else 0
         uncompacted_count = db.execute(
-            "SELECT count(*) FROM messages WHERE filed=0 AND morning_briefing IS NULL AND queue_state NOT IN ('queued', 'running') AND id > ?", (upto,)
+            "SELECT count(*) FROM messages WHERE filed=0 AND morning_briefing IS NULL AND id > ?", (upto,)
         ).fetchone()[0]
 
     # Refresh structured summary quickly if there are uncompacted turns beyond the recent tail

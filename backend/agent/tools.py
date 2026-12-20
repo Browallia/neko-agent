@@ -453,8 +453,6 @@ def execute_tool(
                     f"已拒绝：{reason}",
                     None,
                 )
-        if getattr(eff_ctx.cancel_token, "is_safe_interrupt_requested", False):
-            return False, {"ok": False, "error": "用户已打断当前回复"}, "操作已取消", None
         if binding:
             try:
                 result = service.invoke_sync(name, args, binding)

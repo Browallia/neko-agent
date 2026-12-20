@@ -7,10 +7,7 @@ from base64 import b64encode
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, Protocol
-
-if TYPE_CHECKING:
-    from backend.runtime.adapters.process import StreamCancelToken
+from typing import Any, Literal, Protocol
 
 
 class RuntimeFailure(ValueError):
@@ -73,7 +70,6 @@ class RuntimeTurn:
     images: Sequence[tuple[str, bytes]] = field(default=(), repr=False)
     control: TurnControl | None = field(default=None, repr=False)
     fallback_prompt: str = field(default="", repr=False)
-    safe_interrupt: StreamCancelToken | None = field(default=None, repr=False)
 
     @property
     def encoded_images(self) -> list[tuple[str, str]]:

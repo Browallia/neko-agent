@@ -61,7 +61,7 @@ def add_turn(db, text="问个问题", decision=None):
         ("http://localhost, https://external.invalid", False),
     ],
 )
-def test_r1_local_context_endpoint_checks_origin(agent_home, client, monkeypatch, origin, allowed):
+def test_r1_local_context_endpoint_checks_origin(client, monkeypatch, origin, allowed):
     monkeypatch.setattr(compaction, "compact_session", lambda **kw: {"ok": True})
     result = client.post("/api/context/compact", headers={"Origin": origin})
     assert result.status_code == (200 if allowed else 403)
@@ -490,7 +490,7 @@ def test_r7_failed_decision_retries_only_without_writes(
         raise OSError("synthetic model disconnect")
 
     monkeypatch.setattr(web.agent, "run_deepseek_turn", disconnected)
-    failed = client.post("/api/chat/send?sync=true", json=payload, headers=headers)
+    failed = client.post("/api/chat/send", json=payload, headers=headers)
     assert failed.status_code == 200
     if stream:
         assert (
@@ -507,7 +507,7 @@ def test_r7_failed_decision_retries_only_without_writes(
     assert current == card
 
     monkeypatch.setattr(web.agent, "run_deepseek_turn", complete_main_turn)
-    retry = client.post("/api/chat/send?sync=true", json=payload, headers=headers)
+    retry = client.post("/api/chat/send", json=payload, headers=headers)
     assert retry.status_code == 200
     if stream:
         events = sse_events(retry)
@@ -522,5 +522,5 @@ def test_r7_failed_decision_retries_only_without_writes(
         )
     assert resolved["decision"]["status"] == "resolved"
     assert (
-        client.post("/api/chat/send?sync=true", json=payload, headers=headers).status_code == 409
+        client.post("/api/chat/send", json=payload, headers=headers).status_code == 409
     )

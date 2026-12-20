@@ -349,13 +349,7 @@ def _build_mcp_payload(
             inc_user = str(inc_tail[0].get("content") or "")
         else:
             inc_user = _format_dialogue_transcript(inc_tail)
-        tool_facts = [
-            line for msg in dialogue[:-1] if msg.get("role") == "assistant"
-            for line in str(msg.get("content") or "").splitlines()
-            if line.startswith("[已执行工具记录：")
-        ]
-        dynamic = "\n".join(filter(None, (sys_dynamic, *tool_facts)))
-        wrapped_inc = _wrap_turn_context(inc_user, dynamic, cold_header)
+        wrapped_inc = _wrap_turn_context(inc_user, sys_dynamic, cold_header)
         return sys_static, sys_dynamic, wrapped_inc, wrapped_full
 
     return sys_static, sys_dynamic, wrapped_full, wrapped_full
@@ -477,16 +471,17 @@ def _drain_mcp_events(events_path: Path | None, offset: int) -> tuple[list[dict[
     try:
         with open(events_path, encoding="utf-8") as fh:
             fh.seek(offset)
-            while line := fh.readline():
-                if not line.endswith("\n"):
-                    break
-                offset = fh.tell()
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
                 try:
                     item = json.loads(line)
+                    if isinstance(item, dict):
+                        out.append(item)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(item, dict):
-                    out.append(item)
+            offset = fh.tell()
     except OSError:
         pass
     return out, offset
@@ -651,7 +646,6 @@ def stream(
         return clean[:96]
 
     workdir = str(config.router_workspace())
-    cancel_token = get_current_cancel_token()
 
     def factory(cancel_event: asyncio.Event):
         async def _gen():
@@ -664,16 +658,9 @@ def stream(
                 sandbox="read-only",
                 allow_native_tools=allow_native_tools,
                 images=images,
-                timeout=(
-                    None if provider == "codex" and cancel_token is not None
-                    else config.SUBTASK_TIMEOUT if provider == "agy" else 360.0
-                ),
+                timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
                 idle_timeout=180.0 if provider in ("codex", "claude") else None,
-                is_idle_paused=(
-                    (lambda: cancel_token.in_tool or bool(is_idle_paused and is_idle_paused()))
-                    if provider == "codex" and cancel_token else is_idle_paused
-                ),
-                safe_interrupt=cancel_token if provider == "codex" else None,
+                is_idle_paused=is_idle_paused,
             )
             stream_it = (
                 stream_with_web(adapter, turn_req, web_settings, cancel_event, prepare=prepare)
@@ -702,12 +689,13 @@ def stream(
     mcp_tool_count = 0
     streamed_live = False
     streamed_chunks: list[str] = []
+    cancel_token = get_current_cancel_token()
     non_final_phases = {"commentary", "analysis", "thinking", "reasoning", "intermediate"}
 
-    runtime_error = None
-    runtime = run_async_stream(factory)
     try:
-        for evt in runtime:
+        for evt in run_async_stream(factory):
+            if cancel_token is not None and cancel_token.is_cancelled:
+                return
             if use_app_mcp and events_path is not None:
                 mcp_evts, events_offset = _drain_mcp_events(events_path, events_offset)
                 for item in mcp_evts:
@@ -796,36 +784,23 @@ def stream(
                     streamed_live = True
                     streamed_chunks.append(chunk)
                     yield {"delta": chunk, "live": True}
-    except Exception as exc:
-        runtime_error = exc
+
+        if use_app_mcp and events_path is not None:
+            mcp_evts, events_offset = _drain_mcp_events(events_path, events_offset)
+            for item in mcp_evts:
+                mcp_tool_count += 1
+                explicit_reply_body = _mcp_reply_body(item) or explicit_reply_body
+                yield {"mcp_tool_event": item}
     finally:
-        runtime.close()
-        mcp_evts, events_offset = _drain_mcp_events(events_path, events_offset)
         for path in (ctx_path, events_path):
             if path is not None:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError:
                     pass
-    for item in mcp_evts:
-        mcp_tool_count += 1
-        explicit_reply_body = _mcp_reply_body(item) or explicit_reply_body
-        yield {"mcp_tool_event": item}
 
-    if cancel_token and (cancel_token.is_cancelled or cancel_token.is_safe_interrupt_requested):
-        if provider == "codex" and not cancel_token.interrupt_confirmed:
-            clear_native_session(provider)
-        if not streamed_live:
-            partial = next((
-                "".join(seg["chunks"]) for seg in reversed(segments)
-                if seg["phase"] == "final_answer"
-            ), "")
-            if partial:
-                yield {"delta": partial, "live": True}
+    if cancel_token is not None and cancel_token.is_cancelled:
         return
-
-    if runtime_error is not None:
-        raise runtime_error
 
     full_raw = "".join(raw_chunks)
     count_tokens(provider, reported_tokens, full_system, user_payload, full_raw)

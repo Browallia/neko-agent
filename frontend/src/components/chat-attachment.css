@@ -70,17 +70,3 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-.turn-queue-status {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 6px;
-  font-size: 0.8rem;
-  opacity: 0.8;
-}
-
-.turn-queue-status button {
-  display: inline-flex;
-  align-items: center;
-}

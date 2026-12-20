@@ -365,7 +365,7 @@ class ApprovalBroker:
         decision_scope: DecisionScope,
         reason: str = "",
     ) -> dict[str, Any]:
-        """Resolve a pending approval from HTTP API."""
+        """Resolve a pending approval from HTTP API (never blocks on ordered_chat)."""
         clean_reason = redact_preview((reason or "").strip(), max_len=500)
         with database() as db:
             row = db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
@@ -442,7 +442,7 @@ class ApprovalBroker:
             ).fetchone()
             record = _row_to_dict(row) if row else None
         with self._lock:
-            waiter = self._waiters.pop(approval_id, None) if record is not None else None
+            waiter = self._waiters.pop(approval_id, None)
         grant = ApprovalGrant(
             approved=False,
             status=status,
@@ -568,20 +568,10 @@ class ApprovalBroker:
             )
             entered_subtask_wait = True
 
-        token = eff_ctx.cancel_token
-        interrupted = token is not None and getattr(token, "is_safe_interrupt_requested", False)
-        # A cancellation can race the insert or waiter registration.
-        current = await asyncio.to_thread(self.get_approval, approval_id)
-        if interrupted or (current and current["status"] == "cancelled"):
-            reason = "用户已打断当前回复"
-            await asyncio.to_thread(self._finalize_terminal, approval_id, "cancelled", reason)
-            if not future.done():
-                waiter.set_result(ApprovalGrant(approved=False, status="cancelled", approval_id=approval_id, reason=reason))
-        elif current and current["status"] == "pending":
-            events.publish("approval_required", approval_id, {"approval": record})
-            if eff_ctx.emit_event is not None:
-                with suppress(Exception):
-                    eff_ctx.emit_event({"approval_required": record})
+        events.publish("approval_required", approval_id, {"approval": record})
+        if eff_ctx.emit_event is not None:
+            with suppress(Exception):
+                eff_ctx.emit_event({"approval_required": record})
 
         async def _keepalive() -> None:
             if not entered_subtask_wait or self._on_subtask_keepalive is None:
@@ -696,35 +686,26 @@ class ApprovalBroker:
         approval_id = record["id"]
 
         sync_event = threading.Event()
-        waiter = _Waiter(sync_event=sync_event, emit_event=eff_ctx.emit_event, message_id=eff_ctx.message_id)
+        waiter = _Waiter(sync_event=sync_event, emit_event=eff_ctx.emit_event)
         with self._lock:
             self._waiters[approval_id] = waiter
 
         token = cancel_token or eff_ctx.cancel_token
 
         def _on_cancel() -> None:
-            reason = "用户停止了当前回复"
-            self._finalize_terminal(approval_id, "cancelled", reason)
-            if not sync_event.is_set():
-                current = self.get_approval(approval_id)
-                if current and current["status"] == "cancelled":
-                    waiter.set_result(ApprovalGrant(approved=False, status="cancelled", approval_id=approval_id, reason=reason))
+            self._finalize_terminal(approval_id, "cancelled", "用户停止了当前回复")
 
         if token is not None and hasattr(token, "add_callback"):
             token.add_callback(_on_cancel)
 
+        events.publish("approval_required", approval_id, {"approval": record})
+        if eff_ctx.emit_event is not None:
+            with suppress(Exception):
+                eff_ctx.emit_event({"approval_required": record})
+
         try:
-            current = self.get_approval(approval_id)
-            if (token is not None and (
-                getattr(token, "is_cancelled", False)
-                or getattr(token, "is_safe_interrupt_requested", False)
-            )) or (current and current["status"] == "cancelled"):
+            if token is not None and getattr(token, "is_cancelled", False):
                 _on_cancel()
-            elif current and current["status"] == "pending":
-                events.publish("approval_required", approval_id, {"approval": record})
-                if eff_ctx.emit_event is not None:
-                    with suppress(Exception):
-                        eff_ctx.emit_event({"approval_required": record})
             signaled = sync_event.wait(timeout=ttl)
             if signaled and waiter.result is not None:
                 grant = waiter.result
