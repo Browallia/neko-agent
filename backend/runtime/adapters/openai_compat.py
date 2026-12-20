@@ -21,7 +21,11 @@ from backend.runtime.adapters.base import (
     RuntimeHealth,
     RuntimeTurn,
 )
-from backend.runtime.web_routing import NativeSearchFailure, search_rejected
+from backend.runtime.web_routing import (
+    NativeCapability,
+    NativeSearchFailure,
+    search_rejected,
+)
 from backend.runtime.web_text import PROTOCOL, parse_web_calls
 from backend.runtime.web_tools import WEB_TOOLS
 
@@ -74,6 +78,9 @@ class OpenAICompatAdapter:
 
     def web_capability_key(self):
         return self.url or config.DEEPSEEK_BASE_URL
+
+    def native_web_capability(self, turn: RuntimeTurn) -> NativeCapability:
+        return "yes" if self.native_web_search else "no"
 
     def is_configured(self) -> bool:
         return bool(self.url or config.DEEPSEEK_API_KEY)

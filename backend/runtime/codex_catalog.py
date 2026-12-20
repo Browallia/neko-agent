@@ -29,13 +29,52 @@ _last_good: dict[str, tuple[str, ...]] = _FALLBACK
 
 def _read_codex_toml(codex_home: Path) -> dict:
     cfg = codex_home / "config.toml"
-    if not cfg.is_file():
+    try:
+        stat = cfg.stat()
+    except OSError:
         return {}
+    return _parse_codex_toml(cfg, _file_stamp(stat))
+
+
+@lru_cache(maxsize=8)
+def _parse_codex_toml(cfg: Path, stamp: tuple[int, ...]) -> dict:
     try:
         data = tomllib.loads(cfg.read_text(encoding="utf8"))
     except (OSError, tomllib.TOMLDecodeError, UnicodeError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _file_stamp(stat) -> tuple[int, ...]:
+    return stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+
+
+@lru_cache(maxsize=8)
+def _web_capabilities(path: Path, stamp: tuple[int, ...]) -> dict[str, bool]:
+    try:
+        data = json.loads(path.read_text(encoding="utf8"))
+        return {
+            entry["slug"]: entry["supports_web_search"]
+            for entry in data.get("models", [])
+            if isinstance(entry, dict)
+            and isinstance(entry.get("slug"), str)
+            and type(entry.get("supports_web_search")) is bool
+        }
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+        return {}
+
+
+def supports_web_search(codex_home: Path, settings: dict, model: str) -> bool | None:
+    override = settings.get("model_catalog_json")
+    try:
+        path = (
+            Path(override).expanduser()
+            if isinstance(override, str) and override
+            else codex_home / "models_cache.json"
+        )
+        return _web_capabilities(path, _file_stamp(path.stat())).get(model)
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 def _parse(data: dict) -> dict[str, tuple[str, ...]]:

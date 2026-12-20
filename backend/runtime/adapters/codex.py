@@ -22,10 +22,11 @@ from backend.runtime.adapters.base import (
     RuntimeTurn,
 )
 from backend.runtime.adapters.process import JsonRpcChannel, cli_env, managed_process
-from backend.runtime.app_mcp import codex_app_mcp_args
+from backend.runtime.app_mcp import APP_MCP_NAME, codex_app_mcp_args
 from backend.runtime.step_summary import summarize_step
 from backend.runtime.web_cli import MCP_NAME, codex_mcp_args
-from backend.runtime.web_routing import NativeSearchFailure
+from backend.runtime.web_routing import NativeCapability, NativeSearchFailure
+from backend.runtime.web_tools import WEB_TOOLS
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,12 @@ def command_label(command: Any) -> str:
         return ""
     name = Path(parts[0]).name if parts else ""
     return f" ({name})" if name in _KNOWN_COMMANDS else ""
+
+
+def _builtin_web_item(item: dict) -> bool:
+    return item.get("server") == MCP_NAME or (
+        item.get("server") == APP_MCP_NAME and item.get("tool") in WEB_TOOLS
+    )
 
 
 def _codex_step_kind(item_type: str) -> str | None:
@@ -178,7 +185,42 @@ class CodexAppServerAdapter:
     supports_mcp = True
 
     def web_capability_key(self):
-        return config.resolve_codex_home()
+        home = config.resolve_codex_home()
+        settings = codex_catalog._read_codex_toml(home)
+        fields = ("model_provider", "openai_base_url", "chatgpt_base_url", "model")
+        providers = settings.get("model_providers")
+        provider = settings.get("model_provider")
+        upstream = (
+            providers.get(provider)
+            if isinstance(providers, dict) and isinstance(provider, str)
+            else None
+        )
+        base_url = upstream.get("base_url") if isinstance(upstream, dict) else None
+        return home, tuple(str(settings.get(field, "")) for field in fields), str(base_url or "")
+
+    def native_web_capability(self, turn: RuntimeTurn) -> NativeCapability:
+        model = (turn.model or "").strip()
+        if model.lower().startswith("deepseek"):
+            return "no"
+        home = config.resolve_codex_home()
+        settings = codex_catalog._read_codex_toml(home)
+        if settings.get("web_search") == "disabled":
+            return "no"
+        if model in ("", "default"):
+            model = settings.get("model") or ""
+            if not isinstance(model, str):
+                return "unknown"
+        supported = codex_catalog.supports_web_search(home, settings, model)
+        if supported is False:
+            return "no"
+        if (
+            settings.get("model_provider") not in (None, "", "openai")
+            or settings.get("openai_base_url")
+            or settings.get("chatgpt_base_url")
+        ):
+            return "unknown"
+        # The official CLI's own default is supported. Explicit models need metadata.
+        return "yes" if supported is True or not model else "unknown"
 
     def is_configured(self) -> bool:
         return bool(config.CODEX_BIN)
@@ -315,12 +357,13 @@ class CodexAppServerAdapter:
         allow_native_tools = turn.allow_native_tools and not turn.auxiliary
         argv = self._command(
             allow_native_tools=allow_native_tools, auxiliary=turn.auxiliary,
-            web_search=turn.web_backend in ("", "native")
+            web_search=turn.web_backend in ("", "native", "hybrid")
         )
         if turn.web_backend and not allow_native_tools and not turn.auxiliary:
-            search_mode = "live" if turn.web_backend == "native" else "disabled"
+            search_mode = "live" if turn.web_backend in ("native", "hybrid") else "disabled"
             argv.extend(["-c", f'web_search="{search_mode}"'])
-        if turn.web_mcp:
+        app_web = bool(turn.web_mcp and turn.app_mcp_context and turn.app_mcp_web)
+        if turn.web_mcp and not app_web:
             argv.extend(codex_mcp_args())
         if turn.app_mcp_context:
             argv.extend(
@@ -328,6 +371,7 @@ class CodexAppServerAdapter:
                     turn.app_mcp_context,
                     safety_hook_url=turn.safety_hook_url,
                     safety_secret=turn.safety_secret,
+                    web_tools=app_web,
                 )
             )
         base_env = self._env()
@@ -526,7 +570,8 @@ class CodexAppServerAdapter:
                                     aphase = _message_phase(item)
                                     if isinstance(aid, str) and isinstance(aphase, str) and aphase:
                                         item_phases[aid] = aphase
-                                kind = ("web" if item.get("server") == MCP_NAME else _codex_step_kind(itype))
+                                builtin_web = _builtin_web_item(item)
+                                kind = "web" if builtin_web else _codex_step_kind(itype)
                                 if kind:
                                     item_id = item.get("id")
                                     if item_id is not None:
@@ -537,7 +582,7 @@ class CodexAppServerAdapter:
                                     step = summarize_step(
                                         kind, item, workdir=workdir, status="running"
                                     )
-                                    yield RuntimeEvent("step", step)
+                                    yield RuntimeEvent("step", step, {"builtin_web": builtin_web})
                             elif method == "item/completed":
                                 item = params.get("item") or {}
                                 itype = item.get("type", "")
@@ -581,7 +626,8 @@ class CodexAppServerAdapter:
                                             {"message_id": item_id},
                                         )
                                 else:
-                                    kind = ("web" if item.get("server") == MCP_NAME else _codex_step_kind(itype))
+                                    builtin_web = _builtin_web_item(item)
+                                    kind = "web" if builtin_web else _codex_step_kind(itype)
                                     if kind:
                                         enriched = dict(item)
                                         key = str(item_id) if item_id is not None else ""
@@ -613,8 +659,11 @@ class CodexAppServerAdapter:
                                             status=st,
                                             duration_ms=dur_ms,
                                         )
-                                        yield RuntimeEvent("step", step)
-                                        if kind == "web" and st == "failed" and turn.web_backend == "native":
+                                        yield RuntimeEvent("step", step, {"builtin_web": builtin_web})
+                                        if (
+                                            kind == "web" and not builtin_web and st == "failed"
+                                            and turn.web_backend == "native"
+                                        ):
                                             raise NativeSearchFailure("Codex 原生搜索失败")
                             elif method == "thread/tokenUsage/updated":
                                 last = (params.get("tokenUsage") or {}).get("last") or {}

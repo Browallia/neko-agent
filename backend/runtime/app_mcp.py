@@ -44,6 +44,7 @@ def app_mcp_server(
     *,
     safety_hook_url: str = "",
     safety_secret: str = "",
+    web_tools: bool = False,
 ) -> dict[str, Any]:
     """Build stdio MCP server definition for Claude/Codex CLI processes."""
     env: dict[str, str] = {
@@ -54,6 +55,8 @@ def app_mcp_server(
     if safety_hook_url and safety_secret:
         env["PA_SAFETY_HOOK_URL"] = safety_hook_url
         env["PA_SAFETY_SECRET"] = safety_secret
+    if web_tools:
+        env["NEKO_APP_WEB_TOOLS"] = "1"
     return {
         "command": sys.executable,
         "args": ["-m", "backend.runtime.app_mcp"],
@@ -66,12 +69,14 @@ def codex_app_mcp_args(
     *,
     safety_hook_url: str = "",
     safety_secret: str = "",
+    web_tools: bool = False,
 ) -> list[str]:
     """Build Codex CLI -c mcp_servers.neko_app.* override flags."""
     server = app_mcp_server(
         context_file,
         safety_hook_url=safety_hook_url,
         safety_secret=safety_secret,
+        web_tools=web_tools,
     )
     env_items = ", ".join(
         f"{key} = {json.dumps(value)}" for key, value in server["env"].items()
@@ -379,13 +384,26 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
 async def main() -> None:
     ctx = _load_context()
     server = Server(APP_MCP_NAME)
+    web = None
+    web_names = frozenset()
+    if os.getenv("NEKO_APP_WEB_TOOLS") == "1" and not ctx.get("plugin_only"):
+        from backend.runtime import web_mcp
+        from backend.runtime.web_tools import WEB_TOOLS
+
+        web = web_mcp
+        web_names = WEB_TOOLS.difference(ctx.get("blocked_tools") or ())
 
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
-        return list_mcp_tools(ctx)
+        tools = list_mcp_tools(ctx)
+        if web is not None:
+            tools.extend(tool for tool in await web.list_web_tools() if tool.name in web_names)
+        return tools
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict):
+        if web is not None and name in web_names:
+            return await web.call_web_tool(name, arguments)
         result = await asyncio.to_thread(execute_mcp_call, name, arguments, ctx)
         return result
 

@@ -23,7 +23,11 @@ from backend.runtime.adapters.process import (
     wait_or_cancel,
 )
 from backend.runtime.step_summary import summarize_step
-from backend.runtime.web_routing import NativeSearchFailure, search_rejected
+from backend.runtime.web_routing import (
+    NativeCapability,
+    NativeSearchFailure,
+    search_rejected,
+)
 
 
 def agy_env() -> dict[str, str]:
@@ -148,6 +152,9 @@ class AgyAdapter:
     name = "agy"
     native_web_search = True
     supports_mcp = False
+
+    def native_web_capability(self, turn: RuntimeTurn) -> NativeCapability:
+        return "unknown"
 
     def is_configured(self) -> bool:
         return bool(config.AGY_BIN)

@@ -28,7 +28,17 @@ from backend.runtime.adapters.process import (
 from backend.runtime.app_mcp import APP_MCP_NAME, app_mcp_server
 from backend.runtime.step_summary import summarize_step
 from backend.runtime.web_cli import MCP_NAME, mcp_server
-from backend.runtime.web_routing import NativeSearchFailure, search_rejected
+from backend.runtime.web_routing import (
+    NativeCapability,
+    NativeSearchFailure,
+    search_rejected,
+)
+
+
+def _builtin_web_tool(name: str) -> bool:
+    return name.startswith(f"mcp__{MCP_NAME}__") or name in (
+        f"mcp__{APP_MCP_NAME}__web_search", f"mcp__{APP_MCP_NAME}__web_fetch",
+    )
 
 
 def _claude_tool_kind(name: str) -> str:
@@ -41,7 +51,7 @@ def _claude_tool_kind(name: str) -> str:
         return "file_edit"
     if low in ("grep", "glob", "search", "find", "ls", "search_files"):
         return "search"
-    if low.startswith(f"mcp__{MCP_NAME}__") or low in ("websearch", "webfetch", "web_search", "web_fetch", "fetch"):
+    if _builtin_web_tool(low) or low in ("websearch", "webfetch", "web_search", "web_fetch", "fetch"):
         return "web"
     if low in ("todowrite", "todo", "plan"):
         return "plan"
@@ -107,7 +117,10 @@ class ClaudeBareAdapter:
     supports_mcp = True
 
     def web_capability_key(self):
-        return config.ANTHROPIC_BASE_URL or os.getenv("ANTHROPIC_BASE_URL", "")
+        return (config.ANTHROPIC_BASE_URL or os.getenv("ANTHROPIC_BASE_URL", "")).strip().rstrip("/")
+
+    def native_web_capability(self, turn: RuntimeTurn) -> NativeCapability:
+        return "yes" if self.web_capability_key() in ("", "https://api.anthropic.com") else "unknown"
 
     @staticmethod
     def _permission_args(turn: RuntimeTurn) -> list[str]:
@@ -124,7 +137,7 @@ class ClaudeBareAdapter:
             ]
         if turn.sandbox == "read-only":
             tools = "Read,Glob,Grep"
-            if turn.web_backend == "native":
+            if turn.web_backend in ("native", "hybrid"):
                 tools += ",WebSearch,WebFetch"
             return ["--tools", tools, "--permission-mode", "dontAsk"]
         if turn.sandbox == "workspace-write":
@@ -172,26 +185,29 @@ class ClaudeBareAdapter:
             "",
         ]
         argv.extend(self._permission_args(turn))
+        allowed_tools: list[str] = []
         if turn.allow_native_tools and turn.web_backend in ("builtin", "off"):
             argv.extend(["--disallowedTools", "WebSearch,WebFetch"])
-        elif turn.web_backend == "native":
-            argv.extend(["--allowedTools", "WebSearch,WebFetch"])
+        elif turn.web_backend in ("native", "hybrid"):
+            allowed_tools.extend(["WebSearch", "WebFetch"])
         mcp_servers: dict[str, Any] = {}
-        allowed_mcp: list[str] = []
-        if turn.web_mcp:
+        app_web = bool(turn.web_mcp and turn.app_mcp_context and turn.app_mcp_web)
+        if turn.web_mcp and not app_web:
             mcp_servers[MCP_NAME] = mcp_server()
-            allowed_mcp.append(f"mcp__{MCP_NAME}__*")
+            allowed_tools.append(f"mcp__{MCP_NAME}__*")
         if turn.app_mcp_context:
             mcp_servers[APP_MCP_NAME] = app_mcp_server(
                 turn.app_mcp_context,
                 safety_hook_url=turn.safety_hook_url,
                 safety_secret=turn.safety_secret,
+                web_tools=app_web,
             )
-            allowed_mcp.append(f"mcp__{APP_MCP_NAME}__*")
+            allowed_tools.append(f"mcp__{APP_MCP_NAME}__*")
         if mcp_servers:
             config_arg = argv.index("--mcp-config") + 1
             argv[config_arg] = json.dumps({"mcpServers": mcp_servers})
-            argv.extend(["--allowedTools", ",".join(allowed_mcp)])
+        if allowed_tools:
+            argv.extend(["--allowedTools", ",".join(allowed_tools)])
         # KV Cache protection: lock --system-prompt to static instructions when system_static is provided.
         sys_prompt = (turn.system_static or "").strip() or (turn.system_prompt or "").strip()
         if sys_prompt:
@@ -220,7 +236,7 @@ class ClaudeBareAdapter:
             "ANTHROPIC_API_KEY": self._api_key(),
             "CLAUDE_CONFIG_DIR": str(claude_dir),
         }
-        base_url = config.ANTHROPIC_BASE_URL or os.getenv("ANTHROPIC_BASE_URL", "").strip()
+        base_url = self.web_capability_key()
         if base_url:
             extra_env["ANTHROPIC_BASE_URL"] = base_url
 
@@ -433,7 +449,9 @@ class ClaudeBareAdapter:
                                         workdir=workdir,
                                         status="running",
                                     )
-                                    yield RuntimeEvent("step", step)
+                                    yield RuntimeEvent(
+                                        "step", step, {"builtin_web": _builtin_web_tool(info["name"])}
+                                    )
                         elif kind == "assistant":
                             msg_content = (frame.get("message") or {}).get("content")
                             if isinstance(msg_content, list):
@@ -461,7 +479,9 @@ class ClaudeBareAdapter:
                                             workdir=workdir,
                                             status="running",
                                         )
-                                        yield RuntimeEvent("step", step)
+                                        yield RuntimeEvent(
+                                            "step", step, {"builtin_web": _builtin_web_tool(tname)}
+                                        )
                         elif kind in ("user", "tool_result"):
                             items = (
                                 (frame.get("message") or {}).get("content")
@@ -496,15 +516,20 @@ class ClaudeBareAdapter:
                                         status="failed" if is_err else "done",
                                         duration_ms=dur_ms,
                                     )
-                                    yield RuntimeEvent("step", step)
-                                    if is_err and info["kind"] == "web" and turn.web_backend == "native":
+                                    builtin_web = _builtin_web_tool(info["name"])
+                                    yield RuntimeEvent("step", step, {"builtin_web": builtin_web})
+                                    if (
+                                        is_err and info["kind"] == "web" and not builtin_web
+                                        and turn.web_backend == "native"
+                                    ):
                                         raise NativeSearchFailure("Claude 原生搜索失败")
                         elif kind == "result":
                             if frame.get("is_error") or frame.get("subtype") != "success":
                                 details = frame.get("errors") or frame.get("result") or ""
-                                if turn.web_backend == "native":
-                                    if search_rejected(RuntimeFailure(str(details))):
-                                        raise NativeSearchFailure("Claude 上游拒绝原生搜索")
+                                if turn.web_backend in ("native", "hybrid") and search_rejected(
+                                    RuntimeFailure(str(details))
+                                ):
+                                    raise NativeSearchFailure("Claude 上游拒绝原生搜索")
                                 raise RuntimeFailure("Claude Code 执行失败")
                             if (
                                 not streamed
