@@ -1,0 +1,186 @@
+import hashlib
+import json
+import subprocess
+import tarfile
+from io import BytesIO
+from pathlib import Path
+
+import pytest
+
+from backend import version
+from backend.ops import server_runtime
+from backend.plugins import manifest as plugin_manifest
+from scripts import build_release
+
+ROOT = Path(__file__).resolve().parents[1]
+TAG = f"v{version.VERSION}"
+
+
+def test_build_id_precedence_and_fallback(tmp_path):
+    release = tmp_path / "RELEASE_META.json"
+    index = tmp_path / "frontend/dist/index.html"
+    assert version.build_id(tmp_path) == f"{version.VERSION}+source"
+    index.parent.mkdir(parents=True)
+    index.write_bytes(b"frontend")
+    fallback = f"{version.VERSION}+{hashlib.sha256(b'frontend').hexdigest()[:12]}"
+    assert version.build_id(tmp_path) == fallback
+    for contents in (b"[]", b"\xff", b"{", b'{"version":"wrong","build_id":"other"}'):
+        release.write_bytes(contents)
+        assert version.read_release_metadata(tmp_path) == {}
+        assert version.build_id(tmp_path) == fallback
+    metadata = {"version": version.VERSION, "build_id": f"{version.VERSION}+abc"}
+    release.write_text(json.dumps(metadata))
+    assert version.read_release_metadata(tmp_path) == metadata
+    assert version.build_id(tmp_path) == metadata["build_id"]
+    metadata["build_id"] = 42
+    release.write_text(json.dumps(metadata))
+    assert version.build_id(tmp_path) == fallback
+
+
+def test_source_versions_agree():
+    assert build_release.check_versions(ROOT, TAG) == "3.11"
+    assert version.VERSION == server_runtime.VERSION == plugin_manifest.HOST_VERSION
+
+
+@pytest.fixture
+def source_repo(tmp_path):
+    root = tmp_path / "source"
+    for name in (*build_release.RELEASE_PATHS, "frontend/package-lock.json"):
+        path = root / (f"{name}/version.py" if name == "backend" else name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((ROOT / path.relative_to(root)).read_bytes())
+    (root / "start.sh").chmod(0o755)
+    dist = root / "frontend/dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<html>frontend</html>")
+    (dist / "assets").mkdir()
+    (dist / "assets/index-BWF6aK7Y.js").write_text("frontend")
+    (dist / ".env").write_text("local data")
+    subprocess.run(["git", "init", "-q", root], check=True)
+    build_release.git(root, "add", "--", *build_release.RELEASE_PATHS)
+    build_release.git(
+        root, "-c", "user.name=Release Test", "-c", "user.email=test@example.invalid",
+        "commit", "-qm", "release fixture",
+    )
+    return root
+
+
+@pytest.mark.parametrize(
+    ("path", "message"),
+    [
+        ("pyproject.toml", "pyproject.toml"),
+        ("frontend/package.json", "frontend/package.json"),
+        ("frontend/package-lock.json", "frontend/package-lock.json"),
+        ("CHANGELOG.md", "CHANGELOG.md"),
+        (None, "tag"),
+    ],
+)
+def test_rejects_version_disagreement(source_repo, path, message):
+    if path:
+        file = source_repo / path
+        file.write_text(file.read_text().replace(version.VERSION, "99.8.7"))
+    with pytest.raises(ValueError, match=message):
+        build_release.check_versions(source_repo, "v99.8.7" if path is None else TAG)
+
+
+@pytest.fixture
+def release_assets(source_repo, tmp_path):
+    for name in (".env", "backend/credentials.json", "frontend/src/main.tsx"):
+        file = source_repo / name
+        file.parent.mkdir(exist_ok=True)
+        file.write_text("local file")
+    output = tmp_path / "release"
+    result = build_release.package_release(
+        source_repo, source_repo / "frontend/dist", output, TAG, "example/neko",
+    )
+    return output, result
+
+
+def test_release_contract(release_assets, source_repo):
+    output, result = release_assets
+    filename = f"neko-agent-{TAG}.tar.gz"
+    tarball = output / filename
+    sha256 = hashlib.sha256(tarball.read_bytes()).hexdigest()
+    assert json.loads((output / "release-manifest.json").read_text()) == result
+    assert (output / "SHA256SUMS.txt").read_text() == f"{sha256}  {filename}\n"
+    assert result["tag"] == TAG
+    assert result["version"] == version.VERSION
+    assert result["channel"] == "stable"
+    assert result["schema_version"] == 1
+    assert result["auto_update_eligible"] is False
+    assert result["breaking"] is False
+    assert result["sha256"] == sha256
+    assert result["artifact"] == {
+        "url": result["tarball_url"],
+        "sha256": sha256,
+        "size": tarball.stat().st_size,
+    }
+    assert result["tarball_url"] == f"https://github.com/example/neko/releases/download/{TAG}/{filename}"
+    assert result["release_notes_url"] == f"https://github.com/example/neko/releases/tag/{TAG}"
+    with tarfile.open(tarball) as archive:
+        names = archive.getnames()
+        assert {"backend/version.py", ".env.example", "frontend/dist/index.html", "RELEASE_META.json"} <= set(names)
+        assert "frontend/dist/assets/index-BWF6aK7Y.js" in names
+        assert not set(names) & {
+            ".git", ".env", "backend/credentials.json", "frontend/src/main.tsx", "frontend/dist/.env", "tests",
+        }
+        metadata = json.load(archive.extractfile("RELEASE_META.json"))
+        requirements = archive.extractfile("requirements.txt").read()
+        assert archive.getmember("start.sh").mode & 0o111
+    assert metadata["deps_sha256"] == result["deps_sha256"] == hashlib.sha256(requirements).hexdigest()
+    assert metadata["db_schema_version"] == result["db_schema_version"] == version.DB_SCHEMA_VERSION
+    assert metadata["git_sha"] == build_release.git(source_repo, "rev-parse", "HEAD").decode().strip()
+    assert metadata["build_id"] == f"{version.VERSION}+{metadata['git_sha'][:12]}"
+    assert metadata["built_at"] == result["published_at"]
+    assert metadata["built_at"].endswith("Z")
+
+
+def test_refuses_dirty_source(source_repo, tmp_path):
+    (source_repo / "README.md").write_text("uncommitted")
+    with pytest.raises(ValueError, match="commit tracked changes"):
+        build_release.package_release(
+            source_repo, source_repo / "frontend/dist", tmp_path / "release", TAG, "example/neko",
+        )
+
+
+def test_install_dry_run_and_bad_digest(release_assets, tmp_path):
+    output, _ = release_assets
+    archive = output / f"neko-agent-{TAG}.tar.gz"
+    root = tmp_path / "install space"
+    install = ["bash", ROOT / "scripts/install.sh", "--archive", archive, "--install-dir", root]
+    preview = subprocess.run(
+        [*install, "--dry-run", "--service", "launchd"], capture_output=True, text=True, check=True,
+    )
+    assert str(root / "current/start.sh") in preview.stdout
+    assert "<plist" in preview.stdout
+    assert not root.exists()
+
+    with archive.open("r+b") as file:
+        file.write(b"invalid")
+    failure = subprocess.run(install, capture_output=True, text=True, check=False)
+    assert failure.returncode
+    assert "SHA-256 verification failed" in failure.stderr
+    assert not (root / "current").exists()
+
+
+def test_install_rejects_parent_paths(release_assets, tmp_path):
+    output, manifest = release_assets
+    archive = output / f"neko-agent-{TAG}.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        member = tarfile.TarInfo("../outside")
+        member.size = 1
+        tar.addfile(member, BytesIO(b"x"))
+    sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
+    manifest["artifact"].update(sha256=sha256, size=archive.stat().st_size)
+    manifest["sha256"] = sha256
+    (output / "release-manifest.json").write_text(json.dumps(manifest))
+    (output / "SHA256SUMS.txt").write_text(f"{sha256}  {archive.name}\n")
+    root = tmp_path / "install"
+    failure = subprocess.run(
+        ["bash", ROOT / "scripts/install.sh", "--archive", archive, "--install-dir", root],
+        capture_output=True, text=True, check=False,
+    )
+    assert failure.returncode
+    assert "unsafe archive member" in failure.stderr
+    assert not (root / "current").exists()
+    assert not (root / "outside").exists()

@@ -5,6 +5,19 @@ import { defineConfig } from "vite";
 export default defineConfig({
   plugins: [
     {
+      name: "neko-release-metadata",
+      apply: "build",
+      transformIndexHtml() {
+        const { VITE_NEKO_VERSION: version, VITE_NEKO_BUILD_ID: buildId } = process.env;
+        if (version && buildId) {
+          return [
+            { tag: "meta", attrs: { name: "neko-version", content: version } },
+            { tag: "meta", attrs: { name: "neko-build-id", content: buildId } },
+          ];
+        }
+      },
+    },
+    {
       name: "inline-apple-touch-icon",
       apply: "build",
       transformIndexHtml: {

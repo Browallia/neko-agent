@@ -63,6 +63,20 @@
 
 ## 快速开始
 
+### Release 安装（预构建前端）
+
+需要 Python 3.11+（含带 pip 的 `venv`，或安装了 `virtualenv`）、Bash 和 `curl`。Release 已包含前端制品，安装和运行均无需 Node.js。
+
+```bash
+curl --fail --show-error --location -o install.sh \
+  https://github.com/Browallia/neko-agent/releases/latest/download/install.sh
+bash install.sh
+```
+
+按安装脚本输出的启动命令运行。默认安装到 `${XDG_DATA_HOME:-$HOME/.local/share}/neko-agent`，通过 `current/start.sh` 启动，持久数据放在安装目录的 `data/`。使用 `--version v0.9.0` 选择指定发行版，`--install-dir <目录>` 指定位置，`--dry-run` 预览。已有 Release 包、`SHA256SUMS.txt` 和 `release-manifest.json` 时，可在同一目录使用 `bash install.sh --archive ./neko-agent-v0.9.0.tar.gz`。Python 依赖仍通过 pip 安装，可按需预配本地包索引。
+
+使用 `--service systemd`、`--service launchd` 或 `--service runit` 查看托管示例。安装器用于新安装，可重复执行同一版本的安装。源码部署与开发可使用下面的方式。
+
 ### 方式 A：交给编程助手安装
 
 如果你正在使用 **Claude Code**、**Codex CLI**、**Cursor** 或其他能运行终端命令的编程助手，可复制下面的安装指令：
@@ -179,6 +193,10 @@ cp .env.example .env
 ```
 
 ---
+
+## 版本发布
+
+更新 `backend/version.py`、`pyproject.toml`、`frontend/package.json` 和 `frontend/package-lock.json` 的版本号，并在 `CHANGELOG.md` 增加对应条目。用 `python -m scripts.build_release --check --tag vX.Y.Z` 校验版本。推送对应的 annotated tag 后，Release 工作流会运行后端与前端检查，构建归档，并发布 SHA-256 校验文件、机器可读清单和安装脚本。可先在 Actions 手动运行工作流演练打包并下载制品。
 
 ## 插件与贡献
 

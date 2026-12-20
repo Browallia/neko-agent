@@ -13,6 +13,7 @@ from backend.core import config, events, storage
 from backend.knowledge import routines, skills
 from backend.plugins import manager
 from backend.plugins.manifest import HOST_VERSION, load_manifest
+from backend.version import VERSION
 
 HOST_TOKEN = "neko-p1-host-token-3f8c2a9b4e1d7c6a5b2e9f0d"
 HOST_AUTH = {"Authorization": f"Bearer {HOST_TOKEN}"}
@@ -147,7 +148,7 @@ class TestPlugin(PluginBase):
 
 
 def test_host_version_supports_0_9_and_legacy_0_8(tmp_path):
-    assert HOST_VERSION == "0.9.0"
+    assert HOST_VERSION == VERSION
     for ver in ("0.6.0", "0.8.0", "0.9.0"):
         pkg = make_plugin(
             tmp_path / f"v-{ver.replace('.', '-')}",

@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Check Release version
+        shell: bash
+        run: |
+          tag_args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag_args=(--tag "$GITHUB_REF_NAME")
+          fi
+          build_id=$(python -m scripts.build_release --build-info "${tag_args[@]}")
+          version=${build_id%%+*}
+          {
+            echo "RELEASE_TAG=v$version"
+            echo "VITE_NEKO_VERSION=$version"
+            echo "VITE_NEKO_BUILD_ID=$build_id"
+          } >> "$GITHUB_ENV"
+
+      - name: Test backend
+        run: |
+          python -m pip install -r requirements.txt ruff pytest
+          ruff check backend tests scripts
+          test_home=$(mktemp -d "$RUNNER_TEMP/neko-tests.XXXXXX")
+          PERSONAL_AGENT_HOME="$test_home" python -m pytest -q
+          bash -n scripts/install.sh
+
+      - name: Test and build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Package Release
+        run: |
+          python -m scripts.build_release --tag "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --output release
+          cp scripts/install.sh release/install.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            "release/neko-agent-$GITHUB_REF_NAME.tar.gz" release/SHA256SUMS.txt \
+            release/release-manifest.json release/install.sh

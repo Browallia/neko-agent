@@ -444,6 +444,7 @@ def test_claude_web_arguments_and_stream_errors(monkeypatch, tmp_path, backend, 
 
 
 @pytest.mark.parametrize(("mode", "builtin"), [("auto", True), ("native", False), ("off", False)])
+@pytest.mark.usefixtures("settings_db")
 def test_agy_main_web_arguments(monkeypatch, web_schemas, mode, builtin):
     monkeypatch.setattr(config, "AGY_BIN", "agy")
     adapter = agy.AgyAdapter()
@@ -510,6 +511,7 @@ def test_agy_subtask_auto_uses_builtin_protocol(monkeypatch):
     ("native", True, True, False), ("native", False, False, False),
     ("builtin", True, False, True), ("off", True, False, False),
 ])
+@pytest.mark.usefixtures("settings_db")
 def test_openai_compat_web_request(monkeypatch, web_schemas, mode, opt_in, native, builtin):
     adapter = openai_compat.OpenAICompatAdapter(
         "https://example.com/chat/completions", native_web_search=opt_in,
