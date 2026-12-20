@@ -22,33 +22,35 @@ def _registry() -> ToolRegistry:
     return registry
 
 
+async def list_web_tools() -> list[types.Tool]:
+    return [
+        types.Tool(
+            name=fn["name"],
+            description=fn["description"],
+            inputSchema=fn["parameters"],
+        )
+        for schema in (await asyncio.to_thread(_registry)).schemas()
+        for fn in [schema["function"]]
+    ]
+
+
+async def call_web_tool(name: str, arguments: dict):
+    registry = await asyncio.to_thread(_registry)
+    result = await registry.execute(
+        {"function": {"name": name, "arguments": arguments}}
+    )
+    try:
+        return json.loads(result)
+    except json.JSONDecodeError:
+        return types.CallToolResult(
+            isError=True, content=[types.TextContent(type="text", text=result)]
+        )
+
+
 async def main() -> None:
     server = Server(MCP_NAME)
-
-    @server.list_tools()
-    async def list_tools() -> list[types.Tool]:
-        return [
-            types.Tool(
-                name=fn["name"],
-                description=fn["description"],
-                inputSchema=fn["parameters"],
-            )
-            for schema in (await asyncio.to_thread(_registry)).schemas()
-            for fn in [schema["function"]]
-        ]
-
-    @server.call_tool()
-    async def call_tool(name: str, arguments: dict):
-        registry = await asyncio.to_thread(_registry)
-        result = await registry.execute(
-            {"function": {"name": name, "arguments": arguments}}
-        )
-        try:
-            return json.loads(result)
-        except json.JSONDecodeError:
-            return types.CallToolResult(
-                isError=True, content=[types.TextContent(type="text", text=result)]
-            )
+    server.list_tools()(list_web_tools)
+    server.call_tool()(call_web_tool)
 
     async with stdio_server() as (read, write):
         await server.run(read, write, server.create_initialization_options())

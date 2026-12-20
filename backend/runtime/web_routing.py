@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from contextlib import aclosing
 from dataclasses import replace
+from typing import Literal
 
 from backend.core.web_search_config import WebSearchConfig
 from backend.runtime.adapters.base import (
@@ -15,7 +16,9 @@ from backend.runtime.adapters.base import (
     RuntimeIdleTimeout,
     RuntimeTurn,
 )
-from backend.runtime.web_tools import GUIDANCE, OFF_GUIDANCE
+from backend.runtime.web_tools import WEB_GUIDANCE
+
+NativeCapability = Literal["yes", "no", "unknown"]
 
 
 class NativeSearchFailure(RuntimeFailure):
@@ -65,20 +68,27 @@ def _remember(key: tuple) -> None:
         _rejected[key] = time.monotonic() + _CACHE_TTL
 
 
-def backend_for(mode: str, native_supported: bool, *, rejected: bool = False) -> str:
+def backend_for(
+    mode: str,
+    capability: NativeCapability | bool,
+    *,
+    supports_mcp: bool = False,
+    rejected: bool = False,
+) -> str:
     if mode == "off":
         return "off"
     if mode == "native":
-        return "native" if native_supported else "off"
-    if mode == "auto" and native_supported and not rejected:
-        return "native"
+        return "off" if capability in ("no", False) else "native"
+    if mode == "auto" and not rejected:
+        if capability in ("yes", True):
+            return "native"
+        if capability == "unknown" and supports_mcp:
+            return "hybrid"
     return "builtin"
 
 
 def prepare_turn(turn: RuntimeTurn, backend: str) -> RuntimeTurn:
-    guidance = OFF_GUIDANCE if backend == "off" else GUIDANCE
-    if backend == "builtin":
-        guidance += " 本轮只使用应用提供的内置 web_search / web_fetch 完成联网查询。"
+    guidance = WEB_GUIDANCE[backend]
     if turn.system_static or turn.system_dynamic:
         static_part = "\n\n".join(filter(None, [turn.system_static, guidance]))
         dynamic_part = turn.system_dynamic
@@ -88,7 +98,7 @@ def prepare_turn(turn: RuntimeTurn, backend: str) -> RuntimeTurn:
     return replace(
         turn,
         web_backend=backend,
-        web_mcp=backend == "builtin",
+        web_mcp=backend in ("builtin", "hybrid"),
         system_static=static_part,
         system_dynamic=dynamic_part,
     )
@@ -104,15 +114,28 @@ async def stream_with_web(
     run=None,
 ):
     # Endpoint identity is included where an adapter can use more than one upstream.
-    identity = getattr(adapter, "web_capability_key", None)
-    key = (
-        getattr(adapter, "name", type(adapter).__name__),
-        turn.model,
-        identity() if identity else "",
+    supported: NativeCapability | bool = False
+    key = ()
+    if settings.mode == "auto":
+        identity = getattr(adapter, "web_capability_key", None)
+        key = (
+            getattr(adapter, "name", type(adapter).__name__),
+            turn.model,
+            identity() if identity else "",
+        )
+        capability = getattr(adapter, "native_web_capability", None)
+        supported = (
+            capability(turn) if capability else bool(getattr(adapter, "native_web_search", False))
+        )
+    elif settings.mode == "native":
+        # Preserve explicit native mode as an override for adapters that can request it.
+        supported = bool(getattr(adapter, "native_web_search", False))
+    backend = backend_for(
+        settings.mode, supported,
+        supports_mcp=getattr(adapter, "supports_mcp", False),
+        rejected=bool(key) and _cached(key),
     )
-    supported = bool(getattr(adapter, "native_web_search", False))
-    backend = backend_for(settings.mode, supported, rejected=_cached(key))
-    retry = settings.mode == "auto" and backend == "native"
+    retry = settings.mode == "auto" and backend in ("native", "hybrid")
     stream = run or adapter.stream
     control = turn.control
     current_id = control.initial_message_id if control else None
@@ -138,7 +161,10 @@ async def stream_with_web(
                     pending_session = event
                     active_session = event.value if isinstance(event.value, str) else ""
                     continue
-                if event.kind == "step" and event.value.get("kind") == "web":
+                if (
+                    retry and event.kind == "step" and event.value.get("kind") == "web"
+                    and not event.meta.get("builtin_web")
+                ):
                     item_id = event.value.get("item_id")
                     if event.value.get("status") == "running":
                         active_searches.add(item_id)
@@ -195,7 +221,7 @@ async def stream_with_web(
             if control
             else None,
         )
-        yield RuntimeEvent("web_retry")
+        yield RuntimeEvent("web_retry", active_session)
     async with aclosing(stream(request, cancel_event)) as events:
         async for event in events:
             yield event

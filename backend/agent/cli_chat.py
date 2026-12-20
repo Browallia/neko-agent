@@ -506,22 +506,13 @@ def stream(
     if adapter is None:
         raise ValueError(f"不支持的执行器：{provider}")
 
-    use_app_mcp = bool(getattr(adapter, "supports_mcp", False) and mcp_turn_ctx is not None)
+    supports_mcp = getattr(adapter, "supports_mcp", False)
+    use_app_mcp = bool(supports_mcp and mcp_turn_ctx is not None)
     in_turn_session = (session_state or {}).get("session_id", "")
-    is_followup_round = bool(in_turn_session)
-
-    session_key = (
-        f"{provider}|{model}|{effort}|{prefix_hash}|mcp={int(use_app_mcp)}"
-        if prefix_hash
-        else ""
-    )
-    loaded_session, last_mid, seen_cb_revs = (
-        _load_native_session_meta(provider, session_key)
-        if (not in_turn_session and session_key and provider in ("codex", "claude"))
-        else ("", 0, {})
-    )
-    active_session = in_turn_session or loaded_session
-    cross_turn_resume = bool(loaded_session and not in_turn_session)
+    in_turn_key = (session_state or {}).get("session_key", "")
+    retired_session = (session_state or {}).get("retired_session", "")
+    base_session_key = f"{provider}|{model}|{effort}|{prefix_hash}|mcp={int(use_app_mcp)}"
+    session_key = base_session_key
     allow_native_tools = provider in ("codex", "claude")
 
     active_tools = tools
@@ -532,22 +523,7 @@ def stream(
     safety_hook_url = ""
     safety_secret = ""
     turn_mid = (mcp_turn_ctx or {}).get("turn", {}).get("id")
-    pending_callbacks: list[dict[str, Any]] | None = None
-    next_cb_revs: dict[int, int] = dict(seen_cb_revs)
-    if use_app_mcp and provider in ("codex", "claude") and turn_mid is not None:
-        if cross_turn_resume and last_mid > 0:
-            pending_callbacks, next_cb_revs = _collect_pending_callbacks(
-                last_mid=last_mid,
-                current_mid=turn_mid,
-                seen_cb_revs=seen_cb_revs,
-            )
-        else:
-            # On fresh thread, record revisions of already-included callbacks so later polish updates are caught.
-            _, next_cb_revs = _collect_pending_callbacks(
-                last_mid=0,
-                current_mid=turn_mid,
-                seen_cb_revs={},
-            )
+    next_cb_revs: dict[int, int] = {}
     cold_header = (
         _cold_stats_header(provider, model, turn_mid)
         if (use_app_mcp and provider in ("codex", "claude") and turn_mid is not None)
@@ -572,11 +548,35 @@ def stream(
             safety_secret = ""
 
     def prepare(turn, backend):
-        nonlocal active_tools, full_system, user_payload
+        nonlocal active_tools, full_system, user_payload, session_key, next_cb_revs
+        web_mcp = bool(supports_mcp and backend in ("builtin", "hybrid"))
+        session_key = base_session_key
+        if web_settings is not None:
+            session_key += f"|web={web_settings.mode}:{backend}|web_mcp={int(web_mcp)}"
+        is_followup_round = bool(
+            in_turn_session
+            and (in_turn_key == session_key or (not in_turn_key and web_settings is None))
+        )
+        loaded_session, last_mid, seen_cb_revs = "", 0, {}
+        if not is_followup_round and prefix_hash and provider in ("codex", "claude"):
+            loaded_session, last_mid, seen_cb_revs = _load_native_session_meta(
+                provider, session_key
+            )
+        turn = replace(turn, session_id=in_turn_session if is_followup_round else loaded_session)
+        next_cb_revs = seen_cb_revs
         if use_app_mcp:
+            pending_callbacks = None
+            if turn_mid is not None:
+                callbacks, next_cb_revs = _collect_pending_callbacks(
+                    last_mid=last_mid if loaded_session else 0,
+                    current_mid=turn_mid,
+                    seen_cb_revs=seen_cb_revs if loaded_session else {},
+                )
+                if loaded_session and last_mid > 0:
+                    pending_callbacks = callbacks
             sys_static, sys_dynamic, payload, fallback = _build_mcp_payload(
                 messages,
-                incremental=cross_turn_resume,
+                incremental=bool(loaded_session),
                 pending_callbacks=pending_callbacks,
                 cold_header=cold_header,
             )
@@ -589,7 +589,8 @@ def stream(
                 turn,
                 messages=[{"role": "user", "content": payload}],
                 fallback_prompt=fallback,
-                web_mcp=(backend == "builtin"),
+                web_mcp=web_mcp,
+                app_mcp_web=web_mcp,
                 app_mcp_context=str(ctx_path) if ctx_path else "",
                 safety_hook_url=safety_hook_url,
                 safety_secret=safety_secret,
@@ -597,7 +598,7 @@ def stream(
 
         active_tools = (
             tools
-            if backend in ("", "builtin")
+            if not backend or (backend == "builtin" and not web_mcp)
             else [tool for tool in tools or [] if tool["function"]["name"] not in WEB_TOOLS]
         )
         sys_static, sys_dynamic, payload = _build_round_payload(
@@ -625,7 +626,7 @@ def stream(
             turn,
             messages=[{"role": "user", "content": payload}],
             fallback_prompt=fallback,
-            web_mcp=False,
+            web_mcp=web_mcp,
         )
 
     def _format_step_status(step: dict[str, Any]) -> str:
@@ -655,7 +656,6 @@ def stream(
                 model=model or "default",
                 workdir=workdir,
                 effort=effort,
-                session_id=active_session,
                 sandbox="read-only",
                 allow_native_tools=allow_native_tools,
                 images=images,
@@ -671,7 +671,8 @@ def stream(
             )
             async with aclosing(stream_it) as events:
                 async for evt in events:
-                    yield evt
+                    # A retry can change the session key before queued events are consumed.
+                    yield evt, session_key, next_cb_revs
 
         return _gen()
 
@@ -697,7 +698,7 @@ def stream(
     non_final_phases = {"commentary", "analysis", "thinking", "reasoning", "intermediate"}
 
     try:
-        for evt in run_async_stream(factory):
+        for evt, event_session_key, event_cb_revs in run_async_stream(factory):
             if cancel_token is not None and cancel_token.is_cancelled:
                 return
             if use_app_mcp and events_path is not None:
@@ -708,6 +709,15 @@ def stream(
                     yield {"mcp_tool_event": item}
 
             if evt.kind == "web_retry":
+                # This thread is safe to continue within the turn, but its history
+                # started under a different web configuration.
+                retired_session = evt.value
+                if session_state is not None:
+                    session_state.pop("session_id", None)
+                    session_state.pop("session_key", None)
+                    session_state["retired_session"] = retired_session
+                if prefix_hash:
+                    _save_native_session(provider, "", retired_session)
                 segments.clear()
                 raw_chunks.clear()
                 streamed_chunks.clear()
@@ -740,13 +750,15 @@ def stream(
                 native_session = evt.value
                 if session_state is not None:
                     session_state["session_id"] = evt.value
-                if session_key:
+                    session_state["session_key"] = event_session_key
+                    session_state["retired_session"] = retired_session
+                if prefix_hash and evt.value != retired_session:
                     _save_native_session(
                         provider,
-                        session_key,
+                        event_session_key,
                         evt.value,
                         last_mid=native_last_mid,
-                        cb_revs=next_cb_revs if use_app_mcp else None,
+                        cb_revs=event_cb_revs if use_app_mcp else None,
                     )
                 if evt.meta.get("resumed"):
                     telemetry.record_harness(native_session_resumed=True)
