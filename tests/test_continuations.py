@@ -5,15 +5,13 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 
-import httpx
 import pytest
 from fastapi import HTTPException
 
 from backend import app as web
 from backend.api import events as event_api
-from backend.core import config, events, storage
+from backend.core import config, storage
 from backend.runtime import app_mcp, continuations, subtasks
-from backend.runtime.adapters.process import get_current_cancel_token
 
 
 @pytest.fixture
@@ -112,7 +110,7 @@ artifacts: reports/check.md
         response = await event_api.stream_events()
         async with aclosing(response.body_iterator) as stream:
             assert (await read_event(stream, "sync"))["type"] == "sync"
-            worker = asyncio.create_task(web.continuation_worker(web.app))
+            worker = asyncio.create_task(web.new_chat_scheduler().run())
             try:
                 await asyncio.to_thread(
                     finish, failed, "failed", "未产出", "验证服务超时"
@@ -463,96 +461,6 @@ def test_hop_limit_inherits_and_caps_new_chain_plans(source):
     assert conflict.value.status_code == 409
 
 
-def test_continuation_waits_for_chat_lock_and_can_be_stopped(source, monkeypatch):
-    tid = task(source, status="done")
-    plan = schedule(source, tid)
-    release_manual = threading.Event()
-    found_ready = threading.Event()
-    cancelled = threading.Event()
-    has_ready = continuations.has_ready
-
-    def check_ready():
-        ready = has_ready()
-        if ready:
-            found_ready.set()
-        return ready
-
-    def run_turn(turn, *_args, **_kwargs):
-        if turn["content"] == "手动发起主聊":
-            assert release_manual.wait(5)
-            yield {"finish": {"reply": "主聊已交付。", "tool_calls": []}}
-            return
-        get_current_cancel_token().add_callback(cancelled.set)
-        assert cancelled.wait(4)
-        yield {"delta": "取消后不应落库", "live": True}
-
-    monkeypatch.setattr(continuations, "has_ready", check_ready)
-    monkeypatch.setattr(web.agent, "run_turn", run_turn)
-
-    async def run():
-        subscriber = events.subscribe()
-        lock = web.chat_lock(web.app)
-
-        async def event():
-            return await asyncio.wait_for(subscriber[1].get(), timeout=3)
-
-        try:
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=web.app),
-                base_url="http://localhost",
-                headers={"Authorization": "Bearer continuation-test"},
-            ) as client:
-                manual = asyncio.create_task(client.post(
-                    "/api/chat/send",
-                    json={"text": "手动发起主聊"},
-                    headers={"Accept": "text/event-stream"},
-                ))
-                worker = None
-                try:
-                    manual_started = await event()
-                    assert manual_started["type"] == "chat_started"
-                    assert lock.locked()
-                    worker = asyncio.create_task(web.continuation_worker(web.app))
-                    assert await asyncio.to_thread(found_ready.wait, 3)
-                    with pytest.raises(TimeoutError):
-                        await asyncio.wait_for(subscriber[1].get(), timeout=0.1)
-                    assert get_plan(plan["id"])["message_id"] is None
-
-                    release_manual.set()
-                    manual_done = await event()
-                    assert (manual_done["type"], manual_done["id"]) == (
-                        "chat_done", manual_started["id"],
-                    )
-                    started = await event()
-                    assert started["type"] == "chat_started"
-                    manual_response = await asyncio.wait_for(manual, timeout=3)
-                    assert manual_response.status_code == 200, manual_response.text
-                    with storage.database() as db:
-                        assert storage.fetch_turn(db, manual_started["id"])["reply"] == "主聊已交付。"
-
-                    response = await client.post(f"/api/chat/{started['id']}/cancel")
-                    assert response.status_code == 200, response.text
-                    completed = await event()
-                    assert completed["type"] == "chat_done"
-                    assert completed["turn"]["reply"] == "已停止回复。"
-                    assert not lock.locked()
-                finally:
-                    release_manual.set()
-                    cancelled.set()
-                    if worker is not None:
-                        worker.cancel()
-                        await asyncio.gather(worker, return_exceptions=True)
-                    await asyncio.gather(manual, return_exceptions=True)
-        finally:
-            events.unsubscribe(subscriber)
-
-    asyncio.run(run())
-    stored = get_plan(plan["id"])
-    assert stored["completed_at"]
-    assert stored["status"] == "cancelled"
-    assert stored["error"] == "用户已停止当前回复。"
-
-
 @pytest.mark.parametrize(
     "failure, message",
     [
@@ -577,7 +485,7 @@ def test_model_failure_is_persisted_and_visible(source, monkeypatch, failure, me
         response = await event_api.stream_events()
         async with aclosing(response.body_iterator) as stream:
             await read_event(stream, "sync")
-            worker = asyncio.create_task(web.continuation_worker(web.app))
+            worker = asyncio.create_task(web.new_chat_scheduler().run())
             try:
                 completed = await read_event(stream, "chat_done")
                 assert completed["turn"]["reply"]

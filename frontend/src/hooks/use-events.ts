@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef } from "react";
 import { readEvents } from "../lib/event-stream";
 
 import type { ApprovalItem } from "../lib/approval-types";
-import type { Turn } from "../lib/chat-types";
+import type { Subtask } from "../components/subtasks";
+import type { PluginViewCardData, Turn } from "../lib/chat-types";
 
 export type AppEvent = {
   type:
@@ -18,6 +19,11 @@ export type AppEvent = {
     | "plugins"
     | "skills"
     | "message"
+    | "chat_queued"
+    | "chat_queue_removed"
+    | "chat_delta"
+    | "chat_status"
+    | "chat_tool"
     | "chat_started"
     | "chat_done"
     | "approval_required"
@@ -25,6 +31,18 @@ export type AppEvent = {
   id?: number | string;
   approval?: ApprovalItem;
   turn?: Turn;
+  merged_ids?: number[];
+  batch_size?: number;
+  decision_resolved?: Turn | null;
+  delta?: string;
+  offset?: number;
+  status?: string;
+  tool_result?: { subtask?: Subtask };
+  tool_call?: import("../lib/chat-types").ToolTrace;
+  event?: "call" | "result";
+  ui_card?: PluginViewCardData;
+  decision?: Turn["decision"];
+  compacted?: { source_count: number };
 };
 export type SubscribeEvents = (fn: (event: AppEvent) => void) => () => void;
 

@@ -490,7 +490,7 @@ def test_r7_failed_decision_retries_only_without_writes(
         raise OSError("synthetic model disconnect")
 
     monkeypatch.setattr(web.agent, "run_deepseek_turn", disconnected)
-    failed = client.post("/api/chat/send", json=payload, headers=headers)
+    failed = client.post("/api/chat/send?sync=true", json=payload, headers=headers)
     assert failed.status_code == 200
     if stream:
         assert (
@@ -507,7 +507,7 @@ def test_r7_failed_decision_retries_only_without_writes(
     assert current == card
 
     monkeypatch.setattr(web.agent, "run_deepseek_turn", complete_main_turn)
-    retry = client.post("/api/chat/send", json=payload, headers=headers)
+    retry = client.post("/api/chat/send?sync=true", json=payload, headers=headers)
     assert retry.status_code == 200
     if stream:
         events = sse_events(retry)
@@ -522,5 +522,5 @@ def test_r7_failed_decision_retries_only_without_writes(
         )
     assert resolved["decision"]["status"] == "resolved"
     assert (
-        client.post("/api/chat/send", json=payload, headers=headers).status_code == 409
+        client.post("/api/chat/send?sync=true", json=payload, headers=headers).status_code == 409
     )

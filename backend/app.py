@@ -5,7 +5,7 @@ import os
 import re
 import secrets
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 from typing import Annotated, Literal
@@ -39,6 +39,7 @@ from backend.agent import (
 )
 from backend.api import approvals as approvals_api
 from backend.api import artifacts as artifacts_api
+from backend.api import chat_queue
 from backend.api import events as events_api
 from backend.api import messages as messages_api
 from backend.api import plugins as plugins_api
@@ -51,9 +52,6 @@ from backend.api.chat import (
     MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENTS,
     attachment_mime,
-    chat_lock,
-    ordered_chat,
-    start_chat,
     stream_reply,
 )
 from backend.api.settings import (
@@ -62,7 +60,7 @@ from backend.api.settings import (
     selection,
     validate_rules,
 )
-from backend.core import config, embeddings, storage, telemetry
+from backend.core import config, embeddings, events, storage, telemetry
 from backend.core.storage import (
     MEM,
     TURN_SQL,
@@ -82,11 +80,11 @@ from backend.core.storage import (
 from backend.knowledge import (
     dreaming,
     echoes,
-    organizer,
     routines,
     topics,
     wiki,
 )
+from backend.knowledge import organizer as organizer
 from backend.knowledge.guardian import evaluate_guardian
 from backend.knowledge.router import SECRET, classify, keyword_match, record
 from backend.plugins import manager as plugin_manager
@@ -162,15 +160,13 @@ async def lifespan(app):
         asyncio.create_task(subtasks.worker()),
         asyncio.create_task(embeddings.worker()),
     ]
-    continuation_task = asyncio.create_task(continuation_worker(app))
+    chat_queue.recover()
+    scheduler = app.state.main_chat = new_chat_scheduler()
+    scheduler.task = asyncio.create_task(scheduler.run())
     try:
         yield
     finally:
-        continuation_task.cancel()
-        await asyncio.gather(continuation_task, return_exceptions=True)
-        execution = getattr(app.state, "chat_execution", None)
-        if execution is not None:
-            await asyncio.gather(asyncio.shield(execution.worker), return_exceptions=True)
+        await scheduler.stop()
         await providers.shutdown()
         for worker in workers:
             worker.cancel()
@@ -406,14 +402,22 @@ def messages(
     request: Request,
     view: Literal["active", "history", "archive"] = "active", before: int | None = None
 ):
-    execution = getattr(request.app.state, "chat_execution", None)
+    scheduler = getattr(request.app.state, "main_chat", None)
+    execution = scheduler.current if scheduler else None
     with database() as db:
         where = {"active": "m.filed=0", "history": "1", "archive": "m.filed=1"}[view]
+        db.execute("BEGIN")
         rows = db.execute(
             TURN_SQL
             + f"WHERE {where} AND (? IS NULL OR m.id<?) ORDER BY m.id DESC LIMIT 100",
             (before, before),
         ).fetchall()
+        if before is None and view != "archive":
+            earliest = rows[-1]["id"] if rows else 0
+            rows += db.execute(
+                TURN_SQL + "WHERE m.id<? AND m.queue_state IN ('queued','running') ORDER BY m.id DESC",
+                (earliest,),
+            ).fetchall()
         turns = hydrate_turns(db, rows[::-1])
         usage = {
             row["provider"]: dict(row) for row in db.execute("SELECT * FROM usage")
@@ -432,6 +436,11 @@ def messages(
         return {
             "messages": turns,
             "generating_message_id": execution.message_id if execution else None,
+            "queued_message_ids": [r[0] for r in db.execute(
+                "SELECT id FROM messages WHERE queue_state='queued' ORDER BY id"
+            )],
+            "partial_reply": {"id": execution.message_id, "text": execution.partial_reply,
+                              "status": execution.status} if execution else None,
             "model": resolved_model(auto_provider, "", settings, routes=routes),
             "auto_provider": auto_provider,
             "provider_efforts": public["provider_efforts"],
@@ -538,13 +547,10 @@ def offline(provider):
     )
 
 
-def save(text, provider, attachments, reply_to, quoted_role):
+def save(text, provider, attachments, reply_to, quoted_role, decision_reply=None):
     quoted_text = read_quote(reply_to, quoted_role) if reply_to else None
     routing_text = " ".join([text, *(name for name, _, _ in attachments)]) if attachments else text
     if not offline(provider):
-        cloud = provider == "deepseek" or (
-            provider == "auto" and config.USE_DEEPSEEK and bool(config.DEEPSEEK_API_KEY)
-        )
         with database() as db:
             active_spaces = storage.spaces(db)
             active_ids = {s["slug"] for s in active_spaces}
@@ -557,7 +563,8 @@ def save(text, provider, attachments, reply_to, quoted_role):
             guard = evaluate_guardian(db, text, domain)
             mid = db.execute(
                 """INSERT INTO messages(domain,content,reply,created_at,archived,
-                reply_to,quoted_role,quoted_text,guardian) VALUES (?,?,'',?,0,?,?,?,?)""",
+                reply_to,quoted_role,quoted_text,guardian,queue_state,queue_meta)
+                VALUES (?,?,'',?,0,?,?,?,?,'queued',?)""",
                 (
                     domain,
                     text,
@@ -566,11 +573,21 @@ def save(text, provider, attachments, reply_to, quoted_role):
                     quoted_role if reply_to else None,
                     quoted_text,
                     wiki.dump(guard) if guard else None,
+                    json.dumps({"provider": provider}),
                 ),
             ).lastrowid
+            resolved = None
+            if decision_reply:
+                resolved, original, serialized = _commit_decision_reply(db, decision_reply, mid)
+                db.execute("UPDATE messages SET queue_meta=? WHERE id=?", (json.dumps({
+                    "provider": provider,
+                    "decision_message_id": decision_reply.message_id,
+                    "original_decision": original,
+                    "resolved_decision": serialized,
+                }), mid))
             storage.sync_message_fts(db, mid, text, "")
             storage.save_attachments(db, mid, attachments)
-            return fetch_turn(db, mid), cloud
+            return fetch_turn(db, mid), resolved
 
     domain = classify(routing_text)
     lookup = bool(
@@ -589,7 +606,6 @@ def save(text, provider, attachments, reply_to, quoted_role):
     if attachments:
         lookup = greeting = False
     archived = bool(attachments) or not (lookup or greeting or topics.NOISE.search(text))
-    cloud = False
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         if lookup:
@@ -645,10 +661,13 @@ def save(text, provider, attachments, reply_to, quoted_role):
         wiki_pipeline.ingest_to_wiki(db, wiki_pipeline.WikiIngestRequest(
             kind="offline", message_id=mid, role="user", content=text, use_model=False,
         ))
-        return fetch_turn(db, mid), cloud
+        resolved = _commit_decision_reply(db, decision_reply, mid)[0] if decision_reply else None
+        return fetch_turn(db, mid), resolved
 
 
 def model_text(turn):
+    if "_batch_prompt" in turn:
+        return turn["_batch_prompt"]
     if "_continuation_context" in turn:
         return (
             f"{turn['content']}\n\n"
@@ -1111,40 +1130,42 @@ def continuation_reply(turn):
     yield from generate_events(turn, cloud, provider)
 
 
-def start_continuation_chat(app, lock, plan_id, turn):
-    return start_chat(
-        app, lock, turn, lambda streaming: continuation_reply(turn),
-        lambda: None, lambda _: None,
-        complete=lambda error, *, stopped: continuations.finish_delivery(
-            plan_id, turn["id"], error, stopped=stopped
-        ),
+def queued_reply(turns, provider, images, meta):
+    turn = turns[-1]
+    if len(turns) > 1:
+        turn["_merged_ids"] = tuple(item["id"] for item in turns[:-1])
+        parts = [model_text(item) for item in turns]
+        turn["_batch_prompt"] = (
+            f"【用户连续补充的 {len(turns)} 条消息（按时间顺序合并处理，请一次性综合回应）】\n"
+            + "\n".join(f"[{index}] {part or '［附件］'}" for index, part in enumerate(parts, 1))
+        )
+    if meta.get("decision_message_id"):
+        with database() as db:
+            resolved = fetch_turn(db, meta["decision_message_id"])
+        if choice := decisions.preference_choice(resolved):
+            turn["_preference_choice"] = choice
+    cloud = provider == "deepseek" and bool(config.DEEPSEEK_API_KEY)
+    if images:
+        yield from generate_events(turn, cloud, provider, images=images)
+    else:
+        yield from generate_events(turn, cloud, provider)
+
+
+def new_chat_scheduler():
+    return chat_queue.MainChatScheduler(
+        lambda provider: _effective_auto_provider() if provider == "auto" else provider,
+        queued_reply, continuation_reply,
     )
 
 
-async def continuation_worker(app):
-    while True:
-        try:
-            # MCP tools can schedule from another process sharing this SQLite database.
-            if await asyncio.to_thread(continuations.has_ready):
-                lock = chat_lock(app)
-                await lock.acquire()
-                worker = None
-                try:
-                    ready = await asyncio.to_thread(continuations.next_turn)
-                    if ready:
-                        plan_id, turn = ready
-                        worker = start_continuation_chat(app, lock, plan_id, turn)
-                finally:
-                    if worker is None:
-                        lock.release()
-                if worker is not None:
-                    await asyncio.shield(worker)
-        except Exception:
-            logger.exception("自动续跑交付失败")
-        await asyncio.sleep(0.5)
+def chat_scheduler(app):
+    scheduler = getattr(app.state, "main_chat", None)
+    if scheduler is None or scheduler.closing or (scheduler.task and scheduler.task.get_loop() is not asyncio.get_running_loop()):
+        scheduler = app.state.main_chat = new_chat_scheduler()
+    return scheduler
 
 
-@app.post("/api/chat/send", dependencies=[Depends(ordered_chat)])
+@app.post("/api/chat/send")
 def send(body: Chat, request: Request):
     return respond(
         request,
@@ -1158,15 +1179,24 @@ def send(body: Chat, request: Request):
 
 @app.post("/api/chat/{message_id}/cancel")
 async def cancel_chat(message_id: int, request: Request):
-    execution = getattr(request.app.state, "chat_execution", None)
+    execution = chat_scheduler(request.app).current
     if execution is None or execution.message_id != message_id:
         raise HTTPException(404, "当前回复已结束")
     await asyncio.to_thread(execution.cancel_token.cancel)
     return {"ok": True}
 
 
-@app.post("/api/chat", dependencies=[Depends(ordered_chat)])
-@app.post("/api/chat/upload", dependencies=[Depends(ordered_chat)])
+@app.delete("/api/chat/queue/{message_id}")
+def withdraw_chat(message_id: int, request: Request):
+    scheduler = from_thread.run_sync(chat_scheduler, request.app)
+    with scheduler.queue_lock:
+        chat_queue.withdraw(message_id)
+        from_thread.run_sync(scheduler.resolve_waiter, message_id)
+    return {"ok": True}
+
+
+@app.post("/api/chat")
+@app.post("/api/chat/upload")
 def upload(
     request: Request,
     file: Annotated[list[UploadFile] | None, File()] = None,
@@ -1271,34 +1301,33 @@ def _validate_decision_reply(decision_reply: DecisionReply) -> dict:
 
 
 def _commit_decision_reply(
-    decision_reply: DecisionReply, reply_message_id: int
-) -> tuple[dict, str]:
+    db, decision_reply: DecisionReply, reply_message_id: int
+) -> tuple[dict, str, str]:
     now = datetime.now().astimezone().isoformat(timespec="seconds")
-    with database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        row = db.execute(
-            "SELECT decision FROM messages WHERE id=?", (decision_reply.message_id,)
-        ).fetchone()
-        if not row or not row["decision"]:
-            raise HTTPException(404, "确认卡不存在")
-        current = json.loads(row["decision"])
-        try:
-            updated = decisions.validate_and_resolve(
-                current,
-                decision_reply.model_dump(),
-                reply_message_id=reply_message_id,
-                resolved_at=now,
-            )
-        except decisions.DecisionConflictError as exc:
-            raise HTTPException(409, str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        db.execute(
-            "UPDATE messages SET decision=? WHERE id=?",
-            (json.dumps(updated, ensure_ascii=False), decision_reply.message_id),
+    row = db.execute(
+        "SELECT decision FROM messages WHERE id=?", (decision_reply.message_id,)
+    ).fetchone()
+    if not row or not row["decision"]:
+        raise HTTPException(404, "确认卡不存在")
+    current = json.loads(row["decision"])
+    try:
+        updated = decisions.validate_and_resolve(
+            current,
+            decision_reply.model_dump(),
+            reply_message_id=reply_message_id,
+            resolved_at=now,
         )
-        db.notify("message", decision_reply.message_id)
-        return fetch_turn(db, decision_reply.message_id), row["decision"]
+    except decisions.DecisionConflictError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    serialized = json.dumps(updated, ensure_ascii=False)
+    db.execute(
+        "UPDATE messages SET decision=? WHERE id=?",
+        (serialized, decision_reply.message_id),
+    )
+    db.notify("message", decision_reply.message_id)
+    return fetch_turn(db, decision_reply.message_id), row["decision"], serialized
 
 
 def respond(
@@ -1310,6 +1339,7 @@ def respond(
     attachments=(),
     decision_reply: DecisionReply | None = None,
 ):
+    scheduler = from_thread.run_sync(chat_scheduler, request.app)
     if provider == "auto":
         provider = selection()[0]
     if provider in ("agy", "codex", "claude") and provider == selection()[0]:
@@ -1362,6 +1392,9 @@ def respond(
         if reply_to:
             read_quote(reply_to, quoted_role)
         action = local_action(text, reply_to, quoted_role)
+    stream = "text/event-stream" in request.headers.get("accept", "")
+    sync = request.query_params.get("sync") == "true"
+    resolved_turn = None
     if action:
         domain, reply = action
         with database() as db:
@@ -1379,9 +1412,13 @@ def respond(
             ).lastrowid
             storage.sync_message_fts(db, mid, text, reply)
             turn = fetch_turn(db, mid)
-        cloud, provider = False, "local"
     elif is_compact_cmd:
-        res = compaction.compact_session(mode="manual", force=True, use_llm=True)
+        with scheduler.compaction_lock:
+            with database() as db:
+                running = db.execute("SELECT 1 FROM messages WHERE queue_state='running' LIMIT 1").fetchone()
+            if running:
+                raise HTTPException(409, "当前回复生成中，请稍后再压缩上下文")
+            res = compaction.compact_session(mode="manual", force=True, use_llm=True)
         comp = res.get("compaction")
         reply = res["message"] + (
             f"\n\n{comp['summary']}" if comp and comp.get("summary") else ""
@@ -1393,72 +1430,54 @@ def respond(
             ).lastrowid
             storage.sync_message_fts(db, mid, text, reply)
             turn = fetch_turn(db, mid)
-        cloud, provider = False, "local"
     elif dispatch:
         quoted = read_quote(reply_to, quoted_role) if reply_to else None
         task = subtasks.enqueue(dispatch, text, reply_to, quoted_role, quoted)
         with database() as db:
             turn = fetch_turn(db, task["message_id"])
         turn["subtask"] = task
-        cloud = False
+        turn["subtasks"] = [task]
     else:
-        turn, cloud = save(text, provider, attachments, reply_to, quoted_role)
+        with (scheduler.queue_lock if will_use_cloud_agent else nullcontext()):
+            turn, resolved_turn = save(text, provider, attachments, reply_to, quoted_role, decision_reply)
+            if turn["queue_state"] == "queued":
+                def accepted():
+                    events.publish("chat_queued", turn["id"], {"turn": turn})
+                    return scheduler.notify(turn["id"], wait=stream or sync, stream=stream)
 
-    resolved_turn, original_decision = (
-        _commit_decision_reply(decision_reply, turn["id"])
-        if decision_reply is not None
-        else (None, None)
-    )
+                waiter = from_thread.run_sync(accepted)
+    mid = turn["id"]
+    queued = turn["queue_state"] == "queued"
+    if queued:
+        if stream:
+            return stream_reply(waiter[0], turn, waiter[1])
+        if sync:
+            async def wait():
+                return await asyncio.shield(waiter[1])
 
-    if resolved_turn:
-        choice = decisions.preference_choice(resolved_turn)
-        if choice:
-            turn["_preference_choice"] = choice
+            resolved_turn, turn = from_thread.run(wait)
+            if turn is None:
+                raise HTTPException(409, "消息已撤回")
+    else:
+        events.publish("chat_done", mid, {"turn": turn, "decision_resolved": resolved_turn})
+        if stream:
+            def response():
+                result = asyncio.get_running_loop().create_future()
+                result.set_result((resolved_turn, turn))
+                return stream_reply(None, turn, result)
 
-    def reply_events(streaming=False):
-        nonlocal resolved_turn
-        try:
-            if streaming:
-                initial = {**turn, "reply": ""}
-                initial.pop("_preference_choice", None)
-                yield initial
-            images = [(mime, data) for _, mime, data in attachments if mime.startswith("image/")]
-            if images:
-                yield from generate_events(turn, cloud, provider, images=images)
-            else:
-                yield from generate_events(turn, cloud, provider)
-        finally:
-            if resolved_turn is not None and not turn.get("_decision_applied"):
-                with database() as db:
-                    db.execute(
-                        "UPDATE messages SET decision=? WHERE id=? AND decision=?",
-                        (
-                            original_decision,
-                            resolved_turn["id"],
-                            json.dumps(resolved_turn["decision"], ensure_ascii=False),
-                        ),
-                    )
-                    db.notify("message", resolved_turn["id"])
-                resolved_turn = None
-
-    if "text/event-stream" in request.headers.get("accept", ""):
-        return from_thread.run_sync(stream_reply, request, turn, reply_events, lambda: resolved_turn)
-
-    reply_chunks = []
-    for ev in reply_events():
-        if "delta" in ev:
-            reply_chunks.append(ev["delta"])
-    with database() as db:
-        final_turn = fetch_turn(db, turn["id"])
-    if turn.get("_organize"):
-        organizer.submit(final_turn)
-    if dispatch:
-        final_turn["subtask"] = task
-    if resolved_turn is not None:
-        final_turn["resolved_decision_turn"] = resolved_turn
-    if not final_turn["reply"] and reply_chunks:
-        final_turn["reply"] = "".join(reply_chunks)
-    return final_turn
+            return from_thread.run_sync(response)
+    if sync:
+        if resolved_turn:
+            turn["resolved_decision_turn"] = resolved_turn
+        return turn
+    return {
+        "accepted": True,
+        "queued": queued,
+        "turn": turn,
+        "resolved_decision_turn": resolved_turn,
+        "active_message_id": scheduler.current.message_id if scheduler.current else None,
+    }
 
 
 dist = config.PROJECT_ROOT / "frontend/dist"

@@ -303,9 +303,11 @@ def assemble_prompt(
         prev_row = db.execute(
             """SELECT content FROM messages
                WHERE id < ? AND callback_subtask_id IS NULL AND coalesce(system_record, 0)=0
+                 AND queue_state IN ('done', 'merged')
+                 AND (merged_into_id IS NULL OR merged_into_id != ?)
                  AND trim(coalesce(content, '')) != ''
                ORDER BY id DESC LIMIT 1""",
-            (turn["id"],),
+            (turn["id"], turn["id"]),
         ).fetchone()
         prev_text = prev_row["content"] if prev_row else ""
         wiki_ctx = _relevant_wiki_context(

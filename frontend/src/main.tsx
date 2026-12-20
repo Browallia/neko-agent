@@ -60,9 +60,9 @@ import { dismissDialog, DialogClose, ModalDialog, SheetHandle } from "./componen
 import { PwaInstallButton } from "./components/pwa-install-button";
 import { SpaceIcon, SpaceIconPicker } from "./components/space-icon-picker";
 import { useEvents } from "./hooks/use-events";
-import { readEvents } from "./lib/event-stream";
 import type { ChatSubmission, MessageAttachment, Quote, ToolTrace, Turn , BriefingPluginSection, PluginViewCardData} from "./lib/chat-types";
-import { appendAttachments, ChatQueue } from "./lib/chat-input";
+import { appendAttachments } from "./lib/chat-input";
+import { applyChatDelta, reconcileChatHistory, showsChatReply, startChatTurn, upsertChatTurn } from "./lib/chat-queue";
 import { RuntimeUsage } from "./components/runtime-usage";
 import { useConnections } from "./components/connections";
 import {
@@ -620,13 +620,11 @@ function App() {
   const jumpToDreamReport = useRef(false);
   const panelRef = useRef<Panel | undefined>(panel);
   panelRef.current = panel;
-  const chatQueueRef = useRef<ChatQueue<ChatSubmission> | null>(null);
   const [artifactPath, openMarkdownArtifact] = useState("");
   const lockSession = useCallback(() => {
     authGeneration.current++;
     clearAgentToken();
     setHasAgentToken(false);
-    chatQueueRef.current?.pause();
     dismissDialog(drawer.current);
     openMarkdownArtifact("");
     setMobile(false);
@@ -741,7 +739,8 @@ function App() {
   const dreamsRequest = useRef(0);
   const proposalPending = useRef(false);
   const [resolvingProposal, setResolvingProposal] = useState<ProposalResolution | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [generatingId, setGeneratingId] = useState<number>();
+  const busy = generatingId !== undefined;
   const [error, setError] = useState("");
   const input = useRef<HTMLTextAreaElement>(null);
   const feed = useRef<HTMLElement>(null);
@@ -764,16 +763,16 @@ function App() {
   const pendingDecision = latestPendingDecision(active);
   const visible = active.slice(-limit);
   const [indexing, setIndexing] = useState(false);
-  const [streamId, setStreamId] = useState<number>();
-  const [generatingId, setGeneratingId] = useState<number>();
   const [stoppingId, setStoppingId] = useState<number>();
-  const chatConnection = useRef<AbortController | null>(null);
   const chatRefresh = useRef<AbortController | null>(null);
   const [liveStatus, setLiveStatus] = useState<string>("");
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [approvalModalOpen, setApprovalModalOpen] = useState(false);
   const activeStreamId = useRef<number | undefined>(undefined);
-  const thinkingId = streamId ?? generatingId;
+  const thinkingId = generatingId;
+  const chatEventRevision = useRef(0);
+  const chatTurnRevisions = useRef(new Map<number, number>());
+  const chatPosts = useRef(0);
   const summaries = useMemo(
     () =>
       turns.filter(
@@ -1437,36 +1436,23 @@ function App() {
     chatRefresh.current?.abort();
     const request = new AbortController();
     chatRefresh.current = request;
-    const streamAtFetch = activeStreamId.current;
+    const revision = chatEventRevision.current;
+    const auth = authGeneration.current;
     try {
       const page = await (await api("messages?view=history", { signal: request.signal })).json();
-      if (request.signal.aborted) return;
+      if (request.signal.aborted || auth !== authGeneration.current) return;
+      if (revision !== chatEventRevision.current) return;
       const generating = page.generating_message_id ?? undefined;
-      const latest: Turn[] = page.messages;
-      if (
-        streamAtFetch !== undefined &&
-        activeStreamId.current === streamAtFetch &&
-        generating !== streamAtFetch &&
-        latest.some((turn) => turn.id === streamAtFetch)
-      ) {
-        // The persisted terminal state can also release a stale mobile connection.
-        activeStreamId.current = undefined;
-        setStreamId(undefined);
-        chatConnection.current?.abort();
-      }
+      activeStreamId.current = generating;
       setGeneratingId(generating);
+      setLiveStatus(page.partial_reply?.status ?? "");
       setStoppingId((current) => current === generating ? current : undefined);
-      setTurns((current) => {
-        const byId = new Map(current.map((turn) => [turn.id, turn]));
-        for (const turn of latest) {
-          if (turn.id !== activeStreamId.current || !byId.has(turn.id)) {
-            byId.set(turn.id, mergeTurn(byId.get(turn.id), turn));
-          }
-        }
-        return [...byId.values()].sort((a, b) => a.id - b.id);
-      });
+      setTurns((current) =>
+        reconcileChatHistory(current, page.messages, page.queued_message_ids ?? [], page.partial_reply));
     } catch {
       // Global event reconnect and foreground refresh also reconcile the saved state.
+    } finally {
+      if (chatRefresh.current === request) chatRefresh.current = null;
     }
   }, [api]);
 
@@ -1506,12 +1492,70 @@ function App() {
   useEffect(() => {
     if (!ready) return;
     const messageRequests = new Map<number, object>();
-    const unsubscribe = subscribeEvents(({ type, id, turn }) => {
-      if (type === "chat_done" && turn && (!archive || turn.archived)) {
-        setTurns((current) => [...current.filter((item) => item.id !== turn.id), turn]
-          .sort((a, b) => a.id - b.id));
+    const unsubscribe = subscribeEvents((event) => {
+      const { type, id, turn } = event;
+      if (typeof id === "number" && (
+        type === "chat_queued" || type === "chat_queue_removed" ||
+        type === "chat_started" || type === "chat_done"
+      )) {
+        const revision = ++chatEventRevision.current;
+        if (chatPosts.current) {
+          for (const mid of [id, ...(event.merged_ids ?? [])]) chatTurnRevisions.current.set(mid, revision);
+        }
+        if (type === "chat_queued" && turn) setTurns((current) => upsertChatTurn(current, turn));
+        if (type === "chat_queue_removed") setTurns((current) => current.filter((item) => item.id !== id));
+        if (type === "chat_started") {
+          activeStreamId.current = id;
+          setGeneratingId(id);
+          setLiveStatus("");
+          if (turn) setTurns((current) => startChatTurn(current, turn, event.merged_ids ?? []));
+        }
+        if (type === "chat_done") {
+          if (activeStreamId.current === id) {
+            activeStreamId.current = undefined;
+            setGeneratingId(undefined);
+            setLiveStatus("");
+          }
+          setStoppingId((current) => current === id ? undefined : current);
+          if (turn) {
+            setTurns((current) => upsertChatTurn(current, turn));
+            if (turn.tool_calls?.some((tool) => tool.name === "manage_space")) void load();
+          }
+          const resolved = event.decision_resolved;
+          if (resolved) setTurns((current) => upsertChatTurn(current, resolved));
+          json("messages").then(setStats).catch(() => {});
+          void refreshQuotas(true);
+          void refreshLibrary().catch(() => {});
+        }
+        // Reconcile after a transition that invalidated an in-flight history fetch.
+        if (chatRefresh.current || type === "chat_queue_removed") void refreshChat();
       }
-      if (type === "sync" || type === "chat_started" || type === "chat_done") void refreshChat();
+      if (type === "chat_delta" && typeof id === "number" && event.delta && event.offset !== undefined) {
+        const { delta, offset } = event;
+        setTurns((current) => applyChatDelta(current, id, offset, delta));
+      }
+      if (id === activeStreamId.current && typeof id === "number") {
+        if (event.status) setLiveStatus(event.status);
+        if (event.decision) {
+          setTurns((current) => current.map((item) => item.id === id ? { ...item, decision: event.decision } : item));
+        }
+        const card = event.ui_card;
+        if (card) setTurns((current) => current.map((item) => item.id === id ? {
+          ...item, ui_cards: [...(item.ui_cards ?? []).filter(
+            (c) => c.plugin_id !== card.plugin_id || c.view_id !== card.view_id,
+          ), card].slice(0, 2),
+        } : item));
+        const task = event.tool_result?.subtask;
+        if (task) {
+          queue.merge([task], true);
+          setTurns((current) => current.map((item) => item.id === id ? {
+            ...item, subtask_id: item.subtask_id || task.id,
+            subtasks: [...(item.subtasks ?? []).filter((entry) => entry.id !== task.id), task],
+          } : item));
+        }
+        if (event.compacted) setToast({ message: `上下文较长，已自动压缩早期 ${event.compacted.source_count} 轮摘要` });
+      }
+      if (type === "sync") void refreshChat();
       if (type === "sync" || type === "quotas") void refreshQuotas(true);
       if (type === "sync" || type === "skills" || type === "plugins") {
         if (panelRef.current === "Dreaming 记忆") {
@@ -1921,18 +1965,7 @@ function App() {
     }
   }
 
-  const [pendingChat, setPendingChat] = useState<{ id: number; value: ChatSubmission }[]>([]);
-  const [queuePaused, setQueuePaused] = useState(false);
   const pendingDecisionIds = useRef<Set<number>>(new Set());
-  const [chatQueue] = useState(
-    () =>
-      new ChatQueue<ChatSubmission>((items, state) => {
-        setPendingChat(items);
-        setBusy(state.running);
-        setQueuePaused(state.paused);
-      }),
-  );
-  chatQueueRef.current = chatQueue;
   const [failedChat, setFailedChat] = useState<ChatSubmission[]>([]);
 
   async function closeDecision(id: number, mode: DismissMode) {
@@ -1977,26 +2010,14 @@ function App() {
       setFiles([]);
       setQuote(undefined);
     }
-    chatQueue.enqueue(
-      {
-        text,
-        attachments,
-        reference,
-        selected: exhausted ? local : provider,
-        decisionReply,
-      },
-      (item) => runChatRef.current(item),
-    );
+    void runChat({ text, attachments, reference, selected: exhausted ? local : provider, decisionReply });
   }
 
-  async function runChat({ text, selected, attachments, reference, decisionReply }: ChatSubmission): Promise<boolean> {
+  async function runChat({ text, selected, attachments, reference, decisionReply }: ChatSubmission) {
     setError("");
-    if (decisionReply) setSubmittingDecisionId(decisionReply.message_id);
-    let accepted = false;
-    const connection = new AbortController();
-    chatConnection.current = connection;
-    let savedId = 0;
-    let isDirectSubtask = false;
+    const auth = authGeneration.current;
+    const revision = chatEventRevision.current;
+    chatPosts.current++;
     try {
       const form = new FormData();
       if (attachments.length) {
@@ -2009,168 +2030,50 @@ function App() {
           form.append("quoted_role", reference.quoted_role);
         }
       }
-      const response = await api(attachments.length ? "chat/upload" : "chat/send", {
-        method: "POST",
-        signal: connection.signal,
-        headers: {
-          ...(!attachments.length ? { "Content-Type": "application/json" } : {}),
-          Accept: "text/event-stream",
-        },
-        body: attachments.length
-          ? form
-          : JSON.stringify({
-              text,
-              provider: selected,
-              reply_to: reference?.reply_to,
-              quoted_role: reference?.quoted_role,
-              ...(decisionReply
-                ? { decision_reply: decisionReply }
-                : {}),
-            }),
-      });
-      accepted = true;
-      for await (const event of readEvents(response)) {
-          if (event.id) {
-            savedId = event.id;
-            activeStreamId.current = event.id;
-            setStreamId(event.id);
-            setGeneratingId(event.id);
-            if (event.subtask) {
-              isDirectSubtask = true;
-              queue.merge([event.subtask], true);
-              event.reply = "已安排后台处理，完成后结果会自动发到这里。";
-              event.subtasks = [event.subtask];
-            }
-            setTurns((current) =>
-              current.some((turn) => turn.id === event.id)
-                ? current
-                : [...current, event],
-            );
-          }
-          if (event.decision_resolved) {
-            const resolvedTurn: Turn = event.decision_resolved;
-            setSubmittingDecisionId(undefined);
-            setTurns((current) =>
-              current.map((t) =>
-                t.id === resolvedTurn.id ? resolvedTurn : t,
-              ),
-            );
-          }
-          if (event.decision) {
-            setTurns((prev) =>
-              prev.map((t) =>
-                t.id === savedId ? { ...t, decision: event.decision } : t,
-              ),
-            );
-          }
-          if (event.ui_card) {
-            const incoming = event.ui_card as PluginViewCardData;
-            setTurns((prev) =>
-              prev.map((t) => {
-                if (t.id !== savedId) return t;
-                const existing = (t.ui_cards || []).filter(
-                  (c) => !(c.plugin_id === incoming.plugin_id && c.view_id === incoming.view_id),
-                );
-                return { ...t, ui_cards: [...existing, incoming].slice(0, 2) };
-              }),
-            );
-          }
-          if (event.tool_result) {
-            const tr = event.tool_result;
-            if (tr.subtask) {
-              queue.merge([tr.subtask], true);
-              setTurns((prev) =>
-                prev.map((t) =>
-                  t.id === savedId
-                    ? {
-                        ...t,
-                        subtask_id: t.subtask_id || tr.subtask.id,
-                        subtasks: [
-                          ...(t.subtasks || []).filter(
-                            (s) => s.id !== tr.subtask.id,
-                          ),
-                          tr.subtask,
-                        ],
-                      }
-                    : t,
-                ),
-              );
-            }
-          }
-          if (event.status && typeof event.status === "string") {
-            setLiveStatus(event.status);
-          }
-          if (event.approval_required) {
-            const item = event.approval_required as ApprovalItem;
-            setApprovals((prev) => upsertApproval(prev, item));
-            setLiveStatus(`等待安全确认：${item.action_summary}`);
-          }
-          if (event.approval_resolved) {
-            const item = event.approval_resolved as ApprovalItem;
-            setApprovals((prev) => upsertApproval(prev, item));
-            setLiveStatus(item.status === "approved" ? "已确认，继续执行…" : "已拒绝，调整方案中…");
-          }
-          if (event.compacted) {
-            setToast({
-              message: `上下文较长，已自动压缩早期 ${event.compacted.source_count} 轮摘要`,
-            });
-          }
-          if (event.delta && !isDirectSubtask) {
-            setTurns((prev) =>
-              prev.map((t) =>
-                t.id === savedId ? { ...t, reply: t.reply + event.delta } : t,
-              ),
-            );
-          }
-          if (event.done) {
-            if (
-              event.turn?.tool_calls?.some(
-                (t: ToolTrace) => t.name === "manage_space",
-              )
-            )
-              void load();
-            setGeneratingId((current) => current === savedId ? undefined : current);
-            setStoppingId((current) => current === savedId ? undefined : current);
-            if (event.turn) {
-              setTurns((prev) =>
-                prev.map((t) => (t.id === event.turn.id ? event.turn : t)),
-              );
-            }
-            break;
-          }
+      const { turn, resolved_decision_turn: resolved }: { turn: Turn; resolved_decision_turn?: Turn } =
+        await (await api(attachments.length ? "chat/upload" : "chat/send", {
+          method: "POST",
+          headers: {
+            ...(!attachments.length ? { "Content-Type": "application/json" } : {}),
+            Accept: "application/json",
+          },
+          body: attachments.length ? form : JSON.stringify({
+            text, provider: selected, reply_to: reference?.reply_to,
+            quoted_role: reference?.quoted_role, decision_reply: decisionReply,
+          }),
+        })).json();
+      if (auth !== authGeneration.current) return;
+      const newer = (chatTurnRevisions.current.get(turn.id) ?? 0) > revision;
+      if (!newer) {
+        setTurns((current) => {
+          const existing = current.find((item) => item.id === turn.id);
+          if (existing && turn.queue_state === "queued" && existing.queue_state !== "queued") return current;
+          const inserted = upsertChatTurn(current, turn);
+          return resolved ? upsertChatTurn(inserted, resolved) : inserted;
+        });
       }
-      return true;
+      if (turn.subtasks?.length) queue.merge(turn.subtasks, true);
     } catch (e) {
-      if (accepted) return true;
-      if (!decisionReply) {
+      if (!decisionReply && (e instanceof TypeError || auth !== authGeneration.current)) {
         setFailedChat((current) => [...current, { text, selected, attachments, reference }]);
       }
       setError(String(e));
-      return false;
     } finally {
-      chatConnection.current = null;
-      activeStreamId.current = undefined;
-      setStreamId(undefined);
-      if (savedId) {
-        setGeneratingId((current) => (current === savedId ? undefined : current));
-        setStoppingId((current) => (current === savedId ? undefined : current));
-      }
-      setLiveStatus("");
-      if (decisionReply) {
-        pendingDecisionIds.current.delete(decisionReply.message_id);
-      }
-      const nextDecisionId = pendingDecisionIds.current.values().next().value;
-      setSubmittingDecisionId(nextDecisionId);
-      if (accepted) void refreshChat();
-      json("messages")
-        .then(setStats)
-        .catch((e) => setError(String(e)));
-      refreshQuotas(true);
-      refreshLibrary().catch((e) => setError(String(e)));
+      if (--chatPosts.current === 0) chatTurnRevisions.current.clear();
+      if (decisionReply) pendingDecisionIds.current.delete(decisionReply.message_id);
+      setSubmittingDecisionId(pendingDecisionIds.current.values().next().value);
     }
   }
-  const runChatRef = useRef(runChat);
-  runChatRef.current = runChat;
+
+  async function withdrawChat(id: number) {
+    try {
+      await api(`chat/queue/${id}`, { method: "DELETE" });
+      void refreshChat();
+    } catch (error) {
+      setToast({ message: String(error) });
+      void refreshChat();
+    }
+  }
 
   async function openAttachment(path: string, item: MessageAttachment) {
     try {
@@ -2209,7 +2112,7 @@ function App() {
   }
 
   function showTurnSpace(t: Turn) {
-    return streamId !== t.id && !pendingTaskTurnIds.has(t.id);
+    return generatingId !== t.id && !pendingTaskTurnIds.has(t.id);
   }
 
   function controls(t: Turn, showKnowledge = false) {
@@ -3103,7 +3006,7 @@ function App() {
                       ),
                   );
                   const streamedReply =
-                    streamId === t.id && !t.decision
+                    generatingId === t.id && !t.decision
                       ? cleanStreamingDecisionText(t.reply)
                       : { display: t.reply, hasPendingBlock: false };
 
@@ -3127,10 +3030,18 @@ function App() {
                             <QuoteBlock value={t} />
                             <Markdown text={t.content} inline />
                             <MessageAttachments turn={t} api={api} open={openAttachment} />
+                            {t.queue_state === "queued" && (
+                              <div className="turn-queue-status">
+                                <span>排队中</span>
+                                <button type="button" aria-label="撤回排队消息" onClick={() => void withdrawChat(t.id)}>
+                                  <X size={14} />
+                                </button>
+                              </div>
+                            )}
                           </div>
                         </div>
                       )}
-                      <div className="reply">
+                      {showsChatReply(t) && <div className="reply">
                         <img src={avatar} alt="助手" />
                         <div className="reply-body">
                           {isCallback && (
@@ -3152,7 +3063,7 @@ function App() {
                                   {streamedReply.display && (
                                     <Markdown text={streamedReply.display} />
                                   )}
-                                  <CatThinking liveStatus={streamId === t.id ? liveStatus : ""} />
+                                  <CatThinking liveStatus={generatingId === t.id ? liveStatus : ""} />
                                   <button
                                     type="button"
                                     className="dc-inline-link stop-reply-btn"
@@ -3249,7 +3160,7 @@ function App() {
                             ),
                           )}
                         </div>
-                      </div>
+                      </div>}
                     </article>
                   );
                 })}
@@ -3514,19 +3425,9 @@ function App() {
               quote={quote} quotePreview={quote && <QuoteBlock value={quote} />}
               files={files} draft={draft}
               disabled={changing || !model || Boolean(exhausted && !canFallback)}
-              input={input} pendingChat={pendingChat} failedChat={failedChat}
-              queuePaused={queuePaused}
+              input={input} failedChat={failedChat}
               onQuote={setQuote} onFiles={setFiles} onDraft={setDraft}
               chooseAttachments={chooseAttachments}
-              removePending={(id) => {
-                const removed = chatQueue.remove(id);
-                if (removed?.decisionReply) {
-                  pendingDecisionIds.current.delete(removed.decisionReply.message_id);
-                  const nextDecisionId = pendingDecisionIds.current.values().next().value;
-                  setSubmittingDecisionId(nextDecisionId);
-                }
-              }}
-              resumePending={() => chatQueue.resume()}
               removeFailed={(index) => setFailedChat((current) => current.filter((_, i) => i !== index))}
               send={send}
             />

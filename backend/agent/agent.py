@@ -195,6 +195,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=()):
             recent_limit=recent_limit,
             max_turn_chars=max_turn_chars,
             profile_budget=profile_budget,
+            batch_ids=turn.get("_merged_ids", ()),
         )
 
     for message in messages[1:]:

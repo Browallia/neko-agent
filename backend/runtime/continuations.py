@@ -253,10 +253,12 @@ def has_ready():
         )
 
 
-def next_turn():
-    """Called under the main-chat lock. Reuse any turn created before a restart."""
+def next_turn(*, main_chat=False):
+    """Reuse any previously allocated turn, giving queued users priority in main chat."""
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
+        if main_chat and db.execute("SELECT 1 FROM messages WHERE queue_state='queued' LIMIT 1").fetchone():
+            return None
         for plan in db.execute(
             f"""SELECT * FROM continuation_plans {_READY}
                 ORDER BY message_id IS NULL, message_id, id"""
@@ -276,6 +278,9 @@ def next_turn():
             if turn["reply"] or turn["decision"]:
                 _settle(db, plan["id"])
                 continue
+            if main_chat:
+                db.execute("UPDATE messages SET queue_state='running' WHERE id=?", (mid,))
+                turn["queue_state"] = "running"
             turn["_continuation_context"] = plan["dependency_context"]
             return plan["id"], turn
     return None

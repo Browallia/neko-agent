@@ -100,7 +100,7 @@ test("composer appends multiselect and repeated paste, limits count and removes 
   assert.deepEqual(previews(), ["选图1.png", "粘贴1.png", "粘贴2.png", "粘贴3.png", "再选.png"]);
 });
 
-test("recovering a failed message restores every queued attachment", (t) => {
+test("recovering a failed message restores every attachment", (t) => {
   const { container, root } = mount(t);
   const attachments = [picture("one.png"), picture("two.png")];
   const onFiles = t.mock.fn();
@@ -111,7 +111,7 @@ test("recovering a failed message restores every queued attachment", (t) => {
     pendingChat: [{ id: 1, value: submission }], failedChat: [submission],
     onFiles, onQuote() {}, onDraft() {}, chooseAttachments() {}, removePending() {}, removeFailed, send() {},
   })));
-  assert.match(container.textContent!, /待发送 · one.png、two.png/);
+  assert.match(container.textContent!, /发送未确认 · one.png、two.png/);
   const restore = Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "恢复到输入框")!;
   act(() => restore.click());
   assert.deepEqual(onFiles.mock.calls[0].arguments, [attachments]);
