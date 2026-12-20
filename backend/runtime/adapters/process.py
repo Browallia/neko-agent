@@ -55,6 +55,14 @@ def cli_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def subtask_env(subtask_id: int | None) -> dict[str, str]:
+    if subtask_id is None:
+        return {}
+    from backend.core.config import ROOT
+
+    return {"NEKO_SUBTASK_ID": str(subtask_id), "PERSONAL_AGENT_HOME": str(ROOT)}
+
+
 T = TypeVar("T")
 
 

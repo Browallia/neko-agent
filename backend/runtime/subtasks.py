@@ -163,6 +163,11 @@ def is_waiting_approval(tid: int) -> bool:
         return tid in _waiting_approval_tids
 
 
+def active_count() -> int:
+    """Include paused subtasks and tasks still finalizing their delivery."""
+    return sum(not task.done() for task in _running_tasks.values())
+
+
 def _active_compute_count() -> int:
     with _waiting_approval_lock:
         waiting = set(_waiting_approval_tids)

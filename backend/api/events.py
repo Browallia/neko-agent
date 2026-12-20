@@ -16,14 +16,19 @@ async def stream_events():
     async def stream():
         subscriber = events.subscribe()
         try:
-            yield 'data: {"type":"sync"}\n\n'
-            while True:
+            if not events.is_shutting_down():
+                yield 'data: {"type":"sync"}\n\n'
+            while not events.is_shutting_down():
                 try:
                     event = await asyncio.wait_for(subscriber[1].get(), timeout=20)
                 except TimeoutError:
-                    yield ": heartbeat\n\n"
+                    if not events.is_shutting_down():
+                        yield ": heartbeat\n\n"
                 else:
+                    if event is events.RESTARTING or events.is_shutting_down():
+                        break
                     yield "data: " + json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n\n"
+            yield 'data: {"type":"server_restarting"}\n\n'
         finally:
             events.unsubscribe(subscriber)
 

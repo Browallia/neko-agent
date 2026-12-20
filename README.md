@@ -111,6 +111,22 @@ cp .env.example .env
 
 ## 常用配置与开发测试
 
+### 健康探针与安全重启
+
+用 `./start.sh` 或 `.venv/bin/python -m backend.ops.server_runner` 启动后端。两者都在收到 `SIGTERM` 或 `SIGINT` 时通知并关闭 `/api/events`，浏览器会自动重连并同步状态。直接使用 `python -m uvicorn backend.app:app` 仍可运行应用和健康探针。启用重启 CLI 和提前关闭 SSE 需要使用 `server_runner`。
+
+`GET /api/health` 正常时返回 HTTP 200 和 `{"status":"ok"}`，进入关机时仍能接收的探针返回 HTTP 503 和 `{"status":"draining"}`。直连回环或携带有效令牌的调用还会得到版本、PID、启动时间、主聊活跃状态和在途子任务数。反向代理转发请求时应带上 `Forwarded` 或 `X-Forwarded-For`，以便区分代理与本机直连。
+
+```sh
+.venv/bin/python -m backend.ops.server_ctl restart
+.venv/bin/python -m backend.ops.server_ctl status
+```
+
+- 默认最多等待 60 秒，待主聊与子任务稳定空闲后再停旧服务。超时会记录 `deferred_busy`。可用 `--wait-idle` 调整等待时间，`--delay` 延后开始等待，`--force` 跳过等待。子任务内自动异步提交，手动调用也可加 `--detach`。看到 `scheduled` 表示重启申请已受理，`verified` 表示新实例已通过探针。
+- 外部托管优先。在**服务启动环境**配置 `NEKO_RESTART_CMD`，或在数据目录的 `config.toml` 里配置 `[server]` 的 `restart_cmd`。命令按参数拆分后直接执行。直接由 runit 的 `runsv` 托管时会使用其自动拉起行为。其他托管器若已配置在进程正常退出后自动拉起，可设置 `NEKO_RESTART_MODE=supervised`。托管器替换整个进程组、控制组或容器时，应在新实例中保留同一数据目录和监听配置，以便接续探活和状态落盘。容器内的 PID 1 可以重复，接续校验会同时核对启动时间。
+- 自托管时，独立会话会按原工作目录、启动参数和环境重建进程并追加写入数据目录的 `server.log`。可设置 `NEKO_ROLLBACK_CMD`，在替换启动失败后恢复部署，再用同一启动入口验证回滚结果。`--timeout` 默认 30 秒，分别限制停止和探活阶段。`--force-kill` 需要 Linux pidfd 支持。默认的 HTTP 优雅关机等待上限为 15 秒，可用 `GRACEFUL_SHUTDOWN_TIMEOUT` 调整。
+- 环境变量按启动环境、项目 `.env`、数据目录 `server.env` 的优先级加载。请事先用 `AGENT_HOME` 或 `PERSONAL_AGENT_HOME` 选定数据目录，`server.env` 须属于当前用户且采用 `0600` 权限。每个数据目录运行一个受控后端，重启状态和控制器日志位于数据目录的 `runtime/restart_status.json` 和 `runtime/restart.log`。
+
 ### 常用环境变量（`.env`）
 
 完整说明见 [`.env.example`](.env.example)，常用项如下：

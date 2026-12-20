@@ -2,11 +2,31 @@
 
 import asyncio
 from fnmatch import fnmatchcase
-from threading import Lock
+from threading import Event, Lock
 from typing import Any
 
 _subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
 _lock = Lock()
+shutdown_event = Event()
+RESTARTING = {"type": "server_restarting"}
+
+
+def begin_shutdown():
+    with _lock:
+        if shutdown_event.is_set():
+            return
+        shutdown_event.set()
+        subscribers = tuple(_subscribers)
+    for loop, queue in subscribers:
+        try:
+            loop.call_soon_threadsafe(_deliver, queue, RESTARTING)
+        except RuntimeError:
+            unsubscribe((loop, queue))
+
+
+def is_shutting_down():
+    return shutdown_event.is_set()
+
 
 
 def subscribe():
@@ -24,7 +44,11 @@ def unsubscribe(entry):
 def _deliver(queue, event):
     if queue.qsize() >= 200 and event["type"] in ("chat_delta", "chat_status"):
         return
-    if queue.full():
+    if event is RESTARTING:
+        while not queue.empty():
+            queue.get_nowait()
+        queue.put_nowait(event)
+    elif queue.full():
         while not queue.empty():
             queue.get_nowait()
         queue.put_nowait({"type": "sync"})

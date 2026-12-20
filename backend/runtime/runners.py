@@ -28,7 +28,7 @@ from backend.runtime import (
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, TurnControl
 from backend.runtime.adapters.agy import agy_env as _cli_env
 from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
-from backend.runtime.adapters.process import wait_or_cancel
+from backend.runtime.adapters.process import subtask_env, wait_or_cancel
 from backend.runtime.local_tools import (
     ToolRegistry,
     ToolSpec,
@@ -386,6 +386,7 @@ async def run_agy(
             effort=effort,
             sandbox=sandbox,
             allow_native_tools=not task.get("main"),
+            subtask_id=None if task.get("main") else task.get("id"),
             timeout=config.SUBTASK_TIMEOUT,
             idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
             on_idle=task.get("_on_idle"),
@@ -583,6 +584,7 @@ async def run_codex(
         effort=effort,
         sandbox=sandbox,
         allow_native_tools=not task.get("main"),
+        subtask_id=None if task.get("main") else task.get("id"),
         timeout=timeout,
         idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
         on_idle=(
@@ -760,6 +762,7 @@ async def run_claude(
         effort=effort,
         sandbox=sandbox,
         allow_native_tools=not task.get("main"),
+        subtask_id=None if task.get("main") else task.get("id"),
         timeout=config.SUBTASK_TIMEOUT,
         idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
         on_idle=(
@@ -967,7 +970,9 @@ async def run_api_model(
     calls_tools = use_local_tools or use_web_tools or use_plugin_tools
     attach_mcp = use_local_tools and registry is None
     if attach_mcp:
-        registry = create_local_tool_registry(workdir, _cli_env())
+        registry = create_local_tool_registry(
+            workdir, {**_cli_env(), **subtask_env(None if task.get("main") else task.get("id"))}
+        )
     if use_plugin_tools:
         registry = registry or ToolRegistry(workdir=workdir)
     web_registry = ToolRegistry(workdir=workdir)

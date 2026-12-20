@@ -91,6 +91,7 @@ from backend.knowledge import (
 )
 from backend.knowledge.guardian import evaluate_guardian
 from backend.knowledge.router import SECRET, classify, keyword_match, record
+from backend.ops import server_runtime
 from backend.plugins import manager as plugin_manager
 from backend.plugins.manifest import NAME, PLUGIN_ID
 from backend.runtime import (
@@ -142,6 +143,8 @@ LAN = trusted_lan(os.getenv("AGENT_LAN", ""))
 
 @asynccontextmanager
 async def lifespan(app):
+    events.shutdown_event.clear()
+    app.state.started_at = server_runtime.timestamp()
     agy_catalog.warmup()
     init()
     recover_chat_state()
@@ -168,27 +171,41 @@ async def lifespan(app):
     ]
     scheduler.kick()
     continuation_task = asyncio.create_task(continuation_worker(app))
+    registered = getattr(app.state, "server_launch", None)
     try:
-        yield
+        with server_runtime.registration(config.ROOT, registered, app.state.started_at):
+            yield
     finally:
-        scheduler.stopping = True
-        continuation_task.cancel()
-        await asyncio.gather(continuation_task, return_exceptions=True)
-        execution = getattr(app.state, "chat_execution", None)
-        if execution is not None:
-            await asyncio.gather(asyncio.shield(execution.worker), return_exceptions=True)
-        if scheduler.task is not None:
-            await asyncio.gather(scheduler.task, return_exceptions=True)
-        await providers.shutdown()
-        for worker in workers:
-            worker.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
-        plugin_manager.set_host(None)
-        await plugin_host.close()
-        app.state.chat_scheduler = None
+        events.begin_shutdown()
+        try:
+            scheduler.stopping = True
+            continuation_task.cancel()
+            await asyncio.gather(continuation_task, return_exceptions=True)
+            execution = getattr(app.state, "chat_execution", None)
+            if execution is not None:
+                await asyncio.gather(asyncio.shield(execution.worker), return_exceptions=True)
+            if scheduler.task is not None:
+                await asyncio.gather(scheduler.task, return_exceptions=True)
+            await providers.shutdown()
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            plugin_manager.set_host(None)
+            await plugin_host.close()
+            app.state.chat_scheduler = None
+        finally:
+            events.shutdown_event.clear()
+
+
+def _valid_token(request: Request) -> bool:
+    return bool(TOKEN) and secrets.compare_digest(
+        request.headers.get("authorization", "").encode(), f"Bearer {TOKEN}".encode()
+    )
 
 
 def authorize(request: Request):
+    if request.method == "GET" and request.url.path == "/api/health":
+        return
     if request.url.path in {"/internal/safety/pre-tool", plugins_api.INTERNAL_PLUGIN_PATH}:
         # Loopback + process-local HMAC/secret verified inside approvals_api.
         return
@@ -200,10 +217,7 @@ def authorize(request: Request):
     ):
         return
     if TOKEN:
-        if not secrets.compare_digest(
-            request.headers.get("authorization", "").encode(),
-            f"Bearer {TOKEN}".encode(),
-        ):
+        if not _valid_token(request):
             raise HTTPException(
                 401,
                 "请输入正确的访问令牌",
@@ -256,7 +270,39 @@ def authorize(request: Request):
     raise HTTPException(403, "非受信网络访问需设置 AGENT_TOKEN")
 
 
-app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorize)])
+app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorize)], version=server_runtime.VERSION)
+app.state.started_at = server_runtime.timestamp()
+
+
+@app.get("/api/health")
+async def health(request: Request):
+    draining = events.is_shutting_down()
+    body = {"status": "draining" if draining else "ok"}
+    local = (
+        request.client
+        and request.client.host in LOCAL
+        and request.url.hostname in LOCAL
+        and not any(
+            key == "forwarded" or key == "x-real-ip" or key.startswith("x-forwarded-")
+            for key in request.headers
+        )
+    )
+    if local or _valid_token(request):
+        lock = getattr(request.app.state, "chat_lock", None)
+        scheduler = getattr(request.app.state, "chat_scheduler", None)
+        body.update(
+            pid=os.getpid(),
+            started_at=request.app.state.started_at,
+            version=server_runtime.VERSION,
+            active_chat=bool(
+                getattr(request.app.state, "chat_execution", None)
+                or (lock and lock.locked())
+                or (scheduler and scheduler.task and not scheduler.task.done())
+            ),
+            active_subtasks=subtasks.active_count(),
+        )
+    return JSONResponse(body, status_code=503 if draining else 200, headers={"Cache-Control": "no-store"})
+
 
 app.include_router(approvals_api.router)
 app.include_router(artifacts_api.router)

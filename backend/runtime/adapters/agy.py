@@ -20,6 +20,7 @@ from backend.runtime.adapters.process import (
     _stderr_suffix,
     managed_process,
     read_stdout_line,
+    subtask_env,
     wait_or_cancel,
 )
 from backend.runtime.step_summary import summarize_step
@@ -168,7 +169,7 @@ class AgyAdapter:
         async with (
             turn.timeout_context(),
             managed_process([config.AGY_BIN, "acp", "--sandbox"], turn.workdir,
-                            agy_env(), capture_stderr=True) as proc,
+                            {**agy_env(), **subtask_env(turn.subtask_id)}, capture_stderr=True) as proc,
         ):
             rpc = JsonRpcChannel(proc, version=True)
             response = await rpc.request(
@@ -312,7 +313,7 @@ class AgyAdapter:
         timeout = turn.timeout_seconds
         async with (
             asyncio.timeout(timeout + 15) if timeout is not None else nullcontext(),
-            managed_process(cmd, turn.workdir, agy_env(), capture_stderr=True) as proc,
+            managed_process(cmd, turn.workdir, {**agy_env(), **subtask_env(turn.subtask_id)}, capture_stderr=True) as proc,
         ):
             assert proc.stdout is not None
             assert proc.stdin is not None

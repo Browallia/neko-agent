@@ -24,6 +24,7 @@ from backend.runtime.adapters.process import (
     managed_process,
     read_jsonl,
     send_jsonl,
+    subtask_env,
 )
 from backend.runtime.app_mcp import APP_MCP_NAME, app_mcp_server
 from backend.runtime.step_summary import summarize_step
@@ -276,7 +277,7 @@ class ClaudeBareAdapter:
                     managed_process(
                         argv + (["--resume", session_id] if session_id else []),
                         workdir,
-                        cli_env(extra_env),
+                        cli_env({**extra_env, **subtask_env(turn.subtask_id)}),
                         capture_stderr=True,
                     ) as proc,
                 ):
