@@ -108,7 +108,9 @@ export function DecisionCard({
   const resolutionMode = decision.resolution?.mode;
   const closed = decision.status === "resolved" && (resolutionMode === "dismiss" || resolutionMode === "cancel");
   const resolved = decision.status === "resolved" && !closed;
-  const closedLabel = resolutionMode === "cancel" ? "已取消确认" : "已关闭确认";
+  const closedLabel = decision.resolution?.summary === "已由自动续跑接管处理"
+    ? decision.resolution.summary
+    : resolutionMode === "cancel" ? "已取消确认" : "已关闭确认";
   const locked = resolved || disabled || submitting || readOnly || !onSubmit;
   const dismissLocked = resolved || submitting || readOnly || (!closed && !onDismiss);
   const allowCustom = decision.allow_custom !== false;

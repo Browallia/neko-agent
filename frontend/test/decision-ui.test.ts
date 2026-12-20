@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Turn } from "../src/lib/chat-types";
-import { decisionDismissMode, dismissDecision, latestPendingDecision } from "../src/lib/decision-ui.ts";
+import { continuationTakeovers, decisionDismissMode, decisionForTurn, dismissDecision, latestPendingDecision } from "../src/lib/decision-ui.ts";
 
 test("the shortcut targets the latest pending main-chat decision and falls back on close", async () => {
   const turns = [
@@ -40,4 +40,21 @@ test("business options named 关闭 or 取消 remain selectable", () => {
   assert.equal(decisionDismissMode({ label: "关闭" }), undefined);
   assert.equal(decisionDismissMode({ label: "取消" }), undefined);
   assert.equal(decisionDismissMode({ label: "关闭", action: "cancel" }), "cancel");
+});
+
+test("running, failed and stopped continuations preserve interaction with prior callback decisions", () => {
+  const old = { id: 1, callback_subtask_id: 81, decision: { status: "pending" } } as Turn;
+  for (const [status, completed_at] of [
+    ["triggered", null],
+    ["failed", "2026-01-01"],
+    ["cancelled", "2026-01-01"],
+  ] as const) {
+    const current = {
+      id: 2, reply: "续跑状态信息",
+      continuation_meta: { status, completed_at, hop_count: 1, subtasks: [{ id: 81 }] },
+    } as Turn;
+    const turns = [old, current];
+    assert.equal(decisionForTurn(old, continuationTakeovers(turns)), old.decision);
+    assert.equal(latestPendingDecision(turns), old);
+  }
 });

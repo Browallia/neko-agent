@@ -851,8 +851,10 @@ def _redact_subtask_item(item: dict[str, Any]) -> dict[str, Any]:
         item["model_fallback"] = fallback
     if runner_meta := item.get("runner_meta"):
         public_meta = _json_object(runner_meta)
-        if public_meta.pop("callback_deliveries", None) is not None:
-            item["runner_meta"] = json.dumps(public_meta, ensure_ascii=False) if public_meta else None
+        public_meta.pop("callback_deliveries", None)
+        public_meta.pop("deferred_delivery_completed", None)
+        _clear_deferred(public_meta)
+        item["runner_meta"] = json.dumps(public_meta, ensure_ascii=False) if public_meta else None
     for key in ("title", "prompt", "result", "error", "progress", "target_model"):
         if item.get(key):
             item[key] = safe_detail(item[key], workdir)
@@ -935,6 +937,8 @@ def send_message(
         row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         if not row:
             raise HTTPException(404, "子任务不存在")
+        if emit_deferred_callback(db, tid):
+            row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         _ensure_initial_messages(db, row)
         next_seq = (
             db.execute(
@@ -1471,7 +1475,10 @@ def save_native_session(tid: int, attempt: int, session_id: str):
         )
 
 
-def notify_terminal_plugin_hooks(db, row, meta=None, summary="", *, review_callback=False):
+def notify_terminal_plugin_hooks(
+    db, row, meta=None, summary="", *, review_callback=False,
+    handled_by_continuation=False, delivery_deferred=False,
+):
     if not events.has_domain_listeners():
         return
     status = row["status"]
@@ -1481,13 +1488,16 @@ def notify_terminal_plugin_hooks(db, row, meta=None, summary="", *, review_callb
         "subtask_id": row["id"], "attempt": row["attempt"], "title": row["title"],
         "provider": row["target_provider"], "duration_sec": duration / 1000,
         "summary": summary[:500], "error": (row["error"] or "")[:500], "status": status,
+        "handled_by_continuation": handled_by_continuation,
     }
     if status == "done":
         from backend.runtime.subtask_review import callback_attention_reason
 
         closeout_data = (meta or {}).get("closeout") or {}
         closeout_status = closeout_data.get("status") or "done"
-        attention_reason = callback_attention_reason(db, row, closeout_data, review_callback=review_callback)
+        attention_reason = "" if delivery_deferred else callback_attention_reason(
+            db, row, closeout_data, review_callback=review_callback,
+        )
         attention_reason = (safe_detail(attention_reason, row["workdir"]) or "")[:180]
         payload.update(
             closeout_status=closeout_status,
@@ -1504,6 +1514,256 @@ def _json_object(raw: str | None) -> dict[str, Any]:
             if isinstance(context, dict):
                 return context
     return {}
+
+
+def _write_callback(db, row, meta, status, reply, report_path=None, report_chars=None, decision=None):
+    anchor = row["anchor_message_id"] or row["message_id"]
+    src = db.execute("SELECT domain FROM messages WHERE id=?", (anchor,)).fetchone()
+    domain = src["domain"] if src else None
+    cb_meta = callback_metadata(row, meta, status)
+    state = {
+        "done": "后台已完成",
+        "partial": "后台任务部分完成（待收尾）" if cb_meta["pending_wrapup"] else "后台任务部分完成",
+        "blocked": "后台任务受阻",
+        "failed": "后台任务未完成",
+        "waiting_auth": "等待授权",
+    }[status]
+    archived = int(row["status"] == "done" and not SECRET.search(row["result"] or reply))
+    mid = db.execute(
+        """INSERT INTO messages(
+             domain,content,reply,created_at,archived,reply_to,quoted_role,quoted_text,
+             callback_subtask_id,report_path,report_chars,decision
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (domain, "", reply, now(), archived, anchor, "user", f"{state} · {cb_meta['title']}",
+         row["id"], report_path or "", report_chars,
+         json.dumps(decision, ensure_ascii=False) if decision else None),
+    ).lastrowid
+    storage.sync_message_fts(db, mid, "", reply)
+    db.notify("message", mid)
+    meta.setdefault("callback_deliveries", {})[str(mid)] = {"status": status, "meta": cb_meta}
+    updated = db.execute(
+        "UPDATE subtasks SET result_message_id=?, runner_meta=? WHERE id=? RETURNING *",
+        (mid, json.dumps(meta, ensure_ascii=False), row["id"]),
+    ).fetchone()
+    if archived and domain:
+        propose_memory(db, domain)
+    event(db, updated)
+    return mid, cb_meta, updated
+
+
+def _active_downstream_ids(db, tid, status):
+    return tuple(row["id"] for row in db.execute(
+        """SELECT id FROM subtasks
+           WHERE status IN ('queued','running','waiting_approval')
+             AND (?='done' OR on_dep_fail='continue')
+             AND EXISTS(SELECT 1 FROM json_each(
+                 CASE WHEN json_valid(depends_on_json) THEN depends_on_json ELSE '[]' END
+             ) WHERE type IN ('integer','text') AND CAST(value AS TEXT)=CAST(? AS TEXT))
+           ORDER BY id""",
+        (status, tid),
+    ))
+
+
+def is_delivery_claimed(db, tid):
+    if continuations.active_claims_for_subtask(db, tid):
+        return True
+    row = db.execute("SELECT status FROM subtasks WHERE id=?", (tid,)).fetchone()
+    return bool(row and _active_downstream_ids(db, tid, row["status"]))
+
+
+def _deferred_row(db, tid):
+    row = db.execute(
+        """SELECT * FROM subtasks WHERE id=? AND status IN ('done','failed','cancelled')
+           AND delivery_mode='callback'""",
+        (tid,),
+    ).fetchone()
+    if row is not None:
+        meta = _json_object(row["runner_meta"])
+        if has_deferred_delivery(meta):
+            return row, meta
+    return None, {}
+
+
+def has_deferred_delivery(meta):
+    return bool(meta.get("delivery_deferred_by_plans") or meta.get("delivery_deferred_by_downstream"))
+
+
+def _clear_deferred(meta):
+    meta.pop("delivery_deferred_by_plans", None)
+    meta.pop("delivery_deferred_by_downstream", None)
+
+
+def _defer_delivery(db, row, meta, claims, downstream=()):
+    meta["delivery_deferred_by_plans"] = list(claims.triggered_plan_ids + claims.pending_plan_ids)
+    meta["delivery_deferred_by_downstream"] = list(downstream)
+    updated = db.execute(
+        "UPDATE subtasks SET runner_meta=? WHERE id=? RETURNING *",
+        (json.dumps(meta, ensure_ascii=False), row["id"]),
+    ).fetchone()
+    event(db, updated)
+    return updated
+
+
+def _failure_receipt(row, callback_state, reply):
+    if row["status"] != "failed" or callback_state == "waiting_auth":
+        return reply, None
+    tid = row["id"]
+    decision, _ = decisions.normalize_decision({
+        "title": f"任务 #{tid} 下一步",
+        "question": FAILURE_QUESTION,
+        "allow_delegate": False,
+        "options": [
+            {"label": f"用当前模型重试任务 #{tid}", "recommended": True},
+            {"label": "指定其他模型", "description": "可在执行详情选择模型，或在自定义回复中填写模型名称"},
+            {"label": "暂不处理", "action": "dismiss"},
+        ],
+    })
+    return reply + f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}", decision
+
+
+def _complete_deferred(db, row, meta):
+    _clear_deferred(meta)
+    # A later drawer-only follow-up still has its initial main-chat receipt.
+    meta["deferred_delivery_completed"] = True
+    db.execute("UPDATE subtasks SET runner_meta=? WHERE id=?",
+               (json.dumps(meta, ensure_ascii=False), row["id"]))
+
+
+def _deferred_upstream_ids(db, downstream):
+    for tid in _parse_depends_on(downstream["depends_on_json"]):
+        row, meta = _deferred_row(db, tid)
+        if row is not None and downstream["id"] in meta.get("delivery_deferred_by_downstream", []):
+            yield tid
+
+
+def _settle_upstream_delivery(db, downstream, *, delivered):
+    ids = list(_deferred_upstream_ids(db, downstream))
+    if delivered:
+        complete_continuation_delivery(db, ids)
+    else:
+        release_deferred_callbacks(db, ids)
+
+
+def _settle_without_callback(db, row, *, reply=None):
+    claims = continuations.on_terminal(db, row["id"])
+    if row["delivery_mode"] == "callback" and claims.triggered_plan_ids:
+        return _defer_delivery(db, row, _json_object(row["runner_meta"]), claims)
+    if reply is not None and row["delivery_mode"] != "callback":
+        publish(db, row, reply)
+    else:
+        event(db, row)
+    _settle_upstream_delivery(db, row, delivered=False)
+    return row
+
+
+def _has_live_delivery_owner(db, row, meta):
+    if continuations.active_claims_for_subtask(db, row["id"]):
+        return True
+    downstream_ids = meta.get("delivery_deferred_by_downstream", [])
+    if set(downstream_ids).intersection(_active_downstream_ids(db, row["id"], row["status"])):
+        return True
+    # A completed intermediate node can itself be awaiting delivery farther down the chain.
+    for tid in downstream_ids:
+        downstream, _ = _deferred_row(db, tid)
+        if downstream is not None:
+            return True
+    return False
+
+
+def _write_deferred_callback(db, row, meta):
+    _clear_deferred(meta)
+    data = meta.get("closeout") or {}
+    result = row["result"] or f"子任务未完成：{row['error'] or row['status']}"
+    reply = (
+        closeout.format_closeout_receipt(data, result, has_report=bool(row["report_path"]), task_status=row["status"])
+        if data or row["report_path"] else result
+    )
+    fallback = _json_object(row["retry_context"]).get("fallback")
+    if fallback and (row["target_provider"], row["target_model"]) == (fallback["to_provider"], fallback["to_model"]):
+        reply += "\n\n" + _fallback_label(fallback)
+    reply = safe_detail(reply, row["workdir"]) or reply
+    status = callback_status(row, data, report_path=row["report_path"])
+    reply, decision = _failure_receipt(row, status, reply)
+    mid, _, _ = _write_callback(
+        db, row, meta, status, reply, row["report_path"], row["report_chars"], decision,
+    )
+    return mid
+
+
+def emit_deferred_callback(db, tid):
+    """Flush the previous attempt before resuming or retrying the task."""
+    row, meta = _deferred_row(db, tid)
+    if row is not None:
+        mid = _write_deferred_callback(db, row, meta)
+        _settle_upstream_delivery(db, row, delivered=False)
+        return mid
+
+
+def release_deferred_callbacks(db, ids, *, inline=False):
+    if inline:
+        return _collect_deferred_delivery(db, ids, unclaimed_only=True)
+    pending = list(reversed(ids))
+    while pending:
+        row, meta = _deferred_row(db, pending.pop())
+        if row is not None and not _has_live_delivery_owner(db, row, meta):
+            _write_deferred_callback(db, row, meta)
+            pending.extend(_deferred_upstream_ids(db, row))
+
+
+def continuation_delivery_attempts(db, ids):
+    attempts = {}
+    pending = list(ids)
+    while pending:
+        tid = pending.pop()
+        if tid not in attempts and (row := _deferred_row(db, tid)[0]) is not None:
+            attempts[tid] = row["attempt"]
+            pending.extend(_deferred_upstream_ids(db, row))
+    return dict(sorted(attempts.items()))
+
+
+def complete_continuation_delivery(db, ids, attempts=None):
+    return _collect_deferred_delivery(db, ids, attempts=attempts)
+
+
+def _collect_deferred_delivery(db, ids, *, attempts=None, unclaimed_only=False):
+    rows = []
+    pending = list(ids)
+    while pending:
+        tid = pending.pop()
+        row, meta = _deferred_row(db, tid)
+        if row is None or (attempts is not None and attempts.get(tid) != row["attempt"]):
+            continue
+        if unclaimed_only and _has_live_delivery_owner(db, row, meta):
+            continue
+        # Clearing this owner lets blocked upstream tasks be considered again.
+        _complete_deferred(db, row, meta)
+        rows.append(row)
+        pending.extend(_deferred_upstream_ids(db, row))
+    return sorted(rows, key=lambda row: row["id"])
+
+
+def recover_deferred_callbacks(db):
+    rows = db.execute(
+        """SELECT id FROM subtasks
+           WHERE status IN ('done','failed','cancelled') AND delivery_mode='callback'
+             AND (
+               instr(runner_meta, '"delivery_deferred_by_plans"') > 0
+               OR instr(runner_meta, '"delivery_deferred_by_downstream"') > 0
+             ) ORDER BY id DESC"""
+    ).fetchall()
+    release_deferred_callbacks(db, [row["id"] for row in rows])
+
+
+def continuation_task_item(row):
+    meta = _json_object(row["runner_meta"])
+    data = meta.get("closeout")
+    status = callback_status(row, data if isinstance(data, dict) else {}, report_path=row["report_path"])
+    return {
+        "id": row["id"], "title": safe_detail(row["title"], row["workdir"]),
+        "status": row["status"], "report_path": row["report_path"], "report_chars": row["report_chars"],
+        "callback_status": status, "callback_meta": callback_metadata(row, meta, status),
+        "has_callback": row["result_message_id"] is not None and not has_deferred_delivery(meta),
+    }
 
 
 def _fallback_route(db, row, error, result=None) -> tuple[str, str] | None:
@@ -1798,19 +2058,6 @@ def finish(
             fallback["to_provider"], fallback["to_model"],
         ):
             delivery_reply += "\n\n" + _fallback_label(fallback)
-        failure_decision = None
-        if status == "failed" and not is_waiting_for_auth(status, result, error):
-            delivery_reply += f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}"
-            failure_decision, _ = decisions.normalize_decision({
-                "title": f"任务 #{tid} 下一步",
-                "question": FAILURE_QUESTION,
-                "allow_delegate": False,
-                "options": [
-                    {"label": f"用当前模型重试任务 #{tid}", "recommended": True},
-                    {"label": "指定其他模型", "description": "可在执行详情选择模型，或在自定义回复中填写模型名称"},
-                    {"label": "暂不处理", "action": "dismiss"},
-                ],
-            })
         # Finalize any processing user message & ensure assistant reply is recorded once in subtask_messages
         db.execute(
             """UPDATE subtask_messages SET status=?, completed_at=?, attempt=coalesce(attempt, ?)
@@ -1851,7 +2098,8 @@ def finish(
         else:
             all_drawer = bool(last_user_msg and last_user_msg["source"] == "drawer")
         needs_initial_main_delivery = (
-            (updated["delivery_mode"] == "callback" and updated["result_message_id"] is None)
+            (updated["delivery_mode"] == "callback" and updated["result_message_id"] is None
+             and not merged_meta.get("deferred_delivery_completed"))
             or (updated["delivery_mode"] != "callback" and (
                 attempt == 1 or (fallback and fallback["from_attempt"] == 1
                                  and row["target_model"] == fallback["to_model"])
@@ -1859,91 +2107,68 @@ def finish(
         )
         drawer_only = all_drawer and not needs_initial_main_delivery
 
-        cb_mid = None
-        if drawer_only:
-            event(db, updated)
-        elif updated["delivery_mode"] == "callback":
-            src = db.execute(
-                "SELECT domain FROM messages WHERE id=?",
-                (updated["anchor_message_id"] or updated["message_id"],),
-            ).fetchone()
-            domain = src["domain"] if src else None
-            cb_status = callback_status(updated, parsed_closeout or {}, report_path=new_report_path)
-            cb_meta = callback_metadata(updated, merged_meta, cb_status)
-            state = {
-                "done": "后台已完成",
-                "partial": "后台任务部分完成（待收尾）" if cb_meta["pending_wrapup"] else "后台任务部分完成",
-                "blocked": "后台任务受阻",
-                "failed": "后台任务未完成",
-                "waiting_auth": "等待授权",
-            }[cb_status]
-            header = f"{state} · {cb_meta['title']}"
-            archived = (
-                1 if status == "done" and not SECRET.search(result or delivery_reply) else 0
-            )
-            cb_report_path = new_report_path or ""
-            cb_report_chars = new_report_chars if new_report_path else None
-            cb_mid = db.execute(
-                """INSERT INTO messages(
-                     domain, content, reply, created_at, archived,
-                     reply_to, quoted_role, quoted_text, callback_subtask_id,
-                     report_path, report_chars, decision
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    domain,
-                    "",
-                    delivery_reply,
-                    finished_stamp,
-                    archived,
-                    updated["anchor_message_id"] or updated["message_id"],
-                    "user",
-                    header,
-                    tid,
-                    cb_report_path,
-                    cb_report_chars,
-                    json.dumps(failure_decision, ensure_ascii=False) if failure_decision else None,
-                ),
-            ).lastrowid
-            storage.sync_message_fts(db, cb_mid, "", delivery_reply)
-            db.notify("message", cb_mid)
-            merged_meta.setdefault("callback_deliveries", {})[str(cb_mid)] = {
-                "status": cb_status, "meta": cb_meta,
-            }
-            updated = db.execute(
-                "UPDATE subtasks SET result_message_id=?, runner_meta=? WHERE id=? RETURNING *",
-                (cb_mid, json.dumps(merged_meta, ensure_ascii=False), tid),
-            ).fetchone()
-            if archived and domain:
-                propose_memory(db, domain)
-            event(db, updated)
-        else:
-            publish(db, updated, delivery_reply)
-
-        # Race guard: if a new pending user message arrived just before finish(), re-queue immediately
+        # A successful attempt with a queued follow-up is still in progress.
         has_pending = db.execute(
             "SELECT 1 FROM subtask_messages WHERE subtask_id=? AND role='user' AND status='pending' LIMIT 1",
             (tid,),
         ).fetchone()
         should_classify = status == "done" and not drawer_only and not has_pending
-        if has_pending and status == "done":
+        cb_mid = None
+        review_callback = False
+        requeue = bool(has_pending and status == "done")
+        # Keep the legacy receipt on independent tasks that immediately requeue.
+        downstream = _active_downstream_ids(db, tid, status)
+        coordinated_requeue = requeue and (downstream or continuations.active_claims_for_subtask(db, tid))
+        claims = (
+            continuations.on_terminal(db, tid) if not requeue and status in continuations.TERMINAL
+            else continuations.TerminalClaimResult()
+        )
+        cb_status = callback_status(updated, parsed_closeout or {}, report_path=new_report_path)
+        taken_over = bool(claims.triggered_plan_ids) and cb_status != "waiting_auth"
+        waiting = bool(claims.pending_plan_ids or downstream) and cb_status != "waiting_auth"
+        deferred = taken_over or (waiting and status == "done" and cb_status in ("done", "partial"))
+        delivery_reply, failure_decision = _failure_receipt(updated, cb_status, delivery_reply)
+        delivered = False
+        if coordinated_requeue:
+            pass
+        elif drawer_only:
+            event(db, updated)
+        elif updated["delivery_mode"] == "callback":
+            if deferred:
+                updated = _defer_delivery(db, updated, merged_meta, claims, downstream)
+            else:
+                if waiting and failure_decision:
+                    delivery_reply = delivery_reply.removesuffix(f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}")
+                    failure_decision = None
+                cb_mid, cb_meta, updated = _write_callback(
+                    db, updated, merged_meta, cb_status, delivery_reply,
+                    new_report_path, new_report_chars, failure_decision,
+                )
+                review_callback = not waiting
+                delivered = cb_status in ("done", "partial")
+        else:
+            publish(db, updated, delivery_reply)
+            delivered = status == "done" and cb_status in ("done", "partial")
+        if requeue:
             requeued = db.execute(
                 """UPDATE subtasks SET status='queued', attempt=attempt+1,
                      started_at=NULL, finished_at=NULL, progress='继续处理待注入消息…', last_activity_at=?
                    WHERE id=? AND status='done' RETURNING *""",
                 (now(), tid),
             ).fetchone()
-            if requeued:
-                event(db, requeued)
+            event(db, requeued)
+        elif not drawer_only and (not deferred or updated["delivery_mode"] != "callback"):
+            _settle_upstream_delivery(db, updated, delivered=delivered)
 
-        if status in {"done", "failed"} and not (status == "done" and has_pending):
+        if status in {"done", "failed"} and not requeue:
             notify_terminal_plugin_hooks(
                 db, updated, merged_meta, delivery_reply,
-                review_callback=cb_mid is not None and cb_status != "waiting_auth",
+                review_callback=review_callback and cb_status != "waiting_auth",
+                handled_by_continuation=taken_over and not drawer_only and updated["delivery_mode"] == "callback",
+                delivery_deferred=deferred or waiting,
             )
-        if status in continuations.TERMINAL and not (has_pending and status == "done"):
-            continuations.on_terminal(db, tid)
 
-    if cb_mid is not None:
+    if review_callback:
         try:
             from backend.runtime import subtask_review
 
@@ -1983,6 +2208,7 @@ def publish(db, row, reply):
 @api.post("/{tid}/cancel")
 def cancel(tid: TaskId):
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         row = db.execute(
             """UPDATE subtasks SET status='cancelled',finished_at=?,progress=NULL WHERE id=?
           AND status IN ('queued','running','waiting_approval') RETURNING *""",
@@ -1990,11 +2216,7 @@ def cancel(tid: TaskId):
         ).fetchone()
         if not row:
             conflict(db, tid)
-        if row["delivery_mode"] == "callback":
-            event(db, row)
-        else:
-            publish(db, row, "已停止这项后台任务。")
-        continuations.on_terminal(db, tid)
+        row = _settle_without_callback(db, row, reply="已停止这项后台任务。")
         storage.friction(db, "cancel", row["target_provider"], "", row["title"])
     from backend.safety.broker import get_approval_broker
 
@@ -2076,6 +2298,8 @@ def _retry(
         ).fetchone()
         if not row:
             conflict(db, tid)
+        if emit_deferred_callback(db, tid):
+            row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         storage.friction(db, "retry", row["target_provider"], "", row["title"])
         row = _queue_retry(
             db, row, *route, fresh=fresh, anchor_message_id=anchor_message_id, trigger=trigger,
@@ -2151,16 +2375,24 @@ def next_fallback_provider(current_provider: str) -> str | None:
     return None
 
 
-def _dependency_digest(db, dep_ids: list[int]) -> str:
+def dependency_delivery_rows(db, dep_ids: list[int]):
     if not dep_ids:
-        return ""
-    placeholders = ",".join("?" for _ in dep_ids)
-    rows = db.execute(
-        f"""SELECT id, title, status, result, report_path, runner_meta
-            FROM subtasks WHERE id IN ({placeholders}) ORDER BY id ASC""",
-        tuple(dep_ids),
+        return []
+    return db.execute(
+        """WITH RECURSIVE dependencies(id) AS (
+               SELECT value FROM json_each(?)
+               UNION
+               SELECT parent.id
+               FROM subtasks AS parent
+               JOIN json_each(CASE WHEN json_valid(parent.runner_meta) THEN parent.runner_meta END,
+                              '$.delivery_deferred_by_downstream') AS owner
+               JOIN dependencies ON owner.type='integer' AND dependencies.id=owner.value
+               WHERE parent.status IN ('done','failed','cancelled') AND parent.delivery_mode='callback'
+           )
+           SELECT * FROM subtasks
+           WHERE id IN (SELECT id FROM dependencies) ORDER BY id""",
+        (json.dumps(dep_ids),),
     ).fetchall()
-    return dependency_digest(rows)
 
 
 def dependency_digest(rows, *, include_error=False):
@@ -2226,9 +2458,8 @@ def claim(exclude_ids: tuple[int, ...] = ()):
                             (err, now(), candidate["id"]),
                         ).fetchone()
                         if failed_row:
-                            event(db, failed_row)
                             notify_terminal_plugin_hooks(db, failed_row)
-                            continuations.on_terminal(db, failed_row["id"])
+                            _settle_without_callback(db, failed_row)
                         continue
                     if policy == "skip":
                         err = f"前置子任务 #{bad_deps[0]} 未成功（{status_map.get(bad_deps[0]) or 'missing'}），已跳过下游任务"
@@ -2238,8 +2469,7 @@ def claim(exclude_ids: tuple[int, ...] = ()):
                             (err, now(), candidate["id"]),
                         ).fetchone()
                         if skipped_row:
-                            event(db, skipped_row)
-                            continuations.on_terminal(db, skipped_row["id"])
+                            _settle_without_callback(db, skipped_row)
                         continue
             row = db.execute(
                 """UPDATE subtasks SET status='running', started_at=?, last_activity_at=?,
@@ -2260,6 +2490,7 @@ def recover():
         _waiting_approval_counts.clear()
         _waiting_approval_tids.clear()
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         waiting_rows = db.execute(
             """UPDATE subtasks
                SET status='failed',
@@ -2272,9 +2503,14 @@ def recover():
         for row in waiting_rows:
             notify_terminal_plugin_hooks(db, row)
             if row["delivery_mode"] == "callback":
-                event(db, row)
+                if row["result_message_id"] is None:
+                    _write_callback(db, row, _json_object(row["runner_meta"]), "failed", row["error"])
+                else:
+                    event(db, row)
             else:
                 publish(db, row, "服务重启，原待确认操作已取消，可点击重试续接。")
+            continuations.on_terminal(db, row["id"])
+            _settle_upstream_delivery(db, row, delivered=False)
         rows = db.execute("""UPDATE subtasks SET status='queued',started_at=NULL,progress=NULL,
            last_activity_at=NULL,attempt=attempt+1
            WHERE status='running' RETURNING *""").fetchall()
@@ -2318,7 +2554,7 @@ def task_messages(db, task):
             base.append({"role": row["role"], "content": row["content"]})
     dep_ids = _parse_depends_on(task["depends_on_json"] if "depends_on_json" in task.keys() else None)
     if dep_ids:
-        dep_digest = _dependency_digest(db, dep_ids)
+        dep_digest = dependency_digest(dependency_delivery_rows(db, dep_ids))
         if dep_digest:
             if base and base[0].get("role") == "system":
                 base[0] = {**base[0], "content": base[0]["content"] + "\n\n" + dep_digest}

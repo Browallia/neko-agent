@@ -1059,6 +1059,45 @@ def _hydrate_callbacks(db, turns):
         )
 
 
+def _hydrate_continuations(db, turns, placeholders, ids):
+    plans = db.execute(
+        f"""SELECT id,message_id,wait_for_subtask_ids,trigger_mode,hop_count,max_hops,status,completed_at,dependency_context
+            FROM continuation_plans WHERE message_id IN ({placeholders})""",
+        ids,
+    ).fetchall()
+    if not plans:
+        return
+
+    from backend.runtime import continuations, subtasks
+
+    dependency_ids = {plan["message_id"]: continuations.plan_task_ids(plan) for plan in plans}
+    task_ids = sorted({tid for deps in dependency_ids.values() for tid in deps})
+    items = {
+        row["id"]: subtasks.continuation_task_item(row)
+        for row in db.execute(
+            "SELECT * FROM subtasks WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(task_ids),),
+        )
+    }
+    by_message = {plan["message_id"]: plan for plan in plans}
+    for turn in turns:
+        if plan := by_message.get(turn["id"]):
+            deps = dependency_ids[turn["id"]]
+            plan_items = {tid: items[tid] for tid in deps if tid in items}
+            if plan["status"] == "triggered" and not plan["completed_at"]:
+                for row in subtasks.dependency_delivery_rows(db, deps):
+                    if row["id"] not in plan_items:
+                        plan_items[row["id"]] = subtasks.continuation_task_item(row)
+            for item in continuations.delivery_items(plan):
+                plan_items[item["id"]] = item
+            turn["continuation_meta"] = {
+                "plan_id": plan["id"], "trigger_mode": plan["trigger_mode"],
+                "hop_count": plan["hop_count"], "max_hops": plan["max_hops"],
+                "status": plan["status"], "completed_at": plan["completed_at"],
+                "subtasks": [plan_items[tid] for tid in sorted(plan_items)],
+            }
+
+
 def hydrate_turns(db, rows):
     turns = [dict(r) for r in rows]
     if not turns:
@@ -1066,6 +1105,7 @@ def hydrate_turns(db, rows):
     ids = [t["id"] for t in turns]
     _hydrate_callbacks(db, turns)
     placeholders = ",".join("?" for _ in ids)
+    _hydrate_continuations(db, turns, placeholders, ids)
     attachments_by_msg: dict[int, list[dict]] = {}
     for row in db.execute(
         f"SELECT message_id,id,name,mime FROM attachments WHERE message_id IN ({placeholders}) ORDER BY id",

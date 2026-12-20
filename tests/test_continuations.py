@@ -3,7 +3,7 @@ import json
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
 
 import httpx
 import pytest
@@ -11,9 +11,10 @@ from fastapi import HTTPException
 
 from backend import app as web
 from backend.api import events as event_api
+from backend.api import messages
 from backend.core import config, events, storage
 from backend.knowledge import organizer
-from backend.runtime import app_mcp, continuations, subtasks
+from backend.runtime import app_mcp, continuations, subtask_review, subtasks
 from backend.runtime.adapters.process import get_current_cancel_token
 
 
@@ -31,8 +32,6 @@ def source(monkeypatch, tmp_path):
     monkeypatch.setattr(
         subtasks.semantic_router, "classify_subtask_completion", lambda _: None
     )
-    from backend.runtime import subtask_review
-
     monkeypatch.setattr(subtask_review, "submit", lambda *_, **__: None)
     storage.init()
     return new_source()
@@ -75,6 +74,13 @@ def finish(tid, status="done", result="前置工作已完成。", error=None):
     subtasks.finish(tid, 1, status, result, error, auto_fallback=False)
 
 
+def callbacks(tid):
+    with storage.database() as db:
+        return [dict(row) for row in db.execute(
+            "SELECT id,reply,decision FROM messages WHERE callback_subtask_id=? ORDER BY id", (tid,),
+        )]
+
+
 async def read_event(stream, event_type):
     async with asyncio.timeout(4):
         while True:
@@ -100,6 +106,7 @@ artifacts: reports/check.md
 </closeout>""",
     )
     assert get_plan(plan["id"])["status"] == "pending"
+    assert callbacks(done) == []
 
     prompts = []
 
@@ -123,6 +130,9 @@ artifacts: reports/check.md
                 assert completed["id"] == started["id"]
                 assert completed["turn"]["reply"] == "续跑已交付。"
                 assert completed["turn"]["domain"] == "work"
+                meta = completed["turn"]["continuation_meta"]
+                assert meta["plan_id"] == plan["id"] and meta["completed_at"]
+                assert [item["id"] for item in meta["subtasks"]] == [done, failed]
                 with storage.database() as db:
                     assert storage.fetch_turn(db, completed["id"]) == completed["turn"]
             finally:
@@ -139,6 +149,7 @@ artifacts: reports/check.md
     ):
         assert evidence in prompts[0]
     stored = get_plan(plan["id"])
+    assert callbacks(done) == callbacks(failed) == []
     assert stored["status"] == "triggered"
     assert stored["hop_count"] == 1
     assert stored["completed_at"]
@@ -198,9 +209,19 @@ def test_intermediate_attempt_does_not_trigger_continuation(source, monkeypatch,
         monkeypatch.setattr(subtasks, "_fallback_route", lambda *_: ("codex", "backup"))
         subtasks.finish(tid, 1, "failed", error="首次模型超时")
     else:
+        claims = continuations.active_claims_for_subtask
+        checked = []
+
+        def active_claims(db, task_id):
+            checked.append(task_id)
+            return claims(db, task_id)
+
+        monkeypatch.setattr(continuations, "active_claims_for_subtask", active_claims)
         assert subtasks.send_message(tid, "补查附录。")["action"] == "queued_live"
         finish(tid, result="首次结果")
+        assert checked == [tid]
     assert get_plan(plan["id"])["status"] == "pending"
+    assert callbacks(tid) == []
     assert not continuations.has_ready()
     claimed = subtasks.claim()
     assert (claimed["id"], claimed["attempt"]) == (tid, 2)
@@ -342,11 +363,18 @@ def test_all_succeeded_waits_then_blocks_with_chat_notice(source, terminal):
 )
 def test_dependency_worker_terminal_wakes_plan(source, on_failure, terminal):
     first = task(source, status="failed")
-    queued = task(source, status="queued", depends_on=[first], on_failure=on_failure)
+    upstream = task(source)
+    queued = task(source, status="queued", depends_on=[first, upstream], on_failure=on_failure)
     plan = schedule(source, queued)
+    finish(upstream, result="可交付的上游结果")
     assert subtasks.claim() is None
-    assert terminal in continuations.next_turn()[1]["_continuation_context"]
+    plan_id, turn = continuations.next_turn()
+    assert terminal in turn["_continuation_context"]
     assert get_plan(plan["id"])["status"] == "triggered"
+    delivery = continuations.finish_delivery(plan_id, turn["id"], "续跑失败")
+    assert "可交付的上游结果" in delivery["reply"]
+    assert [item["id"] for item in delivery["continuation_meta"]["subtasks"]] == [upstream, queued]
+    assert not callbacks(upstream)
 
 
 def test_lifespan_recovers_pending_and_reuses_created_turn(source, monkeypatch):
@@ -465,8 +493,12 @@ def test_hop_limit_inherits_and_caps_new_chain_plans(source):
 
 
 def test_continuation_waits_for_chat_lock_and_can_be_stopped(source, monkeypatch):
-    tid = task(source, status="done")
-    plan = schedule(source, tid)
+    old = task(source)
+    finish(old, "failed", error="旧任务需要确认")
+    old_mid = callbacks(old)[0]["id"]
+    tid = task(source)
+    plan = schedule(source, old, tid)
+    finish(tid, result="停止后仍可见的交付")
     release_manual = threading.Event()
     found_ready = threading.Event()
     cancelled = threading.Event()
@@ -538,7 +570,9 @@ def test_continuation_waits_for_chat_lock_and_can_be_stopped(source, monkeypatch
                     assert response.status_code == 200, response.text
                     completed = await event()
                     assert completed["type"] == "chat_done"
-                    assert completed["turn"]["reply"] == "已停止回复。"
+                    assert completed["turn"]["reply"].startswith("已停止回复。")
+                    assert "停止后仍可见的交付" in completed["turn"]["reply"]
+                    assert [item["id"] for item in completed["turn"]["continuation_meta"]["subtasks"]] == [old, tid]
                     assert not lock.locked()
                 finally:
                     release_manual.set()
@@ -555,6 +589,9 @@ def test_continuation_waits_for_chat_lock_and_can_be_stopped(source, monkeypatch
     assert stored["completed_at"]
     assert stored["status"] == "cancelled"
     assert stored["error"] == "用户已停止当前回复。"
+    continuations.recover()
+    assert json.loads(callbacks(old)[0]["decision"])["status"] == "pending"
+    assert messages.dismiss_decision(old_mid, messages.DismissDecision())["decision"]["resolution"]["mode"] == "dismiss"
 
 
 @pytest.mark.parametrize(
@@ -575,7 +612,12 @@ def test_model_failure_is_persisted_and_visible(source, monkeypatch, failure, me
             raise RuntimeError("测试模型异常")
 
         monkeypatch.setattr(web.agent, "run_turn", run_turn)
-    plan = schedule(source, task(source, status="done"))
+    old = task(source)
+    finish(old, "failed", error="旧任务需要确认")
+    old_mid = callbacks(old)[0]["id"]
+    tid = task(source)
+    plan = schedule(source, old, tid)
+    finish(tid, result="模型故障时仍可见的前置结果")
 
     async def run():
         response = await event_api.stream_events()
@@ -584,7 +626,7 @@ def test_model_failure_is_persisted_and_visible(source, monkeypatch, failure, me
             worker = asyncio.create_task(web.continuation_worker(web.app))
             try:
                 completed = await read_event(stream, "chat_done")
-                assert completed["turn"]["reply"]
+                assert "模型故障时仍可见的前置结果" in completed["turn"]["reply"]
                 with storage.database() as db:
                     assert storage.fetch_turn(db, completed["id"]) == completed["turn"]
             finally:
@@ -597,6 +639,425 @@ def test_model_failure_is_persisted_and_visible(source, monkeypatch, failure, me
     assert stored["error"] == message
     assert stored["triggered_at"]
     assert stored["completed_at"]
+    continuations.recover()
+    assert json.loads(callbacks(old)[0]["decision"])["status"] == "pending"
+    assert messages.dismiss_decision(old_mid, messages.DismissDecision())["decision"]["resolution"]["mode"] == "dismiss"
+
+
+def test_single_dependency_has_one_owner_and_no_review(source, monkeypatch):
+    reviews = []
+    monkeypatch.setattr(subtask_review, "submit", lambda tid, *_args, **_kwargs: reviews.append(tid))
+    tid = task(source)
+    plan = schedule(source, tid)
+    monkeypatch.setattr(subtasks, "_long_report", lambda _: True)
+    monkeypatch.setattr(subtasks, "_save_report", lambda *_: "attempt-1.md")
+    finish(tid, result="唯一交付摘要")
+    assert not callbacks(tid) and not reviews
+    plan_id, turn = continuations.next_turn()
+    assert plan_id == plan["id"]
+    assert turn["content"] == f"【自动续跑 #{plan_id}】\n继续核查并汇报。"
+    assert turn["continuation_meta"]["subtasks"][0]["report_path"] == "attempt-1.md"
+    assert "唯一交付摘要" in web.model_text(turn)
+    with storage.database() as db:
+        db.execute("UPDATE messages SET reply='唯一交付摘要' WHERE id=?", (turn["id"],))
+    continuations.finish_delivery(plan_id, turn["id"])
+    continuations.recover()
+    assert not callbacks(tid)
+    standalone = task(source)
+    finish(standalone)
+    assert len(callbacks(standalone)) == 1 and reviews == [standalone]
+
+
+def test_pending_cancel_releases_only_after_last_plan(source):
+    first, second = task(source), task(source)
+    plans = [schedule(source, first, second, instruction=label) for label in ("汇报", "核查")]
+    finish(first, result="独立前置交付")
+    continuations.cancel(plans[0]["id"])
+    assert callbacks(first) == []
+    continuations.cancel(plans[1]["id"])
+    continuations.recover()
+    assert [callback["reply"] for callback in callbacks(first)] == ["独立前置交付"]
+
+
+def test_waiting_auth_is_visible_even_when_the_plan_triggers(source, monkeypatch):
+    monkeypatch.setattr(subtasks, "waiting_for_auth", lambda _: True)
+    tid = task(source)
+    plan = schedule(source, tid)
+    finish(tid, "failed", "请先登录 CLI。")
+    mid = callbacks(tid)[0]["id"]
+    with storage.database() as db:
+        assert storage.fetch_turn(db, mid)["callback_status"] == "waiting_auth"
+    assert callbacks(tid)[0]["decision"] is None
+    assert get_plan(plan["id"])["status"] == "triggered"
+
+
+@pytest.mark.parametrize("block", ["all_succeeded", "max_hops"])
+def test_failed_plan_folds_earlier_deliveries_into_notice(source, block):
+    first, second = task(source), task(source)
+    plan = schedule(source, first, second, trigger_mode="all_succeeded")
+    finish(first, result="较早完成的材料")
+    assert callbacks(first) == []
+    if block == "max_hops":
+        with storage.database() as db:
+            db.execute("UPDATE continuation_plans SET hop_count=max_hops WHERE id=?", (plan["id"],))
+        finish(second)
+    else:
+        finish(second, "failed", "校验失败")
+    plan = get_plan(plan["id"])
+    assert plan["status"] == "failed"
+    with storage.database() as db:
+        notice = storage.fetch_turn(db, plan["message_id"])
+    assert "较早完成的材料" in notice["reply"]
+    assert notice["continuation_meta"]["subtasks"][0]["id"] == first
+    continuations.recover()
+    assert not callbacks(first)
+    assert len(callbacks(second)) == 1
+
+
+@pytest.mark.parametrize("outcome", ["error", "stop", "missing"])
+def test_triggered_delivery_fallback_survives_retries(source, outcome):
+    tid = task(source)
+    plan = schedule(source, tid)
+    finish(tid, result="必须看到的子任务结果")
+    _, turn = continuations.next_turn()
+    mid = turn["id"]
+    if outcome == "missing":
+        with storage.database() as db:
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("DELETE FROM messages WHERE id=?", (mid,))
+        continuations.recover()
+        assert len(callbacks(tid)) == 1
+        assert "必须看到的子任务结果" in callbacks(tid)[0]["reply"]
+    else:
+        reply = continuations.finish_delivery(
+            plan["id"], mid, "模型断线" if outcome == "error" else None, stopped=outcome == "stop",
+        )["reply"]
+        assert "必须看到的子任务结果" in reply
+        assert ("模型断线" if outcome == "error" else "已停止回复") in reply
+        assert continuations.finish_delivery(plan["id"], mid)["reply"] == reply
+        assert not callbacks(tid)
+    continuations.recover()
+    assert not continuations.has_ready()
+
+
+def test_successful_plan_clears_deferred_debt_before_another_plan_cancels(source):
+    first, second = task(source), task(source)
+    schedule(source, first)
+    pending = schedule(source, first, second)
+    finish(first)
+    plan_id, turn = continuations.next_turn()
+    with storage.database() as db:
+        db.execute("UPDATE messages SET reply='已向用户交付' WHERE id=?", (turn["id"],))
+    continuations.finish_delivery(plan_id, turn["id"])
+    continuations.cancel(pending["id"])
+    assert not callbacks(first)
+
+
+@pytest.mark.parametrize("outcome", ["success", "cancel", "failed_dep", "skipped_dep", "restart"])
+def test_depends_on_chain_releases_or_delivers_upstream(source, outcome):
+    first = task(source)
+    middle = task(source, depends_on=[first], status="queued")
+    other_deps = []
+    if outcome in ("failed_dep", "skipped_dep"):
+        other_deps.append(task(source, status="failed"))
+    last = task(
+        source, depends_on=[middle, *other_deps], status="queued",
+        on_failure="skip" if outcome == "skipped_dep" else "fail",
+    )
+    finish(first, result="第一阶段结论")
+    assert subtasks.claim()["id"] == middle
+    finish(middle, result="第二阶段结论")
+    assert not callbacks(first) and not callbacks(middle)
+    if outcome == "success":
+        claimed = subtasks.claim()
+        assert claimed["id"] == last
+        with storage.database() as db:
+            prompt = subtasks.task_messages(db, claimed)
+        assert "第一阶段结论" in prompt[0]["content"]
+        assert "第二阶段结论" in prompt[0]["content"]
+        finish(last, result="链条统一交付")
+        assert len(callbacks(last)) == 1
+    elif outcome == "cancel":
+        subtasks.cancel(last)
+    elif outcome == "restart":
+        with storage.database() as db:
+            db.execute("UPDATE subtasks SET status='waiting_approval' WHERE id=?", (last,))
+        subtasks.recover()
+        assert "服务重启" in callbacks(last)[0]["reply"]
+    else:
+        assert subtasks.claim() is None
+    continuations.recover()
+    if outcome == "success":
+        assert not callbacks(first) and not callbacks(middle)
+    else:
+        assert [item["reply"] for item in callbacks(first)] == ["第一阶段结论"]
+        assert [item["reply"] for item in callbacks(middle)] == ["第二阶段结论"]
+
+
+def test_restart_releases_an_orphaned_persisted_claim(source):
+    first, second = task(source), task(source)
+    plan = schedule(source, first, second)
+    finish(first)
+    with storage.database() as db:
+        db.execute("UPDATE continuation_plans SET status='failed' WHERE id=?", (plan["id"],))
+    for _ in range(2):
+        continuations.recover()
+    assert len(callbacks(first)) == 1
+
+
+@pytest.mark.parametrize("outcome", ["success", "cancel", "orphan"])
+def test_followup_keeps_the_historical_callback_while_delivery_is_deferred(source, outcome):
+    tid, blocker = task(source), task(source)
+    finish(tid, result="首轮独立回执")
+    old = callbacks(tid)[0]
+    subtasks.send_message(tid, "追加核查")
+    assert subtasks.claim(exclude_ids=(blocker,))["id"] == tid
+    with storage.database() as db:
+        db.execute(
+            "UPDATE subtask_messages SET status='processing',attempt=2 WHERE subtask_id=? AND status='pending'",
+            (tid,),
+        )
+    ids = (tid, blocker) if outcome != "success" else (tid,)
+    plan = schedule(source, *ids)
+    subtasks.finish(tid, 2, "done", "第二轮结果")
+    assert subtasks.detail(tid)["result_message_id"] == old["id"]
+    assert callbacks(tid) == [old]
+    if outcome == "cancel":
+        continuations.cancel(plan["id"])
+    elif outcome == "orphan":
+        with storage.database() as db:
+            db.execute("UPDATE continuation_plans SET status='failed' WHERE id=?", (plan["id"],))
+    else:
+        plan_id, turn = continuations.next_turn()
+        assert not turn["continuation_meta"]["subtasks"][0]["has_callback"]
+        with storage.database() as db:
+            db.execute("UPDATE messages SET reply='第二轮结果已交付' WHERE id=?", (turn["id"],))
+        delivery = continuations.finish_delivery(plan_id, turn["id"])
+        assert not delivery["continuation_meta"]["subtasks"][0]["has_callback"]
+        assert subtasks.detail(tid)["result_message_id"] == old["id"]
+    for _ in range(2):
+        continuations.recover()
+    expected = [old["reply"]] if outcome == "success" else [old["reply"], "第二轮结果"]
+    assert [row["reply"] for row in callbacks(tid)] == expected
+
+
+@pytest.mark.parametrize("outcome", ["success", "error", "stop", "blocked", "cancel", "missing"])
+def test_continuation_delivers_the_entire_deferred_dependency_chain(source, outcome):
+    first = task(source)
+    second = task(source, status="queued", depends_on=[first])
+    blocker = task(source) if outcome in ("blocked", "cancel") else None
+    plan = schedule(
+        source, *([second, blocker] if blocker else [second]),
+        trigger_mode="all_succeeded" if outcome == "blocked" else "all_done",
+    )
+    finish(first, result="""第一阶段结果。
+<closeout>
+status: done
+answer: 第一阶段完成
+artifacts: reports/first.md
+verified: pytest passed
+</closeout>""")
+    with storage.database() as db:
+        db.execute(
+            "UPDATE subtasks SET report_path='first-report.md',report_chars=9456 WHERE id=?",
+            (first,),
+        )
+    assert subtasks.claim()["id"] == second
+    finish(second, result="第二阶段结果")
+    assert not callbacks(first) and not callbacks(second)
+    if outcome == "blocked":
+        finish(blocker, "failed", error="条件未满足")
+        with storage.database() as db:
+            delivery = storage.fetch_turn(db, get_plan(plan["id"])["message_id"])
+        assert len(callbacks(blocker)) == 1
+    elif outcome == "cancel":
+        continuations.cancel(plan["id"])
+    else:
+        plan_id, turn = continuations.next_turn()
+        assert turn["_continuation_delivery_attempts"] == {first: 1, second: 1}
+        assert "第一阶段完成" in turn["_continuation_context"]
+        assert "第二阶段结果" in turn["_continuation_context"]
+        with storage.database() as db:
+            if outcome == "missing":
+                db.execute("PRAGMA foreign_keys=OFF")
+                db.execute("DELETE FROM messages WHERE id=?", (turn["id"],))
+            elif outcome == "success":
+                db.execute("UPDATE messages SET reply='两阶段已交付' WHERE id=?", (turn["id"],))
+        delivery = continuations.finish_delivery(
+            plan_id, turn["id"], "生成出错" if outcome == "error" else None, stopped=outcome == "stop",
+        )
+    continuations.recover()
+    continuations.recover()
+    if outcome in ("cancel", "missing"):
+        assert len(callbacks(first)) == len(callbacks(second)) == 1
+        return
+
+    if outcome != "success":
+        assert delivery["reply"].count(f"### 子任务 #{first}「") == 1
+        assert delivery["reply"].count(f"### 子任务 #{second}「") == 1
+    assert not callbacks(first) and not callbacks(second)
+    ids = [first, second, blocker] if blocker else [first, second]
+    items = delivery["continuation_meta"]["subtasks"]
+    assert [item["id"] for item in items] == ids
+    assert all(not item["has_callback"] for item in items[:2])
+    assert items[0]["report_path"] == "first-report.md"
+    assert items[0]["report_chars"] == 9456
+    assert items[0]["callback_meta"]["artifacts"] == ["reports/first.md"]
+    assert items[0]["callback_meta"]["verified"] == ["pytest passed"]
+    subtasks.send_message(first, "继续调查", source="drawer")
+    with storage.database() as db:
+        assert storage.fetch_turn(db, delivery["id"])["continuation_meta"]["subtasks"] == items
+
+
+def test_fallback_for_failed_task_keeps_retry_decision(source):
+    tid = task(source)
+    plan = schedule(source, tid)
+    finish(tid, "failed", error="测试失败")
+    assert callbacks(tid) == []
+    _, turn = continuations.next_turn()
+    with storage.database() as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("DELETE FROM messages WHERE id=?", (turn["id"],))
+    assert continuations.finish_delivery(plan["id"], turn["id"]) is None
+    continuations.recover()
+    receipt, = callbacks(tid)
+    assert subtasks.FAILURE_QUESTION in receipt["reply"]
+    decision = json.loads(receipt["decision"])
+    assert decision["status"] == "pending"
+    assert decision["questions"][0]["options"][0]["label"] == f"用当前模型重试任务 #{tid}"
+
+
+def test_drawer_followup_does_not_settle_upstream_again(source, monkeypatch):
+    first = task(source)
+    second = task(source, status="queued", depends_on=[first])
+    finish(first)
+    assert subtasks.claim()["id"] == second
+    finish(second)
+    subtasks.send_message(second, "抽屉内追问", source="drawer")
+    assert subtasks.claim()["id"] == second
+    with storage.database() as db:
+        db.execute(
+            "UPDATE subtask_messages SET status='processing',attempt=2 WHERE subtask_id=? AND status='pending'",
+            (second,),
+        )
+    monkeypatch.setattr(
+        subtasks, "_settle_upstream_delivery", lambda *_, **__: pytest.fail("抽屉追问不应重复结算上游"),
+    )
+    subtasks.finish(second, 2, "done", "抽屉内回复")
+    assert len(callbacks(second)) == 1
+    assert not callbacks(first)
+
+
+@pytest.mark.parametrize("target", ["task", "plan"])
+def test_cancel_and_finish_serialize_terminal_delivery(source, monkeypatch, target):
+    first, second = task(source), task(source)
+    plan = schedule(source, first, second)
+    finish(first)
+    barrier = threading.Barrier(2)
+    cancel_sql = []
+    database = storage.database
+    cancel_thread = None
+
+    @contextmanager
+    def traced_database():
+        with database() as db:
+            if threading.get_ident() == cancel_thread:
+                db.set_trace_callback(cancel_sql.append)
+            yield db
+
+    monkeypatch.setattr(storage, "database", traced_database)
+    monkeypatch.setattr(subtasks, "database", traced_database)
+
+    def cancel():
+        nonlocal cancel_thread
+        cancel_thread = threading.get_ident()
+        barrier.wait(timeout=5)
+        try:
+            if target == "task":
+                subtasks.cancel(second)
+            else:
+                continuations.cancel(plan["id"])
+        except HTTPException as exc:
+            assert exc.status_code == 409
+            return False
+        return True
+
+    def complete():
+        barrier.wait(timeout=5)
+        finish(second)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        canceled = pool.submit(cancel)
+        completed = pool.submit(complete)
+        won_cancel = canceled.result(timeout=5)
+        completed.result(timeout=5)
+
+    assert cancel_sql[0] == "BEGIN IMMEDIATE"
+    if target == "plan" and won_cancel:
+        assert get_plan(plan["id"])["status"] == "cancelled"
+        assert len(callbacks(first)) == len(callbacks(second)) == 1
+    else:
+        assert get_plan(plan["id"])["status"] == "triggered"
+        assert subtasks.detail(second)["status"] == ("cancelled" if won_cancel else "done")
+        plan_id, turn = continuations.next_turn()
+        delivery = continuations.finish_delivery(plan_id, turn["id"], "测试交付失败")
+        assert all(delivery["reply"].count(f"### 子任务 #{tid}「") == 1 for tid in (first, second))
+        assert not callbacks(first) and not callbacks(second)
+
+
+@pytest.mark.parametrize("delivery", ["reply", "decision"])
+def test_late_plan_closes_an_old_callback_without_new_review(source, monkeypatch, delivery):
+    tid = task(source)
+    finish(tid)
+    mid = callbacks(tid)[0]["id"]
+    with storage.database() as db:
+        db.execute("UPDATE messages SET decision=? WHERE id=?", (json.dumps({"status": "pending"}), mid))
+    plan = schedule(source, tid)
+    assert json.loads(callbacks(tid)[0]["decision"])["status"] == "pending"
+    monkeypatch.setattr(subtask_review.aux_llm, "routes", lambda: pytest.fail("续跑接管后不应调用润色"))
+    assert subtask_review.review_subtask(tid, mid) is None
+    plan_id, turn = continuations.next_turn()
+    assert plan_id == plan["id"]
+    continuations.recover()
+    assert json.loads(callbacks(tid)[0]["decision"])["status"] == "pending"
+    with storage.database() as db:
+        reply = "已交付" if delivery == "reply" else ""
+        decision = json.dumps({"status": "pending"}) if delivery == "decision" else None
+        db.execute("UPDATE messages SET reply=?,decision=? WHERE id=?", (reply, decision, turn["id"]))
+    continuations.finish_delivery(plan_id, turn["id"])
+    resolution = json.loads(callbacks(tid)[0]["decision"])["resolution"]
+    assert resolution["reply_message_id"] == turn["id"]
+
+
+def test_recover_closes_legacy_pending_decision_for_completed_plan(source):
+    tid = task(source)
+    finish(tid)
+    mid = callbacks(tid)[0]["id"]
+    plan = schedule(source, tid)
+    _, turn = continuations.next_turn()
+    with storage.database() as db:
+        db.execute("UPDATE messages SET reply='已交付' WHERE id=?", (turn["id"],))
+    continuations.finish_delivery(plan["id"], turn["id"])
+    with storage.database() as db:
+        db.execute("UPDATE messages SET decision=? WHERE id=?", (json.dumps({"status": "pending"}), mid))
+    continuations.recover()
+    assert json.loads(callbacks(tid)[0]["decision"])["status"] == "resolved"
+
+
+def test_plan_created_during_review_blocks_the_final_write(source, monkeypatch):
+    tid = task(source)
+    finish(tid, result="保留原始结论")
+    mid = callbacks(tid)[0]["id"]
+    monkeypatch.setattr(subtask_review.aux_llm, "routes", lambda: ["test"])
+
+    def polish(*_args, **_kwargs):
+        schedule(source, tid)
+        return {"reply": "这是在接管后返回的润色内容。"}
+
+    monkeypatch.setattr(subtask_review.aux_llm, "complete", polish)
+    assert subtask_review.review_subtask(tid, mid) is None
+    assert callbacks(tid)[0]["reply"] == "保留原始结论"
+    assert callbacks(tid)[0]["decision"] is None
 
 
 def test_migration_adds_plans_to_existing_database(source):

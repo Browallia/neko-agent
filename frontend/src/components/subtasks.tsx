@@ -184,6 +184,32 @@ const callbackLabels: Record<CallbackStatus, string> = {
   waiting_auth: "等待授权",
 };
 
+const continuationPrefix = /^【自动续跑 #(\d+)】/;
+
+export function isContinuationTurn(turn: Pick<Turn, "content" | "continuation_meta">) {
+  return Boolean(turn.continuation_meta) || continuationPrefix.test(turn.content.trimStart());
+}
+
+export function ContinuationBanner({ turn }: { turn: Pick<Turn, "content" | "continuation_meta"> }) {
+  const content = turn.content.trimStart();
+  const prefix = continuationPrefix.exec(content);
+  const meta = turn.continuation_meta;
+  const instruction = content.slice(prefix?.[0].length ?? 0).trim();
+  const id = meta?.plan_id ?? prefix?.[1];
+  const tasks = meta?.subtasks ?? [];
+  const status = meta?.status === "failed" ? "未完成" : meta?.status === "cancelled" ? "已停止" : "";
+  const linked = tasks.slice(0, 2).map(task => `#${task.id}（${callbackLabels[task.callback_status]}）`).join("、");
+  const label = [
+    id === undefined ? "自动续跑" : `自动续跑 #${id}`, status,
+    linked && `${linked}${tasks.length > 2 ? ` 等 ${tasks.length} 项` : ""}`,
+  ].filter(Boolean).join(" · ");
+  const caption = <><RotateCcw aria-hidden="true" /><span>{label}</span></>;
+  return instruction ? <details className="continuation-banner">
+    <summary>{caption}<ChevronDown aria-hidden="true" /></summary>
+    <div className="continuation-instruction">{instruction}</div>
+  </details> : <div className="continuation-banner"><div>{caption}</div></div>;
+}
+
 export function CallbackBanner({ status, meta, quotedText }: {
   status?: CallbackStatus;
   meta?: CallbackMeta;
@@ -204,8 +230,8 @@ export function CallbackBanner({ status, meta, quotedText }: {
   </div>;
 }
 
-export function CallbackDelivery({ meta, reportPath, reportChars, ...drawerProps }:
-  ExecutionDrawerProps & { meta?: CallbackMeta; reportPath?: string | null; reportChars?: number | null }
+export function CallbackDelivery({ meta, reportPath, reportChars, executionLabel, ...drawerProps }:
+  ExecutionDrawerProps & { meta?: CallbackMeta; reportPath?: string | null; reportChars?: number | null; executionLabel?: string }
 ) {
   const [open, setOpen] = useState(false);
   const artifacts = meta?.artifacts ?? [];
@@ -236,7 +262,7 @@ export function CallbackDelivery({ meta, reportPath, reportChars, ...drawerProps
       </div>
     </details>}
     <button type="button" className="callback-execution" onClick={() => setOpen(true)}>
-      查看执行轨迹 <ArrowUpRight aria-hidden="true" />
+      {executionLabel ?? "查看执行轨迹"} <ArrowUpRight aria-hidden="true" />
     </button>
     <ReportChip id={drawerProps.id} filename={reportPath} chars={reportChars}
       fallbackTitle="后台任务完整报告" json={drawerProps.json} />

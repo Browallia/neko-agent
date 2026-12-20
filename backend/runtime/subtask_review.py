@@ -13,7 +13,7 @@ from backend.agent import decisions, reply_sanitizer
 from backend.core import storage
 from backend.core.storage import database, get_settings
 from backend.knowledge.router import SECRET
-from backend.runtime import aux_llm, closeout, subtasks
+from backend.runtime import aux_llm, closeout, continuations, subtasks
 
 logger = logging.getLogger(__name__)
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="subtask-review")
@@ -422,6 +422,8 @@ def review_subtask(
     if not should_review(get_settings().get("post_subtask_review", "auto")):
         return None
     with database() as db:
+        if subtasks.is_delivery_claimed(db, tid) or continuations.has_claimed_callback(db, tid, cb_message_id):
+            return None
         message = db.execute(
             """SELECT cb.reply, cb.decision, cb.callback_revision,
                       parent.content AS user_question, parent.reply AS dispatch_reply,
@@ -516,6 +518,8 @@ def review_subtask(
 
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
+        if subtasks.is_delivery_claimed(db, tid) or continuations.has_claimed_callback(db, tid, cb_message_id):
+            return None
         row = db.execute(
             "SELECT decision, callback_revision FROM messages WHERE id=? AND callback_subtask_id=?",
             (cb_message_id, tid),
