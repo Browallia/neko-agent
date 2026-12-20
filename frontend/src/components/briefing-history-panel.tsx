@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Calendar, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import type { BriefingPluginSection } from "../lib/chat-types";
 import { BriefingPluginSections } from "./briefing-plugin-sections";
@@ -86,7 +86,7 @@ export function BriefingHistoryPanel({
   onOpenDetail,
 }: {
   todayIso: string;
-  fetchJson: (path: string) => Promise<any>;
+  fetchJson: (path: string, signal?: AbortSignal) => Promise<any>;
   postJson: (path: string, body: Record<string, unknown>) => Promise<any>;
   onAskPrompt?: (prompt: string) => void;
   onOpenDetail?: (section: BriefingPluginSection) => void;
@@ -99,107 +99,101 @@ export function BriefingHistoryPanel({
   const [calendar, setCalendar] = useState<CalendarResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshVersion, setRefreshVersion] = useState(0);
   const [error, setError] = useState("");
+  const fetchJsonRef = useRef(fetchJson);
+  const periodKey = mode === "daily" ? selectedDate : selectedWeek;
+  const calendarMonth = mode === "daily" ? selectedDate.slice(0, 7) : "";
+  const viewKey = `${mode}:${periodKey}`;
+  const activeView = useRef<string | null>(null);
+
+  useLayoutEffect(() => {
+    fetchJsonRef.current = fetchJson;
+  }, [fetchJson]);
+
+  useLayoutEffect(() => {
+    activeView.current = viewKey;
+    return () => { activeView.current = null; };
+  }, [viewKey]);
 
   useEffect(() => {
     setSelectedDate((current) => current || todayIso);
   }, [todayIso]);
 
-  const loadCalendar = useCallback(
-    async (month: string) => {
-      try {
-        const res: CalendarResponse = await fetchJson(
-          `briefing/calendar?month=${encodeURIComponent(month)}`,
-        );
-        setCalendar(res);
-      } catch {
-        // Non-blocking calendar index
-      }
-    },
-    [fetchJson],
-  );
+  useEffect(() => {
+    if (mode === "daily" && !periodKey) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoading(true);
+    setError("");
+    const key = encodeURIComponent(periodKey);
 
-  const loadDaily = useCallback(
-    async (day: string) => {
-      setLoading(true);
-      setError("");
+    async function loadBriefing() {
       try {
-        const res: DailyBriefingResponse = await fetchJson(
-          `briefing?date=${encodeURIComponent(day)}`,
-        );
-        setDailyData(res);
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-      } finally {
-        setLoading(false);
-      }
-    },
-    [fetchJson],
-  );
-
-  const loadWeekly = useCallback(
-    async (week?: string) => {
-      setLoading(true);
-      setError("");
-      try {
-        const query = week ? `?week=${encodeURIComponent(week)}` : "";
-        const res: WeeklyBriefingResponse = await fetchJson(`briefing/weekly${query}`);
-        setWeeklyData(res);
-        if (!week && res.period_key) {
-          setSelectedWeek(res.period_key);
+        if (mode === "daily") {
+          const res: DailyBriefingResponse = await fetchJsonRef.current(`briefing?date=${key}`, signal);
+          if (!signal.aborted) setDailyData(res);
+        } else {
+          const query = key ? `?week=${key}` : "";
+          const res: WeeklyBriefingResponse = await fetchJsonRef.current(`briefing/weekly${query}`, signal);
+          if (!signal.aborted) setWeeklyData(res);
         }
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        if (!signal.aborted) setError(e instanceof Error ? e.message : String(e));
       } finally {
-        setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
-    },
-    [fetchJson],
-  );
+    }
+
+    void loadBriefing();
+    return () => controller.abort();
+  }, [mode, periodKey, refreshVersion]);
 
   useEffect(() => {
-    if (mode === "daily" && selectedDate) {
-      void loadDaily(selectedDate);
-      void loadCalendar(selectedDate.slice(0, 7));
-    }
-  }, [mode, selectedDate, loadDaily, loadCalendar]);
+    if (!calendarMonth) return;
+    const controller = new AbortController();
 
-  useEffect(() => {
-    if (mode === "weekly") {
-      void loadWeekly(selectedWeek || undefined);
+    async function loadCalendar() {
+      try {
+        const res: CalendarResponse = await fetchJsonRef.current(
+          `briefing/calendar?month=${encodeURIComponent(calendarMonth)}`, controller.signal,
+        );
+        if (!controller.signal.aborted) setCalendar(res);
+      } catch {
+        // The calendar index is optional.
+      }
     }
-  }, [mode, selectedWeek, loadWeekly]);
+
+    void loadCalendar();
+    return () => controller.abort();
+  }, [calendarMonth, refreshVersion]);
+
+  const currentWeekKey = selectedWeek || weeklyData?.period_key || "";
 
   async function handleRefresh() {
     if (refreshing) return;
+    const target = mode === "daily" ? selectedDate : currentWeekKey;
     setRefreshing(true);
     setError("");
     try {
-      if (mode === "daily") {
-        await postJson("briefing/refresh", {
-          period_type: "daily",
-          period_key: selectedDate,
-        });
-        await loadDaily(selectedDate);
-        await loadCalendar(selectedDate.slice(0, 7));
-      } else {
-        const target = selectedWeek || weeklyData?.period_key;
-        await postJson("briefing/refresh", {
-          period_type: "weekly",
-          period_key: target,
-        });
-        await loadWeekly(target);
+      await postJson("briefing/refresh", {
+        period_type: mode,
+        period_key: target || undefined,
+      });
+      if (activeView.current === viewKey) {
+        if (mode === "weekly" && target) setSelectedWeek(target);
+        setRefreshVersion((version) => version + 1);
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (activeView.current === viewKey) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setRefreshing(false);
+      if (activeView.current !== null) setRefreshing(false);
     }
   }
 
   const dailySections = dailyData?.plugin_sections || [];
   const weeklySections = weeklyData?.plugin_sections || [];
-  const currentWeekKey = selectedWeek || weeklyData?.period_key || "";
+  const showingRefresh = refreshing || (loading && Boolean(mode === "daily" ? dailyData : weeklyData));
 
   return (
     <section className="card briefing-history-card" aria-label="每日与每周简报回看">
@@ -232,8 +226,8 @@ export function BriefingHistoryPanel({
           onClick={() => void handleRefresh()}
           title="重新拉取该周期的插件简报数据"
         >
-          <RefreshCw className={refreshing ? "spin" : undefined} aria-hidden="true" />
-          {refreshing ? "刷新中…" : "补刷新"}
+          <RefreshCw className={showingRefresh ? "spin" : undefined} aria-hidden="true" />
+          {showingRefresh ? "刷新中…" : "补刷新"}
         </button>
       </div>
 
@@ -280,7 +274,7 @@ export function BriefingHistoryPanel({
             )}
           </div>
 
-          {!!calendar?.dates.length && (
+          {calendar?.month === calendarMonth && !!calendar.dates.length && (
             <div className="briefing-calendar-strip" aria-label="当月有记录的日期">
               {calendar.dates.slice(0, 14).map((day) => {
                 const info = calendar.days.find((item) => item.date === day);
@@ -309,12 +303,12 @@ export function BriefingHistoryPanel({
             </p>
           )}
 
-          {loading ? (
+          {loading && !dailyData ? (
             <p className="briefing-history-muted">加载 {selectedDate} 简报中…</p>
           ) : dailyData ? (
-            <div className="briefing-history-body">
+            <div className="briefing-history-body" aria-busy={loading || refreshing}>
               <div className="briefing-history-headline">
-                <strong>{dailyData.morning_briefing?.title || `${selectedDate} 简报`}</strong>
+                <strong>{dailyData.morning_briefing?.title || `${dailyData.date} 简报`}</strong>
                 <p>{dailyData.morning_briefing?.headline || "当日暂无宿主摘要"}</p>
               </div>
               {dailySections.length > 0 ? (
@@ -346,7 +340,7 @@ export function BriefingHistoryPanel({
               <ChevronLeft aria-hidden="true" />
             </button>
             <span className="briefing-week-label">
-              {weeklyData
+              {weeklyData?.period_key === currentWeekKey
                 ? `${weeklyData.period_key}（${weeklyData.start_date.slice(5)} – ${weeklyData.end_date.slice(5)}）`
                 : currentWeekKey || "最近周报"}
             </span>
@@ -386,10 +380,10 @@ export function BriefingHistoryPanel({
             </p>
           )}
 
-          {loading ? (
+          {loading && !weeklyData ? (
             <p className="briefing-history-muted">加载每周报告中…</p>
           ) : weeklyData ? (
-            <div className="briefing-history-body">
+            <div className="briefing-history-body" aria-busy={loading || refreshing}>
               <div className="briefing-history-headline">
                 <strong>{weeklyData.briefing?.title || `每周报告 · ${weeklyData.period_key}`}</strong>
                 <p>{weeklyData.briefing?.headline || "本周暂无汇总记录"}</p>

@@ -800,7 +800,19 @@ function App() {
     [t.content, t.reply, t.attachment, tag(t)].join(" ").toLowerCase().includes(search.trim().toLowerCase()),
   ).reverse();
 
-  const json = async (path: string) => (await api(path)).json();
+  const json = useCallback(
+    async (path: string, signal?: AbortSignal) => (await api(path, { signal })).json(),
+    [api],
+  );
+  const postJson = useCallback(
+    async (path: string, body: Record<string, unknown>) =>
+      (await api(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      })).json(),
+    [api],
+  );
   const ready = Boolean(stats) && !locked;
   const subscribeEvents = useEvents(ready, api);
   const pluginDirectory = usePluginCatalog(ready, api, subscribeEvents);
@@ -4069,15 +4081,7 @@ function App() {
                     <BriefingHistoryPanel
                       todayIso={briefingDate}
                       fetchJson={json}
-                      postJson={async (p, body) =>
-                        (
-                          await api(p, {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify(body),
-                          })
-                        ).json()
-                      }
+                      postJson={postJson}
                       onAskPrompt={(prompt) => {
                         dismissDialog(drawer.current);
                         setDraft(prompt);

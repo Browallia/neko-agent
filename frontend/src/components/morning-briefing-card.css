@@ -579,16 +579,19 @@
   display: flex;
   flex-direction: column;
   gap: 7px;
+  overflow-wrap: anywhere;
 }
 
 .briefing-plugin-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
 }
 
 .briefing-plugin-titles {
+  flex: 1 1 120px;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -608,11 +611,11 @@
 
 .briefing-plugin-badge {
   flex: none;
+  max-width: 100%;
   padding: 2px 8px;
   border-radius: var(--radius-pill);
   font-size: 11px;
   font-weight: 600;
-  white-space: nowrap;
   background: var(--bg-hover);
   color: var(--text-secondary);
 }
@@ -646,7 +649,7 @@
 
 .briefing-plugin-metrics {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 92px), 1fr));
   gap: 6px;
 }
 
@@ -750,6 +753,7 @@
 .briefing-plugin-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -777,20 +781,6 @@
   margin-top: 0;
 }
 
-.morning-briefing .briefing-plugin-head {
-  flex-wrap: wrap;
-  gap: 4px 8px;
-}
-
-.morning-briefing .briefing-plugin-titles {
-  flex: 1 1 120px;
-}
-
-.morning-briefing .briefing-plugin-badge {
-  max-width: 100%;
-  white-space: normal;
-}
-
 .morning-briefing .briefing-plugin-title {
   font-size: 15px;
   font-weight: 700;
@@ -812,10 +802,6 @@
   margin: 0;
   padding: 6px 0 0;
   border-top: 1px solid var(--border-subtle);
-}
-
-.morning-briefing .briefing-plugin-actions {
-  flex-wrap: wrap;
 }
 
 .morning-briefing .briefing-plugin-action {
