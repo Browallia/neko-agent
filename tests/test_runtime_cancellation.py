@@ -7,10 +7,14 @@ import pytest
 from backend.core import config
 from backend.core.web_search_config import WebSearchConfig
 from backend.runtime.adapters import RuntimeTurn
+from backend.runtime.adapters.base import (
+    RuntimeEvent,
+    RuntimeFailure,
+    RuntimeIdleTimeout,
+)
 from backend.runtime.adapters.codex import CodexAppServerAdapter
 from backend.runtime.adapters.process import read_jsonl
 from backend.runtime.web_routing import stream_with_web
-from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure, RuntimeIdleTimeout
 
 
 @pytest.mark.parametrize("cancel_by", ["task", "event", "timeout"])
@@ -167,9 +171,13 @@ def test_codex_web_search_arguments(monkeypatch, native, auxiliary, web, mode):
     (True, "400 Unsupported tool type: web_search", False),
     (False, "401 model no longer available on this endpoint", False),
 ])
-def test_codex_retries_rejected_web_search_before_output(monkeypatch, prior_output, error, retry):
+@pytest.mark.parametrize(("capability", "backend"), [("yes", "native"), ("unknown", "hybrid")])
+def test_codex_retries_rejected_web_search_before_output(
+    monkeypatch, prior_output, error, retry, capability, backend,
+):
     calls = []
     adapter = CodexAppServerAdapter()
+    monkeypatch.setattr(adapter, "native_web_capability", lambda _: capability)
 
     async def stream(turn, cancel_event):
         calls.append(turn.web_backend)
@@ -186,7 +194,9 @@ def test_codex_retries_rejected_web_search_before_output(monkeypatch, prior_outp
 
     async def collect():
         return [event.kind async for event in stream_with_web(
-            adapter, RuntimeTurn(messages=[], model=error + str(prior_output), allow_native_tools=True),
+            adapter, RuntimeTurn(
+                messages=[], model=f"{capability}:{error}:{prior_output}", allow_native_tools=True,
+            ),
             WebSearchConfig()
         )]
 
@@ -195,4 +205,4 @@ def test_codex_retries_rejected_web_search_before_output(monkeypatch, prior_outp
     else:
         with pytest.raises(RuntimeFailure, match=error):
             asyncio.run(collect())
-    assert calls == (["native", "builtin"] if retry else ["native"])
+    assert calls == ([backend, "builtin"] if retry else [backend])

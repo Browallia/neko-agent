@@ -32,4 +32,6 @@ def codex_mcp_args() -> list[str]:
         f"{prefix}.args={json.dumps(server['args'])}",
         "-c",
         f"{prefix}.env={{ {env} }}",
+        "-c",
+        f'{prefix}.default_tools_approval_mode="approve"',
     ]
