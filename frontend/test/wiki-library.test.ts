@@ -19,6 +19,16 @@ const extensions = new Map([
   ["../lib/briefing-ui", ".ts"],
   ["../lib/dream-types", ".ts"],
   ["./skills", ".tsx"],
+  ["./skill-proposal-card", ".tsx"],
+  ["./space-topics", ".tsx"],
+  ["./subtasks", ".tsx"],
+  ["./codex-effort", ".tsx"],
+  ["./approval-card", ".tsx"],
+  ["../lib/approval-types", ".ts"],
+  ["../lib/model-meta", ".ts"],
+  ["../lib/todo-display", ".ts"],
+  ["../lib/agent-token", ".ts"],
+  ["../lib/subtask-ui", ".ts"],
   ["./markdown", ".tsx"],
   ["./space-icon-picker", ".tsx"],
   ["./modal-dialog", ".tsx"],
@@ -45,6 +55,7 @@ const loader = registerHooks({
     };
   },
 });
+const { DreamReportView } = await import("../src/components/dream-report.tsx");
 const { BriefingDetails, Library } = await import("../src/components/library.tsx");
 const { OpenMarkdownArtifact } = await import("../src/components/artifact-links.tsx");
 loader.deregister();
@@ -380,4 +391,70 @@ test("Wiki reader renders structured Markdown, source actions, relations and pro
   await act(async () => root.render(render(9)));
   assert.deepEqual([...container.querySelectorAll(".evolution p")].map((p) => p.textContent),
     ["较新", "较早", "时间未知 B", "时间未知 A"]);
+});
+test("Skill proposal expands in the report and briefing and supports legacy text", async (t) => {
+  const container = window.document.createElement("div");
+  window.document.body.append(container);
+  const root = createRoot(container);
+  t.after(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+  const skill = {
+    title: "发布核对清单",
+    trigger: "发布前检查",
+    when_not_to_use: "仅改错字时跳过",
+    steps: ["核对接口", "运行迁移", "检查回滚", "记录验收结果"],
+    content_preview: "## 执行步骤\n1. 核对接口\n2. 运行迁移\n3. 检查回滚\n4. 记录验收结果",
+    evidence_summary: "两次发布均完成核对",
+    evidence_sources: [{ id: 17, day: "2026-12-19", topic_id: 1 }],
+  };
+  const resolved: string[] = [];
+  const located: number[] = [];
+  const common = {
+    resolveProposal: async (id: string, action: string) => { resolved.push(id, action); return true; },
+    resolving: null,
+  };
+  const proposal = { kind: "skill", id: "skill-1", text: "保存清单", status: "pending" as const, skill };
+  const report = {
+    version: 2 as const, day: "2026-12-22", headline: "整理完成",
+    stats: { active_topics: 0, open_todos: 0, reclassified_turns: 0, proposals: 2 },
+    topics: [], todos: [], insights: [],
+    proposals: [proposal, { id: "legacy", kind: "skill", text: "旧版提案原文", status: "accepted" as const }],
+    brief_note: "", conflicts_text: "",
+  };
+  const view = {
+    ...common, entries: [{ day: report.day, memory: "", report }],
+    select: () => {}, space: "", clearSpace: () => {}, expanded: true, toggleExpanded: () => {},
+    locate: (id: number) => located.push(id), enter: () => {}, toggle: async () => true,
+    todoStates: new Map<number, boolean>(),
+  };
+  const card = () => container.querySelector(".skill-briefing-card")!;
+  const button = (label: string) => [...card().querySelectorAll("button")].find((node) => node.textContent?.trim() === label)!;
+
+  act(() => root.render(createElement(DreamReportView, view)));
+  assert.match(container.textContent!, /旧版提案原文/);
+  assert.match(card().textContent!, /仅改错字时跳过/);
+  assert.match(card().textContent!, /两次发布均完成核对/);
+  const stepList = () => card().querySelector(".skill-briefing-steps ol")!;
+  assert.equal(stepList().children.length, 3);
+  act(() => button("展开全部 4 步").click());
+  assert.equal(stepList().children.length, 4);
+  assert.match(card().querySelector("details .md")?.textContent ?? card().querySelector("details")!.textContent!, /执行步骤/);
+  act(() => button("2026-12-19 · 对话 #17").click());
+  assert.deepEqual(located, [17]);
+  await act(async () => button("采纳").click());
+  assert.deepEqual(resolved, ["skill-1", "accept"]);
+
+  const briefing = { ...common, cards: [{ ...proposal, ...skill }], visit: () => {} };
+  act(() => root.render(createElement(BriefingDetails, {
+    ...briefing, resolving: { id: "skill-1", action: "dismiss" },
+  })));
+  assert.equal(button("处理中…").disabled, true);
+  assert.equal(button("采纳").disabled, true);
+  act(() => root.render(createElement(BriefingDetails, briefing)));
+  act(() => button("展开全部 4 步").click());
+  assert.equal(stepList().lastElementChild?.textContent, "记录验收结果");
+  await act(async () => button("先不用").click());
+  assert.deepEqual(resolved, ["skill-1", "accept", "skill-1", "dismiss"]);
 });

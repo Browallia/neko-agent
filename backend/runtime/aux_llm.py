@@ -106,6 +106,7 @@ async def _invoke(
     *,
     deadline: float,
     adapter: RuntimeAdapter | None = None,
+    effort: str | None = None,
 ) -> tuple[str, int | None, dict[str, Any]]:
     resolved = adapter or adapters.get_adapter(provider)
     if resolved is None:
@@ -116,17 +117,17 @@ async def _invoke(
         if structured:
             prefix += "仅输出一个 JSON 对象。"
         payload = prefix + "\n" + json.dumps(messages, ensure_ascii=False)
-        effort = (
-            "low"
-            if provider == "codex"
-            and codex_catalog.supports("codex", model or "default", "low")
-            else ""
-        )
+        codex_effort = ""
+        if provider == "codex":
+            for candidate in (effort, "low"):
+                if candidate and codex_catalog.supports("codex", model or "default", candidate):
+                    codex_effort = candidate
+                    break
         with tempfile.TemporaryDirectory(prefix="myagent-aux-") as cwd:
             turn = RuntimeTurn(
                 messages=[{"role": "user", "content": payload}],
                 model=model,
-                effort=effort,
+                effort=codex_effort,
                 workdir=cwd,
                 sandbox="read-only",
                 allow_native_tools=False,
@@ -158,6 +159,7 @@ def complete(
     adapter: RuntimeAdapter | None = None,
     model: str = "default",
     max_attempts: int | None = None,
+    effort: str | None = None,
 ) -> Any:
     """Try configured routes in order, optionally limiting the number of attempts."""
     candidates: list[tuple[str, str, RuntimeAdapter | None]]
@@ -176,6 +178,7 @@ def complete(
                     structured,
                     deadline=timeout,
                     adapter=injected,
+                    effort=effort,
                 )
             )
             if not text or meta.get("exit_code", 0) != 0:

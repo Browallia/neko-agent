@@ -156,132 +156,8 @@ dialog.space-management-dialog[open] {
 .glance .row {
   margin-top: 6px;
 }
-.glance .card.skill-briefing-card {
-  flex: 1.55;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  background: linear-gradient(
-    135deg,
-    var(--bg-surface) 0%,
-    color-mix(in srgb, var(--dream-accent) 8%, var(--bg-surface)) 100%
-  );
-  border: 1px solid color-mix(in srgb, var(--dream-accent) 22%, var(--border-subtle));
-  padding: 11px 13px;
-}
-.skill-briefing-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.skill-briefing-kicker {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--dream-accent);
-  letter-spacing: 0.01em;
-}
-.skill-briefing-kicker svg {
-  width: 13px;
-  height: 13px;
-}
-.skill-briefing-executor {
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.4;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  color: var(--text-secondary);
-  background: var(--bg-hover);
-  white-space: nowrap;
-}
-.skill-briefing-title {
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1.4;
-  color: var(--text-primary);
-  overflow-wrap: anywhere;
-}
-.skill-briefing-trigger {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-}
-.skill-briefing-label {
-  flex: none;
-  font-size: 11px;
-  font-weight: 500;
-  padding: 1px 6px;
-  border-radius: 6px;
-  color: var(--accent-hover);
-  background: var(--accent-soft);
-}
-.skill-briefing-steps {
-  margin-top: 1px;
-  padding: 6px 10px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--bg-canvas) 75%, transparent);
-  border: 1px solid var(--border-subtle);
-}
-.skill-briefing-steps ol {
-  margin: 0;
-  padding-left: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--text-primary);
-}
-.skill-briefing-steps li {
-  overflow-wrap: anywhere;
-}
-.skill-steps-toggle {
-  margin-top: 4px;
-  padding: 0;
-  font-size: 11.5px;
-  color: var(--accent-hover);
-  background: transparent;
-}
-.skill-steps-toggle:hover {
-  text-decoration: underline;
-}
-.skill-briefing-fallback {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: var(--text-secondary);
-  white-space: pre-line;
-}
-.glance .row.skill-briefing-actions {
-  margin-top: 2px;
-  gap: 6px;
-}
-.skill-adopt-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  background: var(--accent-primary) !important;
-  color: #fff !important;
-  border-color: transparent !important;
-  font-weight: 500;
-}
-.skill-adopt-btn:hover:not(:disabled) {
-  background: var(--accent-hover) !important;
-}
-.skill-adopt-btn svg {
-  width: 13px;
-  height: 13px;
-}
-.skill-dismiss-btn {
-  color: var(--text-secondary);
+.glance .skill-briefing-card {
+  flex: 1.55 1 240px;
 }
 .guard,
 .principle {
@@ -508,7 +384,7 @@ dialog.space-management-dialog[open] {
     max-width: 100%;
     padding: 6px 10px;
   }
-  .glance .card.skill-briefing-card {
+  .glance .skill-briefing-card {
     flex: 1 1 100%;
   }
   .turn-toolbar {

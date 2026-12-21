@@ -2,23 +2,21 @@ import { useEffect, useId, useState, type ReactNode } from "react";
 import {
   BellRing,
   BookMarked,
-  Check,
   Feather,
   List,
   ListTodo,
   MoonStar,
   Network,
   Pencil,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import {
   isCompactBriefingCard,
   type BriefingCardLike,
 } from "../lib/briefing-ui";
-import { dreamMetrics, shortDay, spaceTone, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
+import { dreamMetrics, shortDay, spaceTone, type ProposalResolution, type ResolveProposal, type SkillProposalPreview } from "../lib/dream-types";
 import type { Turn } from "../lib/chat-types";
-import { formatSkillExecutor } from "./skills";
+import { SkillProposalCard } from "./skill-proposal-card";
 import { Markdown } from "./markdown";
 import { MarkdownArtifactLink } from "./artifact-links";
 import { ModalDialog } from "./modal-dialog";
@@ -92,17 +90,12 @@ type Echo = {
   reflection: string;
   wiki_page_id?: number;
 };
-export type Card = BriefingCardLike & {
+export type Card = BriefingCardLike & SkillProposalPreview & {
   skills?: Card[];
   health_tags?: string[];
   id?: string;
   wiki_page_id?: number;
   echo_id?: number;
-  title?: string;
-  slug?: string;
-  trigger?: string;
-  steps?: string[];
-  executor?: string;
   name?: string;
 };
 export type Destination = {
@@ -130,17 +123,16 @@ export function BriefingDetails({
   visit,
   resolveProposal,
   resolving,
+  locate,
   onNotify,
 }: {
   cards: Card[];
   visit: Actions["visit"];
   resolveProposal: ResolveProposal;
   resolving: ProposalResolution | null;
+  locate?: (id: number) => void;
   onNotify?: (message: string) => void;
 }) {
-  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>(
-    {},
-  );
   if (!cards.length) return null;
 
   async function resolveCard(c: Card, action: ProposalResolution["action"]) {
@@ -164,21 +156,17 @@ export function BriefingDetails({
     <section>
       <div className="glance">
         {cards.map(function renderCard(c): ReactNode {
-          const skillCard = isSkillProposal(c);
-          const compactCard = !skillCard && isCompactBriefingCard(c);
-          const isResolving = Boolean(c.id && resolving?.id === c.id);
-          const steps = Array.isArray(c.steps)
-            ? c.steps.map((s) => s.trim()).filter(Boolean)
-            : [];
-          const showAll = Boolean(c.id && expandedSteps[c.id]);
-          const visibleSteps = showAll ? steps : steps.slice(0, 3);
+          if (isSkillProposal(c)) {
+            return <SkillProposalCard key={c.id || c.slug || c.kind}
+              skill={c} text={c.text} id={c.id} resolving={resolving} locate={locate}
+              onResolve={(action) => void resolveCard(c, action)} />;
+          }
+          const compactCard = isCompactBriefingCard(c);
           return (
             <div
               className={
                 "card" +
-                (c.kind === "dreaming" ? " dream-briefing-card" : skillCard
-                  ? " skill-briefing-card"
-                  : compactCard
+                (c.kind === "dreaming" ? " dream-briefing-card" : compactCard
                     ? " compact-briefing-card"
                     : "")
               }
@@ -198,80 +186,6 @@ export function BriefingDetails({
                     )}</span>}
                   </button>
                   {c.conflicts_text && <p className="dream-next">记忆冲突待核对 · {c.conflicts_text}</p>}
-                </>
-              ) : skillCard ? (
-                <>
-                  <div className="skill-briefing-head">
-                    <span className="skill-briefing-kicker">
-                      <Sparkles aria-hidden="true" />
-                      Skill 建议
-                    </span>
-                    <span
-                      className="skill-briefing-executor"
-                      title={`默认执行器：${c.executor || "main"}`}
-                    >
-                      执行器 · {formatSkillExecutor(c.executor)}
-                    </span>
-                  </div>
-                  <div className="skill-briefing-title">
-                    {c.title || c.slug || "可复用工作流"}
-                  </div>
-                  {c.trigger && (
-                    <div className="skill-briefing-trigger">
-                      <span className="skill-briefing-label">触发条件</span>
-                      <span>{c.trigger}</span>
-                    </div>
-                  )}
-                  {steps.length > 0 ? (
-                    <div className="skill-briefing-steps">
-                      <ol>
-                        {visibleSteps.map((step, idx) => (
-                          <li key={idx}>{step}</li>
-                        ))}
-                      </ol>
-                      {steps.length > 3 && c.id && (
-                        <button
-                          type="button"
-                          className="skill-steps-toggle"
-                          onClick={() =>
-                            setExpandedSteps((prev) => ({
-                              ...prev,
-                              [c.id!]: !prev[c.id!],
-                            }))
-                          }
-                        >
-                          {showAll
-                            ? "收起步骤"
-                            : `展开其余 ${steps.length - 3} 步`}
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    <p className="skill-briefing-fallback">{c.text}</p>
-                  )}
-                  <div className="row skill-briefing-actions">
-                    <button
-                      type="button"
-                      className="pill skill-adopt-btn"
-                      disabled={Boolean(resolving)}
-                      onClick={() => resolveCard(c, "accept")}
-                    >
-                      <Check aria-hidden="true" />
-                      {isResolving && resolving?.action === "accept"
-                        ? "采纳中…"
-                        : "采纳"}
-                    </button>
-                    <button
-                      type="button"
-                      className="pill skill-dismiss-btn"
-                      disabled={Boolean(resolving)}
-                      onClick={() => resolveCard(c, "dismiss")}
-                    >
-                      {isResolving && resolving?.action === "dismiss"
-                        ? "处理中…"
-                        : "先不用"}
-                    </button>
-                  </div>
                 </>
               ) : c.kind === "proposal" ? (
                 <>
