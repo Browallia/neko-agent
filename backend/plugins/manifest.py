@@ -905,6 +905,11 @@ def load_manifest(package: Path):
             and tool.get("exposure") == "secondary",
             "无效的二级工具声明",
         )
+        require(
+            type(tool.get("uses_network", False)) is bool
+            and tool.get("side_effect", "none") in ("none", "write", "external_write"),
+            "无效的工具副作用声明",
+        )
         validate_schema(tool.get("parameters"))
         names.add(name)
     action_ids = set()

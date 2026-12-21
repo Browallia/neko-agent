@@ -273,24 +273,24 @@
   gap: 7px;
   font-size: 12px;
   line-height: 1.35;
-  background: rgba(44, 36, 30, 0.045);
-  border: 1px solid rgba(44, 36, 30, 0.08);
-  color: var(--muted, #62564c);
+  background: var(--bg-hover);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
   max-width: 100%;
   box-sizing: border-box;
 }
 
 .ac-receipt.approved {
-  background: rgba(58, 125, 86, 0.08);
-  border-color: rgba(58, 125, 86, 0.2);
-  color: #2c6543;
+  background: color-mix(in srgb, var(--status-ok) 8%, transparent);
+  border-color: color-mix(in srgb, var(--status-ok) 20%, transparent);
+  color: color-mix(in srgb, var(--status-ok) 60%, var(--text-primary));
 }
 
 .ac-receipt.denied,
 .ac-receipt.expired {
-  background: rgba(185, 56, 44, 0.07);
-  border-color: rgba(185, 56, 44, 0.18);
-  color: #933025;
+  background: color-mix(in srgb, var(--status-danger) 7%, transparent);
+  border-color: color-mix(in srgb, var(--status-danger) 18%, transparent);
+  color: color-mix(in srgb, var(--status-danger) 60%, var(--text-primary));
 }
 
 .ac-receipt svg {

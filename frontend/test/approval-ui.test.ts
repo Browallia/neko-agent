@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { Window } from "happy-dom";
 import {
   buildResolvePayload,
   categoryLabel,
@@ -100,4 +102,35 @@ test("upsertApproval merges updates in place and buildResolvePayload trims reaso
     decision: "deny",
     reason: "先别删",
   });
+});
+
+test("only the app toast receives fixed positioning, with approval receipts in the message", async () => {
+  const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../src/styles/style.css", import.meta.url), "utf8");
+  const approvalCss = readFileSync(new URL("../src/components/approval-card.css", import.meta.url), "utf8");
+  assert.doesNotMatch(css, /\[role\s*=\s*["']?status["']?\s*\]/);
+  assert.match(source, /className="app-toast" role="status" aria-live="polite"/);
+
+  const win = new Window({ settings: { disableCSSFileLoading: true } });
+  try {
+    win.document.head.innerHTML = `<style>${css}${approvalCss}</style>`;
+    win.document.body.innerHTML = `
+      <article>
+        <div class="ac-receipt approved" role="status">已批准一次</div>
+        <div class="ac-receipt approved" role="status">本会话放行</div>
+        <div class="ac-receipt approved" role="status">已记住规则</div>
+      </article>
+      <div class="wiki-graph-empty" role="status">没有结果</div>
+      <div class="app-toast" role="status">已保存</div>
+    `;
+    const toasts = [...win.document.querySelectorAll('[role="status"]')].filter(
+      (node) => win.getComputedStyle(node).position === "fixed",
+    );
+    assert.deepEqual(toasts.map((node) => node.className), ["app-toast"]);
+    const receipts = [...win.document.querySelectorAll('article [role="status"]')];
+    assert.equal(receipts.length, 3);
+    assert.ok(receipts.every((node) => win.getComputedStyle(node).display === "flex"));
+  } finally {
+    await win.happyDOM.close();
+  }
 });

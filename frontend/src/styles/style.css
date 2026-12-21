@@ -180,6 +180,12 @@ i {
   gap: 0;
   overflow: hidden;
 }
+@media (max-width: 1023px), (pointer: coarse) {
+  .shell {
+    position: fixed;
+    inset: var(--app-offset-top, 0px) 0 auto;
+  }
+}
 .is-standalone .shell {
   padding-left: env(safe-area-inset-left);
   padding-right: env(safe-area-inset-right);
@@ -795,11 +801,14 @@ code {
 .is-standalone .workspace > footer {
   padding-bottom: max(var(--bottom), env(safe-area-inset-bottom));
 }
+html.is-keyboard-open .workspace > footer {
+  padding-bottom: 8px;
+}
 .composer,
 .card,
 .search,
 .popover,
-[role="status"] {
+.app-toast {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: 14px;
@@ -824,11 +833,22 @@ textarea {
   width: 100%;
   resize: none;
   min-height: 44px;
-  max-height: min(180px, 25dvh);
+  max-height: min(180px, calc(var(--app-height, 100dvh) * 0.25));
   padding: 6px;
   line-height: 1.6;
   outline: none !important;
   font-size: 15px;
+}
+.composer-input {
+  position: relative;
+}
+.composer-input .composer-measure {
+  position: absolute;
+  inset: 0 0 auto;
+  visibility: hidden;
+  height: 0;
+  min-height: 0;
+  overflow: hidden;
 }
 @media (pointer: coarse) {
   .composer textarea {
@@ -863,7 +883,7 @@ textarea {
 .switcher .pill svg:first-child,
 .choice > svg:first-child,
 a,
-[role="status"] button {
+.app-toast button {
   color: var(--accent-primary);
 }
 .popover {
@@ -957,7 +977,7 @@ dialog {
   max-width: 100%;
   height: var(--app-height, 100dvh);
   max-height: var(--app-height, 100dvh);
-  bottom: max(0px, calc(100% - var(--app-height, 100dvh)));
+  bottom: max(0px, calc(100% - var(--app-offset-top, 0px) - var(--app-height, 100dvh)));
   box-shadow: var(--shadow-popover);
 }
 dialog[open],
@@ -1286,7 +1306,7 @@ input {
   padding: 6px;
   overflow-wrap: anywhere;
 }
-[role="status"] {
+.app-toast {
   position: fixed;
   top: 64px;
   left: 50%;
@@ -1428,7 +1448,7 @@ input {
   aside {
     display: none;
     position: fixed;
-    inset: 0 auto auto 0;
+    inset: var(--app-offset-top, 0px) auto auto 0;
     height: var(--app-height, 100dvh);
     z-index: 5;
     width: 268px;

@@ -229,6 +229,8 @@ def execute_mcp_call(
     """Execute one MCP tool call synchronously and record telemetry/UI events."""
     from backend.agent import decisions, reply_sanitizer, tool_schemas
     from backend.agent.tools import execute_tool
+    from backend.plugins import manager as plugins
+
     args = arguments if isinstance(arguments, dict) else {}
     turn = ctx.setdefault("turn", {})
     if isinstance(turn.get("_known_tasks"), list):
@@ -315,8 +317,6 @@ def execute_mcp_call(
 
     valid_names = {s["function"]["name"] for s in tool_schemas.TOOLS}
     if name not in valid_names or plugin_only:
-        from backend.plugins import manager as plugins
-
         if plugins.host():
             return execute_tool(name, args, turn, plugin_only=True)[1]
         result = _plugin_rpc({
@@ -326,9 +326,26 @@ def execute_mcp_call(
         }, timeout=660)
         return result or {"ok": False, "error": f"插件工具不可用：{name}"}
 
-    ok, result_obj, summary, subtask_row = execute_tool(
-        name, args, turn, request_approval=_remote_safety_check
-    )
+    skill_response = {}
+    if name == "read_skill" and plugins.host() is None:
+        skill_response = _plugin_rpc(
+            {"operation": "read_skill", "slug": args.get("slug")}, timeout=5,
+        )
+
+    subtask_row = None
+    if skill_response.get("ok") is True:
+        item = skill_response["skill"]
+        ok = True
+        result_obj = {"ok": True, **item}
+        summary = f"已读取「{item['title']}」"
+    elif skill_response.get("status") in (404, 422):
+        ok = False
+        result_obj = skill_response
+        summary = f"读取 Skill 未成功：{skill_response['error']}"
+    else:
+        ok, result_obj, summary, subtask_row = execute_tool(
+            name, args, turn, request_approval=_remote_safety_check
+        )
     if name == "list_subtasks" and ok and isinstance(turn.get("_known_tasks"), set):
         turn["_known_tasks"].update(item["id"] for item in result_obj.get("subtasks", []))
     if subtask_row is not None and isinstance(turn.get("_known_tasks"), set):

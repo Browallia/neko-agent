@@ -362,6 +362,7 @@ async def webhook(plugin_id: str, endpoint: str, request: Request):
 @router.post(INTERNAL_PLUGIN_PATH)
 async def internal_mcp(request: Request):
     from backend.agent.tools import execute_tool
+    from backend.knowledge import skills
     from backend.safety.broker import get_approval_broker
     from backend.safety.policy import SafetyContext, safety_context
 
@@ -375,18 +376,26 @@ async def internal_mcp(request: Request):
     expected = get_approval_broker().hook_secret
     if not hmac.compare_digest(provided.encode(), expected.encode()):
         raise HTTPException(403, "内部秘钥校验失败")
-    service = get_host()
     try:
         body = await request.json()
     except ValueError:
         raise HTTPException(400, "无效的 MCP 请求") from None
     if not isinstance(body, dict):
         raise HTTPException(400, "无效的 MCP 请求")
-    if body.get("operation") == "discover":
+    operation = body.get("operation")
+    if operation == "read_skill":
+        try:
+            item = await asyncio.to_thread(skills.read_skill, body.get("slug"))
+        except HTTPException as exc:
+            return {"ok": False, "error": str(exc.detail), "status": exc.status_code}
+        return {"ok": True, "skill": item}
+
+    service = get_host()
+    if operation == "discover":
         return {"schemas": service.schemas()}
     name, args = body.get("name"), body.get("arguments")
     if (
-        body.get("operation") != "invoke"
+        operation != "invoke"
         or not isinstance(name, str)
         or not isinstance(args, dict)
     ):

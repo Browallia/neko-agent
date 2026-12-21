@@ -1726,12 +1726,6 @@ function App() {
     setDecisionTarget(undefined);
   }, [decisionTarget, active, limit]);
 
-  useEffect(() => {
-    if (!input.current) return;
-    input.current.style.height = "auto";
-    input.current.style.height = input.current.scrollHeight + "px";
-  }, [draft, chat]);
-
   const writePluginHistory = usePluginHistory(view, "插件", "主会话", (next, hash) => {
     if (view === "插件" && pluginNavigationGuard.current?.(hash) === false) return false;
     if (next !== view) showView(next);
@@ -3458,7 +3452,7 @@ function App() {
         </section>
       </ModalDialog>
       {toast && (
-        <div role="status">
+        <div className="app-toast" role="status" aria-live="polite">
           {toast.message}
           {toast.undo && (
             <button disabled={blocked} onClick={toast.undo}>

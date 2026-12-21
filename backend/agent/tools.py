@@ -367,10 +367,15 @@ def execute_tool(
     if binding:
         package, tool, _ = binding
         risk = tool["risk_level"]
-        if not package.official and (risk == "L2" or any(
+        if risk in ("L0", "L1") and not package.official and any(
             p.startswith("network:outbound") for p in package.manifest["permissions"]
-        )):
-            risk = "L2"
+        ):
+            # Package permissions describe what the plugin may do. Classify
+            # each tool by its own effects or fall back to MCP name semantics.
+            external_effect = tool.get("uses_network") or tool.get("side_effect") in (
+                "write", "external_write",
+            )
+            risk = "L2" if external_effect else None
         args = redact_data(args)
     tool_label = TOOL_LABELS.get(name, "执行操作")
     try:

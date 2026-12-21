@@ -1,4 +1,4 @@
-import { useRef, type ReactNode, type RefObject } from "react";
+import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
 import { ArrowUp, Paperclip, X } from "lucide-react";
 import { clipboardImages } from "../lib/chat-input";
 import { DraftAttachment } from "./chat-attachment";
@@ -20,11 +20,33 @@ type Props = {
   send: () => void;
 };
 
+function fitInput(input: HTMLTextAreaElement, measure: HTMLTextAreaElement) {
+  const height = `${Math.max(44, measure.scrollHeight + measure.offsetHeight - measure.clientHeight)}px`;
+  if (input.style.height !== height) input.style.height = height;
+}
+
 export function ChatComposer({
   quote, quotePreview, files, draft, disabled, input, failedChat,
   onQuote, onFiles, onDraft, chooseAttachments, removeFailed, send,
 }: Props) {
   const picker = useRef<HTMLInputElement>(null);
+  const measure = useRef<HTMLTextAreaElement>(null);
+
+  // Measure wrapping off-flow so typing never collapses the focused input.
+  useLayoutEffect(() => {
+    if (input.current && measure.current) fitInput(input.current, measure.current);
+  }, [draft, input]);
+
+  useLayoutEffect(() => {
+    const field = input.current;
+    const mirror = measure.current;
+    const Observer = field?.ownerDocument.defaultView?.ResizeObserver;
+    if (!field || !mirror || !Observer) return;
+    const observer = new Observer(() => fitInput(field, mirror));
+    observer.observe(mirror);
+    return () => observer.disconnect();
+  }, [input]);
+
   return (
     <div className="composer">
       {quote && (
@@ -67,31 +89,42 @@ export function ChatComposer({
           ))}
         </div>
       )}
-      <textarea
-        ref={input}
-        rows={1}
-        aria-label="消息"
-        maxLength={1800}
-        value={draft}
-        placeholder="说点什么，或随手记一笔…"
-        onChange={(e) => onDraft(e.target.value)}
-        onPaste={(e) => {
-          const images = clipboardImages(e.clipboardData);
-          if (!images.length) return;
-          if (!e.clipboardData.getData("text/plain")) e.preventDefault();
-          chooseAttachments(images);
-        }}
-        onKeyDown={(e) => {
-          if (
-            e.key === "Enter" &&
-            !e.shiftKey &&
-            !e.nativeEvent.isComposing
-          ) {
-            e.preventDefault();
-            send();
-          }
-        }}
-      />
+      <div className="composer-input">
+        <textarea
+          ref={input}
+          rows={1}
+          aria-label="消息"
+          maxLength={1800}
+          value={draft}
+          placeholder="说点什么，或随手记一笔…"
+          onChange={(e) => onDraft(e.target.value)}
+          onPaste={(e) => {
+            const images = clipboardImages(e.clipboardData);
+            if (!images.length) return;
+            if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+            chooseAttachments(images);
+          }}
+          onKeyDown={(e) => {
+            if (
+              e.key === "Enter" &&
+              !e.shiftKey &&
+              !e.nativeEvent.isComposing
+            ) {
+              e.preventDefault();
+              send();
+            }
+          }}
+        />
+        <textarea
+          ref={measure}
+          className="composer-measure"
+          aria-hidden="true"
+          tabIndex={-1}
+          rows={1}
+          readOnly
+          value={draft}
+        />
+      </div>
       <div className="tools">
         <input
           hidden

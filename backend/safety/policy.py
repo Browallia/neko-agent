@@ -1775,7 +1775,12 @@ class PolicyEngine:
         preview = redact_preview(f"{tool_name}({canonical})")
         fp = compute_fingerprint(tool_name, canonical)
         short = tool_name
-        if short.startswith("mcp_"):
+        plugin_parts = short.split("__", 2)
+        is_plugin = len(plugin_parts) == 3 and plugin_parts[0] == "plugin"
+        tool_kind = "插件工具" if is_plugin else "MCP 工具"
+        if is_plugin:
+            short = plugin_parts[2]
+        elif short.startswith("mcp_"):
             parts = short.split("_", 2)
             short = parts[2] if len(parts) == 3 else short[4:]
         words = [word.lower() for word in _MCP_WORD.findall(short)]
@@ -1784,7 +1789,7 @@ class PolicyEngine:
         if risk_hint in ("L0", "L1", "L2", "L3"):
             level = risk_hint
         elif words and any(
-            word in _MCP_WRITE_TOKENS
+            (word in _MCP_WRITE_TOKENS or (is_plugin and word == "manage"))
             and (words[0] not in _MCP_READ_ACTIONS or word not in _MCP_WRITE_OR_NOUN
                  or words[index - 1] in {"and", "or"})
             for index, word in enumerate(words)
@@ -1809,7 +1814,7 @@ class PolicyEngine:
                 level="L2",
                 category="outbound",
                 rule_id=f"l2.mcp.{tool_name}",
-                summary=f"调用带外部写副作用的 MCP 工具：{tool_name}",
+                summary=f"调用带外部写副作用的 {tool_kind}：{tool_name}",
                 preview=preview,
                 impact_scope={"paths": [], "reversible": False, "adapter": adapter},
                 fingerprint=fp,

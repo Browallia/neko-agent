@@ -2,9 +2,12 @@
 
 import asyncio
 import json
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import get_ident
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -13,6 +16,8 @@ from backend.core import config, events, storage
 from backend.knowledge import routines, skills
 from backend.plugins import manager
 from backend.plugins.manifest import HOST_VERSION, load_manifest
+from backend.runtime import app_mcp
+from backend.safety.broker import get_approval_broker
 from backend.version import VERSION
 
 HOST_TOKEN = "neko-p1-host-token-3f8c2a9b4e1d7c6a5b2e9f0d"
@@ -227,6 +232,68 @@ def test_manifest_rejects_invalid_briefing(tmp_path, briefing_decl):
 # ---------------------------------------------------------------------------
 # 2. Bundled skills lifecycle, dual format, namespace, override, toggle, budget
 # ---------------------------------------------------------------------------
+
+
+def test_app_mcp_reads_skills_over_authenticated_loopback_bridge(env_root, monkeypatch):
+    plugin_id = "neko-alpha"
+    src = make_plugin(
+        env_root / "src",
+        plugin_id,
+        manifest_overrides={"config_schema": {"type": "object", "properties": {}}},
+    )
+    bridge = app_mcp.PLUGIN_BRIDGE_PATH
+    read = {"operation": "read_skill", "slug": f"{plugin_id}:daily-review"}
+    with TestClient(
+        web.app, base_url="http://127.0.0.1", client=("127.0.0.1", 41000),
+    ) as client, closing(TestClient(web.app, client=("192.0.2.1", 41000))) as remote:
+        host = manager.host()
+        installed = client.portal.call(host.external, "local", str(src), plugin_id)
+        client.portal.call(lambda: host.enable(plugin_id, True, installed["fingerprint"], confirm=True))
+        secret = get_approval_broker().hook_secret
+        internal = {"X-PA-Safety-Secret": secret}
+        assert client.post(bridge, json=read).status_code == 403
+        assert remote.post(bridge, json=read, headers=internal).status_code == 403
+
+        caller = get_ident()
+        monkeypatch.setattr(manager, "host", lambda: None if get_ident() == caller else host)
+        monkeypatch.setenv("PA_SAFETY_HOOK_URL", "http://127.0.0.1/internal/safety/pre-tool")
+        monkeypatch.setenv("PA_SAFETY_SECRET", secret)
+        real_client = httpx.Client
+
+        def send(request):
+            assert request.url.path == bridge and request.url.host == "127.0.0.1"
+            response = client.post(bridge, content=request.content, headers=request.headers)
+            return httpx.Response(response.status_code, content=response.content)
+
+        def rpc_client(**kwargs):
+            return real_client(transport=httpx.MockTransport(send), **kwargs)
+
+        monkeypatch.setattr(httpx, "Client", rpc_client)
+        trace = env_root / "mcp-events.jsonl"
+        ctx = {"events_file": str(trace)}
+        canonical = app_mcp.execute_mcp_call("read_skill", {"slug": read["slug"]}, ctx)
+        assert canonical["ok"] and canonical["slug"] == read["slug"]
+        assert canonical["content"] == "1. 先拉取插件最新状态\n2. 结合基线给出建议\n"
+        assert app_mcp.execute_mcp_call("read_skill", {"slug": "daily-review"}, ctx) == canonical
+
+        skills.save_skill("daily-review", "自定义复盘", "用户询问复盘", "main", "用户的 Skill")
+        user = app_mcp.execute_mcp_call("read_skill", {"slug": "daily-review"}, ctx)
+        assert user["ok"] and user["content"] == "用户的 Skill"
+
+        missing = app_mcp.execute_mcp_call("read_skill", {"slug": f"{plugin_id}:missing"}, ctx)
+        assert missing == {"ok": False, "error": "Skill 不存在", "status": 404}
+        invalid = app_mcp.execute_mcp_call("read_skill", {"slug": ""}, ctx)
+        assert invalid == {"ok": False, "error": "无效的 Skill 标识", "status": 422}
+
+        monkeypatch.delenv("PA_SAFETY_HOOK_URL")
+        assert app_mcp.execute_mcp_call("read_skill", {"slug": "daily-review"}, ctx) == user
+        events = [json.loads(line) for line in trace.read_text().splitlines()]
+        assert [(event["name"], event["ok"]) for event in events] == [
+            ("read_skill", True), ("read_skill", True), ("read_skill", True),
+            ("read_skill", False), ("read_skill", False), ("read_skill", True),
+        ]
+        assert events[0]["summary"] == "已读取「每日插件复盘」"
+        assert events[3]["summary"] == "读取 Skill 未成功：Skill 不存在"
 
 
 def test_bundled_skills_lifecycle_override_toggle_and_api(env_root):

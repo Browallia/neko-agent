@@ -160,3 +160,102 @@ for (const browserType of [chromium, webkit]) {
     }
   });
 }
+
+test("WebKit keeps the composer above the keyboard and approval receipts in the chat", async () => {
+  const browser = await webkit.launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
+    page.setDefaultTimeout(5000);
+    const pageErrors = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    const state = {
+      messages: [{
+        id: 10, content: "检查审批回执", reply: "已完成",
+        created_at: "2026-01-01T00:00:00", archived: 0, filed: 0,
+      }],
+      model: "测试模型",
+      models: {},
+      usage: {},
+      remaining: null,
+    };
+    const approvalReceipts = ["once", "session", "rule"].map((scope) => ({
+      id: scope, scope_type: "main_chat", message_id: 10, risk_level: "L2",
+      category: "outbound", status: "approved", decision_scope: scope,
+      action_summary: "测试插件工具",
+    }));
+    await page.route("**/api/**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/api/messages" || path === "/api/chat/stats") return route.fulfill({ json: state });
+      if (path === "/api/approvals") return route.fulfill({ json: { items: approvalReceipts } });
+      if (path === "/api/subtasks") return route.fulfill({ json: { items: [], routes: {} } });
+      if (path === "/api/spaces" || path === "/api/tasks") return route.fulfill({ json: [] });
+      if (path === "/api/briefing") return route.fulfill({ json: { cards: [] } });
+      if (path === "/api/events") return route.fulfill({ body: "", contentType: "text/event-stream" });
+      return route.fulfill({ json: { items: [] } });
+    });
+    await page.addInitScript(() => {
+      localStorage.setItem("agentToken", "browser-test");
+      let viewportHeight = 844;
+      let viewportOffset = 0;
+      Object.defineProperties(visualViewport, {
+        height: { get: () => viewportHeight },
+        offsetTop: { get: () => viewportOffset },
+      });
+      window.resizeKeyboardViewport = (height, offset) => {
+        viewportHeight = height;
+        viewportOffset = offset;
+        visualViewport.dispatchEvent(new Event("resize"));
+        visualViewport.dispatchEvent(new Event("scroll"));
+      };
+      window.scrollResets = 0;
+      const scrollTo = window.scrollTo;
+      window.scrollTo = (...args) => {
+        window.scrollResets++;
+        return scrollTo.apply(window, args);
+      };
+    });
+    await page.goto(url);
+    const receipts = page.locator("#turn10 .ac-receipt[role='status']");
+    await receipts.last().waitFor().catch(async (error) => {
+      assert.fail(`${error.message}\n${pageErrors.join("\n")}\n${await page.locator("body").innerText()}`);
+    });
+    assert.equal(await receipts.count(), 3);
+    const receiptBoxes = await receipts.evaluateAll((nodes) => nodes.map((node) => {
+      const { top, bottom } = node.getBoundingClientRect();
+      return { top, bottom, position: getComputedStyle(node).position };
+    }));
+    assert.ok(receiptBoxes.every((box, index) =>
+      box.position === "static" && (index === 0 || box.top >= receiptBoxes[index - 1].bottom)));
+
+    const input = page.getByRole("textbox", { name: "消息", exact: true });
+    const footer = page.locator(".workspace > footer");
+    const originalHeight = (await input.boundingBox()).height;
+    await input.focus();
+    await page.evaluate(() => window.resizeKeyboardViewport(460, 120));
+    await page.waitForFunction(() => document.documentElement.classList.contains("is-keyboard-open"));
+    let box = await footer.boundingBox();
+    assert.ok(box.y >= 120 && box.y + box.height === 580, JSON.stringify(box));
+    assert.equal(await footer.evaluate((element) => getComputedStyle(element).paddingBottom), "8px");
+    await input.pressSequentially("typing without jumps");
+    assert.equal(await input.inputValue(), "typing without jumps");
+    assert.equal((await input.boundingBox()).height, originalHeight);
+
+    await input.fill("第一行\n第二行\n第三行");
+    assert.ok((await input.boundingBox()).height > originalHeight);
+    await page.evaluate(() => window.resizeKeyboardViewport(416, 124));
+    await page.waitForFunction(() => document.querySelector(".shell").getBoundingClientRect().height === 416);
+    box = await input.boundingBox();
+    assert.ok(box.y >= 124 && box.y + box.height < 540, JSON.stringify(box));
+    assert.equal(await page.evaluate(() => window.scrollResets), 0);
+    await input.fill("一行");
+    assert.equal((await input.boundingBox()).height, originalHeight);
+
+    await input.blur();
+    await page.evaluate(() => window.resizeKeyboardViewport(844, 0));
+    await page.waitForFunction(() => !document.documentElement.classList.contains("is-keyboard-open"));
+    box = await footer.boundingBox();
+    assert.equal(box.y + box.height, 844);
+  } finally {
+    await browser.close();
+  }
+});

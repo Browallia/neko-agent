@@ -792,6 +792,60 @@ def test_webhook_timeout_circuit_and_recovery(
     assert INGRESS_TOKEN not in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("name", "metadata", "approval_required"),
+    [
+        ("get_summary", {"risk_level": "L0"}, False),
+        ("recovery_analysis", {"risk_level": "L0"}, False),
+        ("list_workouts", {"risk_level": "L0"}, False),
+        ("send_ios_notification", {"risk_level": "L0", "side_effect": "none"}, True),
+        ("manage_goals", {"risk_level": "L0"}, True),
+        ("get_sensitive_summary", {"risk_level": "L2"}, True),
+        ("get_remote_summary", {"risk_level": "L0", "uses_network": True}, True),
+        ("get_and_refresh", {"risk_level": "L1", "side_effect": "external_write"}, True),
+    ],
+)
+def test_outbound_plugin_tools_request_approval_by_tool(
+    root, monkeypatch, name, metadata, approval_required,
+):
+    qualified_name = f"plugin__neko-post-reader__{name}"
+    package = SimpleNamespace(
+        official=False, manifest={"permissions": ["network:outbound:*"]},
+    )
+    binding = (package, {"name": name, **metadata}, object())
+    invocations = []
+    approvals = []
+
+    def invoke(name, args, selected):
+        assert selected == binding
+        invocations.append((name, args))
+        return {"ok": True}
+
+    def request_approval(name, decision, **kwargs):
+        approvals.append((name, decision))
+        return SimpleNamespace(approved=False, reason="测试拒绝")
+
+    host = SimpleNamespace(
+        binding=lambda candidate: binding if candidate == qualified_name else None,
+        invoke_sync=invoke,
+    )
+    monkeypatch.setattr(manager, "host", lambda: host)
+    broker = get_approval_broker()
+    monkeypatch.setattr(broker, "request_and_wait_sync", request_approval)
+
+    ok, result, _, _ = tools.execute_tool(qualified_name, {}, {}, plugin_only=True)
+    if approval_required:
+        assert not ok and result["safety_denied"]
+        [(requested, decision)] = approvals
+        assert requested == qualified_name and decision.level == "L2"
+        assert "插件工具" in decision.summary
+        assert not invocations
+    else:
+        assert ok and result["ok"]
+        assert not approvals
+        assert invocations == [(qualified_name, {})]
+
+
 def test_notifier_api_and_mcp(root, monkeypatch, caplog, bundled_notifier):
     monkeypatch.setattr(web, "TOKEN", "test-token")
 
