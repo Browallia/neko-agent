@@ -233,7 +233,7 @@ def public_topic(row):
     return data
 
 
-def reconcile_briefing_topics(db, items, *, now=None):
+def reconcile_briefing_topics(db, items, *, now=None, snapshot_at=None):
     items = [item for item in items if isinstance(item, dict) and type(item.get("topic_id")) is int]
     if not items:
         return
@@ -249,13 +249,17 @@ def reconcile_briefing_topics(db, items, *, now=None):
     from backend.knowledge import dreaming
 
     now = now or datetime.now().astimezone()
+    snapshot_at = activity_instant(snapshot_at)
     evidence = {}
     for item in items:
         row = live.get(item["topic_id"])
         if not row or row["archived"] or row["space_slug"] != item["space_slug"]:
-            item.update(status="archived", done=True, next_actions=[], next_action_items=[])
+            item.update(status="archived", done=True, wait_state="", wait_note="", next_actions=[], next_action_items=[])
             continue
-        item.update(status=row["status"], done=row["status"] != "active")
+        item.update(
+            status=row["status"], done=row["status"] != "active",
+            wait_state=row["wait_state"], wait_note=row["wait_note"],
+        )
         item["title"] = strip_markdown_plain(row["title"], 80) or item["title"]
         if item.get("next_action_items") and row["status"] == "active":
             if row["id"] not in evidence:
@@ -264,10 +268,10 @@ def reconcile_briefing_topics(db, items, *, now=None):
                 item, row, valid=lambda action, source=evidence[row["id"]]: dreaming._validated_action(action, source, now) is not None
             )
         else:
-            filter_action_snapshot(item, row)
+            filter_action_snapshot(item, row, snapshot_at=snapshot_at)
 
 
-def filter_action_snapshot(item, live, valid=None):
+def filter_action_snapshot(item, live, valid=None, *, snapshot_at=None):
     dismissed = dismissed_actions(live)
     if isinstance(item.get("next_action_items"), list):
         actions = [
@@ -279,6 +283,11 @@ def filter_action_snapshot(item, live, valid=None):
         item["next_action_items"] = actions
         item["next_actions"] = [action["text"] for action in actions]
     elif isinstance(item.get("next_actions"), list):
+        saved_at = activity_instant(item.get("last_activity_at")) or snapshot_at
+        progress_at = activity_instant(live["progress_evidence_at"])
+        if saved_at is not None and progress_at is not None and progress_at > saved_at:
+            item["next_actions"] = []
+            return
         item["next_actions"] = [
             text for text in item["next_actions"]
             if isinstance(text, str) and live["status"] == "active"
@@ -303,7 +312,7 @@ def recent_space_topics(db, space, limit=8):
     return [
         dict(r)
         for r in db.execute(
-            """SELECT id,title,summary,status,substr(progress,1,60) progress,last_activity_at
+            """SELECT id,space_slug,title,summary,status,substr(progress,1,60) progress,last_activity_at
            FROM space_topics WHERE space_slug=?
            AND status IN ('active','paused') ORDER BY last_activity_at DESC,id DESC LIMIT ?""",
             (space, limit),
@@ -849,16 +858,15 @@ def apply_turn_updates(db, mid, space, updates, candidates):
                        wait_message_id=?, wait_evidence_at=?, wait_subtask_id=NULL, closure_candidate_json=?,
                        progress_evidence_at=?,updated_at=?,
                        status=CASE WHEN ? AND status='paused' THEN 'active' ELSE status END,
-                       status_source=CASE WHEN ? THEN 'auto' ELSE status_source END,
-                       closed_at=CASE WHEN ? THEN NULL ELSE closed_at END,
-                       closed_reason=CASE WHEN ? THEN '' ELSE closed_reason END
+                       status_source=CASE WHEN ? AND status='paused' THEN 'auto' ELSE status_source END,
+                       closed_at=CASE WHEN ? AND status='paused' THEN NULL ELSE closed_at END,
+                       closed_reason=CASE WHEN ? AND status='paused' THEN '' ELSE closed_reason END
                WHERE id=? AND space_slug=? AND status IN ('active','paused') AND status_locked=0
-                 AND (status='paused' OR julianday(last_activity_at)<=julianday(?))
                  AND (closed_at IS NULL OR julianday(closed_at)<julianday(?))
                  AND (progress_evidence_at IS NULL OR julianday(progress_evidence_at)<julianday(?))""",
             (progress, conclusion, "waiting_external" if waiting else "",
              progress if waiting else "", mid if waiting else None, stamp if waiting else None,
-             candidate, stamp, datetime.now().astimezone().isoformat(), *(resume,) * 4, target, space, stamp, stamp, stamp),
+             candidate, stamp, datetime.now().astimezone().isoformat(), *(resume,) * 4, target, space, stamp, stamp),
         ).rowcount
         if changed:
             refresh_activity(db, target)
@@ -953,6 +961,14 @@ def _reconciliation_candidate(row):
     return hint if isinstance(hint, dict) else {}
 
 
+_RECONCILIATION_TOPIC_FIELDS = (
+    "space_slug", "title", "summary", "progress", "conclusion", "created_at",
+    "status", "status_source", "status_locked", "pinned", "has_open_work",
+    "progress_evidence_at", "closed_at", "closed_reason", "closure_candidate_json",
+    "wait_state", "wait_note", "wait_evidence_at", "wait_message_id", "wait_subtask_id",
+)
+
+
 def reconcile_open_topics(*, now=None, adapter=None):
     """Reconcile old goals against newer evidence without moving their source turns."""
     from backend.core import config, storage
@@ -1014,31 +1030,34 @@ def reconcile_open_topics(*, now=None, adapter=None):
                     continue
                 target = item.get("topic_id")
                 action = item.get("action")
-                if type(target) is not int or target not in allowed or current.get(target) != snapshot[target]:
+                if type(target) is not int or target not in allowed or target not in current:
+                    continue
+                row = current[target]
+                if any(row[key] != snapshot[target][key] for key in _RECONCILIATION_TOPIC_FIELDS):
                     continue
                 mid, sid = item.get("evidence_message_id"), item.get("evidence_subtask_id")
                 if type(mid) is int and sid is None:
                     evidence = turns.get(mid)
-                    if evidence != current_turns.get(mid):
-                        continue
+                    live_evidence = current_turns.get(mid)
                 elif type(sid) is int and mid is None:
                     evidence = tasks.get(sid)
-                    if evidence != current_tasks.get(sid):
-                        continue
+                    live_evidence = current_tasks.get(sid)
                 else:
                     continue
-                if not evidence or action not in ("mark_done", "refresh", "waiting_external"):
+                if not evidence or not live_evidence or any(
+                    value != live_evidence[key] for key, value in evidence.items() if key != "topic_id"
+                ):
+                    continue
+                if action not in ("mark_done", "refresh", "waiting_external"):
                     continue
                 quote = " ".join(clean_text(item.get("evidence_quote")).split())
                 reason = strip_markdown_plain(item.get("reason"), 160)
                 quote_fields = ("user", "assistant") if mid is not None else ("did", "answer", "next")
                 if not reason or len(quote) < 4 or not any(quote in evidence[key] for key in quote_fields):
                     continue
-                row = current[target]
                 at = activity_instant(evidence["at"])
                 floor = max(filter(None, (
-                    min(filter(None, (activity_instant(row["created_at"]), activity_instant(row["last_activity_at"]))),
-                        default=None),
+                    activity_instant(row["created_at"]),
                     activity_instant(row["progress_evidence_at"]),
                     activity_instant(row["closed_at"]),
                 )), default=None)
@@ -1065,7 +1084,7 @@ def reconcile_open_topics(*, now=None, adapter=None):
                              AND julianday(s.finished_at)>julianday(?)
                          ) AS has_later_completion
                        FROM messages m WHERE m.topic_id=? AND m.domain=? AND m.callback_subtask_id IS NULL
-                         AND NOT m.system_record AND NOT m.filed
+                         AND NOT m.system_record AND m.morning_briefing IS NULL
                          AND (julianday(m.created_at)>julianday(?) OR has_later_completion)""",
                     (evidence["at"], target, row["space_slug"], evidence["at"]),
                 )
@@ -1077,14 +1096,16 @@ def reconcile_open_topics(*, now=None, adapter=None):
                 db.execute(
                     """UPDATE space_topics SET summary=coalesce(nullif(?,''),summary),
                                progress=?,conclusion=coalesce(nullif(?,''),conclusion),
-                               status=?,status_source='auto',closed_at=?,closed_reason=?,
+                               status=?,status_source=?,closed_at=?,closed_reason=?,
                                closed_by_message_id=?,closed_by_subtask_id=?,
                                wait_state=?,wait_note=?,wait_message_id=?,wait_subtask_id=?,wait_evidence_at=?,
                                progress_evidence_at=?,closure_candidate_json='',updated_at=? WHERE id=?""",
                     (strip_markdown_plain(item.get("summary"), 80),
                      strip_markdown_plain(item.get("progress"), 60) or strip_markdown_plain(reason, 60),
                      strip_markdown_plain(item.get("conclusion"), 160) or (reason if closing else ""),
-                     "done" if closing else "active", stamp if closing else None,
+                     "done" if closing else "active",
+                     "auto" if closing or row["status"] == "paused" else row["status_source"],
+                     stamp if closing else None,
                      "reconciled_by_evidence" if closing else "", mid if closing else None,
                      sid if closing else None, "waiting_external" if waiting else "",
                      strip_markdown_plain(reason, 80) if waiting else "",

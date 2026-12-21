@@ -1266,6 +1266,9 @@ def hydrate_turns(db, rows):
                                        for key in ("space_slug", "space_label", "title"))
                                 and (item.get("summary") is None or isinstance(item["summary"], str))
                             ]
+                            for item in items:
+                                if item.get("next_actions") and "next_action_items" not in item:
+                                    item.setdefault("last_activity_at", turn["created_at"])
                             briefing_topics.extend(items)
                         else:
                             items = [item for item in items if type(item.get("id")) is int]

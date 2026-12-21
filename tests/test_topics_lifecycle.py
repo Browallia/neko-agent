@@ -207,6 +207,8 @@ def test_cross_topic_reconciliation_closes_design_from_later_merge_and_keeps_sou
         "invalid_quote",
         "race",
         "newer",
+        "newer_filed",
+        "edited_evidence",
     ],
 )
 def test_reconciliation_rejects_blocked_or_stale_closure(env_home, guard):
@@ -232,8 +234,8 @@ def test_reconciliation_rejects_blocked_or_stale_closure(env_home, guard):
             )
         elif guard == "pinned":
             db.execute("UPDATE space_topics SET pinned=1 WHERE id=?", (tid,))
-        elif guard == "newer":
-            add_turn(db, now, "复盘发现还需修复上线后回归", topic_id=tid)
+        elif guard in ("newer", "newer_filed"):
+            add_turn(db, now, "复盘发现还需修复上线后回归", topic_id=tid, filed=guard == "newer_filed")
 
     def respond(_):
         if guard == "race":
@@ -242,6 +244,9 @@ def test_reconciliation_rejects_blocked_or_stale_closure(env_home, guard):
                     "UPDATE space_topics SET wait_state='waiting_external' WHERE id=?",
                     (tid,),
                 )
+        elif guard == "edited_evidence":
+            with storage.database() as db:
+                db.execute("UPDATE messages SET content='部署仍待验证' WHERE id=?", (mid,))
         return reconciliation_reply(
             tid,
             mid + 500 if guard == "invalid_id" else mid,
@@ -253,6 +258,36 @@ def test_reconciliation_rejects_blocked_or_stale_closure(env_home, guard):
     )
     with storage.database() as db:
         assert current(db, tid)["status"] == "active"
+
+
+@pytest.mark.parametrize("source", ["message", "subtask"])
+def test_reconciliation_accepts_activity_refresh_and_evidence_topic_assignment(env_home, source):
+    now = datetime.now(UTC)
+    quote = "实时纠偏改动已合并并上线验证"
+    with storage.database() as db:
+        tid, _ = seed_topic(db, now - timedelta(days=2), "实时纠偏双轨方案设计")
+        related, _ = seed_topic(db, now - timedelta(days=1), "上线复盘", space="work")
+        at = now - timedelta(hours=1)
+        mid = add_turn(db, at, quote, domain="work")
+        sid = add_subtask(db, at, mid, mid, None, quote) if source == "subtask" else None
+
+    def respond(_):
+        with storage.database() as db:
+            db.execute(
+                "UPDATE space_topics SET updated_at=?,last_activity_at=? WHERE id=?",
+                (now.isoformat(), now.isoformat(), tid),
+            )
+            db.execute("UPDATE messages SET topic_id=? WHERE id=?", (related, mid))
+        return reconciliation_reply(
+            tid, mid if sid is None else None, quote=quote, evidence_subtask_id=sid,
+        )
+
+    assert topics.reconcile_open_topics(now=now, adapter=MockRuntimeAdapter(respond)) == 1
+    with storage.database() as db:
+        row = current(db, tid)
+        assert row["status"] == "done"
+        assert row["closed_by_message_id"] == (mid if sid is None else None)
+        assert row["closed_by_subtask_id"] == sid
 
 
 def test_design_closeout_updates_progress_but_only_execute_can_close(env_home):
@@ -383,6 +418,80 @@ def test_organizer_updates_other_topic_wait_state_and_queues_closure(
         assert json.loads(row["closure_candidate_json"])["message_id"] == finished
 
 
+def test_organizer_offers_first_classification_candidates_and_limits_writes(env_home, monkeypatch):
+    now = datetime.now(UTC)
+    quote = "等待供应商提交修订后再复审"
+    with storage.database() as db:
+        omitted, _ = seed_topic(db, now - timedelta(days=10), "更早的供应商接口设计", space="work")
+        for number in range(8):
+            seed_topic(db, now - timedelta(days=2), f"近期工作计划 {number}", space="work")
+        target, _ = seed_topic(db, now - timedelta(days=1), "供应商接口设计", space="work")
+        linked, _ = seed_topic(db, now - timedelta(days=1), "供应商接入评审", space="work")
+        other, _ = seed_topic(db, now - timedelta(days=1), "个人订阅更新", space="daily")
+        mid = add_turn(db, now, "同步供应商接入评审结果", domain=None, archived=0, reply=quote)
+    monkeypatch.setattr(organizer.semantic_router, "classify_and_update_turn", lambda _: (
+        organizer.semantic_router.SemanticDecision("work", "low")
+    ))
+    original_apply = topics.apply_turn_updates
+
+    def verify_candidates(db, mid, space, updates, candidates):
+        assert space == "work"
+        assert candidates == offered["work"]
+        original_apply(db, mid, space, updates, candidates)
+
+    offered = {}
+
+    def summarize(*args, space_topics, **kwargs):
+        for topic in space_topics:
+            offered.setdefault(topic["space_slug"], set()).add(topic["id"])
+        assert {target, linked} <= offered["work"]
+        assert other in offered["daily"] and omitted not in offered["work"]
+        return {
+            "domain": "work", "archived": True, "topic_id": linked,
+            "topic_updates": [
+                {"topic_id": tid, "progress": quote, "evidence": quote, "closure_signal": "waiting_external"}
+                for tid in (target, other, omitted)
+            ],
+        }
+
+    monkeypatch.setattr(topics, "apply_turn_updates", verify_candidates)
+    monkeypatch.setattr(organizer.deepseek, "summarize", summarize)
+    organizer._organize(mid)
+    with storage.database() as db:
+        assert tuple(db.execute("SELECT domain,topic_id FROM messages WHERE id=?", (mid,)).fetchone()) == ("work", linked)
+        assert current(db, target)["wait_message_id"] == mid
+        assert current(db, other)["wait_message_id"] is None
+        assert current(db, omitted)["wait_message_id"] is None
+
+
+@pytest.mark.parametrize("signal", ["waiting_external", "likely_done"])
+def test_turn_updates_use_progress_evidence_and_keep_user_status(env_home, signal):
+    now = datetime.now(UTC)
+    quote = "已提交接口复审申请"
+    with storage.database() as db:
+        tid, _ = seed_topic(
+            db, now - timedelta(days=1), "接口复审",
+            status_source="user", closed_reason="保留的历史原因",
+        )
+        mid = add_turn(db, now, quote)
+        add_subtask(db, now + timedelta(seconds=5), mid, mid, None, "")
+        topics.assign_or_create_topic(db, mid, topic_id=tid)
+        assert topics.activity_instant(current(db, tid)["last_activity_at"]) > now
+        update = {"topic_id": tid, "closure_signal": signal, "evidence": quote}
+        topics.apply_turn_updates(db, mid, "daily", [update], {tid})
+        row = current(db, tid)
+        assert row["status_source"] == "user"
+        assert row["closed_reason"] == "保留的历史原因"
+        assert topics.activity_instant(row["progress_evidence_at"]) == now
+        if signal == "waiting_external":
+            assert row["wait_message_id"] == mid
+        else:
+            assert json.loads(row["closure_candidate_json"])["message_id"] == mid
+        older = add_turn(db, now - timedelta(seconds=1), quote)
+        topics.apply_turn_updates(db, older, "daily", [{**update, "progress": "旧进展"}], {tid})
+        assert current(db, tid) == row
+
+
 def action(
     mid,
     *,
@@ -492,6 +601,7 @@ def test_wait_followup_survives_six_days_then_dismisses_everywhere(client):
         bid = add_turn(db, now, "", morning_briefing=json.dumps(briefing))
     space_path = "/api/spaces/daily/topics"
     assert client.get(space_path).json()["topics"][0]["next_actions"] == [quote]
+    assert client.get(space_path).json()["topics"][0]["wait_state"] == "waiting_external"
     assert client.get(f"/api/messages/{bid}").json()["morning_briefing"]["sections"][0][
         "items"
     ][0]["next_actions"] == [quote]
@@ -527,24 +637,91 @@ def test_wait_followup_survives_six_days_then_dismisses_everywhere(client):
 def test_legacy_report_actions_render_and_can_be_dismissed(client):
     now = datetime.now(UTC)
     text = "安排后续方案复审"
+    superseded = "联系供应商重新排期"
     with storage.database() as db:
         tid, _ = seed_topic(db, now - timedelta(minutes=5), "历史报告兼容主题")
         report = make_report(db, now)
     report["topics"][0].pop("next_action_items")
-    report["topics"][0]["next_actions"] = [text]
+    report["topics"][0]["next_actions"] = [text, superseded]
     dreaming.write_report(report, dreaming.render_dream_markdown(report))
     entry = client.get("/api/dreams").json()[0]
-    assert entry["report"]["topics"][0]["next_actions"] == [text]
+    assert entry["report"]["topics"][0]["next_actions"] == [text, superseded]
     assert text in entry["memory"]
+    space = "/api/spaces/daily/topics"
+    assert client.get(space).json()["topics"][0]["next_actions"] == [text, superseded]
+    with storage.database() as db:
+        briefing, _ = dreaming.morning_sections(db, now)
+        assert briefing["topics"][0]["next_actions"] == [text, superseded]
+        briefing["topics"][0].pop("last_activity_at")
+        snapshot = {"date": report["day"], "sections": [{"kind": "topics", "items": briefing["topics"]}]}
+        bid = add_turn(db, now, "", morning_briefing=json.dumps(snapshot))
+    briefing_path = f"/api/messages/{bid}"
+    assert client.get(briefing_path).json()["morning_briefing"]["sections"][0]["items"][0]["next_actions"] == [text, superseded]
     assert (
         client.post(
             f"/api/topics/{tid}/dismiss-action", json={"text": text}
         ).status_code
         == 200
     )
-    assert (
-        client.get("/api/dreams").json()[0]["report"]["topics"][0]["next_actions"] == []
-    )
+    assert client.get("/api/dreams").json()[0]["report"]["topics"][0]["next_actions"] == [superseded]
+    assert client.get(space).json()["topics"][0]["next_actions"] == [superseded]
+    assert client.patch(f"/api/topics/{tid}", json={"progress": "复审已完成"}).status_code == 200
+    assert client.get("/api/dreams").json()[0]["report"]["topics"][0]["next_actions"] == []
+    assert client.get(space).json()["topics"][0]["next_actions"] == []
+    assert client.get(briefing_path).json()["morning_briefing"]["sections"][0]["items"][0]["next_actions"] == []
+
+
+def test_newest_empty_structured_followups_do_not_resurface_legacy_actions(env_home):
+    now = datetime.now(UTC)
+    yesterday = now - timedelta(days=1)
+    with storage.database() as db:
+        tid, _ = seed_topic(db, yesterday, "历史报告兼容主题")
+        legacy = make_report(db, yesterday)
+        legacy["topics"][0].pop("next_action_items")
+        legacy["topics"][0]["next_actions"] = ["安排后续方案复审"]
+        newest = make_report(db, now)
+        dreaming.write_report(legacy, "")
+        dreaming.write_report(newest, "")
+        item = {"topic_id": tid, "space_slug": "daily", "status": "active"}
+        dreaming.attach_topic_followups(db, [item], now)
+        assert item["next_actions"] == item["next_action_items"] == []
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+def test_historical_report_uses_new_lifecycle_evidence_and_expires_at_cutoff(env_home, waiting):
+    now = datetime.now(UTC)
+    saved = now - timedelta(days=16)
+    window = dreaming.EXTERNAL_WAIT_WINDOW if waiting else dreaming.TOPIC_ACTIVITY_WINDOW
+    at = now - timedelta(days=6) if waiting else now - timedelta(hours=1)
+    note = "等待供应商提交修订" if waiting else "已确认修订符合接口约定"
+    with storage.database() as db:
+        tid, _ = seed_topic(db, saved, "供应商接口复审")
+        related, _ = seed_topic(db, saved, "供应商合同进展")
+        report = make_report(db, saved)
+        for item in report["topics"]:
+            item.pop("next_action_items")
+            item["next_actions"] = ["安排旧方案复审"]
+        # The progress turn belongs to a different topic. Its ordinary activity
+        # must only extend the report card that receives a lifecycle update.
+        mid = add_turn(db, at, note, topic_id=related)
+        add_turn(db, now, "重新核对供应商验收范围", topic_id=related)
+        topics.apply_turn_updates(db, mid, "daily", [{
+            "topic_id": tid, "closure_signal": "waiting_external" if waiting else "none",
+            "evidence": note, "progress": note,
+        }], {tid})
+        live = {(tid, "daily"): current(db, tid)}
+        dreaming.write_report(report, dreaming.render_dream_markdown(report))
+    folder = storage.MEM / "dreams"
+    items = dreaming.recent_reports(folder, now)[0]["report"]["topics"]
+    assert [item["topic_id"] for item in items] == [tid]
+    assert items[0]["summary"] == note
+    assert items[0]["wait_note"] == (note if waiting else "")
+    assert topics.activity_instant(items[0]["last_activity_at"]) == at
+    assert items[0]["next_actions"] == []
+    boundary = dreaming.filter_report_topics(report, {(tid, "daily"): at}, at + window, live=live)
+    assert [item["topic_id"] for item in boundary["topics"]] == [tid]
+    expired = dreaming.recent_reports(folder, at + window + timedelta(seconds=1))
+    assert expired[0]["report"]["topics"] == []
 
 
 def test_pointers_and_wiki_expansion_use_different_activity_windows(

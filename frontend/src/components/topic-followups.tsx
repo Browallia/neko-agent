@@ -1,6 +1,12 @@
 import { CheckCircle2, Pause, X } from "lucide-react";
 import { useRef, useState } from "react";
-import { topicStatusLabels, type TopicStatus, type UpdateTopic, type DismissTopicAction } from "../lib/dream-types";
+import { topicStatusLabels, type TopicFollowupFields, type TopicStatus, type UpdateTopic, type DismissTopicAction } from "../lib/dream-types";
+
+export function TopicWait({ wait_state, wait_note }: TopicFollowupFields) {
+  return wait_state === "waiting_external" && (
+    <span className="topic-status">等待外部{wait_note && ` · ${wait_note}`}</span>
+  );
+}
 
 type Props = {
   id: number;

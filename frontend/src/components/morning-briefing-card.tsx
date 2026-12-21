@@ -3,7 +3,7 @@ import { CalendarRange, ChevronDown, ChevronRight, RotateCcw, Sunrise, Trash2 } 
 import type { BriefingPluginSection, MorningBriefing } from "../lib/chat-types";
 import { todoDisplayDetail, todoDisplaySummary } from "../lib/todo-display";
 import { topicFollowupTexts, type UpdateTopic, type DismissTopicAction } from "../lib/dream-types";
-import { TopicFollowups } from "./topic-followups";
+import { TopicFollowups, TopicWait } from "./topic-followups";
 import { BriefingPluginSections } from "./briefing-plugin-sections";
 import "./morning-briefing-card.css";
 
@@ -169,6 +169,7 @@ export function MorningBriefingCard({
                     <ChevronRight aria-hidden="true" />
                   </button>
                   {topic.summary && <p className="morning-topic-summary" title={topic.summary}>{topic.summary}</p>}
+                  {!topic.done && <TopicWait wait_state={topic.wait_state} wait_note={topic.wait_note} />}
                   {Number.isInteger(topic.topic_id) && updateTopic && dismissTopicAction &&
                     <TopicFollowups id={topic.topic_id} status={topic.status ?? "active"}
                       actions={topicFollowupTexts(topic)} update={updateTopic} dismiss={dismissTopicAction} canRestore />}

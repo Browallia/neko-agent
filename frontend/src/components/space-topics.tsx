@@ -2,7 +2,7 @@ import { useState } from "react";
 import { ArrowUpRight, ChevronDown, Pencil, Reply } from "lucide-react";
 import { shortDay, spaceTone, topicPreview, topicStatusLabels, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type SpaceTopic, type SpaceTopicsResponse, type TopicTodo, type TopicTurn } from "../lib/dream-types";
 import { todoDisplayDetail, todoDisplaySummary } from "../lib/todo-display";
-import { TopicFollowups } from "./topic-followups";
+import { TopicFollowups, TopicWait } from "./topic-followups";
 import { statusLabels } from "./subtasks";
 import "../styles/space-topics.css";
 
@@ -79,6 +79,7 @@ function TopicCard({ topic: t, toggle, update, dismiss, locate, quote }: TopicAc
             <time dateTime={t.last_activity_at}>{shortDay(t.last_activity_at)}</time>
           </span>
           {preview && <p>{preview}</p>}
+          {t.status === "active" && <TopicWait wait_state={t.wait_state} wait_note={t.wait_note} />}
           <span className="topic-card-footer">
             <span className="topic-metrics">{counts.map((count) => <small key={count}>{count}</small>)}</span>
             <span className="topic-expand"><span>展开</span><ChevronDown /></span>

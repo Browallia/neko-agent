@@ -1,7 +1,7 @@
 import { ArrowUpRight, ChevronDown, Download, MoonStar } from "lucide-react";
 import { dreamDetailsAvailable, dreamMetrics, filterDreamReport, shortDay, spaceTone, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type DreamEntry, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
 import { Markdown } from "./markdown";
-import { TopicFollowups } from "./topic-followups";
+import { TopicFollowups, TopicWait } from "./topic-followups";
 import { TopicTodoRow } from "./space-topics";
 import "../styles/dream-report.css";
 
@@ -79,6 +79,7 @@ export function DreamReportView({
               </div>
               {topic.summary && !topic.key_conclusions.includes(topic.summary) && <p>{topic.summary}</p>}
               {topic.key_conclusions.length > 0 && <ul>{topic.key_conclusions.map((text) => <li key={text}>{text}</li>)}</ul>}
+              <TopicWait wait_state={topic.wait_state} wait_note={topic.wait_note} />
               <TopicFollowups id={topic.topic_id} status={topic.status} actions={topicFollowupTexts(topic)}
                 update={updateTopic} dismiss={dismissTopicAction} />
               <div className="topic-actions">

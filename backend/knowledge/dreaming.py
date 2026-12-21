@@ -1462,7 +1462,7 @@ def morning_sections(db, now):
             )
             for row in db.execute(
                 """SELECT t.id AS topic_id,t.space_slug,p.name AS space_label,
-                          t.title,t.summary,t.progress,t.status
+                          t.title,t.summary,t.progress,t.status,t.wait_state,t.wait_note
                    FROM space_topics t JOIN spaces p ON p.slug=t.space_slug
                    WHERE t.status='active' AND p.archived=0"""
             )
@@ -1477,6 +1477,7 @@ def morning_sections(db, now):
         )
         for item in recent:
             del item["progress"]
+            item["last_activity_at"] = active[item["topic_id"], item["space_slug"]].isoformat()
         attach_topic_followups(db, recent[:3], now)
     due = [
         {key: row[key] for key in ("id", "decision_quote", "due_date", "space_slug")}
@@ -1947,7 +1948,9 @@ async def briefing(date: str | None = None):
             legacy_cards = []
             if snapshot:
                 core = snapshot["core"]
-                topics.reconcile_briefing_topics(db, core.get("topics", []), now=now)
+                topics.reconcile_briefing_topics(
+                    db, core.get("topics", []), now=now, snapshot_at=snapshot["updated_at"],
+                )
             else:
                 yesterday = (target_day_obj - timedelta(days=1)).isoformat()
                 core = {
@@ -2301,33 +2304,30 @@ def _active_report_topics(db, now):
     """Return the latest real activity for in-progress topics in visible spaces."""
     end = now.astimezone(UTC)
     start = end - TOPIC_ACTIVITY_WINDOW
+    wait_start = end - EXTERNAL_WAIT_WINDOW
     active = {}
     for row in db.execute(
-        """SELECT t.id, t.space_slug, m.created_at AS activity
+        """SELECT t.id,t.space_slug,t.wait_state,m.created_at AS activity
            FROM messages m JOIN space_topics t ON t.id=m.topic_id AND t.space_slug=m.domain
            JOIN spaces p ON p.slug=t.space_slug
            WHERE t.status='active' AND p.archived=0 AND m.callback_subtask_id IS NULL
            UNION ALL
-           SELECT t.id, t.space_slug, coalesce(s.finished_at,s.last_activity_at,s.created_at)
+           SELECT t.id,t.space_slug,t.wait_state,coalesce(s.finished_at,s.last_activity_at,s.created_at)
            FROM subtasks s JOIN messages m ON m.id=coalesce(s.anchor_message_id,s.message_id)
            JOIN space_topics t ON t.id=m.topic_id AND t.space_slug=m.domain
            JOIN spaces p ON p.slug=t.space_slug
-           WHERE t.status='active' AND p.archived=0"""
-    ):
-        stamp = topics.activity_instant(row["activity"])
-        if stamp is None or not start <= stamp <= end:
-            continue
-        key = (row["id"], row["space_slug"])
-        active[key] = max(stamp, active.get(key, stamp))
-    for row in db.execute(
-        """SELECT t.id,t.space_slug,t.wait_state,
-                 CASE WHEN t.wait_state='waiting_external' THEN coalesce(t.wait_evidence_at,t.last_activity_at)
-                      ELSE t.progress_evidence_at END AS activity
+           WHERE t.status='active' AND p.archived=0
+           UNION ALL
+           SELECT t.id,t.space_slug,t.wait_state,t.progress_evidence_at
            FROM space_topics t JOIN spaces p ON p.slug=t.space_slug
-           WHERE t.status='active' AND p.archived=0"""
+           WHERE t.status='active' AND p.archived=0 AND t.progress_evidence_at IS NOT NULL
+           UNION ALL
+           SELECT t.id,t.space_slug,t.wait_state,coalesce(t.wait_evidence_at,t.last_activity_at)
+           FROM space_topics t JOIN spaces p ON p.slug=t.space_slug
+           WHERE t.status='active' AND p.archived=0 AND t.wait_state='waiting_external'"""
     ):
         stamp = topics.activity_instant(row["activity"])
-        cutoff = end - EXTERNAL_WAIT_WINDOW if row["wait_state"] else start
+        cutoff = wait_start if row["wait_state"] == "waiting_external" else start
         if stamp is not None and cutoff <= stamp <= end:
             key = (row["id"], row["space_slug"])
             active[key] = max(stamp, active.get(key, stamp))
@@ -2556,7 +2556,8 @@ def attach_topic_followups(db, items, now, *, id_key="topic_id"):
             break
         try:
             report = json.loads(snapshot.read_text(encoding="utf8"))
-            if report["version"] != 2 or _date.fromisoformat(report["day"]) > now.date():
+            report_day = _date.fromisoformat(report["day"])
+            if report["version"] != 2 or report_day > now.date():
                 continue
             saved = {item["topic_id"]: item for item in report["topics"]}
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -2568,10 +2569,16 @@ def attach_topic_followups(db, items, now, *, id_key="topic_id"):
                 continue
             current_ids.remove(tid)
             row = db.execute("SELECT * FROM space_topics WHERE id=?", (tid,)).fetchone()
-            if row and row["status"] == "active" and draft.get("next_action_items"):
-                evidence = _followup_evidence(db, row, now)
-                actions = _report_actions(draft["next_action_items"], evidence, now)
+            if not row or row["status"] != "active":
+                continue
+            if isinstance(draft.get("next_action_items"), list):
+                drafts = draft["next_action_items"]
+                actions = _report_actions(drafts, _followup_evidence(db, row, now), now) if drafts else []
                 item.update(next_action_items=actions, next_actions=[action["text"] for action in actions])
+            elif isinstance(draft.get("next_actions"), list):
+                legacy = {"next_actions": draft["next_actions"], "last_activity_at": draft.get("last_activity_at")}
+                topics.filter_action_snapshot(legacy, row, snapshot_at=_report_day_end(report_day, now))
+                item["next_actions"] = legacy["next_actions"]
         if not current_ids:
             return
 
@@ -2881,42 +2888,46 @@ def write_report(report, markdown):
     )
 
 
+def _report_day_end(day, now):
+    return datetime.combine(day + timedelta(days=1), time.min, tzinfo=now.tzinfo).astimezone(UTC)
+
+
 def filter_report_topics(report, active, now, *, live=None):
     end = now.astimezone(UTC)
-    start = end - TOPIC_ACTIVITY_WINDOW
-    # A dateless legacy snapshot can borrow live activity only if its report
-    # day overlaps the window. A newer turn cannot revive a dated old card.
-    report_end = datetime.combine(
-        datetime.fromisoformat(report["day"]).date() + timedelta(days=1),
-        time.min,
-        tzinfo=now.tzinfo,
-    ).astimezone(UTC)
+    report_end = _report_day_end(_date.fromisoformat(report["day"]), now)
     visible = []
     for item in report["topics"]:
         key = item.get("topic_id"), item.get("space_slug")
         current = live.get(key) if live is not None else None
-        topic_start = end - EXTERNAL_WAIT_WINDOW if current and current["wait_state"] == "waiting_external" else start
-        stamp = active.get(key)
-        if item.get("status") != "active" or stamp is None:
+        live_activity = active.get(key)
+        if item.get("status") != "active" or live_activity is None:
             continue
-        if item.get("last_activity_at"):
-            stamp = topics.activity_instant(item["last_activity_at"])
-            if stamp is None or not topic_start <= stamp <= end:
-                continue
-        elif report_end <= topic_start:
+        waiting = (current["wait_state"] if current else item.get("wait_state")) == "waiting_external"
+        topic_start = end - (EXTERNAL_WAIT_WINDOW if waiting else TOPIC_ACTIVITY_WINDOW)
+        saved_at = topics.activity_instant(item.get("last_activity_at"))
+        if item.get("last_activity_at") and (saved_at is None or saved_at > end):
             continue
-        updated = {**item, "last_activity_at": stamp.isoformat()}
+        progress_at = topics.activity_instant(current["progress_evidence_at"]) if current else None
+        wait_at = (topics.activity_instant(current["wait_evidence_at"]) or live_activity) if current and waiting else None
+        # A dated card ages from its snapshot unless explicit lifecycle evidence extends it.
+        stamp = saved_at
+        if stamp is None and report_end > topic_start:
+            stamp = live_activity
+        for at in (progress_at, wait_at):
+            if at is not None and topic_start <= at <= end:
+                stamp = max(stamp, at) if stamp is not None else at
+        if stamp is None or not topic_start <= stamp <= end:
+            continue
+        updated = {**item}
         if current:
             updated.update(
                 title=_report_text(current["title"], 80) or item["title"],
                 wait_state=current["wait_state"], wait_note=current["wait_note"],
             )
-            progress_at = topics.activity_instant(current["progress_evidence_at"])
-            if progress_at is not None and progress_at > stamp:
+            if progress_at is not None and (saved_at or report_end) < progress_at <= end:
                 updated["summary"] = _report_text(current["progress"] or current["summary"], 80) or item["summary"]
-                if "next_action_items" not in updated:
-                    updated["next_actions"] = []
-            topics.filter_action_snapshot(updated, current)
+            topics.filter_action_snapshot(updated, current, snapshot_at=report_end)
+        updated["last_activity_at"] = stamp.isoformat()
         visible.append(updated)
     stats = {**report["stats"], "active_topics": len(visible)}
     filtered = {**report, "topics": visible, "stats": stats}

@@ -92,7 +92,7 @@ import { todoDisplayDetail, todoDisplaySummary } from "./lib/todo-display";
 import { clearWikiCurationFromBriefings, mergeMessageUpdate, mergeTurn, removeWikiFromBriefings, updateTopicsInBriefings } from "./lib/message-update";
 import { ScheduleTimeEditor } from "./components/schedule-time-editor";
 import { SpaceTopicsView } from "./components/space-topics";
-import { topicStatusLabels, type DreamEntry, type DreamTopicItem, type ProposalResolution, type SpaceTopic,
+import { queueTopicChange, topicStatusLabels, type DreamEntry, type DreamTopicItem, type ProposalResolution, type SpaceTopic,
   type SpaceTopicsResponse, type TopicFollowupFields, type TopicStatus, type UpdateTopic, type DismissTopicAction } from "./lib/dream-types";
 import {
   ContextCompactControl,
@@ -977,7 +977,7 @@ function App() {
   const [spaceError, setSpaceError] = useState("");
   const [topicStatus, setTopicStatus] = useState<TopicStatus | "all">("all");
   const [topicDataRevision, setTopicDataRevision] = useState(0);
-  const topicRequests = useRef(new Set<number>());
+  const topicRequests = useRef(new Map<number, Promise<boolean>>());
   useEffect(() => {
     if (!ready || !category) return;
     let timer: number | undefined;
@@ -1554,26 +1554,25 @@ function App() {
     } : entry));
   }
 
-  async function writeTopicChange(path: string, method: string, body: object, id: number, apply: (result: SpaceTopic) => void) {
-    if (topicRequests.current.has(id)) return false;
+  function writeTopicChange(path: string, method: string, body: object, id: number, apply: (result: SpaceTopic) => void) {
     const generation = authGeneration.current;
-    topicRequests.current.add(id);
-    try {
-      const result = await (await api(path, {
-        method,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      })).json();
+    return queueTopicChange(topicRequests.current, id, async () => {
       if (generation !== authGeneration.current) return false;
-      apply(result);
-      setTopicDataRevision((revision) => revision + 1);
-      if (panelRef.current === "Dreaming 记忆") void refreshDreams().catch(() => {});
-      return true;
-    } catch {
-      return false;
-    } finally {
-      topicRequests.current.delete(id);
-    }
+      try {
+        const result = await (await api(path, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })).json();
+        if (generation !== authGeneration.current) return false;
+        apply(result);
+        setTopicDataRevision((revision) => revision + 1);
+        if (panelRef.current === "Dreaming 记忆") void refreshDreams().catch(() => {});
+        return true;
+      } catch {
+        return false;
+      }
+    });
   }
 
   const updateTopic: UpdateTopic = (id, patch) => writeTopicChange("topics/" + id, "PATCH", patch, id, (updated) => {
@@ -1583,9 +1582,10 @@ function App() {
       topics: current.topics.map((item) => item.id === id ? { ...item, ...updated, ...actions } : item),
     }));
     if (patch.status) {
-      updateTopicsInDreams(id, (item) => ({ ...item, status: updated.status, ...actions }));
+      const { status, wait_state, wait_note, last_activity_at } = updated;
+      updateTopicsInDreams(id, (item) => ({ ...item, status, wait_state, wait_note, last_activity_at, ...actions }));
       setTurns((current) => updateTopicsInBriefings(current, id, (item) => ({
-        ...item, status: updated.status, done: updated.status !== "active", ...actions,
+        ...item, status, wait_state, wait_note, done: status !== "active", ...actions,
       })));
       if (updated.status === "done" || updated.status === "paused") {
         setToast({ message: topicStatusLabels[updated.status], undo: () => {
