@@ -739,7 +739,7 @@ def test_p0_2_agy_adapter_passes_effort_when_supported_and_read_only_when_sandbo
     class FakeStdout:
         def __init__(self):
             self._lines = [
-                json.dumps({"type": "result", "result": {"response": "分析完成"}}).encode("utf-8") + b"\n"
+                json.dumps({"event": "result", "result": {"response": "分析完成"}}).encode("utf-8") + b"\n"
             ]
 
         async def readline(self):
