@@ -3,10 +3,8 @@ import {
   BellRing,
   BookMarked,
   Feather,
-  List,
   ListTodo,
   MoonStar,
-  Network,
   Pencil,
   Trash2,
 } from "lucide-react";
@@ -18,11 +16,8 @@ import { dreamMetrics, shortDay, spaceTone, type ProposalResolution, type Resolv
 import type { Turn } from "../lib/chat-types";
 import { SkillProposalCard } from "./skill-proposal-card";
 import { Markdown } from "./markdown";
-import { MarkdownArtifactLink } from "./artifact-links";
 import { ModalDialog } from "./modal-dialog";
 import { SpaceIcon, SpaceIconPicker } from "./space-icon-picker";
-import { WikiGraph } from "./wiki-graph";
-import type { WikiGraphData } from "../lib/wiki-graph-layout";
 import "../styles/library.css";
 
 export type Space = {
@@ -44,39 +39,6 @@ export type SpaceSuggestion = {
   keywords: string[];
   matched_message_ids: number[];
   count: number;
-};
-type WikiSource = {
-  kind: string;
-  label: string;
-  path?: string;
-  chars?: number;
-  message_id?: number;
-};
-type WikiLink = { id: number; title: string; relation_label?: string | null };
-type Page = {
-  id: number;
-  title: string;
-  space_slug: string;
-  summary: string;
-  conclusions: string;
-  discipline_rule: string;
-  conflict_note: string;
-  timeline: { at: string; text?: string; delta?: string; kind?: string; source_ref?: string; message_id?: number }[];
-  links: WikiLink[];
-  backlinks?: WikiLink[];
-  sources?: WikiSource[];
-  as_of?: string;
-  review_after?: string;
-  edit_lock?: string;
-  source?: string;
-  pinned?: number;
-  updated_at: string;
-  raw_refs: string[];
-};
-type WikiIssue = {
-  code: string;
-  wiki_page_id: number;
-  text: string;
 };
 type Echo = {
   id: number;
@@ -268,6 +230,7 @@ export function TurnToolbar({
 }) {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
+  const [savedWiki, setSavedWiki] = useState<number>();
   const receipt =
     /^(已收进|已记下这笔支出|已加入日常待办|已记在日常里|已存入股票笔记)/.test(
       turn.reply,
@@ -281,6 +244,7 @@ export function TurnToolbar({
     try {
       const res = await request(path, "POST", body);
       if (res) {
+        if (path === "wiki/compile" && Number.isSafeInteger(res.id)) setSavedWiki(res.id);
         setNote(label);
         setTimeout(() => setNote(""), 2800);
       }
@@ -336,6 +300,7 @@ export function TurnToolbar({
             </>
           )}
           {rightSlot}
+          {savedWiki !== undefined && <button type="button" onClick={() => visit({ tab: "Wiki", page: savedWiki })}>打开专页 ↗</button>}
           {note && (
             <span className="toolbar-feedback" aria-live="polite">
               {note}
@@ -595,165 +560,6 @@ function Spaces({ spaces, request }: { spaces: Space[]; request: Request }) {
   );
 }
 
-function Reader({
-  p, request, visit, locate, spaceName, onLocateInGraph,
-}: Actions & {
-  p: Page;
-  locate?: (id: number) => void;
-  spaceName: string;
-  onLocateInGraph: (id: number) => void;
-}) {
-  const [editing, setEditing] = useState(false);
-  const [preview, showPreview] = useState(false);
-  const [body, setBody] = useState(p.conclusions);
-  const [allSources, showAllSources] = useState(false);
-  const [deleting, confirmDelete] = useState(false);
-
-  function messageLink(id?: number) {
-    return id && locate ? (
-      <button type="button" className="pill" onClick={() => locate(id)}>原对话 #{id} ↗</button>
-    ) : null;
-  }
-
-  if (editing) return (
-    <form
-      className="card wiki-editor"
-      onSubmit={async (e) => {
-        e.preventDefault();
-        const data = new FormData(e.currentTarget);
-        if (await request("wiki/" + p.id, "PUT", {
-          ...Object.fromEntries(data), conclusions: body, pinned: data.has("pinned"),
-        })) setEditing(false);
-      }}
-    >
-      <label>标题 <input name="title" defaultValue={p.title} required maxLength={160} /></label>
-      <label>摘要 <textarea className="drawer-textarea" name="summary" defaultValue={p.summary} /></label>
-      <div className="row">
-        <b>知识正文</b>
-        <button type="button" aria-pressed={preview} onClick={() => showPreview(!preview)}>
-          {preview ? "继续编辑" : "预览 Markdown"}
-        </button>
-      </div>
-      {preview ? <Markdown text={body} /> : (
-        <textarea className="drawer-textarea" rows={14} aria-label="知识正文"
-          value={body} onChange={(e) => setBody(e.currentTarget.value)} />
-      )}
-      <label>个人原则 <textarea className="drawer-textarea" name="discipline_rule" defaultValue={p.discipline_rule} /></label>
-      <label>待核对 <textarea className="drawer-textarea" name="conflict_note" defaultValue={p.conflict_note} /></label>
-      <div className="row">
-        <label>事实基准 <input name="as_of" defaultValue={p.as_of} maxLength={40} placeholder="YYYY-MM-DD / YYYY-Q1" /></label>
-        <label>建议复核日期 <input type="date" name="review_after" defaultValue={p.review_after} /></label>
-        <label><input type="checkbox" name="pinned" defaultChecked={!!p.pinned} /> 置顶</label>
-      </div>
-      <small>保存正文修改后，自动沉淀仅追加到演进日志。</small>
-      <div className="row">
-        <button className="primary">保存修改</button>
-        <button type="button" onClick={() => setEditing(false)}>取消</button>
-      </div>
-    </form>
-  );
-
-  const sources = p.sources ?? [];
-  const summary = p.summary.trim();
-  const hasBody = p.conclusions.trim() && p.conclusions.trim() !== summary;
-  const timeline = p.timeline.filter((item) => (item.delta ?? item.text)?.trim());
-  const showTimeline = timeline.length > 1 || (timeline.length === 1 &&
-    ![summary, p.conclusions.trim()].includes((timeline[0].delta ?? timeline[0].text ?? "").trim()));
-  const additions = timeline.filter((item) => item.kind === "auto_append").length;
-  const occurrences = new Map<string, number>();
-  const evolution = timeline.map((item) => {
-    const identity = JSON.stringify([item.at, item.kind, item.source_ref, item.message_id, item.delta ?? item.text]);
-    const occurrence = (occurrences.get(identity) ?? 0) + 1;
-    occurrences.set(identity, occurrence);
-    const time = Date.parse(item.at);
-    return { item, key: identity + ":" + occurrence, time: Number.isFinite(time) ? time : -Infinity };
-  }).reverse().sort((a, b) => a.time === b.time ? 0 : a.time > b.time ? -1 : 1);
-
-  return (
-    <article className="reader card">
-      <div className="row">
-        <button onClick={() => visit({ tab: "Wiki" })}>← 返回目录</button>
-        <span className="pill">{spaceName}</span>
-        <span>{p.edit_lock === "manual_body" ? "已受手工保护" : p.source === "manual" ? "手工沉淀" : "自动沉淀"}</span>
-        {p.as_of && <span>截至 {p.as_of}</span>}
-        <time>{p.updated_at.slice(0, 10)}</time>
-        <button type="button" onClick={() => onLocateInGraph(p.id)}>在图谱中定位</button>
-        <button aria-pressed={!!p.pinned} onClick={() => request("wiki/" + p.id, "PUT", { pinned: !p.pinned })}>
-          {p.pinned ? "取消置顶" : "置顶"}
-        </button>
-        <button onClick={() => { setBody(p.conclusions); showPreview(false); setEditing(true); }}>编辑</button>
-        <button onClick={() => confirmDelete(true)}>删除</button>
-      </div>
-      {deleting && <div className="guard row" role="group" aria-label="删除专页">
-        <span>删除这篇专页？</span>
-        <button onClick={async () => {
-          if (await request("wiki/" + p.id, "DELETE")) visit({ tab: "Wiki" });
-        }}>确认删除</button>
-        <button onClick={() => confirmDelete(false)}>取消</button>
-      </div>}
-      <h1>{p.title}</h1>
-      {showTimeline && !!additions && <a href={"#wiki-evolution-" + p.id}>{additions} 条自动追加进展 · 查看演进日志</a>}
-      {summary && <p className="wiki-summary"><Markdown text={p.summary} inline /></p>}
-      {p.discipline_rule && (
-        <div className="principle">个人原则 · <Markdown text={p.discipline_rule} inline /></div>
-      )}
-      {p.conflict_note && (
-        <div className="guard">待核对 · <Markdown text={p.conflict_note} inline /></div>
-      )}
-      {hasBody && <div className="wiki-body"><Markdown text={p.conclusions} /></div>}
-      {!!sources.length && (
-        <section>
-          <h3>原件与溯源</h3>
-          <ul className="wiki-sources">
-            {sources.slice(0, allSources ? undefined : 3).map((source) => (
-              <li key={source.path ?? source.message_id} className="row">
-                {source.path?.toLowerCase().endsWith(".md") ? (
-                  <MarkdownArtifactLink path={source.path}>{source.label}</MarkdownArtifactLink>
-                ) : <span>{source.label}</span>}
-                {(source.kind === "subtask_report" || source.kind === "raw_note") && <small>
-                  {source.kind === "subtask_report" ? "完整报告" : "原始快照"}
-                  {source.chars ? ` · ${source.chars.toLocaleString()} 字` : ""}
-                </small>}
-                {messageLink(source.message_id)}
-              </li>
-            ))}
-          </ul>
-          {sources.length > 3 && <button aria-expanded={allSources} onClick={() => showAllSources(!allSources)}>
-            {allSources ? "收起来源" : `查看其余 ${sources.length - 3} 条来源`}
-          </button>}
-        </section>
-      )}
-      {([["出链", p.links], ["反链", p.backlinks ?? []]] as const).map(([label, links]) => !!links.length && (
-        <section key={label}>
-          <h3>{label}</h3>
-          <div className="row">
-            {links.map((link) => (
-              <button className="pill" key={link.id} onClick={() => visit({ tab: "Wiki", page: link.id })}>
-                {link.relation_label ? link.relation_label + " · " : ""}{link.title} ↗
-              </button>
-            ))}
-          </div>
-        </section>
-      ))}
-      {showTimeline && <section id={"wiki-evolution-" + p.id}>
-        <h3>演进日志</h3>
-        {evolution.map(({ item, key }) => (
-          <div className="evolution" key={key}>
-            <small>{item.at.slice(0, 16).replace("T", " ")}</small>
-            <p><Markdown text={item.delta ?? item.text ?? ""} inline /></p>
-            <div className="row">
-              {item.source_ref?.toLowerCase().endsWith(".md") && (
-                <MarkdownArtifactLink path={item.source_ref}>查看原件 ↗</MarkdownArtifactLink>
-              )}
-              {messageLink(item.message_id)}
-            </div>
-          </div>
-        ))}
-      </section>}
-    </article>
-  );
-}
-
 function EchoCard({
   echo: e,
   request,
@@ -830,287 +636,61 @@ function EchoCard({
   );
 }
 
-export function Library({
-  dest,
-  visit,
-  request,
-  spaces,
-  children,
-  locate,
-}: Actions & {
+export function Library({ dest, visit, request, spaces, children, openWiki }: Actions & {
   dest: Destination;
-  locate?: (id: number) => void;
   spaces: Space[];
   children: (space: string, clearSpace: () => void) => ReactNode;
+  openWiki: () => void;
 }) {
   const [space, filter] = useState("");
-  const [pages, setPages] = useState<Page[]>([]);
-  const [wikiView, setWikiView] = useState<"list" | "graph">("list");
-  const [graphFocus, setGraphFocus] = useState<number>();
-  const [graphData, setGraphData] = useState<WikiGraphData | null>(null);
-  const [graphLoading, setGraphLoading] = useState(false);
-  const [wikiIssues, setWikiIssues] = useState<WikiIssue[]>([]);
-  const [detail, setDetail] = useState<{ id: number; page: Page | null }>();
   const [echoes, setEchoes] = useState<Echo[]>([]);
   const [version, bump] = useState(0);
-  const [query, search] = useState("");
-  const [searchResult, setSearchResult] = useState<{ key: string; rows: Page[] | null }>();
   const tab = dest.tab;
-  const pageId = tab === "Wiki" ? dest.page : undefined;
-  const wikiDirectory = tab === "Wiki" && pageId === undefined;
   useEffect(() => {
-    if (pageId === undefined) return;
+    if (tab !== "复盘") return;
     let active = true;
-    request(`wiki/${pageId}`).then((row) => {
-      if (active) setDetail({ id: pageId, page: row ?? null });
+    request("echoes").then((rows) => {
+      if (active && rows) setEchoes(rows);
     });
-    return () => {
-      active = false;
-    };
-  }, [pageId, version]);
-  useEffect(() => {
-    let active = true;
-    if (wikiDirectory) {
-      request("wiki").then((rows) => {
-        if (active && rows) setPages(rows);
-      });
-      request("wiki/lint").then((data) => {
-        if (active) setWikiIssues(data?.issues ?? []);
-      });
-    }
-    if (tab === "复盘")
-      request("echoes").then((rows) => {
-        if (active && rows) setEchoes(rows);
-      });
-    return () => {
-      active = false;
-    };
-  }, [tab, wikiDirectory, version]);
-  useEffect(() => {
-    if (!wikiDirectory || wikiView !== "graph") return;
-    let active = true;
-    setGraphLoading(true);
-    request("wiki/graph").then((data) => {
-      if (active) {
-        setGraphData(data ?? null);
-        setGraphLoading(false);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [wikiDirectory, wikiView, version]);
+    return () => { active = false; };
+  }, [tab, version]);
   const mutate: Request = async (...args) => {
     const data = await request(...args);
-    if (data) bump((v) => v + 1);
+    if (data) bump((value) => value + 1);
     return data;
   };
   function show(d: Destination) {
     filter("");
-    search("");
     visit(d);
   }
-  const page = detail?.id === pageId ? detail?.page : undefined;
-  const selected =
-    spaces.find((s) => s.slug === space && !s.archived)?.slug || "";
-  const searchTerm = query.trim();
-  const searchParams = new URLSearchParams({ q: searchTerm });
-  if (selected) searchParams.set("space", selected);
-  const searchPath = `wiki?${searchParams}`;
-  const searchKey = `${version}/${searchPath}`;
-  useEffect(() => {
-    if (!wikiDirectory || wikiView !== "list" || !searchTerm) return;
-    let active = true;
-    setSearchResult(undefined);
-    const timer = setTimeout(async () => {
-      try {
-        const rows = await request(searchPath);
-        if (active) setSearchResult({ key: searchKey, rows: Array.isArray(rows) ? rows : null });
-      } catch {
-        if (active) setSearchResult({ key: searchKey, rows: null });
-      }
-    }, 250);
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [wikiDirectory, wikiView, searchTerm, searchPath, searchKey]);
-
-  function locateInGraph(id: number) {
-    setGraphFocus(id);
-    setWikiView("graph");
-    show({ tab: "Wiki" });
-  }
+  const selected = spaces.find((s) => s.slug === space && !s.archived)?.slug || "";
   const clearSpace = () => filter("");
-  const matches = (s: string) =>
-    selected ? selected === s : spaces.some((x) => x.slug === s && !x.archived);
-  const result = searchResult?.key === searchKey ? searchResult.rows : undefined;
-  const list = (searchTerm ? result ?? [] : pages).filter((p) => matches(p.space_slug));
   const wall = echoes
-    .filter((e) => matches(e.space_slug) || e.id === dest.echo)
+    .filter((e) => e.id === dest.echo || (selected ? selected === e.space_slug
+      : spaces.some((space) => space.slug === e.space_slug && !space.archived)))
     .sort((a, b) => Number(b.id === dest.echo) - Number(a.id === dest.echo));
   return (
     <div className="library">
       <div className="filters tabs">
-        {(
-          [
-            ["记忆", "记忆"],
-            ["Wiki", "Wiki"],
-            ["复盘", "决策复盘"],
-            ["空间", "空间"],
-          ] as const
-        ).map(([t, label]) => (
-          <button
-            key={t}
-            aria-pressed={tab === t}
-            onClick={() => show({ tab: t })}
-          >
-            {label}
-          </button>
-        ))}
+        {([["记忆", "记忆"], ["Wiki", "Wiki"], ["复盘", "决策复盘"], ["空间", "空间"]] as const)
+          .map(([t, label]) => <button key={t} aria-pressed={tab === t} onClick={() => show({ tab: t })}>{label}</button>)}
       </div>
-      {tab !== "空间" && !dest.page && !(tab === "Wiki" && wikiView === "graph") && (
+      {(tab === "记忆" || tab === "复盘") && (
         <div className="filters">
-          <button
-            className="pill"
-            aria-pressed={!selected}
-            onClick={clearSpace}
-          >
-            全部
-          </button>
-          {spaces
-            .filter((s) => !s.archived)
-            .map((s) => (
-              <button
-                className="pill"
-                key={s.slug}
-                aria-pressed={s.slug === selected}
-                onClick={() => filter(s.slug)}
-              >
-                <SpaceIcon space={s} />
-                {s.name}
-              </button>
-            ))}
+          <button className="pill" aria-pressed={!selected} onClick={clearSpace}>全部</button>
+          {spaces.filter((s) => !s.archived).map((s) => (
+            <button className="pill" key={s.slug} aria-pressed={s.slug === selected} onClick={() => filter(s.slug)}>
+              <SpaceIcon space={s} />{s.name}
+            </button>
+          ))}
         </div>
       )}
       {tab === "记忆" && children(selected, clearSpace)}
       {tab === "空间" && <Spaces spaces={spaces} request={mutate} />}
-      {tab === "Wiki" &&
-        (!wikiDirectory ? (
-          page ? (
-            <Reader key={page.id} p={page} request={mutate} visit={show} locate={locate}
-              spaceName={spaces.find((s) => s.slug === page.space_slug)?.name ?? page.space_slug}
-              onLocateInGraph={locateInGraph} />
-          ) : (
-            <div className="row">
-              <button type="button" onClick={() => show({ tab: "Wiki" })}>
-                ← 返回目录
-              </button>
-              <p role="status">{page === null ? "无法打开 Wiki 页面" : "正在加载 Wiki 页面…"}</p>
-            </div>
-          )
-        ) : (
-          <>
-            <div className="wiki-view-bar">
-              <div className="wiki-view-switch" role="group" aria-label="Wiki 视图切换">
-                <button
-                  type="button"
-                  aria-pressed={wikiView === "list"}
-                  onClick={() => setWikiView("list")}
-                >
-                  <List aria-hidden="true" />
-                  列表
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={wikiView === "graph"}
-                  onClick={() => setWikiView("graph")}
-                >
-                  <Network aria-hidden="true" />
-                  图谱
-                </button>
-              </div>
-            </div>
-            {wikiView === "graph" ? (
-              <WikiGraph
-                data={graphData}
-                loading={graphLoading}
-                spaces={spaces}
-                activeSpace={selected}
-                focusPageId={graphFocus}
-                onFocusHandled={() => setGraphFocus(undefined)}
-                onSelectSpace={filter}
-                onOpenPage={(id) => show({ tab: "Wiki", page: id })}
-              />
-            ) : (
-              <>
-            {wikiIssues.length > 0 && (
-              <details className="card wiki-lint" open>
-                <summary>Wiki 巡检 · {wikiIssues.length} 项</summary>
-                <ul>
-                  {wikiIssues.map((issue) => (
-                    <li key={`${issue.wiki_page_id}:${issue.code}:${issue.text}`}>
-                      <button
-                        type="button"
-                        onClick={() => show({ tab: "Wiki", page: issue.wiki_page_id })}
-                      >
-                        {issue.text} <span aria-hidden="true">↗</span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-            <input
-              className="search"
-              aria-label="搜索 Wiki"
-              placeholder="搜索 Wiki 标题、结论或个人原则"
-              value={query}
-              onChange={(e) => search(e.target.value)}
-            />
-            {!list.length && (searchTerm ? (
-              <p role="status">{result === undefined ? "搜索中…" : result === null ? "Wiki 搜索失败" : "没有找到匹配的 Wiki 页面"}</p>
-            ) : (
-              <p>暂无 Wiki 页面。在对话下方点击「写入 Wiki」，即可将重要结论沉淀到这里。</p>
-            ))}
-            {list.map((p) => (
-              <button
-                className="card shelf"
-                key={p.id}
-                onClick={() => show({ tab: "Wiki", page: p.id })}
-              >
-                <SpaceIcon space={spaces.find((s) => s.slug === p.space_slug) ?? { slug: p.space_slug }} />
-                <span>
-                  <small>
-                    {spaces.find((s) => s.slug === p.space_slug)?.name} ·{" "}
-                    {p.updated_at.slice(0, 10)}
-                    {p.conflict_note ? " · 待核对" : ""}
-                  </small>
-                  <b>{p.title}</b>
-                  <p>{p.summary.slice(0, 88)}</p>
-                </span>
-              </button>
-            ))}
-              </>
-            )}
-          </>
-        ))}
-      {tab === "复盘" &&
-        (!wall.length ? (
-          <p>
-            在对话中说明要回看的内容和时间，到期后可在此对照预期与实际结果。
-          </p>
-        ) : (
-          wall.map((e) => (
-            <EchoCard
-              key={e.id}
-              echo={e}
-              focus={e.id === dest.echo}
-              visit={show}
-              request={mutate}
-            />
-          ))
-        ))}
+      {tab === "Wiki" && <button onClick={openWiki}>前往全屏知识库 ↗</button>}
+      {tab === "复盘" && (wall.length ? wall.map((e) => (
+        <EchoCard key={e.id} echo={e} focus={e.id === dest.echo} visit={show} request={mutate} />
+      )) : <p>在对话中说明要回看的内容和时间，到期后可在此对照预期与实际结果。</p>)}
     </div>
   );
 }

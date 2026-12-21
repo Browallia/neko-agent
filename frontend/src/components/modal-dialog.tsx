@@ -6,6 +6,7 @@ type DialogProps = Omit<ComponentPropsWithoutRef<"dialog">, "open" | "onClose"> 
   ref?: RefObject<HTMLDialogElement | null>;
   open?: boolean;
   sheet?: boolean;
+  sheetQuery?: string;
   modal?: boolean;
   onDismiss: () => void;
 };
@@ -30,7 +31,7 @@ export function dismissDialog(dialog: HTMLDialogElement | null) {
   dialog.dispatchEvent(new DialogEvent("cancel", { cancelable: true }));
 }
 
-export function ModalDialog({ ref, open = true, sheet = false, modal = true, onDismiss, onCancel, onKeyDown, className, children, ...props }: DialogProps) {
+export function ModalDialog({ ref, open = true, sheet = false, sheetQuery = "(max-width: 767px)", modal = true, onDismiss, onCancel, onKeyDown, className, children, ...props }: DialogProps) {
   const localRef = useRef<HTMLDialogElement>(null);
   const dialogRef = ref ?? localRef;
   const backdrop = useRef(false);
@@ -116,7 +117,7 @@ export function ModalDialog({ ref, open = true, sheet = false, modal = true, onD
         if (dialog.dataset.sheetMotion === "closing") return;
         backdrop.current = outside(e);
         suppressClick.current = false;
-        if (!sheet || !window.matchMedia("(max-width: 767px)").matches) return;
+        if (!sheet || !window.matchMedia(sheetQuery).matches) return;
         const handle = target.closest(".sheet-handle");
         const header = target.closest("[data-sheet-header]");
         if (!handle && (!header || target.closest("button, a, input, select, textarea, summary"))) return;

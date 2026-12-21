@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Workflow,
+  BookOpen,
   ArrowUpRight,
   LayoutDashboard,
   MessageCircleHeart,
@@ -46,6 +47,7 @@ import "./styles/style.css";
 import { ChatComposer } from "./components/chat-composer";
 import { PluginNav, PluginsView, usePluginCatalog } from "./components/plugins";
 import { isPluginHash, usePluginHistory } from "./hooks/use-plugin-history";
+import { parseWikiHash, wikiHash, type WikiRoute } from "./lib/wiki/wiki-route";
 import { PendingDecision } from "./components/pending-decision";
 import { clearAgentToken, readAgentToken, saveAgentToken, throwIfAgentAuthFailed } from "./lib/agent-token";
 import { todoReminderLabel } from "./lib/todo-reminders";
@@ -236,7 +238,8 @@ const WEEKDAY_OPTIONS = [
   { value: "6", label: "每周日" },
 ];
 
-type View = Scene | "主会话" | "历史" | "归档摘要" | "插件";
+type View = Scene | "主会话" | "历史" | "归档摘要" | "插件" | "知识库";
+const WikiWorkspace = lazy(() => import("./components/wiki/wiki-workspace"));
 type Panel = "子任务" | "Dreaming 记忆" | "定时任务" | "模型与额度";
 const themes = {
   light: ["浅色", Sun],
@@ -474,7 +477,7 @@ function isTransitionalReply(
   );
 }
 
-function ToolChips({ items }: { items: ToolTrace[] }) {
+function ToolChips({ items, openWiki }: { items: ToolTrace[]; openWiki: (id: number) => void }) {
   const [expanded, setExpanded] = useState(false);
   if (!items.length) return null;
   const active = items.find((tc) => tc.pending);
@@ -484,6 +487,12 @@ function ToolChips({ items }: { items: ToolTrace[] }) {
     : items.length === 1
       ? humanToolLine(items[0])
       : `${humanToolLine(items[items.length - 1])}（共 ${items.length} 步）`;
+
+  const wikiIds = [...new Set(items.flatMap((item) => {
+    const id = item.name === "read_wiki" ? item.arguments?.page_id : item.arguments?.wiki_page_id;
+    return ["read_wiki", "save_to_wiki"].includes(item.name) && !item.pending && item.ok !== false
+      && typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? [id] : [];
+  }))];
 
   return (
     <div
@@ -513,6 +522,9 @@ function ToolChips({ items }: { items: ToolTrace[] }) {
           <ChevronRight className="tool-trace-chevron" aria-hidden="true" />
         )}
       </button>
+      {!!wikiIds.length && <div className="tool-trace-list">
+        {wikiIds.map((id) => <button type="button" key={id} onClick={() => openWiki(id)}>打开专页 #{id} ↗</button>)}
+      </div>}
       {expanded && items.length > 1 && (
         <div className="tool-trace-list">
           {items.map((tc, idx) => (
@@ -543,7 +555,9 @@ function App() {
   const [theme, setTheme] = useState<keyof typeof themes>(
     localStorage.theme || "light",
   );
-  const [view, setView] = useState<View>(() => isPluginHash(window.location.hash) ? "插件" : "主会话");
+  const [view, setView] = useState<View>(() => isPluginHash(window.location.hash) ? "插件" : parseWikiHash(window.location.hash) ? "知识库" : "主会话");
+  const [wikiRoute, setWikiRoute] = useState<WikiRoute>(() => parseWikiHash(window.location.hash) ?? { kind: "home" });
+  const wikiNavigationGuard = useRef<((hash: string) => boolean) | null>(null);
   const pluginNavigationGuard = useRef<((hash: string) => boolean) | null>(null);
   const [panel, setPanel] = useState<Panel>();
   const [collapsed, setCollapsed] = useState(localStorage.rail === "true");
@@ -585,6 +599,7 @@ function App() {
   const chat = view === "主会话";
   const archive = view === "归档摘要";
   const plugins = view === "插件";
+  const wiki = view === "知识库";
   const [spaces, setSpaces] = useState<Space[]>([]);
   const [spaceName, setSpaceName] = useState<string>();
   const [newSpaceIcon, setNewSpaceIcon] = useState("");
@@ -809,12 +824,12 @@ function App() {
   );
   const records = archive ? summaries : turns;
   const filterKey = archive ? source : (t: Turn) => t.domain;
-  const filters = !chat && !category && !plugins
+  const filters = !chat && !category && !plugins && !wiki
     ? Array.from(new Set(records.map(filterKey).filter(Boolean) as string[]))
     : [];
   if (archive && records.some((t) => t.filed)) filters.push("已收起");
   const selectedFilter = filters.includes(filter) ? filter : "";
-  const matching = chat || category || plugins ? [] : records.filter((t) =>
+  const matching = chat || category || plugins || wiki ? [] : records.filter((t) =>
     (!selectedFilter || (archive && selectedFilter === "已收起" ? t.filed : filterKey(t) === selectedFilter)) &&
     [t.content, t.reply, t.attachment, tag(t)].join(" ").toLowerCase().includes(search.trim().toLowerCase()),
   ).reverse();
@@ -1440,6 +1455,10 @@ function App() {
     }
   }
   function visit(d: Destination) {
+    if (d.tab === "Wiki" && d.page !== undefined) {
+      openWiki({ kind: "page", id: d.page });
+      return;
+    }
     if (panel !== "Dreaming 记忆") open("Dreaming 记忆");
     jumpToDreamReport.current = Boolean(d.dreamDay);
     setDreamDetailsOpen(Boolean(d.dreamDay));
@@ -1847,23 +1866,45 @@ function App() {
     setDecisionTarget(undefined);
   }, [decisionTarget, active, limit]);
 
-  const writePluginHistory = usePluginHistory(view, "插件", "主会话", (next, hash) => {
-    if (view === "插件" && pluginNavigationGuard.current?.(hash) === false) return false;
-    if (next !== view) showView(next);
+  function canNavigate(hash: string) {
+    if (view === "插件") return pluginNavigationGuard.current?.(hash) !== false;
+    if (view === "知识库") return wikiNavigationGuard.current?.(hash) !== false;
     return true;
-  });
+  }
+
+  const writeViewHistory = usePluginHistory(view, "插件", "主会话", (next, hash, id) => {
+    if (!canNavigate(hash)) return false;
+    if (next === "知识库") setWikiRoute(parseWikiHash(hash) ?? { kind: "home" });
+    if (next !== view || id !== undefined) {
+      dismissDialog(drawer.current);
+      showView(next, id);
+    }
+    return true;
+  }, (hash) => parseWikiHash(hash) ? "知识库" : undefined);
 
   const writePluginHash = useCallback((hash: string, replace?: boolean) => {
-    writePluginHistory("插件", hash, replace);
-  }, [writePluginHistory]);
+    writeViewHistory("插件", hash, replace);
+  }, [writeViewHistory]);
+
+  function openWiki(route: WikiRoute, replace = false) {
+    const hash = wikiHash(route);
+    if (!canNavigate(hash)) return false;
+    dismissDialog(drawer.current);
+    writeViewHistory("知识库", hash, replace);
+    setWikiRoute(route);
+    if (view !== "知识库") showView("知识库");
+    else setMobile(false);
+    return true;
+  }
 
   function go(next: View, id?: number) {
-    const hash = next === "插件" ? "#plugins" : view === "插件" ? "" : window.location.hash;
-    if (view === "插件" && pluginNavigationGuard.current?.(hash) === false) return;
-    if (view !== next || hash !== window.location.hash) {
-      writePluginHistory(next, hash, view !== "插件" && next !== "插件");
-    }
+    if (next === "知识库") return openWiki({ kind: "home" });
+    const tracked = view === "插件" || view === "知识库" || next === "插件";
+    const hash = next === "插件" ? "#plugins" : tracked ? "" : window.location.hash;
+    if (!canNavigate(hash)) return false;
+    if (view !== next || hash !== window.location.hash) writeViewHistory(next, hash, !tracked, id);
     showView(next, id);
+    return true;
   }
 
   function showView(next: View, id?: number) {
@@ -2583,6 +2624,7 @@ function App() {
       </div>
       <nav>
         {nav("主会话", <MessageCircleHeart aria-hidden="true" />)}
+        {nav("知识库", <BookOpen aria-hidden="true" />, spaces.reduce((count, space) => count + space.page_count, 0))}
         <PluginNav catalog={pluginDirectory.catalog} loadError={pluginDirectory.loadError}
           active={plugins && !panel} onClick={() => go("插件")} />
         <div className="space-heading">
@@ -2801,7 +2843,7 @@ function App() {
   return (
     <div
       className={
-        "shell " + (collapsed ? "rail " : "") + (mobile ? "mobile" : "")
+        "shell " + (collapsed || (wiki && !locked) ? "rail " : "") + (mobile ? "mobile" : "")
       }
     >
       <OpenMarkdownArtifact.Provider value={openMarkdownArtifact}>
@@ -2961,7 +3003,7 @@ function App() {
             </button>
           </div>
         )}
-        <main ref={feed} className={chat ? "chat" : ""} id={chat ? "chat-feed" : undefined}>
+        <main ref={feed} className={chat ? "chat" : wiki && !locked ? "wiki-main" : ""} id={chat ? "chat-feed" : undefined}>
           {locked ? (
             <form
               className="login card"
@@ -2983,6 +3025,15 @@ function App() {
               />
               <button className="primary">进入</button>
             </form>
+          ) : wiki ? (
+            <Suspense fallback={<p role="status">正在打开知识库…</p>}>
+              <WikiWorkspace api={api} route={wikiRoute} navigate={openWiki} spaces={spaces}
+                navigationGuard={wikiNavigationGuard} subscribeEvents={subscribeEvents}
+                changed={() => void refreshLibrary().catch(() => {})}
+                notify={(message) => setToast({ message })}
+                openConversation={(id) => go("主会话", id)}
+                openNavigation={() => setMobile(true)} />
+            </Suspense>
           ) : plugins ? (
             <PluginsView api={api} directory={pluginDirectory} navigationGuard={pluginNavigationGuard}
               writeHash={writePluginHash} />
@@ -3041,7 +3092,7 @@ function App() {
                             visit({ tab: "记忆" });
                             setProposalJump(true);
                           }}
-                          openWiki={(id) => visit({ tab: "Wiki", page: id })}
+                          openWiki={(id) => openWiki({ kind: "page", id })}
                           deleteWiki={deleteBriefingWiki}
                           rollbackWiki={rollbackBriefingWiki}
                           askPrompt={(prompt) => {
@@ -3146,7 +3197,7 @@ function App() {
                           {isCallback && (
                             <CallbackBanner status={t.callback_status} meta={t.callback_meta} quotedText={t.quoted_text} />
                           )}
-                          {!isStreaming && <ToolChips items={toolsToShow} />}
+                          {!isStreaming && <ToolChips items={toolsToShow} openWiki={(id) => openWiki({ kind: "page", id })} />}
                           {isInlineOnlySubtask ? (
                             <>
                               {taskCard(turnSubtasks[0])}
@@ -4129,11 +4180,7 @@ function App() {
                 request={request}
                 dest={dest}
                 visit={visit}
-                locate={(id) => {
-                  openMarkdownArtifact("");
-                  dismissDialog(drawer.current);
-                  go("主会话", id);
-                }}
+                openWiki={() => openWiki({ kind: "home" })}
               >
                 {(space, clearSpace) => {
                   function locateDreamEvidence(id: number) {

@@ -45,6 +45,17 @@ export default defineConfig({
     ...(process.env.AGENT_BUILD_DIR
       ? { outDir: process.env.AGENT_BUILD_DIR, emptyOutDir: false }
       : {}),
-    rollupOptions: { output: { manualChunks: { markdown: ["markdown-it"] } } },
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          markdown: ["markdown-it"],
+          "wiki-graph-engine": ["d3-force", "d3-quadtree"],
+          codemirror: [
+            "@codemirror/state", "@codemirror/view", "@codemirror/commands",
+            "@codemirror/language", "@codemirror/lang-markdown", "@codemirror/autocomplete",
+          ],
+        },
+      },
+    },
   },
 });
