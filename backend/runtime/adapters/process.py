@@ -159,14 +159,14 @@ async def managed_process(
             await asyncio.gather(stderr_task, return_exceptions=True)
 
 
-def _stderr_suffix(proc: asyncio.subprocess.Process) -> str:
+def _stderr_suffix(proc: asyncio.subprocess.Process, workdir: str | None = None) -> str:
     from backend.runtime import step_summary
 
     tail = getattr(proc, "stderr_tail", b"")
     text = bytes(tail).decode("utf-8", errors="replace").strip()
     if not text:
         return ""
-    lines = [step_summary.redact_sensitive(line) for line in text.splitlines()[-5:]]
+    lines = [step_summary.redact_sensitive(line, workdir) for line in text.splitlines()[-5:]]
     return "；错误输出：" + " | ".join(lines)[-500:]
 
 
