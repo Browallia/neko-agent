@@ -45,7 +45,7 @@ button.dream-hero, button.dream-hero:hover:not(:disabled) {
 .dream-topic { border-inline-start: 3px solid var(--topic-color); }
 .dream-topic-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 9px; }
 .dream-topic-space { display: inline-flex; align-items: center; gap: 5px; color: var(--text-secondary); font-size: .75rem; }
-.dream-next {
+.dream-topic .topic-followups {
   padding: 7px 9px;
   background: var(--accent-soft);
   border-radius: var(--radius-sm);

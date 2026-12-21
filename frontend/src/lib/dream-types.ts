@@ -25,8 +25,38 @@ export type TopicSubtask = {
 export type DreamTodoItem = TopicTodo & {
   space_slug: string; space_name: string; topic_id: number | null; topic_title: string;
 };
-export type DreamTopicItem = DreamTopicLink & {
-  summary: string; key_conclusions: string[]; next_actions: string[];
+export type DreamNextAction = {
+  text: string;
+  evidence_kind: "open_todo" | "pending_decision" | "open_subtask" | "external_wait" | "recent_turn_commitment";
+  source_message_id: number;
+  source_subtask_id?: number;
+};
+export type TopicFollowupFields = {
+  next_actions?: string[];
+  next_action_items?: DreamNextAction[];
+  wait_state?: "waiting_external" | "";
+  wait_note?: string;
+};
+export type UpdateTopic = (id: number, patch: { title?: string; status?: TopicStatus; status_locked?: boolean }) => Promise<boolean>;
+export type DismissTopicAction = (id: number, text: string) => Promise<boolean>;
+
+export function topicFollowupTexts(topic: TopicFollowupFields): string[] {
+  return topic.next_action_items?.map((action) => action.text) ?? topic.next_actions ?? [];
+}
+
+export function queueTopicChange(
+  pending: Map<number, Promise<boolean>>, id: number, change: () => Promise<boolean>,
+): Promise<boolean> {
+  const previous = pending.get(id) ?? Promise.resolve();
+  const request = previous.catch(() => {}).then(change).finally(() => {
+    if (pending.get(id) === request) pending.delete(id);
+  });
+  pending.set(id, request);
+  return request;
+}
+
+export type DreamTopicItem = DreamTopicLink & TopicFollowupFields & {
+  summary: string; key_conclusions: string[];
   latest_message_id: number | null; turn_count: number; subtask_count: number;
   open_todo_count: number; last_activity_at?: string;
 };
@@ -50,9 +80,10 @@ export type DreamReport = {
   brief_note: string; conflicts_text: string;
 };
 export type DreamEntry = { day: string; memory: string; report: DreamReport | null };
-export type SpaceTopic = {
+export type SpaceTopic = TopicFollowupFields & {
   id: number; space_slug: string; title: string; summary: string; progress: string;
   conclusion: string; status: TopicStatus; pinned: boolean; locked: boolean;
+  title_locked?: boolean; status_locked?: boolean; closed_at?: string | null; closed_reason?: string;
   last_activity_at: string; turn_count: number; todo_count: number;
   open_todo_count: number; subtask_count: number;
   turns: TopicTurn[]; subtasks: TopicSubtask[]; todos: TopicTodo[];
@@ -77,11 +108,12 @@ export function dreamMetrics(stats: DreamStats) {
 }
 
 export function filterDreamReport(report: DreamReport, space: string, now = Date.now()): DreamReport {
-  const cutoff = now - 48 * 60 * 60 * 1000;
   const latestAllowed = now + 5 * 60 * 1000;
   const topics = report.topics.filter((topic) => {
     if (topic.status !== "active" || (space && topic.space_slug !== space)) return false;
     const activity = Date.parse(topic.last_activity_at ?? "");
+    const days = topic.wait_state === "waiting_external" ? 14 : 2;
+    const cutoff = now - days * 24 * 60 * 60 * 1000;
     return activity >= cutoff && activity <= latestAllowed;
   });
   const matches = (item: { space_slug?: string }) => item.space_slug === space;

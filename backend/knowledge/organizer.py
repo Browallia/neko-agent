@@ -5,8 +5,9 @@ import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from backend.agent import deepseek
 from backend.core import storage
@@ -23,6 +24,15 @@ _wiki_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wiki-ingest")
 _wiki_capacity = BoundedSemaphore(32)
 
 
+class TopicUpdate(BaseModel):
+    model_config = ConfigDict(strict=True)
+    topic_id: int
+    progress: str = ""
+    conclusion: str = ""
+    evidence: str = ""
+    closure_signal: Literal["none", "likely_done", "waiting_external", "superseded"] = "none"
+
+
 class Summary(BaseModel):
     model_config = ConfigDict(strict=True)
     domain: str | None = None
@@ -31,8 +41,21 @@ class Summary(BaseModel):
     parent: int | None = None
     topic_id: int | None = None
     new_topic: dict | None = None
+    topic_updates: list[TopicUpdate] = []
     wiki_worthy: bool = False
     topic_hint: str = ""
+
+    @field_validator("topic_updates", mode="before")
+    @classmethod
+    def validate_updates(cls, value):
+        result = []
+        if isinstance(value, list):
+            for item in value[:3]:
+                try:
+                    result.append(TopicUpdate.model_validate(item))
+                except ValidationError:
+                    continue
+        return result
 
 
 def submit(turn):
@@ -65,10 +88,16 @@ def _organize(mid):
         if topics.private_turn(turn):
             return
         spaces = semantic_router.active_spaces(db)
+        active_slugs = {space["slug"] for space in spaces}
         recent = topics.recent(db, mid)
-        space_topics = (
-            topics.recent_space_topics(db, turn["domain"]) if turn["domain"] else []
-        )
+        candidate_spaces = []
+        if turn["domain"] in active_slugs:
+            candidate_spaces = [turn["domain"]]
+        elif semantic_router.is_unassigned_row(turn) and not turn["archived"]:
+            candidate_spaces = [space["slug"] for space in spaces]
+        space_topics = redact_secret_fields([
+            topic for slug in candidate_spaces for topic in topics.recent_space_topics(db, slug)
+        ])
         has_active_subtasks = bool(
             db.execute(
                 """SELECT 1 FROM subtasks
@@ -78,21 +107,20 @@ def _organize(mid):
                 (mid, mid),
             ).fetchone()
         )
-        turn["content"] = storage.merged_user_content(db, mid, turn["content"])
-    safe_turn = redact_secret_fields({key: turn[key] for key in ("content", "reply", "quoted_text")})
+        merged_content = storage.merged_user_content(db, mid, turn["content"])
+    safe_turn = redact_secret_fields({key: turn[key] for key in ("reply", "quoted_text")} | {"content": merged_content})
     raw_summary = deepseek.summarize(
         safe_turn,
         safe_turn["reply"],
         spaces=redact_secret_fields(spaces),
         recent=redact_secret_fields(recent),
-        space_topics=redact_secret_fields(space_topics),
+        space_topics=space_topics,
     )
     if not raw_summary:
         return
     result = Summary.model_validate(raw_summary)
     if SECRET.search(result.model_dump_json()):
         return
-    active_slugs = {s["slug"] for s in spaces}
     if result.domain is not None and result.domain not in active_slugs:
         result = result.model_copy(update={"domain": None})
 
@@ -119,21 +147,27 @@ def _organize(mid):
             not current.get("domain_locked")
             and not archived
             and not has_active_subtasks
-            and semantic_decision is None
+            and (semantic_decision is None or semantic_decision.confidence == "low")
             and result.archived
             and result.domain in active_slugs
         ):
-            domain = result.domain
-            archived = True
-            semantic_router.apply_domain_update(
-                db, mid, domain, sync_record=True, notify=True
-            )
+            if semantic_router.apply_domain_update(db, mid, result.domain):
+                domain = storage.redirect(db, result.domain)
+                archived = True
         parent = result.parent if result.parent in {r["id"] for r in recent} else None
         topics.link(db, mid, {**(result.topic or {}), "parent": parent})
         if domain:
+            candidates = {topic["id"] for topic in space_topics if topic["space_slug"] == domain}
             topics.assign_or_create_topic(
-                db, mid, topic_id=result.topic_id, new_topic=result.new_topic
+                db, mid, topic_id=result.topic_id if result.topic_id in candidates else None,
+                new_topic=result.new_topic,
             )
+            if result.topic_updates:
+                topics.apply_turn_updates(
+                    db, mid, domain,
+                    [update.model_dump() for update in result.topic_updates],
+                    candidates,
+                )
         db.notify("message", mid)
         if (
             not archived

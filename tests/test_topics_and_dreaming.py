@@ -1,12 +1,13 @@
+# ruff: noqa: F811
 import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from test_semantic_routing import MockRuntimeAdapter, client, env_home  # noqa: F401
 
 from backend.core import storage, todos
 from backend.knowledge import dreaming, routines, topics
 from backend.runtime import adapters, aux_llm
-from test_semantic_routing import MockRuntimeAdapter, client, env_home  # noqa: F401
 
 
 def add_turn(db, now, content, domain="daily", reply="", **fields):
@@ -123,6 +124,12 @@ def test_dream_reclassifies_before_reporting_and_refreshes_manual_briefing(
                     }
                 ]
             }
+        if "open_topics" in body:
+            return {"updates": [{
+                "topic_id": body["open_topics"][0]["id"], "action": "mark_done",
+                "evidence_subtask_id": tid, "evidence_quote": "支持查询行情和持仓",
+                "reason": "长桥 CLI 接入调研已验证",
+            }]}
         assert "decisions" not in body
         if "turns" in body and "spaces" in body:
             return {
@@ -388,7 +395,7 @@ def test_dream_report_filters_current_and_historical_topics(client, monkeypatch)
         )
         completed, _ = linked("已完成主题", now, "done")
         paused, _ = linked("暂停主题", now, "paused")
-        closed, _ = linked("已收尾主题", now, progress="任务已完成")
+        closed, _ = linked("已收尾主题", now - timedelta(days=6), progress="任务已完成")
         pending, pending_mid = linked("仍有待办的主题", now, progress="任务已完成")
         db.execute(
             "INSERT INTO tasks(source_msg_id,status) VALUES(?,'todo')", (pending_mid,)
@@ -457,7 +464,7 @@ def test_dream_report_filters_current_and_historical_topics(client, monkeypatch)
         item["id"]: item
         for item in client.get("/api/spaces/daily/topics").json()["topics"]
     }
-    assert space[closed]["status"] == "done"
+    assert space[closed]["status"] == "paused"
     assert space[stale]["status"] == "active"
     assert space[stale]["turns"][0]["id"] == old_message
 
@@ -542,9 +549,9 @@ def test_dream_clustering_does_not_reopen_done_topics_with_only_old_evidence(
 
 @pytest.mark.parametrize(
     ("suggested", "stored"),
-    [("done", "done"), ("paused", "paused"), ("active", "paused"), (None, "paused")],
+    [("done", "active"), ("paused", "active"), ("active", "active"), (None, "active")],
 )
-def test_dream_clustering_creates_inactive_topics_from_old_evidence(
+def test_dream_clustering_leaves_state_transitions_to_reconciliation_and_decay(
     env_home, monkeypatch, suggested, stored
 ):
     monkeypatch.setattr(aux_llm, "routes", lambda: [])

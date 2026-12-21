@@ -1,7 +1,8 @@
 import { ArrowUpRight, ChevronDown, Download, MoonStar } from "lucide-react";
-import { dreamDetailsAvailable, dreamMetrics, filterDreamReport, shortDay, spaceTone, type DreamEntry, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
+import { dreamDetailsAvailable, dreamMetrics, filterDreamReport, shortDay, spaceTone, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type DreamEntry, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
 import { Markdown } from "./markdown";
 import { SkillProposalCard } from "./skill-proposal-card";
+import { TopicFollowups, TopicWait } from "./topic-followups";
 import { TopicTodoRow } from "./space-topics";
 import "../styles/dream-report.css";
 
@@ -9,7 +10,7 @@ const proposalLabels: Record<string, string> = { space: "空间建议", memory: 
 
 export function DreamReportView({
   entries, day, select, space, spaceName, clearSpace, expanded, toggleExpanded, locate, enter, toggle, todoStates,
-  resolveProposal, resolving,
+  resolveProposal, resolving, updateTopic, dismissTopicAction,
 }: {
   entries: DreamEntry[]; day?: string; select: (day: string) => void;
   space: string; spaceName?: string; clearSpace: () => void;
@@ -19,6 +20,7 @@ export function DreamReportView({
   todoStates: Map<number, boolean>;
   resolveProposal: ResolveProposal;
   resolving: ProposalResolution | null;
+  updateTopic: UpdateTopic; dismissTopicAction: DismissTopicAction;
 }) {
   const entry = entries.find((item) => item.day === day) || entries[0];
   if (!entry) return null;
@@ -80,7 +82,9 @@ export function DreamReportView({
               </div>
               {topic.summary && !topic.key_conclusions.includes(topic.summary) && <p>{topic.summary}</p>}
               {topic.key_conclusions.length > 0 && <ul>{topic.key_conclusions.map((text) => <li key={text}>{text}</li>)}</ul>}
-              {topic.next_actions.length > 0 && <div className="dream-next"><b>待跟进</b><ul>{topic.next_actions.map((text) => <li key={text}>{text}</li>)}</ul></div>}
+              <TopicWait wait_state={topic.wait_state} wait_note={topic.wait_note} />
+              <TopicFollowups id={topic.topic_id} status={topic.status} actions={topicFollowupTexts(topic)}
+                update={updateTopic} dismiss={dismissTopicAction} />
               <div className="topic-actions">
                 {topic.latest_message_id != null && <button onClick={() => locate(topic.latest_message_id!)}>定位原文 <ArrowUpRight /></button>}
                 <button onClick={() => enter(topic.space_slug)}>进入空间 <ArrowUpRight /></button>

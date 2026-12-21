@@ -215,6 +215,7 @@ def morning_events(db, day, digest_text):
 def _dream(now, at, manual):
     reclassified = dreaming.reclassify_unassigned_turns(now=now)
     dreaming.cluster_all_spaces(now=now, status_window=dreaming.TOPIC_ACTIVITY_WINDOW)
+    topics.reconcile_open_topics(now=now)
     with database() as db:
         briefing_day = (
             now.date().isoformat() if manual else dreaming.briefing_day_for(now, at, db)

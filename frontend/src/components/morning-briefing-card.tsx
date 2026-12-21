@@ -2,6 +2,8 @@ import { useId, useRef, useState } from "react";
 import { CalendarRange, ChevronDown, ChevronRight, RotateCcw, Sunrise, Trash2 } from "lucide-react";
 import type { BriefingPluginSection, MorningBriefing } from "../lib/chat-types";
 import { todoDisplayDetail, todoDisplaySummary } from "../lib/todo-display";
+import { topicFollowupTexts, type UpdateTopic, type DismissTopicAction } from "../lib/dream-types";
+import { TopicFollowups, TopicWait } from "./topic-followups";
 import { BriefingPluginSections } from "./briefing-plugin-sections";
 import "./morning-briefing-card.css";
 
@@ -10,6 +12,8 @@ type Props = {
   scheduledAt: string | null;
   editSchedule: () => void;
   finishTodo: (id: number) => Promise<boolean>;
+  updateTopic?: UpdateTopic;
+  dismissTopicAction?: DismissTopicAction;
   openSpace: (slug: string) => void;
   openEcho: (id: number) => void;
   openDreaming: () => void;
@@ -34,7 +38,7 @@ function spaceTone(slug: string): string {
 export function MorningBriefingCard({
   briefing, scheduledAt, editSchedule, finishTodo, openSpace, openEcho,
   openDreaming, openProposals, openWiki, deleteWiki, rollbackWiki,
-  askPrompt, openPluginDetail,
+  askPrompt, openPluginDetail, updateTopic, dismissTopicAction,
 }: Props) {
   const { date, sections } = briefing;
   const titleId = useId();
@@ -156,7 +160,7 @@ export function MorningBriefingCard({
             <h3>近期进展</h3>
             <ul>
               {section.items.map((topic) => (
-                <li key={topic.topic_id}>
+                <li key={topic.topic_id} className={topic.done ? "morning-topic-inactive" : undefined}>
                   <button type="button" className="morning-topic" onClick={() => openSpace(topic.space_slug)}>
                     <span className="morning-topic-label">
                       <small>{topic.space_label}</small>{" "}
@@ -165,6 +169,10 @@ export function MorningBriefingCard({
                     <ChevronRight aria-hidden="true" />
                   </button>
                   {topic.summary && <p className="morning-topic-summary" title={topic.summary}>{topic.summary}</p>}
+                  {!topic.done && <TopicWait wait_state={topic.wait_state} wait_note={topic.wait_note} />}
+                  {Number.isInteger(topic.topic_id) && updateTopic && dismissTopicAction &&
+                    <TopicFollowups id={topic.topic_id} status={topic.status ?? "active"}
+                      actions={topicFollowupTexts(topic)} update={updateTopic} dismiss={dismissTopicAction} canRestore />}
                 </li>
               ))}
             </ul>

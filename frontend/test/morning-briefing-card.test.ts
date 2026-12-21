@@ -5,6 +5,7 @@ import test from "node:test";
 import { Window } from "happy-dom";
 import { act, createElement } from "react";
 import ts from "typescript";
+import { queueTopicChange, topicStatusLabels } from "../src/lib/dream-types.ts";
 import { clearWikiCurationFromBriefings, mergeMessageUpdate, removeWikiFromBriefings } from "../src/lib/message-update.ts";
 import type { MorningBriefing, Turn } from "../src/lib/chat-types.ts";
 
@@ -225,6 +226,7 @@ test("DreamReportView renders an archived TopicTodoRow even with a stale live st
     }],
     select: noop, space: "daily", clearSpace: noop, expanded: true, toggleExpanded: noop,
     locate: noop, enter: noop, toggle: async () => { requests++; return true; },
+    updateTopic: async () => true, dismissTopicAction: async () => true,
     todoStates: new Map([[208, false]]), resolving: null, resolveProposal: async () => true,
   }));
   const row = container.querySelector<HTMLLabelElement>(".topic-todo")!;
@@ -268,7 +270,8 @@ test("time editor submits a changed time and supports one-click creation", async
 
 test("an SSE message update syncs the same todo across briefing cards", () => {
   const app = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
-  assert.match(app, /if \(type === "message"[\s\S]+?json\("messages\/" \+ id\)[\s\S]+?mergeMessageUpdate\(current, updated/);
+  assert.match(app, /if \(type === "message" && typeof id === "number"\) refreshMessage\(id\)/);
+  assert.match(app, /const refreshMessage[\s\S]+?json\("messages\/" \+ id\)[\s\S]+?mergeMessageUpdate\(current, updated/);
   const todo = { id: 42, content: "发布", due_at: null, done: false };
   const card = (id: number, todoId: number): Turn => ({
     id, morning_briefing: { ...empty, sections: [{ kind: "todos", items: [{ ...todo, id: todoId }] }] },
@@ -513,4 +516,103 @@ test("morning briefing todo list displays concise summary and soft original deta
     container.querySelector(".morning-todo-detail")?.textContent || "",
     /季度预算明细/,
   );
+});
+
+test("briefing topic controls save once and render the reconciled status", async (t) => {
+  const { container, render } = mount(t);
+  const calls: unknown[] = [];
+  let finish!: (ok: boolean) => void;
+  const pending = new Promise<boolean>((resolve) => { finish = resolve; });
+  const topic = {
+    topic_id: 7, space_slug: "work", space_label: "工作", title: "上线复盘", summary: "已过评审",
+    wait_state: "waiting_external" as const, wait_note: "等待供应商", next_actions: ["提醒供应商"],
+  };
+  const updateTopic = (id: number, patch: object) => {
+    calls.push([id, patch]);
+    return pending;
+  };
+  const card = (done = false) => createElement(MorningBriefingCard, {
+    ...actions, updateTopic, dismissTopicAction: async () => true,
+    briefing: { ...empty, sections: [{ kind: "topics", items: [{ ...topic, done, status: done ? "done" : "active" }] }] },
+  });
+  render(card());
+  assert.match(container.textContent!, /等待外部 · 等待供应商/);
+  assert.match(container.textContent!, /提醒供应商/);
+  const complete = Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.includes("标记完成"))!;
+  act(() => { complete.click(); complete.click(); });
+  assert.deepEqual(calls, [[7, { status: "done", status_locked: true }]]);
+  assert.equal(complete.disabled, true);
+  await act(async () => { finish(true); await pending; });
+  render(card(true));
+  assert.equal(container.querySelector(".morning-topic-inactive .topic-status")?.textContent, "已完成");
+});
+
+test("Dreaming renders structured actions and legacy text, and sends dismiss and pause", async (t) => {
+  const { container, render } = mount(t);
+  const calls: unknown[] = [];
+  const base = {
+    space_slug: "work", space_name: "工作", status: "active" as const, summary: "",
+    key_conclusions: [], latest_message_id: null, turn_count: 1, subtask_count: 0,
+    open_todo_count: 0, last_activity_at: new Date().toISOString(),
+  };
+  render(createElement(DreamReportView, {
+    entries: [{ day: empty.date, memory: "", report: {
+      version: 2, day: empty.date, headline: "每日摘要",
+      stats: { active_topics: 2, open_todos: 0, proposals: 0, reclassified_turns: 0 },
+      topics: [
+        { ...base, topic_id: 1, title: "更新接口", wait_state: "waiting_external", wait_note: "等待提交修订",
+          last_activity_at: new Date(Date.now() - 6 * 86_400_000).toISOString(),
+          next_actions: ["旧兼容值"], next_action_items: [
+          { text: "等待复审", evidence_kind: "external_wait", source_message_id: 25 },
+        ] },
+        { ...base, topic_id: 2, title: "历史主题", next_actions: ["历史待跟进"] },
+      ],
+      todos: [], insights: [], proposals: [], brief_note: "", conflicts_text: "",
+    } }],
+    select: noop, space: "", clearSpace: noop, expanded: true, toggleExpanded: noop,
+    locate: noop, enter: noop, toggle: async () => true, todoStates: new Map(),
+    resolving: null, resolveProposal: async () => true,
+    updateTopic: async (id, patch) => { calls.push([id, patch]); return true; },
+    dismissTopicAction: async (id, text) => { calls.push([id, text]); return true; },
+  }));
+  assert.doesNotMatch(container.textContent!, /旧兼容值/);
+  assert.match(container.textContent!, /等待外部 · 等待提交修订/);
+  assert.match(container.textContent!, /历史待跟进/);
+  await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="忽略待跟进：等待复审"]')!.click(); });
+  const pause = Array.from(container.querySelectorAll(".dream-topic button")).find((button) => button.textContent?.trim() === "暂停") as HTMLButtonElement;
+  await act(async () => { pause.click(); });
+  assert.deepEqual(calls, [[1, "等待复审"], [1, { status: "paused", status_locked: true }]]);
+});
+
+test("App sends immediate Toast undo after the original topic change", async () => {
+  const app = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+  const source = app.slice(app.indexOf("  function writeTopicChange("), app.indexOf("  const dismissTopicAction:"));
+  const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } });
+  const setup = new Function("queueTopicChange", "topicStatusLabels", `
+    const calls = [];
+    const pending = new Map();
+    const topicRequests = { current: pending };
+    const authGeneration = { current: 0 };
+    const panelRef = { current: "" };
+    const setSpaceData = () => {};
+    const setTurns = () => {};
+    const setTopicDataRevision = () => {};
+    const updateTopicsInDreams = () => {};
+    const setToast = (toast) => toast?.undo?.();
+    const api = async (path, options) => {
+      const patch = JSON.parse(options.body);
+      calls.push([path, patch]);
+      return { json: async () => patch };
+    };
+    ${outputText}
+    return { updateTopic, pending, calls };
+  `);
+  const { updateTopic, pending, calls } = setup(queueTopicChange, topicStatusLabels);
+  assert.equal(await updateTopic(7, { status: "paused", status_locked: true }), true);
+  assert.equal(await pending.get(7), true);
+  assert.deepEqual(calls, [
+    ["topics/7", { status: "paused", status_locked: true }],
+    ["topics/7", { status: "active", status_locked: false }],
+  ]);
+  assert.equal(pending.size, 0);
 });

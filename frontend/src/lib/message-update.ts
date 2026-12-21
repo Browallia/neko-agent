@@ -1,4 +1,4 @@
-import type { MorningBriefing, Turn } from "./chat-types";
+import type { BriefingTopic, MorningBriefing, Turn } from "./chat-types";
 
 type BriefingSection = MorningBriefing["sections"][number];
 
@@ -88,5 +88,19 @@ export function clearWikiCurationFromBriefings(turns: Turn[], sha?: string | nul
       }
     }
     return changed ? { ...turn, morning_briefing: { ...briefing, sections } } : turn;
+  });
+}
+
+export function updateTopicsInBriefings(
+  turns: Turn[], topicId: number, update: (topic: BriefingTopic) => BriefingTopic,
+): Turn[] {
+  return turns.map((turn) => {
+    const briefing = turn.morning_briefing;
+    if (!briefing) return turn;
+    const sections = briefing.sections.map((section) => section.kind === "topics" ? {
+      ...section,
+      items: section.items.map((topic) => topic.topic_id === topicId ? update(topic) : topic),
+    } : section);
+    return { ...turn, morning_briefing: { ...briefing, sections } };
   });
 }

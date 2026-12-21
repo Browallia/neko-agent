@@ -869,6 +869,32 @@ def init():
             if column not in wiki_cols:
                 db.execute(f"ALTER TABLE wiki_pages ADD COLUMN {column} {declaration}")
 
+        topic_cols = {r["name"] for r in db.execute("PRAGMA table_info(space_topics)")}
+        for column, declaration in {
+            "status_locked": "INTEGER NOT NULL DEFAULT 0",
+            "status_source": "TEXT NOT NULL DEFAULT 'auto'",
+            "wait_state": "TEXT NOT NULL DEFAULT ''",
+            "wait_note": "TEXT NOT NULL DEFAULT ''",
+            "wait_message_id": "INTEGER REFERENCES messages(id) ON DELETE SET NULL",
+            "wait_evidence_at": "TEXT",
+            "wait_subtask_id": "INTEGER REFERENCES subtasks(id) ON DELETE SET NULL",
+            "closed_at": "TEXT",
+            "closed_reason": "TEXT NOT NULL DEFAULT ''",
+            "closed_by_message_id": "INTEGER REFERENCES messages(id) ON DELETE SET NULL",
+            "closed_by_subtask_id": "INTEGER REFERENCES subtasks(id) ON DELETE SET NULL",
+            "progress_evidence_at": "TEXT",
+            "closure_candidate_json": "TEXT NOT NULL DEFAULT ''",
+            "dismissed_actions_json": "TEXT NOT NULL DEFAULT '[]'",
+        }.items():
+            if column not in topic_cols:
+                db.execute(f"ALTER TABLE space_topics ADD COLUMN {column} {declaration}")
+        if "status_locked" not in topic_cols:
+            # Older manual and automatic completions have indistinguishable status.
+            db.execute(
+                """UPDATE space_topics SET status_locked=1,closed_at=updated_at,
+                          closed_reason='legacy_completion' WHERE status='done'"""
+            )
+
         if "topic" not in msg_cols:
             topics.migrate(db)
         for i, (slug, name) in enumerate(LABELS.items()):
@@ -1202,6 +1228,7 @@ def hydrate_turns(db, rows):
             for ref in ref_list:
                 ref["title"] = _subtasks.safe_detail(ref.get("title"))
     briefing_todos = []
+    briefing_topics = []
     briefing_wikis = []
     for turn in turns:
         raw_briefing = turn.get("morning_briefing")
@@ -1242,6 +1269,10 @@ def hydrate_turns(db, rows):
                                        for key in ("space_slug", "space_label", "title"))
                                 and (item.get("summary") is None or isinstance(item["summary"], str))
                             ]
+                            for item in items:
+                                if item.get("next_actions") and "next_action_items" not in item:
+                                    item.setdefault("last_activity_at", turn["created_at"])
+                            briefing_topics.extend(items)
                         else:
                             items = [item for item in items if type(item.get("id")) is int]
                         section["items"] = items
@@ -1311,6 +1342,10 @@ def hydrate_turns(db, rows):
                 todo["archived"] = True
             else:
                 todo.pop("archived", None)
+    if briefing_topics:
+        from backend.knowledge import topics
+
+        topics.reconcile_briefing_topics(db, briefing_topics)
     if briefing_wikis:
         wiki_ids = sorted({item["id"] for section in briefing_wikis for item in section["items"]})
         existing_wiki_ids = set()

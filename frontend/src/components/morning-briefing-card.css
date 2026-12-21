@@ -809,3 +809,5 @@
   color: var(--morning-accent-text);
   font-size: 12px;
 }
+
+.morning-topic-inactive .morning-topic-label { color: var(--text-secondary); }

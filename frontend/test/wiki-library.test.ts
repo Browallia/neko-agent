@@ -21,6 +21,7 @@ const extensions = new Map([
   ["./skills", ".tsx"],
   ["./skill-proposal-card", ".tsx"],
   ["./space-topics", ".tsx"],
+  ["./topic-followups", ".tsx"],
   ["./subtasks", ".tsx"],
   ["./codex-effort", ".tsx"],
   ["./approval-card", ".tsx"],
@@ -429,6 +430,7 @@ test("Skill proposal expands in the report and briefing and supports legacy text
     select: () => {}, space: "", clearSpace: () => {}, expanded: true, toggleExpanded: () => {},
     locate: (id: number) => located.push(id), enter: () => {}, toggle: async () => true,
     todoStates: new Map<number, boolean>(),
+    updateTopic: async () => true, dismissTopicAction: async () => true,
   };
   const card = () => container.querySelector(".skill-briefing-card")!;
   const button = (label: string) => [...card().querySelectorAll("button")].find((node) => node.textContent?.trim() === label)!;
