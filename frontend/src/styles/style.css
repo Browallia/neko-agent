@@ -1396,7 +1396,8 @@ input {
     padding: 0;
     justify-content: center;
   }
-  .rail :is(.nav, .themes, .qr-trigger) {
+  .rail :is(.nav, .themes, .qr-trigger),
+  .rail .sidebar-version-footer .sidebar-logout {
     width: 40px;
     margin-inline: auto;
   }

@@ -11,7 +11,7 @@ export function UpdateBanner({ build, onRefresh }: { build: string; onRefresh: (
   return (
     <section className="update-banner" aria-label="界面更新">
       <span role="status">{build === "reload" ? "部分界面资源需要重新加载" : "Neko 界面已更新"}</span>
-      <button type="button" className="pill" onClick={onRefresh}>刷新界面</button>
+      <button type="button" className="pill update-primary" onClick={onRefresh}>刷新界面</button>
     </section>
   );
 }
@@ -23,21 +23,28 @@ export function VersionNotice({ build, onRefresh, update, onOpen }: {
   onOpen: () => void;
 }) {
   if (build) return <UpdateBanner build={build} onRefresh={onRefresh} />;
-  if (!update.latest || !update.announce) return null;
+  if (!update.announce) return null;
 
   const transaction = update.info?.pending_update;
-  const relevant = !transaction?.target_version || transaction.target_version === update.latest;
+  const version = update.noticeVersion;
+  const updating = update.pending || update.busy === "apply";
+  const canApply = update.info?.can_apply && update.latest && version === update.latest;
+  const relevant = !transaction?.target_version || transaction.target_version === version;
   const stage = update.busy === "apply" ? "正在发起更新" : relevant ? update.stage : "";
   const error = update.applyError || (relevant && (transaction?.error || transaction?.rollback_error));
 
   return (
     <section className="update-banner release-notice" aria-label="新版本更新">
-      <span role="status">发现新版本 {displayVersion(update.latest)}{stage && " · " + stage}</span>
+      <span role="status">{version
+        ? (version === update.latest ? "发现新版本 " : "应用更新 ") + displayVersion(version)
+        : "应用更新"}{stage && " · " + stage}</span>
       <div className="release-actions">
-        <button type="button" className="pill" onClick={update.dismiss}>忽略</button>
-        <button type="button" className="pill release-primary"
-          disabled={Boolean(update.busy) || update.pending}
-          onClick={update.info?.can_apply ? () => void update.action("apply") : onOpen}>更新</button>
+        <button type="button" className="pill" disabled={updating} onClick={update.dismiss}>忽略</button>
+        <button type="button" className="pill update-primary"
+          disabled={Boolean(canApply && (update.busy || update.pending))}
+          onClick={canApply ? () => void update.action("apply") : onOpen}>
+          {canApply ? "更新" : "查看详情"}
+        </button>
       </div>
       {error && <span className="release-error" role="alert">{error}</span>}
     </section>
@@ -95,6 +102,7 @@ export function VersionDialog({ open, onDismiss, build, onRefresh, update }: {
 
 export function VersionPanel({ update }: { update: VersionUpdate }) {
   const { info, latest, busy, pending, canCancel, checked, stage, error, action } = update;
+  const canCheck = info?.can_check ?? Boolean(error);
   const status = busy === "check" ? "正在检查更新"
     : busy === "apply" ? "正在发起更新"
     : stage || (checked && !latest && !error ? "已是最新版本" : "");
@@ -112,7 +120,7 @@ export function VersionPanel({ update }: { update: VersionUpdate }) {
           : <p>网页更新不可用。对于 systemd 等托管的服务，请在托管器外的安装目录运行 <code>python -m backend.ops.updater apply</code>。需要手动迁移的版本请按发布说明操作。</p>
       )}
       <div className="row">
-        <button type="button" className="pill" disabled={Boolean(busy) || !info?.can_check || pending}
+        <button type="button" className="pill" disabled={Boolean(busy) || !canCheck || pending}
           onClick={() => void action("check")}>检查更新</button>
         {latest && info?.can_apply && <button type="button" className="pill"
           disabled={Boolean(busy) || pending} onClick={() => void action("apply")}>一键平滑更新</button>}

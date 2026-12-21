@@ -832,6 +832,10 @@ function App() {
   const ready = Boolean(stats) && !locked;
   const subscribeEvents = useEvents(ready, api, observeBuild);
   const versionUpdate = useVersionUpdate(ready, api, subscribeEvents, onManualUpdate);
+  function openVersion() {
+    setMobile(false);
+    setVersionOpen(true);
+  }
   function hasRefreshEdits() {
     return refreshProtected(draft, files.length, Boolean(quote), Boolean(document.querySelector("dialog[open]")));
   }
@@ -2663,7 +2667,7 @@ function App() {
         })}
       </div>
       <PwaInstallButton install={pwaInstall} />
-      <SidebarVersionFooter update={versionUpdate} onOpen={() => setVersionOpen(true)}
+      <SidebarVersionFooter update={versionUpdate} onOpen={openVersion}
         onLogout={hasAgentToken ? lockSession : undefined} />
     </>
   );
@@ -2825,7 +2829,7 @@ function App() {
           )}
         </header>
         {!panel && !versionOpen && <VersionNotice build={newBuild} onRefresh={refreshBuild}
-          update={versionUpdate} onOpen={() => setVersionOpen(true)} />}
+          update={versionUpdate} onOpen={openVersion} />}
         {toast && (
           <div className="app-toast" role="status" aria-live="polite">
             {toast.message}

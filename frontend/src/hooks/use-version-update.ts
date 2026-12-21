@@ -52,6 +52,7 @@ export function useVersionUpdate(
   const [busy, setBusy] = useState<Action>();
   const [checked, setChecked] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [showOutcome, setShowOutcome] = useState(false);
   const [dismissed, setDismissed] = useState(() => {
     try { return window.localStorage.getItem(dismissedKey); } catch { return null; }
   });
@@ -63,6 +64,7 @@ export function useVersionUpdate(
       setBusy(undefined);
       setChecked(false);
       setCancelling(false);
+      setShowOutcome(false);
       setActionError(undefined);
       setLoadError("");
       onManualUpdate(false);
@@ -72,9 +74,19 @@ export function useVersionUpdate(
     let read: AbortController | undefined;
     let acting = false;
     let refreshAfterAction = false;
+    let previousTransaction: VersionInfo["pending_update"] | undefined;
 
     function accept(data: VersionInfo) {
-      const status = data.pending_update.status || "";
+      const transaction = data.pending_update;
+      const status = transaction.status || "";
+      const newStage = stages[status] && previousTransaction &&
+        (previousTransaction.status !== transaction.status ||
+          previousTransaction.target_version !== transaction.target_version);
+      if (active.has(status) || newStage) setShowOutcome(true);
+      if (newStage) {
+        setActionError(error => error?.kind === "apply" ? undefined : error);
+      }
+      previousTransaction = transaction;
       setInfo(data);
       setLoadError("");
       if (!cancellable.has(status)) setCancelling(false);
@@ -105,7 +117,10 @@ export function useVersionUpdate(
       setBusy(kind);
       setActionError(undefined);
       if (kind === "check") setChecked(false);
-      if (kind === "apply") onManualUpdate(true);
+      if (kind === "apply") {
+        setShowOutcome(true);
+        onManualUpdate(true);
+      }
       try {
         const response = await api("system/update/" + kind, { method: "POST", signal: lifecycle.signal });
         const data = await response.json();
@@ -143,21 +158,31 @@ export function useVersionUpdate(
   }, [enabled, api, subscribe, onManualUpdate]);
 
   const latest = info?.update_available ? info.latest_version : null;
-  const status = cancelling ? "cancelling" : info?.pending_update.status || "";
+  const transaction = info?.pending_update;
+  const status = cancelling ? "cancelling" : transaction?.status || "";
+  const pending = active.has(status);
+  const applyError = actionError?.kind === "apply" ? actionError.message : undefined;
+  const updating = pending || busy === "apply";
+  const showTransaction = updating || (showOutcome && Boolean(stages[status] || applyError));
+  const noticeVersion = showTransaction && busy !== "apply" && !applyError
+    ? transaction?.target_version || latest : latest;
 
   return {
     info, latest, busy, checked,
-    pending: active.has(status),
+    pending,
     canCancel: Boolean(info?.can_apply && cancellable.has(status)),
     stage: stages[status],
     error: actionError?.message || loadError || info?.last_error || info?.pending_update.error,
-    applyError: actionError?.kind === "apply" ? actionError.message : undefined,
+    applyError,
     action: (kind: Action) => run.current(kind),
-    announce: Boolean(latest && latest !== dismissed),
+    noticeVersion,
+    announce: showTransaction || Boolean(latest && latest !== dismissed),
     dismiss: () => {
-      if (!latest) return;
-      setDismissed(latest);
-      try { window.localStorage.setItem(dismissedKey, latest); } catch { /* Keep dismissal for this session. */ }
+      if (updating) return;
+      setShowOutcome(false);
+      if (!noticeVersion) return;
+      setDismissed(noticeVersion);
+      try { window.localStorage.setItem(dismissedKey, noticeVersion); } catch { /* Keep dismissal for this session. */ }
     },
   };
 }
