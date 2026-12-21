@@ -224,7 +224,7 @@ def webhook_source(tmp_path):
         ("manifest", "capabilities", []),
         ("manifest", "permissions", ["secrets:own"]),
         ("manifest", "permissions", ["http:webhook"]),
-        ("manifest", "min_pa_version", "0.9.1"),
+        ("manifest", "min_pa_version", "99.0.0"),
         ("webhook", "endpoint", "../ingest"),
         ("webhook", "endpoint", "a/b"),
         ("webhook", "endpoint", 1),

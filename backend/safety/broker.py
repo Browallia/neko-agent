@@ -279,8 +279,10 @@ class ApprovalBroker:
         tool_name: str,
         decision: PolicyDecision,
         ttl_sec: float,
+        *,
+        approval_id: str | None = None,
     ) -> dict[str, Any]:
-        approval_id = str(uuid.uuid4())
+        approval_id = approval_id or str(uuid.uuid4())
         created = _now_iso()
         expires = _expires_iso(ttl_sec)
         safe_preview = redact_preview(decision.preview, max_len=4000)
@@ -294,6 +296,10 @@ class ApprovalBroker:
             db.execute("BEGIN IMMEDIATE")
             if ctx.scope_type == "main_chat" and ctx.message_id is not None:
                 ctx.message_id = reply_anchor(db, ctx.message_id)
+                with self._lock:
+                    waiter = self._waiters.get(approval_id)
+                    if waiter is not None:
+                        waiter.message_id = ctx.message_id
             row = db.execute(
                 """INSERT INTO approvals(
                      id, scope_type, message_id, subtask_id, subtask_attempt,
@@ -544,8 +550,7 @@ class ApprovalBroker:
             return ApprovalGrant(approved=False, status="short_circuited", reason=reason)
 
         ttl = ttl_override if ttl_override is not None else float(self._policy.ttl_for(eff_ctx.scope_type))
-        record = await asyncio.to_thread(self._create_pending_record, eff_ctx, tool_name, decision, ttl)
-        approval_id = record["id"]
+        approval_id = str(uuid.uuid4())
 
         loop = asyncio.get_running_loop()
         future: asyncio.Future[ApprovalGrant] = loop.create_future()
@@ -557,6 +562,27 @@ class ApprovalBroker:
         )
         with self._lock:
             self._waiters[approval_id] = waiter
+
+        create_record = asyncio.create_task(asyncio.to_thread(
+            self._create_pending_record, eff_ctx, tool_name, decision, ttl,
+            approval_id=approval_id,
+        ))
+        try:
+            record = await asyncio.shield(create_record)
+        except asyncio.CancelledError:
+            try:
+                # The database write can still finish after the request is cancelled.
+                with suppress(Exception):
+                    await create_record
+                    await asyncio.to_thread(self._finalize_terminal, approval_id, "cancelled", "任务已取消")
+            finally:
+                with self._lock:
+                    self._waiters.pop(approval_id, None)
+            raise
+        except Exception:
+            with self._lock:
+                self._waiters.pop(approval_id, None)
+            raise
 
         # Enter waiting_approval for subtask (frees SUBTASK_CONCURRENCY slot & pauses idle timeout)
         entered_subtask_wait = False
@@ -692,13 +718,21 @@ class ApprovalBroker:
             return ApprovalGrant(approved=False, status="short_circuited", reason=reason)
 
         ttl = ttl_override if ttl_override is not None else float(self._policy.ttl_for(eff_ctx.scope_type))
-        record = self._create_pending_record(eff_ctx, tool_name, decision, ttl)
-        approval_id = record["id"]
+        approval_id = str(uuid.uuid4())
 
         sync_event = threading.Event()
         waiter = _Waiter(sync_event=sync_event, emit_event=eff_ctx.emit_event, message_id=eff_ctx.message_id)
         with self._lock:
             self._waiters[approval_id] = waiter
+
+        try:
+            record = self._create_pending_record(
+                eff_ctx, tool_name, decision, ttl, approval_id=approval_id,
+            )
+        except BaseException:
+            with self._lock:
+                self._waiters.pop(approval_id, None)
+            raise
 
         token = cancel_token or eff_ctx.cancel_token
 

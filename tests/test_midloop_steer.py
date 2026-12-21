@@ -195,6 +195,7 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
     async def initialize(*args):
         return Rpc()
 
+    monkeypatch.setattr(config, "CODEX_BIN", "codex-fake")
     monkeypatch.setattr(runtime, "is_configured", lambda: True)
     monkeypatch.setattr(runtime, "_initialize", initialize)
     monkeypatch.setattr(codex, "managed_process", process)

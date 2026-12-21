@@ -1640,6 +1640,7 @@ def test_agent_auth_followup_requires_a_real_waiting_task(agent_home, monkeypatc
     from backend.agent import agent
     from backend.runtime import subtasks
 
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *args, **kwargs: ("codex", "default", None))
     request = "授权好了"
     with storage.database() as db:
         parent = db.execute(

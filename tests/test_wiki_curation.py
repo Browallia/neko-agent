@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from test_semantic_routing import client, env_home  # noqa: F401
 from test_topics_and_dreaming import add_turn
 
@@ -14,6 +15,11 @@ from backend.knowledge import dreaming, organizer, routines, wiki
 from backend.runtime import aux_llm, subtasks
 
 NOW = datetime(2026, 12, 20, 8, 30, tzinfo=UTC)
+
+
+@pytest.fixture
+def codex_subtask_route(monkeypatch):
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *args, **kwargs: ("codex", "default", None))
 
 
 def _seed_done_subtask(domain: str, title: str, closeout_body: str, *, result_prefix: str = "完成。"):
@@ -92,7 +98,7 @@ def test_wiki_schema_source_pinned_and_manual_protection(env_home, client):  # n
     assert "手动沉淀规范" not in (storage.MEM / "notes" / "index.md").read_text(encoding="utf-8")
 
 
-def test_subtask_wiki_admission_rejects_noise_and_merges_existing_target(env_home, monkeypatch):  # noqa: F811
+def test_subtask_wiki_admission_rejects_noise_and_merges_existing_target(env_home, monkeypatch, codex_subtask_route):  # noqa: F811
     with storage.database() as db:
         existing = wiki.compile_to_wiki(
             db,
@@ -145,7 +151,7 @@ def test_subtask_wiki_admission_rejects_noise_and_merges_existing_target(env_hom
     assert "BEGIN IMMEDIATE" in merged_page["conclusions"]
 
 
-def test_subtask_wiki_passes_answer_risk_and_result_preview_for_research_report(env_home, monkeypatch):  # noqa: F811
+def test_subtask_wiki_passes_answer_risk_and_result_preview_for_research_report(env_home, monkeypatch, codex_subtask_route):  # noqa: F811
     """Research/earnings analysis subtasks with rich closeout.answer and result_preview (even without artifacts) must pass context to aux_llm and persist."""
     answer_text = (
         "美光 FY26Q2 营收 80.5 亿美元（YoY +38%），数据中心 HBM3E 占比提升至 22%，"
@@ -245,7 +251,7 @@ def test_subtask_wiki_background_failure_is_logged(monkeypatch, caplog):
     assert any(record.exc_info for record in caplog.records)
 
 
-def test_subtask_wiki_overlong_model_conclusion_keeps_complete_report(env_home, monkeypatch):  # noqa: F811
+def test_subtask_wiki_overlong_model_conclusion_keeps_complete_report(env_home, monkeypatch, codex_subtask_route):  # noqa: F811
     marker = "完整报告末尾的风险指标"
     tid = _seed_done_subtask(
         "stock",
@@ -531,7 +537,7 @@ def test_curate_wiki_scope_all_and_dreaming_pipeline_integration(env_home, monke
     assert called == ["recent"]
 
 
-def test_subtask_wiki_records_failed_distillation_and_retries(env_home, monkeypatch):  # noqa: F811
+def test_subtask_wiki_records_failed_distillation_and_retries(env_home, monkeypatch, codex_subtask_route):  # noqa: F811
     tid = _seed_done_subtask(
         "work", "缓存架构调研", "status: done\nanswer: 负载分层降低回源延迟。",
     )

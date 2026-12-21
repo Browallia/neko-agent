@@ -318,6 +318,7 @@ def test_p0_1_codex_and_claude_adapters_lock_system_prompt_to_system_static(isol
         yield FakeProc()
 
     adapter = codex.CodexAppServerAdapter()
+    monkeypatch.setattr(config, "CODEX_BIN", "codex-fake")
     monkeypatch.setattr(adapter, "is_configured", lambda: True)
     monkeypatch.setattr(codex, "managed_process", fake_proc)
 

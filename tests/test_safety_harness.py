@@ -199,15 +199,19 @@ def test_approval_token_one_time_anti_replay_and_deny_reason_and_short_circuit(s
         adapter="local",
     )
 
+    async def wait_for_pending_id():
+        async with asyncio.timeout(5):
+            while not (pending := await asyncio.to_thread(broker.list_approvals, status="pending")):  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+        assert len(pending) == 1
+        return pending[0]["id"]
+
     # 1. Approve once -> one-time HMAC token succeeds ONCE, replay & mutated fingerprint fail
     async def run_once():
         waiter_task = asyncio.create_task(
             broker.request_and_wait("run_command", decision, ctx=ctx, ttl_override=5.0)
         )
-        await asyncio.sleep(0.05)
-        pending = broker.list_approvals(status="pending")
-        assert len(pending) == 1
-        aid = pending[0]["id"]
+        aid = await wait_for_pending_id()
         broker.resolve(aid, "once")
         return await waiter_task
 
@@ -226,10 +230,7 @@ def test_approval_token_one_time_anti_replay_and_deny_reason_and_short_circuit(s
         waiter_task = asyncio.create_task(
             broker.request_and_wait("run_command", decision, ctx=ctx, ttl_override=5.0)
         )
-        await asyncio.sleep(0.05)
-        pending = broker.list_approvals(status="pending")
-        assert len(pending) == 1
-        broker.resolve(pending[0]["id"], "deny", reason_text)
+        broker.resolve(await wait_for_pending_id(), "deny", reason_text)
         return await waiter_task
 
     g1 = asyncio.run(run_deny("先只跑 dry-run 不要真删"))
@@ -251,6 +252,30 @@ def test_approval_token_one_time_anti_replay_and_deny_reason_and_short_circuit(s
     assert stat.S_IMODE(jsonl.stat().st_mode) == 0o600
     lines = [json.loads(line) for line in jsonl.read_text(encoding="utf8").splitlines() if line.strip()]
     assert len(lines) >= 4
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+def test_approval_resolved_before_pending_creation_returns(safety_env, monkeypatch, sync):
+    policy = safety_env["policy"]
+    broker = ApprovalBroker(policy)
+    decision = policy.evaluate("manage_space", {"action": "delete", "slug": "work"})
+    ctx = SafetyContext(scope_type="main_chat", session_key="s", turn_key="early", adapter="app_tool")
+    create_pending = broker._create_pending_record
+
+    def create_and_resolve(*args, **kwargs):
+        record = create_pending(*args, **kwargs)
+        broker.resolve(record["id"], "once")
+        return record
+
+    monkeypatch.setattr(broker, "_create_pending_record", create_and_resolve)
+    if sync:
+        grant = broker.request_and_wait_sync("manage_space", decision, ctx=ctx, ttl_override=2.0)
+    else:
+        grant = asyncio.run(broker.request_and_wait("manage_space", decision, ctx=ctx, ttl_override=2.0))
+
+    assert grant.approved
+    assert broker.get_approval(grant.approval_id)["status"] == "approved"
+    assert not broker.has_waiters()
 
 
 def test_approval_timeout_fail_closed(safety_env):

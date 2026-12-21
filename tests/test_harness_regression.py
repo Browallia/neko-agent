@@ -374,6 +374,7 @@ def test_p0_2_run_codex_filters_commentary_phase_from_subtask_result(isolated_en
             yield RuntimeEvent("delta", "这是干净的最终子任务报告。", {"message_id": "m2", "phase": "final_answer"})
             yield RuntimeEvent("done")
 
+    monkeypatch.setattr(config, "CODEX_BIN", "codex-fake")
     monkeypatch.setattr(runners.adapters, "get_adapter", lambda name: FakeCodexSubtask())
 
     async def ignore(_):
