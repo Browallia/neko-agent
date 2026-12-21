@@ -2135,22 +2135,32 @@ def resolve(proposal_id: str, body: Resolve):
         db.execute("BEGIN IMMEDIATE")
         state = meta()
         now = datetime.now().astimezone()
-        skill_discovery.prune(state, now)
+        pruned = skill_discovery.prune(state, now)
         p = next(
             (p for p in state["pending_proposals"] if p["id"] == proposal_id), None
         )
         if not p:
+            if pruned:
+                save(state)
             raise HTTPException(404, "提案不存在")
         result = {"action": body.action, "id": proposal_id}
         if body.action in ("ignore", "dismiss"):
             if p.get("kind") == "skill":
                 skill_discovery.record_rejection(state, p, now)
             else:
-                state["ignored_tombstones"].append(proposal_id)
+                state["ignored_tombstones"] = list(
+                    dict.fromkeys([*state["ignored_tombstones"], proposal_id])
+                )
         else:
+            accepted = state.get("accepted", [])
             if p.get("kind") == "memory":
                 accept_merge(state, p)
             elif p.get("kind") == "skill":
+                if any(
+                    item.get("local_slug") == p["slug"]
+                    for item in skill_discovery.existing_skills()
+                ):
+                    raise HTTPException(409, "已启用的插件 Skill 使用同一标识")
                 skills.save_skill(
                     p["slug"],
                     p["title"],
@@ -2159,9 +2169,7 @@ def resolve(proposal_id: str, body: Resolve):
                     skill_discovery.render_skill_markdown(p),
                     create_only=True,
                 )
-                slug_key = skill_discovery.skill_keys(p)[0]
-                if slug_key != proposal_id:
-                    state.setdefault("accepted", []).append(slug_key)
+                accepted = [*accepted, skill_discovery.skill_keys(p)[0]]
             elif p.get("kind") == "space":
                 suggestion = space_discovery.Suggestion.model_validate(
                     {key: p[key] for key in space_discovery.Suggestion.model_fields}
@@ -2189,7 +2197,7 @@ def resolve(proposal_id: str, body: Resolve):
                     storage.write_profile(
                         storage.read_profile().rstrip() + "\n- " + p["text"] + "\n"
                     )
-            state.setdefault("accepted", []).append(proposal_id)
+            state["accepted"] = list(dict.fromkeys([*accepted, proposal_id]))
         state["pending_proposals"].remove(p)
         save(state)
         return result
@@ -2375,6 +2383,8 @@ def build_dream_report(
                 dict(key, summary=summary, key_conclusions=conclusions, next_actions=[])
             )
     for p in review_data["pending_proposals"]:
+        if skill_discovery.expired(p, now):
+            continue
         kind = p.get("kind", "route")
         text = (p.get("text") or "") if kind == "skill" else _report_text(p.get("text"), 140)
         skill = skill_discovery.skill_preview(p) if kind == "skill" else {}

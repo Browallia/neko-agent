@@ -138,9 +138,16 @@ def _excerpt(value, limit):
 
 
 def _tool_context(raw):
-    calls = json.loads(raw or "[]")
+    try:
+        calls = json.loads(raw or "[]")
+    except (ValueError, TypeError, RecursionError):
+        return [], []
+    if not isinstance(calls, list):
+        return [], []
     names, used = [], []
     for call in calls:
+        if not isinstance(call, dict):
+            continue
         name = call.get("name", "")
         if not isinstance(name, str) or not re.fullmatch(r"[\w.-]{1,64}", name):
             continue
@@ -170,55 +177,69 @@ def collect_episodes(db, now=None, *, days=WINDOW_DAYS):
            FROM messages
            WHERE callback_subtask_id IS NULL AND morning_briefing IS NULL
              AND coalesce(system_record, 0) = 0
-             AND julianday(created_at) BETWEEN julianday(?) AND julianday(?)
+             AND created_at >= ? AND created_at < ?
            ORDER BY id DESC""",
-        # Legacy rows without offsets are interpreted in the local zone below.
+        # ISO calendar dates sort across separators and offsets. Allow for offsets
+        # on both sides of the UTC window, then check each exact instant below.
         (
-            (start - timedelta(days=1)).isoformat(),
-            (end + timedelta(days=1)).isoformat(),
+            (start.date() - timedelta(days=1)).isoformat(),
+            (end.date() + timedelta(days=2)).isoformat(),
         ),
     )
+    selected = []
+    while batch := rows.fetchmany(MAX_MESSAGES):
+        candidates = _episode_batch(db, batch, now, start, end)
+        selected.extend(candidates[: MAX_MESSAGES - len(selected)])
+        if len(selected) == MAX_MESSAGES:
+            break
+    return selected
+
+
+def _episode_batch(db, rows, now, start, end):
     episodes = {}
-    signals = {}
+    signals = set()
     for row in rows:
-        content, reply = row["content"].strip(), row["reply"].strip()
+        content, reply, domain = (
+            value.strip() if isinstance(value, str) else ""
+            for value in (row["content"], row["reply"], row["domain"])
+        )
         if (
             not content
             or CHOICE.match(content)
             or topics.private_turn(row)
-            or SECRET.search("\n".join((content, reply, row["domain"] or "")))
+            or SECRET.search("\n".join((content, reply, domain)))
         ):
             continue
         try:
             stamp = datetime.fromisoformat(row["created_at"])
-        except ValueError:
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=now.tzinfo)
+            instant = stamp.astimezone(UTC)
+            local = stamp.astimezone(now.tzinfo)
+        except (TypeError, ValueError, OverflowError):
             continue
-        if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=now.tzinfo)
-        if not start <= stamp.astimezone(UTC) <= end:
+        if not start <= instant <= end:
             continue
         tools, used = _tool_context(row["tool_calls"])
-        local = stamp.astimezone(now.tzinfo)
         mid = row["id"]
         episodes[mid] = {
             "id": mid,
             "day": local.date().isoformat(),
             "created_at": local.isoformat(),
             "topic_id": row["topic_id"],
-            "domain": row["domain"],
+            "domain": domain or None,
             "user_request": _excerpt(content, 300),
             "assistant_summary": _excerpt(reply, 180),
             "tools": list(dict.fromkeys(tools))[:20],
             "used_skills": used,
             "subtasks": [],
         }
-        signals[mid] = len(episodes[mid]["user_request"]) >= 12 and (
+        if len(episodes[mid]["user_request"]) >= 12 and (
             len(tools) >= 2
             or (len(content) >= 40 and bool(WORKFLOW.search(content)))
             or (len(reply) >= 200 and len(NUMBERED.findall(reply)) >= 2)
-        )
-        if len(episodes) >= MAX_MESSAGES:
-            break
+        ):
+            signals.add(mid)
     if not episodes:
         return []
     slots = ",".join("?" for _ in episodes)
@@ -246,7 +267,7 @@ def collect_episodes(db, now=None, *, days=WINDOW_DAYS):
         for mid in {task["message_id"], task["anchor_message_id"]} & episodes.keys():
             if len(episodes[mid]["subtasks"]) < 3:
                 episodes[mid]["subtasks"].append(details)
-    return [ep for mid, ep in episodes.items() if ep["subtasks"] or signals[mid]]
+    return [ep for mid, ep in episodes.items() if ep["subtasks"] or mid in signals]
 
 
 def _independent(a, b):
@@ -301,8 +322,10 @@ def _duplicates(p, known, seen):
     def description(item):
         return " ".join(item.get(k) or "" for k in ("title", "trigger"))
 
-    return bool(seen.intersection(skill_keys(p))) or any(
-        set(skill_keys(p)).intersection(skill_keys(item))
+    keys = set(skill_keys(p))
+    return bool(seen.intersection(keys)) or any(
+        p["slug"] == item.get("local_slug")
+        or keys.intersection(skill_keys(item))
         or _similarity(description(p), description(item)) >= 0.48
         for item in known
     )
@@ -465,11 +488,22 @@ def expired(proposal, now):
 
 
 def prune(state, now):
-    state["pending_proposals"] = [
-        p for p in state["pending_proposals"] if not expired(p, now)
-    ]
+    pending = [p for p in state["pending_proposals"] if not expired(p, now)]
+    changed = pending != state["pending_proposals"]
+    state["pending_proposals"] = pending
     if "rejected_skill_fingerprints" in state:
-        state["rejected_skill_fingerprints"] = _recent_rejections(state, now)
+        recent = _recent_rejections(state, now)
+        changed |= recent != state["rejected_skill_fingerprints"]
+        state["rejected_skill_fingerprints"] = recent
+    return changed
+
+
+def existing_skills():
+    return [
+        item
+        for item in skills.list_skills(include_plugins=True)
+        if item.get("source") != "plugin" or item.get("enabled", True)
+    ]
 
 
 def _known(state, existing):
@@ -487,8 +521,6 @@ def _seen(state):
 def _prompt_episodes(episodes, cursor):
     episodes = [ep for ep in episodes if not ep["used_skills"]]
     fresh = [ep for ep in episodes if ep["id"] > cursor]
-    if len(fresh) < 2:
-        return []
     pair = next(
         ((a, b) for a in fresh for b in episodes if a is not b and _independent(a, b)),
         None,
@@ -512,12 +544,7 @@ def discover_skills(briefing_day=None, *, now=None, load_state, save_state):
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
         state = load_state()
-        before = (state["pending_proposals"], state.get("rejected_skill_fingerprints"))
-        prune(state, now)
-        if before != (
-            state["pending_proposals"],
-            state.get("rejected_skill_fingerprints"),
-        ):
+        if prune(state, now):
             save_state(state)
     run = state.get("skill_discovery_state", {})
     cooldown = topics.activity_instant(run.get("cooldown_until"))
@@ -536,8 +563,7 @@ def discover_skills(briefing_day=None, *, now=None, load_state, save_state):
         for line in source.splitlines()
         if line.startswith("- ") and not SECRET.search(line)
     ]
-    existing = skills.list_skills()
-    known = _known(state, existing)
+    known = _known(state, existing_skills())
     index = [
         {k: item[k] for k in INDEX_FIELDS if k in item}
         for item in known
@@ -602,7 +628,7 @@ def discover_skills(briefing_day=None, *, now=None, load_state, save_state):
             and len(_pending_skills(state)) < PENDING_LIMIT
             and source == storage.read_behavior()
             and not skills.path_for(p["slug"]).exists()
-            and not _duplicates(p, _known(state, skills.list_skills()), _seen(state))
+            and not _duplicates(p, _known(state, existing_skills()), _seen(state))
         ):
             # Identical Skill slugs may be suggested again after an earlier proposal expires.
             key = "skill-" + wiki.digest(f"{p['slug']}:{now.isoformat()}")

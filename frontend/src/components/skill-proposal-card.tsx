@@ -17,7 +17,7 @@ export function SkillProposalCard({
 }) {
   const [expanded, setExpanded] = useState(false);
   const stepsId = useId();
-  const steps = skill?.steps ?? [];
+  const steps = (skill?.steps ?? []).filter((step) => typeof step === "string" && step.trim());
   const action = resolving?.id === id ? resolving?.action : undefined;
   const sources = skill?.evidence_sources ?? skill?.evidence_ids?.map((id) => ({ id, day: undefined }));
 

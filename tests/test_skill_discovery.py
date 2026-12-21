@@ -8,6 +8,7 @@ from test_topics_and_dreaming import add_turn
 from backend.core import storage
 from backend.knowledge import dreaming, routines, skills
 from backend.knowledge import skill_discovery as discovery
+from backend.plugins.manager import PluginSkillRecord
 from backend.runtime import aux_llm
 
 NOW = datetime(2026, 12, 22, 17, tzinfo=timezone(timedelta(hours=8)))
@@ -167,6 +168,79 @@ def test_collect_fourteen_days_with_context_and_privacy_filters(env_home):  # no
     assert detail["result_excerpt"] == "完成迁移演练并记录耗时。"
 
 
+def test_collect_skips_bad_rows_and_treats_missing_reply_as_empty(env_home):  # noqa: F811
+    with storage.database() as db:
+        # Model a legacy import with nullable text fields.
+        db.execute("CREATE TEMP TABLE messages AS SELECT * FROM main.messages WHERE 0")
+        bad_fields = [
+            {"content": None},
+            {"content": b"invalid"},
+            {"created_at": None},
+            {"created_at": NOW.date().isoformat() + " invalid"},
+            {"tool_calls": "["},
+            {"tool_calls": "null"},
+            {"tool_calls": "{}"},
+            {"tool_calls": '[42, {"name":"update_profile"}]'},
+            {"tool_calls": "[" * 2000 + "]" * 2000},
+        ]
+        for mid, fields in enumerate(bad_fields, start=1):
+            row = dict(
+                id=mid,
+                content=REQUEST + "请记录所有验收条件。",
+                reply="正常回复",
+                created_at=NOW.isoformat(),
+                tool_calls=None,
+            )
+            row.update(fields)
+            db.execute(
+                "INSERT INTO messages(id,content,reply,created_at,tool_calls) VALUES (?,?,?,?,?)",
+                tuple(row.values()),
+            )
+        db.execute(
+            "INSERT INTO messages(id,content,reply,created_at) VALUES (?,?,?,?)",
+            (99, REQUEST + "请记录所有验收条件。", None, NOW.isoformat()),
+        )
+        (ep,) = discovery.collect_episodes(db, NOW)
+    assert ep["id"] == 99
+    assert ep["assistant_summary"] == "" and ep["tools"] == []
+
+
+@pytest.mark.parametrize("raw", [None, "[", "null", "{}", "42", b"\xff"])
+def test_tool_context_degrades_for_malformed_or_unexpected_payload(raw):
+    assert discovery._tool_context(raw) == ([], [])
+
+
+def test_tool_context_skips_non_objects_and_marks_reads_without_arguments():
+    assert discovery._tool_context(
+        '[42, {"name": "read_skill", "arguments": []}, {"name": "verify"}]'
+    ) == (["read_skill", "verify"], ["(未记录)"])
+
+
+def test_low_signal_rows_do_not_use_candidate_quota_and_query_uses_time_index(env_home):  # noqa: F811
+    with storage.database() as db:
+        earlier = NOW - timedelta(days=13)
+        anchor = add_turn(
+            db, earlier, "复核", created_at=earlier.replace(tzinfo=None).isoformat(" ")
+        )
+        source = add_turn(db, NOW - timedelta(days=15), "发起发布验证")
+        task = add_task(db, earlier, source, anchor=anchor)
+        for _ in range(discovery.MAX_MESSAGES + 1):
+            add_turn(db, NOW, "收到")
+        recent = add_turn(db, NOW, REQUEST + "请记录所有验收条件。")
+        sql = []
+        db.set_trace_callback(sql.append)
+        episodes = discovery.collect_episodes(db, NOW)
+        db.set_trace_callback(None)
+        plan = db.execute("EXPLAIN QUERY PLAN " + sql[0]).fetchall()
+
+    assert [ep["id"] for ep in episodes] == [recent, anchor]
+    assert episodes[1]["subtasks"][0]["id"] == task
+    assert any(
+        "SEARCH messages USING INDEX idx_messages_created_at" in row["detail"]
+        for row in plan
+    )
+
+
 def test_same_day_pr_followups_and_choice_clicks_skip_inference(env_home, monkeypatch):  # noqa: F811
     with storage.database() as db:
         topic = add_topic(db, "同一次合并评审")
@@ -215,6 +289,7 @@ def test_independence_boundaries(env_home, first, second, different_topics, pass
         )
         episodes = {ep["id"]: ep for ep in discovery.collect_episodes(db, NOW)}
     assert discovery.independent_evidence(ids, episodes) is passes
+    assert bool(discovery._prompt_episodes(list(episodes.values()), ids[0])) is passes
     assert not discovery.independent_evidence([ids[0], 999], episodes)
     assert not discovery.independent_evidence([ids[0], ids[0]], episodes)
     episodes[ids[0]]["used_skills"] = ["existing"]
@@ -501,6 +576,98 @@ def test_pending_expiry_and_bounded_recent_rejections(draft_context, monkeypatch
     assert discovery._duplicates(draft, recent, set())
 
 
+def test_report_filters_expiry_and_resolve_persists_prune_on_404(env_home, monkeypatch):  # noqa: F811
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz)
+
+    monkeypatch.setattr(dreaming, "datetime", FrozenDateTime)
+    state = dreaming.meta()
+    state["pending_proposals"] = [
+        {"kind": "skill", "id": "old", "expires_at": NOW.isoformat(), "text": "已过期"},
+        {"kind": "skill", "id": "legacy", "text": "旧版提案"},
+        {
+            "kind": "skill",
+            "id": "current",
+            "expires_at": (NOW + timedelta(days=1)).isoformat(),
+            "text": "待处理",
+        },
+        {"kind": "route", "id": "route", "text": "偏好建议"},
+    ]
+    state["rejected_skill_fingerprints"] = [
+        {"slug": "expired", "rejected_at": (NOW - timedelta(days=91)).isoformat()},
+    ]
+    dreaming.save(state)
+    with storage.database() as db:
+        report = dreaming.build_dream_report(
+            db,
+            NOW,
+            review_data=state,
+            reclassified=[],
+            verified_lint=[],
+            conflicts_text="",
+        )
+    expected = ["legacy", "current", "route"]
+    assert [p["id"] for p in report["proposals"]] == expected
+    assert report["stats"]["proposals"] == len(expected)
+    assert dreaming.meta()["pending_proposals"][0]["id"] == "old"
+    with pytest.raises(dreaming.HTTPException) as error:
+        dreaming.resolve("old", dreaming.Resolve(action="accept"))
+    assert error.value.status_code == 404
+    persisted = dreaming.meta()
+    assert [p["id"] for p in persisted["pending_proposals"]] == expected
+    assert persisted["rejected_skill_fingerprints"] == []
+
+
+@pytest.mark.parametrize(
+    "plugin_state", ["enabled", "enabled_during_inference", "disabled"]
+)
+def test_discovery_deduplicates_enabled_plugin_local_slugs(
+    draft_context, monkeypatch, plugin_state
+):
+    draft, _ = draft_context
+    slug = draft["slug"]
+    canonical_slug = f"example-plugin:{slug}"
+    plugin = PluginSkillRecord(
+        canonical_slug=canonical_slug,
+        slug=slug,
+        plugin_id="example-plugin",
+        plugin_name="Example",
+        path="SKILL.md",
+        priority=0,
+        title="另一名称",
+        trigger="使用插件专用命令时触发",
+        executor="auto",
+        content="插件说明",
+        updated_at=NOW.isoformat(),
+    )
+    monkeypatch.setattr(
+        skills, "_plugin_skill_records", lambda: {canonical_slug: plugin}
+    )
+    disabled = set() if plugin_state == "enabled" else {canonical_slug}
+    monkeypatch.setattr(skills, "disabled_plugin_skills", lambda: disabled)
+
+    def complete(prompt, **options):
+        index = json.loads(prompt[1]["content"])["existing_skills"]
+        assert (canonical_slug in {item["slug"] for item in index}) is (
+            plugin_state == "enabled"
+        )
+        if plugin_state == "enabled_during_inference":
+            disabled.clear()
+        return {"skills": [draft]}
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    added = dreaming.discover_skills(now=NOW)[2]
+    assert bool(added) is (plugin_state == "disabled")
+    if added:
+        disabled.clear()
+        with pytest.raises(dreaming.HTTPException) as error:
+            dreaming.resolve(added[0], dreaming.Resolve(action="accept"))
+        assert error.value.status_code == 409
+        assert not skills.path_for(slug).exists()
+
+
 def test_concurrent_discovery_only_commits_one_proposal(draft_context, monkeypatch):
     draft, _ = draft_context
     called = False
@@ -517,28 +684,28 @@ def test_concurrent_discovery_only_commits_one_proposal(draft_context, monkeypat
     assert len(dreaming.meta()["pending_proposals"]) == 1
 
 
-def test_discovery_resumes_after_two_fresh_turns(draft_context, monkeypatch):
+def test_discovery_resumes_after_one_new_execution_on_a_later_day(
+    draft_context, monkeypatch
+):
     draft, _ = draft_context
     calls = []
 
-    def complete(*args, **kwargs):
-        calls.append(True)
-        return {"skills": []}
+    def complete(prompt, **kwargs):
+        calls.append([ep["id"] for ep in json.loads(prompt[1]["content"])["episodes"]])
+        return (
+            {"skills": [dict(draft, evidence_ids=calls[-1][:2])]}
+            if len(calls) == 2
+            else {"skills": []}
+        )
 
     monkeypatch.setattr(aux_llm, "complete", complete)
     assert dreaming.discover_skills(now=NOW)[2] == []
     assert len(calls) == 1
-    later = NOW + timedelta(days=1)
+    later = NOW + timedelta(days=2)
     with storage.database() as db:
-        first = add_turn(db, later, REQUEST)
-        add_task(db, later, first)
-    assert dreaming.discover_skills(now=later)[2] == []
-    assert len(calls) == 1
-    with storage.database() as db:
-        second = add_turn(db, later, REQUEST)
-        add_task(db, later, second)
-    assert dreaming.discover_skills(now=later)[2] == []
+        fresh = add_turn(db, later, REQUEST)
+        add_task(db, later, fresh)
+    assert len(dreaming.discover_skills(now=later)[2]) == 1
     assert len(calls) == 2
-    assert dreaming.meta()["skill_discovery_state"]["last_max_message_id"] > max(
-        draft["evidence_ids"]
-    )
+    assert calls[-1][:2] == [fresh, max(draft["evidence_ids"])]
+    assert dreaming.meta()["skill_discovery_state"]["last_max_message_id"] == fresh

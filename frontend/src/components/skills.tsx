@@ -34,6 +34,7 @@ const EXECUTOR_LABELS: Record<string, string> = {
   auto: "智能自动",
   agy: "AGY",
   codex: "Codex",
+  claude: "Claude",
   deepseek: "DeepSeek",
   ollama: "Ollama",
   local: "本地规则",

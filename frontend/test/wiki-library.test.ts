@@ -403,8 +403,9 @@ test("Skill proposal expands in the report and briefing and supports legacy text
   const skill = {
     title: "发布核对清单",
     trigger: "发布前检查",
+    executor: "claude",
     when_not_to_use: "仅改错字时跳过",
-    steps: ["核对接口", "运行迁移", "检查回滚", "记录验收结果"],
+    steps: ["", "核对接口", " \t", "运行迁移", "检查回滚", "记录验收结果"],
     content_preview: "## 执行步骤\n1. 核对接口\n2. 运行迁移\n3. 检查回滚\n4. 记录验收结果",
     evidence_summary: "两次发布均完成核对",
     evidence_sources: [{ id: 17, day: "2026-12-19", topic_id: 1 }],
@@ -433,11 +434,14 @@ test("Skill proposal expands in the report and briefing and supports legacy text
   const button = (label: string) => [...card().querySelectorAll("button")].find((node) => node.textContent?.trim() === label)!;
 
   act(() => root.render(createElement(DreamReportView, view)));
-  assert.match(container.textContent!, /旧版提案原文/);
+  const legacy = container.querySelectorAll(".skill-briefing-card")[1];
+  assert.equal(legacy.querySelector(".skill-briefing-fallback")?.textContent, "旧版提案原文");
+  assert.equal(Boolean(legacy.querySelector(".skill-briefing-steps")), false);
+  assert.equal(card().querySelector(".skill-briefing-executor")?.textContent?.trim(), "执行器 · Claude");
   assert.match(card().textContent!, /仅改错字时跳过/);
   assert.match(card().textContent!, /两次发布均完成核对/);
   const stepList = () => card().querySelector(".skill-briefing-steps ol")!;
-  assert.equal(stepList().children.length, 3);
+  assert.deepEqual([...stepList().children].map((step) => step.textContent), ["核对接口", "运行迁移", "检查回滚"]);
   act(() => button("展开全部 4 步").click());
   assert.equal(stepList().children.length, 4);
   assert.match(card().querySelector("details .md")?.textContent ?? card().querySelector("details")!.textContent!, /执行步骤/);
@@ -446,15 +450,23 @@ test("Skill proposal expands in the report and briefing and supports legacy text
   await act(async () => button("采纳").click());
   assert.deepEqual(resolved, ["skill-1", "accept"]);
 
-  const briefing = { ...common, cards: [{ ...proposal, ...skill }], visit: () => {} };
+  const briefing = { ...common, cards: [{ ...proposal, ...skill }], visit: () => {}, locate: view.locate };
   act(() => root.render(createElement(BriefingDetails, {
     ...briefing, resolving: { id: "skill-1", action: "dismiss" },
   })));
   assert.equal(button("处理中…").disabled, true);
   assert.equal(button("采纳").disabled, true);
   act(() => root.render(createElement(BriefingDetails, briefing)));
+  act(() => button("2026-12-19 · 对话 #17").click());
+  assert.deepEqual(located, [17, 17]);
   act(() => button("展开全部 4 步").click());
   assert.equal(stepList().lastElementChild?.textContent, "记录验收结果");
   await act(async () => button("先不用").click());
   assert.deepEqual(resolved, ["skill-1", "accept", "skill-1", "dismiss"]);
+
+  act(() => root.render(createElement(BriefingDetails, {
+    ...briefing, cards: [{ ...proposal, ...skill, steps: ["", "  "] }],
+  })));
+  assert.equal(card().querySelector(".skill-briefing-fallback")?.textContent, proposal.text);
+  assert.equal(Boolean(card().querySelector(".skill-briefing-steps")), false);
 });
