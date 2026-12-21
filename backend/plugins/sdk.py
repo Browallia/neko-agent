@@ -6,6 +6,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
+    from fastapi import APIRouter
+
+    from backend.core.attention import AttentionInbox
     from backend.plugins.daemon import ServiceSupervisor
 
 
@@ -144,6 +147,50 @@ class ViewPayload:
 
 
 @dataclass
+class RuntimeExecutionPort:
+    executor: Callable | None = None
+
+    async def run_turn(self, *args, **kwargs):
+        from backend.runtime import runners
+
+        return await (self.executor or runners.run_subtask)(*args, **kwargs)
+
+    def resolve_route(
+        self,
+        task_mode,
+        provider=None,
+        model=None,
+        effort=None,
+        *,
+        fallback=("codex", "default"),
+    ):
+        from backend.agent import preferences
+        from backend.runtime import codex_catalog
+
+        kind = "code" if task_mode == "execute" else "complex"
+        preferred, selected = None, None
+        if not provider or not model:
+            preferred, selected = preferences.parse(preferences.read()).get(
+                kind, (None, None)
+            )
+        provider = provider or preferred
+        if not provider or provider == "auto":
+            provider = fallback[0]
+        model = (
+            model
+            or (selected if preferred == provider else None)
+            or (fallback[1] if provider == fallback[0] else "default")
+        )
+        return dict(
+            provider=provider,
+            model=model,
+            effort=codex_catalog.resolve_effort(
+                provider, model, effort or "", task_kind=kind, task_mode=task_mode
+            ),
+        )
+
+
+@dataclass
 class PluginContext:
     plugin_id: str
     config: Mapping[str, Any]
@@ -157,10 +204,39 @@ class PluginContext:
     notify_state_changed: Callable[[], None] = lambda: None
     spawn_allowed: frozenset[str] = frozenset()
 
+    runtime: RuntimeExecutionPort | None = None
+    attention: "AttentionInbox | None" = None
+    update_badge: Callable | None = None
+
+    def publish_event(self, event: str, payload: dict, *, droppable: bool = False):
+        from backend.core.events import publish_plugin_event
+
+        publish_plugin_event(self.plugin_id, event, payload, droppable=droppable)
+
+    def set_nav_badge(
+        self,
+        count: int = 0,
+        *,
+        label: str = "",
+        tone: Literal["default", "attention", "active"] = "attention",
+    ):
+        if tone not in ("default", "attention", "active"):
+            raise ValueError("无效的角标样式")
+        if self.update_badge:
+            self.update_badge(max(0, int(count)), label, tone)
+
 
 class PluginBase:
     def __init__(self, ctx: PluginContext):
         self.ctx = ctx
+
+    def get_api_router(self) -> "APIRouter | None":
+        return None
+
+    async def resolve_attention_decision(
+        self, item_key, *, option_id, resolution_text, mode, expected_revision
+    ):
+        raise NotImplementedError
 
     async def on_load(self) -> None:
         pass

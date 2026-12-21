@@ -371,6 +371,10 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                 if is_dream:
                     dreaming.abort_run()
                 return
+            if not is_dream:
+                from backend.core.attention import digest_sections
+
+                plugin_sections.extend(digest_sections(db))
             if is_dream:
                 dreaming.write_report(report, result)
                 dreaming.queue_summary(

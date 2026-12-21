@@ -26,7 +26,6 @@ import {
   Sparkles,
   Plus,
   Copy,
-  Reply,
   BookmarkPlus,
   ArchiveRestore,
   Feather,
@@ -43,9 +42,10 @@ import {
   UserRound,
 } from "lucide-react";
 import "./styles/style.css";
+import { PluginWorkbench } from "./plugin-views/registry";
 import { ChatComposer } from "./components/chat-composer";
-import { PluginNav, PluginsView, usePluginCatalog } from "./components/plugins";
-import { isPluginHash, usePluginHistory } from "./hooks/use-plugin-history";
+import { PluginNav, PluginsView, usePluginCatalog, WorkspaceNav } from "./components/plugins";
+import { initialView, useAppHistory } from "./hooks/use-plugin-history";
 import { PendingDecision } from "./components/pending-decision";
 import { clearAgentToken, readAgentToken, saveAgentToken, throwIfAgentAuthFailed } from "./lib/agent-token";
 import { todoReminderLabel } from "./lib/todo-reminders";
@@ -54,12 +54,13 @@ import { installChatScroll } from "./lib/chat-scroll";
 import { createPwaInstall } from "./lib/pwa-install";
 import { continuationTakeovers, decisionForTurn, dismissDecision, latestPendingDecision, type DismissMode } from "./lib/decision-ui";
 import { MessageAttachments } from "./components/chat-attachment";
+import { QuoteBlock, QuoteButton, ToolChips } from "./components/chat-blocks";
 import { CatThinking } from "./components/cat-thinking";
 import { dismissDialog, DialogClose, ModalDialog, SheetHandle } from "./components/modal-dialog";
 import { PwaInstallButton } from "./components/pwa-install-button";
 import { SpaceIcon, SpaceIconPicker } from "./components/space-icon-picker";
 import { useEvents, type AppEvent } from "./hooks/use-events";
-import type { ChatSubmission, MessageAttachment, Quote, ToolTrace, Turn , BriefingPluginSection, PluginViewCardData} from "./lib/chat-types";
+import type { ChatSubmission, MessageAttachment, Quote, Turn , BriefingPluginSection, PluginViewCardData} from "./lib/chat-types";
 import { applyChatEvent, chatCursorAfter, showsReply, snapshotCursor, snapshotTurns, upsertChatTurn, type ChatCursor, type ChatPage } from "./lib/chat-timeline";
 import { appendAttachments, postChat } from "./lib/chat-input";
 import { RuntimeUsage } from "./components/runtime-usage";
@@ -347,117 +348,6 @@ function Welcome({
   );
 }
 
-function QuoteBlock({ value }: { value: Turn | Quote }) {
-  if (!value.quoted_text) return null;
-  return (
-    <blockquote className="quote">
-      <b>{value.quoted_role === "assistant" ? "助手" : "我"}</b>
-      <span>{value.quoted_text}</span>
-    </blockquote>
-  );
-}
-
-const TOOL_HUMAN: Record<string, { pending: string; done: string }> = {
-  dispatch_subtask: {
-    pending: "派发后台任务…",
-    done: "已派发后台任务",
-  },
-  list_subtasks: {
-    pending: "查看后台任务…",
-    done: "已查看后台任务",
-  },
-  get_subtask_result: {
-    pending: "读取任务结果…",
-    done: "已读取任务结果",
-  },
-  cancel_subtask: {
-    pending: "取消后台任务…",
-    done: "已取消后台任务",
-  },
-  retry_subtask: {
-    pending: "重试后台任务…",
-    done: "已重试后台任务",
-  },
-  search_memory: {
-    pending: "检索历史记忆…",
-    done: "已检索历史记忆",
-  },
-  list_todos: {
-    pending: "查看待办…",
-    done: "已查看待办",
-  },
-  toggle_todo: {
-    pending: "更新待办状态…",
-    done: "已更新待办",
-  },
-  manage_schedule: {
-    pending: "管理定时任务…",
-    done: "已更新定时任务",
-  },
-  update_profile: {
-    pending: "更新个人画像…",
-    done: "已更新个人画像",
-  },
-  manage_space: {
-    pending: "管理空间…",
-    done: "已更新空间",
-  },
-  assign_space: {
-    pending: "归类空间…",
-    done: "已归类空间",
-  },
-  read_wiki: {
-    pending: "查阅 Wiki…",
-    done: "已查阅 Wiki",
-  },
-  read_skill: {
-    pending: "读取 Skill…",
-    done: "已读取 Skill",
-  },
-  save_to_wiki: {
-    pending: "写入 Wiki…",
-    done: "已写入 Wiki",
-  },
-  manage_echo: {
-    pending: "处理决策复盘…",
-    done: "已预约复盘",
-  },
-  present_options: {
-    pending: "整理确认选项…",
-    done: "已生成确认选项",
-  },
-};
-
-function humanToolLine(tc: ToolTrace): string {
-  const mapped = TOOL_HUMAN[tc.name];
-  if (tc.pending) {
-    return mapped?.pending || "执行中…";
-  }
-  if (tc.name === "dispatch_subtask") {
-    const title =
-      typeof tc.arguments?.title === "string" ? tc.arguments.title.trim() : "";
-    if (tc.ok === false) return "派发后台任务失败";
-    return title ? `已派发后台调研 · ${title}` : "已派发后台任务";
-  }
-  const summary = (tc.summary || "").trim();
-  if (
-    summary &&
-    !/^(dispatch_subtask|read_wiki|read_skill|save_to_wiki|manage_space|manage_echo|search_memory|list_subtasks|get_subtask_result|cancel_subtask|retry_subtask|list_todos|toggle_todo|manage_schedule|update_profile)\b/i.test(
-      summary,
-    ) &&
-    !/子任务 #\d+\s*\(/.test(summary)
-  ) {
-    return summary
-      .replace(/收入专页/g, "写入 Wiki")
-      .replace(/读取专页/g, "查阅 Wiki")
-      .replace(/决策回音/g, "决策复盘");
-  }
-  if (tc.ok === false) {
-    return (mapped?.done || "操作") + "失败";
-  }
-  return mapped?.done || "已完成";
-}
-
 function isTransitionalReply(
   t: Turn,
   turnSubtasks: Subtask[],
@@ -473,76 +363,11 @@ function isTransitionalReply(
   );
 }
 
-function ToolChips({ items }: { items: ToolTrace[] }) {
-  const [expanded, setExpanded] = useState(false);
-  if (!items.length) return null;
-  const active = items.find((tc) => tc.pending);
-  const hasErr = items.some((tc) => tc.ok === false);
-  const headline = active
-    ? humanToolLine(active)
-    : items.length === 1
-      ? humanToolLine(items[0])
-      : `${humanToolLine(items[items.length - 1])}（共 ${items.length} 步）`;
-
-  return (
-    <div
-      className={
-        "tool-trace " +
-        (active ? "pending" : hasErr ? "err" : "ok") +
-        (expanded ? " expanded" : "")
-      }
-    >
-      <button
-        type="button"
-        className="tool-trace-bar"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
-      >
-        <span className="tool-trace-icon" aria-hidden="true">
-          {active ? (
-            <span className="subtask-pulse-dot" />
-          ) : hasErr ? (
-            <AlertCircle />
-          ) : (
-            <CheckCircle2 />
-          )}
-        </span>
-        <span className="tool-trace-text">{headline}</span>
-        {items.length > 1 && (
-          <ChevronRight className="tool-trace-chevron" aria-hidden="true" />
-        )}
-      </button>
-      {expanded && items.length > 1 && (
-        <div className="tool-trace-list">
-          {items.map((tc, idx) => (
-            <div
-              key={tc.id || idx}
-              className={
-                "tool-trace-row " +
-                (tc.pending ? "pending" : tc.ok === false ? "err" : "ok")
-              }
-            >
-              {tc.pending ? (
-                <Loader2 className="spin" />
-              ) : tc.ok === false ? (
-                <AlertCircle />
-              ) : (
-                <Check />
-              )}
-              <span>{humanToolLine(tc)}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
 function App() {
   const [theme, setTheme] = useState<keyof typeof themes>(
     localStorage.theme || "light",
   );
-  const [view, setView] = useState<View>(() => isPluginHash(window.location.hash) ? "插件" : "主会话");
+  const [view, setView] = useState<View>(() => initialView(window.location.hash));
   const pluginNavigationGuard = useRef<((hash: string) => boolean) | null>(null);
   const [panel, setPanel] = useState<Panel>();
   const [collapsed, setCollapsed] = useState(localStorage.rail === "true");
@@ -584,6 +409,7 @@ function App() {
   const chat = view === "主会话";
   const archive = view === "归档摘要";
   const plugins = view === "插件";
+  const workbench = view.startsWith("#");
   const [spaces, setSpaces] = useState<Space[]>([]);
   const [spaceName, setSpaceName] = useState<string>();
   const [newSpaceIcon, setNewSpaceIcon] = useState("");
@@ -648,7 +474,7 @@ function App() {
     setNewBuild(current => buildDrift(loadedBuild.current, build) || (current === "reload" ? current : ""));
   }, []);
   const onManualUpdate = useCallback((active: boolean) => { manualUpdate.current = active; }, []);
-  const api = useCallback(async (path: string, options: RequestInit = {}) => {
+  const authenticatedFetch = useCallback(async (path: string, options: RequestInit = {}) => {
     const token = readAgentToken();
     const response = await fetch("./api/" + path, {
       ...options,
@@ -659,15 +485,19 @@ function App() {
       },
     });
     throwIfAgentAuthFailed(response, token, lockSession);
+    if (response.ok) observeBuild(response.headers.get("X-Neko-Build"));
+    return response;
+  }, [lockSession, observeBuild]);
+  const api = useCallback(async (path: string, options?: RequestInit) => {
+    const response = await authenticatedFetch(path, options);
     if (!response.ok) {
       const detail = (await response.json().catch(() => ({}))).detail;
       throw Error(
         typeof detail === "string" ? detail : "请求失败，请检查服务并重试",
       );
     }
-    observeBuild(response.headers.get("X-Neko-Build"));
     return response;
-  }, [lockSession, observeBuild]);
+  }, [authenticatedFetch]);
   const readMarkdownArtifact = useCallback(async (path: string, signal: AbortSignal): Promise<MarkdownArtifact> => {
     const query = new URLSearchParams({ path });
     const response = await api("artifacts/markdown?" + query, { signal });
@@ -806,12 +636,12 @@ function App() {
   );
   const records = archive ? summaries : turns;
   const filterKey = archive ? source : (t: Turn) => t.domain;
-  const filters = !chat && !category && !plugins
+  const filters = !chat && !category && !plugins && !workbench
     ? Array.from(new Set(records.map(filterKey).filter(Boolean) as string[]))
     : [];
   if (archive && records.some((t) => t.filed)) filters.push("已收起");
   const selectedFilter = filters.includes(filter) ? filter : "";
-  const matching = chat || category || plugins ? [] : records.filter((t) =>
+  const matching = chat || category || plugins || workbench ? [] : records.filter((t) =>
     (!selectedFilter || (archive && selectedFilter === "已收起" ? t.filed : filterKey(t) === selectedFilter)) &&
     [t.content, t.reply, t.attachment, tag(t)].join(" ").toLowerCase().includes(search.trim().toLowerCase()),
   ).reverse();
@@ -859,6 +689,8 @@ function App() {
     }
   }, [newBuild, draft, files, quote]);
   const pluginDirectory = usePluginCatalog(ready, api, subscribeEvents);
+  const { workspaceNav } = pluginDirectory;
+  const workspaceSlot = workspaceNav?.find(slot => slot.route_hash === view);
   const [quickEntryBusy, setQuickEntryBusy] = useState<string>("");
   const [quickEntryError, setQuickEntryError] = useState("");
   const [detailViewCard, setDetailViewCard] = useState<PluginViewCardData | null>(null);
@@ -1769,24 +1601,8 @@ function App() {
     setDecisionTarget(undefined);
   }, [decisionTarget, active, limit]);
 
-  const writePluginHistory = usePluginHistory(view, "插件", "主会话", (next, hash) => {
-    if (view === "插件" && pluginNavigationGuard.current?.(hash) === false) return false;
-    if (next !== view) showView(next);
-    return true;
-  });
-
-  const writePluginHash = useCallback((hash: string, replace?: boolean) => {
-    writePluginHistory("插件", hash, replace);
-  }, [writePluginHistory]);
-
-  function go(next: View, id?: number) {
-    const hash = next === "插件" ? "#plugins" : view === "插件" ? "" : window.location.hash;
-    if (view === "插件" && pluginNavigationGuard.current?.(hash) === false) return;
-    if (view !== next || hash !== window.location.hash) {
-      writePluginHistory(next, hash, view !== "插件" && next !== "插件");
-    }
-    showView(next, id);
-  }
+  const { go, writePluginHash, workspaceHash, writeWorkspaceHash } =
+    useAppHistory(view, pluginNavigationGuard, showView, workspaceNav);
 
   function showView(next: View, id?: number) {
     if (next !== view) setSpaceData(null);
@@ -1799,7 +1615,7 @@ function App() {
     fetchedMissingTargetRef.current = undefined;
     setView(next);
     setTarget(id);
-    document.title = "Neko · " + (scenes[next as Scene]?.name || next);
+    document.title = "Neko · " + (workspaceNav?.find(slot => slot.route_hash === next)?.label || scenes[next as Scene]?.name || next);
   }
 
   const schedulesRequest = useRef(0);
@@ -2113,18 +1929,12 @@ function App() {
     const text = role === "assistant" ? t.reply : t.content || "［附件］";
     if (!text.trim()) return null;
     return (
-      <button
-        aria-label={role === "assistant" ? "引用助手回复" : "引用我的消息"}
-        disabled={changing}
-        onClick={() => {
-          setQuote({ reply_to: t.id, quoted_role: role, quoted_text: text });
+      <QuoteButton quote={{ reply_to: t.id, quoted_role: role, quoted_text: text }}
+        compact={chat} disabled={changing} onQuote={value => {
+          setQuote(value);
           if (!chat) go("主会话");
           requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
-        }}
-      >
-        <Reply />
-        {chat ? "引用" : role === "assistant" ? "引用回复" : "引用原文"}
-      </button>
+        }} />
     );
   }
 
@@ -2459,7 +2269,7 @@ function App() {
     </button>
   );
 
-  const title = category ? scenes[category].name : view;
+  const title = category ? scenes[category].name : workspaceSlot?.label ?? view;
   const allSubtaskRoutes = stats?.subtask_routes ?? queue.routes;
 
   const providerEfforts = stats?.provider_efforts ?? queue.providerEfforts;
@@ -2505,6 +2315,7 @@ function App() {
       </div>
       <nav>
         {nav("主会话", <MessageCircleHeart aria-hidden="true" />)}
+        <WorkspaceNav slots={workspaceNav} active={panel ? undefined : view} go={go} />
         <PluginNav catalog={pluginDirectory.catalog} loadError={pluginDirectory.loadError}
           active={plugins && !panel} onClick={() => go("插件")} />
         <div className="space-heading">
@@ -2742,6 +2553,7 @@ function App() {
       <div className="workspace" inert={mobile}>
         <header className={category ? `space-page-header ${tone(category)}` : ""}>
           {!locked && brand}
+          {!locked && chat && <WorkspaceNav slots={workspaceNav} go={go} mobile />}
           {!locked && chat ? (
             <>
               <ModelPicker
@@ -2883,7 +2695,7 @@ function App() {
             </button>
           </div>
         )}
-        <main ref={feed} className={chat ? "chat" : ""} id={chat ? "chat-feed" : undefined}>
+        <main ref={feed} className={chat ? "chat" : workspaceSlot && !locked ? "workbench-main" : ""} id={chat ? "chat-feed" : undefined}>
           {locked ? (
             <form
               className="login card"
@@ -2905,6 +2717,9 @@ function App() {
               />
               <button className="primary">进入</button>
             </form>
+          ) : workspaceSlot ? (
+            <PluginWorkbench slot={workspaceSlot} api={authenticatedFetch} subscribeEvents={subscribeEvents}
+              hash={workspaceHash} writeHash={writeWorkspaceHash} />
           ) : plugins ? (
             <PluginsView api={api} directory={pluginDirectory} navigationGuard={pluginNavigationGuard}
               writeHash={writePluginHash} />

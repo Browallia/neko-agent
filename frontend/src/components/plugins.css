@@ -969,3 +969,59 @@ main > .plugins-view {
   font-size: 12.5px;
   color: var(--text-primary);
 }
+
+main.workbench-main {
+  padding: 0;
+  overflow: hidden;
+}
+.workspace-nav, .workspace-mobile-nav { position: relative; }
+.workspace-mobile-group { display: none; }
+.workspace-badge {
+  margin-inline-start: auto;
+  min-width: 20px;
+  max-width: 7em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-inline: 5px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  line-height: 20px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  background: var(--accent-hover);
+  color: var(--bg-elevated);
+}
+@media (max-width: 1023px) {
+  .workspace-mobile-group {
+    display: flex;
+    overflow-x: auto;
+    scrollbar-width: none;
+    min-width: 40px;
+    max-width: 30%;
+  }
+  .workspace > header .workspace-mobile-nav {
+    display: inline-flex;
+    flex: none;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    color: var(--accent-hover);
+  }
+}
+.workspace-mobile-nav .workspace-badge {
+  position: absolute;
+  inset: 0 0 auto auto;
+  font-size: 10px;
+  line-height: 16px;
+  min-width: 16px;
+  max-width: 36px;
+  padding-inline: 3px;
+}
+@media (min-width: 1024px) {
+  .rail .workspace-badge { position: absolute; inset: -2px -4px auto auto; }
+}
+
+.workspace-badge[data-tone="active"] { background: var(--status-ok); }
+.workspace-badge[data-tone="default"] { background: var(--text-secondary); }
+.workspace-nav > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

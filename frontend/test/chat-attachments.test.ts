@@ -122,6 +122,11 @@ test("recovering a failed message restores every attachment", (t) => {
 
 test("message renders each thumbnail and opens the exact attachment, including legacy messages", async (t) => {
   const { container, root } = mount(t);
+  // Response.blob() can finish after the initial React render in Node 24.
+  const thumbnails = (count: number) => t.waitFor(async () => {
+    await act(async () => new Promise<void>(resolve => setImmediate(resolve)));
+    return container.querySelectorAll(".message-attachments img").length === count;
+  });
   const api = t.mock.fn(async () => new Response(picture("photo.png")));
   const open = t.mock.fn();
   const attachments = [
@@ -133,7 +138,7 @@ test("message renders each thumbnail and opens the exact attachment, including l
     turn: { id: 12, attachment: "same.png", mime: "image/png", attachments },
     api, open,
   })));
-  assert.equal(container.querySelectorAll(".message-attachments img").length, 2);
+  await thumbnails(2);
   assert.deepEqual(api.mock.calls.map(({ arguments: [path] }) => path), [
     "messages/12/attachments/31", "messages/12/attachments/32",
   ]);
@@ -145,7 +150,7 @@ test("message renders each thumbnail and opens the exact attachment, including l
     turn: { id: 7, attachment: "legacy.png", mime: "image/png" },
     api, open,
   })));
-  assert.equal(container.querySelectorAll(".message-attachments img").length, 1);
+  await thumbnails(1);
   assert.equal(api.mock.calls.at(-1)?.arguments[0], "messages/7/attachment");
 });
 

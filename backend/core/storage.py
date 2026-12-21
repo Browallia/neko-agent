@@ -877,7 +877,7 @@ def init():
             )
         for domain in labels(db):
             propose_memory(db, domain)
-        from backend.core import embeddings
+        from backend.core import attention, embeddings
         from backend.knowledge import memory_review, wiki, wiki_engine
 
         wiki_engine.ensure_schema(db)
@@ -885,6 +885,9 @@ def init():
         embeddings.ensure_schema(db)
         telemetry.ensure_schema(db)
         memory_review.ensure_schema(db)
+        attention.ensure_schema(db)
+        if "builtin_digest" not in {r[1] for r in db.execute("PRAGMA table_info(plugins)")}:
+            db.execute("ALTER TABLE plugins ADD COLUMN builtin_digest TEXT NOT NULL DEFAULT ''")
         wiki.export(db)
         db.execute(f"PRAGMA user_version={DB_SCHEMA_VERSION}")
 

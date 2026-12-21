@@ -1,11 +1,16 @@
+import ipaddress
 import json
 import os
+import re
 import shutil
+import stat
 import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
+
+from backend.safety.secret_detector import contains_secret
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(PROJECT_ROOT / ".env", override=False, interpolate=False)
@@ -96,7 +101,14 @@ def _detect_binary(env_name: str, fallback_names: tuple[str, ...]) -> str:
 
 
 AGY_BIN = _detect_binary("AGY_BIN", ("~/.local/bin/agy", "agy"))
-CODEX_BIN = _detect_binary("CODEX_BIN", ("~/.local/bin/codex", "codex"))
+CODEX_BIN = _detect_binary(
+    "CODEX_BIN",
+    (
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+        "~/.local/bin/codex",
+        "codex",
+    ),
+)
 CLAUDE_BIN = _detect_binary("CLAUDE_BIN", ("~/.local/bin/claude", "claude"))
 AGY_DEFAULT_MODEL = os.getenv("AGY_DEFAULT_MODEL", "default").strip() or "default"
 CODEX_DEFAULT_MODEL = os.getenv("CODEX_DEFAULT_MODEL", "default").strip() or "default"
@@ -172,3 +184,88 @@ def validate_deepseek_endpoint():
 activate_deepseek(read_secrets().get("DEEPSEEK_API_KEY", ""))
 if DEEPSEEK_API_KEY:
     validate_deepseek_endpoint()
+
+
+def validate_codex_provider(raw: object) -> dict | None:
+    """Only public routing metadata may cross the process command line."""
+    if not isinstance(raw, dict):
+        return None
+    name = raw.get("name")
+    url = raw.get("base_url")
+    catalog = raw.get("model_catalog_json")
+    headers = raw.get("http_headers", {})
+    if not (
+        isinstance(name, str)
+        and re.fullmatch(r"[A-Za-z0-9_-]+", name)
+        and isinstance(url, str)
+        and not re.search(r"[\s\\?#\x00-\x1f]", url)
+        and isinstance(catalog, str)
+        and catalog
+        and "\0" not in catalog
+        and isinstance(headers, dict)
+        and not any(contains_secret(field) for field in (name, url, catalog))
+    ):
+        return None
+    try:
+        parts = urlsplit(url)
+        if not parts.hostname or parts.username is not None or parts.port == 0:
+            return None
+        if parts.scheme != "https" and not (
+            parts.scheme == "http"
+            and (
+                parts.hostname == "localhost"
+                or ipaddress.ip_address(parts.hostname).is_loopback
+            )
+        ):
+            return None
+        path = Path(catalog).expanduser()
+    except (ValueError, RuntimeError, OSError):
+        return None
+    # Only public, fixed surface metadata may appear on a CLI command line.
+    if any(
+        not isinstance(k, str) or not re.fullmatch(r"X-[A-Za-z0-9-]{1,48}-Surface", k)
+        or contains_secret(k) or v != "codex"
+        for k, v in headers.items()
+    ):
+        return None
+    return dict(
+        name=name,
+        base_url=url.rstrip("/"),
+        model_catalog_json=str(ROOT / path),
+        http_headers=headers,
+    )
+
+
+def runtime_codex_provider() -> dict | None:
+    directory = ROOT / "runtime"
+    try:
+        if directory.is_symlink():
+            return None
+        fd = os.open(
+            directory / "codex_provider.json",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_uid != os.getuid()
+            ):
+                return None
+            raw = json.load(stream)
+            # Registrations left by a crashed plugin host must not outlive it.
+            if isinstance(raw, dict) and raw.get("host_pid", os.getpid()) != os.getpid():
+                return None
+            return validate_codex_provider(raw)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def codex_provider() -> dict | None:
+    current = read_toml_config()
+    for key in ("runtimes", "codex", "provider"):
+        if not isinstance(current, dict) or key not in current:
+            return runtime_codex_provider()
+        current = current[key]
+    return validate_codex_provider(current)

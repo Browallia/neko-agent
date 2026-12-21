@@ -1,0 +1,166 @@
+"""Dispatch an authenticated request to a live plugin without mounting stale routes."""
+
+import asyncio
+import codecs
+import json
+import re
+
+from fastapi import HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
+from starlette.routing import Match
+
+from backend.core import events
+from backend.plugins.secrets import redact_data
+from backend.safety.secret_detector import redact_secret_fields, redact_secrets
+
+
+async def dispatch(router, request, path):
+    scope = dict(request.scope, path=path, root_path="", path_params={})
+    partial = False
+    for route in router.routes:
+        match, child = route.matches(scope)
+        if match == Match.PARTIAL:
+            partial = True
+        if match == Match.FULL and isinstance(route, APIRoute):
+            scope.update(child)
+            try:
+                return await route.get_route_handler()(Request(scope, request.receive))
+            except RequestValidationError:
+                raise HTTPException(422, "插件请求参数无效") from None
+    raise HTTPException(405 if partial else 404, "插件接口不存在或方法不匹配")
+
+
+# Hold an unfinished credential across frames without buffering full SSE events.
+_CREDENTIAL_TAIL = re.compile(
+    r"(?i)(?<![a-z0-9_])(?:sk-|gh[posur]_|github_pat_|glpat-|AKIA|ASIA|xox[baprs]-|eyJ"
+    r"|bearer[ \t]+|(?:password|api[_-]?key|secret|token)[ \t]*[:=][ \t]*)[a-z0-9._~+/=-]*\Z"
+)
+
+
+async def _chunks(iterator, secrets):
+    decoder = codecs.getincrementaldecoder("utf8")("replace")
+    tail = ""
+    try:
+        async for chunk in iterator:
+            text = tail + (
+                chunk if isinstance(chunk, str) else decoder.decode(bytes(chunk))
+            )
+            # A configured credential may be split at an arbitrary chunk boundary.
+            text = redact_data(text, secrets)
+            partial = _CREDENTIAL_TAIL.search(text)
+            split = partial.start() if partial else len(text)
+            for secret in secrets:
+                for n in range(min(len(text), len(secret) - 1), 0, -1):
+                    if text.endswith(secret[:n]):
+                        split = min(split, len(text) - n)
+                        break
+            tail = text[split:]
+            if split:
+                yield redact_secrets(text[:split])
+        tail += decoder.decode(b"", final=True)
+        if tail:
+            yield redact_secrets(redact_data(tail, secrets))
+    finally:
+        if close := getattr(iterator, "aclose", None):
+            await close()
+
+
+class ManagedStream(StreamingResponse):
+    def __init__(self, service, package, instance, response):
+        self.package = package
+        self.instance = instance
+        self.service = service
+        super().__init__(
+            _chunks(response.body_iterator, tuple(package.secrets.values())),
+            status_code=response.status_code,
+            background=response.background,
+        )
+        self.raw_headers = [
+            (k, v) for k, v in response.raw_headers if k.lower() != b"content-length"
+        ]
+
+    async def stream_response(self, send):
+        if self.package.instance is not self.instance or events.is_shutting_down():
+            await send({"type": "http.response.start", "status": 404, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+            return
+        await send(
+            {
+                "type": "http.response.start",
+                "status": self.status_code,
+                "headers": self.raw_headers,
+            }
+        )
+
+        async def pump():
+            try:
+                async for chunk in self.body_iterator:
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": chunk.encode(self.charset),
+                            "more_body": True,
+                        }
+                    )
+            finally:
+                await self.body_iterator.aclose()
+
+        task = asyncio.create_task(pump())
+        self.package.active_streams.add(task)
+        events.track_stream(task)
+        try:
+            await task
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+        except ClientDisconnect:
+            pass
+        except OSError:
+            return
+        except Exception:
+            self.service.note_result(self.package, False)
+            raise
+        finally:
+            self.package.active_streams.discard(task)
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
+async def invoke(service, package, request, subpath):
+    if (
+        not package
+        or not package.enabled
+        or not package.instance
+        or not package.router
+        or package.missing()
+    ):
+        raise HTTPException(404, "插件未启用或不存在")
+    instance = package.instance
+
+    def sanitize(value):
+        return redact_data(redact_secret_fields(value), package.secrets.values())
+
+    try:
+        response = await service.perform(
+            package, instance, dispatch, package.router, request, "/" + subpath
+        )
+    except StarletteHTTPException as exc:
+        raise HTTPException(exc.status_code, sanitize(exc.detail)) from None
+    response.raw_headers[:] = [
+        (key, sanitize(value.decode("latin-1")).encode("latin-1", "replace"))
+        for key, value in response.raw_headers
+    ]
+    if isinstance(response, StreamingResponse):
+        return ManagedStream(service, package, instance, response)
+    if response.body:
+        if response.headers.get("content-type", "").split(";")[0].endswith("json"):
+            response.body = JSONResponse(sanitize(json.loads(response.body))).body
+        else:
+            response.body = sanitize(
+                response.body.decode("utf8", errors="replace")
+            ).encode()
+        response.headers["content-length"] = str(len(response.body))
+    return response

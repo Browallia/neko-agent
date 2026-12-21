@@ -13,7 +13,7 @@ Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVI
 const { createRoot } = await import("react-dom/client");
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
-    return nextResolve(["./plugin-status-panel", "./plugin-setup-guide", "./plugin-docs-drawer",
+    return nextResolve(["../plugin-views/registry", "./plugin-status-panel", "./plugin-setup-guide", "./plugin-docs-drawer",
       "./plugin-config-page", "./plugin-view-card", "./modal-dialog", "./markdown", "./artifact-links"].includes(specifier) ? specifier + ".tsx"
       : ["../lib/markdown-artifacts", "../lib/artifacts", "../hooks/use-plugin-history"].includes(specifier) ? specifier + ".ts" : specifier, context);
   },
@@ -846,13 +846,14 @@ test("tutorial images allow only local raster assets and revoke their Blob URLs 
       .sort().map((name) => `plugins/${id}/docs/assets/docs/assets/${name}`),
     `plugins/${id}/docs/assets/docs/fake.png`, `plugins/${id}/docs/assets/docs/safe.png`,
   ]);
-  assert.equal(created.length, 5);
+  await act(async () => { await t.waitFor(() => created.length === 5); });
   assert.equal(container.querySelectorAll(".plugin-docs-drawer img").length, 5);
   assert.equal(container.querySelector(".plugin-docs-drawer img")?.getAttribute("src"), "blob:0");
 
   await click(container, ".plugin-doc-topics button:nth-child(2)");
   assert.deepEqual(revoked, created);
   await click(container, ".plugin-doc-topics button:first-child");
+  await act(async () => { await t.waitFor(() => created.length === 10); });
   await click(container, 'dialog [aria-label="关闭图文配置教程"]');
   assert.equal(created.length, 10);
   assert.deepEqual(revoked, created);

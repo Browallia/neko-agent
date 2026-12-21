@@ -139,7 +139,40 @@ def _catalog_sources(codex_home: Path) -> tuple[Path | None, str, str]:
     return (candidates[0] if candidates else None), configured_model, configured_effort
 
 
+@lru_cache(maxsize=8)
+def _custom_models(path: Path, stamp: tuple[int, ...]) -> dict[str, tuple[str, ...]]:
+    return _parse(json.loads(path.read_text(encoding="utf8")))
+
+
+def provider_models(provider: dict) -> dict[str, tuple[str, ...]]:
+    try:
+        path = Path(provider["model_catalog_json"])
+        info = path.stat()
+        if S_ISREG(info.st_mode):
+            return _custom_models(path, _file_stamp(info))
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+        pass
+    return {}
+
+
+def provider_for(model: str) -> dict | None:
+    provider = config.codex_provider()
+    if not provider:
+        return None
+    effective = (model or "").strip()
+    if effective == "default":
+        _, configured_model, _ = _catalog_sources(config.resolve_codex_home())
+        effective = configured_model or config.CODEX_DEFAULT_MODEL
+    return provider if effective and effective in provider_models(provider) else None
+
+
 def visible() -> dict[str, tuple[str, ...]]:
+    models = _native_visible()
+    provider = config.codex_provider()
+    return {**models, **provider_models(provider)} if provider else models
+
+
+def _native_visible() -> dict[str, tuple[str, ...]]:
     global _last_key, _stamp, _last_good
     codex_home = config.resolve_codex_home()
     path, configured_model, configured_effort = _catalog_sources(codex_home)
@@ -420,7 +453,11 @@ def resolve_main_effort(settings: dict, provider: str, model: str) -> str:
 
 
 def context_window(model: str) -> int | None:
-    path, _, _ = _catalog_sources(config.resolve_codex_home())
+    provider = provider_for(model)
+    if provider:
+        path = Path(provider["model_catalog_json"])
+    else:
+        path, _, _ = _catalog_sources(config.resolve_codex_home())
     if not path:
         return None
     try:

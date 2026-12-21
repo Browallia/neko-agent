@@ -18,6 +18,7 @@ WEBHOOK_MAX_RATE = 600
 MAX_BUNDLED_SKILLS = 4
 MAX_BUNDLED_SKILL_BYTES = 16 * 1024
 MAX_PLUGIN_VIEWS = 8
+MAX_WORKBENCH_UI_BYTES = 512 * 1024
 MAX_VIEW_HTML_BYTES = 256 * 1024
 MAX_MESSAGE_UI_CARDS = 2
 VIEW_MODES = frozenset({"declarative", "sandbox_html"})
@@ -89,6 +90,15 @@ def skill_path(path):
         and path.startswith("skills/")
         and path.lower().endswith(".md")
         and "/" not in path.removeprefix("skills/")
+    )
+
+
+def workbench_asset_path(path, suffix):
+    return (
+        safe_doc_path(path)
+        and path.startswith("ui/")
+        and path.lower().endswith(suffix)
+        and len(path) > len("ui/") + len(suffix)
     )
 
 
@@ -789,7 +799,8 @@ def load_manifest(package: Path):
         "views": "views",
     }
     require(
-        set(capabilities) <= (set(extensions.values()) | {"service", "briefing"}),
+        set(capabilities)
+        <= (set(extensions.values()) | {"service", "briefing", "api", "attention"}),
         "未知的插件能力",
     )
     for field, capability in extensions.items():
@@ -817,6 +828,8 @@ def load_manifest(package: Path):
                     "storage:own",
                     "host:info",
                     "http:webhook",
+                    "runtime:invoke",
+                    "attention:publish",
                 }
                 or (
                     "service" in capabilities
@@ -914,6 +927,63 @@ def load_manifest(package: Path):
         names.add(name)
     action_ids = set()
     for slot in manifest.get("ui_slots", []):
+        if slot.get("slot") == "workspace.nav":
+            allowed_nav_keys = {
+                "slot",
+                "id",
+                "label",
+                "icon",
+                "order",
+                "route_hash",
+                "workbench",
+                "entry",
+                "style",
+                "actions",
+            }
+            has_workbench = isinstance(slot.get("workbench"), str) and bool(
+                slot["workbench"].strip()
+            )
+            has_entry = "entry" in slot
+            require(
+                slot.keys() <= allowed_nav_keys
+                and all(
+                    isinstance(slot.get(key), str) and slot[key].strip()
+                    for key in ("id", "label", "route_hash")
+                )
+                and (has_workbench or has_entry)
+                and ("workbench" not in slot or has_workbench)
+                and re.fullmatch(r"#[a-z][a-z0-9-]{1,31}", slot["route_hash"])
+                and slot["route_hash"] != "#plugins"
+                and type(slot.get("order", 0)) is int
+                and isinstance(slot.get("icon", ""), str),
+                "无效的工作区导航声明",
+            )
+            if has_entry:
+                entry_path = slot["entry"]
+                require(
+                    workbench_asset_path(entry_path, ".js"),
+                    "工作台入口必须位于 ui/*.js",
+                )
+                assets = [entry_path]
+                if "style" in slot:
+                    style_path = slot["style"]
+                    require(
+                        workbench_asset_path(style_path, ".css"),
+                        "工作台样式必须位于 ui/*.css",
+                    )
+                    assets.append(style_path)
+                for asset_rel in assets:
+                    asset_file = package / asset_rel
+                    require(
+                        asset_file.is_file() and not asset_file.is_symlink(),
+                        f"缺少声明的工作台资源文件：{asset_rel}",
+                    )
+                    require(
+                        asset_file.stat().st_size <= MAX_WORKBENCH_UI_BYTES,
+                        f"工作台资源文件过大：{asset_rel}",
+                    )
+            else:
+                require("style" not in slot, "声明工作台样式必须同时提供 entry")
         actions = slot.get("actions", [])
         require(
             isinstance(slot.get("slot"), str)

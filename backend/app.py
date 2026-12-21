@@ -66,7 +66,7 @@ from backend.api.settings import (
     validate_rules,
 )
 from backend.api.versioned_static import VersionedStaticFiles
-from backend.core import config, embeddings, events, storage, telemetry
+from backend.core import attention, config, embeddings, events, storage, telemetry
 from backend.core.storage import (
     MEM,
     TURN_SQL,
@@ -155,7 +155,11 @@ async def lifespan(app):
     scheduler = app.state.chat_scheduler = ChatScheduler(app, queued_chat_reply, recovered_chat_meta, model_text)
     preferences.read()
     get_approval_broker().recover()
-    plugin_host = plugin_manager.PluginManager(config.ROOT, token=TOKEN, trusted_lan=LAN is not None)
+    plugin_host = plugin_manager.PluginManager(
+        config.ROOT, token=TOKEN, trusted_lan=LAN is not None,
+        runtime_executor=getattr(app.state, "runtime_executor", None),
+        followup_scheduler=scheduler.kick,
+    )
     try:
         await plugin_host.start()
         plugin_manager.set_host(plugin_host)
@@ -209,9 +213,9 @@ async def lifespan(app):
                 await asyncio.gather(asyncio.shield(execution.worker), return_exceptions=True)
             if scheduler.task is not None:
                 await asyncio.gather(scheduler.task, return_exceptions=True)
-            await providers.shutdown()
             plugin_manager.set_host(None)
             await plugin_host.close()
+            await providers.shutdown()
             app.state.chat_scheduler = None
         finally:
             if registered is None:
@@ -1493,6 +1497,16 @@ def respond(
         raise HTTPException(400, "子任务仅支持文字，请移除附件")
     if decision_reply is not None:
         validated = _validate_decision_reply(decision_reply)
+        if validated.get("attention_source"):
+            mid = decision_reply.message_id
+            turn = from_thread.run(
+                attention.submit, mid, validated, validated["resolution"]["mode"], text
+            )
+            events.publish("chat_user_message", turn["id"], {"turn": turn})
+            events.publish("chat_done", turn["id"], {"turn": turn})
+            if "text/event-stream" in request.headers.get("accept", ""):
+                return from_thread.run_sync(immediate_chat, turn)
+            return {**turn, "turn": turn, "status": "started"}
         if validated.get("preference_conflict") and offline(provider):
             raise HTTPException(409, "请切换到可用主聊模型后提交，原选择卡仍保留")
     elif reply_to:

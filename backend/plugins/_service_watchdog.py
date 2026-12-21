@@ -35,6 +35,11 @@ def main(argv):
                 os.killpg(child.pid, 0)
             except ProcessLookupError:
                 break
+            except PermissionError:
+                # Darwin may report EPERM while the group is exiting. Retry
+                # the probe, without suppressing errors on real signals.
+                if sys.platform != "darwin":
+                    raise
             time.sleep(0.05)
         else:
             signal_group(child.pid, signal.SIGKILL)

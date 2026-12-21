@@ -111,6 +111,9 @@ def test_shutdown_wakes_a_full_sse_queue_and_late_subscriber(monkeypatch):
             events.publish("message")
         await asyncio.sleep(0)
         events.begin_shutdown()
+        # begin_shutdown schedules delivery on the subscriber loop. On Python
+        # 3.12 wait_for can read a buffered item without yielding to that loop.
+        await asyncio.sleep(0)
         assert '"server_restarting"' in await asyncio.wait_for(anext(stream), 0.5)
         with pytest.raises(StopAsyncIteration):
             await anext(stream)
@@ -571,12 +574,18 @@ def test_missing_replacement_pid_times_out_and_cleans_up_child_group(tmp_path, m
     assert state["log_tail"] == []
 
 
-def test_port_available_requires_listener_release():
+@pytest.mark.parametrize(("bound", "host"), [
+    ("0.0.0.0", "0.0.0.0"),
+    ("127.0.0.1", "localhost"),
+])
+def test_port_available_requires_listener_release(bound, host):
+    # macOS permits SO_REUSEADDR listeners on wildcard and loopback addresses
+    # at the same port. Exercise restart on the address actually in use.
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("0.0.0.0", 0))
+        listener.bind((bound, 0))
         listener.listen(1)
-        server = {"host": "localhost", "port": listener.getsockname()[1]}
+        server = {"host": host, "port": listener.getsockname()[1]}
         assert not server_ctl.port_available(server)
     assert server_ctl.port_available(server)
 

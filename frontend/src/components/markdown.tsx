@@ -116,7 +116,9 @@ const classes: Record<string, string> = {
 };
 
 // Only emit known elements and attributes. Source HTML stays in text nodes.
-function renderTokens(tokens: Token[], linkArtifacts = true, tutorial?: TutorialMarkdown): ReactNode[] {
+function renderTokens(tokens: Token[], options: { tutorial?: TutorialMarkdown; threshold?: number } = {},
+  linkArtifacts = !options.tutorial): ReactNode[] {
+  const { tutorial, threshold = tutorial?.collapsibleCodeThreshold } = options;
   let index = 0;
   function read(linkArtifacts: boolean): ReactNode[] {
     const nodes: ReactNode[] = [];
@@ -195,13 +197,13 @@ function renderTokens(tokens: Token[], linkArtifacts = true, tutorial?: Tutorial
         nodes.push(<Fragment key={key}>{tutorial.renderImage(String(token.attrGet("src") ?? ""), alt)}</Fragment>);
       } else if (token.children) {
         nodes.push(
-          <Fragment key={key}>{renderTokens(token.children, linkArtifacts, tutorial)}</Fragment>,
+          <Fragment key={key}>{renderTokens(token.children, options, linkArtifacts)}</Fragment>,
         );
       } else if (token.type === "fence" || token.type === "code_block") {
         nodes.push(
           <CodeBlock
             key={key}
-            threshold={tutorial?.collapsibleCodeThreshold}
+            threshold={threshold}
             lang={token.info.trim().split(/\s+/)[0]}
             code={content.replace(/\n$/, "")}
           />,
@@ -227,16 +229,17 @@ function renderTokens(tokens: Token[], linkArtifacts = true, tutorial?: Tutorial
   return read(linkArtifacts);
 }
 
-export const Markdown = memo(function Markdown({ text, inline = false, tutorial }: {
+export const Markdown = memo(function Markdown({ text, inline = false, tutorial, collapsibleCodeThreshold }: {
   text: string;
   inline?: boolean;
   tutorial?: TutorialMarkdown;
+  collapsibleCodeThreshold?: number;
 }) {
   if (tutorial) return text ? <div className="md">
-    {renderTokens(tutorialParser.parse(text, {}), false, tutorial)}
+    {renderTokens(tutorialParser.parse(text, {}), { tutorial })}
   </div> : null;
   if (inline) return /\.md\b/i.test(text) ? renderTokens(parser.parseInline(text, {})) : text;
   return text ? (
-    <div className="md">{renderTokens(parser.parse(text, {}))}</div>
+    <div className="md">{renderTokens(parser.parse(text, {}), { threshold: collapsibleCodeThreshold })}</div>
   ) : null;
 });

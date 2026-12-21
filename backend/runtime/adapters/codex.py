@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import shlex
@@ -224,6 +225,9 @@ class CodexAppServerAdapter:
             if not isinstance(model, str):
                 return "unknown"
             model = model.strip()
+        provider = codex_catalog.provider_for(model)
+        if provider:
+            return "yes" if codex_catalog.supports_web_search(home, provider, model) else "no"
         supported = codex_catalog.supports_web_search(home, settings, model)
         if supported is False:
             return "no"
@@ -245,6 +249,7 @@ class CodexAppServerAdapter:
         allow_native_tools: bool = False,
         auxiliary: bool = False,
         web_search: bool = True,
+        model: str = "",
     ) -> list[str]:
         if not config.CODEX_BIN:
             raise RuntimeFailure("未检测到本地 codex CLI")
@@ -260,6 +265,29 @@ class CodexAppServerAdapter:
             "--disable",
             "multi_agent_v2",
         ]
+        active_provider = config.codex_provider()
+        selected_provider = codex_catalog.provider_for(model) if model else None
+        reg_provider = selected_provider or (
+            active_provider
+            if active_provider and codex_catalog.provider_models(active_provider)
+            else None
+        )
+        if reg_provider:
+            name = reg_provider["name"]
+            prefix = f"model_providers.{name}."
+            overrides: dict[str, Any] = {
+                prefix + "name": name,
+                prefix + "base_url": reg_provider["base_url"],
+                prefix + "wire_api": "responses",
+                prefix + "requires_openai_auth": False,
+            }
+            if selected_provider:
+                overrides["model_provider"] = name
+                overrides["model_catalog_json"] = reg_provider["model_catalog_json"]
+            for key, value in reg_provider["http_headers"].items():
+                overrides[prefix + "http_headers." + key] = value
+            for key, value in overrides.items():
+                argv.extend(["-c", f"{key}={json.dumps(value, ensure_ascii=False)}"])
         if auxiliary or not allow_native_tools:
             argv.extend(["--disable", "shell_tool"])
         if auxiliary:
@@ -370,7 +398,7 @@ class CodexAppServerAdapter:
 
         allow_native_tools = turn.allow_native_tools and not turn.auxiliary
         argv = self._command(
-            allow_native_tools=allow_native_tools, auxiliary=turn.auxiliary,
+            model=model, allow_native_tools=allow_native_tools, auxiliary=turn.auxiliary,
             web_search=turn.web_backend in ("", "native", "hybrid")
         )
         if turn.web_backend and not allow_native_tools and not turn.auxiliary:
@@ -430,7 +458,7 @@ class CodexAppServerAdapter:
                         resumed = True
                     except (ValueError, RuntimeFailure):
                         if turn.require_session:
-                            raise RuntimeFailure("原生搜索已中断，无法安全续接当前会话") from None
+                            raise RuntimeFailure("无法安全续接已绑定的原生会话，已阻止新建独立会话") from None
                         thread_result = None
 
                 if thread_result is None:

@@ -20,7 +20,7 @@ RULE = re.compile(
     + "|".join(KEYS.values())
     + ")"
     + r"\s*(?:默认|都|优先|一律)?\s*(?:交给|切换到|使用|改用|设为|改成|用|走|选|[:：=])\s*"
-    r"(?P<target>[a-z0-9. _-]+)",
+    r"(?P<target>[a-z0-9. _/-]+)",
     re.IGNORECASE,
 )
 
@@ -52,7 +52,7 @@ def parse(text):
             provider, model = "codex", "gpt-6.3-astra"
         elif not provider and model.startswith(("gemini-", "gpt-")):
             provider = "agy" if model.startswith("gemini-") else "codex"
-        if provider and (not model or re.fullmatch("[a-z0-9._-]+", model)):
+        if provider and (not model or re.fullmatch("[a-z0-9._-]+(?:/[a-z0-9._-]+)*", model)):
             rules[key] = (provider, model)
     return rules
 

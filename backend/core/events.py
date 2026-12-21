@@ -8,6 +8,7 @@ from typing import Any
 
 _subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
 _lock = Lock()
+_streams: set[asyncio.Task] = set()
 shutdown_event = Event()
 RESTARTING = {"type": "server_restarting"}
 
@@ -17,12 +18,31 @@ def begin_shutdown():
         if shutdown_event.is_set():
             return
         shutdown_event.set()
+        for task in tuple(_streams):
+            try:
+                task.get_loop().call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
         for loop, queue in _subscribers:
             try:
                 loop.call_soon_threadsafe(_deliver, queue, RESTARTING)
             except RuntimeError:
                 pass
         _subscribers.clear()
+
+
+def track_stream(task):
+    with _lock:
+        if shutdown_event.is_set():
+            task.cancel()
+        else:
+            _streams.add(task)
+    task.add_done_callback(_forget_stream)
+
+
+def _forget_stream(task):
+    with _lock:
+        _streams.discard(task)
 
 
 def is_shutting_down():
@@ -51,7 +71,7 @@ def unsubscribe(entry):
 
 
 def _deliver(queue, event):
-    if queue.qsize() >= 200 and event["type"] in ("chat_delta", "chat_status"):
+    if queue.qsize() >= 200 and (event.get("droppable") is True or event["type"] in ("chat_delta", "chat_status")):
         return
     if event is RESTARTING:
         while not queue.empty():
@@ -73,6 +93,15 @@ def publish(kind: str, subject: int | str | None = None, payload: dict[str, Any]
                 loop.call_soon_threadsafe(_deliver, queue, event)
             except RuntimeError:
                 _subscribers.discard((loop, queue))
+
+
+def publish_plugin_event(plugin_id: str, event: str, payload: dict, *, droppable: bool = False):
+    from backend.plugins.secrets import redact_data
+    from backend.safety.secret_detector import redact_secret_fields
+
+    publish("plugin_event", plugin_id, dict(
+        plugin_id=plugin_id, event=event, payload=redact_data(redact_secret_fields(payload)), droppable=droppable,
+    ))
 
 
 _domain_listeners: dict[object, tuple] = {}
