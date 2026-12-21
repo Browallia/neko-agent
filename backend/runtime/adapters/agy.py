@@ -116,8 +116,27 @@ def _agy_step_kind(step_type: str, tool_name: str) -> str | None:
 
 def _agy_error_message(error: object) -> str:
     if isinstance(error, dict):
-        error = error.get("message") or error.get("type")
+        message = error.get("message")
+        error = message if isinstance(message, str) and message.strip() else error.get("type")
     return error.strip() if isinstance(error, str) else ""
+
+
+def _agy_denied_actions(value: object, workdir: str) -> list[dict[str, str]]:
+    if not isinstance(value, list):
+        return []
+    # Keep the action identifiers without carrying arbitrary tool payloads into metadata.
+    actions = []
+    for action in value:
+        if isinstance(action, str) and action.strip():
+            action = {"action": action}
+        if not isinstance(action, dict):
+            continue
+        actions.append({
+            key: redact_sensitive(label.strip(), workdir)
+            for key in ("action", "display_name")
+            if isinstance(label := action.get(key), str) and label.strip()
+        })
+    return actions
 
 
 def _agy_step_item(update: dict) -> dict:
@@ -139,9 +158,11 @@ def _agy_step_item(update: dict) -> dict:
     if not isinstance(args, dict):
         args = {}
     error = _agy_error_message(update.get("error") or info.get("error"))
+    names = (update.get("tool_name"), info.get("name"), update.get("name"), tc.get("name"))
+    exit_code = update.get("exit_code", update.get("exitCode"))
     return {
         "id": update.get("step_id") or tc.get("id"),
-        "name": str(update.get("tool_name") or info.get("name") or update.get("name") or tc.get("name") or ""),
+        "name": next((name for name in names if isinstance(name, str) and name), ""),
         "input": args,
         "command": update.get("command") or args.get("command") or args.get("cmd") or args.get("CommandLine"),
         "path": update.get("path") or args.get("path") or args.get("file_path") or args.get("Path"),
@@ -151,7 +172,7 @@ def _agy_step_item(update: dict) -> dict:
         "output": update.get("output") or update.get("result") or info.get("output") or "",
         "error": error,
         "stderr": update.get("stderr") or error,
-        "exit_code": update.get("exit_code", update.get("exitCode")),
+        "exit_code": exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None,
         "status": update.get("state") or update.get("status"),
     }
 
@@ -313,7 +334,7 @@ class AgyAdapter:
         response = ""
         fallback = ""
         chunks: list[str] = []
-        denied_actions: list[object] = []
+        denied_actions: list[dict[str, str]] = []
         result_error = ""
         meta = {}
         usage = {}
@@ -348,12 +369,16 @@ class AgyAdapter:
                         meta["conversation_id"] = event.get("conversation_id")
                         yield RuntimeEvent("progress", "已就绪，正在分析任务…")
                     case "step_update":
-                        update = event.get("step_update") or {}
+                        update = event.get("step_update")
+                        if not isinstance(update, dict):
+                            continue
                         delta = update.get("text_delta")
                         if isinstance(delta, str) and delta:
                             chunks.append(delta)
                             yield RuntimeEvent("live_delta", delta)
                         kind = update.get("step_type")
+                        if not isinstance(kind, str):
+                            kind = ""
                         if kind and kind != "user_input":
                             item_payload = _agy_step_item(update)
                             tool_name = item_payload["name"]
@@ -362,7 +387,10 @@ class AgyAdapter:
                                 sid = item_payload["id"]
                                 if not sid:
                                     index = update.get("step_index")
-                                    sid = f"agy-{index}" if isinstance(index, int) else f"agy-{kind}-{len(step_started)}"
+                                    if isinstance(index, int) and not isinstance(index, bool):
+                                        sid = f"agy-{index}"
+                                    else:
+                                        sid = f"agy-{kind}-{len(step_started)}"
                                 sid = str(sid)
                                 raw_st = str(item_payload["status"] or "").lower()
                                 st = (
@@ -376,9 +404,11 @@ class AgyAdapter:
                                 else:
                                     started = step_started.pop(sid, None)
                                     duration = update.get("duration_seconds")
-                                    if isinstance(duration, (int, float)) and 0 <= duration < float("inf"):
-                                        dur_ms = int(duration * 1000)
-                                    elif started is not None:
+                                    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+                                        milliseconds = duration * 1000
+                                        if 0 <= milliseconds < float("inf"):
+                                            dur_ms = int(milliseconds)
+                                    if dur_ms is None and started is not None:
                                         dur_ms = int((time.monotonic() - started) * 1000)
                                 item_payload["id"] = sid
                                 step_obj = summarize_step(
@@ -388,7 +418,10 @@ class AgyAdapter:
                                     status=st,
                                     duration_ms=dur_ms,
                                 )
-                                step_key = (sid, step_obj["status"], step_obj["title"], step_obj["summary"])
+                                step_key = (
+                                    sid, step_obj["status"], step_obj["title"],
+                                    step_obj["summary"], step_obj["output_preview"],
+                                )
                                 if step_key != last_step:
                                     last_step = step_key
                                     yield RuntimeEvent("step", step_obj)
@@ -401,11 +434,12 @@ class AgyAdapter:
                                     last_step = step_key
                                     yield RuntimeEvent("progress", label)
                     case "result":
-                        result = event.get("result") or {}
-                        denied = result.get("denied_actions")
-                        denied_actions = denied if isinstance(denied, list) else []
+                        result = event.get("result")
+                        if not isinstance(result, dict):
+                            continue
+                        denied_actions = _agy_denied_actions(result.get("denied_actions"), turn.workdir)
                         result_error = redact_sensitive(
-                            _agy_error_message(result.get("error") or event.get("error")),
+                            _agy_error_message(result.get("error")) or _agy_error_message(event.get("error")),
                             turn.workdir,
                         )
                         meta.update(
@@ -419,27 +453,34 @@ class AgyAdapter:
                         usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
             exit_code = await wait_or_cancel(proc.wait(), cancel_event)
             meta["exit_code"] = exit_code
-            if turn.web_backend == "native" and exit_code:
-                detail = RuntimeFailure(_stderr_suffix(proc))
-                if search_rejected(detail):
-                    raise NativeSearchFailure("AGY 上游拒绝原生搜索")
-            if isinstance(usage.get("total_tokens"), int):
-                yield RuntimeEvent("usage", usage["total_tokens"])
-            yield RuntimeEvent("meta", meta)
             answer = response.strip() if isinstance(response, str) else ""
             answer = answer or "".join(chunks).strip() or fallback
-            if not answer and denied_actions:
-                actions = []
-                for action in denied_actions:
-                    if isinstance(action, dict):
-                        label = action.get("display_name") or action.get("action")
-                        if isinstance(label, str) and label.strip():
-                            actions.append(label.strip())
-                names = "、".join(dict.fromkeys(actions))
+            denied_without_answer = not answer and bool(denied_actions)
+            stderr = _stderr_suffix(proc, turn.workdir)
+            native_rejected = (
+                turn.web_backend == "native" and exit_code != 0 and search_rejected(RuntimeFailure(stderr))
+            )
+            if native_rejected and not denied_without_answer:
+                raise NativeSearchFailure("AGY 上游拒绝原生搜索")
+            total_tokens = usage.get("total_tokens")
+            if isinstance(total_tokens, int) and not isinstance(total_tokens, bool):
+                yield RuntimeEvent("usage", total_tokens)
+            yield RuntimeEvent("meta", meta)
+            if denied_without_answer:
+                actions = (action.get("display_name") or action.get("action") for action in denied_actions)
+                names = "、".join(dict.fromkeys(action for action in actions if action))
                 label = f"（{names}）" if names else ""
-                raise RuntimeFailure(f"agy CLI 权限被拒绝{label}且未返回有效正文")
+                detail = f"agy CLI 权限被拒绝{label}且未返回有效正文"
+                if result_error:
+                    detail += f"（{result_error}）"
+                if exit_code != 0:
+                    detail += f"；退出码 {exit_code}"
+                detail += stderr
+                if native_rejected:
+                    raise NativeSearchFailure(detail)
+                raise RuntimeFailure(detail)
             if not answer or (exit_code != 0 and not turn.allow_native_tools):
-                detail = f"agy CLI 退出码 {exit_code}" + _stderr_suffix(proc) if exit_code else "agy CLI 输出为空"
+                detail = f"agy CLI 退出码 {exit_code}{stderr}" if exit_code else "agy CLI 输出为空"
                 if result_error:
                     detail += f"（{result_error}）"
                 raise RuntimeFailure(detail)

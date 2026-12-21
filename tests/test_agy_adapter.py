@@ -7,14 +7,22 @@ from types import SimpleNamespace
 import pytest
 
 from backend.runtime.adapters import agy
-from backend.runtime.adapters.base import RuntimeFailure, RuntimeTurn
+from backend.runtime.adapters.base import (
+    RuntimeFailure,
+    RuntimeIdleTimeout,
+    RuntimeTurn,
+)
+from backend.runtime.web_routing import NativeSearchFailure
 
 
 @pytest.fixture
 def run_agy(monkeypatch, tmp_path):
     monkeypatch.setattr(agy.config, "AGY_BIN", "agy-test")
 
-    def run(packets, *, events=None, **turn_options):
+    def run(
+        packets, *, events=None, exit_code=0, stderr="", cancel_event=None,
+        stdout_eof=True, **turn_options,
+    ):
         seen = events if events is not None else []
         turn = RuntimeTurn(
             messages=[{"role": "user", "content": "检查工作区"}],
@@ -24,16 +32,19 @@ def run_agy(monkeypatch, tmp_path):
 
         @asynccontextmanager
         async def fake_process(cmd, *_args, **_kwargs):
-            proc = SimpleNamespace(stdin=BytesIO(), stdout=asyncio.StreamReader())
+            proc = SimpleNamespace(
+                stdin=BytesIO(), stdout=asyncio.StreamReader(), stderr_tail=stderr.encode(),
+            )
             for packet in packets:
                 proc.stdout.feed_data(json.dumps(packet).encode() + b"\n")
-            proc.stdout.feed_eof()
-            proc.wait = lambda: asyncio.sleep(0, result=0)
+            if stdout_eof:
+                proc.stdout.feed_eof()
+            proc.wait = lambda: asyncio.sleep(0, result=exit_code)
             commands.append(cmd)
             yield proc
 
         async def collect():
-            async for event in agy.AgyAdapter().stream(turn):
+            async for event in agy.AgyAdapter().stream(turn, cancel_event):
                 seen.append(event)
 
         commands = []
@@ -146,6 +157,164 @@ def test_step_updates_use_state_and_tool_info(run_agy, tmp_path):
     assert failed["title"] == "ls -la"
     assert "执行失败" in failed["summary"]
     assert "Bash 权限被拒绝" in failed["output_preview"]
+
+
+@pytest.mark.parametrize(
+    ("invalid", "expected_steps"),
+    [
+        ("unknown_step", ["message", "file_read"]),
+        (["malformed"], ["file_read"]),
+        (42, ["file_read"]),
+        (None, ["file_read"]),
+    ],
+)
+def test_malformed_stream_frames_degrade_safely(run_agy, invalid, expected_steps):
+    events, _ = run_agy([
+        invalid,
+        {"event": "step_update", "step_update": invalid},
+        {"event": "step_update", "step_update": {
+            "step_type": invalid, "text_delta": "流式正文",
+        }},
+        {"event": "step_update", "step_update": {
+            "step_type": "tool", "tool_info": invalid, "tool_call": invalid,
+            "tool_name": 7, "name": "read_file", "arguments": invalid, "error": invalid,
+        }},
+        _result(response="正文", usage=invalid, denied_actions=42),
+        {"event": "result", "result": invalid},
+    ])
+
+    assert [event.value for event in events if event.kind == "live_delta"] == ["流式正文"]
+    assert [event.value["kind"] for event in events if event.kind == "step"] == expected_steps
+    assert [event.value for event in events if event.kind == "delta"] == ["正文"]
+    assert not any(event.kind == "usage" for event in events)
+    assert next(event.value for event in events if event.kind == "meta")["denied_actions"] == []
+    assert events[-1].kind == "done"
+
+
+def test_malformed_result_without_text_fails_through_runtime_contract(run_agy):
+    with pytest.raises(RuntimeFailure, match="agy CLI 输出为空"):
+        run_agy([{"event": "result", "result": ["malformed"]}])
+
+
+@pytest.mark.parametrize("boolean", [True, False])
+def test_boolean_numbers_are_ignored(run_agy, boolean):
+    events, _ = run_agy([
+        {"event": "step_update", "step_update": {
+            "step_type": "tool", "step_index": boolean, "state": "DONE",
+            "duration_seconds": boolean, "tool_name": "run_command", "exit_code": boolean,
+        }},
+        _result(response="正文", usage={"total_tokens": boolean}),
+    ])
+
+    step = next(event.value for event in events if event.kind == "step")
+    assert step["item_id"] == "agy-tool-0"
+    assert step["status"] == "done"
+    assert step["duration_ms"] is None
+    assert not any(event.kind == "usage" for event in events)
+
+
+def test_same_state_step_emits_updated_output_preview(run_agy):
+    update = {
+        "step_type": "tool", "step_index": 0, "state": "DONE", "tool_name": "read_file",
+    }
+    packets = [
+        {"event": "step_update", "step_update": {**update, "output": output}}
+        for output in ("", "补充输出", "补充输出")
+    ]
+    events, _ = run_agy([*packets, _result(response="正文", usage={"total_tokens": 0})])
+
+    steps = [event.value for event in events if event.kind == "step"]
+    assert [step["output_preview"] for step in steps] == [None, "补充输出"]
+    assert all(step["item_id"] == "agy-0" and step["status"] == "done" for step in steps)
+    assert [event.value for event in events if event.kind == "usage"] == [0]
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "error", "stderr", "web_backend", "failure_type"),
+    [
+        (0, None, "", "builtin", RuntimeFailure),
+        (0, {"message": "转发失败"}, "", "builtin", RuntimeFailure),
+        (0, None, "进程诊断", "builtin", RuntimeFailure),
+        (7, None, "", "builtin", RuntimeFailure),
+        (7, {"message": "转发失败"}, "进程诊断", "builtin", RuntimeFailure),
+        (7, {"message": "转发失败"}, "web_search denied", "native", NativeSearchFailure),
+    ],
+)
+def test_denied_actions_are_redacted_and_keep_error_context(
+    run_agy, tmp_path, exit_code, error, stderr, web_backend, failure_type,
+):
+    workdir = str(tmp_path)
+    secret = "sk-proj-AbcDeF0123456789xYz"
+    denied = [
+        {
+            "action": f"read {workdir}/README.md",
+            "display_name": f"读取 {workdir}/README.md {secret}",
+            "arguments": {"token": secret},
+        },
+        {"action": "command", "display_name": ["malformed"]},
+        f"retry {secret}",
+        [secret],
+        42,
+        None,
+    ]
+    events = []
+    stderr_line = f"{stderr} {workdir}/stderr.log {secret}" if stderr else ""
+    with pytest.raises(failure_type) as exc:
+        run_agy(
+            [_result(denied_actions=denied, error=error)],
+            events=events, exit_code=exit_code, stderr=stderr_line, web_backend=web_backend,
+        )
+
+    message = str(exc.value)
+    assert "权限被拒绝（读取 README.md [已隐藏]、command、retry [已隐藏]）" in message
+    if error:
+        assert error["message"] in message
+    if exit_code:
+        assert f"退出码 {exit_code}" in message
+    if stderr:
+        assert f"{stderr} stderr.log [已隐藏]" in message
+    assert workdir not in message and secret not in message
+    meta = next(event.value for event in events if event.kind == "meta")
+    assert meta["denied_actions"] == [
+        {"action": "read README.md", "display_name": "读取 README.md [已隐藏]"},
+        {"action": "command"},
+        {"action": "retry [已隐藏]"},
+    ]
+    assert meta["exit_code"] == exit_code
+    assert meta["error"] == (error["message"] if error else None)
+
+
+@pytest.mark.parametrize("allow_native_tools", [True, False])
+def test_nonzero_exit_keeps_existing_answer_policy(run_agy, allow_native_tools):
+    options = {"exit_code": 4, "stderr": "进程失败", "allow_native_tools": allow_native_tools}
+    with pytest.raises(RuntimeFailure, match="退出码 4.*进程失败"):
+        run_agy([_result()], **options)
+
+    if allow_native_tools:
+        events, _ = run_agy([_result(response="正文")], **options)
+        assert [event.value for event in events if event.kind == "delta"] == ["正文"]
+        assert events[-1].kind == "done"
+    else:
+        with pytest.raises(RuntimeFailure, match="退出码 4.*进程失败"):
+            run_agy([_result(response="正文")], **options)
+
+
+def test_cancel_event_interrupts_stream(run_agy):
+    cancel_event = asyncio.Event()
+    cancel_event.set()
+    events = []
+    with pytest.raises(asyncio.CancelledError, match="runtime cancelled"):
+        run_agy([], events=events, cancel_event=cancel_event, stdout_eof=False)
+
+    assert [event.kind for event in events] == ["progress"]
+
+
+def test_idle_timeout_interrupts_stream(run_agy):
+    events = []
+    with pytest.raises(RuntimeIdleTimeout, match="模型长时间无响应"):
+        run_agy([], events=events, idle_timeout=0.01, stdout_eof=False)
+
+    assert [event.kind for event in events] == ["progress"]
 
 
 @pytest.mark.parametrize(
