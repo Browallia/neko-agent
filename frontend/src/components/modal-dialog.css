@@ -50,8 +50,35 @@ dialog.modal-dialog .dialog-close svg {
   height: 15px;
 }
 
+dialog.modal-sheet[data-sheet-motion="dragging"],
+dialog.modal-sheet[data-sheet-motion="closing"] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .sheet-handle {
   display: none;
+  position: absolute;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 64px;
+  height: 20px;
+  min-height: 0;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-pill);
+  padding: 0;
+  background: transparent;
+  cursor: grab;
+}
+
+.sheet-handle > span {
+  width: 36px;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--text-secondary) 35%, transparent);
 }
 
 .dialog-close:focus-visible,
@@ -61,36 +88,12 @@ dialog.modal-dialog .dialog-close svg {
 }
 
 @media (max-width: 767px) {
-  dialog.modal-sheet[data-sheet-motion="dragging"],
-  dialog.modal-sheet[data-sheet-motion="closing"] {
-    user-select: none;
-  }
-
   dialog.modal-sheet [data-sheet-header] {
     padding-top: 18px;
     touch-action: none;
   }
 
-  .sheet-handle {
-    display: flex;
-    position: absolute;
-    top: 0;
-    left: 50%;
-    transform: translateX(-50%);
-    width: 64px;
-    height: 20px;
-    border: 0;
-    border-radius: var(--radius-pill);
-    padding: 0;
-    cursor: grab;
-  }
-
-  .sheet-handle > span {
-    width: 36px;
-    height: 4px;
-    border-radius: var(--radius-pill);
-    background: color-mix(in srgb, var(--text-secondary) 35%, transparent);
-  }
+  .sheet-handle { display: flex; }
 
   dialog.modal-sheet.execution.execution-3band[open] {
     height: var(--sheet-height);

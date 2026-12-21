@@ -16,7 +16,7 @@ Object.assign(globalThis, {
 const { createRoot } = await import("react-dom/client");
 const modules = new Map([
   ["./artifact-links", ".tsx"],
-  ["../lib/markdown-artifacts", ".ts"],
+  ["../lib/markdown-artifacts", ".ts"], ["../lib/markdown-links", ".ts"],
   ["./markdown", ".tsx"],
   ["./modal-dialog", ".tsx"],
 ]);

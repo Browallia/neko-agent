@@ -79,6 +79,8 @@ htmlcov/
 *.egg-info/
 
 # Frontend and tools
+!/frontend/src/components/wiki/
+!/frontend/src/lib/wiki/
 .tools/
 node_modules/
 frontend/dist/

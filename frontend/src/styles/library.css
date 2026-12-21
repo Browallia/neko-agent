@@ -265,77 +265,10 @@ dialog.space-management-dialog[open] {
   overflow-wrap: anywhere;
   max-width: 100%;
 }
-.library .search {
-  width: 100%;
-  background: var(--bg-surface);
-}
-.wiki-lint summary {
-  display: list-item;
-  color: var(--text-secondary);
-  font-weight: 600;
-  cursor: pointer;
-}
-.wiki-lint ul {
-  list-style: none;
-  margin: 6px 0 0;
-  padding: 0;
-  max-height: 12rem;
-  overflow: auto;
-}
-.wiki-lint button {
-  width: 100%;
-  justify-content: flex-start;
-  text-align: left;
-  font-size: 13px;
-  color: var(--text-secondary);
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-.library .shelf {
-  display: flex;
-  text-align: left;
-  width: 100%;
-  justify-content: start;
-  padding: 14px;
-  gap: 12px;
-  overflow-wrap: anywhere;
-}
-.shelf svg {
-  color: var(--dream-accent);
-}
-.shelf small {
-  display: block;
-  margin: 4px 0;
-}
-.shelf b,
-.reader h1 {
-  font: 600 20px/1.45 var(--font-serif);
-  color: var(--text-primary);
-}
-.reader h1 {
-  font-size: 25px;
-  margin: 12px 0;
-}
-.reader p,
 .compare p {
   font-size: 14px;
   white-space: pre-line;
   line-height: 1.85;
-}
-.evolution {
-  border-left: 1px solid var(--accent-ring);
-  padding-left: 14px;
-  position: relative;
-}
-.evolution::before {
-  content: "";
-  position: absolute;
-  top: 6px;
-  left: -4px;
-  background: var(--accent-primary);
-  border-radius: 50%;
-  width: 7px;
-  height: 7px;
 }
 .compare {
   display: grid;
@@ -434,31 +367,4 @@ dialog.space-management-dialog[open] {
 .glance .dream-topic-chip { background: var(--bg-surface); }
 @media (max-width: 640px) {
   .glance .dream-briefing-card { padding: 8px 10px; }
-}
-
-.wiki-summary,
-.wiki-sources li {
-  background: var(--surface-muted, var(--border-default));
-  border-radius: 8px;
-  padding: 10px 14px;
-}
-.wiki-body,
-.wiki-editor {
-  min-width: 0;
-}
-.wiki-sources {
-  display: grid;
-  gap: 8px;
-  list-style: none;
-  padding: 0;
-}
-.wiki-sources li,
-.wiki-editor .row {
-  flex-wrap: wrap;
-}
-.wiki-sources a {
-  overflow-wrap: anywhere;
-}
-.wiki-editor label {
-  display: block;
 }
