@@ -133,6 +133,123 @@ def test_wal_snapshot_and_offline_restore(tmp_path, monkeypatch):
     assert snapshot.stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.parametrize("creator", ["venv", "uv", "virtualenv", "module"])
+def test_prepare_venv_uses_first_creator_with_working_pip(tmp_path, monkeypatch, creator):
+    path = tmp_path / "venv"
+    requirements = tmp_path / "requirements.txt"
+    python = str(path / "bin/python")
+    creates = {
+        "venv": [sys.executable, "-m", "venv", str(path)],
+        "uv": ["/tools/uv", "venv", "--python", sys.executable, "--seed", str(path)],
+        "virtualenv": ["/tools/virtualenv", "-p", sys.executable, "--no-periodic-update", str(path)],
+        "module": [sys.executable, "-m", "virtualenv", "--no-periodic-update", str(path)],
+    }
+    first = None
+    attempted = []
+    probed = []
+    verified = []
+    pip_commands = []
+
+    def which(tool):
+        probed.append(tool)
+        return f"/tools/{tool}" if creator != "module" or tool != "virtualenv" else None
+
+    def run(argv, **kwargs):
+        nonlocal first
+        assert kwargs["capture_output"]
+        if argv[0] == python:
+            if argv == [python, "-I", "-m", "pip", "--version"]:
+                verified.append(first)
+                if first != creator:
+                    raise subprocess.CalledProcessError(1, argv, stderr="No module named pip")
+            else:
+                pip_commands.append(argv)
+        else:
+            first = next(name for name, command in creates.items() if command == argv)
+            attempted.append(first)
+            path.mkdir()  # Any directory left by a previous creator would fail this test.
+            if first == "venv" and creator != first:
+                raise subprocess.CalledProcessError(1, argv, output="ensurepip is not available")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(release.shutil, "which", which)
+    monkeypatch.setattr(release.subprocess, "run", run)
+    assert release.prepare_venv(path, requirements) == Path(python)
+    expected = {
+        "venv": ["venv"], "uv": ["venv", "uv"],
+        "virtualenv": ["venv", "uv", "virtualenv"], "module": ["venv", "uv", "module"],
+    }[creator]
+    assert attempted == expected
+    assert probed == ["uv", "virtualenv"][: len(expected) - 1]
+    assert verified == (expected if creator == "venv" else expected[1:])
+    assert pip_commands == [[python, "-m", "pip", "install", "-r", str(requirements)], [python, "-m", "pip", "check"]]
+    assert (path / ".neko-ready").is_file()
+
+
+def test_failed_venv_creation_is_cleaned_up_and_reaches_version_api(tmp_path, monkeypatch):
+    home = tmp_path / "data"
+    runtime_dir = runtime.runtime_dir(home)
+    installation = tmp_path / "install"
+    root = installation / "releases" / f"v{VERSION}"
+    root.mkdir(parents=True)
+    (root / "RELEASE_META.json").write_text("{}")
+    (installation / "current").symlink_to(root)
+    requirements = b""
+    manifest, metadata = manifest_for(deps=requirements)
+    package = archive_bytes({
+        "start.sh": b"#!/bin/sh", "frontend/dist/index.html": b"<html>test</html>",
+        "RELEASE_META.json": json.dumps(metadata).encode(), "requirements.txt": requirements,
+    })
+    path = installation / "venvs" / manifest["deps_sha256"]
+    server = {
+        "pid": 123, "started_at": "test", "project_root": str(root),
+        "python_executable": sys.executable, "argv": [sys.executable], "policy": ["standalone"],
+    }
+    credential = "https://name:fake-password@example.invalid"
+    messages = iter([
+        {"output": f"{path}: ensurepip is not\navailable.\n{credential}"},
+        {"stderr": f"{credential} {'x' * 12000}\nerror: Failed to download pip"},
+        {"stderr": f"{path}: Permission denied"},
+        {"stderr": f"{sys.executable}: No module named virtualenv"},
+    ])
+
+    def fail(argv, **kwargs):
+        path.mkdir()
+        (path / "partial").touch()
+        raise subprocess.CalledProcessError(1, argv, **next(messages))
+
+    monkeypatch.setattr(web.config, "ROOT", home)
+    monkeypatch.setattr(release, "discover", lambda: (manifest, ""))
+    monkeypatch.setattr(release, "artifact_bytes", lambda _: package)
+    monkeypatch.setattr(release.shutil, "which", lambda tool: f"/tools/{tool}")
+    monkeypatch.setattr(release.subprocess, "run", fail)
+    monkeypatch.setattr(updater, "active_server", lambda _: server)
+    monkeypatch.setattr(server_ctl, "probe", lambda *_: {**server, "version": VERSION})
+    monkeypatch.setattr(server_ctl, "request", lambda *_: None)
+    updater.save(runtime_dir, {"id": "test-venv"}, "downloading")
+    assert updater.worker(runtime_dir, root, "apply", TARGET) == 1
+    assert next(messages, None) is None
+    assert not path.exists()
+    assert not list(root.parent.glob(".neko-update-*.tmp"))
+
+    tx = update_gate.transaction(runtime_dir)
+    monkeypatch.setattr(web, "TOKEN", "")
+    client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 1234))
+    response = client.get("/api/version")
+    assert response.status_code == 200
+    pending = response.json()["pending_update"]
+    assert pending == {"status": "failed", "target_version": TARGET, "error": tx["error"]}
+    error = pending["error"]
+    for diagnostic in (
+        "python3-venv", "ensurepip is unavailable", "network or download failure",
+        "permission denied", "Python module virtualenv is unavailable",
+    ):
+        assert diagnostic in error
+    assert len(error) < 600
+    assert str(path) not in error
+    assert credential not in error
+
+
 def sealed_cache(venvs, deps):
     cache = venvs / hashlib.sha256(deps).hexdigest()
     (cache / "bin").mkdir(parents=True)

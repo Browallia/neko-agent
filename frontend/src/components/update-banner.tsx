@@ -96,8 +96,8 @@ export function VersionPanel({ api, subscribe, onManualUpdate }: {
       <b>应用版本{info && " " + info.current_version}</b>
       {info?.update_available && <p>可更新到 {info.latest_version}</p>}
       {stages[status] && <p role="status">{stages[status]}</p>}
-      {(error || info?.last_error || info?.pending_update.error) &&
-        <p role="alert">{error || info?.last_error || info?.pending_update.error}</p>}
+      {(error || info?.last_error) && <p role="alert">{error || info?.last_error}</p>}
+      {info?.pending_update.error && <p role="alert">{info.pending_update.error}</p>}
       {info?.pending_update.rollback_error && <p role="alert">{info.pending_update.rollback_error}</p>}
       <div className="row">
         <button type="button" className="pill" disabled={busy || !info?.can_check}

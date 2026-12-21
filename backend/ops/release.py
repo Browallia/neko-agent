@@ -169,14 +169,90 @@ def validate_slot(slot, manifest):
     return metadata
 
 
+# Match known diagnostics and emit fixed text. Raw output can contain local paths,
+# authenticated package-index URLs, or arbitrary text emitted by a build step.
+COMMAND_DIAGNOSTICS = (
+    (r"ensurepip (?:is )?(?:not available|disabled)|no module named ['\"]?ensurepip", "ensurepip is unavailable"),
+    (r"\bensurepip\b", "ensurepip failed to install pip"),
+    (r"no module named ['\"]?(venv|virtualenv|pip)\b", "Python module {0} is unavailable"),
+    (r"permission denied|operation not permitted", "permission denied"),
+    (r"no space left on device|disk quota exceeded", "insufficient disk space"),
+    (r"read-only file system", "read-only filesystem"),
+    (r"no matching distribution found|could not find a version that satisfies", "no matching package distribution found"),
+    (r"certificate verify failed", "TLS certificate verification failed"),
+    (r"temporary failure in name resolution|network is unreachable|connection refused|failed to download", "network or download failure"),
+)
+
+
+def command_diagnostic(exc):
+    for output in (exc.stderr, exc.stdout):
+        if not output:
+            continue
+        # Inspect both the initial setup messages and the final error summary.
+        sample = output if len(output) <= 8192 else f"{output[:4096]} {output[-4096:]}"
+        sample = " ".join(sample.lower().split())
+        for pattern, summary in COMMAND_DIAGNOSTICS:
+            if match := re.search(pattern, sample):
+                return summary.format(*match.groups())
+    return f"exit status {exc.returncode}"
+
+
 def run(argv, *, cwd=None, env=None, capture=False, timeout=300):
+    command = os.path.basename(argv[0])
     try:
-        return subprocess.run(
-            argv, check=True, cwd=cwd, env=env, timeout=timeout, text=True,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else None,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        raise UpdateError(f"{os.path.basename(argv[0])} command failed during update") from None
+        result = subprocess.run(
+            argv, check=True, cwd=cwd, env=env, timeout=timeout, text=True, errors="replace",
+            stdin=subprocess.DEVNULL, capture_output=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        reason = command_diagnostic(exc)
+    except subprocess.TimeoutExpired:
+        reason = "timed out"
+    except OSError as exc:
+        reason = os.strerror(exc.errno) if exc.errno else "could not start command"
+    else:
+        return result.stdout if capture else None
+    raise UpdateError(f"{command} command failed during update ({reason})")
+
+
+def venv_commands(path):
+    yield "venv", [sys.executable, "-m", "venv", str(path)]
+    # uv needs --seed to install pip. virtualenv seeds from bundled wheels by
+    # default, so it can provide pip offline without the system's ensurepip.
+    if uv := shutil.which("uv"):
+        yield "uv", [uv, "venv", "--python", sys.executable, "--seed", str(path)]
+    if virtualenv := shutil.which("virtualenv"):
+        yield "virtualenv", [virtualenv, "-p", sys.executable, "--no-periodic-update", str(path)]
+    yield "python -m virtualenv", [sys.executable, "-m", "virtualenv", "--no-periodic-update", str(path)]
+
+
+def create_venv(path, python):
+    failures = []
+    for method, argv in venv_commands(path):
+        try:
+            run(argv)
+            run([str(python), "-I", "-m", "pip", "--version"])
+        except UpdateError as exc:
+            failures.append(f"{method}: {exc}")
+            try:
+                shutil.rmtree(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                raise UpdateError(
+                    "Could not remove the incomplete Python virtual environment. "
+                    "Check the dependency cache permissions and retry."
+                ) from None
+        else:
+            return
+    details = "; ".join(failures)
+    raise UpdateError(
+        "Could not create a Python virtual environment with pip. "
+        "On Debian/Ubuntu, install python3-venv or "
+        f"python{sys.version_info.major}.{sys.version_info.minor}-venv for the Python running Neko. "
+        "Alternatively, install virtualenv and make it available to the service. "
+        f"Attempts: {details}."
+    )
 
 
 def prepare_venv(path, requirements):
@@ -192,7 +268,7 @@ def prepare_venv(path, requirements):
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         # Install at the final pathname because executable scripts contain absolute shebangs.
-        run([sys.executable, "-m", "venv", str(path)])
+        create_venv(path, python)
         run([str(python), "-m", "pip", "install", "-r", str(requirements)])
         run([str(python), "-m", "pip", "check"])
         (path / ".neko-ready").touch()
