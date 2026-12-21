@@ -257,7 +257,10 @@ def test_app_mcp_reads_skills_over_authenticated_loopback_bridge(env_root, monke
         caller = get_ident()
         monkeypatch.setattr(manager, "host", lambda: None if get_ident() == caller else host)
         monkeypatch.setenv("PA_SAFETY_HOOK_URL", "http://127.0.0.1/internal/safety/pre-tool")
-        monkeypatch.setenv("PA_SAFETY_SECRET", secret)
+        secret_path = env_root / "safety.secret"
+        app_mcp.write_safety_secret_file(secret_path, secret)
+        monkeypatch.setenv("PA_SAFETY_SECRET_FILE", str(secret_path))
+        monkeypatch.delenv("PA_SAFETY_SECRET", raising=False)
         real_client = httpx.Client
 
         def send(request):

@@ -101,7 +101,7 @@ class RuntimeTurn:
     subtask_id: int | None = None
     app_mcp_context: str = ""
     safety_hook_url: str = ""
-    safety_secret: str = field(default="", repr=False)
+    safety_secret_file: str = ""
     require_session: bool = False
     stream_response: bool = True
     max_output_tokens: int | None = None

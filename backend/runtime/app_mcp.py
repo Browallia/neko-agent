@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import stat
 import sys
 import urllib.error
 import urllib.request
@@ -43,7 +44,7 @@ def app_mcp_server(
     context_file: str,
     *,
     safety_hook_url: str = "",
-    safety_secret: str = "",
+    safety_secret_file: str = "",
     web_tools: bool = False,
 ) -> dict[str, Any]:
     """Build stdio MCP server definition for Claude/Codex CLI processes."""
@@ -52,9 +53,9 @@ def app_mcp_server(
         "PERSONAL_AGENT_HOME": str(config.ROOT),
         "NEKO_APP_CONTEXT_FILE": str(context_file),
     }
-    if safety_hook_url and safety_secret:
+    if safety_hook_url and safety_secret_file:
         env["PA_SAFETY_HOOK_URL"] = safety_hook_url
-        env["PA_SAFETY_SECRET"] = safety_secret
+        env["PA_SAFETY_SECRET_FILE"] = safety_secret_file
     if web_tools:
         env["NEKO_APP_WEB_TOOLS"] = "1"
     return {
@@ -68,14 +69,14 @@ def codex_app_mcp_args(
     context_file: str,
     *,
     safety_hook_url: str = "",
-    safety_secret: str = "",
+    safety_secret_file: str = "",
     web_tools: bool = False,
 ) -> list[str]:
     """Build Codex CLI -c mcp_servers.neko_app.* override flags."""
     server = app_mcp_server(
         context_file,
         safety_hook_url=safety_hook_url,
-        safety_secret=safety_secret,
+        safety_secret_file=safety_secret_file,
         web_tools=web_tools,
     )
     env_items = ", ".join(
@@ -94,6 +95,39 @@ def codex_app_mcp_args(
         "-c",
         f'{prefix}.default_tools_approval_mode="approve"',
     ]
+
+
+def write_safety_secret_file(path: Path, secret: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(secret)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _safety_secret() -> str:
+    path = os.getenv("PA_SAFETY_SECRET_FILE", "")
+    if not path:
+        return os.getenv("PA_SAFETY_SECRET", "").strip()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (
+                stat.S_ISREG(info.st_mode)
+                and info.st_uid == os.geteuid()
+                and stat.S_IMODE(info.st_mode) == 0o600
+            ):
+                with os.fdopen(fd, encoding="utf-8", closefd=False) as f:
+                    return f.read().strip()
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeError):
+        pass
+    return ""
 
 
 def _load_context() -> dict[str, Any]:
@@ -124,7 +158,7 @@ def _append_event(events_file: str, record: dict[str, Any]) -> None:
 def _remote_safety_check(tool_name: str, tool_input: dict[str, Any], turn: dict[str, Any]) -> str:
     """Return a refusal reason, or an empty string after approval in the web process."""
     url = os.getenv("PA_SAFETY_HOOK_URL", "").strip()
-    secret = os.getenv("PA_SAFETY_SECRET", "").strip()
+    secret = _safety_secret()
     if not url or not secret:
         return "安全审批服务未配置，已阻止高风险操作"
     payload = json.dumps(
@@ -162,7 +196,7 @@ def safety_hook_url():
 
 def _plugin_rpc(payload, *, timeout):
     url = os.getenv("PA_SAFETY_HOOK_URL", "")
-    secret = os.getenv("PA_SAFETY_SECRET", "")
+    secret = _safety_secret()
     if not url or not secret:
         return {}
     try:

@@ -1280,9 +1280,11 @@ async def run_subtask(
                     "id": task.get("anchor_message_id") or task.get("message_id"),
                     "subtask_id": task.get("id"), "attempt": task.get("attempt"),
                 }}))
+                secret_path = Path(temp) / "safety.secret"
+                app_mcp.write_safety_secret_file(secret_path, get_approval_broker().hook_secret)
                 turn = {**task, "_plugin_mcp": {
                     "app_mcp_context": str(path), "safety_hook_url": app_mcp.safety_hook_url(),
-                    "safety_secret": get_approval_broker().hook_secret,
+                    "safety_secret_file": str(secret_path),
                 }}
                 return await runner(turn, context_messages, on_progress, cancel_event,
                                     on_session, on_activity, **options)

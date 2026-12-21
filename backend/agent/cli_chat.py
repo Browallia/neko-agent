@@ -521,7 +521,7 @@ def stream(
     ctx_path: Path | None = None
     events_path: Path | None = None
     safety_hook_url = ""
-    safety_secret = ""
+    safety_secret_path: Path | None = None
     turn_mid = (mcp_turn_ctx or {}).get("turn", {}).get("id")
     next_cb_revs: dict[int, int] = {}
     cold_header = (
@@ -530,22 +530,6 @@ def stream(
         else ""
     )
     is_idle_paused = None
-    if use_app_mcp and mcp_turn_ctx is not None:
-        ctx_path, events_path = _write_mcp_context(mcp_turn_ctx)
-        try:
-            from backend.safety.broker import get_approval_broker
-
-            broker = get_approval_broker()
-            safety_secret = broker.hook_secret
-            from backend.runtime.app_mcp import safety_hook_url as hook_url
-
-            safety_hook_url = hook_url()
-            if turn_mid is not None:
-                def is_idle_paused() -> bool:
-                    return broker.is_waiting_for_message(steer_hook.reply_id() if steer_hook else turn_mid)
-        except Exception:
-            safety_hook_url = ""
-            safety_secret = ""
 
     def prepare(turn, backend):
         nonlocal active_tools, full_system, user_payload, session_key, next_cb_revs
@@ -593,7 +577,7 @@ def stream(
                 app_mcp_web=web_mcp,
                 app_mcp_context=str(ctx_path) if ctx_path else "",
                 safety_hook_url=safety_hook_url,
-                safety_secret=safety_secret,
+                safety_secret_file=str(safety_secret_path) if safety_secret_path else "",
             )
 
         active_tools = (
@@ -698,6 +682,25 @@ def stream(
     non_final_phases = {"commentary", "analysis", "thinking", "reasoning", "intermediate"}
 
     try:
+        if use_app_mcp and mcp_turn_ctx is not None:
+            ctx_path, events_path = _write_mcp_context(mcp_turn_ctx)
+            try:
+                from backend.runtime import app_mcp
+                from backend.safety.broker import get_approval_broker
+
+                broker = get_approval_broker()
+                if turn_mid is not None:
+                    def is_idle_paused() -> bool:
+                        return broker.is_waiting_for_message(steer_hook.reply_id() if steer_hook else turn_mid)
+
+                safety_hook_url = app_mcp.safety_hook_url()
+                if safety_hook_url and broker.hook_secret:
+                    path = ctx_path.with_suffix(".secret")
+                    app_mcp.write_safety_secret_file(path, broker.hook_secret)
+                    safety_secret_path = path
+            except Exception:
+                safety_hook_url = ""
+
         for evt, event_session_key, event_cb_revs in run_async_stream(factory):
             if cancel_token is not None and cancel_token.is_cancelled:
                 return
@@ -829,7 +832,7 @@ def stream(
                 explicit_reply_body = _mcp_reply_body(item) or explicit_reply_body
                 yield {"mcp_tool_event": item}
     finally:
-        for path in (ctx_path, events_path):
+        for path in (safety_secret_path, ctx_path, events_path):
             if path is not None:
                 try:
                     path.unlink(missing_ok=True)

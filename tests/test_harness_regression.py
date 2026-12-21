@@ -176,6 +176,35 @@ def test_codex_app_mcp_approval_is_scoped_to_neko_server(isolated_env):
     }
 
 
+def test_app_mcp_passes_safety_secret_by_private_file(isolated_env, monkeypatch):
+    path = isolated_env / "safety.secret"
+    secret = "test-fixture-only"
+    app_mcp.write_safety_secret_file(path, secret)
+    options = {
+        "safety_hook_url": "http://127.0.0.1:8000/internal/safety/pre-tool",
+        "safety_secret_file": str(path),
+    }
+    server = app_mcp.app_mcp_server("context.json", **options)
+    codex_args = app_mcp.codex_app_mcp_args("context.json", **options)
+    assert secret not in json.dumps(server)
+    assert all(secret not in arg for arg in codex_args)
+    assert str(path) in " ".join(codex_args)
+    assert path.stat().st_mode & 0o777 == 0o600
+    monkeypatch.setenv("PA_SAFETY_SECRET", "legacy-fixture-only")
+    monkeypatch.setenv("PA_SAFETY_SECRET_FILE", server["env"]["PA_SAFETY_SECRET_FILE"])
+    assert app_mcp._safety_secret() == secret
+    path.chmod(0o644)
+    assert app_mcp._safety_secret() == ""
+    path.unlink()
+    assert app_mcp._safety_secret() == ""
+    target = isolated_env / "target.secret"
+    app_mcp.write_safety_secret_file(target, secret)
+    path.symlink_to(target)
+    assert app_mcp._safety_secret() == ""
+    monkeypatch.delenv("PA_SAFETY_SECRET_FILE")
+    assert app_mcp._safety_secret() == "legacy-fixture-only"
+
+
 @pytest.mark.parametrize("tool_name", ["present_options", "reply_user"])
 def test_cli_chat_mcp_mode_delivers_card_and_uses_tool_body(isolated_env, monkeypatch, tool_name):
     seen_turns: list[RuntimeTurn] = []
@@ -186,6 +215,9 @@ def test_cli_chat_mcp_mode_delivers_card_and_uses_tool_body(isolated_env, monkey
 
         async def stream(self, turn: RuntimeTurn, cancel_event=None):
             seen_turns.append(turn)
+            assert turn.safety_secret_file
+            secret_info = await asyncio.to_thread(Path(turn.safety_secret_file).stat)
+            assert secret_info.st_mode & 0o777 == 0o600
             ctx = json.loads(await asyncio.to_thread(Path(turn.app_mcp_context).read_text, encoding="utf-8"))
             app_mcp.execute_mcp_call(
                 tool_name,
@@ -218,6 +250,7 @@ def test_cli_chat_mcp_mode_delivers_card_and_uses_tool_body(isolated_env, monkey
     assert len(seen_turns) == 1
     sent = seen_turns[0]
     assert sent.app_mcp_context != ""
+    assert not Path(sent.safety_secret_file).exists()
     assert sent.allow_native_tools is True
     assert sent.sandbox == "read-only"
     assert '"calls"' not in sent.user_text

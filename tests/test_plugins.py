@@ -1123,8 +1123,11 @@ def test_subtask_tools_and_native_context(root, monkeypatch, bundled_notifier):
                 assert "search_tools" in {
                     item.name for item in app_mcp.list_mcp_tools({"plugin_only": True})
                 }
-                assert setup["safety_secret"]
-                return SimpleNamespace(file=ctx_file)
+                secret_file = Path(setup["safety_secret_file"])
+                secret_info = await asyncio.to_thread(secret_file.stat)
+                assert secret_info.st_mode & 0o777 == 0o600
+                assert secret_info.st_size > 0
+                return SimpleNamespace(file=ctx_file, secret_file=secret_file)
 
             monkeypatch.setattr(runners, "run_codex", runner)
             result = await runners.run_subtask(
@@ -1134,6 +1137,7 @@ def test_subtask_tools_and_native_context(root, monkeypatch, bundled_notifier):
                 asyncio.Event(),
             )
             assert not result.file.exists()
+            assert not result.secret_file.exists()
         finally:
             await stop_host(host)
 

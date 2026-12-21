@@ -201,7 +201,7 @@ class ClaudeBareAdapter:
             mcp_servers[APP_MCP_NAME] = app_mcp_server(
                 turn.app_mcp_context,
                 safety_hook_url=turn.safety_hook_url,
-                safety_secret=turn.safety_secret,
+                safety_secret_file=turn.safety_secret_file,
                 web_tools=app_web,
             )
             allowed_tools.append(f"mcp__{APP_MCP_NAME}__*")
