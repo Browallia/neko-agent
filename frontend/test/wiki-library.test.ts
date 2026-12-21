@@ -35,7 +35,7 @@ const extensions = new Map([
   ["./modal-dialog", ".tsx"],
   ["../lib/space-icons", ".ts"],
   ["./artifact-links", ".tsx"],
-  ["../lib/markdown-artifacts", ".ts"],
+  ["../lib/markdown-artifacts", ".ts"], ["../lib/markdown-links", ".ts"],
 ]);
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {

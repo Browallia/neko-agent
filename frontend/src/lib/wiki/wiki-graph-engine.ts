@@ -45,7 +45,10 @@ export function makeLayout(nodes: WikiGraphNode[], edges: WikiGraphEdge[]) {
       radius: Math.min(12, 4 + Math.sqrt(node.degree) * 1.2) };
   });
   const byId = new Map(points.map((point) => [point.id, point]));
-  const links: ForceEdge[] = edges.map((edge) => ({ ...edge, source: byId.get(edge.source)!, target: byId.get(edge.target)! }));
+  const links: ForceEdge[] = edges.flatMap((edge) => {
+    const source = byId.get(edge.source), target = byId.get(edge.target);
+    return source && target ? [{ ...edge, source, target }] : [];
+  });
   const simulation = forceSimulation(points).stop().alphaMin(.015).alphaDecay(.035)
     .force("links", forceLink<GraphPoint, ForceEdge>(links).distance((edge) => edge.kind === "semantic" ? 95 : 66).strength(.15))
     .force("charge", forceManyBody().strength(-35).theta(.9))
@@ -75,7 +78,9 @@ export function fitGraph(points: readonly GraphPoint[], width: number, height: n
     minY = Math.min(minY, node.y - node.radius);
     maxY = Math.max(maxY, node.y + node.radius);
   }
-  const scale = Math.min(1.5, clampScale(Math.min((width - 45) / (maxX - minX), (height - 45) / (maxY - minY))));
+  const fitX = Math.max(1, width - 45) / Math.max(1, maxX - minX);
+  const fitY = Math.max(1, height - 45) / Math.max(1, maxY - minY);
+  const scale = Math.min(1.5, clampScale(Math.min(fitX, fitY)));
   return { x: width / 2 - (minX + maxX) / 2 * scale, y: height / 2 - (minY + maxY) / 2 * scale, scale };
 }
 

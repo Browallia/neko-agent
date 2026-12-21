@@ -84,7 +84,8 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
         const point = project(node);
         if (!visible(point)) return;
         const radius = Math.max(3, camera.scale * node.radius);
-        const key = node.id === state.selected || node.id === hovered;
+        const dragged = press?.dragging && press.node === node;
+        const key = dragged || node.id === state.selected || node.id === hovered;
         ctx!.beginPath();
         ctx!.arc(point.x, point.y, radius, 0, Math.PI * 2);
         ctx!.fillStyle = palette.colors.get(node.space_slug) || palette.accent;
@@ -94,7 +95,12 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
           ctx!.lineWidth = 2;
           ctx!.stroke();
         }
-        if (important.has(node.id) || rank < budget) labels.push({
+        if (dragged) {
+          ctx!.beginPath();
+          ctx!.arc(point.x, point.y, radius + 4, 0, Math.PI * 2);
+          ctx!.stroke();
+        }
+        if (key || important.has(node.id) || rank < budget) labels.push({
           text: node.title.length > 24 ? node.title.slice(0, 24) + "…" : node.title,
           point, radius, weight: key ? 3 : state.hits.has(node.id) ? 2 : important.has(node.id) ? 1 : 0,
         });
@@ -104,8 +110,10 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
       ctx!.textBaseline = "middle";
       labels.sort((a, b) => b.weight - a.weight);
       for (const label of labels) {
-        const x = label.point.x + label.radius + 4, y = label.point.y;
+        const right = label.point.x + label.radius + 4, y = label.point.y;
         const length = ctx!.measureText(label.text).width;
+        const x = label.weight === 3 && right + length > width
+          ? Math.max(0, label.point.x - label.radius - 4 - length) : right;
         const cells: string[] = [];
         for (let col = Math.floor(x / 25); col <= Math.floor((x + length) / 25); col++) {
           for (let row = Math.floor((y - 7) / 14); row <= Math.floor((y + 7) / 14); row++) cells.push(col + ":" + row);
@@ -253,18 +261,19 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
       pointer.set(event.pointerId, point);
       if (other && pointer.size === 2) {
         camera = zoomAt(camera, middle(previous, other), middle(point, other), distance(point, other) / Math.max(1, distance(previous, other)));
-      } else if (!other) {
-        if (press && !press.moved && distance(point, press.origin) > 6) {
+      } else if (!other && press?.id === event.pointerId) {
+        // A multi-pointer gesture clears press until the next fresh pointerdown.
+        if (!press.moved && distance(point, press.origin) > 6) {
           press.moved = true;
           window.clearTimeout(hold);
           if (press.node && event.pointerType !== "touch") press.dragging = true;
         }
-        if (press?.dragging && press.node) {
+        if (press.dragging && press.node) {
           const target = world(point);
           press.node.fx = target.x;
           press.node.fy = target.y;
           layout.simulation.alpha(Math.max(.25, layout.simulation.alpha())).alphaTarget(.25);
-        } else if (!press || press.moved) {
+        } else if (press.moved) {
           const dx = point.x - previous.x, dy = point.y - previous.y;
           camera = { ...camera, x: camera.x + dx, y: camera.y + dy };
           velocity = { x: Math.max(-9, Math.min(9, dx)), y: Math.max(-9, Math.min(9, dy)) };

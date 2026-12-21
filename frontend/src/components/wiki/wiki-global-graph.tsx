@@ -21,6 +21,11 @@ export default function WikiGlobalGraph({ data, space, focus, mobile, selectSpac
   const [query, setQuery] = useState("");
   const [browsing, setBrowsing] = useState(false);
   const [selection, select] = useState<{ id?: number; focus?: number }>({ id: focus, focus });
+  const [routeFocus, setRouteFocus] = useState(focus);
+  if (routeFocus !== focus) {
+    setRouteFocus(focus);
+    select({ id: focus, focus });
+  }
   const controls = useRef<{ zoom: (factor: number) => void; fit: () => void; reset: () => void }>(null);
   const enabled = useMemo(() => new Set(kinds.filter(([kind]) => settings[kind] ?? (kind !== "semantic" || !simplified)).map(([kind]) => kind)),
     [settings, simplified]);

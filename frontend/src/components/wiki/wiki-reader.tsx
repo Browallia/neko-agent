@@ -20,7 +20,8 @@ function Wikilink({ node, target, label, open, preview, create }: {
 }) {
   const [hovered, setHovered] = useState(false);
   const timer = useRef<number | undefined>(undefined);
-  const hold = useRef<{ x: number; y: number; fired: boolean } | null>(null);
+  const hold = useRef<{ id: number; x: number; y: number } | null>(null);
+  const held = useRef(false);
   const clear = () => window.clearTimeout(timer.current);
   useEffect(() => clear, []);
   if (!node) return <button type="button" className="wiki-wikilink is-broken" title="目标页面尚未创建"
@@ -34,24 +35,34 @@ function Wikilink({ node, target, label, open, preview, create }: {
     onPointerLeave={() => { clear(); setHovered(false); }}>
     <button type="button" className="wiki-wikilink"
       onPointerDown={(event) => {
+        if (!event.isPrimary) return;
         clear();
         hold.current = null;
+        held.current = false;
         if (event.pointerType !== "touch") return;
-        const gesture = { x: event.clientX, y: event.clientY, fired: false };
-        hold.current = gesture;
+        hold.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
         timer.current = window.setTimeout(() => {
-          gesture.fired = true;
+          held.current = true;
           preview(node);
         }, 500);
       }}
       onPointerMove={(event) => {
-        if (hold.current && Math.hypot(hold.current.x - event.clientX, hold.current.y - event.clientY) > 9) clear();
+        const gesture = hold.current;
+        if (gesture?.id === event.pointerId && Math.hypot(gesture.x - event.clientX, gesture.y - event.clientY) > 9) {
+          clear();
+          hold.current = null;
+        }
       }}
-      onPointerUp={clear} onPointerCancel={clear}
-      onContextMenu={(event) => { if (hold.current) event.preventDefault(); }}
+      onPointerUp={(event) => {
+        if (event.isPrimary) { clear(); hold.current = null; }
+      }}
+      onPointerCancel={(event) => {
+        if (event.isPrimary) { clear(); hold.current = null; held.current = false; }
+      }}
+      onContextMenu={(event) => { if (hold.current || held.current) event.preventDefault(); }}
       onClick={(event) => {
-        if (!hold.current?.fired || event.detail === 0) open(node.id);
-        hold.current = null;
+        if (!held.current || event.detail === 0) open(node.id);
+        held.current = false;
       }}>{label}</button>
     <button type="button" className="wiki-link-preview" aria-label={`预览 ${node.title}`} onClick={() => preview(node)}>
       <Eye size={14} />

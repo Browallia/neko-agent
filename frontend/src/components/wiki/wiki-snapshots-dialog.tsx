@@ -40,7 +40,7 @@ export function WikiSnapshotsDialog({ api, onDismiss, onRollback, allowRollback,
   return <WikiDialog title={selected ? "确认全库级回滚" : "快照历史"} onDismiss={onDismiss} busy={pending}>
     {error && <p role="alert">{error}</p>}
     {selected ? <>
-      <p>将整个知识库恢复到快照 <code>{selected.sha}</code>（{selected.message}）。系统会先保存当前状态的快照。</p>
+      <p>将整个知识库恢复到快照 <code>{selected.sha}</code>（{selected.message}，<time dateTime={selected.date}>{selected.date.slice(0, 16).replace("T", " ")}</time>）。系统会先保存当前状态的快照。</p>
       <div className="wiki-action-row">
         <button disabled={pending} onClick={() => { select(undefined); setError(""); }}>返回快照列表</button>
         <button disabled={pending} className="wiki-danger" onClick={rollback}>{pending ? "正在回滚…" : "确认回滚整个知识库"}</button>
@@ -49,8 +49,8 @@ export function WikiSnapshotsDialog({ api, onDismiss, onRollback, allowRollback,
       <p>快照记录整个知识库。恢复任意版本都会执行全库级回滚。</p>
       {!items && !error && <p role="status">正在读取快照…</p>}
       {items?.length === 0 && <p>暂无快照。</p>}
-      <ol className="wiki-snapshots">{items?.map((item) => <li key={item.sha}>
-        <strong>{item.message}</strong>
+      <ol className="wiki-snapshots">{items?.map((item, index) => <li key={item.sha}>
+        <strong>{item.message}{index === 0 ? " · 最新快照" : ""}</strong>
         <small><time>{item.date.slice(0, 16).replace("T", " ")}</time> · <code>{item.sha}</code></small>
         <button onClick={() => select(item)}>回滚到此版本</button>
       </li>)}</ol>

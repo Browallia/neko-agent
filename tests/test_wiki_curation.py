@@ -38,6 +38,33 @@ def _seed_done_subtask(domain: str, title: str, closeout_body: str, *, result_pr
     return task["id"]
 
 
+def test_wiki_edit_compares_expected_fields_inside_write_transaction(env_home, client):  # noqa: F811
+    created = client.post("/api/wiki/compile", json={
+        "space_slug": "work", "title": "并发修订规范", "content": "保存并发检查的正文。",
+    }).json()
+    path = f"/api/wiki/{created['id']}"
+    assert client.put(path, json={"conclusions": "其他终端的正文", "pinned": True}).status_code == 200
+
+    conflicted = client.put(path, json={
+        "conclusions": "当前草稿", "summary": "草稿摘要",
+        "expected": {"conclusions": created["conclusions"], "summary": created["summary"]},
+    })
+    assert conflicted.status_code == 409
+    server = client.get(path).json()
+    assert server["conclusions"] == "其他终端的正文"
+    assert server["summary"] == created["summary"]
+
+    merged = client.put(path, json={
+        "summary": "更新摘要", "expected": {"summary": created["summary"]},
+    })
+    assert merged.status_code == 200
+    assert merged.json()["conclusions"] == server["conclusions"]
+    assert merged.json()["pinned"] == 1
+    unpinned = client.put(path, json={"pinned": False, "expected": {"pinned": True}})
+    assert unpinned.status_code == 200
+    assert unpinned.json()["pinned"] == 0
+
+
 def test_wiki_schema_source_pinned_and_manual_protection(env_home, client):  # noqa: F811
     with storage.database() as db:
         cols = {r["name"] for r in db.execute("PRAGMA table_info(wiki_pages)")}

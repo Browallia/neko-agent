@@ -31,8 +31,7 @@ export default function WikiEditor({ page, index, saving, onDirty, save, cancel,
   const latest = useRef(draft);
   const [mode, setMode] = useState<"edit" | "preview" | "split">("edit");
   const title = useId();
-  const readIndex = useRef(index);
-  readIndex.current = index;
+  const readIndex = useEffectEvent(() => index);
   const edited = useEffectEvent((patch: Partial<WikiDraft>) => update(patch));
   const submit = useEffectEvent(() => submitDraft());
 
@@ -51,7 +50,7 @@ export default function WikiEditor({ page, index, saving, onDirty, save, cancel,
       const match = context.matchBefore(/\[\[[^\[\]\n|]*/);
       if (!match) return null;
       const query = match.text.slice(2);
-      return { from: match.from, filter: false, options: [...readIndex.current.byId.values()]
+      return { from: match.from, filter: false, options: [...readIndex().byId.values()]
         .filter((node) => matchesWiki(node, query) || `${node.space_slug}/${node.slug}`.toLowerCase().includes(query.toLowerCase()))
         .slice(0, 24)
         .map((node) => ({

@@ -1,9 +1,10 @@
 import MarkdownIt, { type Token } from "markdown-it";
 import { markdownLinkPath } from "../markdown-artifacts";
+import { isWebLink, isWikiPageLink } from "../markdown-links";
 
 const parser = new MarkdownIt({ html: false, linkify: true }).disable("image");
 parser.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
-parser.validateLink = (url) => /^https?:\/\//i.test(url) || Boolean(markdownLinkPath(url));
+parser.validateLink = (url) => isWebLink(url) || isWikiPageLink(url) || Boolean(markdownLinkPath(url));
 
 export const WIKI_LINK = /^\[\[([^\[\]|\n]+?)(?:\|([^\[\]\n]+?))?\]\]/;
 const CALLOUT = /^\[!(note|tip|warning|danger|quote)\]([+-])?[ \t]*([^\n]*)(?:\n|$)/i;
@@ -35,14 +36,14 @@ export function parseWikiMarkdown(source: string, prefix = "wiki-h") {
     const token = tokens[i];
     if (token.type === "blockquote_open") {
       const inline = tokens[i + 2];
-      const match = inline?.type === "inline" && tokens[i + 1].type === "paragraph_open"
+      const match = inline?.type === "inline" && tokens[i + 1]?.type === "paragraph_open"
         ? CALLOUT.exec(inline.content) : null;
       if (match) {
         const tone = match[1].toLowerCase();
         token.meta = { wikiCallout: { tone, fold: match[2], title: match[3].trim() || calloutTitles[tone] } };
         inline.content = inline.content.slice(match[0].length);
         inline.children = parser.parseInline(inline.content, env)[0]?.children ?? [];
-        if (!inline.content) tokens.splice(i + 1, 3);
+        if (!inline.content.trim() && tokens[i + 3]?.type === "paragraph_close") tokens.splice(i + 1, 3);
       }
     }
     if (token.type !== "heading_open") continue;

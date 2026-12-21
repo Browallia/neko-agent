@@ -1,12 +1,12 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, ListTree, Menu, Network, Search, Waypoints } from "lucide-react";
 import type { Space } from "../library";
 import type { AppEvent } from "../../hooks/use-events";
 import type { WikiGraphData, WikiGraphNode } from "../../lib/wiki/wiki-types";
 import { matchesWiki, wikiIndex } from "../../lib/wiki/wiki-index";
 import { parseWikiMarkdown } from "../../lib/wiki/wiki-markdown";
-import { allowWikiNavigation, type WikiRoute } from "../../lib/wiki/wiki-route";
-import { wikiRequest, type WikiApi, type WikiCatalogPage, type WikiDraft, type WikiIssue, type WikiPage } from "../../lib/wiki/wiki-types";
+import { allowWikiNavigation, wikiHash, type WikiRoute } from "../../lib/wiki/wiki-route";
+import { readDraft, wikiRequest, type WikiApi, type WikiCatalogPage, type WikiDraft, type WikiIssue, type WikiPage } from "../../lib/wiki/wiki-types";
 import { WikiCreateDialog } from "./wiki-create-dialog";
 import { WikiDialog } from "./wiki-dialog";
 import { WikiInspector } from "./wiki-inspector";
@@ -19,6 +19,21 @@ const WikiEditor = lazy(() => import("./wiki-editor"));
 const WikiGlobalGraph = lazy(() => import("./wiki-global-graph"));
 const emptyGraph: WikiGraphData = { nodes: [], edges: [], spaces: [], stats: { node_count: 0, edge_count: 0, orphan_count: 0 } };
 const mobileQuery = "(width < 840px)";
+const lastPageKey = "neko.wiki.last-page";
+
+function readLastPage() {
+  try {
+    const id = Number(localStorage.getItem(lastPageKey));
+    if (Number.isSafeInteger(id) && id > 0) return id;
+  } catch { /* Storage may be unavailable. */ }
+}
+
+function rememberPage(id?: number) {
+  try {
+    if (id === undefined) localStorage.removeItem(lastPageKey);
+    else localStorage.setItem(lastPageKey, String(id));
+  } catch { /* Storage may be unavailable. */ }
+}
 
 type Props = {
   api: WikiApi;
@@ -44,7 +59,8 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   const [deleting, setDeleting] = useState(false);
   const [creating, setCreating] = useState<{ title: string; space: string }>();
   const [preview, setPreview] = useState<WikiGraphNode>();
-  const [version, bump] = useState(0);
+  const [version, setVersion] = useState(0);
+  const revision = useRef(0);
   const [catalog, setCatalog] = useState<WikiCatalogPage[]>();
   const [graph, setGraph] = useState<WikiGraphData>();
   const [issues, setIssues] = useState<WikiIssue[]>([]);
@@ -52,13 +68,13 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   const [lintError, setLintError] = useState("");
   const [graphError, setGraphError] = useState("");
   const [operationError, setOperationError] = useState("");
-  const [detail, setDetail] = useState<{ id: number; page?: WikiPage; error?: string }>();
+  const [detail, setDetail] = useState<{ id: number; page?: WikiPage; latest?: WikiPage; error?: string }>();
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState("");
   const [result, setResult] = useState<{ key: string; rows?: WikiCatalogPage[]; error?: string }>();
   const [activeHeading, setActiveHeading] = useState("");
   const [saving, setSaving] = useState(false);
-  const [lastPage, setLastPage] = useState(() => Number(localStorage.getItem("neko.wiki.last-page")));
+  const [lastPage, setLastPage] = useState(readLastPage);
   const dirty = useRef(false);
   const pending = useRef(false);
   function dialogPending(value: boolean) {
@@ -66,6 +82,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     setDialogBusy(value);
   }
   const cache = useRef(new Map<number, { version: number; page: WikiPage }>());
+  const detailRequest = useRef<AbortController | null>(null);
   const reader = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const searchRequested = useRef(false);
@@ -80,9 +97,8 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     for (const page of catalog ?? []) all.set(page.id, page);
     return [...all.values()];
   }, [catalog, graph]);
-  const homePage = useRef<number | undefined>(undefined);
-  if (route.kind !== "home") homePage.current = undefined;
-  const defaultPage = pages.find((page) => page.id === homePage.current)
+  const [homePage, setHomePage] = useState<number>();
+  const defaultPage = pages.find((page) => page.id === homePage)
     ?? pages.find((page) => page.id === lastPage)
     ?? pages.reduce<WikiCatalogPage | undefined>((best, page) => {
       if (!best || Number(Boolean(page.pinned)) > Number(Boolean(best.pinned))
@@ -91,8 +107,10 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     }, undefined);
   const pageId = route.kind === "page" ? route.id : route.kind === "home" && !mobile ? defaultPage?.id : undefined;
   const page = detail && detail.id === pageId ? detail.page : undefined;
-  if (route.kind === "home" && pageId !== undefined) homePage.current = pageId;
   const pageError = detail && detail.id === pageId ? detail.error : undefined;
+  const spaceName = page && (spaces.find((space) => space.slug === page.space_slug)?.name ?? page.space_slug);
+  const latest = detail?.id === pageId ? detail?.latest : undefined;
+  const editorChanged = editing && page && latest && JSON.stringify(readDraft(page)) !== JSON.stringify(readDraft(latest));
   const content = useMemo(() => parseWikiMarkdown(page?.conclusions ?? ""), [page?.conclusions]);
   const searchTerm = query.trim();
   const searchParams = new URLSearchParams({ q: searchTerm, ...(scope && { space: scope }) }).toString();
@@ -118,7 +136,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     const unsubscribe = subscribeEvents(({ type }) => {
       if (!["briefing", "wiki", "sync"].includes(type)) return;
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => bump((value) => value + 1), 150);
+      timer = window.setTimeout(() => refreshData(), 150);
     });
     return () => { unsubscribe(); window.clearTimeout(timer); };
   }, [subscribeEvents]);
@@ -129,9 +147,9 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     async function load<T>(path: string, apply: (data: T) => void, fail: (message: string) => void) {
       try {
         const data: T = await (await api(path, { signal })).json();
-        if (!signal.aborted) apply(data);
+        if (!signal.aborted && version === revision.current) apply(data);
       } catch (error) {
-        if (!signal.aborted) fail((error as Error).message);
+        if (!signal.aborted && version === revision.current) fail((error as Error).message);
       }
     }
     void load<WikiCatalogPage[]>("wiki", (data) => { setCatalog(data); setLibraryError(""); }, setLibraryError);
@@ -140,30 +158,44 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     return () => controller.abort();
   }, [api, version]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setHomePage(route.kind === "home" ? pageId : undefined);
+  }, [route.kind, pageId]);
+
+  useLayoutEffect(() => {
     if (pageId === undefined) return;
+    function apply(next: WikiPage) {
+      setDetail((previous) => editing && previous?.id === next.id && previous.page
+        ? { id: next.id, page: previous.page, latest: next }
+        : { id: next.id, page: next });
+    }
     const cached = cache.current.get(pageId);
     if (cached?.version === version) {
       cache.current.delete(pageId);
       cache.current.set(pageId, cached);
-      setDetail({ id: pageId, page: cached.page });
+      apply(cached.page);
       return;
     }
     const controller = new AbortController();
+    detailRequest.current = controller;
     api(`wiki/${pageId}`, { signal: controller.signal })
       .then((response) => response.json())
       .then((page: WikiPage) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || version !== revision.current) return;
         if (page.id !== pageId) throw new Error("专页不存在或已删除。");
-        cache.current.delete(pageId);
-        cache.current.set(pageId, { page, version });
-        if (cache.current.size > 15) cache.current.delete(cache.current.keys().next().value!);
-        setDetail({ id: pageId, page });
+        cachePage(page, version);
+        apply(page);
       })
-      .catch((error: Error) => { if (!controller.signal.aborted) setDetail((previous) => ({ id: pageId,
-          page: dirty.current && previous?.id === pageId ? previous.page : undefined, error: error.message })); });
-    return () => controller.abort();
-  }, [api, pageId, version]);
+      .catch((error: Error) => {
+        if (controller.signal.aborted || version !== revision.current) return;
+        setDetail((previous) => ({ id: pageId,
+          page: editing && previous?.id === pageId ? previous.page : undefined, error: error.message }));
+      });
+    return () => {
+      controller.abort();
+      detailRequest.current = null;
+    };
+  }, [api, pageId, version, editing]);
 
   useEffect(() => {
     if (!searchTerm) return;
@@ -180,7 +212,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   }, [api, searchKey, searchParams, searchTerm]);
 
   useLayoutEffect(() => {
-    const origin = location.hash;
+    const origin = wikiHash(route);
     const guard = (hash: string) => allowWikiNavigation(hash, origin, dirty.current, pending.current, window.confirm.bind(window));
     navigationGuard.current = guard;
     const unload = (event: BeforeUnloadEvent) => {
@@ -196,6 +228,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   useLayoutEffect(() => {
     dirty.current = false;
     setInfoPanel(false);
+    setCreating(undefined);
     setPreview(undefined);
     setOperationError("");
     reader.current?.scrollTo(0, 0);
@@ -203,7 +236,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
 
   useEffect(() => {
     if (route.kind === "page" && page?.id === route.id) {
-      localStorage.setItem("neko.wiki.last-page", String(route.id));
+      rememberPage(route.id);
       setLastPage(route.id);
     }
   }, [page?.id, route]);
@@ -228,17 +261,18 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     return () => { observer.disconnect(); element.removeEventListener("scroll", locate); };
   }, [content, editing, page?.id]);
 
+  const searchShortcut = useEffectEvent((event: KeyboardEvent) => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k"
+      && !creating && !snapshots && !deleting && !preview) {
+      event.preventDefault();
+      focusSearch();
+    }
+  });
   useEffect(() => {
-    const shortcut = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k"
-        && !creating && !snapshots && !deleting && !preview) {
-        event.preventDefault();
-        focusSearch();
-      }
-    };
+    const shortcut = (event: KeyboardEvent) => searchShortcut(event);
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  }, [mobile, directoryCollapsed, creating, snapshots, deleting, preview]);
+  }, []);
   useEffect(() => {
     if (!searchRequested.current || !search.current) return;
     searchRequested.current = false;
@@ -256,12 +290,12 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   }
   function openPage(id: number, edit = false) {
     if (route.kind === "home" && page?.id !== id) retainHomePage();
-    if (navigate({ kind: "page", id, edit })) {
-      setCreating(undefined);
-      setDirectoryPanel(false);
-      setInfoPanel(false);
-      setPreview(undefined);
-    }
+    if (!navigate({ kind: "page", id, edit })) return false;
+    setCreating(undefined);
+    setDirectoryPanel(false);
+    setInfoPanel(false);
+    setPreview(undefined);
+    return true;
   }
   function openGraph(focus?: number) {
     retainHomePage();
@@ -283,12 +317,25 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     }));
   }
   function create(target = "") {
+    if (pending.current || (dirty.current && !window.confirm("创建成功后将离开编辑页并放弃未保存的 Wiki 修订。继续创建？"))) return;
     const slash = target.indexOf("/");
     setCreating({ title: target.slice(slash + 1), space: slash > 0 ? target.slice(0, slash) : scope || page?.space_slug || "" });
     setDirectoryPanel(false);
   }
-  function refresh() {
-    bump((value) => value + 1);
+  function cachePage(page: WikiPage, atVersion: number) {
+    cache.current.delete(page.id);
+    cache.current.set(page.id, { page, version: atVersion });
+    const oldest = cache.current.keys().next();
+    if (cache.current.size > 15 && !oldest.done) cache.current.delete(oldest.value);
+  }
+  function refreshData(saved?: WikiPage) {
+    const next = ++revision.current;
+    cache.current.clear();
+    if (saved) cachePage(saved, next);
+    setVersion(next);
+  }
+  function refresh(saved?: WikiPage) {
+    refreshData(saved);
     changed();
   }
   async function write(method: "PUT" | "DELETE", patch?: object, after?: () => void) {
@@ -299,11 +346,11 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     try {
       const result = await wikiRequest<WikiPage>(api, `wiki/${page.id}`, method, patch);
       pending.current = false;
+      detailRequest.current?.abort();
       if (method === "PUT") {
         dirty.current = false;
         setDetail({ id: page.id, page: result });
       } else {
-        cache.current.delete(page.id);
         setDetail(undefined);
         setCatalog((current) => current?.filter((entry) => entry.id !== page.id));
         setGraph((current) => current && {
@@ -311,11 +358,11 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
           nodes: current.nodes.filter((node) => node.id !== page.id),
           edges: current.edges.filter((edge) => edge.source !== page.id && edge.target !== page.id),
         });
-        setLastPage(0);
-        localStorage.removeItem("neko.wiki.last-page");
+        setLastPage(undefined);
+        rememberPage();
       }
       after?.();
-      refresh();
+      refresh(method === "PUT" ? result : undefined);
     } catch (error) {
       setOperationError((error as Error).message);
     } finally {
@@ -356,33 +403,35 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     <div className={`wiki-columns${directoryCollapsed ? " is-directory-collapsed" : ""}${graphMode ? " is-graph" : ""}${page && !editing ? " has-inspector" : ""}`}>
       {!mobile && !directoryCollapsed && <aside className="wiki-sidebar" aria-label="知识库目录">{sidebar}</aside>}
       {graphMode ? <div className="wiki-global-slot">
-        {graphError && <p role="alert">{graphError} <button onClick={() => bump((value) => value + 1)}>重试</button></p>}
+        {graphError && <p role="alert">{graphError} <button onClick={() => refreshData()}>重试</button></p>}
         {graph ? <Suspense fallback={<p role="status">正在加载图谱…</p>}>
-          <WikiGlobalGraph key={`${route.space ?? ""}/${route.focus ?? ""}`} data={graph} space={route.space} focus={route.focus} mobile={mobile}
+          <WikiGlobalGraph data={graph} space={route.space} focus={route.focus} mobile={mobile}
             selectSpace={(space) => navigate({ kind: "graph", space })} openPage={openPage} />
         </Suspense> : !graphError && <p role="status">正在读取图谱…</p>}
       </div> : mobile && route.kind === "home" ? <div className="wiki-home-directory">{sidebar}</div> :
         <div className={`wiki-center${editing ? " is-editing" : ""}`} ref={reader}>
           {operationError && !deleting && <p className="wiki-error" role="alert">{operationError}</p>}
+          {editing && page && pageError && <p className="wiki-error" role="alert">无法同步专页：{pageError}。草稿仍保留。</p>}
+          {editorChanged && <p className="wiki-error" role="status">后台已更新专页。草稿仍保留，保存时会检查本次修改的字段。</p>}
           {page ? editing ? <Suspense fallback={<p role="status">正在加载编辑器…</p>}>
-            <WikiEditor key={page.id} page={page} index={index} saving={saving || dialogBusy}
+            <WikiEditor key={page.id} page={page} index={index} saving={saving || dialogBusy || Boolean(creating)}
               onDirty={(value) => { dirty.current = value; }}
               cancel={() => navigate({ kind: "page", id: page.id }, true)}
               save={(draft, baseline) => {
-                const original = baseline;
-                const patch = Object.fromEntries((Object.keys(draft) as (keyof WikiDraft)[])
-                  .filter((key) => draft[key] !== original[key]).map((key) => [key, draft[key]]));
-                if (!Object.keys(patch).length) {
+                const fields = (Object.keys(draft) as (keyof WikiDraft)[]).filter((key) => draft[key] !== baseline[key]);
+                if (!fields.length) {
                   dirty.current = false;
                   navigate({ kind: "page", id: page.id }, true);
                   return;
                 }
-                void write("PUT", patch, () => {
+                const patch = Object.fromEntries(fields.map((key) => [key, draft[key]]));
+                const expected = Object.fromEntries(fields.map((key) => [key, baseline[key]]));
+                void write("PUT", { ...patch, expected }, () => {
                   navigate({ kind: "page", id: page.id }, true);
                   notify("已保存 Wiki 专页");
                 });
               }}
-              preview={(draft) => <WikiReader page={{ ...page, ...draft, edit_lock: "manual_body" }} spaceName={page.space_slug}>
+              preview={(draft) => <WikiReader page={{ ...page, ...draft, edit_lock: "manual_body" }} spaceName={spaceName ?? page.space_slug}>
                 <WikiBody content={parseWikiMarkdown(draft.conclusions, "wiki-preview")} {...bodyProps} />
               </WikiReader>} />
           </Suspense> : <>
@@ -393,7 +442,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
               <button onClick={() => openPage(page.id, true)}>编辑</button>
               <button className="wiki-warn" onClick={() => { setOperationError(""); setDeleting(true); }}>删除</button>
             </div>
-            <WikiReader page={page} spaceName={spaces.find((space) => space.slug === page.space_slug)?.name ?? page.space_slug}>
+            <WikiReader page={page} spaceName={spaceName ?? page.space_slug}>
               {page.conclusions && <WikiBody content={content} {...bodyProps} />}
               {mobile && <div className="wiki-inline-inspector"><WikiInspector page={page} nodes={index.byId}
                 edges={(graph ?? emptyGraph).edges} toc={content.toc} active={activeHeading} jump={jump} openPage={openPage}
@@ -422,9 +471,15 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     {creating && <WikiCreateDialog api={api} spaces={spaces} pages={pages} initial={creating} onPending={dialogPending} onDismiss={() => setCreating(undefined)}
       onCreate={(created) => {
         setCreating(undefined);
-        setDetail({ id: created.id, page: created });
-        refresh();
-        openPage(created.id);
+        const wasDirty = dirty.current;
+        dirty.current = false;
+        if (openPage(created.id)) {
+          detailRequest.current?.abort();
+          setDetail({ id: created.id, page: created });
+        } else {
+          dirty.current = wasDirty;
+        }
+        refresh(created);
         notify("Wiki 专页已写入");
       }} />}
     {snapshots && <WikiSnapshotsDialog api={api} onDismiss={() => setSnapshots(false)}
@@ -433,7 +488,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
       onRollback={(count) => {
         dirty.current = false;
         if (editing && route.kind === "page") navigate({ kind: "page", id: route.id }, true);
-        cache.current.clear();
+        detailRequest.current?.abort();
         setDetail(undefined);
         setGraph(undefined);
         setCatalog(undefined);

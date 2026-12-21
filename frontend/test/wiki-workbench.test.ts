@@ -16,7 +16,7 @@ const window = new Window({ url: "https://neko.example/" });
 Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
 const { createRoot } = await import("react-dom/client");
 const extensions = new Map([
-  ["../markdown-artifacts", ".ts"], ["../lib/markdown-artifacts", ".ts"],
+  ["../markdown-artifacts", ".ts"], ["../markdown-links", ".ts"], ["../lib/markdown-artifacts", ".ts"], ["../lib/markdown-links", ".ts"],
   ["./wiki-dialog", ".tsx"], ["../modal-dialog", ".tsx"], ["./artifact-links", ".tsx"],
   ["../../lib/wiki/wiki-types", ".ts"],
 ]);
@@ -121,6 +121,39 @@ test("headings H2–H5 keep stable anchors and Wiki aliases render as text with 
   assert.equal(target.querySelector("code")?.textContent, "[[API]]");
 });
 
+test("Wiki Markdown accepts valid page and web links and preserves nested callouts after an empty paragraph", () => {
+  const source = [
+    "[某页](#wiki/page/39) [越界](#wiki/page/9007199254740993)",
+    "[链接](https://example.com/path%20with%20spaces) [空主机](http://) [坏主机](http://%20example.com) [多余斜线](http:///example.com)",
+    "> [!note] 标题", ">   ", "> > [!tip]", "> > 内层", "", "### 下一个章节",
+  ].join("\n");
+  const { tokens, toc } = parseWikiMarkdown(source);
+  const links = tokens.flatMap((token) => token.children ?? [])
+    .filter((token) => token.type === "link_open").map((token) => token.attrGet("href"));
+  assert.deepEqual(links, ["#wiki/page/39", "https://example.com/path%20with%20spaces"]);
+  assert.deepEqual(tokens.filter((token) => token.type === "blockquote_open").map((token) => token.meta.wikiCallout.title),
+    ["标题", "技巧"]);
+  assert.equal(tokens.filter((token) => token.type === "paragraph_open").length, 2);
+  assert.equal(tokens.filter((token) => token.type === "paragraph_close").length, 2);
+  assert.equal(toc[0].text, "下一个章节");
+});
+
+test("graph fit keeps empty, single and coincident nodes centered in tiny canvases and ignores dangling edges", () => {
+  const layout = makeLayout([node(1)], [{ source: 1, target: 2, kind: "wikilink" },
+    { source: 3, target: 1, kind: "relation" }]);
+  assert.deepEqual(layout.links, []);
+  layout.simulation.tick(10);
+  assert.deepEqual(fitGraph([], 10, 45), { x: 5, y: 22.5, scale: 1 });
+  for (const points of [layout.points, [{ ...layout.points[0], radius: 0 }, { ...layout.points[0], radius: 0 }]]) {
+    for (const [width, height] of [[0, 0], [10, 45], [45, 45], [390, 844]]) {
+      const fit = fitGraph(points, width, height);
+      assert.ok(fit.scale >= .25 && fit.scale <= 1.5);
+      assert.ok(Math.abs(fit.x + points[0].x * fit.scale - width / 2) < 1e-8);
+      assert.ok(Math.abs(fit.y + points[0].y * fit.scale - height / 2) < 1e-8);
+    }
+  }
+});
+
 test("graph index resolves qualified refs before title, rejects ambiguous slugs, and filters visible edges", () => {
   const nodes = [node(1, { slug: "common", title: "规范" }), node(2, { slug: "common", space_slug: "daily" }),
     node(3, { has_conflict: true }), node(4)];
@@ -178,8 +211,10 @@ test("snapshot rollback requires a second confirmation, sends the selected SHA a
     assert.ok(button, label);
     button.click();
   });
+  assert.match(el.textContent!, /最新快照/);
   await click("回滚到此版本");
   assert.match(el.textContent!, /全库级回滚/);
+  assert.match(el.querySelector("time")?.textContent ?? "", /2026-12-22/);
   assert.equal(calls.length, 1);
   await click("返回快照列表");
   assert.equal(calls.length, 1);

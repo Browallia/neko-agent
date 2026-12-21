@@ -2,16 +2,8 @@ import { createElement, Fragment, memo, useRef, useState, type ReactNode } from 
 import MarkdownIt, { type Token } from "markdown-it";
 import { Check, Copy } from "lucide-react";
 import { localMarkdownPath, markdownLinkPath } from "../lib/markdown-artifacts";
+import { isWebLink, isWikiPageLink } from "../lib/markdown-links";
 import { ArtifactText, MarkdownArtifactLink } from "./artifact-links";
-
-function isWebLink(href: string) {
-  try {
-    const { protocol } = new URL(href);
-    return protocol === "https:" || protocol === "http:";
-  } catch {
-    return false;
-  }
-}
 
 function CodeBlock({ lang, code, threshold }: { lang: string; code: string; threshold?: number }) {
   const [expanded, setExpanded] = useState(false);
@@ -56,15 +48,10 @@ function CodeBlock({ lang, code, threshold }: { lang: string; code: string; thre
   );
 }
 
-function isWikiPageLink(href: string) {
-  const id = /^#wiki\/page\/([1-9]\d*)$/.exec(href)?.[1];
-  return id !== undefined && Number.isSafeInteger(Number(id));
-}
-
 const parser = new MarkdownIt({ html: false, linkify: true }).disable("image");
 parser.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
 parser.validateLink = (url) =>
-  (/^https?:\/\//i.test(url) && isWebLink(url)) || isWikiPageLink(url) || Boolean(markdownLinkPath(url));
+  isWebLink(url) || isWikiPageLink(url) || Boolean(markdownLinkPath(url));
 
 type TutorialMarkdown = {
   renderImage: (src: string, alt: string) => ReactNode;

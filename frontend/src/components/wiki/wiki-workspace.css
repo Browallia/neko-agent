@@ -79,7 +79,7 @@ main.wiki-main {
 .wiki-directory-search input { width: 100%; min-width: 0; padding-inline-start: 31px; }
 .wiki-workspace input, .wiki-workspace textarea, .wiki-workspace select { font-size: 16px; }
 .wiki-tree-controls, .wiki-directory-actions, .wiki-action-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.wiki-tree-controls select { max-width: 100%; min-width: 0; font-size: 13px; }
+.wiki-tree-controls select { max-width: 100%; min-width: 0; }
 .wiki-directory-status, .wiki-page-meta, .wiki-workspace small { color: var(--text-secondary); }
 .wiki-tree { display: flex; flex-direction: column; gap: 8px; }
 .wiki-tree ul, .wiki-toc, .wiki-sources, .wiki-timeline, .wiki-snapshots { margin: 0; padding: 0; list-style: none; }
@@ -158,6 +158,11 @@ main.wiki-main {
 }
 .wiki-workspace .wiki-wikilink.is-broken { color: var(--status-warn); border-color: currentColor; background: transparent; }
 .wiki-link-wrap { position: relative; }
+.wiki-link-wrap .wiki-wikilink {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
 .wiki-workspace .wiki-link-preview { padding: 2px; border: 0; background: transparent; color: var(--accent-primary); vertical-align: middle; }
 .wiki-link-preview svg { vertical-align: middle; }
 .wiki-link-popover {
@@ -367,26 +372,25 @@ dialog.wiki-dialog > header { margin: 0; flex: none; gap: 10px; justify-content:
     margin: auto 0 0;
     border-radius: 20px 20px 0 0;
   }
+  .wiki-workspace .wiki-dialog[open]:not([data-sheet-motion]) { animation-name: rise; }
   .wiki-workspace .wiki-dialog.wiki-node-sheet[open] { min-height: min(260px, 42%); max-height: calc(var(--app-height, 100dvh) * .55); }
   .wiki-dialog > header { min-height: 48px; padding-inline: 14px; }
+  .wiki-dialog.modal-sheet > header[data-sheet-header] { padding-top: 18px; touch-action: none; }
+  .wiki-dialog .sheet-handle { display: flex; width: 48px; height: 18px; }
+  .wiki-dialog .sheet-handle > span { width: 28px; height: 3px; border-radius: 99px; background: var(--text-tertiary); }
+  .wiki-dialog.modal-sheet .dialog-close { display: inline-flex; width: 44px; height: 44px; }
   .wiki-dialog-body { padding-bottom: max(16px, env(safe-area-inset-bottom)); }
   .wiki-edit { padding: 9px; }
   .wiki-edit-tools button { min-height: 44px; }
   html.is-keyboard-open .wiki-bottom { display: none; }
-  html.is-keyboard-open .wiki-workspace .wiki-keyboard-action { display: inline-block; }
+  html.is-keyboard-open .wiki-workspace .wiki-keyboard-action { display: inline-block; order: -1; }
+  .is-keyboard-open .wiki-edit-tools { padding-inline: 4px; }
+}
+
+@media (width <= 360px) {
+  .wiki-toolbar button { gap: 3px; padding-inline: 4px; white-space: nowrap; }
 }
 
 @media (width < 1200px) {
   .wiki-edit.is-split .wiki-edit-preview { display: none; }
-}
-
-@media (width < 840px) {
-  .wiki-dialog.modal-sheet > header[data-sheet-header] { padding-top: 18px; touch-action: none; }
-  .wiki-dialog .sheet-handle { display: flex; position: absolute; top: 0; left: 50%; translate: -50% 0; padding: 0; width: 48px; height: 18px; justify-content: center; align-items: center; }
-  .wiki-dialog .sheet-handle > span { width: 28px; height: 3px; border-radius: 99px; background: var(--text-tertiary); }
-  .wiki-dialog.modal-sheet .dialog-close { display: inline-flex; width: 44px; height: 44px; }
-  .wiki-dialog .sheet-handle { transform: none; }
-  .is-keyboard-open .wiki-edit-tools { position: fixed; inset: auto 0 max(0px, calc(100% - var(--app-offset-top, 0px) - var(--app-height, 100dvh))) 0; padding-inline: 4px; }
-  .is-keyboard-open .wiki-edit { padding-bottom: 55px; }
-  .is-keyboard-open .wiki-edit-tools .wiki-keyboard-action { order: -1; }
 }

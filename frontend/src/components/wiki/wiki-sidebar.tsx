@@ -27,7 +27,7 @@ export function WikiSidebar({ spaces, pages, index, current, issues, query, setQ
   function toggle(space: string) {
     const next = folded.includes(space) ? folded.filter((slug) => slug !== space) : [...folded, space];
     setFolded(next);
-    localStorage.setItem("neko.wiki.tree", JSON.stringify(next));
+    try { localStorage.setItem("neko.wiki.tree", JSON.stringify(next)); } catch { /* Storage may be unavailable. */ }
   }
   const compare = (a: WikiCatalogPage, b: WikiCatalogPage) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
     || (sort === "title" ? a.title.localeCompare(b.title, "zh-CN")
