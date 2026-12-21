@@ -1,6 +1,11 @@
-import { useEffect, useState } from "react";
-import type { SubscribeEvents } from "../hooks/use-events";
+import { LogOut } from "lucide-react";
+import type { VersionUpdate } from "../hooks/use-version-update";
+import { DialogClose, ModalDialog } from "./modal-dialog";
 import "./update-banner.css";
+
+function displayVersion(version: string) {
+  return version.startsWith("v") ? version : "v" + version;
+}
 
 export function UpdateBanner({ build, onRefresh }: { build: string; onRefresh: () => void }) {
   return (
@@ -11,101 +16,108 @@ export function UpdateBanner({ build, onRefresh }: { build: string; onRefresh: (
   );
 }
 
-type VersionInfo = {
-  current_version: string;
-  latest_version: string | null;
-  update_available: boolean;
-  can_check: boolean;
-  can_apply: boolean;
-  last_error: string | null;
-  pending_update: { status?: string; error?: string; rollback_error?: string };
-};
-
-const stages: Record<string, string> = {
-  downloading: "正在校验更新包和准备依赖",
-  staged: "更新已准备就绪",
-  draining: "等待会话、任务和审批结束",
-  cutover: "正在切换版本",
-  verifying: "正在核验新版",
-  verified: "更新完成",
-  rolling_back: "正在回滚",
-  rollback_verifying: "正在核验旧版",
-  rolled_back: "已恢复到旧版",
-  failed: "更新失败",
-  interrupted: "更新进程已中断",
-  cancelled: "更新已取消",
-  cancelling: "正在取消",
-};
-const cancellable = new Set(["downloading", "staged", "draining"]);
-
-export function VersionPanel({ api, subscribe, onManualUpdate }: {
-  api: (path: string, options?: RequestInit) => Promise<Response>;
-  subscribe: SubscribeEvents;
-  onManualUpdate: (active: boolean) => void;
+export function VersionNotice({ build, onRefresh, update, onOpen }: {
+  build: string;
+  onRefresh: () => void;
+  update: VersionUpdate;
+  onOpen: () => void;
 }) {
-  const [info, setInfo] = useState<VersionInfo>();
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [requested, setRequested] = useState("");
-  useEffect(() => {
-    const abort = new AbortController();
-    async function load() {
-      try {
-        const response = await api("version", { signal: abort.signal });
-        const data = await response.json() as VersionInfo;
-        if (!abort.signal.aborted) {
-          setInfo(data);
-          setRequested(current => current === "cancelling" && cancellable.has(data.pending_update.status || "") ? current : "");
-          if (["failed", "rolled_back", "cancelled", "interrupted"].includes(data.pending_update.status || "")) {
-            onManualUpdate(false);
-          }
-        }
-      } catch (err) {
-        if (!abort.signal.aborted) setError((err as Error).message);
-      }
-    }
-    void load();
-    const unsubscribe = subscribe(({ type }) => {
-      if (type === "sync" || type === "update_status") void load();
-    });
-    return () => { abort.abort(); unsubscribe(); };
-  }, [api, subscribe, onManualUpdate]);
+  if (build) return <UpdateBanner build={build} onRefresh={onRefresh} />;
+  if (!update.latest || !update.announce) return null;
 
-  async function action(kind: "check" | "apply" | "cancel") {
-    setBusy(true);
-    setError("");
-    if (kind === "apply") onManualUpdate(true);
-    try {
-      const response = await api("system/update/" + kind, { method: "POST" });
-      const data = await response.json();
-      if (kind === "check") setInfo(data);
-      else setRequested(kind === "cancel" ? "cancelling" : data.status);
-      if (kind === "cancel") onManualUpdate(false);
-    } catch (err) {
-      if (kind === "apply") onManualUpdate(false);
-      setError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
+  const transaction = update.info?.pending_update;
+  const relevant = !transaction?.target_version || transaction.target_version === update.latest;
+  const stage = update.busy === "apply" ? "正在发起更新" : relevant ? update.stage : "";
+  const error = update.applyError || (relevant && (transaction?.error || transaction?.rollback_error));
 
-  const status = requested || info?.pending_update.status || "";
-  const pending = cancellable.has(status) || ["cutover", "verifying", "cancelling", "rolling_back", "rollback_verifying"].includes(status);
   return (
-    <section className="card">
-      <b>应用版本{info && " " + info.current_version}</b>
-      {info?.update_available && <p>可更新到 {info.latest_version}</p>}
-      {stages[status] && <p role="status">{stages[status]}</p>}
-      {(error || info?.last_error) && <p role="alert">{error || info?.last_error}</p>}
-      {info?.pending_update.error && <p role="alert">{info.pending_update.error}</p>}
+    <section className="update-banner release-notice" aria-label="新版本更新">
+      <span role="status">发现新版本 {displayVersion(update.latest)}{stage && " · " + stage}</span>
+      <div className="release-actions">
+        <button type="button" className="pill" onClick={update.dismiss}>忽略</button>
+        <button type="button" className="pill release-primary"
+          disabled={Boolean(update.busy) || update.pending}
+          onClick={update.info?.can_apply ? () => void update.action("apply") : onOpen}>更新</button>
+      </div>
+      {error && <span className="release-error" role="alert">{error}</span>}
+    </section>
+  );
+}
+
+export function SidebarVersionFooter({ update, onOpen, onLogout }: {
+  update: VersionUpdate;
+  onOpen: () => void;
+  onLogout?: () => void;
+}) {
+  const version = update.info?.current_version;
+  const label = version ? displayVersion(version) : "版本";
+  return (
+    <div className="sidebar-version-footer">
+      <button type="button" className="sidebar-version" aria-haspopup="dialog"
+        title={label + " · 检查更新"} onClick={() => {
+          onOpen();
+          if (update.info?.can_check && !update.pending) void update.action("check");
+        }}>
+        <span>{label}</span>
+      </button>
+      {onLogout && (
+        <button type="button" className="nav sidebar-logout" title="退出登录" aria-label="退出登录"
+          onClick={onLogout}>
+          <LogOut aria-hidden="true" />
+          <span>退出登录</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function VersionDialog({ open, onDismiss, build, onRefresh, update }: {
+  open: boolean;
+  onDismiss: () => void;
+  build: string;
+  onRefresh: () => void;
+  update: VersionUpdate;
+}) {
+  return (
+    <ModalDialog open={open} className="version-dialog" aria-label="应用版本" onDismiss={onDismiss}>
+      <header>
+        <h2>应用版本</h2>
+        <div className="spacer" />
+        <DialogClose />
+      </header>
+      <div className="version-dialog-body">
+        {open && build && <UpdateBanner build={build} onRefresh={onRefresh} />}
+        <VersionPanel update={update} />
+      </div>
+    </ModalDialog>
+  );
+}
+
+export function VersionPanel({ update }: { update: VersionUpdate }) {
+  const { info, latest, busy, pending, canCancel, checked, stage, error, action } = update;
+  const status = busy === "check" ? "正在检查更新"
+    : busy === "apply" ? "正在发起更新"
+    : stage || (checked && !latest && !error ? "已是最新版本" : "");
+
+  return (
+    <section className="card version-panel">
+      <b>应用版本{info?.current_version && " " + displayVersion(info.current_version)}</b>
+      {latest && <p>可更新到 {displayVersion(latest)}</p>}
+      {status && <p role="status">{status}</p>}
+      {error && <p role="alert">{error}</p>}
       {info?.pending_update.rollback_error && <p role="alert">{info.pending_update.rollback_error}</p>}
+      {latest && !info?.can_apply && (
+        info?.deploy_mode === "external" || !info?.can_check
+          ? <p>当前会话无法从网页安装，请联系部署管理员更新。</p>
+          : <p>网页更新不可用。对于 systemd 等托管的服务，请在托管器外的安装目录运行 <code>python -m backend.ops.updater apply</code>。需要手动迁移的版本请按发布说明操作。</p>
+      )}
       <div className="row">
-        <button type="button" className="pill" disabled={busy || !info?.can_check}
+        <button type="button" className="pill" disabled={Boolean(busy) || !info?.can_check || pending}
           onClick={() => void action("check")}>检查更新</button>
-        {info?.update_available && info.can_apply && <button type="button" className="pill"
-          disabled={busy || pending} onClick={() => void action("apply")}>一键平滑更新</button>}
-        {cancellable.has(status) && info?.can_apply && <button type="button" className="pill"
-          disabled={busy} onClick={() => void action("cancel")}>取消更新</button>}
+        {latest && info?.can_apply && <button type="button" className="pill"
+          disabled={Boolean(busy) || pending} onClick={() => void action("apply")}>一键平滑更新</button>}
+        {canCancel && <button type="button" className="pill"
+          disabled={Boolean(busy)} onClick={() => void action("cancel")}>取消更新</button>}
       </div>
     </section>
   );

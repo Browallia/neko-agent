@@ -16,3 +16,131 @@
 .app-drawer-body > .update-banner {
   margin: 0 0 0.75rem;
 }
+
+.release-notice {
+  justify-content: space-between;
+  gap: 4px 12px;
+  border-color: var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-card);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.release-actions {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.release-notice .release-primary {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.release-error {
+  flex: 0 0 100%;
+  color: var(--status-danger);
+  overflow-wrap: anywhere;
+}
+
+.sidebar-version-footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.sidebar-version {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.sidebar-version > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sidebar-version-footer .sidebar-logout {
+  width: auto;
+  flex: none;
+  margin-inline: 0;
+}
+
+dialog.modal-dialog.version-dialog {
+  width: min(400px, calc(100% - 24px));
+  height: fit-content;
+  margin: auto;
+  border-radius: var(--radius-lg);
+}
+
+.version-dialog > header {
+  margin: 0;
+  padding-inline: 16px;
+}
+
+dialog.version-dialog :is(.update-banner, .version-panel) {
+  min-height: 0;
+  padding-block: 8px;
+  padding-inline: 12px;
+}
+
+.version-dialog-body {
+  padding: 0 16px 16px;
+}
+
+.version-dialog-body > .update-banner {
+  margin: 0 0 12px;
+}
+
+.version-panel .row {
+  flex-wrap: wrap;
+}
+
+.version-panel code,
+.version-panel [role="alert"] {
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 1024px) {
+  .rail .sidebar-version-footer {
+    gap: 1px;
+    margin-inline: -7px;
+  }
+
+  .rail .sidebar-version {
+    padding-inline: 1px;
+    font-size: 10px;
+  }
+
+  .rail .sidebar-version-footer .sidebar-logout {
+    width: 21px;
+    margin-inline: 0;
+  }
+
+  .rail .sidebar-logout svg.lucide {
+    width: 14px;
+  }
+}
+
+@media (max-width: 767px) {
+  dialog.modal-dialog.version-dialog {
+    width: 100%;
+    margin: auto 0 0;
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  }
+
+  .version-dialog-body {
+    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+  }
+
+  .sidebar-version-footer .sidebar-logout {
+    gap: 5px;
+    padding-inline: 5px;
+  }
+}

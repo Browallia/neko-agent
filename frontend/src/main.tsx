@@ -36,7 +36,6 @@ import {
   ArrowDown,
   X,
   Loader2,
-  LogOut,
   Trash2,
   Terminal,
   Send,
@@ -125,7 +124,10 @@ import { EffortQuickTrigger, EffortSelector, MainEffortControl, type MainEffortP
 import { ModelPicker, PROVIDER_ICONS } from "./components/model-picker";
 import { QuotaRingsWidget } from "./components/quota-rings";
 import { CustomSelect } from "./components/ui-select";
-import { UpdateBanner, VersionPanel } from "./components/update-banner";
+import {
+  SidebarVersionFooter, UpdateBanner, VersionDialog, VersionNotice, VersionPanel,
+} from "./components/update-banner";
+import { useVersionUpdate } from "./hooks/use-version-update";
 import { buildDrift, refreshProtected, requestBuildRefresh } from "./lib/update-client";
 import { WebSearchSettings, type WebSearchPreferences } from "./components/web-search-settings";
 import {
@@ -616,6 +618,7 @@ function App() {
   const currentSpace = spaces.find((space) => space.slug === category);
 
   const [locked, setLocked] = useState(false);
+  const [versionOpen, setVersionOpen] = useState(false);
   const [hasAgentToken, setHasAgentToken] = useState(() => Boolean(readAgentToken()));
   const authGeneration = useRef(0);
   const [usageRefreshKey, setUsageRefreshKey] = useState(0);
@@ -633,6 +636,7 @@ function App() {
     dismissDialog(drawer.current);
     openMarkdownArtifact("");
     setMobile(false);
+    setVersionOpen(false);
     setLocked(true);
   }, []);
   const loadedBuild = useRef(document.querySelector<HTMLMetaElement>('meta[name="neko-build-id"]')?.content || "");
@@ -827,6 +831,7 @@ function App() {
   );
   const ready = Boolean(stats) && !locked;
   const subscribeEvents = useEvents(ready, api, observeBuild);
+  const versionUpdate = useVersionUpdate(ready, api, subscribeEvents, onManualUpdate);
   function hasRefreshEdits() {
     return refreshProtected(draft, files.length, Boolean(quote), Boolean(document.querySelector("dialog[open]")));
   }
@@ -2658,13 +2663,8 @@ function App() {
         })}
       </div>
       <PwaInstallButton install={pwaInstall} />
-      {hasAgentToken && (
-        <button type="button" className="nav" title="退出登录" aria-label="退出登录"
-          onClick={lockSession}>
-          <LogOut />
-          <span>退出登录</span>
-        </button>
-      )}
+      <SidebarVersionFooter update={versionUpdate} onOpen={() => setVersionOpen(true)}
+        onLogout={hasAgentToken ? lockSession : undefined} />
     </>
   );
 
@@ -2824,7 +2824,8 @@ function App() {
             </>
           )}
         </header>
-        {newBuild && <UpdateBanner build={newBuild} onRefresh={refreshBuild} />}
+        {!panel && !versionOpen && <VersionNotice build={newBuild} onRefresh={refreshBuild}
+          update={versionUpdate} onOpen={() => setVersionOpen(true)} />}
         {toast && (
           <div className="app-toast" role="status" aria-live="polite">
             {toast.message}
@@ -3496,6 +3497,8 @@ function App() {
           ) : null}
         </section>
       </ModalDialog>
+      <VersionDialog open={versionOpen} onDismiss={() => setVersionOpen(false)}
+        build={newBuild} onRefresh={refreshBuild} update={versionUpdate} />
       <ModalDialog
         ref={drawer}
         className="app-drawer"
@@ -3514,7 +3517,7 @@ function App() {
           <DialogClose />
         </header>
         <section className="app-drawer-body" key={panel} ref={drawerBody}>
-          {newBuild && <UpdateBanner build={newBuild} onRefresh={refreshBuild} />}
+          {panel && !versionOpen && newBuild && <UpdateBanner build={newBuild} onRefresh={refreshBuild} />}
           {warning}
           {panel === "子任务" && (
             <>
@@ -3703,7 +3706,7 @@ function App() {
               )}
             </>
           )}
-          {panel === "模型与额度" && <VersionPanel api={api} subscribe={subscribeEvents} onManualUpdate={onManualUpdate} />}
+          {panel === "模型与额度" && <VersionPanel update={versionUpdate} />}
           {panel === "模型与额度" && stats && (
             <>
               <div className="row model-nav">
