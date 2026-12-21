@@ -500,12 +500,19 @@ def stream(
     web_settings=None,
     mcp_turn_ctx: dict[str, Any] | None = None,
     steer_hook=None,
+    allow_tools: bool = True,
 ) -> Iterator[dict[str, Any]]:
     """Stream one CLI-backed main-session round with native MCP, session persistence, and cancel safety."""
     adapter = get_adapter(provider)
     if adapter is None:
         raise ValueError(f"不支持的执行器：{provider}")
 
+    if not allow_tools:
+        tools = None
+        mcp_turn_ctx = None
+        web_settings = None
+        steer_hook = None
+        prefix_hash = ""
     supports_mcp = getattr(adapter, "supports_mcp", False)
     use_app_mcp = bool(supports_mcp and mcp_turn_ctx is not None)
     in_turn_session = (session_state or {}).get("session_id", "")
@@ -513,7 +520,7 @@ def stream(
     retired_session = (session_state or {}).get("retired_session", "")
     base_session_key = f"{provider}|{model}|{effort}|{prefix_hash}|mcp={int(use_app_mcp)}"
     session_key = base_session_key
-    allow_native_tools = provider in ("codex", "claude")
+    allow_native_tools = allow_tools and provider in ("codex", "claude")
 
     active_tools = tools
     full_system = user_payload = ""
@@ -580,6 +587,31 @@ def stream(
                 safety_secret_file=str(safety_secret_path) if safety_secret_path else "",
             )
 
+        if not allow_tools:
+            system_prompt = ""
+            dialogue: list[dict[str, Any]] = []
+            for msg in messages:
+                if msg.get("role") == "system" and not system_prompt:
+                    system_prompt = str(msg.get("content") or "")
+                else:
+                    dialogue.append(msg)
+            sys_static, sys_dynamic = _split_system(system_prompt)
+            payload = _format_dialogue_transcript(dialogue)
+            if provider in ("codex", "claude") and sys_dynamic:
+                payload = _wrap_turn_context(payload, sys_dynamic)
+                turn = replace(turn, system_static=sys_static, system_dynamic="")
+            else:
+                turn = replace(turn, system_static=sys_static, system_dynamic=sys_dynamic)
+            if provider == "agy":
+                payload = turn.system_prompt + "\n\n" + payload
+                turn = replace(turn, system_static="", system_dynamic="")
+            full_system, user_payload = turn.system_prompt, payload
+            return replace(
+                turn,
+                messages=[{"role": "user", "content": payload}],
+                fallback_prompt=payload,
+                web_mcp=False,
+            )
         active_tools = (
             tools
             if not backend or (backend == "builtin" and not web_mcp)
@@ -642,11 +674,12 @@ def stream(
                 effort=effort,
                 sandbox="read-only",
                 allow_native_tools=allow_native_tools,
+                auxiliary=not allow_tools,
                 images=images,
                 timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
                 idle_timeout=180.0 if provider in ("codex", "claude") else None,
                 is_idle_paused=is_idle_paused,
-                midloop_steer=steer_hook if provider == "codex" and not model.lower().startswith("deepseek") else None,
+                midloop_steer=steer_hook if allow_tools and provider == "codex" and not model.lower().startswith("deepseek") else None,
             )
             stream_it = (
                 stream_with_web(adapter, turn_req, web_settings, cancel_event, prepare=prepare)
@@ -893,7 +926,7 @@ def stream(
     if not final_text:
         raise RuntimeFailure(f"{provider} 未返回最终答复，请重试")
 
-    if not use_app_mcp:
+    if allow_tools and not use_app_mcp:
         stripped = final_text.lstrip()
         if provider == "agy" or (stripped and stripped[0] in ("{", "`")):
             obj = _parse_protocol_json(final_text)

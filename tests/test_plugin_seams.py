@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -77,7 +78,7 @@ import asyncio
 import json
 from threading import Event
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 from backend.plugins.sdk import PluginBase
 
@@ -191,6 +192,17 @@ class Example(PluginBase):
         def item(number: int):
             raise HTTPException(409, dict(number=number, secret=self.ctx.secrets["key"]))
 
+        @router.get("/binary")
+        def binary():
+            return Response(b"\\x89PNG\\r\\n\\x1a\\n\\xff\\xd8", media_type="image/png")
+
+        @router.get("/bad-json")
+        def bad_json():
+            return Response(
+                b"{invalid " + self.ctx.secrets["key"].encode(),
+                media_type="Application/JSON ; charset=utf-8",
+            )
+
         @router.get("/slow")
         async def slow():
             await asyncio.Event().wait()
@@ -230,7 +242,7 @@ def activate(api):
         PLUGIN + "/config",
         json={"config": {"tag": "keep", "key": "private-value"}},
     ).is_success
-    response = client.enable if False else api.post(PLUGIN + "/enable")
+    response = api.post(PLUGIN + "/enable")
     assert response.json()["status"] == "active", response.text
     return manager.host().get("sample")
 
@@ -467,6 +479,61 @@ def test_external_metadata_excludes_package_from_builtin_sync(sample):
 def test_ordinary_api_respects_package_timeout(sample):
     with TestClient(web.app, headers=AUTH) as api:
         package = activate(api)
+        assert api.get("/api/plugins/sample/api/binary").content == b"\x89PNG\r\n\x1a\n\xff\xd8"
+        bad = api.get("/api/plugins/sample/api/bad-json")
+        assert bad.status_code == 200 and "private-value" not in bad.text
         assert api.get("/api/plugins/sample/api/slow").status_code == 502
         assert package.failures == 1
         assert not package.calls and not package.active_streams
+
+
+def test_review_hardening_guards(sample, root, monkeypatch):
+    # 1. runtime_codex_provider requires exact integer host_pid; validate_codex_provider blocks .. & symlinks.
+    runtime_dir = root / "runtime"
+    runtime_dir.mkdir(mode=0o700, exist_ok=True)
+    reg = runtime_dir / "codex_provider.json"
+    catalog = root / "models.json"
+    catalog.write_text('{"models":[]}')
+    payload = {"name": "bridge", "base_url": "http://127.0.0.1:22690", "model_catalog_json": "models.json"}
+    reg.write_text(json.dumps(payload))
+    reg.chmod(0o600)
+    assert config.runtime_codex_provider() is None
+    reg.write_text(json.dumps({**payload, "host_pid": True}))
+    assert config.runtime_codex_provider() is None
+    reg.write_text(json.dumps({**payload, "host_pid": os.getpid()}))
+    assert config.runtime_codex_provider() is not None
+    assert config.validate_codex_provider({**payload, "model_catalog_json": "../escape.json"}) is None
+    sym = root / "sym.json"
+    sym.symlink_to(catalog)
+    assert config.validate_codex_provider({**payload, "model_catalog_json": "sym.json"}) is None
+
+    # 2. attention_source card submits even when unconfigured main chat provider would fail.
+    monkeypatch.setattr(web, "DEEPSEEK_API_KEY", "", raising=False)
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "")
+    with TestClient(web.app, headers=AUTH) as api:
+        activate(api)
+        mid = gate(api, 1, option="yes")
+        accepted = api.post(
+            "/api/chat/send",
+            json=dict(
+                provider="deepseek",
+                text="Approve",
+                decision_reply=dict(message_id=mid, mode="option", answers=[dict(option_id="choice_0")]),
+            ),
+        )
+        assert accepted.is_success, accepted.text
+
+    # 3. plugin_attention rows do not enter message_fts or merge with user messages.
+    with storage.database() as db:
+        m1 = db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived,system_record,steer_status) VALUES(?,'','now',0,1,'queued')",
+            ('仅汇报\n<plugin_attention plugin="demo">[{"title":"unique_secret_token_xyz"}]</plugin_attention>',),
+        ).lastrowid
+        storage.sync_message_fts(db, m1)
+        assert not db.execute("SELECT 1 FROM message_fts WHERE message_fts MATCH 'unique_secret_token_xyz'").fetchall()
+        m2 = db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived,system_record,steer_status) VALUES('真实用户消息','','now',0,0,'queued')"
+        ).lastrowid
+        scheduler = web.get_chat_scheduler(web.app)
+        prefix = scheduler._prefix(db)
+        assert [mid for mid, _ in prefix] == [m1] and m2 not in [mid for mid, _ in prefix]

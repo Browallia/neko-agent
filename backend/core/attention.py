@@ -11,6 +11,28 @@ from backend.core import storage
 from backend.plugins.secrets import redact_data
 from backend.safety.secret_detector import redact_secret_fields
 
+_SUBMIT_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+
+
+def is_plugin_attention_text(text: str | None) -> bool:
+    return bool(
+        text
+        and "<plugin_attention " in text
+        and text.rstrip().endswith("</plugin_attention>")
+    )
+
+
+def _submit_lock(plugin_id: str, item_key: str) -> asyncio.Lock:
+    identity = (plugin_id, item_key)
+    lock = _SUBMIT_LOCKS.get(identity)
+    if lock is None:
+        if len(_SUBMIT_LOCKS) > 512:
+            for stale_key, stale_lock in list(_SUBMIT_LOCKS.items()):
+                if not stale_lock.locked():
+                    _SUBMIT_LOCKS.pop(stale_key, None)
+        lock = _SUBMIT_LOCKS[identity] = asyncio.Lock()
+    return lock
+
 
 def ensure_schema(db):
     db.execute("""CREATE TABLE IF NOT EXISTS attention_items (
@@ -265,80 +287,82 @@ async def submit(mid, card, mode, text=None):
     from backend.plugins import manager
 
     source = card["attention_source"]
-    host = manager.host()
-    package = host.packages.get(source["plugin_id"]) if host else None
-    if (
-        not package
-        or not package.enabled
-        or not package.instance
-        or not package.instance.ctx.attention
-    ):
-        raise HTTPException(409, "插件未启用，无法处理确认卡")
     key, revision = source["item_key"], source["revision"]
-    with storage.database() as db:
-        row = db.execute(
-            """SELECT 1 FROM attention_items WHERE plugin_id=? AND item_key=?
-                     AND revision=? AND chat_message_id=? AND status='open' AND level='decision'""",
-            (package.id, key, revision, mid),
-        ).fetchone()
-    if not row:
-        raise HTTPException(409, "确认卡已更新，请刷新后重试")
-    resolution = card.get("resolution") or {}
-    answer = (resolution.get("answers") or [{}])[0]
-    instance = package.instance
+    async with _submit_lock(source["plugin_id"], key):
+        host = manager.host()
+        package = host.packages.get(source["plugin_id"]) if host else None
+        if (
+            not package
+            or not package.enabled
+            or not package.instance
+            or not package.instance.ctx.attention
+        ):
+            raise HTTPException(409, "插件未启用，无法处理确认卡")
+        with storage.database() as db:
+            row = db.execute(
+                """SELECT 1 FROM attention_items WHERE plugin_id=? AND item_key=?
+                         AND revision=? AND chat_message_id=? AND status='open' AND level='decision'""",
+                (package.id, key, revision, mid),
+            ).fetchone()
+        if not row:
+            raise HTTPException(409, "确认卡已更新，请刷新后重试")
+        resolution = card.get("resolution") or {}
+        answer = (resolution.get("answers") or [{}])[0]
+        instance = package.instance
 
-    async def resolve():
-        return await instance.resolve_attention_decision(
-            key,
-            option_id=answer.get("option_id"),
-            resolution_text=clean(
-                answer.get("custom_text") or resolution.get("summary", "")
-            ),
-            mode=mode,
-            expected_revision=revision,
-        )
-
-    try:
-        result = await host.perform(package, instance, resolve)
-    except HTTPException as exc:
-        raise HTTPException(exc.status_code, clean(exc.detail)) from None
-    except manager.PluginError as exc:
-        raise HTTPException(exc.status, str(exc)) from None
-    if result is False or isinstance(result, dict) and result.get("ok") is False:
-        raise HTTPException(409, "插件未接受本次决定，请刷新后重试")
-    instance.ctx.attention.resolve(
-        key, revision=revision, summary=resolution.get("summary", "")
-    )
-    with storage.database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        turn = storage.fetch_turn(db, mid)
-        if not turn or (turn.get("decision") or {}).get("attention_source") != source:
-            raise HTTPException(409, "确认卡发生变更，请刷新")
-        # Link the acknowledgement in the same transaction as the final answer.
-        if text is not None:
-            ack = db.execute(
-                """INSERT INTO messages(content,reply,created_at,archived,reply_to)
-                   VALUES(?, '已记录你的决定。', ?,0,?)""",
-                (clean(text), now(), mid),
-            ).lastrowid
-            storage.sync_message_fts(db, ack)
-            resolution["reply_message_id"] = ack
-        card.update(
-            status="resolved",
-            resolution=resolution
-            or dict(
+        async def resolve():
+            return await instance.resolve_attention_decision(
+                key,
+                option_id=answer.get("option_id"),
+                resolution_text=clean(
+                    answer.get("custom_text") or resolution.get("summary", "")
+                ),
                 mode=mode,
-                answers=[],
-                resolved_at=now(),
-                reply_message_id=None,
-                summary="已关闭",
-            ),
+                expected_revision=revision,
+            )
+
+        try:
+            result = await host.perform(package, instance, resolve)
+        except HTTPException as exc:
+            raise HTTPException(exc.status_code, clean(exc.detail)) from None
+        except manager.PluginError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+        if result is False or isinstance(result, dict) and result.get("ok") is False:
+            raise HTTPException(409, "插件未接受本次决定，请刷新后重试")
+        instance.ctx.attention.resolve(
+            key, revision=revision, summary=resolution.get("summary", "")
         )
-        db.execute(
-            "UPDATE messages SET decision=? WHERE id=?", (json.dumps(clean(card)), mid)
-        )
-        db.notify("message", mid)
-        resolved = storage.fetch_turn(db, mid)
-        if text is None:
-            return resolved
-        return dict(storage.fetch_turn(db, ack), resolved_decision_turn=resolved)
+        with storage.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            turn = storage.fetch_turn(db, mid)
+            if not turn or (turn.get("decision") or {}).get("attention_source") != source:
+                raise HTTPException(409, "确认卡发生变更，请刷新")
+            # Link the acknowledgement in the same transaction as the final answer.
+            if text is not None:
+                ack = db.execute(
+                    """INSERT INTO messages(content,reply,created_at,archived,reply_to)
+                       VALUES(?, '已记录你的决定。', ?,0,?)""",
+                    (clean(text), now(), mid),
+                ).lastrowid
+                storage.sync_message_fts(db, ack)
+                resolution["reply_message_id"] = ack
+            card.update(
+                status="resolved",
+                resolution=resolution
+                or dict(
+                    mode=mode,
+                    answers=[],
+                    resolved_at=now(),
+                    reply_message_id=None,
+                    summary="已关闭",
+                ),
+            )
+            db.execute(
+                "UPDATE messages SET decision=? WHERE id=?",
+                (json.dumps(clean(card)), mid),
+            )
+            db.notify("message", mid)
+            resolved = storage.fetch_turn(db, mid)
+            if text is None:
+                return resolved
+            return dict(storage.fetch_turn(db, ack), resolved_decision_turn=resolved)

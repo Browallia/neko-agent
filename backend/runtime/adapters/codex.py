@@ -210,7 +210,14 @@ class CodexAppServerAdapter:
             else None
         )
         base_url = upstream.get("base_url") if isinstance(upstream, dict) else None
-        return home, tuple(str(settings.get(field, "")) for field in fields), str(base_url or "")
+        custom = config.codex_provider()
+        custom_key = (custom["name"], custom["base_url"]) if custom else ("", "")
+        return (
+            home,
+            tuple(str(settings.get(field, "")) for field in fields),
+            str(base_url or ""),
+            custom_key,
+        )
 
     def native_web_capability(self, turn: RuntimeTurn) -> NativeCapability:
         model = (turn.model or "").strip()

@@ -304,8 +304,15 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         WebTools(web_settings).mount(web_registry)
     external_tools = ToolRegistry(subtasks.safe_detail)
     external_loaded = False
+    plugin_attention_turn = bool(
+        turn.get("_plugin_attention")
+        or (
+            turn.get("system_record")
+            and "<plugin_attention " in (turn.get("content") or "")
+        )
+    )
 
-    round_limit = MAX_TOOL_ROUNDS
+    round_limit = 1 if plugin_attention_turn else MAX_TOOL_ROUNDS
     for round_idx in range(MAX_TOOL_ROUNDS + 4):
         if round_idx >= round_limit:
             break
@@ -373,11 +380,17 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         mcp_body_fallback = ""
         stream = runtime_chat.stream_round(
             provider, model, messages, round_tools, effort,
-            prefix_hash=prefix_hash, session_state=cli_session_state,
+            prefix_hash="" if plugin_attention_turn else prefix_hash,
+            session_state=cli_session_state,
             images=images if not cli_session_state.get("session_id") else (),
-            web_settings=web_settings,
+            web_settings=None if plugin_attention_turn else web_settings,
             mcp_turn_ctx=mcp_ctx,
-            **({"steer_hook": steer_hook} if provider == "codex" and steer_hook else {}),
+            allow_tools=not plugin_attention_turn,
+            **(
+                {"steer_hook": steer_hook}
+                if provider == "codex" and steer_hook and not plugin_attention_turn
+                else {}
+            ),
         )
         with closing(stream):
             for ev in stream:

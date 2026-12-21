@@ -896,6 +896,8 @@ def sync_message_fts(
     db, message_id: int, content: str | None = None, reply: str | None = None
 ):
     """Synchronize message_fts at the application layer without SQLite UDF triggers."""
+    from backend.core import attention
+
     if content is None or reply is None:
         row = db.execute(
             "SELECT content, reply FROM messages WHERE id=?",
@@ -906,6 +908,8 @@ def sync_message_fts(
             return
         content = row["content"]
         reply = row["reply"]
+    if attention.is_plugin_attention_text(content):
+        content = ""
     db.execute("DELETE FROM message_fts WHERE rowid=?", (message_id,))
     c_tokens = " ".join(retrieval.tokenize(content or ""))
     r_tokens = " ".join(retrieval.tokenize(reply or ""))

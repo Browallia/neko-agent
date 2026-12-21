@@ -12,19 +12,23 @@ from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
 
-def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None):
+def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True):
     if provider in ("agy", "codex", "claude"):
         yield from cli_chat.stream(
             provider, model, messages, tools, effort,
             prefix_hash=prefix_hash, session_state=session_state, images=images, web_settings=web_settings,
             mcp_turn_ctx=mcp_turn_ctx,
             steer_hook=steer_hook,
+            allow_tools=allow_tools,
         )
         return
 
     adapter = get_adapter(provider)
     if adapter is None:
         raise RuntimeFailure(f"不支持的执行器：{provider}")
+    if not allow_tools:
+        tools = None
+        web_settings = None
     turn = RuntimeTurn(messages=messages, model=model, tools=tools, timeout=60, images=images)
     schemas = tools
 
@@ -67,6 +71,8 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
         ] + [str(call["function"]) for call in calls]
         count_tokens(provider, reported, *inputs, *tool_texts, "".join(chunks))
     tool_errors = []
+    if not allow_tools:
+        calls = []
     if provider != "ollama" and web_settings is not None:
         allowed = {tool["function"]["name"] for tool in schemas or []}
         calls = [

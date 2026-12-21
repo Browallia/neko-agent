@@ -135,10 +135,11 @@ class QueuedMeta:
     cloud: bool
     decision: tuple[dict, str] | None = None
     legacy: object = None
+    plugin_attention: bool = False
 
     @property
     def key(self):
-        return self.provider, self.model, self.cloud
+        return self.provider, self.model, self.cloud, self.plugin_attention
 
 
 @dataclass
@@ -249,10 +250,13 @@ class ChatScheduler:
             count = row["image_count"]
             if expected is not None and (
                 meta.key != expected.key or meta.decision or expected.decision
+                or meta.plugin_attention or expected.plugin_attention
                 or (selected and meta.legacy is not None)
                 or image_count + count > MAX_ATTACHMENTS
                 or (count and execution is not None and meta.provider != "codex")
             ):
+                break
+            if selected and meta.plugin_attention:
                 break
             if selected and count and meta.provider == "ollama":
                 break
@@ -261,7 +265,7 @@ class ChatScheduler:
             selected.append((mid, meta))
             image_count += count
             expected = meta
-            if meta.decision or meta.legacy is not None:
+            if meta.decision or meta.legacy is not None or meta.plugin_attention:
                 break
         return selected
 
@@ -282,6 +286,8 @@ class ChatScheduler:
         return inputs
 
     def _peek(self, execution):
+        if execution.meta and execution.meta.plugin_attention:
+            return []
         if execution.cancel_token.is_cancelled or get_approval_broker().is_waiting_for_message(
             execution.reply_message_id
         ):
@@ -341,7 +347,7 @@ class ChatScheduler:
                 for mid in ids:
                     self.queued_meta.pop(mid, None)
                 execution = ChatExecution(ids[0], ids[-1], meta)
-                if not meta.decision and (
+                if not meta.decision and not meta.plugin_attention and (
                     meta.provider in ("deepseek", "ollama")
                     or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
                 ):

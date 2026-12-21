@@ -1480,6 +1480,25 @@ def respond(
 ):
     if provider == "auto":
         provider = selection()[0]
+    if "\x00" in text or SECRET.search(text):
+        raise HTTPException(400, "可能含有密钥或密码，请移除后再发送")
+    validated_decision = None
+    if decision_reply is not None:
+        validated_decision = _validate_decision_reply(decision_reply)
+        if validated_decision.get("attention_source"):
+            mid = decision_reply.message_id
+            turn = from_thread.run(
+                attention.submit,
+                mid,
+                validated_decision,
+                validated_decision["resolution"]["mode"],
+                text,
+            )
+            events.publish("chat_user_message", turn["id"], {"turn": turn})
+            events.publish("chat_done", turn["id"], {"turn": turn})
+            if "text/event-stream" in request.headers.get("accept", ""):
+                return from_thread.run_sync(immediate_chat, turn)
+            return {**turn, "turn": turn, "status": "started"}
     if provider in ("agy", "codex", "claude") and provider == selection()[0]:
         validate_rules({"main": selection()})
     if (
@@ -1491,22 +1510,10 @@ def respond(
         and not (FAST or STRONG)
     ):
         raise HTTPException(400, "请先在服务端配置模型")
-    if "\x00" in text or SECRET.search(text):
-        raise HTTPException(400, "可能含有密钥或密码，请移除后再发送")
     if attachments and subtasks.COMMAND.match(text):
         raise HTTPException(400, "子任务仅支持文字，请移除附件")
     if decision_reply is not None:
-        validated = _validate_decision_reply(decision_reply)
-        if validated.get("attention_source"):
-            mid = decision_reply.message_id
-            turn = from_thread.run(
-                attention.submit, mid, validated, validated["resolution"]["mode"], text
-            )
-            events.publish("chat_user_message", turn["id"], {"turn": turn})
-            events.publish("chat_done", turn["id"], {"turn": turn})
-            if "text/event-stream" in request.headers.get("accept", ""):
-                return from_thread.run_sync(immediate_chat, turn)
-            return {**turn, "turn": turn, "status": "started"}
+        validated = validated_decision
         if validated.get("preference_conflict") and offline(provider):
             raise HTTPException(409, "请切换到可用主聊模型后提交，原选择卡仍保留")
     elif reply_to:
@@ -1620,7 +1627,7 @@ def respond(
     return {**turn, "turn": turn, "status": "started"}
 
 
-def chat_meta(provider="auto", *, cloud=None, decision=None):
+def chat_meta(provider="auto", *, cloud=None, decision=None, plugin_attention: bool = False):
     effective = _effective_auto_provider() if provider == "auto" else provider
     chosen, override = selection()
     override = override if chosen == effective else ""
@@ -1632,10 +1639,19 @@ def chat_meta(provider="auto", *, cloud=None, decision=None):
         model = resolved_model(effective, override, get_settings())
     if cloud is None:
         cloud = effective == "deepseek" and bool(config.DEEPSEEK_API_KEY)
-    return QueuedMeta(effective, model, cloud, decision)
+    return QueuedMeta(effective, model, cloud, decision, plugin_attention=plugin_attention)
 
 
 def recovered_chat_meta(db, mid):
+    msg = db.execute(
+        "SELECT content, system_record FROM messages WHERE id=?",
+        (mid,),
+    ).fetchone()
+    plugin_attention = bool(
+        msg
+        and msg["system_record"]
+        and attention.is_plugin_attention_text(msg["content"])
+    )
     source = db.execute(
         """SELECT id FROM messages
            WHERE CASE WHEN json_valid(decision)
@@ -1648,7 +1664,7 @@ def recovered_chat_meta(db, mid):
         turn = fetch_turn(db, source["id"])
         pending = {**turn["decision"], "status": "pending", "resolution": None}
         decision = turn, json.dumps(pending, ensure_ascii=False)
-    return chat_meta(decision=decision)
+    return chat_meta(decision=decision, plugin_attention=plugin_attention)
 
 
 def get_chat_scheduler(app):
@@ -1683,6 +1699,7 @@ def queued_chat_reply(turn, execution, inputs):
     meta = execution.meta
     turn["_execution"] = execution
     turn["_model"] = meta.model
+    turn["_plugin_attention"] = bool(meta.plugin_attention)
     turn["_batch_prompt"] = "\n\n".join(message.text for message in inputs if message.text)
     turn["_batch_request"] = "\n\n".join(message.content for message in inputs if message.content)
     images = [image for message in inputs for image in message.images]

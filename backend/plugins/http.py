@@ -41,6 +41,31 @@ _CREDENTIAL_TAIL = re.compile(
 )
 
 
+def _media_type(headers) -> str:
+    return headers.get("content-type", "").split(";", 1)[0].strip().lower()
+
+
+def _is_json_media(media: str) -> bool:
+    return media == "application/json" or media.endswith("+json")
+
+
+def _is_text_media(media: str) -> bool:
+    return (
+        not media
+        or media.startswith("text/")
+        or _is_json_media(media)
+        or media
+        in {
+            "application/javascript",
+            "application/xml",
+            "application/xhtml+xml",
+            "application/x-www-form-urlencoded",
+            "image/svg+xml",
+        }
+        or media.endswith("+xml")
+    )
+
+
 async def _chunks(iterator, secrets):
     decoder = codecs.getincrementaldecoder("utf8")("replace")
     tail = ""
@@ -74,8 +99,14 @@ class ManagedStream(StreamingResponse):
         self.package = package
         self.instance = instance
         self.service = service
+        self.text_stream = _is_text_media(_media_type(response.headers))
+        body_iterator = (
+            _chunks(response.body_iterator, tuple(package.secrets.values()))
+            if self.text_stream
+            else response.body_iterator
+        )
         super().__init__(
-            _chunks(response.body_iterator, tuple(package.secrets.values())),
+            body_iterator,
             status_code=response.status_code,
             background=response.background,
         )
@@ -99,15 +130,21 @@ class ManagedStream(StreamingResponse):
         async def pump():
             try:
                 async for chunk in self.body_iterator:
+                    body = (
+                        chunk.encode(self.charset)
+                        if isinstance(chunk, str)
+                        else bytes(chunk)
+                    )
                     await send(
                         {
                             "type": "http.response.body",
-                            "body": chunk.encode(self.charset),
+                            "body": body,
                             "more_body": True,
                         }
                     )
             finally:
-                await self.body_iterator.aclose()
+                if close := getattr(self.body_iterator, "aclose", None):
+                    await close()
 
         task = asyncio.create_task(pump())
         self.package.active_streams.add(task)
@@ -156,11 +193,20 @@ async def invoke(service, package, request, subpath):
     if isinstance(response, StreamingResponse):
         return ManagedStream(service, package, instance, response)
     if response.body:
-        if response.headers.get("content-type", "").split(";")[0].endswith("json"):
-            response.body = JSONResponse(sanitize(json.loads(response.body))).body
-        else:
+        media = _media_type(response.headers)
+        if _is_json_media(media):
+            try:
+                parsed = json.loads(response.body)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                response.body = sanitize(
+                    response.body.decode("utf-8", errors="replace")
+                ).encode("utf-8")
+            else:
+                response.body = JSONResponse(sanitize(parsed)).body
+            response.headers["content-length"] = str(len(response.body))
+        elif _is_text_media(media):
             response.body = sanitize(
-                response.body.decode("utf8", errors="replace")
-            ).encode()
-        response.headers["content-length"] = str(len(response.body))
+                response.body.decode("utf-8", errors="replace")
+            ).encode("utf-8")
+            response.headers["content-length"] = str(len(response.body))
     return response

@@ -104,9 +104,9 @@ AGY_BIN = _detect_binary("AGY_BIN", ("~/.local/bin/agy", "agy"))
 CODEX_BIN = _detect_binary(
     "CODEX_BIN",
     (
-        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
         "~/.local/bin/codex",
         "codex",
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
     ),
 )
 CLAUDE_BIN = _detect_binary("CLAUDE_BIN", ("~/.local/bin/claude", "claude"))
@@ -219,6 +219,24 @@ def validate_codex_provider(raw: object) -> dict | None:
         ):
             return None
         path = Path(catalog).expanduser()
+        if ".." in path.parts:
+            return None
+        if path.is_absolute():
+            if path.is_symlink():
+                return None
+            resolved_catalog = path
+        else:
+            root_real = ROOT.resolve()
+            cursor = ROOT
+            if cursor.is_symlink():
+                return None
+            for part in path.parts:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    return None
+            resolved_catalog = ROOT / path
+            if not resolved_catalog.resolve(strict=False).is_relative_to(root_real):
+                return None
     except (ValueError, RuntimeError, OSError):
         return None
     # Only public, fixed surface metadata may appear on a CLI command line.
@@ -231,7 +249,7 @@ def validate_codex_provider(raw: object) -> dict | None:
     return dict(
         name=name,
         base_url=url.rstrip("/"),
-        model_catalog_json=str(ROOT / path),
+        model_catalog_json=str(resolved_catalog),
         http_headers=headers,
     )
 
@@ -255,7 +273,11 @@ def runtime_codex_provider() -> dict | None:
                 return None
             raw = json.load(stream)
             # Registrations left by a crashed plugin host must not outlive it.
-            if isinstance(raw, dict) and raw.get("host_pid", os.getpid()) != os.getpid():
+            if (
+                not isinstance(raw, dict)
+                or type(raw.get("host_pid")) is not int
+                or raw["host_pid"] != os.getpid()
+            ):
                 return None
             return validate_codex_provider(raw)
     except (OSError, ValueError, RecursionError):
