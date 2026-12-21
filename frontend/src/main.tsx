@@ -4043,6 +4043,10 @@ function App() {
                 }}
               >
                 {(space, clearSpace) => {
+                  function locateDreamEvidence(id: number) {
+                    dismissDialog(drawer.current);
+                    go("主会话", id);
+                  }
                   const spaceTodos = todos.filter((item) => {
                     const slug = item.space_slug || item.domain;
                     return !space || !slug || slug === space;
@@ -4051,7 +4055,8 @@ function App() {
                     {!!cards.length && (
                       <div ref={briefingDetails} tabIndex={-1}>
                         <BriefingDetails cards={cards} resolveProposal={resolveProposal}
-                          resolving={resolvingProposal} visit={visit} onNotify={(message) => setToast({ message })} />
+                          resolving={resolvingProposal} visit={visit} locate={locateDreamEvidence}
+                          onNotify={(message) => setToast({ message })} />
                       </div>
                     )}
                     <div className={"dream" + (isDreaming ? " is-dreaming" : "")}>
@@ -4143,7 +4148,7 @@ function App() {
                         setDreamDetailsOpen(false);
                         setDest({ tab: "记忆", dreamDay });
                       }}
-                      locate={(id) => { dismissDialog(drawer.current); go("主会话", id); }}
+                      locate={locateDreamEvidence}
                       enter={(space) => { dismissDialog(drawer.current); go(space); }}
                       toggle={(id, done) => mutate("tasks/" + id, { done })}
                       todoStates={new Map(todos.map((item) => [item.id, item.status === "done"]))}

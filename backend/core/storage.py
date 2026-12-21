@@ -770,6 +770,9 @@ def init():
         db.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_topic ON messages(topic_id,id)"
         )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at)"
+        )
         if "highlights_json" not in {
             r["name"] for r in db.execute("PRAGMA table_info(dream_briefings)")
         }:

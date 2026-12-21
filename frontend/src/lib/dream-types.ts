@@ -31,8 +31,15 @@ export type DreamTopicItem = DreamTopicLink & {
   open_todo_count: number; last_activity_at?: string;
 };
 export type DreamInsightItem = { text: string; message_id: number; space_slug?: string };
+export type SkillProposalPreview = {
+  schema_version?: number; slug?: string; title?: string; trigger?: string; executor?: string;
+  when_not_to_use?: string; goal?: string; steps?: string[]; pitfalls?: string[];
+  evidence_ids?: number[]; evidence_summary?: string;
+  evidence_sources?: { id: number; day: string; topic_id: number | null }[];
+  incremental_value?: string; content_preview?: string;
+};
 export type DreamProposalItem = {
-  id: string; kind: string; text: string; space_slug?: string;
+  id: string; kind: string; text: string; space_slug?: string; skill?: SkillProposalPreview;
   status: "pending" | "accepted" | "rejected" | "review" | "unavailable";
 };
 export type ProposalResolution = { id: string; action: "accept" | "dismiss" | "ignore" };

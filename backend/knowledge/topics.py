@@ -87,6 +87,8 @@ def private_turn(row):
     """Keep private profile operations out of background model inputs."""
     try:
         calls = json.loads(row["tool_calls"] or "[]")
+        if not isinstance(calls, list):
+            return True
         return any(
             c["name"] == "update_profile"
             or (
@@ -95,7 +97,7 @@ def private_turn(row):
             )
             for c in calls
         )
-    except (KeyError, ValueError, TypeError, AttributeError):
+    except (KeyError, ValueError, TypeError, AttributeError, RecursionError):
         return True
 
 

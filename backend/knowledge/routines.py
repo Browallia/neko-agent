@@ -185,7 +185,7 @@ def digest(db, now):
     return (
         "\n".join(lines)
         + "\n\n## 今日简报\n"
-        + "\n".join("- " + c["text"] for c in dreaming.cards(db, now.date()))
+        + "\n".join("- " + c["text"] for c in dreaming.cards(db, now.date(), now=now))
     )
 
 
@@ -220,11 +220,15 @@ def _dream(now, at, manual):
             now.date().isoformat() if manual else dreaming.briefing_day_for(now, at, db)
         )
     dreaming.discover_spaces(briefing_day, now=now)
-    conflicts, conflict_data, skills = dreaming.discover_skills(briefing_day) or (
-        "",
-        [],
-        [],
-    )
+    conflicts, conflict_data, skills = "", [], []
+    try:
+        conflicts, conflict_data = dreaming.review_shared_memory()
+    except Exception:
+        logger.exception("Dreaming 共享记忆审阅跳过")
+    try:
+        _, _, skills = dreaming.discover_skills(briefing_day, now=now) or ("", [], [])
+    except Exception:
+        logger.exception("Dreaming Skill 发现跳过")
     verified = dreaming.verify_lint()
     try:
         with database() as db:

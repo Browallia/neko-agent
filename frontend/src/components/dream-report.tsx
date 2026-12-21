@@ -1,8 +1,11 @@
 import { ArrowUpRight, ChevronDown, Download, MoonStar } from "lucide-react";
 import { dreamDetailsAvailable, dreamMetrics, filterDreamReport, shortDay, spaceTone, type DreamEntry, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
 import { Markdown } from "./markdown";
+import { SkillProposalCard } from "./skill-proposal-card";
 import { TopicTodoRow } from "./space-topics";
 import "../styles/dream-report.css";
+
+const proposalLabels: Record<string, string> = { space: "空间建议", memory: "记忆合并", route: "归类规则" };
 
 export function DreamReportView({
   entries, day, select, space, spaceName, clearSpace, expanded, toggleExpanded, locate, enter, toggle, todoStates,
@@ -91,7 +94,10 @@ export function DreamReportView({
           {pending.length > 0 && <section className="dream-section">
             <h3>待确认提案</h3>
             <ul className="dream-proposals">{pending.map((item) => <li key={item.id}>
-              {item.text}
+              {item.kind === "skill" ? <SkillProposalCard skill={item.skill} text={item.text}
+                id={item.id} resolving={resolving} locate={locate}
+                onResolve={(action) => void resolveProposal(item.id, action)} /> : <>
+              {proposalLabels[item.kind] && <small className="topic-status">{proposalLabels[item.kind]}</small>} {item.text}
               <div className="row">
                 <button type="button" className="pill" disabled={Boolean(resolving)}
                   onClick={() => void resolveProposal(item.id, "accept")}>
@@ -102,12 +108,13 @@ export function DreamReportView({
                   {resolving?.id === item.id && resolving.action === "ignore" ? "处理中…" : "先不用"}
                 </button>
               </div>
+              </>}
             </li>)}</ul>
           </section>}
           {history.length > 0 && <section className="dream-section">
             <h3>提案记录</h3>
             <ul className="dream-proposals">{history.map((item) => <li key={item.id}>
-              {item.text}{" "}
+              {item.kind === "skill" ? <SkillProposalCard skill={item.skill} text={item.text} locate={locate} /> : item.text}{" "}
               <small className={item.status === "accepted" ? "topic-status done" : "topic-status"}>
                 {item.status === "accepted" ? "已接受" : item.status === "rejected" ? "已忽略" : "状态未知"}
               </small>
