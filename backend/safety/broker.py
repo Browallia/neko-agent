@@ -113,6 +113,10 @@ class ApprovalBroker:
         self._on_subtask_exit_wait: Callable[[int, int, str, str, str], None] | None = None
         self._on_subtask_keepalive: Callable[[int, int], None] | None = None
 
+    def has_waiters(self):
+        with self._lock:
+            return bool(self._waiters)
+
     @property
     def hook_secret(self) -> str:
         return self._hook_secret

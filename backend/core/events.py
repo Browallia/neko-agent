@@ -1,6 +1,7 @@
 """Application event fanout. Durable subtask cursors live in SQLite."""
 
 import asyncio
+from contextlib import contextmanager
 from fnmatch import fnmatchcase
 from threading import Event, Lock
 from typing import Any
@@ -31,6 +32,7 @@ def is_shutting_down():
 def reset_shutdown():
     with _lock:
         shutdown_event.clear()
+    set_quiesced(False)
 
 
 def subscribe():
@@ -112,3 +114,41 @@ def emit_domain_event(event_type: str, data: dict[str, Any]) -> bool:
                 continue
             scheduled = True
     return scheduled
+
+
+# The local restart controller briefly closes admission while taking the upgrade snapshot.
+_admission_lock = Lock()
+_quiesced = False
+_activity: dict[str, int] = {}
+
+
+def set_quiesced(value):
+    global _quiesced
+    with _admission_lock:
+        _quiesced = value
+
+
+def activity_reasons():
+    with _admission_lock:
+        return tuple(_activity)
+
+
+@contextmanager
+def activity(reason):
+    with _admission_lock:
+        admitted = not _quiesced
+        if admitted:
+            _activity[reason] = _activity.get(reason, 0) + 1
+    try:
+        yield admitted
+    finally:
+        if admitted:
+            with _admission_lock:
+                _activity[reason] -= 1
+                if not _activity[reason]:
+                    del _activity[reason]
+
+
+def is_quiesced():
+    with _admission_lock:
+        return _quiesced

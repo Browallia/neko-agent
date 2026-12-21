@@ -1,0 +1,485 @@
+import gzip
+import hashlib
+import io
+import json
+import os
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import sysconfig
+import tarfile
+import time
+from contextlib import closing, suppress
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import app as web
+from backend.core import events, storage
+from backend.ops import release, server_ctl, update_deploy, update_gate, updater
+from backend.ops import server_runtime as runtime
+from backend.version import DB_SCHEMA_VERSION, PROJECT_ROOT, VERSION
+
+TARGET = "0.10.0"
+SHA = "f" * 40
+
+
+def archive_bytes(files):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz") as archive:
+        for name, value in files.items():
+            member = tarfile.TarInfo(name)
+            if value is None:
+                member.type = tarfile.SYMTYPE
+                member.linkname = "../escape"
+                archive.addfile(member)
+            else:
+                member.size = len(value)
+                member.mode = 0o755 if name == "start.sh" else 0o644
+                archive.addfile(member, io.BytesIO(value))
+    return data.getvalue()
+
+
+def manifest_for(data=b"archive", *, deps=b"requirements", commit=SHA, schema=2):
+    url = f"{release.RELEASES}/download/v{TARGET}/neko-agent-v{TARGET}.tar.gz"
+    digest = hashlib.sha256(data).hexdigest()
+    return {
+        "schema_version": 1, "version": TARGET, "tag": f"v{TARGET}", "channel": "stable",
+        "artifact": {"sha256": digest, "url": url, "size": len(data)},
+        "tarball_url": url, "sha256": digest, "min_python": "3.11",
+        "db_schema_version": schema, "deps_sha256": hashlib.sha256(deps).hexdigest(),
+    }, {
+        "version": TARGET, "git_sha": commit, "build_id": f"{TARGET}+{commit[:12]}",
+        "db_schema_version": schema, "deps_sha256": hashlib.sha256(deps).hexdigest(),
+    }
+
+
+@pytest.mark.parametrize("bad_file", ["../escape", "/outside", "a/../../outside", "foo\\evil", ".venv/bin/x", "backend/link"])
+def test_unpack_rejects_unsafe_files(tmp_path, bad_file):
+    with pytest.raises(updater.UpdateError, match="unsafe"):
+        release.unpack(archive_bytes({bad_file: None if bad_file.endswith("link") else b"x"}), tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_unpack_caps_entire_gzip_stream(tmp_path, monkeypatch):
+    monkeypatch.setattr(release, "MAX_EXPANDED", 1024)
+    with pytest.raises(updater.UpdateError, match="size limit"):
+        release.unpack(gzip.compress(b"x" * 2048), tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_validates_official_origin_and_both_checksums(monkeypatch):
+    manifest, _ = manifest_for()
+    assert release.validate_manifest(manifest, release.DEFAULT_MANIFEST) == manifest
+    url = "https://mirror.example" + manifest["artifact"]["url"].split("github.com")[1]
+    mirror = {**manifest, "tarball_url": url, "artifact": {**manifest["artifact"], "url": url}}
+    with pytest.raises(updater.UpdateError, match="URL"):
+        release.validate_manifest(mirror, release.DEFAULT_MANIFEST)
+    assert release.validate_manifest(mirror, "https://mirror.example/manifest.json") == mirror
+
+    name = f"neko-agent-v{TARGET}.tar.gz"
+    monkeypatch.setattr(release, "fetch", lambda *_: f"{'0' * 64}  {name}\n".encode())
+    with pytest.raises(updater.UpdateError, match="SHA256SUMS"):
+        release.artifact_bytes(manifest)
+    monkeypatch.setattr(release, "fetch", lambda url, _: (
+        f"{manifest['sha256']}  {name}\n".encode() if url.endswith("SHA256SUMS.txt") else b"damaged"
+    ))
+    with pytest.raises(updater.UpdateError, match="SHA-256"):
+        release.artifact_bytes(manifest)
+
+
+def test_discovery_rejects_nonpublic_url_before_connect(monkeypatch):
+    monkeypatch.setenv("NEKO_UPDATE_MANIFEST_URL", "https://127.0.0.1/manifest.json")
+    with pytest.raises(release.public_network.PublicNetworkError, match="非公开"):
+        release.discover()
+    monkeypatch.setenv("NEKO_UPDATE_MANIFEST_URL", "http://example.org/manifest.json")
+    with pytest.raises(release.public_network.PublicNetworkError, match="HTTPS"):
+        release.discover()
+
+
+def test_wal_snapshot_and_offline_restore(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    storage.init()
+    db = tmp_path / "agent.sqlite3"
+    snapshot = tmp_path / "backup.sqlite3"
+    assert storage.schema_version() == DB_SCHEMA_VERSION
+    with closing(sqlite3.connect(db)) as writer:
+        writer.execute("CREATE TABLE test_backup (value TEXT)")
+        writer.execute("INSERT INTO test_backup VALUES ('committed in WAL')")
+        writer.commit()
+        writer.execute("INSERT INTO test_backup VALUES ('uncommitted')")
+        assert db.with_name("agent.sqlite3-wal").stat().st_size
+        storage.backup_database(snapshot)
+        with closing(sqlite3.connect(snapshot)) as backup:
+            assert backup.execute("SELECT value FROM test_backup").fetchall() == [("committed in WAL",)]
+            assert backup.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        writer.rollback()
+        writer.execute(f"PRAGMA user_version={DB_SCHEMA_VERSION + 1}")
+        writer.execute("DELETE FROM test_backup")
+        writer.commit()
+
+    with pytest.raises(RuntimeError, match="newer"):
+        storage.init()
+    storage.restore_database(snapshot, db)
+    assert storage.schema_version() == DB_SCHEMA_VERSION
+    with closing(sqlite3.connect(db)) as restored:
+        assert restored.execute("SELECT value FROM test_backup").fetchone() == ("committed in WAL",)
+    assert snapshot.stat().st_mode & 0o777 == 0o600
+
+
+def sealed_cache(venvs, deps):
+    cache = venvs / hashlib.sha256(deps).hexdigest()
+    (cache / "bin").mkdir(parents=True)
+    (cache / "pyvenv.cfg").write_text(
+        f"home = {Path(sys._base_executable).parent}\ninclude-system-site-packages = false\n",
+    )
+    packages = cache / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    packages.parent.mkdir(parents=True)
+    packages.symlink_to(sysconfig.get_paths()["purelib"], target_is_directory=True)
+    (cache / "bin/python").symlink_to(sys.executable)
+    (cache / "bin/python3").symlink_to("python")
+    (cache / ".neko-ready").touch()
+    return cache
+
+
+def test_stage_publish_switch_and_reuse_dependencies(tmp_path, monkeypatch):
+    root = tmp_path / "releases" / f"v{VERSION}"
+    root.mkdir(parents=True)
+    (root / "RELEASE_META.json").write_text("{}")
+    current = tmp_path / "current"
+    current.symlink_to(root)
+    deps = b"test dependencies"
+    cache = sealed_cache(tmp_path / "venvs", deps)
+    manifest, metadata = manifest_for(deps=deps)
+    package = archive_bytes({
+        "start.sh": b"#!/bin/sh", "frontend/dist/index.html": b"<html>test</html>",
+        "RELEASE_META.json": json.dumps(metadata).encode(), "requirements.txt": deps,
+    })
+    monkeypatch.setattr(release, "artifact_bytes", lambda _: package)
+    monkeypatch.setattr(release, "run", lambda *_, **__: pytest.fail("installed dependencies again"))
+    monkeypatch.setattr(update_deploy, "preflight", lambda *_: None)
+    tx, build = update_deploy.stage(root, tmp_path, manifest, "test")
+    assert build == metadata["build_id"]
+    assert (Path(tx["new"]) / ".venv").resolve() == cache
+    assert current.resolve() == root
+    update_deploy.switch(tx, forward=True)
+    assert current.resolve() == Path(tx["new"])
+    update_deploy.switch(tx, forward=False)
+    assert current.resolve() == root
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+
+def test_git_fast_forward_and_dirty_checkout_preservation(tmp_path):
+    remote = tmp_path / "upstream"
+    remote.mkdir()
+    git(remote, "init", "-b", "main")
+    git(remote, "config", "user.email", "dev@example.test")
+    git(remote, "config", "user.name", "Test")
+    (remote / "tracked").write_text("old")
+    (remote / ".gitignore").write_text("*.tmp\nfrontend/dist/\n")
+    git(remote, "add", ".")
+    git(remote, "commit", "-m", "old")
+    checkout = tmp_path / "checkout"
+    git(tmp_path, "clone", str(remote), str(checkout))
+    old = git(checkout, "rev-parse", "HEAD")
+    (remote / "tracked").write_text("new")
+    git(remote, "commit", "-am", "new")
+    git(remote, "tag", f"v{TARGET}")
+    new = git(remote, "rev-parse", "HEAD")
+    manifest, metadata = manifest_for(commit=new)
+
+    (checkout / "tracked").write_text("local edit")
+    with pytest.raises(updater.UpdateError, match="local changes"):
+        update_deploy.git_head(checkout)
+    assert (checkout / "tracked").read_text() == "local edit"
+    git(checkout, "restore", "tracked")
+    assert update_deploy.git_target(checkout, old, manifest, metadata) == new
+    staging = checkout / "frontend/update.tmp"
+    candidate = staging / "release/frontend/dist"
+    candidate.mkdir(parents=True)
+    (candidate / "index.html").write_text("new frontend")
+    dist = checkout / "frontend/dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("old frontend")
+    tx = {
+        "root": str(checkout), "deploy_mode": "git", "old": old, "new": new,
+        "staging": str(staging), "had_dist": True, "python": sys.executable,
+    }
+    update_deploy.switch(tx, forward=True)
+    assert git(checkout, "rev-parse", "HEAD") == new
+    assert (dist / "index.html").read_text() == "new frontend"
+    update_deploy.switch(tx, forward=False)
+    assert git(checkout, "rev-parse", "HEAD") == old
+    assert (dist / "index.html").read_text() == "old frontend"
+
+
+@pytest.mark.parametrize("reason", ["briefing", "dreaming", "waiting_approval"])
+def test_update_waits_for_busy_reasons(monkeypatch, reason):
+    server = {"pid": 10, "started_at": "a", "active_chat": False, "active_subtasks": 0}
+    monkeypatch.setattr(server_ctl, "probe", lambda *_: {**server, "busy_reasons": [reason]})
+    assert not server_ctl.wait_idle(None, server, 0)
+    monkeypatch.setattr(server_ctl, "probe", lambda *_: {**server, "busy_reasons": []})
+    assert server_ctl.wait_idle(None, server, 0)
+
+
+def test_version_api_requires_explicit_update_authority(monkeypatch, tmp_path):
+    monkeypatch.setattr(web.config, "ROOT", tmp_path)
+    monkeypatch.setattr(web, "TOKEN", "")
+    monkeypatch.setattr(web, "LAN", web.trusted_lan("192.168.1.1/24"))
+    remote = TestClient(web.app, base_url="http://192.168.1.1", client=("192.168.1.2", 1234))
+    assert remote.get("/api/version").status_code == 200
+    for action in ("check", "apply", "cancel"):
+        assert remote.post(f"/api/system/update/{action}").status_code == 403
+    local = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 1234))
+    with events.activity("briefing"):
+        health = local.get("/api/health")
+    assert health.headers["X-Neko-Build"] == web.app.state.build_id
+    assert "briefing" in health.json()["busy_reasons"]
+    monkeypatch.setenv("NEKO_UPDATE_READONLY", "1")
+    assert local.post("/api/system/update/cancel").status_code == 403
+    assert not (tmp_path / "runtime").exists()
+
+
+def test_static_cache_and_build_headers(tmp_path):
+    from fastapi import FastAPI
+
+    from backend.api.versioned_static import VersionedStaticFiles
+
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "assets/main-Abc123_-.js").write_text("asset")
+    (tmp_path / "index.html").write_text("index")
+    (tmp_path / "sw.js").write_text("worker")
+    (tmp_path / ".neko-release-meta.json").write_text("{}")
+    app = FastAPI()
+    app.mount("/", VersionedStaticFiles(directory=tmp_path, html=True))
+    client = TestClient(app)
+    for path in ("/", "/index.html", "/sw.js"):
+        response = client.get(path)
+        assert response.headers["Cache-Control"] == "no-cache, must-revalidate"
+        assert client.get(path, headers={"If-None-Match": response.headers["etag"]}).status_code == 304
+    assert "immutable" in client.get("/assets/main-Abc123_-.js").headers["Cache-Control"]
+    assert client.get("/.neko-release-meta.json").status_code == 404
+
+
+def wait_for(predicate, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if result := predicate():
+            return result
+        time.sleep(0.05)
+    pytest.fail("isolated process did not reach expected state")
+
+
+@pytest.mark.parametrize(("mode", "fail"), [
+    ("standalone", False), ("standalone", True), ("supervised", True), ("hook", True),
+])
+def test_real_slot_update_and_rollback(tmp_path, monkeypatch, mode, fail):
+    monkeypatch.setattr(updater, "TIMEOUT", 4)
+    monkeypatch.setattr(server_ctl, "IDLE_SETTLE", 0.1)
+    home = tmp_path / "data"
+    path = runtime.runtime_dir(home)
+    monkeypatch.setattr(storage, "ROOT", home)
+    root = tmp_path / "releases" / f"v{VERSION}"
+    root.mkdir(parents=True)
+    # Separate real server processes with different package versions.
+    shutil.copytree(PROJECT_ROOT / "backend", root / "backend", ignore=shutil.ignore_patterns("__pycache__"))
+    db = home / "agent.sqlite3"
+    with closing(sqlite3.connect(db)) as connection:
+        connection.execute("CREATE TABLE documents (text TEXT)")
+        connection.execute("INSERT INTO documents VALUES ('before update')")
+        connection.commit()
+    deps = b"dependencies used by this test"
+    manifest, target_meta = manifest_for(deps=deps)
+    old_build = f"{VERSION}+{'1' * 12}"
+    (root / "RELEASE_META.json").write_text(json.dumps({"version": VERSION, "build_id": old_build}))
+    current = tmp_path / "current"
+    current.symlink_to(root)
+    cache = sealed_cache(tmp_path / "venvs", deps)
+    (root / ".venv").symlink_to(cache)
+    with socket.socket() as available:
+        available.bind(("127.0.0.1", 0))
+        port = available.getsockname()[1]
+
+    # Use the real controller and boot gate around a small app with a controllable
+    # migration failure. Production storage/ASGI behavior is tested separately.
+    fixture_app = """
+import os
+import sqlite3
+from contextlib import asynccontextmanager, closing
+from pathlib import Path
+from fastapi import FastAPI
+from backend.ops import server_runtime as runtime
+from backend.version import VERSION, DB_SCHEMA_VERSION, build_id
+
+@asynccontextmanager
+async def lifespan(app):
+    home = runtime.agent_home()
+    with closing(sqlite3.connect(home / 'agent.sqlite3')) as db, db:
+        db.execute(f'PRAGMA user_version={{DB_SCHEMA_VERSION}}')
+        if DB_SCHEMA_VERSION == 2:
+            db.execute("UPDATE documents SET text='migrated'")
+    app.state.started = runtime.timestamp()
+    with runtime.registration(home, app.state.server_launch, app.state.started):
+        yield
+
+app = FastAPI(lifespan=lifespan, version=VERSION)
+
+@app.get('/api/health')
+def health():
+    if {fail!r} and DB_SCHEMA_VERSION == 2:
+        return {{'status': 'migration failed'}}
+    return {{'status': 'ok', 'pid': os.getpid(), 'started_at': app.state.started,
+            'version': VERSION, 'build_id': build_id(), 'active_chat': False, 'active_subtasks': 0}}
+"""
+    (root / "backend/app.py").write_text(fixture_app.format(fail=False))
+    version_source = (root / "backend/version.py").read_text()
+    package = {
+        str(file.relative_to(root)): file.read_bytes()
+        for file in (root / "backend").rglob("*.py")
+    }
+    package.update({
+        "start.sh": b"#!/bin/sh",
+        "frontend/dist/index.html": b"<html>candidate</html>",
+        "RELEASE_META.json": json.dumps(target_meta).encode(),
+        "requirements.txt": deps,
+        "backend/app.py": fixture_app.format(fail=fail).encode(),
+        "backend/version.py": version_source.replace(
+            f'VERSION = "{VERSION}"', f'VERSION = "{TARGET}"',
+        ).replace("DB_SCHEMA_VERSION = 1", "DB_SCHEMA_VERSION = 2").encode(),
+    })
+    monkeypatch.setattr(release, "discover", lambda: (manifest, ""))
+    monkeypatch.setattr(release, "artifact_bytes", lambda _: archive_bytes(package))
+    monkeypatch.setenv("PERSONAL_AGENT_HOME", str(home))
+    monkeypatch.setenv("NEKO_RESTART_MODE", mode if mode != "hook" else "auto")
+    monkeypatch.delenv("NEKO_RESTART_CMD", raising=False)
+
+    if mode == "hook":
+        hook = tmp_path / "hook.py"
+        hook.write_text(f"""
+import json, os, signal, subprocess, time
+from pathlib import Path
+record = Path({str(path / 'server.json')!r})
+if record.exists():
+    os.kill(json.loads(record.read_text())['pid'], signal.SIGTERM)
+    while record.exists(): time.sleep(.02)
+slot = Path({str(current)!r})
+subprocess.Popen([str(slot / '.venv/bin/python'), '-m', 'backend.ops.server_runner', '--port', {str(port)!r}],
+                 cwd=slot, start_new_session=True)
+""")
+        monkeypatch.setenv("NEKO_RESTART_CMD", f"{sys.executable} {hook}")
+
+    command = [str(current / ".venv/bin/python"), "-m", "backend.ops.server_runner", "--port", str(port)]
+    if mode == "supervised":
+        command = ["sh", "-c", 'while :; do (cd "$1" && shift && "$@"); sleep .15; done',
+                   "supervisor", str(current), *command]
+    initial = subprocess.Popen(command, cwd=current, start_new_session=True)
+    try:
+        with httpx.Client(timeout=0.5, trust_env=False) as client:
+            def running():
+                server = updater.active_server(path)
+                return server_ctl.probe(client, server) if server else None
+
+            old = wait_for(running)
+            tx = {"id": "test-update"}
+            updater.perform(path, root, tx, "apply", TARGET)
+            result = update_gate.transaction(path)
+            assert result["status"] == ("rolled_back" if fail else "verified"), result
+            live = wait_for(running)
+            assert live["pid"] != old["pid"]
+            assert current.resolve().name == f"v{VERSION if fail else TARGET}"
+            assert live["version"] == (VERSION if fail else TARGET)
+            with closing(sqlite3.connect(db)) as connection:
+                assert connection.execute("SELECT text FROM documents").fetchone() == (
+                    "before update" if fail else "migrated",
+                )
+            if not fail:
+                updater.perform(path, root, result, "rollback", None)
+                assert update_gate.transaction(path)["status"] == "rolled_back"
+                assert wait_for(running)["version"] == VERSION
+                assert Path(update_gate.transaction(path)["displaced_backup"]).exists()
+    finally:
+        server = updater.active_server(path)
+        if server:
+            with suppress(ProcessLookupError):
+                os.kill(server["pid"], signal.SIGTERM)
+        with suppress(ProcessLookupError):
+            os.killpg(initial.pid, signal.SIGTERM)
+        initial.wait(timeout=5)
+
+
+def test_cancel_is_bound_to_transaction_and_stage(tmp_path):
+    path = runtime.runtime_dir(tmp_path)
+    tx = {"id": "one"}
+    updater.save(path, tx, "draining")
+    assert updater.cancel(path) == {"status": "cancelling"}
+    assert updater.cancelled(path, tx)
+    updater.save(path, tx, "cutover")
+    with pytest.raises(updater.UpdateError, match="no cancellable"):
+        updater.cancel(path)
+    updater.save(path, {"id": "two"}, "staged")
+    assert not updater.cancelled(path, {"id": "two"})
+
+
+def test_readonly_discovery_etag_and_cooldown(monkeypatch):
+    import asyncio
+
+    from backend.api.updates import Discovery
+
+    monkeypatch.setenv("NEKO_UPDATE_ENABLED", "1")
+    manifest, _ = manifest_for()
+    calls = []
+
+    def discover(etag):
+        calls.append(etag)
+        return (None, etag) if etag else (manifest, '"version-etag"')
+
+    monkeypatch.setattr(release, "discover", discover)
+
+    async def check():
+        state = Discovery()
+        await state.check()
+        await state.check()
+        assert state.latest is manifest
+        assert calls == [""]
+        state.checked_at = float("-inf")
+        await state.check()
+        assert calls == ["", '"version-etag"']
+        assert state.latest is manifest
+
+    asyncio.run(check())
+
+
+def test_replacement_rejects_wrong_version_and_build(tmp_path, monkeypatch):
+    path = runtime.runtime_dir(tmp_path)
+    previous = {"pid": 11, "started_at": "before"}
+    candidate = {"pid": 22, "started_at": "after"}
+    runtime.write_json(path / "server.json", candidate)
+    health = {**candidate, "version": VERSION, "build_id": "old"}
+    monkeypatch.setattr(server_ctl, "probe", lambda *_: health)
+    monkeypatch.setattr(server_ctl, "POLL", 0.001)
+    with pytest.raises(server_ctl.RestartError, match="did not pass"):
+        server_ctl.replacement(None, path, previous, 0.03, expected_version=TARGET)
+    health["version"] = TARGET
+    with pytest.raises(server_ctl.RestartError, match="did not pass"):
+        server_ctl.replacement(None, path, previous, 0.03, expected_version=TARGET, expected_build="new")
+    health["build_id"] = "new"
+    assert server_ctl.replacement(None, path, previous, 0.03, expected_version=TARGET, expected_build="new") == 22
+
+
+def test_cli_status_missing_runtime_is_read_only(tmp_path):
+    env = {**os.environ, "PERSONAL_AGENT_HOME": str(tmp_path), "NEKO_UPDATE_ENABLED": "0"}
+    output = subprocess.check_output(
+        [sys.executable, "-m", "backend.ops.updater", "status"],
+        cwd=PROJECT_ROOT, env=env, text=True,
+    )
+    assert json.loads(output) == {"status": "idle"}
+    assert not (tmp_path / "runtime").exists()

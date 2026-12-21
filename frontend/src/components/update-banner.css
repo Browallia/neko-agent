@@ -1,0 +1,18 @@
+.update-banner {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 0.5rem 0.75rem;
+  padding: 0.4rem 0.7rem;
+  border: 1px solid currentColor;
+  border-radius: 0.75rem;
+  background: Canvas;
+  color: CanvasText;
+  box-shadow: 0 2px 8px #0002;
+}
+
+.app-drawer-body > .update-banner {
+  margin: 0 0 0.75rem;
+}

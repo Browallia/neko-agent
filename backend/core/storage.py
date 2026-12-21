@@ -13,6 +13,7 @@ from backend.core.config import ROOT
 from backend.knowledge import topics
 from backend.knowledge.router import LABELS
 from backend.safety.secret_detector import redact_secrets
+from backend.version import DB_SCHEMA_VERSION
 
 MEM = ROOT / "memory"
 logger = logging.getLogger(__name__)
@@ -333,6 +334,60 @@ def _migrate_messages_nullable_domain(db):
     db.execute("BEGIN IMMEDIATE")
 
 
+def schema_version(path=None):
+    path = path if path is not None else ROOT / "agent.sqlite3"
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+        return db.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _copy_database(src, dst, *, offline=False):
+    """Publish a self-contained SQLite image in the destination directory."""
+    src, dst = Path(src), Path(dst)
+    if src.resolve() == dst.resolve():
+        raise ValueError("SQLite backup source and destination must differ")
+    fd, name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=dst.parent)
+    os.close(fd)
+    staged = Path(name)
+    try:
+        with (
+            closing(sqlite3.connect(src.absolute().as_uri() + "?mode=ro", uri=True)) as source,
+            closing(sqlite3.connect(staged)) as target,
+        ):
+            source.backup(target)
+            target.execute("PRAGMA journal_mode=DELETE")
+        with staged.open("rb") as file:
+            os.fsync(file.fileno())
+        if offline:
+            # The caller holds server.lock and has stopped all writers.
+            # Checkpoint existing data before discarding its sidecars.
+            with closing(sqlite3.connect(dst.absolute().as_uri() + "?mode=rw", uri=True)) as old:
+                busy, _, _ = old.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if busy:
+                    raise sqlite3.OperationalError("database is still in use")
+            for suffix in ("-wal", "-shm"):
+                dst.with_name(dst.name + suffix).unlink(missing_ok=True)
+        elif any(dst.with_name(dst.name + suffix).exists() for suffix in ("-wal", "-shm")):
+            raise ValueError("backup destination has active SQLite sidecars")
+        staged.replace(dst)
+        parent = os.open(dst.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def backup_database(dst):
+    """Hot-back up the application database, including committed WAL frames."""
+    _copy_database(ROOT / "agent.sqlite3", dst)
+
+
+def restore_database(src, dst):
+    """Restore a snapshot with the application and other database writers stopped."""
+    _copy_database(src, dst, offline=True)
+
+
 def init():
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     for folder in ("topics", "archive", "dreams", "raw", "wiki"):
@@ -342,6 +397,8 @@ def init():
     if not (MEM / "behavior.md").exists():
         (MEM / "behavior.md").write_text("# 交互行为规则\n", encoding="utf8")
     with database() as db:
+        if db.execute("PRAGMA user_version").fetchone()[0] > DB_SCHEMA_VERSION:
+            raise RuntimeError("database schema is newer than this Neko version")
         db.executescript("""
         PRAGMA journal_mode=WAL;
         BEGIN IMMEDIATE;
@@ -829,6 +886,7 @@ def init():
         telemetry.ensure_schema(db)
         memory_review.ensure_schema(db)
         wiki.export(db)
+        db.execute(f"PRAGMA user_version={DB_SCHEMA_VERSION}")
 
 
 def sync_message_fts(

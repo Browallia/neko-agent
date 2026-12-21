@@ -2117,6 +2117,13 @@ async def briefing_weekly(week: str | None = None):
 
 @api.post("/briefing/refresh")
 async def refresh_briefing(body: BriefingRefreshBody):
+    with events.activity("briefing") as admitted:
+        if not admitted:
+            raise HTTPException(503, "服务正在更新")
+        return await _refresh_briefing(body)
+
+
+async def _refresh_briefing(body):
     now = datetime.now().astimezone()
     tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
     now_iso = now.isoformat(timespec="seconds")

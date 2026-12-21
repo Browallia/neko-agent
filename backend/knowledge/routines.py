@@ -313,6 +313,15 @@ def run(sid, manual=False, now=None):
         is_dream = probe["kind"] == "dreaming"
         is_weekly = probe["kind"] == "weekly_briefing"
 
+    with events.activity("dreaming" if is_dream else "briefing") as admitted:
+        if not admitted:
+            if manual:
+                raise HTTPException(503, "服务正在更新")
+            return
+        return _run(sid, manual, now, probe, is_dream, is_weekly)
+
+
+def _run(sid, manual, now, probe, is_dream, is_weekly):
     if is_dream and not dreaming.begin_run(
         sid,
         trigger="manual" if manual else "scheduled",
@@ -535,14 +544,16 @@ async def todo_scheduler():
     last_cleanup = None
     while True:
         now = datetime.now()
-        try:
-            await asyncio.to_thread(todos.dispatch_due, now)
-        except Exception:
-            logger.exception("待办提醒检查失败")
-        if now.date() != last_cleanup:
-            try:
-                await asyncio.to_thread(clean_completed_todos, now.date())
-                last_cleanup = now.date()
-            except Exception:
-                logger.exception("已完成待办清理失败")
+        with events.activity("todo_scheduler") as admitted:
+            if admitted:
+                try:
+                    await asyncio.to_thread(todos.dispatch_due, now)
+                except Exception:
+                    logger.exception("待办提醒检查失败")
+                if now.date() != last_cleanup:
+                    try:
+                        await asyncio.to_thread(clean_completed_todos, now.date())
+                        last_cleanup = now.date()
+                    except Exception:
+                        logger.exception("已完成待办清理失败")
         await asyncio.sleep(todos.POLL_SECONDS)

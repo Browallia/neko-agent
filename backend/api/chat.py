@@ -220,6 +220,11 @@ class ChatScheduler:
         self.stopping = False
 
     def kick(self):
+        with events.activity("chat_admission") as admitted:
+            if admitted:
+                self._kick()
+
+    def _kick(self):
         execution = getattr(self.app.state, "chat_execution", None)
         if execution is not None:
             if execution.steer_hook is not None:

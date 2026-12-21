@@ -26,7 +26,6 @@ from fastapi import (
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.agent import (
@@ -47,6 +46,7 @@ from backend.api import skills as skills_api
 from backend.api import tasks as tasks_api
 from backend.api import telemetry as telemetry_api
 from backend.api import topics as topics_api
+from backend.api import updates as updates_api
 from backend.api.chat import (
     MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENTS,
@@ -65,6 +65,7 @@ from backend.api.settings import (
     selection,
     validate_rules,
 )
+from backend.api.versioned_static import VersionedStaticFiles
 from backend.core import config, embeddings, events, storage, telemetry
 from backend.core.storage import (
     MEM,
@@ -91,7 +92,7 @@ from backend.knowledge import (
 )
 from backend.knowledge.guardian import evaluate_guardian
 from backend.knowledge.router import SECRET, classify, keyword_match, record
-from backend.ops import server_runtime
+from backend.ops import server_runtime, update_gate
 from backend.plugins import manager as plugin_manager
 from backend.plugins.manifest import NAME, PLUGIN_ID
 from backend.runtime import (
@@ -104,6 +105,7 @@ from backend.runtime import (
     subtasks,
 )
 from backend.safety.broker import get_approval_broker
+from backend.version import DB_SCHEMA_VERSION, build_id
 
 logger = logging.getLogger(__name__)
 MODEL_ERRORS = (
@@ -165,14 +167,33 @@ async def lifespan(app):
     logging.getLogger("uvicorn.error").info(
         "Hub approved checks: %s", sorted(agent.checks.configured())
     )
-    workers = [
-        asyncio.create_task(routines.scheduler()),
-        asyncio.create_task(routines.todo_scheduler()),
-        asyncio.create_task(subtasks.worker()),
-        asyncio.create_task(embeddings.worker()),
-    ]
-    scheduler.kick()
-    continuation_task = asyncio.create_task(continuation_worker(app))
+
+    def start_workers():
+        scheduler.kick()
+        return [
+            asyncio.create_task(routines.scheduler()),
+            asyncio.create_task(routines.todo_scheduler()),
+            asyncio.create_task(subtasks.worker()),
+            asyncio.create_task(embeddings.worker()),
+            asyncio.create_task(continuation_worker(app)),
+            asyncio.create_task(app.state.update_discovery.poll()),
+            *([asyncio.create_task(app.state.update_discovery.watch_transaction())] if registered else []),
+        ]
+
+    workers = []
+    if registered is not None and update_gate.withheld(config.ROOT / "runtime"):
+        app.state.update_withheld = True
+
+        async def activate_after_verification():
+            while update_gate.withheld(config.ROOT / "runtime"):  # noqa: ASYNC110
+                await asyncio.sleep(0.2)
+            workers.extend(start_workers())
+            app.state.update_withheld = False
+
+        workers.append(asyncio.create_task(activate_after_verification()))
+    else:
+        app.state.update_withheld = False
+        workers.extend(start_workers())
     try:
         with server_runtime.registration(config.ROOT, registered, app.state.started_at):
             yield
@@ -180,17 +201,15 @@ async def lifespan(app):
         events.begin_shutdown()
         try:
             scheduler.stopping = True
-            continuation_task.cancel()
-            await asyncio.gather(continuation_task, return_exceptions=True)
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
             execution = getattr(app.state, "chat_execution", None)
             if execution is not None:
                 await asyncio.gather(asyncio.shield(execution.worker), return_exceptions=True)
             if scheduler.task is not None:
                 await asyncio.gather(scheduler.task, return_exceptions=True)
             await providers.shutdown()
-            for worker in workers:
-                worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
             plugin_manager.set_host(None)
             await plugin_host.close()
             app.state.chat_scheduler = None
@@ -272,27 +291,66 @@ def authorize(request: Request):
     raise HTTPException(403, "非受信网络访问需设置 AGENT_TOKEN")
 
 
+def local_request(request):
+    return (
+        request.client and request.client.host in LOCAL and request.url.hostname in LOCAL
+        and not any(
+            key in {"forwarded", "x-real-ip"} or key.startswith("x-forwarded-")
+            for key in request.headers
+        )
+    )
+
+
+def authorize_update(request):
+    return _valid_token(request) or (not TOKEN and bool(local_request(request)))
+
+
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorize)], version=server_runtime.VERSION)
 app.state.started_at = server_runtime.timestamp()
+app.state.build_id = build_id()
+app.state.authorize_update = authorize_update
+app.state.update_discovery = updates_api.Discovery()
+
+
+@app.middleware("http")
+async def update_admission(request, call_next):
+    path = request.url.path
+    verified = not getattr(app.state, "update_withheld", False)
+    if path == "/api/health":
+        response = await call_next(request)
+    elif not verified:
+        response = JSONResponse({"detail": "正在验证更新"}, status_code=503)
+    elif path == "/api/events":
+        response = await call_next(request)
+    elif path == "/api/system/update/cancel":
+        response = await call_next(request)
+    else:
+        with events.activity("active_request") as admitted:
+            if admitted:
+                response = await call_next(request)
+            else:
+                response = JSONResponse({"detail": "正在切换版本"}, status_code=503)
+    if verified and (path != "/api/health" or local_request(request) or _valid_token(request)):
+        response.headers["X-Neko-Build"] = app.state.build_id
+    return response
 
 
 @app.get("/api/health")
 async def health(request: Request):
     draining = events.is_shutting_down()
     body = {"status": "draining" if draining else "ok"}
-    local = (
-        request.client
-        and request.client.host in LOCAL
-        and request.url.hostname in LOCAL
-        and not any(
-            key == "forwarded" or key == "x-real-ip" or key.startswith("x-forwarded-")
-            for key in request.headers
-        )
-    )
-    if local or _valid_token(request):
+    if local_request(request) or _valid_token(request):
         lock = getattr(request.app.state, "chat_lock", None)
         scheduler = getattr(request.app.state, "chat_scheduler", None)
+        busy = list(events.activity_reasons())
+        if not events.is_quiesced() and "active_request" in busy:
+            busy.remove("active_request")
+        if get_approval_broker().has_waiters():
+            busy.append("waiting_approval")
         body.update(
+            build_id=request.app.state.build_id,
+            db_schema_version=DB_SCHEMA_VERSION,
+            busy_reasons=busy,
             pid=os.getpid(),
             started_at=request.app.state.started_at,
             version=server_runtime.VERSION,
@@ -303,6 +361,10 @@ async def health(request: Request):
             ),
             active_subtasks=subtasks.active_count(),
         )
+        if body["active_chat"]:
+            busy.append("chat")
+        if body["active_subtasks"]:
+            busy.append("subtasks")
     return JSONResponse(body, status_code=503 if draining else 200, headers={"Cache-Control": "no-store"})
 
 
@@ -313,6 +375,7 @@ app.include_router(plugins_api.router)
 app.include_router(telemetry_api.router)
 app.include_router(messages_api.router)
 app.include_router(topics_api.router)
+app.include_router(updates_api.router)
 app.include_router(skills_api.router)
 app.include_router(settings_api.router)
 app.include_router(tasks_api.router)
@@ -1220,14 +1283,20 @@ async def continuation_worker(app):
     while True:
         try:
             # MCP tools can schedule from another process sharing this SQLite database.
-            if not has_queued_user_messages() and await asyncio.to_thread(continuations.has_ready):
+            if (
+                not events.is_quiesced() and not has_queued_user_messages()
+                and await asyncio.to_thread(continuations.has_ready)
+            ):
                 lock = chat_lock(app)
                 await lock.acquire()
                 worker = None
                 try:
                     scheduler = get_chat_scheduler(app)
                     with scheduler.admission:
-                        ready = None if has_queued_user_messages() else continuations.next_turn()
+                        ready = (
+                            None if events.is_quiesced() or has_queued_user_messages()
+                            else continuations.next_turn()
+                        )
                     if ready:
                         plan_id, turn = ready
                         worker = start_continuation_chat(app, lock, plan_id, turn)
@@ -1637,4 +1706,4 @@ get_chat_scheduler(app)
 
 dist = config.PROJECT_ROOT / "frontend/dist"
 if dist.is_dir():
-    app.mount("/", StaticFiles(directory=dist, html=True))
+    app.mount("/", VersionedStaticFiles(directory=dist, html=True))

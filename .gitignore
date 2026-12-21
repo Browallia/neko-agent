@@ -130,3 +130,5 @@ tests/*
 !tests/test_plugin_platform_p2.py
 !tests/test_server_ctl.py
 !tests/test_version_release.py
+
+!tests/test_updater.py

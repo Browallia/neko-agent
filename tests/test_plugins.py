@@ -1744,7 +1744,7 @@ def test_registry_preview_is_read_only_and_marks_installed(root, monkeypatch):
 def test_registry_preview_rejects_unsafe_sources(root, monkeypatch):
     monkeypatch.setattr(web, "TOKEN", HOST_TOKEN)
     monkeypatch.setattr(
-        installer.socket,
+        installer.public_network.socket,
         "getaddrinfo",
         lambda *args, **kwargs: [(0, 0, 0, "", ("127.0.0.1", 443))],
     )
@@ -1752,7 +1752,7 @@ def test_registry_preview_rejects_unsafe_sources(root, monkeypatch):
     def reject_connection(*args, **kwargs):
         pytest.fail("registry preview connected to a prohibited address")
 
-    monkeypatch.setattr(installer.http.client, "HTTPSConnection", reject_connection)
+    monkeypatch.setattr(installer.public_network.http.client, "HTTPSConnection", reject_connection)
     symlink = root / "linked.json"
     symlink.symlink_to(root / "plugins")
     fifo = root / "index.pipe"
@@ -1942,7 +1942,7 @@ def test_installer_rejects_archive_escape_links_and_private_dns(tmp_path, monkey
         installer.package_files(source)
 
     monkeypatch.setattr(
-        installer.socket,
+        installer.public_network.socket,
         "getaddrinfo",
         lambda *_args, **_kwargs: [
             (0, 0, 0, "", ("168.63.129.16", 443)),
@@ -2225,14 +2225,14 @@ def test_plugin_download_pins_public_addresses_across_redirects(monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr(installer.http.client, "HTTPSConnection", HTTPSConnection)
+    monkeypatch.setattr(installer.public_network.http.client, "HTTPSConnection", HTTPSConnection)
     monkeypatch.setattr(
-        installer.socket,
+        installer.public_network.socket,
         "getaddrinfo",
         lambda host, *_args, **_kwargs: [(0, 0, 0, "", (hosts[host], 443))],
     )
     monkeypatch.setattr(
-        installer.socket,
+        installer.public_network.socket,
         "create_connection",
         lambda address, *_: connections.append(address),
     )

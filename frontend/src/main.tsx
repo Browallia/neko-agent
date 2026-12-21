@@ -125,6 +125,8 @@ import { EffortQuickTrigger, EffortSelector, MainEffortControl, type MainEffortP
 import { ModelPicker, PROVIDER_ICONS } from "./components/model-picker";
 import { QuotaRingsWidget } from "./components/quota-rings";
 import { CustomSelect } from "./components/ui-select";
+import { UpdateBanner, VersionPanel } from "./components/update-banner";
+import { buildDrift, refreshProtected, requestBuildRefresh } from "./lib/update-client";
 import { WebSearchSettings, type WebSearchPreferences } from "./components/web-search-settings";
 import {
   CallbackBanner,
@@ -633,6 +635,15 @@ function App() {
     setMobile(false);
     setLocked(true);
   }, []);
+  const loadedBuild = useRef(document.querySelector<HTMLMetaElement>('meta[name="neko-build-id"]')?.content || "");
+  const manualUpdate = useRef(false);
+  const [newBuild, setNewBuild] = useState("");
+  const observeBuild = useCallback((build?: string | null) => {
+    if (!build) return;
+    if (!loadedBuild.current) loadedBuild.current = build;
+    setNewBuild(current => buildDrift(loadedBuild.current, build) || (current === "reload" ? current : ""));
+  }, []);
+  const onManualUpdate = useCallback((active: boolean) => { manualUpdate.current = active; }, []);
   const api = useCallback(async (path: string, options: RequestInit = {}) => {
     const token = readAgentToken();
     const response = await fetch("./api/" + path, {
@@ -650,8 +661,9 @@ function App() {
         typeof detail === "string" ? detail : "请求失败，请检查服务并重试",
       );
     }
+    observeBuild(response.headers.get("X-Neko-Build"));
     return response;
-  }, [lockSession]);
+  }, [lockSession, observeBuild]);
   const readMarkdownArtifact = useCallback(async (path: string, signal: AbortSignal): Promise<MarkdownArtifact> => {
     const query = new URLSearchParams({ path });
     const response = await api("artifacts/markdown?" + query, { signal });
@@ -814,7 +826,29 @@ function App() {
     [api],
   );
   const ready = Boolean(stats) && !locked;
-  const subscribeEvents = useEvents(ready, api);
+  const subscribeEvents = useEvents(ready, api, observeBuild);
+  function hasRefreshEdits() {
+    return refreshProtected(draft, files.length, Boolean(quote), Boolean(document.querySelector("dialog[open]")));
+  }
+  function refreshBuild() {
+    requestBuildRefresh(hasRefreshEdits(), () => window.confirm("刷新会关闭当前面板并丢弃未发送或未保存的内容。继续刷新？"),
+      () => window.location.reload());
+  }
+  useEffect(() => {
+    const onPreloadError = (event: Event) => {
+      event.preventDefault();
+      setNewBuild(current => current || "reload");
+    };
+    window.addEventListener("vite:preloadError", onPreloadError);
+    return () => window.removeEventListener("vite:preloadError", onPreloadError);
+  }, []);
+  useEffect(() => {
+    if (!newBuild || newBuild === "reload" || !manualUpdate.current) return;
+    manualUpdate.current = false;
+    if (!refreshProtected(draft, files.length, Boolean(quote), Boolean(document.querySelector("dialog[open]")))) {
+      window.location.reload();
+    }
+  }, [newBuild, draft, files, quote]);
   const pluginDirectory = usePluginCatalog(ready, api, subscribeEvents);
   const [quickEntryBusy, setQuickEntryBusy] = useState<string>("");
   const [quickEntryError, setQuickEntryError] = useState("");
@@ -2790,6 +2824,17 @@ function App() {
             </>
           )}
         </header>
+        {newBuild && <UpdateBanner build={newBuild} onRefresh={refreshBuild} />}
+        {toast && (
+          <div className="app-toast" role="status" aria-live="polite">
+            {toast.message}
+            {toast.undo && (
+              <button disabled={blocked} onClick={toast.undo}>
+                撤销
+              </button>
+            )}
+          </div>
+        )}
         {chat && !locked && (
           <ChatStatusBar
             todos={todos}
@@ -3451,16 +3496,6 @@ function App() {
           ) : null}
         </section>
       </ModalDialog>
-      {toast && (
-        <div className="app-toast" role="status" aria-live="polite">
-          {toast.message}
-          {toast.undo && (
-            <button disabled={blocked} onClick={toast.undo}>
-              撤销
-            </button>
-          )}
-        </div>
-      )}
       <ModalDialog
         ref={drawer}
         className="app-drawer"
@@ -3479,6 +3514,7 @@ function App() {
           <DialogClose />
         </header>
         <section className="app-drawer-body" key={panel} ref={drawerBody}>
+          {newBuild && <UpdateBanner build={newBuild} onRefresh={refreshBuild} />}
           {warning}
           {panel === "子任务" && (
             <>
@@ -3667,6 +3703,7 @@ function App() {
               )}
             </>
           )}
+          {panel === "模型与额度" && <VersionPanel api={api} subscribe={subscribeEvents} onManualUpdate={onManualUpdate} />}
           {panel === "模型与额度" && stats && (
             <>
               <div className="row model-nav">

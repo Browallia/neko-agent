@@ -141,6 +141,22 @@ cp .env.example .env
 - 自托管时，独立会话会按原工作目录、启动参数和环境重建进程并追加写入数据目录的 `server.log`。可设置 `NEKO_ROLLBACK_CMD`，在替换启动失败后恢复部署，再用同一启动入口验证回滚结果。`--timeout` 默认 30 秒，分别限制停止和探活阶段。`--force-kill` 需要 Linux pidfd 支持。默认的 HTTP 优雅关机等待上限为 15 秒，可用 `GRACEFUL_SHUTDOWN_TIMEOUT` 调整。
 - 环境变量按启动环境、项目 `.env`、数据目录 `server.env` 的优先级加载。请事先用 `AGENT_HOME` 或 `PERSONAL_AGENT_HOME` 选定数据目录，`server.env` 须属于当前用户且采用 `0600` 权限。每个数据目录运行一个受控后端，重启状态和控制器日志位于数据目录的 `runtime/restart_status.json` 和 `runtime/restart.log`。
 
+### 检查、更新与回滚
+
+在「模型与额度」的「应用版本」检查并发起更新，也可从运行中的安装目录用当前 Python 环境执行以下命令。更新会等待主会话、子任务、审批和简报等操作排空。排队期间可在网页取消。
+
+```sh
+python -m backend.ops.updater check
+python -m backend.ops.updater apply
+python -m backend.ops.updater status
+python -m backend.ops.updater rollback
+```
+
+- Release 托管服务从固定入口 `current/start.sh` 启动。Git 安装使用 `start.sh`，要求跟踪上游分支、工作区干净且能快进到发布标签。容器镜像等外部托管安装支持版本发现。
+- 更新进程必须在重启后继续运行。托管器应在服务退出后自动拉起。systemd 默认为网页只读。systemd 或其他在重启时清理整个控制组的托管器应从其外部使用 CLI 发起更新。若已配置托管器保留更新进程，可用 `NEKO_UPDATE_READONLY=0` 开启网页更新。发生中断时用 `updater status` 读取事务状态，再用 `updater rollback` 恢复切换。
+- 回滚升级后的数据库 schema 时，系统先保留当前数据库快照，再恢复升级前快照。升级后新增的数据保留在 `backups/pre-rollback-*.sqlite3` 中。
+- 网页更新需要本机直连或有效的 `AGENT_TOKEN`。设置 `NEKO_UPDATE_READONLY=1` 可关闭网页应用与取消操作。设置 `NEKO_UPDATE_ENABLED=0` 可关闭版本发现和更新。配置镜像时，由管理员通过 `NEKO_UPDATE_MANIFEST_URL` 指定可信的公开 HTTPS 发布源。
+
 ### 常用环境变量（`.env`）
 
 完整说明见 [`.env.example`](.env.example)，常用项如下：

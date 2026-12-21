@@ -12,7 +12,7 @@ from pathlib import Path
 import uvicorn
 
 from backend.core import events
-from backend.ops import server_ctl
+from backend.ops import server_ctl, update_gate
 from backend.ops import server_runtime as runtime
 
 
@@ -83,7 +83,17 @@ def main():
         parser.error("port must be 1–65535 and the shutdown timeout must be nonnegative")
     path = runtime.runtime_dir(root)
     with ExitStack() as stack:
-        fd = runtime.lock_file(path / "server.lock")
+        while True:
+            update_gate.wait_to_boot(path, runtime.PROJECT_ROOT)
+            try:
+                fd = runtime.lock_file(path / "server.lock")
+            except BlockingIOError:
+                if not update_gate.transaction(path).get("boot_blocked"):
+                    raise
+                continue
+            if not update_gate.transaction(path).get("boot_blocked"):
+                break
+            os.close(fd)
         stack.callback(os.close, fd)
         control = path / "control.sock"
         if len(os.fsencode(control)) >= 100:
@@ -96,6 +106,7 @@ def main():
         app.state.server_launch = {
             "host": args.host,
             "port": args.port,
+            "policy": policy,
             "project_root": str(runtime.PROJECT_ROOT),
             "cwd": os.getcwd(),
             "python_executable": sys.executable,
