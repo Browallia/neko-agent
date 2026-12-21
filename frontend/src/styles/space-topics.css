@@ -15,14 +15,14 @@
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-card);
 }
-.topic-card > summary {
+:is(.topic-card, .topic-card > details) > summary {
   cursor: pointer;
   display: grid;
   gap: 8px;
   list-style: none;
   padding: 12px 14px;
 }
-.topic-card > summary::-webkit-details-marker { display: none; }
+:is(.topic-card, .topic-card > details) > summary::-webkit-details-marker { display: none; }
 .topic-card-heading, .topic-card-footer, .topic-actions, .topic-metrics {
   display: flex;
   align-items: center;
@@ -58,8 +58,8 @@
 .topic-status.done { color: var(--status-ok); }
 .topic-status.active { color: var(--accent-hover); }
 .topic-expand { display: inline-flex; align-items: center; gap: 4px; }
-.topic-card[open] > summary .topic-expand span { display: none; }
-.topic-card[open] > summary .topic-expand svg { transform: rotate(180deg); }
+.topic-card details[open] > summary .topic-expand span { display: none; }
+.topic-card details[open] > summary .topic-expand svg { transform: rotate(180deg); }
 :is(.space-topics, .dream-report) svg { width: 14px; height: 14px; flex: 0 0 auto; }
 .topic-card-body {
   display: grid;
@@ -107,6 +107,13 @@
 .topic-todo small { display: block; color: var(--text-secondary); font-size: .75rem; }
 .topic-ungrouped > summary { display: flex; justify-content: space-between; align-items: center; font-size: .85rem; }
 @media (max-width: 640px) {
-  .topic-card > summary, .topic-card-body { padding: 10px 11px; }
+  :is(.topic-card, .topic-card > details) > summary, .topic-card-body { padding: 10px 11px; }
   .topic-card-heading strong { flex-basis: 105px; }
 }
+
+.topic-card-controls { border-top: 1px solid var(--border-subtle); padding: 4px 12px; }
+.topic-followups { color: var(--text-secondary); font-size: .84rem; padding: 4px 0; }
+.topic-followups ul { margin: 0; padding-inline-start: 1.1rem; }
+.topic-followups li > button { margin-inline-start: 6px; vertical-align: middle; padding: 4px; }
+.topic-followups li > button:hover { background: var(--bg-hover); }
+.topic-actions button:disabled, .topic-followups button:disabled { opacity: .6; cursor: wait; }

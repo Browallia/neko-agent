@@ -225,6 +225,7 @@ test("DreamReportView renders an archived TopicTodoRow even with a stale live st
     }],
     select: noop, space: "daily", clearSpace: noop, expanded: true, toggleExpanded: noop,
     locate: noop, enter: noop, toggle: async () => { requests++; return true; },
+    updateTopic: async () => true, dismissTopicAction: async () => true,
     todoStates: new Map([[208, false]]), resolving: null, resolveProposal: async () => true,
   }));
   const row = container.querySelector<HTMLLabelElement>(".topic-todo")!;
@@ -268,7 +269,8 @@ test("time editor submits a changed time and supports one-click creation", async
 
 test("an SSE message update syncs the same todo across briefing cards", () => {
   const app = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
-  assert.match(app, /if \(type === "message"[\s\S]+?json\("messages\/" \+ id\)[\s\S]+?mergeMessageUpdate\(current, updated/);
+  assert.match(app, /if \(type === "message" && typeof id === "number"\) refreshMessage\(id\)/);
+  assert.match(app, /const refreshMessage[\s\S]+?json\("messages\/" \+ id\)[\s\S]+?mergeMessageUpdate\(current, updated/);
   const todo = { id: 42, content: "发布", due_at: null, done: false };
   const card = (id: number, todoId: number): Turn => ({
     id, morning_briefing: { ...empty, sections: [{ kind: "todos", items: [{ ...todo, id: todoId }] }] },
@@ -513,4 +515,62 @@ test("morning briefing todo list displays concise summary and soft original deta
     container.querySelector(".morning-todo-detail")?.textContent || "",
     /季度预算明细/,
   );
+});
+
+test("briefing topic controls save once and render the reconciled status", async (t) => {
+  const { container, render } = mount(t);
+  const calls: unknown[] = [];
+  let finish!: (ok: boolean) => void;
+  const pending = new Promise<boolean>((resolve) => { finish = resolve; });
+  const topic = { topic_id: 7, space_slug: "work", space_label: "工作", title: "上线复盘", summary: "已过评审" };
+  const updateTopic = (id: number, patch: object) => {
+    calls.push([id, patch]);
+    return pending;
+  };
+  const card = (done = false) => createElement(MorningBriefingCard, {
+    ...actions, updateTopic, dismissTopicAction: async () => true,
+    briefing: { ...empty, sections: [{ kind: "topics", items: [{ ...topic, done, status: done ? "done" : "active" }] }] },
+  });
+  render(card());
+  const complete = Array.from(container.querySelectorAll("button")).find((button) => button.textContent?.includes("标记完成"))!;
+  act(() => { complete.click(); complete.click(); });
+  assert.deepEqual(calls, [[7, { status: "done", status_locked: true }]]);
+  assert.equal(complete.disabled, true);
+  await act(async () => { finish(true); await pending; });
+  render(card(true));
+  assert.equal(container.querySelector(".morning-topic-inactive .topic-status")?.textContent, "已完成");
+});
+
+test("Dreaming renders structured actions and legacy text, and sends dismiss and pause", async (t) => {
+  const { container, render } = mount(t);
+  const calls: unknown[] = [];
+  const base = {
+    space_slug: "work", space_name: "工作", status: "active" as const, summary: "",
+    key_conclusions: [], latest_message_id: null, turn_count: 1, subtask_count: 0,
+    open_todo_count: 0, last_activity_at: new Date().toISOString(),
+  };
+  render(createElement(DreamReportView, {
+    entries: [{ day: empty.date, memory: "", report: {
+      version: 2, day: empty.date, headline: "每日摘要",
+      stats: { active_topics: 2, open_todos: 0, proposals: 0, reclassified_turns: 0 },
+      topics: [
+        { ...base, topic_id: 1, title: "更新接口", next_actions: ["旧兼容值"], next_action_items: [
+          { text: "等待复审", evidence_kind: "external_wait", source_message_id: 25 },
+        ] },
+        { ...base, topic_id: 2, title: "历史主题", next_actions: ["历史待跟进"] },
+      ],
+      todos: [], insights: [], proposals: [], brief_note: "", conflicts_text: "",
+    } }],
+    select: noop, space: "", clearSpace: noop, expanded: true, toggleExpanded: noop,
+    locate: noop, enter: noop, toggle: async () => true, todoStates: new Map(),
+    resolving: null, resolveProposal: async () => true,
+    updateTopic: async (id, patch) => { calls.push([id, patch]); return true; },
+    dismissTopicAction: async (id, text) => { calls.push([id, text]); return true; },
+  }));
+  assert.doesNotMatch(container.textContent!, /旧兼容值/);
+  assert.match(container.textContent!, /历史待跟进/);
+  await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="忽略待跟进：等待复审"]')!.click(); });
+  const pause = Array.from(container.querySelectorAll(".dream-topic button")).find((button) => button.textContent?.trim() === "暂停") as HTMLButtonElement;
+  await act(async () => { pause.click(); });
+  assert.deepEqual(calls, [[1, "等待复审"], [1, { status: "paused", status_locked: true }]]);
 });

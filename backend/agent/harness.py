@@ -7,12 +7,12 @@ import json
 import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from backend.agent import preferences
 from backend.core import storage
-from backend.knowledge import semantic_router, skills, wiki_engine
+from backend.knowledge import semantic_router, skills, topics, wiki_engine
 from backend.knowledge.router import LABELS
 from backend.runtime import subtasks
 
@@ -109,27 +109,43 @@ def build_static_prefix(db: sqlite3.Connection | None = None) -> str:
 _DEICTIC_RE = re.compile(r"继续|这个|那个|它|上面|刚才|图里|角色|配对|展开|接着|前面")
 
 
-def active_space_topic_pointers(db: sqlite3.Connection, *, limit: int = 8) -> tuple[str, list[str]]:
-    """Return compact pointer lines from space_topics (replacing noisy message-fragment topics)."""
+def active_space_topic_pointers(
+    db: sqlite3.Connection, *, limit: int = 8, now: datetime | None = None,
+) -> tuple[str, list[str]]:
+    """Return prompt pointers and the two most recent titles for Wiki lookup."""
+    now = now or datetime.now().astimezone()
     rows = db.execute(
-        """SELECT space_slug, title, progress
-           FROM space_topics
-           WHERE status='active'
-           ORDER BY pinned DESC, last_activity_at DESC, id DESC
-           LIMIT ?""",
-        (limit,),
+        f"""SELECT t.space_slug,t.title,t.progress,t.wait_state
+            FROM space_topics t JOIN spaces p ON p.slug=t.space_slug
+            WHERE t.status='active' AND p.archived=0 AND (
+                t.pinned=1 OR julianday(t.last_activity_at) BETWEEN julianday(?) - 7 AND julianday(?)
+                OR (t.wait_state='waiting_external' AND
+                    julianday(coalesce(t.wait_evidence_at,t.last_activity_at)) BETWEEN julianday(?) - 14 AND julianday(?))
+                OR {topics.HAS_OPEN_WORK})
+            ORDER BY t.pinned DESC,julianday(t.last_activity_at) DESC,t.id DESC LIMIT ?""",
+        (now.isoformat(),) * 4 + (limit,),
     ).fetchall()
+    titles = [
+        title for row in db.execute(
+            """SELECT t.title FROM space_topics t JOIN spaces p ON p.slug=t.space_slug
+               WHERE t.status='active' AND p.archived=0
+                 AND julianday(t.last_activity_at) BETWEEN julianday(?) AND julianday(?)
+               ORDER BY julianday(t.last_activity_at) DESC,t.id DESC LIMIT 2""",
+            ((now - timedelta(hours=48)).isoformat(), now.isoformat()),
+        )
+        if (title := topics.strip_markdown_plain(row["title"], 60))
+    ]
     if not rows:
         return "", []
     lines: list[str] = []
-    titles: list[str] = []
     for r in rows:
         title = " ".join((r["title"] or "").split())[:60]
         progress = " ".join((r["progress"] or "").split())[:80]
         if not title:
             continue
-        titles.append(title)
         line = f"- [{r['space_slug']}] {title}"
+        if r['wait_state'] == 'waiting_external':
+            line += '（等外部）'
         if progress:
             line += f"｜{progress}"
         lines.append(line)
@@ -290,7 +306,7 @@ def assemble_prompt(
             dyn_parts.append(
                 "## 活跃空间\n" + semantic_router.format_spaces_for_prompt(active)
             )
-        topic_block, topic_titles = active_space_topic_pointers(db, limit=8)
+        topic_block, topic_titles = active_space_topic_pointers(db, limit=8, now=now)
         if topic_block:
             dyn_parts.append(topic_block)
         ledger = active_ledger(db)

@@ -89,10 +89,11 @@ import { PluginViewCard, type ViewRenderFetcher } from "./components/plugin-view
 import { ChatStatusBar } from "./components/chat-status-bar";
 import { BriefingTopButton, type BriefingShortcut } from "./components/briefing-top-button";
 import { todoDisplayDetail, todoDisplaySummary } from "./lib/todo-display";
-import { clearWikiCurationFromBriefings, mergeMessageUpdate, mergeTurn, removeWikiFromBriefings } from "./lib/message-update";
+import { clearWikiCurationFromBriefings, mergeMessageUpdate, mergeTurn, removeWikiFromBriefings, updateTopicsInBriefings } from "./lib/message-update";
 import { ScheduleTimeEditor } from "./components/schedule-time-editor";
 import { SpaceTopicsView } from "./components/space-topics";
-import type { DreamEntry, ProposalResolution, SpaceTopicsResponse } from "./lib/dream-types";
+import { topicStatusLabels, type DreamEntry, type DreamTopicItem, type ProposalResolution, type SpaceTopic,
+  type SpaceTopicsResponse, type TopicFollowupFields, type TopicStatus, type UpdateTopic, type DismissTopicAction } from "./lib/dream-types";
 import {
   ContextCompactControl,
   HandoffBanner,
@@ -713,7 +714,7 @@ function App() {
 
   useEffect(() => {
     if (toast) {
-      const timer = setTimeout(() => setToast(undefined), 2600);
+      const timer = setTimeout(() => setToast(undefined), toast.undo ? 4000 : 2600);
       return () => clearTimeout(timer);
     }
   }, [toast]);
@@ -752,6 +753,8 @@ function App() {
   const model = provider === "auto" ? stats?.model : stats?.models[provider];
   const cloud = provider === "auto" ? stats?.cloud : provider === "deepseek";
   const [turns, setTurns] = useState<Turn[]>([]);
+  const briefingTurnIds = useRef<number[]>([]);
+  briefingTurnIds.current = turns.filter((turn) => turn.morning_briefing).map((turn) => turn.id);
   const [quote, setQuote] = useState<Quote>();
   const [draft, setDraft] = useState("");
   const [dreams, setDreams] = useState<DreamEntry[]>([]);
@@ -972,11 +975,14 @@ function App() {
   }
   const [spaceData, setSpaceData] = useState<SpaceTopicsResponse | null>(null);
   const [spaceError, setSpaceError] = useState("");
+  const [topicStatus, setTopicStatus] = useState<TopicStatus | "all">("all");
+  const [topicDataRevision, setTopicDataRevision] = useState(0);
+  const topicRequests = useRef(new Set<number>());
   useEffect(() => {
     if (!ready || !category) return;
     let timer: number | undefined;
     let abort: AbortController | undefined;
-    const params = new URLSearchParams({ q: search.trim() });
+    const params = new URLSearchParams({ q: search.trim(), status: topicStatus });
     const path = `spaces/${encodeURIComponent(category)}/topics?${params}`;
     const refresh = () => {
       window.clearTimeout(timer);
@@ -1004,7 +1010,7 @@ function App() {
       window.clearTimeout(timer);
       abort?.abort();
     };
-  }, [api, category, ready, search, subscribeEvents]);
+  }, [api, category, ready, search, subscribeEvents, topicStatus, topicDataRevision]);
   useEffect(() => {
     if (panel !== "Dreaming 记忆" || !jumpToDreamReport.current || !dreams.length) return;
     jumpToDreamReport.current = false;
@@ -1542,6 +1548,71 @@ function App() {
     }
   }, [api]);
 
+  function updateTopicsInDreams(id: number, update: (item: DreamTopicItem) => DreamTopicItem) {
+    setDreams((entries) => entries.map((entry) => entry.report ? {
+      ...entry, report: { ...entry.report, topics: entry.report.topics.map((item) => item.topic_id === id ? update(item) : item) },
+    } : entry));
+  }
+
+  async function writeTopicChange(path: string, method: string, body: object, id: number, apply: (result: SpaceTopic) => void) {
+    if (topicRequests.current.has(id)) return false;
+    const generation = authGeneration.current;
+    topicRequests.current.add(id);
+    try {
+      const result = await (await api(path, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      })).json();
+      if (generation !== authGeneration.current) return false;
+      apply(result);
+      setTopicDataRevision((revision) => revision + 1);
+      if (panelRef.current === "Dreaming 记忆") void refreshDreams().catch(() => {});
+      return true;
+    } catch {
+      return false;
+    } finally {
+      topicRequests.current.delete(id);
+    }
+  }
+
+  const updateTopic: UpdateTopic = (id, patch) => writeTopicChange("topics/" + id, "PATCH", patch, id, (updated) => {
+    const actions = patch.status && updated.status !== "active" ? { next_actions: [], next_action_items: [] } : {};
+    setSpaceData((current) => current && ({
+      ...current,
+      topics: current.topics.map((item) => item.id === id ? { ...item, ...updated, ...actions } : item),
+    }));
+    if (patch.status) {
+      updateTopicsInDreams(id, (item) => ({ ...item, status: updated.status, ...actions }));
+      setTurns((current) => updateTopicsInBriefings(current, id, (item) => ({
+        ...item, status: updated.status, done: updated.status !== "active", ...actions,
+      })));
+      if (updated.status === "done" || updated.status === "paused") {
+        setToast({ message: topicStatusLabels[updated.status], undo: () => {
+          setToast(undefined);
+          void updateTopic(id, { status: "active", status_locked: false }).then((ok) => {
+            if (!ok) setToast({ message: "恢复失败，请重试" });
+          });
+        } });
+      }
+    }
+  });
+
+  const dismissTopicAction: DismissTopicAction = (id, text) => writeTopicChange(
+    "topics/" + id + "/dismiss-action", "POST", { text }, id, () => {
+      const remove = <T extends TopicFollowupFields>(item: T): T => ({
+        ...item,
+        next_actions: item.next_actions?.filter((action) => action !== text),
+        next_action_items: item.next_action_items?.filter((action) => action.text !== text),
+      });
+      updateTopicsInDreams(id, remove);
+      setSpaceData((current) => current && ({
+        ...current, topics: current.topics.map((item) => item.id === id ? remove(item) : item),
+      }));
+      setTurns((current) => updateTopicsInBriefings(current, id, remove));
+    },
+  );
+
   async function stopChat(id: number) {
     setStoppingId(id);
     try {
@@ -1578,6 +1649,18 @@ function App() {
   useEffect(() => {
     if (!ready) return;
     const messageRequests = new Map<number, object>();
+    let briefingRefresh: number | undefined;
+    const refreshMessage = (id: number) => {
+      const generation = authGeneration.current;
+      const request = {};
+      messageRequests.set(id, request);
+      json("messages/" + id).then((updated: Turn) => {
+        if (generation !== authGeneration.current || messageRequests.get(id) !== request) return;
+        setTurns((current) => mergeMessageUpdate(current, updated, liveChatRef.current.id, !archive || Boolean(updated.archived)));
+      }).catch(() => {}).finally(() => {
+        if (messageRequests.get(id) === request) messageRequests.delete(id);
+      });
+    };
     const unsubscribe = subscribeEvents((event) => {
       const { type, id, turn } = event;
       if (type.startsWith("chat_")) {
@@ -1636,19 +1719,14 @@ function App() {
       if ((type === "sync" || type === "dreaming") && !manualDreamingRef.current) {
         json("dreaming/status").then(syncDreamStatus).catch(() => {});
       }
-      if (type === "message" && typeof id === "number") {
-        const generation = authGeneration.current;
-        const request = {};
-        messageRequests.set(id, request);
-        json("messages/" + id).then((updated: Turn) => {
-          if (generation !== authGeneration.current || messageRequests.get(id) !== request) return;
-          setTurns((current) => mergeMessageUpdate(current, updated, liveChatRef.current.id, !archive || Boolean(updated.archived)));
-        }).catch(() => {}).finally(() => {
-          if (messageRequests.get(id) === request) messageRequests.delete(id);
-        });
+      if (type === "message" && typeof id === "number") refreshMessage(id);
+      if (type === "briefing" || type === "sync") {
+        window.clearTimeout(briefingRefresh);
+        briefingRefresh = window.setTimeout(() => briefingTurnIds.current.forEach(refreshMessage), 100);
       }
     });
     return () => {
+      window.clearTimeout(briefingRefresh);
       messageRequests.clear();
       unsubscribe();
     };
@@ -2952,6 +3030,8 @@ function App() {
                             setScheduleJump(true);
                           }}
                           finishTodo={(id) => mutate("tasks/" + id, { done: true }, "PATCH", true)}
+                          updateTopic={updateTopic}
+                          dismissTopicAction={dismissTopicAction}
                           openSpace={(slug) => go(slug)}
                           openEcho={(id) => visit({ tab: "复盘", echo: id })}
                           openDreaming={() => visit({
@@ -3224,24 +3304,37 @@ function App() {
                 )}
               </div>
               {category ? (
-                <SpaceTopicsView
-                  data={spaceData?.space_slug === category ? spaceData : null}
-                  error={spaceError}
-                  searched={!!search.trim()}
-                  locate={(id) => go("主会话", id)}
-                  quote={async (id) => {
-                    try {
-                      const turn: Turn = await json("messages/" + id);
-                      setQuote({ reply_to: id, quoted_role: "user", quoted_text: turn.content || "［附件］" });
-                      go("主会话");
-                      requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
-                    } catch (error) {
-                      setToast({ message: (error as Error).message });
-                    }
-                  }}
-                  toggle={(id, done) => mutate("tasks/" + id, { done })}
-                  update={async (id, patch) => Boolean(await request("topics/" + id, "PATCH", patch))}
-                />
+                <>
+                  <div className="filters" aria-label="主题状态">
+                    {(["all", "active", "paused", "done", "archived"] as const).map((status) =>
+                      <button type="button" key={status} className="pill" aria-pressed={topicStatus === status}
+                        onClick={() => { if (status !== topicStatus) { setSpaceData(null); setTopicStatus(status); } }}>
+                        {status === "all" ? "全部" : topicStatusLabels[status]}
+                      </button>)}
+                  </div>
+                  <SpaceTopicsView
+                    data={spaceData?.space_slug === category ? {
+                      ...spaceData,
+                      topics: spaceData.topics.filter((topic) => topicStatus === "all" || topic.status === topicStatus),
+                    } : null}
+                    error={spaceError}
+                    searched={!!search.trim()}
+                    locate={(id) => go("主会话", id)}
+                    quote={async (id) => {
+                      try {
+                        const turn: Turn = await json("messages/" + id);
+                        setQuote({ reply_to: id, quoted_role: "user", quoted_text: turn.content || "［附件］" });
+                        go("主会话");
+                        requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+                      } catch (error) {
+                        setToast({ message: (error as Error).message });
+                      }
+                    }}
+                    toggle={(id, done) => mutate("tasks/" + id, { done })}
+                    update={updateTopic}
+                    dismiss={dismissTopicAction}
+                  />
+                </>
               ) : (
                 <>
                   {filters.length > 0 && (
@@ -4149,6 +4242,8 @@ function App() {
                       todoStates={new Map(todos.map((item) => [item.id, item.status === "done"]))}
                       resolveProposal={resolveProposal}
                       resolving={resolvingProposal}
+                      updateTopic={updateTopic}
+                      dismissTopicAction={dismissTopicAction}
                     />
 
                     <h3>

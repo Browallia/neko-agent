@@ -5,8 +5,9 @@ import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from backend.agent import deepseek
 from backend.core import storage
@@ -23,6 +24,15 @@ _wiki_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wiki-ingest")
 _wiki_capacity = BoundedSemaphore(32)
 
 
+class TopicUpdate(BaseModel):
+    model_config = ConfigDict(strict=True)
+    topic_id: int
+    progress: str = ""
+    conclusion: str = ""
+    evidence: str = ""
+    closure_signal: Literal["none", "likely_done", "waiting_external", "superseded"] = "none"
+
+
 class Summary(BaseModel):
     model_config = ConfigDict(strict=True)
     domain: str | None = None
@@ -31,8 +41,21 @@ class Summary(BaseModel):
     parent: int | None = None
     topic_id: int | None = None
     new_topic: dict | None = None
+    topic_updates: list[TopicUpdate] = []
     wiki_worthy: bool = False
     topic_hint: str = ""
+
+    @field_validator("topic_updates", mode="before")
+    @classmethod
+    def validate_updates(cls, value):
+        result = []
+        if isinstance(value, list):
+            for item in value[:3]:
+                try:
+                    result.append(TopicUpdate.model_validate(item))
+                except ValidationError:
+                    continue
+        return result
 
 
 def submit(turn):
@@ -78,8 +101,8 @@ def _organize(mid):
                 (mid, mid),
             ).fetchone()
         )
-        turn["content"] = storage.merged_user_content(db, mid, turn["content"])
-    safe_turn = redact_secret_fields({key: turn[key] for key in ("content", "reply", "quoted_text")})
+        merged_content = storage.merged_user_content(db, mid, turn["content"])
+    safe_turn = redact_secret_fields({key: turn[key] for key in ("reply", "quoted_text")} | {"content": merged_content})
     raw_summary = deepseek.summarize(
         safe_turn,
         safe_turn["reply"],
@@ -134,6 +157,12 @@ def _organize(mid):
             topics.assign_or_create_topic(
                 db, mid, topic_id=result.topic_id, new_topic=result.new_topic
             )
+            if result.topic_updates:
+                topics.apply_turn_updates(
+                    db, mid, domain,
+                    [update.model_dump() for update in result.topic_updates],
+                    {topic["id"] for topic in space_topics},
+                )
         db.notify("message", mid)
         if (
             not archived

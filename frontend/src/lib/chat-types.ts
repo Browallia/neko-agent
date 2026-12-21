@@ -1,3 +1,4 @@
+import type { TopicFollowupFields, TopicStatus } from "./dream-types";
 import type { DecisionData, DecisionReplyPayload } from "../components/decision-card";
 import type { Subtask } from "../components/subtasks";
 
@@ -36,7 +37,10 @@ export type BriefingTodo = {
   done: boolean;
   archived?: boolean;
 };
-type BriefingTopic = { topic_id: number; space_slug: string; space_label: string; title: string; summary: string };
+export type BriefingTopic = TopicFollowupFields & {
+  topic_id: number; space_slug: string; space_label: string; title: string; summary: string;
+  status?: TopicStatus; done?: boolean;
+};
 export type BriefingWikiItem = {
   id: number;
   title: string;
