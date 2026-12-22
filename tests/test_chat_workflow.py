@@ -141,6 +141,44 @@ def test_main_effort_settings_keep_legacy_and_current_preferences(effort_routes,
     asyncio.run(verify())
 
 
+def test_slash_model_selection_survives_messages_reload(effort_routes, monkeypatch):
+    from backend.agent import preferences
+    from backend.api import settings
+    from backend.runtime import subtasks
+
+    model = "mycodex/codex-copilot/gemini-4-neon"
+    effort_routes["codex"].append(model)
+    monkeypatch.setattr(settings.compaction, "prepare_handoff", lambda *args: {"prepared": True})
+
+    async def verify():
+        async with _client() as client:
+            updated = await client.put(
+                "/api/settings", json={"main_provider": "codex", "codex_model": model}
+            )
+            assert updated.status_code == 200
+            assert updated.json()["effective_model"] == model
+            assert preferences.parse(preferences.read())["main"] == ("codex", model)
+
+            messages = (await client.get("/api/messages")).json()
+            assert messages["settings"]["main_provider"] == "codex"
+            assert messages["settings"]["effective_model"] == model
+            assert settings.selection() == ("codex", model)
+
+            content = preferences.read() + f"- 写代码：codex {model}\n"
+            saved = await client.put("/api/instructions", json={"content": content})
+            assert saved.status_code == 200
+            assert saved.json()["rules"]["code"] == ["codex", model]
+            assert subtasks.dispatch_preference("修复测试", "code") == ("codex", model)
+
+            invalid = "team/../model"
+            effort_routes["codex"].append(invalid)
+            rejected = await client.put("/api/settings", json={"codex_model": invalid})
+            assert rejected.status_code == 400
+            assert settings.selection() == ("codex", model)
+
+    asyncio.run(verify())
+
+
 def test_effort_catalog_is_shared_by_messages_and_subtasks(effort_routes):
     async def verify():
         async with _client() as client:

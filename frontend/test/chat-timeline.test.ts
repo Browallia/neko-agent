@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { ReplyMedia, Turn } from "../src/lib/chat-types.ts";
+import { applyChatEvent } from "../src/lib/chat-timeline.ts";
+import { mergeTurn } from "../src/lib/message-update.ts";
+
+const item = (id: string): ReplyMedia => ({
+  id, name: id + ".png", mime: "image/png", size_bytes: 68, width: 1, height: 1,
+});
+const turn = (id: number, status: Turn["steer_status"]) => ({
+  id, content: "预览图", reply: "", steer_status: status, created_at: "", archived: 0, filed: 0,
+}) as Turn;
+
+test("live reply images deduplicate, move on steer and converge with the final snapshot", () => {
+  const a = item("img_a");
+  const b = item("img_b");
+  const cursor = { id: 1, seq: 0, status: "" };
+  const mediaEvent = { type: "chat_meta" as const, id: 1, reply_media: a };
+  let timeline = [turn(1, "running"), turn(2, "queued")];
+  timeline = applyChatEvent(timeline, cursor, mediaEvent);
+  timeline = applyChatEvent(timeline, cursor, mediaEvent);
+  assert.deepEqual(timeline[0].reply_media, [a]);
+  timeline = applyChatEvent(timeline, cursor, { type: "chat_steered", id: 2, from_id: 1 });
+  assert.equal(timeline[0].reply_media, undefined);
+  assert.deepEqual(timeline[1].reply_media, [a]);
+  timeline = applyChatEvent(timeline, { ...cursor, id: 2 }, { ...mediaEvent, reply_media: b });
+  assert.deepEqual(timeline[1].reply_media, [a, b]);
+  timeline = applyChatEvent(timeline, { ...cursor, id: 2 }, {
+    type: "chat_done", id: 2, turn: { ...turn(2, "done"), reply_media: [b] },
+  });
+  assert.deepEqual(timeline[1].reply_media, [b]);
+});
+
+test("steer snapshots preserve concurrent images on both sides up to the gallery limit", () => {
+  const [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(item);
+  const timeline = [
+    { ...turn(1, "running"), reply_media: [b, d, e] },
+    { ...turn(2, "queued"), reply_media: [c] },
+  ];
+  for (const cursorId of [1, 2]) {
+    const steered = applyChatEvent(timeline, { id: cursorId, seq: 0, status: "" }, {
+      type: "chat_steered", id: 2, from_id: 1, turn: { ...turn(2, "running"), reply_media: [a, b] },
+    });
+    assert.equal(steered[0].reply_media, undefined);
+    assert.deepEqual(steered[1].reply_media, [a, b, c, d]);
+  }
+});
+
+test("a fetching refresh preserves realtime streaming media and completed snapshots replace it", () => {
+  const previous = { ...turn(1, "running"), reply_media: [item("a"), item("b")] };
+  const incoming = { ...turn(1, "running"), reply_media: [item("a"), item("c")] };
+  assert.deepEqual(mergeTurn(previous, incoming, 1).reply_media, [item("a"), item("b"), item("c")]);
+  const completed = { ...incoming, steer_status: "done" } as Turn;
+  assert.deepEqual(mergeTurn(previous, completed).reply_media, [item("a"), item("c")]);
+});

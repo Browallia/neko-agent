@@ -1,4 +1,4 @@
-import { LogOut } from "lucide-react";
+import { ChevronRight, Info } from "lucide-react";
 import type { VersionUpdate } from "../hooks/use-version-update";
 import { DialogClose, ModalDialog } from "./modal-dialog";
 import "./update-banner.css";
@@ -51,30 +51,29 @@ export function VersionNotice({ build, onRefresh, update, onOpen }: {
   );
 }
 
-export function SidebarVersionFooter({ update, onOpen, onLogout }: {
+export function SidebarVersionButton({ update, onOpen }: {
   update: VersionUpdate;
   onOpen: () => void;
-  onLogout?: () => void;
 }) {
   const version = update.info?.current_version;
   const label = version ? displayVersion(version) : "版本";
+  const canCheck = update.info?.can_check && !update.pending;
+  const hint = update.latest ? "有新版本" : canCheck ? "检查更新" : "查看详情";
+  const description = label + " · " + hint;
   return (
-    <div className="sidebar-version-footer">
-      <button type="button" className="sidebar-version" aria-haspopup="dialog"
-        title={label + " · 检查更新"} onClick={() => {
-          onOpen();
-          if (update.info?.can_check && !update.pending) void update.action("check");
-        }}>
-        <span>{label}</span>
-      </button>
-      {onLogout && (
-        <button type="button" className="nav sidebar-logout" title="退出登录" aria-label="退出登录"
-          onClick={onLogout}>
-          <LogOut aria-hidden="true" />
-          <span>退出登录</span>
-        </button>
-      )}
-    </div>
+    <button type="button" className="sidebar-footer-row sidebar-version" aria-haspopup="dialog"
+      aria-label={description} title={description} data-update={Boolean(update.latest)} onClick={() => {
+        onOpen();
+        if (canCheck && !update.latest) void update.action("check");
+      }}>
+      <Info className="sidebar-version-icon" aria-hidden="true" />
+      <span className="sidebar-version-number">{label}</span>
+      <span className="sidebar-version-meta" aria-hidden="true">
+        {update.latest && <span className="sidebar-version-dot" />}
+        <span className="sidebar-version-hint">{hint}</span>
+        <ChevronRight className="sidebar-footer-arrow sidebar-version-arrow" aria-hidden="true" />
+      </span>
+    </button>
   );
 }
 

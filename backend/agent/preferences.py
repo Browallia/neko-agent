@@ -20,9 +20,14 @@ RULE = re.compile(
     + "|".join(KEYS.values())
     + ")"
     + r"\s*(?:默认|都|优先|一律)?\s*(?:交给|切换到|使用|改用|设为|改成|用|走|选|[:：=])\s*"
-    r"(?P<target>[a-z0-9. _-]+)",
+    r"(?P<target>[a-z0-9. _:/-]+)",
     re.IGNORECASE,
 )
+MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._:-]*(?:/[a-z0-9][a-z0-9._:-]*)*", re.IGNORECASE)
+
+
+def valid_model_id(model):
+    return isinstance(model, str) and ".." not in model and bool(MODEL_ID.fullmatch(model))
 
 
 def parse(text):
@@ -52,7 +57,7 @@ def parse(text):
             provider, model = "codex", "gpt-6.3-astra"
         elif not provider and model.startswith(("gemini-", "gpt-")):
             provider = "agy" if model.startswith("gemini-") else "codex"
-        if provider and (not model or re.fullmatch("[a-z0-9._-]+", model)):
+        if provider and (not model or valid_model_id(model)):
             rules[key] = (provider, model)
     return rules
 
@@ -75,6 +80,7 @@ def save(text):
 
 
 def remember(rules):
+    validate_rules(rules)
     with LOCK:
         content = read().rstrip()
         for key, (provider, model) in rules.items():
@@ -85,6 +91,8 @@ def remember(rules):
                 "complex": "复杂分析",
             }[key]
             line = f"- {label}：{provider} {model}".rstrip()
+            if parse(line).get(key) != (provider, model):
+                raise ValueError("无法解析路由")
             content = re.sub(rf"(?m)^- {label}：.*\n?", "", content).rstrip()
             content += "\n" + line
         save(content + "\n")
@@ -96,6 +104,8 @@ def validate_rules(rules):
     from backend.runtime import subtasks
 
     for key, (provider, model) in rules.items():
+        if model and not valid_model_id(model):
+            raise HTTPException(400, "无效模型名称")
         if not model and (
             provider == "auto" or (provider == "local" and key == "main")
         ):

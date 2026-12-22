@@ -40,6 +40,7 @@ from backend.api import approvals as approvals_api
 from backend.api import artifacts as artifacts_api
 from backend.api import devices as devices_api
 from backend.api import events as events_api
+from backend.api import media as media_api
 from backend.api import messages as messages_api
 from backend.api import plugins as plugins_api
 from backend.api import settings as settings_api
@@ -67,7 +68,16 @@ from backend.api.settings import (
     validate_rules,
 )
 from backend.api.versioned_static import VersionedStaticFiles
-from backend.core import config, devices, embeddings, events, storage, telemetry
+from backend.core import (
+    auth_token,
+    config,
+    devices,
+    embeddings,
+    events,
+    media,
+    storage,
+    telemetry,
+)
 from backend.core.storage import (
     MEM,
     TURN_SQL,
@@ -120,7 +130,8 @@ MODEL_ERRORS = (
     AttributeError,
 )
 
-TOKEN = os.getenv("PERSONAL_AGENT_TOKEN") or os.getenv("AGENT_TOKEN", "")
+TOKEN = auth_token.explicit_master_token()
+_SYNCED_TOKEN = TOKEN
 FAST = os.getenv("OLLAMA_FAST_MODEL")
 STRONG = os.getenv("OLLAMA_STRONG_MODEL")
 LOCAL = {"localhost", "127.0.0.1", "::1"}
@@ -128,6 +139,14 @@ LOCAL_ORIGIN = re.compile(
     r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?",
     re.ASCII | re.IGNORECASE,
 )
+PROXY_HEADERS = frozenset({
+    "forwarded",
+    "x-real-ip",
+    "via",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-cluster-client-ip",
+})
 
 
 def trusted_lan(value: str):
@@ -142,7 +161,28 @@ def trusted_lan(value: str):
     return interface
 
 
-LAN = trusted_lan(os.getenv("AGENT_LAN", ""))
+LAN = trusted_lan(os.getenv("AGENT_LAN", "").strip())
+
+
+def set_auth_token(token_cfg: auth_token.TokenConfig, app_obj=None) -> auth_token.TokenConfig:
+    global TOKEN, _SYNCED_TOKEN
+    target = app if app_obj is None else app_obj
+    target.state.auth_token = token_cfg
+    TOKEN = token_cfg.value
+    _SYNCED_TOKEN = token_cfg.value
+    return token_cfg
+
+
+def current_auth_token(app_obj=None) -> auth_token.TokenConfig:
+    target = app if app_obj is None else app_obj
+    state_cfg = getattr(target.state, "auth_token", None)
+    if state_cfg is not None and TOKEN == _SYNCED_TOKEN:
+        return state_cfg
+    if TOKEN:
+        return auth_token.TokenConfig(TOKEN, "explicit", None)
+    if LAN is not None:
+        return auth_token.TokenConfig("", "lan_legacy", None)
+    return auth_token.TokenConfig("", "none", None)
 
 
 @asynccontextmanager
@@ -152,6 +192,23 @@ async def lifespan(app):
         events.reset_shutdown()
     dsh_acp.bind_main_loop()
     app.state.started_at = server_runtime.timestamp()
+    state_cfg = getattr(app.state, "auth_token", None)
+    if state_cfg is None:
+        if TOKEN != _SYNCED_TOKEN:
+            state_cfg = current_auth_token(app)
+        else:
+            state_cfg = auth_token.resolve_master_token(config.ROOT, lan=LAN)
+        set_auth_token(state_cfg, app)
+    bind_host = str((registered or {}).get("host") or os.getenv("HOST") or server_runtime.DEFAULT_HOST)
+    try:
+        bind_port = int((registered or {}).get("port") or os.getenv("PORT") or server_runtime.DEFAULT_PORT)
+    except ValueError:
+        bind_port = server_runtime.DEFAULT_PORT
+    auth_token.assert_bind_security(bind_host, state_cfg, lan=LAN)
+    if state_cfg.source == "lan_legacy":
+        logger.warning(
+            "正在使用历史 AGENT_LAN 免密模式；建议移除 AGENT_LAN 以启用自动强主令牌与手机扫码配对"
+        )
     agy_catalog.warmup()
     init()
     app.state.devices = devices.Devices()
@@ -160,7 +217,13 @@ async def lifespan(app):
     scheduler = app.state.chat_scheduler = ChatScheduler(app, queued_chat_reply, recovered_chat_meta, model_text)
     preferences.read()
     get_approval_broker().recover()
-    plugin_host = plugin_manager.PluginManager(config.ROOT, token=TOKEN, trusted_lan=LAN is not None)
+    plugin_host = plugin_manager.PluginManager(
+        config.ROOT,
+        token=state_cfg.value,
+        trusted_lan=LAN is not None,
+        bind_host=bind_host,
+        bind_port=bind_port,
+    )
     try:
         await plugin_host.start()
         plugin_manager.set_host(plugin_host)
@@ -180,6 +243,7 @@ async def lifespan(app):
             asyncio.create_task(routines.todo_scheduler()),
             asyncio.create_task(subtasks.worker()),
             asyncio.create_task(embeddings.worker()),
+            asyncio.create_task(media.maintenance()),
             asyncio.create_task(continuation_worker(app)),
             asyncio.create_task(app.state.update_discovery.poll()),
             *([asyncio.create_task(app.state.update_discovery.watch_transaction())] if registered else []),
@@ -224,10 +288,48 @@ async def lifespan(app):
                 events.reset_shutdown()
 
 
-def _valid_token(request: Request) -> bool:
-    return bool(TOKEN) and secrets.compare_digest(
-        request.headers.get("authorization", "").encode(), f"Bearer {TOKEN}".encode()
+def _valid_token(request: Request, token_value: str | None = None) -> bool:
+    expected = current_auth_token(request.app).value if token_value is None else token_value
+    return bool(expected) and secrets.compare_digest(
+        request.headers.get("authorization", "").encode(), f"Bearer {expected}".encode()
     )
+
+
+def has_proxy_headers(request: Request) -> bool:
+    return any(
+        key in PROXY_HEADERS or key.startswith("x-forwarded-")
+        for key in request.headers
+    )
+
+
+def _is_sensitive_write(request: Request) -> bool:
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return False
+    path = request.url.path
+    return path.startswith("/api/devices") or path.startswith("/api/system/update")
+
+
+def _check_local_origin(request: Request, *, strict_same_netloc: bool = False) -> None:
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return
+    origins = request.headers.getlist("origin")
+    referers = request.headers.getlist("referer")
+    if origins:
+        origin = origins[0] if len(origins) == 1 else ""
+    elif referers:
+        try:
+            ref = urlparse(referers[0] if len(referers) == 1 else "")
+            origin = f"{ref.scheme}://{ref.netloc}"
+        except ValueError:
+            origin = ""
+    else:
+        origin = None
+    if origin is not None:
+        match = LOCAL_ORIGIN.fullmatch(origin)
+        if not match or int(match[1] or 0) > 65535:
+            raise HTTPException(403, "请求来源不受信任")
+        if strict_same_netloc and origin.lower() != f"{request.url.scheme}://{request.url.netloc}".lower():
+            raise HTTPException(403, "请求来源不受信任")
 
 
 def authorize(request: Request):
@@ -245,49 +347,40 @@ def authorize(request: Request):
         return
     if request.method == "POST" and request.scope.get("endpoint") is devices_api.pair:
         return
-    if TOKEN:
-        if _valid_token(request):
+    cfg = current_auth_token(request.app)
+    if cfg.value:
+        if _valid_token(request, cfg.value):
             return
         authorization = request.headers.get("authorization", "")
+        devices_service = getattr(request.app.state, "devices", None)
         device_id = (
-            request.app.state.devices.authenticate(authorization[7:])
-            if authorization.startswith("Bearer ") else None
+            devices_service.authenticate(authorization[7:])
+            if devices_service is not None and authorization.startswith("Bearer ") else None
         )
-        if not device_id:
-            raise HTTPException(
-                401,
-                "请输入正确的访问令牌",
-                headers={"X-Neko-Auth": "invalid_token"},
-            )
-        request.state.device_id = device_id
-        return
+        if device_id:
+            request.state.device_id = device_id
+            return
+        if (
+            not authorization
+            and local_bypass_allowed(request, cfg)
+        ):
+            _check_local_origin(request, strict_same_netloc=_is_sensitive_write(request))
+            return
+        raise HTTPException(
+            401,
+            "请输入正确的访问令牌",
+            headers={"X-Neko-Auth": "invalid_token"},
+        )
 
     if (
         not request.client
-        or "x-forwarded-for" in request.headers
-        or "forwarded" in request.headers
+        or has_proxy_headers(request)
     ):
         raise HTTPException(403, "代理访问需设置 AGENT_TOKEN")
     client = request.client.host
     host = request.url.hostname
     if client in LOCAL and host in LOCAL:
-        if request.method not in {"GET", "HEAD", "OPTIONS"}:
-            origins = request.headers.getlist("origin")
-            referers = request.headers.getlist("referer")
-            if origins:
-                origin = origins[0] if len(origins) == 1 else ""
-            elif referers:
-                try:
-                    ref = urlparse(referers[0] if len(referers) == 1 else "")
-                    origin = f"{ref.scheme}://{ref.netloc}"
-                except ValueError:
-                    origin = ""
-            else:
-                origin = None
-            if origin is not None:
-                match = LOCAL_ORIGIN.fullmatch(origin)
-                if not match or int(match[1] or 0) > 65535:
-                    raise HTTPException(403, "请求来源不受信任")
+        _check_local_origin(request, strict_same_netloc=_is_sensitive_write(request))
         return
     if LAN and host == str(LAN.ip):
         try:
@@ -308,17 +401,30 @@ def authorize(request: Request):
 
 
 def local_request(request):
-    return (
-        request.client and request.client.host in LOCAL and request.url.hostname in LOCAL
-        and not any(
-            key in {"forwarded", "x-real-ip"} or key.startswith("x-forwarded-")
-            for key in request.headers
-        )
+    return bool(
+        request.client
+        and request.client.host in LOCAL
+        and request.url.hostname in LOCAL
+        and not has_proxy_headers(request)
     )
 
 
+def local_bypass_allowed(request, cfg: auth_token.TokenConfig | None = None) -> bool:
+    token_cfg = current_auth_token(request.app) if cfg is None else cfg
+    if token_cfg.source == "explicit":
+        return False
+    if token_cfg.source == "auto" and auth_token.local_no_auth_enabled():
+        return False
+    return local_request(request)
+
+
 def authorize_update(request):
-    return _valid_token(request) or (not TOKEN and bool(local_request(request)))
+    cfg = current_auth_token(request.app)
+    if _valid_token(request, cfg.value):
+        return True
+    if request.headers.get("authorization") or getattr(request.state, "device_id", None):
+        return False
+    return local_bypass_allowed(request, cfg)
 
 
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorize)], version=server_runtime.VERSION)
@@ -326,7 +432,9 @@ app.state.started_at = server_runtime.timestamp()
 app.state.build_id = build_id()
 app.state.authorize_update = authorize_update
 app.state.devices = devices.Devices()
-app.state.device_auth = lambda: (bool(TOKEN), LAN)
+app.state.auth_token = None
+app.state.device_auth = lambda: (bool(current_auth_token(app).value), LAN)
+app.state.auth_source = lambda: current_auth_token(app).source
 app.state.update_discovery = updates_api.Discovery()
 
 
@@ -348,7 +456,7 @@ async def update_admission(request, call_next):
                 response = await call_next(request)
             else:
                 response = JSONResponse({"detail": "正在切换版本"}, status_code=503)
-    if verified and (path != "/api/health" or local_request(request) or _valid_token(request)):
+    if verified and (path != "/api/health" or local_bypass_allowed(request) or _valid_token(request)):
         response.headers["X-Neko-Build"] = app.state.build_id
     return response
 
@@ -357,7 +465,7 @@ async def update_admission(request, call_next):
 async def health(request: Request):
     draining = events.is_shutting_down()
     body = {"status": "draining" if draining else "ok"}
-    if local_request(request) or _valid_token(request):
+    if local_bypass_allowed(request) or _valid_token(request):
         lock = getattr(request.app.state, "chat_lock", None)
         scheduler = getattr(request.app.state, "chat_scheduler", None)
         busy = list(events.activity_reasons())
@@ -388,6 +496,7 @@ async def health(request: Request):
 
 app.include_router(approvals_api.router)
 app.include_router(artifacts_api.router)
+app.include_router(media_api.router)
 app.include_router(events_api.router)
 app.include_router(devices_api.router)
 app.include_router(plugins_api.router)
@@ -1107,7 +1216,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                         live_chunks.append(ev["delta"])
                         runtime_trace.delta()
                         yield {"delta": ev["delta"]}
-                    elif "status" in ev or "approval_required" in ev or "approval_resolved" in ev:
+                    elif any(key in ev for key in ("status", "approval_required", "approval_resolved", "reply_media")):
                         yield ev
                     elif "tool_call" in ev:
                         call = ev["tool_call"]

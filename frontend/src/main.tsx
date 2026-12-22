@@ -51,6 +51,7 @@ import { parseWikiHash, wikiHash, type WikiRoute } from "./lib/wiki/wiki-route";
 import { PendingDecision } from "./components/pending-decision";
 import {
   clearAgentToken, nekoClientId, readAgentToken, redeemDevicePairCode, saveAgentToken,
+  submitLoginCredential,
   takePairCode, throwIfAgentAuthFailed,
 } from "./lib/agent-token";
 import { DevicesDialog, SidebarDevicesButton } from "./components/devices-dialog";
@@ -59,6 +60,9 @@ import { installAppViewport } from "./lib/app-viewport";
 import { installChatScroll } from "./lib/chat-scroll";
 import { createPwaInstall } from "./lib/pwa-install";
 import { continuationTakeovers, decisionForTurn, dismissDecision, latestPendingDecision, type DismissMode } from "./lib/decision-ui";
+import { ImageLightbox } from "./components/image-lightbox";
+import { ReplyMediaGallery } from "./components/reply-media-gallery";
+import { clearMediaCache, type PreviewImage } from "./lib/media-cache";
 import { MessageAttachments } from "./components/chat-attachment";
 import { CatThinking } from "./components/cat-thinking";
 import { dismissDialog, DialogClose, ModalDialog, SheetHandle } from "./components/modal-dialog";
@@ -133,7 +137,7 @@ import { ModelPicker, PROVIDER_ICONS } from "./components/model-picker";
 import { QuotaRingsWidget } from "./components/quota-rings";
 import { CustomSelect } from "./components/ui-select";
 import {
-  SidebarVersionFooter, UpdateBanner, VersionDialog, VersionNotice, VersionPanel,
+  SidebarVersionButton, UpdateBanner, VersionDialog, VersionNotice, VersionPanel,
 } from "./components/update-banner";
 import { useVersionUpdate } from "./hooks/use-version-update";
 import { buildDrift, refreshProtected, requestBuildRefresh } from "./lib/update-client";
@@ -560,6 +564,7 @@ function ToolChips({ items, openWiki }: { items: ToolTrace[]; openWiki: (id: num
 
 function App({ pairingError = "" }: { pairingError?: string }) {
   const [pairingNotice, setPairingNotice] = useState(pairingError);
+  const [loginPending, setLoginPending] = useState(false);
   const [theme, setTheme] = useState<keyof typeof themes>(
     localStorage.theme || "light",
   );
@@ -645,7 +650,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [versionOpen, setVersionOpen] = useState(false);
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [onlineDevices, setOnlineDevices] = useState<number | null>();
-  const [hasAgentToken, setHasAgentToken] = useState(() => Boolean(readAgentToken()));
   const authGeneration = useRef(0);
   const [usageRefreshKey, setUsageRefreshKey] = useState(0);
   const drawer = useRef<HTMLDialogElement>(null);
@@ -654,11 +658,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const panelRef = useRef<Panel | undefined>(panel);
   panelRef.current = panel;
   const [artifactPath, openMarkdownArtifact] = useState("");
+  const [preview, setPreview] = useState<{ images: PreviewImage[]; index: number }>();
+  const openImagePreview = useCallback((images: PreviewImage[], index: number) => setPreview({ images, index }), []);
   const lockSession = useCallback(() => {
+    setPreview(undefined);
+    clearMediaCache();
     authGeneration.current++;
     settledChatIds.current.clear();
     clearAgentToken();
-    setHasAgentToken(false);
     dismissDialog(drawer.current);
     openMarkdownArtifact("");
     setMobile(false);
@@ -681,12 +688,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     const headers = new Headers(options.headers);
     if (!headers.has("Authorization")) headers.set("Authorization", "Bearer " + token);
     if (!headers.has("X-Neko-Client-Id")) headers.set("X-Neko-Client-Id", nekoClientId());
-    const response = await fetch("./api/" + path, { ...options, cache: "no-store", headers });
+    const response = await fetch("./api/" + path, { cache: "no-store", ...options, headers });
     throwIfAgentAuthFailed(response, token, lockSession);
     if (!response.ok) {
       const detail = (await response.json().catch(() => ({}))).detail;
-      throw Error(
-        typeof detail === "string" ? detail : "请求失败，请检查服务并重试",
+      throw Object.assign(
+        new Error(typeof detail === "string" ? detail : "请求失败，请检查服务并重试"),
+        { status: response.status },
       );
     }
     observeBuild(response.headers.get("X-Neko-Build"));
@@ -766,13 +774,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
-  const [preview, setPreview] = useState<{ url: string; name: string }>();
-  useEffect(
-    () => () => {
-      if (preview) URL.revokeObjectURL(preview.url);
-    },
-    [preview],
-  );
 
   const model = provider === "auto" ? stats?.model : stats?.models[provider];
   const cloud = provider === "auto" ? stats?.cloud : provider === "deepseek";
@@ -1713,6 +1714,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         if (previous !== next) setLiveChat(next);
         setTurns((current) => applyChatEvent(current, previous, event));
         if (type === "chat_steered") {
+          if (event.reply_media_omitted) setToast({ message: "回复最多保留 4 张图片，本次合并已达到上限。" });
           setStoppingId((current) => current === event.from_id ? event.to_id : current);
           setApprovals((current) => current.map((item) =>
             item.scope_type === "main_chat" && item.message_id === event.from_id
@@ -2231,14 +2233,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     try {
       const blob = await (await api(path)).blob();
       const url = URL.createObjectURL(blob);
-      if (item.mime?.startsWith("image/")) setPreview({ url, name: item.name });
-      else {
-        const link = document.createElement("a");
-        link.download = item.name;
-        link.href = url;
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 30000);
-      }
+      const link = document.createElement("a");
+      link.download = item.name;
+      link.href = url;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
     } catch (e) {
       setError(String(e));
     }
@@ -2805,9 +2804,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         })}
       </div>
       <PwaInstallButton install={pwaInstall} />
-      <SidebarDevicesButton count={onlineDevices} onClick={() => setDevicesOpen(true)} />
-      <SidebarVersionFooter update={versionUpdate} onOpen={openVersion}
-        onLogout={hasAgentToken ? lockSession : undefined} />
+      <div className="sidebar-footer">
+        <SidebarDevicesButton count={onlineDevices} onClick={() => setDevicesOpen(true)} />
+        <SidebarVersionButton update={versionUpdate} onOpen={openVersion} />
+      </div>
     </>
   );
 
@@ -3031,12 +3031,22 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {locked ? (
             <form
               className="login card"
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
-                authGeneration.current++;
-                saveAgentToken(String(new FormData(e.currentTarget).get("key") || "").trim());
-                setHasAgentToken(true);
-                load();
+                if (loginPending) return;
+                const raw = String(new FormData(e.currentTarget).get("key") || "").trim();
+                if (!raw) return;
+                setPairingNotice("");
+                setLoginPending(true);
+                try {
+                  await submitLoginCredential(raw);
+                  authGeneration.current++;
+                  load();
+                } catch (error) {
+                  setPairingNotice(error instanceof Error ? error.message : "配对码无效或已过期，请重新扫码");
+                } finally {
+                  setLoginPending(false);
+                }
               }}
             >
               <img src={avatar} width="80" alt="Neko" />
@@ -3045,9 +3055,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 name="key"
                 type="password"
                 required
-                placeholder="访问令牌"
+                autoComplete="off"
+                placeholder="访问令牌或 8 位配对码"
               />
-              <button className="primary">进入</button>
+              <button className="primary" disabled={loginPending}>
+                {loginPending ? "连接中…" : "进入"}
+              </button>
             </form>
           ) : wiki ? (
             <Suspense fallback={<p role="status">正在打开 Wiki…</p>}>
@@ -3214,7 +3227,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           <div className="mine">
                             <QuoteBlock value={t} />
                             <Markdown text={t.content} inline />
-                            <MessageAttachments turn={t} api={api} open={openAttachment} />
+                            <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
                           </div>
                         </div>
                       )}
@@ -3253,7 +3266,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                 </>
                               ) : streamedReply.display ? (
                                 <Markdown text={streamedReply.display} />
-                              ) : t.decision ? null : (
+                              ) : t.decision || t.reply_media?.length ? null : (
                                 "回复已中断"
                               )}
                               {approvals
@@ -3273,6 +3286,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               )}
                             </>
                           )}
+                          <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
                           {isCallback && t.callback_subtask_id && (
                             <CallbackDelivery id={t.callback_subtask_id} meta={t.callback_meta}
                               reportPath={t.subtask_report_path} reportChars={t.subtask_report_chars}
@@ -3470,11 +3484,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             <div className="text">
                               <QuoteBlock value={t} />
                               <Markdown text={t.content} inline />
-                              <MessageAttachments turn={t} api={api} open={openAttachment} />
+                              <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
                             </div>
                           )}
                           <div className="text">
                             {t.reply && <Markdown text={t.reply} />}
+                            <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
                             {t.callback_subtask_id && t.subtask_report_path && (
                               <ReportChip id={t.callback_subtask_id} filename={t.subtask_report_path}
                                 chars={t.subtask_report_chars} fallbackTitle="后台任务完整报告" json={json} />
@@ -3499,12 +3514,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             <div className="text">
                               <QuoteBlock value={t} />
                               <Markdown text={t.content} inline />
-                              <MessageAttachments turn={t} api={api} open={openAttachment} />
+                              <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
                             </div>
                           )}
-                          {(t.reply || t.decision) && (
+                          {(t.reply || t.decision || Boolean(t.reply_media?.length)) && (
                               <div className="text">
                                 {t.reply && <Markdown text={t.reply} />}
+                                <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
                                 {t.callback_subtask_id && t.subtask_report_path && (
                                   <ReportChip id={t.callback_subtask_id} filename={t.subtask_report_path}
                                     chars={t.subtask_report_chars} fallbackTitle="后台任务完整报告" json={json} />
@@ -3838,7 +3854,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               route +
                               " " +
                               draft.replace(
-                            /^\/(?:dispatch|派发)\s+(?:agy|codex|claude|dsh|ollama|deepseek|auto)\s+/i,
+                                /^\/(?:dispatch|派发)\s+(?:agy|codex|claude|dsh|ollama|deepseek|auto)\s+/i,
                                 "",
                               ),
                           );
@@ -4457,18 +4473,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           </div>
         </ModalDialog>
       )}
-      {preview && (
-        <ModalDialog
-          className="preview"
-          aria-label="附件预览"
-          onDismiss={() => setPreview(undefined)}
-        >
-          <div className="preview-head"><DialogClose label="关闭预览" /></div>
-          <img src={preview.url} alt={preview.name} />
-          <a href={preview.url} download={preview.name}>
-            下载原图
-          </a>
-        </ModalDialog>
+      {!locked && preview && (
+        <ImageLightbox images={preview.images} initialIndex={preview.index} api={api}
+          close={() => setPreview(undefined)} />
       )}
       {!locked && artifactPath && (
         <MarkdownArtifactPreview key={artifactPath} path={artifactPath}

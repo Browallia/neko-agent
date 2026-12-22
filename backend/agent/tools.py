@@ -4,13 +4,15 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import date
+from pathlib import Path
 
 from fastapi import HTTPException
 
 from backend.agent import checks, decisions, preferences
 from backend.agent.tool_schemas import PREFERENCE_TOOLS
-from backend.core import storage, todos
+from backend.core import config, media, storage, todos
 from backend.core.storage import (
     database,
     get_settings,
@@ -315,6 +317,7 @@ def knowledge_tool(name, args, turn):
 
 
 TOOL_LABELS = {
+    "attach_reply_image": "附加图片",
     "web_search": "联网检索",
     "web_fetch": "网页抓取",
     "read_skill": "读取 Skill",
@@ -354,6 +357,7 @@ def execute_tool(
     *,
     request_approval: Callable[[str, dict, dict], str] | None = None,
     plugin_only: bool = False,
+    emit_reply_media: bool = True,
 ) -> tuple[bool, dict, str, dict | None]:
     """Execute a registered tool safely. Returns (ok, payload, summary, created_subtask)."""
     from backend.plugins import manager as plugins
@@ -496,6 +500,53 @@ def execute_tool(
             and (name == "update_profile" or args.get("action") != "list")
         ):
             raise ValueError("此次选择保留长期偏好，禁止写入")
+        if name == "attach_reply_image":
+            path, media_id = args.get("path"), args.get("media_id")
+            caption = args.get("caption", "")
+            if (
+                not eff_ctx.message_id or eff_ctx.scope_type != "main_chat" or turn.get("_background_app_mcp")
+                or bool(path) == bool(media_id) or not isinstance(caption, str)
+            ):
+                return False, {"ok": False, "error": "请在当前回复中提供一个图片路径或续跑图片引用"}, "附图未成功", None
+            try:
+                with ExitStack() as staged:
+                    image = None
+                    if path:
+                        local_workdir = Path(eff_ctx.workdir or config.SUBTASK_WORKDIR).expanduser().absolute()
+                        workdir = config.router_workspace() if turn.get("_app_mcp") else local_workdir
+                        roots = media.source_roots(workdir, local_workdir)
+                        try:
+                            image = staged.enter_context(media.stage_image(
+                                path, allowed_roots=roots, workdir=workdir, caption=caption,
+                            ))
+                        except media.MediaError as exc:
+                            if (
+                                not turn.get("_app_mcp") or not isinstance(exc.__cause__, FileNotFoundError)
+                                or Path(path).is_absolute() or path.startswith("~")
+                            ):
+                                raise
+                            image = staged.enter_context(media.stage_image(
+                                path, allowed_roots=roots, workdir=local_workdir, caption=caption,
+                            ))
+                    db = staged.enter_context(database())
+                    db.execute("BEGIN IMMEDIATE")
+                    mid = storage.reply_anchor(db, eff_ctx.message_id)
+                    active = db.execute("SELECT steer_status FROM messages WHERE id=?", (mid,)).fetchone()
+                    plan = continuations.running_turn(db, mid)
+                    cancelled = eff_ctx.cancel_token is not None and eff_ctx.cancel_token.is_cancelled
+                    wrong_turn = base_ctx.message_id is not None and storage.reply_anchor(db, base_ctx.message_id) != mid
+                    if active is None or cancelled or wrong_turn or (active["steer_status"] != "running" and not plan):
+                        raise media.MediaError("当前回复已结束或不存在")
+                    if media_id:
+                        item = media.attach_pending(db, media_id, mid, continuations.media_task_ids(db, plan))
+                    else:
+                        item = media.commit_image(db, image, message_id=mid)
+            except (media.MediaError, OSError, RuntimeError, UnicodeError) as exc:
+                error = str(exc) if isinstance(exc, media.MediaError) else "图片路径或存储不可用"
+                return False, {"ok": False, "error": error}, "附图未成功", None
+            if emit_reply_media and eff_ctx.emit_event is not None:
+                eff_ctx.emit_event({"reply_media": item})
+            return True, {"ok": True, "media": item}, "已附加图片", None
         if name == "check_cli":
             if (args.get("program"), args.get("probe")) not in turn.get("_checks", ()):
                 raise ValueError("当前对话没有可用的受信检查项")

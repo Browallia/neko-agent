@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import logging
 import os
 import signal
 import sys
@@ -11,17 +12,110 @@ from pathlib import Path
 
 import uvicorn
 
-from backend.core import events
+from backend.core import auth_token, devices, events, network_addresses
 from backend.ops import server_ctl, update_gate
 from backend.ops import server_runtime as runtime
+from backend.ops.terminal_qr import render_terminal_qr
+
+logger = logging.getLogger(__name__)
+
+
+def _display_path(path: Path) -> str:
+    home = Path.home()
+    try:
+        return "~/" + str(path.relative_to(home))
+    except ValueError:
+        return str(path)
+
+
+def format_startup_output(
+    app_obj,
+    *,
+    host: str,
+    port: int,
+    token_cfg: auth_token.TokenConfig,
+    lan=None,
+    interactive: bool,
+) -> str:
+    addresses = network_addresses.pairing_addresses(
+        {"host": host, "port": port}, token=bool(token_cfg.value), lan=lan,
+    )
+    lan_reachable = addresses["lan_reachable"]
+    token_file_part = f", token_file={_display_path(token_cfg.path)}" if token_cfg.path else ""
+    if not interactive:
+        return (
+            f"Neko listening on {host}:{port} "
+            f"(auth={token_cfg.source}{token_file_part}, lan_reachable={str(lan_reachable).lower()})"
+        )
+
+    lines = ["", f"Neko is running on {host}:{port}"]
+    local_note = (
+        " (local loopback bypass enabled)"
+        if token_cfg.source == "auto" and not auth_token.local_no_auth_enabled()
+        else ""
+    )
+    lines.append(f"  Local:      http://127.0.0.1:{port}/{local_note}")
+    if token_cfg.path:
+        lines.append(f"  Token file: {_display_path(token_cfg.path)} (0600, never printed)")
+    elif token_cfg.source == "explicit":
+        lines.append("  Auth:       explicit AGENT_TOKEN")
+
+    if token_cfg.source == "lan_legacy":
+        if addresses["endpoints"]:
+            lines.append(f"  LAN:        {addresses['endpoints'][0]['url']}")
+        lines.append(
+            "  Notice:     Legacy AGENT_LAN mode is active. Remove AGENT_LAN to enable "
+            "auto strong token and QR pairing."
+        )
+        return "\n".join(lines) + "\n"
+
+    endpoints = addresses["endpoints"]
+    devices_service = getattr(app_obj.state, "devices", None)
+    if endpoints and token_cfg.value and devices_service is not None:
+        try:
+            issued = devices_service.issue()
+        except devices.DeviceError as exc:
+            lines.append(f"  Notice:     Could not issue startup pairing code: {exc}")
+        else:
+            primary_url = server_ctl.format_pair_url(endpoints[0]["url"], issued["code"])
+            minutes = max(1, int(issued["ttl_seconds"]) // 60)
+            lines.append("")
+            try:
+                lines.append(render_terminal_qr(primary_url))
+            except Exception as exc:
+                logger.warning("终端二维码渲染失败，已降级为文本配对链接: %s", exc)
+                lines.append("  QR Code:    (unavailable; install `segno` or open Pair URL directly)")
+            lines.append(f"  Pair URL:   {primary_url}")
+            lines.append(f"  Pair Code:  {issued['code']} (one-time, expires in {minutes} min)")
+            lines.append(
+                "  Refresh:    Open 'Devices' in the sidebar or run "
+                "`python -m backend.ops.server_ctl pair`"
+            )
+    elif addresses["listen_restricted"]:
+        lines.append(
+            f"  Notice:     Bound to loopback ({host}:{port}); no LAN QR code generated. "
+            "Unset HOST=127.0.0.1 or set HOST=0.0.0.0 for LAN QR pairing."
+        )
+    return "\n".join(lines) + "\n"
+
+
+def emit_startup_output(app_obj, *, host: str, port: int, token_cfg: auth_token.TokenConfig, lan=None) -> None:
+    no_banner = os.getenv("NEKO_NO_BANNER", "").strip().lower() in {"1", "true", "yes", "on"}
+    interactive = sys.stdout.isatty() and not no_banner
+    text = format_startup_output(
+        app_obj, host=host, port=port, token_cfg=token_cfg, lan=lan, interactive=interactive,
+    )
+    print(text, flush=True)
 
 
 class Server(uvicorn.Server):
-    def __init__(self, config, control_path, runtime_path, policy):
+    def __init__(self, config, control_path, runtime_path, policy, *, on_started=None, app_obj=None):
         super().__init__(config)
         self.control_path = control_path
         self.runtime_path = runtime_path
         self.policy = policy
+        self.on_started = on_started
+        self.app_obj = app_obj
         self.loop: asyncio.AbstractEventLoop | None = None
 
     async def serve(self, sockets=None):
@@ -58,6 +152,11 @@ class Server(uvicorn.Server):
                 self.handle_control, path=self.control_path, limit=4096,
             )
             await server_ctl.resume_external(self.runtime_path)
+            if self.on_started is not None:
+                try:
+                    self.on_started()
+                except Exception:
+                    logger.warning("启动横幅输出失败，将继续运行服务", exc_info=True)
 
     async def shutdown(self, sockets=None):
         events.begin_shutdown()
@@ -68,14 +167,14 @@ class Server(uvicorn.Server):
         await super().shutdown(sockets)
 
     async def handle_control(self, reader, writer):
-        await server_ctl.handle_control(self.runtime_path, self.policy, reader, writer)
+        await server_ctl.handle_control(self.runtime_path, self.policy, reader, writer, app=self.app_obj)
 
 
 def main():
     root = runtime.load_environment()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default=os.getenv("HOST") or "127.0.0.1")
-    parser.add_argument("--port", type=int, default=os.getenv("PORT") or "8000")
+    parser.add_argument("--host", default=os.getenv("HOST") or runtime.DEFAULT_HOST)
+    parser.add_argument("--port", type=int, default=os.getenv("PORT") or str(runtime.DEFAULT_PORT))
     parser.add_argument("--timeout-graceful-shutdown", type=int,
                         default=os.getenv("GRACEFUL_SHUTDOWN_TIMEOUT") or "15")
     args = parser.parse_args()
@@ -101,7 +200,17 @@ def main():
         control.unlink(missing_ok=True)
         stack.callback(control.unlink, missing_ok=True)
         policy = runtime.launch_policy(root)
-        from backend.app import app
+        import backend.app as app_module
+
+        app = app_module.app
+        lan = getattr(app_module, "LAN", None)
+        token_cfg = auth_token.resolve_master_token(root, lan=lan)
+        auth_token.assert_bind_security(args.host, token_cfg, lan=lan)
+        setter = getattr(app_module, "set_auth_token", None)
+        if callable(setter):
+            setter(token_cfg, app)
+        else:
+            app.state.auth_token = token_cfg
 
         app.state.server_launch = {
             "host": args.host,
@@ -122,7 +231,12 @@ def main():
         server = Server(uvicorn.Config(
             app, host=args.host, port=args.port, proxy_headers=False, workers=1,
             timeout_graceful_shutdown=args.timeout_graceful_shutdown, lifespan="on",
-        ), control, path, policy)
+        ), control, path, policy,
+            app_obj=app,
+            on_started=lambda: emit_startup_output(
+                app, host=args.host, port=args.port, token_cfg=token_cfg, lan=lan,
+            ),
+        )
         server.run()
 
 

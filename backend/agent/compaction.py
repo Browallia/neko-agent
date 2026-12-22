@@ -9,7 +9,7 @@ from datetime import datetime
 import httpx
 
 from backend.agent import deepseek, preferences
-from backend.core import storage
+from backend.core import media, storage
 from backend.safety.secret_detector import redact_secrets
 
 logger = logging.getLogger(__name__)
@@ -278,6 +278,8 @@ def _deterministic_summary(
     for row in rows:
         content = _clean_line(row["content"], 110)
         reply = _clean_line(row["reply"], 130)
+        if isinstance(row, dict) and row.get("image_hint"):
+            buckets["facts"].extend(row["image_hint"].splitlines())
         topic_raw = row["topic"]
         topic = None
         if isinstance(topic_raw, str) and topic_raw:
@@ -348,11 +350,14 @@ def _format_turns_for_llm(rows: list) -> str:
     for row in rows:
         content = _clean_line(row["content"], 320)
         reply = _clean_line(row["reply"], 360)
-        if not content and not reply:
+        image_hint = row.get("image_hint", "") if isinstance(row, dict) else ""
+        if not content and not reply and not image_hint:
             continue
         lines.append(f"[#{row['id']} {row['domain']}] 用户：{content}")
         if reply:
             lines.append(f"助手：{reply}")
+        if image_hint:
+            lines.append(image_hint)
     return "\n".join(lines)
 
 
@@ -446,8 +451,11 @@ def compact_session(
                 "state": context_state(db),
             }
 
+        images = media.by_message(db, [row["id"] for row in target_rows])
+        target_rows = [dict(row, image_hint=media.context_lines(images.get(row["id"], ()))) for row in target_rows]
+
     chars_before = sum(
-        len(r["content"] or "") + len(r["reply"] or "") for r in target_rows
+        len(r["content"] or "") + len(r["reply"] or "") + len(r["image_hint"]) for r in target_rows
     )
     upto_id = target_rows[-1]["id"]
     total_covered = (prev["source_count"] if prev and prev_summary else 0) + len(

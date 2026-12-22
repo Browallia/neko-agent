@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.agent.reply_sanitizer import sanitize_reply
-from backend.core import config, storage, telemetry
+from backend.core import config, media, storage, telemetry
 from backend.core.storage import count_tokens
 from backend.knowledge.router import SECRET
 from backend.runtime import runners
@@ -206,6 +206,7 @@ def _collect_pending_callbacks(
                        ORDER BY id ASC""",
                     (last_mid, current_mid),
                 ).fetchall()
+            callback_media = media.by_message(db, [row["id"] for row in rows])
     except (OSError, sqlite3.Error):
         return callbacks, updated_revs
 
@@ -218,7 +219,8 @@ def _collect_pending_callbacks(
         if not (is_new or is_polished):
             continue
         raw_reply = (row["reply"] or "").strip()
-        if not raw_reply:
+        image_hint = media.context_lines(callback_media.get(mid, ()))
+        if not raw_reply and not image_hint:
             continue
         safe_reply = _subtasks.safe_detail(raw_reply)[:1200]
         header = _subtasks.safe_detail(row["quoted_text"]) or f"子任务 #{row['callback_subtask_id']}"
@@ -232,6 +234,8 @@ def _collect_pending_callbacks(
         body = f"【后台子任务回传 · {header}{suffix}】\n{safe_reply}"
         if dec_hint:
             body += f"\n{_subtasks.safe_detail(dec_hint)}"
+        if image_hint:
+            body += f"\n{image_hint}"
         callbacks.append({"role": "assistant", "content": body})
     return callbacks, updated_revs
 

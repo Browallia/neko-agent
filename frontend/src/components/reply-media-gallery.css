@@ -1,0 +1,68 @@
+.reply-media-gallery {
+  display: grid;
+  width: min(100%, 560px);
+  min-width: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-block: 10px;
+}
+
+.reply-media-gallery[data-count="1"] {
+  width: min(100%, 480px);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.reply-media-gallery[data-count="3"] > :first-child { grid-column: 1 / -1; }
+
+.reply-media-frame {
+  display: grid;
+  width: 100%;
+  min-height: 44px;
+  max-height: 360px;
+  position: relative;
+  place-items: center;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-hover);
+}
+
+.reply-media-frame img {
+  width: 100%;
+  height: 100%;
+  position: absolute;
+  inset: 0;
+  object-fit: contain;
+}
+
+.reply-media-frame.is-loading {
+  animation: reply-media-pulse 1.4s ease-in-out infinite alternate;
+}
+
+@keyframes reply-media-pulse {
+  from { opacity: .6; }
+  to { opacity: 1; }
+}
+
+.reply-media-caption {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 2px 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.reply-media-caption > :first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reply-media-caption > :last-child { flex: none; }
+.reply-media-error { padding: 8px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .reply-media-frame.is-loading { animation: none; }
+}

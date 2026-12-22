@@ -105,8 +105,8 @@ test("device launcher works expanded, on the 40px rail, and in the mobile drawer
       if (layout === "rail") assert.equal(Math.round((await launcher.boundingBox()).width), 40);
       await launcher.click();
       const dialog = page.getByRole("dialog", { name: "设备与连接" });
-      await dialog.getByText(/当前仅监听本机/).waitFor();
       await dialog.getByRole("img", { name: "设备连接二维码" }).waitFor();
+      assert.equal(await dialog.getByText(/当前仅监听本机/).count(), 0);
       const link = dialog.getByRole("textbox", { name: "设备连接链接" });
       assert.equal(await link.inputValue(), "https://example.net/neko/?pair=ABCD2345");
       if (layout === "expanded") {
@@ -128,6 +128,85 @@ test("device launcher works expanded, on the 40px rail, and in the mobile drawer
       }
       await dialog.getByRole("button", { name: "关闭设备与连接" }).click();
       if (layout === "expanded") await page.getByRole("button", { name: "设备 · 3 在线" }).waitFor();
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+test("sidebar footer adapts version and install controls to expanded, rail, and mobile layouts", async () => {
+  const browser = await chromium.launch();
+  try {
+    for (const layout of ["expanded", "rail", "mobile"]) {
+      const mobile = layout === "mobile";
+      const page = await browser.newPage({ viewport: { width: mobile ? 320 : 1280, height: 760 } });
+      const version = mobile ? "0.9.4-beta.20261223+abcdef123456" : "0.9.4";
+      await page.addInitScript(rail => {
+        localStorage.setItem("agentToken", "browser-test-token");
+        if (rail) localStorage.setItem("rail", "true");
+      }, layout === "rail");
+      let checks = 0;
+      await mockApi(page, (route, path) => {
+        if (path === "/api/system/update/check") checks++;
+        if (path === "/api/version" || path === "/api/system/update/check") {
+          return route.fulfill({ json: {
+            current_version: version, latest_version: checks ? "0.9.5" : null,
+            update_available: checks > 0, can_check: true, can_apply: false, pending_update: {},
+          } });
+        }
+        return route.fulfill({ status: 404, json: {} });
+      });
+      await page.goto(base);
+      async function openSidebar() {
+        if (mobile) await page.getByRole("button", { name: "打开侧边栏" }).last().click();
+      }
+      await openSidebar();
+      const sidebar = page.locator("aside");
+      const install = sidebar.getByRole("button", { name: "安装到桌面" });
+      const initial = sidebar.getByRole("button", { name: `v${version} · 检查更新` });
+      await initial.waitFor();
+      assert.equal(await sidebar.getByRole("button", { name: "退出登录" }).count(), 0);
+      assert.equal(await initial.locator(".sidebar-version-hint").isVisible(), layout === "expanded");
+      assert.equal(await initial.locator(".sidebar-version-arrow").isVisible(), layout !== "rail");
+      assert.equal(await initial.locator(".sidebar-version-dot").count(), 0);
+      if (mobile) {
+        assert.equal(await install.isVisible(), false);
+        assert.ok((await initial.boundingBox()).height >= 40);
+        const number = initial.locator(".sidebar-version-number");
+        assert.equal(await number.textContent(), `v${version}`);
+        assert.ok(await number.evaluate(el => el.scrollWidth === el.clientWidth && el.scrollHeight === el.clientHeight));
+        const devices = sidebar.getByRole("button", { name: /设备 · / });
+        assert.ok((await devices.boundingBox()).height >= 40);
+      } else {
+        await install.waitFor();
+        assert.equal(await install.locator(".pwa-install-label").isVisible(), layout === "expanded");
+        await install.click();
+        const guide = page.getByRole("dialog", { name: "安装到桌面" });
+        await guide.waitFor();
+        await guide.getByRole("button", { name: "关闭安装指南" }).click();
+        await page.evaluate(() => window.dispatchEvent(new Event("appinstalled")));
+        await install.waitFor({ state: "detached" });
+      }
+      if (layout === "rail") {
+        assert.equal(Math.round((await initial.boundingBox()).width), 40);
+        assert.ok(await initial.locator(".sidebar-version-number").evaluate(number =>
+          number.scrollWidth === number.clientWidth));
+      }
+      await initial.click();
+      const dialog = page.getByRole("dialog", { name: "应用版本" });
+      await dialog.getByText("可更新到 v0.9.5").waitFor();
+      assert.equal(checks, 1);
+      if (mobile) assert.equal(await sidebar.isVisible(), false);
+      await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+      await openSidebar();
+      const available = sidebar.getByRole("button", { name: `v${version} · 有新版本` });
+      await available.locator(".sidebar-version-dot").waitFor();
+      assert.equal(await available.getByText("有新版本").isVisible(), layout === "expanded");
+      assert.equal(await available.locator(".sidebar-version-arrow").isVisible(), mobile);
+      await available.click();
+      await dialog.getByText("可更新到 v0.9.5").waitFor();
+      assert.equal(checks, 1);
       await page.close();
     }
   } finally {

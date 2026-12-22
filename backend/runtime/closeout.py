@@ -21,6 +21,7 @@ CLOSEOUT_PROMPT_CONTRACT = (
     "（- **小标题**：具体数字或结果）展开。禁止 300 字以上不换行，不复述 risk，不写空壳过程套话。\n"
     "did: 内部工程记账，一句话概括已完成事项\n"
     "artifacts: 关键产物、修改文件路径或报告要点（无则写 无）\n"
+    "images: 需展示的本机 PNG/JPEG/WebP/GIF 路径（可用 path | 图注，多图用分号或换行；无则省略）\n"
     "verified: 验证命令与结果（未验证则写 无）\n"
     "pitfalls: 跨任务经验沉淀、踩坑记录或常规备注（无则写 无）\n"
     "risk: 仅记录影响交付正确性的当前阻塞或仍未通过的必要验证（无则省略）\n"
@@ -63,6 +64,7 @@ _KEY_ALIASES: dict[str, str] = {
     "产物": "artifacts",
     "关键产物": "artifacts",
     "文件": "artifacts",
+    **dict.fromkeys(("images", "image", "preview_images", "图片", "预览图"), "images"),
     "verified": "verified",
     "verify": "verified",
     "verification": "verified",
@@ -217,7 +219,7 @@ def _clean_value(value: str, workdir: str | None = None, *, multiline: bool = Fa
     return redacted
 
 
-def _parse_kv_body(body: str, workdir: str | None = None) -> dict[str, str]:
+def _closeout_fields(body: str) -> dict[str, list[str]]:
     fields: dict[str, list[str]] = {}
     current_key: str | None = None
     key_indent = 0
@@ -264,8 +266,28 @@ def _parse_kv_body(body: str, workdir: str | None = None) -> dict[str, str]:
             if cleaned_item:
                 fields[current_key].append(cleaned_item)
 
+    return fields
+
+
+def _closeout_match(text):
+    match = _CLOSEOUT_BLOCK_RE.search(text)
+    if match is not None:
+        return match
+    return next(reversed(list(_CLOSEOUT_ANYWHERE_RE.finditer(text))), None)
+
+
+def image_fields(text: str | None) -> dict[str, str]:
+    """Read media declarations for internal import before display redaction."""
+    match = _closeout_match(text or "")
+    if match is None:
+        return {}
+    fields = _closeout_fields(match.group(1))
+    return {key: "；".join(fields[key]) for key in ("images", "artifacts") if fields.get(key)}
+
+
+def _parse_kv_body(body: str, workdir: str | None = None) -> dict[str, str]:
     parsed: dict[str, str] = {}
-    for key, values in fields.items():
+    for key, values in _closeout_fields(body).items():
         if key == "answer":
             cleaned = _clean_value("\n".join(values), workdir, multiline=True)
             if "[已隐藏" in cleaned:
@@ -295,12 +317,9 @@ def extract_closeout(
     """Parse trailing or embedded <closeout> block and return (closeout_dict, clean_visible_text)."""
     if not text:
         return None, ""
-    match = _CLOSEOUT_BLOCK_RE.search(text)
+    match = _closeout_match(text)
     if match is None:
-        matches = list(_CLOSEOUT_ANYWHERE_RE.finditer(text))
-        if not matches:
-            return None, text
-        match = matches[-1]
+        return None, text
     parsed = _parse_kv_body(match.group(1), workdir=workdir)
     clean_text = (text[: match.start()] + text[match.end() :]).strip()
     if not parsed:
@@ -636,7 +655,7 @@ def merge_closeouts(items: list[dict[str, str]]) -> dict[str, str]:
         merged["answer"] = combined
 
     # Additive fields: merge distinct entries across turns
-    for key in ("did", "artifacts", "verified", "pitfalls"):
+    for key in ("did", "artifacts", "images", "verified", "pitfalls"):
         parts: list[str] = []
         for item in valid:
             val = (item.get(key) or "").strip()
@@ -661,7 +680,7 @@ def format_closeout_block(data: dict[str, str]) -> str:
     if not data:
         return ""
     lines = ["<closeout>"]
-    ordered_keys = ("status", "answer", "did", "artifacts", "verified", "pitfalls", "risk", "next")
+    ordered_keys = ("status", "answer", "did", "artifacts", "images", "verified", "pitfalls", "risk", "next")
     for key in ordered_keys:
         val = (data.get(key) or "").strip()
         if val:

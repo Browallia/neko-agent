@@ -52,6 +52,12 @@ def owner_action(operation, *args):
 async def list_devices(request: Request, response: Response):
     response.headers.update(NO_STORE)
     token, lan = request.app.state.device_auth()
+    auth_source = getattr(request.app.state, "auth_source", None)
+    token_source = (
+        auth_source()
+        if callable(auth_source)
+        else ("explicit" if token else "lan_legacy" if lan else "none")
+    )
     # Keep the plugin status-panel hook on its host's event loop.
     addresses = network_addresses.pairing_addresses(
         getattr(request.app.state, "server_launch", None), token=token, lan=lan,
@@ -60,6 +66,7 @@ async def list_devices(request: Request, response: Response):
     return {
         **snapshot, **addresses,
         "auth_mode": "token" if token else "lan" if lan else "local_only",
+        "token_source": token_source,
         "current_key": devices.presence_key(
             getattr(request.state, "device_id", None), request.headers.get("x-neko-client-id")
         ),

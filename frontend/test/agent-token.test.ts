@@ -3,9 +3,12 @@ import test from "node:test";
 import { Window } from "happy-dom";
 import {
   clearAgentToken,
+  DevicePairError,
   isAgentTokenRejectedResponse,
+  normalizePairCode,
   readAgentToken,
   saveAgentToken,
+  submitLoginCredential,
   throwIfAgentAuthFailed,
 } from "../src/lib/agent-token.ts";
 
@@ -78,4 +81,92 @@ test("only a marked 401 can reject the current agent token", (t) => {
   saveAgentToken("saved");
   assert.throws(() => throwIfAgentAuthFailed(rejected, "saved"), /请输入正确的访问令牌/);
   assert.equal(browser.localStorage.getItem("agentToken"), null);
+});
+
+test("login credential redeems 8-char pair codes and falls back for 8-char explicit tokens", async (t) => {
+  const browser = new Window({ url: "http://localhost" });
+  Object.assign(globalThis, { localStorage: browser.localStorage, sessionStorage: browser.sessionStorage });
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "localStorage");
+    Reflect.deleteProperty(globalThis, "sessionStorage");
+  });
+
+  assert.equal(normalizePairCode("abcdef23"), "ABCDEF23");
+  assert.equal(normalizePairCode("password"), "PASSWORD");
+
+  // 1) Valid 8-char pairing code redeems device token without calling verifyToken.
+  let redeemedCode = "";
+  let verifyCalls = 0;
+  const paired = await submitLoginCredential("abcdef23", {
+    redeem: async (code) => {
+      redeemedCode = code;
+      saveAgentToken("neko_dev_" + "a".repeat(43));
+    },
+    verifyToken: async () => {
+      verifyCalls++;
+      return false;
+    },
+  });
+  assert.equal(paired, "paired");
+  assert.equal(redeemedCode, "ABCDEF23");
+  assert.equal(verifyCalls, 0);
+  assert.equal(readAgentToken(), "neko_dev_" + "a".repeat(43));
+
+  // 2) 8-char explicit AGENT_TOKEN like "password" falls back when pair endpoint rejects with 400.
+  clearAgentToken();
+  let verifiedRaw = "";
+  const fallback = await submitLoginCredential("password", {
+    redeem: async () => {
+      throw new DevicePairError("配对码无效或已过期，请重新扫码", 400);
+    },
+    verifyToken: async (token) => {
+      verifiedRaw = token;
+      return token === "password";
+    },
+  });
+  assert.equal(fallback, "token");
+  assert.equal(verifiedRaw, "password");
+  assert.equal(readAgentToken(), "password");
+
+  // 3) Invalid 8-char code when token verification also fails keeps error and does not save token.
+  clearAgentToken();
+  await assert.rejects(
+    () => submitLoginCredential("badcode2", {
+      redeem: async () => {
+        throw new DevicePairError("配对码无效或已过期，请重新扫码", 400);
+      },
+      verifyToken: async () => false,
+    }),
+    /配对码无效或已过期/,
+  );
+  assert.equal(readAgentToken(), "");
+
+  // 4) Non-400 pairing error (e.g. 429 rate limit) does not silently fall back to token verification.
+  let rateLimitVerifyCalls = 0;
+  await assert.rejects(
+    () => submitLoginCredential("password", {
+      redeem: async () => {
+        throw new DevicePairError("配对尝试过多，请稍后再试", 429);
+      },
+      verifyToken: async () => {
+        rateLimitVerifyCalls++;
+        return true;
+      },
+    }),
+    /配对尝试过多/,
+  );
+  assert.equal(rateLimitVerifyCalls, 0);
+  assert.equal(readAgentToken(), "");
+
+  // 5) Non-8-char token skips pairing and saves directly.
+  const regular = await submitLoginCredential("my-long-master-token", {
+    redeem: async () => {
+      throw new Error("should not redeem");
+    },
+    verifyToken: async () => {
+      throw new Error("should not verify");
+    },
+  });
+  assert.equal(regular, "token");
+  assert.equal(readAgentToken(), "my-long-master-token");
 });

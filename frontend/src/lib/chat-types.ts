@@ -278,6 +278,7 @@ export type Turn = {
   continuation_meta?: ContinuationMeta | null;
   morning_briefing?: MorningBriefing | null;
   ui_cards?: PluginViewCardData[];
+  reply_media?: ReplyMedia[];
   guardian?: { message: string; title: string; wiki_page_id?: number };
   topic?: { title?: string; progress?: string; conclusion?: string };
   topic_parent?: number;
@@ -310,4 +311,14 @@ export type Turn = {
   attachments?: MessageAttachment[];
   attachment: string | null;
   mime: string | null;
+};
+
+export type ReplyMedia = {
+  id: string;
+  name: string;
+  caption?: string;
+  mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+  size_bytes: number;
+  width: number;
+  height: number;
 };

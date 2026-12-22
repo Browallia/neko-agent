@@ -445,7 +445,82 @@ header .brand {
 }
 .pwa-install-button {
   flex: none;
-  margin-top: 8px;
+  justify-content: flex-start;
+  gap: 9px;
+  width: 100%;
+  min-height: 36px;
+  margin-top: 10px;
+  padding: 0 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-card);
+  font-size: 13px;
+}
+.pwa-install-button:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: var(--accent-ring);
+}
+.pwa-install-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+}
+.pwa-install-icon svg.lucide,
+.pwa-install-button .pwa-install-arrow {
+  width: 14px;
+  height: 14px;
+}
+.pwa-install-arrow {
+  margin-inline-start: auto;
+  color: var(--text-tertiary);
+}
+.pwa-install-button:hover:not(:disabled) .pwa-install-arrow {
+  color: var(--accent-primary);
+}
+.sidebar-footer {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 10px;
+}
+.sidebar-footer::before {
+  content: "";
+  height: 1px;
+  margin: 0 4px 4px;
+  background: var(--border-subtle);
+}
+.sidebar-footer-row {
+  display: flex;
+  justify-content: flex-start;
+  gap: 9px;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  text-align: start;
+}
+.sidebar-footer-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+}
+.sidebar-footer-row .sidebar-footer-arrow {
+  width: 13px;
+  height: 13px;
+  color: var(--text-tertiary);
+}
+.sidebar-devices-arrow {
+  margin-inline-start: auto;
 }
 dialog.pwa-install-guide {
   inset: 0;
@@ -745,7 +820,7 @@ article {
   min-width: 0;
   padding-top: 3px;
 }
-.reply img {
+.reply > img {
   width: 32px;
   height: 32px;
   border-radius: 50%;
@@ -1292,23 +1367,6 @@ form select {
 input {
   accent-color: var(--accent-primary);
 }
-.preview[open] {
-  margin: auto;
-  width: fit-content;
-  height: auto;
-  max-width: 95vw;
-  border-radius: 16px;
-  padding: 12px;
-}
-.preview img {
-  display: block;
-  max-width: 85vw;
-  max-height: 75dvh;
-}
-.preview-head {
-  display: flex;
-  justify-content: flex-end;
-}
 [role="alert"],
 .warning {
   display: flex;
@@ -1413,8 +1471,7 @@ input {
     padding-inline: 0;
     justify-content: center;
   }
-  .rail :is(.nav, .themes, .qr-trigger),
-  .rail .sidebar-version-footer .sidebar-logout {
+  .rail :is(.nav, .themes, .qr-trigger, .pwa-install-button) {
     width: 40px;
     margin-inline: auto;
   }
@@ -1448,6 +1505,12 @@ input {
   .rail .pwa-install-button {
     justify-content: center;
     padding-inline: 0;
+  }
+  .rail .pwa-install-icon {
+    background: transparent;
+  }
+  .rail :is(.pwa-install-label, .pwa-install-arrow) {
+    display: none;
   }
   .rail .qr-trigger {
     padding: 4px 0;
@@ -1500,6 +1563,10 @@ input {
   }
   .pwa-install-button {
     display: none;
+  }
+  .sidebar-footer-row {
+    min-height: 40px;
+    font-size: 13.5px;
   }
   .space-controls button {
     min-width: 44px;
@@ -1583,7 +1650,7 @@ input {
     padding: 4px 8px;
     min-height: 32px;
   }
-  dialog:not(.preview) {
+  dialog:not(.image-lightbox) {
     width: 100%;
     height: auto;
     max-height: var(--sheet-height);

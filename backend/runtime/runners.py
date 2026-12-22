@@ -103,7 +103,8 @@ _DEFAULT_EXECUTE_BOUNDARY = (
 )
 _DESIGN_CONTRACT = (
     "## 只读方案设计契约（task_mode=design）\n"
-    "1. 只读全链路排查：严禁写盘、改码、改库或重启服务，通读写入/存储/索引/检索/展示全链路再下结论。\n"
+    "1. 只读全链路排查：严禁改写仓库、改库或重启服务，通读写入/存储/索引/检索/展示全链路再下结论。"
+    "获准生成的示意图写入系统临时目录，并填入 <closeout> 的 images 字段。\n"
     "2. 第一性原理与二阶影响：区分症状补丁与根因机制，显式检查数据/拓扑膨胀上限、并发竞态、缓存一致性与向后兼容。\n"
     "3. 方案权衡：至少对比 2 种方案的收益/代价/回滚成本后给出明确推荐及文件级改造清单。"
 )
@@ -522,7 +523,8 @@ def _aggregate_turn_outputs(turn_outputs: list[str], *, workdir: str | None = No
     for raw in non_empty:
         parsed, visible = closeout.extract_closeout(raw, workdir=workdir)
         if parsed:
-            closeout_dicts.append(parsed)
+            # This internal result is consumed by finish() before it sanitizes the receipt.
+            closeout_dicts.append({**parsed, **closeout.image_fields(raw)})
         clean_vis = visible.strip()
         if clean_vis:
             visible_parts.append(clean_vis)

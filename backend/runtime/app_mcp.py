@@ -366,6 +366,10 @@ def execute_mcp_call(
             {"operation": "read_skill", "slug": args.get("slug")}, timeout=5,
         )
 
+    if name == "attach_reply_image":
+        turn["_app_mcp"] = True
+        turn["_background_app_mcp"] = bool(turn.get("subtask_id"))
+
     subtask_row = None
     if skill_response.get("ok") is True:
         item = skill_response["skill"]
@@ -397,12 +401,13 @@ def execute_mcp_call(
             "id": call_id,
             "kind": "tool",
             "name": name,
-            "arguments": args,
+            "arguments": {} if name == "attach_reply_image" else args,
             "ok": ok,
             "summary": summary,
             "subtask": subtask_row,
             "decision": decision_card,
             "body": body_text,
+            **({"reply_media": result_obj["media"]} if name == "attach_reply_image" and ok else {}),
         },
     )
     return result_obj

@@ -12,7 +12,7 @@ import { appendAttachments, postChat } from "../src/lib/chat-input.ts";
 
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === "../lib/chat-input") return nextResolve(specifier + ".ts", context);
+    if (specifier === "../lib/chat-input" || specifier === "../lib/media-cache") return nextResolve(specifier + ".ts", context);
     if (specifier === "./chat-attachment") return nextResolve(specifier + ".tsx", context);
     return nextResolve(specifier, context);
   },
@@ -124,6 +124,7 @@ test("message renders each thumbnail and opens the exact attachment, including l
   const { container, root } = mount(t);
   const api = t.mock.fn(async () => new Response(picture("photo.png")));
   const open = t.mock.fn();
+  const preview = t.mock.fn();
   const attachments = [
     { id: 31, name: "same.png", mime: "image/png" },
     { id: 32, name: "same.png", mime: "image/png" },
@@ -131,19 +132,23 @@ test("message renders each thumbnail and opens the exact attachment, including l
   ];
   await act(async () => root.render(createElement(MessageAttachments, {
     turn: { id: 12, attachment: "same.png", mime: "image/png", attachments },
-    api, open,
+    api, open, preview,
   })));
   assert.equal(container.querySelectorAll(".message-attachments img").length, 2);
   assert.deepEqual(api.mock.calls.map(({ arguments: [path] }) => path), [
     "messages/12/attachments/31", "messages/12/attachments/32",
   ]);
   act(() => container.querySelectorAll("button")[1].click());
-  assert.deepEqual(open.mock.calls[0].arguments, ["messages/12/attachments/32", attachments[1]]);
+  assert.deepEqual(preview.mock.calls[0].arguments, [
+    attachments.slice(0, 2).map(item => ({ ...item, path: `messages/12/attachments/${item.id}` })), 1,
+  ]);
+  act(() => container.querySelectorAll("button")[2].click());
+  assert.equal(open.mock.calls[0].arguments[0], "messages/12/attachments/33");
   assert.match(container.textContent!, /notes.txt/);
 
   await act(async () => root.render(createElement(MessageAttachments, {
     turn: { id: 7, attachment: "legacy.png", mime: "image/png" },
-    api, open,
+    api, open, preview,
   })));
   assert.equal(container.querySelectorAll(".message-attachments img").length, 1);
   assert.equal(api.mock.calls.at(-1)?.arguments[0], "messages/7/attachment");

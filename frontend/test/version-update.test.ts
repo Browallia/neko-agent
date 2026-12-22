@@ -31,7 +31,7 @@ const loader = registerHooks({
     };
   },
 });
-const { SidebarVersionFooter, VersionDialog, VersionNotice, VersionPanel } =
+const { SidebarVersionButton, VersionDialog, VersionNotice, VersionPanel } =
   await import("../src/components/update-banner.tsx");
 loader.deregister();
 
@@ -82,7 +82,7 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean }
     const onOpen = () => setOpen(true);
     const onRefresh = () => { refreshes++; };
     return createElement("div", {},
-      createElement(SidebarVersionFooter, { update, onOpen, onLogout: () => {} }),
+      createElement(SidebarVersionButton, { update, onOpen }),
       !open && createElement(VersionNotice, { build, onRefresh, update, onOpen }),
       createElement(VersionDialog, { open, onDismiss: () => setOpen(false), build, onRefresh, update }),
       settingsOpen && createElement("div", { className: "settings-version" }, createElement(VersionPanel, { update })),
@@ -117,13 +117,14 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean }
   };
 }
 
-test("the sidebar shows the API version before logout and opens a check using shared state", async (t) => {
+test("the sidebar shows the API version and opens a check using shared state", async (t) => {
   const app = mount(t);
   await app.render("", true);
-  const footer = app.container.querySelector(".sidebar-version-footer")!;
-  assert.deepEqual([...footer.querySelectorAll("button")].map(button => button.textContent), ["v0.9.0", "退出登录"]);
+  const version = app.container.querySelector(".sidebar-version")!;
+  assert.equal(version.querySelector(".sidebar-version-number")!.textContent, "v0.9.0");
+  assert.equal(version.getAttribute("data-update"), "false");
   assert.deepEqual(app.requests, ["GET version"]);
-  await app.click("v0.9.0");
+  await app.click("v0.9.0 · 检查更新");
   assert.match(app.container.querySelector("dialog[open]")!.textContent, /已是最新版本/);
   assert.deepEqual(app.requests, ["GET version", "POST system/update/check"]);
 });
@@ -138,8 +139,9 @@ test("ignore persists for the target version, while a sidebar check still offers
   assert.equal(window.localStorage.getItem(dismissedKey), "0.9.2");
   await app.publish("sync");
   assert.equal(notice(), null);
-  await app.click("v0.9.0");
+  await app.click("v0.9.0 · 有新版本");
   assert.match(app.container.querySelector("dialog[open]")!.textContent, /可更新到 v0.9.2.*一键平滑更新/);
+  assert.deepEqual(app.requests, ["GET version", "GET version"]);
   await app.click("关闭", "dialog[open]");
   app.info.latest_version = "0.9.3";
   await app.publish();
@@ -221,13 +223,13 @@ test("an initial read failure shows a fallback version entry and a check recover
   const app = mount(t);
   app.setRead(async () => { throw new Error("网络连接中断"); });
   await app.render();
-  await app.click("版本", ".sidebar-version-footer");
+  await app.click("版本 · 查看详情");
   const dialog = app.container.querySelector("dialog[open]")!;
   assert.equal(dialog.querySelector("[role=alert]")?.textContent, "网络连接中断");
   await app.click("检查更新", "dialog[open]");
   assert.equal(dialog.querySelector("[role=alert]"), null);
   assert.match(dialog.querySelector("[role=status]")!.textContent, /已是最新版本/);
-  assert.equal(app.container.querySelector(".sidebar-version")!.textContent, "v0.9.0");
+  assert.equal(app.container.querySelector(".sidebar-version-number")!.textContent, "v0.9.0");
   assert.deepEqual(app.requests, ["GET version", "POST system/update/check"]);
 });
 
@@ -255,7 +257,7 @@ test("locking resets version state, aborts reads and actions, and removes the SS
   });
   await app.publish();
   assert.deepEqual(app.requests, ["GET version", "GET version", "POST system/update/apply"]);
-  assert.equal(app.container.querySelector(".sidebar-version")!.textContent, "版本");
+  assert.equal(app.container.querySelector(".sidebar-version-number")!.textContent, "版本");
   assert.equal(app.container.querySelector(".release-notice"), null);
   assert.equal(app.container.querySelector("dialog [role=alert]"), null);
 });
@@ -270,7 +272,7 @@ test("locking aborts an active status read even without an update action", async
   assert.equal(app.subscribed(), false);
   assert.deepEqual(app.manual, [false]);
   await act(async () => read.resolve(Response.json(app.info)));
-  assert.equal(app.container.querySelector(".sidebar-version")!.textContent, "版本");
+  assert.equal(app.container.querySelector(".sidebar-version-number")!.textContent, "版本");
 });
 
 test("dismissed releases still show apply activity, pending progress, and results", async (t) => {
@@ -308,7 +310,7 @@ test("dismissed releases still show apply activity, pending progress, and result
 
 test("the app wires the mobile sidebar version entry to close navigation and open the dialog", () => {
   const app = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
-  assert.match(app, /<SidebarVersionFooter update=\{versionUpdate\} onOpen=\{openVersion\}/);
+  assert.match(app, /<SidebarVersionButton update=\{versionUpdate\} onOpen=\{openVersion\}/);
   assert.match(app, /function openVersion\(\) \{\s*setMobile\(false\);\s*setVersionOpen\(true\);\s*\}/);
 });
 
@@ -319,7 +321,7 @@ test("build refresh takes precedence over the release banner, including inside t
   assert.equal(app.container.querySelectorAll(".update-banner").length, 1);
   await app.click("刷新界面");
   assert.equal(app.refreshes(), 1);
-  await app.click("v0.9.0");
+  await app.click("v0.9.0 · 有新版本");
   assert.equal(app.container.querySelectorAll(".update-banner").length, 1);
   assert.ok(app.container.querySelector("dialog[open] .update-banner[aria-label='界面更新']"));
 });

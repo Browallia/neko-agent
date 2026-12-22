@@ -132,6 +132,35 @@ async function setup(browser, width, height, touch = false) {
     setRecord: (id, record) => record ? records.set(id, record) : records.delete(id) };
 }
 
+test("Wiki hides the sidebar footer on the 56px rail and restores it in the drawer", async () => {
+  const browser = await chromium.launch();
+  try {
+    const { page, heading } = await setup(browser, 1024, 768);
+    await page.goto(url + "/#wiki/page/39");
+    await heading("架构决策");
+    const sidebar = page.locator(".shell > aside");
+    const footer = sidebar.locator(".sidebar-footer");
+    const devices = sidebar.locator(".sidebar-devices");
+    const install = sidebar.locator(".pwa-install-button");
+    await footer.waitFor();
+    await install.waitFor();
+
+    for (const width of [1023, 900, 840]) {
+      await page.setViewportSize({ width, height: 768 });
+      await page.waitForFunction(() => document.querySelector(".shell > aside").getBoundingClientRect().width === 56);
+      assert.equal(await footer.evaluate(el => getComputedStyle(el).display), "none", `${width}px footer`);
+      assert.equal(await devices.isVisible(), false, `${width}px devices`);
+      assert.equal(await install.isVisible(), false, `${width}px install`);
+    }
+
+    await page.setViewportSize({ width: 839, height: 768 });
+    await page.getByRole("button", { name: "打开主导航" }).click();
+    await devices.waitFor();
+    assert.equal(await footer.isVisible(), true);
+    assert.equal(await install.isVisible(), false);
+  } finally { await browser.close(); }
+});
+
 test("desktop Wiki visits, edits, searches, creates, deletes and rolls back through the real app", async () => {
   const browser = await chromium.launch();
   try {

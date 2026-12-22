@@ -8,6 +8,7 @@ import socket
 import sys
 from urllib.parse import urlsplit, urlunsplit
 
+from backend.ops import server_runtime
 from backend.plugins import manager
 
 VIRTUAL_PREFIXES = (
@@ -163,9 +164,9 @@ def direct_addresses(host: str, bound):
 
 def pairing_addresses(launch, *, token: bool, lan=None) -> dict:
     launch = launch or {}
-    host = str(launch.get("host") or os.getenv("HOST") or "127.0.0.1").strip("[]")
+    host = str(launch.get("host") or os.getenv("HOST") or server_runtime.DEFAULT_HOST).strip("[]")
     try:
-        port = int(launch.get("port") or os.getenv("PORT") or "8000")
+        port = int(launch.get("port") or os.getenv("PORT") or server_runtime.DEFAULT_PORT)
     except ValueError:
         port = 0
     bound = ip_address(host)
@@ -175,11 +176,12 @@ def pairing_addresses(launch, *, token: bool, lan=None) -> dict:
             and bound.ipv4_mapped.is_loopback
         )
     )
-    endpoints = plugin_endpoints() if token else []
+    endpoints = []
     if token:
         for configured in os.getenv("NEKO_PUBLIC_URL", "").split(","):
             if url := remote_url(configured.strip()):
                 endpoints.append({"url": url, "label": urlsplit(url).netloc, "scope": "configured"})
+        endpoints.extend(plugin_endpoints())
     direct = set()
     if not loopback and 1 <= port <= 65535 and (token or lan is not None):
         direct = direct_addresses(host, bound)
