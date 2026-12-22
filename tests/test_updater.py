@@ -25,7 +25,8 @@ from backend.ops import release, server_ctl, update_deploy, update_gate, updater
 from backend.ops import server_runtime as runtime
 from backend.version import DB_SCHEMA_VERSION, PROJECT_ROOT, VERSION
 
-TARGET = "0.10.0"
+MAJOR, MINOR, _ = map(int, VERSION.split("."))
+TARGET = f"{MAJOR}.{MINOR + 1}.0"
 SHA = "f" * 40
 
 
