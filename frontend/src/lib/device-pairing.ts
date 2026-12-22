@@ -1,3 +1,43 @@
+export type PairingEndpoint = {
+  url: string;
+  label: string;
+  scope: "lan" | "vpn" | "remote" | "configured" | "browser";
+  ephemeral?: boolean;
+};
+
+export function browserPairingEndpoint(href: string): PairingEndpoint | undefined {
+  let address: URL;
+  try {
+    address = new URL(".", href);
+  } catch {
+    return undefined;
+  }
+  if ((address.protocol !== "http:" && address.protocol !== "https:")
+    || address.username || address.password) return undefined;
+  const host = address.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "::"
+    || host === "::ffff:0:0" || /^(?:0|127)\./.test(host)
+    || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host)) return undefined;
+  return { url: address.href, label: address.host, scope: "browser" };
+}
+
+export function pairingEndpoints(
+  endpoints: PairingEndpoint[], authMode: "token" | "lan" | "local_only", browser?: PairingEndpoint,
+): PairingEndpoint[] {
+  if (authMode === "local_only") return [];
+  if (authMode !== "token" || !browser || endpoints.some(item => item.url === browser.url)) return endpoints;
+  return [...endpoints, browser];
+}
+
+export function selectPairingEndpoint(
+  endpoints: PairingEndpoint[], currentUrl?: string, preferred?: string, saved?: string,
+): PairingEndpoint | undefined {
+  return endpoints.find(item => item.url === preferred)
+    ?? endpoints.find(item => item.url === currentUrl)
+    ?? endpoints.find(item => item.url === saved)
+    ?? endpoints[0];
+}
+
 export function pairingLink(endpoint: string, code?: string): string {
   const url = new URL(endpoint);
   if (code) url.searchParams.set("pair", code);
