@@ -94,6 +94,7 @@ class RuntimeTurn:
     json_mode: bool = False
     allow_native_tools: bool = False
     auxiliary: bool = False
+    main_session: bool = False
     web_backend: str = ""
     web_mcp: bool = False
     # Main chat can reuse its app MCP; plugin-only subprocesses use a separate server.
@@ -152,6 +153,7 @@ class RuntimeEvent:
       - "session": native session/thread id (str)
       - "delta": incremental assistant text chunk (str), optionally grouped by meta["message_id"]
       - "message_phase": late phase classification for meta["message_id"] (str)
+      - "replace_text": authoritative final text replacing prior delta chunks
       - "live_delta": draft incremental preview chunk (does not alter final response)
       - "progress": human-readable background step status (str)
       - "step": structured redacted step dict (item_id, kind, status, title, summary, output_preview, duration_ms)

@@ -22,7 +22,7 @@ TOOLS = [
         "function": {
             "name": "dispatch_subtask",
             "description": (
-                "派发一个异步后台子任务给后台执行器（本地 CLI agy/codex/claude 或 API 模型 deepseek/ollama）。"
+                "派发一个异步后台子任务给后台执行器（本地 CLI agy/codex/claude/dsh 或 API 模型 deepseek/ollama）。"
                 "仅用于复杂多步工作或用户明确要求派发。简单核验用 check_cli。"
             ),
             "parameters": {
@@ -56,7 +56,7 @@ TOOLS = [
                     },
                     "target_provider": {
                         "type": "string",
-                        "enum": ["auto", "agy", "codex", "claude", "deepseek", "ollama"],
+                        "enum": ["auto", "agy", "codex", "claude", "dsh", "deepseek", "ollama"],
                         "description": "按本次指定或适用记忆明确填写执行器，无偏好再用 auto",
                     },
                     "target_model": {
@@ -72,7 +72,7 @@ TOOLS = [
                     },
                     "workdir": {
                         "type": "string",
-                        "description": "可选：仅对本地 CLI 执行器（agy/codex/claude）生效的工作目录路径",
+                        "description": "可选：仅对本地 CLI 执行器（agy/codex/claude/dsh）生效的工作目录路径",
                     },
                     "depends_on": {
                         "type": "array",
@@ -540,7 +540,7 @@ register(
     action=choices("list", "add", "replace", "remove", "upsert"),
     required=("action",),
     key=choices(*preferences.KEYS),
-    provider=choices("auto", "local", "agy", "codex", "claude", "deepseek", "ollama"),
+    provider=choices("auto", "local", "agy", "codex", "claude", "dsh", "deepseek", "ollama"),
     model=string,
 )
 

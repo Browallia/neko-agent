@@ -105,6 +105,7 @@ from backend.runtime import (
     quotas,
     subtasks,
 )
+from backend.runtime.adapters import dsh_acp, dsh_config
 from backend.safety.broker import get_approval_broker
 from backend.version import DB_SCHEMA_VERSION, build_id
 
@@ -149,6 +150,7 @@ async def lifespan(app):
     registered = getattr(app.state, "server_launch", None)
     if registered is None:
         events.reset_shutdown()
+    dsh_acp.bind_main_loop()
     app.state.started_at = server_runtime.timestamp()
     agy_catalog.warmup()
     init()
@@ -212,6 +214,7 @@ async def lifespan(app):
                 await asyncio.gather(asyncio.shield(execution.worker), return_exceptions=True)
             if scheduler.task is not None:
                 await asyncio.gather(scheduler.task, return_exceptions=True)
+            await dsh_acp.shutdown()
             await providers.shutdown()
             plugin_manager.set_host(None)
             await plugin_host.close()
@@ -511,7 +514,7 @@ def search_endpoint(
 
 
 
-Provider = Literal["agy", "codex", "claude", "auto", "local", "ollama", "deepseek"]
+Provider = Literal["agy", "codex", "claude", "dsh", "auto", "local", "ollama", "deepseek"]
 QuotedRole = Literal["user", "assistant"]
 DecisionMode = Literal["option", "custom", "delegate"]
 
@@ -598,7 +601,7 @@ def chat_stats():
                     )
                     if k in routes
                     else None
-                    for k in ("agy", "codex", "claude")
+                    for k in ("agy", "codex", "claude", "dsh")
                 },
                 "deepseek": current_ds_model if config.DEEPSEEK_API_KEY else None,
                 "ollama": FAST or STRONG,
@@ -606,6 +609,7 @@ def chat_stats():
             },
             "deepseek_models": ds_models if config.DEEPSEEK_API_KEY else [],
             "subtask_routes": routes,
+            "provider_notices": {"dsh": dsh_config.health().detail} if "dsh" not in routes else {},
             "codex_efforts": codex_catalog.choices(),
             "settings": public,
             "usage": usage,
@@ -1016,7 +1020,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         return execution.reply_message_id if execution else turn["id"]
 
     effective_provider = _effective_auto_provider() if provider == "auto" else provider
-    can_see_image = effective_provider in ("agy", "codex", "claude", "ollama")
+    can_see_image = effective_provider in ("agy", "codex", "claude", "dsh", "ollama")
     if images and effective_provider == "codex":
         main_provider, override = selection()
         selected_model = turn.get("_model") or (
@@ -1040,7 +1044,7 @@ def generate_events(turn, cloud, provider, *, images=()):
     local_model = bool(
         (text or images) and not offline(provider) and effective_provider == "ollama"
     )
-    if cloud or effective_provider in ("agy", "codex", "claude") or local_model:
+    if cloud or effective_provider in ("agy", "codex", "claude", "dsh") or local_model:
         answer = ""
         tool_calls_trace: list[dict] = []
         pending_tools = {}
@@ -1071,7 +1075,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                         model,
                         images=images,
                     )
-            elif effective_provider in ("agy", "codex", "claude"):
+            elif effective_provider in ("agy", "codex", "claude", "dsh"):
                 main_provider, override = selection()
                 cur_settings = get_settings()
                 model = turn.get("_model") or resolved_model(
@@ -1496,10 +1500,12 @@ def respond(
 ):
     if provider == "auto":
         provider = selection()[0]
-    if provider in ("agy", "codex", "claude") and provider == selection()[0]:
+    if provider == "dsh" and not (health := dsh_config.health()).available:
+        raise HTTPException(400, health.detail)
+    if provider in ("agy", "codex", "claude", "dsh") and provider == selection()[0]:
         validate_rules({"main": selection()})
     if (
-        provider in ("agy", "codex", "claude")
+        provider in ("agy", "codex", "claude", "dsh")
         and provider not in subtasks.routes()
         or provider == "deepseek"
         and not config.DEEPSEEK_API_KEY

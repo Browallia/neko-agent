@@ -1512,7 +1512,7 @@ class PolicyEngine:
 
         # Account login / auth commands
         if (
-            (cmd_name in {"codex", "claude", "npm", "docker", "huggingface-cli", "hf"} and len(tokens) >= 2 and tokens[1] == "login")
+            (cmd_name in {"codex", "claude", "dsh", "npm", "docker", "huggingface-cli", "hf"} and len(tokens) >= 2 and tokens[1] == "login")
             or (cmd_name == "gh" and len(tokens) >= 3 and tokens[1] == "auth" and tokens[2] in {"login", "logout", "refresh"})
             or (cmd_name == "aws" and len(tokens) >= 2 and tokens[1] in {"configure", "sso"})
         ):

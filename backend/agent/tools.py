@@ -593,7 +593,7 @@ def execute_tool(
             model = args.get("target_model")
             if not prompt:
                 raise ValueError("任务内容不能为空")
-            if provider not in {"auto", "agy", "codex", "claude", "deepseek", "ollama"}:
+            if provider not in {"auto", "agy", "codex", "claude", "dsh", "deepseek", "ollama"}:
                 raise ValueError("未知执行器")
             # An explicit Hub selection already reflects the current turn and memory.
             # Only auto should fall back to legacy routing rules.

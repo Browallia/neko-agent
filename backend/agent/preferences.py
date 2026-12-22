@@ -38,7 +38,7 @@ def parse(text):
         provider = next(
             (
                 p
-                for p in ("agy", "codex", "claude", "deepseek", "ollama", "auto", "local")
+                for p in ("agy", "codex", "claude", "dsh", "deepseek", "ollama", "auto", "local")
                 if target == p or target.startswith((p + " ", p + "-"))
             ),
             None,

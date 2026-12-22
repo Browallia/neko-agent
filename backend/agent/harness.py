@@ -83,7 +83,7 @@ def _runner_catalog_block() -> str:
         models = avail[key] or ["default"]
         desc = RUNNER_DESCRIPTIONS.get(key, key)
         extra = f"等{len(models)}项" if len(models) > 1 else ""
-        if key in ("codex", "claude", "agy"):
+        if key in ("codex", "claude", "agy", "dsh"):
             lines.append(f"- `{key}`({desc}; 默认{models[0]}{extra}, effort自动升档)")
         else:
             lines.append(f"- `{key}`({desc}; 默认{models[0]}{extra})")

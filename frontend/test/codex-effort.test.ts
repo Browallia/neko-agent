@@ -47,6 +47,7 @@ const loader = registerHooks({
 
 const { EffortQuickTrigger, MainEffortControl } = await import("../src/components/codex-effort.tsx");
 const { ModelPicker } = await import("../src/components/model-picker.tsx");
+const { DshConnection, Badge } = await import("../src/components/connections.tsx");
 
 test.after(async () => {
   loader.deregister();
@@ -189,6 +190,40 @@ test("ModelPicker exposes main effort above desktop and mobile model options", (
   for (const layout of [desktop, mobile]) {
     assert.equal(layout.querySelector(".mp-effort-bar")?.textContent, "推理强度由模型档位决定（High）");
   }
+});
+
+test("DSH shows a health reason and only becomes selectable when ready", (t) => {
+  const { container, render } = mount(t);
+  let checks = 0;
+  render(createElement("div", null,
+    createElement(Badge, { state: { status: "unavailable", notice: "需要 Node.js 24.22.3" } }),
+    createElement(DshConnection, { accounts: {
+      auth: { agy: { status: "ready" }, codex: { status: "ready" }, deepseek: { status: "ready" }, dsh: { status: "unavailable", notice: "需要 Node.js 24.22.3" } },
+      checking: false, error: "", check: async () => { checks++; }, send: async () => ({ status: "ready" }),
+    } }),
+  ));
+  assert.match(container.textContent!, /环境不满足.*需要 Node.js 24\.22\.3/);
+  act(() => button(container, "重新检测").click());
+  assert.equal(checks, 1);
+
+  const picks: string[] = [];
+  const props = {
+    provider: "auto", autoModel: "claude-sonnet-4-6", modelsByProvider: {},
+    providerNotices: { dsh: "需要 Node.js 24.22.3" },
+    selectableModels: { dsh: ["deepseek-chat"] },
+    mainEffort: { provider: "dsh", model: "deepseek-chat", onChange() {} },
+    onSelect: (provider: string) => picks.push(provider),
+  };
+  render(createElement(ModelPicker, props));
+  act(() => container.querySelector<HTMLButtonElement>(".mp-trigger")!.click());
+  const dsh = button(document.querySelector(".mp-rail")!, "DeepSeek DSH在模型与额度中检测环境");
+  assert.equal(dsh.disabled, true);
+  render(createElement(ModelPicker, { ...props, providerNotices: {} }));
+  const ready = button(document.querySelector(".mp-rail")!, "DeepSeek DSH1 个模型");
+  assert.equal(ready.disabled, false);
+  act(() => ready.click());
+  assert.deepEqual(picks, []);
+  assert.match(document.querySelector(".mp-detail")?.textContent || "", /deepseek-chat/i);
 });
 
 test("subtask drawer posts the chosen effort for Claude and AGY and omits it for a model-bound effort", async (t) => {

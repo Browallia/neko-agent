@@ -10,6 +10,7 @@ from backend.runtime.adapters.agy import AgyAdapter
 from backend.runtime.adapters.base import RuntimeAdapter
 from backend.runtime.adapters.claude import ClaudeBareAdapter
 from backend.runtime.adapters.codex import CodexAppServerAdapter
+from backend.runtime.adapters.dsh import DshAdapter
 from backend.runtime.adapters.openai_compat import OllamaAdapter, OpenAICompatAdapter
 
 _ADAPTERS: dict[str, Any] = {
@@ -17,6 +18,7 @@ _ADAPTERS: dict[str, Any] = {
     "codex": CodexAppServerAdapter(),
     "claude": ClaudeBareAdapter(),
     "deepseek": OpenAICompatAdapter(),
+    "dsh": DshAdapter(),
     "ollama": OllamaAdapter(),
 }
 
@@ -66,6 +68,8 @@ def resolve_auto_provider(
         return "codex"
     if toml_runtime == "claude" and _ADAPTERS["claude"].is_configured():
         return "claude"
+    if toml_runtime == "dsh" and _ADAPTERS["dsh"].is_configured():
+        return "dsh"
     if config.CODEX_BIN:
         return "codex"
     if _ADAPTERS["claude"].is_configured():

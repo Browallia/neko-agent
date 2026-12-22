@@ -3,6 +3,7 @@ export type ProviderKey =
   | "agy"
   | "codex"
   | "claude"
+  | "dsh"
   | "deepseek"
   | "ollama"
   | "local";
@@ -22,6 +23,7 @@ export const PROVIDER_ORDER: ProviderKey[] = [
   "agy",
   "codex",
   "claude",
+  "dsh",
   "deepseek",
   "ollama",
   "local",
@@ -61,6 +63,15 @@ export const PROVIDER_META: Record<ProviderKey, ProviderMeta> = {
     color: "var(--brand-claude)",
     soft: "var(--brand-claude-soft)",
     track: "var(--brand-claude-track)",
+    multiModel: true,
+  },
+  dsh: {
+    key: "dsh",
+    name: "DeepSeek DSH",
+    tagline: "本机 CLI · DeepSeek Harness",
+    color: "var(--brand-deepseek)",
+    soft: "var(--brand-deepseek-soft)",
+    track: "var(--brand-deepseek-track)",
     multiModel: true,
   },
   deepseek: {

@@ -36,7 +36,7 @@ function modelLogo(provider: ProviderKey, model?: string | null) {
     if (provider === "agy") return antigravity;
     if (provider === "codex") return codex;
     if (provider === "claude") return claude;
-    if (provider === "deepseek") return deepseek;
+    if (provider === "deepseek" || provider === "dsh") return deepseek;
   }
   if (id?.startsWith("gemini")) return gemini;
   if (id?.startsWith("claude")) return claude;
@@ -52,6 +52,7 @@ export type ModelPickerProps = {
   currentModel?: string | null;
   autoModel?: string;
   modelsByProvider: Record<string, string | null>;
+  providerNotices?: Record<string, string>;
   selectableModels: Record<string, string[]>;
   mainEffort: MainEffortProps;
   autoProvider?: string;
@@ -64,6 +65,7 @@ export const PROVIDER_ICONS: Record<ProviderKey, typeof Sparkles> = {
   agy: Sparkles,
   codex: Terminal,
   claude: MessageSquare,
+  dsh: Terminal,
   deepseek: Cloud,
   ollama: Laptop,
   local: Feather,
@@ -74,6 +76,7 @@ export function ModelPicker({
   currentModel,
   autoModel,
   modelsByProvider,
+  providerNotices,
   selectableModels,
   mainEffort,
   autoProvider,
@@ -100,7 +103,7 @@ export function ModelPicker({
   const isConfigured = (key: ProviderKey) => {
     if (key === "auto") return Boolean(autoModel);
     if (key === "local") return true;
-    return Boolean(modelsByProvider[key] || selectableModels[key]?.length);
+    return !providerNotices?.[key] && Boolean(modelsByProvider[key] || selectableModels[key]?.length);
   };
 
   const getModels = (key: ProviderKey): string[] => {
@@ -301,6 +304,7 @@ export function ModelPicker({
                     <button
                       type="button"
                       disabled={!configured}
+                      title={providerNotices?.[key]}
                       className={
                         "mp-provider-btn" +
                         (isFocused ? " focused" : "") +
@@ -337,7 +341,7 @@ export function ModelPicker({
                                 : key === "local"
                                   ? "离线记事"
                                   : "本机运行"
-                            : "未配置"}
+                            : key === "dsh" ? "在模型与额度中检测环境" : "未配置"}
                         </small>
                       </span>
                       {isActive && (
@@ -451,7 +455,7 @@ export function ModelPicker({
                     <span className="mp-provider-text">
                       <span className="mp-provider-name">{meta.name}</span>
                       <small>
-                        {configured ? meta.tagline : "未配置"}
+                        {configured ? meta.tagline : providerNotices?.[key] || "未配置"}
                       </small>
                     </span>
                     {isActive && !multi && <Check className="mp-acc-check" />}

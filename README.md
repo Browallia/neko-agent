@@ -119,6 +119,7 @@ cp .env.example .env
 > **接入模型提示**：
 > - 本机已登录 `codex` 或 `claude` CLI 时，Neko 会自动检测并纳入模型选择器；
 > - 使用 DeepSeek 或其他 OpenAI 兼容接口，可在 `.env` 中设置 `FAST_PROVIDER=deepseek` 与 `DEEPSEEK_API_KEY`，或启动后在左侧底部的「模型与额度」中填写；
+> - 使用独立的 DeepSeek DSH 执行器时，在目标机器安装支持的 Node.js（`^24.22.3` 或 `>=26.13.1`）与 `@deepseek-ai/dsh`（`npm i -g @deepseek-ai/dsh`），并确保 Linux 的 `bwrap` 用户命名空间或 macOS 的 Seatbelt 可用。DSH 复用已绑定的 DeepSeek API Key，使用独立的 `native/dsh-local` 数据目录。环境探测通过后才会出现在主会话与子任务模型选择器；后台执行使用 Headless，主会话按需启动 ACP。
 > - 使用纯离线模式时，启动本机 Ollama 并配置 `OLLAMA_FAST_MODEL`（可选配置 `OLLAMA_EMBED_MODEL=bge-m3` 启用本机语义搜索）。
 
 ---

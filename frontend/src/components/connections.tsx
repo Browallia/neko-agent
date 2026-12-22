@@ -12,14 +12,15 @@ import "../styles/connections.css";
 
 export type Service = "agy" | "codex" | "deepseek";
 type State = {
-  status: "not_installed" | "ready" | "logged_out" | "unconfigured";
+  status: "not_installed" | "ready" | "logged_out" | "unconfigured" | "unavailable";
   pending?: boolean;
   masked_key?: string;
   saved?: boolean;
   command?: string;
   notice?: string;
+  shares_key_with?: string | null;
 };
-type Auth = Record<Service, State>;
+type Auth = Record<Service, State> & { dsh?: State };
 type CodeSession = { auth_url: string; session_id: string };
 export type AccountAPI = (
   path: string,
@@ -74,7 +75,7 @@ export function useConnections(
       sequence.current++;
       setChecking(false);
       setAuth((prev) => prev && { ...prev, deepseek: data });
-      void refresh().catch(() => setError("账号已更新，暂时无法刷新额度。"));
+      void check();
     } else {
       void check();
     }
@@ -114,7 +115,9 @@ export function Badge({ state }: { state?: State }) {
         ? "待登录"
         : state?.status === "unconfigured"
           ? "待绑定 API Key"
-          : state
+          : state?.status === "unavailable"
+            ? "环境不满足"
+            : state
             ? "未安装 CLI"
             : "检测中";
   return (
@@ -403,6 +406,26 @@ export function Connection({
           message && <p className="success">{message}</p>
         )}
       </div>
+    </div>
+  );
+}
+
+export function DshConnection({ accounts }: { accounts: Connections }) {
+  const state = accounts.auth?.dsh;
+  return (
+    <div className="connection">
+      {state?.notice && <p>{state.notice}</p>}
+      {state?.status === "unconfigured" && (
+        <button className="ghost" onClick={() => {
+          const key = document.querySelector<HTMLElement>("[data-deepseek-connection] button");
+          key?.scrollIntoView({ block: "nearest" });
+          key?.focus();
+        }}>前往 DeepSeek 连接</button>
+      )}
+      <button className="ghost" onClick={() => void accounts.check()} disabled={accounts.checking}>
+        <RefreshCw className={accounts.checking ? "spin" : undefined} />
+        重新检测
+      </button>
     </div>
   );
 }

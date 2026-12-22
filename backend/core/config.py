@@ -98,6 +98,7 @@ def _detect_binary(env_name: str, fallback_names: tuple[str, ...]) -> str:
 AGY_BIN = _detect_binary("AGY_BIN", ("~/.local/bin/agy", "agy"))
 CODEX_BIN = _detect_binary("CODEX_BIN", ("~/.local/bin/codex", "codex"))
 CLAUDE_BIN = _detect_binary("CLAUDE_BIN", ("~/.local/bin/claude", "claude"))
+DSH_DEFAULT_MODEL = os.getenv("DSH_DEFAULT_MODEL", "deepseek-v4-flash").strip() or "deepseek-v4-flash"
 AGY_DEFAULT_MODEL = os.getenv("AGY_DEFAULT_MODEL", "default").strip() or "default"
 CODEX_DEFAULT_MODEL = os.getenv("CODEX_DEFAULT_MODEL", "default").strip() or "default"
 CODEX_SANDBOX = os.getenv("CODEX_SANDBOX", "danger-full-access").strip() or "danger-full-access"

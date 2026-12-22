@@ -267,11 +267,15 @@ async def read_jsonl(
     on_idle: Callable[[float], Awaitable[None]] | None = None,
     idle_interval: float = 60,
     is_idle_paused: Callable[[], bool] | None = None,
-) -> dict[str, Any]:
+    *,
+    allow_eof: bool = False,
+) -> dict[str, Any] | None:
     while True:
         line = await read_stdout_line(
-            proc, cancel_event, idle_timeout, on_idle, idle_interval, is_idle_paused
+            proc, cancel_event, idle_timeout, on_idle, idle_interval, is_idle_paused, allow_eof=allow_eof
         )
+        if not line:
+            return None
         text = line.decode("utf-8", errors="replace").strip()
         if not text:
             continue
@@ -286,6 +290,13 @@ async def read_jsonl(
 def _observe_rpc_read(task: asyncio.Task):
     if not task.cancelled():
         task.exception()
+
+
+class JsonRpcError(RuntimeFailure):
+    def __init__(self, message, code, detail):
+        super().__init__(message)
+        self.code = code
+        self.detail = detail
 
 
 class JsonRpcChannel:
@@ -347,6 +358,7 @@ class JsonRpcChannel:
         params: dict[str, Any] | None = None,
         *,
         cancel_event: asyncio.Event | None = None,
+        on_notification: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         self._seq += 1
         seq = self._seq
@@ -362,10 +374,14 @@ class JsonRpcChannel:
                 if "error" in packet:
                     err = packet["error"]
                     msg = err.get("message") if isinstance(err, dict) else str(err)
-                    raise RuntimeFailure(f"{method} failed: {msg}")
+                    code = err.get("code") if isinstance(err, dict) else None
+                    raise JsonRpcError(f"{method} failed: {msg}", code, err)
                 result = packet.get("result")
                 return result if isinstance(result, dict) else {}
             elif "method" in packet:
+                if on_notification is not None:
+                    on_notification(packet)
+                    continue
                 if len(self._notifications) >= self.max_queued:
                     self._notifications.pop(0)
                 self._notifications.append(packet)
@@ -386,6 +402,12 @@ class JsonRpcChannel:
         if self._notifications:
             return self._notifications.pop(0)
         return await self._read(cancel_event)
+
+    async def close(self) -> None:
+        if self._pending_read is not None:
+            self._pending_read.cancel()
+            await asyncio.gather(self._pending_read, return_exceptions=True)
+            self._pending_read = None
 
     async def reject(self, packet: dict[str, Any]) -> None:
         await send_jsonl(
@@ -456,6 +478,7 @@ def run_async_stream(
     factory: Callable[[asyncio.Event], AsyncIterator[Any]],
     *,
     cancel_token: StreamCancelToken | None = None,
+    event_loop: asyncio.AbstractEventLoop | None = None,
 ) -> Iterator[Any]:
     """Bridge an async generator to a synchronous iterator with thread-safe cancellation.
 
@@ -464,7 +487,7 @@ def run_async_stream(
     child process groups terminate promptly without waiting for the next token.
     """
     token = cancel_token or get_current_cancel_token()
-    out_q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=256)
+    out_q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=258)
     loop_ready = threading.Event()
     state: dict[str, Any] = {"loop": None, "cancel": None}
 
@@ -483,38 +506,49 @@ def run_async_stream(
 
                 loop.call_soon_threadsafe(cancel_drive)
 
-    def runner() -> None:
-        async def drive() -> None:
-            loop = asyncio.get_running_loop()
-            cancel = asyncio.Event()
-            state["loop"] = loop
-            state["cancel"] = cancel
-            state["task"] = asyncio.current_task()
-            if token is not None:
-                token.add_callback(_trigger_cancel)
-                if token.is_cancelled:
-                    cancel.set()
-            loop_ready.set()
-            try:
-                if cancel.is_set():
-                    return
-                async with aclosing(factory(cancel)) as events:
-                    async for item in events:
-                        if token is not None and token.is_cancelled:
-                            break
-                        out_q.put(("item", item))
-            except asyncio.CancelledError:
-                pass
-            except BaseException as exc:  # noqa: BLE001
-                if not (token is not None and token.is_cancelled):
-                    out_q.put(("err", exc))
-            finally:
-                if token is not None:
-                    token.remove_callback(_trigger_cancel)
-                out_q.put(("done", None))
+    async def emit(item) -> None:
+        while True:
+            if out_q.qsize() < 256:
+                out_q.put_nowait(("item", item))
+                return
+            await asyncio.sleep(0.01)
 
+    async def drive() -> None:
+        loop = asyncio.get_running_loop()
+        cancel = asyncio.Event()
+        state["loop"] = loop
+        state["cancel"] = cancel
+        state["task"] = asyncio.current_task()
+        if token is not None:
+            token.add_callback(_trigger_cancel)
+            if token.is_cancelled:
+                cancel.set()
+        loop_ready.set()
         try:
-            asyncio.run(drive())
+            if cancel.is_set():
+                return
+            async with aclosing(factory(cancel)) as events:
+                async for item in events:
+                    if token is not None and token.is_cancelled:
+                        break
+                    await emit(item)
+        except asyncio.CancelledError:
+            pass
+        except BaseException as exc:  # noqa: BLE001
+            if not (token is not None and token.is_cancelled):
+                out_q.put(("err", exc))
+        finally:
+            if token is not None:
+                token.remove_callback(_trigger_cancel)
+            out_q.put(("done", None))
+
+
+    def runner() -> None:
+        try:
+            if event_loop is None:
+                asyncio.run(drive())
+            else:
+                asyncio.run_coroutine_threadsafe(drive(), event_loop).result()
         finally:
             loop_ready.set()
 

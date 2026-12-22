@@ -1,4 +1,4 @@
-import { Badge, Connection, type Connections } from "./connections";
+import { Badge, Connection, DshConnection, type Connections } from "./connections";
 import { PROVIDER_META } from "../lib/model-meta";
 import { runnerLabels } from "./subtasks";
 
@@ -112,7 +112,7 @@ export function Gauges({
 }) {
   return (
     <>
-      {(["agy", "codex", "deepseek", "ollama"] as const).map((key) => {
+      {(["agy", "codex", "dsh", "deepseek", "ollama"] as const).map((key) => {
         const info = data?.[key];
         const meta = PROVIDER_META[key];
         const local = key === "ollama";
@@ -120,11 +120,11 @@ export function Gauges({
           (usage[key]?.tokens || 0) - (usage[key]?.estimated || 0);
         const buckets = info?.rings || [];
         return (
-          <div className="card gauges" key={key}>
+          <div className="card gauges" key={key} data-deepseek-connection={key === "deepseek" ? "" : undefined}>
             <div className="row">
               <span className="gauge-head-title">
                 <span className="ui-dot" style={{ background: meta.color }} />
-                <b>{runnerLabels[key]}</b>
+                <b>{key === "dsh" ? meta.name : runnerLabels[key]}</b>
               </span>
               {!local ? (
                 <Badge state={accounts.auth?.[key]} />
@@ -144,7 +144,9 @@ export function Gauges({
                 ? ollama
                   ? `本机运行 · ${ollama} · 无订阅限制`
                   : "未配置"
-                : info?.source || (data ? "无法读取额度" : "正在读取…")}
+                : key === "dsh"
+                  ? `${meta.tagline}${accounts.auth?.dsh?.shares_key_with === "deepseek" ? " · 余额与 DeepSeek 共享" : ""}`
+                  : info?.source || (data ? "无法读取额度" : "正在读取…")}
             </div>
             <div className="buckets">
               {buckets.map((b) => (
@@ -166,7 +168,7 @@ export function Gauges({
                 本应用累计 · 供应商已上报 {reported.toLocaleString()} Token
               </small>
             )}
-            {!local && <Connection service={key} accounts={accounts} />}
+            {key === "dsh" ? <DshConnection accounts={accounts} /> : !local && <Connection service={key} accounts={accounts} />}
           </div>
         );
       })}

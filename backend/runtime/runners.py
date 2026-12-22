@@ -23,6 +23,7 @@ from backend.runtime import (
     app_mcp,
     closeout,
     codex_catalog,
+    dsh_catalog,
     mcp_tools,
 )
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, TurnControl
@@ -67,6 +68,8 @@ def available_routes() -> dict[str, list[str]]:
     if claude_adapter is not None and claude_adapter.is_configured():
         claude_models = [config.CLAUDE_DEFAULT_MODEL, "claude-sonnet-4-6", "claude-opus-4-6"]
         models["claude"] = list(dict.fromkeys(filter(None, claude_models)))
+    if (dsh := adapters.get_adapter("dsh")) is not None and dsh.is_configured():
+        models["dsh"] = dsh_catalog.choices()
     ollama = [
         os.getenv(k, "").strip() for k in ("OLLAMA_STRONG_MODEL", "OLLAMA_FAST_MODEL")
     ]
@@ -121,6 +124,13 @@ def subtask_sandbox(task: dict) -> str:
     if mode in READ_ONLY_TASK_MODES:
         return "read-only"
     return config.CODEX_SANDBOX
+
+
+def dsh_subtask_sandbox(task: dict) -> str:
+    if task.get("main") or task.get("task_mode") == "research":
+        return "read-only"
+    configured = subtask_sandbox(task)
+    return "workspace-write" if configured == "danger-full-access" else configured
 
 
 def task_mode_contract(task_mode: str | None) -> str:
@@ -730,9 +740,12 @@ async def run_claude(
     control: TurnControl | None = None,
     is_idle_paused: Callable[[], bool] | None = None,
 ) -> RunnerResult:
-    adapter = adapters.get_adapter("claude")
-    if adapter is None or not adapter.is_configured():
-        return RunnerResult(text=None, error="未配置 Claude Code (--bare)")
+    provider = task.get("target_provider", "claude")
+    adapter = adapters.get_adapter(provider)
+    is_dsh = provider == "dsh"
+    label = "DeepSeek DSH" if is_dsh else "Claude Code"
+    if adapter is None or (not is_dsh and not adapter.is_configured()):
+        return RunnerResult(text=None, error=f"未配置 {label}")
     started = time.monotonic()
     workdir = _safe_workdir(task.get("workdir"))
     followup_text = task.get("_followup_prompt")
@@ -748,13 +761,13 @@ async def run_claude(
         prompt = build_cli_prompt(task, context_messages)
         fallback_prompt = ""
 
-    model = (task.get("target_model") or "").strip() or config.CLAUDE_DEFAULT_MODEL
+    model = (task.get("target_model") or "").strip() or (dsh_catalog.choices()[0] if is_dsh else config.CLAUDE_DEFAULT_MODEL)
     raw_effort = (task.get("target_effort") or "").strip()
     effort = ""
     if raw_effort:
-        levels = await asyncio.to_thread(codex_catalog.supported_efforts, "claude", model)
+        levels = await asyncio.to_thread(codex_catalog.supported_efforts, provider, model)
         effort = codex_catalog.align_effort(raw_effort, levels)
-    sandbox = subtask_sandbox(task)
+    sandbox = dsh_subtask_sandbox(task) if is_dsh else subtask_sandbox(task)
     turn = RuntimeTurn(
         messages=[{"role": "user", "content": prompt}],
         model=model,
@@ -789,11 +802,11 @@ async def run_claude(
             )
         ),
     )
-    meta: dict[str, Any] = {"workdir": workdir, "sandbox": sandbox, "adapter": "claude-bare"}
+    meta: dict[str, Any] = {"workdir": workdir, "sandbox": sandbox, "adapter": "dsh" if is_dsh else "claude-bare"}
     completed_turns: list[str] = []
     chunks: list[str] = []
     tokens: int | None = None
-    await on_progress("正在启动 Claude Code 执行环境…")
+    await on_progress(f"正在启动 {label} 执行环境…")
     try:
         async for evt in stream_with_web(
             adapter, turn, storage.web_search_settings(), cancel_event
@@ -816,6 +829,8 @@ async def run_claude(
                 chunks.clear()
             elif evt.kind == "web_retry":
                 chunks.clear()
+            elif evt.kind == "replace_text" and isinstance(evt.value, str):
+                chunks[:] = [evt.value]
             elif evt.kind == "delta" and isinstance(evt.value, str):
                 chunks.append(evt.value)
                 if on_delta is not None:
@@ -839,7 +854,7 @@ async def run_claude(
         raise
     except TimeoutError:
         meta["duration_ms"] = int((time.monotonic() - started) * 1000)
-        return RunnerResult(text=None, tokens=tokens, error="claude CLI 执行超时", meta=meta)
+        return RunnerResult(text=None, tokens=tokens, error=f"{provider} CLI 执行超时", meta=meta)
     except (RuntimeFailure, OSError, ValueError) as exc:
         meta["duration_ms"] = int((time.monotonic() - started) * 1000)
         return RunnerResult(text=None, tokens=tokens, error=str(exc), meta=meta)
@@ -848,7 +863,7 @@ async def run_claude(
     meta["exit_code"] = 0
     final_text = _aggregate_turn_outputs([*completed_turns, "".join(chunks).strip()], workdir=workdir)
     if not final_text:
-        return RunnerResult(text=None, tokens=tokens, error="claude CLI 输出为空", meta=meta)
+        return RunnerResult(text=None, tokens=tokens, error=f"{provider} CLI 输出为空", meta=meta)
     return RunnerResult(text=final_text, tokens=tokens, meta=meta)
 
 
@@ -1268,10 +1283,10 @@ async def run_subtask(
             on_delta=on_delta,
             control=control,
         )
-    if provider in ("codex", "claude"):
+    if provider in ("codex", "claude", "dsh"):
         runner = run_codex if provider == "codex" else run_claude
         options = dict(on_step=on_step, on_delta=on_delta, control=control)
-        if not task.get("main") and plugins.schemas():
+        if not task.get("main") and (provider != "dsh" or task.get("task_mode") not in (*READ_ONLY_TASK_MODES, "research")) and plugins.schemas():
             from backend.safety.broker import get_approval_broker
 
             with tempfile.TemporaryDirectory(prefix="neko-plugin-mcp-") as temp:

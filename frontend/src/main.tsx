@@ -212,6 +212,7 @@ type Stats = {
   cloud: boolean;
   models: Record<string, string | null>;
   deepseek_models?: string[];
+  provider_notices?: Record<string, string>;
   subtask_routes?: Record<string, string[]>;
   settings?: Settings;
   usage: Record<string, { tokens: number; estimated: number }>;
@@ -224,6 +225,7 @@ const providers: Record<string, string> = {
   agy: "AGY",
   codex: "Codex",
   claude: "Claude",
+  dsh: "DeepSeek DSH",
   local: "本地规则",
   deepseek: "DeepSeek",
   ollama: "Ollama",
@@ -793,7 +795,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const remaining = stats?.remaining;
   const local = stats?.models.ollama ? "ollama" : "local";
   const explicitRoute =
-    /^\/(?:dispatch|派发)\s+(agy|codex|deepseek|ollama|auto)(?:\s|$)/i
+    /^\/(?:dispatch|派发)\s+(agy|codex|claude|dsh|deepseek|ollama|auto)(?:\s|$)/i
       .exec(draft.trim())?.[1]
       ?.toLowerCase();
   const explicitCloud = explicitRoute === "deepseek";
@@ -2621,6 +2623,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       agy: allSubtaskRoutes.agy || [],
       codex: allSubtaskRoutes.codex || [],
       claude: allSubtaskRoutes.claude || [],
+      dsh: allSubtaskRoutes.dsh || [],
       deepseek: stats?.deepseek_models?.length
         ? stats.deepseek_models
         : allSubtaskRoutes.deepseek || [],
@@ -2886,6 +2889,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 autoModel={stats?.model}
                 modelsByProvider={stats?.models || {}}
                 selectableModels={selectableModels}
+                providerNotices={stats?.provider_notices}
                 autoProvider={stats?.auto_provider}
                 mainEffort={mainEffort}
                 disabled={blocked}
@@ -3834,7 +3838,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               route +
                               " " +
                               draft.replace(
-                                /^\/(?:dispatch|派发)\s+(?:agy|codex|ollama|deepseek|auto)\s+/i,
+                            /^\/(?:dispatch|派发)\s+(?:agy|codex|claude|dsh|ollama|deepseek|auto)\s+/i,
                                 "",
                               ),
                           );
@@ -4020,7 +4024,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   }
                 />
                 <div className="engine-list">
-                  {(["agy", "codex", "deepseek", "ollama"] as const).map(
+                  {(["agy", "codex", "dsh", "deepseek", "ollama"] as const).map(
                     (k) => {
                       const avail = Boolean(allSubtaskRoutes[k]?.length);
                       return (
@@ -4030,7 +4034,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           <small style={{ marginLeft: "auto" }}>
                             {avail
                               ? `已就绪 · ${allSubtaskRoutes[k][0]}`
-                              : "未配置"}
+                              : stats?.provider_notices?.[k] || "未配置"}
                           </small>
                         </div>
                       );

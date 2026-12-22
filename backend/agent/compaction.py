@@ -85,7 +85,7 @@ def context_window(provider: str, model: str) -> int:
             return window
     return {
         "ollama": 8192, "agy": 128_000, "codex": 128_000,
-        "claude": 200_000, "deepseek": 128_000,
+        "claude": 200_000, "dsh": 128_000, "deepseek": 128_000,
     }.get(provider, 8192)
 
 
@@ -101,7 +101,7 @@ def latest_native_input_tokens(db, provider: str = "") -> int:
     """Read the latest real input_tokens reported by runtime_traces for the active native thread."""
     try:
         settings = storage.get_settings(db)
-        if provider in ("codex", "claude") and not settings.get(f"{provider}_main_thread_id"):
+        if provider in ("codex", "claude", "dsh") and not settings.get(f"{provider}_main_thread_id"):
             return 0
         comp = _latest_compaction(db)
         upto = comp["upto_message_id"] if comp else 0
@@ -156,12 +156,12 @@ def _threshold(db, provider, model, chars, rows, summary_chars=0, input_chars=0)
     if provider == "ollama" or settings.get("include_profile_in_cloud") == "true":
         base += min(len(storage.read_profile()), prompt_budget(provider, model)[2])
     estimated = _estimate_tokens(chars + summary_chars + tool_chars + base + input_chars)
-    real_input = latest_native_input_tokens(db, provider if provider in ("codex", "claude") else "")
+    real_input = latest_native_input_tokens(db, provider if provider in ("codex", "claude", "dsh") else "")
     effective_tokens = max(estimated, real_input)
     target = int(window * 0.72)
     rotate_limit = native_rotation_limit(window)
     native_over_limit = (
-        provider in ("codex", "claude")
+        provider in ("codex", "claude", "dsh")
         and real_input >= rotate_limit
         and rows >= 1
     )
@@ -553,7 +553,7 @@ def maybe_auto_compact(before_id: int | None = None, *, provider="", model="", i
     result = compact_session(
         mode="auto", force=force_rotate, use_llm=False, before_id=before_id
     )
-    if not result.get("compacted") and force_rotate and provider in ("codex", "claude"):
+    if not result.get("compacted") and force_rotate and provider in ("codex", "claude", "dsh"):
         from backend.agent import cli_chat
 
         cli_chat.clear_native_session(provider)

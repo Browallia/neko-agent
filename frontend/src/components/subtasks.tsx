@@ -63,6 +63,7 @@ export const runnerLabels: Record<string, string> = {
   agy: "AGY",
   codex: "Codex",
   claude: "Claude",
+  dsh: "DSH",
   deepseek: "DeepSeek",
   ollama: "Ollama",
   local: "本地规则",

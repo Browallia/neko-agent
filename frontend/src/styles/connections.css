@@ -15,7 +15,7 @@
   background: var(--domain-daily-bg);
   color: var(--domain-daily);
 }
-.auth-badge:is(.logged_out, .unconfigured, .pending) {
+.auth-badge:is(.logged_out, .unconfigured, .pending, .unavailable) {
   background: var(--domain-life-bg);
   color: var(--domain-life);
 }

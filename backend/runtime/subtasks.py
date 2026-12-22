@@ -42,6 +42,7 @@ from backend.runtime import (
     step_summary,
     subtask_fallback,
 )
+from backend.runtime.adapters import dsh_config
 from backend.runtime.adapters.base import PendingMessage, TurnControl
 
 api = APIRouter(prefix="/api/subtasks")
@@ -76,7 +77,7 @@ FAILURE_CHOICES = "可用当前模型重试（也可指定其他模型），或�
 REPORT_LIMIT = 900
 
 
-TargetProvider = Literal["auto", "agy", "codex", "claude", "ollama", "deepseek"]
+TargetProvider = Literal["auto", "agy", "codex", "claude", "dsh", "ollama", "deepseek"]
 
 
 class LiveStreamBuffer:
@@ -321,6 +322,8 @@ def resolve_route(provider, model=None, prompt="", kind=None, effort="", *, allo
     if provider == "agy" and choices and model and model not in choices:
         # An explicit choice may have come from the catalog before a process restart.
         choices = [*choices, *agy_catalog.wait_for_cold_models()]
+    if provider == "dsh" and not choices:
+        raise HTTPException(400, dsh_config.health().detail)
     if not choices or (model and model not in choices):
         raise HTTPException(400, "请配置子任务模型或选择可用的目标路由")
     if provider == "codex" and (model or choices[0]) in codex_deepseek.MODELS:
@@ -349,14 +352,14 @@ def from_chat(text, provider, allow_deep_regex=True):
     route = "auto" if command else provider
     if command:
         parts = prompt.split(maxsplit=1)
-        if parts and parts[0].lower() in ("auto", "agy", "codex", "deepseek", "ollama"):
+        if parts and parts[0].lower() in ("auto", "agy", "codex", "claude", "dsh", "deepseek", "ollama"):
             route = parts[0].lower()
             prompt = parts[1] if len(parts) > 1 else ""
         elif route == "local":
             route = "auto"
         if not prompt:
             raise HTTPException(
-                400, "用法：/dispatch [agy|codex|deepseek|ollama|auto] 任务内容"
+                400, "用法：/dispatch [agy|codex|claude|dsh|deepseek|ollama|auto] 任务内容"
             )
     try:
         target, model, fallback = resolve_route(route, prompt=prompt)
