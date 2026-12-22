@@ -7,3 +7,4 @@ mcp>=1.20,<2
 beautifulsoup4>=4.12,<5
 jsonschema>=4.23,<5
 PyYAML>=6,<7
+segno>=1.6,<2

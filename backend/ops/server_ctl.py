@@ -14,12 +14,14 @@ import sys
 import time
 import uuid
 from contextlib import ExitStack
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
-from backend.core import events
+from backend.core import auth_token, events, network_addresses
 from backend.ops import server_runtime as runtime
 from backend.ops import update_gate
+from backend.ops.terminal_qr import render_terminal_qr
 from backend.safety.secret_detector import redact_secrets
 
 POLL = 0.2
@@ -41,7 +43,7 @@ def request(server, payload):
         connection.connect(server["control_socket"])
         connection.sendall(json.dumps({**payload, "started_at": server["started_at"]}).encode() + b"\n")
         with connection.makefile("rb") as stream:
-            reply = json.loads(stream.readline(4096))
+            reply = json.loads(stream.readline(65536))
     if "error" in reply:
         raise RestartError(reply["error"])
     return reply
@@ -66,7 +68,17 @@ def validated_options(raw):
     return options
 
 
-async def handle_control(path, policy, reader, writer):
+def format_pair_url(base_url: str, code: str) -> str:
+    parts = urlsplit(base_url.strip())
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        raise RestartError("invalid pairing base URL")
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "pair"]
+    query.append(("pair", code))
+    path = parts.path or "/"
+    return urlunsplit((parts.scheme, parts.netloc, path, urlencode(query), ""))
+
+
+async def handle_control(path, policy, reader, writer, app=None):
     stop = False
     try:
         payload = json.loads(await asyncio.wait_for(reader.readline(), 2))
@@ -96,6 +108,27 @@ async def handle_control(path, policy, reader, writer):
             if not stop:
                 raise RestartError("no matching stop in progress")
             response = {"status": "stopping"}
+        elif payload.get("action") == "pair":
+            target_app = app
+            if target_app is None:
+                from backend.app import app as default_app
+
+                target_app = default_app
+            token, lan = target_app.state.device_auth()
+            if not token:
+                raise RestartError("pairing requires token authentication mode")
+            issued = target_app.state.devices.issue()
+            addresses = network_addresses.pairing_addresses(
+                getattr(target_app.state, "server_launch", None), token=True, lan=lan,
+            )
+            response = {
+                "status": "ok",
+                "code": issued["code"],
+                "ttl_seconds": issued["ttl_seconds"],
+                "endpoints": addresses["endpoints"],
+                "listen_restricted": addresses["listen_restricted"],
+                "bind_host": addresses["bind_host"],
+            }
         else:
             raise RestartError("unknown control action")
     except RestartError as exc:
@@ -146,11 +179,11 @@ async def schedule(path, server, policy, options):
     return {"status": "scheduled", "id": state["id"], "status_file": str(path / "restart_status.json")}
 
 
-def probe(client, server):
+def probe(client, server, root=None):
     host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(server["host"], server["host"])
     if ":" in host:
         host = f"[{host}]"
-    token = os.getenv("PERSONAL_AGENT_TOKEN") or os.getenv("AGENT_TOKEN")
+    token = auth_token.read_probe_token(root)
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
         reply = client.get(f"http://{host}:{server['port']}/api/health", headers=headers)
@@ -319,14 +352,11 @@ def start_replacement(client, path, old, state, timeout, **expected):
         raise
 
 
-def startup_diagnostics(path, offset):
+def startup_diagnostics(path, offset, root=None):
     with open(path, "rb") as log:
         log.seek(max(offset, os.fstat(log.fileno()).st_size - 16_384))
         lines = log.read(16_384).decode("utf-8", errors="replace").splitlines()[-30:]
-    values = {
-        value for name, value in os.environ.items()
-        if value and re.search(r"TOKEN|KEY|PASSWORD|SECRET|CREDENTIAL", name, re.IGNORECASE)
-    }
+    values = auth_token.known_secret_values(root)
     tail = "\n".join(lines)
     for value in sorted(values, key=len, reverse=True):
         tail = tail.replace(value, "[已脱敏]")
@@ -493,6 +523,9 @@ def main():
     restart.add_argument("--force", action="store_true", help="skip waiting for idle")
     restart.add_argument("--force-kill", action="store_true", help="allow SIGKILL after a stop timeout")
     commands.add_parser("status")
+    pair_cmd = commands.add_parser("pair")
+    pair_cmd.add_argument("--json", action="store_true", dest="as_json", help="output pairing details as JSON")
+    pair_cmd.add_argument("--url", help="override base URL for the pairing link")
     if sys.argv[1:2] == ["_helper"]:
         fd, options = sys.argv[2:]
         try:
@@ -507,6 +540,40 @@ def main():
         if args.command == "status":
             reconcile_status(path)
             result = runtime.read_json(status_file)
+        elif args.command == "pair":
+            server = runtime.read_json(path / "server.json")
+            if not runtime.has_identity(server):
+                raise RestartError("server registration is missing a valid process identity")
+            reply = request(server, {"action": "pair"})
+            endpoints = reply.get("endpoints") or []
+            base_url = args.url or (endpoints[0]["url"] if endpoints else None)
+            pair_url = format_pair_url(base_url, reply["code"]) if base_url else None
+            output = {
+                "code": reply["code"],
+                "ttl_seconds": reply["ttl_seconds"],
+                "url": pair_url,
+                "endpoints": endpoints,
+                "listen_restricted": reply.get("listen_restricted", False),
+                "bind_host": reply.get("bind_host", ""),
+            }
+            if args.as_json:
+                print(json.dumps(output))
+            else:
+                minutes = max(1, int(reply["ttl_seconds"]) // 60)
+                if pair_url:
+                    print(render_terminal_qr(pair_url))
+                    print(f"Pairing URL:  {pair_url}")
+                    print(f"Pairing Code: {reply['code']} (one-time, expires in {minutes} min)")
+                else:
+                    print(f"Pairing Code: {reply['code']} (one-time, expires in {minutes} min)")
+                    if reply.get("listen_restricted"):
+                        print(
+                            f"No external address is available because Neko is bound to loopback "
+                            f"({reply.get('bind_host')}). Pass --url <https://your-proxy/> or bind HOST=0.0.0.0."
+                        )
+                    else:
+                        print("No reachable external address detected. Pass --url <base-url> to render a QR code.")
+            return 0
         else:
             options = validated_options(vars(args))
             server = runtime.read_json(path / "server.json")

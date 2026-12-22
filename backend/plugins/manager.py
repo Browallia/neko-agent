@@ -26,6 +26,7 @@ from typing import Any
 from jsonschema import Draft202012Validator, FormatChecker
 
 from backend.core import config, events, storage
+from backend.ops import server_runtime
 from backend.plugins import docs, installer, secrets
 from backend.plugins import views as plugin_views
 from backend.plugins.daemon import ServiceSupervisor
@@ -160,6 +161,8 @@ class PluginManager:
         *,
         token: str = "",
         trusted_lan: bool = False,
+        bind_host: str | None = None,
+        bind_port: int | None = None,
     ):
         self.root = root
         self.builtins = BUILTINS if builtins is None else builtins
@@ -198,8 +201,8 @@ class PluginManager:
         self.runtime_info = HostRuntimeInfo(
             bool(token),
             ("strong" if strong else "weak") if token else "none",
-            os.getenv("HOST", "127.0.0.1"),
-            int(os.getenv("PORT") or "8000"),
+            bind_host or os.getenv("HOST") or server_runtime.DEFAULT_HOST,
+            int(bind_port if bind_port is not None else (os.getenv("PORT") or server_runtime.DEFAULT_PORT)),
             trusted_lan,
         )
 

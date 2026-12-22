@@ -2,28 +2,43 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ChevronRight, MonitorSmartphone } from "lucide-react";
 
 import type { SubscribeEvents } from "../hooks/use-events";
-import { copyPairingLink, pairingLink, remainingPairSeconds } from "../lib/device-pairing";
+import {
+  browserPairingEndpoint,
+  copyPairingLink,
+  pairingEndpoints,
+  pairingLink,
+  remainingPairSeconds,
+  selectPairingEndpoint,
+  type PairingEndpoint,
+} from "../lib/device-pairing";
 import { DialogClose, ModalDialog, SheetHandle } from "./modal-dialog";
 import { QrCode } from "./qr-code";
 import "./devices-dialog.css";
 
 type Api = (path: string, options?: RequestInit) => Promise<Response>;
-type Endpoint = { url: string; label: string; scope: "lan" | "vpn" | "remote" | "configured"; ephemeral?: boolean };
 type Client = { key: string; name: string; last_seen_at: number; tabs: number };
 type Device = Client & { id: string; alias: string; online: boolean };
 type DeviceList = {
   auth_mode: "token" | "lan" | "local_only";
+  token_source?: "auto" | "explicit" | "lan_legacy" | "none";
   bind_host: string;
   listen_restricted: boolean;
+  lan_reachable?: boolean;
   current_key: string | null;
-  endpoints: Endpoint[];
+  endpoints: PairingEndpoint[];
   devices: Device[];
   active_clients: Client[];
 };
 type PairCode = { code: string; expires_at: number };
 
 const ADDRESS_KEY = "nekoPairAddress";
-const endpointScope = { lan: "局域网", vpn: "私有网络", remote: "跨网 · HTTPS", configured: "自定义 · HTTPS" };
+const endpointScope = {
+  lan: "局域网",
+  vpn: "私有网络",
+  remote: "跨网 · HTTPS",
+  configured: "自定义 · HTTPS",
+  browser: "当前访问",
+};
 
 export function SidebarDevicesButton({ count, onClick }: { count?: number | null; onClick: () => void }) {
   const status = count === undefined ? "连接中" : count === null ? "重连中" : `${count} 在线`;
@@ -135,7 +150,7 @@ export function DevicesDialog({ api, subscribe, onDismiss, openPlugins }: {
   const [data, setData] = useState<DeviceList>();
   const [loadError, setLoadError] = useState("");
   const [changeError, setChangeError] = useState("");
-  const [preferred, setPreferred] = useState(() => localStorage.getItem(ADDRESS_KEY) || "");
+  const [preferred, setPreferred] = useState("");
   const [copy, setCopy] = useState<{ url: string; message: string }>();
   const [editing, setEditing] = useState<{ id: string; alias: string }>();
   const [confirm, setConfirm] = useState<string>();
@@ -176,10 +191,14 @@ export function DevicesDialog({ api, subscribe, onDismiss, openPlugins }: {
     return () => { abort.abort(); unsubscribe(); };
   }, [api, subscribe]);
 
-  const currentAddress = new URL(".", window.location.href).href;
-  const endpoint = data?.endpoints.find(item => item.url === preferred)
-    ?? data?.endpoints.find(item => item.url === currentAddress)
-    ?? data?.endpoints[0];
+  const browserEndpoint = browserPairingEndpoint(window.location.href);
+  const endpoints = data ? pairingEndpoints(data.endpoints, data.auth_mode, browserEndpoint) : [];
+  const endpoint = selectPairingEndpoint(
+    endpoints,
+    browserEndpoint?.url,
+    preferred,
+    localStorage.getItem(ADDRESS_KEY) ?? undefined,
+  );
   const { pair, now, pending, message, error, refresh } = usePairCode(
     Boolean(endpoint && data?.auth_mode === "token"), api, subscribe,
   );
@@ -232,11 +251,17 @@ export function DevicesDialog({ api, subscribe, onDismiss, openPlugins }: {
           <>
             <section className="devices-connect" aria-labelledby="devices-connect-title">
               <h3 id="devices-connect-title">扫码连接新设备</h3>
-              {data.listen_restricted && <p className="devices-note">
-                当前仅监听本机（{data.bind_host}）。同网直连请设置 HOST=0.0.0.0 并配置 AGENT_TOKEN，也可以通过插件开启跨网访问。
+              {!endpoint && data.auth_mode === "local_only" && browserEndpoint && <p className="devices-note">
+                通过当前反向代理地址扫码接入需启用令牌鉴权（配置 AGENT_TOKEN）。
               </p>}
-              {!endpoint && !data.listen_restricted && <p className="devices-note">
-                当前没有可用的连接地址。请检查监听地址和 AGENT_TOKEN 或 AGENT_LAN 配置。
+              {!endpoint && data.auth_mode === "lan" && browserEndpoint && <p className="devices-note">
+                通过反向代理地址扫码接入需启用令牌鉴权（移除 AGENT_LAN 或配置 AGENT_TOKEN）。
+              </p>}
+              {!endpoint && data.listen_restricted && !browserEndpoint && <p className="devices-note">
+                当前仅监听本机（{data.bind_host}），未生成局域网二维码。同局域网扫码直连请使用默认监听（移除 HOST=127.0.0.1 或设为 HOST=0.0.0.0），也可以配置 NEKO_PUBLIC_URL 或开启跨网隧道插件。
+              </p>}
+              {!endpoint && !data.listen_restricted && !browserEndpoint && <p className="devices-note">
+                当前没有可用的连接地址。请检查监听地址、NEKO_PUBLIC_URL 或跨网隧道插件配置。
               </p>}
               {endpoint && (
                 <>
@@ -247,7 +272,7 @@ export function DevicesDialog({ api, subscribe, onDismiss, openPlugins }: {
                       setCopy(undefined);
                       localStorage.setItem(ADDRESS_KEY, event.target.value);
                     }}>
-                      {data.endpoints.map(item => <option key={item.url} value={item.url}>
+                      {endpoints.map(item => <option key={item.url} value={item.url}>
                         {endpointScope[item.scope]} · {item.label}{item.ephemeral ? "（临时）" : ""}
                       </option>)}
                     </select>
@@ -273,7 +298,7 @@ export function DevicesDialog({ api, subscribe, onDismiss, openPlugins }: {
                       <small>{pending ? "正在生成配对码…" : seconds ? `一次性配对码 · 剩余 ${secondsLabel}` : "配对码不可用"}</small>
                       <button type="button" className="pill" disabled={pending} onClick={() => refresh.current()}>换一个</button>
                     </div>
-                  ) : <p className="devices-note">当前为局域网免密模式。跨网访问需配置 AGENT_TOKEN。</p>}
+                  ) : <p className="devices-note">当前为局域网免密模式。移除 AGENT_LAN 即可启用自动令牌与手机扫码配对。</p>}
                   {message && <small role="status">{message}</small>}
                   {error && <small role="alert">{error}</small>}
                 </>

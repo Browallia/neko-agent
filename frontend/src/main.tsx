@@ -51,6 +51,7 @@ import { parseWikiHash, wikiHash, type WikiRoute } from "./lib/wiki/wiki-route";
 import { PendingDecision } from "./components/pending-decision";
 import {
   clearAgentToken, nekoClientId, readAgentToken, redeemDevicePairCode, saveAgentToken,
+  normalizePairCode,
   takePairCode, throwIfAgentAuthFailed,
 } from "./lib/agent-token";
 import { DevicesDialog, SidebarDevicesButton } from "./components/devices-dialog";
@@ -558,6 +559,7 @@ function ToolChips({ items, openWiki }: { items: ToolTrace[]; openWiki: (id: num
 
 function App({ pairingError = "" }: { pairingError?: string }) {
   const [pairingNotice, setPairingNotice] = useState(pairingError);
+  const [loginPending, setLoginPending] = useState(false);
   const [theme, setTheme] = useState<keyof typeof themes>(
     localStorage.theme || "light",
   );
@@ -3027,10 +3029,29 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {locked ? (
             <form
               className="login card"
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
+                if (loginPending) return;
+                const raw = String(new FormData(e.currentTarget).get("key") || "").trim();
+                if (!raw) return;
+                const code = normalizePairCode(raw);
+                setPairingNotice("");
+                if (code) {
+                  setLoginPending(true);
+                  try {
+                    await redeemDevicePairCode(code);
+                    authGeneration.current++;
+                    setHasAgentToken(true);
+                    load();
+                  } catch (error) {
+                    setPairingNotice(error instanceof Error ? error.message : "配对码无效或已过期，请重新扫码");
+                  } finally {
+                    setLoginPending(false);
+                  }
+                  return;
+                }
                 authGeneration.current++;
-                saveAgentToken(String(new FormData(e.currentTarget).get("key") || "").trim());
+                saveAgentToken(raw);
                 setHasAgentToken(true);
                 load();
               }}
@@ -3041,9 +3062,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 name="key"
                 type="password"
                 required
-                placeholder="访问令牌"
+                autoComplete="off"
+                placeholder="访问令牌或 8 位配对码"
               />
-              <button className="primary">进入</button>
+              <button className="primary" disabled={loginPending}>
+                {loginPending ? "连接中…" : "进入"}
+              </button>
             </form>
           ) : wiki ? (
             <Suspense fallback={<p role="status">正在打开 Wiki…</p>}>

@@ -89,11 +89,11 @@ bash install.sh
 3. 创建虚拟环境 `.venv` 并安装后端依赖：`python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`。
 4. 进入 `frontend/` 执行 `npm ci && npm run build` 构建前端静态资源。
 5. 如果根目录还没有 `.env`，从 `.env.example` 复制一份：
-   - 保留默认数据目录（用户主目录下的 `.myagent`）和监听地址 `127.0.0.1:8000`；
+   - 保留默认数据目录（用户主目录下的 `.myagent`）与默认监听地址 `0.0.0.0:8000`（首次启动会自动在 `$AGENT_HOME/token` 生成 `0600` 强主令牌，本机 `127.0.0.1:8000` 免密直开，局域网/反代强制令牌或扫码设备配对；如需仅监听本机可设 `HOST=127.0.0.1`）；
    - 自动检测本机是否已安装并登录 `codex` / `claude` CLI，或运行着本机 Ollama（`http://127.0.0.1:11434`）；如果三者都没有，请询问我是否提供 `DEEPSEEK_API_KEY`（并把 `FAST_PROVIDER` 设为 `deepseek`），严禁把真实密钥打印到日志或提交进 Git；
-   - 如需局域网或反向代理访问，帮我生成一段高强度随机 `AGENT_TOKEN` 写入 `.env`（仅本地回环访问可留空）。
+   - 如需在服务器或共享开发机上强制本机也输入令牌，设置 `AGENT_TOKEN` 或 `NEKO_LOCAL_NO_AUTH=1`。
 6. 运行 `./start.sh` 启动服务（若 8000 端口被占用，改用 `PORT=8010 ./start.sh`），等待 `/docs` 或首页返回 HTTP 200。
-7. 完成后向我汇报：本地访问地址、当前使用的模型和服务，以及（如果设置了）`AGENT_TOKEN` 所在配置文件路径。
+7. 完成后向我汇报：本地访问地址、当前使用的模型和服务，以及主令牌文件路径（严禁输出令牌明文）。
 ```
 
 ### 方式 B：手动 3 步本地启动
@@ -114,7 +114,7 @@ cp .env.example .env
 ./start.sh
 ```
 
-启动完成后，浏览器打开 `http://127.0.0.1:8000` 即可使用（如需更换端口可执行 `PORT=8010 ./start.sh`）。
+启动完成后，本机浏览器打开 `http://127.0.0.1:8000` 即可免密直开；前台终端会同时显示一次性手机扫码配对二维码（后台守护进程可随时运行 `.venv/bin/python -m backend.ops.server_ctl pair` 生成配对码）。如需仅监听本机可设 `HOST=127.0.0.1`，如需更换端口可执行 `PORT=8010 ./start.sh`。
 
 > **接入模型提示**：
 > - 本机已登录 `codex` 或 `claude` CLI 时，Neko 会自动检测并纳入模型选择器；
@@ -134,6 +134,7 @@ cp .env.example .env
 ```sh
 .venv/bin/python -m backend.ops.server_ctl restart
 .venv/bin/python -m backend.ops.server_ctl status
+.venv/bin/python -m backend.ops.server_ctl pair
 ```
 
 - 默认最多等待 60 秒，待主聊与子任务稳定空闲后再停旧服务。超时会记录 `deferred_busy`。可用 `--wait-idle` 调整等待时间，`--delay` 延后开始等待，`--force` 跳过等待。子任务内自动异步提交，手动调用也可加 `--detach`。看到 `scheduled` 表示重启申请已受理，`verified` 表示新实例已通过探针。
@@ -155,7 +156,7 @@ python -m backend.ops.updater rollback
 - Release 托管服务从固定入口 `current/start.sh` 启动。Git 安装使用 `start.sh`，要求跟踪上游分支、工作区干净且能快进到发布标签。容器镜像等外部托管安装支持版本发现。
 - 更新进程必须在重启后继续运行。托管器应在服务退出后自动拉起。systemd 默认为网页只读。systemd 或其他在重启时清理整个控制组的托管器应从其外部使用 CLI 发起更新。若已配置托管器保留更新进程，可用 `NEKO_UPDATE_READONLY=0` 开启网页更新。发生中断时用 `updater status` 读取事务状态，再用 `updater rollback` 恢复切换。
 - 回滚升级后的数据库 schema 时，系统先保留当前数据库快照，再恢复升级前快照。升级后新增的数据保留在 `backups/pre-rollback-*.sqlite3` 中。
-- 网页更新需要本机直连或有效的 `AGENT_TOKEN`。设置 `NEKO_UPDATE_READONLY=1` 可关闭网页应用与取消操作。设置 `NEKO_UPDATE_ENABLED=0` 可关闭版本发现和更新。配置镜像时，由管理员通过 `NEKO_UPDATE_MANIFEST_URL` 指定可信的公开 HTTPS 发布源。
+- 网页更新需要本机直连（自动令牌且未设 `NEKO_LOCAL_NO_AUTH=1`）或有效主令牌（普通扫码设备令牌不可触发更新）。设置 `NEKO_UPDATE_READONLY=1` 可关闭网页应用与取消操作。设置 `NEKO_UPDATE_ENABLED=0` 可关闭版本发现和更新。配置镜像时，由管理员通过 `NEKO_UPDATE_MANIFEST_URL` 指定可信的公开 HTTPS 发布源。
 
 ### 常用环境变量（`.env`）
 
@@ -163,9 +164,13 @@ python -m backend.ops.updater rollback
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
+| `HOST` / `PORT` | `0.0.0.0` / `8000` | 监听地址与端口。设为 `HOST=127.0.0.1` 可切回纯本机回环监听 |
 | `AGENT_HOME` / `PERSONAL_AGENT_HOME` | 用户主目录下的 `.myagent` | 存放 SQLite、Markdown 知识库、技能与密钥 |
-| `AGENT_TOKEN` / `PERSONAL_AGENT_TOKEN` | 空 | 访问令牌。仅从本机 `127.0.0.1` 访问时可留空，通过代理或非受信网络访问时必填 |
-| `AGENT_LAN` | 空 | 可选，服务所在机器的内网地址和网络前缀长度（如 `192.168.1.100/24`） |
+| `AGENT_TOKEN` / `PERSONAL_AGENT_TOKEN` | 自动生成 | 留空时首次启动自动在 `$AGENT_HOME/token`（`0600`）生成强主令牌（本机回环免密、局域网/反代强制鉴权）；显式设置时全来源强制鉴权 |
+| `NEKO_LOCAL_NO_AUTH` | `0` | 设为 `1` 时，即使使用自动主令牌，本机回环也必须携带令牌（推荐用于多用户共享开发机或本机反代未透传代理头的场景） |
+| `NEKO_NO_BANNER` | `0` | 设为 `1` 时禁用交互式终端启动横幅与二维码输出 |
+| `AGENT_LAN` | 空 | 历史兼容项：局域网免密模式（如 `192.168.1.100/24`）；留空即可使用自动强令牌 + 扫码配对 |
+| `NEKO_PUBLIC_URL` | 空 | 可选，自定义 HTTPS 反向代理基址（多个用逗号分隔）；部署反代时请透传 `Host` 与 `X-Forwarded-For` / `Forwarded` 头 |
 | `FAST_PROVIDER` | `local` | 默认模型服务，可设为 `deepseek` 或 `local` |
 | `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` | — | DeepSeek 或 OpenAI 兼容接口密钥与地址（也可在界面中设置） |
 | `OLLAMA_URL` / `OLLAMA_EMBED_MODEL` | `http://127.0.0.1:11434` | 本机 Ollama 地址与可选本地向量模型（如 `bge-m3`） |
@@ -176,7 +181,7 @@ python -m backend.ops.updater rollback
 
 ```text
 .
-├── start.sh                    # 一键启动脚本（按需构建前端，默认绑定 127.0.0.1:8000）
+├── start.sh                    # 一键启动脚本（按需构建前端，默认绑定 0.0.0.0:8000）
 ├── requirements.txt            # Python 后端依赖（FastAPI / Uvicorn / HTTPX / MCP / jsonschema）
 ├── pyproject.toml              # Ruff 与 Pytest 配置（Python 3.11+）
 ├── .env.example                # 环境变量配置模板

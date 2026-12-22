@@ -73,8 +73,15 @@ export function takePairCode(location: { href: string }, history: Pick<History, 
   return codes.length === 1 ? codes[0] : "";
 }
 
+export const PAIR_CODE_PATTERN = /^[A-Z2-7]{8}$/;
+
+export function normalizePairCode(value: string): string | null {
+  const normalized = value.trim().toUpperCase();
+  return PAIR_CODE_PATTERN.test(normalized) ? normalized : null;
+}
+
 export async function redeemDevicePairCode(code: string): Promise<void> {
-  if (!/^[A-Z2-7]{8}$/.test(code)) throw Error("配对码无效，请扫描新的二维码");
+  if (!PAIR_CODE_PATTERN.test(code)) throw Error("配对码无效，请扫描新的二维码");
   const response = await fetch("./api/devices/pair", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Neko-Client-Id": nekoClientId() },
