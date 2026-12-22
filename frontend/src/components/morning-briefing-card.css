@@ -176,11 +176,11 @@
   cursor: pointer;
 }
 
-.morning-topics-section li {
+.morning-topics-section > ul > li {
   min-width: 0;
 }
 
-.morning-topics-section li + li {
+.morning-topics-section > ul > li + li {
   border-top: 1px solid var(--border-subtle);
   padding-top: 6px;
 }

@@ -328,6 +328,80 @@ test("Dreaming decision review opens its page in the full-screen Wiki", async ()
   } finally { await browser.close(); }
 });
 
+test("WebKit keeps topic actions and long follow-ups aligned across all three surfaces", async () => {
+  const browser = await webkit.launch();
+  try {
+    const { page, errors } = await setup(browser, 320, 700, true);
+    const now = new Date().toISOString();
+    const day = now.slice(0, 10);
+    const active = {
+      id: 7, topic_id: 7, space_slug: "work", space_name: "工作", space_label: "工作",
+      title: "上线复盘", status: "active", summary: "", progress: "", conclusion: "", last_activity_at: now,
+      next_actions: ["和供应商确认复审时间，并把评审发现、风险和提测安排写入交接记录".repeat(2), "通知复审参与者"],
+      key_conclusions: [], todos: [], turns: [], subtasks: [],
+    };
+    const done = { ...active, id: 8, topic_id: 8, title: "已上线主题", status: "done", done: true };
+    const responses = {
+      "/api/messages": { messages: [{ id: 90, created_at: now, content: "", reply: "",
+        morning_briefing: { date: day, sections: [{ kind: "topics", items: [active, done] }] } }], models: {} },
+      "/api/dreams": [{ day, memory: "", report: {
+        version: 2, day, headline: "每日摘要", stats: { active_topics: 1 },
+        topics: [active], todos: [], insights: [], proposals: [],
+      } }],
+      "/api/schedules": [],
+      "/api/skills": [],
+      "/api/spaces/work/topics": { space_slug: "work", topics: [active, done], ungrouped_turns: [] },
+    };
+    await page.route(/\/api\/(messages|dreams|schedules|skills|spaces\/work\/topics)(\?|$)/, (route) =>
+      route.fulfill({ json: responses[new URL(route.request().url()).pathname] }));
+    async function checkControl(button) {
+      await button.waitFor();
+      const style = await button.evaluate((el) => {
+        const css = getComputedStyle(el);
+        return [css.fontSize, css.lineHeight, css.minHeight];
+      });
+      assert.deepEqual(style, ["12px", "15px", "32px"]);
+    }
+    async function checkActive(root) {
+      for (const name of ["标记完成", "暂停"]) {
+        await checkControl(root.getByRole("button", { name, exact: true }));
+      }
+      const rows = await root.locator(".topic-followups li").evaluateAll((elements) => elements.map((el) => {
+        const text = el.firstElementChild.getBoundingClientRect();
+        const dismiss = el.lastElementChild.getBoundingClientRect();
+        return [dismiss.left - text.right,
+          (dismiss.top + dismiss.height / 2) - (text.top + text.height / 2),
+          dismiss.width, dismiss.height, getComputedStyle(el).borderTopWidth];
+      }));
+      assert.equal(rows.length, 2);
+      for (const [gap, centerOffset, width, height, border] of rows) {
+        assert.ok(Math.abs(gap - 4) < 1 && Math.abs(centerOffset) < 1);
+        assert.deepEqual([width, height, border], [32, 32, "0px"]);
+      }
+    }
+    async function checkDone(root) {
+      const restore = root.getByRole("button", { name: "恢复进行" });
+      await checkControl(restore);
+      const badge = await root.getByText("已完成", { exact: true }).boundingBox();
+      const button = await restore.boundingBox();
+      assert.ok(button.x >= badge.x + badge.width);
+      assert.ok(Math.abs((button.y + button.height / 2) - (badge.y + badge.height / 2)) < 1);
+    }
+    await page.goto(url);
+    const briefing = page.locator(".morning-briefing");
+    await checkActive(briefing);
+    await checkDone(briefing.locator(".topic-followup-actions").filter({ hasText: "已完成" }));
+    await briefing.getByRole("button", { name: "查看完整 Dreaming" }).click();
+    const dream = page.locator(".dream-report");
+    await checkActive(dream);
+    await dream.getByRole("button", { name: "进入空间" }).click();
+    const topics = page.locator(".space-topics");
+    await checkActive(topics);
+    await checkDone(topics.locator(".topic-followup-actions").filter({ hasText: "已完成" }));
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test("WebKit applies the saved PWA theme before the app loads", async () => {
   const browser = await webkit.launch();
   try {
