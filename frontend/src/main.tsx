@@ -137,7 +137,7 @@ import { ModelPicker, PROVIDER_ICONS } from "./components/model-picker";
 import { QuotaRingsWidget } from "./components/quota-rings";
 import { CustomSelect } from "./components/ui-select";
 import {
-  SidebarVersionFooter, UpdateBanner, VersionDialog, VersionNotice, VersionPanel,
+  SidebarVersionButton, UpdateBanner, VersionDialog, VersionNotice, VersionPanel,
 } from "./components/update-banner";
 import { useVersionUpdate } from "./hooks/use-version-update";
 import { buildDrift, refreshProtected, requestBuildRefresh } from "./lib/update-client";
@@ -648,7 +648,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [versionOpen, setVersionOpen] = useState(false);
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [onlineDevices, setOnlineDevices] = useState<number | null>();
-  const [hasAgentToken, setHasAgentToken] = useState(() => Boolean(readAgentToken()));
   const authGeneration = useRef(0);
   const [usageRefreshKey, setUsageRefreshKey] = useState(0);
   const drawer = useRef<HTMLDialogElement>(null);
@@ -665,7 +664,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     authGeneration.current++;
     settledChatIds.current.clear();
     clearAgentToken();
-    setHasAgentToken(false);
     dismissDialog(drawer.current);
     openMarkdownArtifact("");
     setMobile(false);
@@ -2803,9 +2801,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         })}
       </div>
       <PwaInstallButton install={pwaInstall} />
-      <SidebarDevicesButton count={onlineDevices} onClick={() => setDevicesOpen(true)} />
-      <SidebarVersionFooter update={versionUpdate} onOpen={openVersion}
-        onLogout={hasAgentToken ? lockSession : undefined} />
+      <div className="sidebar-footer">
+        <SidebarDevicesButton count={onlineDevices} onClick={() => setDevicesOpen(true)} />
+        <SidebarVersionButton update={versionUpdate} onOpen={openVersion} />
+      </div>
     </>
   );
 
@@ -3038,7 +3037,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 try {
                   await submitLoginCredential(raw);
                   authGeneration.current++;
-                  setHasAgentToken(true);
                   load();
                 } catch (error) {
                   setPairingNotice(error instanceof Error ? error.message : "配对码无效或已过期，请重新扫码");

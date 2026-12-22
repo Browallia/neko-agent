@@ -44,15 +44,17 @@ export function SidebarDevicesButton({ count, onClick }: { count?: number | null
   const status = count === undefined ? "连接中" : count === null ? "重连中" : `${count} 在线`;
   const label = `设备 · ${status}`;
   return (
-    <button type="button" className="sidebar-devices" aria-label={label} title={label}
+    <button type="button" className="sidebar-footer-row sidebar-devices" aria-label={label} title={label}
       aria-haspopup="dialog" onClick={onClick}>
       <MonitorSmartphone className="sidebar-devices-icon" size={16} aria-hidden="true" />
-      <span className="sidebar-devices-dot" data-status={count == null ? "pending" : count > 0 ? "online" : "offline"} />
+      <span className="sidebar-footer-icon" aria-hidden="true">
+        <span className="sidebar-devices-dot" data-status={count == null ? "pending" : count > 0 ? "online" : "offline"} />
+      </span>
       <span className="sidebar-devices-label">{label}</span>
       <span className="sidebar-devices-count" aria-hidden="true">
         {count == null ? "…" : count > 99 ? "99+" : count}
       </span>
-      <ChevronRight className="sidebar-devices-arrow" size={13} aria-hidden="true" />
+      <ChevronRight className="sidebar-footer-arrow sidebar-devices-arrow" aria-hidden="true" />
     </button>
   );
 }
