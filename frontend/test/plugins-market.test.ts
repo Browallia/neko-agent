@@ -295,6 +295,7 @@ for (const approve of [true, false]) {
     const install = card.querySelector("button");
     assert.ok(install);
     await act(async () => install.click());
+    assert.match(confirmations[0], /打包的工作台脚本会以宿主同源权限执行/);
     assert.match(confirmations[0], new RegExp(`可读写此插件自己的本地数据（storage:own）[\\s\\S]*SHA-256 指纹：${fingerprint}`));
     assert.deepEqual(requests, [
       { path: "plugins/registry", body: { location: source } },
@@ -417,6 +418,8 @@ test("plugin details explain manifest capabilities and permission scopes in Chin
     "network:outbound:*": "可向任意域名发起网络请求",
     "network:outbound:api.day.app": "可向 api.day.app 发起网络请求",
     "secrets:own": "可读取和管理此插件自己的密钥与令牌",
+    "attention:publish": "可向主会话发布提醒和待确认事项",
+    "runtime:invoke": "可调用宿主的模型运行时执行任务",
     "storage:own": "可读写此插件自己的本地数据",
     "host:info": "可读取 Neko 宿主运行信息",
     "http:webhook": "可通过专用回调地址接收外部请求",
@@ -430,7 +433,7 @@ test("plugin details explain manifest capabilities and permission scopes in Chin
     manifest: {
       ...plugin.manifest,
       permissions: Object.keys(descriptions),
-      capabilities: ["channel", "hooks", "tools", "ui_slots", "webhooks", "service", "skills"],
+      capabilities: ["api", "attention", "channel", "hooks", "tools", "ui_slots", "webhooks", "service", "skills"],
     },
     status_panel: { badge: { label: "" }, phase: "reconnecting", checklist: [{ label: "连通性", status: "pending" }] },
   };
@@ -448,7 +451,7 @@ test("plugin details explain manifest capabilities and permission scopes in Chin
   assert.match(details.textContent, /SHA-256 指纹/);
   assert.ok(!container.querySelector(".plugin-status-panel"));
   assert.deepEqual(Array.from(details.querySelectorAll(".plugin-capabilities li"), (li) => li.textContent),
-    ["消息通道", "事件响应", "助手工具", "界面扩展", "接收外部回调", "后台服务", "内置技能"]);
+    ["插件接口", "主会话提醒", "消息通道", "事件响应", "助手工具", "界面扩展", "接收外部回调", "后台服务", "内置技能"]);
   assert.deepEqual(Array.from(details.querySelectorAll(".plugin-permissions li"), (li) => [
     li.querySelector("small")?.textContent, li.firstChild?.textContent,
   ]), Object.entries(descriptions));

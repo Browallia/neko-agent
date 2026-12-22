@@ -342,13 +342,13 @@ def test_codex_catalog_reads_toml_model_catalog_and_slash_slugs(monkeypatch, tmp
         encoding="utf8",
     )
     (codex_home / "config.toml").write_text(
-        f'model_catalog_json = "{catalog}"\nmodel = "mycodex/codex-copilot/gemini-4-neon"\nmodel_reasoning_effort = "medium"\n',
+        f'model_catalog_json = "{catalog}"\nmodel = "example/peer/gemini-4-neon"\nmodel_reasoning_effort = "medium"\n',
         encoding="utf8",
     )
     monkeypatch.setattr(config, "CODEX_BIN", "/usr/bin/codex")
     monkeypatch.setattr(config, "resolve_codex_home", lambda: codex_home)
     choices = codex_catalog.choices()
-    assert "mycodex/codex-copilot/gemini-4-neon" in choices
+    assert "example/peer/gemini-4-neon" in choices
     assert "gpt-6.1-sol" in choices
     assert "hidden-model" not in choices
     assert codex_catalog.supports("codex", "gpt-6.1-sol", "high")

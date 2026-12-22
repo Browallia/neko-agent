@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useState, type ComponentType } from "react";
+import { Suspense, useEffect, useLayoutEffect, useState, type ComponentType } from "react";
 import type { Api, Plugin } from "../components/plugins";
 import type { PluginNavEvent, SubscribeEvents } from "../hooks/use-events";
 
@@ -41,8 +41,9 @@ export type WorkbenchHostSdk = {
 };
 
 const registry = new Map<string, { owner: string; View: ComponentType<WorkbenchProps> }>();
-const resolvedViews = new Map<string, ComponentType<WorkbenchProps>>();
-const inflightViews = new Map<string, Promise<ComponentType<WorkbenchProps>>>();
+type LoadedWorkbench = { View: ComponentType<WorkbenchProps>; css: string };
+const resolvedViews = new Map<string, LoadedWorkbench>();
+const inflightViews = new Map<string, Promise<LoadedWorkbench>>();
 let hostSdkPromise: Promise<WorkbenchHostSdk> | undefined;
 
 function validAssetPath(path: string | undefined, suffix: ".js" | ".css") {
@@ -103,16 +104,11 @@ async function importModuleSource(source: string) {
 }
 
 function mountStyle(pluginId: string, navId: string, css: string) {
-  const key = `${pluginId}:${navId}`;
-  let el = [...document.head.querySelectorAll("style[data-plugin-workbench]")].find(
-    node => (node as HTMLStyleElement).dataset.pluginWorkbench === key,
-  ) as HTMLStyleElement | undefined;
-  if (!el) {
-    el = document.createElement("style");
-    el.dataset.pluginWorkbench = key;
-    document.head.append(el);
-  }
-  if (el.textContent !== css) el.textContent = css;
+  const el = document.createElement("style");
+  el.dataset.pluginWorkbench = `${pluginId}:${navId}`;
+  el.textContent = css;
+  document.head.append(el);
+  return () => el.remove();
 }
 
 async function fetchAssetText(api: Api, path: string) {
@@ -124,7 +120,7 @@ async function fetchAssetText(api: Api, path: string) {
   return response.text();
 }
 
-function loadPackagedWorkbench(slot: WorkspaceNavSlot, api: Api): Promise<ComponentType<WorkbenchProps>> {
+function loadPackagedWorkbench(slot: WorkspaceNavSlot, api: Api): Promise<LoadedWorkbench> {
   const cacheKey = `${slot.plugin_id}:${slot.fingerprint ?? ""}:${slot.entry}:${slot.style ?? ""}`;
   const cached = resolvedViews.get(cacheKey);
   if (cached) return Promise.resolve(cached);
@@ -136,14 +132,14 @@ function loadPackagedWorkbench(slot: WorkspaceNavSlot, api: Api): Promise<Compon
       fetchAssetText(api, `plugins/${slot.plugin_id}/ui/${slot.entry}`),
       slot.style ? fetchAssetText(api, `plugins/${slot.plugin_id}/ui/${slot.style}`) : Promise.resolve(""),
     ]);
-    if (slot.style) mountStyle(slot.plugin_id, slot.id, cssSource);
     const mod = await importModuleSource(jsSource);
     const factory = typeof mod.createWorkbench === "function" ? mod.createWorkbench : mod.default;
     if (typeof factory !== "function") throw Error("插件工作台入口无效");
     const View = factory(sdk) as ComponentType<WorkbenchProps>;
     if (typeof View !== "function") throw Error("插件工作台组件无效");
-    resolvedViews.set(cacheKey, View);
-    return View;
+    const loaded = { View, css: cssSource };
+    resolvedViews.set(cacheKey, loaded);
+    return loaded;
   })().finally(() => {
     inflightViews.delete(cacheKey);
   });
@@ -170,27 +166,31 @@ function PackagedWorkbench({ slot, ...props }: Omit<WorkbenchProps, "routeHash">
   const cacheKey = `${slot.plugin_id}:${slot.fingerprint ?? ""}:${slot.entry}:${slot.style ?? ""}`;
   const [state, setState] = useState<{
     key: string;
-    View?: ComponentType<WorkbenchProps>;
+    loaded?: LoadedWorkbench;
     error?: string;
-  }>(() => ({ key: cacheKey, View: resolvedViews.get(cacheKey) }));
+  }>(() => ({ key: cacheKey, loaded: resolvedViews.get(cacheKey) }));
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     const ready = resolvedViews.get(cacheKey);
     if (ready) {
-      setState({ key: cacheKey, View: ready });
+      setState({ key: cacheKey, loaded: ready });
       return;
     }
     let cancelled = false;
     setState({ key: cacheKey });
     loadPackagedWorkbench(slot, props.api).then(
-      View => { if (!cancelled) setState({ key: cacheKey, View }); },
+      loaded => { if (!cancelled) setState({ key: cacheKey, loaded }); },
       err => { if (!cancelled) setState({ key: cacheKey, error: err instanceof Error ? err.message : "加载插件工作台失败" }); },
     );
     return () => { cancelled = true; };
   }, [attempt, cacheKey, props.api, slot]);
 
-  const View = state.key === cacheKey ? state.View : resolvedViews.get(cacheKey);
+  const loaded = state.key === cacheKey ? state.loaded : resolvedViews.get(cacheKey);
+  useLayoutEffect(() => {
+    if (loaded?.css) return mountStyle(slot.plugin_id, slot.id, loaded.css);
+  }, [loaded, slot.plugin_id, slot.id]);
+  const View = loaded?.View;
   if (View) return <View key={slot.route_hash} routeHash={slot.route_hash} {...props} />;
   if (state.key === cacheKey && state.error) {
     return <div role="alert">

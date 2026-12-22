@@ -675,6 +675,7 @@ def stream(
                 sandbox="read-only",
                 allow_native_tools=allow_native_tools,
                 auxiliary=not allow_tools,
+                web_backend="" if allow_tools else "off",
                 images=images,
                 timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
                 idle_timeout=180.0 if provider in ("codex", "claude") else None,

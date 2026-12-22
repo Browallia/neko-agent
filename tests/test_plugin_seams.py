@@ -196,6 +196,11 @@ class Example(PluginBase):
         def binary():
             return Response(b"\\x89PNG\\r\\n\\x1a\\n\\xff\\xd8", media_type="image/png")
 
+        @router.get("/untyped")
+        def untyped(stream: bool = False):
+            data = bytes([255, 0, 128])
+            return StreamingResponse(iter([data])) if stream else Response(data)
+
         @router.get("/bad-json")
         def bad_json():
             return Response(
@@ -479,6 +484,8 @@ def test_external_metadata_excludes_package_from_builtin_sync(sample):
 def test_ordinary_api_respects_package_timeout(sample):
     with TestClient(web.app, headers=AUTH) as api:
         package = activate(api)
+        for stream in (True, False):
+            assert api.get(f"{BASE}/untyped", params={"stream": stream}).content == bytes([255, 0, 128])
         assert api.get("/api/plugins/sample/api/binary").content == b"\x89PNG\r\n\x1a\n\xff\xd8"
         bad = api.get("/api/plugins/sample/api/bad-json")
         assert bad.status_code == 200 and "private-value" not in bad.text
@@ -506,6 +513,12 @@ def test_review_hardening_guards(sample, root, monkeypatch):
     sym = root / "sym.json"
     sym.symlink_to(catalog)
     assert config.validate_codex_provider({**payload, "model_catalog_json": "sym.json"}) is None
+
+    assert config.validate_codex_provider({**payload, "model_catalog_json": str(catalog.resolve())})
+    alias = root / "alias"
+    alias.symlink_to(runtime_dir, target_is_directory=True)
+    nested = root.resolve() / "alias" / "subdir" / "catalog.json"
+    assert config.validate_codex_provider({**payload, "model_catalog_json": str(nested)}) is None
 
     # 2. attention_source card submits even when unconfigured main chat provider would fail.
     monkeypatch.setattr(web, "DEEPSEEK_API_KEY", "", raising=False)
@@ -537,3 +550,28 @@ def test_review_hardening_guards(sample, root, monkeypatch):
         scheduler = web.get_chat_scheduler(web.app)
         prefix = scheduler._prefix(db)
         assert [mid for mid, _ in prefix] == [m1] and m2 not in [mid for mid, _ in prefix]
+
+
+def test_attention_fts_rebuild_and_upgrade_keep_reply(root):
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived) VALUES(?, 'publicreply', 'now', 0)",
+            ('<plugin_attention plugin="demo">hiddenpayload</plugin_attention>',),
+        ).lastrowid
+        db.execute("DROP TABLE message_fts")
+
+    def matches(token):
+        with storage.database() as db:
+            return db.execute(
+                "SELECT rowid FROM message_fts WHERE rowid=? AND message_fts MATCH ?", (mid, token)
+            ).fetchone()
+
+    storage.init()
+    assert not matches("hiddenpayload")
+    assert matches("publicreply")
+    with storage.database() as db:
+        db.execute("UPDATE message_fts SET content='hiddenpayload' WHERE rowid=?", (mid,))
+    assert matches("hiddenpayload")
+    storage.init()
+    assert not matches("hiddenpayload")
+    assert matches("publicreply")

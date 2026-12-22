@@ -51,8 +51,7 @@ def _is_json_media(media: str) -> bool:
 
 def _is_text_media(media: str) -> bool:
     return (
-        not media
-        or media.startswith("text/")
+        media.startswith("text/")
         or _is_json_media(media)
         or media
         in {

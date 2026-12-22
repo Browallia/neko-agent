@@ -9,9 +9,9 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![React](https://img.shields.io/badge/Frontend-React_19_+_Vite-61DAFB?logo=react&logoColor=111)](frontend/package.json)
-[![Plugin Host](https://img.shields.io/badge/Plugin_Host-0.9.0-d97757)](https://github.com/Browallia/neko-plugins)
+[![Plugin Host](https://img.shields.io/badge/Plugin_Host-0.9.3-d97757)](https://github.com/Browallia/neko-plugins)
 
-在一个连贯的主会话里完成日常交流、待办跟进与晨间简报阅读；值得留存的个人偏好、研究笔记和项目决策会默认保存在本机，整理成可检索、可回溯的 SQLite 索引与 Living Wiki 知识库。遇到代码改动、测试评审或多步调研，可以直接交由后台并行调度 Codex、Claude Code、DeepSeek 或本机 Ollama 执行，不打断当前对话。基于 Plugin Host 0.9.0 开放插件架构，你还可以接入苹果健康、Bark 推送以及自定义看板与简报，让助手贴合自己的生活与工程节奏。
+在一个连贯的主会话里完成日常交流、待办跟进与晨间简报阅读；值得留存的个人偏好、研究笔记和项目决策会默认保存在本机，整理成可检索、可回溯的 SQLite 索引与 Living Wiki 知识库。遇到代码改动、测试评审或多步调研，可以直接交由后台并行调度 Codex、Claude Code、DeepSeek 或本机 Ollama 执行，不打断当前对话。基于 Plugin Host 0.9.3 开放插件架构，你还可以接入苹果健康、Bark 推送以及自定义看板与简报，让助手贴合自己的生活与工程节奏。
 
 [核心功能](#核心功能) · [快速开始](#快速开始) · [配置与测试](#常用配置与开发测试) · [插件市场](https://github.com/Browallia/neko-plugins)
 
@@ -49,13 +49,19 @@
   <img src="assets/screenshots/desktop-subtask-orchestration.png" alt="主会话中的后台任务进度与结果" width="94%" />
 </p>
 
-### 插件平台（Plugin Host 0.9.0）
+### 插件平台（Plugin Host 0.9.3）
 
 [官方插件市场](https://github.com/Browallia/neko-plugins)提供苹果健康、Bark 推送等插件。宿主在安装和更新时校验包的 SHA-256 指纹，检查声明的权限，并分别保存各插件的密钥。
 
 - **插件技能（Skill）**：插件启用后可载入随包提供的操作说明，用户可单独启停或用本地同名技能覆盖。
 - **看板**：插件可用内置组件展示指标、双轴趋势图、堆叠条形图、热力图、提醒列表和数据表，也可用隔离且无法联网的 HTML 展示自定义图表。各视图可设置为立即显示或点击后加载，并在配置页预览。
 - **简报**：插件可在晨间简报和每周回顾中加入自己的内容，单个插件超时或失败时其余内容仍可生成。可按日期查看历史简报。
+
+当前源码还支持以下扩展。安装前请核对插件声明的最低宿主版本（`min_pa_version`）。
+
+- **工作台与接口**：插件可注册导航入口、角标和独立工作台，按需加载随包提供的脚本和样式。工作台脚本以宿主同源权限执行，请只启用可信来源的插件。插件可通过 `api` 提供接口，文本响应应显式声明 `Content-Type` 以启用宿主文本脱敏。未声明类型的响应按原始字节透传。
+- **主会话提醒**：具有 `attention:publish` 权限的插件可提交提醒和待确认事项。主会话处理这类通知时禁用工具和联网读取。消息全文索引会排除通知原文，保留助手回复。
+- **模型调用**：授予 `runtime:invoke` 后，插件可通过宿主运行时调用模型执行任务。
 
 例如，苹果健康插件可通过本地 Webhook 或 WebDAV 同步睡眠、静息心率、步数和心率变异性。顶部主图展示了桌面端的插件看板设置和 iOS 上的健康看板。
 

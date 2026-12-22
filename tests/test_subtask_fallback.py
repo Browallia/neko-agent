@@ -11,9 +11,9 @@ from backend.core import config, storage
 from backend.runtime import runners, subtask_fallback, subtask_review, subtasks
 
 GEMINI = "ies-gemini-4-neon"
-GEMINI_PEER = "mycodex/codex-copilot/gemini-4-neon"
+GEMINI_PEER = "example/peer/gemini-4-neon"
 GPT = "ies-gpt-6.2-sol"
-GPT_PEER = "mycodex/codex-copilot/gpt-6.2-sol"
+GPT_PEER = "example/peer/gpt-6.2-sol"
 RULES = (
     "# 交互行为规则\n"
     "- 后台子任务失败时按互备规则自动重试："

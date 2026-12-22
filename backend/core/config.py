@@ -222,7 +222,7 @@ def validate_codex_provider(raw: object) -> dict | None:
         if ".." in path.parts:
             return None
         if path.is_absolute():
-            if path.is_symlink():
+            if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
                 return None
             resolved_catalog = path
         else:

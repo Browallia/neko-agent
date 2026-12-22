@@ -54,6 +54,8 @@ const eventLabels: EnumLabels = {
 };
 
 const capabilityLabels: EnumLabels = {
+  api: "插件接口",
+  attention: "主会话提醒",
   channel: "消息通道",
   hooks: "事件响应",
   tools: "助手工具",
@@ -99,6 +101,8 @@ const permissionLabels: EnumLabels = {
   "network:outbound": "可向外部服务发起网络请求",
   "network:outbound:*": "可向任意域名发起网络请求",
   "secrets:own": "可读取和管理此插件自己的密钥与令牌",
+  "attention:publish": "可向主会话发布提醒和待确认事项",
+  "runtime:invoke": "可调用宿主的模型运行时执行任务",
   "storage:own": "可读写此插件自己的本地数据",
   "host:info": "可读取 Neko 宿主运行信息",
   "http:webhook": "可通过专用回调地址接收外部请求",

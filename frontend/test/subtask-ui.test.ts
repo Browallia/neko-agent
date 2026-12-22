@@ -22,14 +22,14 @@ import {
 test("model fallback shows both model IDs and distinguishes how the retry was triggered", () => {
   const route = {
     from_model: "ies-gemini-4-neon",
-    to_model: "mycodex/codex-copilot/gemini-4-neon",
+    to_model: "example/peer/gemini-4-neon",
     from_attempt: 1,
     to_attempt: 2,
     trigger: "automatic" as const,
   };
   assert.equal(
     formatModelFallback(route),
-    "失败后按记忆规则自动接力 · ies-gemini-4-neon → mycodex/codex-copilot/gemini-4-neon",
+    "失败后按记忆规则自动接力 · ies-gemini-4-neon → example/peer/gemini-4-neon",
   );
   assert.match(formatModelFallback({ ...route, trigger: "manual" }), /^重试时按记忆规则接力/);
   assert.equal(formatModelFallback(), "");
