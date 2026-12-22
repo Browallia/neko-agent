@@ -2,7 +2,10 @@ import asyncio
 import ipaddress
 import json
 import os
+import shutil
 import stat
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +17,7 @@ from backend import app as web
 from backend.core import auth_token, devices, network_addresses, storage
 from backend.ops import server_ctl, server_runner
 from backend.ops import server_runtime as runtime
+from backend.plugins import daemon as plugin_daemon
 from backend.plugins import manager as plugin_manager
 
 
@@ -131,7 +135,14 @@ def test_assert_bind_security_blocks_unauthenticated_non_loopback():
     auto_cfg = auth_token.TokenConfig("strong-auto-token", "auto", Path("/tmp/token"))
     auth_token.assert_bind_security("0.0.0.0", auto_cfg)
     lan_cfg = auth_token.TokenConfig("", "lan_legacy", None)
-    auth_token.assert_bind_security("0.0.0.0", lan_cfg, lan=web.trusted_lan("192.168.1.5/24"))
+    lan = web.trusted_lan("192.168.1.5/24")
+    auth_token.assert_bind_security("0.0.0.0", lan_cfg, lan=lan)
+    auth_token.assert_bind_security("192.168.1.5", lan_cfg, lan=lan)
+    auth_token.assert_bind_security("192.168.1.99", lan_cfg, lan=lan)
+    with pytest.raises(RuntimeError, match="outside configured AGENT_LAN"):
+        auth_token.assert_bind_security("203.0.113.10", lan_cfg, lan=lan)
+    with pytest.raises(RuntimeError, match="outside configured AGENT_LAN"):
+        auth_token.assert_bind_security("10.0.0.5", lan_cfg, lan=lan)
 
 
 def test_four_mode_auth_matrix_proxy_headers_and_update_privilege(tmp_path, monkeypatch):
@@ -335,3 +346,396 @@ def test_control_socket_pair_action_issues_code_and_endpoints(tmp_path, monkeypa
             sock_path.unlink(missing_ok=True)
 
     asyncio.run(run_control())
+
+
+def test_import_backend_app_has_zero_disk_write_side_effect(tmp_path):
+    isolated_home = tmp_path / "isolated-home"
+    isolated_home.mkdir(mode=0o700)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"AGENT_TOKEN", "PERSONAL_AGENT_TOKEN", "AGENT_LAN"}
+    }
+    env["PERSONAL_AGENT_HOME"] = str(isolated_home)
+    env["AGENT_HOME"] = str(isolated_home)
+    result = subprocess.run(
+        [sys.executable, "-c", "import backend.app"],
+        cwd=str(runtime.PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (isolated_home / "token").exists()
+
+
+def test_create_private_token_file_rejects_symlink_parent(tmp_path, monkeypatch):
+    _reset_env(monkeypatch)
+    real_dir = tmp_path / "real"
+    real_dir.mkdir(mode=0o700)
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(real_dir, target_is_directory=True)
+    with pytest.raises(ValueError, match="symbolic link"):
+        auth_token.resolve_master_token(link_dir)
+    assert not (real_dir / "token").exists()
+
+
+def test_health_and_build_header_respect_local_no_auth_and_explicit_mode(tmp_path, monkeypatch):
+    _reset_env(monkeypatch)
+    monkeypatch.setattr(web, "LAN", None)
+    auto_cfg = auth_token.resolve_master_token(tmp_path)
+    old_token, old_synced, old_state = web.TOKEN, web._SYNCED_TOKEN, web.app.state.auth_token
+    old_withheld = getattr(web.app.state, "update_withheld", False)
+    web.app.state.update_withheld = False
+    sensitive_fields = {"pid", "started_at", "busy_reasons", "active_chat", "active_subtasks", "build_id"}
+    try:
+        async def verify():
+            # auto mode, NEKO_LOCAL_NO_AUTH=0: loopback receives details + X-Neko-Build
+            web.set_auth_token(auto_cfg)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=web.app, client=("127.0.0.1", 41001)),
+                base_url="http://127.0.0.1:8000",
+            ) as local:
+                resp = await local.get("/api/health")
+                assert resp.status_code == 200
+                assert "pid" in resp.json()
+                assert "x-neko-build" in resp.headers
+
+                # auto mode, NEKO_LOCAL_NO_AUTH=1: unauthenticated loopback gets minimal status only
+                monkeypatch.setenv("NEKO_LOCAL_NO_AUTH", "1")
+                unauth = await local.get("/api/health")
+                assert unauth.status_code == 200
+                assert unauth.json() == {"status": "ok"}
+                assert sensitive_fields.isdisjoint(unauth.json())
+                assert "x-neko-build" not in unauth.headers
+
+                authed = await local.get("/api/health", headers={"Authorization": f"Bearer {auto_cfg.value}"})
+                assert authed.status_code == 200
+                assert "pid" in authed.json()
+                assert "x-neko-build" in authed.headers
+
+                # explicit mode: unauthenticated loopback gets minimal status only
+                monkeypatch.delenv("NEKO_LOCAL_NO_AUTH", raising=False)
+                web.set_auth_token(auth_token.TokenConfig("explicit-health-tok", "explicit", None))
+                exp_unauth = await local.get("/api/health")
+                assert exp_unauth.status_code == 200
+                assert exp_unauth.json() == {"status": "ok"}
+                assert sensitive_fields.isdisjoint(exp_unauth.json())
+                assert "x-neko-build" not in exp_unauth.headers
+
+                exp_authed = await local.get(
+                    "/api/health", headers={"Authorization": "Bearer explicit-health-tok"},
+                )
+                assert exp_authed.status_code == 200
+                assert "pid" in exp_authed.json()
+                assert "x-neko-build" in exp_authed.headers
+
+        asyncio.run(verify())
+    finally:
+        web.TOKEN = old_token
+        web._SYNCED_TOKEN = old_synced
+        web.app.state.auth_token = old_state
+        web.app.state.update_withheld = old_withheld
+
+
+def test_update_endpoints_reject_device_tokens_and_bad_origin_end_to_end(tmp_path, monkeypatch):
+    _reset_env(monkeypatch)
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    storage.init()
+    registry = devices.Devices()
+    registry.load()
+    monkeypatch.setattr(web.app.state, "devices", registry, raising=False)
+    monkeypatch.setattr(web, "LAN", None)
+    auto_cfg = auth_token.resolve_master_token(tmp_path)
+    old_token, old_synced, old_state = web.TOKEN, web._SYNCED_TOKEN, web.app.state.auth_token
+    old_withheld = getattr(web.app.state, "update_withheld", False)
+    web.app.state.update_withheld = False
+    web.set_auth_token(auto_cfg)
+    try:
+        paired = registry.redeem(registry.issue()["code"], "Phone", "ios")
+        device_headers = {"Authorization": f"Bearer {paired['token']}"}
+
+        async def verify():
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=web.app, client=("127.0.0.1", 41002)),
+                base_url="http://127.0.0.1:8000",
+            ) as client:
+                for path in ("/api/system/update/check", "/api/system/update/apply", "/api/system/update/cancel"):
+                    resp = await client.post(path, headers=device_headers)
+                    assert resp.status_code == 403, (path, resp.status_code, resp.text)
+
+                # Local bypass write with untrusted Origin is rejected by authorize() with 403.
+                for bad_origin in ("https://evil.example", "http://127.0.0.1:9999"):
+                    resp = await client.post(
+                        "/api/system/update/check",
+                        headers={"Origin": bad_origin},
+                    )
+                    assert resp.status_code == 403, (bad_origin, resp.status_code)
+
+        asyncio.run(verify())
+    finally:
+        web.TOKEN = old_token
+        web._SYNCED_TOKEN = old_synced
+        web.app.state.auth_token = old_state
+        web.app.state.update_withheld = old_withheld
+
+
+def test_server_ctl_pair_refuses_loopback_without_override_and_rejects_credential_url(tmp_path, monkeypatch):
+    _reset_env(monkeypatch)
+    with pytest.raises(server_ctl.RestartError, match="credentials"):
+        server_ctl.format_pair_url("https://user:pass@proxy.example.com/neko/", "ABCDEF23")
+    with pytest.raises(server_ctl.RestartError, match="credentials"):
+        server_ctl.format_pair_url("https://user@proxy.example.com/", "ABCDEF23")
+
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    storage.init()
+    registry = devices.Devices()
+    registry.load()
+    rt = runtime.runtime_dir(tmp_path)
+    started_at = runtime.timestamp()
+    sock_path = Path("/tmp") / f"neko-pair-loopback-{os.getpid()}.sock"
+    sock_path.unlink(missing_ok=True)
+    server_record = {
+        "host": "127.0.0.1",
+        "port": 8000,
+        "pid": os.getpid(),
+        "started_at": started_at,
+        "control_socket": str(sock_path),
+    }
+    runtime.write_json(rt / "server.json", server_record)
+    fake_app = SimpleNamespace(state=SimpleNamespace(
+        devices=registry,
+        device_auth=lambda: (True, None),
+        server_launch={"host": "127.0.0.1", "port": 8000},
+    ))
+    monkeypatch.setattr(plugin_manager, "_host", None)
+
+    async def run_control():
+        server = await asyncio.start_unix_server(
+            lambda r, w: server_ctl.handle_control(rt, ("standalone", []), r, w, app=fake_app),
+            path=str(sock_path),
+        )
+        try:
+            with pytest.raises(server_ctl.RestartError, match="bound to loopback"):
+                await asyncio.to_thread(server_ctl.request, server_record, {"action": "pair"})
+            # No pairing code was issued or consumed.
+            assert len(registry._codes) == 0
+
+            # Providing has_override_url or code_only allows issuing.
+            reply = await asyncio.to_thread(
+                server_ctl.request, server_record, {"action": "pair", "has_override_url": True},
+            )
+            assert reply["status"] == "ok"
+            assert len(reply["code"]) == 8
+            assert len(registry._codes) == 1
+        finally:
+            server.close()
+            await server.wait_closed()
+            sock_path.unlink(missing_ok=True)
+
+    asyncio.run(run_control())
+
+
+def test_startup_banner_loopback_lan_legacy_and_graceful_degradation(tmp_path, monkeypatch):
+    _reset_env(monkeypatch)
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    storage.init()
+    registry = devices.Devices()
+    registry.load()
+    fake_app = SimpleNamespace(state=SimpleNamespace(devices=registry))
+    cfg = auth_token.resolve_master_token(tmp_path)
+    monkeypatch.setattr(plugin_manager, "_host", None)
+
+    # Loopback bind: no pairing code issued, no QR rendered.
+    loopback_text = server_runner.format_startup_output(
+        fake_app, host="127.0.0.1", port=8000, token_cfg=cfg, interactive=True,
+    )
+    assert "Bound to loopback" in loopback_text
+    assert "Pair URL:" not in loopback_text
+    assert len(registry._codes) == 0
+
+    # lan_legacy branch
+    lan = web.trusted_lan("192.168.1.25/24")
+    monkeypatch.setattr(network_addresses, "interface_addresses", lambda: [
+        ("eth0", ipaddress.ip_address("192.168.1.25")),
+    ])
+    lan_text = server_runner.format_startup_output(
+        fake_app, host="0.0.0.0", port=8000,
+        token_cfg=auth_token.TokenConfig("", "lan_legacy", None), lan=lan, interactive=True,
+    )
+    assert "Legacy AGENT_LAN mode is active" in lan_text
+    assert "Pair URL:" not in lan_text
+
+    # Missing segno degrades gracefully to text link.
+    def fail_qr(_data):
+        raise ModuleNotFoundError("No module named 'segno'")
+
+    monkeypatch.setattr(server_runner, "render_terminal_qr", fail_qr)
+    degraded_qr = server_runner.format_startup_output(
+        fake_app, host="0.0.0.0", port=8000, token_cfg=cfg, interactive=True,
+    )
+    assert "QR Code:    (unavailable" in degraded_qr
+    assert "Pair URL:   http://192.168.1.25:8000/?pair=" in degraded_qr
+
+    # DeviceError (e.g. 64-device limit) degrades gracefully.
+    def fail_issue():
+        raise devices.DeviceError("最多可配对 64 台设备", 409)
+
+    monkeypatch.setattr(registry, "issue", fail_issue)
+    degraded_limit = server_runner.format_startup_output(
+        fake_app, host="0.0.0.0", port=8000, token_cfg=cfg, interactive=True,
+    )
+    assert "Could not issue startup pairing code" in degraded_limit
+
+
+def test_server_startup_swallows_on_started_exception(tmp_path, monkeypatch):
+    called = []
+
+    async def fake_super_startup(self, sockets=None):
+        self.started = True
+
+    async def fake_resume(_path):
+        return None
+
+    monkeypatch.setattr(server_runner.uvicorn.Server, "startup", fake_super_startup)
+    monkeypatch.setattr(server_ctl, "resume_external", fake_resume)
+    sock_path = Path("/tmp") / f"neko-startup-guard-{os.getpid()}.sock"
+    sock_path.unlink(missing_ok=True)
+
+    def boom():
+        called.append(True)
+        raise RuntimeError("banner failure")
+
+    srv = server_runner.Server(
+        server_runner.uvicorn.Config(web.app, host="127.0.0.1", port=0),
+        sock_path, tmp_path, ("standalone", []), on_started=boom, app_obj=web.app,
+    )
+
+    async def run():
+        await srv.startup()
+        control = getattr(srv, "control", None)
+        if control is not None:
+            control.close()
+            await control.wait_closed()
+        sock_path.unlink(missing_ok=True)
+
+    asyncio.run(run())
+    assert called == [True]
+
+
+def test_lifespan_fallback_resolves_auto_token_and_enforces_bind_security(tmp_path, monkeypatch):
+    _reset_env(monkeypatch)
+    monkeypatch.setattr(web.config, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    monkeypatch.setattr(web, "LAN", None)
+    old_token, old_synced, old_state = web.TOKEN, web._SYNCED_TOKEN, web.app.state.auth_token
+    old_launch = getattr(web.app.state, "server_launch", None)
+    web.TOKEN = ""
+    web._SYNCED_TOKEN = ""
+    web.app.state.auth_token = None
+    web.app.state.server_launch = None
+
+    async def noop_async(*_args, **_kwargs):
+        return None
+
+    async def sleep_forever(*_args, **_kwargs):
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(web.agy_catalog, "warmup", lambda: None)
+    monkeypatch.setattr(web.preferences, "read", lambda: None)
+    monkeypatch.setattr(web.subtasks, "recover", lambda: None)
+    monkeypatch.setattr(web.continuations, "recover", lambda: None)
+    monkeypatch.setattr(web.routines, "scheduler", sleep_forever)
+    monkeypatch.setattr(web.routines, "todo_scheduler", sleep_forever)
+    monkeypatch.setattr(web.subtasks, "worker", sleep_forever)
+    monkeypatch.setattr(web.embeddings, "worker", sleep_forever)
+    monkeypatch.setattr(web, "continuation_worker", sleep_forever)
+    monkeypatch.setattr(web.app.state.update_discovery, "poll", sleep_forever)
+    monkeypatch.setattr(plugin_manager.PluginManager, "start", noop_async)
+    monkeypatch.setattr(plugin_manager.PluginManager, "close", noop_async)
+    monkeypatch.setattr(web.providers, "shutdown", noop_async)
+    try:
+        async def run():
+            async with web.lifespan(web.app):
+                assert web.app.state.auth_token.source == "auto"
+                assert web.app.state.auth_token.path == tmp_path / "token"
+                assert (tmp_path / "token").exists()
+
+        asyncio.run(run())
+    finally:
+        web.TOKEN = old_token
+        web._SYNCED_TOKEN = old_synced
+        web.app.state.auth_token = old_state
+        web.app.state.server_launch = old_launch
+
+
+def test_plugin_daemon_blocks_auto_disk_master_token_in_spawn_args(tmp_path, monkeypatch):
+    _reset_env(monkeypatch)
+    monkeypatch.setenv("PERSONAL_AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path))
+    cfg = auth_token.resolve_master_token(tmp_path)
+    binary = "true"
+    assert shutil.which(binary) is not None
+
+    async def verify():
+        supervisor = plugin_daemon.ServiceSupervisor(
+            [binary], tmp_path / "plugin-data", dict, lambda: None,
+        )
+        with pytest.raises(ValueError, match="进程参数禁止包含凭证"):
+            await supervisor.spawn(binary, args=(f"--token={cfg.value}",))
+        await supervisor.close()
+
+    asyncio.run(verify())
+
+
+def test_server_ctl_internal_calls_pass_root_from_runtime_path(tmp_path, monkeypatch):
+    _reset_env(monkeypatch)
+    rt = runtime.runtime_dir(tmp_path)
+    seen_probe_roots = []
+    seen_diag_roots = []
+    record = {
+        "pid": 12345,
+        "started_at": "old-start",
+        "host": "0.0.0.0",
+        "port": 8000,
+        "log_file": str(tmp_path / "server.log"),
+        "argv": [sys.executable, "-c", "import sys; sys.exit(1)"],
+        "cwd": str(tmp_path),
+    }
+    runtime.write_json(rt / "server.json", {**record, "pid": 12346, "started_at": "new-start"})
+
+    def fake_probe(client, server, root=None):
+        seen_probe_roots.append(root)
+        return {"pid": server["pid"], "started_at": server["started_at"], "version": "1.0.0"}
+
+    monkeypatch.setattr(server_ctl, "probe", fake_probe)
+    assert server_ctl.replacement(None, rt, record, 1) == 12346
+    assert seen_probe_roots == [tmp_path]
+
+    runtime.write_json(
+        rt / "restart_status.json",
+        {
+            "id": "r1",
+            "status": "verifying",
+            "old_pid": 12345,
+            "old_started_at": "old-start",
+            "verify_by": 9_999_999_999,
+        },
+    )
+    server_ctl.reconcile_status(rt)
+    assert seen_probe_roots == [tmp_path, tmp_path]
+
+    def fake_diag(log_path, offset, root=None):
+        seen_diag_roots.append(root)
+        return ["tail"]
+
+    monkeypatch.setattr(server_ctl, "startup_diagnostics", fake_diag)
+    state = {"id": "r2", "old_pid": 12345, "old_started_at": "old-start"}
+    with pytest.raises(server_ctl.RestartError):
+        server_ctl.start_replacement(None, rt, record, state, 2)
+    assert seen_diag_roots == [tmp_path]

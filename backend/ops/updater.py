@@ -177,7 +177,9 @@ def restore(client, path, tx, *, manual=False):
     # Validate and select the old code before asking an external manager to relaunch.
     update_deploy.switch(tx, forward=False)
     if not tx.get("candidate_started") and runtime.same_instance(current, old):
-        if server_ctl.matches_health(server_ctl.probe(client, old), old, tx["old_version"], tx.get("old_build")):
+        if server_ctl.matches_health(
+            server_ctl.probe(client, old, path.parent), old, tx["old_version"], tx.get("old_build"),
+        ):
             release_admission(path, tx, old)
             save(path, tx, "rolled_back", boot_blocked=False, withhold=False, new_pid=old["pid"])
             cleanup_unapplied(tx)
@@ -199,7 +201,7 @@ def restore(client, path, tx, *, manual=False):
 def apply(client, path, root, tx, old, expected_version):
     manifest, _ = release.discover()
     target = manifest["version"]
-    old_health = server_ctl.probe(client, old)
+    old_health = server_ctl.probe(client, old, path.parent)
     if not runtime.same_instance(old_health, old):
         raise UpdateError("running server did not pass its health check")
     old_version = old_health["version"]

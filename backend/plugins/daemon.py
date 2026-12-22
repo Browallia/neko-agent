@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from backend.core import auth_token
 from backend.runtime.adapters.process import cli_env
 
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
@@ -50,11 +51,12 @@ class ServiceProcess:
 
 
 class ServiceSupervisor:
-    def __init__(self, allowed, data_dir, get_secrets, changed):
+    def __init__(self, allowed, data_dir, get_secrets, changed, *, host_credentials=None):
         self.allowed = frozenset(allowed)
         self.data_dir = data_dir
         self.get_secrets = get_secrets
         self.changed = changed
+        self.host_credentials = host_credentials
         self.closed = False
         self.lock = asyncio.Lock()
         self.processes = {}
@@ -81,8 +83,17 @@ class ServiceSupervisor:
                     resolve_binary_override, binary, binary_path
                 )
             values = self.get_secrets()
-            active_credentials = tuple(values.values()) + tuple(
-                os.environ.get(key, "") for key in HOST_TOKEN_NAMES
+            extra_credentials = (
+                tuple(self.host_credentials())
+                if callable(self.host_credentials)
+                else ()
+            )
+            probe_token = auth_token.read_probe_token()
+            active_credentials = (
+                tuple(values.values())
+                + tuple(os.environ.get(key, "") for key in HOST_TOKEN_NAMES)
+                + extra_credentials
+                + ((probe_token,) if probe_token else ())
             )
             if any(
                 value and any(value in arg for arg in args)

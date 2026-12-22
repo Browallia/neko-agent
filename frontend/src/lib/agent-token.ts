@@ -80,8 +80,18 @@ export function normalizePairCode(value: string): string | null {
   return PAIR_CODE_PATTERN.test(normalized) ? normalized : null;
 }
 
+export class DevicePairError extends Error {
+  readonly status: number | null;
+
+  constructor(message: string, status: number | null = null) {
+    super(message);
+    this.name = "DevicePairError";
+    this.status = status;
+  }
+}
+
 export async function redeemDevicePairCode(code: string): Promise<void> {
-  if (!PAIR_CODE_PATTERN.test(code)) throw Error("配对码无效，请扫描新的二维码");
+  if (!PAIR_CODE_PATTERN.test(code)) throw new DevicePairError("配对码无效，请扫描新的二维码", 400);
   const response = await fetch("./api/devices/pair", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Neko-Client-Id": nekoClientId() },
@@ -92,10 +102,65 @@ export async function redeemDevicePairCode(code: string): Promise<void> {
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw Error(typeof result?.detail === "string" ? result.detail : "设备配对失败，请重新扫码");
+    throw new DevicePairError(
+      typeof result?.detail === "string" ? result.detail : "设备配对失败，请重新扫码",
+      response.status,
+    );
   }
   if (typeof result?.token !== "string" || !/^neko_dev_[A-Za-z0-9_-]{43}$/.test(result.token)) {
-    throw Error("未收到有效设备令牌，请重新扫码");
+    throw new DevicePairError("未收到有效设备令牌，请重新扫码", response.status);
   }
   saveAgentToken(result.token);
+}
+
+export async function verifyAccessToken(token: string, fetcher: typeof fetch = fetch): Promise<boolean> {
+  const response = await fetcher("./api/devices", {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
+  });
+  return response.ok;
+}
+
+export type LoginCredentialDeps = {
+  redeem?: (code: string) => Promise<void>;
+  verifyToken?: (token: string) => Promise<boolean>;
+  saveToken?: (token: string) => void;
+};
+
+export async function submitLoginCredential(
+  input: string,
+  deps: LoginCredentialDeps = {},
+): Promise<"paired" | "token"> {
+  const raw = input.trim();
+  if (!raw) throw new DevicePairError("请输入访问令牌或 8 位配对码", 400);
+  const redeem = deps.redeem ?? redeemDevicePairCode;
+  const verifyToken = deps.verifyToken ?? verifyAccessToken;
+  const saveToken = deps.saveToken ?? saveAgentToken;
+  const code = normalizePairCode(raw);
+  if (code) {
+    try {
+      await redeem(code);
+      return "paired";
+    } catch (error) {
+      const pairError = error instanceof DevicePairError ? error : null;
+      // An 8-character explicit AGENT_TOKEN (e.g. "password") matches [A-Z2-7]{8}.
+      // When pairing rejects the code with 400, fall back to verifying raw as a master/device token.
+      if (pairError?.status === 400) {
+        try {
+          if (await verifyToken(raw)) {
+            saveToken(raw);
+            return "token";
+          }
+        } catch {
+          // Keep the original pairing error if fallback verification cannot complete.
+        }
+      }
+      throw error;
+    }
+  }
+  saveToken(raw);
+  return "token";
 }

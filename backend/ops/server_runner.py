@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import logging
 import os
 import signal
 import sys
@@ -11,10 +12,12 @@ from pathlib import Path
 
 import uvicorn
 
-from backend.core import auth_token, events, network_addresses
+from backend.core import auth_token, devices, events, network_addresses
 from backend.ops import server_ctl, update_gate
 from backend.ops import server_runtime as runtime
 from backend.ops.terminal_qr import render_terminal_qr
+
+logger = logging.getLogger(__name__)
 
 
 def _display_path(path: Path) -> str:
@@ -69,17 +72,25 @@ def format_startup_output(
     endpoints = addresses["endpoints"]
     devices_service = getattr(app_obj.state, "devices", None)
     if endpoints and token_cfg.value and devices_service is not None:
-        issued = devices_service.issue()
-        primary_url = server_ctl.format_pair_url(endpoints[0]["url"], issued["code"])
-        minutes = max(1, int(issued["ttl_seconds"]) // 60)
-        lines.append("")
-        lines.append(render_terminal_qr(primary_url))
-        lines.append(f"  Pair URL:   {primary_url}")
-        lines.append(f"  Pair Code:  {issued['code']} (one-time, expires in {minutes} min)")
-        lines.append(
-            "  Refresh:    Open 'Devices' in the sidebar or run "
-            "`python -m backend.ops.server_ctl pair`"
-        )
+        try:
+            issued = devices_service.issue()
+        except devices.DeviceError as exc:
+            lines.append(f"  Notice:     Could not issue startup pairing code: {exc}")
+        else:
+            primary_url = server_ctl.format_pair_url(endpoints[0]["url"], issued["code"])
+            minutes = max(1, int(issued["ttl_seconds"]) // 60)
+            lines.append("")
+            try:
+                lines.append(render_terminal_qr(primary_url))
+            except Exception as exc:
+                logger.warning("终端二维码渲染失败，已降级为文本配对链接: %s", exc)
+                lines.append("  QR Code:    (unavailable; install `segno` or open Pair URL directly)")
+            lines.append(f"  Pair URL:   {primary_url}")
+            lines.append(f"  Pair Code:  {issued['code']} (one-time, expires in {minutes} min)")
+            lines.append(
+                "  Refresh:    Open 'Devices' in the sidebar or run "
+                "`python -m backend.ops.server_ctl pair`"
+            )
     elif addresses["listen_restricted"]:
         lines.append(
             f"  Notice:     Bound to loopback ({host}:{port}); no LAN QR code generated. "
@@ -142,7 +153,10 @@ class Server(uvicorn.Server):
             )
             await server_ctl.resume_external(self.runtime_path)
             if self.on_started is not None:
-                self.on_started()
+                try:
+                    self.on_started()
+                except Exception:
+                    logger.warning("启动横幅输出失败，将继续运行服务", exc_info=True)
 
     async def shutdown(self, sockets=None):
         events.begin_shutdown()

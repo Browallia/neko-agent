@@ -355,10 +355,8 @@ def authorize(request: Request):
             request.state.device_id = device_id
             return
         if (
-            cfg.source == "auto"
-            and not auth_token.local_no_auth_enabled()
-            and local_request(request)
-            and not authorization
+            not authorization
+            and local_bypass_allowed(request, cfg)
         ):
             _check_local_origin(request, strict_same_netloc=_is_sensitive_write(request))
             return
@@ -405,17 +403,22 @@ def local_request(request):
     )
 
 
+def local_bypass_allowed(request, cfg: auth_token.TokenConfig | None = None) -> bool:
+    token_cfg = current_auth_token(request.app) if cfg is None else cfg
+    if token_cfg.source == "explicit":
+        return False
+    if token_cfg.source == "auto" and auth_token.local_no_auth_enabled():
+        return False
+    return local_request(request)
+
+
 def authorize_update(request):
     cfg = current_auth_token(request.app)
     if _valid_token(request, cfg.value):
         return True
     if request.headers.get("authorization") or getattr(request.state, "device_id", None):
         return False
-    if cfg.source == "explicit":
-        return False
-    if cfg.source == "auto" and auth_token.local_no_auth_enabled():
-        return False
-    return local_request(request)
+    return local_bypass_allowed(request, cfg)
 
 
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorize)], version=server_runtime.VERSION)
@@ -447,7 +450,7 @@ async def update_admission(request, call_next):
                 response = await call_next(request)
             else:
                 response = JSONResponse({"detail": "正在切换版本"}, status_code=503)
-    if verified and (path != "/api/health" or local_request(request) or _valid_token(request)):
+    if verified and (path != "/api/health" or local_bypass_allowed(request) or _valid_token(request)):
         response.headers["X-Neko-Build"] = app.state.build_id
     return response
 
@@ -456,7 +459,7 @@ async def update_admission(request, call_next):
 async def health(request: Request):
     draining = events.is_shutting_down()
     body = {"status": "draining" if draining else "ok"}
-    if local_request(request) or _valid_token(request):
+    if local_bypass_allowed(request) or _valid_token(request):
         lock = getattr(request.app.state, "chat_lock", None)
         scheduler = getattr(request.app.state, "chat_scheduler", None)
         busy = list(events.activity_reasons())

@@ -25,7 +25,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-from backend.core import config, events, storage
+from backend.core import auth_token, config, events, storage
 from backend.ops import server_runtime
 from backend.plugins import docs, installer, secrets
 from backend.plugins import views as plugin_views
@@ -179,6 +179,7 @@ class PluginManager:
         self._host_token_digest = (
             hashlib.sha256(token.encode()).digest() if token else None
         )
+        self._host_token = token
         # Length and character distribution are a heuristic for generated tokens.
         folded = token.casefold()
         frequencies = Counter(folded)
@@ -742,6 +743,14 @@ class PluginManager:
                     data_dir,
                     lambda: package.secrets,
                     partial(self.changed, package.id),
+                    host_credentials=lambda: tuple(
+                        value
+                        for value in (
+                            self._host_token,
+                            auth_token.read_probe_token(self.root),
+                        )
+                        if value
+                    ),
                 )
             instance = plugin_class(
                 PluginContext(

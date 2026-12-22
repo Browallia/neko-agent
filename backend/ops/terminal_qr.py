@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import segno
-
 
 def render_terminal_qr(data: str, *, border: int = 2) -> str:
     """Render a QR code using UTF-8 half-block characters (two rows per line)."""
+    import segno
+
     qr = segno.make(data, error="l")
     matrix = [list(row) for row in qr.matrix_iter(scale=1, border=border)]
     lines: list[str] = []

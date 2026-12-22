@@ -100,25 +100,33 @@ def _fsync_dir(directory: Path) -> None:
 
 
 def _create_private_token_file(path: Path) -> str:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    parent = path.parent
+    if parent.is_symlink():
+        raise ValueError(f"{parent} must not be a symbolic link")
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    parent_info = parent.lstat()
+    if not stat.S_ISDIR(parent_info.st_mode):
+        raise ValueError(f"{parent} must be a regular directory (not a symlink)")
     token = secrets.token_urlsafe(32)
-    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    tmp_path = parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     fd = os.open(tmp_path, flags, 0o600)
     try:
         with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
             handle.write((token + "\n").encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
+            _validate_token_stat(tmp_path, os.fstat(handle.fileno()))
         os.link(tmp_path, path)
     finally:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
-    _fsync_dir(path.parent)
+    _fsync_dir(parent)
     return token
 
 
@@ -173,6 +181,23 @@ def known_secret_values(root: Path | None = None) -> set[str]:
     return values
 
 
+def _host_within_lan(host: str, lan: object) -> bool:
+    normalized = str(host or "").strip().strip("[]").lower().rstrip(".")
+    lan_ip = getattr(lan, "ip", None)
+    lan_network = getattr(lan, "network", None)
+    if lan_ip is None or lan_network is None:
+        return False
+    if normalized in {"0.0.0.0", str(lan_ip)}:
+        return True
+    try:
+        addr = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    candidate = mapped if mapped is not None else addr
+    return isinstance(candidate, ipaddress.IPv4Address) and candidate in lan_network
+
+
 def assert_bind_security(host: str, token_cfg: TokenConfig, lan: object = None) -> None:
     """Refuse non-loopback listening without authentication."""
     if is_loopback_host(host):
@@ -180,7 +205,12 @@ def assert_bind_security(host: str, token_cfg: TokenConfig, lan: object = None) 
     if token_cfg.source in {"explicit", "auto"} and token_cfg.value:
         return
     if token_cfg.source == "lan_legacy" and lan is not None:
-        return
+        if _host_within_lan(host, lan):
+            return
+        raise RuntimeError(
+            f"Refusing to listen on host {host!r} outside configured AGENT_LAN ({lan}). "
+            "Bind 0.0.0.0, an IP inside AGENT_LAN, or set AGENT_TOKEN."
+        )
     raise RuntimeError(
         f"Refusing to listen on non-loopback host {host!r} without authentication. "
         "Set AGENT_TOKEN, allow automatic token generation, or bind HOST=127.0.0.1."

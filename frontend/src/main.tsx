@@ -51,7 +51,7 @@ import { parseWikiHash, wikiHash, type WikiRoute } from "./lib/wiki/wiki-route";
 import { PendingDecision } from "./components/pending-decision";
 import {
   clearAgentToken, nekoClientId, readAgentToken, redeemDevicePairCode, saveAgentToken,
-  normalizePairCode,
+  submitLoginCredential,
   takePairCode, throwIfAgentAuthFailed,
 } from "./lib/agent-token";
 import { DevicesDialog, SidebarDevicesButton } from "./components/devices-dialog";
@@ -3034,26 +3034,18 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 if (loginPending) return;
                 const raw = String(new FormData(e.currentTarget).get("key") || "").trim();
                 if (!raw) return;
-                const code = normalizePairCode(raw);
                 setPairingNotice("");
-                if (code) {
-                  setLoginPending(true);
-                  try {
-                    await redeemDevicePairCode(code);
-                    authGeneration.current++;
-                    setHasAgentToken(true);
-                    load();
-                  } catch (error) {
-                    setPairingNotice(error instanceof Error ? error.message : "配对码无效或已过期，请重新扫码");
-                  } finally {
-                    setLoginPending(false);
-                  }
-                  return;
+                setLoginPending(true);
+                try {
+                  await submitLoginCredential(raw);
+                  authGeneration.current++;
+                  setHasAgentToken(true);
+                  load();
+                } catch (error) {
+                  setPairingNotice(error instanceof Error ? error.message : "配对码无效或已过期，请重新扫码");
+                } finally {
+                  setLoginPending(false);
                 }
-                authGeneration.current++;
-                saveAgentToken(raw);
-                setHasAgentToken(true);
-                load();
               }}
             >
               <img src={avatar} width="80" alt="Neko" />
