@@ -74,6 +74,9 @@ export type DreamProposalItem = {
 };
 export type ProposalResolution = { id: string; action: "accept" | "dismiss" | "ignore" };
 export type ResolveProposal = (id: string, action: ProposalResolution["action"]) => Promise<boolean>;
+export const proposalLabels: Partial<Record<string, string>> = {
+  skill: "Skill 建议", space: "空间建议", memory: "记忆合并", route: "归类规则", preference: "偏好建议",
+};
 export type DreamReport = {
   version: 2; day: string; headline: string; stats: DreamStats; topics: DreamTopicItem[];
   todos: DreamTodoItem[]; insights: DreamInsightItem[]; proposals: DreamProposalItem[];

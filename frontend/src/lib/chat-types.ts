@@ -1,4 +1,4 @@
-import type { TopicFollowupFields, TopicStatus } from "./dream-types";
+import type { DreamProposalItem, TopicFollowupFields, TopicStatus } from "./dream-types";
 import type { DecisionData, DecisionReplyPayload } from "../components/decision-card";
 import type { Subtask } from "../components/subtasks";
 
@@ -134,7 +134,7 @@ export type MorningBriefing = {
     | { kind: "topics"; items: BriefingTopic[] }
     | { kind: "echoes"; items: { id: number }[] }
     | { kind: "wiki"; items: BriefingWikiItem[]; curation?: BriefingWikiCuration }
-    | { kind: "proposals"; count: number }
+    | { kind: "proposals"; count: number; items?: (Pick<DreamProposalItem, "id" | "kind" | "text"> & { title?: string })[] }
     | { kind: "plugin_sections"; items: BriefingPluginSection[] }
   )[];
 };

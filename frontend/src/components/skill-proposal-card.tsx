@@ -1,7 +1,8 @@
 import { useId, useState } from "react";
-import { Check, Sparkles } from "lucide-react";
+import { Sparkles } from "lucide-react";
 import type { ProposalResolution, SkillProposalPreview } from "../lib/dream-types";
 import { Markdown } from "./markdown";
+import { ProposalActions } from "./proposal-actions";
 import { formatSkillExecutor } from "./skills";
 import "../styles/skill-proposal-card.css";
 
@@ -12,13 +13,12 @@ export function SkillProposalCard({
   text: string;
   id?: string;
   resolving?: ProposalResolution | null;
-  onResolve?: (action: "accept" | "dismiss") => void;
+  onResolve?: (action: ProposalResolution["action"]) => void;
   locate?: (messageId: number) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const stepsId = useId();
   const steps = (skill?.steps ?? []).filter((step) => typeof step === "string" && step.trim());
-  const action = resolving?.id === id ? resolving?.action : undefined;
   const sources = skill?.evidence_sources ?? skill?.evidence_ids?.map((id) => ({ id, day: undefined }));
 
   return (
@@ -61,14 +61,7 @@ export function SkillProposalCard({
             : label}</li>;
         })}</ul>}
       </div>}
-      {onResolve && id && <div className="row skill-briefing-actions">
-        <button type="button" className="pill skill-adopt-btn" disabled={Boolean(resolving)} onClick={() => onResolve("accept")}>
-          <Check aria-hidden="true" /> {action === "accept" ? "采纳中…" : "采纳"}
-        </button>
-        <button type="button" className="pill skill-dismiss-btn" disabled={Boolean(resolving)} onClick={() => onResolve("dismiss")}>
-          {action === "dismiss" || action === "ignore" ? "处理中…" : "先不用"}
-        </button>
-      </div>}
+      {onResolve && id && <ProposalActions id={id} resolving={resolving} onResolve={onResolve} skill />}
     </article>
   );
 }

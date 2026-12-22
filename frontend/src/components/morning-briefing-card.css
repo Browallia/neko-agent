@@ -297,12 +297,58 @@
   color: var(--status-ok, var(--text-secondary));
 }
 
-.morning-wiki-item {
+.morning-wiki-item,
+.morning-proposal {
   min-width: 0;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--morning-inset);
   transition: opacity 0.16s ease, border-color 0.16s ease;
+}
+
+.morning-proposal {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+}
+
+.morning-proposal-copy {
+  min-width: 0;
+}
+
+.morning-proposal-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.morning-briefing .morning-proposal .proposal-actions {
+  flex: none;
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+
+.morning-briefing .morning-proposal .pill {
+  padding: 3px 6px;
+  min-height: 28px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.morning-briefing .morning-proposals-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 28px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .morning-wiki-item:hover {

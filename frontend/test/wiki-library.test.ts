@@ -20,6 +20,7 @@ const extensions = new Map([
   ["../lib/dream-types", ".ts"],
   ["./skills", ".tsx"],
   ["./skill-proposal-card", ".tsx"],
+  ["./proposal-actions", ".tsx"],
   ["./space-topics", ".tsx"],
   ["./topic-followups", ".tsx"],
   ["./subtasks", ".tsx"],

@@ -92,7 +92,7 @@ import { PluginViewCard, type ViewRenderFetcher } from "./components/plugin-view
 import { ChatStatusBar } from "./components/chat-status-bar";
 import { BriefingTopButton, type BriefingShortcut } from "./components/briefing-top-button";
 import { todoDisplayDetail, todoDisplaySummary } from "./lib/todo-display";
-import { clearWikiCurationFromBriefings, mergeMessageUpdate, mergeTurn, removeWikiFromBriefings, updateTopicsInBriefings } from "./lib/message-update";
+import { clearWikiCurationFromBriefings, mergeMessageUpdate, mergeTurn, removeProposalFromBriefings, removeWikiFromBriefings, updateTopicsInBriefings } from "./lib/message-update";
 import { ScheduleTimeEditor } from "./components/schedule-time-editor";
 import { SpaceTopicsView } from "./components/space-topics";
 import { queueTopicChange, topicStatusLabels, type DreamEntry, type DreamTopicItem, type ProposalResolution, type SpaceTopic,
@@ -1378,6 +1378,7 @@ function App() {
       });
       const result = await response.json();
       if (generation !== authGeneration.current) return false;
+      setTurns((current) => removeProposalFromBriefings(current, id));
       const updates = await Promise.allSettled([
         refreshDreams(),
         result.space ? load() : refreshLibrary(),
@@ -3095,6 +3096,8 @@ function App() {
                             visit({ tab: "记忆" });
                             setProposalJump(true);
                           }}
+                          resolveProposal={resolveProposal}
+                          resolvingProposal={resolvingProposal}
                           openWiki={(id) => openWiki({ kind: "page", id })}
                           deleteWiki={deleteBriefingWiki}
                           rollbackWiki={rollbackBriefingWiki}

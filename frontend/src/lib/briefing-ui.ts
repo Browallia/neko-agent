@@ -2,7 +2,7 @@ import type { DreamStats, DreamTopicLink } from "./dream-types";
 
 export type BriefingCardLike = {
   kind: "dreaming" | "proposal" | "skill" | "echo" | "lint" | "rhythm";
-  proposal_kind?: "skill" | "space";
+  proposal_kind?: string;
   text: string;
   skills?: BriefingCardLike[];
   day?: string;

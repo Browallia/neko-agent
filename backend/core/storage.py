@@ -1230,6 +1230,7 @@ def hydrate_turns(db, rows):
     briefing_todos = []
     briefing_topics = []
     briefing_wikis = []
+    briefing_proposals = []
     for turn in turns:
         raw_briefing = turn.get("morning_briefing")
         if raw_briefing is None:
@@ -1298,6 +1299,10 @@ def hydrate_turns(db, rows):
                     case "proposals":
                         if type(section.get("count")) is not int:
                             continue
+                        if isinstance(items, list):
+                            briefing_proposals.append(section)
+                        else:
+                            section.pop("items", None)
                     case "plugin_sections":
                         if not isinstance(items, list):
                             continue
@@ -1346,6 +1351,10 @@ def hydrate_turns(db, rows):
         from backend.knowledge import topics
 
         topics.reconcile_briefing_topics(db, briefing_topics)
+    if briefing_proposals:
+        from backend.knowledge import dreaming
+
+        dreaming.reconcile_briefing_proposals(briefing_proposals)
     if briefing_wikis:
         wiki_ids = sorted({item["id"] for section in briefing_wikis for item in section["items"]})
         existing_wiki_ids = set()

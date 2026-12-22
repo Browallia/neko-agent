@@ -1120,9 +1120,10 @@ def cards(db, today, *, all_proposals=False, now=None):
             if target not in active:
                 continue
             p["text"] = f"以后提到「{p['keyword']}」默认归入「{active[target]}」空间"
-        card = {**p, "kind": "proposal"}
+        kind = p.get("kind") or ("route" if "space_slug" in p else "preference")
+        card = {**p, "kind": "proposal", "proposal_kind": kind}
         if p.get("kind") == "skill":
-            card.update(skill_discovery.skill_preview(p), proposal_kind="skill")
+            card.update(skill_discovery.skill_preview(p))
         result.append(card)
         if not all_proposals:
             break
@@ -1725,11 +1726,15 @@ def morning_message(db, now, *, plugin_sections: list[dict] | None = None):
     day = now.date().isoformat()
     items, _ = morning_sections(db, now)
     available = hub_cards(db, now, ready=True)
-    proposal_ids = {
-        proposal["id"]
-        for card in available
-        for proposal in ([card] if card["kind"] == "proposal" else card.get("skills", []))
-    }
+    proposals = {}
+    for card in available:
+        for proposal in ([card] if card["kind"] == "proposal" else card.get("skills", [])):
+            kind = proposal.get("proposal_kind", proposal["kind"])
+            item = {"id": proposal["id"], "kind": kind, "text": proposal.get("text") or ""}
+            if kind == "skill":
+                item["title"] = proposal.get("title") or proposal.get("slug") or ""
+                item["text"] = proposal.get("trigger") or item["text"]
+            proposals.setdefault(item["id"], item)
     sections = [
         {"kind": kind, "items": items[kind]}
         for kind in ("todos", "topics", "echoes")
@@ -1742,11 +1747,27 @@ def morning_message(db, now, *, plugin_sections: list[dict] | None = None):
         if wiki_curation:
             wiki_section["curation"] = wiki_curation
         sections.append(wiki_section)
-    if proposal_ids:
-        sections.append({"kind": "proposals", "count": len(proposal_ids)})
+    if proposals:
+        sections.append({"kind": "proposals", "count": len(proposals), "items": list(proposals.values())})
     if plugin_sections:
         sections.append({"kind": "plugin_sections", "items": plugin_sections})
     return {"date": day, "sections": sections}
+
+
+def reconcile_briefing_proposals(sections):
+    now = datetime.now().astimezone()
+    pending_ids = {
+        p["id"] for p in meta()["pending_proposals"] if not skill_discovery.expired(p, now)
+    }
+    for section in sections:
+        section["items"] = [
+            item for item in section["items"]
+            if isinstance(item, dict)
+            and all(isinstance(item.get(key), str) for key in ("id", "kind", "text"))
+            and (item.get("title") is None or isinstance(item["title"], str))
+            and item["id"] in pending_ids
+        ]
+        section["count"] = len(section["items"])
 
 
 def weekly_message(db, now, *, week_key: str | None = None, plugin_sections: list[dict] | None = None):
@@ -2216,6 +2237,7 @@ def resolve(proposal_id: str, body: Resolve):
             state["accepted"] = list(dict.fromkeys([*accepted, proposal_id]))
         state["pending_proposals"].remove(p)
         save(state)
+        db.notify("briefing")
         return result
 
 

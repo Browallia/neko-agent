@@ -322,7 +322,10 @@ def test_morning_feed_sections_task_state_and_context(client):  # noqa: F811
     assert "archived" not in feed["todos"]["items"][0]
     assert feed["topics"]["items"][0]["topic_id"] == topic
     assert feed["echoes"]["items"][0]["id"] == echo
-    assert feed["proposals"]["count"] == 1
+    assert feed["proposals"] == {
+        "kind": "proposals", "count": 1,
+        "items": [{"id": "suggestion", "kind": "preference", "text": "整理发布记录"}],
+    }
     with storage.database() as db:
         assert storage.context_messages(db, "系统", "下一轮", None) == before
         assert not db.execute("SELECT 1 FROM memory_entries WHERE id=?", (result["message_id"],)).fetchone()
@@ -342,6 +345,69 @@ def test_morning_feed_sections_task_state_and_context(client):  # noqa: F811
         todos.purge_completed(db, datetime.now().date() + timedelta(days=1))
     assert sections()["todos"]["items"][0] == {
         **feed["todos"]["items"][0], "done": True, "archived": True,
+    }
+
+
+def test_briefing_proposals_reconcile_with_dreaming_after_resolution_and_expiry(client, monkeypatch):  # noqa: F811
+    now = NOW.replace(hour=9)
+    day = now.date().isoformat()
+    freeze_briefing(monkeypatch, now)
+    monkeypatch.setattr(routines, "datetime", dreaming.datetime)
+    state = dreaming.meta()
+    state["pending_proposals"] = [
+        {"id": "rule", "space_slug": "work", "keyword": "发布", "text": "旧归类说明"},
+        {"id": "pref", "text": "记录发布已完成"},
+        {
+            "id": "skill", "kind": "skill", "title": "发布检查",
+            "text": "建议提炼发布检查", "trigger": "准备发布时",
+            "expires_at": (now + timedelta(days=1)).isoformat(),
+        },
+    ]
+    dreaming.save(state)
+    report = {
+        "version": 2, "day": day, "headline": "发布摘要", "topics": [], "todos": [], "insights": [],
+        "stats": {"active_topics": 0, "open_todos": 0, "reclassified_turns": 0, "proposals": 3},
+        "proposals": [
+            {"id": p["id"], "kind": kind, "text": p["text"]}
+            for p, kind in zip(state["pending_proposals"], ("route", "preference", "skill"), strict=True)
+        ],
+        "brief_note": "", "conflicts_text": "",
+    }
+    dreaming.write_report(report, "发布摘要")
+    job = routines.create(routines.Schedule(kind="morning", at="09:00"))
+    scheduled = routines.run(job["id"], now=now)["message_id"]
+    preview = client.post(f"/api/schedules/{job['id']}/run?feed_only=true")
+    assert preview.status_code == 200
+    manual = preview.json()["message_id"]
+    assert scheduled != manual
+
+    def proposal_section(turn):
+        return next(s for s in turn["morning_briefing"]["sections"] if s["kind"] == "proposals")
+
+    def read(mid):
+        return proposal_section(client.get(f"/api/messages/{mid}").json())
+
+    first = read(scheduled)
+    assert read(manual) == first
+    assert first["count"] == 3
+    assert first["items"][0]["kind"] == "route"
+    assert "发布" in first["items"][0]["text"] and "旧归类说明" not in first["items"][0]["text"]
+    assert first["items"][2] == {"id": "skill", "kind": "skill", "title": "发布检查", "text": "准备发布时"}
+
+    published = []
+    monkeypatch.setattr(events, "publish", lambda *args: published.append(args))
+    assert client.post("/api/proposals/rule/resolve", json={"action": "ignore"}).status_code == 200
+    assert client.post("/api/proposals/pref/resolve", json={"action": "accept"}).status_code == 200
+    assert published == [("briefing", None), ("briefing", None)]
+    statuses = {p["id"]: p["status"] for p in client.get("/api/dreams").json()[0]["report"]["proposals"]}
+    assert statuses["rule"] == "rejected" and statuses["pref"] == "accepted"
+    remaining = {"kind": "proposals", "count": 1, "items": first["items"][2:]}
+    assert read(scheduled) == read(manual) == remaining
+
+    freeze_briefing(monkeypatch, now + timedelta(days=1))
+    history = client.get("/api/messages?view=history").json()["messages"]
+    assert {turn["id"]: proposal_section(turn) for turn in history if turn["id"] in (scheduled, manual)} == {
+        mid: {"kind": "proposals", "count": 0, "items": []} for mid in (scheduled, manual)
     }
 
 

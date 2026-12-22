@@ -6,7 +6,8 @@ import { Window } from "happy-dom";
 import { act, createElement } from "react";
 import ts from "typescript";
 import { queueTopicChange, topicStatusLabels } from "../src/lib/dream-types.ts";
-import { clearWikiCurationFromBriefings, mergeMessageUpdate, removeWikiFromBriefings } from "../src/lib/message-update.ts";
+import { clearWikiCurationFromBriefings, mergeMessageUpdate, removeProposalFromBriefings, removeWikiFromBriefings } from "../src/lib/message-update.ts";
+import type { ProposalResolution } from "../src/lib/dream-types.ts";
 import type { MorningBriefing, Turn } from "../src/lib/chat-types.ts";
 
 const window = new Window({ url: "http://localhost/" });
@@ -130,6 +131,57 @@ test("populated briefing sections link to their destinations", (t) => {
   assert.deepEqual(buttons.map((button) => button.textContent?.trim()), ["工作 发布", "1 条复盘到期", "2 条提案待确认"]);
   act(() => buttons.forEach((button) => button.click()));
   assert.deepEqual(calls, ["work", 7, "proposals"]);
+});
+
+test("morning proposals show two previews, expand, and share Dreaming resolution actions", async (t) => {
+  const { container, render } = mount(t);
+  const items = [
+    { id: "skill", kind: "skill", title: "核对发布", text: "准备发布时核对变更" },
+    { id: "route", kind: "route", text: "将发布记录归入工作空间" },
+    { id: "memory", kind: "memory", text: "合并两条重复偏好" },
+  ];
+  let turns = [{ morning_briefing: { ...empty, sections: [{ kind: "proposals", count: items.length, items }] } }] as Turn[];
+  const calls: ProposalResolution[] = [];
+  let opened = 0;
+  const show = (resolvingProposal: ProposalResolution | null = null) => render(createElement(MorningBriefingCard, {
+    ...actions, briefing: turns[0].morning_briefing!, resolvingProposal,
+    openProposals: () => { opened++; },
+    resolveProposal: async (id, action) => {
+      calls.push({ id, action });
+      return true;
+    },
+  }));
+  const rows = () => [...container.querySelectorAll(".morning-proposal")];
+  show();
+  assert.equal(rows().length, 2);
+  assert.match(rows()[0].textContent!, /Skill 建议.*核对发布.*准备发布时核对变更/);
+  assert.match(rows()[1].textContent!, /归类规则.*将发布记录归入工作空间/);
+  const expand = container.querySelector<HTMLButtonElement>(".morning-wiki-toggle")!;
+  assert.equal(expand.textContent?.trim(), "展开其余 1 条");
+  act(() => expand.click());
+  assert.match(rows()[2].textContent!, /记忆合并/);
+  act(() => expand.click());
+  assert.equal(rows().length, 2);
+  act(() => container.querySelector<HTMLButtonElement>(".morning-proposals-open")!.click());
+  assert.equal(opened, 1);
+  await act(async () => {
+    rows()[0].querySelectorAll("button")[1].click();
+    rows()[1].querySelectorAll("button")[0].click();
+  });
+  assert.deepEqual(calls, [{ id: "skill", action: "dismiss" }, { id: "route", action: "accept" }]);
+  show(calls[1]);
+  assert.equal(container.querySelectorAll(".morning-proposal button:disabled").length, 4);
+  assert.equal(rows()[1].querySelector("button")?.textContent?.trim(), "采纳中…");
+
+  const countOnly = { morning_briefing: { ...empty, sections: [{ kind: "proposals", count: 2 }] } } as Turn;
+  turns = removeProposalFromBriefings([...turns, countOnly], "route");
+  show();
+  assert.equal(turns[1], countOnly);
+  assert.match(container.querySelector(".morning-proposals h3")!.textContent!, /2 条/);
+  assert.match(rows()[1].textContent!, /记忆合并/);
+  turns = removeProposalFromBriefings(removeProposalFromBriefings(turns, "skill"), "memory");
+  show();
+  assert.equal(container.querySelector(".morning-proposals, .morning-reminder"), null);
 });
 
 test("overdue todos show their date and a failed save restores the checkbox and count", async (t) => {

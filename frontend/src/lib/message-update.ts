@@ -66,6 +66,21 @@ export function removeWikiFromBriefings(turns: Turn[], pageId: number): Turn[] {
   });
 }
 
+export function removeProposalFromBriefings(turns: Turn[], proposalId: string): Turn[] {
+  return turns.map((turn) => {
+    const briefing = turn.morning_briefing;
+    if (!briefing) return turn;
+    const sections = briefing.sections.map((section) => {
+      if (section.kind !== "proposals" || !section.items?.some((item) => item.id === proposalId)) return section;
+      const items = section.items.filter((item) => item.id !== proposalId);
+      return { ...section, count: items.length, items };
+    });
+    return sections.some((section, index) => section !== briefing.sections[index])
+      ? { ...turn, morning_briefing: { ...briefing, sections } }
+      : turn;
+  });
+}
+
 export function clearWikiCurationFromBriefings(turns: Turn[], sha?: string | null): Turn[] {
   return turns.map((turn) => {
     const briefing = turn.morning_briefing;
