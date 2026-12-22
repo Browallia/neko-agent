@@ -265,3 +265,23 @@ test("a second tab builds its timeline from global SSE alone", async (t) => {
   assert.equal(container.querySelector(".reply")?.textContent, done.reply);
   assert.deepEqual(tabB.mock.calls.map((call) => call.arguments), [["events"]]);
 });
+
+test("streaming tool events update only the matching turn and call", () => {
+  const cursor = { id: 11, seq: 0, status: "" };
+  const other = chatTurn(10, "done");
+  const call = { id: "a", name: "dispatch_subtask", arguments: { title: "test" } };
+  const start = { type: "chat_meta", id: 11, tool_call: call };
+  let turns = applyChatEvent([other, chatTurn(11, "running")], cursor, start);
+  assert.deepEqual(turns[1].tool_calls, [{ ...call, pending: true }]);
+  turns = applyChatEvent(turns, cursor, start);
+  turns = applyChatEvent(turns, cursor, { ...start, tool_call: { id: "b", name: "read" } });
+  turns = applyChatEvent(turns, cursor, {
+    type: "chat_meta", id: 11, tool_result: { id: "a", name: call.name, ok: true, summary: "started" },
+    subtask: { id: 42 },
+  });
+  assert.equal(turns[0], other);
+  assert.deepEqual(turns[1].tool_calls, [
+    { ...call, pending: false, ok: true, summary: "started", subtask_id: 42 },
+    { id: "b", name: "read", pending: true },
+  ]);
+});

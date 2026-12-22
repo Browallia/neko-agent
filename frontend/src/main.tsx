@@ -2883,7 +2883,7 @@ function App() {
                           {isCallback && (
                             <CallbackBanner status={t.callback_status} meta={t.callback_meta} quotedText={t.quoted_text} />
                           )}
-                          {!isStreaming && <ToolChips items={toolsToShow} />}
+                          {toolsToShow.length > 0 && <ToolChips items={toolsToShow} />}
                           {isInlineOnlySubtask ? (
                             <>
                               {taskCard(turnSubtasks[0])}

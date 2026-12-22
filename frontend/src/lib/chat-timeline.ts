@@ -79,7 +79,7 @@ export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEven
     return turns.map((item) => item.id === id && showsReply(item) ? { ...item, reply: item.reply + delta } : item);
   }
   if (type === "chat_meta") {
-    const { decision, decision_resolved, ui_card, subtask } = event;
+    const { decision, decision_resolved, ui_card, subtask, tool_call, tool_result } = event;
     const updated = turns.map((item) => {
       if (item.id === decision_resolved?.id) return { ...item, decision: decision_resolved.decision };
       if (item.id !== id) return item;
@@ -89,7 +89,17 @@ export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEven
       const subtasks = subtask ? [
         ...(item.subtasks ?? []).filter((task) => task.id !== subtask.id), subtask,
       ] : item.subtasks;
-      return { ...item, decision: decision ?? item.decision, ui_cards: cards, subtasks };
+      let tool_calls = item.tool_calls;
+      if (tool_call && (!tool_call.id || !tool_calls?.some(call => call.id === tool_call.id))) {
+        tool_calls = [...(tool_calls ?? []), { ...tool_call, pending: true }];
+      }
+      if (tool_result?.id) {
+        tool_calls = tool_calls?.map(call => call.id === tool_result.id ? {
+          ...call, pending: false, ok: tool_result.ok, summary: tool_result.summary,
+          subtask_id: tool_result.subtask_id ?? subtask?.id ?? call.subtask_id,
+        } : call);
+      }
+      return { ...item, decision: decision ?? item.decision, ui_cards: cards, subtasks, tool_calls };
     });
     return updated;
   }

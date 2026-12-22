@@ -852,7 +852,7 @@ def stream(
                         last_status = "正在分析并执行…"
                         yield {"status": last_status}
                 elif use_app_mcp and not explicit_reply_body and (
-                    phase == "final_answer" or (phase is None and provider == "claude")
+                    phase == "final_answer" or (phase is None and provider in ("claude", "codex"))
                 ):
                     # True streaming: in MCP mode text is never JSON tool calls, so forward live.
                     streamed_live = True

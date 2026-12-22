@@ -85,8 +85,10 @@ class ChatLiveBuffer:
     def append(self, delta):
         with self.lock:
             self.pending.append(delta)
-            if self.timer is None:
-                timer = Timer(0.08, lambda: self._flush_timer(timer))
+            if self.seq == 0:
+                self._flush()
+            elif self.timer is None:
+                timer = Timer(0.04, lambda: self._flush_timer(timer))
                 timer.daemon = True
                 self.timer = timer
                 timer.start()

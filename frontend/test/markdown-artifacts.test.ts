@@ -122,3 +122,35 @@ test("chat paths open the same in-app preview and it renders Markdown and read e
   assert.equal(container.querySelector("dialog pre")?.textContent, "let x = 1;");
   assert.match(container.querySelector("dialog [role='status']")?.textContent ?? "", /512 KB/);
 });
+
+test("preview aborts after 12 seconds and retries with a new signal", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const container = window.document.createElement("div");
+  window.document.body.append(container);
+  const root = createRoot(container);
+  t.after(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+  const signals: AbortSignal[] = [];
+  const read = async (path: string, signal: AbortSignal) => {
+    signals.push(signal);
+    if (signals.length === 1) {
+      await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+    }
+    return { path, name: path, content: "# 成功", size: 8, updated_at: "", truncated: false };
+  };
+  await act(async () => root.render(createElement(MarkdownArtifactPreview, {
+    path: "test.md", read, close: () => {},
+  })));
+  act(() => t.mock.timers.tick(11_999));
+  assert.equal(signals[0].aborted, false);
+  await act(async () => t.mock.timers.tick(1));
+  assert.equal(signals[0].aborted, true);
+  assert.match(container.querySelector('[role="alert"]')?.textContent ?? "", /超时/);
+  const retry = [...container.querySelectorAll("button")].find(button => button.textContent === "重试");
+  await act(async () => retry!.click());
+  assert.equal(signals[1].aborted, false);
+  assert.equal(container.querySelector('[role="alert"]'), null);
+  assert.equal(container.querySelector("h1")?.textContent, "成功");
+});
