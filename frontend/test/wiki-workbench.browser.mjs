@@ -328,6 +328,74 @@ test("Dreaming decision review opens its page in the full-screen Wiki", async ()
   } finally { await browser.close(); }
 });
 
+test("WebKit applies the saved PWA theme before the app loads", async () => {
+  const browser = await webkit.launch();
+  try {
+    const cases = [
+      ["dark", "light", "dark", "#1c1917", "rgb(28, 25, 23)"],
+      ["light", "dark", "light", "#faf6f0", "rgb(250, 246, 240)"],
+      ["system", "dark", "dark", "#1c1917", "rgb(28, 25, 23)"],
+    ];
+    for (const [saved, system, theme, themeColor, background] of cases) {
+      const page = await browser.newPage({ colorScheme: system });
+      await page.route("**/src/main.tsx", (route) => route.abort());
+      await page.addInitScript((value) => localStorage.setItem("theme", value), saved);
+      await page.goto(url);
+      assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
+      assert.equal(await page.locator("html").evaluate((el) => getComputedStyle(el).backgroundColor), background);
+      assert.equal(await page.locator('meta[name="theme-color"]').getAttribute("content"), themeColor);
+      assert.equal(await page.locator('meta[name="apple-mobile-web-app-status-bar-style"]').getAttribute("content"), "black-translucent");
+      assert.match(await page.locator('meta[name="viewport"]').getAttribute("content"), /viewport-fit=cover/);
+      assert.equal(await page.locator("#root").innerHTML(), "");
+      await page.close();
+    }
+  } finally { await browser.close(); }
+});
+
+test("WebKit standalone toolbars cover the inset and keep controls below it", async () => {
+  const browser = await webkit.launch();
+  try {
+    const { page, errors } = await setup(browser, 390, 844, true);
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.addInitScript(() => localStorage.setItem("theme", "system"));
+    const shell = page.locator(".shell");
+    const header = page.locator(".workspace > header");
+    const themeColor = page.locator('meta[name="theme-color"]');
+    async function checkToolbar(toolbar, minimumHeight) {
+      await toolbar.waitFor();
+      const box = await toolbar.boundingBox();
+      assert.equal(box.y, 0);
+      assert.ok(box.height >= minimumHeight, JSON.stringify(box));
+      const buttons = await toolbar.getByRole("button").evaluateAll((elements) =>
+        elements.filter((el) => el.getClientRects().length).map((el) => el.getBoundingClientRect().top));
+      assert.ok(buttons.length > 0 && buttons.every((top) => top >= 59), JSON.stringify(buttons));
+    }
+    await page.goto(url);
+    await page.evaluate(() => document.documentElement.style.setProperty("--safe-area-top", "59px"));
+    await checkToolbar(header, 111);
+    assert.equal((await shell.boundingBox()).height, 844);
+    assert.equal(await themeColor.getAttribute("content"), "#1c1917");
+    assert.equal(await page.locator("body").evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(28, 25, 23)");
+    await page.getByRole("button", { name: "打开侧边栏" }).click();
+    const logo = page.locator("aside .logo");
+    await checkToolbar(logo, 119);
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.waitForFunction(() => document.querySelector('meta[name="theme-color"]')?.content === "#faf6f0");
+    assert.match(await logo.evaluate((el) => getComputedStyle(el).backgroundImage), /linear-gradient.*59px/);
+    await page.getByRole("button", { name: "关闭导航", exact: true }).click({ position: { x: 380, y: 100 } });
+    await page.goto(url + "/#plugins");
+    await page.locator(".plugins-view").waitFor();
+    await checkToolbar(header, 107);
+    await page.goto(url + "/#wiki");
+    const wiki = page.locator(".wiki-toolbar");
+    await checkToolbar(wiki, 115);
+    assert.match(await wiki.evaluate((el) => getComputedStyle(el).backgroundImage), /linear-gradient.*59px/);
+    await page.setViewportSize({ width: 1100, height: 834 });
+    await checkToolbar(wiki, 115);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 for (const type of [chromium, webkit]) {
   test(`${type.name()} Wiki sheet keeps its handle and drag styles through the 840px breakpoint`, async () => {
     const browser = await type.launch();

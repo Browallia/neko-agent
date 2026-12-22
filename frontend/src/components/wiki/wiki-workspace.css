@@ -29,11 +29,12 @@ main.wiki-main {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 56px;
-  padding: 7px 14px;
+  min-height: calc(56px + var(--safe-area-top));
+  padding: calc(7px + var(--safe-area-top)) 14px 7px;
   flex: none;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
+  background-image: var(--status-bar-background, none);
 }
 
 .wiki-toolbar button, .wiki-directory-actions button { display: inline-flex; align-items: center; gap: 5px; }
@@ -335,7 +336,6 @@ dialog.wiki-dialog > header { margin: 0; flex: none; gap: 10px; justify-content:
 }
 
 @media (840px <= width < 1024px) {
-  .wiki-workspace .wiki-toolbar { padding-top: calc(7px + env(safe-area-inset-top)); }
   .shell.rail:not(.mobile):has(.wiki-main) > aside {
     position: static;
     display: flex;
@@ -349,7 +349,7 @@ dialog.wiki-dialog > header { margin: 0; flex: none; gap: 10px; justify-content:
 
 @media (width < 840px) {
   .wiki-columns { grid-template-columns: minmax(0, 1fr); }
-  .wiki-toolbar { flex-wrap: nowrap; gap: 4px; padding: calc(4px + env(safe-area-inset-top)) 6px 4px; }
+  .wiki-toolbar { flex-wrap: nowrap; gap: 4px; padding: calc(4px + var(--safe-area-top)) 6px 4px; }
   .wiki-toolbar button { min-height: 44px; padding-inline: 6px; }
   .wiki-toolbar .wiki-return,
   .wiki-toolbar button[aria-label="打开主导航"],

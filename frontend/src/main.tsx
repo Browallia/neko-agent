@@ -715,13 +715,14 @@ function App() {
 
   useEffect(() => {
     localStorage.theme = theme;
-    const system = matchMedia("(prefers-color-scheme:dark)");
+    const system = matchMedia("(prefers-color-scheme: dark)");
     function apply() {
       const dark = theme === "system" ? system.matches : theme === "dark";
-      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      const root = document.documentElement;
+      root.dataset.theme = dark ? "dark" : "light";
       document
         .querySelector('meta[name="theme-color"]')
-        ?.setAttribute("content", dark ? "#1c1917" : "#faf6f0");
+        ?.setAttribute("content", getComputedStyle(root).getPropertyValue("--bg-canvas").trim());
     }
     apply();
     system.addEventListener("change", apply);
