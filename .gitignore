@@ -136,3 +136,4 @@ tests/*
 !tests/test_version_release.py
 
 !tests/test_updater.py
+!tests/test_devices.py

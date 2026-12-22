@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef } from "react";
+import { browserDevice, nekoClientId } from "../lib/agent-token";
 import { readEvents } from "../lib/event-stream";
 
 import type { ApprovalItem } from "../lib/approval-types";
@@ -9,6 +10,8 @@ import type { Subtask } from "../components/subtasks";
 export type AppEvent = {
   type:
     | "sync"
+    | "devices"
+    | "device_revoked"
     | "update_status"
     | "offline"
     | "server_restarting"
@@ -32,6 +35,8 @@ export type AppEvent = {
     | "approval_required"
     | "approval_resolved";
   build_id?: string;
+  online_count?: number;
+  pair_changed?: boolean;
   id?: number | string;
   approval?: ApprovalItem;
   turn?: Turn;
@@ -75,13 +80,24 @@ export function useEvents(enabled: boolean, api: (path: string, options?: Reques
       for (const listener of listeners.current) listener(event);
     }
     async function connect() {
+      timer = undefined;
       try {
         const response = await api("events", {
-          headers: { Accept: "text/event-stream" }, signal: abort.signal,
+          headers: {
+            Accept: "text/event-stream",
+            "X-Neko-Client-Id": nekoClientId(),
+            "X-Neko-Client-Name": browserDevice().name,
+          },
+          signal: abort.signal,
         });
         onBuild?.(response.headers.get("X-Neko-Build"));
         for await (const event of readEvents(response)) {
           if (abort.signal.aborted) return;
+          if (event.type === "device_revoked") {
+            // Revalidate the current credential immediately through the normal 401 path.
+            backoff = 0;
+            break;
+          }
           if (event.type === "server_restarting") {
             // Repeated drain responses share the same deadline until a fresh sync.
             if (restartTimer === undefined) {
@@ -110,11 +126,19 @@ export function useEvents(enabled: boolean, api: (path: string, options?: Reques
       if (!abort.signal.aborted) {
         if (!restarting) publish({ type: "offline" });
         timer = window.setTimeout(connect, backoff);
-        backoff = Math.min(backoff * 2, restarting ? 5000 : 15000);
+        backoff = Math.min(Math.max(1000, backoff * 2), restarting ? 5000 : 15000);
       }
     }
+    function reconnectWhenVisible() {
+      if (document.visibilityState === "visible" && timer !== undefined) {
+        window.clearTimeout(timer);
+        void connect();
+      }
+    }
+    document.addEventListener("visibilitychange", reconnectWhenVisible);
     void connect();
     return () => {
+      document.removeEventListener("visibilitychange", reconnectWhenVisible);
       abort.abort();
       window.clearTimeout(timer);
       window.clearTimeout(restartTimer);

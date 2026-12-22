@@ -38,6 +38,7 @@ from backend.agent import (
 )
 from backend.api import approvals as approvals_api
 from backend.api import artifacts as artifacts_api
+from backend.api import devices as devices_api
 from backend.api import events as events_api
 from backend.api import messages as messages_api
 from backend.api import plugins as plugins_api
@@ -66,7 +67,7 @@ from backend.api.settings import (
     validate_rules,
 )
 from backend.api.versioned_static import VersionedStaticFiles
-from backend.core import config, embeddings, events, storage, telemetry
+from backend.core import config, devices, embeddings, events, storage, telemetry
 from backend.core.storage import (
     MEM,
     TURN_SQL,
@@ -151,6 +152,8 @@ async def lifespan(app):
     app.state.started_at = server_runtime.timestamp()
     agy_catalog.warmup()
     init()
+    app.state.devices = devices.Devices()
+    app.state.devices.load()
     recover_chat_state()
     scheduler = app.state.chat_scheduler = ChatScheduler(app, queued_chat_reply, recovered_chat_meta, model_text)
     preferences.read()
@@ -237,13 +240,23 @@ def authorize(request: Request):
         and NAME.fullmatch(request.path_params.get("endpoint", ""))
     ):
         return
+    if request.method == "POST" and request.scope.get("endpoint") is devices_api.pair:
+        return
     if TOKEN:
-        if not _valid_token(request):
+        if _valid_token(request):
+            return
+        authorization = request.headers.get("authorization", "")
+        device_id = (
+            request.app.state.devices.authenticate(authorization[7:])
+            if authorization.startswith("Bearer ") else None
+        )
+        if not device_id:
             raise HTTPException(
                 401,
                 "请输入正确的访问令牌",
                 headers={"X-Neko-Auth": "invalid_token"},
             )
+        request.state.device_id = device_id
         return
 
     if (
@@ -309,6 +322,8 @@ app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorize)], version=serv
 app.state.started_at = server_runtime.timestamp()
 app.state.build_id = build_id()
 app.state.authorize_update = authorize_update
+app.state.devices = devices.Devices()
+app.state.device_auth = lambda: (bool(TOKEN), LAN)
 app.state.update_discovery = updates_api.Discovery()
 
 
@@ -371,6 +386,7 @@ async def health(request: Request):
 app.include_router(approvals_api.router)
 app.include_router(artifacts_api.router)
 app.include_router(events_api.router)
+app.include_router(devices_api.router)
 app.include_router(plugins_api.router)
 app.include_router(telemetry_api.router)
 app.include_router(messages_api.router)
@@ -395,6 +411,10 @@ async def validation_error(request: Request, exc: RequestValidationError):
         return JSONResponse({"detail": "登录参数无效，请检查输入"}, status_code=422)
     if request.url.path.startswith("/api/plugins"):
         return JSONResponse({"detail": "插件请求参数无效"}, status_code=422)
+    if request.url.path.startswith("/api/devices"):
+        return JSONResponse(
+            {"detail": "设备请求参数无效"}, status_code=422, headers=devices_api.NO_STORE
+        )
     return await request_validation_exception_handler(request, exc)
 
 

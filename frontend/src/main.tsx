@@ -49,7 +49,11 @@ import { PluginNav, PluginsView, usePluginCatalog } from "./components/plugins";
 import { isPluginHash, usePluginHistory } from "./hooks/use-plugin-history";
 import { parseWikiHash, wikiHash, type WikiRoute } from "./lib/wiki/wiki-route";
 import { PendingDecision } from "./components/pending-decision";
-import { clearAgentToken, readAgentToken, saveAgentToken, throwIfAgentAuthFailed } from "./lib/agent-token";
+import {
+  clearAgentToken, nekoClientId, readAgentToken, redeemDevicePairCode, saveAgentToken,
+  takePairCode, throwIfAgentAuthFailed,
+} from "./lib/agent-token";
+import { DevicesDialog, SidebarDevicesButton } from "./components/devices-dialog";
 import { todoReminderLabel } from "./lib/todo-reminders";
 import { installAppViewport } from "./lib/app-viewport";
 import { installChatScroll } from "./lib/chat-scroll";
@@ -552,7 +556,8 @@ function ToolChips({ items, openWiki }: { items: ToolTrace[]; openWiki: (id: num
   );
 }
 
-function App() {
+function App({ pairingError = "" }: { pairingError?: string }) {
+  const [pairingNotice, setPairingNotice] = useState(pairingError);
   const [theme, setTheme] = useState<keyof typeof themes>(
     localStorage.theme || "light",
   );
@@ -636,6 +641,8 @@ function App() {
 
   const [locked, setLocked] = useState(false);
   const [versionOpen, setVersionOpen] = useState(false);
+  const [devicesOpen, setDevicesOpen] = useState(false);
+  const [onlineDevices, setOnlineDevices] = useState<number | null>();
   const [hasAgentToken, setHasAgentToken] = useState(() => Boolean(readAgentToken()));
   const authGeneration = useRef(0);
   const [usageRefreshKey, setUsageRefreshKey] = useState(0);
@@ -654,6 +661,8 @@ function App() {
     openMarkdownArtifact("");
     setMobile(false);
     setVersionOpen(false);
+    setDevicesOpen(false);
+    setOnlineDevices(undefined);
     setLocked(true);
   }, []);
   const loadedBuild = useRef(document.querySelector<HTMLMetaElement>('meta[name="neko-build-id"]')?.content || "");
@@ -667,14 +676,10 @@ function App() {
   const onManualUpdate = useCallback((active: boolean) => { manualUpdate.current = active; }, []);
   const api = useCallback(async (path: string, options: RequestInit = {}) => {
     const token = readAgentToken();
-    const response = await fetch("./api/" + path, {
-      ...options,
-      cache: "no-store",
-      headers: {
-        Authorization: "Bearer " + token,
-        ...options.headers,
-      },
-    });
+    const headers = new Headers(options.headers);
+    if (!headers.has("Authorization")) headers.set("Authorization", "Bearer " + token);
+    if (!headers.has("X-Neko-Client-Id")) headers.set("X-Neko-Client-Id", nekoClientId());
+    const response = await fetch("./api/" + path, { ...options, cache: "no-store", headers });
     throwIfAgentAuthFailed(response, token, lockSession);
     if (!response.ok) {
       const detail = (await response.json().catch(() => ({}))).detail;
@@ -851,6 +856,13 @@ function App() {
   );
   const ready = Boolean(stats) && !locked;
   const subscribeEvents = useEvents(ready, api, observeBuild);
+  useEffect(() => subscribeEvents(event => {
+    if ((event.type === "devices" || event.type === "sync") && typeof event.online_count === "number") {
+      setOnlineDevices(event.online_count);
+    } else if (event.type === "offline" || event.type === "server_restarting") {
+      setOnlineDevices(null);
+    }
+  }), [subscribeEvents]);
   const versionUpdate = useVersionUpdate(ready, api, subscribeEvents, onManualUpdate);
   function openVersion() {
     setMobile(false);
@@ -2789,6 +2801,7 @@ function App() {
         })}
       </div>
       <PwaInstallButton install={pwaInstall} />
+      <SidebarDevicesButton count={onlineDevices} onClick={() => setDevicesOpen(true)} />
       <SidebarVersionFooter update={versionUpdate} onOpen={openVersion}
         onLogout={hasAgentToken ? lockSession : undefined} />
     </>
@@ -2971,6 +2984,10 @@ function App() {
             onLocateTodo={(id) => go("主会话", id)}
           />
         )}
+        {pairingNotice && <div role="alert">
+          {pairingNotice}
+          <button aria-label="关闭配对提示" onClick={() => setPairingNotice("")}><X /></button>
+        </div>}
         {!panel && warning}
         {chat && !locked && dreamPhase !== "idle" && (
           <div
@@ -3648,6 +3665,10 @@ function App() {
           ) : null}
         </section>
       </ModalDialog>
+      {devicesOpen && !locked && <DevicesDialog api={api} subscribe={subscribeEvents}
+        onDismiss={() => setDevicesOpen(false)} openPlugins={() => {
+          if (go("插件")) setDevicesOpen(false);
+        }} />}
       <VersionDialog open={versionOpen} onDismiss={() => setVersionOpen(false)}
         build={newBuild} onRefresh={refreshBuild} update={versionUpdate} />
       <ModalDialog
@@ -4460,7 +4481,19 @@ pwaInstall.subscribe(updateStandaloneMode);
 const disposeAppViewport = installAppViewport(window);
 import.meta.hot?.dispose(pwaInstall.dispose);
 import.meta.hot?.dispose(disposeAppViewport);
-createRoot(document.getElementById("root")!).render(<App />);
+const root = createRoot(document.getElementById("root")!);
+const pairCode = takePairCode(window.location, window.history);
+if (pairCode === null) {
+  root.render(<App />);
+} else {
+  root.render(<p className="pairing-boot" role="status">正在配对设备…</p>);
+  void redeemDevicePairCode(pairCode).then(
+    () => root.render(<App />),
+    error => root.render(<App pairingError={
+      error instanceof Error && error.name === "Error" ? error.message : "设备配对失败，请重新扫码"
+    } />),
+  );
+}
 
 if (import.meta.env.PROD && "serviceWorker" in navigator) {
   void navigator.serviceWorker.register("/sw.js").catch((error: unknown) => {
