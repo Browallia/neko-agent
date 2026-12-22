@@ -276,6 +276,14 @@ test("packaged workbench assets stay unrequested until opened and mount CSS + ho
   await ui.snapshot(false);
   assert.equal(ui.host.textContent, "主会话");
   assert.equal(window.location.hash, "");
+  const styles = () => window.document.head.querySelectorAll('style[data-plugin-workbench="neko-plugin-demo:demo"]');
+  assert.equal(styles().length, 0);
+  await ui.publish({ type: "plugins" });
+  await ui.snapshot(true);
+  await act(async () => { (ui.host.querySelector(".workspace-mobile-nav") as HTMLElement).click(); });
+  assert.equal(styles().length, 1);
+  assert.match(styles()[0].textContent ?? "", /demo-workbench/);
+  assert.equal(ui.calls.filter(path => path.endsWith(".css")).length, 1);
 });
 
 test("workspace slots respect owner, active status, trust, asset path rules and order", () => {

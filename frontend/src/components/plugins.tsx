@@ -282,7 +282,7 @@ function jsonPost(body: object): RequestInit {
 function confirmTrust(item: Plugin) {
   const permissions = item.manifest.permissions.map((permission) => `• ${permissionLabel(permission)}（${permission}）`);
   return window.confirm(
-    `「${item.manifest.name}」会在 Neko 宿主进程中执行。\n权限\n${permissions.join("\n") || "无"}\nSHA-256 指纹：${item.fingerprint}\n确认信任并启用？`,
+    `「${item.manifest.name}」会在 Neko 宿主进程中执行。若插件包含工作台，打包的工作台脚本会以宿主同源权限执行。\n权限\n${permissions.join("\n") || "无"}\nSHA-256 指纹：${item.fingerprint}\n确认信任并启用？`,
   );
 }
 

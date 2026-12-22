@@ -892,12 +892,18 @@ def init():
         db.execute(f"PRAGMA user_version={DB_SCHEMA_VERSION}")
 
 
+def _message_content_tokens(content: str | None) -> str:
+    from backend.core import attention
+
+    if attention.is_plugin_attention_text(content):
+        return ""
+    return " ".join(retrieval.tokenize(content or ""))
+
+
 def sync_message_fts(
     db, message_id: int, content: str | None = None, reply: str | None = None
 ):
     """Synchronize message_fts at the application layer without SQLite UDF triggers."""
-    from backend.core import attention
-
     if content is None or reply is None:
         row = db.execute(
             "SELECT content, reply FROM messages WHERE id=?",
@@ -908,10 +914,8 @@ def sync_message_fts(
             return
         content = row["content"]
         reply = row["reply"]
-    if attention.is_plugin_attention_text(content):
-        content = ""
     db.execute("DELETE FROM message_fts WHERE rowid=?", (message_id,))
-    c_tokens = " ".join(retrieval.tokenize(content or ""))
+    c_tokens = _message_content_tokens(content)
     r_tokens = " ".join(retrieval.tokenize(reply or ""))
     if c_tokens or r_tokens:
         db.execute(
@@ -930,12 +934,25 @@ def _ensure_message_search(db):
     db.execute("""CREATE TRIGGER IF NOT EXISTS message_fts_delete AFTER DELETE ON messages BEGIN
         DELETE FROM message_fts WHERE rowid=old.id;
     END""")
-    if not exists:
+    if exists:
+        # Older rebuilds indexed attention payloads. Keep their indexed replies intact.
+        from backend.core import attention
+
+        candidates = db.execute("""
+            SELECT m.id, m.content FROM messages m
+            JOIN message_fts f ON f.rowid=m.id
+            WHERE f.content <> '' AND instr(m.content, '<plugin_attention ') > 0
+        """).fetchall()
+        db.executemany(
+            "UPDATE message_fts SET content='' WHERE rowid=?",
+            [(row["id"],) for row in candidates if attention.is_plugin_attention_text(row["content"])],
+        )
+    else:
         rows = db.execute("SELECT id, content, reply FROM messages").fetchall()
         batch = [
             (
                 row["id"],
-                " ".join(retrieval.tokenize(row["content"] or "")),
+                _message_content_tokens(row["content"]),
                 " ".join(retrieval.tokenize(row["reply"] or "")),
             )
             for row in rows
