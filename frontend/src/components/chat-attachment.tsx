@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { Paperclip, X } from "lucide-react";
+import { useMediaURL } from "../lib/media-cache";
+import type { OpenImagePreview } from "./reply-media-gallery";
 import type { MessageAttachment, Turn } from "../lib/chat-types";
 import "./chat-attachment.css";
 
@@ -34,22 +36,27 @@ export function DraftAttachment({ file, remove }: { file: File; remove: () => vo
 type AttachmentApi = (path: string, options?: RequestInit) => Promise<Response>;
 
 export function MessageAttachments({
-  turn, api, open,
+  turn, api, open, preview,
 }: {
   turn: Pick<Turn, "id" | "attachments" | "attachment" | "mime">;
   api: AttachmentApi;
   open: (path: string, item: MessageAttachment) => void;
+  preview: OpenImagePreview;
 }) {
   const items = turn.attachments ?? (turn.attachment ? [{ name: turn.attachment, mime: turn.mime }] : []);
   if (!items.length) return null;
+  const attachments = items.map(item => ({
+    ...item,
+    path: item.id === undefined ? `messages/${turn.id}/attachment` : `messages/${turn.id}/attachments/${item.id}`,
+  }));
+  const images = attachments.filter(item => item.mime?.startsWith("image/"));
   return (
     <div className="message-attachments">
-      {items.map((item) => {
-        const path = item.id === undefined
-          ? `messages/${turn.id}/attachment`
-          : `messages/${turn.id}/attachments/${item.id}`;
+      {attachments.map(item => {
+        const { path } = item;
         return item.mime?.startsWith("image/") ? (
-          <AttachmentImage key={path} name={item.name} api={api} path={path} open={() => open(path, item)} />
+          <AttachmentImage key={path} name={item.name} api={api} path={path}
+            open={() => preview(images, images.indexOf(item))} />
         ) : (
           <button key={path} className="file" onClick={() => open(path, item)}>
             <Paperclip />
@@ -69,32 +76,11 @@ function AttachmentImage({
   path: string;
   open: () => void;
 }) {
-  const [blob, setBlob] = useState<Blob>();
-  const [failed, setFailed] = useState(false);
-  const url = useObjectURL(blob);
-  useEffect(() => {
-    let active = true;
-    const controller = new AbortController();
-    setFailed(false);
-    api(path, { signal: controller.signal })
-      .then((response) => response.blob())
-      .then(
-        (result) => {
-          if (active) setBlob(result);
-        },
-        () => {
-          if (active && !controller.signal.aborted) setFailed(true);
-        },
-      );
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [api, path]);
+  const { url, error } = useMediaURL(path, api);
   return (
     <button className="file chat-attachment" aria-label={`查看图片 ${name}`} onClick={open}>
       {url ? <img src={url} alt={name} loading="lazy" /> : <Paperclip />}
-      <span title={name}>{failed ? `打开 ${name}` : name}</span>
+      <span title={name}>{error ? `打开 ${name}` : name}</span>
     </button>
   );
 }

@@ -3,7 +3,7 @@ import { browserDevice, nekoClientId } from "../lib/agent-token";
 import { readEvents } from "../lib/event-stream";
 
 import type { ApprovalItem } from "../lib/approval-types";
-import type { PluginViewCardData, ToolTrace, Turn } from "../lib/chat-types";
+import type { PluginViewCardData, ReplyMedia, ToolTrace, Turn } from "../lib/chat-types";
 
 import type { Subtask } from "../components/subtasks";
 
@@ -50,6 +50,7 @@ export type AppEvent = {
   decision?: Turn["decision"];
   decision_resolved?: Turn;
   ui_card?: PluginViewCardData;
+  reply_media?: ReplyMedia;
   subtask?: Subtask;
   tool_call?: ToolTrace;
   tool_result?: ToolTrace;

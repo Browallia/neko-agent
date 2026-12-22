@@ -40,6 +40,7 @@ from backend.api import approvals as approvals_api
 from backend.api import artifacts as artifacts_api
 from backend.api import devices as devices_api
 from backend.api import events as events_api
+from backend.api import media as media_api
 from backend.api import messages as messages_api
 from backend.api import plugins as plugins_api
 from backend.api import settings as settings_api
@@ -73,6 +74,7 @@ from backend.core import (
     devices,
     embeddings,
     events,
+    media,
     storage,
     telemetry,
 )
@@ -239,6 +241,7 @@ async def lifespan(app):
             asyncio.create_task(routines.todo_scheduler()),
             asyncio.create_task(subtasks.worker()),
             asyncio.create_task(embeddings.worker()),
+            asyncio.create_task(media.maintenance()),
             asyncio.create_task(continuation_worker(app)),
             asyncio.create_task(app.state.update_discovery.poll()),
             *([asyncio.create_task(app.state.update_discovery.watch_transaction())] if registered else []),
@@ -490,6 +493,7 @@ async def health(request: Request):
 
 app.include_router(approvals_api.router)
 app.include_router(artifacts_api.router)
+app.include_router(media_api.router)
 app.include_router(events_api.router)
 app.include_router(devices_api.router)
 app.include_router(plugins_api.router)
@@ -1208,7 +1212,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                         live_chunks.append(ev["delta"])
                         runtime_trace.delta()
                         yield {"delta": ev["delta"]}
-                    elif "status" in ev or "approval_required" in ev or "approval_resolved" in ev:
+                    elif any(key in ev for key in ("status", "approval_required", "approval_resolved", "reply_media")):
                         yield ev
                     elif "tool_call" in ev:
                         call = ev["tool_call"]

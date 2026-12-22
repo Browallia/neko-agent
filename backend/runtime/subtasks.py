@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Path, Query
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from backend.agent import decisions, preferences, reply_sanitizer
-from backend.core import config, events, storage, telemetry
+from backend.core import config, events, media, storage, telemetry
 from backend.core.storage import (
     TURN_SQL,
     add_usage,
@@ -1544,6 +1544,7 @@ def _write_callback(db, row, meta, status, reply, report_path=None, report_chars
          json.dumps(decision, ensure_ascii=False) if decision else None),
     ).lastrowid
     storage.sync_message_fts(db, mid, "", reply)
+    media.move(db, media.pending_images(db, [row["id"]]), mid)
     db.notify("message", mid)
     meta.setdefault("callback_deliveries", {})[str(mid)] = {"status": status, "meta": cb_meta}
     updated = db.execute(
@@ -1641,10 +1642,12 @@ def _deferred_upstream_ids(db, downstream):
             yield tid
 
 
-def _settle_upstream_delivery(db, downstream, *, delivered):
+def _settle_upstream_delivery(db, downstream, *, delivered, mid=None):
     ids = list(_deferred_upstream_ids(db, downstream))
     if delivered:
-        complete_continuation_delivery(db, ids)
+        rows = complete_continuation_delivery(db, ids)
+        if mid is not None:
+            media.move(db, media.pending_images(db, [row["id"] for row in rows]), mid)
     else:
         release_deferred_callbacks(db, ids)
 
@@ -1951,6 +1954,56 @@ def _queue_retry(
     return updated
 
 
+def _import_closeout_images(db, row, fields):
+    workdir = FilePath(runners._safe_workdir(row["workdir"]))
+    try:
+        roots = media.source_roots(workdir)
+        started = datetime.fromisoformat(row["started_at"]).timestamp() if row["started_at"] else None
+    except (OSError, ValueError, RuntimeError):
+        return
+
+    explicit = fields.get("images", "").strip().lower() not in closeout._EMPTY_VALUES
+    candidates = fields.get("images" if explicit else "artifacts", "")
+    touched = set()
+    if not explicit:
+        for step in db.execute(
+            """SELECT kind,title,detail,files_json FROM subtask_steps
+               WHERE subtask_id=? AND attempt=? AND kind='file_edit' AND coalesce(status,'done')='done'""",
+            (row["id"], row["attempt"]),
+        ):
+            for path in _step_files(step):
+                try:
+                    touched.add(media.parse_source_path(path, workdir))
+                except media.MediaError:
+                    continue
+
+    for raw in re.split(r"[；;\n]", candidates)[:32]:
+        location, _, caption = raw.partition("|")
+        location = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+)", "", location.strip())
+        link = re.fullmatch(r"!?\[[^\]]*\]\((.*)\)", location)
+        location = (link[1] if link else location).strip().strip(" `\"'")
+        # Also accept an explicitly code-formatted artifact followed by a short description.
+        if not explicit and (match := re.match(r"^`([^`]+)`(?:\s+|$)", raw.strip())):
+            location = match[1]
+        if FilePath(location).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+            continue
+        try:
+            path = media.parse_source_path(location, workdir)
+            temporary = media.is_transient_source(path, workdir)
+            if not explicit and not temporary and path not in touched:
+                continue
+            require_freshness = temporary or not explicit or media.is_shared_tmp(path)
+            if require_freshness and started is None:
+                continue
+            media.ingest_local_image(
+                db, location, allowed_roots=roots, workdir=workdir, subtask_id=row["id"],
+                caption=caption, fresh_since=started - 5 if require_freshness else None,
+                require_owner=temporary,
+            )
+        except (media.MediaError, OSError, UnicodeError):
+            continue
+
+
 def finish(
     tid, attempt, status, result=None, error=None, reported=None, meta=None,
     *, auto_fallback=True, live_output="",
@@ -1965,7 +2018,12 @@ def finish(
         if not row or row["attempt"] != attempt or row["status"] not in ("running", "waiting_approval"):
             return
         workdir = row["workdir"]
+        image_fields = closeout.image_fields(result)
+        if image_fields and status in ("done", "failed"):
+            _import_closeout_images(db, row, image_fields)
         parsed_closeout, visible_result = closeout.extract_closeout(result, workdir=workdir)
+        if parsed_closeout:
+            parsed_closeout.pop("images", None)
         if visible_result:
             visible_result = reply_sanitizer.sanitize_reply(visible_result)
         result = visible_result if result is not None else None
@@ -2152,6 +2210,7 @@ def finish(
                 review_callback = not waiting
                 delivered = cb_status in ("done", "partial")
         else:
+            media.move(db, media.pending_images(db, [tid]), updated["message_id"])
             publish(db, updated, delivery_reply)
             delivered = status == "done" and cb_status in ("done", "partial")
         if requeue:
@@ -2163,7 +2222,10 @@ def finish(
             ).fetchone()
             event(db, requeued)
         elif not drawer_only and (not deferred or updated["delivery_mode"] != "callback"):
-            _settle_upstream_delivery(db, updated, delivered=delivered)
+            _settle_upstream_delivery(
+                db, updated, delivered=delivered,
+                mid=cb_mid if updated["delivery_mode"] == "callback" else updated["message_id"],
+            )
 
         if status in {"done", "failed"} and not requeue:
             notify_terminal_plugin_hooks(

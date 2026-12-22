@@ -10,7 +10,13 @@ export function mergeTurn(previous: Turn | undefined, incoming: Turn, streamingI
   if (incoming.callback_subtask_id &&
       (incoming.callback_revision ?? 0) < (previous.callback_revision ?? 0)) return previous;
   return incoming.id === streamingId
-    ? { ...incoming, reply: previous.reply, decision: previous.decision }
+    ? {
+        ...incoming, reply: previous.reply, decision: previous.decision,
+        reply_media: previous.reply_media?.length
+          ? [...new Map([...(previous.reply_media ?? []), ...(incoming.reply_media ?? [])]
+            .map(item => [item.id, item])).values()].slice(0, 4)
+          : incoming.reply_media,
+      }
     : incoming;
 }
 

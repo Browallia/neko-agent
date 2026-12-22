@@ -8,7 +8,7 @@ from contextlib import closing, contextmanager
 from datetime import date
 from pathlib import Path
 
-from backend.core import events, retrieval, telemetry, web_search_config
+from backend.core import events, media, retrieval, telemetry, web_search_config
 from backend.core.config import ROOT
 from backend.knowledge import topics
 from backend.knowledge.router import LABELS
@@ -67,6 +67,7 @@ DEFAULT_SETTINGS = {
 class Connection(sqlite3.Connection):
     notifications: set[tuple[str, int | None]]
     domain_notifications: list[tuple[str, dict]]
+    media_paths: list[Path]
     uploaded_paths: list[str]
     wiki_raw_paths: list[Path]
     wiki_exports: list[tuple[str, str]]
@@ -83,6 +84,7 @@ def database():
     with closing(sqlite3.connect(ROOT / "agent.sqlite3", timeout=15, factory=Connection)) as db:
         db.notifications = set()
         db.domain_notifications = []
+        db.media_paths = []
         db.uploaded_paths = []
         db.wiki_raw_paths = []
         db.wiki_exports = []
@@ -93,6 +95,11 @@ def database():
             db.commit()
         except BaseException:
             # Keep the SQLite writer lock while removing originals created by this transaction.
+            for path in db.media_paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("回复图片回滚未完成")
             for path in db.wiki_raw_paths:
                 try:
                     path.unlink(missing_ok=True)
@@ -687,6 +694,26 @@ def init():
         )
         _migrate_messages_nullable_domain(db)
         _migrate_subtasks_drop_unique(db)
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS reply_media (
+                id TEXT PRIMARY KEY,
+                message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+                subtask_id INTEGER REFERENCES subtasks(id) ON DELETE SET NULL,
+                ord INTEGER NOT NULL DEFAULT 0,
+                name TEXT NOT NULL,
+                caption TEXT NOT NULL DEFAULT '',
+                mime TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS reply_media_by_message ON reply_media(message_id, ord);
+            CREATE INDEX IF NOT EXISTS reply_media_by_subtask ON reply_media(subtask_id, ord);
+            CREATE INDEX IF NOT EXISTS reply_media_by_sha ON reply_media(sha256);
+        """)
 
         task_cols = {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}
         for name in ("due_at", "reminded_at", "completed_at", "summary"):
@@ -1194,6 +1221,7 @@ def hydrate_turns(db, rows):
     if not turns:
         return turns
     ids = [t["id"] for t in turns]
+    reply_media = media.by_message(db, ids)
     _hydrate_callbacks(db, turns)
     placeholders = ",".join("?" for _ in ids)
     _hydrate_continuations(db, turns, placeholders, ids)
@@ -1381,6 +1409,8 @@ def hydrate_turns(db, rows):
                 or sec.get("curation")
             ]
     for t in turns:
+        if items := reply_media.get(t["id"]):
+            t["reply_media"] = items
         attachments = attachments_by_msg.get(t["id"], [])
         first = attachments[0] if attachments else {}
         t.update(attachment=first.get("name"), mime=first.get("mime"), attachments=attachments)
@@ -1584,6 +1614,7 @@ def context_messages(
             (before, before, recent_limit),
         ).fetchall()
 
+    recent_media = media.by_message(db, [row["id"] for row in recent])
     recent_attachments: dict[int, list[sqlite3.Row]] = {}
     if recent:
         params = ",".join("?" for _ in recent)
@@ -1691,15 +1722,17 @@ def context_messages(
         raw_content = redact_secrets(raw_content)
         raw_reply = redact_secrets(raw_reply)
         dec_hint = redact_secrets(dec_hint)
+        image_hint = media.context_lines(recent_media.get(row["id"], ()))
         quoted = redact_secrets(row["quoted_text"] or "")
         if not raw_content and row["callback_subtask_id"]:
             # Subtask delivery callback turn
-            if raw_reply:
+            if raw_reply or image_hint:
+                body = "\n".join(filter(None, (raw_reply[:max_turn_chars], image_hint)))
                 header = quoted or f"子任务 #{row['callback_subtask_id']}"
                 messages.append(
                     {
                         "role": "assistant",
-                        "content": f"【后台子任务回传 · {header}】\n{raw_reply[:max_turn_chars]}",
+                        "content": f"【后台子任务回传 · {header}】\n{body}",
                     }
                 )
             continue
@@ -1722,10 +1755,11 @@ def context_messages(
         else:
             messages.append({"role": "user", "content": user[:max_turn_chars]})
         assistant_msg = f"{raw_reply}\n{dec_hint}".strip() if dec_hint else raw_reply
-        if assistant_msg:
-            messages.append(
-                {"role": "assistant", "content": assistant_msg[:max_turn_chars]}
-            )
+        if assistant_msg or image_hint:
+            messages.append({
+                "role": "assistant",
+                "content": "\n".join(filter(None, (assistant_msg[:max_turn_chars], image_hint))),
+            })
     if messages[-1]["role"] == "user":
         messages[-1]["content"] += "\n\n" + text
     else:

@@ -60,6 +60,9 @@ import { installAppViewport } from "./lib/app-viewport";
 import { installChatScroll } from "./lib/chat-scroll";
 import { createPwaInstall } from "./lib/pwa-install";
 import { continuationTakeovers, decisionForTurn, dismissDecision, latestPendingDecision, type DismissMode } from "./lib/decision-ui";
+import { ImageLightbox } from "./components/image-lightbox";
+import { ReplyMediaGallery } from "./components/reply-media-gallery";
+import { clearMediaCache, type PreviewImage } from "./lib/media-cache";
 import { MessageAttachments } from "./components/chat-attachment";
 import { CatThinking } from "./components/cat-thinking";
 import { dismissDialog, DialogClose, ModalDialog, SheetHandle } from "./components/modal-dialog";
@@ -654,7 +657,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const panelRef = useRef<Panel | undefined>(panel);
   panelRef.current = panel;
   const [artifactPath, openMarkdownArtifact] = useState("");
+  const [preview, setPreview] = useState<{ images: PreviewImage[]; index: number }>();
+  const openImagePreview = useCallback((images: PreviewImage[], index: number) => setPreview({ images, index }), []);
   const lockSession = useCallback(() => {
+    setPreview(undefined);
+    clearMediaCache();
     authGeneration.current++;
     settledChatIds.current.clear();
     clearAgentToken();
@@ -766,13 +773,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
-  const [preview, setPreview] = useState<{ url: string; name: string }>();
-  useEffect(
-    () => () => {
-      if (preview) URL.revokeObjectURL(preview.url);
-    },
-    [preview],
-  );
 
   const model = provider === "auto" ? stats?.model : stats?.models[provider];
   const cloud = provider === "auto" ? stats?.cloud : provider === "deepseek";
@@ -2231,14 +2231,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     try {
       const blob = await (await api(path)).blob();
       const url = URL.createObjectURL(blob);
-      if (item.mime?.startsWith("image/")) setPreview({ url, name: item.name });
-      else {
-        const link = document.createElement("a");
-        link.download = item.name;
-        link.href = url;
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 30000);
-      }
+      const link = document.createElement("a");
+      link.download = item.name;
+      link.href = url;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
     } catch (e) {
       setError(String(e));
     }
@@ -3226,7 +3223,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           <div className="mine">
                             <QuoteBlock value={t} />
                             <Markdown text={t.content} inline />
-                            <MessageAttachments turn={t} api={api} open={openAttachment} />
+                            <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
                           </div>
                         </div>
                       )}
@@ -3265,7 +3262,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                 </>
                               ) : streamedReply.display ? (
                                 <Markdown text={streamedReply.display} />
-                              ) : t.decision ? null : (
+                              ) : t.decision || t.reply_media?.length ? null : (
                                 "回复已中断"
                               )}
                               {approvals
@@ -3285,6 +3282,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               )}
                             </>
                           )}
+                          <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
                           {isCallback && t.callback_subtask_id && (
                             <CallbackDelivery id={t.callback_subtask_id} meta={t.callback_meta}
                               reportPath={t.subtask_report_path} reportChars={t.subtask_report_chars}
@@ -3482,11 +3480,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             <div className="text">
                               <QuoteBlock value={t} />
                               <Markdown text={t.content} inline />
-                              <MessageAttachments turn={t} api={api} open={openAttachment} />
+                              <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
                             </div>
                           )}
                           <div className="text">
                             {t.reply && <Markdown text={t.reply} />}
+                            <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
                             {t.callback_subtask_id && t.subtask_report_path && (
                               <ReportChip id={t.callback_subtask_id} filename={t.subtask_report_path}
                                 chars={t.subtask_report_chars} fallbackTitle="后台任务完整报告" json={json} />
@@ -3511,12 +3510,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             <div className="text">
                               <QuoteBlock value={t} />
                               <Markdown text={t.content} inline />
-                              <MessageAttachments turn={t} api={api} open={openAttachment} />
+                              <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
                             </div>
                           )}
-                          {(t.reply || t.decision) && (
+                          {(t.reply || t.decision || Boolean(t.reply_media?.length)) && (
                               <div className="text">
                                 {t.reply && <Markdown text={t.reply} />}
+                                <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
                                 {t.callback_subtask_id && t.subtask_report_path && (
                                   <ReportChip id={t.callback_subtask_id} filename={t.subtask_report_path}
                                     chars={t.subtask_report_chars} fallbackTitle="后台任务完整报告" json={json} />
@@ -4469,18 +4469,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           </div>
         </ModalDialog>
       )}
-      {preview && (
-        <ModalDialog
-          className="preview"
-          aria-label="附件预览"
-          onDismiss={() => setPreview(undefined)}
-        >
-          <div className="preview-head"><DialogClose label="关闭预览" /></div>
-          <img src={preview.url} alt={preview.name} />
-          <a href={preview.url} download={preview.name}>
-            下载原图
-          </a>
-        </ModalDialog>
+      {!locked && preview && (
+        <ImageLightbox images={preview.images} initialIndex={preview.index} api={api}
+          close={() => setPreview(undefined)} />
       )}
       {!locked && artifactPath && (
         <MarkdownArtifactPreview key={artifactPath} path={artifactPath}

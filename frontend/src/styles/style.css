@@ -745,7 +745,7 @@ article {
   min-width: 0;
   padding-top: 3px;
 }
-.reply img {
+.reply > img {
   width: 32px;
   height: 32px;
   border-radius: 50%;
@@ -1292,23 +1292,6 @@ form select {
 input {
   accent-color: var(--accent-primary);
 }
-.preview[open] {
-  margin: auto;
-  width: fit-content;
-  height: auto;
-  max-width: 95vw;
-  border-radius: 16px;
-  padding: 12px;
-}
-.preview img {
-  display: block;
-  max-width: 85vw;
-  max-height: 75dvh;
-}
-.preview-head {
-  display: flex;
-  justify-content: flex-end;
-}
 [role="alert"],
 .warning {
   display: flex;
@@ -1583,7 +1566,7 @@ input {
     padding: 4px 8px;
     min-height: 32px;
   }
-  dialog:not(.preview) {
+  dialog:not(.image-lightbox) {
     width: 100%;
     height: auto;
     max-height: var(--sheet-height);

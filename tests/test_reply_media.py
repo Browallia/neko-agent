@@ -1,0 +1,381 @@
+import base64
+import json
+import os
+import stat
+import struct
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import app as web
+from backend.agent import agent, compaction, tool_schemas, tools
+from backend.api.chat import ChatExecution, ChatScheduler
+from backend.core import config, devices, events, media, storage
+from backend.runtime import app_mcp, continuations, runners, subtask_review, subtasks
+from backend.safety.policy import SafetyContext, safety_context
+
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ioAAAAASUVORK5CYII=")
+
+
+@pytest.fixture
+def house(tmp_path, monkeypatch):
+    root = tmp_path / ".agent"
+    root.mkdir()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.setattr(config, "ROOT", root)
+    monkeypatch.setattr(config, "PROJECT_ROOT", workspace)
+    monkeypatch.setattr(storage, "ROOT", root)
+    monkeypatch.setattr(storage, "MEM", root / "memory")
+    monkeypatch.setattr(web, "TOKEN", "media-test-master")
+    monkeypatch.setattr(subtask_review, "submit", lambda *_, **__: None)
+    monkeypatch.setattr(subtasks.semantic_router, "classify_subtask_completion", lambda _: None)
+    registry = devices.Devices()
+    monkeypatch.setattr(web.app.state, "devices", registry, raising=False)
+    storage.init()
+    return root, workspace
+
+
+def message(status="done"):
+    with storage.database() as db:
+        return db.execute(
+            "INSERT INTO messages(content,reply,created_at,steer_status,archived) VALUES('画图','',?,?,0)",
+            (subtasks.now(), status),
+        ).lastrowid
+
+
+def view(mid):
+    with storage.database() as db:
+        return storage.fetch_turn(db, mid)
+
+
+def import_image(path, mid, **kwargs):
+    with storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        return media.ingest_local_image(
+            db, str(path), workdir=config.PROJECT_ROOT, allowed_roots=media.source_roots(),
+            message_id=mid, **kwargs,
+        )
+
+
+def task(mid, workdir):
+    with storage.database() as db:
+        return db.execute(
+            """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,created_at,
+                 started_at,status,delivery_mode,workdir)
+               VALUES(?,'图片','生成图片','codex','test',?,?,'running','callback',?)""",
+            (mid, subtasks.now(), subtasks.now(), str(workdir)),
+        ).lastrowid
+
+
+@pytest.mark.parametrize(("data", "expected"), [
+    (PNG, ("image/png", 1, 1)),
+    (bytes.fromhex("ffd8ffc0000b080004000301011100ffd9"), ("image/jpeg", 3, 4)),
+    (bytes.fromhex("47494638396103000400800000"), ("image/gif", 3, 4)),
+    (bytes.fromhex("5249464612000000574542505650384c050000002f02c0000000"), ("image/webp", 3, 4)),
+    (bytes.fromhex("524946461600000057454250565038580a00000000000000020000030000"), ("image/webp", 3, 4)),
+    (bytes.fromhex("524946461600000057454250565038200a0000001000009d012a03000400"), ("image/webp", 3, 4)),
+])
+def test_bitmap_headers(data, expected):
+    assert media.bitmap_info(data) == expected
+
+
+def test_import_blocks_unsafe_sources_and_invalid_bitmaps(house, monkeypatch):
+    root, workspace = house
+    mid = message()
+    good = workspace / "good.png"
+    good.write_bytes(PNG)
+    outside = root / "outside.png"
+    outside.write_bytes(PNG)
+    secret = workspace / ".git"
+    secret.mkdir()
+    (secret / "good.png").write_bytes(PNG)
+    link = workspace / "link.png"
+    link.symlink_to(outside)
+    directory_link = workspace / "dir"
+    directory_link.symlink_to(workspace, target_is_directory=True)
+    private = workspace / "credentials"
+    private.mkdir()
+    (private / "good.png").write_bytes(PNG)
+    fifo = workspace / "pipe.png"
+    os.mkfifo(fifo)
+    for path in [
+        "../project/good.png", "https://localhost/good.png", "bad\0.png",
+        outside, secret / "good.png", link, directory_link / "good.png", private / "good.png", fifo,
+    ]:
+        with pytest.raises(media.MediaError):
+            import_image(path, mid)
+
+    for content in (
+        b'<svg xmlns="http://www.w3.org/2000/svg"><script/></svg>',
+        b"<html>fake image</html>",
+        PNG[:16] + struct.pack(">II", 65535, 65535) + PNG[24:],
+        PNG[:16] + struct.pack(">II", 10000, 10000) + PNG[24:],
+    ):
+        good.write_bytes(content)
+        with pytest.raises(media.MediaError):
+            import_image(good, mid)
+    with good.open("wb") as f:
+        f.truncate(media.MAX_IMAGE_BYTES + 1)
+    with pytest.raises(media.MediaError, match="10 MiB"):
+        import_image(good, mid)
+    good.write_bytes(PNG)
+    with monkeypatch.context() as patch:
+        patch.setattr(media.os, "getuid", lambda: good.stat().st_uid + 1)
+        with pytest.raises(media.MediaError, match="当前用户"):
+            import_image(good, mid)
+    assert not view(mid).get("reply_media")
+
+
+def test_snapshot_deduplicates_and_enforces_limit_and_cleanup(house, monkeypatch):
+    root, workspace = house
+    mid, other = message(), message()
+    path = workspace / "test.png"
+    path.write_bytes(PNG)
+    first = import_image(path, mid, caption="/home/someone/preview.png")
+    assert first == import_image(path, mid)
+    second = import_image(path, other)
+    assert first["id"] != second["id"]
+    assert first["caption"] == "~/preview.png"
+    stored, = (root / "media").glob("*/*.png")
+    assert stat.S_IMODE(stored.stat().st_mode) == 0o600
+    assert stat.S_IMODE(stored.parent.stat().st_mode) == 0o700
+    for value in range(3):
+        path.write_bytes(PNG + bytes([value]))
+        import_image(path, mid)
+    path.write_bytes(PNG + b"extra")
+    with pytest.raises(media.MediaError, match="4 张"):
+        import_image(path, mid)
+    with pytest.raises(RuntimeError), storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        media.ingest_local_image(
+            db, str(path), workdir=workspace, message_id=other, allowed_roots={workspace},
+        )
+        raise RuntimeError("rollback")
+    assert len(list((root / "media").glob("*/*.png"))) == 4
+    monkeypatch.setattr(config, "read_toml_config", lambda: {"reply_media": {"max_bytes": len(PNG) + 1}})
+    media.cleanup()
+    assert len(list((root / "media").glob("*/*.png"))) == 1
+    assert len(view(mid)["reply_media"]) == 4
+    with storage.database() as db:
+        db.execute("DELETE FROM messages WHERE id IN (?,?)", (mid, other))
+    media.cleanup()
+    assert not list((root / "media").glob("*/*.png"))
+
+
+def test_authorized_api_reads_snapshot_handles_etag_revocation_and_link(house):
+    root, workspace = house
+    source = workspace / "snapshot.png"
+    source.write_bytes(PNG)
+    item = import_image(source, message())
+    source.unlink()
+    endpoint = "/api/media/" + item["id"]
+    master = {"Authorization": "Bearer media-test-master"}
+    registry = web.app.state.devices
+    pairing = registry.redeem(registry.issue()["code"], "Browser", "web")
+    device = {"Authorization": f"Bearer {pairing['token']}"}
+    client = TestClient(web.app, base_url="http://localhost")
+    assert client.get(endpoint).status_code == 401
+    assert client.get(endpoint + "?token=media-test-master").status_code == 401
+    result = client.get(endpoint, headers=device)
+    assert result.status_code == 200
+    assert result.content == PNG
+    assert result.headers["content-type"] == "image/png"
+    assert result.headers["x-content-type-options"] == "nosniff"
+    assert result.headers["content-security-policy"] == "default-src 'none'; sandbox"
+    assert client.get(endpoint, headers={**device, "If-None-Match": result.headers["etag"]}).status_code == 304
+    registry.revoke(pairing["id"])
+    assert client.get(endpoint, headers=device).status_code == 401
+    stored, = (root / "media").glob("*/*.png")
+    source.write_bytes(PNG)
+    stored.unlink()
+    stored.symlink_to(source)
+    assert client.get(endpoint, headers=master).status_code == 404
+
+
+def test_attach_tool_mcp_event_and_steer_migration(house, monkeypatch):
+    root, workspace = house
+    current, target = message("running"), message("queued")
+    source = (root / "outputs") / "preview.png"
+    source.parent.mkdir()
+    source.write_bytes(PNG)
+    assert "attach_reply_image" not in tool_schemas.CORE_TOOLS
+    assert "示意图" in tool_schemas.TOOL_HINTS["attach_reply_image"]
+    assert "attach_reply_image" not in {tool.name for tool in app_mcp.list_mcp_tools({})}
+    assert "attach_reply_image" in {tool.name for tool in app_mcp.list_mcp_tools({"core_tools": ["attach_reply_image"]})}
+    log = root / "events.jsonl"
+    context = root / "context.json"
+    context.write_text(json.dumps({"events_file": str(log), "turn": {"id": current}}))
+    worker = subprocess.run(
+        [sys.executable, "-c", """
+import json
+from backend.runtime import app_mcp
+ctx = app_mcp._load_context()
+assert any(t['name'] == 'attach_reply_image' for t in app_mcp.execute_mcp_call(
+    'search_tools', {'query': '发图 image'}, ctx)['tools'])
+print(json.dumps(app_mcp.execute_mcp_call('invoke_app_tool', {
+    'name': 'attach_reply_image', 'arguments': {'path': __import__('sys').argv[1]},
+}, ctx)))
+""", str(source)],
+        env={**os.environ, "PERSONAL_AGENT_HOME": str(root), "NEKO_APP_CONTEXT_FILE": str(context)},
+        check=True, capture_output=True, text=True,
+    )
+    attached = json.loads(worker.stdout)
+    assert attached["ok"], attached
+    event = json.loads(log.read_text().splitlines()[-1])
+    assert event["reply_media"] == attached["media"]
+    assert event["arguments"] == {}
+    assert view(current)["reply_media"] == [attached["media"]]
+    published = []
+    monkeypatch.setattr(events, "publish", lambda *args: published.append(args))
+    execution = ChatExecution(current, current, None)
+    execution.safety = SafetyContext(message_id=current)
+    scheduler = ChatScheduler(SimpleNamespace(), None, None, None)
+    scheduler._commit(execution, [target])
+    assert published[-1][0] == "chat_steered"
+    assert published[-1][2]["turn"]["reply_media"] == [attached["media"]]
+    assert not view(current).get("reply_media")
+    source.write_bytes(PNG + b"new")
+    updates = []
+    with safety_context(SafetyContext(message_id=current, emit_event=updates.append)):
+        ok, result, _, _ = tools.execute_tool("attach_reply_image", {"path": str(source)}, {"id": current})
+    assert ok, result
+    assert updates == [{"reply_media": result["media"]}]
+    assert view(target)["reply_media"] == [attached["media"], result["media"]]
+
+
+def test_callback_imports_before_redaction_and_uses_fresh_artifacts(house):
+    root, workspace = house
+    output = root / "outputs"
+    output.mkdir()
+    explicit = output / "explicit.png"
+    fallback = output / "new image.png"
+    stale = output / "stale.png"
+    unrelated = workspace / "fixture.png"
+    edited = workspace / "edited.png"
+    for index, file in enumerate((explicit, fallback, stale, unrelated, edited)):
+        file.write_bytes(PNG + bytes([index]))
+    os.utime(stale, (time.time() - 3600,) * 2)
+    mid = message()
+    tid = task(mid, workspace)
+    first = f"<closeout>\nstatus: done\nimages: {explicit} | 图注\n</closeout>"
+    combined = runners._aggregate_turn_outputs(
+        [first, "补充交付。\n<closeout>\nstatus: done\nanswer: 可查看界面预览。\n</closeout>"],
+        workdir=str(output),
+    )
+    subtasks.finish(tid, 1, "done", combined)
+    explicit.unlink()
+    with storage.database() as db:
+        callback = db.execute("SELECT result_message_id FROM subtasks WHERE id=?", (tid,)).fetchone()[0]
+        images = storage.fetch_turn(db, callback)["reply_media"]
+    assert [(img["name"], img["caption"]) for img in images] == [("explicit.png", "图注")]
+    client = TestClient(web.app)
+    assert client.get(f"/api/media/{images[0]['id']}", headers={"Authorization": "Bearer media-test-master"}).content == PNG + b"\0"
+
+    tid = task(mid, workspace)
+    subtasks.record_step(tid, 1, {"kind": "file_edit", "status": "done", "title": "编辑 edited.png", "files": ["edited.png"]})
+    subtasks.finish(tid, 1, "done", f"""
+<closeout>
+status: done
+images: 无
+artifacts: `{fallback}` 对比图；{stale}；{unrelated}；edited.png
+</closeout>
+""")
+    with storage.database() as db:
+        callback = db.execute("SELECT result_message_id FROM subtasks WHERE id=?", (tid,)).fetchone()[0]
+        assert [img["name"] for img in storage.fetch_turn(db, callback)["reply_media"]] == ["new image.png", "edited.png"]
+
+
+@pytest.mark.parametrize("explicit_forward", [False, True])
+def test_continuation_delivers_pending_images_after_original_disappears(house, explicit_forward):
+    _, workspace = house
+    source = workspace / "before.png"
+    source.write_bytes(PNG)
+    mid = message()
+    tid = task(mid, workspace)
+    plan = continuations.schedule(mid, continuations.Schedule(wait_for_subtask_ids=[tid], instruction="汇总材料"))
+    subtasks.finish(tid, 1, "done", f"<closeout>\nimages: {source}\nanswer: 可查看预览。\n</closeout>")
+    source.unlink()
+    _, turn = continuations.next_turn()
+    assert plan["id"] == turn["continuation_meta"]["plan_id"]
+    ref, = turn["_continuation_context"]["images"]
+    ready_mid = turn["id"]
+    with storage.database() as db:
+        assert db.execute("SELECT result_message_id FROM subtasks WHERE id=?", (tid,)).fetchone()[0] is None
+        db.execute("UPDATE messages SET reply='材料已汇总' WHERE id=?", (ready_mid,))
+    if explicit_forward:
+        ok, result, _, _ = tools.execute_tool("attach_reply_image", {"media_id": ref["id"]}, {"id": ready_mid})
+        assert ok, result
+    snapshot = continuations.finish_delivery(plan["id"], ready_mid)
+    assert [item["name"] for item in snapshot["reply_media"]] == ["before.png"]
+
+
+def test_history_and_both_compression_paths_have_only_text_metadata(house, monkeypatch):
+    _, workspace = house
+    source = workspace / "sketch.png"
+    source.write_bytes(PNG)
+    mid = message()
+    import_image(source, mid, caption="草图")
+    with storage.database() as db:
+        context = storage.context_messages(db, "system", "user", None)
+    assert any("[助手附图：sketch.png (1×1)｜草图]" in item["content"] for item in context)
+    assert str(source) not in json.dumps(context)
+    assert base64.b64encode(PNG).decode() not in json.dumps(context)
+
+    seen = []
+    monkeypatch.setattr(compaction.deepseek, "summarize_context", lambda _, text, __: seen.append(text) or "")
+    result = compaction.compact_session(force=True, use_llm=True)
+    assert result["compacted"]
+    assert "sketch.png (1×1)" in seen[0]
+    with storage.database() as db:
+        assert "[助手附图：sketch.png (1×1)" in db.execute("SELECT summary FROM session_compactions").fetchone()[0]
+
+
+def test_mcp_media_event_reaches_chat_meta_before_reply_is_finished(house, monkeypatch):
+    import asyncio
+
+    from backend.api.chat import chat_lock, start_chat
+    from backend.knowledge import organizer
+
+    _, workspace = house
+    source = workspace / "live.png"
+    source.write_bytes(PNG)
+    mid = message("running")
+    attached = import_image(source, mid)
+    received = []
+
+    def publish(kind, subject, payload=None):
+        if subject == mid:
+            received.append((kind, payload))
+
+    def stream_round(*_, **__):
+        yield {"mcp_tool_event": {
+            "name": "attach_reply_image", "ok": True, "summary": "已附加图片",
+            "reply_media": attached,
+        }}
+        yield {"round_end": {"content": "实时发图完成", "tool_calls": []}}
+
+    monkeypatch.setattr(events, "publish", publish)
+    monkeypatch.setattr(agent.runtime_chat, "stream_round", stream_round)
+    monkeypatch.setattr(compaction, "maybe_auto_compact", lambda **_: None)
+    monkeypatch.setattr(organizer, "submit", lambda _: None)
+    monkeypatch.setattr(web.app.state, "chat_scheduler", None, raising=False)
+
+    async def run():
+        lock = chat_lock(web.app)
+        await lock.acquire()
+        turn = view(mid)
+        worker = start_chat(web.app, lock, turn, lambda: web.generate_events(turn, False, "codex"))
+        await worker
+        await asyncio.wait_for(lock.acquire(), timeout=3)
+        lock.release()
+
+    asyncio.run(run())
+    meta = next(payload for kind, payload in received if kind == "chat_meta" and "reply_media" in payload)
+    assert meta["reply_media"] == attached
+    assert received[-1][0] == "chat_done"
+    assert received[-1][1]["turn"]["reply_media"] == [attached]

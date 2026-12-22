@@ -11,7 +11,7 @@ from threading import Event, Lock, RLock, Timer
 
 from fastapi.responses import StreamingResponse
 
-from backend.core import config, events, storage
+from backend.core import config, events, media, storage
 from backend.core.storage import database, fetch_turn
 from backend.knowledge import organizer
 from backend.runtime.adapters.base import MidLoopSteerHook, SteerMessage
@@ -302,6 +302,10 @@ class ChatScheduler:
                 db.execute("BEGIN IMMEDIATE")
                 cards = fetch_turn(db, previous)["ui_cards"] + fetch_turn(db, target)["ui_cards"]
                 _claim(db, ids, previous)
+                rows = db.execute(
+                    "SELECT * FROM reply_media WHERE message_id=? ORDER BY ord", (previous,),
+                ).fetchall()
+                media.move(db, rows, target)
                 if cards:
                     db.execute(
                         "UPDATE messages SET ui_cards=? WHERE id=?",
@@ -387,7 +391,7 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
                 execution.live_buffer.set_status(status)
             subtask = (payload.get("tool_result") or {}).get("subtask")
             meta = {key: payload[key] for key in (
-                "decision", "decision_resolved", "ui_card", "compacted", "approval_required", "approval_resolved",
+                "decision", "decision_resolved", "ui_card", "reply_media", "compacted", "approval_required", "approval_resolved",
                 "tool_call", "tool_result",
             ) if key in payload}
             if subtask:
