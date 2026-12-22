@@ -141,8 +141,13 @@ def test_prepare_venv_uses_first_creator_with_working_pip(tmp_path, monkeypatch,
     creates = {
         "venv": [sys.executable, "-m", "venv", str(path)],
         "uv": ["/tools/uv", "venv", "--python", sys.executable, "--seed", str(path)],
-        "virtualenv": ["/tools/virtualenv", "-p", sys.executable, "--no-periodic-update", str(path)],
-        "module": [sys.executable, "-m", "virtualenv", "--no-periodic-update", str(path)],
+        "virtualenv": [
+            "/tools/virtualenv", "-p", sys.executable,
+            "--no-periodic-update", "--no-setuptools", "--no-wheel", str(path),
+        ],
+        "module": [
+            sys.executable, "-m", "virtualenv", "--no-periodic-update", "--no-setuptools", "--no-wheel", str(path),
+        ],
     }
     first = None
     attempted = []
@@ -184,6 +189,65 @@ def test_prepare_venv_uses_first_creator_with_working_pip(tmp_path, monkeypatch,
     assert verified == (expected if creator == "venv" else expected[1:])
     assert pip_commands == [[python, "-m", "pip", "install", "-r", str(requirements)], [python, "-m", "pip", "check"]]
     assert (path / ".neko-ready").is_file()
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("wheel 0.48.0 requires packaging, which is not installed.", "pip check found a missing dependency"),
+        ("example 1.2 has requirement package[extra]>=2, but you have package 1.0.",
+         "pip check found an incompatible dependency version"),
+        ("unrecognized diagnostic", "exit status 1"),
+    ],
+)
+def test_command_diagnostic_for_pip_check(output, expected):
+    exc = subprocess.CalledProcessError(1, ["python", "-m", "pip", "check"], output=output)
+    assert release.command_diagnostic(exc) == expected
+
+
+def test_run_logs_bounded_diagnostics_without_subprocess_secrets(monkeypatch, caplog):
+    environment = {"COMPANY_SETTING": "private-environment-value"}
+    credentials = "https://index-user:index-pass@example.invalid/simple?token=private-query"
+    argv = ["/tmp/cache/bin/python", "-m", "pip", "check"]
+
+    def fail(*args, **kwargs):
+        assert kwargs["env"] == environment
+        raise subprocess.CalledProcessError(
+            1, argv,
+            stderr=f"Looking in indexes: {credentials}\nAuthorization: Bearer private-header",
+            output=f"{environment['COMPANY_SETTING']}\n{'x' * 12000}\n"
+                   "wheel 0.48.0 requires packaging, which is not installed.",
+        )
+
+    monkeypatch.setattr(release.subprocess, "run", fail)
+    with pytest.raises(release.UpdateError) as error:
+        release.run(argv, env=environment, operation="pip check")
+    assert str(error.value) == "python command failed during update (pip check found a missing dependency)"
+    assert len(caplog.records) == 1
+    assert caplog.records[0].getMessage() == (
+        "pip check failed during update (exit status 1; stderr: unrecognized output; "
+        "stdout: pip check found a missing dependency)"
+    )
+
+
+def test_run_logs_timeout_and_startup_failure(monkeypatch, caplog):
+    def fail(*args, **kwargs):
+        raise next(failures)
+
+    argv = ["python"]
+    failures = iter([
+        subprocess.TimeoutExpired(argv, 1, stderr=b"\xffcertificate verify failed"),
+        FileNotFoundError(2, "sensitive error message", "/private/command/path"),
+    ])
+    monkeypatch.setattr(release.subprocess, "run", fail)
+    with pytest.raises(release.UpdateError, match=r"python command failed during update \(timed out\)"):
+        release.run(argv, timeout=1)
+    with pytest.raises(release.UpdateError, match=r"python command failed during update \(No such file or directory\)"):
+        release.run(argv)
+    assert [record.getMessage() for record in caplog.records] == [
+        "python failed during update (timed out; stderr: TLS certificate verification failed)",
+        "python failed during update (No such file or directory)",
+    ]
 
 
 def test_failed_venv_creation_is_cleaned_up_and_reaches_version_api(tmp_path, monkeypatch):

@@ -104,7 +104,7 @@ def preflight(project, python, manifest, home):
             "if app.version != sys.argv[2] or DB_SCHEMA_VERSION != int(sys.argv[3]): "
             "raise SystemExit('Release version/schema mismatch')",
             str(project), manifest["version"], str(manifest["db_schema_version"]),
-        ], cwd=scratch, env=env, timeout=60)
+        ], cwd=scratch, env=env, timeout=60, operation="Release preflight")
 
 
 def stage(root, path, manifest, txid):
