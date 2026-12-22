@@ -575,3 +575,54 @@ def test_attention_fts_rebuild_and_upgrade_keep_reply(root):
     storage.init()
     assert not matches("hiddenpayload")
     assert matches("publicreply")
+
+
+def test_followup_revision_dedup_and_reopen(root):
+    async def scenario():
+        scheduled = []
+        inbox = attention.AttentionInbox("demo", lambda: scheduled.append(1))
+
+        async def send(revision, proof):
+            assert inbox.upsert("done", revision=revision, title="verified", level="followup", facts={"proof": proof})
+            await asyncio.sleep(0)
+            inbox.flush()
+
+        await send(1, "a")
+        await send(3, "a")
+        assert scheduled == [1]
+        assert not inbox.resolve("done", revision=2)
+        await send(4, "b")
+        assert scheduled == [1, 1]
+        assert inbox.resolve("done", revision=5)
+        await send(6, "b")
+        assert scheduled == [1, 1, 1]
+        inbox.close()
+
+    asyncio.run(scenario())
+
+
+def test_history_attention_is_display_only_and_preserves_model_input(root):
+    items = [
+        dict(title="#279", summary="web", deep_link="#inbox/abc-123", facts=dict(receipts=["one", 42, "two"])),
+        dict(title="other", deep_link="javascript:alert(1)", facts=dict(receipts=False)),
+    ]
+    raw = 'internal\n<plugin_attention plugin="demo">' + json.dumps(items) + "</plugin_attention>"
+    with storage.database() as db:
+        def insert(system, content):
+            return db.execute(
+                "INSERT INTO messages(content, reply, created_at, archived, system_record) VALUES(?, 'reply', 'now', 0, ?)",
+                (content, system),
+            ).lastrowid
+
+        mid = insert(1, raw)
+        turn = storage.fetch_turn(db, mid)
+        assert turn["content"] == "" and turn["reply"] == "reply"
+        assert turn["attention_cards"] == [
+            dict(title="#279", summary="web", deep_link="#inbox/abc-123", receipts=["one", "two"]),
+            dict(title="other", summary="", receipts=[]),
+        ]
+        message = web.get_chat_scheduler(web.app)._inputs(db, [mid])[0]
+        assert message.content == message.text == raw
+        assert storage.fetch_turn(db, insert(0, raw))["content"] == raw
+        broken = storage.fetch_turn(db, insert(1, raw.replace("[{", "!")))
+        assert not broken["content"] and broken["attention_cards"][0]["title"] == "插件提醒"

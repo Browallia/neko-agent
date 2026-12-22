@@ -273,6 +273,9 @@ class ChatScheduler:
         inputs = []
         for mid in ids:
             turn = fetch_turn(db, mid)
+            # Only the model consumes the envelope. Public turns carry display cards.
+            if turn.get("attention_cards"):
+                turn["content"] = db.execute("SELECT content FROM messages WHERE id=?", (mid,)).fetchone()[0]
             text = self.model_text(turn)
             images = []
             for item in db.execute(

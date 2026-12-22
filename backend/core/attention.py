@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from datetime import UTC, datetime
 
 from fastapi import HTTPException
@@ -20,6 +21,36 @@ def is_plugin_attention_text(text: str | None) -> bool:
         and "<plugin_attention " in text
         and text.rstrip().endswith("</plugin_attention>")
     )
+
+
+def display_cards(text: str) -> list[dict]:
+    """Project stored followups (including legacy batches) onto safe display fields."""
+    fallback = [dict(title="插件提醒", summary="无法读取提醒详情", receipts=[])]
+    _, _, body = text.partition("<plugin_attention ")
+    _, _, data = body.partition(">")
+    try:
+        items = json.loads(data.rstrip().removesuffix("</plugin_attention>"))
+    except (ValueError, RecursionError):
+        return fallback
+    if not isinstance(items, list):
+        return fallback
+    cards = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        title, summary = item.get("title"), item.get("summary")
+        facts = item.get("facts")
+        receipts = facts.get("receipts") if isinstance(facts, dict) else None
+        card = dict(
+            title=title if isinstance(title, str) and title else "插件提醒",
+            summary=summary if isinstance(summary, str) else "",
+            receipts=[r for r in receipts if isinstance(r, str) and r] if isinstance(receipts, list) else [],
+        )
+        link = item.get("deep_link")
+        if isinstance(link, str) and re.fullmatch(r"#[a-zA-Z0-9][a-zA-Z0-9/_-]{0,127}", link):
+            card["deep_link"] = link
+        cards.append(card)
+    return cards or fallback
 
 
 def _submit_lock(plugin_id: str, item_key: str) -> asyncio.Lock:
@@ -145,6 +176,13 @@ class AttentionInbox:
             ).fetchone()
             if old and old["revision"] >= revision:
                 return False
+            # Keep the latest revision for ordering, but notify only on meaningful changes.
+            unchanged = (
+                level == "followup" and old and old["status"] == "open"
+                and old["level"] == level and old["title"] == title
+                and old["summary"] == summary and old["deep_link"] == deep_link
+                and json.loads(old["payload_json"]).get("facts") == payload["facts"]
+            )
             mid = old["chat_message_id"] if old and old["status"] == "open" else None
             if level == "decision":
                 card, _ = decisions.normalize_decision(
@@ -203,7 +241,7 @@ class AttentionInbox:
                     stamp,
                 ),
             )
-        if level == "followup":
+        if level == "followup" and not unchanged:
             self.loop.call_soon_threadsafe(self._schedule, item_key)
         return True
 

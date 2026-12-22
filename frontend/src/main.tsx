@@ -1,3 +1,4 @@
+import { AttentionCards } from "./components/attention-cards";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
@@ -630,7 +631,7 @@ function App() {
       turns.filter(
         (t) =>
           t.id !== thinkingId && showsReply(t) &&
-          (t.content.trim() || t.attachment || t.reply.trim() || Boolean(t.decision)),
+          (t.attention_cards?.length || t.content.trim() || t.attachment || t.reply.trim() || Boolean(t.decision)),
       ),
     [turns, thinkingId],
   );
@@ -643,7 +644,7 @@ function App() {
   const selectedFilter = filters.includes(filter) ? filter : "";
   const matching = chat || category || plugins || workbench ? [] : records.filter((t) =>
     (!selectedFilter || (archive && selectedFilter === "已收起" ? t.filed : filterKey(t) === selectedFilter)) &&
-    [t.content, t.reply, t.attachment, tag(t)].join(" ").toLowerCase().includes(search.trim().toLowerCase()),
+    [t.content, t.reply, t.attachment, tag(t), ...(t.attention_cards?.map(c => c.title + " " + c.summary) ?? [])].join(" ").toLowerCase().includes(search.trim().toLowerCase()),
   ).reverse();
 
   const json = useCallback(
@@ -2789,7 +2790,7 @@ function App() {
                     );
                   }
                   const isUiCardOnly =
-                    Boolean(t.ui_cards?.length) &&
+                    Boolean(t.ui_cards?.length || t.decision || t.attention_cards?.length) &&
                     !t.content &&
                     !t.attachment &&
                     !t.callback_subtask_id;
@@ -2863,6 +2864,7 @@ function App() {
                     >
                       {show && <time>{stamp(t.created_at)}</time>}
                       {isContinuation && <ContinuationBanner turn={t} />}
+                      {t.attention_cards && <AttentionCards cards={t.attention_cards} />}
                       {!isContinuation && !isCallback && !isUiCardOnly && (
                         <div className="mine-row">
                           <div className="actions">
@@ -3104,12 +3106,13 @@ function App() {
                         <details>
                           <summary>
                             <span>
-                              {excerpt(t.content || t.quoted_text || "", 48) ||
+                              {excerpt(t.attention_cards?.[0]?.title || t.content || t.quoted_text || "", 48) ||
                                 t.attachment}
                               {t.reply && <small>{excerpt(t.reply, 80)}</small>}
                             </span>
                             <ChevronDown />
                           </summary>
+                          {t.attention_cards && <AttentionCards cards={t.attention_cards} />}
                           {(t.content || t.attachment) && (
                             <div className="text">
                               <QuoteBlock value={t} />
@@ -3139,6 +3142,7 @@ function App() {
                         </details>
                       ) : (
                         <>
+                          {t.attention_cards && <AttentionCards cards={t.attention_cards} />}
                           {(t.content || t.attachment) && (
                             <div className="text">
                               <QuoteBlock value={t} />

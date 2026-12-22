@@ -1181,6 +1181,8 @@ def _hydrate_continuations(db, turns, placeholders, ids):
 
 
 def hydrate_turns(db, rows):
+    from backend.core import attention
+
     turns = [dict(r) for r in rows]
     if not turns:
         return turns
@@ -1354,6 +1356,9 @@ def hydrate_turns(db, rows):
                 or sec.get("curation")
             ]
     for t in turns:
+        if t.get("system_record") and attention.is_plugin_attention_text(t.get("content")):
+            t["attention_cards"] = attention.display_cards(t["content"])
+            t["content"] = ""
         attachments = attachments_by_msg.get(t["id"], [])
         first = attachments[0] if attachments else {}
         t.update(attachment=first.get("name"), mime=first.get("mime"), attachments=attachments)

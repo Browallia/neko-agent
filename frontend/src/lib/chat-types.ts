@@ -268,7 +268,10 @@ export type PluginViewCardData = {
   rendered?: boolean;
 };
 
+export type AttentionCard = { title: string; summary: string; receipts: string[]; deep_link?: string };
+
 export type Turn = {
+  attention_cards?: AttentionCard[];
   steer_status?: "queued" | "running" | "merged" | "done" | null;
   merged_into_id?: number | null;
   continuation_meta?: ContinuationMeta | null;

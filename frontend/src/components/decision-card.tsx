@@ -12,7 +12,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { decisionDismissMode, type DismissMode } from "../lib/decision-ui";
+import { attentionLink, decisionDismissMode, type DismissMode } from "../lib/decision-ui";
 
 export type DecisionOption = {
   id: string;
@@ -45,6 +45,7 @@ export type DecisionResolution = {
 };
 
 export type DecisionData = {
+  attention_source?: { plugin_id: string; deep_link?: string };
   version?: number;
   title: string;
   allow_custom?: boolean;
@@ -103,6 +104,7 @@ export function DecisionCard<Id extends number | string>({
   onSubmit?: (text: string, reply: DecisionReplyPayload<Id>) => void;
   onDismiss?: (mode: DismissMode) => void;
 }) {
+  const link = attentionLink(decision.attention_source?.deep_link);
   const questions = decision.questions || [];
   const isMulti = questions.length > 1;
   const resolutionMode = decision.resolution?.mode;
@@ -345,6 +347,7 @@ export function DecisionCard<Id extends number | string>({
         )}
       </div>
 
+      {link && <a className="dc-inline-link" href={link.href}>{link.label}</a>}
       <div className="dc-body">
         {questions.map((q, qIdx) => {
           const resolvedAns = resolvedMap.get(q.id);

@@ -27,7 +27,7 @@ const loader = registerHooks({
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
-    if (!url.endsWith("/decision-card.tsx") && !url.endsWith("/pending-decision.tsx")) {
+    if (!url.endsWith("/attention-cards.tsx") && !url.endsWith("/decision-card.tsx") && !url.endsWith("/pending-decision.tsx")) {
       return nextLoad(url, context);
     }
     const source = readFileSync(new URL(url), "utf8");
@@ -42,7 +42,23 @@ const loader = registerHooks({
 });
 const { DecisionCard } = await import("../src/components/decision-card.tsx");
 const { PendingDecision } = await import("../src/components/pending-decision.tsx");
+const { AttentionCards } = await import("../src/components/attention-cards.tsx");
 loader.deregister();
+
+test("project reminders render links and collapsed, escaped receipts", () => {
+  const html = renderToStaticMarkup(createElement(AttentionCards, {
+    cards: [{ title: "#279", summary: "web", deep_link: "#projects/p", receipts: ["<script>"] }],
+  }));
+  assert.match(html, /href="#projects\/p"/);
+  assert.match(html, /查看项目/);
+  const unsafe = renderToStaticMarkup(createElement(AttentionCards, {
+    cards: [{ title: "demo", summary: "", deep_link: "javascript:alert(1)", receipts: [] }],
+  }));
+  assert.doesNotMatch(unsafe, /href=|<details>/);
+  assert.match(html, /<details><summary>查看回执/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.doesNotMatch(html, /<script>/);
+});
 
 test("a single question uses compact choices and keeps recommendation and custom reply", () => {
   const first = {
@@ -53,14 +69,16 @@ test("a single question uses compact choices and keeps recommendation and custom
       { id: "first", label: "先修第一项" },
     ],
   };
-  function render(questions: typeof first[]) {
+  function render(questions: typeof first[], deep_link?: string) {
     return renderToStaticMarkup(createElement(DecisionCard, {
       turnId: 42,
-      decision: { title: "行动方案", status: "pending", questions },
+      decision: { title: "行动方案", status: "pending", questions, attention_source: { plugin_id: "demo", deep_link } },
       onSubmit: () => {},
     }));
   }
 
+  assert.match(render([first], "#inbox/item_1"), /href="#inbox\/item_1">查看详情/);
+  assert.doesNotMatch(render([first], "https://example.org"), /href=/);
   const compact = render([first]);
   assert.match(compact, /class="dc-card dc-single pending"/);
   assert.match(compact, /class="dc-rec-badge">推荐/);
