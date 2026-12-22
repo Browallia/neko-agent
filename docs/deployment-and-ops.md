@@ -1,0 +1,201 @@
+# 部署与运维进阶指南
+
+本指南面向需要接入系统服务托管、反向代理、自定义重启/回滚策略、或排查更新事务的运维与进阶用户。常规安装与日常启动请直接查看主文档 [`README.md`](../README.md)。
+
+---
+
+## 目录
+
+- [健康探针与服务控制](#健康探针与服务控制)
+- [托管模式与重启策略](#托管模式与重启策略)
+- [检查、无感更新与回滚机制](#检查无感更新与回滚机制)
+- [环境变量与配置加载优先级](#环境变量与配置加载优先级)
+- [常见更新问题排查](#常见更新问题排查)
+- [版本发布流程（维护者）](#版本发布流程维护者)
+
+---
+
+## 健康探针与服务控制
+
+请通过 `./start.sh`（源码部署）、`current/start.sh`（Release 部署）或 `.venv/bin/python -m backend.ops.server_runner` 启动后端。
+
+- `server_runner` 会在收到 `SIGTERM` 或 `SIGINT` 时提前通知并关闭 `/api/events`（SSE），浏览器会自动重连并同步最新状态。
+- 直接运行 `python -m uvicorn backend.app:app` 仍可启动应用与健康探针，但**无法使用安全重启 CLI、SSE 提前关闭与网页一键更新**。
+
+### 健康探针 `GET /api/health`
+
+- **正常状态**：返回 HTTP `200` 与 `{"status":"ok"}`。
+- **优雅关机中**：仍可接收的探针返回 HTTP `503` 与 `{"status":"draining"}`。
+- **详细信息**：本机回环直连或携带有效令牌的请求还会返回版本、PID、启动时间、主聊活跃状态与在途子任务数。
+- **反向代理提示**：经由反代转发请求时请透传 `Host` 以及 `Forwarded` 或 `X-Forwarded-For`，便于服务端区分代理请求与本机回环直连。
+
+### 常用控制命令
+
+```sh
+# 等待空闲后安全重启（默认最多等待 60 秒）
+.venv/bin/python -m backend.ops.server_ctl restart
+
+# 查看当前服务状态与最近一次重启结果
+.venv/bin/python -m backend.ops.server_ctl status
+
+# 为后台守护进程生成一次性手机扫码配对二维码与 8 位配对码
+.venv/bin/python -m backend.ops.server_ctl pair
+```
+
+常用重启参数：
+
+| 参数 | 说明 |
+| --- | --- |
+| `--wait-idle <秒>` | 等待主聊与后台子任务稳定空闲的最长时间（默认 `60` 秒；超时记录 `deferred_busy`） |
+| `--delay <秒>` | 延后开始等待排空的时间 |
+| `--force` | 跳过空闲等待，直接触发重启 |
+| `--detach` | 异步提交重启申请（在后台子任务内会自动异步提交） |
+| `--timeout <秒>` | 分别限制停止旧实例与探活新实例的超时上限（默认 `30` 秒） |
+| `--force-kill` | 停止超时后强制结束旧进程（需 Linux `pidfd` 支持） |
+
+状态说明：看到 `scheduled` 表示重启申请已受理，`verified` 表示新实例已通过健康探针校验。默认的 HTTP 优雅关机等待上限为 15 秒，可通过 `GRACEFUL_SHUTDOWN_TIMEOUT` 调整。
+
+---
+
+## 托管模式与重启策略
+
+`server_runner` 启动时会自动检测托管环境，并按以下优先级确定重启策略：
+
+1. **自定义重启 Hook（最高优先）**
+   - 在**服务启动环境**设置 `NEKO_RESTART_CMD`，或在数据目录的 `config.toml` 中配置 `[server]` 的 `restart_cmd`（命令按 shell 引号规则拆分后直接执行）。
+   - 例如由自定义脚本或外部编排器接管重启时使用。
+2. **托管器自动拉起（`supervised`）**
+   - 直接由 runit 的 `runsv` 托管时会自动识别为 `supervised` 模式。
+   - 其他托管器（如 `systemd`、`launchd`、`supervisord` 或容器编排器）若已配置在进程正常退出后自动拉起，可显式设置 `NEKO_RESTART_MODE=supervised`。
+   - 托管器在替换整个进程组、控制组或容器时，新实例需保留同一数据目录与监听配置，以便控制器接续探活并落盘状态（容器内 PID 1 重复时，校验逻辑会同时核对 `started_at` 启动时间）。
+3. **自托管独立会话（`standalone`）**
+   - 未检测到外部托管器或设置 `NEKO_RESTART_MODE=standalone` 时启用。
+   - 重启时会按原工作目录、启动参数与环境变量在独立会话中重建进程，并将标准输出追加写入数据目录的 `server.log`。
+   - 可选设置 `NEKO_ROLLBACK_CMD`：当新实例启动失败时执行恢复命令，再使用原启动入口验证回滚结果。
+
+> 若 `server_runner` 检测到外部托管环境（如 `systemd`、`supervisord`、`launchd`、容器 PID 1 或 `KUBERNETES_SERVICE_HOST`）且未配置 `NEKO_RESTART_CMD` / `NEKO_RESTART_MODE`，策略会落入 `requires_policy`，此时网页更新与自动重启会被安全阻止。
+
+Release 安装脚本内置托管配置模板，可执行以下命令查看示例：
+
+```sh
+bash install.sh --service systemd
+bash install.sh --service launchd
+bash install.sh --service runit
+```
+
+---
+
+## 检查、无感更新与回滚机制
+
+### 网页与 CLI 命令
+
+在网页端可通过侧边栏底部版本号或「模型与额度 → 应用版本」检查并发起更新；在终端中可从当前安装目录运行：
+
+```sh
+.venv/bin/python -m backend.ops.updater check
+.venv/bin/python -m backend.ops.updater apply
+.venv/bin/python -m backend.ops.updater status
+.venv/bin/python -m backend.ops.updater rollback
+```
+
+更新前会自动等待主会话、后台子任务、审批和简报等操作排空；排队（`downloading` / `staged` / `draining`）期间可随时在网页取消。
+
+### 不同部署方式的要求
+
+- **Release 安装**：需从固定入口 `current/start.sh` 启动，持久化数据目录位于 Release 槽位目录（`releases/`）之外。
+- **Git 源码安装**：需使用 `./start.sh` 启动，且当前分支已跟踪上游分支、工作区干净（无未提交修改或未跟踪文件）、本地提交可快进（fast-forward）到目标 Release 标签。
+- **容器镜像等外部托管安装**：支持版本发现与提醒，但不由内置更新器直接替换文件。
+
+### `systemd` 等控制组托管器的网页只读限制
+
+- 更新子进程必须在旧服务停止并重启期间继续存活。
+- `systemd` 默认使用 `KillMode=control-group`，重启服务时会连带终止同控制组内的更新子进程。因此检测到 `INVOCATION_ID` 时，Neko 默认启用**网页只读模式**（允许检查版本，禁止从网页点「更新」）。
+- **推荐做法**：从托管器外部（例如独立 SSH 终端）执行 `.venv/bin/python -m backend.ops.updater apply`。
+- 若你已专门配置托管器在服务重启时保留独立子进程，可显式设置 `NEKO_UPDATE_READONLY=0` 重新开启网页一键更新。
+
+### 权限控制与发布源
+
+- 网页更新要求**本机回环直连**（自动主令牌且未设 `NEKO_LOCAL_NO_AUTH=1`）或携带**有效主令牌**；普通手机扫码设备令牌不可触发更新。
+- `NEKO_UPDATE_READONLY=1`：关闭网页端的「应用更新」与「取消更新」操作，仅保留版本检查。
+- `NEKO_UPDATE_ENABLED=0`：完全关闭版本发现与更新功能。
+- `NEKO_UPDATE_MANIFEST_URL`：配置内网或自定义镜像时，由管理员指定可信的公开 HTTPS `release-manifest.json` 地址。
+
+### 事务状态、中断恢复与数据库回滚
+
+- 更新事务状态与日志存放在数据目录的 `runtime/` 下（重启状态在 `runtime/restart_status.json`、`runtime/restart.log`，更新日志在 `runtime/update.log`）。
+- 若更新过程意外中断，先用 `updater status` 查看当前事务状态，再执行 `updater rollback` 恢复切换。
+- 当回滚涉及已升级的数据库 schema 时，系统会先将当前数据库快照备份到 `$AGENT_HOME/backups/pre-rollback-*.sqlite3`，再恢复升级前的数据库快照，避免升级后产生的新数据丢失。
+
+---
+
+## 环境变量与配置加载优先级
+
+### 加载优先级
+
+`server_runner` 与控制器按以下优先级加载环境变量（前者覆盖后者）：
+
+1. 进程启动环境（Shell / 托管器注入）
+2. 项目根目录 `.env`
+3. 数据目录 `$AGENT_HOME/server.env`（需先通过 `AGENT_HOME` 或 `PERSONAL_AGENT_HOME` 指定数据目录；`server.env` 必须归属当前用户且权限为 `0600`）
+
+每个数据目录对应运行一个受控后端实例。
+
+### 完整常用环境变量参考
+
+完整模板见 [`.env.example`](../.env.example)。
+
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `HOST` / `PORT` | `0.0.0.0` / `8000` | 监听地址与端口；设为 `HOST=127.0.0.1` 切回纯本机回环监听 |
+| `AGENT_HOME` / `PERSONAL_AGENT_HOME` | `~/.myagent` | 数据目录，存放 SQLite、Living Wiki、技能、密钥与运行时状态 |
+| `AGENT_TOKEN` / `PERSONAL_AGENT_TOKEN` | 自动生成 | 留空时首次启动在 `$AGENT_HOME/token`（`0600`）生成强主令牌（本机回环免密、局域网/反代强制鉴权）；显式设置后全来源强制鉴权 |
+| `NEKO_LOCAL_NO_AUTH` | `0` | 设为 `1` 时，即使使用自动主令牌，本机回环访问也必须携带令牌（适用于共享开发机或未透传代理头的反代场景） |
+| `NEKO_NO_BANNER` | `0` | 设为 `1` 时关闭交互式终端启动横幅与二维码输出 |
+| `AGENT_LAN` | 空 | 历史兼容项：局域网免密模式（如 `192.168.1.100/24`）；留空即可使用自动强令牌 + 扫码配对 |
+| `NEKO_PUBLIC_URL` | 空 | 可选，自定义 HTTPS 反向代理基址（多个用逗号分隔）；部署反代时请透传 `Host` 与 `X-Forwarded-For` / `Forwarded` |
+| `FAST_PROVIDER` | `local` | 默认模型服务，可设为 `deepseek` 或 `local` |
+| `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` | — | DeepSeek 或 OpenAI 兼容接口密钥与地址（也可在界面「模型与额度」中绑定） |
+| `OLLAMA_URL` / `OLLAMA_EMBED_MODEL` | `http://127.0.0.1:11434` | 本机 Ollama 地址与可选本地向量模型（如 `bge-m3`） |
+| `SUBTASK_CONCURRENCY` | `3` | 可同时运行的后台任务上限 |
+| `PERSONAL_AGENT_PLUGIN_REGISTRY` | 官方 `neko-plugins` 索引 | 自定义插件市场 HTTPS 索引地址或本地索引路径 |
+| `GRACEFUL_SHUTDOWN_TIMEOUT` | `15` | HTTP 优雅关机等待上限（秒） |
+| `NEKO_RESTART_CMD` | 空 | 外部重启 Hook 命令（优先于 `config.toml` 的 `server.restart_cmd`） |
+| `NEKO_RESTART_MODE` | `auto` | 可选 `auto` / `supervised` / `standalone` |
+| `NEKO_ROLLBACK_CMD` | 空 | 自托管替换启动失败时的外部回滚命令 |
+| `NEKO_UPDATE_ENABLED` | `1` | 设为 `0` 关闭版本发现与更新 |
+| `NEKO_UPDATE_READONLY` | 自动（`systemd` 默认 `1`） | 设为 `1` 仅允许检查版本，禁用网页应用与取消；设为 `0` 显式开启网页更新 |
+| `NEKO_UPDATE_MANIFEST_URL` | 官方 GitHub Release 清单 | 自定义可信 HTTPS 发布清单地址 |
+
+---
+
+## 常见更新问题排查
+
+### 1. 网页提示「当前安装不支持网页更新」或更新按钮灰显
+
+最常见原因有两类：
+
+- **未使用 `start.sh` / `server_runner` 启动**：例如直接运行了 `uvicorn backend.app:app`。请改用 `./start.sh`（源码）或 `current/start.sh`（Release）重启服务。
+- **由 `systemd` 托管或设置了 `NEKO_UPDATE_READONLY=1`**：请在托管器外部终端执行 `.venv/bin/python -m backend.ops.updater apply`。
+
+### 2. 更新失败：提示无法创建带 `pip` 的 Python 虚拟环境（缺少 `ensurepip` / `venv`）
+
+当新版本新增 Python 依赖时，更新器会新建隔离虚拟环境安装依赖，并依次尝试 `python -m venv`、`uv venv --seed`、`virtualenv` 与 `python -m virtualenv`。
+
+若在 Debian / Ubuntu 上遇到该报错，任选以下**一种**方式补齐后重试更新即可（失败发生在预检阶段，旧服务不受影响）：
+
+```bash
+# 方式 1（最稳妥，不依赖 apt 源）：在当前 Neko 虚拟环境中安装 virtualenv
+.venv/bin/pip install virtualenv
+
+# 方式 2（Debian / Ubuntu 系统包，按实际 Python 版本替换）
+sudo apt update && sudo apt install -y python3-venv
+```
+
+---
+
+## 版本发布流程（维护者）
+
+1. 同步更新 `backend/version.py`、`pyproject.toml`、`frontend/package.json` 和 `frontend/package-lock.json` 的版本号，并在 `CHANGELOG.md` 添加变更记录。
+2. 执行 `python -m scripts.build_release --check --tag vX.Y.Z` 校验版本号与构建清单。
+3. 推送对应的 annotated tag 后，GitHub Actions Release 工作流会自动运行前后端检查、打包预构建归档，并发布 `SHA256SUMS.txt`、`release-manifest.json` 与 `install.sh`。
+4. 如需提前演练，可在 GitHub Actions 页面手动触发工作流并下载构建制品验证。
