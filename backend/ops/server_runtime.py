@@ -18,6 +18,8 @@ from backend.version import VERSION as VERSION
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TERMINAL = {"verified", "failed", "deferred_busy", "rolled_back"}
+DEFAULT_HOST = "0.0.0.0"
+DEFAULT_PORT = 8000
 
 
 def timestamp():

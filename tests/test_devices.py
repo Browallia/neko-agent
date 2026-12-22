@@ -114,6 +114,7 @@ def test_pair_auth_persistence_rename_and_revocation(service, monkeypatch):
             assert (await api.post(PREFIX + "/pair", json={"code": code})).status_code == 400
             assert (await api.post(PREFIX + "/pair-code", headers=device_auth)).status_code == 200
             snapshot = (await api.get(PREFIX, headers=device_auth)).json()
+            assert snapshot["token_source"] == "explicit"
             assert snapshot["current_key"] == f"dev:{device_id}"
             assert snapshot["devices"][0]["name"] == "Phone"
             assert "token_hash" not in snapshot["devices"][0]
@@ -185,6 +186,7 @@ def test_no_token_preserves_loopback_and_trusted_lan_admission(service, monkeypa
             assert (await local.get(PREFIX, headers={"X-Forwarded-For": "192.168.5.20"})).status_code == 403
             listing = (await lan.get(PREFIX)).json()
             assert listing["auth_mode"] == "lan"
+            assert listing["token_source"] == "lan_legacy"
             assert [entry["url"] for entry in listing["endpoints"]] == ["http://192.168.5.4:8123/"]
             assert (await lan.post(PREFIX + "/pair-code", json={})).status_code == 400
             assert (await lan.post(PREFIX + "/pair", json={"code": "AAAAAAAA"})).status_code == 400

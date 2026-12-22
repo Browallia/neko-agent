@@ -66,7 +66,8 @@ def test_health_is_read_only_and_redacted(monkeypatch):
 
     async def check():
         for peer, host, headers, full in (
-            ("127.0.0.1", "localhost", {}, True),
+            ("127.0.0.1", "localhost", {}, False),
+            ("127.0.0.1", "localhost", {"Authorization": f"Bearer {TOKEN}"}, True),
             ("127.0.0.1", "localhost", {"X-Forwarded-For": "198.51.100.1"}, False),
             ("127.0.0.1", "public.example", {}, False),
             ("198.51.100.1", "localhost", {"Authorization": "Bearer wrong"}, False),
@@ -223,7 +224,7 @@ class Backend:
 
     def health(self):
         with suppress(httpx.TransportError):
-            result = self.http.get("/api/health")
+            result = self.http.get("/api/health", headers=self.auth)
             if result.status_code == 200:
                 return result.json()
         return None
