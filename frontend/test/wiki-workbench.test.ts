@@ -19,6 +19,12 @@ const extensions = new Map([
   ["../markdown-artifacts", ".ts"], ["../markdown-links", ".ts"], ["../lib/markdown-artifacts", ".ts"], ["../lib/markdown-links", ".ts"],
   ["./wiki-dialog", ".tsx"], ["../modal-dialog", ".tsx"], ["./artifact-links", ".tsx"],
   ["../../lib/wiki/wiki-types", ".ts"],
+  ["../../lib/wiki/wiki-index", ".ts"], ["../../lib/wiki/wiki-markdown", ".ts"],
+  ["../../lib/wiki/wiki-route", ".ts"], ["../../lib/wiki/wiki-local-graph", ".ts"],
+  ["./wiki-create-dialog", ".tsx"], ["./wiki-inspector", ".tsx"], ["./wiki-reader", ".tsx"],
+  ["./wiki-sidebar", ".tsx"], ["./wiki-local-graph-svg", ".tsx"], ["./wiki-snapshots-dialog", ".tsx"],
+  ["../space-icon-picker", ".tsx"], ["./modal-dialog", ".tsx"], ["../lib/space-icons", ".ts"],
+  ["../markdown", ".tsx"], ["../artifact-links", ".tsx"],
 ]);
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -35,7 +41,33 @@ const loader = registerHooks({
 const { parseWikiMarkdown } = await import("../src/lib/wiki/wiki-markdown.ts");
 const { WikiMarkdownTokens } = await import("../src/components/markdown.tsx");
 const { WikiSnapshotsDialog } = await import("../src/components/wiki/wiki-snapshots-dialog.tsx");
+const { default: WikiWorkspace } = await import("../src/components/wiki/wiki-workspace.tsx");
 loader.deregister();
+
+test("Wiki toolbar exposes the return action and delegates to main navigation", (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
+  Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: window.matchMedia.bind(window) });
+  const el = window.document.createElement("div");
+  const root = createRoot(el);
+  t.after(() => {
+    act(() => root.unmount());
+    if (original) Object.defineProperty(globalThis, "matchMedia", original);
+    else Reflect.deleteProperty(globalThis, "matchMedia");
+  });
+  let returned = 0;
+  act(() => root.render(createElement(WikiWorkspace, {
+    api: () => new Promise(() => {}),
+    route: { kind: "home" }, spaces: [], navigate: () => assert.fail("unexpected Wiki navigation"),
+    navigationGuard: { current: null }, subscribeEvents: () => () => {},
+    changed: () => {}, notify: () => {}, openConversation: () => {}, openNavigation: () => {},
+    returnToMain: () => { returned++; },
+  })));
+  const button = el.querySelector<HTMLButtonElement>('.wiki-toolbar button[aria-label="返回主会话"]')!;
+  assert.equal(button.title, "返回主会话");
+  assert.equal(el.querySelector(".wiki-toolbar-title")?.textContent, "Wiki");
+  act(() => button.click());
+  assert.equal(returned, 1);
+});
 
 function node(id: number, changes: Partial<WikiGraphNode> = {}): WikiGraphNode {
   return { id, slug: `page-${id}`, title: `专页 ${id}`, summary: "", space_slug: "work", space_name: "工作",
@@ -56,7 +88,7 @@ test("Wiki hashes round-trip with safe IDs and preserve the plugin hash namespac
 });
 
 test("browser back/forward keeps Wiki drafts when departure is cancelled and restores plugin entries", async (t) => {
-  type View = "插件" | "知识库" | "主会话";
+  type View = "插件" | "Wiki" | "主会话";
   window.history.replaceState(null, "", "/#plugins/demo");
   let dirty = true;
   let allow = false;
@@ -69,19 +101,19 @@ test("browser back/forward keeps Wiki drafts when departure is cancelled and res
     const [view, setView] = useState<View>("插件");
     const [hash, setHash] = useState(window.location.hash);
     write = usePluginHistory(view, "插件", "主会话", (next, target) => {
-      if (view === "知识库" && !allowWikiNavigation(target, hash, dirty, false, () => {
+      if (view === "Wiki" && !allowWikiNavigation(target, hash, dirty, false, () => {
         confirmations++;
         return allow;
       })) return false;
       setHash(target);
       setView(next);
       return true;
-    }, (target) => parseWikiHash(target) ? "知识库" : undefined);
+    }, (target) => parseWikiHash(target) ? "Wiki" : undefined);
     return createElement("p", null, view, hash);
   }
   act(() => root.render(createElement(Harness)));
   await act(async () => { window.location.hash = "#wiki/page/39?edit=1"; await window.happyDOM.whenAsyncComplete(); });
-  assert.match(el.textContent!, /知识库#wiki\/page\/39\?edit=1/);
+  assert.match(el.textContent!, /Wiki#wiki\/page\/39\?edit=1/);
   const len = window.history.length;
   const traverse = (step: number) => act(async () => { window.history.go(step); await window.happyDOM.whenAsyncComplete(); });
   await traverse(-1);
@@ -92,9 +124,9 @@ test("browser back/forward keeps Wiki drafts when departure is cancelled and res
   await traverse(-1);
   assert.equal(el.textContent, "插件#plugins/demo");
   await traverse(1);
-  assert.match(el.textContent!, /知识库#wiki\/page\/39/);
+  assert.match(el.textContent!, /Wiki#wiki\/page\/39/);
   dirty = false;
-  act(() => write("知识库", "#wiki/graph?focus=39"));
+  act(() => write("Wiki", "#wiki/graph?focus=39"));
 });
 
 test("headings H2–H5 keep stable anchors and Wiki aliases render as text with safe Markdown", (t) => {
@@ -219,11 +251,11 @@ test("snapshot rollback requires a second confirmation, sends the selected SHA a
   await click("返回快照列表");
   assert.equal(calls.length, 1);
   await click("回滚到此版本");
-  await click("确认回滚整个知识库");
+  await click("确认回滚整个 Wiki");
   assert.match(el.querySelector("[role='alert']")?.textContent ?? "", /回滚失败/);
   assert.deepEqual(recovered, []);
   fail = false;
-  await click("确认回滚整个知识库");
+  await click("确认回滚整个 Wiki");
   assert.equal(calls[2][0], "wiki/rollback");
   assert.equal(calls[2][1]?.method, "POST");
   assert.deepEqual(JSON.parse(String(calls[2][1]?.body)), { sha: "abcd123" });

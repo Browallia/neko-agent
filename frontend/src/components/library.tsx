@@ -61,8 +61,7 @@ export type Card = BriefingCardLike & SkillProposalPreview & {
   name?: string;
 };
 export type Destination = {
-  tab: "记忆" | "Wiki" | "复盘" | "空间";
-  page?: number;
+  tab: "记忆" | "复盘" | "空间";
   echo?: number;
   dreamDay?: string;
 };
@@ -71,7 +70,8 @@ export type Request = (
   method?: string,
   body?: object,
 ) => Promise<any>;
-type Actions = { request: Request; visit: (d: Destination) => void };
+export type Visit = (destination: Destination | { wikiPage: number }) => void;
+type Actions = { request: Request; visit: Visit };
 
 function isSkillProposal(c: Card): boolean {
   return (
@@ -173,7 +173,7 @@ export function BriefingDetails({
                       c.echo_id
                         ? { tab: "复盘", echo: c.echo_id }
                         : c.wiki_page_id
-                          ? { tab: "Wiki", page: c.wiki_page_id }
+                          ? { wikiPage: c.wiki_page_id }
                           : { tab: "记忆" },
                     )
                   }
@@ -196,15 +196,16 @@ export function GuardianBanner({
   visit,
 }: {
   turn: Turn;
-  visit: (d: Destination) => void;
+  visit: Visit;
 }) {
   const guard = turn.guardian;
   if (!guard) return null;
-  return guard.wiki_page_id ? (
+  const wikiPage = guard.wiki_page_id;
+  return wikiPage ? (
     <button
       title={guard.title}
       className="guard"
-      onClick={() => visit({ tab: "Wiki", page: guard.wiki_page_id })}
+      onClick={() => visit({ wikiPage })}
     >
       {guard.message} ↗
     </button>
@@ -300,7 +301,7 @@ export function TurnToolbar({
             </>
           )}
           {rightSlot}
-          {savedWiki !== undefined && <button type="button" onClick={() => visit({ tab: "Wiki", page: savedWiki })}>打开专页 ↗</button>}
+          {savedWiki !== undefined && <button type="button" onClick={() => visit({ wikiPage: savedWiki })}>打开专页 ↗</button>}
           {note && (
             <span className="toolbar-feedback" aria-live="polite">
               {note}
@@ -567,6 +568,7 @@ function EchoCard({
   focus,
 }: Actions & { echo: Echo; focus: boolean }) {
   const done = e.status === "resolved";
+  const wikiPage = e.wiki_page_id;
   return (
     <article className="card">
       <small>
@@ -586,10 +588,10 @@ function EchoCard({
       {done ? (
         <>
           <p>{e.reflection}</p>
-          {e.wiki_page_id && (
+          {wikiPage && (
             <button
               className="pill"
-              onClick={() => visit({ tab: "Wiki", page: e.wiki_page_id })}
+              onClick={() => visit({ wikiPage })}
             >
               查看 Wiki ↗
             </button>
@@ -636,11 +638,10 @@ function EchoCard({
   );
 }
 
-export function Library({ dest, visit, request, spaces, children, openWiki }: Actions & {
+export function Library({ dest, visit, request, spaces, children }: Actions & {
   dest: Destination;
   spaces: Space[];
   children: (space: string, clearSpace: () => void) => ReactNode;
-  openWiki: () => void;
 }) {
   const [space, filter] = useState("");
   const [echoes, setEchoes] = useState<Echo[]>([]);
@@ -672,7 +673,7 @@ export function Library({ dest, visit, request, spaces, children, openWiki }: Ac
   return (
     <div className="library">
       <div className="filters tabs">
-        {([["记忆", "记忆"], ["Wiki", "Wiki"], ["复盘", "决策复盘"], ["空间", "空间"]] as const)
+        {([["记忆", "记忆"], ["复盘", "决策复盘"], ["空间", "空间"]] as const)
           .map(([t, label]) => <button key={t} aria-pressed={tab === t} onClick={() => show({ tab: t })}>{label}</button>)}
       </div>
       {(tab === "记忆" || tab === "复盘") && (
@@ -687,9 +688,8 @@ export function Library({ dest, visit, request, spaces, children, openWiki }: Ac
       )}
       {tab === "记忆" && children(selected, clearSpace)}
       {tab === "空间" && <Spaces spaces={spaces} request={mutate} />}
-      {tab === "Wiki" && <button onClick={openWiki}>前往全屏知识库 ↗</button>}
       {tab === "复盘" && (wall.length ? wall.map((e) => (
-        <EchoCard key={e.id} echo={e} focus={e.id === dest.echo} visit={show} request={mutate} />
+        <EchoCard key={e.id} echo={e} focus={e.id === dest.echo} visit={visit} request={mutate} />
       )) : <p>在对话中说明要回看的内容和时间，到期后可在此对照预期与实际结果。</p>)}
     </div>
   );

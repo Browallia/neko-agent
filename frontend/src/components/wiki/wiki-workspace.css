@@ -351,7 +351,9 @@ dialog.wiki-dialog > header { margin: 0; flex: none; gap: 10px; justify-content:
   .wiki-columns { grid-template-columns: minmax(0, 1fr); }
   .wiki-toolbar { flex-wrap: nowrap; gap: 4px; padding: calc(4px + env(safe-area-inset-top)) 6px 4px; }
   .wiki-toolbar button { min-height: 44px; padding-inline: 6px; }
-  .wiki-toolbar button[aria-label="打开主导航"], .wiki-toolbar button[aria-label="搜索 Wiki 目录"] { min-width: 44px; justify-content: center; }
+  .wiki-toolbar .wiki-return,
+  .wiki-toolbar button[aria-label="打开主导航"],
+  .wiki-toolbar button[aria-label="搜索 Wiki 目录"] { min-width: 44px; justify-content: center; }
   .wiki-toolbar-title { display: block; text-align: end; font-size: 12px; }
   .wiki-toolbar .wiki-inspect-toggle { display: none; }
   .wiki-bottom {

@@ -5,7 +5,7 @@ import test from "node:test";
 import { Window } from "happy-dom";
 import { act, createElement, useState } from "react";
 import ts from "typescript";
-import type { Destination } from "../src/components/library.tsx";
+import type { Destination, Visit } from "../src/components/library.tsx";
 
 const window = new Window();
 Object.assign(globalThis, {
@@ -58,7 +58,7 @@ const { DreamReportView } = await import("../src/components/dream-report.tsx");
 const { BriefingDetails, Library } = await import("../src/components/library.tsx");
 loader.deregister();
 
-test("Dreaming Wiki tab forwards to the full-screen workbench without fetching Wiki data", async (t) => {
+test("Dreaming tabs omit Wiki and decision reviews still emit a direct page destination", async (t) => {
   const container = window.document.createElement("div");
   window.document.body.append(container);
   const root = createRoot(container);
@@ -66,21 +66,32 @@ test("Dreaming Wiki tab forwards to the full-screen workbench without fetching W
     act(() => root.unmount());
     container.remove();
   });
-  let opened = 0;
+  const destinations: Parameters<Visit>[0][] = [];
   function Harness() {
-    const [dest, visit] = useState<Destination>({ tab: "记忆" });
+    const [dest, setDest] = useState<Destination>({ tab: "记忆" });
+    const visit: Visit = (next) => {
+      if ("wikiPage" in next) destinations.push(next);
+      else setDest(next);
+    };
     return createElement(Library, {
-      dest, visit, request: async (path) => { assert.fail(path); }, spaces: [],
-      children: () => "记忆内容", openWiki: () => { opened++; },
+      dest, visit, request: async (path) => {
+        assert.equal(path, "echoes");
+        return [{ id: 1, space_slug: "work", status: "resolved", wiki_page_id: 40 }];
+      },
+      spaces: [{ slug: "work", name: "工作", archived: 0, keywords: "", description: "",
+        sort_order: 0, message_count: 0, page_count: 1, topic_count: 0 }],
+      children: () => "记忆内容",
     });
   }
   act(() => root.render(createElement(Harness)));
   assert.match(container.textContent!, /记忆内容/);
-  act(() => [...container.querySelectorAll("button")].find((button) => button.textContent === "Wiki")!.click());
-  assert.equal(opened, 0);
-  act(() => [...container.querySelectorAll("button")].find((button) => button.textContent === "前往全屏知识库 ↗")!.click());
-  assert.equal(opened, 1);
-  assert.equal(container.querySelector("input"), null);
+  const tabs = [...container.querySelectorAll(".tabs button")];
+  assert.deepEqual(tabs.map((tab) => tab.textContent), ["记忆", "决策复盘", "空间"]);
+  await act(async () => tabs[1].click());
+  const link = [...container.querySelectorAll("button")].find((button) => button.textContent?.trim() === "查看 Wiki ↗")!;
+  act(() => link.click());
+  assert.deepEqual(destinations, [{ wikiPage: 40 }]);
+  assert.equal(tabs[1].getAttribute("aria-pressed"), "true");
 });
 
 test("Dreaming cards keep the report and proposal actions without a redundant title", async (t) => {
@@ -91,7 +102,7 @@ test("Dreaming cards keep the report and proposal actions without a redundant ti
     act(() => root.unmount());
     container.remove();
   });
-  const destinations: Destination[] = [];
+  const destinations: Parameters<Visit>[0][] = [];
   const resolved: string[] = [];
   act(() => root.render(createElement(BriefingDetails, {
     cards: [

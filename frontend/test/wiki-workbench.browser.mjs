@@ -84,6 +84,10 @@ async function setup(browser, width, height, touch = false) {
     if (path.pathname === "/api/messages/12") return ok({ id: 12, content: "原对话内容", reply: "", domain: "work" });
     if (path.pathname === "/api/chat/stats") return ok({ models: {}, model: "test" });
     if (path.pathname === "/api/briefing") return ok({ cards: [] });
+    if (path.pathname === "/api/echoes") return ok([{
+      id: 1, space_slug: "work", status: "resolved", wiki_page_id: 40,
+      due_date: "2026-12-21", decision_quote: "采用现有规范", actual_outcome: "已完成", reflection: "查阅规范",
+    }]);
     if (path.pathname === "/api/tasks") return ok([]);
     if (path.pathname === "/api/plugins") return ok({ items: [], available: [] });
     return route.fulfill({ status: 404, json: {} });
@@ -135,9 +139,9 @@ test("desktop Wiki visits, edits, searches, creates, deletes and rolls back thro
     const loaded = [];
     page.on("request", (request) => loaded.push(new URL(request.url()).pathname));
     await page.goto(url);
-    await page.getByRole("button", { name: "知识库", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Wiki", exact: true }).waitFor();
     assert.ok(!loaded.some((name) => name.includes("/components/wiki/")));
-    await page.getByRole("button", { name: "知识库", exact: true }).click();
+    await page.getByRole("button", { name: "Wiki", exact: true }).click();
     await heading("架构决策");
     assert.equal(await page.locator(".wiki-sidebar").evaluate((el) => Math.round(el.getBoundingClientRect().width)), 260);
     assert.equal(await page.locator(".wiki-inspector").evaluate((el) => Math.round(el.getBoundingClientRect().width)), 300);
@@ -198,7 +202,7 @@ test("desktop Wiki visits, edits, searches, creates, deletes and rolls back thro
     await page.locator(".wiki-directory").getByRole("button", { name: "快照历史" }).click();
     await page.getByRole("button", { name: "回滚到此版本" }).click();
     assert.equal(requests.some(([, path]) => path.endsWith("/rollback")), false);
-    await page.getByRole("button", { name: "确认回滚整个知识库" }).click();
+    await page.getByRole("button", { name: "确认回滚整个 Wiki" }).click();
     await heading("架构决策");
     await page.getByRole("button", { name: "在图谱中定位 ↗" }).click();
     const canvas = page.locator(".wiki-graph-canvas");
@@ -232,7 +236,7 @@ test("dirty Wiki previews guard red links, main navigation and history while SSE
     await page.goto(url + "/#wiki/page/39?edit=1");
     const title = page.getByRole("textbox", { name: "专页标题" });
     await title.waitFor();
-    const main = page.getByRole("button", { name: "主会话", exact: true });
+    const main = page.getByRole("button", { name: "返回主会话", exact: true });
     await main.click();
     await page.waitForURL(url + "/");
     await page.goBack();
@@ -298,7 +302,29 @@ test("dirty Wiki previews guard red links, main navigation and history while SSE
     await create.getByRole("button", { name: "创建专页" }).click();
     await heading("follow-up");
     await page.waitForURL("**/#wiki/page/41");
+    await page.locator(".wiki-page-actions").getByRole("button", { name: "编辑" }).click();
+    await title.fill("离开时丢弃的草稿");
+    page.once("dialog", (dialog) => dialog.accept());
+    await main.click();
+    await page.waitForURL(url + "/");
+    await page.locator(".wiki-workspace").waitFor({ state: "detached" });
     assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("Dreaming decision review opens its page in the full-screen Wiki", async () => {
+  const browser = await chromium.launch();
+  try {
+    const { page, heading } = await setup(browser, 1440, 900);
+    await page.goto(url);
+    await page.locator("aside nav").getByRole("button", { name: "Dreaming 记忆", exact: true }).click();
+    const library = page.locator(".library");
+    assert.deepEqual(await library.locator(".tabs button").allTextContents(), ["记忆", "决策复盘", "空间"]);
+    await library.getByRole("button", { name: "决策复盘" }).click();
+    await library.getByRole("button", { name: "查看 Wiki ↗" }).click();
+    await page.waitForURL("**/#wiki/page/40");
+    await heading("底层规范");
+    assert.equal(await library.isVisible(), false);
   } finally { await browser.close(); }
 });
 
@@ -338,7 +364,7 @@ for (const type of [chromium, webkit]) {
 
 for (const type of [chromium, webkit]) {
   test(`${type.name()} Wiki reader, sheets and editing above the mobile visual viewport`, async () => {
-    for (const [width, height] of [[390, 844], [320, 568]]) {
+    for (const [width, height] of [[390, 844], [375, 812], [320, 568]]) {
       const browser = await type.launch();
       try {
         const { page, heading, errors } = await setup(browser, width, height, true);
@@ -377,6 +403,10 @@ for (const type of [chromium, webkit]) {
         await editor.press("End");
         await editor.pressSequentially(" update");
         assert.match(await editor.textContent(), /update/);
+        await page.evaluate(() => window.resizeKeyboardViewport(window.innerHeight, 0));
+        page.once("dialog", (dialog) => dialog.accept());
+        await page.getByRole("button", { name: "返回主会话", exact: true }).tap();
+        await page.waitForURL(url + "/");
         assert.deepEqual(errors, []);
       } finally { await browser.close(); }
     }
