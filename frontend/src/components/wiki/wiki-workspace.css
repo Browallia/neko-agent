@@ -343,7 +343,7 @@ dialog.wiki-dialog > header { margin: 0; flex: none; gap: 10px; justify-content:
     height: auto;
     padding-inline: 6px;
   }
-  .shell.rail:not(.mobile):has(.wiki-main) > aside :is(.nav span, .nav small, .logo strong, .logo button:last-child, .space-controls, .themes, h4, .qr-trigger, .sidebar-version) { display: none; }
+  .shell.rail:not(.mobile):has(.wiki-main) > aside :is(.nav span, .nav small, .logo strong, .logo button:last-child, .space-controls, .themes, h4, .qr-trigger, .sidebar-footer, .pwa-install-button) { display: none; }
   .shell.rail:not(.mobile):has(.wiki-main) > aside .nav { justify-content: center; padding-inline: 0; }
 }
 

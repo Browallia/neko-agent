@@ -163,6 +163,11 @@ dialog.version-dialog :is(.update-banner, .version-panel) {
 }
 
 @media (max-width: 1023px) {
+  .sidebar-version-number {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
   .sidebar-version[data-update="true"] .sidebar-version-meta {
     padding: 0;
     background: none;
@@ -173,7 +178,7 @@ dialog.version-dialog :is(.update-banner, .version-panel) {
     height: 14px;
   }
 
-  .sidebar-version[data-update="true"] .sidebar-version-hint {
+  .sidebar-version-hint {
     display: none;
   }
 
