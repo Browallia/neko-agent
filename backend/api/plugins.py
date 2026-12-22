@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import ClientDisconnect
 
+from backend.core.auth_token import has_proxy_headers
 from backend.plugins import installer, manager
 from backend.plugins.manifest import WEBHOOK_DEFAULT_BODY_BYTES, WEBHOOK_DEFAULT_RATE
 from backend.plugins.sdk import WebhookRequest
@@ -369,7 +370,7 @@ async def internal_mcp(request: Request):
     if (
         not request.client
         or request.client.host not in {"127.0.0.1", "::1"}
-        or {"x-forwarded-for", "forwarded"}.intersection(request.headers)
+        or has_proxy_headers(request)
     ):
         raise HTTPException(403, "仅允许本机回环调用")
     provided = request.headers.get("x-pa-safety-secret", "")

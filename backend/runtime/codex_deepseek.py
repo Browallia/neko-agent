@@ -10,7 +10,7 @@ import httpx
 
 from backend.core import config
 
-MODELS = ("deepseek-flash", "deepseek-v4-pro")
+MODELS = ("deepseek-chat", "deepseek-reasoner")
 
 
 def content(value):
@@ -63,9 +63,7 @@ def translate(body, model):
         for t in body.get("tools", [])
         if t["type"] == "function"
     ]
-    data = dict(
-        model=model, messages=messages, stream=False, thinking=dict(type="disabled")
-    )
+    data = dict(model=model, messages=messages, stream=False)
     if funcs:
         data["tools"] = funcs
     return data

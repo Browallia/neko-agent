@@ -139,14 +139,6 @@ LOCAL_ORIGIN = re.compile(
     r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?",
     re.ASCII | re.IGNORECASE,
 )
-PROXY_HEADERS = frozenset({
-    "forwarded",
-    "x-real-ip",
-    "via",
-    "cf-connecting-ip",
-    "true-client-ip",
-    "x-cluster-client-ip",
-})
 
 
 def trusted_lan(value: str):
@@ -295,21 +287,15 @@ def _valid_token(request: Request, token_value: str | None = None) -> bool:
     )
 
 
-def has_proxy_headers(request: Request) -> bool:
-    return any(
-        key in PROXY_HEADERS or key.startswith("x-forwarded-")
-        for key in request.headers
-    )
+def _has_authorization_credential(authorization: str) -> bool:
+    return authorization.strip().lower() not in {"", "bearer"}
 
 
 def _is_sensitive_write(request: Request) -> bool:
-    if request.method in {"GET", "HEAD", "OPTIONS"}:
-        return False
-    path = request.url.path
-    return path.startswith("/api/devices") or path.startswith("/api/system/update")
+    return request.method not in {"GET", "HEAD", "OPTIONS"}
 
 
-def _check_local_origin(request: Request, *, strict_same_netloc: bool = False) -> None:
+def _check_local_origin(request: Request, *, strict_same_netloc: bool = True) -> None:
     if request.method in {"GET", "HEAD", "OPTIONS"}:
         return
     origins = request.headers.getlist("origin")
@@ -360,10 +346,7 @@ def authorize(request: Request):
         if device_id:
             request.state.device_id = device_id
             return
-        if (
-            not authorization
-            and local_bypass_allowed(request, cfg)
-        ):
+        if not _has_authorization_credential(authorization) and local_bypass_allowed(request, cfg):
             _check_local_origin(request, strict_same_netloc=_is_sensitive_write(request))
             return
         raise HTTPException(
@@ -374,7 +357,7 @@ def authorize(request: Request):
 
     if (
         not request.client
-        or has_proxy_headers(request)
+        or auth_token.has_proxy_headers(request)
     ):
         raise HTTPException(403, "代理访问需设置 AGENT_TOKEN")
     client = request.client.host
@@ -405,7 +388,7 @@ def local_request(request):
         request.client
         and request.client.host in LOCAL
         and request.url.hostname in LOCAL
-        and not has_proxy_headers(request)
+        and not auth_token.has_proxy_headers(request)
     )
 
 
@@ -422,7 +405,9 @@ def authorize_update(request):
     cfg = current_auth_token(request.app)
     if _valid_token(request, cfg.value):
         return True
-    if request.headers.get("authorization") or getattr(request.state, "device_id", None):
+    if _has_authorization_credential(request.headers.get("authorization", "")) or getattr(
+        request.state, "device_id", None
+    ):
         return False
     return local_bypass_allowed(request, cfg)
 
@@ -526,6 +511,12 @@ async def validation_error(request: Request, exc: RequestValidationError):
     if request.url.path.startswith("/api/devices"):
         return JSONResponse(
             {"detail": "设备请求参数无效"}, status_code=422, headers=devices_api.NO_STORE
+        )
+    if request.url.path == "/api/settings":
+        return JSONResponse(
+            {"detail": "设置参数无效，请检查输入"},
+            status_code=422,
+            headers={"Cache-Control": "no-store"},
         )
     return await request_validation_exception_handler(request, exc)
 
@@ -693,7 +684,7 @@ def chat_stats():
         public = public_settings(settings, chosen, override, routes=routes, auto_provider=auto_provider)
         current_ds_model = deepseek.active_model()
         ds_models = list(
-            dict.fromkeys([config.DEEPSEEK_MODEL, "deepseek-flash", "deepseek-chat"])
+            dict.fromkeys([config.DEEPSEEK_MODEL, "deepseek-chat", "deepseek-reasoner"])
         )
         return {
             "model": resolved_model(auto_provider, "", settings, routes=routes),

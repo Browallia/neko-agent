@@ -51,10 +51,8 @@ def parse(text):
         model = target.removeprefix(provider + " ").strip() if provider else target
         if model == provider:
             model = ""
-        if model in ("neon", "gemini neon", "gemini 4 neon"):
-            provider, model = "agy", "gemini-4-neon-high"
-        elif model == "gpt":
-            provider, model = "codex", "gpt-6.3-astra"
+        if not provider and model == "gpt":
+            provider, model = "codex", ""
         elif not provider and model.startswith(("gemini-", "gpt-")):
             provider = "agy" if model.startswith("gemini-") else "codex"
         if provider and (not model or valid_model_id(model)):

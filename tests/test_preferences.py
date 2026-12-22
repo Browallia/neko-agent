@@ -7,7 +7,7 @@ from backend.agent import preferences
 from backend.core import storage
 from backend.runtime import subtasks
 
-MODEL = "mycodex/codex-copilot/gemini-4-neon"
+MODEL = "custom/proxy/gemini-2.5-pro"
 TAGGED_MODEL = "registry/team/model:v2"
 
 
@@ -60,4 +60,27 @@ def test_existing_routes_and_aliases_still_parse():
         "code": ("codex", "default"),
         "complex": ("deepseek", ""),
     }
-    assert preferences.parse("主 Agent：gpt") == {"main": ("codex", "gpt-6.3-astra")}
+    assert preferences.parse("主 Agent：gpt") == {"main": ("codex", "")}
+    assert preferences.parse("主 Agent：gpt-5.4") == {"main": ("codex", "gpt-5.4")}
+    assert preferences.parse("主 Agent：gemini-2.5-pro") == {"main": ("agy", "gemini-2.5-pro")}
+
+
+def test_public_model_defaults_and_custom_slug_passthrough(monkeypatch, tmp_path):
+    from backend.agent import deepseek
+    from backend.core import config
+    from backend.runtime import codex_catalog, codex_deepseek, dsh_catalog
+
+    codex_home = tmp_path / "empty-codex"
+    codex_home.mkdir()
+    monkeypatch.setattr(config, "CODEX_BIN", "/usr/bin/codex")
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "")
+    monkeypatch.setattr(config, "resolve_codex_home", lambda: codex_home)
+    assert list(codex_catalog.choices()) == ["default"]
+
+    assert dsh_catalog.OFFICIAL_MODELS == ("deepseek-chat", "deepseek-reasoner")
+    assert codex_deepseek.MODELS == ("deepseek-chat", "deepseek-reasoner")
+
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    (tmp_path / "memory").mkdir()
+    storage.write(storage.MEM / "instructions.md", "- 主 Agent：deepseek custom-org/my-deepseek:v1\n")
+    assert deepseek.active_model() == "custom-org/my-deepseek:v1"

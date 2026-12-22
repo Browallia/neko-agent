@@ -110,71 +110,17 @@ export type ModelDisplay = {
 };
 
 const KNOWN_MODELS: Record<string, Omit<ModelDisplay, "raw">> = {
-  "gemini-4-neon-xhigh": {
-    title: "Gemini 4 Neon",
-    tier: "XHigh",
-    tierTone: "xhigh",
-    description: "最高推理深度 · 复杂架构与深度分析",
-  },
-  "gemini-4-neon-high": {
-    title: "Gemini 4 Neon",
-    tier: "High",
-    tierTone: "high",
-    description: "强推理档位 · 复杂问答与多步工具调用",
-  },
-  "gemini-4-neon-medium": {
-    title: "Gemini 4 Neon",
-    tier: "Medium",
-    tierTone: "medium",
-    description: "均衡主力档位 · 速度与质量兼顾",
-  },
-  "gemini-4-neon-low": {
-    title: "Gemini 4 Neon",
-    tier: "Low",
-    tierTone: "low",
-    description: "轻量低延迟 · 日常对话与随手记录",
-  },
-  "gemini-4-carbon-medium": {
-    title: "Gemini 4 Carbon",
-    tier: "Medium",
-    tierTone: "fast",
-    description: "轻快高效 · 轻量任务与快速整理",
-  },
-  "claude-sonnet-5-5-medium": {
-    title: "Claude Sonnet 5.5",
-    tier: "Medium",
-    tierTone: "medium",
-    description: "自然细腻的中文表达与代码写作",
-  },
-  "gpt-6.3-astra": {
-    title: "GPT-6.3 Astra",
-    tier: "旗舰",
-    tierTone: "high",
-    description: "旗舰编码与工程分析模型",
-  },
-  "gpt-6.2-sol": {
-    title: "GPT-6.2 Sol",
-    tier: "高速",
-    tierTone: "fast",
-    description: "轻盈敏捷的日常推理响应",
-  },
-  "gpt-6.2-astra": {
-    title: "GPT-6.2 Astra",
-    tier: "稳定",
-    tierTone: "medium",
-    description: "稳定可靠的通用代码与分析",
-  },
-  "deepseek-flash": {
-    title: "DeepSeek Flash",
-    tier: "极速",
-    tierTone: "fast",
-    description: "关闭思考链 · 极低延迟流畅对话",
-  },
   "deepseek-chat": {
     title: "DeepSeek Chat",
     tier: "标准",
     tierTone: "medium",
     description: "云端通用对话与完整工具调用",
+  },
+  "deepseek-reasoner": {
+    title: "DeepSeek Reasoner",
+    tier: "推理",
+    tierTone: "high",
+    description: "深度推理 · 复杂分析与多步问题求解",
   },
 };
 
@@ -194,12 +140,12 @@ export function formatModelDisplay(
       raw: "default",
     };
   }
-  if (provider === "codex" && ["deepseek-flash", "deepseek-v4-pro"].includes(raw)) {
-    const flash = raw === "deepseek-flash";
+  if (provider === "codex" && ["deepseek-chat", "deepseek-reasoner"].includes(raw)) {
+    const reasoner = raw === "deepseek-reasoner";
     return {
-      title: flash ? "DeepSeek Flash" : "DeepSeek V4 Pro",
-      tier: flash ? "极速" : "专业",
-      tierTone: flash ? "fast" : "medium",
+      title: reasoner ? "DeepSeek Reasoner" : "DeepSeek Chat",
+      tier: reasoner ? "推理" : "标准",
+      tierTone: reasoner ? "high" : "medium",
       description: "通过 Codex CLI 运行 · 使用 DeepSeek API 余额",
       raw,
     };

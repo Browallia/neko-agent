@@ -16,11 +16,7 @@ def active_model() -> str:
         provider, selected = preferences.parse(preferences.read()).get(
             "main", ("auto", "")
         )
-        if provider == "deepseek" and selected in (
-            "deepseek-chat",
-            "deepseek-flash",
-            config.DEEPSEEK_MODEL,
-        ):
+        if provider == "deepseek" and selected and preferences.valid_model_id(selected):
             return selected
         override = get_settings().get("deepseek_model", "").strip()
         if override:
@@ -40,8 +36,6 @@ def request(
         "stream": stream,
         "max_tokens": 2048 if stream else 512,
     }
-    if selected_model == "deepseek-flash":
-        body["thinking"] = {"type": "disabled"}
     if tools:
         body["tools"] = tools
         body["tool_choice"] = "auto"

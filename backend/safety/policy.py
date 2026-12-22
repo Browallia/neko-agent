@@ -322,15 +322,23 @@ def _home_dir() -> Path:
     return Path.home().resolve()
 
 
+_CORE_SECRET_FILES = frozenset({"secrets.json", "token", "server.env"})
+
+
 def _normalize_path(raw: str, cwd: str | None = None) -> Path | None:
     if not raw or not isinstance(raw, str):
         return None
     cleaned = raw.strip().strip("'\"")
     if not cleaned:
         return None
-    # Strip shell variable braces for $HOME
     home_str = str(_home_dir())
     cleaned = cleaned.replace("${HOME}", home_str).replace("$HOME", home_str)
+    for variable in ("AGENT_HOME", "PERSONAL_AGENT_HOME"):
+        # Check the configured data directory when shell tools refer to it by variable.
+        for prefix in (f"${{{variable}}}", f"${variable}"):
+            if cleaned == prefix or cleaned.startswith(prefix + "/"):
+                cleaned = str(config.ROOT) + cleaned[len(prefix):]
+                break
     if cleaned == "~":
         cleaned = home_str
     elif cleaned.startswith("~/"):
@@ -390,11 +398,14 @@ def _secret_l3_reason(path: Path) -> tuple[str, str, str] | None:
         if path == vault or _is_under(path, vault):
             return ("l3.plugin_secret", "secret_access", "禁止访问插件凭证目录")
 
-    # Core secrets files
+        for name in _CORE_SECRET_FILES:
+            if path == (root / name).resolve(strict=False):
+                return ("l3.core_secret", "secret_access", f"禁止访问核心密钥文件：{name}")
+        runtime = (root / "runtime").resolve(strict=False)
+        if path == runtime or _is_under(path, runtime):
+            return ("l3.core_secret", "secret_access", "禁止访问核心运行时目录")
+
     for secrets_path in (
-        (config.ROOT / "secrets.json").resolve(strict=False),
-        (home / ".myagent" / "secrets.json").resolve(strict=False),
-        (home / ".personal-agent" / "secrets.json").resolve(strict=False),
         (home / ".aws" / "credentials").resolve(strict=False),
         Path("/etc/shadow"),
     ):
@@ -1322,7 +1333,14 @@ class PolicyEngine:
             candidate_raw = tok.lstrip("@")
             if "=" in candidate_raw and not candidate_raw.startswith(("/", ".", "~")):
                 candidate_raw = candidate_raw.split("=", 1)[1].lstrip("@")
-            if any(marker in candidate_raw for marker in ("/", "~", ".ssh", "secrets.json", "policy.toml", "credentials", "audit", ".env")):
+            if (
+                candidate_raw in _CORE_SECRET_FILES
+                or candidate_raw == "runtime"
+                or any(
+                    marker in candidate_raw
+                    for marker in ("/", "~", ".ssh", "secrets.json", "policy.toml", "credentials", "audit", ".env")
+                )
+            ):
                 norm = _normalize_path(candidate_raw, cwd)
                 if norm is not None:
                     l3 = _secret_l3_reason(norm)

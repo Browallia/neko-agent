@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Window } from "happy-dom";
 import {
+  agentAuthHeaders,
   clearAgentToken,
   DevicePairError,
   isAgentTokenRejectedResponse,
@@ -35,6 +36,16 @@ test("agent tokens migrate once and persist across sessions until cleared", (t) 
   assert.equal(readAgentToken(), "");
   assert.equal(first.localStorage.getItem("agentToken"), null);
   assert.equal(next.sessionStorage.getItem("agentToken"), null);
+});
+
+test("agent requests omit Authorization without a token and preserve caller headers", () => {
+  const initial = { "Content-Type": "application/json" };
+  const anonymous = agentAuthHeaders("", initial);
+  assert.equal(anonymous.has("Authorization"), false);
+  assert.equal(agentAuthHeaders("   ", initial).has("Authorization"), false);
+  assert.equal(anonymous.get("Content-Type"), "application/json");
+  assert.equal(agentAuthHeaders("saved", initial).get("Authorization"), "Bearer saved");
+  assert.equal(agentAuthHeaders("saved", { authorization: "Bearer override" }).get("Authorization"), "Bearer override");
 });
 
 test("only a marked 401 can reject the current agent token", (t) => {

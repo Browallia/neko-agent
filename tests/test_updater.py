@@ -403,6 +403,35 @@ def test_git_fast_forward_and_dirty_checkout_preservation(tmp_path):
     assert (dist / "index.html").read_text() == "old frontend"
 
 
+@pytest.mark.parametrize("rollback", [False, True])
+def test_quiesce_uses_runtime_parent_for_both_health_probes(monkeypatch, tmp_path, rollback):
+    root = tmp_path / "custom-data"
+    path = root / "runtime"
+    path.mkdir(parents=True)
+    monkeypatch.setenv("NEKO_LOCAL_NO_AUTH", "1")
+    server = {"pid": 10, "started_at": "a"}
+    client = object()
+    calls = []
+
+    def wait_idle(actual_client, old, timeout, *, cancelled, root):
+        assert actual_client is client
+        assert old is server
+        assert not cancelled()
+        calls.append((timeout, root))
+        return True
+
+    def request(old, payload):
+        assert old is server
+        calls.append(payload)
+
+    monkeypatch.setattr(server_ctl, "wait_idle", wait_idle)
+    monkeypatch.setattr(server_ctl, "request", request)
+    updater.quiesce(client, path, {"id": "test"}, server, rollback=rollback)
+    assert calls == [
+        (updater.WAIT_IDLE, root), {"action": "quiesce", "id": "test", "enabled": True}, (updater.TIMEOUT, root),
+    ]
+
+
 @pytest.mark.parametrize("reason", ["briefing", "dreaming", "waiting_approval"])
 def test_update_waits_for_busy_reasons(monkeypatch, reason):
     server = {"pid": 10, "started_at": "a", "active_chat": False, "active_subtasks": 0}

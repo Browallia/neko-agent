@@ -79,8 +79,8 @@ def available_routes() -> dict[str, list[str]]:
         deepseek_models = [
             os.getenv("DEEPSEEK_SUBTASK_MODEL", "").strip(),
             config.DEEPSEEK_MODEL,
-            "deepseek-flash",
             "deepseek-chat",
+            "deepseek-reasoner",
         ]
         models["deepseek"] = list(dict.fromkeys(filter(None, deepseek_models)))
     return models

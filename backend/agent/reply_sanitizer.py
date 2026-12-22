@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 from pathlib import Path
 
 from backend.core import config, storage
+from backend.runtime.step_summary import redact_sensitive
 
+MAX_MAIN_REPORT_BYTES = 512 * 1024
 MAIN_CHAT_REPORT_LIMIT = 1000
 MAIN_CHAT_HEADING_REPORT_LIMIT = 700
 MAIN_CHAT_SUMMARY_EXPLICIT_LIMIT = 900
@@ -520,18 +524,26 @@ def read_main_report(mid: int, filename: str) -> tuple[Path, str] | None:
     """Safely read a persisted main-chat Markdown report, blocking traversal and symlinks."""
     if not filename or not re.fullmatch(rf"message-{mid}-report\.md", filename):
         return None
-    mem_dir = config.ROOT / "memory"
-    folder = reports_dir()
-    path = folder / filename
-    if (
-        mem_dir.is_symlink()
-        or folder.is_symlink()
-        or path.is_symlink()
-        or path.parent != folder
-    ):
-        return None
+    relative = Path("memory", "reports", filename)
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        content = path.read_text(encoding="utf8")
+        directory = os.open(config.ROOT, directory_flags)
+        try:
+            for part in relative.parts[:-1]:
+                child = os.open(part, directory_flags, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            fd = os.open(filename, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+            with os.fdopen(fd, "rb") as file:
+                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                    return None
+                data = file.read(MAX_MAIN_REPORT_BYTES + 1)
+        finally:
+            os.close(directory)
+        if len(data) > MAX_MAIN_REPORT_BYTES:
+            return None
+        content = data.decode("utf-8")
     except (OSError, UnicodeError):
         return None
-    return path, content
+    safe_content = redact_sensitive(content, str(config.ROOT))
+    return relative, safe_content + ("\n" if content.endswith(("\r", "\n")) else "")

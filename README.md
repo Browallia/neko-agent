@@ -9,9 +9,9 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![React](https://img.shields.io/badge/Frontend-React_19_+_Vite-61DAFB?logo=react&logoColor=111)](frontend/package.json)
-[![Plugin Host](https://img.shields.io/badge/Plugin_Host-0.9.4-d97757)](https://github.com/Browallia/neko-plugins)
+[![Plugin Host](https://img.shields.io/badge/Plugin_Host-neko--plugins-d97757)](https://github.com/Browallia/neko-plugins)
 
-在一个连贯的主会话里完成日常交流、待办跟进与晨间简报阅读；值得留存的个人偏好、研究笔记和项目决策会默认保存在本机，整理成可检索、可回溯的 SQLite 索引与独立全屏 Living Wiki 知识库。遇到代码改动、测试评审或多步调研，可以直接交由后台并行调度 Codex、Claude Code、DeepSeek 或本机 Ollama 执行，不打断当前对话。基于 Plugin Host 0.9.4 开放插件架构，你还可以接入苹果健康、Bark 推送以及自定义看板与简报，让助手贴合自己的生活与工程节奏。
+在一个连贯的主会话里完成日常交流、待办跟进与晨间简报阅读；值得留存的个人偏好、研究笔记和项目决策会默认保存在本机，整理成可检索、可回溯的 SQLite 索引与独立全屏 Living Wiki 知识库。遇到代码改动、测试评审或多步调研，可以直接交由后台并行调度 Codex、Claude Code、DeepSeek 或本机 Ollama 执行，不打断当前对话。基于 Plugin Host 开放插件架构，你还可以接入苹果健康、Bark 推送以及自定义看板与简报，让助手贴合自己的生活与工程节奏。
 
 [核心功能](#核心功能) · [快速开始](#快速开始) · [手机扫码直连](#手机扫码直连) · [一键无感更新](#一键无感更新) · [运维进阶](docs/deployment-and-ops.md) · [插件市场](https://github.com/Browallia/neko-plugins)
 
@@ -49,7 +49,7 @@
   <img src="assets/screenshots/desktop-subtask-orchestration.png" alt="主会话中的后台任务进度与结果" width="94%" />
 </p>
 
-### 插件平台（Plugin Host 0.9.4）
+### 插件平台（Plugin Host）
 
 [官方插件市场](https://github.com/Browallia/neko-plugins)提供苹果健康、Bark 推送等插件。宿主在安装和更新时校验包的 SHA-256 指纹，检查声明的权限，并分别保存各插件的密钥。
 
@@ -77,7 +77,7 @@ curl --fail --show-error --location -o install.sh \
 bash install.sh
 ```
 
-默认安装到 `${XDG_DATA_HOME:-$HOME/.local/share}/neko-agent`，按脚本末尾提示执行 `current/start.sh` 即可启动（数据存放在安装目录的 `data/`）。常用选项：`--version v0.9.4`、`--install-dir <目录>`、`--dry-run`、`--archive ./neko-agent-v0.9.4.tar.gz`、`--service systemd|launchd|runit`。
+默认安装到 `${XDG_DATA_HOME:-$HOME/.local/share}/neko-agent`，按脚本末尾提示执行 `current/start.sh` 即可启动（数据存放在安装目录的 `data/`）。常用选项：`--version <Release 标签>`、`--install-dir <目录>`、`--dry-run`、`--archive <Release 压缩包路径>`、`--service systemd|launchd|runit`。
 
 ### 方式 2：源码手动 3 步启动
 
@@ -203,7 +203,7 @@ Neko 默认监听 `0.0.0.0:8000` 并自动在 `$AGENT_HOME/token`（`0600`）生
 .venv/bin/python -m pip install ruff pytest
 
 # 后端静态检查与单元测试
-.venv/bin/ruff check backend tests
+.venv/bin/ruff check backend tests scripts
 .venv/bin/python -m pytest -q
 
 # 前端类型检查、构建与单元测试

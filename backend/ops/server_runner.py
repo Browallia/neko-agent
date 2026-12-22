@@ -180,6 +180,7 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or args.timeout_graceful_shutdown < 0:
         parser.error("port must be 1–65535 and the shutdown timeout must be nonnegative")
+    os.environ["PORT"] = str(args.port)
     path = runtime.runtime_dir(root)
     with ExitStack() as stack:
         while True:

@@ -3,9 +3,6 @@
 from backend.core import config
 
 OFFICIAL_MODELS = (
-    "deepseek-v4-flash",
-    "deepseek-v4-pro",
-    "deepseek-flash",
     "deepseek-chat",
     "deepseek-reasoner",
 )
@@ -37,8 +34,6 @@ def choices() -> list[str]:
 def efforts(model: str) -> tuple[str, ...]:
     if options().get("provider_type") != "openai-compat" and model in (
         "default",
-        "deepseek-v4-flash",
-        "deepseek-v4-pro",
         "deepseek-reasoner",
     ):
         return ("low", "high", "max")

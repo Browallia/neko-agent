@@ -21,15 +21,15 @@ import {
 
 test("model fallback shows both model IDs and distinguishes how the retry was triggered", () => {
   const route = {
-    from_model: "ies-gemini-4-neon",
-    to_model: "mycodex/codex-copilot/gemini-4-neon",
+    from_model: "gemini-2.5-pro",
+    to_model: "custom/proxy/gemini-2.5-pro",
     from_attempt: 1,
     to_attempt: 2,
     trigger: "automatic" as const,
   };
   assert.equal(
     formatModelFallback(route),
-    "失败后按记忆规则自动接力 · ies-gemini-4-neon → mycodex/codex-copilot/gemini-4-neon",
+    "失败后按记忆规则自动接力 · gemini-2.5-pro → custom/proxy/gemini-2.5-pro",
   );
   assert.match(formatModelFallback({ ...route, trigger: "manual" }), /^重试时按记忆规则接力/);
   assert.equal(formatModelFallback(), "");
@@ -159,4 +159,13 @@ test("safeSnapshot preserves Markdown links, Git SHAs, and Bearer concepts while
   assert.equal(safeSnapshot("复用现有 Bearer Token 鉴权"), "复用现有 Bearer Token 鉴权");
   assert.equal(safeSnapshot("Authorization: Bearer abc123secret"), "[已隐藏]");
   assert.equal(safeSnapshot("key sk-1234567890abcdefghij"), "key [已隐藏]");
+});
+
+
+test("safeSnapshot redacts complete device tokens including trailing hyphens", () => {
+  const token = "neko_dev_" + "A_3-".repeat(10) + "--";
+  assert.equal(safeSnapshot(`凭证：${token}。`), "凭证：[已隐藏]。");
+  assert.equal(safeSnapshot(`Authorization: Bearer ${token}`), "[已隐藏]");
+  const short = "neko_dev_" + "a".repeat(23);
+  assert.equal(safeSnapshot(short), short);
 });

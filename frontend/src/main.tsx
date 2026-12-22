@@ -50,7 +50,7 @@ import { isPluginHash, usePluginHistory } from "./hooks/use-plugin-history";
 import { parseWikiHash, wikiHash, type WikiRoute } from "./lib/wiki/wiki-route";
 import { PendingDecision } from "./components/pending-decision";
 import {
-  clearAgentToken, nekoClientId, readAgentToken, redeemDevicePairCode, saveAgentToken,
+  agentAuthHeaders, clearAgentToken, DevicePairError, nekoClientId, readAgentToken, redeemDevicePairCode, saveAgentToken,
   submitLoginCredential,
   takePairCode, throwIfAgentAuthFailed,
 } from "./lib/agent-token";
@@ -685,8 +685,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const onManualUpdate = useCallback((active: boolean) => { manualUpdate.current = active; }, []);
   const api = useCallback(async (path: string, options: RequestInit = {}) => {
     const token = readAgentToken();
-    const headers = new Headers(options.headers);
-    if (!headers.has("Authorization")) headers.set("Authorization", "Bearer " + token);
+    const headers = agentAuthHeaders(token, options.headers);
     if (!headers.has("X-Neko-Client-Id")) headers.set("X-Neko-Client-Id", nekoClientId());
     const response = await fetch("./api/" + path, { cache: "no-store", ...options, headers });
     throwIfAgentAuthFailed(response, token, lockSession);
@@ -4504,7 +4503,7 @@ if (pairCode === null) {
   void redeemDevicePairCode(pairCode).then(
     () => root.render(<App />),
     error => root.render(<App pairingError={
-      error instanceof Error && error.name === "Error" ? error.message : "设备配对失败，请重新扫码"
+      error instanceof DevicePairError ? error.message : "设备配对失败，请重新扫码"
     } />),
   );
 }

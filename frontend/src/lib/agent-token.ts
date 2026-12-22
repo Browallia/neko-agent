@@ -18,6 +18,13 @@ export function clearAgentToken(): void {
   sessionStorage.removeItem(TOKEN_KEY);
 }
 
+export function agentAuthHeaders(token: string, init?: HeadersInit): Headers {
+  const headers = new Headers(init);
+  const trimmed = token.trim();
+  if (trimmed && !headers.has("Authorization")) headers.set("Authorization", "Bearer " + trimmed);
+  return headers;
+}
+
 export function isAgentTokenRejectedResponse(response: Response): boolean {
   return response.status === 401 && response.headers.get("X-Neko-Auth")?.toLowerCase() === "invalid_token";
 }

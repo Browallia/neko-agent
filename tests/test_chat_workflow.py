@@ -59,7 +59,7 @@ def effort_routes(agent_home, monkeypatch):
     routes = {
         "codex": ["default", "smaller"],
         "claude": ["default", "claude-sonnet-4-6"],
-        "agy": ["default", "gemini-4-neon-high"],
+        "agy": ["default", "gemini-2.5-pro-high"],
     }
     monkeypatch.setattr(web, "selection", settings.selection)
     monkeypatch.setattr(web.subtasks, "routes", lambda: routes)
@@ -122,7 +122,7 @@ def test_main_effort_settings_keep_legacy_and_current_preferences(effort_routes,
 
             for provider, model, effective in (
                 ("claude", "claude-sonnet-4-6", "high"),
-                ("agy", "gemini-4-neon-high", ""),
+                ("agy", "gemini-2.5-pro-high", ""),
                 ("codex", "default", "high"),
             ):
                 updated = await client.put(
@@ -146,7 +146,7 @@ def test_slash_model_selection_survives_messages_reload(effort_routes, monkeypat
     from backend.api import settings
     from backend.runtime import subtasks
 
-    model = "mycodex/codex-copilot/gemini-4-neon"
+    model = "custom/proxy/gemini-2.5-pro"
     effort_routes["codex"].append(model)
     monkeypatch.setattr(settings.compaction, "prepare_handoff", lambda *args: {"prepared": True})
 
@@ -188,7 +188,7 @@ def test_effort_catalog_is_shared_by_messages_and_subtasks(effort_routes):
         assert messages["models"]["claude"] == "default"
         assert messages["provider_efforts"] == queue["provider_efforts"]
         assert messages["provider_efforts"]["claude"]["default"] == ["low", "high", "xhigh"]
-        assert messages["provider_efforts"]["agy"]["gemini-4-neon-high"] == []
+        assert messages["provider_efforts"]["agy"]["gemini-2.5-pro-high"] == []
         assert messages["codex_efforts"] == queue["codex_efforts"]
 
     asyncio.run(verify())
@@ -232,7 +232,7 @@ def test_legacy_effort_with_empty_codex_model(effort_routes, monkeypatch, bindin
 @pytest.mark.parametrize(("provider", "model", "expected"), [
     ("claude", "", "xhigh"),
     ("agy", "", "xhigh"),
-    ("agy", "gemini-4-neon-high", ""),
+    ("agy", "gemini-2.5-pro-high", ""),
 ])
 def test_create_subtask_resolves_target_effort(effort_routes, monkeypatch, provider, model, expected):
     monkeypatch.setattr(web.subtasks, "is_runner_quota_exhausted", lambda _: False)

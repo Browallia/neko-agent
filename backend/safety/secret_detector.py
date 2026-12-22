@@ -18,6 +18,7 @@ _PREFIX = re.compile(
     r"sk-(?:(?:proj|ant(?:-api\d+)?|live)-)?(?P<sk>[A-Za-z0-9_-]{16,})"
     r"|gh[posur]_(?P<gh>[A-Za-z0-9]{36})|github_pat_(?P<pat>[A-Za-z0-9_]{30,})"
     r"|glpat-(?P<gl>[A-Za-z0-9_-]{20,})|(?:AKIA|ASIA)(?P<aws>[A-Z0-9]{16})"
+    r"|neko_dev_(?P<device>[A-Za-z0-9_-]{24,})"
     r"|xox[baprs]-(?P<slack>[A-Za-z0-9-]{16,}))(?![A-Za-z0-9_-])"
 )
 _JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])")
@@ -69,7 +70,7 @@ _PLACEHOLDER = re.compile(
     re.IGNORECASE,
 )
 _PREFIX_LABEL = re.compile(
-    r"^(?:sk-(?:(?:proj|ant(?:-api\d+)?|live)-)?|gh[posur]_|github_pat_|glpat-|(?:AKIA|ASIA)|xox[baprs]-)"
+    r"^(?:neko_dev_|sk-(?:(?:proj|ant(?:-api\d+)?|live)-)?|gh[posur]_|github_pat_|glpat-|(?:AKIA|ASIA)|xox[baprs]-)"
 )
 _CODE_IDENTIFIER = re.compile(
     r"\$?[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+"
@@ -132,7 +133,9 @@ def _spans(text: str) -> Iterator[tuple[int, int]]:
         yield match.span()
     for match in _PREFIX.finditer(text):
         body = match.group(match.lastgroup)
-        if not _placeholder(body) and (match.lastgroup != "sk" or looks_like_secret_value(body)):
+        if match.lastgroup == "device" or (
+            not _placeholder(body) and (match.lastgroup != "sk" or looks_like_secret_value(body))
+        ):
             yield match.span()
     for match in _JWT.finditer(text):
         yield match.span()

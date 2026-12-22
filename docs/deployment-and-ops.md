@@ -156,6 +156,12 @@ bash install.sh --service runit
 | `FAST_PROVIDER` | `local` | 默认模型服务，可设为 `deepseek` 或 `local` |
 | `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` | — | DeepSeek 或 OpenAI 兼容接口密钥与地址（也可在界面「模型与额度」中绑定） |
 | `OLLAMA_URL` / `OLLAMA_EMBED_MODEL` | `http://127.0.0.1:11434` | 本机 Ollama 地址与可选本地向量模型（如 `bge-m3`） |
+| `CLAUDE_BIN` / `CLAUDE_DEFAULT_MODEL` | 自动检测 / `default` | Claude Code 可执行文件与默认模型 |
+| `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` | 空 | Claude Code `--bare` 使用的 API Key 与可选自定义 API 地址 |
+| `DSH_BIN` / `DSH_DEFAULT_MODEL` | `dsh` / `deepseek-chat` | DeepSeek Harness 可执行文件与默认模型 |
+| `DSH_API_KEY` | 空 | DeepSeek Harness 的专用 API Key，可覆盖共用的 `DEEPSEEK_API_KEY` |
+| `PERSONAL_AGENT_CODEX_HOME` | 自动解析 | 指定 Codex 配置目录，优先于 `config.toml` 与 `CODEX_HOME` |
+| `CODEX_SANDBOX` | `danger-full-access` | Codex 子任务沙箱权限，可选收紧为 `workspace-write` 或 `read-only` |
 | `SUBTASK_CONCURRENCY` | `3` | 可同时运行的后台任务上限 |
 | `PERSONAL_AGENT_PLUGIN_REGISTRY` | 官方 `neko-plugins` 索引 | 自定义插件市场 HTTPS 索引地址或本地索引路径 |
 | `GRACEFUL_SHUTDOWN_TIMEOUT` | `15` | HTTP 优雅关机等待上限（秒） |

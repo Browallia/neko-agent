@@ -18,7 +18,7 @@ from backend.core import config
 from backend.runtime import codex_deepseek
 
 # Conservative cold start for installations with no local model metadata.
-_FALLBACK = dict.fromkeys(("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"), ())
+_FALLBACK: dict[str, tuple[str, ...]] = {}
 _SLUG_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,159}")
 _EFFORT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 

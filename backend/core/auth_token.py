@@ -12,11 +12,29 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from starlette.requests import Request
+
 from backend.ops import server_runtime as runtime
 
 TOKEN_FILENAME = "token"
 TokenSource = Literal["explicit", "auto", "lan_legacy", "none"]
 SECRET_ENV_PATTERN = re.compile(r"TOKEN|KEY|PASSWORD|SECRET|CREDENTIAL", re.IGNORECASE)
+
+PROXY_HEADERS = frozenset({
+    "forwarded",
+    "x-real-ip",
+    "via",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-cluster-client-ip",
+})
+
+
+def has_proxy_headers(request: Request) -> bool:
+    return any(
+        key in PROXY_HEADERS or key.startswith("x-forwarded-")
+        for key in request.headers
+    )
 
 
 @dataclass(frozen=True)

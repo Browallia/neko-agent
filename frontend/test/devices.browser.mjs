@@ -244,3 +244,28 @@ test("pairing cleans the address before redemption and locks on device revocatio
     await browser.close();
   }
 });
+
+
+test("fresh browsers omit Authorization and show the QR pairing rejection detail", async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    const detail = "配对尝试过多，请稍后再试";
+    await page.route("**/api/**", async route => {
+      const request = route.request();
+      assert.equal(request.headers().authorization, undefined);
+      const path = new URL(request.url()).pathname;
+      if (path === "/api/events") return route.continue();
+      if (path === "/api/devices/pair") return route.fulfill({ status: 429, json: { detail } });
+      if (path === "/api/messages") return route.fulfill({ json: { messages: [], models: {} } });
+      if (path === "/api/spaces" || path === "/api/tasks") return route.fulfill({ json: [] });
+      return route.fulfill({ status: 404, json: {} });
+    });
+    const loadMessages = page.waitForResponse(response => new URL(response.url()).pathname === "/api/messages");
+    await page.goto(base + "/?pair=ABCD2345");
+    await page.getByRole("alert").filter({ hasText: detail }).waitFor();
+    assert.equal((await loadMessages).status(), 200);
+  } finally {
+    await browser.close();
+  }
+});

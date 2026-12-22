@@ -107,8 +107,6 @@ class OpenAICompatAdapter:
         }
         if turn.stream_response:
             body["stream_options"] = {"include_usage": True}
-        if model == "deepseek-flash" and self.url is None:
-            body["thinking"] = {"type": "disabled"}
         native_search = turn.web_backend == "native"
         if native_search:
             body["web_search_options"] = {}

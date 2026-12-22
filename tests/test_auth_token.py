@@ -12,9 +12,10 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from backend import app as web
-from backend.core import auth_token, devices, network_addresses, storage
+from backend.core import auth_token, config, devices, network_addresses, storage
 from backend.ops import server_ctl, server_runner
 from backend.ops import server_runtime as runtime
 from backend.plugins import daemon as plugin_daemon
@@ -143,6 +144,30 @@ def test_assert_bind_security_blocks_unauthenticated_non_loopback():
         auth_token.assert_bind_security("203.0.113.10", lan_cfg, lan=lan)
     with pytest.raises(RuntimeError, match="outside configured AGENT_LAN"):
         auth_token.assert_bind_security("10.0.0.5", lan_cfg, lan=lan)
+
+
+@pytest.mark.parametrize("authorization", ["", "  ", "Bearer", "  bEaReR  ", "Bearer wrong", "Basic x"])
+def test_empty_bearer_preserves_only_local_auto_bypass(monkeypatch, authorization):
+    _reset_env(monkeypatch)
+    monkeypatch.setattr(web, "TOKEN", "synthetic-master")
+    monkeypatch.setattr(web, "_SYNCED_TOKEN", "synthetic-master")
+    monkeypatch.setitem(web.app.state._state, "auth_token", auth_token.TokenConfig("synthetic-master", "auto"))
+    client = TestClient(web.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 12345))
+    headers = {"Authorization": authorization}
+    empty = authorization.strip().lower() in {"", "bearer"}
+    assert client.get("/api/version", headers=headers).status_code == (200 if empty else 401)
+    assert client.get("/api/version", headers={**headers, "Via": "1.1 proxy"}).status_code == 401
+    request = SimpleNamespace(
+        app=web.app,
+        client=SimpleNamespace(host="127.0.0.1"),
+        url=SimpleNamespace(hostname="127.0.0.1"),
+        headers={"authorization": authorization},
+        state=SimpleNamespace(),
+    )
+    assert web.authorize_update(request) is empty
+    monkeypatch.setenv("NEKO_LOCAL_NO_AUTH", "1")
+    assert client.get("/api/version", headers=headers).status_code == 401
+    assert web.authorize_update(request) is False
 
 
 def test_four_mode_auth_matrix_proxy_headers_and_update_privilege(tmp_path, monkeypatch):
@@ -739,3 +764,79 @@ def test_server_ctl_internal_calls_pass_root_from_runtime_path(tmp_path, monkeyp
     with pytest.raises(server_ctl.RestartError):
         server_ctl.start_replacement(None, rt, record, state, 2)
     assert seen_diag_roots == [tmp_path]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload"),
+    [
+        ("PUT", "/api/settings", {"include_profile_in_cloud": False}),
+        ("POST", "/api/plugins/install", {"source": "demo"}),
+        ("POST", "/api/plugins/demo/enable", None),
+        ("PATCH", "/api/plugins/demo/config", {"values": {}}),
+        ("DELETE", "/api/plugins/demo", None),
+        ("POST", "/api/approvals/req-1/resolve", {"decision": "allow"}),
+        ("POST", "/api/providers/deepseek/key", {"api_key": "synthetic-key"}),
+        ("DELETE", "/api/providers/deepseek/key", None),
+        ("POST", "/api/chat/send", {"text": "hello", "provider": "local"}),
+        ("POST", "/api/subtasks", {"prompt": "check", "target_provider": "auto"}),
+        ("POST", "/api/tasks", {"title": "todo"}),
+        ("PATCH", "/api/messages/1", {"content": "edited"}),
+        ("POST", "/api/devices/pair-code", None),
+        ("POST", "/api/system/update/check", None),
+    ],
+)
+def test_local_bypass_enforces_strict_same_netloc_on_all_write_endpoints(
+    tmp_path, monkeypatch, method, path, payload
+):
+    _reset_env(monkeypatch)
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    monkeypatch.setattr(web, "MEM", tmp_path / "memory")
+    monkeypatch.setattr(web.providers, "check_deepseek", lambda key=None: {"status": "invalid", "error": "mock"})
+    monkeypatch.setattr(web.updates_api.release, "discover", lambda etag="": (None, etag))
+    storage.init()
+    auto_cfg = auth_token.resolve_master_token(tmp_path)
+    old_token, old_synced, old_state = web.TOKEN, web._SYNCED_TOKEN, web.app.state.auth_token
+    web.set_auth_token(auto_cfg)
+    try:
+        client = TestClient(web.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 43210))
+        kwargs = {"json": payload} if payload is not None else {}
+
+        for bad_origin in (
+            "http://127.0.0.1:5173",
+            "http://127.0.0.1:9999",
+            "http://localhost:8000",
+            "https://127.0.0.1:8000",
+            "https://evil.example",
+        ):
+            resp = client.request(method, path, headers={"Origin": bad_origin}, **kwargs)
+            assert resp.status_code == 403, (method, path, bad_origin, resp.status_code)
+            assert resp.json() == {"detail": "请求来源不受信任"}
+
+        ref_resp = client.request(method, path, headers={"Referer": "http://127.0.0.1:5173/app"}, **kwargs)
+        assert ref_resp.status_code == 403, (method, path, ref_resp.status_code)
+
+        # Same-origin local browser request passes authorize() (may return 2xx/4xx from handler, never 403 CSRF).
+        same = client.request(method, path, headers={"Origin": "http://127.0.0.1:8000"}, **kwargs)
+        assert same.status_code != 403 or same.json().get("detail") != "请求来源不受信任"
+
+        # Non-browser local API call without Origin/Referer passes authorize().
+        direct = client.request(method, path, **kwargs)
+        assert direct.status_code != 403 or direct.json().get("detail") != "请求来源不受信任"
+
+        # Token-authenticated request passes authorize() even with a different Origin header.
+        authed = client.request(
+            method,
+            path,
+            headers={
+                "Authorization": f"Bearer {auto_cfg.value}",
+                "Origin": "http://127.0.0.1:5173",
+            },
+            **kwargs,
+        )
+        assert authed.status_code != 403 or authed.json().get("detail") != "请求来源不受信任"
+    finally:
+        web.TOKEN = old_token
+        web._SYNCED_TOKEN = old_synced
+        web.app.state.auth_token = old_state

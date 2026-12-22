@@ -216,7 +216,7 @@ def test_resolve_main_effort_prefers_explicit_setting_and_aligns(monkeypatch):
     preferred = {**legacy, "main_effort": "xhigh"}
     assert codex_catalog.resolve_main_effort(preferred, "codex", "default") == "high"
     assert codex_catalog.resolve_main_effort(preferred, "claude", "default") == "xhigh"
-    assert codex_catalog.resolve_main_effort(preferred, "agy", "gemini-4-neon-high") == ""
+    assert codex_catalog.resolve_main_effort(preferred, "agy", "gemini-2.5-pro-high") == ""
     for provider in ("deepseek", "ollama", "local"):
         assert codex_catalog.resolve_main_effort(preferred, provider, "default") == ""
 

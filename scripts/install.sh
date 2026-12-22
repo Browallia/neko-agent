@@ -12,7 +12,6 @@ exec python3 - "$@" <<'PY'
 import argparse
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 import plistlib
@@ -113,6 +112,17 @@ def unpack(archive, destination):
             target.chmod(0o700 if member.mode & 0o111 else 0o600)
 
 
+def venv_commands(path):
+    # Keep this standalone installer in sync with backend/ops/release.py.
+    yield [sys.executable, "-m", "venv", str(path)]
+    if uv := shutil.which("uv"):
+        yield [uv, "venv", "--python", sys.executable, "--seed", str(path)]
+    pip_seed = ["--no-periodic-update", "--no-setuptools", "--no-wheel", str(path)]
+    if virtualenv := shutil.which("virtualenv"):
+        yield [virtualenv, "-p", sys.executable, *pip_seed]
+    yield [sys.executable, "-m", "virtualenv", *pip_seed]
+
+
 def prepare_venv(path, requirements):
     ready = path / ".neko-ready"
     python = path / "bin/python"
@@ -120,14 +130,21 @@ def prepare_venv(path, requirements):
         if path.is_symlink() or not ready.is_file() or not os.access(python, os.X_OK):
             raise ValueError(f"unusable dependency environment: {path}")
         return
-    if importlib.util.find_spec("ensurepip") is not None:
-        create = [sys.executable, "-m", "venv"]
-    elif shutil.which("virtualenv"):
-        create = ["virtualenv", "--python", sys.executable]
-    else:
-        raise ValueError("Python cannot bootstrap pip; install the Python venv package or virtualenv")
     try:
-        subprocess.run([*create, str(path)], check=True)
+        for create in venv_commands(path):
+            try:
+                subprocess.run(create, check=True)
+                subprocess.run([str(python), "-I", "-m", "pip", "--version"], check=True)
+            except (OSError, subprocess.CalledProcessError):
+                try:
+                    shutil.rmtree(path)
+                except FileNotFoundError:
+                    pass
+            else:
+                break
+        else:
+            raise ValueError("Python cannot bootstrap pip; install python3-venv, uv, or virtualenv")
+
         subprocess.run([str(python), "-m", "pip", "install", "-r", str(requirements)], check=True)
         subprocess.run([str(python), "-m", "pip", "check"], check=True)
         ready.touch()
@@ -195,7 +212,11 @@ def service_example(service, root):
     if service == "systemd":
         env_arg = json.dumps(env.replace("%", "%%"), ensure_ascii=False)
         exec_arg = json.dumps(entry.replace("%", "%%").replace("$", "$$"), ensure_ascii=False)
-        print(f"""[Unit]
+        print(f"""# Web updates are read-only by default under systemd: the default KillMode
+# stops update subprocesses during a service restart. From a terminal outside
+# the unit, enter the current release, set PERSONAL_AGENT_HOME as below and run
+# .venv/bin/python -m backend.ops.updater apply
+[Unit]
 Description=Neko Agent
 
 [Service]
