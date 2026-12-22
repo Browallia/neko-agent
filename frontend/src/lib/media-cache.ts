@@ -10,6 +10,7 @@ let bytes = 0;
 let generation = 0;
 type Request = { controller: AbortController; promise: Promise<Blob>; users: number };
 const pending = new Map<string, Request>();
+const invalidations = new Set<() => void>();
 
 export function clearMediaCache() {
   generation++;
@@ -17,6 +18,7 @@ export function clearMediaCache() {
   pending.clear();
   blobs.clear();
   bytes = 0;
+  for (const invalidate of invalidations) invalidate();
 }
 
 function remember(path: string, blob: Blob) {
@@ -41,7 +43,11 @@ function acquire(path: string, api: MediaApi) {
   if (!request) {
     const current = generation;
     const controller = new AbortController();
-    const promise = api(path, { signal: controller.signal }).then(response => response.blob()).then(blob => {
+    const cache = path.startsWith("media/") ? "no-cache" : "no-store";
+    const promise = api(path, { signal: controller.signal, cache }).then(response => {
+      if (!response.ok) throw Object.assign(new Error("图片加载失败"), { status: response.status });
+      return response.blob();
+    }).then(blob => {
       if (!controller.signal.aborted && current === generation) remember(path, blob);
       return blob;
     }).finally(() => {
@@ -66,7 +72,7 @@ function acquire(path: string, api: MediaApi) {
 
 export function useMediaURL(path: string, api: MediaApi, enabled = true) {
   const [attempt, setAttempt] = useState(0);
-  const [result, setResult] = useState<{ path: string; attempt: number; url?: string; error?: string }>();
+  const [result, setResult] = useState<{ path: string; attempt: number; url?: string; error?: string; unavailable?: boolean }>();
   useEffect(() => {
     if (!enabled) return;
     let active = true;
@@ -79,15 +85,34 @@ export function useMediaURL(path: string, api: MediaApi, enabled = true) {
       setResult({ path, attempt, url });
     }).catch(error => {
       if (active && current === generation) {
-        setResult({ path, attempt, error: error instanceof Error ? error.message : "图片加载失败" });
+        const unavailable = error?.status === 404 || error?.status === 410;
+        setResult({ path, attempt, unavailable,
+          error: unavailable ? "图片已清理或不可用" : error instanceof Error ? error.message : "图片加载失败",
+        });
       }
     });
-    return () => {
+    function dispose() {
+      if (!active) return;
       active = false;
       request.release();
       if (url) URL.revokeObjectURL(url);
+    }
+    function invalidate() {
+      dispose();
+      setResult(undefined);
+    }
+    invalidations.add(invalidate);
+    return () => {
+      invalidations.delete(invalidate);
+      dispose();
     };
   }, [path, api, enabled, attempt]);
   const value = enabled && result?.path === path && result.attempt === attempt ? result : undefined;
-  return { url: value?.url, error: value?.error, retry: () => setAttempt(value => value + 1) };
+  function retry() {
+    if (value?.unavailable) return;
+    const blob = blobs.get(path);
+    if (blob && blobs.delete(path)) bytes -= blob.size;
+    setAttempt(value => value + 1);
+  }
+  return { url: value?.url, error: value?.error, unavailable: value?.unavailable, retry };
 }

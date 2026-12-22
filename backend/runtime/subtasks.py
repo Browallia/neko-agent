@@ -7,7 +7,7 @@ import re
 import sqlite3
 import threading
 import time
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path as FilePath
@@ -1678,6 +1678,11 @@ def _has_live_delivery_owner(db, row, meta):
     return False
 
 
+def has_live_deferred_delivery(db, row):
+    meta = _json_object(row["runner_meta"])
+    return row["delivery_mode"] == "callback" and has_deferred_delivery(meta) and _has_live_delivery_owner(db, row, meta)
+
+
 def _write_deferred_callback(db, row, meta):
     _clear_deferred(meta)
     data = meta.get("closeout") or {}
@@ -1888,6 +1893,7 @@ def _queue_retry(
         context["handoff_prompt"] = previous_handoff or _handoff_prompt(
             db, row, row["error"], row["result"], live_output
         )
+    media.discard_pending(db, row["id"])
     next_attempt = row["attempt"] + 1
     label = None
     if trigger:
@@ -1954,7 +1960,7 @@ def _queue_retry(
     return updated
 
 
-def _import_closeout_images(db, row, fields):
+def _stage_closeout_images(stack, row, fields, steps):
     workdir = FilePath(runners._safe_workdir(row["workdir"]))
     try:
         roots = media.source_roots(workdir)
@@ -1966,25 +1972,24 @@ def _import_closeout_images(db, row, fields):
     candidates = fields.get("images" if explicit else "artifacts", "")
     touched = set()
     if not explicit:
-        for step in db.execute(
-            """SELECT kind,title,detail,files_json FROM subtask_steps
-               WHERE subtask_id=? AND attempt=? AND kind='file_edit' AND coalesce(status,'done')='done'""",
-            (row["id"], row["attempt"]),
-        ):
+        for step in steps:
             for path in _step_files(step):
                 try:
                     touched.add(media.parse_source_path(path, workdir))
                 except media.MediaError:
                     continue
 
+    seen = set()
     for raw in re.split(r"[；;\n]", candidates)[:32]:
         location, _, caption = raw.partition("|")
         location = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+)", "", location.strip())
         link = re.fullmatch(r"!?\[[^\]]*\]\((.*)\)", location)
-        location = (link[1] if link else location).strip().strip(" `\"'")
         # Also accept an explicitly code-formatted artifact followed by a short description.
-        if not explicit and (match := re.match(r"^`([^`]+)`(?:\s+|$)", raw.strip())):
+        if not explicit and (match := re.match(r"^`([^`]+)`(?:\s+|$)", location)):
             location = match[1]
+        elif link:
+            location = link[1]
+        location = location.strip().strip(" `\"'")
         if FilePath(location).suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
             continue
         try:
@@ -1995,11 +2000,18 @@ def _import_closeout_images(db, row, fields):
             require_freshness = temporary or not explicit or media.is_shared_tmp(path)
             if require_freshness and started is None:
                 continue
-            media.ingest_local_image(
-                db, location, allowed_roots=roots, workdir=workdir, subtask_id=row["id"],
-                caption=caption, fresh_since=started - 5 if require_freshness else None,
-                require_owner=temporary,
-            )
+            with ExitStack() as candidate:
+                image = candidate.enter_context(media.stage_image(
+                    location, allowed_roots=roots, workdir=workdir,
+                    caption=caption, fresh_since=started - 5 if require_freshness else None,
+                    require_owner=temporary,
+                ))
+                if image.digest not in seen:
+                    seen.add(image.digest)
+                    stack.enter_context(candidate.pop_all())
+                    yield image
+            if len(seen) == media.MAX_IMAGES:
+                return
         except (media.MediaError, OSError, UnicodeError):
             continue
 
@@ -2012,15 +2024,35 @@ def finish(
         result = redact_plugin_secret(result)
     if isinstance(error, str):
         error = redact_plugin_secret(error)
-    with database() as db:
+    with ExitStack() as staged:
+        image_fields = closeout.image_fields(result)
+        images = []
+        if image_fields and status in ("done", "failed"):
+            with database() as db:
+                row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+                if not row or row["attempt"] != attempt or row["status"] not in ("running", "waiting_approval"):
+                    return
+                steps = db.execute(
+                    """SELECT kind,title,detail,files_json FROM subtask_steps
+                       WHERE subtask_id=? AND attempt=? AND kind='file_edit' AND coalesce(status,'done')='done'""",
+                    (tid, attempt),
+                ).fetchall()
+            images = list(_stage_closeout_images(staged, row, image_fields, steps))
+
+        db = staged.enter_context(database())
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         if not row or row["attempt"] != attempt or row["status"] not in ("running", "waiting_approval"):
             return
         workdir = row["workdir"]
-        image_fields = closeout.image_fields(result)
-        if image_fields and status in ("done", "failed"):
-            _import_closeout_images(db, row, image_fields)
+        # Pending snapshots belong to the attempt being finalized. Preserve older
+        # pictures only when they were already delivered to a message.
+        media.discard_pending(db, tid)
+        for image in images:
+            try:
+                media.commit_image(db, image, subtask_id=tid)
+            except media.MediaError:
+                continue
         parsed_closeout, visible_result = closeout.extract_closeout(result, workdir=workdir)
         if parsed_closeout:
             parsed_closeout.pop("images", None)
@@ -2214,6 +2246,7 @@ def finish(
             publish(db, updated, delivery_reply)
             delivered = status == "done" and cb_status in ("done", "partial")
         if requeue:
+            media.discard_pending(db, tid)
             requeued = db.execute(
                 """UPDATE subtasks SET status='queued', attempt=attempt+1,
                      started_at=NULL, finished_at=NULL, progress='继续处理待注入消息…', last_activity_at=?

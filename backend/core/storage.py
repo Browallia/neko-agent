@@ -713,6 +713,7 @@ def init():
             CREATE INDEX IF NOT EXISTS reply_media_by_message ON reply_media(message_id, ord);
             CREATE INDEX IF NOT EXISTS reply_media_by_subtask ON reply_media(subtask_id, ord);
             CREATE INDEX IF NOT EXISTS reply_media_by_sha ON reply_media(sha256);
+            CREATE INDEX IF NOT EXISTS reply_media_by_path ON reply_media(rel_path);
         """)
 
         task_cols = {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}

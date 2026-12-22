@@ -628,7 +628,10 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 ok = bool(result) and not result.startswith("工具错误")
                 result_obj, summary, subtask_row = {"ok": ok, "result": result}, "MCP 工具", None
             else:
-                ok, result_obj, summary, subtask_row = execute_tool(fn_name, parsed_args, turn)
+                tool_options = {"emit_reply_media": False} if fn_name == "attach_reply_image" else {}
+                ok, result_obj, summary, subtask_row = execute_tool(fn_name, parsed_args, turn, **tool_options)
+            if fn_name == "attach_reply_image" and ok:
+                yield {"reply_media": result_obj["media"]}
             telemetry.tool(started_tool, ok)
             if fn_name == "check_cli" and "state" not in result_obj:
                 result_obj.update(

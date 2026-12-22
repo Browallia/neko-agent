@@ -99,9 +99,12 @@ for (const [engine, mobile] of [[chromium, false], [chromium, true], [webkit, tr
         if (url.pathname.startsWith("/api/media/") || url.pathname.includes("/attachments/")) {
           requests.push({ path: url.pathname, query: url.search, authorization: request.headers().authorization });
           await bitmapGate;
+          if (url.pathname.endsWith(media[2].id)) {
+            return route.fulfill({ status: 404, json: { detail: "图片已清理或不可用" } });
+          }
           if (failFourth && url.pathname.endsWith(media[3].id)) {
             failFourth = false;
-            return route.fulfill({ status: 404, json: { detail: "图片已清理或不可用" } });
+            return route.fulfill({ status: 503, json: { detail: "网络暂不可用" } });
           }
           return route.fulfill({ contentType: "image/png", body: png });
         }
@@ -121,19 +124,22 @@ for (const [engine, mobile] of [[chromium, false], [chromium, true], [webkit, tr
         for (const bitmap of media.slice(1)) {
           turn.reply_media.push(bitmap);
           publish({ type: "chat_meta", id: 9, reply_media: bitmap });
-          await gallery.locator(`[aria-label="查看图片 ${bitmap.caption}"], [aria-label="重试加载 ${bitmap.name}"]`).waitFor();
+          await gallery.locator(`[aria-label="查看图片 ${bitmap.caption}"], [aria-label="重试加载 ${bitmap.name}"], .reply-media-tile:has([title="${bitmap.caption}"]) [role=status]`).waitFor();
           const bounds = await gallery.boundingBox();
           assert.ok(bounds.x + bounds.width <= (mobile ? 390 : 1280));
         }
         await gallery.getByRole("button", { name: "重试加载 preview-4.png" }).click();
         await gallery.getByAltText("示意图 4").waitFor();
-        assert.equal(await gallery.locator("img").count(), 4);
+        assert.equal(await gallery.locator("img").count(), 3);
+        await gallery.getByText("图片已清理或不可用").waitFor();
+        assert.equal(await gallery.getByRole("button", { name: /preview-3/ }).count(), 0);
         await first.click();
         const lightbox = page.getByRole("dialog", { name: "图片预览" });
         const stage = lightbox.locator(".image-lightbox-stage");
         await lightbox.getByAltText("示意图 1").waitFor();
         assert.equal(await lightbox.getByText("1 / 4").count(), 1);
-        await lightbox.getByRole("button", { name: "放大", exact: true }).click();
+        const enlarge = lightbox.getByRole("button", { name: "放大", exact: true });
+        await enlarge.click();
         assert.equal(await lightbox.getByRole("button", { name: "重置缩放" }).textContent(), "125%");
         await lightbox.getByRole("button", { name: "适配屏幕" }).click();
         if (mobile) {
@@ -177,12 +183,31 @@ for (const [engine, mobile] of [[chromium, false], [chromium, true], [webkit, tr
           await save.click();
           assert.equal((await download).suggestedFilename(), "preview-1.png");
         }
-        await page.keyboard.press("Escape");
+        if (mobile) {
+          const swipe = (endX, endY) => stage.evaluate((element, [x, y]) => {
+            element.setPointerCapture = () => {};
+            for (const [type, clientX, clientY] of [
+              ["pointerdown", 200, 300], ["pointermove", x, y], ["pointerup", x, y],
+            ]) {
+              element.dispatchEvent(new PointerEvent(type, {
+                bubbles: true, pointerId: 10, pointerType: "touch", clientX, clientY,
+              }));
+            }
+          }, [endX, endY]);
+          await swipe(80, 300);
+          await lightbox.getByAltText("示意图 2").waitFor();
+          await swipe(200, 420);
+        } else {
+          await stage.locator("img").dblclick();
+          await lightbox.getByText("200%", { exact: true }).waitFor();
+          await page.keyboard.press("Escape");
+        }
         await lightbox.waitFor({ state: "detached" });
         await page.getByRole("button", { name: "查看图片 用户图.png" }).click();
         await lightbox.getByAltText("用户图.png").waitFor();
         assert.ok(requests.length >= 5);
         assert.ok(requests.every(request => request.authorization === `Bearer ${token}` && !request.query));
+        assert.equal(requests.filter(request => request.path.endsWith(media[2].id)).length, 1);
         assert.equal(requests.filter(request => request.path.endsWith(media[0].id)).length, 1);
         revoked = true;
         publish({ type: "device_revoked" });

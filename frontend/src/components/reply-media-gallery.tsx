@@ -14,7 +14,7 @@ function Tile({ item, api, open, solo }: {
   const ref = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
   const [decodeFailed, setDecodeFailed] = useState(false);
-  const { url, error, retry } = useMediaURL(`media/${item.id}`, api, visible);
+  const { url, error, unavailable, retry } = useMediaURL(`media/${item.id}`, api, visible);
 
   useEffect(() => {
     const element = ref.current;
@@ -34,18 +34,21 @@ function Tile({ item, api, open, solo }: {
   }, []);
 
   const label = item.caption || item.name;
-  const ratio = solo ? Math.min(16 / 9, Math.max(4 / 3, item.width / item.height)) : 4 / 3;
+  const ratio = solo && item.width > 0 && item.height > 0
+    ? Math.min(16 / 9, Math.max(3 / 4, item.width / item.height)) : 4 / 3;
   const failure = error || (decodeFailed ? "图片无法解码" : "");
   return (
     <div ref={ref} className="reply-media-tile">
-      <button type="button"
+      {unavailable ? <div className="reply-media-frame" role="status" style={{ aspectRatio: ratio }}>
+        <span className="reply-media-error">{failure}</span>
+      </div> : <button type="button"
         className={`reply-media-frame${url || failure ? "" : " is-loading"}`}
         style={{ aspectRatio: ratio }}
         aria-label={failure ? `重试加载 ${item.name}` : `查看图片 ${label}`}
         onClick={failure ? () => { setDecodeFailed(false); retry(); } : open}>
         {failure ? <span className="reply-media-error">{failure} · 重试</span>
           : url && <img src={url} alt={label} decoding="async" onError={() => setDecodeFailed(true)} />}
-      </button>
+      </button>}
       <div className="reply-media-caption">
         <span title={label}>{label}</span>
         <span>{item.width}×{item.height}</span>

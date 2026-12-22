@@ -76,6 +76,10 @@ export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEven
     const migrated = type === "chat_steered"
       ? turns.filter(item => merged.includes(item.id)).flatMap(item => item.reply_media ?? [])
       : [];
+    const destination = turns.find(item => item.id === target);
+    const replyMedia = type === "chat_steered" ? mergeReplyMedia(
+      mergeReplyMedia(turn?.reply_media, destination?.reply_media), migrated,
+    ) : turn?.reply_media;
     const updated = turns.map((item): Turn => {
       if (merged.includes(item.id) && typeof target === "number") {
         return { ...item, reply: "", steer_status: "merged", merged_into_id: target, ui_cards: [], reply_media: undefined, subtasks: [] };
@@ -84,13 +88,13 @@ export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEven
         return {
           ...item,
           steer_status: item.steer_status === "queued" ? "running" : item.steer_status,
-          reply_media: type === "chat_steered" && turn
-            ? turn.reply_media : migrated.length ? mergeReplyMedia(item.reply_media, migrated) : item.reply_media,
+          reply_media: type === "chat_steered" ? replyMedia : item.reply_media,
         };
       }
       return item;
     });
-    return turn && cursor.id !== target ? upsertChatTurn(updated, turn) : updated;
+    return turn && cursor.id !== target ? upsertChatTurn(updated,
+      type === "chat_steered" ? { ...turn, reply_media: replyMedia } : turn) : updated;
   }
   if (type === "chat_delta" && id === cursor.id && seq !== undefined && seq > cursor.seq) {
     return turns.map((item) => item.id === id && showsReply(item) ? { ...item, reply: item.reply + delta } : item);

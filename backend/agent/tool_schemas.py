@@ -578,7 +578,7 @@ register("list_continuations", "查看最近的自动续跑计划、触发条件
 register(
     "attach_reply_image",
     "发图：将本机 PNG/JPEG/WebP/GIF 图片附到本轮回复。path 或续跑提供的 media_id 二选一。",
-    path={"type": "string", "description": "本机图片路径，支持相对路径和 ~/ 前缀"},
+    path={"type": "string", "description": "本机图片路径。相对路径以当前工作目录为准，支持 ~/ 前缀"},
     media_id={"type": "string", "description": "本次续跑交付数据中的图片 ID"},
     caption={"type": "string", "description": "可选图注，最多 200 字"},
 )

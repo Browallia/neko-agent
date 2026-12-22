@@ -239,10 +239,13 @@ def _insert_message(db, plan, content, reply):
     return mid
 
 
-def media_task_ids(db, mid):
+def running_turn(db, mid):
+    return db.execute(f"SELECT * FROM continuation_plans {_READY} AND message_id=?", (mid,)).fetchone()
+
+
+def media_task_ids(db, plan):
     from backend.runtime.subtasks import continuation_delivery_attempts
 
-    plan = db.execute(f"SELECT * FROM continuation_plans {_READY} AND message_id=?", (mid,)).fetchone()
     return continuation_delivery_attempts(db, plan_task_ids(plan)) if plan else {}
 
 

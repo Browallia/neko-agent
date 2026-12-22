@@ -305,7 +305,7 @@ class ChatScheduler:
                 rows = db.execute(
                     "SELECT * FROM reply_media WHERE message_id=? ORDER BY ord", (previous,),
                 ).fetchall()
-                media.move(db, rows, target)
+                omitted_media = media.move(db, rows, target)
                 if cards:
                     db.execute(
                         "UPDATE messages SET ui_cards=? WHERE id=?",
@@ -323,6 +323,7 @@ class ChatScheduler:
             events.publish("chat_steered", target, {
                 "from_id": previous, "to_id": target, "claimed_ids": ids,
                 "merged_ids": merged_ids, "turn": turn,
+                **({"reply_media_omitted": omitted_media} if omitted_media else {}),
             })
 
     async def _schedule(self):
@@ -394,11 +395,19 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
                 "decision", "decision_resolved", "ui_card", "reply_media", "compacted", "approval_required", "approval_resolved",
                 "tool_call", "tool_result",
             ) if key in payload}
+            if image := meta.get("reply_media"):
+                with database() as db:
+                    anchored = db.execute(
+                        "SELECT 1 FROM reply_media WHERE id=? AND message_id=?", (image["id"], mid),
+                    ).fetchone()
+                if not anchored:
+                    meta.pop("reply_media")
+                    payload = {key: value for key, value in payload.items() if key != "reply_media"}
             if subtask:
                 meta["subtask"] = subtask
             if meta:
                 events.publish("chat_meta", mid, meta)
-        if legacy is not None:
+        if legacy is not None and payload:
             legacy.emit(payload)
 
     def produce():

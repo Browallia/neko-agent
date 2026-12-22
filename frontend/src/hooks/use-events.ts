@@ -51,6 +51,7 @@ export type AppEvent = {
   decision_resolved?: Turn;
   ui_card?: PluginViewCardData;
   reply_media?: ReplyMedia;
+  reply_media_omitted?: number;
   subtask?: Subtask;
   tool_call?: ToolTrace;
   tool_result?: ToolTrace;

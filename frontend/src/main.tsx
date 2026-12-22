@@ -688,12 +688,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     const headers = new Headers(options.headers);
     if (!headers.has("Authorization")) headers.set("Authorization", "Bearer " + token);
     if (!headers.has("X-Neko-Client-Id")) headers.set("X-Neko-Client-Id", nekoClientId());
-    const response = await fetch("./api/" + path, { ...options, cache: "no-store", headers });
+    const response = await fetch("./api/" + path, { cache: "no-store", ...options, headers });
     throwIfAgentAuthFailed(response, token, lockSession);
     if (!response.ok) {
       const detail = (await response.json().catch(() => ({}))).detail;
-      throw Error(
-        typeof detail === "string" ? detail : "请求失败，请检查服务并重试",
+      throw Object.assign(
+        new Error(typeof detail === "string" ? detail : "请求失败，请检查服务并重试"),
+        { status: response.status },
       );
     }
     observeBuild(response.headers.get("X-Neko-Build"));
@@ -1713,6 +1714,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         if (previous !== next) setLiveChat(next);
         setTurns((current) => applyChatEvent(current, previous, event));
         if (type === "chat_steered") {
+          if (event.reply_media_omitted) setToast({ message: "回复最多保留 4 张图片，本次合并已达到上限。" });
           setStoppingId((current) => current === event.from_id ? event.to_id : current);
           setApprovals((current) => current.map((item) =>
             item.scope_type === "main_chat" && item.message_id === event.from_id

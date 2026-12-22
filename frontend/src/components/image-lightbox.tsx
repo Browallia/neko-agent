@@ -12,12 +12,21 @@ const center = (a: Point, b: Point) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2
 
 type Props = { images: PreviewImage[]; initialIndex: number; api: MediaApi; close: () => void };
 
-export function ImageLightbox({ images, initialIndex, api, close }: Props) {
-  const [index, setIndex] = useState(initialIndex);
+function clampIndex(index: number, length: number) {
+  return Number.isFinite(index) ? Math.max(0, Math.min(length - 1, Math.trunc(index))) : 0;
+}
+
+export function ImageLightbox(props: Props) {
+  return props.images.length ? <LightboxDialog {...props} /> : null;
+}
+
+function LightboxDialog({ images, initialIndex, api, close }: Props) {
+  const [selection, setSelection] = useState(initialIndex);
+  const index = clampIndex(selection, images.length);
   const dialog = useRef<HTMLDialogElement>(null);
   const change = (step: number) => {
     dialog.current?.focus({ preventScroll: true });
-    setIndex(current => (current + step + images.length) % images.length);
+    setSelection((index + step + images.length) % images.length);
   };
   return (
     <ModalDialog ref={dialog} className="image-lightbox" aria-label="图片预览" onDismiss={close} onKeyDown={event => {
@@ -25,7 +34,7 @@ export function ImageLightbox({ images, initialIndex, api, close }: Props) {
       event.preventDefault();
       change(event.key === "ArrowLeft" ? -1 : 1);
     }}>
-      <ImageSlide key={index} image={images[index]} index={index} total={images.length}
+      <ImageSlide key={images[index].path} image={images[index]} index={index} total={images.length}
         api={api} change={change} close={close} />
     </ModalDialog>
   );
@@ -35,8 +44,10 @@ function ImageSlide({ image, index, total, api, change, close }: {
   image: PreviewImage; index: number; total: number; api: MediaApi;
   change: (step: number) => void; close: () => void;
 }) {
-  const { url, error, retry } = useMediaURL(image.path, api);
+  const { url, error, unavailable, retry } = useMediaURL(image.path, api);
   const [decodeFailed, setDecodeFailed] = useState(false);
+  const [loadedUrl, setLoadedUrl] = useState<string>();
+  const ready = Boolean(url && loadedUrl === url && !decodeFailed);
   const [view, setView] = useState(FIT);
   const stage = useRef<HTMLDivElement>(null);
   const bitmap = useRef<HTMLImageElement>(null);
@@ -49,14 +60,15 @@ function ImageSlide({ image, index, total, api, change, close }: {
   function bound(next: View): View {
     const area = stage.current;
     const img = bitmap.current;
-    if (next.scale === 1 || !area || !img?.naturalWidth) return FIT;
-    const fit = Math.min(area.clientWidth / img.naturalWidth, area.clientHeight / img.naturalHeight, 1);
-    const maxX = Math.max(0, (img.naturalWidth * fit * next.scale - area.clientWidth) / 2);
-    const maxY = Math.max(0, (img.naturalHeight * fit * next.scale - area.clientHeight) / 2);
+    if (next.scale === 1 || !area || !img?.complete || !img.naturalWidth ||
+        !img.offsetWidth || !img.offsetHeight || !area.clientWidth || !area.clientHeight) return FIT;
+    const maxX = Math.max(0, (img.offsetWidth * next.scale - area.clientWidth) / 2);
+    const maxY = Math.max(0, (img.offsetHeight * next.scale - area.clientHeight) / 2);
     return { scale: next.scale, x: Math.min(maxX, Math.max(-maxX, next.x)), y: Math.min(maxY, Math.max(-maxY, next.y)) };
   }
 
   function zoom(factor: number, origin?: Point, destination = origin) {
+    if (!Number.isFinite(factor) || factor <= 0) return;
     const rect = stage.current?.getBoundingClientRect();
     setView(current => {
       const scale = Math.min(5, Math.max(1, current.scale * factor));
@@ -153,11 +165,11 @@ function ImageSlide({ image, index, total, api, change, close }: {
   return (
     <>
       <div className="image-lightbox-toolbar">
-        <button type="button" aria-label="缩小" disabled={view.scale <= 1} onClick={() => zoom(1 / 1.25)}><Minus /></button>
-        <button type="button" aria-label="重置缩放" onClick={() => setView(FIT)}>{Math.round(view.scale * 100)}%</button>
-        <button type="button" aria-label="放大" disabled={view.scale >= 5} onClick={() => zoom(1.25)}><Plus /></button>
-        <button type="button" aria-label="适配屏幕" onClick={() => setView(FIT)}><Maximize /></button>
-        {url && <a href={url} download={image.name} aria-label="下载原图"><Download /></a>}
+        <button type="button" aria-label="缩小" disabled={!ready || view.scale <= 1} onClick={() => zoom(1 / 1.25)}><Minus /></button>
+        <button type="button" aria-label="重置缩放" disabled={!ready || view.scale <= 1} onClick={() => setView(FIT)}>{Math.round(view.scale * 100)}%</button>
+        <button type="button" aria-label="放大" disabled={!ready || view.scale >= 5} onClick={() => zoom(1.25)}><Plus /></button>
+        <button type="button" aria-label="适配屏幕" disabled={!ready || view.scale <= 1} onClick={() => setView(FIT)}><Maximize /></button>
+        {ready && <a href={url} download={image.name} aria-label="下载原图"><Download /></a>}
         <DialogClose label="关闭预览" />
       </div>
       <div className={`image-lightbox-stage${view.scale > 1 ? " is-zoomed" : ""}`} ref={stage}
@@ -166,10 +178,12 @@ function ImageSlide({ image, index, total, api, change, close }: {
         onClick={event => {
           if (event.target === event.currentTarget && !blockBackdrop.current) close();
         }}>
-        {failed ? <button type="button" onClick={() => { setDecodeFailed(false); retry(); }}>{failed} · 重试</button>
+        {unavailable ? <span role="status">{failed}</span>
+          : failed ? <button type="button" onClick={() => { setDecodeFailed(false); retry(); }}>{failed} · 重试</button>
           : url ? <img ref={bitmap} src={url} alt={image.caption || image.name} draggable={false}
             style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
-            onError={() => setDecodeFailed(true)}
+            onLoad={() => { setLoadedUrl(url); setView(FIT); }}
+            onError={() => { setDecodeFailed(true); setView(FIT); }}
             onDoubleClick={event => {
               if ((event.nativeEvent as globalThis.PointerEvent).pointerType === "touch") return;
               if (event.timeStamp - lastTouch.current < 350) return;
@@ -183,7 +197,7 @@ function ImageSlide({ image, index, total, api, change, close }: {
           <span>{image.caption || image.name}</span>
         </div>
         {total > 1 && <button type="button" aria-label="下一张" onClick={() => change(1)}><ChevronRight /></button>}
-        {url && <a className="image-lightbox-open" href={url} target="_blank" rel="noopener noreferrer">打开原图</a>}
+        {ready && <a className="image-lightbox-open" href={url} target="_blank" rel="noopener noreferrer">打开原图</a>}
       </div>
     </>
   );

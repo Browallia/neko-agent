@@ -1,4 +1,5 @@
 import base64
+import fcntl
 import json
 import os
 import stat
@@ -6,6 +7,7 @@ import struct
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -54,12 +56,11 @@ def view(mid):
 
 
 def import_image(path, mid, **kwargs):
-    with storage.database() as db:
+    with media.stage_image(
+        str(path), workdir=config.PROJECT_ROOT, allowed_roots=media.source_roots(), **kwargs,
+    ) as image, storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
-        return media.ingest_local_image(
-            db, str(path), workdir=config.PROJECT_ROOT, allowed_roots=media.source_roots(),
-            message_id=mid, **kwargs,
-        )
+        return media.commit_image(db, image, message_id=mid)
 
 
 def task(mid, workdir):
@@ -75,8 +76,11 @@ def task(mid, workdir):
 @pytest.mark.parametrize(("data", "expected"), [
     (PNG, ("image/png", 1, 1)),
     (bytes.fromhex("ffd8ffc0000b080004000301011100ffd9"), ("image/jpeg", 3, 4)),
+    (bytes.fromhex("ffd8ff01ffd2ffc3000b080004000301011100ffd9"), ("image/jpeg", 3, 4)),
+    (bytes.fromhex("ffd8ffc9000b080004000301011100ffd9"), ("image/jpeg", 3, 4)),
     (bytes.fromhex("47494638396103000400800000"), ("image/gif", 3, 4)),
     (bytes.fromhex("5249464612000000574542505650384c050000002f02c0000000"), ("image/webp", 3, 4)),
+    (bytes.fromhex("5249464611000000574542505650384c050000002f02c0000000"), ("image/webp", 3, 4)),
     (bytes.fromhex("524946461600000057454250565038580a00000000000000020000030000"), ("image/webp", 3, 4)),
     (bytes.fromhex("524946461600000057454250565038200a0000001000009d012a03000400"), ("image/webp", 3, 4)),
 ])
@@ -150,11 +154,11 @@ def test_snapshot_deduplicates_and_enforces_limit_and_cleanup(house, monkeypatch
     path.write_bytes(PNG + b"extra")
     with pytest.raises(media.MediaError, match="4 张"):
         import_image(path, mid)
-    with pytest.raises(RuntimeError), storage.database() as db:
+    with pytest.raises(RuntimeError), media.stage_image(
+        str(path), workdir=workspace, allowed_roots=media.source_roots(),
+    ) as image, storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
-        media.ingest_local_image(
-            db, str(path), workdir=workspace, message_id=other, allowed_roots={workspace},
-        )
+        media.commit_image(db, image, message_id=other)
         raise RuntimeError("rollback")
     assert len(list((root / "media").glob("*/*.png"))) == 4
     monkeypatch.setattr(config, "read_toml_config", lambda: {"reply_media": {"max_bytes": len(PNG) + 1}})
@@ -212,6 +216,7 @@ def test_attach_tool_mcp_event_and_steer_migration(house, monkeypatch):
     context.write_text(json.dumps({"events_file": str(log), "turn": {"id": current}}))
     worker = subprocess.run(
         [sys.executable, "-c", """
+import fcntl
 import json
 from backend.runtime import app_mcp
 ctx = app_mcp._load_context()
@@ -379,3 +384,203 @@ def test_mcp_media_event_reaches_chat_meta_before_reply_is_finished(house, monke
     assert meta["reply_media"] == attached
     assert received[-1][0] == "chat_done"
     assert received[-1][1]["turn"]["reply_media"] == [attached]
+
+
+def test_configured_roots_and_system_aliases_keep_inner_symlinks_blocked(house, monkeypatch):
+    root, workspace = house
+    home = workspace.parent / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    outside = workspace.parent / "pictures"
+    outside.mkdir()
+    image = outside / "approved.png"
+    image.write_bytes(PNG)
+    private = home / ".ssh"
+    private.mkdir()
+    (private / "secret.png").write_bytes(PNG)
+    hidden_alias = home / "bad"
+    hidden_alias.symlink_to(private)
+    allowed_alias = home / "album"
+    allowed_alias.symlink_to(outside)
+    ancestor = home / "mount"
+    ancestor.symlink_to(workspace.parent)
+    inner = outside / "inner.png"
+    inner.symlink_to(image)
+    temporary = workspace.parent / "shared"
+    temporary.mkdir()
+    tmp_alias = workspace.parent / "system-tmp"
+    tmp_alias.symlink_to(temporary)
+    (temporary / "preview.png").write_bytes(PNG)
+    (temporary / "nested").symlink_to(private)
+    monkeypatch.setattr(media.tempfile, "gettempdir", lambda: str(tmp_alias))
+    (root / "config.toml").write_text(
+        "[reply_media]\nallowed_roots = " + json.dumps(
+            ["/", "~", "~/", "~/.ssh", str(root), str(hidden_alias), str(allowed_alias),
+             str(ancestor / "pictures"), "relative/path"]
+        )
+    )
+    roots = media.source_roots()
+    assert roots[allowed_alias] == roots[ancestor / "pictures"] == outside
+    assert roots[tmp_alias] == temporary
+    assert not {home, private, hidden_alias, root}.intersection(roots)
+    mid = message()
+    assert import_image(allowed_alias / image.name, mid)["name"] == image.name
+    assert import_image(ancestor / "pictures" / image.name, mid)["name"] == image.name
+    assert import_image(tmp_alias / "preview.png", message())["name"] == "preview.png"
+    for path in (allowed_alias / inner.name, tmp_alias / "nested" / "secret.png", hidden_alias / "secret.png"):
+        with pytest.raises(media.MediaError):
+            import_image(path, mid)
+
+
+def test_staging_releases_sqlite_writer_and_new_attempt_replaces_pending(house, monkeypatch):
+    root, workspace = house
+    mid = message()
+    tid = task(mid, workspace)
+    sources = [workspace / f"preview-{i}.png" for i in range(5)]
+    for i, source in enumerate(sources):
+        source.write_bytes(PNG + bytes([i]))
+    with storage.database() as db:
+        for source in sources[:4]:
+            with media.stage_image(str(source), allowed_roots=media.source_roots(), workdir=workspace) as image:
+                media.commit_image(db, image, subtask_id=tid)
+        db.execute("UPDATE subtasks SET attempt=2 WHERE id=?", (tid,))
+    original = media.stage_image
+
+    @contextmanager
+    def check_lock(*args, **kwargs):
+        with original(*args, **kwargs) as image, storage.database() as other:
+            other.execute("PRAGMA busy_timeout=0")
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("UPDATE messages SET reply='并发写入' WHERE id=?", (mid,))
+        with original(*args, **kwargs) as image:
+            yield image
+
+    monkeypatch.setattr(media, "stage_image", check_lock)
+    subtasks.finish(tid, 2, "done", f"<closeout>\nimages: {sources[-1]}\n</closeout>")
+    with storage.database() as db:
+        callback = db.execute("SELECT result_message_id FROM subtasks WHERE id=?", (tid,)).fetchone()[0]
+        assert [image["name"] for image in storage.fetch_turn(db, callback)["reply_media"]] == [sources[-1].name]
+        assert not media.pending_images(db, [tid])
+    assert view(mid)["reply"] == "并发写入"
+    assert not list((root / "media").glob("*/.import-*"))
+
+
+def test_cancellation_during_staging_abandons_files(house, monkeypatch):
+    root, workspace = house
+    source = workspace / "render.png"
+    source.write_bytes(PNG)
+    tid = task(message(), workspace)
+    original = media.stage_image
+
+    @contextmanager
+    def cancel_during_stage(*args, **kwargs):
+        with original(*args, **kwargs) as image:
+            subtasks.cancel(tid)
+            yield image
+
+    monkeypatch.setattr(media, "stage_image", cancel_during_stage)
+    subtasks.finish(tid, 1, "done", f"<closeout>\nimages: {source}\n</closeout>")
+    with storage.database() as db:
+        assert db.execute("SELECT status FROM subtasks WHERE id=?", (tid,)).fetchone()[0] == "cancelled"
+        assert not media.pending_images(db, [tid])
+    assert not any(path.is_file() for path in (root / "media").glob("*/*"))
+
+
+def test_cleanup_protects_live_stages_and_deferred_images(house, monkeypatch):
+    root, workspace = house
+    source = workspace / "old.png"
+    source.write_bytes(PNG)
+    mid = message()
+    dead, held = task(mid, workspace), task(mid, workspace)
+    old = "2001-01-01T00:00:00+00:00"
+    plan = continuations.schedule(mid, continuations.Schedule(wait_for_subtask_ids=[held], instruction="交付图片"))
+    for tid in (dead, held):
+        with media.stage_image(
+            str(source), allowed_roots=media.source_roots(), workdir=workspace,
+        ) as stage, storage.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            media.commit_image(db, stage, subtask_id=tid)
+            db.execute("UPDATE subtasks SET status='cancelled',finished_at=?,runner_meta=? WHERE id=?",
+                       (old, json.dumps({"delivery_deferred_by_plans": [plan["id"] if tid == held else -1]}), tid))
+        source.write_bytes(PNG + b"held")
+    day, = (root / "media").iterdir()
+    abandoned = day / (".import-" + "a" * 32)
+    fresh = day / (".import-" + "b" * 32)
+    inflight = day / (".import-" + "c" * 32)
+    for file in (abandoned, fresh, inflight):
+        file.touch()
+    old = time.time() - 3600
+    for file in (abandoned, inflight):
+        os.utime(file, (old, old))
+    monkeypatch.setattr(config, "read_toml_config", lambda: {"reply_media": {"max_bytes": 0}})
+    with inflight.open("rb") as active:
+        fcntl.flock(active, fcntl.LOCK_EX)
+        media.cleanup()
+        assert inflight.exists()
+    assert fresh.exists() and not abandoned.exists()
+    with storage.database() as db:
+        assert not media.pending_images(db, [dead])
+        ref, = media.pending_images(db, [held])
+        assert (root / "media" / ref["rel_path"]).exists()
+    media.cleanup()
+    assert not inflight.exists()
+
+
+def test_pending_reference_and_inactive_or_background_tool_are_rejected(house):
+    _, workspace = house
+    source = workspace / "pending.png"
+    source.write_bytes(PNG)
+    active, completed = message("running"), message()
+    tid = task(completed, workspace)
+    with media.stage_image(
+        str(source), allowed_roots=media.source_roots(), workdir=workspace,
+    ) as image, storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        pending = media.commit_image(db, image, subtask_id=tid)
+    client = TestClient(web.app)
+    assert client.get(
+        "/api/media/" + pending["id"], headers={"Authorization": "Bearer media-test-master"},
+    ).status_code == 404
+    assert not tools.execute_tool("attach_reply_image", {"media_id": pending["id"]}, {"id": active})[0]
+    assert not tools.execute_tool("attach_reply_image", {"path": str(source)}, {"id": completed})[0]
+    with safety_context(SafetyContext(scope_type="subtask", message_id=active)):
+        assert not tools.execute_tool("attach_reply_image", {"path": str(source)}, {"id": active})[0]
+    assert not app_mcp.execute_mcp_call(
+        "attach_reply_image", {"path": str(source)}, {"turn": {"id": active, "subtask_id": tid}},
+    )["ok"]
+
+
+def test_mcp_relative_paths_use_router_workspace_then_subtask_workdir(house, monkeypatch):
+    root, workspace = house
+    cli_workspace = root / "outputs"
+    cli_workspace.mkdir()
+    monkeypatch.setattr(config, "router_workspace", lambda: cli_workspace)
+    monkeypatch.setattr(config, "SUBTASK_WORKDIR", str(workspace))
+    (cli_workspace / "from-cli.png").write_bytes(PNG)
+    (workspace / "from-project.png").write_bytes(PNG + b"fallback")
+    mid = message("running")
+    ctx = {"turn": {"id": mid}}
+    for name in ("from-cli.png", "from-project.png"):
+        reply = app_mcp.execute_mcp_call("attach_reply_image", {"path": name}, ctx)
+        assert reply["ok"], reply
+        assert reply["media"]["name"] == name
+
+
+def test_steer_preserves_four_media_and_reports_overflow(house, monkeypatch):
+    _, workspace = house
+    previous, target = message("running"), message("queued")
+    published = []
+    expected = []
+    for mid, count in ((target, 2), (previous, 3)):
+        for index in range(count):
+            path = workspace / f"{mid}-{index}.png"
+            path.write_bytes(PNG + bytes((mid, index)))
+            expected.append(import_image(path, mid))
+    monkeypatch.setattr(events, "publish", lambda *args: published.append(args))
+    scheduler = ChatScheduler(SimpleNamespace(), None, None, None)
+    execution = ChatExecution(previous, previous, None)
+    execution.safety = SafetyContext(message_id=previous)
+    scheduler._commit(execution, [target])
+    _, _, payload = published[-1]
+    assert payload["reply_media_omitted"] == 1
+    assert payload["turn"]["reply_media"] == expected[:4]

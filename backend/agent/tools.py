@@ -4,7 +4,9 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import date
+from pathlib import Path
 
 from fastapi import HTTPException
 
@@ -355,6 +357,7 @@ def execute_tool(
     *,
     request_approval: Callable[[str, dict, dict], str] | None = None,
     plugin_only: bool = False,
+    emit_reply_media: bool = True,
 ) -> tuple[bool, dict, str, dict | None]:
     """Execute a registered tool safely. Returns (ok, payload, summary, created_subtask)."""
     from backend.plugins import manager as plugins
@@ -506,25 +509,42 @@ def execute_tool(
             ):
                 return False, {"ok": False, "error": "请在当前回复中提供一个图片路径或续跑图片引用"}, "附图未成功", None
             try:
-                # Native CLI paths are relative to router_workspace. Direct calls use the project.
-                workdir = config.ROOT / "router_workspace" if turn.get("_app_mcp") else config.PROJECT_ROOT
-                roots = media.source_roots() if path else ()
-                with database() as db:
+                with ExitStack() as staged:
+                    image = None
+                    if path:
+                        local_workdir = Path(eff_ctx.workdir or config.SUBTASK_WORKDIR).expanduser().absolute()
+                        workdir = config.router_workspace() if turn.get("_app_mcp") else local_workdir
+                        roots = media.source_roots(workdir, local_workdir)
+                        try:
+                            image = staged.enter_context(media.stage_image(
+                                path, allowed_roots=roots, workdir=workdir, caption=caption,
+                            ))
+                        except media.MediaError as exc:
+                            if (
+                                not turn.get("_app_mcp") or not isinstance(exc.__cause__, FileNotFoundError)
+                                or Path(path).is_absolute() or path.startswith("~")
+                            ):
+                                raise
+                            image = staged.enter_context(media.stage_image(
+                                path, allowed_roots=roots, workdir=local_workdir, caption=caption,
+                            ))
+                    db = staged.enter_context(database())
                     db.execute("BEGIN IMMEDIATE")
                     mid = storage.reply_anchor(db, eff_ctx.message_id)
-                    if not db.execute("SELECT 1 FROM messages WHERE id=?", (mid,)).fetchone():
-                        raise media.MediaError("当前回复不存在")
+                    active = db.execute("SELECT steer_status FROM messages WHERE id=?", (mid,)).fetchone()
+                    plan = continuations.running_turn(db, mid)
+                    cancelled = eff_ctx.cancel_token is not None and eff_ctx.cancel_token.is_cancelled
+                    wrong_turn = base_ctx.message_id is not None and storage.reply_anchor(db, base_ctx.message_id) != mid
+                    if active is None or cancelled or wrong_turn or (active["steer_status"] != "running" and not plan):
+                        raise media.MediaError("当前回复已结束或不存在")
                     if media_id:
-                        ids = continuations.media_task_ids(db, mid)
-                        item = media.attach_pending(db, media_id, mid, ids)
+                        item = media.attach_pending(db, media_id, mid, continuations.media_task_ids(db, plan))
                     else:
-                        item = media.ingest_local_image(
-                            db, path, allowed_roots=roots, workdir=workdir, message_id=mid, caption=caption,
-                        )
+                        item = media.commit_image(db, image, message_id=mid)
             except (media.MediaError, OSError, RuntimeError, UnicodeError) as exc:
                 error = str(exc) if isinstance(exc, media.MediaError) else "图片路径或存储不可用"
                 return False, {"ok": False, "error": error}, "附图未成功", None
-            if eff_ctx.emit_event is not None:
+            if emit_reply_media and eff_ctx.emit_event is not None:
                 eff_ctx.emit_event({"reply_media": item})
             return True, {"ok": True, "media": item}, "已附加图片", None
         if name == "check_cli":

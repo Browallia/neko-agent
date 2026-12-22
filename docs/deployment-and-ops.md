@@ -170,7 +170,7 @@ bash install.sh --service runit
 
 助手附图与后台任务回传的图片会复制到 `$AGENT_HOME/media/`。每条回复最多 4 张，每张最多 10 MiB，支持 PNG、JPEG、WebP 和 GIF。备份历史图片时请同时备份媒体目录和 SQLite。
 
-默认来源包括仓库工作目录、系统临时目录和 `$AGENT_HOME` 下的 `outputs`、`reports`、`uploads`、`router_workspace`。临时目录的图片必须属于服务进程的用户。可在 `$AGENT_HOME/config.toml` 中追加具体的绝对来源目录。启动时和之后每天回收孤儿文件，并在超出软上限时清理最旧的图片文件。聊天记录保留原文字及图片占位。将 `max_bytes` 设为 `0` 会在清理时回收所有图片文件。
+默认来源包括仓库工作目录、系统临时目录和 `$AGENT_HOME` 下的 `outputs`、`reports`、`uploads`、`router_workspace`。临时目录的图片必须属于服务进程的用户。可在 `$AGENT_HOME/config.toml` 中追加具体的绝对来源目录。启动时和之后每天回收孤儿文件，并在超出软上限时清理最旧的图片文件。聊天记录保留原文字及图片占位。将 `max_bytes` 设为 `0` 会在清理时回收所有已交付图片文件。仍待交付的图片保留至交付结算。图片缓存重用前会通过 Bearer 鉴权重新验证。
 
 ```toml
 [reply_media]
