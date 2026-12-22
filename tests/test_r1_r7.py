@@ -327,6 +327,11 @@ def test_r4_dreaming_profile_read_modify_write_holds_lock(agent_home, monkeypatc
 
 
 def test_r5_network_summary_releases_connection_before_writing(agent_home, monkeypatch):
+    from backend.runtime.adapters import dsh_acp
+
+    retired = []
+    monkeypatch.setattr(dsh_acp, "retire_main_session", lambda: retired.append(True))
+    storage.set_settings({"dsh_main_thread_id": "old-session"})
     with storage.database() as db:
         add_turn(db)
     original_database = storage.database
@@ -353,6 +358,8 @@ def test_r5_network_summary_releases_connection_before_writing(agent_home, monke
     assert result["compacted"]
     assert result["compaction"]["summary"] == "合成摘要"
     assert "合成摘要" in (storage.MEM / "session_summary.md").read_text()
+    assert storage.get_settings()["dsh_main_thread_id"] == ""
+    assert retired == [True]
 
 
 def test_r5_simultaneous_summaries_commit_once(agent_home, monkeypatch):

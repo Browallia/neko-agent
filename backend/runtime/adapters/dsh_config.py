@@ -83,11 +83,16 @@ def shared_balance() -> bool:
     )
 
 
-def home() -> Path:
+def home_path() -> Path:
     root = config.ROOT.resolve()
     path = root / "native" / "dsh-local"
     if path.resolve() != path or path == (Path.home() / ".dsh").resolve():
         raise RuntimeFailure("DSH 隔离目录不能指向符号链接或宿主 ~/.dsh")
+    return path
+
+
+def home() -> Path:
+    path = home_path()
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.chmod(0o700)
     return path
@@ -95,7 +100,7 @@ def home() -> Path:
 
 def verify_profile(profile: str) -> None:
     """An automated profile uses only the CLI's shipped bundles and our patch."""
-    directory = home()
+    directory = home_path()
     profiles = directory / "profiles"
     location = profiles / profile
     manifest = location / "package.json"
@@ -177,7 +182,7 @@ def _check(argv: list[str]) -> str:
             text=True,
             errors="replace",
             timeout=4,
-            env=cli_env({"DSH_HOME": str(home())}),
+            env=cli_env({"DSH_HOME": str(home_path())}),
             cwd=config.ROOT,
         )
     except (OSError, RuntimeFailure, subprocess.TimeoutExpired):

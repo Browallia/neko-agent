@@ -127,7 +127,7 @@ def subtask_sandbox(task: dict) -> str:
 
 
 def dsh_subtask_sandbox(task: dict) -> str:
-    if task.get("main") or task.get("task_mode") == "research":
+    if task.get("main") or str(task.get("task_mode") or "").strip().lower() == "research":
         return "read-only"
     configured = subtask_sandbox(task)
     return "workspace-write" if configured == "danger-full-access" else configured
@@ -1286,7 +1286,10 @@ async def run_subtask(
     if provider in ("codex", "claude", "dsh"):
         runner = run_codex if provider == "codex" else run_claude
         options = dict(on_step=on_step, on_delta=on_delta, control=control)
-        if not task.get("main") and (provider != "dsh" or task.get("task_mode") not in (*READ_ONLY_TASK_MODES, "research")) and plugins.schemas():
+        dsh_readonly = provider == "dsh" and str(task.get("task_mode") or "").strip().lower() in (
+            *READ_ONLY_TASK_MODES, "research"
+        )
+        if not task.get("main") and not dsh_readonly and plugins.schemas():
             from backend.safety.broker import get_approval_broker
 
             with tempfile.TemporaryDirectory(prefix="neko-plugin-mcp-") as temp:

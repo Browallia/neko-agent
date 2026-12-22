@@ -5,9 +5,21 @@ import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from backend.runtime import runners
+import pytest
+
+from backend.runtime import aux_llm, providers, runners
 from backend.runtime.adapters import dsh, dsh_acp, dsh_config
-from backend.runtime.adapters.base import MidLoopSteerHook, RuntimeTurn, SteerMessage
+from backend.runtime.adapters.base import (
+    MidLoopSteerHook,
+    PendingMessage,
+    RuntimeEvent,
+    RuntimeFailure,
+    RuntimeHealth,
+    RuntimeTurn,
+    SteerMessage,
+    TurnControl,
+)
+from backend.runtime.adapters.process import JsonRpcError
 
 
 def _turn(**changes):
@@ -45,6 +57,7 @@ def test_health_stages_fail_closed(monkeypatch, tmp_path):
 
 def test_profile_and_endpoint_fail_closed(monkeypatch, tmp_path):
     monkeypatch.setattr(dsh_config, "home", lambda: tmp_path)
+    monkeypatch.setattr(dsh_config, "home_path", lambda: tmp_path)
     monkeypatch.setattr(dsh_config, "binary", lambda: "/tmp/dsh")
     monkeypatch.setattr(dsh_config, "_check", lambda args: "v24.22.3" if args[0] == "node" else "1.0.0")
     monkeypatch.setattr(dsh_config, "_sandbox_probe", lambda: True)
@@ -84,7 +97,27 @@ def test_dsh_worker_sandbox_never_escalates_readonly(monkeypatch):
     assert runners.dsh_subtask_sandbox({"task_mode": "design"}) == "read-only"
     assert runners.dsh_subtask_sandbox({"task_mode": "review"}) == "read-only"
     assert runners.dsh_subtask_sandbox({"task_mode": "research"}) == "read-only"
+    assert runners.dsh_subtask_sandbox({"task_mode": " Research "}) == "read-only"
+    assert runners.dsh_subtask_sandbox({"task_mode": " REVIEW "}) == "read-only"
     assert runners.dsh_subtask_sandbox({"task_mode": "execute", "main": True}) == "read-only"
+
+
+def test_dsh_readonly_modes_skip_plugin_mcp(monkeypatch):
+    async def run(task, *args, **kwargs):
+        assert "_plugin_mcp" not in task
+        return runners.RunnerResult(text="ok")
+
+    monkeypatch.setattr(runners, "run_claude", run)
+    monkeypatch.setattr(runners.plugins, "schemas", lambda: pytest.fail("read-only task queried plugin schemas"))
+
+    async def progress(message):
+        pass
+
+    for mode in (" Research ", " REVIEW ", " Design "):
+        result = asyncio.run(runners.run_subtask(
+            {"target_provider": "dsh", "task_mode": mode}, [], progress, asyncio.Event(),
+        ))
+        assert result.text == "ok"
 
 
 class _Stdin:
@@ -193,6 +226,62 @@ async def _headless_resume_and_cancel(monkeypatch, tmp_path):
         pass
     else:
         raise AssertionError("headless cancel must interrupt the read")
+
+
+@pytest.mark.parametrize("frames", [
+    [{"type": "error", "message": "Session NOT FOUND"}],
+    [{"type": "final", "reason": {"kind": "ERROR", "message": "cwd does not match"}}],
+])
+def test_headless_resume_rejection_from_json(monkeypatch, tmp_path, frames):
+    async def verify():
+        monkeypatch.setattr(dsh_config, "home", lambda: tmp_path)
+        monkeypatch.setattr(dsh_config, "credentials", lambda: ("key", "https://api.deepseek.com", "deepseek-official"))
+        monkeypatch.setattr(dsh_config, "verify_profile", lambda profile: None)
+        monkeypatch.setattr(dsh_config, "binary", lambda: "/tmp/dsh")
+
+        @asynccontextmanager
+        async def fake_process(args, cwd, env, **kwargs):
+            yield _Process(frames)
+
+        monkeypatch.setattr(dsh, "managed_process", fake_process)
+        with pytest.raises(dsh.ResumeRejected):
+            [event async for event in dsh._stream_headless(_turn(session_id="old"), None)]
+
+    asyncio.run(verify())
+
+
+def test_adapter_fallbacks_for_acp_and_resume(monkeypatch):
+    async def verify():
+        adapter = dsh.DshAdapter()
+
+        async def health():
+            return RuntimeHealth(True, "ready")
+
+        monkeypatch.setattr(adapter, "probe_health", health)
+        monkeypatch.setattr(dsh_config.dsh_catalog, "options", lambda: {"worker_profile": "acp"})
+
+        async def acp_unavailable(turn, cancel):
+            yield RuntimeEvent("progress", "starting")
+            raise dsh.AcpUnavailable("missing ACP")
+
+        async def headless(turn, cancel):
+            yield RuntimeEvent("done", turn.user_text)
+
+        monkeypatch.setattr(dsh_acp, "stream_acp", acp_unavailable)
+        monkeypatch.setattr(dsh, "_stream_headless", headless)
+        events = [event async for event in adapter.stream(_turn(), None)]
+        assert events[-1].value == "hello"
+
+        async def acp_rejected(turn, cancel):
+            if turn.session_id:
+                raise dsh.ResumeRejected("gone")
+            yield RuntimeEvent("done", turn.user_text)
+
+        monkeypatch.setattr(dsh_acp, "stream_acp", acp_rejected)
+        events = [event async for event in adapter.stream(_turn(session_id="old", fallback_prompt="complete prompt"), None)]
+        assert events[-1].value == "complete prompt"
+
+    asyncio.run(verify())
 
 
 def test_acp_resume_stream_and_cancel(monkeypatch):
@@ -354,3 +443,342 @@ async def _acp_midloop_steer(monkeypatch):
     assert connection.steered == [(12, "new request")]
     assert connection.channel.prompts[0]["sessionId"] == connection.channel.prompts[1]["sessionId"] == "sid"
     assert connection.channel.prompts[1]["prompt"] == [{"type": "text", "text": "new request"}]
+
+
+def test_acp_wake_without_pending_keeps_prompt_running():
+    async def verify():
+        class Channel:
+            def __init__(self):
+                self.started = asyncio.Event()
+                self.finish = asyncio.Event()
+                self.cancelled = False
+
+            async def request(self, method, params, **kwargs):
+                self.started.set()
+                await self.finish.wait()
+                return {"stopReason": "end_turn"}
+
+        class Connection:
+            channel = Channel()
+            session = "sid"
+
+            async def interrupt(self, task):
+                self.channel.cancelled = True
+                return await task
+
+        wake = asyncio.Event()
+        stream = dsh_acp._prompt(Connection(), [], None, wake, lambda: [])
+        task = asyncio.create_task(anext(stream))
+        await Connection.channel.started.wait()
+        wake.set()
+        await asyncio.sleep(0.02)
+        assert not Connection.channel.cancelled
+        assert not task.done()
+        Connection.channel.finish.set()
+        assert (await asyncio.wait_for(task, 1))[0] == "result"
+        await stream.aclose()
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("image", "当前 DSH ACP 模型未公布图片输入能力"),
+    ("refusal", "DSH ACP 未能完成本轮回复"),
+    ("session", "DSH ACP 没有返回会话 ID"),
+    ("backlog", "DSH ACP 流事件积压"),
+])
+def test_acp_business_failure_is_preserved(monkeypatch, case, expected):
+    async def verify():
+        class Channel:
+            async def request(self, method, params, on_notification=None, **kwargs):
+                if case == "backlog":
+                    for _ in range(2001):
+                        on_notification({"method": "session/update", "params": {"sessionId": "sid"}})
+                return {"stopReason": "refusal"}
+
+        class Connection:
+            channel = Channel()
+            images = False
+            broken = False
+            session = "sid"
+
+            async def select_session(self, sid, cancel):
+                if case == "session":
+                    raise RuntimeFailure(expected)
+                return "sid"
+
+            def idle_config(self, turn):
+                pass
+
+        @asynccontextmanager
+        async def fake_connection(turn, cancel):
+            yield Connection()
+
+        monkeypatch.setattr(dsh_acp, "_connection", fake_connection)
+        turn = _turn(images=[("image/png", b"png")]) if case == "image" else _turn()
+        with pytest.raises(RuntimeFailure, match=expected):
+            [event async for event in dsh_acp.stream_acp(turn, None)]
+
+    asyncio.run(verify())
+
+
+def test_is_configured_never_probes_or_writes(monkeypatch, tmp_path):
+    from backend.core import config
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(dsh_config, "binary", lambda: "/usr/bin/dsh")
+    monkeypatch.setattr(dsh_config, "credentials", lambda: ("key", "https://api.deepseek.com", "deepseek-official"))
+    monkeypatch.setattr(dsh_config, "health", lambda **kwargs: pytest.fail("blocking probe"))
+    assert dsh.DshAdapter().is_configured()
+    assert not (tmp_path / "native").exists()
+    assert dsh_config.home_path() == tmp_path / "native" / "dsh-local"
+    assert not (tmp_path / "native").exists()
+
+
+def test_full_health_probe_does_not_create_dsh_home(monkeypatch, tmp_path):
+    from backend.core import config
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(dsh_config, "binary", lambda: "/tmp/dsh")
+    monkeypatch.setattr(dsh_config, "_check", lambda args: "v24.22.3" if args[0] == "node" else "1.0.0")
+    monkeypatch.setattr(dsh_config, "credentials", lambda: ("key", "https://api.deepseek.com", "deepseek-official"))
+    monkeypatch.setattr(dsh_config, "_sandbox_probe", lambda: True)
+    assert dsh_config.health(refresh=True).available
+    assert not (tmp_path / "native").exists()
+
+
+def test_key_unbind_retires_acp_connection(monkeypatch, tmp_path):
+    from backend.core import config
+
+    retired = []
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(config, "read_secrets", lambda: {providers.KEY: "old-key"})
+    monkeypatch.setattr(config, "activate_deepseek", lambda value: setattr(config, "DEEPSEEK_API_KEY", value))
+    monkeypatch.setattr(providers.quotas, "invalidate", lambda: None)
+    monkeypatch.setattr(dsh_acp, "retire_main_session", lambda: retired.append(True))
+    assert providers.persist("")["status"] == "unconfigured"
+    assert retired == [True]
+
+
+def test_aux_dsh_uses_isolated_workdir_and_replace_text(monkeypatch):
+    class Adapter:
+        async def stream(self, turn, cancel):
+            assert turn.workdir != "/"
+            assert await asyncio.to_thread(Path(turn.workdir).is_dir)
+            assert turn.sandbox == "read-only" and not turn.allow_native_tools
+            assert "user" in turn.user_text
+            yield RuntimeEvent("delta", "draft")
+            yield RuntimeEvent("replace_text", "final")
+
+    monkeypatch.setattr(aux_llm.adapters, "get_adapter", lambda provider: Adapter())
+    text, _, _ = asyncio.run(aux_llm._invoke("dsh", "model", [{"role": "user", "content": "user"}], False, deadline=1))
+    assert text == "final"
+
+
+def test_main_connection_reuse_rebuild_and_retirement(monkeypatch):
+    async def verify():
+        created = []
+        opened = asyncio.Event()
+        gate = asyncio.Event()
+
+        class FakeConnection:
+            def __init__(self, turn, env, rows):
+                class Proc:
+                    returncode = None
+
+                    async def wait(self):
+                        await asyncio.Event().wait()
+
+                self.channel = type("Channel", (), {"proc": Proc()})()
+                self.broken = False
+                self.closed = False
+                created.append(self)
+                opened.set()
+
+            def activate(self, turn):
+                pass
+
+            def deactivate(self):
+                pass
+
+            async def open(self, turn, cancel):
+                pass
+
+            async def close(self):
+                self.closed = True
+
+        env = {"key": "first"}
+        rows = []
+        monkeypatch.setattr(dsh_acp.dsh_config, "env", lambda turn: dict(env))
+        monkeypatch.setattr(dsh_acp.dsh_config, "patch", lambda *args, **kwargs: list(rows))
+        monkeypatch.setattr(dsh_acp.dsh_config, "binary", lambda: "dsh")
+        monkeypatch.setattr(dsh_acp, "Connection", FakeConnection)
+        pool = dsh_acp.MainConnection()
+
+        async def first():
+            async with pool.lease(_turn(main_session=True), None):
+                await gate.wait()
+
+        task = asyncio.create_task(first())
+        await asyncio.wait_for(opened.wait(), 1)
+        second = asyncio.create_task(pool.lease(_turn(main_session=True), None).__aenter__())
+        await asyncio.sleep(0)
+        assert len(created) == 1 and not second.done()
+        second.cancel()
+        await asyncio.gather(second, return_exceptions=True)
+        gate.set()
+        await task
+        async with pool.lease(_turn(main_session=True), None):
+            assert len(created) == 1
+        env["key"] = "second"
+        async with pool.lease(_turn(main_session=True), None):
+            assert len(created) == 2 and created[0].closed
+        rows.append({"id": "schema-rev"})
+        async with pool.lease(_turn(main_session=True), None):
+            assert len(created) == 3 and created[1].closed
+        await pool.close()
+        assert created[2].closed
+
+    asyncio.run(verify())
+
+
+def test_main_connection_idle_expiry_and_shutdown(monkeypatch):
+    async def verify():
+        closed = asyncio.Event()
+
+        class Proc:
+            returncode = None
+
+            async def wait(self):
+                await asyncio.Event().wait()
+
+        class FakeConnection:
+            def __init__(self, turn, env, rows):
+                self.channel = type("Channel", (), {"proc": Proc()})()
+                self.broken = False
+
+            def activate(self, turn):
+                pass
+
+            def deactivate(self):
+                pass
+
+            async def open(self, turn, cancel):
+                pass
+
+            async def close(self):
+                closed.set()
+
+        monkeypatch.setattr(dsh_acp.dsh_config, "env", lambda turn: {})
+        monkeypatch.setattr(dsh_acp.dsh_config, "patch", lambda *args, **kwargs: [])
+        monkeypatch.setattr(dsh_acp.dsh_config, "binary", lambda: "dsh")
+        monkeypatch.setattr(dsh_acp, "Connection", FakeConnection)
+        monkeypatch.setattr(dsh_acp, "IDLE_SECONDS", 0.01)
+        dsh_acp.bind_main_loop()
+        pool = dsh_acp._main_connection
+        async with pool.lease(_turn(main_session=True), None):
+            pass
+        await asyncio.wait_for(closed.wait(), 1)
+        assert pool.current is None
+        closed.clear()
+        async with pool.lease(_turn(main_session=True), None):
+            pass
+        dsh_acp.retire_main_session()
+        await asyncio.wait_for(closed.wait(), 1)
+        assert pool.current is None
+        await dsh_acp.shutdown()
+        assert dsh_acp.main_loop() is None
+
+    asyncio.run(verify())
+
+
+def test_acp_connection_context_reload_and_cleanup(monkeypatch, tmp_path):
+    context = tmp_path / "context.json"
+    secret = tmp_path / "secret"
+    context.write_text(json.dumps({"turn": {"id": 1, "content": "old"}}))
+    secret.write_text("secret")
+    monkeypatch.setattr(dsh_config, "patch", lambda *args, **kwargs: [])
+    turn = _turn(main_session=True, app_mcp_context=str(context), safety_secret_file=str(secret))
+    connection = dsh_acp.Connection(turn, {}, [])
+    connection.activate(turn)
+    assert connection.context.exists() and connection.secret.read_text() == "secret"
+    connection.set_steered_context(2, "new")
+    assert json.loads(connection.context.read_text())["turn"] == {"id": 2, "content": "new"}
+    connection.deactivate()
+    assert not connection.context.exists() and not connection.secret.exists()
+    asyncio.run(connection.stack.aclose())
+
+
+def test_acp_patch_enables_dynamic_app_context_reload(monkeypatch, tmp_path):
+    monkeypatch.setattr(dsh_config, "home", lambda: tmp_path)
+    monkeypatch.setattr(dsh_config, "credentials", lambda: ("key", "https://api.deepseek.com", "deepseek-official"))
+    turn = _turn(main_session=True, app_mcp_context="/tmp/source-context")
+    rows = dsh_config.patch(turn, "acp", app_context="/tmp/live-context", secret_file="/tmp/live-secret")
+    mcp = next(item for row in rows for item in row.get("insert", []) if item["id"].startswith("neko-mcp-"))
+    assert mcp["config"]["env"]["NEKO_APP_RELOAD_CONTEXT"] == "1"
+
+
+def test_acp_session_switch_allows_unsupported_close():
+    async def verify():
+        class Channel:
+            async def request(self, method, params, **kwargs):
+                if method == "session/close":
+                    raise JsonRpcError("unsupported", -32601, "method not found")
+                return {"sessionId": "new"}
+
+            def drain_notifications(self):
+                pass
+
+        connection = object.__new__(dsh_acp.Connection)
+        connection.channel = Channel()
+        connection.session = "old"
+        connection.cwd = "/tmp"
+        assert await connection.select_session("", None) == "new"
+
+    asyncio.run(verify())
+
+
+def test_headless_steer_resume_rejection_starts_fresh(monkeypatch, tmp_path):
+    async def verify():
+        monkeypatch.setattr(dsh_config, "home", lambda: tmp_path)
+        monkeypatch.setattr(dsh_config, "credentials", lambda: ("key", "https://api.deepseek.com", "deepseek-official"))
+        monkeypatch.setattr(dsh_config, "verify_profile", lambda profile: None)
+        monkeypatch.setattr(dsh_config, "binary", lambda: "/tmp/dsh")
+        calls = []
+
+        @asynccontextmanager
+        async def fake_process(args, cwd, env, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:
+                proc = _Process([{"type": "session", "sessionId": "old"}])
+                proc.stdout = asyncio.StreamReader()
+                proc.stdout.feed_data(b'{"type":"session","sessionId":"old"}\n')
+            elif len(calls) == 2:
+                proc = _Process([{"type": "error", "message": "Session NOT FOUND"}])
+            else:
+                proc = _Process([{"type": "session", "sessionId": "new"}, {"type": "final", "text": "updated"}])
+            yield proc
+
+        monkeypatch.setattr(dsh, "managed_process", fake_process)
+        wake = asyncio.Event()
+        messages = [PendingMessage(7, "new request", "steer")]
+
+        async def pop_next():
+            wake.clear()
+            return messages.pop(0) if messages else None
+
+        async def complete(*args):
+            pass
+
+        control = TurnControl(wake, pop_next, complete)
+        events = []
+        async for event in dsh._stream_headless(_turn(control=control), None):
+            events.append(event)
+            if event.kind == "session" and event.value == "old":
+                wake.set()
+        assert events[-1].kind == "done"
+        assert any(event.kind == "turn_boundary" for event in events)
+        assert calls[1][calls[1].index("--session-id") + 1] == "old"
+        assert "--session-id" not in calls[2]
+
+    asyncio.run(verify())

@@ -134,9 +134,13 @@ class Connection:
         if self.session:
             if sid == self.session:
                 return sid
-            await self.channel.request(
-                "session/close", {"sessionId": self.session}, cancel_event=cancel
-            )
+            try:
+                await self.channel.request(
+                    "session/close", {"sessionId": self.session}, cancel_event=cancel
+                )
+            except JsonRpcError as exc:
+                if exc.code != -32601:
+                    raise
             self.session = ""
         params = {"cwd": self.cwd, "mcpServers": []}
         if sid:
@@ -380,7 +384,7 @@ def _update(packet, sid, projection):
     return None
 
 
-async def _prompt(current, content, cancel, wake):
+async def _prompt(current, content, cancel, wake, peek_pending=None):
     """Read one RPC at a time while streaming notifications and accepting an interrupt."""
     channel = current.channel
     changed = asyncio.Event()
@@ -405,10 +409,15 @@ async def _prompt(current, content, cancel, wake):
     waiters = [
         waiter for waiter in (waiting_cancel, waiting_steer) if waiter is not None
     ]
+    final_output = False
     try:
         while True:
             while frames:
-                yield "frame", frames.popleft()
+                frame = frames.popleft()
+                update = record(record(frame.get("params")).get("update"))
+                if update.get("sessionUpdate") == "agent_message_chunk":
+                    final_output = True
+                yield "frame", frame
             if task.done():
                 yield "result", task.result()
                 return
@@ -425,6 +434,10 @@ async def _prompt(current, content, cancel, wake):
                 raise asyncio.CancelledError
             if waiting_steer and waiting_steer.done() and not task.done():
                 wake.clear()
+                waiting_steer = asyncio.create_task(wake.wait())
+                waiters = [waiter for waiter in (waiting_cancel, waiting_steer) if waiter]
+                if peek_pending is not None and (final_output or not peek_pending()):
+                    continue
                 result = await current.interrupt(task)
                 while frames:
                     yield "frame", frames.popleft()
@@ -475,7 +488,9 @@ async def stream_acp(turn, cancel):
                 projection = Projection(turn.workdir)
                 current.idle_config(turn)
                 outcome, result = "", {}
-                async with aclosing(_prompt(current, content, cancel, wake)) as stream:
+                async with aclosing(
+                    _prompt(current, content, cancel, wake, midloop.peek_pending if midloop else None)
+                ) as stream:
                     async for kind, frame in stream:
                         if kind == "frame":
                             event = _update(frame, sid, projection)
@@ -497,7 +512,7 @@ async def stream_acp(turn, cancel):
                             "turn_boundary", message_id, {"mode": pending.mode}
                         )
                         continue
-                if midloop and (outcome == "steer" or wake.is_set()):
+                if midloop and not projection.chunks and (outcome == "steer" or wake.is_set()):
                     pending = midloop.peek_pending()
                     wake.clear()
                     if pending:
@@ -524,5 +539,9 @@ async def stream_acp(turn, cancel):
         raise
     except RuntimeIdleTimeout:
         raise RuntimeIdleTimeout("DSH ACP 长时间无响应，已关闭连接") from None
-    except (RuntimeFailure, OSError) as exc:
+    except JsonRpcError as exc:
+        raise failure(str(exc), "DSH ACP 会话失败，请重试") from None
+    except RuntimeFailure:
+        raise
+    except OSError as exc:
         raise failure(str(exc), "DSH ACP 会话失败，请重试") from None

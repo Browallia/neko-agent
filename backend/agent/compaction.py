@@ -511,6 +511,7 @@ def compact_session(
 
     cli_chat.clear_native_session("codex")
     cli_chat.clear_native_session("claude")
+    cli_chat.clear_native_session("dsh")
     return {
         "compacted": True,
         "message": f"已压缩 {len(target_rows)} 轮对话（累计覆盖 {total_covered} 轮，原 {chars_before} 字 → {len(summary)} 字）",

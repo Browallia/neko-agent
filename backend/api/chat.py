@@ -251,7 +251,7 @@ class ChatScheduler:
                 meta.key != expected.key or meta.decision or expected.decision
                 or (selected and meta.legacy is not None)
                 or image_count + count > MAX_ATTACHMENTS
-                or (count and execution is not None and meta.provider != "codex")
+                or (count and execution is not None and meta.provider not in ("codex", "dsh"))
             ):
                 break
             if selected and count and meta.provider == "ollama":
@@ -342,7 +342,7 @@ class ChatScheduler:
                     self.queued_meta.pop(mid, None)
                 execution = ChatExecution(ids[0], ids[-1], meta)
                 if not meta.decision and (
-                    meta.provider in ("deepseek", "ollama")
+                    meta.provider in ("deepseek", "ollama", "dsh")
                     or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
                 ):
                     execution.steer_hook = MidLoopSteerHook(

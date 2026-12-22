@@ -44,6 +44,13 @@ def text_value(*values) -> str:
     return next((value for value in values if isinstance(value, str) and value), "")
 
 
+def _resume_rejected(detail: str) -> bool:
+    return any(
+        phrase in detail.lower()
+        for phrase in ("does not exist", "not resumable", "not found", "cwd does not match")
+    )
+
+
 def usage(value) -> dict[str, int]:
     data = record(value)
     result = {}
@@ -142,7 +149,9 @@ class DshAdapter:
     probe_health = staticmethod(dsh_config.probe_health)
 
     def is_configured(self) -> bool:
-        return dsh_config.health().available
+        # Routing is synchronous and hot. The full probe runs when a turn starts
+        # or the auth endpoint is queried; it must not block unrelated chats.
+        return bool(dsh_config.binary() and dsh_config.credentials()[0])
 
     async def stream(self, turn: RuntimeTurn, cancel_event=None):
         from backend.runtime.adapters.dsh_acp import stream_acp
@@ -193,6 +202,7 @@ async def _stream_headless(turn: RuntimeTurn, cancel):
     message_id = control.initial_message_id if control else None
     mode = "read-only" if dsh_config.readonly(turn) else "workspace-write"
     totals = {}
+    steered_restart = False
     with dsh_config.temporary_patch(dsh_config.patch(turn, "headless")) as path:
         while True:
             args = [
@@ -216,6 +226,7 @@ async def _stream_headless(turn: RuntimeTurn, cancel):
             version_usage = {}
             usage_seen = False
             opened = False
+            resume_error = False
             async with managed_process(
                 args, turn.workdir, dsh_config.env(turn), capture_stderr=True
             ) as proc:
@@ -304,28 +315,32 @@ async def _stream_headless(turn: RuntimeTurn, cancel):
                                     version_usage.get(field, 0) + amount
                                 )
                     elif kind == "error":
-                        raise failure(json.dumps(frame))
-                if not next_message:
+                        detail = json.dumps(frame, ensure_ascii=False)
+                        if sid and not opened and _resume_rejected(detail):
+                            resume_error = True
+                            break
+                        raise failure(detail)
+                if not next_message and not resume_error:
                     code = await wait_or_cancel(proc.wait(), cancel)
                     stderr = bytes(getattr(proc, "stderr_tail", b"")).decode(
                         errors="replace"
                     )
-                    reason = record(record(final).get("reason"))
-                    if code or reason.get("kind") == "error":
-                        if (
-                            sid
-                            and not opened
-                            and (
-                                "does not exist" in stderr or "not resumable" in stderr
-                            )
-                        ):
-                            raise ResumeRejected("DSH 无法恢复该会话")
+                    reason = record(final).get("reason")
+                    detail = stderr + json.dumps(reason, ensure_ascii=False)
+                    if sid and not opened and _resume_rejected(detail):
+                        resume_error = True
+                    elif code or str(record(reason).get("kind") or "").lower() == "error":
                         raise failure(
-                            stderr + json.dumps(reason),
-                            f"DSH Headless 执行失败（退出码 {code}）",
+                            detail, f"DSH Headless 执行失败（退出码 {code}）",
                         )
-                    if final is None:
+                    if final is None and not resume_error:
                         raise RuntimeFailure("DSH Headless 流缺少 final 事件")
+            if resume_error:
+                if steered_restart:
+                    sid = ""
+                    steered_restart = False
+                    continue
+                raise ResumeRejected("DSH 无法恢复该会话")
             streamed = "".join(projection.chunks)
             answer = (
                 text_value(
@@ -365,3 +380,4 @@ async def _stream_headless(turn: RuntimeTurn, cancel):
                 "turn_boundary", next_message.id, {"mode": next_message.mode}
             )
             message_id, prompt = next_message.id, next_message.content
+            steered_restart = True

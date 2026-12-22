@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 
 from backend.core import config
 from backend.runtime import quotas, runners
-from backend.runtime.adapters import dsh_config
+from backend.runtime.adapters import dsh_acp, dsh_config
 
 api = APIRouter(prefix="/api/providers")
 
@@ -93,6 +93,7 @@ def persist(value: str):
             raise HTTPException(500, "无法更新本机凭证文件，请检查权限与格式") from None
         config.activate_deepseek(value)
         quotas.invalidate()
+        dsh_acp.retire_main_session()
         return key_status()
 
 
