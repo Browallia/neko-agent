@@ -8,12 +8,13 @@ const window = new Window();
 Object.assign(globalThis, {
   window,
   document: window.document,
+  localStorage: window.localStorage,
   IS_REACT_ACT_ENVIRONMENT: true,
 });
 const { createRoot } = await import("react-dom/client");
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
-    return nextResolve(specifier === "../lib/event-stream" ? specifier + ".ts" : specifier, context);
+    return nextResolve(["../lib/event-stream", "../lib/agent-token"].includes(specifier) ? specifier + ".ts" : specifier, context);
   },
 });
 const { useEvents } = await import("../src/hooks/use-events.ts");

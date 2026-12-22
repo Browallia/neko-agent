@@ -404,6 +404,10 @@ def init():
         BEGIN IMMEDIATE;
         CREATE TEMP TABLE first_install AS
           SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table');
+        CREATE TABLE IF NOT EXISTS devices(
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, alias TEXT NOT NULL DEFAULT '',
+            platform TEXT NOT NULL DEFAULT '', token_hash TEXT UNIQUE NOT NULL,
+            created_at REAL NOT NULL, last_seen_at REAL NOT NULL, revoked_at REAL);
         CREATE TABLE IF NOT EXISTS plugins(
             id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0,
             approved_digest TEXT NOT NULL DEFAULT '');
