@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronRight, RefreshCw } from "lucide-react";
-import type { Quotas } from "./insights";
+import { quotaKeys, quotaMeta, type Quotas } from "./insights";
 import { PROVIDER_META, type ProviderKey } from "../lib/model-meta";
 
 type QuotaBucket = {
@@ -12,7 +12,7 @@ type QuotaBucket = {
 };
 
 type RingSource = {
-  key: ProviderKey;
+  key: string;
   name: string;
   color: string;
   soft: string;
@@ -102,8 +102,8 @@ export function QuotaRingsWidget({
   const closeTimer = useRef<number | undefined>(undefined);
 
   const sources = useMemo<RingSource[]>(() => {
-    const keys: ProviderKey[] = ["agy", "codex", "deepseek"];
-    const enabled = keys.filter((k) => {
+    const enabled = quotaKeys(quotas).filter((k) => {
+      if (quotas?.[k]?.kind === "extra") return Boolean(quotas[k].rings?.length);
       if (modelsByProvider?.[k]) return true;
       if (subtaskRoutes?.[k]?.length) return true;
       if (quotas?.[k] && quotas[k].source !== "未配置") return true;
@@ -134,7 +134,7 @@ export function QuotaRingsWidget({
     }
 
     return enabled.map((key) => {
-      const meta = PROVIDER_META[key];
+      const meta = quotaMeta(key);
       const info = quotas?.[key];
       const buckets = info?.rings || [];
       const isLoading = !quotas;
@@ -143,26 +143,14 @@ export function QuotaRingsWidget({
       let headline = isLoading ? "…" : "—";
       let isWarning = false;
 
-      if (key === "deepseek") {
-        const bal = buckets[0];
-        if (bal?.amount != null) {
-          const num = Number(bal.amount);
-          fillPercent =
-            num > 0
-              ? Math.min(
-                  96,
-                  Math.max(
-                    18,
-                    Math.round((Math.log10(num + 1) / Math.log10(101)) * 100),
-                  ),
-                )
-              : 0;
-          headline = formatCompactCurrency(bal.label, bal.amount);
-          isWarning = num <= 1;
-        } else if (!isLoading) {
-          fillPercent = 0;
-          headline = "—";
-        }
+      const bal = buckets[0];
+      if (bal?.amount != null) {
+        const num = Number(bal.amount);
+        fillPercent = num > 0
+          ? Math.min(96, Math.max(18, Math.round((Math.log10(num + 1) / Math.log10(101)) * 100)))
+          : 0;
+        headline = formatCompactCurrency(bal.label, bal.amount);
+        isWarning = num <= 1;
       } else {
         const numeric = buckets.filter(
           (b): b is QuotaBucket & { percent: number } =>
@@ -179,7 +167,7 @@ export function QuotaRingsWidget({
 
       return {
         key,
-        name: meta.name,
+        name: info?.title || meta.name,
         color: meta.color,
         soft: meta.soft,
         track: meta.track,
@@ -194,7 +182,7 @@ export function QuotaRingsWidget({
     });
   }, [quotas, modelsByProvider, subtaskRoutes]);
 
-  // Adaptive SVG geometry: 1 ring (spacious), 2 rings, or 3 concentric rings
+  // Fit additional channels inside the same icon without painting over earlier arcs.
   const ringGeometries = useMemo(() => {
     const count = sources.length;
     if (count === 1) {
@@ -206,11 +194,10 @@ export function QuotaRingsWidget({
         { r: 12.5, strokeWidth: 4.0 },
       ];
     }
-    return [
-      { r: 19.5, strokeWidth: 3.4 },
-      { r: 14, strokeWidth: 3.4 },
-      { r: 8.5, strokeWidth: 3.4 },
-    ];
+    const step = Math.min(5.5, 17 / count);
+    return Array.from({ length: count }, (_, i) => ({
+      r: 19.5 - step * i, strokeWidth: step * 0.62,
+    }));
   }, [sources.length]);
 
   const scheduleClose = () => {
@@ -281,7 +268,7 @@ export function QuotaRingsWidget({
           ref={cardRef}
           className="qr-hover-card"
           role="tooltip"
-          style={{ left: coords.left, bottom: coords.bottom }}
+          style={{ left: coords.left, bottom: coords.bottom, maxHeight: `calc(100vh - ${coords.bottom + 12}px)` }}
           onMouseEnter={openHover}
           onMouseLeave={scheduleClose}
         >
@@ -318,8 +305,7 @@ export function QuotaRingsWidget({
                   </small>
                 </div>
 
-                {src.key === "deepseek" ? (
-                  src.buckets.length > 0 ? (
+                {src.buckets[0]?.amount != null ? (
                     <div className="qr-balance-row">
                       {src.buckets.map((b) => (
                         <div className="qr-balance-pill" key={b.label}>
@@ -332,9 +318,6 @@ export function QuotaRingsWidget({
                         </div>
                       ))}
                     </div>
-                  ) : (
-                    <div className="qr-empty-note">{src.sourceLabel}</div>
-                  )
                 ) : src.buckets.length > 0 ? (
                   <div className="qr-bucket-bars">
                     {src.buckets.map((b) => {
@@ -430,9 +413,7 @@ export function QuotaRingsWidget({
         <div className="qr-svg-box" aria-hidden="true">
           <svg viewBox="0 0 46 46" className="qr-svg">
             {sources.map((src, idx) => {
-              const geom =
-                ringGeometries[idx] ||
-                ringGeometries[ringGeometries.length - 1];
+              const geom = ringGeometries[idx];
               const circumference = 2 * Math.PI * geom.r;
               const pct = src.isLoading ? 0 : src.fillPercent;
               const dashOffset = circumference * (1 - pct / 100);

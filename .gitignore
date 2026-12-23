@@ -126,6 +126,7 @@ tests/*
 !tests/test_wiki_pipeline.py
 !tests/test_harness_p0_p1_upgrade.py
 !tests/test_agy_catalog.py
+!tests/test_codex_channels.py
 !tests/test_plugin_platform_p1.py
 
 !tests/test_plugin_platform_p2.py

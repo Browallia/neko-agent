@@ -323,20 +323,29 @@ def resolve_route(provider, model=None, prompt="", kind=None, effort="", *, allo
         choices = [*choices, *agy_catalog.wait_for_cold_models()]
     if not choices or (model and model not in choices):
         raise HTTPException(400, "请配置子任务模型或选择可用的目标路由")
-    if provider == "codex" and (model or choices[0]) in codex_deepseek.MODELS:
+    chosen_model = model or choices[0]
+    if provider == "codex" and chosen_model in codex_deepseek.MODELS:
         if is_runner_quota_exhausted("deepseek"):
             raise HTTPException(429, "DeepSeek 额度已耗尽")
-        return provider, model or choices[0], None
+        return provider, chosen_model, None
+    if provider == "codex" and codex_catalog.provider_for(chosen_model):
+        if chosen_model == "default":
+            _, configured_model, _ = codex_catalog._catalog_sources(config.resolve_codex_home())
+            chosen_model = configured_model or chosen_model
+        return provider, chosen_model, None
     if is_runner_quota_exhausted(provider):
         if not allow_quota_fallback:
             raise HTTPException(429, "所选执行器额度已耗尽")
         for backup in ("agy", "codex", "ollama", "deepseek"):
             if backup == "deepseek" and not config.USE_DEEPSEEK:
                 continue
-            if backup in available and not is_runner_quota_exhausted(backup):
-                return backup, available[backup][0], provider
+            if backup in available:
+                backup_model = available[backup][0]
+                custom_codex = backup == "codex" and bool(codex_catalog.provider_for(backup_model))
+                if custom_codex or not is_runner_quota_exhausted(backup):
+                    return backup, backup_model, provider
         raise HTTPException(429, "当前执行器额度已耗尽，暂无可用备选")
-    return provider, model or choices[0], None
+    return provider, chosen_model, None
 
 
 def from_chat(text, provider, allow_deep_regex=True):
@@ -635,6 +644,7 @@ def listing(
             "routes": available,
             "provider_efforts": codex_catalog.all_supported_efforts(available),
             "codex_efforts": codex_catalog.choices(),
+            "codex_channels": codex_catalog.channel_meta(),
         }
 
 

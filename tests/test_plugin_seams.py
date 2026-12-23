@@ -626,3 +626,30 @@ def test_history_attention_is_display_only_and_preserves_model_input(root):
         assert storage.fetch_turn(db, insert(0, raw))["content"] == raw
         broken = storage.fetch_turn(db, insert(1, raw.replace("[{", "!")))
         assert not broken["content"] and broken["attention_cards"][0]["title"] == "插件提醒"
+
+
+def test_custom_codex_provider_bypasses_exhausted_native_subscription_quota(root, monkeypatch):
+    from backend.runtime import subtasks
+
+    catalog = root / "copilot-models.json"
+    catalog.write_text(json.dumps({"models": [{"slug": "gpt-6.3-astra", "visibility": "list", "supported_reasoning_levels": [{"effort": "medium"}]}]}))
+    codex_home = root / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text('model = "gpt-6.3-astra"\nmodel_reasoning_effort = "medium"\n')
+    runtime_dir = root / "runtime"
+    runtime_dir.mkdir(mode=0o700, exist_ok=True)
+    reg = runtime_dir / "codex_provider.json"
+    reg.write_text(json.dumps({
+        "name": "codex-copilot",
+        "base_url": "http://127.0.0.1:22690",
+        "model_catalog_json": str(catalog),
+        "http_headers": {"X-Codex-Copilot-Surface": "codex"},
+        "host_pid": os.getpid(),
+    }))
+    reg.chmod(0o600)
+    monkeypatch.setenv("PERSONAL_AGENT_CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(config, "CODEX_BIN", "/usr/bin/true")
+    monkeypatch.setattr(subtasks, "is_runner_quota_exhausted", lambda provider: provider == "codex")
+
+    assert subtasks.resolve_route("codex", "gpt-6.3-astra", "修复 bug", "code") == ("codex", "gpt-6.3-astra", None)
+    assert subtasks.resolve_route("codex", "default", "修复 bug", "code") == ("codex", "gpt-6.3-astra", None)

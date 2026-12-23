@@ -2778,6 +2778,43 @@ dialog .drawer-card-hint {
   flex-direction: column;
   gap: 2px;
 }
+.mp-channel-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 9px 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+.mp-channel-group-head::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--border-subtle);
+}
+.model-channel {
+  --channel-color: var(--text-secondary);
+  flex: 0 0 auto;
+  max-width: 46%;
+  padding: 2px 7px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: color-mix(in srgb, var(--channel-color) 78%, var(--text-primary));
+  background: color-mix(in srgb, var(--channel-color) 14%, transparent);
+}
+.model-channel[data-tone="provider"] { --channel-color: var(--brand-codex); }
+.model-channel[data-tone="api"] { --channel-color: var(--brand-agy); }
+.model-channel[data-tone="deepseek"] { --channel-color: var(--brand-deepseek); }
+.mp-trigger[data-channel] .mp-trigger-prefix {
+  color: var(--text-secondary);
+  font-weight: 650;
+}
 .mp-model-top {
   display: flex;
   align-items: center;
@@ -2921,6 +2958,18 @@ dialog .drawer-card-hint {
   .mp-trigger .model-tier,
   .mp-trigger-chevron {
     display: none;
+  }
+  .mp-trigger[data-channel] {
+    width: auto;
+    text-align: left;
+  }
+  .mp-trigger[data-channel] .mp-brand { display: none; }
+  .mp-trigger[data-channel] .mp-trigger-title,
+  .mp-trigger[data-channel] .mp-trigger-prefix {
+    display: block;
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 
@@ -3103,6 +3152,19 @@ dialog .drawer-card-hint {
 }
 
 /* Upgraded SVG Gauges in Drawer */
+.quota-manage {
+  display: block;
+  width: fit-content;
+  margin-top: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  font-size: 12px;
+}
+.gauges .auth-badge.error { color: var(--status-danger); }
+.gauges .auth-badge { flex-shrink: 0; }
+.gauge-head-title, .gauge-source, .qr-hover-source-head { overflow-wrap: anywhere; }
 .gauge-head-title {
   display: inline-flex;
   align-items: center;
@@ -3251,6 +3313,7 @@ dialog .drawer-card-hint {
 
 /* Hover Floating Detail Card */
 .qr-hover-card {
+  overflow-y: auto;
   position: fixed;
   z-index: 65;
   width: 304px;
@@ -3310,6 +3373,7 @@ dialog .drawer-card-hint {
 }
 .qr-hover-source-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }

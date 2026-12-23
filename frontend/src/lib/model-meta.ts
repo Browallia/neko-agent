@@ -91,6 +91,8 @@ export const PROVIDER_META: Record<ProviderKey, ProviderMeta> = {
 };
 
 export type ModelDisplay = {
+  channel?: string;
+  channelTone?: "provider" | "api" | "native" | "deepseek";
   title: string;
   tier?: string;
   tierTone?: "xhigh" | "high" | "medium" | "low" | "fast" | "default";
@@ -167,11 +169,30 @@ const KNOWN_MODELS: Record<string, Omit<ModelDisplay, "raw">> = {
   },
 };
 
+export type ChannelInfo = {
+  channel: string;
+  kind: NonNullable<ModelDisplay["channelTone"]>;
+  base_model?: string;
+};
+export type CodexChannels = Record<string, ChannelInfo>;
+
 export function formatModelDisplay(
   provider: string,
   modelId: string | null | undefined,
+  channelInfo?: ChannelInfo,
 ): ModelDisplay {
   const raw = (modelId || "").trim();
+  const slug = channelInfo?.base_model?.trim() || raw.replace(/^api-[a-f0-9]{6,32}--(.+)$/, "$1");
+  const display = describeModel(provider, slug);
+  const channel = channelInfo?.channel
+    ? { channel: channelInfo.channel, channelTone: channelInfo.kind }
+    : /^api-[a-f0-9]+--/.test(raw)
+      ? { channel: "外部 API", channelTone: "api" as const }
+      : {};
+  return { ...display, ...channel, raw: raw || "default" };
+}
+
+function describeModel(provider: string, raw: string): ModelDisplay {
   if (!raw || raw === "default") {
     const pName =
       PROVIDER_META[provider as ProviderKey]?.name || provider.toUpperCase();

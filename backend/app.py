@@ -550,6 +550,7 @@ def messages(
     return {"messages": turns, **live, **chat_stats()}
 
 
+@app.get("/api/stats")
 @app.get("/api/chat/stats")
 def chat_stats():
     with database() as db:
@@ -591,6 +592,7 @@ def chat_stats():
             "deepseek_models": ds_models if config.DEEPSEEK_API_KEY else [],
             "subtask_routes": routes,
             "codex_efforts": codex_catalog.choices(),
+            "codex_channels": codex_catalog.channel_meta(),
             "settings": public,
             "usage": usage,
             "remaining": max(0, budget - used) if budget > 0 else None,

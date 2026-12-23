@@ -10,8 +10,45 @@ type Bucket = {
 };
 export type Quotas = Record<
   string,
-  { source: string; at?: string; rings?: Bucket[] }
+  {
+    source: string;
+    at?: string;
+    rings?: Bucket[];
+    kind?: "extra";
+    title?: string;
+    badge_status?: "ready" | "logged_out" | "unconfigured" | "error";
+    manage_url?: string;
+  }
 >;
+
+type QuotaKey = "agy" | "codex" | "deepseek" | "codex_provider" | `api_source:${string}`;
+
+export function quotaKeys(data?: Quotas): QuotaKey[] {
+  const keys: QuotaKey[] = ["agy", "codex"];
+  if (data?.codex_provider?.kind === "extra") keys.push("codex_provider");
+  for (const key of Object.keys(data ?? {})) {
+    if (key.startsWith("api_source:") && data?.[key].kind === "extra") {
+      keys.push(key as `api_source:${string}`);
+    }
+  }
+  return [...keys, "deepseek"];
+}
+
+export function quotaMeta(key: QuotaKey | "ollama") {
+  if (key === "codex_provider") return PROVIDER_META.ollama;
+  if (key === "agy" || key === "codex" || key === "deepseek" || key === "ollama")
+    return PROVIDER_META[key];
+  return PROVIDER_META.claude;
+}
+
+const extraLabels = {
+  ready: "已就绪", logged_out: "待登录", unconfigured: "待配余额令牌", error: "查询异常",
+};
+
+function localLink(url?: string) {
+  const match = url?.match(/^http:\/\/(?:127\.0\.0\.1|localhost):([0-9]{1,5})\/[^\s\\]*$/);
+  return match && +match[1] > 0 && +match[1] <= 65535 ? url : undefined;
+}
 
 function Ring({
   bucket,
@@ -112,9 +149,12 @@ export function Gauges({
 }) {
   return (
     <>
-      {(["agy", "codex", "deepseek", "ollama"] as const).map((key) => {
+      {([...quotaKeys(data), "ollama"] as const).map((key) => {
         const info = data?.[key];
-        const meta = PROVIDER_META[key];
+        const meta = quotaMeta(key);
+        const service = key === "agy" || key === "codex" || key === "deepseek" ? key : null;
+        const status = info?.badge_status ?? "error";
+        const link = info?.kind === "extra" && localLink(info.manage_url);
         const local = key === "ollama";
         const reported =
           (usage[key]?.tokens || 0) - (usage[key]?.estimated || 0);
@@ -124,10 +164,12 @@ export function Gauges({
             <div className="row">
               <span className="gauge-head-title">
                 <span className="ui-dot" style={{ background: meta.color }} />
-                <b>{runnerLabels[key]}</b>
+                <b>{info?.title || runnerLabels[key]}</b>
               </span>
-              {!local ? (
-                <Badge state={accounts.auth?.[key]} />
+              {service ? (
+                <Badge state={accounts.auth?.[service]} />
+              ) : !local ? (
+                <span className={`auth-badge ${status}`}><i />{extraLabels[status]}</span>
               ) : (
                 <small>
                   {info?.at &&
@@ -166,7 +208,12 @@ export function Gauges({
                 本应用累计 · 供应商已上报 {reported.toLocaleString()} Token
               </small>
             )}
-            {!local && <Connection service={key} accounts={accounts} />}
+            {service && <Connection service={service} accounts={accounts} />}
+            {link && (
+              <a className="quota-manage" href={link} target="_blank" rel="noopener noreferrer">
+                配置模型源与余额令牌 ↗
+              </a>
+            )}
           </div>
         );
       })}

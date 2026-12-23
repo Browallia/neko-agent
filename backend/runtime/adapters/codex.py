@@ -273,7 +273,7 @@ class CodexAppServerAdapter:
             "multi_agent_v2",
         ]
         active_provider = config.codex_provider()
-        selected_provider = codex_catalog.provider_for(model) if model else None
+        selected_provider = codex_catalog.provider_for(model or "default")
         reg_provider = selected_provider or (
             active_provider
             if active_provider and codex_catalog.provider_models(active_provider)

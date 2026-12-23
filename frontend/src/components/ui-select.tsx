@@ -4,6 +4,8 @@ import { Check, ChevronDown } from "lucide-react";
 export type SelectOption = {
   value: string;
   label: string;
+  prefixBadge?: string;
+  prefixTone?: string;
   badge?: string;
   badgeTone?: string;
   description?: string;
@@ -139,6 +141,11 @@ export function CustomSelect({
               style={{ background: selected.dotColor }}
             />
           )}
+          {selected?.prefixBadge && (
+            <span className="model-channel" data-tone={selected.prefixTone} title={selected.prefixBadge}>
+              {selected.prefixBadge}
+            </span>
+          )}
           <span className="ui-select-label">
             {selected ? selected.label : placeholder}
           </span>
@@ -192,6 +199,11 @@ export function CustomSelect({
                         className="ui-dot"
                         style={{ background: opt.dotColor }}
                       />
+                    )}
+                    {opt.prefixBadge && (
+                      <span className="model-channel" data-tone={opt.prefixTone} title={opt.prefixBadge}>
+                        {opt.prefixBadge}
+                      </span>
                     )}
                     <span className="ui-select-opt-title">{opt.label}</span>
                     {opt.badge && (

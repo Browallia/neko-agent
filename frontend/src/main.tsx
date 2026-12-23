@@ -120,6 +120,7 @@ import {
   PROVIDER_META,
   PROVIDER_ORDER,
   formatModelDisplay,
+  type CodexChannels,
   type ProviderKey,
 } from "./lib/model-meta";
 import { EffortQuickTrigger, EffortSelector, MainEffortControl, type MainEffortProps, type ProviderEfforts } from "./components/codex-effort";
@@ -199,6 +200,7 @@ type Settings = WebSearchPreferences & {
   deepseek_model: string;
 };
 type Stats = {
+  codex_channels?: CodexChannels;
   codex_efforts?: Record<string, string[]>;
   auto_provider?: string;
   provider_efforts?: ProviderEfforts;
@@ -1735,11 +1737,11 @@ function App() {
       if (!active.length) {
         const meta = PROVIDER_META[key];
         const fmt = selectedModel
-          ? formatModelDisplay(key, selectedModel)
+          ? displayModel(key, selectedModel)
           : null;
         const label =
           fmt && fmt.raw !== "default"
-            ? `${meta.name} · ${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`
+            ? `${fmt.channel || meta.name} · ${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`
             : meta.name;
         setToast({ message: `已切换至 ${label}` });
       }
@@ -2208,7 +2210,7 @@ function App() {
             const meta = PROVIDER_META[key];
             const fmt =
               value && meta.multiModel
-                ? formatModelDisplay(key, value)
+                ? displayModel(key, value)
                 : null;
             const Icon = PROVIDER_ICONS[key];
             return (
@@ -2235,7 +2237,7 @@ function App() {
                     {fmt
                       ? fmt.raw === "default"
                         ? "CLI 默认"
-                        : `${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`
+                        : `${fmt.channel ? fmt.channel + " · " : ""}${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`
                       : value || "未配置"}
                   </small>
                 </span>
@@ -2275,6 +2277,18 @@ function App() {
 
   const providerEfforts = stats?.provider_efforts ?? queue.providerEfforts;
   const codexEfforts = stats?.codex_efforts ?? queue.codexEfforts;
+  const codexChannels = stats?.codex_channels ?? queue.codexChannels;
+  function displayModel(key: string, id: string) {
+    return formatModelDisplay(key, id, key === "codex" ? codexChannels[id] : undefined);
+  }
+  function modelOption(key: string, value: string) {
+    const fmt = displayModel(key, value);
+    return {
+      value, label: fmt.title, prefixBadge: fmt.channel, prefixTone: fmt.channelTone,
+      badge: fmt.tier, badgeTone: fmt.tierTone, description: fmt.description,
+      meta: fmt.raw !== "default" && fmt.channelTone !== "api" ? fmt.raw : undefined,
+    };
+  }
   function effortLevels(key: string | undefined, modelId: string | null | undefined) {
     if (!key || !modelId) return undefined;
     return providerEfforts[key]?.[modelId] ?? (key === "codex" ? codexEfforts[modelId] : undefined);
@@ -2558,6 +2572,7 @@ function App() {
           {!locked && chat ? (
             <>
               <ModelPicker
+                codexChannels={codexChannels}
                 provider={provider}
                 currentModel={model}
                 autoModel={stats?.model}
@@ -3404,23 +3419,14 @@ function App() {
                       value={newTaskModel}
                       options={[
                         {
+                          ...modelOption(newTaskProvider, activeSubtaskModels[0]),
                           value: "",
                           label: "默认模型",
-                          badge: activeSubtaskModels[0],
+                          badge: displayModel(newTaskProvider, activeSubtaskModels[0]).title,
                           badgeTone: "default",
                           description: "跟随该执行器的首选模型",
                         },
-                        ...activeSubtaskModels.map((m) => {
-                          const fmt = formatModelDisplay(newTaskProvider, m);
-                          return {
-                            value: m,
-                            label: fmt.title,
-                            badge: fmt.tier,
-                            badgeTone: fmt.tierTone,
-                            description: fmt.description,
-                            meta: fmt.raw !== "default" ? fmt.raw : undefined,
-                          };
-                        }),
+                        ...activeSubtaskModels.map((m) => modelOption(newTaskProvider, m)),
                       ]}
                       onChange={(val) => {
                         if (val !== newTaskModel) setTaskEffort("");
@@ -3570,17 +3576,7 @@ function App() {
                       ariaLabel="主模型"
                       disabled={blocked}
                       value={stats.models[provider] || ""}
-                      options={(selectableModels[provider] || []).map((m) => {
-                        const fmt = formatModelDisplay(provider, m);
-                        return {
-                          value: m,
-                          label: fmt.title,
-                          badge: fmt.tier,
-                          badgeTone: fmt.tierTone,
-                          description: fmt.description,
-                          meta: fmt.raw !== "default" ? fmt.raw : undefined,
-                        };
-                      })}
+                      options={(selectableModels[provider] || []).map((m) => modelOption(provider, m))}
                       onChange={(val) => choose(provider as ProviderKey, val)}
                     />
                   </div>

@@ -44,7 +44,7 @@ import {
   Slash,
   Square,
 } from "lucide-react";
-import { formatModelDisplay } from "../lib/model-meta";
+import { formatModelDisplay, type CodexChannels } from "../lib/model-meta";
 import { Markdown } from "./markdown";
 import { ApprovalCard } from "./approval-card";
 import type { ApprovalDecisionScope, ApprovalItem } from "../lib/approval-types";
@@ -78,7 +78,7 @@ export function formatRunnerName(provider: string, model?: string | null): strin
   if (fmt.raw === "default") {
     return base;
   }
-  return `${base} · ${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`;
+  return `${base} · ${fmt.channel ? fmt.channel + " · " : ""}${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`;
 }
 
 export function humanizeProgress(progress?: string | null): string {
@@ -333,6 +333,7 @@ type Page = {
   items: Subtask[];
   routes: Record<string, string[]>;
   codex_efforts?: Record<string, string[]>;
+  codex_channels?: CodexChannels;
   provider_efforts?: ProviderEfforts;
   cursor: number;
 };
@@ -346,6 +347,7 @@ export function useSubtasks(
   const [tasks, setTasks] = useState<Record<number, Subtask>>({});
   const [providerEfforts, setProviderEfforts] = useState<ProviderEfforts>({});
   const [codexEfforts, setCodexEfforts] = useState<Record<string, string[]>>({});
+  const [codexChannels, setCodexChannels] = useState<CodexChannels>({});
   const [routes, setRoutes] = useState<Page["routes"]>({});
   const [warning, setWarning] = useState("");
   const latest = useRef(tasks);
@@ -412,6 +414,7 @@ export function useSubtasks(
           if (closed) return;
           setRoutes(page.routes);
           setCodexEfforts(page.codex_efforts ?? {});
+          setCodexChannels(page.codex_channels ?? {});
           setProviderEfforts(page.provider_efforts ?? {});
           merge(rows, true);
           cursor = initial;
@@ -468,7 +471,7 @@ export function useSubtasks(
     };
   }, [enabled, merge, subscribe]);
 
-  return { tasks, routes, codexEfforts, providerEfforts, merge, warning };
+  return { tasks, routes, codexEfforts, codexChannels, providerEfforts, merge, warning };
 }
 
 function useLiveElapsed(startedAt?: string | null, active = false): number | null {
