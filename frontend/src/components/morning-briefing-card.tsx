@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from "react";
-import { CalendarRange, ChevronDown, ChevronRight, RotateCcw, Sunrise, Trash2 } from "lucide-react";
+import { BookOpen, CalendarRange, ChevronDown, ChevronRight, History, ListTodo, RotateCcw, Sparkles, Sunrise, Trash2 } from "lucide-react";
 import type { BriefingPluginSection, MorningBriefing } from "../lib/chat-types";
 import { todoDisplayDetail, todoDisplaySummary } from "../lib/todo-display";
 import { proposalLabels, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
@@ -18,6 +18,7 @@ type Props = {
   openSpace: (slug: string) => void;
   openEcho: (id: number) => void;
   openDreaming: () => void;
+  openHistory?: () => void;
   openProposals: () => void;
   resolveProposal?: ResolveProposal;
   resolvingProposal?: ProposalResolution | null;
@@ -40,7 +41,7 @@ function spaceTone(slug: string): string {
 }
 
 export function MorningBriefingCard({
-  briefing, scheduledAt, editSchedule, finishTodo, openSpace, openEcho,
+  briefing, scheduledAt, editSchedule, finishTodo, openSpace, openEcho, openHistory,
   openDreaming, openProposals, openWiki, deleteWiki, rollbackWiki,
   askPrompt, openPluginDetail, updateTopic, dismissTopicAction, resolveProposal, resolvingProposal,
 }: Props) {
@@ -119,13 +120,13 @@ export function MorningBriefingCard({
     }
   }
 
-  const content = sections.map((section) => {
+  function renderSection(section: MorningBriefing["sections"][number]) {
     switch (section.kind) {
       case "todos":
         if (!section.items.length) return null;
         return (
           <section className="morning-section" key={section.kind}>
-            <h3>今日待办 <span className="morning-todo-count">
+            <h3><ListTodo aria-hidden="true" />今日待办 <span className="morning-todo-count">
               {section.items.filter((todo) => !todo.archived && !todo.done && !saving.has(todo.id)).length} 项
             </span></h3>
             <ul>
@@ -163,7 +164,7 @@ export function MorningBriefingCard({
         if (!section.items.length) return null;
         return (
           <section className="morning-section morning-topics-section" key={section.kind}>
-            <h3>近期进展</h3>
+            <h3><BookOpen aria-hidden="true" />近期进展</h3>
             <ul>
               {section.items.map((topic) => (
                 <li key={topic.topic_id} className={topic.done ? "morning-topic-inactive" : undefined}>
@@ -351,7 +352,7 @@ export function MorningBriefingCard({
         return (
           <button key={section.kind} type="button" className="morning-reminder"
             onClick={() => openEcho(section.items[0].id)}>
-            {section.items.length} 条复盘到期 <ChevronRight aria-hidden="true" />
+            <History aria-hidden="true" />{section.items.length} 条复盘到期 <ChevronRight aria-hidden="true" />
           </button>
         );
       case "proposals": {
@@ -366,7 +367,7 @@ export function MorningBriefingCard({
         return (
           <section className="morning-section morning-proposals" key={section.kind}>
             <div className="morning-wiki-header">
-              <h3>待确认提案 <span className="morning-wiki-pill">{items.length} 条</span></h3>
+              <h3><Sparkles aria-hidden="true" />待确认提案 <span className="morning-wiki-pill">{items.length} 条</span></h3>
               <button type="button" className="morning-proposals-open" onClick={openProposals}>
                 查看详情 <ChevronRight aria-hidden="true" />
               </button>
@@ -408,8 +409,16 @@ export function MorningBriefingCard({
       default:
         return null;
     }
-  }).filter((section) => section !== null);
+  }
 
+  const overview = [];
+  const updates = [];
+  for (const section of sections) {
+    const content = renderSection(section);
+    if (!content) continue;
+    if (["todos", "topics", "echoes"].includes(section.kind)) overview.push(content);
+    else updates.push(content);
+  }
   const isWeekly = briefing.period_type === "weekly";
   const periodLabel = isWeekly
     ? `每周报告 · ${briefing.period_key || date}${briefing.start_date && briefing.end_date ? ` (${briefing.start_date.slice(5)}–${briefing.end_date.slice(5)})` : ""}`
@@ -417,20 +426,26 @@ export function MorningBriefingCard({
 
   return (
     <section className={"morning-briefing" + (isWeekly ? " is-weekly" : "")} aria-labelledby={titleId}>
-      <h2 id={titleId}>
-        {isWeekly ? <CalendarRange aria-hidden="true" /> : <Sunrise aria-hidden="true" />}
-        {isWeekly ? (
-          <span>{periodLabel}</span>
-        ) : (
-          <span>晨间简报 · <time dateTime={date}>{dateFormat.format(new Date(date)).replace(/\s*(周.)/, " $1")}</time></span>
+      <div className="tide-scene morning-cover">
+        <h2 id={titleId}>
+          {isWeekly ? <CalendarRange aria-hidden="true" /> : <Sunrise aria-hidden="true" />}
+          {isWeekly ? (
+            <span>{periodLabel}</span>
+          ) : (
+            <span>晨间简报 · <time dateTime={date}>{dateFormat.format(new Date(date)).replace(/\s*(周.)/, " $1")}</time></span>
+          )}
+        </h2>
+        {briefing.headline && (
+          <p className="morning-weekly-headline">{briefing.headline}</p>
         )}
-      </h2>
-      {isWeekly && briefing.headline && (
-        <p className="morning-weekly-headline">{briefing.headline}</p>
-      )}
-      {content.length ? content : <p className="morning-empty">{isWeekly ? "本周暂无汇总事项" : "今日暂无待办或跟进事项"}</p>}
+      </div>
+      {overview.length || updates.length ? <div className="morning-columns">
+        {!!overview.length && <div>{overview}</div>}
+        {!!updates.length && <div>{updates}</div>}
+      </div> : <p className="morning-empty">{isWeekly ? "本周暂无汇总事项" : "今日暂无待办或跟进事项"}</p>}
       <footer className="morning-footer">
         <button type="button" onClick={openDreaming}>查看完整 Dreaming</button>
+        {openHistory && <button type="button" onClick={openHistory}><History aria-hidden="true" />简报回看</button>}
         <button type="button" onClick={editSchedule}>
           {scheduledAt ? `每日 ${scheduledAt} 推送 · ` : ""}调整时间
         </button>

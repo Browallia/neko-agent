@@ -1,4 +1,5 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
+import { ChevronRight, FileSearch, History, Link2, ListTree, Network } from "lucide-react";
 import { Markdown } from "../markdown";
 import { MarkdownArtifactLink } from "../artifact-links";
 import { WikiLocalGraph } from "./wiki-local-graph-svg";
@@ -6,8 +7,15 @@ import type { WikiGraphEdge, WikiGraphNode, WikiIssue, WikiLocalNode, WikiPage }
 import type { TocItem } from "../../lib/wiki/wiki-markdown";
 
 function Section({ compact, title, children }: { compact: boolean; title: string; children: React.ReactNode }) {
-  return compact ? <details><summary>{title}</summary>{children}</details>
-    : <section><h3>{title}</h3>{children}</section>;
+  const [open, setOpen] = useState(!compact);
+  const Icon = title === "局部图谱" ? Network : title === "大纲" ? ListTree
+    : title.startsWith("演进") ? History : title.startsWith("原件") ? FileSearch : Link2;
+  return <section>
+    <h3><button aria-expanded={open} onClick={() => setOpen(!open)}>
+      <Icon size={15} aria-hidden="true" />{title}<ChevronRight size={14} aria-hidden="true" className="tide-chevron" />
+    </button></h3>
+    <div className="tide-fold" inert={!open}><div>{children}</div></div>
+  </section>;
 }
 
 export function WikiInspector({ page, nodes, edges, toc, active, jump, openPage, openGraph, openConversation, issues, compact = false }: {
@@ -17,7 +25,7 @@ export function WikiInspector({ page, nodes, edges, toc, active, jump, openPage,
 }) {
   const neighborhood = useMemo(() => {
     if (nodes.has(page.id)) return { nodes, edges };
-    const nodesFromDetail = new Map<number, WikiLocalNode>([[page.id, { id: page.id, title: page.title, degree: 0 }]]);
+    const nodesFromDetail = new Map<number, WikiLocalNode>([[page.id, { id: page.id, title: page.title, entities: page.entities, degree: 0 }]]);
     const edgesFromDetail: WikiGraphEdge[] = [];
     for (const [direction, links] of [["out", page.links ?? []], ["in", page.backlinks ?? []]] as const) {
       for (const link of links) {

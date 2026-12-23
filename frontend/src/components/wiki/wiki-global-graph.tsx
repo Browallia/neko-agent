@@ -1,6 +1,6 @@
-import { useMemo, useRef, useState } from "react";
-import { Maximize, Minus, Plus, RotateCcw } from "lucide-react";
-import { RELATION_DEFAULT_LABELS, type WikiGraphData, type WikiGraphEdgeKind } from "../../lib/wiki/wiki-types";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Maximize, Minus, Network, Plus, RotateCcw, SlidersHorizontal, X } from "lucide-react";
+import { graphCategories, graphCategory, RELATION_DEFAULT_LABELS, type WikiGraphData, type WikiGraphEdgeKind } from "../../lib/wiki/wiki-types";
 import { filterGraph } from "../../lib/wiki/wiki-graph-engine";
 import { matchesWiki } from "../../lib/wiki/wiki-index";
 import { WikiDialog } from "./wiki-dialog";
@@ -26,6 +26,7 @@ export default function WikiGlobalGraph({ data, space, focus, mobile, selectSpac
     setRouteFocus(focus);
     select({ id: focus, focus });
   }
+  const zoomLabel = useRef<HTMLSpanElement>(null);
   const controls = useRef<{ zoom: (factor: number) => void; fit: () => void; reset: () => void }>(null);
   const enabled = useMemo(() => new Set(kinds.filter(([kind]) => settings[kind] ?? (kind !== "semantic" || !simplified)).map(([kind]) => kind)),
     [settings, simplified]);
@@ -42,12 +43,31 @@ export default function WikiGlobalGraph({ data, space, focus, mobile, selectSpac
     if (neighbor !== null && !related.has(neighbor)) related.set(neighbor, edge.relation_label ?? "");
     if (related.size === 6) break;
   }
+  useEffect(() => {
+    if (!selected && !browsing) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector("dialog:modal")) return;
+      if (browsing) setBrowsing(false);
+      else select({});
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [selected, browsing]);
   const preview = selected && <>
-    {!mobile && <div className="wiki-graph-preview-heading"><h2>{selected.title}</h2><button aria-label="关闭预览" onClick={() => select({})}>×</button></div>}
+    {!mobile && <>
+      <div className="wiki-graph-preview-heading"><Network size={15} />节点预览
+        <button aria-label="关闭预览" onClick={() => select({})}><X size={16} /></button>
+      </div>
+      <div className="tide-scene wiki-preview-cover" aria-hidden="true" />
+      <h2>{selected.title}</h2>
+    </>}
+    <span className="wiki-category"><i style={{ background: `var(--graph-${graphCategory(selected)})` }} />
+      {graphCategories[graphCategory(selected)]}</span>
     <WikiNodeSummary node={selected} />
     {!!related.size && <div className="wiki-graph-neighbors">
       {[...related].map(([id, label]) => <button key={id} onClick={() => select({ id, focus: id })}>
-        {label && `${label} · `}{byId.get(id)?.title}
+        <i style={{ background: `var(--graph-${graphCategory(byId.get(id))})` }} />
+        {byId.get(id)?.title}{label && <small>{label}</small>}
       </button>)}
     </div>}
     <button className="primary" onClick={() => openPage(selected.id)}>打开专页 →</button>
@@ -77,7 +97,7 @@ export default function WikiGlobalGraph({ data, space, focus, mobile, selectSpac
           </div>}
         </form>
         <details className="wiki-graph-settings">
-          <summary>筛选</summary>
+          <summary><SlidersHorizontal size={15} />筛选</summary>
           <div>
             {kinds.map(([kind, label]) => <label key={kind}><input type="checkbox" checked={enabled.has(kind)}
               onChange={(event) => setSettings({ ...settings, [kind]: event.target.checked })} />{label}</label>)}
@@ -95,18 +115,26 @@ export default function WikiGlobalGraph({ data, space, focus, mobile, selectSpac
     <div className="wiki-graph-stage">
       <div className="wiki-canvas-wrap">
         <WikiGraphCanvas nodes={graph.nodes} edges={graph.edges} selected={selected?.id} hits={hits}
-          focus={selection.focus} onSelect={(id) => { setBrowsing(false); select({ id }); }} controls={controls} />
+          focus={selection.focus} onSelect={(id) => { setBrowsing(false); select({ id }); }} controls={controls} zoomLabel={zoomLabel} />
         {!graph.nodes.length && <p className="wiki-graph-empty" role="status">当前筛选下没有节点。</p>}
+        <div className="wiki-legend" aria-hidden="true">
+          {Object.entries(graphCategories).map(([kind, label]) => <span key={kind}>
+            <i style={{ background: `var(--graph-${kind})` }} />{label}
+          </span>)}
+          <small>{graph.nodes.length} 个节点 · {graph.edges.length} 条连线</small>
+        </div>
         <div className="wiki-graph-controls">
-          <button aria-label="放大" onClick={() => controls.current?.zoom(1.25)}><Plus size={18} /></button>
-          <button aria-label="缩小" onClick={() => controls.current?.zoom(.8)}><Minus size={18} /></button>
+          <button aria-label="缩小" onClick={() => controls.current?.zoom(.8)}><Minus size={16} /></button>
+          <span ref={zoomLabel} />
+          <button aria-label="放大" onClick={() => controls.current?.zoom(1.25)}><Plus size={16} /></button>
           <button aria-label="自适应居中" onClick={() => controls.current?.fit()}><Maximize size={16} /></button>
           <button aria-label="重置布局" onClick={() => controls.current?.reset()}><RotateCcw size={16} /></button>
         </div>
         <p className="wiki-sr-only" role="status">{graph.nodes.length} 个节点，{graph.edges.length} 条连线。{selected?.title}</p>
       </div>
       {selected && (mobile
-        ? <WikiDialog title={selected.title} variant="wiki-node-sheet" onDismiss={() => select({})}>{preview}</WikiDialog>
+        ? <WikiDialog key={selected.id} modal={false} title={selected.title} variant="wiki-node-sheet wiki-graph-sheet"
+          onDismiss={() => select({})}>{preview}</WikiDialog>
         : <aside className="wiki-graph-preview" aria-label="图谱节点预览">{preview}</aside>)}
     </div>
   </section>;

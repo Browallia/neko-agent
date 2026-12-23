@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { ChevronRight, RefreshCw } from "lucide-react";
 import type { Quotas } from "./insights";
 import { modelLogo } from "./model-picker";
-import { PROVIDER_META, quotaOrbit, quotaProviders, resolveProviderMeta, type DynamicProviders, type ProviderKey } from "../lib/model-meta";
+import { PROVIDER_META, formatBucketLabel, quotaTone, quotaOrbit, quotaProviders, resolveProviderMeta, type DynamicProviders, type ProviderKey } from "../lib/model-meta";
 
 type QuotaBucket = {
   label: string;
@@ -24,14 +24,6 @@ type RingSource = {
   buckets: QuotaBucket[];
   at?: string;
 };
-
-function formatBucketLabel(label: string) {
-  return label
-    .replace("Claude and GPT", "Claude / GPT")
-    .replace("weekly", "7 天")
-    .replace("168h", "7 天")
-    .replace("5h", "5 小时");
-}
 
 function formatResetShort(reset?: string) {
   if (!reset) return "";
@@ -295,10 +287,10 @@ export function QuotaRingsWidget({
                   <div className="qr-bucket-bars">
                     {src.buckets.map((b) => {
                       const pct = Math.max(0, Math.min(100, b.percent ?? 0));
-                      const low = pct <= 15;
+                      const tone = quotaTone(b.percent);
                       const resetText = formatResetShort(b.reset);
                       return (
-                        <div className="qr-bar-item" key={b.label}>
+                        <div className="qr-bar-item" data-tone={tone} key={b.label}>
                           <div className="qr-bar-meta">
                             <span className="qr-bar-label">
                               {formatBucketLabel(b.label)}
@@ -307,12 +299,8 @@ export function QuotaRingsWidget({
                               {resetText && (
                                 <small className="qr-reset">{resetText}</small>
                               )}
-                              <b
-                                className={
-                                  "qr-pct" + (low ? " warn" : "")
-                                }
-                              >
-                                {pct}%
+                              <b className="qr-pct">
+                                {tone === "unknown" ? "—" : `${pct}%`}
                               </b>
                             </span>
                           </div>
@@ -323,10 +311,8 @@ export function QuotaRingsWidget({
                             <div
                               className="qr-bar-fill"
                               style={{
-                                width: `${pct}%`,
-                                background: low
-                                  ? "var(--status-danger)"
-                                  : src.color,
+                                transform: `scaleX(${pct / 100})`,
+                                background: `var(--warning-ink, ${src.color})`,
                               }}
                             />
                           </div>
@@ -374,7 +360,7 @@ export function QuotaRingsWidget({
         aria-description={tooltip}
         aria-haspopup="dialog"
         title={`模型与额度 · ${tooltip}`}
-        onFocus={openHover}
+        onFocus={event => { if (event.currentTarget.matches(":focus-visible")) openHover(); }}
         onBlur={(e) => {
           if (!cardRef.current?.contains(e.relatedTarget as Node)) {
             scheduleClose();

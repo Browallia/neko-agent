@@ -10,8 +10,9 @@ import { readDraft, type WikiDraft, type WikiPage } from "../../lib/wiki/wiki-ty
 
 const theme = EditorView.theme({
   "&": { color: "var(--text-primary)", backgroundColor: "var(--bg-surface)" },
-  ".cm-content": { caretColor: "var(--accent-primary)", fontFamily: "var(--font-mono)", fontSize: "16px" },
-  ".cm-line": { paddingInline: "10px" },
+  ".cm-content": { caretColor: "var(--accent-primary)", fontFamily: "var(--font-mono)", fontSize: "16px", lineHeight: "1.8", paddingBlock: "14px" },
+  ".cm-line": { paddingInline: "16px" },
+  "&.cm-focused": { outline: "2px solid var(--accent-ring)" },
   ".cm-cursor": { borderLeftColor: "var(--accent-primary)" },
   "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": { backgroundColor: "var(--accent-soft)" },
   ".cm-tooltip": { color: "var(--text-primary)", background: "var(--bg-surface)", borderColor: "var(--border-subtle)" },

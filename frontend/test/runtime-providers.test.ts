@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { quotaProviders, quotaOrbit, providerOrder, mainPluginModels, dispatchPattern, subtaskProviders, resolveProviderMeta } from '../src/lib/model-meta.ts';
+import { quotaReset, quotaTone, quotaProviders, quotaOrbit, providerOrder, mainPluginModels, dispatchPattern, subtaskProviders, resolveProviderMeta } from '../src/lib/model-meta.ts';
 
 test('plugin models use backend metadata without modifying built-in choices', () => {
   const gateway = { display_name: 'Gateway', tagline: 'Test gateway', badge_color: '#123456', models: ['sample'], health: { available: true }, capabilities: { supports_main_chat: true, supports_subtasks: false } };
@@ -36,4 +36,17 @@ test('quota glyph keeps CLI order and distinct radii, not cloud balances or loca
     }
     assert.ok(edge > 3);
   }
+});
+
+test('remaining capacity has three warning levels; currency and unknown readings are not depleted', () => {
+  assert.deepEqual([100, 31, 30, 16, 15, 0, undefined, NaN].map(quotaTone),
+    ['normal', 'normal', 'warn', 'warn', 'danger', 'danger', 'unknown', 'unknown']);
+  const now = Date.parse('2026-12-24T23:50:00Z');
+  const reset = quotaReset('2026-12-25T01:25:00Z', now);
+  assert.equal(reset?.remaining, '1 小时 35 分钟后重置');
+  assert.match(reset!.exact, /重置/);
+  assert.equal(quotaReset('2026-12-24T23:50:01Z', now)?.remaining, '1 分钟后重置');
+  assert.equal(quotaReset('2026-12-28T04:50:00Z', now)?.remaining, '3 天 5 小时后重置');
+  assert.equal(quotaReset('2026-12-20', now)?.remaining, '已到重置时间');
+  assert.equal(quotaReset('invalid', now), undefined);
 });

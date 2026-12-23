@@ -35,6 +35,9 @@ export function modelLogo(provider: ProviderKey, model?: string | null) {
   const id = model?.trim().toLowerCase().split("/").pop();
   if (!id || id === "default") {
     if (provider === "agy") return antigravity;
+    if (provider === "gemini") return gemini;
+    if (provider === "qwen") return qwen;
+    if (provider === "openai") return openai;
     if (provider === "codex") return codex;
     if (provider === "claude") return claude;
     if (provider === "deepseek" || provider === "dsh") return deepseek;

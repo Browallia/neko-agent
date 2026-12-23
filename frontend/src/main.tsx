@@ -3216,6 +3216,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           dismissTopicAction={dismissTopicAction}
                           openSpace={(slug) => go(slug)}
                           openEcho={(id) => visit({ tab: "复盘", echo: id })}
+                          openHistory={() => visit({ tab: "记忆", history: {
+                            date: t.morning_briefing!.date,
+                            week: t.morning_briefing!.period_type === "weekly" ? t.morning_briefing!.period_key || "" : undefined,
+                          } })}
                           openDreaming={() => visit({
                             tab: "记忆", dreamDay: t.morning_briefing?.date,
                           })}
@@ -3994,10 +3998,40 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               )}
             </>
           )}
-          {panel === "模型与额度" && <VersionPanel update={versionUpdate} />}
           {panel === "模型与额度" && stats && (
             <>
-              <div className="row model-nav">
+              <nav className="quota-nav" aria-label="模型设置快捷入口">
+                <button onClick={() => document.getElementById("usage")?.scrollIntoView()}>运行统计</button>
+                <button onClick={() => document.getElementById("main-model")?.scrollIntoView()}>主会话模型</button>
+                <button onClick={() => document.getElementById("routing")?.scrollIntoView()}>路由规则</button>
+              </nav>
+              <div className="row section-head-row" id="limits">
+                <h3>账号与额度</h3>
+                <button
+                  type="button"
+                  className="pill refresh-pill"
+                  disabled={quotasLoading || accounts.checking}
+                  onClick={() => { setUsageRefreshKey((key) => key + 1); void accounts.check(); }}
+                >
+                  <RefreshCw className={quotasLoading ? "spin" : ""} />
+                  刷新
+                </button>
+              </div>
+              {accounts.error && <p role="alert">{accounts.error}</p>}
+              {!window.isSecureContext && (
+                <p>
+                  当前连接未加密。请在服务器本机或 HTTPS 页面输入密钥和授权码。
+                </p>
+              )}
+              <Gauges
+                accounts={accounts}
+                providers={stats.providers} models={stats.models} routes={allSubtaskRoutes}
+                ollama={stats.models.ollama}
+                data={quotas}
+                usage={stats.usage}
+              />
+              <RuntimeUsage api={api} refreshKey={usageRefreshKey} />
+              <div className="row model-nav" id="main-model">
                 <h3>主会话模型</h3>
                 <button
                   className="pill"
@@ -4017,7 +4051,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 </button>
               </div>
               <div className="card">{models()}</div>
-              <RuntimeUsage api={api} refreshKey={usageRefreshKey} />
               {resolveProviderMeta(provider, stats?.providers)?.multiModel &&
                 stats.models[provider] && (
                   <div className="card drawer-field-card">
@@ -4053,31 +4086,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <div className="card drawer-field-card">
                 <MainEffortControl {...mainEffort} />
               </div>
-              <div className="row section-head-row" id="limits">
-                <h3>账号与额度</h3>
-                <button
-                  type="button"
-                  className="pill refresh-pill"
-                  disabled={quotasLoading || accounts.checking}
-                  onClick={() => void accounts.check()}
-                >
-                  <RefreshCw className={quotasLoading ? "spin" : ""} />
-                  刷新
-                </button>
-              </div>
-              {accounts.error && <p role="alert">{accounts.error}</p>}
-              {!window.isSecureContext && (
-                <p>
-                  当前连接未加密。请在服务器本机或 HTTPS 页面输入密钥和授权码。
-                </p>
-              )}
-              <Gauges
-                accounts={accounts}
-                providers={stats.providers} models={stats.models} routes={allSubtaskRoutes}
-                ollama={stats.models.ollama}
-                data={quotas}
-                usage={stats.usage}
-              />
               <h3 id="routing">路由规则 (instructions.md)</h3>
               <div className="card">
                 <b>instructions.md</b>
@@ -4199,6 +4207,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               )}
             </>
           )}
+          {panel === "模型与额度" && <VersionPanel update={versionUpdate} />}
           {panel === "定时任务" && (
             <>
               <p>按服务器本地时间每日运行，错过时当天补跑。</p>
@@ -4332,6 +4341,28 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     return !space || !slug || slug === space;
                   });
                   return <>
+                    <DreamReportView
+                      entries={dreams}
+                      day={dest.dreamDay}
+                      space={space}
+                      spaceName={spaces.find((item) => item.slug === space)?.name}
+                      clearSpace={clearSpace}
+                      expanded={dreamDetailsOpen}
+                      toggleExpanded={() => setDreamDetailsOpen((open) => !open)}
+                      select={(dreamDay) => {
+                        setDreamDetailsOpen(false);
+                        setDest({ tab: "记忆", dreamDay });
+                      }}
+                      locate={locateDreamEvidence}
+                      enter={(space) => { dismissDialog(drawer.current); go(space); }}
+                      toggle={(id, done) => mutate("tasks/" + id, { done })}
+                      todoStates={new Map(todos.map((item) => [item.id, item.status === "done"]))}
+                      resolveProposal={resolveProposal}
+                      resolving={resolvingProposal}
+                      updateTopic={updateTopic}
+                      dismissTopicAction={dismissTopicAction}
+                    />
+
                     {!!cards.length && (
                       <div ref={briefingDetails} tabIndex={-1}>
                         <BriefingDetails cards={cards} resolveProposal={resolveProposal}
@@ -4340,7 +4371,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       </div>
                     )}
                     <div className={"dream" + (isDreaming ? " is-dreaming" : "")}>
-                      <img className={isDreaming ? "thinking" : ""} src="./dream.png" alt="" />
+                      <img className={isDreaming ? "thinking" : ""} src={isDreaming ? "./dream.png" : "./curled.png"} alt="" />
                       <div className="dream-body">
                         <b>
                           {isDreaming
@@ -4403,6 +4434,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     <h3>每日 / 每周简报回看</h3>
                     <BriefingHistoryPanel
                       todayIso={briefingDate}
+                      initial={dest.history}
                       fetchJson={json}
                       postJson={postJson}
                       onAskPrompt={(prompt) => {
@@ -4414,28 +4446,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         dismissDialog(drawer.current);
                         void openBriefingPluginDetail(sec);
                       }}
-                    />
-
-                    <DreamReportView
-                      entries={dreams}
-                      day={dest.dreamDay}
-                      space={space}
-                      spaceName={spaces.find((item) => item.slug === space)?.name}
-                      clearSpace={clearSpace}
-                      expanded={dreamDetailsOpen}
-                      toggleExpanded={() => setDreamDetailsOpen((open) => !open)}
-                      select={(dreamDay) => {
-                        setDreamDetailsOpen(false);
-                        setDest({ tab: "记忆", dreamDay });
-                      }}
-                      locate={locateDreamEvidence}
-                      enter={(space) => { dismissDialog(drawer.current); go(space); }}
-                      toggle={(id, done) => mutate("tasks/" + id, { done })}
-                      todoStates={new Map(todos.map((item) => [item.id, item.status === "done"]))}
-                      resolveProposal={resolveProposal}
-                      resolving={resolvingProposal}
-                      updateTopic={updateTopic}
-                      dismissTopicAction={dismissTopicAction}
                     />
 
                     <h3>

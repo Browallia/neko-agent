@@ -5,14 +5,14 @@ import test from "node:test";
 import { Window } from "happy-dom";
 import { act, createElement } from "react";
 import ts from "typescript";
-import type { WikiGraphNode } from "../src/lib/wiki/wiki-types.ts";
+import { graphCategory, type WikiGraphNode } from "../src/lib/wiki/wiki-types.ts";
 
 const window = new Window();
 Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
 const { createRoot } = await import("react-dom/client");
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
-    return nextResolve(specifier.endsWith("/wiki-local-graph") ? specifier + ".ts" : specifier, context);
+    return nextResolve(/\/wiki-(local-graph|types)$/.test(specifier) ? specifier + ".ts" : specifier, context);
   },
   load(url, context, nextLoad) {
     if (!url.endsWith(".tsx")) return nextLoad(url, context);
@@ -45,11 +45,27 @@ test("the SVG shows one hop, opens nodes by keyboard and expands into the global
   })));
   assert.equal(el.querySelectorAll("line").length, 1);
   assert.ok(el.querySelector("line.is-relation"));
-  assert.equal(el.querySelectorAll("svg [r]").length, 2);
+  assert.equal(el.querySelectorAll("svg circle:not(.wiki-node-ring)").length, 2);
+  assert.equal(el.querySelectorAll(".wiki-node-ring").length, 1);
   assert.doesNotMatch(el.textContent!, /节点 3/);
+  act(() => [...el.querySelectorAll("button")].find(button => button.textContent === "显示两跳")!.click());
+  assert.equal(el.querySelectorAll("line").length, 2);
+  const far = el.querySelector('[aria-label="节点 3"]')!;
+  act(() => far.dispatchEvent(new window.FocusEvent("focusin", { bubbles: true })));
+  assert.equal(el.querySelector("line.is-semantic")?.getAttribute("data-active"), "true");
+  assert.equal(el.querySelector("line.is-relation")?.getAttribute("data-active"), "false");
+  assert.equal(el.querySelector(".is-current")?.getAttribute("data-active"), "false");
   const node = el.querySelector('[role="button"][aria-label="节点 2"]')!;
   act(() => node.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
   act(() => [...el.querySelectorAll("button")].find((button) => button.textContent?.startsWith("展开"))!.click());
   assert.deepEqual(opened, [2]);
   assert.equal(expands, 1);
+});
+
+test("graph palette follows entity categories, not private space identifiers", () => {
+  assert.equal(graphCategory({ title: "读书笔记" }), "concept");
+  assert.equal(graphCategory({ title: "项目", space_name: "项目" }), "space");
+  assert.equal(graphCategory({ title: "架构决策" }), "decision");
+  assert.equal(graphCategory({ title: "架构决策", entities: ["项目", "复盘"] }), "review");
+  assert.equal(graphCategory({ title: "复盘", entities: ["Space"] }), "space");
 });

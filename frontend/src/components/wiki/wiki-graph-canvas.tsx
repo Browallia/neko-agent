@@ -1,14 +1,14 @@
 import { useEffect, useEffectEvent, useRef } from "react";
 import { fitGraph, hitNode, labelBudget, makeLayout, nodeTree, zoomAt, type Camera, type GraphPoint, type Point } from "../../lib/wiki/wiki-graph-engine";
-import { spaceTone } from "../../lib/dream-types";
-import type { WikiGraphEdge, WikiGraphNode } from "../../lib/wiki/wiki-types";
+import { graphCategory, type WikiGraphEdge, type WikiGraphNode } from "../../lib/wiki/wiki-types";
 
 type Controls = { zoom: (factor: number) => void; fit: () => void; reset: () => void };
 
-export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect, controls }: {
+export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect, controls, zoomLabel }: {
   nodes: WikiGraphNode[]; edges: WikiGraphEdge[]; selected?: number; hits: ReadonlySet<number>;
   focus?: number; onSelect: (id?: number) => void;
   controls: React.RefObject<Controls | null>;
+  zoomLabel: React.RefObject<HTMLSpanElement | null>;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const engine = useRef<{ draw: () => void; focus: (id: number) => void } | null>(null);
@@ -29,6 +29,9 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
     let refit = true;
     let focusId: number | undefined;
     let hovered: number | undefined;
+    let lastSelection: number | undefined;
+    let pulseStart = -Infinity;
+    let hoverStart = -Infinity;
     let palette = readPalette();
     const font = "12px " + (getComputedStyle(el).fontFamily || "sans-serif");
     const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -36,9 +39,11 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
     function readPalette() {
       const style = getComputedStyle(document.documentElement);
       const color = (name: string) => style.getPropertyValue("--" + name).trim();
+      const inks = { concept: color("graph-concept"), space: color("graph-space"),
+        decision: color("graph-decision"), review: color("graph-review") };
       return {
-        colors: new Map(nodes.map((node) => [node.space_slug, color("domain-" + spaceTone(node.space_slug)) || color("accent-primary")])),
-        text: color("text-primary"), surface: color("bg-surface"), line: color("text-tertiary"),
+        colors: new Map(nodes.map(node => [node.id, inks[graphCategory(node)]])),
+        text: color("text-primary"), surface: color("bg-canvas"), line: color("text-tertiary"),
         accent: color("accent-primary"), relation: color("domain-work"), warning: color("status-warn"),
       };
     }
@@ -55,12 +60,23 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
       ctx!.setTransform(dpi, 0, 0, dpi, 0, 0);
       ctx!.clearRect(0, 0, width, height);
       const state = readLabels();
-      const priority = new Set(state.hits);
-      if (hovered !== undefined) priority.add(hovered);
-      if (state.selected !== undefined) priority.add(state.selected);
+      const zoom = Math.round(camera.scale * 100) + "%";
+      if (zoomLabel.current && zoomLabel.current.textContent !== zoom) zoomLabel.current.textContent = zoom;
+      const now = performance.now();
+      if (lastSelection !== state.selected) {
+        lastSelection = state.selected;
+        pulseStart = state.selected === undefined || reducedMotion.matches ? -Infinity : now;
+      }
+      const pulse = reducedMotion.matches ? 1 : Math.min(1, (now - pulseStart) / 420);
+      const highlight = reducedMotion.matches ? 1 : Math.min(1, (now - hoverStart) / 160);
+      if (pulse < 1 || highlight < 1) schedule();
+      // A hover traces one neighborhood only; selection and search retain their own outlines.
+      const priority = hovered !== undefined ? new Set([hovered]) : new Set(state.hits);
+      if (hovered === undefined && state.selected !== undefined) priority.add(state.selected);
       const project = (point: Point) => ({ x: point.x * camera.scale + camera.x, y: point.y * camera.scale + camera.y });
       const visible = (point: Point) => point.x > -24 && point.x < width + 24 && point.y > -24 && point.y < height + 24;
       const important = new Set(priority);
+      const patterns = { semantic: [2, 5], relation: [5, 3], wikilink: [] };
       for (const edge of layout.links) {
         const active = priority.has(edge.source.id) || priority.has(edge.target.id);
         if (active) {
@@ -69,15 +85,20 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
         }
         const a = project(edge.source), b = project(edge.target);
         if (Math.max(a.x, b.x) < 0 || Math.min(a.x, b.x) > width || Math.max(a.y, b.y) < 0 || Math.min(a.y, b.y) > height) continue;
-        ctx!.globalAlpha = active ? .72 : edge.kind === "semantic" ? .17 : .38;
-        ctx!.strokeStyle = edge.relation === "conflicts" ? palette.warning : edge.kind === "relation" ? palette.relation : palette.line;
-        ctx!.lineWidth = active ? 1.55 : 1;
+        const base = edge.kind === "semantic" ? .17 : .38;
+        const opacity = active ? .85 : hovered === undefined ? base : .09;
+        ctx!.globalAlpha = base + (opacity - base) * highlight;
+        ctx!.strokeStyle = edge.relation === "conflicts" ? palette.warning
+          : palette.colors.get(edge.source.id) || (edge.kind === "relation" ? palette.relation : palette.line);
+        ctx!.lineWidth = active ? 1.5 : 1;
+        ctx!.setLineDash(patterns[edge.kind] ?? []);
         ctx!.beginPath();
         ctx!.moveTo(a.x, a.y);
         ctx!.lineTo(b.x, b.y);
         ctx!.stroke();
       }
       ctx!.globalAlpha = 1;
+      ctx!.setLineDash([]);
       const budget = labelBudget(camera.scale);
       const labels: { text: string; point: Point; radius: number; weight: number }[] = [];
       ranked.forEach((node, rank) => {
@@ -86,25 +107,32 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
         const radius = Math.max(3, camera.scale * node.radius);
         const dragged = press?.dragging && press.node === node;
         const key = dragged || node.id === state.selected || node.id === hovered;
+        const ink = palette.colors.get(node.id) || palette.accent;
+        ctx!.globalAlpha = hovered !== undefined && !key && !important.has(node.id) && !state.hits.has(node.id)
+          ? 1 - .68 * highlight : 1;
         ctx!.beginPath();
         ctx!.arc(point.x, point.y, radius, 0, Math.PI * 2);
-        ctx!.fillStyle = palette.colors.get(node.space_slug) || palette.accent;
+        ctx!.fillStyle = ink;
         ctx!.fill();
         if (key || state.hits.has(node.id) || node.has_conflict) {
-          ctx!.strokeStyle = key ? palette.text : node.has_conflict ? palette.warning : palette.accent;
+          ctx!.strokeStyle = node.has_conflict ? palette.warning : key ? ink : palette.text;
+          ctx!.beginPath();
+          ctx!.arc(point.x, point.y, radius + 3, 0, Math.PI * 2);
           ctx!.lineWidth = 2;
           ctx!.stroke();
         }
-        if (dragged) {
+        if (node.id === state.selected && pulse < 1) {
+          ctx!.globalAlpha = .6 * (1 - pulse);
           ctx!.beginPath();
-          ctx!.arc(point.x, point.y, radius + 4, 0, Math.PI * 2);
+          ctx!.arc(point.x, point.y, (radius + 3) * (1 + .85 * (1 - (1 - pulse) ** 3)), 0, Math.PI * 2);
           ctx!.stroke();
         }
-        if (key || important.has(node.id) || rank < budget) labels.push({
+        if (key || state.hits.has(node.id) || important.has(node.id) || (hovered === undefined && rank < budget)) labels.push({
           text: node.title.length > 24 ? node.title.slice(0, 24) + "…" : node.title,
           point, radius, weight: key ? 3 : state.hits.has(node.id) ? 2 : important.has(node.id) ? 1 : 0,
         });
       });
+      ctx!.globalAlpha = 1;
       const occupied = new Set<string>();
       ctx!.font = font;
       ctx!.textBaseline = "middle";
@@ -130,7 +158,16 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
     function loop(now: number) {
       frame = 0;
       if (layout.simulation.alpha() >= layout.simulation.alphaMin() || press?.dragging) {
-        layout.simulation.tick();
+        // Under reduced motion run physics in bounded batches, painting only the settled layout.
+        const settle = reducedMotion.matches && !press && !pointer.size;
+        const deadline = performance.now() + 8;
+        do {
+          layout.simulation.tick();
+        } while (settle && layout.simulation.alpha() >= layout.simulation.alphaMin() && performance.now() < deadline);
+        if (settle && layout.simulation.alpha() >= layout.simulation.alphaMin()) {
+          schedule();
+          return;
+        }
         tree = nodeTree(layout.points);
         if (layout.simulation.alpha() >= layout.simulation.alphaMin() || press?.dragging) schedule();
       }
@@ -140,14 +177,14 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
           fly.to.x = width / 2 - focused.x * fly.to.scale;
           fly.to.y = height / 2 - focused.y * fly.to.scale;
         }
-        const progress = Math.min(1, (now - fly.start) / 260);
+        const progress = reducedMotion.matches ? 1 : Math.max(0, Math.min(1, (now - fly.start) / 200));
         const t = 1 - (1 - progress) ** 3;
         const { from, to } = fly;
         camera = { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t, scale: from.scale + (to.scale - from.scale) * t };
         if (progress === 1) fly = undefined;
         else schedule();
       }
-      if (glideUntil > now) {
+      if (!reducedMotion.matches && glideUntil > now) {
         const t = (glideUntil - now) / 180;
         camera = { ...camera, x: camera.x + velocity.x * t, y: camera.y + velocity.y * t };
         schedule();
@@ -160,8 +197,7 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
     function flyTo(to: Camera, id?: number) {
       focusId = id;
       refit = false;
-      if (reducedMotion.matches) camera = to;
-      else fly = { start: performance.now(), from: camera, to };
+      fly = { start: performance.now(), from: camera, to };
       schedule();
     }
     function focusNode(id: number) {
@@ -253,7 +289,12 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
       if (!previous) {
         if (event.pointerType === "mouse") {
           const next = hitNode(tree, world(point), camera.scale, false)?.id;
-          if (next !== hovered) { hovered = next; schedule(); }
+          if (next !== hovered) {
+            hovered = next;
+            hoverStart = performance.now();
+            el.style.cursor = hovered === undefined ? "" : "pointer";
+            schedule();
+          }
         }
         return;
       }
@@ -301,7 +342,7 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
       camera = zoomAt(camera, point, point, Math.exp(-event.deltaY * step * .0015));
       schedule();
     }
-    function leave() { hovered = undefined; schedule(); }
+    function leave() { hovered = undefined; el.style.cursor = ""; schedule(); }
     el.addEventListener("pointerdown", down);
     el.addEventListener("pointermove", move);
     el.addEventListener("pointerup", end);
@@ -323,7 +364,7 @@ export function WikiGraphCanvas({ nodes, edges, selected, hits, focus, onSelect,
       el.removeEventListener("wheel", wheel);
       controls.current = engine.current = null;
     };
-  }, [nodes, edges, controls]);
+  }, [nodes, edges, controls, zoomLabel]);
 
   useEffect(() => { if (focus !== undefined) engine.current?.focus(focus); }, [focus, nodes, edges]);
   useEffect(() => { engine.current?.draw(); }, [selected, hits]);

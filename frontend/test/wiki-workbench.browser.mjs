@@ -519,7 +519,7 @@ for (const type of [chromium, webkit]) {
           const { display, borderTopWidth, backgroundColor } = getComputedStyle(el);
           return { display, borderTopWidth, backgroundColor };
         }), { display: "flex", borderTopWidth: "0px", backgroundColor: "rgba(0, 0, 0, 0)" });
-        assert.equal(await dialog.evaluate((el) => getComputedStyle(el).animationName), "rise");
+        assert.equal(await dialog.evaluate((el) => getComputedStyle(el).animationName), "tide-sheet");
         await dialog.evaluate((el) => Promise.all(el.getAnimations().map((animation) => animation.finished)));
         const { x, y, width: w, height: h } = await handle.boundingBox();
         await page.mouse.move(x + w / 2, y + h / 2);
@@ -597,7 +597,10 @@ test("Chromium touch graph pans, pinches, long-drags and opens the tapped node",
     const touch = (type, ...touchPoints) => session.send("Input.dispatchTouchEvent", { type, touchPoints });
     const link = page.locator(".wiki-wikilink").first();
     await link.waitFor();
+    // CDP touch coordinates must be sampled after the reading pane has finished entering.
+    await page.locator(".wiki-paper").evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
     const linkBox = await link.boundingBox();
+    assert.ok(linkBox);
     await touch("touchStart", { x: linkBox.x + linkBox.width / 2, y: linkBox.y + linkBox.height / 2, id: 0 });
     await page.getByRole("dialog", { name: "底层规范" }).waitFor();
     await touch("touchEnd");
@@ -658,6 +661,40 @@ test("Chromium touch graph pans, pinches, long-drags and opens the tapped node",
     const preview = page.getByRole("dialog");
     await preview.getByRole("button", { name: "打开专页 →" }).tap();
     await page.waitForURL(/#wiki\/page\/\d+$/);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("Tide Wiki keeps the directory reversible and phone graph previews non-modal", async () => {
+  const browser = await chromium.launch();
+  try {
+    const { page, errors, heading } = await setup(browser, 390, 844, true);
+    await page.goto(url + "/#wiki/page/39");
+    await heading("架构决策");
+    const open = page.locator(".wiki-toolbar").getByRole("button", { name: "打开目录" });
+    await open.click();
+    const directory = page.getByRole("dialog", { name: "Wiki 目录" });
+    assert.equal(await directory.evaluate(el => getComputedStyle(el).animationName), "tide-left");
+    const group = directory.locator(".wiki-tree-group");
+    await group.click();
+    assert.equal(await directory.locator(".tide-fold").evaluate(el => el.inert), true);
+    await group.click();
+    assert.equal(await directory.locator(".tide-fold").evaluate(el => el.inert), false);
+    await directory.getByRole("button", { name: "关闭", exact: true }).click();
+    await directory.waitFor({ state: "hidden" });
+    assert.equal(await open.evaluate(el => el === document.activeElement), true);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto(url + "/#wiki/graph?focus=39");
+    const preview = page.locator(".wiki-graph-sheet");
+    await preview.waitFor();
+    assert.deepEqual(await preview.evaluate(el => [el.matches(":modal"), getComputedStyle(el).animationName]), [false, "none"]);
+    const legend = page.locator(".wiki-legend");
+    assert.equal(await legend.locator("i").evaluateAll(els => new Set(els.map(el => getComputedStyle(el).backgroundColor)).size), 4);
+    const canvas = await page.locator(".wiki-graph-canvas").boundingBox();
+    assert.ok(canvas.height > 120 && canvas.y + canvas.height <= (await legend.boundingBox()).y);
+    await page.getByRole("button", { name: "节点列表" }).click();
+    await page.locator(".wiki-graph-results").getByText(/底层规范/).click();
+    await preview.getByRole("heading", { name: "底层规范" }).waitFor();
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

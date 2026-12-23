@@ -1,60 +1,62 @@
-.dream-report { scroll-margin-top: 12px; }
-.dream-report-toolbar { display: flex; align-items: flex-start; gap: 6px 10px; justify-content: space-between; flex-wrap: wrap; }
-.dream-date-list { display: flex; flex: 1 1 170px; min-width: 0; gap: 5px; overflow-x: auto; }
-.dream-date-list .pill { flex: 0 0 auto; font-size: .78rem; }
-.dream-date-list .pill[aria-pressed="true"] { background: var(--accent-soft); color: var(--text-primary); }
-.dream-report-toolbar a { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; align-self: center; font-size: .78rem; color: var(--accent-hover); }
-.dream-hero, .dream-section {
-  display: grid;
-  gap: 8px;
-  min-width: 0;
-  padding: 13px 15px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  background: var(--bg-surface);
-}
-.dream-hero { background: var(--dream-bg); }
-button.dream-hero, button.dream-hero:hover:not(:disabled) {
-  justify-content: stretch;
-  text-align: start;
-  color: var(--text-primary);
-  background: var(--dream-bg);
-}
-.dream-hero-date, .dream-details-toggle {
+.dream-report { scroll-margin-top: 12px; margin-block: 16px 22px; grid-template-columns: minmax(0, 1fr); }
+.dream-report-toolbar, .dream-date-list, .dream-report-toolbar a, .dream-hero-date,
+.dream-details-toggle, .dream-report h3, .dream-topic-heading, .dream-topic-space {
   display: flex;
   align-items: center;
   gap: 7px;
-  color: var(--dream-accent);
-  font-size: .8rem;
 }
-.dream-headline { font-size: 1.15rem; }
-.dream-details-toggle { justify-self: end; }
+.dream-date-list { flex: 1; min-width: 0; overflow-x: auto; padding-block: 3px; }
+.dream-date-list .pill { flex: none; font-size: 12px; border-color: transparent; background: transparent; }
+.dream-date-list .pill[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-primary); }
+.dream-report-toolbar a { white-space: nowrap; color: var(--accent-hover); font-size: 12px; }
+.dream-report .dream-hero {
+  --scene: var(--dream-sea);
+  --cat: url('../assets/01-dream.png');
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-height: 168px;
+  justify-content: stretch;
+  text-align: start;
+  color: var(--text-primary);
+}
+.dream-report button.dream-hero:hover { background: var(--bg-sidebar); box-shadow: inset 0 0 0 1px var(--accent-ring); }
+.dream-hero-date time { margin: 0; color: inherit; }
+.dream-hero-date, .dream-details-toggle { color: var(--dream-accent); font-size: 12px; }
+.dream-headline { font: 650 clamp(20px, 3cqi, 27px)/1.45 var(--font-serif); }
+.dream-hero .topic-metrics > small { padding: 0; border-radius: 0; background: transparent; color: var(--text-body); }
+.dream-hero .topic-metrics > small + small { border-inline-start: 1px solid var(--accent-ring); padding-inline-start: 10px; }
+.dream-hero .topic-metrics b { font-size: 18px; color: var(--text-primary); }
+.dream-details-toggle svg { transition: transform var(--turn) var(--flow); }
 .dream-hero[aria-expanded="true"] .dream-details-toggle svg { transform: rotate(180deg); }
-.dream-details:not([hidden]) { display: grid; gap: 10px; }
+.dream-columns { display: grid; gap: 0 4%; }
+.dream-columns > div { min-width: 0; }
+.dream-columns > div:empty { display: none; }
+.dream-section, .dream-topics { display: grid; min-width: 0; gap: 9px; padding: 16px 1px; }
+.dream-columns section { border-bottom: var(--hairline); }
 .dream-empty { grid-template-columns: 1fr auto; align-items: center; }
 .dream-report :is(h2, h3, h4, p, ul) { margin: 0; }
-.dream-report h3 { font-size: .9rem; }
-.dream-report h4 { font-size: .96rem; }
-.dream-report :is(ul, .dream-section p) { color: var(--text-secondary); font-size: .85rem; line-height: 1.55; }
+.dream-report h3 { font-size: 15px; }
+.dream-report h3 svg { color: var(--accent-primary); width: 16px; height: 16px; }
+.dream-report h4 { font-size: 14px; font-weight: 600; color: var(--text-primary); letter-spacing: normal; }
+.dream-report :is(ul, .dream-section p) { color: var(--text-body); font-size: 13px; line-height: 1.7; }
 .dream-report ul { padding-inline-start: 1.1rem; }
-.dream-report li + li { margin-top: 3px; }
+.dream-report li::marker { color: var(--accent-primary); }
+.dream-report li + li { margin-top: 4px; }
 .dream-proposals .row { margin-top: 6px; }
-.dream-report .dream-proposals > li + li { margin-top: 8px; }
-.dream-report .dream-proposals { list-style: none; padding-inline-start: 0; }
-.dream-topics { display: grid; gap: 8px; }
-.dream-topic { border-inline-start: 3px solid var(--topic-color); }
-.dream-topic-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 9px; }
-.dream-topic-space { display: inline-flex; align-items: center; gap: 5px; color: var(--text-secondary); font-size: .75rem; }
-.dream-topic .topic-followups {
-  padding: 7px 9px;
-  background: var(--accent-soft);
-  border-radius: var(--radius-sm);
-  color: var(--text-secondary);
-  font-size: .82rem;
+.dream-report .dream-proposals > li + li { padding-top: 12px; border-top: var(--hairline); margin-top: 12px; }
+.dream-report .dream-proposals { list-style: none; padding: 0; }
+.dream-topic { padding: 5px 0 0 16px; gap: 5px; }
+.dream-topic-heading { position: relative; flex-wrap: wrap; }
+.dream-topic-heading::before { content: ''; position: absolute; left: -15px; width: 7px; height: 7px; background: var(--topic-color); border-radius: 50%; }
+.dream-topic-space { color: var(--text-secondary); font-size: 12px; }
+.dream-review h3 svg, .dream-review p { color: var(--status-warn); }
+.dream-next { grid-column: 1 / -1; padding-block: 16px; color: var(--dream-accent); }
+@container (min-width: 720px) {
+  .dream-columns:has(> div:first-child:not(:empty) + div:not(:empty)) { grid-template-columns: 1.3fr 1fr; }
 }
-@media (max-width: 640px) {
-  .dream-hero, .dream-section { padding: 10px 11px; }
-  .dream-details:not([hidden]), .dream-topics { gap: 6px; }
-  .dream-topic { gap: 5px; }
-  .dream-topic ul { line-height: 1.45; }
+@container (max-width: 500px) {
+  .dream-hero .topic-metrics { gap: 3px 8px; }
+  .dream-hero .topic-metrics > small + small { border: 0; padding: 0; }
+  .dream-hero .topic-metrics b { font-size: 15px; }
 }

@@ -1,7 +1,7 @@
 dialog.modal-dialog {
   outline: none;
   overscroll-behavior: contain;
-  translate: 0 var(--sheet-offset, 0px);
+  translate: var(--sheet-x, 0px) var(--sheet-offset, 0px);
 }
 
 dialog.modal-dialog::backdrop {

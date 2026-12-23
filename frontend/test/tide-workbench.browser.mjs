@@ -50,10 +50,17 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
           "/api/chat/stats": stats, "/api/context": context,
           "/api/subtasks": { items: tasks, cursor: 1, routes: {} }, "/api/subtasks/events": [],
           "/api/subtasks/2/execution": { ...tasks[1], steps: [], messages: [] },
-          "/api/quotas": Object.fromEntries(Object.keys(stats.models).map(key => [key, { source: key,
-            rings: [{ label: "5h", percent: 78 }, { label: "weekly", percent: 42 }] }])),
+          "/api/providers/auth": { agy: { status: "ready" }, codex: { status: "ready" }, deepseek: { status: "ready" } },
+          "/api/quotas": {
+            ...Object.fromEntries(Object.keys(stats.models).map(key => [key, { source: key, rings: [
+              { label: "5h", percent: 78, reset: new Date(Date.now() + 5_400_000).toISOString() },
+              { label: "weekly", percent: 42 },
+            ] }])),
+            deepseek: { source: "API", rings: [{ label: "CNY", amount: "9.30" }] },
+          },
           "/api/tasks": [], "/api/spaces": [], "/api/briefing": { cards: [] },
-          "/api/runtime/usage": [], "/api/version": { current_version: "1.1.0", pending_update: {} }, "/api/plugins": { items: [], available: [] },
+          "/api/runtime/usage": [{ provider: "claude", runs: 21, failed: 1, ttft_ms: 840, input_tokens: 310,
+            output_tokens: 119, cached_input_tokens: 80, cache_observed_input_tokens: 100, tool_calls: 5, tool_errors: 1 }], "/api/version": { current_version: "1.1.0", pending_update: {} }, "/api/plugins": { items: [], available: [] },
         };
         if (path === "/api/events") return route.fulfill({ contentType: "text/event-stream", body: 'data: {"type":"sync","online_count":2}\n\n' });
         return route.fulfill({ json: data[path] ?? { items: [] } });
@@ -113,6 +120,20 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       assert.deepEqual(await rings.locator(".qr-arc").evaluateAll(els => els.map(el => el.getAttribute("stroke-dashoffset"))), ["58", "58", "58"]);
       await nav.locator(".qr-trigger").click();
       await page.locator('.gauges img[data-provider="claude"]').waitFor();
+      assert.equal(await page.locator(".gauges .quota-track").count(), 6);
+      assert.equal(await page.locator("[data-deepseek-connection] .bucket b").textContent(), "¥9.30");
+      assert.match(await page.locator(".bucket time").first().textContent(), /小时 .*分钟后重置/);
+      assert.equal(await page.locator(".gauges .quota-track > div").first().evaluate(el => getComputedStyle(el).transitionDuration), "0s");
+      assert.ok(await page.locator(".app-drawer-body .gauges").evaluateAll(els => els.every(el => el.scrollWidth <= el.clientWidth)));
+      await page.locator(".quota-nav").getByText("运行统计").click();
+      await page.getByText("近 30 天运行统计").waitFor();
+      await page.locator(".usage-provider").waitFor();
+      assert.deepEqual(await page.locator(".usage-provider dd").allTextContents(),
+        ["21 次", "1 次", "840 ms", "310 tokens", "119 tokens", "80.0%", "4/5"]);
+      await Promise.all([
+        page.waitForResponse(res => res.url().endsWith("/api/runtime/usage")),
+        page.locator("#limits .refresh-pill").click(),
+      ]);
       assert.deepEqual(errors, []);
       await page.close();
     }

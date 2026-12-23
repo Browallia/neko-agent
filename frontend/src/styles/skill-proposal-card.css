@@ -112,8 +112,8 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  background: var(--accent-primary) !important;
-  color: #fff !important;
+  background: var(--accent-button) !important;
+  color: var(--on-accent) !important;
   border-color: transparent !important;
   font-weight: 500;
 }
@@ -148,3 +148,15 @@
   list-style: none;
   flex-basis: 100%;
 }
+.dream-report .skill-briefing-card {
+  padding: 16px;
+  gap: 10px;
+  background: linear-gradient(140deg, var(--accent-soft), var(--bg-surface) 60%);
+  border: var(--hairline);
+}
+.dream-report .skill-briefing-title { font-size: 16px; }
+.dream-report .skill-briefing-steps { background: transparent; border: 0; padding: 0 4px; }
+.dream-report .skill-briefing-steps ol { list-style: decimal-leading-zero; padding-inline-start: 24px; }
+.skill-briefing-steps li:nth-child(n + 4), .skill-preview[open] > .md { animation: tide-reveal var(--slide) var(--flow); }
+.dream-report .skill-evidence { padding-top: 10px; border-top: var(--hairline); }
+.dream-report .skill-evidence ul { padding: 0; }

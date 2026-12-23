@@ -64,6 +64,7 @@ export type Destination = {
   tab: "记忆" | "复盘" | "空间";
   echo?: number;
   dreamDay?: string;
+  history?: { date: string; week?: string };
 };
 export type Request = (
   path: string,

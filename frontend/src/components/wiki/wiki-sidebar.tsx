@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Pin, Plus, Search } from "lucide-react";
+import { ChevronRight, FileText, History, Pin, Plus, Search } from "lucide-react";
 import { SpaceIcon } from "../space-icon-picker";
 import type { Space } from "../library";
 import type { WikiIndex } from "../../lib/wiki/wiki-index";
@@ -64,17 +64,17 @@ export function WikiSidebar({ spaces, pages, index, current, issues, query, setQ
         const expanded = Boolean(query.trim()) || !folded.includes(slug);
         return <div key={slug}>
           <button className="wiki-tree-group" aria-expanded={expanded} onClick={() => toggle(slug)}>
-            <span aria-hidden="true">{expanded ? "▾" : "▸"}</span><SpaceIcon space={space ?? { slug }} />
+            <ChevronRight size={14} className="tide-chevron" aria-hidden="true" /><SpaceIcon space={space ?? { slug }} />
             {space?.name ?? index.byId.get(group[0].id)?.space_name ?? slug}<small>{group.length}</small>
           </button>
-          {expanded && <ul>{group.sort(compare).map((page) => <li key={page.id}>
+          <div className="tide-fold" inert={!expanded}><div><ul>{group.sort(compare).map((page) => <li key={page.id}>
             <button aria-current={current === page.id ? "page" : undefined} onClick={() => openPage(page.id)}>
-              <span>{page.pinned ? <Pin size={12} aria-label="置顶" /> : null}{page.title}</span>
+              <span>{page.pinned ? <Pin size={13} aria-label="置顶" /> : <FileText size={13} aria-hidden="true" />}{page.title}</span>
               {query.trim() && <small>{page._via_link ? "关联扩展" : "检索命中"}</small>}
               {page.conflict_note && <small className="wiki-warn">待核对</small>}
               {overdue.has(page.id) && <small className="wiki-warn">待复核</small>}
             </button>
-          </li>)}</ul>}
+          </li>)}</ul></div></div>
         </div>;
       })}
     </nav>
@@ -93,7 +93,7 @@ export function WikiSidebar({ spaces, pages, index, current, issues, query, setQ
     </details>
     <div className="wiki-directory-actions">
       <button onClick={create}><Plus size={16} /> 新建专页</button>
-      <button onClick={snapshots}>快照历史</button>
+      <button onClick={snapshots}><History size={15} aria-hidden="true" />快照历史</button>
     </div>
   </div>;
 }

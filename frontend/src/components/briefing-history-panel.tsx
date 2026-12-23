@@ -80,20 +80,28 @@ export function shiftIsoWeek(weekKey: string, deltaWeeks: number): string {
 
 export function BriefingHistoryPanel({
   todayIso,
+  initial,
   fetchJson,
   postJson,
   onAskPrompt,
   onOpenDetail,
 }: {
   todayIso: string;
+  initial?: { date: string; week?: string };
   fetchJson: (path: string, signal?: AbortSignal) => Promise<any>;
   postJson: (path: string, body: Record<string, unknown>) => Promise<any>;
   onAskPrompt?: (prompt: string) => void;
   onOpenDetail?: (section: BriefingPluginSection) => void;
 }) {
-  const [mode, setMode] = useState<"daily" | "weekly">("daily");
-  const [selectedDate, setSelectedDate] = useState<string>(todayIso);
-  const [selectedWeek, setSelectedWeek] = useState<string>("");
+  const panel = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!initial) return;
+    panel.current?.focus({ preventScroll: true });
+    panel.current?.scrollIntoView({ block: "start" });
+  }, [initial]);
+  const [mode, setMode] = useState<"daily" | "weekly">(initial?.week != null ? "weekly" : "daily");
+  const [selectedDate, setSelectedDate] = useState<string>(initial?.date || todayIso);
+  const [selectedWeek, setSelectedWeek] = useState<string>(initial?.week || "");
   const [dailyData, setDailyData] = useState<DailyBriefingResponse | null>(null);
   const [weeklyData, setWeeklyData] = useState<WeeklyBriefingResponse | null>(null);
   const [calendar, setCalendar] = useState<CalendarResponse | null>(null);
@@ -196,7 +204,7 @@ export function BriefingHistoryPanel({
   const showingRefresh = refreshing || (loading && Boolean(mode === "daily" ? dailyData : weeklyData));
 
   return (
-    <section className="card briefing-history-card" aria-label="每日与每周简报回看">
+    <section ref={panel} tabIndex={-1} className="briefing-history-card" aria-label="每日与每周简报回看">
       <div className="briefing-history-topbar">
         <div className="briefing-mode-tabs" role="tablist" aria-label="简报周期">
           <button
@@ -276,17 +284,17 @@ export function BriefingHistoryPanel({
 
           {calendar?.month === calendarMonth && !!calendar.dates.length && (
             <div className="briefing-calendar-strip" aria-label="当月有记录的日期">
-              {calendar.dates.slice(0, 14).map((day) => {
-                const info = calendar.days.find((item) => item.date === day);
+              {calendar.dates.map((day) => {
+                const info = calendar.days?.find((item) => item.date === day);
                 return (
                   <button
                     key={day}
                     type="button"
                     className={
                       "briefing-day-pill" +
-                      (day === selectedDate ? " is-selected" : "") +
-                      (info?.has_plugin ? " has-plugin" : "")
+                      (day === selectedDate ? " is-selected" : "")
                     }
+                    aria-pressed={day === selectedDate}
                     onClick={() => setSelectedDate(day)}
                     title={info?.has_plugin ? `${day} · 含插件内容` : day}
                   >
@@ -307,7 +315,7 @@ export function BriefingHistoryPanel({
             <p className="briefing-history-muted">加载 {selectedDate} 简报中…</p>
           ) : dailyData ? (
             <div className="briefing-history-body" aria-busy={loading || refreshing}>
-              <div className="briefing-history-headline">
+              <div className="briefing-history-headline tide-scene">
                 <strong>{dailyData.morning_briefing?.title || `${dailyData.date} 简报`}</strong>
                 <p>{dailyData.morning_briefing?.headline || "当日暂无宿主摘要"}</p>
               </div>
@@ -359,13 +367,14 @@ export function BriefingHistoryPanel({
 
           {!!weeklyData?.available_weeks?.length && (
             <div className="briefing-calendar-strip" aria-label="历史周报">
-              {weeklyData.available_weeks.slice(0, 8).map((wk) => (
+              {weeklyData.available_weeks.map((wk) => (
                 <button
                   key={wk}
                   type="button"
                   className={
                     "briefing-day-pill" + (wk === currentWeekKey ? " is-selected" : "")
                   }
+                  aria-pressed={wk === currentWeekKey}
                   onClick={() => setSelectedWeek(wk)}
                 >
                   {wk}
@@ -384,7 +393,7 @@ export function BriefingHistoryPanel({
             <p className="briefing-history-muted">加载每周报告中…</p>
           ) : weeklyData ? (
             <div className="briefing-history-body" aria-busy={loading || refreshing}>
-              <div className="briefing-history-headline">
+              <div className="briefing-history-headline tide-scene">
                 <strong>{weeklyData.briefing?.title || `每周报告 · ${weeklyData.period_key}`}</strong>
                 <p>{weeklyData.briefing?.headline || "本周暂无汇总记录"}</p>
               </div>

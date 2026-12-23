@@ -80,3 +80,50 @@ test("375px morning briefing resolves proposals in both the feed and the Dreamin
   assert.equal(await rows.count(), 1);
   assert.match(await rows.first().textContent(), /保留简洁的发布说明/);
 });
+
+test("Tide brief switches from live actions to the matching day and keeps the report readable at 390px", async (t) => {
+  const server = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)),
+    server: { host: "127.0.0.1", port: 0, hmr: false, watch: null } });
+  t.after(() => server.close());
+  await server.listen();
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(8500);
+  await page.addInitScript(() => { localStorage.theme = "dark"; localStorage.agentToken = "browser-test"; });
+  const day = "2026-12-21";
+  const brief = { date: day, headline: "当天摘要", sections: [
+    { kind: "echoes", items: [{ id: 7 }] },
+    { kind: "plugin_sections", items: [{ plugin_id: "health", section_id: "sleep", title: "睡眠记录" }] },
+  ] };
+  await page.route("**/api/**", route => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    const responses = {
+      "/api/messages": { messages: [{ id: 1, created_at: day, content: "", reply: "", morning_briefing: brief }], models: {} },
+      "/api/briefing": { cards: [], date: searchParams.get("date") || "2026-12-22", morning_briefing: brief },
+      "/api/briefing/calendar": { month: "2026-12", dates: [day], days: [{ date: day, has_plugin: true }] },
+      "/api/dreams": [{ day, memory: "记忆内容", report: null }],
+      "/api/spaces": [], "/api/tasks": [], "/api/schedules": [], "/api/skills": [],
+    };
+    return responses[pathname] ? route.fulfill({ json: responses[pathname] }) : route.fulfill({ status: 404, json: {} });
+  });
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}`);
+  const briefCard = page.locator(".morning-briefing");
+  await briefCard.getByText("当天摘要").waitFor();
+  const columns = () => briefCard.locator(".morning-columns").evaluate(el => getComputedStyle(el).gridTemplateColumns.split(" ").length);
+  assert.equal(await columns(), 1);
+  await briefCard.getByText("简报回看").click();
+  const selected = page.locator('.briefing-day-pill[aria-pressed="true"]');
+  assert.equal(await selected.getAttribute("title"), `${day} · 含插件内容`);
+  assert.equal(await selected.evaluate(el => getComputedStyle(el, "::after").content), "none");
+  assert.equal(await page.getByLabel("选择简报日期").inputValue(), day);
+  await page.keyboard.press("Escape");
+  await briefCard.getByText("查看完整 Dreaming").click();
+  await page.locator(".dream-details").getByText("记忆内容").waitFor();
+  await page.locator(".dream-hero").click();
+  assert.ok(await page.locator(".dream-details").evaluate(el => el.inert && !el.offsetHeight));
+  assert.ok(await page.locator("dialog[open] > .app-drawer-body").evaluate(el => el.scrollWidth === el.clientWidth));
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 1360, height: 900 });
+  assert.equal(await columns(), 2);
+});

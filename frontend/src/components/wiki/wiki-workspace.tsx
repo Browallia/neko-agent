@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, BookOpen, ListTree, Menu, Network, Search, Waypoints } from "lucide-react";
+import { ArrowLeft, BookOpen, History, ListTree, Menu, Network, Pencil, Search, Waypoints } from "lucide-react";
 import type { Space } from "../library";
 import type { AppEvent } from "../../hooks/use-events";
 import type { WikiGraphData, WikiGraphNode } from "../../lib/wiki/wiki-types";
@@ -85,6 +85,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   const cache = useRef(new Map<number, { version: number; page: WikiPage }>());
   const detailRequest = useRef<AbortController | null>(null);
   const reader = useRef<HTMLDivElement>(null);
+  const readingOffsets = useRef(new Map<number, number>());
   const search = useRef<HTMLInputElement>(null);
   const searchRequested = useRef(false);
   const index = useMemo(() => wikiIndex(graph?.nodes ?? []), [graph]);
@@ -234,6 +235,17 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     setOperationError("");
     reader.current?.scrollTo(0, 0);
   }, [pageId, editing, graphMode]);
+
+  // Keep reading positions within this workspace, never in the editor or across accounts.
+  useLayoutEffect(() => {
+    const element = reader.current;
+    const id = page?.id;
+    if (editing || id === undefined || !element) return;
+    element.scrollTop = readingOffsets.current.get(id) ?? 0;
+    const remember = () => readingOffsets.current.set(id, element.scrollTop);
+    element.addEventListener("scroll", remember, { passive: true });
+    return () => element.removeEventListener("scroll", remember);
+  }, [editing, page?.id]);
 
   useEffect(() => {
     if (route.kind === "page" && page?.id === route.id) {
@@ -392,14 +404,14 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
       </button>
       <button type="button" aria-label={directoryCollapsed || mobile ? "打开目录" : "折叠目录"} onClick={() =>
         mobile ? route.kind === "home" ? focusSearch() : setDirectoryPanel(true) : setDirectoryCollapsed(!directoryCollapsed)}><ListTree size={17} />目录</button>
-      <div className="wiki-mode" role="group" aria-label="Wiki 模式">
+      <div className="wiki-mode" data-graph={graphMode} role="group" aria-label="Wiki 模式">
         <button aria-pressed={!graphMode} onClick={() => {
           if (graphMode) lastPage ? openPage(lastPage) : navigate({ kind: "home" });
         }}><BookOpen size={15} />阅读</button>
         <button aria-pressed={graphMode} onClick={() => { if (!graphMode) openGraph(); }}><Network size={15} />图谱</button>
       </div>
       <button type="button" aria-label="搜索 Wiki 目录" title="搜索 Wiki（⌘/Ctrl+K）" onClick={focusSearch}><Search size={18} /></button>
-      <span className="wiki-toolbar-title">{page?.title ?? "Wiki"}</span>
+      <span className="wiki-toolbar-title" title={page?.title}>{mobile ? "Wiki" : page?.title ?? "Wiki"}</span>
       {page && !editing && <button className="wiki-inspect-toggle" onClick={() => setInfoPanel(true)}>
         <Waypoints size={17} />关联与大纲{page.backlinks?.length ? ` · ${page.backlinks.length}` : ""}
       </button>}
@@ -442,11 +454,11 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
             <div className="wiki-page-actions">
               <button onClick={() => openGraph(page.id)}>在图谱中定位 ↗</button>
               <button aria-pressed={Boolean(page.pinned)} disabled={saving} onClick={() => void write("PUT", { pinned: !page.pinned })}>{page.pinned ? "取消置顶" : "置顶"}</button>
-              <button onClick={() => setSnapshots(true)}>快照历史</button>
-              <button onClick={() => openPage(page.id, true)}>编辑</button>
+              <button onClick={() => setSnapshots(true)}><History size={15} />快照历史</button>
+              <button className="primary" onClick={() => openPage(page.id, true)}><Pencil size={14} aria-hidden="true" />编辑</button>
               <button className="wiki-warn" onClick={() => { setOperationError(""); setDeleting(true); }}>删除</button>
             </div>
-            <WikiReader page={page} spaceName={spaceName ?? page.space_slug}>
+            <WikiReader key={page.id} page={page} spaceName={spaceName ?? page.space_slug}>
               {page.conclusions && <WikiBody content={content} {...bodyProps} />}
               {mobile && <div className="wiki-inline-inspector"><WikiInspector page={page} nodes={index.byId}
                 edges={(graph ?? emptyGraph).edges} toc={content.toc} active={activeHeading} jump={jump} openPage={openPage}
@@ -461,10 +473,10 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
       {page && !editing && <aside className="wiki-inspector" aria-label="关联与大纲">{inspector}</aside>}
     </div>
     {mobile && page && !editing && <div className="wiki-bottom">
-      <button onClick={() => setDirectoryPanel(true)}>目录</button>
-      <button onClick={() => setInfoPanel(true)}>大纲与关联</button>
-      <button onClick={() => openPage(page.id, true)}>编辑</button>
-      <button onClick={() => setSnapshots(true)}>快照</button>
+      <button onClick={() => setDirectoryPanel(true)}><ListTree size={15} />目录</button>
+      <button onClick={() => setInfoPanel(true)}><Waypoints size={15} />大纲与关联</button>
+      <button className="primary" onClick={() => openPage(page.id, true)}><Pencil size={14} aria-hidden="true" />编辑</button>
+      <button onClick={() => setSnapshots(true)}><History size={15} />快照</button>
     </div>}
     {mobile && directoryPanel && route.kind !== "home" && <WikiDialog title="Wiki 目录" variant="wiki-directory-sheet" onDismiss={() => setDirectoryPanel(false)}>{sidebar}</WikiDialog>}
     {page && infoPanel && <WikiDialog title="关联与大纲" variant="wiki-inspector-sheet" onDismiss={() => setInfoPanel(false)}>{inspector}</WikiDialog>}
@@ -496,6 +508,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
         setDetail(undefined);
         setGraph(undefined);
         setCatalog(undefined);
+        readingOffsets.current.clear();
         setIssues([]);
         setSnapshots(false);
         refresh();

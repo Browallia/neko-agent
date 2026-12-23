@@ -1,6 +1,7 @@
+import { useEffect, useState } from "react";
 import { Badge, Connection, DshConnection, type Connections } from "./connections";
 import { modelLogo } from "./model-picker";
-import { quotaProviders, resolveProviderMeta, type DynamicProviders } from "../lib/model-meta";
+import { formatBucketLabel, quotaTone, quotaReset, quotaProviders, resolveProviderMeta, type DynamicProviders } from "../lib/model-meta";
 import { runnerLabels } from "./subtasks";
 
 type Bucket = {
@@ -14,96 +15,29 @@ export type Quotas = Record<
   { source: string; at?: string; rings?: Bucket[] }
 >;
 
-function Ring({
-  bucket,
-  color,
-  track,
-}: {
-  bucket: Bucket;
-  color: string;
-  track: string;
+function QuotaLine({ bucket, now, color, track }: {
+  bucket: Bucket; now: number; color: string; track: string;
 }) {
-  const { percent, label, reset, amount } = bucket;
-  const r = 32;
-  const c = 2 * Math.PI * r;
-  const isBalance = percent == null;
-  const numAmount = amount != null ? Number(amount) : 0;
-  const visualPct = isBalance
-    ? numAmount > 0
-      ? Math.min(
-          96,
-          Math.max(
-            20,
-            Math.round((Math.log10(numAmount + 1) / Math.log10(101)) * 100),
-          ),
-        )
-      : 0
-    : Math.max(0, Math.min(100, percent));
-  const strokeColor =
-    !isBalance && percent <= 15 ? "var(--status-danger)" : color;
-  const dashOffset = c * (1 - visualPct / 100);
-  const displayValue =
-    amount != null
-      ? (label === "CNY" ? "¥" : label === "USD" ? "$" : "") + amount
-      : percent + "%";
-
-  return (
-    <div className="bucket">
-      <div className="meter-svg-wrap">
-        <svg viewBox="0 0 76 76" className="meter-svg" aria-hidden="true">
-          <circle
-            cx="38"
-            cy="38"
-            r={r}
-            fill="none"
-            stroke={track}
-            strokeWidth="5.5"
-          />
-          {visualPct > 0 && (
-            <circle
-              cx="38"
-              cy="38"
-              r={r}
-              fill="none"
-              stroke={strokeColor}
-              strokeWidth="5.5"
-              strokeLinecap="round"
-              strokeDasharray={c}
-              strokeDashoffset={dashOffset}
-              transform="rotate(-90 38 38)"
-              className="qr-arc"
-            />
-          )}
-        </svg>
-        <b className="meter-val">{displayValue}</b>
-      </div>
-      <div className="bucket-caption">
-        {label
-          .replace("Claude and GPT", "Claude / GPT")
-          .replace("weekly", "7 天")
-          .replace("168h", "7 天")
-          .replace("5h", "5 小时")}
-        {reset && (
-          <small>
-            {new Date(reset).toLocaleString("zh-CN", {
-              month: "numeric",
-              day: "numeric",
-              hour: "2-digit",
-              minute: "2-digit",
-              hour12: false,
-            })}{" "}
-            重置
-          </small>
-        )}
-      </div>
-    </div>
-  );
+  const { percent, label, amount, reset } = bucket;
+  const countdown = quotaReset(reset, now);
+  const currency = label === "CNY" ? "¥" : label === "USD" ? "$" : "";
+  const hasMeter = percent != null && Number.isFinite(percent);
+  return <div className="bucket" data-tone={quotaTone(percent)}>
+    <span>{formatBucketLabel(label)}{amount != null && " 余额"}</span>
+    {countdown && <time dateTime={reset} title={countdown.exact}>
+      {countdown.remaining}<span>{countdown.exact}</span>
+    </time>}
+    <b>{amount != null ? currency + amount : hasMeter ? `${percent}%` : "—"}</b>
+    {hasMeter && <div className="quota-track" style={{ background: track }} aria-hidden="true">
+      <div style={{ background: `var(--warning-ink, ${color})`, transform: `scaleX(${Math.min(100, Math.max(0, percent)) / 100})` }} />
+    </div>}
+  </div>;
 }
 
 export function Gauges({
   accounts,
   data,
-  usage,
+  usage = {},
   ollama,
   models, routes, providers,
 }: {
@@ -115,6 +49,12 @@ export function Gauges({
   ollama?: string | null;
   usage: Record<string, { tokens: number; estimated: number }>;
 }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [data]);
   const keys = new Set(["agy", "codex", ...quotaProviders(models, routes, data, providers), "dsh", "deepseek", "ollama"]);
   return (
     <>
@@ -149,6 +89,7 @@ export function Gauges({
               )}
             </div>
             <div className="gauge-source">
+              {buckets.some(bucket => bucket.percent != null) && "剩余额度 · "}
               {local
                 ? ollama
                   ? `本机运行 · ${ollama} · 无订阅限制`
@@ -159,8 +100,8 @@ export function Gauges({
             </div>
             <div className="buckets">
               {buckets.map((b) => (
-                <Ring
-                  key={b.label}
+                <QuotaLine key={b.label}
+                  now={now}
                   bucket={b}
                   color={meta.color}
                   track={meta.track}
