@@ -290,11 +290,6 @@ dialog.space-management-dialog[open] {
 .library form {
   grid-template-columns: minmax(0, 1fr);
 }
-@media (hover: hover) {
-  article:not(:hover, :focus-within) .turn-actions {
-    opacity: 0.48;
-  }
-}
 @media (min-width: 768px) {
   dialog:has(.library) {
     width: min(480px, 90vw);
@@ -367,4 +362,35 @@ dialog.space-management-dialog[open] {
 .glance .dream-topic-chip { background: var(--bg-surface); }
 @media (max-width: 640px) {
   .glance .dream-briefing-card { padding: 8px 10px; }
+}
+
+/* Persistent ghost actions; icons keep the same hit box when text no longer fits. */
+.turn-toolbar { font-size: 12px; gap: 4px; }
+.turn-toolbar :is(.turn-actions button, .turn-meta-left button), .mine-row .actions button {
+  padding: 0 6px;
+  height: var(--control-sm);
+  min-height: var(--control-sm);
+  border-radius: var(--radius-xs);
+  gap: 4px;
+  font-size: 12px;
+}
+.turn-actions button.wiki-saved,
+.turn-actions button:hover:not(:disabled) { color: var(--accent-primary); background: var(--accent-soft); }
+.turn-toolbar .turn-actions { flex: 1; }
+.turn-toolbar .toolbar-sep { margin-right: auto; }
+@media (max-width: 768px) {
+  .turn-toolbar { gap: 0; }
+  .turn-toolbar .turn-actions { gap: 0; flex: auto; }
+  .turn-toolbar .turn-meta-left { max-width: 100%; }
+  .turn-toolbar .turn-meta-left button { min-height: var(--touch); }
+  .turn-toolbar .turn-actions button[aria-label]:has(svg), .mine-row .actions button {
+    min-width: var(--touch);
+    min-height: var(--touch);
+    padding: 0;
+    gap: 0;
+    font-size: 0;
+  }
+  .turn-toolbar .turn-actions button.wiki-saved:not(:has(svg)) { min-height: var(--touch); }
+  .turn-toolbar .turn-actions svg.lucide, .mine-row .actions button svg.lucide { width: 16px; height: 16px; }
+  .turn-toolbar .toolbar-sep { width: 0; margin-inline: 0 auto; }
 }

@@ -359,7 +359,7 @@ test("PluginViewCard Mode B sandbox_html enforces sandbox='allow-scripts' withou
   );
   assert.ok(!built.includes("evil.example"));
   assert.ok(built.includes('data-theme="dark"'));
-  assert.ok(built.includes("#1c1917"));
+  assert.ok(built.includes("#181e25"));
 });
 
 test("PluginViewCard live_render=false renders placeholder and expands on click via renderView", async (t) => {

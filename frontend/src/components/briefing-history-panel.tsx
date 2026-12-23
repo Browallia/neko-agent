@@ -237,7 +237,7 @@ export function BriefingHistoryPanel({
             <button
               type="button"
               className="briefing-nav-btn"
-              aria-label="前一天"
+              aria-label="前一天" title="前一天"
               onClick={() => setSelectedDate((d) => shiftIsoDate(d, -1))}
             >
               <ChevronLeft aria-hidden="true" />
@@ -257,7 +257,7 @@ export function BriefingHistoryPanel({
             <button
               type="button"
               className="briefing-nav-btn"
-              aria-label="后一天"
+              aria-label="后一天" title="后一天"
               disabled={selectedDate >= todayIso}
               onClick={() => setSelectedDate((d) => shiftIsoDate(d, 1))}
             >
@@ -288,7 +288,7 @@ export function BriefingHistoryPanel({
                       (info?.has_plugin ? " has-plugin" : "")
                     }
                     onClick={() => setSelectedDate(day)}
-                    title={day}
+                    title={info?.has_plugin ? `${day} · 含插件内容` : day}
                   >
                     {day.slice(5)}
                   </button>
@@ -331,7 +331,7 @@ export function BriefingHistoryPanel({
             <button
               type="button"
               className="briefing-nav-btn"
-              aria-label="上一周"
+              aria-label="上一周" title="上一周"
               disabled={!currentWeekKey}
               onClick={() =>
                 currentWeekKey && setSelectedWeek(shiftIsoWeek(currentWeekKey, -1))
@@ -347,7 +347,7 @@ export function BriefingHistoryPanel({
             <button
               type="button"
               className="briefing-nav-btn"
-              aria-label="下一周"
+              aria-label="下一周" title="下一周"
               disabled={!currentWeekKey}
               onClick={() =>
                 currentWeekKey && setSelectedWeek(shiftIsoWeek(currentWeekKey, 1))

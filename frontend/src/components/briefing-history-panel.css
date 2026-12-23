@@ -142,17 +142,6 @@
   font-weight: 600;
 }
 
-.briefing-day-pill.has-plugin::after {
-  content: "";
-  display: inline-block;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  margin-left: 4px;
-  vertical-align: middle;
-  background: var(--accent-primary);
-}
-
 .briefing-history-body {
   display: flex;
   flex-direction: column;

@@ -135,7 +135,6 @@ export function ContextCompactControl({
 }) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
-  const [mobile, setMobile] = useState(() => window.matchMedia("(max-width: 767px)").matches);
   const [maxTokens, setMaxTokens] = useState("");
   const [idleHours, setIdleHours] = useState("");
   const [dirty, setDirty] = useState(false);
@@ -150,13 +149,6 @@ export function ContextCompactControl({
     left: number;
     maxHeight: number;
   }>({ top: 56, left: 16, maxHeight: 460 });
-
-  useEffect(() => {
-    const query = window.matchMedia("(max-width: 767px)");
-    const update = () => setMobile(query.matches);
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -189,26 +181,29 @@ export function ContextCompactControl({
   }, [open, settings?.context_rotate_max_tokens, settings?.context_idle_rotate_hours, dirty, saving]);
 
   useLayoutEffect(() => {
-    if (!open || mobile) return;
+    if (!open) return;
+    popRef.current?.querySelector<HTMLButtonElement>(".cc-close")?.focus({ preventScroll: true });
     function updatePos() {
       const rect = triggerRef.current?.getBoundingClientRect();
       if (!rect) return;
       const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const width = Math.min(368, vw - 20);
-      const left = Math.max(10, Math.min(rect.right - width, vw - width - 10));
-      const top = rect.bottom + 8;
-      const maxHeight = Math.max(240, Math.min(520, vh - top - 16));
+      const vh = window.visualViewport?.height ?? window.innerHeight;
+      const width = Math.min(320, vw - 20);
+      const left = Math.max(10, Math.min((vw <= 768 ? vw : rect.right) - width, vw - width - 10));
+      const top = rect.bottom + 4;
+      const maxHeight = Math.max(100, Math.min(530, vh - top - 10));
       setCoords({ top, left, maxHeight });
     }
     updatePos();
     window.addEventListener("resize", updatePos);
+    window.visualViewport?.addEventListener("resize", updatePos);
     window.addEventListener("scroll", updatePos, true);
     return () => {
       window.removeEventListener("resize", updatePos);
+      window.visualViewport?.removeEventListener("resize", updatePos);
       window.removeEventListener("scroll", updatePos, true);
     };
-  }, [open, mobile]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -242,6 +237,10 @@ export function ContextCompactControl({
   const status = level === "critical" ? "临界" : level === "high" ? "偏高" : "正常";
   const label = state ? `主会话上下文${status}，已使用轮换阈值的 ${usage}%` : "主会话上下文水位加载中";
   const comp = state?.compaction;
+  const limit = state?.rotate_limit_tokens ?? 0;
+  const used = state?.context_tokens ?? 0;
+  const available = Math.max(0, Math.min(limit, state?.soft_limit_tokens ?? limit) - used);
+  const reserve = Math.max(0, limit - used - available);
   const maxValue = Number(maxTokens);
   const idleValue = Number(idleHours);
   const validSettings = maxTokens.trim() !== "" && idleHours.trim() !== "" &&
@@ -273,41 +272,46 @@ export function ContextCompactControl({
 
   const popover = open
     ? createPortal(
-        <>
-          {mobile && <div className="cc-backdrop" onClick={() => onOpenChange(false)} />}
-          <div
-            ref={popRef}
-            className={"cc-popover" + (mobile ? " cc-sheet" : "")}
-            role="dialog"
-            aria-modal={mobile || undefined}
-            aria-label="主会话上下文管理"
-            style={mobile ? undefined : {
-              top: coords.top,
-              left: coords.left,
-              maxHeight: coords.maxHeight,
-            }}
-          >
+        <div
+          ref={popRef}
+          className="cc-popover"
+          role="dialog"
+          aria-label="主会话上下文管理"
+          style={{
+            top: coords.top,
+            left: coords.left,
+            maxHeight: coords.maxHeight,
+          }}
+        >
           <div className="cc-head">
             <div className="cc-head-title">
               <SlidersHorizontal />
               <span>主会话上下文</span>
             </div>
-            <button type="button" className="cc-close" aria-label="关闭上下文管理" onClick={() => onOpenChange(false)}><X /></button>
+            <div className="cc-meter-row">
+              <span title="当前水位"><b className={`cc-level-${level}`}>{status}</b></span>
+              <strong>{state ? `${usage}%` : "—"}</strong>
+            </div>
+            <button type="button" className="cc-close" aria-label="关闭上下文管理" title="关闭上下文管理"
+              onClick={() => { onOpenChange(false); triggerRef.current?.focus(); }}><X /></button>
           </div>
 
           <div className="cc-meter">
-            <div className="cc-meter-row">
-              <span>当前水位 <b className={`cc-level-${level}`}>{status}</b></span>
-              <strong>{state ? `${usage}%` : "—"}</strong>
-            </div>
             <div className="cc-meter-track" role="progressbar" aria-label="上下文水位" aria-valuenow={usage} aria-valuemin={0} aria-valuemax={100}>
-              <div className={`cc-meter-fill cc-level-${level}`} style={{ width: `${usage}%` }} />
+              <div className={`cc-meter-fill cc-level-${level}`} style={{ transform: `scaleX(${usage / 100})` }} />
+              {limit > 0 && <span className="cc-reserve" style={{ width: `${reserve / limit * 100}%` }} />}
             </div>
             <small className="cc-meter-hint">
               {state ? `${state.token_source === "measured" ? "实测" : "估算"} ${state.context_tokens.toLocaleString()} / ${state.rotate_limit_tokens.toLocaleString()} tokens（轮换阈值）` : "正在读取上下文水位…"}
             </small>
           </div>
 
+          {state && limit > 0 && <dl className="cc-breakdown">
+            <dt>{state.token_source === "measured" ? "实测" : "估算"}已用</dt><dd>{used.toLocaleString()}</dd>
+            <dt>预备前可用</dt><dd>{available.toLocaleString()}</dd>
+            <dt>轮换缓冲</dt><dd>{reserve.toLocaleString()}</dd>
+            <dt>未压缩对话</dt><dd>{state.uncompacted_turns} 轮 · {state.uncompacted_chars?.toLocaleString()} 字符</dd>
+          </dl>}
           <div className="cc-rotation-status">
             <span>轮换状态</span>
             <strong>{state?.rotation_state === "precomputing" ? "正在预备摘要" : state?.rotation_state === "ready_to_rotate" ? "摘要已就绪，等待下一轮" : "待命"}</strong>
@@ -338,10 +342,10 @@ export function ContextCompactControl({
             <label>Token 上限<input type="number" min="4096" step="1" value={maxTokens} onChange={(e) => { submittedSettings.current = null; setMaxTokens(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
             <label>空闲轮换（小时）<input type="number" min="0" max="8760" step="1" value={idleHours} onChange={(e) => { submittedSettings.current = null; setIdleHours(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
             <small>0 表示关闭空闲轮换；实际轮换阈值还受模型窗口限制。</small>
-            <button type="button" className="cc-save" disabled={!settings || !validSettings || !changedSettings || saving || disabled} onClick={() => void saveSettings()}>{saving ? "保存中…" : "保存设置"}</button>
           </div>
 
           <div className="cc-actions">
+            <button type="button" className="cc-save" disabled={!settings || !validSettings || !changedSettings || saving || disabled} onClick={() => void saveSettings()}>{saving ? "保存中…" : "保存设置"}</button>
             <button
               type="button"
               className="primary cc-btn"
@@ -363,8 +367,7 @@ export function ContextCompactControl({
             <small className="cc-slash-hint">保留最近 {state?.keep_recent_turns ?? 4} 轮原文 · 也可发送 /compact</small>
           </div>
           {actionError && <div className="cc-error" role="alert">{actionError}</div>}
-          </div>
-        </>,
+        </div>,
         document.body,
       )
     : null;
@@ -380,12 +383,17 @@ export function ContextCompactControl({
           ` cc-level-${level}`
         }
         aria-label={label}
+        aria-haspopup="dialog"
         aria-expanded={open}
         title={label}
         onClick={() => onOpenChange(!open)}
       >
         <span className="cc-segments" aria-hidden="true">
-          {Array.from({ length: 6 }, (_, index) => <span key={index} className={index < segments ? "lit" : ""} />)}
+          {Array.from({ length: 6 }, (_, index) => (
+            <span key={index} className={index < segments ? "lit" : ""}>
+              <i style={{ transform: `scaleX(${Math.max(0, Math.min(1, usage * 6 / 100 - index))})` }} />
+            </span>
+          ))}
         </span>
       </button>
       {popover}
@@ -460,7 +468,7 @@ export function HandoffBanner({
         <button
           type="button"
           className="handoff-close"
-          aria-label="关闭交接提示"
+          aria-label="关闭交接提示" title="关闭交接提示"
           onClick={onDismiss}
         >
           <X />

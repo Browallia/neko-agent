@@ -129,7 +129,7 @@ export function ChatStatusBar({
           <button
             type="button"
             className="chat-status-backdrop"
-            aria-label="关闭待办列表"
+            aria-label="关闭待办列表" title="关闭待办列表"
             onClick={() => setOpen(false)}
           />
           <div
@@ -146,7 +146,7 @@ export function ChatStatusBar({
               <button
                 type="button"
                 className="chat-status-popover-close"
-                aria-label="关闭待办面板"
+                aria-label="关闭待办面板" title="关闭待办面板"
                 onClick={() => setOpen(false)}
               >
                 <X />
@@ -177,7 +177,7 @@ export function ChatStatusBar({
                         className="chat-status-todo-checkbox"
                         role="checkbox"
                         aria-checked={busy || doneFlash}
-                        aria-label={`完成待办：${summary}`}
+                        aria-label={`完成待办：${summary}`} title={`完成待办：${summary}`}
                         disabled={busy || doneFlash}
                         onClick={() => void handleComplete(item.id)}
                       >

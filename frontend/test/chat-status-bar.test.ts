@@ -218,12 +218,13 @@ test("BriefingTopButton distinguishes today, history, and a schedule without a r
   const today = show({ turnId: 88, isToday: true, hasAttention: true, date: "2026-12-20" })!;
   assert.equal(today.textContent, "今日早报");
   assert.ok(today.classList.contains("is-today"));
-  assert.ok(today.querySelector(".briefing-dot"));
+  assert.equal(today.querySelector(".briefing-dot"), null);
+  assert.match(today.getAttribute("aria-label")!, /待处理提案/);
   act(() => today.click());
   assert.deepEqual(jumps, [87, 88]);
 });
 
-test("clicking the briefing shortcut clears the dot and remembers the issue across mounts", (t) => {
+test("clicking the briefing shortcut clears the accessible attention hint and remembers the issue across mounts", (t) => {
   t.after(() => localStorage.clear());
   const { container, render } = mount(t);
   const briefing = { turnId: 88, isToday: true, hasAttention: true, date: "2026-12-20" };
@@ -237,22 +238,22 @@ test("clicking the briefing shortcut clears the dot and remembers the issue acro
     }));
     return container.querySelector<HTMLButtonElement>(".briefing-trigger")!;
   }
-  const dot = () => container.querySelector(".briefing-dot");
+  const attention = () => container.querySelector(".briefing-trigger")?.getAttribute("aria-label")?.includes("待处理提案");
 
   const button = show();
-  assert.ok(dot());
+  assert.ok(attention());
   act(() => button.click());
-  assert.equal(dot(), null);
+  assert.equal(attention(), false);
   assert.equal(button.getAttribute("aria-label"), "定位到今日早报");
   assert.deepEqual(jumps, [88]);
 
   show(briefing, "after-reload");
-  assert.equal(dot(), null);
+  assert.equal(attention(), false);
   const nextButton = show({ ...briefing, turnId: 89 }, "after-reload");
-  assert.ok(dot());
+  assert.ok(attention());
   act(() => nextButton.click());
-  assert.equal(dot(), null);
+  assert.equal(attention(), false);
   assert.deepEqual(jumps, [88, 89]);
   show({ ...briefing, turnId: 89, date: "2026-12-21" }, "after-reload");
-  assert.ok(dot());
+  assert.ok(attention());
 });

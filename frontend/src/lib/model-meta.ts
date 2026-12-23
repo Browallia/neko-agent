@@ -211,3 +211,25 @@ export function dispatchPattern(dynamic?: DynamicProviders) {
   const ids = ["auto", ...subtaskProviders(dynamic)].filter(key => /^[a-z][a-z0-9_-]*$/.test(key));
   return new RegExp(`^/(?:dispatch|派发)\\s+(${ids.sort((a, b) => b.length - a.length).join("|")})(?:\\s+|$)`, "i");
 }
+
+/** Cloud balances and local models remain in the details, not in the CLI count. */
+export function quotaProviders(
+  models: Record<string, string | null> = {},
+  routes: Record<string, string[]> = {},
+  quotas: Record<string, { source: string; rings?: unknown[] }> = {},
+  providers: DynamicProviders = {},
+) {
+  const keys = new Set(["agy", "codex", "claude", "dsh", ...Object.keys(routes),
+    ...Object.keys(models), ...Object.keys(quotas), ...Object.keys(providers)]);
+  return [...keys].filter(key => {
+    if (["auto", "local", "ollama", "deepseek"].includes(key)) return false;
+    const info = quotas[key];
+    return Boolean(models[key] || routes[key]?.length || info?.rings?.length ||
+      (info?.source && info.source !== "未配置") || providers[key]?.health.available);
+  });
+}
+
+export function quotaOrbit(count: number, index: number) {
+  const step = count <= 2 ? 4.5 : 7.5 / (count - 1);
+  return { r: 12.5 - index * step, strokeWidth: Math.min(count < 3 ? 2.3 : 2.05, step * .66) };
+}

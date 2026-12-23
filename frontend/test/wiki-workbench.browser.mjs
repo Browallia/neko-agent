@@ -148,6 +148,8 @@ test("Wiki hides the sidebar footer on the 56px rail and restores it in the draw
     for (const width of [1023, 900, 840]) {
       await page.setViewportSize({ width, height: 768 });
       await page.waitForFunction(() => document.querySelector(".shell > aside").getBoundingClientRect().width === 56);
+      assert.ok(await sidebar.isVisible());
+      assert.equal((await sidebar.boundingBox()).x, 0);
       assert.equal(await footer.evaluate(el => getComputedStyle(el).display), "none", `${width}px footer`);
       assert.equal(await devices.isVisible(), false, `${width}px devices`);
       assert.equal(await install.isVisible(), false, `${width}px install`);
@@ -422,6 +424,8 @@ test("WebKit keeps topic actions and long follow-ups aligned across all three su
     await checkDone(briefing.locator(".topic-followup-actions").filter({ hasText: "已完成" }));
     await briefing.getByRole("button", { name: "查看完整 Dreaming" }).click();
     const dream = page.locator(".dream-report");
+    // Sample the final layout, not WebKit's fractional coordinates during sheet entrance.
+    await dream.evaluate(el => Promise.all(el.closest("dialog").getAnimations().map(animation => animation.finished)));
     await checkActive(dream);
     await dream.getByRole("button", { name: "进入空间" }).click();
     const topics = page.locator(".space-topics");
@@ -435,9 +439,9 @@ test("WebKit applies the saved PWA theme before the app loads", async () => {
   const browser = await webkit.launch();
   try {
     const cases = [
-      ["dark", "light", "dark", "#1c1917", "rgb(28, 25, 23)"],
-      ["light", "dark", "light", "#faf6f0", "rgb(250, 246, 240)"],
-      ["system", "dark", "dark", "#1c1917", "rgb(28, 25, 23)"],
+      ["dark", "light", "dark", "#181e25", "rgb(24, 30, 37)"],
+      ["light", "dark", "light", "#fffefa", "rgb(255, 254, 250)"],
+      ["system", "dark", "dark", "#181e25", "rgb(24, 30, 37)"],
     ];
     for (const [saved, system, theme, themeColor, background] of cases) {
       const page = await browser.newPage({ colorScheme: system });
@@ -477,13 +481,13 @@ test("WebKit standalone toolbars cover the inset and keep controls below it", as
     await page.evaluate(() => document.documentElement.style.setProperty("--safe-area-top", "59px"));
     await checkToolbar(header, 111);
     assert.equal((await shell.boundingBox()).height, 844);
-    assert.equal(await themeColor.getAttribute("content"), "#1c1917");
-    assert.equal(await page.locator("body").evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(28, 25, 23)");
+    assert.equal(await themeColor.getAttribute("content"), "#181e25");
+    assert.equal(await page.locator("body").evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(24, 30, 37)");
     await page.getByRole("button", { name: "打开侧边栏" }).click();
     const logo = page.locator("aside .logo");
     await checkToolbar(logo, 119);
     await page.emulateMedia({ colorScheme: "light" });
-    await page.waitForFunction(() => document.querySelector('meta[name="theme-color"]')?.content === "#faf6f0");
+    await page.waitForFunction(() => document.querySelector('meta[name="theme-color"]')?.content === "#fffefa");
     assert.match(await logo.evaluate((el) => getComputedStyle(el).backgroundImage), /linear-gradient.*59px/);
     await page.getByRole("button", { name: "关闭导航", exact: true }).click({ position: { x: 380, y: 100 } });
     await page.goto(url + "/#plugins");

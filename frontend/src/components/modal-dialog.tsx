@@ -163,7 +163,7 @@ export function ModalDialog({ ref, open = true, sheet = false, sheetQuery = "(ma
 
 export function SheetHandle() {
   return (
-    <button className="sheet-handle" type="button" aria-label="关闭抽屉" onClick={(e) => dismissDialog(e.currentTarget.closest("dialog"))}>
+    <button className="sheet-handle" type="button" aria-label="关闭抽屉" title="关闭抽屉" onClick={(e) => dismissDialog(e.currentTarget.closest("dialog"))}>
       <span aria-hidden="true" />
     </button>
   );
@@ -171,7 +171,7 @@ export function SheetHandle() {
 
 export function DialogClose({ label = "关闭" }: { label?: string }) {
   return (
-    <button className="dialog-close" type="button" aria-label={label} onClick={(e) => dismissDialog(e.currentTarget.closest("dialog"))}>
+    <button className="dialog-close" type="button" aria-label={label} title={label} onClick={(e) => dismissDialog(e.currentTarget.closest("dialog"))}>
       <X aria-hidden="true" />
     </button>
   );

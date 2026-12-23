@@ -263,6 +263,8 @@ export function TurnToolbar({
           {canKnowledge && (
             <>
               <button
+                className={savedWiki === undefined ? "" : "wiki-saved"}
+                aria-label="写入 Wiki" title="写入 Wiki"
                 type="button"
                 disabled={busy}
                 onClick={() =>
@@ -276,7 +278,7 @@ export function TurnToolbar({
                 <BookMarked />
                 写入 Wiki
               </button>
-              <button
+              <button aria-label="转为待办" title="转为待办"
                 type="button"
                 disabled={busy}
                 onClick={() =>
@@ -301,7 +303,7 @@ export function TurnToolbar({
             </>
           )}
           {rightSlot}
-          {savedWiki !== undefined && <button type="button" onClick={() => visit({ wikiPage: savedWiki })}>打开专页 ↗</button>}
+          {savedWiki !== undefined && <button type="button" onClick={() => visit({ wikiPage: savedWiki })} className="wiki-saved" title="打开专页" aria-label="打开专页">已写入 Wiki ↗</button>}
           {note && (
             <span className="toolbar-feedback" aria-live="polite">
               {note}

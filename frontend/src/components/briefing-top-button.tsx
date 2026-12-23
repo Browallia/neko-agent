@@ -48,7 +48,7 @@ export function BriefingTopButton({
     try {
       localStorage.setItem(readBriefingStorageKey, briefingKey);
     } catch {
-      // The button can still clear the dot and jump when storage is unavailable.
+      // The button can still mark it as read and jump when storage is unavailable.
     }
     onJump(turnId);
   }
@@ -65,7 +65,6 @@ export function BriefingTopButton({
       <span className="briefing-trigger-label">
         <span className="briefing-today-prefix">{isToday ? "今日" : ""}</span>早报
       </span>
-      {showAttention && <span className="briefing-dot" aria-hidden="true" />}
     </button>
   );
 }

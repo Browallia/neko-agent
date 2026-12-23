@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 import "./cat-thinking.css";
 
@@ -83,26 +83,53 @@ const scenes = [
 
 type Scene = (typeof scenes)[number];
 
-function pickScene(groupRoll: number, lineRoll: number, previous?: Scene) {
-  const choices = previous ? scenes.filter((scene) => scene !== previous) : scenes;
+function pickScene(groupRoll: number, lineRoll: number, previous: Scene) {
+  const choices = scenes.filter((scene) => scene !== previous);
   const scene = choices[Math.floor(groupRoll * choices.length)];
   return { scene, line: scene.lines[Math.floor(lineRoll * scene.lines.length)] };
 }
 
-export function CatThinking({ liveStatus }: { liveStatus?: string }) {
-  const [{ scene, line }, setCurrent] = useState(() => pickScene(Math.random(), Math.random()));
+function TurnElapsed({ since }: { since: string }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const seconds = Math.floor((now - Date.parse(since)) / 1000);
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  const minutes = String(Math.floor(seconds / 60)).padStart(2, "0");
+  return <span className="cat-thinking__elapsed" aria-hidden="true" title="本轮已用时间">
+    {minutes}:{String(seconds % 60).padStart(2, "0")}
+  </span>;
+}
+
+export function CatThinking({ liveStatus, since, children }: { liveStatus?: string; since?: string; children?: ReactNode }) {
+  const [{ scene, line }, setCurrent] = useState<{ scene: Scene; line: string }>({
+    scene: scenes[0], line: scenes[0].lines[2],
+  });
   const [expanded, setExpanded] = useState(false);
   const detailId = useId();
-  const hasStatus = Boolean(liveStatus?.trim());
+  const hasStatus = Boolean(liveStatus?.trim() || children);
   const captionText = liveStatus === "正在联网检索…" ? liveStatus : line;
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
+    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const tick = () => {
       const groupRoll = Math.random();
       const lineRoll = Math.random();
       setCurrent(({ scene: previous }) => pickScene(groupRoll, lineRoll, previous));
-    }, 4500);
-    return () => window.clearInterval(timer);
+    };
+    let timer: number | undefined;
+    function sync() {
+      if (timer !== undefined) window.clearInterval(timer);
+      timer = media.matches ? undefined : window.setInterval(tick, 4500);
+    }
+    sync();
+    media.addEventListener("change", sync);
+    return () => {
+      media.removeEventListener("change", sync);
+      if (timer !== undefined) window.clearInterval(timer);
+    };
   }, []);
 
   const caption = (
@@ -122,7 +149,7 @@ export function CatThinking({ liveStatus }: { liveStatus?: string }) {
           type="button"
           aria-label={`${captionText} ${expanded ? "收起" : "查看"}技术步骤`}
           aria-expanded={expanded}
-          aria-controls={expanded ? detailId : undefined}
+          aria-controls={detailId}
           onClick={() => setExpanded((open) => !open)}
         >
           {caption}
@@ -131,9 +158,13 @@ export function CatThinking({ liveStatus }: { liveStatus?: string }) {
       ) : (
         <div className="cat-thinking__row">{caption}</div>
       )}
-      {hasStatus && expanded && (
-        <div className="cat-thinking__detail" id={detailId}>
-          <code>{liveStatus}</code>
+      {since && <TurnElapsed since={since} />}
+      {hasStatus && (
+        <div className="tide-fold" inert={!expanded} id={detailId}>
+          <div><div className="cat-thinking__detail">
+            {children}
+            {liveStatus && <code>{liveStatus}</code>}
+          </div></div>
         </div>
       )}
     </div>

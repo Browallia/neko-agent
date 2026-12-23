@@ -1,5 +1,6 @@
 import { Badge, Connection, DshConnection, type Connections } from "./connections";
-import { PROVIDER_META } from "../lib/model-meta";
+import { modelLogo } from "./model-picker";
+import { quotaProviders, resolveProviderMeta, type DynamicProviders } from "../lib/model-meta";
 import { runnerLabels } from "./subtasks";
 
 type Bucket = {
@@ -104,17 +105,24 @@ export function Gauges({
   data,
   usage,
   ollama,
+  models, routes, providers,
 }: {
   accounts: Connections;
+  models?: Record<string, string | null>;
+  routes?: Record<string, string[]>;
+  providers?: DynamicProviders;
   data?: Quotas;
   ollama?: string | null;
   usage: Record<string, { tokens: number; estimated: number }>;
 }) {
+  const keys = new Set(["agy", "codex", ...quotaProviders(models, routes, data, providers), "dsh", "deepseek", "ollama"]);
   return (
     <>
-      {(["agy", "codex", "dsh", "deepseek", "ollama"] as const).map((key) => {
+      {[...keys].map((key) => {
         const info = data?.[key];
-        const meta = PROVIDER_META[key];
+        const meta = resolveProviderMeta(key, providers);
+        const service = key === "agy" || key === "codex" || key === "deepseek" ? key : undefined;
+        const logo = modelLogo(key);
         const local = key === "ollama";
         const reported =
           (usage[key]?.tokens || 0) - (usage[key]?.estimated || 0);
@@ -123,11 +131,12 @@ export function Gauges({
           <div className="card gauges" key={key} data-deepseek-connection={key === "deepseek" ? "" : undefined}>
             <div className="row">
               <span className="gauge-head-title">
-                <span className="ui-dot" style={{ background: meta.color }} />
-                <b>{key === "dsh" ? meta.name : runnerLabels[key]}</b>
+                {logo ? <img className="quota-logo" src={logo} alt="" data-provider={key} />
+                  : <span className="ui-dot" style={{ background: meta.color }} />}
+                <b>{key === "dsh" ? meta.name : runnerLabels[key] || meta.name}</b>
               </span>
-              {!local ? (
-                <Badge state={accounts.auth?.[key]} />
+              {service || key === "dsh" ? (
+                <Badge state={accounts.auth?.[service ?? "dsh"]} />
               ) : (
                 <small>
                   {info?.at &&
@@ -168,7 +177,7 @@ export function Gauges({
                 本应用累计 · 供应商已上报 {reported.toLocaleString()} Token
               </small>
             )}
-            {key === "dsh" ? <DshConnection accounts={accounts} /> : !local && <Connection service={key} accounts={accounts} />}
+            {key === "dsh" ? <DshConnection accounts={accounts} /> : service && <Connection service={service} accounts={accounts} />}
           </div>
         );
       })}

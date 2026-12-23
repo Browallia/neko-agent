@@ -2,7 +2,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronRight, RefreshCw } from "lucide-react";
 import type { Quotas } from "./insights";
-import { PROVIDER_META, type ProviderKey } from "../lib/model-meta";
+import { modelLogo } from "./model-picker";
+import { PROVIDER_META, quotaOrbit, quotaProviders, resolveProviderMeta, type DynamicProviders, type ProviderKey } from "../lib/model-meta";
 
 type QuotaBucket = {
   label: string;
@@ -15,11 +16,9 @@ type RingSource = {
   key: ProviderKey;
   name: string;
   color: string;
-  soft: string;
   track: string;
   fillPercent: number; // 0..100 for SVG arc
   headline: string; // concise value e.g. "74%", "¥19.5", "…"
-  isWarning: boolean;
   isLoading: boolean;
   sourceLabel: string;
   buckets: QuotaBucket[];
@@ -79,6 +78,7 @@ export function QuotaRingsWidget({
   quotas,
   loading,
   modelsByProvider,
+  providers,
   subtaskRoutes,
   collapsed,
   onOpenDrawer,
@@ -86,6 +86,7 @@ export function QuotaRingsWidget({
 }: {
   quotas?: Quotas;
   loading?: boolean;
+  providers?: DynamicProviders;
   modelsByProvider?: Record<string, string | null>;
   subtaskRoutes?: Record<string, string[]>;
   collapsed?: boolean;
@@ -102,13 +103,9 @@ export function QuotaRingsWidget({
   const closeTimer = useRef<number | undefined>(undefined);
 
   const sources = useMemo<RingSource[]>(() => {
-    const keys: ProviderKey[] = ["agy", "codex", "deepseek"];
-    const enabled = keys.filter((k) => {
-      if (modelsByProvider?.[k]) return true;
-      if (subtaskRoutes?.[k]?.length) return true;
-      if (quotas?.[k] && quotas[k].source !== "未配置") return true;
-      return false;
-    });
+    const enabled = quotaProviders(modelsByProvider, subtaskRoutes, quotas, providers);
+    if (modelsByProvider?.deepseek || subtaskRoutes?.deepseek?.length ||
+      (quotas?.deepseek && quotas.deepseek.source !== "未配置")) enabled.push("deepseek");
 
     if (!enabled.length) {
       const hasOllama = Boolean(modelsByProvider?.ollama);
@@ -119,11 +116,9 @@ export function QuotaRingsWidget({
           key: fallbackKey,
           name: meta.name,
           color: meta.color,
-          soft: meta.soft,
           track: meta.track,
           fillPercent: 100,
           headline: hasOllama ? "本机" : "离线",
-          isWarning: false,
           isLoading: false,
           sourceLabel: hasOllama
             ? `本机模型 · ${modelsByProvider?.ollama}`
@@ -134,35 +129,17 @@ export function QuotaRingsWidget({
     }
 
     return enabled.map((key) => {
-      const meta = PROVIDER_META[key];
+      const meta = resolveProviderMeta(key, providers);
       const info = quotas?.[key];
       const buckets = info?.rings || [];
       const isLoading = !quotas;
 
       let fillPercent = 0;
       let headline = isLoading ? "…" : "—";
-      let isWarning = false;
 
       if (key === "deepseek") {
         const bal = buckets[0];
-        if (bal?.amount != null) {
-          const num = Number(bal.amount);
-          fillPercent =
-            num > 0
-              ? Math.min(
-                  96,
-                  Math.max(
-                    18,
-                    Math.round((Math.log10(num + 1) / Math.log10(101)) * 100),
-                  ),
-                )
-              : 0;
-          headline = formatCompactCurrency(bal.label, bal.amount);
-          isWarning = num <= 1;
-        } else if (!isLoading) {
-          fillPercent = 0;
-          headline = "—";
-        }
+        if (bal?.amount != null) headline = formatCompactCurrency(bal.label, bal.amount);
       } else {
         const numeric = buckets.filter(
           (b): b is QuotaBucket & { percent: number } =>
@@ -173,7 +150,6 @@ export function QuotaRingsWidget({
           const tightest = Math.min(...numeric.map((b) => b.percent));
           fillPercent = Math.max(0, Math.min(100, tightest));
           headline = `${tightest}%`;
-          isWarning = tightest <= 15;
         }
       }
 
@@ -181,37 +157,19 @@ export function QuotaRingsWidget({
         key,
         name: meta.name,
         color: meta.color,
-        soft: meta.soft,
         track: meta.track,
         fillPercent,
         headline,
-        isWarning,
         isLoading,
         sourceLabel: info?.source || (isLoading ? "正在获取额度…" : "暂未取得额度"),
         buckets,
         at: info?.at,
       };
     });
-  }, [quotas, modelsByProvider, subtaskRoutes]);
+  }, [quotas, modelsByProvider, subtaskRoutes, providers]);
 
-  // Adaptive SVG geometry: 1 ring (spacious), 2 rings, or 3 concentric rings
-  const ringGeometries = useMemo(() => {
-    const count = sources.length;
-    if (count === 1) {
-      return [{ r: 17.5, strokeWidth: 4.5 }];
-    }
-    if (count === 2) {
-      return [
-        { r: 19, strokeWidth: 4.0 },
-        { r: 12.5, strokeWidth: 4.0 },
-      ];
-    }
-    return [
-      { r: 19.5, strokeWidth: 3.4 },
-      { r: 14, strokeWidth: 3.4 },
-      { r: 8.5, strokeWidth: 3.4 },
-    ];
-  }, [sources.length]);
+  const orbits = sources.filter(src => !["deepseek", "local", "ollama"].includes(src.key));
+  const tooltip = sources.map(src => `${src.name} ${src.headline}`).join(" · ");
 
   const scheduleClose = () => {
     window.clearTimeout(closeTimer.current);
@@ -308,10 +266,8 @@ export function QuotaRingsWidget({
             {sources.map((src) => (
               <div className="qr-hover-source" key={src.key}>
                 <div className="qr-hover-source-head">
-                  <span
-                    className="ui-dot"
-                    style={{ background: src.color }}
-                  />
+                  {modelLogo(src.key) ? <img className="quota-logo" src={modelLogo(src.key)} alt="" data-provider={src.key} />
+                    : <span className="ui-dot" style={{ background: src.color }} />}
                   <span className="qr-hover-source-name">{src.name}</span>
                   <small className="qr-hover-source-sub">
                     {src.sourceLabel}
@@ -324,7 +280,7 @@ export function QuotaRingsWidget({
                       {src.buckets.map((b) => (
                         <div className="qr-balance-pill" key={b.label}>
                           <span>{b.label} 余额</span>
-                          <b style={{ color: src.color }}>
+                          <b>
                             {b.amount != null
                               ? formatCurrency(b.label, b.amount)
                               : "—"}
@@ -412,10 +368,12 @@ export function QuotaRingsWidget({
         type="button"
         className={
           "qr-trigger" +
-          (sources.length === 1 ? " single" : " multi") +
           (loading ? " loading" : "")
         }
         aria-label="模型与额度"
+        aria-description={tooltip}
+        aria-haspopup="dialog"
+        title={`模型与额度 · ${tooltip}`}
         onFocus={openHover}
         onBlur={(e) => {
           if (!cardRef.current?.contains(e.relatedTarget as Node)) {
@@ -428,85 +386,22 @@ export function QuotaRingsWidget({
         }}
       >
         <div className="qr-svg-box" aria-hidden="true">
-          <svg viewBox="0 0 46 46" className="qr-svg">
-            {sources.map((src, idx) => {
-              const geom =
-                ringGeometries[idx] ||
-                ringGeometries[ringGeometries.length - 1];
-              const circumference = 2 * Math.PI * geom.r;
-              const pct = src.isLoading ? 0 : src.fillPercent;
-              const dashOffset = circumference * (1 - pct / 100);
+          <svg viewBox="0 0 28 28" className="qr-svg" width="28" height="28" fill="none">
+            {!orbits.length && <circle cx="14" cy="14" r="12.5" stroke="var(--text-tertiary)" strokeWidth="2" />}
+            {orbits.map((src, index) => {
+              const geometry = quotaOrbit(orbits.length, index);
+              const known = src.buckets.some(b => typeof b.percent === "number");
               return (
-                <g key={src.key}>
-                  <circle
-                    cx="23"
-                    cy="23"
-                    r={geom.r}
-                    fill="none"
-                    stroke={src.track}
-                    strokeWidth={geom.strokeWidth}
-                    className={src.isLoading ? "qr-track-pulse" : ""}
-                  />
-                  {!src.isLoading && pct > 0 && (
-                    <circle
-                      cx="23"
-                      cy="23"
-                      r={geom.r}
-                      fill="none"
-                      stroke={
-                        src.isWarning ? "var(--status-danger)" : src.color
-                      }
-                      strokeWidth={geom.strokeWidth}
-                      strokeLinecap="round"
-                      strokeDasharray={circumference}
-                      strokeDashoffset={dashOffset}
-                      transform="rotate(-90 23 23)"
-                      className="qr-arc"
-                    />
-                  )}
+                <g key={src.key} data-provider={src.key} transform="rotate(-90 14 14)" stroke={src.color}>
+                  <circle cx="14" cy="14" {...geometry} opacity={known ? .16 : .6}
+                    strokeDasharray={known ? undefined : "2 2"} className={src.isLoading ? "qr-track-pulse" : ""} />
+                  {known && <circle cx="14" cy="14" {...geometry} className="qr-arc"
+                    pathLength="100" strokeDasharray="100" strokeDashoffset={100 - src.fillPercent}
+                    strokeLinecap={src.fillPercent ? "round" : "butt"} />}
                 </g>
               );
             })}
-            {sources.length === 1 && !sources[0].isLoading && (
-              <text
-                x="23"
-                y="23.5"
-                textAnchor="middle"
-                dominantBaseline="central"
-                className="qr-center-text"
-              >
-                {sources[0].headline}
-              </text>
-            )}
           </svg>
-        </div>
-
-        <div className="qr-summary">
-          <div className="qr-summary-top">
-            <span className="qr-summary-title">模型额度</span>
-            <ChevronRight className="qr-summary-arrow" />
-          </div>
-          <div className="qr-legend">
-            {sources.map((src) => (
-              <span
-                key={src.key}
-                className={
-                  "qr-legend-item" + (src.isWarning ? " warn" : "")
-                }
-                title={`${src.name}: ${src.headline}`}
-              >
-                <span
-                  className="qr-legend-dot"
-                  style={{ background: src.color }}
-                />
-                <span>
-                  {sources.length === 1
-                    ? `${src.name} · ${src.headline}`
-                    : src.headline}
-                </span>
-              </span>
-            ))}
-          </div>
         </div>
       </button>
       {hoverCard}

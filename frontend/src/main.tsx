@@ -22,7 +22,7 @@ import {
   CheckSquare,
   ChevronRight,
   AlertCircle,
-  CircleStop,
+  Folders,
   Square as SquareIcon,
   Sparkles,
   Plus,
@@ -149,6 +149,7 @@ import {
   ContinuationBanner,
   isContinuationTurn,
   TaskCard,
+  TaskTrack,
   ReportChip,
   pending,
   runnerLabels,
@@ -263,6 +264,8 @@ const themes = {
 } as const;
 const avatar = "./avatar.png";
 
+const turnClock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+
 function stamp(date: string) {
   const d = new Date(date);
   return (
@@ -270,11 +273,7 @@ function stamp(date: string) {
       ? "今天"
       : d.toLocaleDateString("zh-CN")) +
     " " +
-    d.toLocaleTimeString("zh-CN", {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    })
+    (Number.isFinite(+d) ? turnClock.format(d) : "")
   );
 }
 function source(t: Turn) {
@@ -492,6 +491,31 @@ function isTransitionalReply(
   );
 }
 
+function ToolSteps({ items }: { items: ToolTrace[] }) {
+  return (
+    <div className="tool-trace-list">
+      {items.map((tc, idx) => (
+        <div
+          key={tc.id || idx}
+          className={
+            "tool-trace-row " +
+            (tc.pending ? "pending" : tc.ok === false ? "err" : "ok")
+          }
+        >
+          {tc.pending ? (
+            <Loader2 className="spin" />
+          ) : tc.ok === false ? (
+            <AlertCircle />
+          ) : (
+            <Check />
+          )}
+          <span>{humanToolLine(tc)}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function ToolChips({ items, openWiki }: { items: ToolTrace[]; openWiki: (id: number) => void }) {
   const [expanded, setExpanded] = useState(false);
   if (!items.length) return null;
@@ -540,27 +564,8 @@ function ToolChips({ items, openWiki }: { items: ToolTrace[]; openWiki: (id: num
       {!!wikiIds.length && <div className="tool-trace-list">
         {wikiIds.map((id) => <button type="button" key={id} onClick={() => openWiki(id)}>打开专页 #{id} ↗</button>)}
       </div>}
-      {expanded && items.length > 1 && (
-        <div className="tool-trace-list">
-          {items.map((tc, idx) => (
-            <div
-              key={tc.id || idx}
-              className={
-                "tool-trace-row " +
-                (tc.pending ? "pending" : tc.ok === false ? "err" : "ok")
-              }
-            >
-              {tc.pending ? (
-                <Loader2 className="spin" />
-              ) : tc.ok === false ? (
-                <AlertCircle />
-              ) : (
-                <Check />
-              )}
-              <span>{humanToolLine(tc)}</span>
-            </div>
-          ))}
-        </div>
+      {items.length > 1 && (
+        <div className="tide-fold" inert={!expanded}><div><ToolSteps items={items} /></div></div>
       )}
     </div>
   );
@@ -579,6 +584,20 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [panel, setPanel] = useState<Panel>();
   const [collapsed, setCollapsed] = useState(localStorage.rail === "true");
   const [mobile, setMobile] = useState(false);
+  const [spacesOpen, setSpacesOpen] = useState(false);
+  const navClose = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!mobile) return;
+    const opener = document.activeElement;
+    navClose.current?.focus({ preventScroll: true });
+    return () => {
+      requestAnimationFrame(() => {
+        if (opener instanceof HTMLElement && document.activeElement === document.body) {
+          opener.focus({ preventScroll: true });
+        }
+      });
+    };
+  }, [mobile]);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("");
   const [taskFilter, setTaskFilter] = useState<
@@ -2308,6 +2327,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     return (
       <button
         aria-label={role === "assistant" ? "引用助手回复" : "引用我的消息"}
+        title={role === "assistant" ? "引用助手回复" : "引用我的消息"}
         disabled={changing}
         onClick={() => {
           setQuote({ reply_to: t.id, quoted_role: role, quoted_text: text });
@@ -2367,7 +2387,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         {!chat && t.content && quoteButton(t, "user")}
         {quoteButton(t, "assistant")}
         {!t.archived && (
-          <button
+          <button aria-label="记住" title="记住"
             disabled={blocked}
             onClick={() => change(t, { domain: t.domain || domains[0] || "daily" })}
           >
@@ -2375,7 +2395,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             记住
           </button>
         )}
-        <button
+        <button aria-label={t.filed ? "移回会话" : "归档此轮"} title={t.filed ? "移回会话" : "归档此轮"}
           disabled={blocked}
           onClick={() => change(t, { filed: !t.filed })}
         >
@@ -2392,7 +2412,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           )}
         </button>
         {t.reply.trim() && (
-          <button
+          <button aria-label="复制" title="复制"
             onClick={async () => {
               try {
                 await navigator.clipboard.writeText(t.reply);
@@ -2640,14 +2660,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const warning = error && (
     <div role="alert">
       {error}
-      <button aria-label="清除提示" onClick={() => setError("")}>
+      <button aria-label="清除提示" title="清除提示" onClick={() => setError("")}>
         <X />
       </button>
     </div>
   );
 
   const brand = (
-    <button className="brand" aria-label="打开侧边栏" onClick={toggle}>
+    <button className="brand" aria-label="打开侧边栏" title="打开侧边栏" onClick={toggle}>
       <img src={avatar} alt="" />
     </button>
   );
@@ -2694,7 +2714,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       <div className="logo">
         {brand}
         <strong>Neko</strong>
-        <button aria-label="收起侧边栏" onClick={toggle}>
+        <button ref={navClose} aria-label="收起侧边栏" title="收起侧边栏" onClick={toggle}>
           {mobile ? <X /> : <PanelLeftClose />}
         </button>
       </div>
@@ -2704,7 +2724,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         <PluginNav catalog={pluginDirectory.catalog} loadError={pluginDirectory.loadError}
           active={plugins && !panel} onClick={() => go("插件")} />
         <div className="space-heading">
-          <h4>自动归类</h4>
+          <button className="nav space-toggle" type="button" title="自动归类" aria-label="自动归类"
+            aria-controls="nav-spaces" aria-expanded={spacesOpen} onClick={() => setSpacesOpen(!spacesOpen)}>
+            <Folders /><span>自动归类</span><ChevronRight className="tide-chevron" />
+          </button>
           <div className="space-controls">
             <button
               ref={newSpaceButton}
@@ -2768,6 +2791,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 (await spaceRequest("spaces", "create", "POST", { name, icon: newSpaceIcon }))
               ) {
                 setSpaceName(undefined);
+                setSpacesOpen(true);
                 setToast({ message: `已创建空间「${name}」` });
               }
             }}
@@ -2786,7 +2810,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               disabled={!!spaceAction}
               onSelect={setNewSpaceIcon}
             />
-            <button aria-label="创建空间" disabled={!spaceName.trim() || !!spaceAction}>
+            <button aria-label="创建空间" title="创建空间" disabled={!spaceName.trim() || !!spaceAction}>
               <Check />
             </button>
           </form>
@@ -2795,7 +2819,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           <section className="space-suggestions" aria-label="空间建议">
             <div className="space-suggestion-heading">
               <b>空间建议</b>
-              <button type="button" aria-label="关闭空间建议" onClick={() => setSpaceSuggestions([])}>
+              <button type="button" aria-label="关闭空间建议" title="关闭空间建议" onClick={() => setSpaceSuggestions([])}>
                 <X />
               </button>
             </div>
@@ -2811,6 +2835,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   onClick={async () => {
                     const result = await spaceRequest("spaces/apply", suggestion.slug, "POST", suggestion);
                     if (result) {
+                      setSpacesOpen(true);
                       setSpaceSuggestions((current) => current.filter((s) => s.slug !== suggestion.slug));
                       setToast({ message: `已创建「${suggestion.name}」，归类 ${result.count} 条记录` });
                     }
@@ -2822,9 +2847,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             ))}
           </section>
         )}
-        {domains.map((d) =>
-          nav(d, <SpaceIcon space={scenes[d]} />, spaces.find((s) => s.slug === d)?.topic_count ?? 0),
-        )}
+        <div id="nav-spaces" className="tide-fold" inert={!spacesOpen}>
+          <div>{domains.map((d) =>
+            nav(d, <SpaceIcon space={scenes[d]} />, spaces.find((s) => s.slug === d)?.topic_count ?? 0),
+          )}</div>
+        </div>
         <h4>记忆与后台</h4>
         {nav("子任务", <Workflow aria-hidden="true" />, tasks.filter(pending).length)}
         {nav("Dreaming 记忆", <MoonStar aria-hidden="true" />)}
@@ -2832,20 +2859,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         {nav("历史", <History aria-hidden="true" />)}
         {nav("归档摘要", <Archive aria-hidden="true" />, summaries.length)}
       </nav>
-      <QuotaRingsWidget
-        quotas={quotas}
-        loading={quotasLoading}
-        modelsByProvider={stats?.models}
-        subtaskRoutes={allSubtaskRoutes}
-        collapsed={collapsed}
-        onOpenDrawer={() => {
-          open("模型与额度");
-          requestAnimationFrame(() =>
-            document.getElementById("limits")?.scrollIntoView(),
-          );
-        }}
-        onRefresh={() => refreshQuotas(false)}
-      />
+      <div className="sidebar-rest" aria-hidden="true">
+        <img src="./curled.png" alt="" /><img src="./lamp.png" alt="" />
+      </div>
       <div className="themes" role="group" aria-label="外观主题">
         {(Object.keys(themes) as (keyof typeof themes)[]).map((k) => {
           const [label, Icon] = themes[k];
@@ -2864,6 +2880,21 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       </div>
       <PwaInstallButton install={pwaInstall} />
       <div className="sidebar-footer">
+        <QuotaRingsWidget
+          quotas={quotas}
+          providers={stats?.providers}
+          loading={quotasLoading}
+          modelsByProvider={stats?.models}
+          subtaskRoutes={allSubtaskRoutes}
+          collapsed={collapsed}
+          onOpenDrawer={() => {
+            open("模型与额度");
+            requestAnimationFrame(() =>
+              document.getElementById("limits")?.scrollIntoView(),
+            );
+          }}
+          onRefresh={() => refreshQuotas(false)}
+        />
         <SidebarDevicesButton count={onlineDevices} onClick={() => setDevicesOpen(true)} />
         <SidebarVersionButton update={versionUpdate} onOpen={openVersion} />
       </div>
@@ -2928,13 +2959,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       {!locked && (
         <>
           <aside>{navBody}</aside>
-          {mobile && (
-            <button
-              className="mask"
-              aria-label="关闭导航"
-              onClick={() => setMobile(false)}
-            />
-          )}
+          <button className="mask" aria-label="关闭导航" title="关闭导航"
+            inert={!mobile} onClick={() => setMobile(false)} />
         </>
       )}
       <div className="workspace" inert={mobile}>
@@ -2942,6 +2968,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {!locked && brand}
           {!locked && chat ? (
             <>
+              <strong className="chat-heading">主会话</strong>
               <ModelPicker
                 dynamicProviders={stats?.providers}
                 provider={provider}
@@ -2970,6 +2997,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 <button
                   type="button"
                   className="approval-top-pill"
+                  title="查看待确认操作"
                   aria-label={`${pendingApprovals.length} 项操作等待安全确认`}
                   onClick={() => setApprovalModalOpen(true)}
                 >
@@ -2981,6 +3009,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               {pendingCount > 0 && (
                 <button
                   className="pill active-tasks-pill"
+                  title="查看后台任务"
                   aria-label={`${pendingCount} 项后台处理中，查看详情`}
                   onClick={() => open("子任务")}
                 >
@@ -3054,7 +3083,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         )}
         {pairingNotice && <div role="alert">
           {pairingNotice}
-          <button aria-label="关闭配对提示" onClick={() => setPairingNotice("")}><X /></button>
+          <button aria-label="关闭配对提示" title="关闭配对提示" onClick={() => setPairingNotice("")}><X /></button>
         </div>}
         {!panel && warning}
         {chat && !locked && dreamPhase !== "idle" && (
@@ -3164,6 +3193,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 {visible.map((t, i) => {
                   const prev = visible[i - 1],
                     date = new Date(t.created_at);
+                  const timestamp = stamp(t.created_at);
                   const show =
                     !prev ||
                     date.toDateString() !==
@@ -3172,7 +3202,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   if (t.morning_briefing) {
                     return (
                       <article key={t.id} id={"turn" + t.id} data-turn-id={t.id} className={target === t.id ? "flash" : undefined}>
-                        {show && <time>{stamp(t.created_at)}</time>}
+                        {show && <time>{timestamp}</time>}
                         <MorningBriefingCard
                           briefing={t.morning_briefing}
                           scheduledAt={morningTime}
@@ -3280,7 +3310,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         (isCallback ? "callback-turn" : "")
                       }
                     >
-                      {show && <time>{stamp(t.created_at)}</time>}
+                      {show && <time>{timestamp}</time>}
                       {isContinuation && <ContinuationBanner turn={t} />}
                       {!isContinuation && !isCallback && !isUiCardOnly && (
                         <div className="mine-row">
@@ -3297,6 +3327,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       {showsReply(t) && <div className="reply">
                         <img src={avatar} alt="助手" />
                         <div className="reply-body">
+                          <div className="reply-byline">
+                            <strong>Neko</strong><time dateTime={t.created_at} title={timestamp}>{timestamp.slice(-5)}</time>
+                          </div>
                           {isCallback && (
                             <CallbackBanner status={t.callback_status} meta={t.callback_meta} quotedText={t.quoted_text} />
                           )}
@@ -3316,16 +3349,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                   {streamedReply.display && (
                                     <Markdown text={streamedReply.display} />
                                   )}
-                                  <CatThinking liveStatus={liveStatus} />
-                                  <button
-                                    type="button"
-                                    className="dc-inline-link stop-reply-btn"
-                                    disabled={stoppingId === t.id}
-                                    onClick={() => void stopChat(t.id)}
-                                  >
-                                    <CircleStop />
-                                    {stoppingId === t.id ? "正在停止…" : "停止回复"}
-                                  </button>
+                                  <CatThinking liveStatus={liveStatus} since={t.created_at}>
+                                    {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
+                                  </CatThinking>
                                 </>
                               ) : streamedReply.display ? (
                                 <Markdown text={streamedReply.display} />
@@ -3404,7 +3430,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               ))}
                             </div>
                           )}
-                          {!isInlineOnlySubtask && turnSubtasks.map((s) => taskCard(s))}
+                          {!isInlineOnlySubtask && turnSubtasks.length > 0 && (
+                            <TaskTrack tasks={turnSubtasks}>{turnSubtasks.map((s) => taskCard(s))}</TaskTrack>
+                          )}
                           {!isCallback && t.report_path && (
                             <ReportChip id={t.id} endpoint={`messages/${t.id}/report`}
                               filename={t.report_path} chars={t.report_chars}
@@ -3642,7 +3670,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           <div className="chat-return" inert={!showReturnButton}>
             <button
               type="button"
-              aria-label="回到底部"
+              aria-label="回到底部" title="回到底部"
               aria-controls="chat-feed"
               onClick={() => chatScroll.current?.scrollToBottom(
                 matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
@@ -3710,6 +3738,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               chooseAttachments={chooseAttachments}
               removeFailed={(index) => setFailedChat((current) => current.filter((_, i) => i !== index))}
               send={send}
+              stop={thinkingId === undefined ? undefined : () => void stopChat(thinkingId)}
+              stopping={stoppingId !== undefined && stoppingId === thinkingId}
             />
           </footer>
         )}
@@ -4043,6 +4073,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               )}
               <Gauges
                 accounts={accounts}
+                providers={stats.providers} models={stats.models} routes={allSubtaskRoutes}
                 ollama={stats.models.ollama}
                 data={quotas}
                 usage={stats.usage}

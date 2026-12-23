@@ -99,7 +99,7 @@ test("context segments and expanded meter stay finite and within 0..100", (t) =>
     render({ state: state(raw) });
     const meter = document.querySelector<HTMLElement>(".cc-meter-track")!;
     assert.equal(meter.getAttribute("aria-valuenow"), String(expected));
-    assert.equal(meter.querySelector<HTMLElement>(".cc-meter-fill")!.style.width, `${expected}%`);
+    assert.equal(meter.querySelector<HTMLElement>(".cc-meter-fill")!.style.transform, `scaleX(${expected / 100})`);
   }
   assert.equal(litContextSegments(), 0);
 });

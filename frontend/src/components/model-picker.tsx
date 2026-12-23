@@ -31,7 +31,7 @@ import ollama from "../assets/brands/ollama.svg";
 import openai from "../assets/brands/openai.svg";
 import qwen from "../assets/brands/qwen-color.svg";
 
-function modelLogo(provider: ProviderKey, model?: string | null) {
+export function modelLogo(provider: ProviderKey, model?: string | null) {
   const id = model?.trim().toLowerCase().split("/").pop();
   if (!id || id === "default") {
     if (provider === "agy") return antigravity;

@@ -197,7 +197,7 @@ test("sidebar footer adapts version and install controls to expanded, rail, and 
       const dialog = page.getByRole("dialog", { name: "应用版本" });
       await dialog.getByText("可更新到 v0.9.5").waitFor();
       assert.equal(checks, 1);
-      if (mobile) assert.equal(await sidebar.isVisible(), false);
+      if (mobile) await sidebar.waitFor({ state: "hidden" });
       await dialog.getByRole("button", { name: "关闭", exact: true }).click();
       await openSidebar();
       const available = sidebar.getByRole("button", { name: `v${version} · 有新版本` });

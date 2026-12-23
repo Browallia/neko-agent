@@ -1,12 +1,18 @@
 .cat-thinking {
   min-width: 0;
-  color: var(--text-secondary);
+  margin-block: 6px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  color: var(--accent-primary);
+  font-weight: 550;
   font-size: 13px;
   line-height: 1.5;
 }
 
 .cat-thinking__row {
   display: inline-flex;
+  justify-self: start;
   align-items: center;
   gap: 5px;
   max-width: 100%;
@@ -72,7 +78,7 @@
   width: 12px;
   height: 12px;
   opacity: .65;
-  transition: transform 220ms var(--ease-out-soft);
+  transition: transform var(--turn) var(--flow);
 }
 
 .cat-thinking__toggle[aria-expanded="true"] .cat-thinking__chevron {
@@ -86,15 +92,14 @@
   padding: 3px 0 3px 9px;
   border-inline-start: 1px solid var(--border-default);
   overflow-x: auto;
-  white-space: nowrap;
-  white-space-collapse: preserve-spaces;
   scrollbar-width: thin;
-  animation: cat-thinking-reveal 240ms var(--ease-out-soft) both;
 }
 
 .cat-thinking__detail code {
   font: 11px/1.5 ui-monospace, monospace;
-  white-space: inherit;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .cat-thinking__yarn-ball {
@@ -187,4 +192,15 @@
   .cat-thinking__ear-signal {
     opacity: .4;
   }
+}
+
+.cat-thinking .tide-fold { grid-column: 1 / -1; }
+.cat-thinking__elapsed { font-size: 12px; color: var(--text-tertiary); }
+.cat-thinking__detail .tool-trace-list {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  gap: 9px;
+  white-space: normal;
+  margin: 0 0 6px;
 }
