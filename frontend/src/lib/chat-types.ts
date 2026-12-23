@@ -143,6 +143,10 @@ export type CallbackStatus = "done" | "partial" | "failed" | "blocked" | "waitin
 
 export type CallbackMeta = {
   subtask_id: number;
+  delivery_status?: CallbackStatus;
+  closeout?: { status?: string | null; risk?: string | null };
+  task_mode?: string;
+  sandbox?: string | null;
   title?: string | null;
   executor?: string | null;
   elapsed_ms?: number | null;
@@ -164,6 +168,10 @@ export type ContinuationMeta = {
     id: number;
     title: string | null;
     status: Subtask["status"];
+    delivery_status?: CallbackStatus;
+    closeout?: { status?: string | null; risk?: string | null };
+    task_mode?: string;
+    sandbox?: string | null;
     callback_status: CallbackStatus;
     callback_meta?: CallbackMeta;
     report_path?: string | null;

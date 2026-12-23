@@ -75,6 +75,8 @@ _SAFETY_DENIAL = re.compile(
 FAILURE_QUESTION = "后台任务未完成，接下来希望怎么处理？"
 FAILURE_CHOICES = "可用当前模型重试（也可指定其他模型），或暂不处理。"
 REPORT_LIMIT = 900
+DEPENDENCY_DIGEST_LIMIT = 8000
+_UNSET = object()
 
 
 TargetProvider = Literal["auto", "agy", "codex", "claude", "dsh", "ollama", "deepseek"]
@@ -455,10 +457,10 @@ def enqueue_for_message(
         if dep_ids:
             placeholders = ",".join("?" for _ in dep_ids)
             found_rows = db.execute(
-                f"SELECT id, status FROM subtasks WHERE id IN ({placeholders})",
+                f"SELECT * FROM subtasks WHERE id IN ({placeholders})",
                 tuple(dep_ids),
             ).fetchall()
-            found_map = {r["id"]: r["status"] for r in found_rows}
+            found_map = {r["id"]: delivery_status(r) for r in found_rows}
             missing = [d for d in dep_ids if d not in found_map]
             if missing:
                 raise HTTPException(400, f"前置依赖子任务不存在：{missing}")
@@ -1037,10 +1039,16 @@ def _compute_elapsed_ms(row: dict[str, Any], meta: dict[str, Any]) -> int | None
     return None
 
 
-def delivery_status(row, *, data: dict[str, Any] | None = None, report_path: str | None = None) -> str:
+def delivery_status(row, *, data: dict[str, Any] | None = None, report_path: str | None | object = _UNSET) -> str:
     """Classify a task's delivered outcome, including legacy rows without closeout."""
-    status = row["status"]
-    path = row["report_path"] if report_path is None and "report_path" in row.keys() else report_path
+    status = row["status"] if "status" in row.keys() else None
+    if not status:
+        return "unknown"
+    meta = _json_object(row["runner_meta"]) if "runner_meta" in row.keys() else {}
+    path = (
+        meta.get("delivery_report_path", row["report_path"] if "report_path" in row.keys() else None)
+        if report_path is _UNSET else report_path
+    )
     result = row["result"] if "result" in row.keys() else None
     error = row["error"] if "error" in row.keys() else None
     if is_waiting_for_auth(status, result, error, report_path=path):
@@ -1050,15 +1058,14 @@ def delivery_status(row, *, data: dict[str, Any] | None = None, report_path: str
     if status != "done":
         return status
     if data is None:
-        meta = _json_object(row["runner_meta"]) if "runner_meta" in row.keys() else {}
         data = meta.get("closeout") if isinstance(meta.get("closeout"), dict) else {}
-    stated = data.get("status")
+    stated = str(data.get("status") or "").strip().lower()
     if stated in ("partial", "blocked", "failed"):
         return stated
     return "partial" if closeout.delivery_risk(data) else "done"
 
 
-def callback_status(row, data: dict[str, Any], *, report_path: str | None = None) -> str:
+def callback_status(row, data: dict[str, Any], *, report_path: str | None | object = _UNSET) -> str:
     return delivery_status(row, data=data, report_path=report_path)
 
 
@@ -1091,7 +1098,7 @@ def callback_metadata(row, meta: dict[str, Any], status: str) -> dict[str, Any]:
         "delivery_status": status,
         "closeout": {"status": data.get("status"), "risk": safe_detail(data.get("risk"), workdir)},
         "task_mode": (row["task_mode"] if "task_mode" in row.keys() else None) or "execute",
-        "sandbox": meta.get("sandbox"),
+        "sandbox": safe_detail(meta.get("sandbox"), workdir),
         "title": safe_detail(row["title"], workdir),
         "executor": safe_detail(row["target_provider"], workdir),
         "elapsed_ms": _compute_elapsed_ms(dict(row), meta),
@@ -1164,9 +1171,7 @@ def execution(tid: TaskId):
             task["reports"] = meta["reports"]
         task["delivery_status"] = delivery_status(row)
         task["sandbox"] = safe_detail(meta.get("sandbox"), workdir)
-        task["waiting_auth"] = is_waiting_for_auth(
-            row["status"], row["result"], row["error"], report_path=row["report_path"]
-        )
+        task["waiting_auth"] = task["delivery_status"] == "waiting_auth"
         _redact_subtask_item(task)
         task.pop("workdir", None)
         task["retry_model_selection"] = True
@@ -1534,7 +1539,9 @@ def notify_terminal_plugin_hooks(
     db.notify_domain(event_type, payload)
 
 
-def _json_object(raw: str | None) -> dict[str, Any]:
+def _json_object(raw: str | dict[str, Any] | None) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
     if raw:
         with suppress(ValueError, TypeError):
             context = json.loads(raw)
@@ -1717,7 +1724,7 @@ def _write_deferred_callback(db, row, meta):
     if fallback and (row["target_provider"], row["target_model"]) == (fallback["to_provider"], fallback["to_model"]):
         reply += "\n\n" + _fallback_label(fallback)
     reply = safe_detail(reply, row["workdir"]) or reply
-    status = callback_status(row, data, report_path=row["report_path"])
+    status = callback_status(row, data)
     reply, decision = _failure_receipt(row, status, reply)
     mid, _, _ = _write_callback(
         db, row, meta, status, reply, row["report_path"], row["report_chars"], decision,
@@ -1792,11 +1799,12 @@ def recover_deferred_callbacks(db):
 def continuation_task_item(row):
     meta = _json_object(row["runner_meta"])
     data = meta.get("closeout")
-    status = callback_status(row, data if isinstance(data, dict) else {}, report_path=row["report_path"])
+    status = callback_status(row, data if isinstance(data, dict) else {})
     return {
         "id": row["id"], "title": safe_detail(row["title"], row["workdir"]),
         "status": row["status"], "report_path": row["report_path"], "report_chars": row["report_chars"],
-        "delivery_status": status, "task_mode": row["task_mode"], "sandbox": meta.get("sandbox"),
+        "delivery_status": status, "task_mode": row["task_mode"] or "execute",
+        "sandbox": safe_detail(meta.get("sandbox"), row["workdir"]),
         "closeout": {"status": data.get("status"), "risk": safe_detail(data.get("risk"), row["workdir"])}
         if isinstance(data, dict) else {"status": None, "risk": None},
         "callback_status": status, "callback_meta": callback_metadata(row, meta, status),
@@ -2115,6 +2123,9 @@ def finish(
             merged_meta.update(meta)
         # A resumed attempt can finish without a closeout of its own.
         merged_meta.pop("closeout", None)
+        # report_path can retain an older downloadable report; delivery_report_path
+        # records which report, if any, belongs to this attempt's outcome.
+        merged_meta["delivery_report_path"] = new_report_path
         if parsed_closeout:
             merged_meta["closeout"] = parsed_closeout
         if new_report_path:
@@ -2244,8 +2255,9 @@ def finish(
             continuations.on_terminal(db, tid) if not requeue and status in continuations.TERMINAL
             else continuations.TerminalClaimResult()
         )
-        taken_over = bool(claims.triggered_plan_ids) and cb_status != "waiting_auth"
-        waiting = bool(claims.pending_plan_ids or downstream) and cb_status != "waiting_auth"
+        immediate = cb_status in ("blocked", "waiting_auth")
+        taken_over = bool(claims.triggered_plan_ids) and not immediate
+        waiting = bool(claims.pending_plan_ids or downstream) and not immediate
         deferred = taken_over or (waiting and status == "done" and cb_status in ("done", "partial"))
         delivery_reply, failure_decision = _failure_receipt(updated, cb_status, delivery_reply)
         delivered = False
@@ -2302,8 +2314,8 @@ def finish(
                 "title": cb_meta["title"],
                 "status": status,
                 "delivery_status": cb_status,
-                "task_mode": updated["task_mode"],
-                "sandbox": merged_meta.get("sandbox"),
+                "task_mode": updated["task_mode"] or "execute",
+                "sandbox": safe_detail(merged_meta.get("sandbox"), workdir),
                 "waiting_auth": cb_status == "waiting_auth",
                 "error": safe_detail(error, workdir),
                 "closeout": parsed_closeout,
@@ -2530,6 +2542,7 @@ def dependency_digest(rows, *, include_error=False):
     for r in rows:
         meta = _json_object(r["runner_meta"])
         co = meta.get("closeout") if isinstance(meta.get("closeout"), dict) else None
+        workdir = r["workdir"] if "workdir" in r.keys() else None
         lines.append(f"### 子任务 #{r['id']}「{safe_detail(r['title'])}」[{r['status']}]")
         lines.append(f"- 交付状态（delivery_status）：{delivery_status(r)}")
         if co and co.get("status"):
@@ -2538,7 +2551,7 @@ def dependency_digest(rows, *, include_error=False):
             lines.append(f"- 结项风险（closeout.risk）：{safe_detail(str(co['risk']))[:400]}")
         lines.append(f"- 任务模式（task_mode）：{safe_detail(str(r['task_mode'] or 'execute'))}")
         if meta.get("sandbox"):
-            lines.append(f"- 沙箱（sandbox）：{safe_detail(str(meta['sandbox']))[:80]}")
+            lines.append(f"- 沙箱（sandbox）：{safe_detail(str(meta['sandbox']), workdir)[:80]}")
         if r["report_path"]:
             lines.append(f"- 报告路径：{safe_detail(r['report_path'])}")
         if include_error and r["error"]:
@@ -2553,7 +2566,11 @@ def dependency_digest(rows, *, include_error=False):
                     lines.append(f"- {label}：{safe_detail(val_str)[:400]}")
         if r["result"] and (not co or (include_error and not co.get("answer"))):
             lines.append(f"- 结果摘要：{safe_detail(r['result'])[:600]}")
-    return "\n".join(lines)
+    digest = "\n".join(lines)
+    suffix = "\n…（前置依赖摘要已截断）"
+    return digest if len(digest) <= DEPENDENCY_DIGEST_LIMIT else (
+        digest[:DEPENDENCY_DIGEST_LIMIT - len(suffix)] + suffix
+    )
 
 
 def claim(exclude_ids: tuple[int, ...] = ()):
@@ -2587,7 +2604,7 @@ def claim(exclude_ids: tuple[int, ...] = ()):
                     reason = bad_closeout.get("risk") or (bad_row["error"] if bad_row else None)
                     if not reason and bad_row and status_map[bad_id] in ("blocked", "partial"):
                         reason = bad_closeout.get("answer") or bad_row["result"]
-                    reason = (safe_detail(str(reason), bad_row["workdir"] if bad_row else None) or "")[:180]
+                    reason = (safe_detail(str(reason), bad_row["workdir"] if bad_row else None) or "")[:180] if reason else ""
                     detail = f"前置子任务 #{bad_id} 未成功（{status_map[bad_id]}）"
                     if reason:
                         detail += f"：{reason}"
@@ -2694,6 +2711,7 @@ def task_messages(db, task):
         if row["role"] in ("user", "assistant") and row["content"]:
             base.append({"role": row["role"], "content": row["content"]})
     dep_ids = _parse_depends_on(task["depends_on_json"] if "depends_on_json" in task.keys() else None)
+    dep_digest = ""
     if dep_ids:
         dep_digest = dependency_digest(dependency_delivery_rows(db, dep_ids))
         if dep_digest:
@@ -2701,6 +2719,8 @@ def task_messages(db, task):
                 base[0] = {**base[0], "content": base[0]["content"] + "\n\n" + dep_digest}
             else:
                 base.insert(0, {"role": "system", "content": dep_digest})
+    if isinstance(task, dict):
+        task["_dependency_digest"] = dep_digest
     return base
 
 

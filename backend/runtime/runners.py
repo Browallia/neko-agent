@@ -164,13 +164,10 @@ def build_cli_prompt(task: dict, context_messages: list[dict]) -> str:
     if task.get("_handoff_prompt"):
         parts.append(task["_handoff_prompt"])
 
-    # The dependency digest is appended to the system message for API models.
-    # CLI workers receive a self-contained user prompt, so carry that digest over once.
-    if context_messages and context_messages[0].get("role") == "system":
-        system_text = context_messages[0].get("content") or ""
-        marker = "## 前置依赖子任务交付摘要"
-        if marker in system_text:
-            parts.append(system_text[system_text.index(marker):].strip())
+    # task_messages provides the same structured digest to CLI prompts and API system context.
+    dependency_digest = (task.get("_dependency_digest") or "").strip()
+    if dependency_digest:
+        parts.append(dependency_digest)
 
     # Concise relevant dialogue slice (exclude system & duplicated final user prompt)
     history_lines = []
@@ -204,6 +201,9 @@ def build_followup_prompt(
         f"你正在继续处理后台子任务「{task['title']}」。请基于已有上下文直接执行用户的最新追加要求，用中文输出清晰结论。\n\n"
         + closeout.CLOSEOUT_PROMPT_CONTRACT
     ]
+    dependency_digest = (task.get("_dependency_digest") or "").strip()
+    if dependency_digest:
+        parts.append(dependency_digest)
     lines: list[str] = []
     for item in history_messages[-8:]:
         role = "用户" if item.get("role") == "user" else "助手"
