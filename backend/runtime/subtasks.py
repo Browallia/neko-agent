@@ -1794,8 +1794,10 @@ def _complete_deferred(db, row, meta):
     _clear_deferred(meta)
     # A later drawer-only follow-up still has its initial main-chat receipt.
     meta["deferred_delivery_completed"] = True
-    db.execute("UPDATE subtasks SET runner_meta=? WHERE id=?",
-               (json.dumps(meta, ensure_ascii=False), row["id"]))
+    return db.execute(
+        "UPDATE subtasks SET runner_meta=? WHERE id=? AND status=? AND attempt=? RETURNING *",
+        (json.dumps(meta, ensure_ascii=False), row["id"], row["status"], row["attempt"]),
+    ).fetchone()
 
 
 def _deferred_upstream_ids(db, downstream):
@@ -1820,6 +1822,10 @@ def _settle_upstream_delivery(db, downstream, *, delivered, mid=None):
 
 def _settle_without_callback(db, row, *, reply=None):
     claims = continuations.on_terminal(db, row["id"])
+    if claims.tripped_plan_ids:
+        row = _complete_deferred(db, row, _json_object(row["runner_meta"]))
+        event(db, row)
+        return row
     if row["delivery_mode"] == "callback" and claims.triggered_plan_ids:
         return _defer_delivery(db, row, _json_object(row["runner_meta"]), claims)
     if reply is not None and row["delivery_mode"] != "callback":
@@ -2288,7 +2294,7 @@ def finish(
             """UPDATE subtasks SET status=?,result=?,error=?,finished_at=?,
           tokens=tokens+?,estimated=estimated+?,progress=NULL,runner_meta=?,
           report_path=?,report_chars=?,retry_context=?
-          WHERE id=? RETURNING *""",
+          WHERE id=? AND attempt=? AND status=? RETURNING *""",
             (
                 status,
                 result,
@@ -2300,9 +2306,11 @@ def finish(
                 stored_report_path,
                 stored_report_chars,
                 stored_retry_context,
-                tid,
+                tid, attempt, row["status"],
             ),
         ).fetchone()
+        if updated is None:
+            return
         if meta:
             duration = meta.get("duration_ms")
             trace = telemetry.Trace()
@@ -2402,7 +2410,11 @@ def finish(
         waiting = bool(claims.pending_plan_ids or delivery_downstream) and not immediate
         deferred = taken_over or (waiting and status == "done" and cb_status in ("done", "partial"))
         delivered = False
-        if coordinated_requeue:
+        tripped = bool(claims.tripped_plan_ids)
+        if tripped:
+            updated = _complete_deferred(db, updated, merged_meta)
+            event(db, updated)
+        elif coordinated_requeue:
             pass
         elif drawer_only:
             event(db, updated)
@@ -2436,7 +2448,7 @@ def finish(
                 (now(), tid),
             ).fetchone()
             event(db, requeued)
-        elif not drawer_only and (not deferred or updated["delivery_mode"] != "callback"):
+        elif not tripped and not drawer_only and (not deferred or updated["delivery_mode"] != "callback"):
             _settle_upstream_delivery(
                 db, updated, delivered=delivered,
                 mid=cb_mid if updated["delivery_mode"] == "callback" else updated["message_id"],
@@ -2446,8 +2458,8 @@ def finish(
             notify_terminal_plugin_hooks(
                 db, updated, merged_meta, delivery_reply,
                 review_callback=review_callback and cb_status != "waiting_auth",
-                handled_by_continuation=taken_over and not drawer_only and updated["delivery_mode"] == "callback",
-                delivery_deferred=deferred or waiting,
+                handled_by_continuation=tripped or (taken_over and not drawer_only and updated["delivery_mode"] == "callback"),
+                delivery_deferred=tripped or deferred or waiting,
             )
 
     if review_callback:
@@ -2826,8 +2838,12 @@ def recover():
         _waiting_approval_tids.clear()
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        waiting_rows = db.execute(
-            """UPDATE subtasks
+        waiting_ids = db.execute("SELECT id FROM subtasks WHERE status='waiting_approval' ORDER BY id").fetchall()
+        # Evaluate one task at a time so only the last terminal dependency takes
+        # over delivery; a bulk update could make unreleased receipts appear done.
+        for waiting in waiting_ids:
+            row = db.execute(
+                """UPDATE subtasks
                SET status='failed',
                    error='服务重启，原待确认操作已取消，可点击重试续接',
                    progress=NULL,
@@ -2838,10 +2854,9 @@ def recover():
                        '$.blocker_override', 'human_gate'
                    ),
                    finished_at=?
-               WHERE status='waiting_approval' RETURNING *""",
-            (now(),),
-        ).fetchall()
-        for row in waiting_rows:
+               WHERE id=? AND status='waiting_approval' RETURNING *""",
+                (now(), waiting["id"]),
+            ).fetchone()
             claims = continuations.on_terminal(db, row["id"])
             meta = _json_object(row["runner_meta"])
             taken_over = bool(claims.triggered_plan_ids)
@@ -2849,7 +2864,11 @@ def recover():
             delivery_downstream = _active_delivery_downstream_ids(db, row, "failed")
             waiting = bool(claims.pending_plan_ids or delivery_downstream)
             reply, decision = row["error"], None
-            if row["delivery_mode"] == "callback":
+            tripped = bool(claims.tripped_plan_ids)
+            if tripped:
+                row = _complete_deferred(db, row, meta)
+                event(db, row)
+            elif row["delivery_mode"] == "callback":
                 if deferred:
                     row = _defer_delivery(db, row, meta, claims, delivery_downstream)
                 else:
@@ -2858,12 +2877,12 @@ def recover():
                     _, _, row = _write_callback(db, row, meta, "failed", reply, decision=decision)
             else:
                 publish(db, row, "服务重启，原待确认操作已取消，可点击重试续接。")
-            if not deferred:
+            if not deferred and not tripped:
                 _settle_upstream_delivery(db, row, delivered=False)
             notify_terminal_plugin_hooks(
                 db, row, meta, reply,
-                handled_by_continuation=deferred,
-                delivery_deferred=deferred or waiting,
+                handled_by_continuation=tripped or deferred,
+                delivery_deferred=tripped or deferred or waiting,
             )
         rows = db.execute("""UPDATE subtasks SET status='queued',started_at=NULL,progress=NULL,
            last_activity_at=NULL,attempt=attempt+1
