@@ -12,7 +12,13 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { decisionDismissMode, type DismissMode } from "../lib/decision-ui";
+import {
+  CIRCUIT_BREAK_TAKEOVER_LABEL,
+  CONTINUATION_TAKEOVER_LABEL,
+  decisionDismissMode,
+  type DismissMode,
+} from "../lib/decision-ui";
+import type { BlockerKind } from "../lib/chat-types";
 
 export type DecisionOption = {
   id: string;
@@ -53,6 +59,12 @@ export type DecisionData = {
   status: "pending" | "resolved";
   questions: DecisionQuestion[];
   resolution?: DecisionResolution | null;
+  circuit_break?: {
+    plan_id: number;
+    root_message_id: number;
+    blocker_kind: BlockerKind | null;
+    streak: number;
+  };
 };
 
 export type DecisionReplyPayload = {
@@ -108,11 +120,13 @@ export function DecisionCard({
   const resolutionMode = decision.resolution?.mode;
   const closed = decision.status === "resolved" && (resolutionMode === "dismiss" || resolutionMode === "cancel");
   const resolved = decision.status === "resolved" && !closed;
-  const closedLabel = decision.resolution?.summary === "已由自动续跑接管处理"
-    ? decision.resolution.summary
+  const summary = decision.resolution?.summary;
+  const closedLabel = summary === CONTINUATION_TAKEOVER_LABEL || summary === CIRCUIT_BREAK_TAKEOVER_LABEL
+    ? summary
     : resolutionMode === "cancel" ? "已取消确认" : "已关闭确认";
-  const locked = resolved || disabled || submitting || readOnly || !onSubmit;
-  const dismissLocked = resolved || submitting || readOnly || (!closed && !onDismiss);
+  const canInteract = !readOnly && !(closed && summary === CIRCUIT_BREAK_TAKEOVER_LABEL);
+  const locked = resolved || disabled || submitting || !canInteract || !onSubmit;
+  const dismissLocked = resolved || submitting || !canInteract || (!closed && !onDismiss);
   const allowCustom = decision.allow_custom !== false;
   const allowDelegate = decision.allow_delegate !== false;
   const delegateLabel = decision.delegate_label || "交给助手自主决策";
@@ -437,7 +451,7 @@ export function DecisionCard({
               )}
 
               {/* Multi-question per-item custom reply toggle & inline input */}
-              {!resolved && !readOnly && isMulti && allowCustom && (
+              {!resolved && canInteract && isMulti && allowCustom && (
                 <div className="dc-q-custom">
                   {!isQuestionCustomOpen ? (
                     <button
@@ -488,7 +502,7 @@ export function DecisionCard({
         })}
 
         {/* Single-question inline custom reply input */}
-        {!resolved && !readOnly && !isMulti && singleQ && singleCustomVisible && (
+        {!resolved && canInteract && !isMulti && singleQ && singleCustomVisible && (
           <div className="dc-custom-box">
             <textarea
               ref={singleCustomRef}
@@ -564,7 +578,7 @@ export function DecisionCard({
         )}
       </div>
 
-      {!resolved && !readOnly && (allowCustom || allowDelegate || isMulti || (!closed && onDismiss)) && (
+      {!resolved && canInteract && (allowCustom || allowDelegate || isMulti || (!closed && onDismiss)) && (
         <div className="dc-footer">
           <div className="dc-footer-secondary">
             {!isMulti && allowCustom && singleQ && (

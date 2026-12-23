@@ -548,6 +548,9 @@ def init():
           dependency_context TEXT,
           message_id INTEGER UNIQUE REFERENCES messages(id),
           completed_at TEXT,
+          no_progress_streak INTEGER NOT NULL DEFAULT 0,
+          progress_snapshot TEXT,
+          halt_reason TEXT,
           UNIQUE(source_message_id,wait_for_subtask_ids,trigger_mode,next_instruction)
         );
         CREATE INDEX IF NOT EXISTS continuation_plans_status
@@ -723,6 +726,7 @@ def init():
         _migrate_messages_nullable_domain(db)
         _migrate_subtasks_drop_unique(db)
         db.executescript("""
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS reply_media (
                 id TEXT PRIMARY KEY,
                 message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
@@ -774,6 +778,13 @@ def init():
                     source_message_id
                 )
             """)
+        for name, definition in {
+            "no_progress_streak": "INTEGER NOT NULL DEFAULT 0",
+            "progress_snapshot": "TEXT",
+            "halt_reason": "TEXT",
+        }.items():
+            if name not in plan_cols:
+                db.execute(f"ALTER TABLE continuation_plans ADD COLUMN {name} {definition}")
         db.execute(
             "CREATE INDEX IF NOT EXISTS continuation_plans_root ON continuation_plans(root_message_id)"
         )
@@ -1228,7 +1239,8 @@ def _hydrate_callbacks(db, turns):
 
 def _hydrate_continuations(db, turns, placeholders, ids):
     plans = db.execute(
-        f"""SELECT id,message_id,wait_for_subtask_ids,trigger_mode,hop_count,max_hops,status,completed_at,dependency_context
+        f"""SELECT id,message_id,wait_for_subtask_ids,trigger_mode,hop_count,max_hops,status,completed_at,
+                   dependency_context,no_progress_streak,halt_reason
             FROM continuation_plans WHERE message_id IN ({placeholders})""",
         ids,
     ).fetchall()
@@ -1261,6 +1273,7 @@ def _hydrate_continuations(db, turns, placeholders, ids):
                 "plan_id": plan["id"], "trigger_mode": plan["trigger_mode"],
                 "hop_count": plan["hop_count"], "max_hops": plan["max_hops"],
                 "status": plan["status"], "completed_at": plan["completed_at"],
+                "no_progress_streak": plan["no_progress_streak"], "halt_reason": plan["halt_reason"],
                 "subtasks": [plan_items[tid] for tid in sorted(plan_items)],
             }
 
@@ -1745,11 +1758,14 @@ def context_messages(
     for row in reversed(recent):
         raw_content = (row["content"] or "").strip()
         raw_reply = (row["reply"] or "").strip()
-        raw_dec_str = row["decision"] if "decision" in row.keys() else None
+        raw_dec_str = row["decision"]
+        is_circuit_break = False
         dec_hint = ""
         if raw_dec_str:
             try:
-                dec_hint = format_context_hint(json.loads(raw_dec_str))
+                decision = json.loads(raw_dec_str)
+                dec_hint = format_context_hint(decision)
+                is_circuit_break = isinstance(decision, dict) and bool(decision.get("circuit_break"))
             except (json.JSONDecodeError, TypeError):
                 dec_hint = ""
         raw_content = redact_secrets(raw_content)
@@ -1757,6 +1773,12 @@ def context_messages(
         dec_hint = redact_secrets(dec_hint)
         image_hint = media.context_lines(recent_media.get(row["id"], ()))
         quoted = redact_secrets(row["quoted_text"] or "")
+        if not raw_content and is_circuit_break:
+            # Keep the user's resolution even when a long delivery digest is clipped.
+            hint = dec_hint[:max_turn_chars]
+            body = raw_reply[:max(0, max_turn_chars - len(hint) - 1)]
+            messages.append({"role": "assistant", "content": "\n".join(filter(None, (body, hint, image_hint)))})
+            continue
         if not raw_content and row["callback_subtask_id"]:
             # Subtask delivery callback turn
             if raw_reply or image_hint:

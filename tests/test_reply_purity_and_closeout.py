@@ -601,6 +601,7 @@ def test_closeout_parse_finish_persistence_receipt_and_graceful_fallback(monkeyp
     assert callback["callback_meta"] == {
         "subtask_id": tid,
         "delivery_status": "done",
+        "blocker_kind": "none",
         "closeout": {"status": "done", "risk": None},
         "task_mode": "execute",
         "sandbox": None,
@@ -624,6 +625,7 @@ def test_closeout_parse_finish_persistence_receipt_and_graceful_fallback(monkeyp
     )
     assert exec_res.status_code == 200
     assert exec_res.json()["closeout"]["did"] == meta["closeout"]["did"]
+    assert exec_res.json()["blocker_kind"] == "none"
 
     # Case B: Subtask WITHOUT <closeout> degrades smoothly without error
     tid_plain = _seed_subtask(repo_dir, "普通检查", "检查配置文件")

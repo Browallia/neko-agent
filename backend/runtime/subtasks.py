@@ -75,6 +75,22 @@ _SAFETY_DENIAL = re.compile(
     r"|(?:denied|rejected).{0,12}(?:approval|safety policy)",
     re.IGNORECASE,
 )
+_HUMAN_GATE = re.compile(
+    r"等待确认|需(?:要)?(?:用户|人工)(?:确认|拍板|授权|审批|手动)"
+    r"|(?:用户|人工)(?:确认|拍板|授权|审批|手动)(?:后|才能|方可)"
+    r"|审批被拒|(?:awaiting|requires?) (?:user|human) (?:approval|authorization|decision)",
+    re.IGNORECASE,
+)
+_ENV_LIMIT = re.compile(
+    r"read-only|Seatbelt|EPERM|EROFS|Operation not permitted|无法绑定端口|只读沙箱|沙箱限制"
+    r"|(?:沙箱|环境)(?:受限|限制|缺少|无法|不允许)|(?:sandbox|environment) (?:restriction|limitation|unavailable)",
+    re.IGNORECASE,
+)
+_ENV_EXPLICIT = re.compile(
+    r"只读沙箱|沙箱限制|(?:沙箱|环境)(?:受限|限制|缺少|无法|不允许)"
+    r"|(?:sandbox|environment) (?:restriction|limitation|unavailable)",
+    re.IGNORECASE,
+)
 FAILURE_QUESTION = "后台任务未完成，接下来希望怎么处理？"
 FAILURE_CHOICES = "可用当前模型重试（也可指定其他模型），或暂不处理。"
 REPORT_LIMIT = 900
@@ -991,6 +1007,8 @@ def send_message(
         else:
             # Terminal subtask -> atomically wake up while preserving native_session_id
             action = "resumed"
+            resumed_meta = _json_object(row["runner_meta"])
+            resumed_meta.pop("blocker_override", None)
             new_anchor = (
                 anchor_message_id
                 if (source == "main_chat" and anchor_message_id is not None and row["delivery_mode"] == "callback")
@@ -1003,10 +1021,12 @@ def send_message(
             updated = db.execute(
                 """UPDATE subtasks SET status='queued', attempt=attempt+1,
                      started_at=NULL, finished_at=NULL, error=NULL,
+                     runner_meta=?,
                      progress='准备继续处理追问…', last_activity_at=?,
                      anchor_message_id=coalesce(?, anchor_message_id)
                    WHERE id=? AND attempt=? RETURNING *""",
-                (stamp, new_anchor, tid, row["attempt"]),
+                (json.dumps(resumed_meta, ensure_ascii=False) if resumed_meta else None,
+                 stamp, new_anchor, tid, row["attempt"]),
             ).fetchone()
             if not updated:
                 conflict(db, tid)
@@ -1081,6 +1101,69 @@ def delivery_status(row, *, data: dict[str, Any] | None = None, report_path: str
     return "partial" if closeout.delivery_risk(data) else "done"
 
 
+def _approval_blocked(db, row) -> bool:
+    if "id" not in row.keys() or "attempt" not in row.keys():
+        return False
+    tid, attempt = row["id"], row["attempt"]
+    if db.execute(
+        """SELECT 1 FROM approvals WHERE subtask_id=? AND subtask_attempt=?
+           AND status IN ('pending','denied','expired','cancelled') LIMIT 1""",
+        (tid, attempt),
+    ).fetchone():
+        return True
+    if db.execute(
+        """SELECT 1 FROM subtask_steps WHERE subtask_id=? AND attempt=?
+           AND kind='approval' AND status='failed' LIMIT 1""",
+        (tid, attempt),
+    ).fetchone():
+        return True
+    started_at = row["started_at"] if "started_at" in row.keys() else None
+    return bool(started_at and db.execute(
+        """SELECT 1 FROM safety_audit_log WHERE subtask_id=? AND created_at>=?
+           AND outcome IN ('hard_denied','short_circuited') LIMIT 1""",
+        (tid, started_at),
+    ).fetchone())
+
+
+def blocker_kind(
+    row, *, data: dict[str, Any] | None = None,
+    report_path: str | None | object = _UNSET, db=None,
+) -> str | None:
+    """Derive the current delivery blocker from hard state, closeout, and legacy clues."""
+    meta = _json_object(row["runner_meta"]) if "runner_meta" in row.keys() else {}
+    if data is None:
+        data = meta.get("closeout") if isinstance(meta.get("closeout"), dict) else {}
+    outcome = delivery_status(row, data=data, report_path=report_path)
+    if outcome in ("waiting_auth", "waiting_approval"):
+        return "human_gate"
+    if outcome == "done":
+        return "none"
+    if outcome in ("queued", "running"):
+        return None
+    if meta.get("blocker_override") == "human_gate" or (db is not None and _approval_blocked(db, row)):
+        return "human_gate"
+
+    declared = closeout.normalize_blocker_kind(data.get("blocker_kind"))
+    if declared and not (declared == "none" and outcome in ("partial", "blocked", "failed")):
+        return declared
+    error = row["error"] if "error" in row.keys() else None
+    result = row["result"] if "result" in row.keys() else None
+    if _SAFETY_DENIAL.search(error or result or ""):
+        return "human_gate"
+    if not data:
+        return None
+
+    clues = "\n".join(str(data.get(key) or "") for key in ("risk", "verified", "next", "answer"))
+    if _SAFETY_DENIAL.search(clues) or _HUMAN_GATE.search(clues):
+        return "human_gate"
+    sandbox = meta.get("sandbox") or (row["sandbox"] if "sandbox" in row.keys() else None)
+    if _ENV_LIMIT.search(clues) and (sandbox == "read-only" or _ENV_EXPLICIT.search(clues)):
+        return "env_sandbox"
+    if closeout.verification_failed(data):
+        return "code"
+    return None
+
+
 def callback_status(row, data: dict[str, Any], *, report_path: str | None | object = _UNSET) -> str:
     return delivery_status(row, data=data, report_path=report_path)
 
@@ -1112,6 +1195,7 @@ def callback_metadata(row, meta: dict[str, Any], status: str) -> dict[str, Any]:
     return {
         "subtask_id": row["id"],
         "delivery_status": status,
+        "blocker_kind": blocker_kind(row, data=data),
         "closeout": {"status": data.get("status"), "risk": safe_detail(data.get("risk"), workdir)},
         "task_mode": (row["task_mode"] if "task_mode" in row.keys() else None) or "execute",
         "sandbox": safe_detail(meta.get("sandbox"), workdir),
@@ -1187,6 +1271,7 @@ def execution(tid: TaskId):
         if isinstance(meta.get("reports"), list):
             task["reports"] = meta["reports"]
         task["delivery_status"] = delivery_status(row)
+        task["blocker_kind"] = blocker_kind(row, db=db)
         task["sandbox"] = safe_detail(meta.get("sandbox"), workdir)
         task["waiting_auth"] = task["delivery_status"] == "waiting_auth"
         _redact_subtask_item(task)
@@ -1672,29 +1757,47 @@ def _defer_delivery(db, row, meta, claims, downstream=()):
     return updated
 
 
-def _failure_receipt(row, callback_state, reply):
+def _failure_receipt(db, row, callback_state, reply, *, review_callback=False):
     if row["status"] != "failed" or callback_state == "waiting_auth":
         return reply, None
     tid = row["id"]
-    decision, _ = decisions.normalize_decision({
-        "title": f"任务 #{tid} 下一步",
-        "question": FAILURE_QUESTION,
-        "allow_delegate": False,
-        "options": [
+    if (kind := blocker_kind(row)) in ("human_gate", "env_sandbox"):
+        from backend.runtime import subtask_review
+
+        # Let an enabled review own the card; otherwise supply the same defaults here.
+        if review_callback and subtask_review.should_review(
+            get_settings(db).get("post_subtask_review", "auto")
+        ):
+            return reply, None
+        data = _json_object(row["runner_meta"]).get("closeout")
+        question, options = subtask_review._default_options(
+            {"status": "failed", "blocker_kind": kind}, data if isinstance(data, dict) else {},
+        )
+    else:
+        question = FAILURE_QUESTION
+        options = [
             {"label": f"用当前模型重试任务 #{tid}", "recommended": True},
             {"label": "指定其他模型", "description": "可在执行详情选择模型，或在自定义回复中填写模型名称"},
             {"label": "暂不处理", "action": "dismiss"},
-        ],
+        ]
+        reply += f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}"
+    decision, _ = decisions.normalize_decision({
+        "title": f"任务 #{tid} 下一步",
+        "question": question,
+        "allow_delegate": False,
+        "options": options,
     })
-    return reply + f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}", decision
+    return reply, decision
 
 
 def _complete_deferred(db, row, meta):
     _clear_deferred(meta)
     # A later drawer-only follow-up still has its initial main-chat receipt.
     meta["deferred_delivery_completed"] = True
-    db.execute("UPDATE subtasks SET runner_meta=? WHERE id=?",
-               (json.dumps(meta, ensure_ascii=False), row["id"]))
+    return db.execute(
+        "UPDATE subtasks SET runner_meta=? WHERE id=? AND status=? AND attempt=? RETURNING *",
+        (json.dumps(meta, ensure_ascii=False), row["id"], row["status"], row["attempt"]),
+    ).fetchone()
 
 
 def _deferred_upstream_ids(db, downstream):
@@ -1719,13 +1822,17 @@ def _settle_upstream_delivery(db, downstream, *, delivered, mid=None):
 
 def _settle_without_callback(db, row, *, reply=None):
     claims = continuations.on_terminal(db, row["id"])
-    if row["delivery_mode"] == "callback" and claims.triggered_plan_ids:
-        return _defer_delivery(db, row, _json_object(row["runner_meta"]), claims)
-    if reply is not None and row["delivery_mode"] != "callback":
-        publish(db, row, reply)
-    else:
+    tripped = bool(claims.tripped_plan_ids)
+    if row["delivery_mode"] == "callback":
+        if tripped:
+            row = _complete_deferred(db, row, _json_object(row["runner_meta"]))
+        elif claims.triggered_plan_ids:
+            return _defer_delivery(db, row, _json_object(row["runner_meta"]), claims)
         event(db, row)
-    _settle_upstream_delivery(db, row, delivered=False)
+    else:
+        publish(db, row, reply if reply is not None else row["error"])
+    if not tripped:
+        _settle_upstream_delivery(db, row, delivered=False)
     return row
 
 
@@ -1764,7 +1871,7 @@ def _write_deferred_callback(db, row, meta):
         reply += "\n\n" + _fallback_label(fallback)
     reply = safe_detail(reply, row["workdir"]) or reply
     status = callback_status(row, data)
-    reply, decision = _failure_receipt(row, status, reply)
+    reply, decision = _failure_receipt(db, row, status, reply)
     mid, _, _ = _write_callback(
         db, row, meta, status, reply, row["report_path"], row["report_chars"], decision,
     )
@@ -1853,6 +1960,7 @@ def continuation_task_item(row):
         "id": row["id"], "title": safe_detail(row["title"], row["workdir"]),
         "status": row["status"], "report_path": row["report_path"], "report_chars": row["report_chars"],
         "delivery_status": status, "task_mode": row["task_mode"] or "execute",
+        "blocker_kind": blocker_kind(row, data=data if isinstance(data, dict) else {}),
         "sandbox": safe_detail(meta.get("sandbox"), row["workdir"]),
         "closeout": {"status": data.get("status"), "risk": safe_detail(data.get("risk"), row["workdir"])}
         if isinstance(data, dict) else {"status": None, "risk": None},
@@ -1862,6 +1970,8 @@ def continuation_task_item(row):
 
 
 def _fallback_route(db, row, error, result=None) -> tuple[str, str] | None:
+    if blocker_kind(row, db=db) in ("human_gate", "env_sandbox"):
+        return None
     context = _json_object(row["retry_context"])
     if context.get("fallback"):
         return None
@@ -1871,26 +1981,6 @@ def _fallback_route(db, row, error, result=None) -> tuple[str, str] | None:
         logger.warning("读取子任务模型互备规则失败")
         return None
     if not candidates:
-        return None
-    if (
-        _SAFETY_DENIAL.search(error or result or "")
-        or is_waiting_for_auth("failed", result, error)
-        or db.execute(
-            """SELECT 1 FROM approvals WHERE subtask_id=? AND subtask_attempt=?
-               AND status IN ('pending','denied','expired','cancelled') LIMIT 1""",
-            (row["id"], row["attempt"]),
-        ).fetchone()
-        or db.execute(
-            """SELECT 1 FROM subtask_steps WHERE subtask_id=? AND attempt=?
-               AND kind='approval' AND status='failed' LIMIT 1""",
-            (row["id"], row["attempt"]),
-        ).fetchone()
-        or (row["started_at"] and db.execute(
-            """SELECT 1 FROM safety_audit_log WHERE subtask_id=? AND created_at>=?
-               AND outcome IN ('hard_denied','short_circuited') LIMIT 1""",
-            (row["id"], row["started_at"]),
-        ).fetchone())
-    ):
         return None
     available = routes()
     for model in candidates:
@@ -2172,11 +2262,18 @@ def finish(
             merged_meta.update(meta)
         # A resumed attempt can finish without a closeout of its own.
         merged_meta.pop("closeout", None)
+        merged_meta.pop("blocker_override", None)
         # report_path can retain an older downloadable report; delivery_report_path
         # records which report, if any, belongs to this attempt's outcome.
         merged_meta["delivery_report_path"] = new_report_path
         if parsed_closeout:
             merged_meta["closeout"] = parsed_closeout
+        cb_status = delivery_status(
+            {"status": status, "result": result, "error": error},
+            data=parsed_closeout or {}, report_path=new_report_path,
+        )
+        if cb_status != "done" and _approval_blocked(db, row):
+            merged_meta["blocker_override"] = "human_gate"
         if new_report_path:
             reports_hist = [
                 r for r in (merged_meta.get("reports") or []) if isinstance(r, dict)
@@ -2197,7 +2294,7 @@ def finish(
             """UPDATE subtasks SET status=?,result=?,error=?,finished_at=?,
           tokens=tokens+?,estimated=estimated+?,progress=NULL,runner_meta=?,
           report_path=?,report_chars=?,retry_context=?
-          WHERE id=? RETURNING *""",
+          WHERE id=? AND attempt=? AND status=? RETURNING *""",
             (
                 status,
                 result,
@@ -2209,9 +2306,11 @@ def finish(
                 stored_report_path,
                 stored_report_chars,
                 stored_retry_context,
-                tid,
+                tid, attempt, row["status"],
             ),
         ).fetchone()
+        if updated is None:
+            return
         if meta:
             duration = meta.get("duration_ms")
             trace = telemetry.Trace()
@@ -2297,7 +2396,6 @@ def finish(
         review_callback = False
         requeue = bool(has_pending and status == "done")
         # Keep the legacy receipt on independent tasks that immediately requeue.
-        cb_status = delivery_status(updated, data=parsed_closeout or {}, report_path=new_report_path)
         coordinated_requeue = requeue and (
             _active_scheduled_downstream_ids(db, tid, cb_status)
             or continuations.active_claims_for_subtask(db, tid)
@@ -2311,9 +2409,12 @@ def finish(
         taken_over = bool(claims.triggered_plan_ids) and not immediate
         waiting = bool(claims.pending_plan_ids or delivery_downstream) and not immediate
         deferred = taken_over or (waiting and status == "done" and cb_status in ("done", "partial"))
-        delivery_reply, failure_decision = _failure_receipt(updated, cb_status, delivery_reply)
         delivered = False
-        if coordinated_requeue:
+        tripped = bool(claims.tripped_plan_ids)
+        if tripped and updated["delivery_mode"] == "callback":
+            updated = _complete_deferred(db, updated, merged_meta)
+            event(db, updated)
+        elif coordinated_requeue:
             pass
         elif drawer_only:
             event(db, updated)
@@ -2321,29 +2422,35 @@ def finish(
             if deferred:
                 updated = _defer_delivery(db, updated, merged_meta, claims, delivery_downstream)
             else:
-                if waiting and failure_decision:
-                    delivery_reply = delivery_reply.removesuffix(f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}")
-                    failure_decision = None
+                review_callback = not waiting
+                failure_decision = None
+                if review_callback:
+                    delivery_reply, failure_decision = _failure_receipt(
+                        db, updated, cb_status, delivery_reply, review_callback=True,
+                    )
                 cb_mid, cb_meta, updated = _write_callback(
                     db, updated, merged_meta, cb_status, delivery_reply,
                     new_report_path, new_report_chars, failure_decision,
                 )
-                review_callback = not waiting
                 delivered = cb_status in ("done", "partial")
         else:
-            media.move(db, media.pending_images(db, [tid]), updated["message_id"])
+            delivery_reply, _ = _failure_receipt(db, updated, cb_status, delivery_reply)
+            # The breaker already moved any pending images to its decision message.
+            if not tripped:
+                media.move(db, media.pending_images(db, [tid]), updated["message_id"])
             publish(db, updated, delivery_reply)
             delivered = status == "done" and cb_status in ("done", "partial")
         if requeue:
             media.discard_pending(db, tid)
             requeued = db.execute(
                 """UPDATE subtasks SET status='queued', attempt=attempt+1,
+                     runner_meta=json_remove(runner_meta, '$.blocker_override'),
                      started_at=NULL, finished_at=NULL, progress='继续处理待注入消息…', last_activity_at=?
                    WHERE id=? AND status='done' RETURNING *""",
                 (now(), tid),
             ).fetchone()
             event(db, requeued)
-        elif not drawer_only and (not deferred or updated["delivery_mode"] != "callback"):
+        elif not tripped and not drawer_only and (not deferred or updated["delivery_mode"] != "callback"):
             _settle_upstream_delivery(
                 db, updated, delivered=delivered,
                 mid=cb_mid if updated["delivery_mode"] == "callback" else updated["message_id"],
@@ -2353,8 +2460,8 @@ def finish(
             notify_terminal_plugin_hooks(
                 db, updated, merged_meta, delivery_reply,
                 review_callback=review_callback and cb_status != "waiting_auth",
-                handled_by_continuation=taken_over and not drawer_only and updated["delivery_mode"] == "callback",
-                delivery_deferred=deferred or waiting,
+                handled_by_continuation=tripped or (taken_over and not drawer_only and updated["delivery_mode"] == "callback"),
+                delivery_deferred=tripped or deferred or waiting,
             )
 
     if review_callback:
@@ -2366,8 +2473,13 @@ def finish(
                 "title": cb_meta["title"],
                 "status": status,
                 "delivery_status": cb_status,
+                "blocker_kind": cb_meta["blocker_kind"],
                 "task_mode": updated["task_mode"] or "execute",
-                "sandbox": safe_detail(merged_meta.get("sandbox"), workdir),
+                "sandbox": cb_meta["sandbox"],
+                "runner_meta": {
+                    "sandbox": cb_meta["sandbox"],
+                    "blocker_override": merged_meta.get("blocker_override"),
+                },
                 "waiting_auth": cb_status == "waiting_auth",
                 "error": safe_detail(error, workdir),
                 "closeout": parsed_closeout,
@@ -2600,6 +2712,8 @@ def dependency_digest(rows, *, include_error=False):
         workdir = r["workdir"] if "workdir" in r.keys() else None
         lines.append(f"### 子任务 #{r['id']}「{safe_detail(r['title'])}」[{r['status']}]")
         lines.append(f"- 交付状态（delivery_status）：{delivery_status(r)}")
+        if (bk := blocker_kind(r)) not in (None, "none"):
+            lines.append(f"- 阻塞分类（blocker_kind）：{bk}")
         if co and co.get("status"):
             lines.append(f"- 结项状态（closeout.status）：{safe_detail(str(co['status']))[:80]}")
         if co and co.get("risk"):
@@ -2681,7 +2795,9 @@ def claim(exclude_ids: tuple[int, ...] = ()):
                         if not reason and bad_row and status_map[bad_id] in ("blocked", "partial"):
                             reason = bad_closeout.get("answer") or bad_row["result"]
                         reason = (safe_detail(str(reason), bad_row["workdir"] if bad_row else None) or "")[:180] if reason else ""
-                        detail = f"前置子任务 #{bad_id} 未成功（{status_map[bad_id]}）"
+                        bk = blocker_kind(bad_row, db=db) if bad_row else None
+                        state = f"{status_map[bad_id]} / {bk}" if bk not in (None, "none") else status_map[bad_id]
+                        detail = f"前置子任务 #{bad_id} 未成功（{state}）"
                         if reason:
                             detail += f"：{reason}"
                         if policy == "skip":
@@ -2724,39 +2840,51 @@ def recover():
         _waiting_approval_tids.clear()
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        waiting_rows = db.execute(
-            """UPDATE subtasks
+        waiting_ids = db.execute("SELECT id FROM subtasks WHERE status='waiting_approval' ORDER BY id").fetchall()
+        # Evaluate one task at a time so only the last terminal dependency takes
+        # over delivery; a bulk update could make unreleased receipts appear done.
+        for waiting in waiting_ids:
+            row = db.execute(
+                """UPDATE subtasks
                SET status='failed',
                    error='服务重启，原待确认操作已取消，可点击重试续接',
                    progress=NULL,
+                   runner_meta=json_set(
+                       CASE WHEN json_valid(runner_meta) THEN
+                           CASE WHEN json_type(runner_meta)='object' THEN runner_meta ELSE '{}' END
+                       ELSE '{}' END,
+                       '$.blocker_override', 'human_gate'
+                   ),
                    finished_at=?
-               WHERE status='waiting_approval' RETURNING *""",
-            (now(),),
-        ).fetchall()
-        for row in waiting_rows:
+               WHERE id=? AND status='waiting_approval' RETURNING *""",
+                (now(), waiting["id"]),
+            ).fetchone()
             claims = continuations.on_terminal(db, row["id"])
             meta = _json_object(row["runner_meta"])
             taken_over = bool(claims.triggered_plan_ids)
             deferred = row["delivery_mode"] == "callback" and taken_over
             delivery_downstream = _active_delivery_downstream_ids(db, row, "failed")
             waiting = bool(claims.pending_plan_ids or delivery_downstream)
-            reply, decision = _failure_receipt(row, "failed", row["error"])
-            if row["delivery_mode"] == "callback":
+            reply, decision = row["error"], None
+            tripped = bool(claims.tripped_plan_ids)
+            if tripped and row["delivery_mode"] == "callback":
+                row = _complete_deferred(db, row, meta)
+                event(db, row)
+            elif row["delivery_mode"] == "callback":
                 if deferred:
                     row = _defer_delivery(db, row, meta, claims, delivery_downstream)
                 else:
-                    if waiting:
-                        reply = reply.removesuffix(f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}")
-                        decision = None
+                    if not waiting:
+                        reply, decision = _failure_receipt(db, row, "failed", reply)
                     _, _, row = _write_callback(db, row, meta, "failed", reply, decision=decision)
             else:
                 publish(db, row, "服务重启，原待确认操作已取消，可点击重试续接。")
-            if not deferred:
+            if not deferred and not tripped:
                 _settle_upstream_delivery(db, row, delivered=False)
             notify_terminal_plugin_hooks(
                 db, row, meta, reply,
-                handled_by_continuation=deferred,
-                delivery_deferred=deferred or waiting,
+                handled_by_continuation=tripped or deferred,
+                delivery_deferred=tripped or deferred or waiting,
             )
         rows = db.execute("""UPDATE subtasks SET status='queued',started_at=NULL,progress=NULL,
            last_activity_at=NULL,attempt=attempt+1

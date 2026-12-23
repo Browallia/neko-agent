@@ -23,6 +23,7 @@ _REVIEW_SYSTEM = (
     "自然中文约 150–400 字，首句给结论，再用 2–4 条 Markdown 要点列出具体发现。"
     "简短任务保留实质结论即可。文件和命令清单留在执行明细。"
     "缺漏、验证失败或异步收尾只说明一次，明确哪些已完成、哪些待确认。"
+    "按顶层 blocker_kind 区分代码故障、人工卡点与环境沙箱限制，不把人工或沙箱卡点建议为换模型重跑。"
     "仅在确有后续动作时给 1–3 个有依据、互补的短动作，最多推荐一项。"
     "自动收尾、等待授权、任务闭环或仅供参考时留空。不要把疑问、确认或阅读报告作为动作。"
     '只输出 JSON：{"reply":"...","options_prompt":"","options":'
@@ -40,6 +41,7 @@ _GENERIC_FALLBACKS = {
 }
 _CLOSEOUT_LIMITS = {
     "status": 16,
+    "blocker_kind": 24,
     "answer": 450,
     "did": 100,
     "artifacts": 120,
@@ -231,6 +233,32 @@ def _default_options(
     status = task.get("status")
     cstatus = _closeout_status(closeout_data)
     actions = _extract_actions(closeout_data)
+    bk = (
+        task["blocker_kind"] if "blocker_kind" in task
+        else subtasks.blocker_kind(task, data=closeout_data or {})
+    )
+
+    if bk == "env_sandbox":
+        return (
+            "当前执行环境受限，接下来希望怎么处理？",
+            [
+                {"label": "放开沙箱后重跑", "description": "允许任务所需操作后重新执行", "recommended": True},
+                {"label": "跳过受限验证并按现有结果收尾", "description": "接受尚未完成的验证"},
+                {"label": "查看执行步骤", "description": "检查具体受限操作与输出"},
+            ],
+        )
+
+    if bk == "human_gate":
+        opts = [
+            {"label": label, "recommended": idx == 0}
+            for idx, label in enumerate(actions[:2])
+        ]
+        for label in ("补充授权后继续", "调整方案绕过人工卡点", "暂不处理"):
+            if len(opts) == 3:
+                break
+            if label not in {option["label"] for option in opts}:
+                opts.append({"label": label, "recommended": not opts})
+        return ("该后台任务等待人工处理，接下来希望怎么处理？", opts)
 
     if status != "done" or cstatus in ("failed", "blocked"):
         return (
@@ -396,6 +424,10 @@ def _review_payload(tid, message, delivery, data, body):
         "task_mode": delivery.get("task_mode") or "execute",
         "status": "waiting_auth" if delivery.get("waiting_auth") else status,
         "delivery_status": delivery.get("delivery_status") or subtasks.delivery_status(delivery, data=data),
+        "blocker_kind": (
+            delivery["blocker_kind"] if "blocker_kind" in delivery
+            else subtasks.blocker_kind(delivery, data=data)
+        ),
         "sandbox": delivery.get("sandbox"),
         "user_question": excerpt(message["user_question"], 400),
         "dispatch_reply": excerpt(message["dispatch_reply"], 300),
@@ -449,6 +481,8 @@ def review_subtask(
         delivery = {**delivery, "task_mode": message["task_mode"]}
     raw_closeout = delivery.get("closeout")
     data = raw_closeout if isinstance(raw_closeout, dict) else {}
+    if "blocker_kind" not in delivery:
+        delivery = {**delivery, "blocker_kind": subtasks.blocker_kind(delivery, data=data)}
     status = delivery.get("status") or "done"
     waiting_auth = delivery.get("waiting_auth")
     allow_options = _allow_options(data, waiting_auth=waiting_auth) and not message["decision"]
@@ -508,6 +542,7 @@ def review_subtask(
             decision_card, _ = decisions.normalize_decision({
                 "title": f"任务 #{tid} 下一步",
                 "question": question,
+                "allow_delegate": delivery["blocker_kind"] != "human_gate",
                 "options": choices,
             }, allow_single_option=True)
         except ValueError:

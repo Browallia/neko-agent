@@ -389,7 +389,8 @@ def test_subtask_report_defaults_to_small_pointer(home, monkeypatch):
         "created_at": "2026-01-01", "finished_at": "2026-01-02", "tokens": 100,
     }
     execution = {
-        "delivery_status": "done", "steps": [{"kind": "analysis", "output_preview": huge}],
+        "delivery_status": "done", "blocker_kind": "none",
+        "steps": [{"kind": "analysis", "output_preview": huge}],
         "stats": {}, "closeout": {"status": "done", "answer": "已完成", "did": "调查"},
         "live_output": huge,
     }
@@ -401,6 +402,7 @@ def test_subtask_report_defaults_to_small_pointer(home, monkeypatch):
     subtask = payload["subtask"]
     assert subtask["report_path"] == "/tmp/report.md"
     assert subtask["closeout"]["answer"] == "已完成"
+    assert subtask["blocker_kind"] == "none"
     assert subtask["steps"] == [] and subtask["live_buffer"] == ""
     assert len(str(payload)) < 1500
 

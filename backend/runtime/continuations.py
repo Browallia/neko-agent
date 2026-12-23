@@ -1,25 +1,36 @@
 """Durable scheduling and delivery state for main-chat continuations."""
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 from typing import Annotated, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
+from backend.agent import decisions
 from backend.core import media, storage
 from backend.knowledge.router import SECRET
+from backend.runtime import closeout
 
 TERMINAL = {"done", "failed", "cancelled"}
 DEFAULT_MAX_HOPS = 5
 MAX_PLANS_PER_SOURCE = 3
 MAX_PENDING_PLANS = 20
 MAX_CHAIN_PLANS = 8
+MAX_NO_PROGRESS_STREAK = 2
 STOPPED_ERROR = "用户已停止当前回复。"
 MISSING_TURN_ERROR = "续跑关联消息已不存在。"
+CHAIN_BROKEN_ERROR = "当前续跑链已触发零进展熔断，请先通过确认卡由用户拍板后再继续"
 TaskId = Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
 _ACTIVE = "(status='pending' OR (status='triggered' AND completed_at IS NULL))"
+_BLOCKER_PRIORITY = ("human_gate", "env_sandbox", "code")
+_SANDBOX_MODES = {"read-only", "workspace-write", "danger-full-access"}
+_OUTCOMES = ("done", "partial", "blocked", "failed", "waiting_auth")
+_TIMESTAMP = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[tT ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b")
+_PATH_PREFIX = re.compile(r"(?<![\w/\\])(?:[a-zA-Z]:[\\/]|~?/)(?:[^\s/\\:'\"`<>()，。：；、]+[\\/])*")
 
 
 @dataclass(frozen=True)
@@ -27,6 +38,7 @@ class TerminalClaimResult:
     triggered_plan_ids: tuple[int, ...] = ()
     pending_plan_ids: tuple[int, ...] = ()
     failed_plan_ids: tuple[int, ...] = ()
+    tripped_plan_ids: tuple[int, ...] = ()
 
 
 class Schedule(BaseModel):
@@ -47,6 +59,7 @@ def _now():
 def _public(row):
     plan = dict(row)
     plan.pop("dependency_context")
+    plan.pop("progress_snapshot")
     plan["wait_for_subtask_ids"] = _decode_dependencies(plan["wait_for_subtask_ids"]) or []
     return plan
 
@@ -64,6 +77,8 @@ def _decode_dependencies(serialized):
 
 
 def schedule(source_message_id: int, body: Schedule):
+    from backend.runtime.subtasks import blocker_kind
+
     instruction = body.instruction
     if "\0" in instruction or SECRET.search(instruction):
         raise ValueError("续跑指令包含敏感信息或无效字符")
@@ -77,6 +92,25 @@ def schedule(source_message_id: int, body: Schedule):
         ).fetchone()
         if source is None:
             raise ValueError("需要在有效的主聊消息中安排续跑")
+        parent = db.execute(
+            """SELECT max_hops,hop_count,root_message_id,progress_snapshot
+               FROM continuation_plans WHERE message_id=?""",
+            (source_message_id,),
+        ).fetchone()
+        root = parent["root_message_id"] if parent else source_message_id
+        if db.execute(
+            """SELECT 1 FROM continuation_plans WHERE root_message_id=?
+               AND status='failed' AND halt_reason IS NOT NULL LIMIT 1""",
+            (root,),
+        ).fetchone():
+            raise ValueError(CHAIN_BROKEN_ERROR)
+        rows = _dependencies(db, serialized)
+        snapshot = _read_snapshot(parent["progress_snapshot"]) if parent else None
+        if snapshot and "human_gate" in snapshot["blocker_kinds"] and any(
+            snapshot["wait_attempts"].get(str(row["id"])) == row["attempt"]
+            and blocker_kind(row, db=db) == "human_gate" for row in rows
+        ):
+            raise ValueError("前置子任务仍在等待人工处理，请用 present_options 请用户确认后再继续")
         previous = db.execute(
             """SELECT * FROM continuation_plans
                WHERE source_message_id=? AND wait_for_subtask_ids=? AND trigger_mode=? AND next_instruction=?""",
@@ -84,11 +118,6 @@ def schedule(source_message_id: int, body: Schedule):
         ).fetchone()
         if previous:
             return _public(previous)
-        parent = db.execute(
-            "SELECT max_hops, hop_count, root_message_id FROM continuation_plans WHERE message_id=?",
-            (source_message_id,),
-        ).fetchone()
-        root = parent["root_message_id"] if parent else source_message_id
         limit = min(body.max_hops, parent["max_hops"]) if parent else body.max_hops
         hops = parent["hop_count"] if parent else 0
         if hops >= limit:
@@ -106,7 +135,7 @@ def schedule(source_message_id: int, body: Schedule):
             "SELECT count(*) FROM continuation_plans WHERE status='pending'"
         ).fetchone()[0] >= MAX_PENDING_PLANS:
             raise ValueError(f"全局待触发的自动续跑计划已达到 {MAX_PENDING_PLANS} 个上限")
-        if len(_dependencies(db, serialized)) != len(ids):
+        if len(rows) != len(ids):
             raise ValueError("前置子任务编号不存在")
         plan = db.execute(
             """INSERT INTO continuation_plans(
@@ -126,7 +155,7 @@ def schedule(source_message_id: int, body: Schedule):
                 stamp,
             ),
         ).fetchone()
-        _evaluate(db, plan)
+        _evaluate(db, plan["id"])
         return _public(
             db.execute(
                 "SELECT * FROM continuation_plans WHERE id=?", (plan["id"],)
@@ -172,6 +201,128 @@ def _dependencies(db, serialized):
     ).fetchall()
 
 
+def _hash_items(items):
+    return sha256("\0".join(sorted(items)).encode()).hexdigest()[:12]
+
+
+_EMPTY_ARTIFACTS_HASH = _hash_items(())
+
+
+def _cause_text(data, row):
+    answer = data.get("answer") or row["result"] or ""
+    return str(data.get("risk") or row["error"] or str(answer).partition("\n")[0][:400])
+
+
+def _normalize_cause(text):
+    text = _TIMESTAMP.sub("<time>", text)
+    text = _PATH_PREFIX.sub("", text)
+    # Task IDs are anchors, not part of the failure. Replace standalone numbers
+    # in locations/ports without conflating identifiers such as E123 and E456.
+    text = re.sub(r"#\d+", "", text)
+    text = re.sub(r"(?<![a-zA-Z_0-9])\d+(?![a-zA-Z_0-9])", "#", text)
+    return " ".join(text.casefold().split())
+
+
+def _read_snapshot(raw):
+    try:
+        snapshot = json.loads(raw) if raw else None
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if isinstance(snapshot, dict) and all(isinstance(snapshot.get(key), kind) for key, kind in (
+        ("wait_task_ids", list), ("wait_attempts", dict), ("blocker_kinds", list),
+        ("cause_fingerprints", list), ("sandboxes", list), ("edited_files_hash", str),
+        ("artifacts_hash", str), ("verified_passed", int),
+    )) and all(isinstance(item, str) for item in snapshot["cause_fingerprints"]):
+        return snapshot
+    return None
+
+
+def build_progress_snapshot(db, rows):
+    """Record only stable, bounded evidence from the terminal attempts being evaluated."""
+    from backend.runtime import subtasks
+
+    attempts = {str(row["id"]): row["attempt"] for row in sorted(rows, key=lambda row: row["id"])}
+    outcomes = dict.fromkeys(_OUTCOMES, 0)
+    blockers, causes, sandboxes, files, artifacts = set(), set(), set(), set(), set()
+    passed = failed = 0
+    for row in rows:
+        meta = subtasks._json_object(row["runner_meta"])
+        data = meta.get("closeout")
+        data = data if isinstance(data, dict) else {}
+        outcome = subtasks.delivery_status(row, data=data)
+        outcomes[outcome] += 1
+        sandbox = meta.get("sandbox")
+        sandbox = sandbox if isinstance(sandbox, str) and sandbox in _SANDBOX_MODES else ""
+        if sandbox:
+            sandboxes.add(sandbox)
+        if outcome != "done":
+            kind = subtasks.blocker_kind(row, data=data, db=db)
+            if kind in _BLOCKER_PRIORITY:
+                blockers.add(kind)
+            mode = sandbox if kind == "env_sandbox" else ""
+            fingerprint = _hash_items((_normalize_cause(_cause_text(data, row)),))
+            causes.add(f"{kind or outcome}:{mode}:{fingerprint}")
+        items = data.get("artifacts")
+        if isinstance(items, str):
+            items = re.split(r"[；;\n]+|、|,(?=\s)", items)
+        if isinstance(items, list):
+            artifacts.update(item.strip() for item in items if isinstance(item, str) and item.strip() != "[已隐藏]" and item.strip())
+        if row["report_path"]:
+            artifacts.add(row["report_path"])
+        passed += closeout.verification_passed(data)
+        failed += closeout.verification_failed(data)
+
+    for step in db.execute(
+        """SELECT kind,title,detail,files_json FROM subtask_steps AS step
+           JOIN json_each(?) AS wait ON step.subtask_id=CAST(wait.key AS INTEGER)
+                                     AND step.attempt=wait.value
+           WHERE kind='file_edit' AND status='done' ORDER BY step.id DESC LIMIT 200""",
+        (json.dumps(attempts),),
+    ):
+        try:
+            paths = subtasks._step_files(step)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if isinstance(paths, list):
+            files.update(path for path in paths if isinstance(path, str) and path and "[已隐藏" not in path)
+    touched = sorted(files)[:200]
+    return {
+        "wait_task_ids": list(map(int, attempts)), "wait_attempts": attempts, "outcomes": outcomes,
+        "blocker_kinds": sorted(blockers), "cause_fingerprints": sorted(causes),
+        "sandboxes": sorted(sandboxes), "edited_files_count": len(touched),
+        "edited_files_hash": _hash_items(touched) if touched else "",
+        "artifacts_hash": _hash_items(artifacts), "verified_passed": passed, "verified_failed": failed,
+    }
+
+
+def _dominant_blocker(snapshot):
+    return next((kind for kind in _BLOCKER_PRIORITY if kind in snapshot["blocker_kinds"]), None)
+
+
+def evaluate_progress(curr, prev):
+    """Only positive evidence resets the streak; changed task IDs alone never count."""
+    if curr["outcomes"]["done"] == len(curr["wait_task_ids"]):
+        return True
+    if prev is None:
+        return False
+    kind = _dominant_blocker(curr)
+    if (
+        set(curr["cause_fingerprints"]).intersection(prev["cause_fingerprints"])
+        or ("env_sandbox" in curr["blocker_kinds"] and "env_sandbox" in prev["blocker_kinds"]
+            and curr["sandboxes"] == prev["sandboxes"])
+        or (kind == "human_gate" and "human_gate" in prev["blocker_kinds"])
+        or (curr["wait_task_ids"] == prev["wait_task_ids"] and curr["wait_attempts"] == prev["wait_attempts"])
+    ):
+        return False
+    new_edits = bool(curr["edited_files_hash"] and curr["edited_files_hash"] != prev["edited_files_hash"])
+    new_checks = curr["verified_passed"] > prev["verified_passed"]
+    new_artifacts = curr["artifacts_hash"] not in ("", _EMPTY_ARTIFACTS_HASH, prev["artifacts_hash"])
+    return (
+        curr["outcomes"]["done"] > 0 and kind != "human_gate" and (new_edits or new_checks or new_artifacts)
+        or kind == "code" and (new_edits or new_checks)
+    )
+
+
 def plan_task_ids(plan):
     return _decode_dependencies(plan["wait_for_subtask_ids"]) or []
 
@@ -188,15 +339,18 @@ def active_claims_for_subtask(db, subtask_id):
 
 def has_claimed_callback(db, subtask_id, callback_id):
     return db.execute(
-        """SELECT 1 FROM continuation_plans WHERE status='triggered' AND message_id>?
-           AND EXISTS(SELECT 1 FROM json_each(
-               CASE WHEN json_valid(wait_for_subtask_ids) THEN wait_for_subtask_ids ELSE '[]' END
+        """SELECT 1 FROM continuation_plans AS plan
+           WHERE (plan.status='triggered' AND plan.message_id>? OR EXISTS (
+               SELECT 1 FROM continuation_plans AS breaker WHERE breaker.root_message_id=plan.root_message_id
+               AND breaker.status='failed' AND breaker.halt_reason IS NOT NULL AND breaker.message_id>?
+           )) AND EXISTS(SELECT 1 FROM json_each(
+               CASE WHEN json_valid(plan.wait_for_subtask_ids) THEN plan.wait_for_subtask_ids ELSE '[]' END
            ) WHERE type='integer' AND value=?) LIMIT 1""",
-        (callback_id, subtask_id),
+        (callback_id, callback_id, subtask_id),
     ).fetchone() is not None
 
 
-def _close_callback_decisions(db, ids, mid):
+def _close_callback_decisions(db, ids, mid, *, circuit_break=False):
     from backend.runtime.subtasks import notify_callback_updated
 
     for row in db.execute(
@@ -210,22 +364,23 @@ def _close_callback_decisions(db, ids, mid):
             continue
         if not isinstance(decision, dict):
             continue
-        summary = "已由自动续跑接管处理"
+        summary = "已收束至熔断确认卡" if circuit_break else "已由自动续跑接管处理"
         resolution = decision.get("resolution")
         if decision.get("status") == "pending":
             decision.update(status="resolved", resolution={
                 "mode": "dismiss", "answers": [], "summary": summary,
                 "resolved_at": _now(), "reply_message_id": mid,
             })
-        elif (isinstance(resolution, dict)
+        elif (not circuit_break and isinstance(resolution, dict)
               and resolution.get("summary") == summary and resolution.get("reply_message_id") is None):
             resolution["reply_message_id"] = mid
         else:
             continue
-        db.execute("UPDATE messages SET decision=? WHERE id=?",
-                   (json.dumps(decision, ensure_ascii=False), row["id"]))
-        db.notify("message", row["id"])
-        notify_callback_updated(db, row["callback_subtask_id"], row["id"])
+        changed = db.execute("UPDATE messages SET decision=? WHERE id=? AND decision=?",
+                             (json.dumps(decision, ensure_ascii=False), row["id"], row["decision"]))
+        if changed.rowcount == 1:
+            db.notify("message", row["id"])
+            notify_callback_updated(db, row["callback_subtask_id"], row["id"])
 
 
 def _insert_message(db, plan, content, reply):
@@ -249,33 +404,147 @@ def media_task_ids(db, plan):
     return continuation_delivery_attempts(db, plan_task_ids(plan)) if plan else {}
 
 
-def _save_delivery_items(db, plan, rows):
+def _delivery_context(plan, rows):
     from backend.runtime.subtasks import continuation_task_item
 
     # Keep the prompt digest and freeze the receipts owned by this turn before a later attempt changes them.
-    context = {"digest": plan["dependency_context"], "deliveries": [continuation_task_item(row) for row in rows]}
+    return json.dumps({
+        "digest": plan["dependency_context"], "deliveries": [continuation_task_item(row) for row in rows],
+    }, ensure_ascii=False)
+
+
+def _save_delivery_items(db, plan, rows):
     db.execute("UPDATE continuation_plans SET dependency_context=? WHERE id=?",
-               (json.dumps(context, ensure_ascii=False), plan["id"]))
+               (_delivery_context(plan, rows), plan["id"]))
 
 
 def delivery_items(plan):
     context = plan["dependency_context"]
     if plan["completed_at"] and context and context.startswith("{"):
         try:
-            return json.loads(context).get("deliveries", [])
-        except ValueError:
-            pass
+            parsed = json.loads(context)
+        except (ValueError, RecursionError):
+            return []
+        items = parsed.get("deliveries") if isinstance(parsed, dict) else None
+        if isinstance(items, list):
+            return [item for item in items if isinstance(item, dict) and type(item.get("id")) is int]
     return []
 
 
-def _fail_pending(db, plan, error):
+_BREAKER_OPTIONS = {
+    "env_sandbox": ("切换执行模式或调整验证边界后继续", "按当前已有成果收尾汇总"),
+    "human_gate": ("我已完成授权/前置操作，恢复继续", "跳过受阻项并汇总已完成部分"),
+    None: ("改派更强模型或切换排查思路重试", "仅汇报当前排查结果并暂停自动续跑"),
+}
+
+
+def _blocking_steps(db, snapshot):
+    from backend.runtime.subtasks import safe_detail
+
+    steps = db.execute(
+        """SELECT step.subtask_id,step.title,step.detail,task.workdir
+           FROM subtask_steps AS step JOIN subtasks AS task ON task.id=step.subtask_id
+           JOIN json_each(?) AS wait ON step.subtask_id=CAST(wait.key AS INTEGER) AND step.attempt=wait.value
+           WHERE step.status='failed' ORDER BY step.id DESC LIMIT 5""",
+        (json.dumps(snapshot["wait_attempts"]),),
+    )
+    lines = [
+        f"- #{step['subtask_id']}：{safe_detail(step['title'] or step['detail'], step['workdir'])[:160]}"
+        for step in steps
+    ]
+    return "\n".join(["### 关键失败步骤", *lines]) if lines else ""
+
+
+def _trip_circuit_breaker(db, plan, rows, snapshot, progress, *, terminal_task_id=None):
+    from backend.runtime import subtasks
+
+    kind = _dominant_blocker(snapshot)
+    reason = {"human_gate": "repeated_human_gate", "env_sandbox": "repeated_env_sandbox"}.get(
+        kind, "zero_progress_circuit_break",
+    )
+    streak, serialized = progress
+    error = f"自动续跑已熔断：连续 {streak} 跳没有可确认的进展（主导阻塞：{kind or '未分类'}）。"
+    stamp = _now()
+    changed = db.execute(
+        """UPDATE continuation_plans SET status='failed',halt_reason=?,no_progress_streak=?,
+                 progress_snapshot=?,error=?,updated_at=?,completed_at=? WHERE id=? AND status='pending'""",
+        (reason, streak, serialized, error, stamp, stamp, plan["id"]),
+    )
+    if changed.rowcount != 1:
+        return False
+
+    root = plan["root_message_id"]
+    chain = db.execute(
+        "SELECT * FROM continuation_plans WHERE root_message_id=? ORDER BY id", (root,),
+    ).fetchall()
+    ids = set(plan_task_ids(plan))
+    chain_ids = set(ids)
+    for other in chain:
+        other_ids = plan_task_ids(other)
+        chain_ids.update(other_ids)
+        chain_ids.update(item["id"] for item in delivery_items(other))
+        if other["status"] == "pending":
+            cancelled = db.execute(
+                """UPDATE continuation_plans SET status='cancelled',halt_reason='chain_circuit_broken',
+                          updated_at=?,completed_at=? WHERE id=? AND status='pending'""",
+                (stamp, stamp, other["id"]),
+            )
+            if cancelled.rowcount == 1:
+                ids.update(other_ids)
+
+    # Include pipeline ancestors before releasing their claims, and include the
+    # terminal task now: finish() hasn't recorded a deferred callback for it yet.
+    linked = subtasks.dependency_delivery_rows(db, sorted(ids))
+    released = subtasks.release_deferred_callbacks(db, [row["id"] for row in linked], inline=True)
+    deliveries = {row["id"]: row for row in (*rows, *released)}
+    receipts = [deliveries[tid] for tid in sorted(deliveries)]
+    summary = subtasks.dependency_digest(receipts, include_error=True)
+    reply = "\n\n".join(filter(None, (
+        error + " 请确认接下来的处理方式。", summary, _blocking_steps(db, snapshot),
+    )))
+    resume, wrap = _BREAKER_OPTIONS.get(kind, _BREAKER_OPTIONS[None])
+    card, _ = decisions.normalize_decision({
+        "title": "自动续跑已熔断", "question": "接下来如何处理这条续跑链？",
+        "allow_delegate": False, "allow_custom": True,
+        "options": [
+            {"id": "resume", "label": resume, "recommended": True},
+            {"id": "wrap", "label": wrap},
+            {"id": "stop", "label": "终止本条续跑链", "action": "dismiss"},
+        ],
+    })
+    card["circuit_break"] = {"plan_id": plan["id"], "root_message_id": root, "blocker_kind": kind, "streak": streak}
+    domain = storage.redirect(db, plan["space_id"]) if plan["space_id"] else None
+    mid = db.execute(
+        """INSERT INTO messages(domain,content,reply,decision,created_at,archived,system_record)
+           VALUES(?,'',?,?,?,0,0)""",
+        (domain, reply, json.dumps(card, ensure_ascii=False), stamp),
+    ).lastrowid
+    storage.sync_message_fts(db, mid, "", reply)
+    linked_card = db.execute(
+        """UPDATE continuation_plans SET message_id=?,dependency_context=?
+           WHERE id=? AND status='failed' AND halt_reason=? AND message_id IS NULL""",
+        (mid, _delivery_context(plan, receipts), plan["id"], reason),
+    )
+    if linked_card.rowcount != 1:
+        raise RuntimeError("Failed to link the continuation circuit breaker decision")
+    media_ids = {row["id"] for row in released}
+    if terminal_task_id is not None:
+        media_ids.add(terminal_task_id)
+    media.move(db, media.pending_images(db, sorted(media_ids)), mid)
+    _close_callback_decisions(db, sorted(chain_ids.union(deliveries)), mid, circuit_break=True)
+    db.notify("chat_done", mid)
+    db.notify_domain("decision.required", {"message_id": mid, "title": card["title"], "summary": error})
+    return True
+
+
+def _fail_pending(db, plan, error, *, progress=(0, None)):
     from backend.runtime import subtasks
 
     stamp = _now()
     changed = db.execute(
-        """UPDATE continuation_plans SET status='failed',error=?,updated_at=?,completed_at=?
-           WHERE id=? AND status='pending'""",
-        (error, stamp, stamp, plan["id"]),
+        """UPDATE continuation_plans SET status='failed',error=?,updated_at=?,completed_at=?,
+                  no_progress_streak=?,progress_snapshot=? WHERE id=? AND status='pending'""",
+        (error, stamp, stamp, *progress, plan["id"]),
     )
     if changed.rowcount:
         rows = subtasks.release_deferred_callbacks(db, plan_task_ids(plan), inline=True)
@@ -284,66 +553,85 @@ def _fail_pending(db, plan, error):
         reply = f"自动续跑 #{plan['id']} 未执行。{error}"
         mid = _insert_message(db, plan, "", reply + (f"\n\n{summary}" if summary else ""))
         db.execute(
-            "UPDATE continuation_plans SET message_id=? WHERE id=?", (mid, plan["id"])
+            "UPDATE continuation_plans SET message_id=? WHERE id=? AND status='failed'", (mid, plan["id"])
         )
         media.move(db, media.pending_images(db, [row["id"] for row in rows]), mid)
         db.notify("chat_done", mid)
+    return "failed" if changed.rowcount == 1 else None
 
 
-def _evaluate(db, plan):
+def _evaluate(db, plan_id, *, terminal_task_id=None):
     from backend.runtime.subtasks import (
         delivery_status,
         dependency_delivery_rows,
         dependency_digest,
     )
 
-    ids = _decode_dependencies(plan["wait_for_subtask_ids"])
-    if ids is None:
-        _fail_pending(db, plan, "前置子任务编号列表损坏。")
-        return "failed"
-    rows = _dependencies(db, json.dumps(ids))
+    # An earlier evaluation in this transaction may have cancelled this plan.
+    plan = db.execute("SELECT * FROM continuation_plans WHERE id=? AND status='pending'", (plan_id,)).fetchone()
+    if plan is None:
+        return None
+    ids = plan_task_ids(plan)
+    if not ids:
+        return _fail_pending(db, plan, "前置子任务编号列表损坏。")
+    rows = _dependencies(db, plan["wait_for_subtask_ids"])
     if len(rows) != len(ids):
-        _fail_pending(db, plan, "部分前置子任务已不存在。")
-        return "failed"
+        return _fail_pending(db, plan, "部分前置子任务已不存在。")
     if any(row["status"] not in TERMINAL for row in rows):
         return "pending"
+    snapshot = build_progress_snapshot(db, rows)
+    # Only the plan that produced this source message is the preceding hop.
+    # Plans sharing the root can belong to different branches.
+    parent = db.execute(
+        """SELECT progress_snapshot,no_progress_streak FROM continuation_plans
+           WHERE message_id=?""",
+        (plan["source_message_id"],),
+    ).fetchone()
+    prev = _read_snapshot(parent["progress_snapshot"]) if parent else None
+    streak = 0 if evaluate_progress(snapshot, prev) else (parent["no_progress_streak"] if prev else 0) + 1
+    progress = (streak, json.dumps(snapshot, sort_keys=True, separators=(",", ":")))
+    if streak >= MAX_NO_PROGRESS_STREAK:
+        return "tripped" if _trip_circuit_breaker(
+            db, plan, rows, snapshot, progress, terminal_task_id=terminal_task_id,
+        ) else None
     # A terminal execution may still have a partial, blocked, or auth-gated delivery.
     bad = [
         f"#{row['id']}（{row['status'] if row['status'] == 'cancelled' else delivery_status(row)}）"
         for row in rows if delivery_status(row) != "done"
     ]
     if plan["trigger_mode"] == "all_succeeded" and bad:
-        _fail_pending(
-            db, plan, f"要求前置子任务全部成功，未成功任务为 {'、'.join(bad)}。"
+        return _fail_pending(
+            db, plan, f"要求前置子任务全部成功，未成功任务为 {'、'.join(bad)}。", progress=progress,
         )
-        return "failed"
     if plan["hop_count"] >= plan["max_hops"]:
-        _fail_pending(db, plan, f"已达到 {plan['max_hops']} 跳上限。")
-        return "failed"
+        return _fail_pending(db, plan, f"已达到 {plan['max_hops']} 跳上限。", progress=progress)
     stamp = _now()
-    db.execute(
+    changed = db.execute(
         """UPDATE continuation_plans SET status='triggered',hop_count=hop_count+1,
-             triggered_at=?,updated_at=?,dependency_context=? WHERE id=? AND status='pending'""",
-        (stamp, stamp, dependency_digest(dependency_delivery_rows(db, ids), include_error=True), plan["id"]),
+             triggered_at=?,updated_at=?,dependency_context=?,no_progress_streak=?,progress_snapshot=?
+             WHERE id=? AND status='pending'""",
+        (stamp, stamp, dependency_digest(dependency_delivery_rows(db, ids), include_error=True), *progress, plan_id),
     )
-    return "triggered"
+    return "triggered" if changed.rowcount == 1 else None
 
 
 def on_terminal(db, subtask_id):
     """Evaluate using the final task state in the same write transaction."""
     plans = db.execute(
-        """SELECT * FROM continuation_plans AS plan WHERE status='pending'
+        """SELECT id FROM continuation_plans AS plan WHERE status='pending'
            AND EXISTS(
                SELECT 1 FROM json_each(
                    CASE WHEN json_valid(plan.wait_for_subtask_ids)
                         THEN plan.wait_for_subtask_ids ELSE '[]' END
                ) WHERE value=?
-           )""",
+           ) ORDER BY id""",
         (subtask_id,),
     ).fetchall()
-    claims = {"triggered": [], "pending": [], "failed": []}
+    claims = {"triggered": [], "pending": [], "failed": [], "tripped": []}
     for plan in plans:
-        claims[_evaluate(db, plan)].append(plan["id"])
+        status = _evaluate(db, plan["id"], terminal_task_id=subtask_id)
+        if status:
+            claims[status].append(plan["id"])
     return TerminalClaimResult(**{f"{status}_plan_ids": tuple(ids) for status, ids in claims.items()})
 
 
@@ -353,9 +641,9 @@ def recover():
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
         for plan in db.execute(
-            "SELECT * FROM continuation_plans WHERE status='pending'"
+            "SELECT id FROM continuation_plans WHERE status='pending' ORDER BY id"
         ).fetchall():
-            _evaluate(db, plan)
+            _evaluate(db, plan["id"])
         for plan in db.execute(f"SELECT * FROM continuation_plans {_READY} AND message_id IS NOT NULL").fetchall():
             mid = plan["message_id"]
             turn = storage.fetch_turn(db, mid)
@@ -424,6 +712,8 @@ def next_turn():
                 if images else plan["dependency_context"]
             )
             turn["_continuation_delivery_attempts"] = attempts
+            snapshot = _read_snapshot(plan["progress_snapshot"])
+            turn["_continuation_blocker_kind"] = _dominant_blocker(snapshot) if snapshot else None
             return plan["id"], turn
     return None
 
