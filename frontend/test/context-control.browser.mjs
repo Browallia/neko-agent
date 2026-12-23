@@ -31,6 +31,9 @@ test("context bar and management panel match the context API on desktop and mobi
       let settings = { main_provider: "codex", effective_provider: "codex", effective_model: "test-model",
         context_rotate_max_tokens: "160000", context_idle_rotate_hours: "4" };
       const writes = [];
+      let holdNextContext = false;
+      let rejectNextContext = false;
+      let releaseContext;
       await page.route(/\/api\//, async (route) => {
         const request = route.request();
         const path = new URL(request.url()).pathname;
@@ -38,7 +41,18 @@ test("context bar and management panel match the context API on desktop and mobi
           return route.fulfill({ json: { messages: [], model: "test-model", models: { codex: "test-model" },
             usage: {}, remaining: null, settings, context_state: state } });
         }
-        if (path === "/api/context" && request.method() === "GET") return route.fulfill({ json: state });
+        if (path === "/api/context" && request.method() === "GET") {
+          if (rejectNextContext) {
+            rejectNextContext = false;
+            return route.fulfill({ status: 401, headers: { "X-Neko-Auth": "invalid_token" }, json: { detail: "访问令牌无效" } });
+          }
+          const snapshot = state;
+          if (holdNextContext) {
+            holdNextContext = false;
+            await new Promise(resolve => { releaseContext = resolve; });
+          }
+          return route.fulfill({ json: snapshot });
+        }
         if (path === "/api/context/compact") {
           writes.push(path);
           state = { ...waterline(15), compaction: { id: 1, source_count: 4, summary: "已保留关键事实", mode: "manual", created_at: "2026-12-23T12:00:00" } };
@@ -49,6 +63,7 @@ test("context bar and management panel match the context API on desktop and mobi
           writes.push(patch);
           if (patch.context_rotate_max_tokens === 4100) return route.fulfill({ status: 400, json: { detail: "阈值暂不可用" } });
           settings = { ...settings, ...Object.fromEntries(Object.entries(patch).map(([key, value]) => [key, String(value)])) };
+          if (patch.context_idle_rotate_hours === 1) state = waterline(15);
           return route.fulfill({ json: { ...settings, context_state: state } });
         }
         if (path === "/api/events") return route.fulfill({ status: 200, contentType: "text/event-stream", body: 'data: {"type":"sync"}\n\n' });
@@ -77,6 +92,7 @@ test("context bar and management panel match the context API on desktop and mobi
       if (width < 768) {
         assert.equal(await panel.evaluate(el => getComputedStyle(el).bottom), "0px");
         assert.equal(await panel.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+        assert.ok((await panel.getByRole("button", { name: "关闭上下文管理" }).boundingBox()).height >= 44);
       }
       await panel.getByLabel("空闲轮换（小时）").fill("0");
       await panel.getByRole("button", { name: "保存设置" }).click();
@@ -102,6 +118,41 @@ test("context bar and management panel match the context API on desktop and mobi
       await panel.getByLabel("Token 上限").fill("4100");
       await panel.getByRole("button", { name: "保存设置" }).click();
       await panel.getByRole("alert").getByText("阈值暂不可用").waitFor();
+      state = waterline(150);
+      await panel.getByRole("button", { name: "关闭上下文管理" }).click();
+      await trigger.click();
+      await page.waitForFunction(() => document.querySelector(".cc-trigger")?.getAttribute("aria-label")?.includes("100%"));
+      assert.equal(await trigger.locator(".cc-segments > .lit").count(), 6);
+      assert.equal(await panel.getByRole("progressbar", { name: "上下文水位" }).getAttribute("aria-valuenow"), "100");
+      assert.equal(await panel.locator(".cc-meter-fill").evaluate(el => el.style.width), "100%");
+      state = waterline(-20);
+      await panel.getByRole("button", { name: "关闭上下文管理" }).click();
+      await trigger.click();
+      await page.waitForFunction(() => document.querySelector(".cc-trigger")?.getAttribute("aria-label")?.endsWith("的 0%"));
+      assert.equal(await trigger.locator(".cc-segments > .lit").count(), 0);
+      assert.equal(await panel.getByRole("progressbar", { name: "上下文水位" }).getAttribute("aria-valuenow"), "0");
+      assert.equal(await panel.locator(".cc-meter-fill").evaluate(el => el.style.width), "0%");
+      if (width === 1280) {
+        state = waterline(92);
+        holdNextContext = true;
+        await panel.getByRole("button", { name: "关闭上下文管理" }).click();
+        const staleGet = page.waitForRequest(request => new URL(request.url()).pathname === "/api/context");
+        await trigger.click();
+        await staleGet;
+        assert.equal(typeof releaseContext, "function");
+        await panel.getByLabel("空闲轮换（小时）").fill("1");
+        await panel.getByRole("button", { name: "保存设置" }).click();
+        await page.waitForFunction(() => document.querySelector(".cc-trigger")?.getAttribute("aria-label")?.endsWith("的 15%"));
+        releaseContext();
+        await page.waitForResponse(response => new URL(response.url()).pathname === "/api/context");
+        assert.equal(await trigger.locator(".cc-segments > .lit").count(), 1);
+        assert.equal(await panel.getByRole("progressbar", { name: "上下文水位" }).getAttribute("aria-valuenow"), "15");
+        rejectNextContext = true;
+        await panel.getByRole("button", { name: "关闭上下文管理" }).click();
+        await trigger.click();
+        await page.getByRole("heading", { name: "访问主会话" }).waitFor();
+        assert.equal(await page.locator(".cc-popover").count(), 0);
+      }
       await context.close();
     }
   } finally {

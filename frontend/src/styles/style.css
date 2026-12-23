@@ -3898,6 +3898,11 @@ dialog .drawer-card-hint {
     border-radius: 22px 22px 0 0;
     animation-name: rise;
   }
+  .cc-close {
+    width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
   .workspace > header {
     gap: 4px;
   }

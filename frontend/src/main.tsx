@@ -653,6 +653,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [onlineDevices, setOnlineDevices] = useState<number | null>();
   const authGeneration = useRef(0);
+  const contextRequest = useRef(0);
+  const contextWriteRequest = useRef(0);
+  const contextSettingsRequest = useRef(0);
   const [usageRefreshKey, setUsageRefreshKey] = useState(0);
   const drawer = useRef<HTMLDialogElement>(null);
   const drawerBody = useRef<HTMLElement>(null);
@@ -673,6 +676,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setMobile(false);
     setVersionOpen(false);
     setDevicesOpen(false);
+    setCompactOpen(false);
     setOnlineDevices(undefined);
     setLocked(true);
   }, []);
@@ -850,8 +854,15 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     [api],
   );
   const refreshContext = useCallback(async () => {
+    const generation = authGeneration.current;
+    const request = ++contextRequest.current;
     const state: ContextState = await json("context");
-    setStats((prev) => prev ? { ...prev, context_state: state } : prev);
+    if (generation === authGeneration.current && request === contextRequest.current) {
+      setStats((prev) =>
+        generation === authGeneration.current && request === contextRequest.current && prev
+          ? { ...prev, context_state: state } : prev,
+      );
+    }
   }, [json]);
   const postJson = useCallback(
     async (path: string, body: Record<string, unknown>) =>
@@ -865,7 +876,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const ready = Boolean(stats) && !locked;
   useEffect(() => {
     if (!ready || !chat) return;
-    const timer = window.setInterval(() => { void refreshContext().catch(() => {}); }, compactOpen ? 10_000 : 30_000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      void refreshContext().catch(() => {});
+    }, compactOpen ? 10_000 : 30_000);
     return () => window.clearInterval(timer);
   }, [ready, chat, compactOpen, refreshContext]);
   const subscribeEvents = useEvents(ready, api, observeBuild);
@@ -2038,23 +2052,34 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   async function compactNow() {
     if (compacting || busy) return;
+    const generation = authGeneration.current;
+    const write = ++contextWriteRequest.current;
+    contextRequest.current++;
     setCompacting(true);
     try {
       const res: { state?: ContextState; message: string } = await (
         await api("context/compact", { method: "POST" })
       ).json();
-      if (res.state) {
+      if (generation !== authGeneration.current) return;
+      contextRequest.current++;
+      if (res.state && write === contextWriteRequest.current) {
         setStats((prev) =>
-          prev ? { ...prev, context_state: res.state } : prev,
+          generation === authGeneration.current && write === contextWriteRequest.current && prev
+            ? { ...prev, context_state: res.state } : prev,
         );
       }
-      setToast({ message: res.message || "上下文已压缩" });
+      if (write === contextWriteRequest.current) setToast({ message: res.message || "上下文已压缩" });
+      else void refreshContext().catch(() => {});
     } finally {
       setCompacting(false);
     }
   }
 
   async function saveContextSettings(patch: { context_rotate_max_tokens: number; context_idle_rotate_hours: number }) {
+    const generation = authGeneration.current;
+    const write = ++contextWriteRequest.current;
+    const settingsRequest = ++contextSettingsRequest.current;
+    contextRequest.current++;
     const result: Settings & { context_state: ContextState } = await (
       await api("settings", {
         method: "PUT",
@@ -2062,8 +2087,15 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         body: JSON.stringify(patch),
       })
     ).json();
-    setStats((prev) => prev ? { ...prev, settings: result, context_state: result.context_state } : prev);
-    setToast({ message: "上下文设置已保存" });
+    if (generation !== authGeneration.current) return;
+    contextRequest.current++;
+    setStats((prev) => generation === authGeneration.current && prev ? {
+      ...prev,
+      settings: settingsRequest === contextSettingsRequest.current ? result : prev.settings,
+      context_state: write === contextWriteRequest.current ? result.context_state : prev.context_state,
+    } : prev);
+    if (settingsRequest === contextSettingsRequest.current) setToast({ message: "上下文设置已保存" });
+    if (write !== contextWriteRequest.current) void refreshContext().catch(() => {});
   }
 
   async function choose(key: ProviderKey, selectedModel?: string) {

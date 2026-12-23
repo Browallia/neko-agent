@@ -70,13 +70,29 @@ export type ContextSettings = {
 
 export function contextLevel(state?: ContextState): "normal" | "high" | "critical" {
   if (!state) return "normal";
-  if (state.needs_compact || state.usage_pct >= 90) return "critical";
-  if (state.context_tokens >= state.soft_limit_tokens || state.usage_pct >= 70) return "high";
+  const usage = contextUsagePercent(state);
+  if (state.needs_compact || usage >= 90) return "critical";
+  if (state.context_tokens >= state.soft_limit_tokens || usage >= 70) return "high";
   return "normal";
 }
 
+export function contextUsagePercent(state?: ContextState): number {
+  const usage = state?.usage_pct;
+  return usage !== undefined && Number.isFinite(usage) ? Math.min(100, Math.max(0, usage)) : 0;
+}
+
 export function litContextSegments(state?: ContextState): number {
-  return state ? Math.min(6, Math.max(0, Math.ceil(state.usage_pct * 6 / 100))) : 0;
+  return Math.ceil(contextUsagePercent(state) * 6 / 100);
+}
+
+export function contextSettingsChanged(maxTokens: string, idleHours: string, settings?: ContextSettings): boolean {
+  return settings !== undefined &&
+    (Number(maxTokens) !== Number(settings.context_rotate_max_tokens) ||
+      Number(idleHours) !== Number(settings.context_idle_rotate_hours));
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function formatEndpointLabel(provider: string, model: string) {
@@ -122,8 +138,13 @@ export function ContextCompactControl({
   const [mobile, setMobile] = useState(() => window.matchMedia("(max-width: 767px)").matches);
   const [maxTokens, setMaxTokens] = useState("");
   const [idleHours, setIdleHours] = useState("");
+  const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [actionError, setActionError] = useState("");
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+  const openRefresh = useRef(0);
+  const submittedSettings = useRef<{ max: number; idle: number } | null>(null);
   const [coords, setCoords] = useState<{
     top: number;
     left: number;
@@ -139,11 +160,33 @@ export function ContextCompactControl({
 
   useEffect(() => {
     if (!open) return;
+    const request = ++openRefresh.current;
+    submittedSettings.current = null;
+    setDirty(false);
     setMaxTokens(settings?.context_rotate_max_tokens ?? "");
     setIdleHours(settings?.context_idle_rotate_hours ?? "");
     setActionError("");
-    void onRefresh().catch((error) => setActionError(String(error)));
-  }, [open, settings?.context_rotate_max_tokens, settings?.context_idle_rotate_hours, onRefresh]);
+    void onRefreshRef.current().catch((error) => {
+      if (openRefresh.current === request) setActionError(errorMessage(error));
+    });
+    return () => { openRefresh.current++; };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || saving) return;
+    const submitted = submittedSettings.current;
+    if (submitted &&
+      submitted.max === Number(settings?.context_rotate_max_tokens) &&
+      submitted.idle === Number(settings?.context_idle_rotate_hours)) {
+      submittedSettings.current = null;
+      setDirty(false);
+      setMaxTokens(settings?.context_rotate_max_tokens ?? "");
+      setIdleHours(settings?.context_idle_rotate_hours ?? "");
+    } else if (!dirty) {
+      setMaxTokens(settings?.context_rotate_max_tokens ?? "");
+      setIdleHours(settings?.context_idle_rotate_hours ?? "");
+    }
+  }, [open, settings?.context_rotate_max_tokens, settings?.context_idle_rotate_hours, dirty, saving]);
 
   useLayoutEffect(() => {
     if (!open || mobile) return;
@@ -195,33 +238,37 @@ export function ContextCompactControl({
 
   const level = contextLevel(state);
   const segments = litContextSegments(state);
+  const usage = contextUsagePercent(state);
   const status = level === "critical" ? "临界" : level === "high" ? "偏高" : "正常";
-  const label = state ? `主会话上下文${status}，已使用轮换阈值的 ${state.usage_pct}%` : "主会话上下文水位加载中";
+  const label = state ? `主会话上下文${status}，已使用轮换阈值的 ${usage}%` : "主会话上下文水位加载中";
   const comp = state?.compaction;
   const maxValue = Number(maxTokens);
   const idleValue = Number(idleHours);
   const validSettings = maxTokens.trim() !== "" && idleHours.trim() !== "" &&
     Number.isInteger(maxValue) && maxValue >= 4096 &&
     Number.isInteger(idleValue) && idleValue >= 0 && idleValue <= 8760;
-  const changedSettings = maxTokens !== settings?.context_rotate_max_tokens || idleHours !== settings?.context_idle_rotate_hours;
+  const changedSettings = contextSettingsChanged(maxTokens, idleHours, settings);
 
   async function saveSettings() {
     if (!validSettings || !changedSettings || saving) return;
+    openRefresh.current++;
     setSaving(true);
     setActionError("");
     try {
       await onSaveSettings({ context_rotate_max_tokens: maxValue, context_idle_rotate_hours: idleValue });
+      submittedSettings.current = { max: maxValue, idle: idleValue };
     } catch (error) {
-      setActionError(String(error));
+      setActionError(errorMessage(error));
     } finally {
       setSaving(false);
     }
   }
 
   async function compact() {
+    openRefresh.current++;
     setActionError("");
     try { await onCompact(); }
-    catch (error) { setActionError(String(error)); }
+    catch (error) { setActionError(errorMessage(error)); }
   }
 
   const popover = open
@@ -251,10 +298,10 @@ export function ContextCompactControl({
           <div className="cc-meter">
             <div className="cc-meter-row">
               <span>当前水位 <b className={`cc-level-${level}`}>{status}</b></span>
-              <strong>{state ? `${state.usage_pct}%` : "—"}</strong>
+              <strong>{state ? `${usage}%` : "—"}</strong>
             </div>
-            <div className="cc-meter-track" role="progressbar" aria-label="上下文水位" aria-valuenow={state?.usage_pct ?? 0} aria-valuemin={0} aria-valuemax={100}>
-              <div className={`cc-meter-fill cc-level-${level}`} style={{ width: `${state?.usage_pct ?? 0}%` }} />
+            <div className="cc-meter-track" role="progressbar" aria-label="上下文水位" aria-valuenow={usage} aria-valuemin={0} aria-valuemax={100}>
+              <div className={`cc-meter-fill cc-level-${level}`} style={{ width: `${usage}%` }} />
             </div>
             <small className="cc-meter-hint">
               {state ? `${state.token_source === "measured" ? "实测" : "估算"} ${state.context_tokens.toLocaleString()} / ${state.rotate_limit_tokens.toLocaleString()} tokens（轮换阈值）` : "正在读取上下文水位…"}
@@ -288,8 +335,8 @@ export function ContextCompactControl({
 
           <div className="cc-settings">
             <div className="cc-section-title">轮换设置</div>
-            <label>Token 上限<input type="number" min="4096" step="1" value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} disabled={saving || disabled} /></label>
-            <label>空闲轮换（小时）<input type="number" min="0" max="8760" step="1" value={idleHours} onChange={(e) => setIdleHours(e.target.value)} disabled={saving || disabled} /></label>
+            <label>Token 上限<input type="number" min="4096" step="1" value={maxTokens} onChange={(e) => { submittedSettings.current = null; setMaxTokens(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
+            <label>空闲轮换（小时）<input type="number" min="0" max="8760" step="1" value={idleHours} onChange={(e) => { submittedSettings.current = null; setIdleHours(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
             <small>0 表示关闭空闲轮换；实际轮换阈值还受模型窗口限制。</small>
             <button type="button" className="cc-save" disabled={!settings || !validSettings || !changedSettings || saving || disabled} onClick={() => void saveSettings()}>{saving ? "保存中…" : "保存设置"}</button>
           </div>
