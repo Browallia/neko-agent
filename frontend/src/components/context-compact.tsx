@@ -4,7 +4,7 @@ import {
   ArrowRightLeft,
   CheckCircle2,
   Loader2,
-  Minimize2,
+  SlidersHorizontal,
   Sparkles,
   X,
 } from "lucide-react";
@@ -23,6 +23,10 @@ export type CompactionRecord = {
   summary: string;
   mode: "manual" | "auto" | "handoff" | string;
   created_at: string;
+  status: "active" | "staged" | "superseded";
+  quality: "llm" | "rule";
+  trigger_reason: string;
+  session_epoch: number;
 };
 
 export type HandoffRecord = {
@@ -41,8 +45,16 @@ export type ContextState = {
   active_turns: number;
   uncompacted_turns: number;
   uncompacted_chars: number;
+  context_tokens: number;
+  rotate_limit_tokens: number;
+  soft_limit_tokens: number;
+  usage_pct: number;
+  token_source: "measured" | "estimated";
+  session_mode: "native_thread" | "stateless_window";
+  rotation_state: "idle" | "precomputing" | "ready_to_rotate";
+  pending_summary: { upto_message_id: number; quality: string; created_at: string; ready: boolean } | null;
   estimated_tokens: number;
-  context_window?: number;
+  context_window: number;
   keep_recent_turns: number;
   auto_compact_turns: number;
   auto_compact_chars: number;
@@ -50,6 +62,22 @@ export type ContextState = {
   compaction: CompactionRecord | null;
   handoff: HandoffRecord | null;
 };
+
+export type ContextSettings = {
+  context_rotate_max_tokens: string;
+  context_idle_rotate_hours: string;
+};
+
+export function contextLevel(state?: ContextState): "normal" | "high" | "critical" {
+  if (!state) return "normal";
+  if (state.needs_compact || state.usage_pct >= 90) return "critical";
+  if (state.context_tokens >= state.soft_limit_tokens || state.usage_pct >= 70) return "high";
+  return "normal";
+}
+
+export function litContextSegments(state?: ContextState): number {
+  return state ? Math.min(6, Math.max(0, Math.ceil(state.usage_pct * 6 / 100))) : 0;
+}
 
 function formatEndpointLabel(provider: string, model: string) {
   const meta = PROVIDER_META[provider as ProviderKey];
@@ -70,29 +98,55 @@ function formatModeLabel(mode: string) {
 
 export function ContextCompactControl({
   state,
+  settings,
   open,
   onOpenChange,
   compacting,
   disabled,
   onCompact,
+  onSaveSettings,
+  onRefresh,
 }: {
   state?: ContextState;
+  settings?: ContextSettings;
   open: boolean;
   onOpenChange: (next: boolean) => void;
   compacting: boolean;
   disabled?: boolean;
-  onCompact: () => void;
+  onCompact: () => Promise<void>;
+  onSaveSettings: (settings: { context_rotate_max_tokens: number; context_idle_rotate_hours: number }) => Promise<void>;
+  onRefresh: () => Promise<void>;
 }) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
+  const [mobile, setMobile] = useState(() => window.matchMedia("(max-width: 767px)").matches);
+  const [maxTokens, setMaxTokens] = useState("");
+  const [idleHours, setIdleHours] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [actionError, setActionError] = useState("");
   const [coords, setCoords] = useState<{
     top: number;
     left: number;
     maxHeight: number;
   }>({ top: 56, left: 16, maxHeight: 460 });
 
-  useLayoutEffect(() => {
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 767px)");
+    const update = () => setMobile(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+
+  useEffect(() => {
     if (!open) return;
+    setMaxTokens(settings?.context_rotate_max_tokens ?? "");
+    setIdleHours(settings?.context_idle_rotate_hours ?? "");
+    setActionError("");
+    void onRefresh().catch((error) => setActionError(String(error)));
+  }, [open, settings?.context_rotate_max_tokens, settings?.context_idle_rotate_hours, onRefresh]);
+
+  useLayoutEffect(() => {
+    if (!open || mobile) return;
     function updatePos() {
       const rect = triggerRef.current?.getBoundingClientRect();
       if (!rect) return;
@@ -111,7 +165,7 @@ export function ContextCompactControl({
       window.removeEventListener("resize", updatePos);
       window.removeEventListener("scroll", updatePos, true);
     };
-  }, [open]);
+  }, [open, mobile]);
 
   useEffect(() => {
     if (!open) return;
@@ -139,80 +193,85 @@ export function ContextCompactControl({
     };
   }, [open, onOpenChange]);
 
-  const uncompacted = state?.uncompacted_turns ?? 0;
-  const threshold = state?.auto_compact_turns ?? 16;
-  const ratio = Math.min(
-    100,
-    Math.round(
-      Math.max(
-        (uncompacted / Math.max(1, threshold)) * 100,
-        state?.context_window ? (state.estimated_tokens / state.context_window) * 100 : 0,
-        ((state?.uncompacted_chars ?? 0) /
-          Math.max(1, state?.auto_compact_chars ?? 10000)) *
-          100,
-      ),
-    ),
-  );
-  const warmWarn = ratio >= 75;
+  const level = contextLevel(state);
+  const segments = litContextSegments(state);
+  const status = level === "critical" ? "临界" : level === "high" ? "偏高" : "正常";
+  const label = state ? `主会话上下文${status}，已使用轮换阈值的 ${state.usage_pct}%` : "主会话上下文水位加载中";
   const comp = state?.compaction;
+  const maxValue = Number(maxTokens);
+  const idleValue = Number(idleHours);
+  const validSettings = maxTokens.trim() !== "" && idleHours.trim() !== "" &&
+    Number.isInteger(maxValue) && maxValue >= 4096 &&
+    Number.isInteger(idleValue) && idleValue >= 0 && idleValue <= 8760;
+  const changedSettings = maxTokens !== settings?.context_rotate_max_tokens || idleHours !== settings?.context_idle_rotate_hours;
+
+  async function saveSettings() {
+    if (!validSettings || !changedSettings || saving) return;
+    setSaving(true);
+    setActionError("");
+    try {
+      await onSaveSettings({ context_rotate_max_tokens: maxValue, context_idle_rotate_hours: idleValue });
+    } catch (error) {
+      setActionError(String(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function compact() {
+    setActionError("");
+    try { await onCompact(); }
+    catch (error) { setActionError(String(error)); }
+  }
 
   const popover = open
     ? createPortal(
-        <div
-          ref={popRef}
-          className="cc-popover"
-          role="dialog"
-          aria-label="会话上下文压缩"
-          style={{
-            top: coords.top,
-            left: coords.left,
-            maxHeight: coords.maxHeight,
-          }}
-        >
+        <>
+          {mobile && <div className="cc-backdrop" onClick={() => onOpenChange(false)} />}
+          <div
+            ref={popRef}
+            className={"cc-popover" + (mobile ? " cc-sheet" : "")}
+            role="dialog"
+            aria-modal={mobile || undefined}
+            aria-label="主会话上下文管理"
+            style={mobile ? undefined : {
+              top: coords.top,
+              left: coords.left,
+              maxHeight: coords.maxHeight,
+            }}
+          >
           <div className="cc-head">
             <div className="cc-head-title">
-              <Minimize2 />
-              <span>上下文压缩</span>
+              <SlidersHorizontal />
+              <span>主会话上下文</span>
             </div>
-            <span className="cc-badge">
-              {comp ? `已覆盖 ${comp.source_count} 轮` : "尚未压缩"}
-            </span>
+            <button type="button" className="cc-close" aria-label="关闭上下文管理" onClick={() => onOpenChange(false)}><X /></button>
           </div>
 
           <div className="cc-meter">
             <div className="cc-meter-row">
-              <span>
-                未压缩 <b>{uncompacted}</b> / {threshold} 轮
-              </span>
-              <small>
-                约 {(state?.estimated_tokens ?? 0).toLocaleString()}
-                {state?.context_window ? " / " + state.context_window.toLocaleString() : ""} tokens
-              </small>
+              <span>当前水位 <b className={`cc-level-${level}`}>{status}</b></span>
+              <strong>{state ? `${state.usage_pct}%` : "—"}</strong>
             </div>
-            <div className="cc-meter-track">
-              <div
-                className={"cc-meter-fill" + (warmWarn ? " warn" : "")}
-                style={{ width: `${Math.max(4, ratio)}%` }}
-              />
+            <div className="cc-meter-track" role="progressbar" aria-label="上下文水位" aria-valuenow={state?.usage_pct ?? 0} aria-valuemin={0} aria-valuemax={100}>
+              <div className={`cc-meter-fill cc-level-${level}`} style={{ width: `${state?.usage_pct ?? 0}%` }} />
             </div>
             <small className="cc-meter-hint">
-              超过 {threshold} 轮或{" "}
-              {Math.round((state?.auto_compact_chars ?? 10000) / 1000)}k
-              字自动压缩，始终保留最近 {state?.keep_recent_turns ?? 4} 轮原文
+              {state ? `${state.token_source === "measured" ? "实测" : "估算"} ${state.context_tokens.toLocaleString()} / ${state.rotate_limit_tokens.toLocaleString()} tokens（轮换阈值）` : "正在读取上下文水位…"}
             </small>
+          </div>
+
+          <div className="cc-rotation-status">
+            <span>轮换状态</span>
+            <strong>{state?.rotation_state === "precomputing" ? "正在预备摘要" : state?.rotation_state === "ready_to_rotate" ? "摘要已就绪，等待下一轮" : "待命"}</strong>
           </div>
 
           <div className="cc-summary-box">
             <div className="cc-summary-head">
-              <span>当前结构化摘要</span>
+              <span>当前摘要</span>
               {comp && (
                 <small>
-                  {formatModeLabel(comp.mode)} ·{" "}
-                  {new Date(comp.created_at).toLocaleTimeString("zh-CN", {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                    hour12: false,
-                  })}
+                  {formatModeLabel(comp.mode)} · 覆盖 {comp.source_count} 轮
                 </small>
               )}
             </div>
@@ -222,9 +281,17 @@ export function ContextCompactControl({
               </div>
             ) : (
               <div className="cc-summary-empty">
-                压缩后会自动提炼当前目标、关键事实、决策与待跟进事项；切换模型时自动注入新模型。
+                暂无摘要。压缩后会提炼关键对话，轮换时继续沿用。
               </div>
             )}
+          </div>
+
+          <div className="cc-settings">
+            <div className="cc-section-title">轮换设置</div>
+            <label>Token 上限<input type="number" min="4096" step="1" value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} disabled={saving || disabled} /></label>
+            <label>空闲轮换（小时）<input type="number" min="0" max="8760" step="1" value={idleHours} onChange={(e) => setIdleHours(e.target.value)} disabled={saving || disabled} /></label>
+            <small>0 表示关闭空闲轮换；实际轮换阈值还受模型窗口限制。</small>
+            <button type="button" className="cc-save" disabled={!settings || !validSettings || !changedSettings || saving || disabled} onClick={() => void saveSettings()}>{saving ? "保存中…" : "保存设置"}</button>
           </div>
 
           <div className="cc-actions">
@@ -232,7 +299,7 @@ export function ContextCompactControl({
               type="button"
               className="primary cc-btn"
               disabled={disabled || compacting || !state?.active_turns}
-              onClick={onCompact}
+              onClick={() => void compact()}
             >
               {compacting ? (
                 <>
@@ -242,13 +309,15 @@ export function ContextCompactControl({
               ) : (
                 <>
                   <Sparkles />
-                  {comp ? "重新压缩上下文" : "立即压缩上下文"}
+                  手动压缩上下文
                 </>
               )}
             </button>
-            <small className="cc-slash-hint">也支持在输入框发送 /compact</small>
+            <small className="cc-slash-hint">保留最近 {state?.keep_recent_turns ?? 4} 轮原文 · 也可发送 /compact</small>
           </div>
-        </div>,
+          {actionError && <div className="cc-error" role="alert">{actionError}</div>}
+          </div>
+        </>,
         document.body,
       )
     : null;
@@ -261,20 +330,16 @@ export function ContextCompactControl({
         className={
           "cc-trigger" +
           (open ? " open" : "") +
-          (warmWarn ? " warn" : "") +
-          (comp ? " has-summary" : "")
+          ` cc-level-${level}`
         }
-        aria-label="会话上下文压缩"
+        aria-label={label}
         aria-expanded={open}
-        title={`上下文压缩 · 未压缩 ${uncompacted}/${threshold} 轮（也可输入 /compact）`}
-        disabled={disabled}
+        title={label}
         onClick={() => onOpenChange(!open)}
       >
-        {compacting ? <Loader2 className="spin" /> : <Minimize2 />}
-        <span className="cc-trigger-label">压缩</span>
-        {uncompacted > 0 && (
-          <span className="cc-trigger-count">{uncompacted}</span>
-        )}
+        <span className="cc-segments" aria-hidden="true">
+          {Array.from({ length: 6 }, (_, index) => <span key={index} className={index < segments ? "lit" : ""} />)}
+        </span>
       </button>
       {popover}
     </div>

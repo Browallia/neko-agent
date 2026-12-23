@@ -198,6 +198,8 @@ type DreamStatus = {
   error?: string;
 };
 type Settings = WebSearchPreferences & {
+  context_rotate_max_tokens: string;
+  context_idle_rotate_hours: string;
   main_effort?: string;
   codex_effort?: string;
   effective_effort?: string;
@@ -847,6 +849,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     async (path: string, signal?: AbortSignal) => (await api(path, { signal })).json(),
     [api],
   );
+  const refreshContext = useCallback(async () => {
+    const state: ContextState = await json("context");
+    setStats((prev) => prev ? { ...prev, context_state: state } : prev);
+  }, [json]);
   const postJson = useCallback(
     async (path: string, body: Record<string, unknown>) =>
       (await api(path, {
@@ -857,6 +863,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     [api],
   );
   const ready = Boolean(stats) && !locked;
+  useEffect(() => {
+    if (!ready || !chat) return;
+    const timer = window.setInterval(() => { void refreshContext().catch(() => {}); }, compactOpen ? 10_000 : 30_000);
+    return () => window.clearInterval(timer);
+  }, [ready, chat, compactOpen, refreshContext]);
   const subscribeEvents = useEvents(ready, api, observeBuild);
   useEffect(() => subscribeEvents(event => {
     if ((event.type === "devices" || event.type === "sync") && typeof event.online_count === "number") {
@@ -1731,12 +1742,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         if (approval) setApprovals((current) => upsertApproval(current, approval));
         if (event.compacted) {
           setToast({ message: `上下文较长，已自动压缩早期 ${event.compacted.source_count} 轮摘要` });
+          void refreshContext().catch(() => {});
         }
       }
       if (type === "offline") setEventsOffline(true);
       if (type === "sync") {
         setEventsOffline(false);
         void refreshChat();
+        void refreshContext().catch(() => {});
       }
       if (type === "sync" || type === "quotas" || type === "chat_done") void refreshQuotas(true);
       if (type === "sync" || type === "skills" || type === "plugins") {
@@ -1767,7 +1780,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       messageRequests.clear();
       unsubscribe();
     };
-  }, [archive, ready, refreshChat, subscribeEvents]);
+  }, [archive, ready, refreshChat, refreshContext, subscribeEvents]);
 
   useEffect(() => {
     if (dreamPhase !== "done") {
@@ -2026,9 +2039,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   async function compactNow() {
     if (compacting || busy) return;
     setCompacting(true);
-    setError("");
     try {
-      const res = await (
+      const res: { state?: ContextState; message: string } = await (
         await api("context/compact", { method: "POST" })
       ).json();
       if (res.state) {
@@ -2037,11 +2049,21 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         );
       }
       setToast({ message: res.message || "上下文已压缩" });
-    } catch (e) {
-      setError(String(e));
     } finally {
       setCompacting(false);
     }
+  }
+
+  async function saveContextSettings(patch: { context_rotate_max_tokens: number; context_idle_rotate_hours: number }) {
+    const result: Settings & { context_state: ContextState } = await (
+      await api("settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      })
+    ).json();
+    setStats((prev) => prev ? { ...prev, settings: result, context_state: result.context_state } : prev);
+    setToast({ message: "上下文设置已保存" });
   }
 
   async function choose(key: ProviderKey, selectedModel?: string) {
@@ -2946,11 +2968,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               {chat && (
                 <ContextCompactControl
                   state={stats?.context_state}
+                  settings={stats?.settings}
                   open={compactOpen}
                   onOpenChange={setCompactOpen}
                   compacting={compacting}
                   disabled={busy}
                   onCompact={compactNow}
+                  onSaveSettings={saveContextSettings}
+                  onRefresh={refreshContext}
                 />
               )}
               <button
