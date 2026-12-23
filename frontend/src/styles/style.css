@@ -3499,7 +3499,7 @@ dialog .drawer-card-hint {
   height: 14px;
 }
 
-/* Context Compact Control & Popover */
+/* Main session context control */
 .cc-root {
   position: relative;
   display: flex;
@@ -3507,51 +3507,41 @@ dialog .drawer-card-hint {
   flex: none;
 }
 .cc-trigger {
-  height: 32px;
-  min-height: 32px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid transparent;
+  width: 64px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 8px;
+  border-radius: 12px;
   background: transparent;
-  color: var(--text-secondary);
-  font-size: 12.5px;
-  font-weight: 500;
-  gap: 5px;
-  white-space: nowrap;
-  transition:
-    background 0.15s,
-    border-color 0.15s,
-    color 0.15s;
-}
-.cc-trigger svg.lucide {
-  width: 14px;
-  height: 14px;
+  justify-content: center;
+  flex: none;
 }
 .cc-trigger:hover:not(:disabled),
 .cc-trigger.open {
   background: var(--bg-hover);
-  color: var(--text-primary);
 }
-.cc-trigger.warn {
-  background: var(--accent-soft);
-  border-color: var(--accent-ring);
-  color: var(--accent-primary);
+.cc-segments {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  width: 48px;
+  height: 14px;
 }
-.cc-trigger-count {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 0 5px;
-  min-width: 18px;
-  height: 18px;
-  border-radius: 999px;
-  display: inline-grid;
-  place-items: center;
-  background: var(--bg-hover);
-  color: var(--text-secondary);
+.cc-segments > span {
+  height: 8px;
+  flex: 1;
+  border-radius: 3px;
+  background: var(--border-default);
+  transition: background .2s, height .2s;
 }
-.cc-trigger.warn .cc-trigger-count {
-  background: var(--accent-primary);
-  color: white;
+.cc-trigger.cc-level-normal .cc-segments > .lit { background: var(--status-ok); }
+.cc-trigger.cc-level-high .cc-segments > .lit { background: var(--status-warn); height: 10px; }
+.cc-trigger.cc-level-critical .cc-segments > .lit { background: var(--status-danger); height: 12px; }
+.cc-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 61;
+  background: var(--bg-mask);
 }
 .cc-popover {
   position: fixed;
@@ -3565,7 +3555,8 @@ dialog .drawer-card-hint {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  overflow: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   animation: mp-pop 0.16s var(--ease-out-soft);
 }
 .cc-head {
@@ -3574,6 +3565,16 @@ dialog .drawer-card-hint {
   justify-content: space-between;
   gap: 8px;
 }
+.cc-close {
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  justify-content: center;
+}
+.cc-close svg.lucide { width: 16px; height: 16px; }
 .cc-head-title {
   display: inline-flex;
   align-items: center;
@@ -3586,14 +3587,6 @@ dialog .drawer-card-hint {
   width: 15px;
   height: 15px;
   color: var(--accent-primary);
-}
-.cc-badge {
-  font-size: 11.5px;
-  font-weight: 500;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--bg-hover);
-  color: var(--text-secondary);
 }
 .cc-meter {
   display: flex;
@@ -3608,12 +3601,17 @@ dialog .drawer-card-hint {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
+  gap: 8px;
   font-size: 12.5px;
   color: var(--text-secondary);
 }
+.cc-meter-row strong { color: var(--text-primary); font-size: 16px; }
 .cc-meter-row b {
-  color: var(--text-primary);
+  padding-left: 4px;
 }
+.cc-level-normal { color: var(--status-ok); }
+.cc-level-high { color: var(--status-warn); }
+.cc-level-critical { color: var(--status-danger); }
 .cc-meter-track {
   height: 5px;
   border-radius: 999px;
@@ -3623,23 +3621,31 @@ dialog .drawer-card-hint {
 .cc-meter-fill {
   height: 100%;
   border-radius: 999px;
-  background: var(--brand-codex);
+  background: var(--status-ok);
   transition: width 0.45s var(--ease-out-soft);
 }
-.cc-meter-fill.warn {
-  background: var(--accent-primary);
-}
+.cc-meter-fill.cc-level-high { background: var(--status-warn); }
+.cc-meter-fill.cc-level-critical { background: var(--status-danger); }
 .cc-meter-hint {
   font-size: 11px;
   color: var(--text-tertiary);
   line-height: 1.45;
 }
+.cc-rotation-status {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.cc-rotation-status strong { color: var(--text-primary); font-weight: 600; text-align: right; }
 .cc-summary-box {
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-height: 0;
-  flex: 1;
+  flex: none;
 }
 .cc-summary-head {
   display: flex;
@@ -3649,6 +3655,7 @@ dialog .drawer-card-hint {
   font-weight: 600;
   color: var(--text-secondary);
 }
+.cc-summary-head small { text-align: right; font-weight: 400; }
 .cc-summary-body {
   max-height: 195px;
   overflow-y: auto;
@@ -3680,6 +3687,32 @@ dialog .drawer-card-hint {
   line-height: 1.6;
   color: var(--text-tertiary);
 }
+.cc-settings {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-canvas);
+}
+.cc-section-title { grid-column: 1 / -1; font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+.cc-settings label { display: grid; gap: 4px; min-width: 0; font-size: 11px; color: var(--text-secondary); }
+.cc-settings input {
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 4px 7px;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+.cc-settings small { grid-column: 1 / -1; color: var(--text-tertiary); font-size: 11px; line-height: 1.4; }
+.cc-save { grid-column: 1 / -1; min-height: 32px; border-radius: 8px; background: var(--bg-hover); color: var(--text-primary); font-size: 12px; }
+.cc-save:hover:not(:disabled) { background: var(--bg-active); }
+.cc-error { font-size: 12px; color: var(--status-danger); overflow-wrap: anywhere; }
 .cc-actions {
   display: flex;
   flex-direction: column;
@@ -3817,7 +3850,6 @@ dialog .drawer-card-hint {
 }
 
 @media (max-width: 639px) {
-  .cc-trigger-label,
   .briefing-trigger-label,
   .effort-quick-root,
   .effort-quick-popover {
@@ -3829,10 +3861,6 @@ dialog .drawer-card-hint {
     height: 36px;
     min-height: 36px;
     padding: 0;
-  }
-  .cc-trigger {
-    padding: 0 8px;
-    min-height: 36px;
   }
   .handoff-banner {
     align-items: flex-start;
@@ -3855,6 +3883,26 @@ dialog .drawer-card-hint {
 }
 
 @media (max-width: 767px) {
+  .cc-trigger {
+    width: 52px;
+    min-width: 52px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0 2px;
+  }
+  .cc-popover.cc-sheet {
+    inset: auto 0 0;
+    width: 100%;
+    max-height: min(78dvh, calc(var(--app-height, 100dvh) - 24px));
+    padding: 18px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+    border-radius: 22px 22px 0 0;
+    animation-name: rise;
+  }
+  .cc-close {
+    width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
   .workspace > header {
     gap: 4px;
   }

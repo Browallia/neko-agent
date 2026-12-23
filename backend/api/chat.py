@@ -455,6 +455,13 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
                         storage.sync_message_fts(db, mid)
                 db.execute("UPDATE messages SET steer_status='done' WHERE id=? AND steer_status='running'", (mid,))
                 final_turn = fetch_turn(db, mid)
+        if not stopped and final_turn is not None and (rotation := turn.get("_context_precompute")):
+            from backend.agent import compaction
+
+            try:
+                compaction.maybe_schedule_precompute(*rotation, mid)
+            except Exception:
+                logger.exception("无法安排后台会话摘要预写")
         if final_turn is not None and turn.get("_organize"):
             organizer.submit(final_turn)
         return final_turn

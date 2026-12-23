@@ -1165,6 +1165,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         runtime_trace = telemetry.Trace()
         outcome = "interrupted"
         model = ""
+        context_epoch = None
         live_chunks: list[str] = []
         streamed_failure = ""
         with database() as db:
@@ -1205,12 +1206,15 @@ def generate_events(turn, cloud, provider, *, images=()):
                     return agent.run_deepseek_turn(turn, prompt)
 
             prompt = model_text(turn)
-            auto_comp = compaction.maybe_auto_compact(
+            auto_comp = compaction.prepare_turn_rotation(
                 before_id=turn["id"], provider="ollama" if local_model else effective_provider,
-                model=model, input_chars=len(prompt),
+                model=model, input_chars=len(prompt), preference_choice=bool(turn.get("_preference_choice")),
             )
             if auto_comp and auto_comp.get("compaction"):
                 yield {"compacted": auto_comp["compaction"]}
+            with database() as db:
+                context_epoch = compaction.session_epoch(db)
+            turn["_context_epoch"] = context_epoch
             streamed_live = False
             with telemetry.track(runtime_trace):
                 for ev in guarded_stream(run, prompt, steered_texts=execution.steered_texts if execution else None):
@@ -1290,7 +1294,9 @@ def generate_events(turn, cloud, provider, *, images=()):
         finally:
             try:
                 with database() as db:
-                    runtime_trace.save(db, effective_provider, model, outcome, turn_id=reply_id())
+                    runtime_trace.save(
+                        db, effective_provider, model, outcome, turn_id=reply_id(), session_epoch=context_epoch,
+                    )
             except sqlite3.Error:
                 logger.warning("Could not persist chat trace")
         from backend.runtime.adapters.process import get_current_cancel_token
@@ -1384,6 +1390,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                 })
         if completed:
             turn["_decision_applied"] = True
+            turn["_context_precompute"] = (effective_provider, model, context_epoch)
         if (
             completed
             and not choice

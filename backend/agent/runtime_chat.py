@@ -13,13 +13,13 @@ from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
 
-def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None):
+def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, native_prompt=None):
     if provider in ("agy", "codex", "claude", "dsh") or runtime_registry.is_profile(provider):
         yield from cli_chat.stream(
             provider, model, messages, tools, effort,
             prefix_hash=prefix_hash, session_state=session_state, images=images, web_settings=web_settings,
             mcp_turn_ctx=mcp_turn_ctx,
-            steer_hook=steer_hook,
+            steer_hook=steer_hook, native_prompt=native_prompt,
         )
         return
 

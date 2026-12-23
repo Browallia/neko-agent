@@ -9,6 +9,7 @@ from backend.plugins.sdk import BUILTIN_PROVIDER_IDS, PROVIDER_ID_RE
 from backend.runtime.provider_registry import registry as runtime_registry
 
 LOCK = RLock()
+ROUTE_LOCK = RLock()
 HEADER = "# 路由偏好\n\n"
 KEYS = {
     "main": r"主\s*(?:agent|助手|会话|模型)",
@@ -131,7 +132,9 @@ def validate_rules(rules):
 
 
 def manage(args):
-    with LOCK:
+    from backend.api.settings import save_instructions
+
+    with ROUTE_LOCK:
         text = read()
         rules = parse(text)
         action = args["action"]
@@ -164,5 +167,6 @@ def manage(args):
             )
             if parse(content).get(key) != target:
                 raise ValueError("无法解析路由")
-        save(content)
-        return parse(content)
+        updated = parse(content)
+        save_instructions(content, updated)
+        return updated

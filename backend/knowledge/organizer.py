@@ -59,14 +59,21 @@ class Summary(BaseModel):
 
 
 def submit(turn):
-    if not aux_llm.routes() or not _capacity.acquire(blocking=False):
-        return
+    if aux_llm.routes():
+        submit_context(organize, turn["id"])
+
+
+def submit_context(work, *args) -> bool:
+    """Use the existing bounded post-turn worker for context summaries."""
+    if not _capacity.acquire(blocking=False):
+        return False
     try:
-        job = _pool.submit(organize, turn["id"])
+        job = _pool.submit(work, *args)
     except RuntimeError:  # shutting down
         _capacity.release()
-        return
+        return False
     job.add_done_callback(lambda _: _capacity.release())
+    return True
 
 
 def organize(mid):

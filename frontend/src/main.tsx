@@ -199,6 +199,8 @@ type DreamStatus = {
   error?: string;
 };
 type Settings = WebSearchPreferences & {
+  context_rotate_max_tokens: string;
+  context_idle_rotate_hours: string;
   main_effort?: string;
   codex_effort?: string;
   effective_effort?: string;
@@ -653,6 +655,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [onlineDevices, setOnlineDevices] = useState<number | null>();
   const authGeneration = useRef(0);
+  const contextRequest = useRef(0);
+  const contextWriteRequest = useRef(0);
+  const contextSettingsRequest = useRef(0);
   const [usageRefreshKey, setUsageRefreshKey] = useState(0);
   const drawer = useRef<HTMLDialogElement>(null);
   const drawerBody = useRef<HTMLElement>(null);
@@ -673,6 +678,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setMobile(false);
     setVersionOpen(false);
     setDevicesOpen(false);
+    setCompactOpen(false);
     setOnlineDevices(undefined);
     setLocked(true);
   }, []);
@@ -850,6 +856,17 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     async (path: string, signal?: AbortSignal) => (await api(path, { signal })).json(),
     [api],
   );
+  const refreshContext = useCallback(async () => {
+    const generation = authGeneration.current;
+    const request = ++contextRequest.current;
+    const state: ContextState = await json("context");
+    if (generation === authGeneration.current && request === contextRequest.current) {
+      setStats((prev) =>
+        generation === authGeneration.current && request === contextRequest.current && prev
+          ? { ...prev, context_state: state } : prev,
+      );
+    }
+  }, [json]);
   const postJson = useCallback(
     async (path: string, body: Record<string, unknown>) =>
       (await api(path, {
@@ -860,6 +877,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     [api],
   );
   const ready = Boolean(stats) && !locked;
+  useEffect(() => {
+    if (!ready || !chat) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      void refreshContext().catch(() => {});
+    }, compactOpen ? 10_000 : 30_000);
+    return () => window.clearInterval(timer);
+  }, [ready, chat, compactOpen, refreshContext]);
   const subscribeEvents = useEvents(ready, api, observeBuild);
   useEffect(() => subscribeEvents(event => {
     if ((event.type === "devices" || event.type === "sync") && typeof event.online_count === "number") {
@@ -1734,6 +1759,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         if (approval) setApprovals((current) => upsertApproval(current, approval));
         if (event.compacted) {
           setToast({ message: `上下文较长，已自动压缩早期 ${event.compacted.source_count} 轮摘要` });
+          void refreshContext().catch(() => {});
         }
       }
       if (type === "providers") json("chat/stats").then(setStats).catch(() => {});
@@ -1741,6 +1767,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       if (type === "sync") {
         setEventsOffline(false);
         void refreshChat();
+        void refreshContext().catch(() => {});
       }
       if (type === "sync" || type === "quotas" || type === "chat_done") void refreshQuotas(true);
       if (type === "sync" || type === "skills" || type === "plugins") {
@@ -1771,7 +1798,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       messageRequests.clear();
       unsubscribe();
     };
-  }, [archive, ready, refreshChat, subscribeEvents]);
+  }, [archive, ready, refreshChat, refreshContext, subscribeEvents]);
 
   useEffect(() => {
     if (dreamPhase !== "done") {
@@ -2029,23 +2056,50 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   async function compactNow() {
     if (compacting || busy) return;
+    const generation = authGeneration.current;
+    const write = ++contextWriteRequest.current;
+    contextRequest.current++;
     setCompacting(true);
-    setError("");
     try {
-      const res = await (
+      const res: { state?: ContextState; message: string } = await (
         await api("context/compact", { method: "POST" })
       ).json();
-      if (res.state) {
+      if (generation !== authGeneration.current) return;
+      contextRequest.current++;
+      if (res.state && write === contextWriteRequest.current) {
         setStats((prev) =>
-          prev ? { ...prev, context_state: res.state } : prev,
+          generation === authGeneration.current && write === contextWriteRequest.current && prev
+            ? { ...prev, context_state: res.state } : prev,
         );
       }
-      setToast({ message: res.message || "上下文已压缩" });
-    } catch (e) {
-      setError(String(e));
+      if (write === contextWriteRequest.current) setToast({ message: res.message || "上下文已压缩" });
+      else void refreshContext().catch(() => {});
     } finally {
       setCompacting(false);
     }
+  }
+
+  async function saveContextSettings(patch: { context_rotate_max_tokens: number; context_idle_rotate_hours: number }) {
+    const generation = authGeneration.current;
+    const write = ++contextWriteRequest.current;
+    const settingsRequest = ++contextSettingsRequest.current;
+    contextRequest.current++;
+    const result: Settings & { context_state: ContextState } = await (
+      await api("settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      })
+    ).json();
+    if (generation !== authGeneration.current) return;
+    contextRequest.current++;
+    setStats((prev) => generation === authGeneration.current && prev ? {
+      ...prev,
+      settings: settingsRequest === contextSettingsRequest.current ? result : prev.settings,
+      context_state: write === contextWriteRequest.current ? result.context_state : prev.context_state,
+    } : prev);
+    if (settingsRequest === contextSettingsRequest.current) setToast({ message: "上下文设置已保存" });
+    if (write !== contextWriteRequest.current) void refreshContext().catch(() => {});
   }
 
   async function choose(key: ProviderKey, selectedModel?: string) {
@@ -2953,11 +3007,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               {chat && (
                 <ContextCompactControl
                   state={stats?.context_state}
+                  settings={stats?.settings}
                   open={compactOpen}
                   onOpenChange={setCompactOpen}
                   compacting={compacting}
                   disabled={busy}
                   onCompact={compactNow}
+                  onSaveSettings={saveContextSettings}
+                  onRefresh={refreshContext}
                 />
               )}
               <button
