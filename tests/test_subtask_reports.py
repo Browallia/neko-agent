@@ -378,8 +378,10 @@ def test_closeout_round_trips_multiline_markdown_and_hides_receipt_details():
         "status": "done", "answer": answer, "artifacts": "cache.py；tests/test_cache.py",
         "verified": "pytest 12 passed",
     }
-    parsed, visible = closeout.extract_closeout("详细正文\n\n" + closeout.format_closeout_block(data))
-    assert parsed == closeout.merge_closeouts([data])
+    merged = closeout.merge_closeouts([data])
+    parsed, visible = closeout.extract_closeout("详细正文\n\n" + closeout.format_closeout_block(merged))
+    assert parsed == merged
+    assert parsed["blocker_kind"] == "none"
     assert visible == "详细正文"
     assert closeout.format_closeout_receipt(parsed) == answer
     full = closeout.format_closeout_receipt(parsed, has_report=True, full=True)

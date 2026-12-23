@@ -713,6 +713,7 @@ def execute_tool(
             items = [dict(r) for r in rows]
             for item in items:
                 item["delivery_status"] = subtasks.delivery_status(item)
+                item["blocker_kind"] = subtasks.blocker_kind(item)
                 item.pop("result", None)
                 item.pop("report_path", None)
                 workdir = item.pop("workdir", None)
@@ -779,6 +780,7 @@ def execute_tool(
                         "title": row["title"],
                         "status": row["status"],
                         "delivery_status": exec_data["delivery_status"],
+                        "blocker_kind": exec_data["blocker_kind"],
                         "task_mode": row.get("task_mode") or "execute",
                         "sandbox": exec_data.get("sandbox"),
                         "target_provider": row["target_provider"],

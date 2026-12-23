@@ -17,6 +17,7 @@ CLOSEOUT_PROMPT_CONTRACT = (
     "任务结束时，请在回复最末尾附一段轻量结构化结项块（系统会自动解析沉淀，用户聊天区不会展示原始标签；无内容字段写“无”或省略）：\n"
     "<closeout>\n"
     "status: done | partial | blocked\n"
+    "blocker_kind: none | code | human_gate | env_sandbox\n"
     "answer: 以 Neko 的自然口吻直接向用户汇报，第一句给核心结论，空一行后用 2–4 条短要点"
     "（- **小标题**：具体数字或结果）展开。禁止 300 字以上不换行，不复述 risk，不写空壳过程套话。\n"
     "did: 内部工程记账，一句话概括已完成事项\n"
@@ -42,6 +43,7 @@ _CLOSEOUT_ANYWHERE_RE = re.compile(
 _KEY_ALIASES: dict[str, str] = {
     "status": "status",
     "状态": "status",
+    **dict.fromkeys(("blocker_kind", "blocker_type", "block_kind", "阻塞类型", "阻塞分类"), "blocker_kind"),
     "answer": "answer",
     "takeaways": "answer",
     "key_findings": "answer",
@@ -109,6 +111,12 @@ _EMPTY_VALUES = {
 }
 
 _VALID_STATUSES = {"done", "partial", "blocked", "failed"}
+_BLOCKER_ALIASES = {
+    **dict.fromkeys(("none", "无", "null"), "none"),
+    **dict.fromkeys(("code", "代码", "bug", "test", "build"), "code"),
+    **dict.fromkeys(("human_gate", "human", "auth", "approval", "decision", "人工", "人工确认", "授权"), "human_gate"),
+    **dict.fromkeys(("env_sandbox", "sandbox", "env", "environment", "沙箱", "环境", "环境受限"), "env_sandbox"),
+}
 _INCOMPLETE_LABELS = {"partial": "部分完成", "blocked": "受阻", "failed": "失败"}
 _ASYNC_WRAPUP_RE = re.compile(
     r"(?:(?:结项|退出|队列空闲|重启)(?:后|时).{0,28}(?:重启|核验|验证|收尾|执行|完成)"
@@ -219,6 +227,13 @@ def _clean_value(value: str, workdir: str | None = None, *, multiline: bool = Fa
     return redacted
 
 
+def normalize_blocker_kind(value: Any) -> str | None:
+    """Accept only declared blocker categories and their documented aliases."""
+    if not isinstance(value, str):
+        return None
+    return _BLOCKER_ALIASES.get(value.strip().strip("`'\"").lower())
+
+
 def _closeout_fields(body: str) -> dict[str, list[str]]:
     fields: dict[str, list[str]] = {}
     current_key: str | None = None
@@ -288,6 +303,11 @@ def image_fields(text: str | None) -> dict[str, str]:
 def _parse_kv_body(body: str, workdir: str | None = None) -> dict[str, str]:
     parsed: dict[str, str] = {}
     for key, values in _closeout_fields(body).items():
+        if key == "blocker_kind":
+            normalized = normalize_blocker_kind("；".join(values))
+            if normalized:
+                parsed[key] = normalized
+            continue
         if key == "answer":
             cleaned = _clean_value("\n".join(values), workdir, multiline=True)
             if "[已隐藏" in cleaned:
@@ -628,7 +648,15 @@ def merge_closeouts(items: list[dict[str, str]]) -> dict[str, str]:
     if not valid:
         return {}
     if len(valid) == 1:
-        return dict(valid[0])
+        merged = dict(valid[0])
+        declared = normalize_blocker_kind(merged.get("blocker_kind"))
+        if declared:
+            merged["blocker_kind"] = declared
+        else:
+            merged.pop("blocker_kind", None)
+        if merged.get("status") == "done" and not merged.get("risk"):
+            merged["blocker_kind"] = "none"
+        return merged
 
     merged: dict[str, str] = {}
     status = "done"
@@ -665,12 +693,21 @@ def merge_closeouts(items: list[dict[str, str]]) -> dict[str, str]:
             merged[key] = "；".join(parts)
 
     # Point-in-time fields: prefer latest non-empty value
-    for key in ("risk", "next"):
+    for key in ("risk", "next", "blocker_kind"):
         for item in reversed(valid):
             val = (item.get(key) or "").strip()
             if val and val != "[已隐藏]":
-                merged[key] = val
-                break
+                if key == "blocker_kind":
+                    normalized = normalize_blocker_kind(val)
+                    if normalized:
+                        merged[key] = normalized
+                        break
+                else:
+                    merged[key] = val
+                    break
+
+    if status == "done" and not merged.get("risk"):
+        merged["blocker_kind"] = "none"
 
     return merged
 
@@ -680,7 +717,7 @@ def format_closeout_block(data: dict[str, str]) -> str:
     if not data:
         return ""
     lines = ["<closeout>"]
-    ordered_keys = ("status", "answer", "did", "artifacts", "images", "verified", "pitfalls", "risk", "next")
+    ordered_keys = ("status", "blocker_kind", "answer", "did", "artifacts", "images", "verified", "pitfalls", "risk", "next")
     for key in ordered_keys:
         val = (data.get(key) or "").strip()
         if val:

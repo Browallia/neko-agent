@@ -74,6 +74,22 @@ _SAFETY_DENIAL = re.compile(
     r"|(?:denied|rejected).{0,12}(?:approval|safety policy)",
     re.IGNORECASE,
 )
+_HUMAN_GATE = re.compile(
+    r"等待确认|需(?:要)?(?:用户|人工)(?:确认|拍板|授权|审批|手动)"
+    r"|(?:用户|人工)(?:确认|拍板|授权|审批|手动)(?:后|才能|方可)"
+    r"|审批被拒|(?:awaiting|requires?) (?:user|human) (?:approval|authorization|decision)",
+    re.IGNORECASE,
+)
+_ENV_LIMIT = re.compile(
+    r"read-only|Seatbelt|EPERM|EROFS|Operation not permitted|无法绑定端口|只读沙箱|沙箱限制"
+    r"|(?:沙箱|环境)(?:受限|限制|缺少|无法|不允许)|(?:sandbox|environment) (?:restriction|limitation|unavailable)",
+    re.IGNORECASE,
+)
+_ENV_EXPLICIT = re.compile(
+    r"只读沙箱|沙箱限制|(?:沙箱|环境)(?:受限|限制|缺少|无法|不允许)"
+    r"|(?:sandbox|environment) (?:restriction|limitation|unavailable)",
+    re.IGNORECASE,
+)
 FAILURE_QUESTION = "后台任务未完成，接下来希望怎么处理？"
 FAILURE_CHOICES = "可用当前模型重试（也可指定其他模型），或暂不处理。"
 REPORT_LIMIT = 900
@@ -984,6 +1000,8 @@ def send_message(
         else:
             # Terminal subtask -> atomically wake up while preserving native_session_id
             action = "resumed"
+            resumed_meta = _json_object(row["runner_meta"])
+            resumed_meta.pop("blocker_override", None)
             new_anchor = (
                 anchor_message_id
                 if (source == "main_chat" and anchor_message_id is not None and row["delivery_mode"] == "callback")
@@ -996,10 +1014,12 @@ def send_message(
             updated = db.execute(
                 """UPDATE subtasks SET status='queued', attempt=attempt+1,
                      started_at=NULL, finished_at=NULL, error=NULL,
+                     runner_meta=?,
                      progress='准备继续处理追问…', last_activity_at=?,
                      anchor_message_id=coalesce(?, anchor_message_id)
                    WHERE id=? AND attempt=? RETURNING *""",
-                (stamp, new_anchor, tid, row["attempt"]),
+                (json.dumps(resumed_meta, ensure_ascii=False) if resumed_meta else None,
+                 stamp, new_anchor, tid, row["attempt"]),
             ).fetchone()
             if not updated:
                 conflict(db, tid)
@@ -1074,6 +1094,70 @@ def delivery_status(row, *, data: dict[str, Any] | None = None, report_path: str
     return "partial" if closeout.delivery_risk(data) else "done"
 
 
+def _approval_blocked(db, row) -> bool:
+    if "id" not in row.keys() or "attempt" not in row.keys():
+        return False
+    tid, attempt = row["id"], row["attempt"]
+    if db.execute(
+        """SELECT 1 FROM approvals WHERE subtask_id=? AND subtask_attempt=?
+           AND status IN ('pending','denied','expired','cancelled') LIMIT 1""",
+        (tid, attempt),
+    ).fetchone():
+        return True
+    if db.execute(
+        """SELECT 1 FROM subtask_steps WHERE subtask_id=? AND attempt=?
+           AND kind='approval' AND status='failed' LIMIT 1""",
+        (tid, attempt),
+    ).fetchone():
+        return True
+    started_at = row["started_at"] if "started_at" in row.keys() else None
+    return bool(started_at and db.execute(
+        """SELECT 1 FROM safety_audit_log WHERE subtask_id=? AND created_at>=?
+           AND outcome IN ('hard_denied','short_circuited') LIMIT 1""",
+        (tid, started_at),
+    ).fetchone())
+
+
+def blocker_kind(
+    row, *, data: dict[str, Any] | None = None,
+    report_path: str | None | object = _UNSET, db=None,
+) -> str | None:
+    """Derive the current delivery blocker from hard state, closeout, and legacy clues."""
+    meta = _json_object(row["runner_meta"]) if "runner_meta" in row.keys() else {}
+    if data is None:
+        data = meta.get("closeout") if isinstance(meta.get("closeout"), dict) else {}
+    outcome = delivery_status(row, data=data, report_path=report_path)
+    if outcome == "waiting_auth":
+        return "human_gate"
+    if outcome in ("queued", "running", "waiting_approval"):
+        return "human_gate" if db is not None and _approval_blocked(db, row) else None
+    if meta.get("blocker_override") == "human_gate" or (db is not None and _approval_blocked(db, row)):
+        return "human_gate"
+    if outcome == "done":
+        return "none"
+
+    declared = closeout.normalize_blocker_kind(data.get("blocker_kind"))
+    if declared and not (declared == "none" and outcome in ("partial", "blocked", "failed")):
+        return declared
+    error = row["error"] if "error" in row.keys() else None
+    result = row["result"] if "result" in row.keys() else None
+    if _SAFETY_DENIAL.search(error or result or ""):
+        return "human_gate"
+    if not data:
+        return None
+
+    clues = "\n".join(str(data.get(key) or "") for key in ("risk", "verified", "next", "answer"))
+    if _SAFETY_DENIAL.search(clues) or _HUMAN_GATE.search(clues):
+        return "human_gate"
+    if _ENV_LIMIT.search(clues) and (
+        meta.get("sandbox") == "read-only" or _ENV_EXPLICIT.search(clues)
+    ):
+        return "env_sandbox"
+    if closeout.verification_failed(data):
+        return "code"
+    return None
+
+
 def callback_status(row, data: dict[str, Any], *, report_path: str | None | object = _UNSET) -> str:
     return delivery_status(row, data=data, report_path=report_path)
 
@@ -1105,6 +1189,7 @@ def callback_metadata(row, meta: dict[str, Any], status: str) -> dict[str, Any]:
     return {
         "subtask_id": row["id"],
         "delivery_status": status,
+        "blocker_kind": blocker_kind(row, data=data),
         "closeout": {"status": data.get("status"), "risk": safe_detail(data.get("risk"), workdir)},
         "task_mode": (row["task_mode"] if "task_mode" in row.keys() else None) or "execute",
         "sandbox": safe_detail(meta.get("sandbox"), workdir),
@@ -1180,6 +1265,7 @@ def execution(tid: TaskId):
         if isinstance(meta.get("reports"), list):
             task["reports"] = meta["reports"]
         task["delivery_status"] = delivery_status(row)
+        task["blocker_kind"] = blocker_kind(row, db=db)
         task["sandbox"] = safe_detail(meta.get("sandbox"), workdir)
         task["waiting_auth"] = task["delivery_status"] == "waiting_auth"
         _redact_subtask_item(task)
@@ -1846,6 +1932,7 @@ def continuation_task_item(row):
         "id": row["id"], "title": safe_detail(row["title"], row["workdir"]),
         "status": row["status"], "report_path": row["report_path"], "report_chars": row["report_chars"],
         "delivery_status": status, "task_mode": row["task_mode"] or "execute",
+        "blocker_kind": blocker_kind(row, data=data if isinstance(data, dict) else {}),
         "sandbox": safe_detail(meta.get("sandbox"), row["workdir"]),
         "closeout": {"status": data.get("status"), "risk": safe_detail(data.get("risk"), row["workdir"])}
         if isinstance(data, dict) else {"status": None, "risk": None},
@@ -1855,6 +1942,8 @@ def continuation_task_item(row):
 
 
 def _fallback_route(db, row, error, result=None) -> tuple[str, str] | None:
+    if blocker_kind(row, db=db) in ("human_gate", "env_sandbox"):
+        return None
     context = _json_object(row["retry_context"])
     if context.get("fallback"):
         return None
@@ -1864,26 +1953,6 @@ def _fallback_route(db, row, error, result=None) -> tuple[str, str] | None:
         logger.warning("读取子任务模型互备规则失败")
         return None
     if not candidates:
-        return None
-    if (
-        _SAFETY_DENIAL.search(error or result or "")
-        or is_waiting_for_auth("failed", result, error)
-        or db.execute(
-            """SELECT 1 FROM approvals WHERE subtask_id=? AND subtask_attempt=?
-               AND status IN ('pending','denied','expired','cancelled') LIMIT 1""",
-            (row["id"], row["attempt"]),
-        ).fetchone()
-        or db.execute(
-            """SELECT 1 FROM subtask_steps WHERE subtask_id=? AND attempt=?
-               AND kind='approval' AND status='failed' LIMIT 1""",
-            (row["id"], row["attempt"]),
-        ).fetchone()
-        or (row["started_at"] and db.execute(
-            """SELECT 1 FROM safety_audit_log WHERE subtask_id=? AND created_at>=?
-               AND outcome IN ('hard_denied','short_circuited') LIMIT 1""",
-            (row["id"], row["started_at"]),
-        ).fetchone())
-    ):
         return None
     available = routes()
     for model in candidates:
@@ -2165,11 +2234,14 @@ def finish(
             merged_meta.update(meta)
         # A resumed attempt can finish without a closeout of its own.
         merged_meta.pop("closeout", None)
+        merged_meta.pop("blocker_override", None)
         # report_path can retain an older downloadable report; delivery_report_path
         # records which report, if any, belongs to this attempt's outcome.
         merged_meta["delivery_report_path"] = new_report_path
         if parsed_closeout:
             merged_meta["closeout"] = parsed_closeout
+        if _approval_blocked(db, row):
+            merged_meta["blocker_override"] = "human_gate"
         if new_report_path:
             reports_hist = [
                 r for r in (merged_meta.get("reports") or []) if isinstance(r, dict)
@@ -2593,6 +2665,8 @@ def dependency_digest(rows, *, include_error=False):
         workdir = r["workdir"] if "workdir" in r.keys() else None
         lines.append(f"### 子任务 #{r['id']}「{safe_detail(r['title'])}」[{r['status']}]")
         lines.append(f"- 交付状态（delivery_status）：{delivery_status(r)}")
+        if (bk := blocker_kind(r)) not in (None, "none"):
+            lines.append(f"- 阻塞分类（blocker_kind）：{bk}")
         if co and co.get("status"):
             lines.append(f"- 结项状态（closeout.status）：{safe_detail(str(co['status']))[:80]}")
         if co and co.get("risk"):
@@ -2674,7 +2748,9 @@ def claim(exclude_ids: tuple[int, ...] = ()):
                         if not reason and bad_row and status_map[bad_id] in ("blocked", "partial"):
                             reason = bad_closeout.get("answer") or bad_row["result"]
                         reason = (safe_detail(str(reason), bad_row["workdir"] if bad_row else None) or "")[:180] if reason else ""
-                        detail = f"前置子任务 #{bad_id} 未成功（{status_map[bad_id]}）"
+                        bk = blocker_kind(bad_row, db=db) if bad_row else None
+                        state = f"{status_map[bad_id]} / {bk}" if bk not in (None, "none") else status_map[bad_id]
+                        detail = f"前置子任务 #{bad_id} 未成功（{state}）"
                         if reason:
                             detail += f"：{reason}"
                         if policy == "skip":
