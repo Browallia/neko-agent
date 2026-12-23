@@ -26,6 +26,8 @@ class CodexProfileRuntimeConfig:
 
 
 def atomic_text(path, text):
+    if path.is_symlink():
+        raise ValueError("unsafe configuration file")
     if secrets.redact(text) != text:
         raise ValueError("public configuration contains a registered credential")
     with tempfile.NamedTemporaryFile(
@@ -33,6 +35,7 @@ def atomic_text(path, text):
     ) as file:
         temp = Path(file.name)
         try:
+            os.fchmod(file.fileno(), 0o600)
             file.write(text)
             file.flush()
             os.replace(temp, path)
@@ -44,16 +47,14 @@ class HostCodexProfileFactory:
     def __init__(self, root, plugin_id, vault=None):
         if not PLUGIN_ID.fullmatch(plugin_id):
             raise ValueError("invalid plugin ID")
-        self.root, self.plugin_id, self.vault = Path(root), plugin_id, vault
+        self.root, self.plugin_id, self.vault = Path(root).resolve(), plugin_id, vault
 
     def _home(self, pid, create=False):
         if not PROVIDER_ID_RE.fullmatch(pid):
             raise ValueError("invalid profile ID")
-        home = self.root / "runtime" / "codex_profiles" / self.plugin_id / pid
-        if home.resolve() != home.absolute() or home.resolve().is_relative_to(
-            (Path.home() / ".codex").resolve()
-        ):
-            raise ValueError("unsafe profile directory")
+        home = self._safe_directory(
+            self.root / "runtime" / "codex_profiles" / self.plugin_id / pid
+        )
         if create:
             path = self.root
             for segment in home.relative_to(self.root).parts:
@@ -61,6 +62,14 @@ class HostCodexProfileFactory:
                 path.mkdir(mode=0o700, exist_ok=True)
             home.chmod(0o700)
         return home
+
+    @staticmethod
+    def _safe_directory(path):
+        if path.resolve() != path or path.is_relative_to(
+            (Path.home() / ".codex").resolve()
+        ):
+            raise ValueError("unsafe profile directory")
+        return path
 
     def create_adapter(self, spec: CodexProfileSpec):
         from backend.runtime.adapters.codex import CodexAppServerAdapter
@@ -90,10 +99,19 @@ class HostCodexProfileFactory:
             credential_env(spec.api_key_env_var)
         for k, v in spec.custom_headers.items():
             header(k, v, public=True)
+        names = {name.lower() for name in spec.custom_headers}
+        if len(names) != len(spec.custom_headers):
+            raise ValueError("duplicate header")
         refs = {}
         for index, (name, ref) in enumerate(spec.header_secret_refs.items()):
             header(name, ref)
+            if name.lower() in names:
+                raise ValueError("duplicate header")
+            names.add(name.lower())
+            secrets.ScopedVault.validate_key(ref)
             refs[name] = f"NEKO_CODEX_HDR_{index}"
+        if spec.api_key_secret_name is not None:
+            secrets.ScopedVault.validate_key(spec.api_key_secret_name)
         key = "NEKO_CODEX_PROFILE_KEY"
         excluded = list(refs.values()) + ([key] if spec.auth_mode == "api_key" else [])
 
@@ -217,8 +235,23 @@ class HostCodexProfileFactory:
             )
         )
 
+    def _remove_directory(self, path):
+        self._safe_directory(path.parent)
+        if path.is_symlink():
+            path.unlink()
+        elif path.exists():
+            shutil.rmtree(self._safe_directory(path))
+
+    def cleanup_all(self):
+        self._remove_directory(
+            self.root / "runtime" / "codex_profiles" / self.plugin_id
+        )
+
     async def cleanup_profile(self, profile_id):
-        home = self._home(profile_id)
-        if home.exists():
-            shutil.rmtree(home)
+        if not PROVIDER_ID_RE.fullmatch(profile_id):
+            raise ValueError("invalid profile ID")
+        parent = self.root / "runtime" / "codex_profiles" / self.plugin_id
+        self._safe_directory(parent.parent)
+        if not parent.is_symlink():
+            self._remove_directory(parent / profile_id)
         secrets.register(self.plugin_id + ":profile:" + profile_id, ())

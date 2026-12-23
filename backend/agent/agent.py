@@ -380,7 +380,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             images=images if not cli_session_state.get("session_id") else (),
             web_settings=web_settings,
             mcp_turn_ctx=mcp_ctx,
-            **({"steer_hook": steer_hook} if provider in ("codex", "dsh") and steer_hook else {}),
+            **({"steer_hook": steer_hook} if (provider in ("codex", "dsh") or runtime_registry.is_profile(provider)) and steer_hook else {}),
         )
         with closing(stream):
             for ev in stream:
@@ -703,7 +703,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 err.get("error") or "无效工具请求" for err in round_tool_errors
             )
             messages.append({"role": "user", "content": f"系统提示：{errors_text}"})
-        if steer_hook and provider in ("deepseek", "ollama") and round_idx + 1 < MAX_TOOL_ROUNDS + 4:
+        if steer_hook and (provider in ("deepseek", "ollama") or (runtime_registry.get(provider) and not runtime_registry.is_profile(provider))) and round_idx + 1 < MAX_TOOL_ROUNDS + 4:
             claimed = steer_hook.claim()
             if claimed:
                 new_text = "\n\n".join(message.text for message in claimed if message.text)

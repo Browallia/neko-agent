@@ -16,6 +16,7 @@ from backend.core.storage import database, fetch_turn
 from backend.knowledge import organizer
 from backend.runtime.adapters.base import MidLoopSteerHook, SteerMessage
 from backend.runtime.adapters.process import StreamCancelToken, set_current_cancel_token
+from backend.runtime.provider_registry import registry as runtime_registry
 from backend.safety.broker import get_approval_broker
 from backend.safety.policy import SafetyContext, safety_context
 
@@ -251,7 +252,10 @@ class ChatScheduler:
                 meta.key != expected.key or meta.decision or expected.decision
                 or (selected and meta.legacy is not None)
                 or image_count + count > MAX_ATTACHMENTS
-                or (count and execution is not None and meta.provider not in ("codex", "dsh"))
+                or (count and execution is not None and meta.provider not in ("codex", "dsh")
+                    and not (runtime_registry.is_profile(meta.provider)
+                             and (desc := runtime_registry.get_descriptor(meta.provider))
+                             and desc.capabilities.supports_vision))
             ):
                 break
             if selected and count and meta.provider == "ollama":
@@ -347,7 +351,7 @@ class ChatScheduler:
                     self.queued_meta.pop(mid, None)
                 execution = ChatExecution(ids[0], ids[-1], meta)
                 if not meta.decision and (
-                    meta.provider in ("deepseek", "ollama", "dsh")
+                    runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "dsh")
                     or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
                 ):
                     execution.steer_hook = MidLoopSteerHook(

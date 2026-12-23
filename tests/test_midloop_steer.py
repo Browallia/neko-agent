@@ -97,9 +97,28 @@ def test_dsh_main_chat_installs_steer_hook(home, monkeypatch):
     assert len(hooks) == 1 and hooks[0] is not None
 
 
-@pytest.mark.parametrize("provider", ["deepseek", "ollama"])
+def register_route(monkeypatch, kind):
+    from backend.plugins.sdk import (
+        ModelDescriptor,
+        ProviderCapabilities,
+        ProviderDescriptor,
+        ProviderHealth,
+    )
+    from backend.runtime.provider_registry import RegisteredProvider, registry
+
+    pid = "gateway"
+    descriptor = ProviderDescriptor(pid, "Gateway", capabilities=ProviderCapabilities(execution_kind=kind))
+    monkeypatch.setitem(registry._entries, pid, RegisteredProvider(
+        "example-plugin", descriptor, None, None, (ModelDescriptor("sample"),), ProviderHealth(True, "ready")
+    ))
+    return pid
+
+
+@pytest.mark.parametrize("provider", ["deepseek", "ollama", "gateway"])
 @pytest.mark.parametrize("with_image", [False, True])
 def test_tool_batch_steer_and_image_fallback(home, monkeypatch, provider, with_image):
+    if provider == "gateway":
+        register_route(monkeypatch, "api")
     tool_started = threading.Event()
     release = threading.Event()
     rounds = []
@@ -158,8 +177,9 @@ def test_tool_batch_steer_and_image_fallback(home, monkeypatch, provider, with_i
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["accepted", "image", "rejected", "timeout", "final"])
+@pytest.mark.parametrize("mode", ["accepted", "plugin", "image", "rejected", "timeout", "final"])
 def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
+    provider = register_route(monkeypatch, "codex_profile") if mode == "plugin" else "codex"
     active = threading.Event()
     finishing = threading.Event()
     methods = []
@@ -227,16 +247,16 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
         subscriber = events.subscribe()
         try:
             async with client() as http:
-                first = await send(http, "原始请求", "codex")
+                first = await send(http, "原始请求", provider)
                 await until(active.is_set)
-                pending = await (image(http, "codex") if mode == "image" else send(http, "追加要求", "codex"))
+                pending = await (image(http, "codex") if mode == "image" else send(http, "追加要求", provider))
                 assert pending["status"] == pending["turn"]["steer_status"] == "queued"
                 if mode == "final":
                     finishing.set()
                 await finished()
             steer = [params for method, params in methods if method == "turn/steer"]
             one, two = turns()
-            if mode in ("accepted", "image"):
+            if mode in ("accepted", "image", "plugin"):
                 expected = [{"type": "text", "text": "追加要求", "text_elements": []}]
                 if mode == "image":
                     expected[0]["text"] = ""

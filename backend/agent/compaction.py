@@ -567,7 +567,6 @@ def maybe_auto_compact(before_id: int | None = None, *, provider="", model="", i
     # Use fast deterministic distillation on the synchronous reply hot path so first-token latency stays low.
     result = compact_session(
         mode="auto", force=force_rotate, use_llm=False, before_id=before_id,
-        **({"reset_sessions": (provider,)} if runtime_registry.get(provider) else {})
     )
     if not result.get("compacted") and force_rotate and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
         from backend.agent import cli_chat
@@ -604,8 +603,7 @@ def prepare_handoff(
     # Refresh structured summary quickly if there are uncompacted turns beyond the recent tail
     # (or if no summary exists yet for a multi-turn session)
     if uncompacted_count > KEEP_RECENT_TURNS or (not comp and active_count >= 2):
-        custom = tuple(pid for pid in (from_provider, to_provider) if runtime_registry.get(pid))
-        res = compact_session(mode="handoff", force=not comp, use_llm=False, **({"reset_sessions": custom} if custom else {}))
+        res = compact_session(mode="handoff", force=not comp, use_llm=False)
         comp = res.get("compaction") or comp
 
     with storage.database() as db:

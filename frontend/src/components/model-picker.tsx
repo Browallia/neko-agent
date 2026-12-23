@@ -104,13 +104,16 @@ export function ModelPicker({
   const menuRef = useRef<HTMLDivElement>(null);
 
   const isConfigured = (key: ProviderKey) => {
+    if (!providerOrder(dynamicProviders).includes(key)) return false;
     if (key === "auto") return Boolean(autoModel);
     if (key === "local") return true;
+    if (dynamicProviders?.[key]) return !providerNotices?.[key] && Boolean(selectableModels[key]?.length);
     return !providerNotices?.[key] && Boolean(modelsByProvider[key] || selectableModels[key]?.length);
   };
 
   const getModels = (key: ProviderKey): string[] => {
     const list = selectableModels[key] || [];
+    if (dynamicProviders?.[key]) return list;
     const current = modelsByProvider[key];
     if (current && !list.includes(current)) {
       return [current, ...list];
@@ -227,7 +230,7 @@ export function ModelPicker({
   const FallbackIcon = PROVIDER_ICONS[activeProvider] || PROVIDER_ICONS.auto;
 
   function handlePick(p: ProviderKey, model?: string) {
-    if (disabled) return;
+    if (disabled || !isConfigured(p)) return;
     onSelect(p, model);
     setOpen(false);
     triggerRef.current?.focus();
@@ -375,7 +378,7 @@ export function ModelPicker({
                   <small>{focusedMeta.tagline}</small>
                 </div>
               </div>
-              {focusedMeta.multiModel && focusedModels.length > 0 ? (
+              {focusedConfigured && focusedMeta.multiModel && focusedModels.length > 0 ? (
                 <div className="mp-model-list">
                   {focusedModels.map((m) => renderModelRow(focusedProvider, m))}
                 </div>

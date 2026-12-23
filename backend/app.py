@@ -1125,6 +1125,11 @@ def generate_events(turn, cloud, provider, *, images=()):
         return execution.reply_message_id if execution else turn["id"]
 
     effective_provider = _effective_auto_provider() if provider == "auto" else provider
+    if not runtime_registry.main_selectable(effective_provider):
+        notice = "当前主聊执行器已停用或不可用。"
+        turn["_continuation_error"] = notice
+        yield {"delta": notice}
+        return
     can_see_image = effective_provider in ("agy", "codex", "claude", "dsh", "ollama")
     if custom := runtime_registry.get(effective_provider):
         can_see_image = custom.descriptor.capabilities.supports_vision
@@ -1151,7 +1156,7 @@ def generate_events(turn, cloud, provider, *, images=()):
     local_model = bool(
         (text or images) and not offline(provider) and effective_provider == "ollama"
     )
-    if cloud or (effective_provider in ("agy", "codex", "claude", "dsh") or runtime_registry.get(effective_provider)) or local_model:
+    if cloud or custom or effective_provider in ("agy", "codex", "claude", "dsh") or local_model:
         answer = ""
         tool_calls_trace: list[dict] = []
         pending_tools = {}
@@ -1182,7 +1187,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                         model,
                         images=images,
                     )
-            elif (effective_provider in ("agy", "codex", "claude", "dsh") or runtime_registry.get(effective_provider)):
+            elif effective_provider != "deepseek":
                 main_provider, override = selection()
                 cur_settings = get_settings()
                 model = turn.get("_model") or resolved_model(
@@ -1394,6 +1399,9 @@ def generate_events(turn, cloud, provider, *, images=()):
 def continuation_reply(turn):
     provider = selection()[0]
     effective_provider = _effective_auto_provider() if provider == "auto" else provider
+    if not runtime_registry.main_selectable(effective_provider):
+        turn["_continuation_error"] = "当前主聊执行器已停用或不可用。"
+        return
     cloud = effective_provider == "deepseek" and bool(config.DEEPSEEK_API_KEY)
     if offline(provider) or (effective_provider == "deepseek" and not cloud):
         turn["_continuation_error"] = "当前没有可执行续跑的主聊模型。"
@@ -1607,7 +1615,7 @@ def respond(
 ):
     if provider == "auto":
         provider = selection()[0]
-    if provider not in runtime_registry.known_provider_ids() or (runtime_registry.get(provider) and provider not in runtime_registry.plugin_routes(main=True)):
+    if not runtime_registry.main_selectable(provider):
         raise HTTPException(400, '未知或不可用的主聊执行器')
     if provider == "dsh" and not (health := dsh_config.health()).available:
         raise HTTPException(400, health.detail)

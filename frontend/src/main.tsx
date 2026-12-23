@@ -128,7 +128,7 @@ import {
 } from "./components/decision-card";
 import {
   resolveProviderMeta,
-  providerOrder,
+  providerOrder, mainPluginModels, subtaskProviders, dispatchPattern,
   type DynamicProviders,
   formatModelDisplay,
   type ProviderKey,
@@ -796,7 +796,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   const remaining = stats?.remaining;
   const local = stats?.models.ollama ? "ollama" : "local";
-  const dispatchPrefix = new RegExp(`^/(?:dispatch|派发)\\s+(${[...new Set([...providerOrder(stats?.providers), ...Object.keys(stats?.providers || {})])].filter(k => k !== "local" && /^[a-z][a-z0-9_-]*$/.test(k)).join("|")})(?:\\s+|$)`, "i");
+  const dispatchPrefix = dispatchPattern(stats?.providers);
   const explicitRoute =
     dispatchPrefix
       .exec(draft.trim())?.[1]
@@ -2543,7 +2543,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <button
                 className="choice"
                 key={key}
-                disabled={!value || blocked}
+                disabled={!value || blocked || Boolean(stats?.providers?.[key] && !selectableModels[key]?.length)}
                 aria-pressed={provider === key}
                 onClick={() => choose(key)}
               >
@@ -2623,7 +2623,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   const selectableModels = useMemo<Record<string, string[]>>(
     () => ({
-      ...Object.fromEntries(Object.entries(stats?.providers || {}).map(([k, v]) => [k, v.models])),
+      ...mainPluginModels(stats?.providers, stats?.provider_notices),
       agy: allSubtaskRoutes.agy || [],
       codex: allSubtaskRoutes.codex || [],
       claude: allSubtaskRoutes.claude || [],
@@ -2632,7 +2632,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         ? stats.deepseek_models
         : allSubtaskRoutes.deepseek || [],
     }),
-    [allSubtaskRoutes, stats?.deepseek_models, stats?.providers],
+    [allSubtaskRoutes, stats?.deepseek_models, stats?.providers, stats?.provider_notices],
   );
 
   const navBody = (
@@ -4046,7 +4046,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   }
                 />
                 <div className="engine-list">
-                  {([...new Set(["agy", "codex", "claude", "dsh", "deepseek", "ollama", ...Object.keys(stats.providers || {})])]).map(
+                  {subtaskProviders(stats.providers).map(
                     (k) => {
                       const avail = Boolean(allSubtaskRoutes[k]?.length);
                       return (

@@ -5,6 +5,7 @@ import logging
 import re
 import time
 from collections.abc import Mapping
+from concurrent.futures import Future
 from contextlib import aclosing, suppress
 from dataclasses import asdict, dataclass, field, replace
 from threading import RLock
@@ -24,66 +25,126 @@ from backend.plugins.sdk import (
 
 
 class ManagedAdapter:
-    """Keep an in-flight stream alive when its registration is retired."""
+    """Own the producer task even while a consumer is paused between yields."""
 
     def __init__(self, provider, result_hook):
-        self.inner = provider.create_runner()
         self.owner_loop = asyncio.get_running_loop()
         self.provider = provider
         self.result_hook = result_hook
         self.lock = RLock()
-        self.active = 0
+        self.streams = {}
         self.retired = False
-        self.cleanup = None
+        self.inner = None
+
+    def bind_runner(self):
+        # Construct only after discovery, on the lifecycle loop. Existing turns
+        # keep their runner while new turns see the refreshed model catalog.
+        runner = self.provider.create_runner()
+        with self.lock:
+            self.inner = runner
 
     def __getattr__(self, key):
         return getattr(self.inner, key)
 
+    def _result(self, ok):
+        if self.result_hook and not self.retired:
+            with suppress(RuntimeError):  # Host loop may already have shut down.
+                self.owner_loop.call_soon_threadsafe(self.result_hook, ok)
+
     async def stream(self, turn, cancel_event=None):
         from backend.runtime.adapters.base import RuntimeFailure
+
+        loop = asyncio.get_running_loop()
+        cancel = asyncio.Event()
+        queue = asyncio.Queue(maxsize=1)
+        drained = Future()
+
+        async def pump():
+            async with aclosing(runner.stream(turn, cancel)) as source:
+                async for event in source:
+                    await queue.put(
+                        replace(
+                            event,
+                            value=secrets.redact_data(event.value),
+                            meta=secrets.redact_data(event.meta),
+                        )
+                    )
+
+        def stop():
+            if not cancel.is_set():
+                cancel.set()
+                task.cancel()
+
+        async def relay():
+            await cancel_event.wait()
+            stop()
+
+        def finished(_):
+            if watcher:
+                watcher.cancel()
+            with self.lock:
+                self.streams.pop(drained, None)
+            drained.set_result(None)
 
         with self.lock:
             if self.retired:
                 raise RuntimeFailure("执行器已停用")
-            self.active += 1
+            runner = self.inner
+            if runner is None:
+                raise RuntimeFailure("执行器尚未就绪")
+            task = loop.create_task(pump())
+            watcher = loop.create_task(relay()) if cancel_event else None
+            task.add_done_callback(finished)
+            self.streams[drained] = (loop, stop)
+            if cancel_event and cancel_event.is_set():
+                stop()
+        read = None
         try:
-            async with aclosing(self.inner.stream(turn, cancel_event)) as stream:
-                async for event in stream:
-                    yield replace(
-                        event,
-                        value=secrets.redact_data(event.value),
-                        meta=secrets.redact_data(event.meta),
-                    )
+            while not task.done() or not queue.empty():
+                if cancel.is_set() or self.retired:
+                    raise asyncio.CancelledError
+                read = loop.create_task(queue.get())
+                await asyncio.wait((task, read), return_when=asyncio.FIRST_COMPLETED)
+                if not read.done():
+                    break
+                if cancel.is_set() or self.retired:
+                    raise asyncio.CancelledError
+                yield read.result()
+            await task
         except Exception as exc:
-            if self.result_hook:
-                self.owner_loop.call_soon_threadsafe(self.result_hook, False)
+            self._result(False)
             if isinstance(exc, RuntimeFailure):
                 raise RuntimeFailure(secrets.redact(str(exc))) from None
             raise RuntimeFailure("插件执行器请求失败") from None
         else:
-            if self.result_hook:
-                self.owner_loop.call_soon_threadsafe(self.result_hook, True)
+            self._result(True)
         finally:
-            with self.lock:
-                self.active -= 1
-                if self.retired and not self.active:
-                    self.owner_loop.call_soon_threadsafe(
-                        lambda: asyncio.create_task(self._close())
-                    )
+            stop()
+            if read:
+                read.cancel()
+            await asyncio.gather(
+                task, *(t for t in (read, watcher) if t), return_exceptions=True
+            )
 
-    async def _close(self):
-        with suppress(Exception):
-            await asyncio.wait_for(self.provider.aclose(), 5)
-        if self.cleanup:
-            await self.cleanup()
-
-    async def retire(self, cleanup):
+    def stop(self):
         with self.lock:
             self.retired = True
-            self.cleanup = cleanup
-            if self.active:
-                return
-        await self._close()
+            for loop, stop in self.streams.values():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(stop)
+
+    async def retire(self, cleanup):
+        self.stop()
+        with self.lock:
+            drains = [
+                asyncio.wrap_future(done)
+                for done, (loop, _) in self.streams.items()
+                if not loop.is_closed()
+            ]
+        await asyncio.gather(*drains)
+        with suppress(Exception):
+            await asyncio.wait_for(self.provider.aclose(), 5)
+        await cleanup()
 
 
 @dataclass(frozen=True)
@@ -166,6 +227,15 @@ class RuntimeProviderRegistry:
             for pid, r in self.snapshot().items()
         }
 
+    def main_selectable(self, pid):
+        entry = self.get(pid)
+        return pid in BUILTIN_PROVIDER_IDS or bool(
+            entry
+            and entry.descriptor.capabilities.supports_main_chat
+            and entry.health.available
+            and entry.models
+        )
+
     def is_known_provider(self, pid):
         return pid in self.known_provider_ids()
 
@@ -239,41 +309,70 @@ class RuntimeProviderRegistry:
                     ),
                 )
             )
-        retired = self.detach(package.id, keep=entries)
         with self._lock:
+            retired = self.detach(package.id, keep=entries)
             self._entries.update(entries)
-        for pid in entries:
-            if pid not in self._pollers:
+            initial = [pid for pid in entries if pid not in self._pollers]
+            for pid in initial:
                 self._pollers[pid] = asyncio.create_task(self._poll(pid))
         await self.close(retired)
+        # A config-only change (including a rotated vault key) may reuse a provider.
+        await asyncio.gather(
+            *(self.refresh_provider(pid) for pid in entries if self.get(pid))
+        )
         events.publish("providers", package.id)
 
     async def _poll(self, pid):
-        while True:
-            await self.refresh_provider(pid)
-            r = self.get(pid)
-            ttl = getattr(r.provider, "refresh_interval", 60) if r else 60
+        while r := self.get(pid):
+            ttl = getattr(r.provider, "refresh_interval", 60)
             await asyncio.sleep(max(1, min(3600, ttl)) if type(ttl) is int else 60)
+            await self.refresh_provider(pid)
 
     async def refresh_provider(self, pid):
-        r = self.get(pid)
-        if not r:
+        entry = self.get(pid)
+        if not entry:
             raise KeyError(pid)
-        task = self._refreshes.get(pid)
-        if not task:
-            task = self._refreshes[pid] = asyncio.create_task(self._refresh(pid, r))
+        owner = entry.adapter.owner_loop
+        if asyncio.get_running_loop() is not owner:
+            request = self.refresh_provider(pid)
+            try:
+                future = asyncio.run_coroutine_threadsafe(request, owner)
+            except RuntimeError:
+                request.close()
+                raise KeyError(pid) from None
+            return await asyncio.wrap_future(future)
+        while True:
+            with self._lock:
+                r = self._entries.get(pid)
+                if not r:
+                    raise KeyError(pid)
+                task = self._refreshes.get(pid)
+                if not task:
+                    task = self._refreshes[pid] = asyncio.create_task(
+                        self._refresh(pid, r)
+                    )
 
-            def forget(done):
-                if self._refreshes.get(pid) is done:
-                    self._refreshes.pop(pid)
+                    def forget(done):
+                        with self._lock:
+                            if self._refreshes.get(pid) is done:
+                                self._refreshes.pop(pid)
 
-            task.add_done_callback(forget)
-        return await asyncio.shield(task)
+                    task.add_done_callback(forget)
+            try:
+                health = await asyncio.shield(task)
+                current = self.get(pid)
+                if current and current.adapter is r.adapter:
+                    return health
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling() or not task.cancelled():
+                    raise
+                # Detach cancelled the flight, not its waiter. Retry the current generation.
 
     async def _refresh(self, pid, r):
         models = r.models
         try:
-            async with asyncio.timeout(5):
+            # Discovery (5s HTTP) and an app-server cold probe (8s) run in series.
+            async with asyncio.timeout(16):
                 candidate = tuple(await r.provider.list_models())
                 if any(
                     not isinstance(m, ModelDescriptor)
@@ -283,14 +382,30 @@ class RuntimeProviderRegistry:
                     for m in candidate
                 ):
                     raise ValueError("invalid model descriptor")
-                health = await r.provider.health_check()
+                if not models:
+                    models = candidate
+                try:
+                    health = await r.provider.health_check()
+                except Exception:
+                    if r.refreshed_at or not candidate:
+                        raise
+                    # No last-known-good health yet. Retry a transient first probe
+                    # within the same bounded budget; explicit auth failures stay closed.
+                    health = await r.provider.health_check()
                 health = ProviderHealth(
                     health.available,
                     health.status,
                     secrets.redact(health.detail),
                     health.auth_required,
                 )
-                models = candidate
+                if candidate and (
+                    r.adapter.inner is None
+                    or health.available
+                    and candidate != r.models
+                ):
+                    r.adapter.bind_runner()
+                if health.available:
+                    models = candidate
         except Exception:
             health = ProviderHealth(
                 bool(models and r.health.available), "degraded", "刷新失败"
@@ -313,13 +428,16 @@ class RuntimeProviderRegistry:
             for pid, r in list(self._entries.items()):
                 if r.plugin_id != plugin_id or (keep or {}).get(pid) is r:
                     continue
+                r.adapter.stop()
                 del self._entries[pid]
                 self._retired_ids[pid] = True
                 if len(self._retired_ids) > 256:
                     self._retired_ids.pop(next(iter(self._retired_ids)))
                 for tasks in (self._pollers, self._refreshes):
                     if task := tasks.pop(pid, None):
-                        task.cancel()
+                        # Synchronous detach may originate outside the owner loop.
+                        with suppress(RuntimeError):
+                            task.get_loop().call_soon_threadsafe(task.cancel)
                         self._draining.setdefault(id(r), []).append(task)
                 retired.append(r)
         if retired:
@@ -330,8 +448,10 @@ class RuntimeProviderRegistry:
         await self.close(self.detach(plugin_id))
 
     async def close(self, retired):
-        for r in retired:
-            await asyncio.gather(*self._draining.pop(id(r), ()), return_exceptions=True)
+        async def drain(r):
+            with self._lock:
+                tasks = self._draining.pop(id(r), ())
+            await asyncio.gather(*tasks, return_exceptions=True)
 
             async def cleanup(entry=r):
                 pid = entry.descriptor.provider_id
@@ -348,6 +468,14 @@ class RuntimeProviderRegistry:
                     await entry.profiles.cleanup_profile(pid)
 
             await r.adapter.retire(cleanup)
+
+        joined = asyncio.gather(*(drain(r) for r in retired))
+        try:
+            await asyncio.shield(joined)
+        except asyncio.CancelledError:
+            # Detached entries are no longer discoverable by the next unload.
+            await joined
+            raise
 
 
 registry = RuntimeProviderRegistry()

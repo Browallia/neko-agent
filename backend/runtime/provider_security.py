@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 
 
 def endpoint(url):
+    if not isinstance(url, str):
+        raise ValueError("invalid upstream URL")
     u = urlsplit(url)
     if (
         not u.hostname
@@ -24,16 +26,23 @@ def endpoint(url):
     ):
         raise ValueError("invalid upstream URL")
     _ = u.port
-    return url.rstrip("/")
+    return u._replace(netloc=u.netloc.lower()).geturl().rstrip("/")
 
 
 def header(name, value, *, public=False):
     if (
-        not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+        not isinstance(name, str)
+        or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
         or name.lower() in ("host", "content-length", "transfer-encoding", "connection")
         or public
-        and re.search("auth|key|token|secret|cookie|credential", name, re.IGNORECASE)
+        and re.search(
+            "auth|key|token|secret|cookie|credential|session|signature",
+            name,
+            re.IGNORECASE,
+        )
         or not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 16384
         or re.search(r"[\x00-\x1f\x7f]", value)
     ):
         raise ValueError("invalid or sensitive HTTP header")
@@ -65,8 +74,9 @@ def credential_env(name):
 
 def catalog(path):
     path = Path(path)
-    if not path.is_absolute() or path.resolve(strict=True) != path:
+    if not path.is_absolute() or ".." in path.parts or path.is_symlink():
         raise ValueError("catalog must be an absolute regular file")
+    path = path.parent.resolve(strict=True) / path.name
     limit = 2 * 1024 * 1024
     with ExitStack() as stack:
         # Traverse components by directory descriptor to reject symlink swaps before open().

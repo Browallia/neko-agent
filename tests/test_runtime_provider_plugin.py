@@ -92,8 +92,9 @@ def test_conflicts_singleflight_and_last_good():
             return SimpleNamespace(id=pid, manifest={}, timeout=1)
 
         await local.sync_plugin(package("first"), Plugin())
+        assert local.plugin_routes() == {"example": ["sample"]}
         await asyncio.gather(*(local.refresh_provider("example") for _ in range(5)))
-        assert good.calls == 1 and set(local.snapshot()) == {"example"}
+        assert good.calls == 2 and set(local.snapshot()) == {"example"}
         await local.sync_plugin(package("second"), Plugin())
         assert local.get("example").plugin_id == "first"
         good.fail = True
@@ -143,7 +144,9 @@ def test_custom_plugin_dispatch_lifecycle(tmp_path, monkeypatch):
         await manager.start()
         plugin = "neko-plugin-custom-providers"
         try:
-            state = await manager.external("local", str(Path(repo) / "plugins" / plugin), plugin)
+            state = await manager.external(
+                "local", str(Path(repo) / "plugins" / plugin), plugin
+            )
             await manager.enable(plugin, True, state["fingerprint"], confirm=True)
             package = manager.get(plugin)
             assert package.instance is not None
@@ -160,11 +163,25 @@ def test_custom_plugin_dispatch_lifecycle(tmp_path, monkeypatch):
                 return await manager.invoke(name, args, manager.binding(name))
 
             assert (await invoke("upsert", {"entry": entry}))["ok"]
-            await registry.refresh_provider(pid)
+            assert registry.plugin_routes(main=True)[pid] == ["sample"]
             assert preferences.parse(f"- 写代码：{pid} sample")["code"] == (
                 pid,
                 "sample",
             )
+            # Subtask-only providers have an independent default, not a main-chat route.
+            worker = entry | {
+                "id": "worker-gw",
+                "allow_main_chat": False,
+                "model_discovery": {
+                    "mode": "static_list",
+                    "static_models": ["one", "two"],
+                },
+            }
+            assert (await invoke("upsert", {"entry": worker}))["ok"]
+            settings.update_settings(
+                settings.SettingsPatch(provider_models={"worker-gw": "two"})
+            )
+            assert subtasks.resolve("worker-gw") == ("worker-gw", "two")
             storage.set_settings({"codex_main_thread_id": "builtin-session"})
             api = FastAPI()
             api.include_router(settings.router)
@@ -205,7 +222,7 @@ def test_custom_plugin_dispatch_lifecycle(tmp_path, monkeypatch):
                 public["effective_model"] == "sample"
                 and public["providers"][pid]["origin"] == "plugin"
             )
-            assert storage.get_settings()["codex_main_thread_id"] == "builtin-session"
+            assert storage.get_settings()["codex_main_thread_id"] == ""
             task = subtasks.from_chat("/dispatch " + pid + " hello", "auto")
             assert task.target_provider == pid
             claimed = subtasks.claim()
@@ -234,6 +251,13 @@ def test_custom_plugin_dispatch_lifecycle(tmp_path, monkeypatch):
             for _ in range(FAILURE_LIMIT):
                 manager.note_result(package, False)
             assert pid not in subtasks.routes()
+            from backend.app import continuation_reply
+
+            turn = {}
+            assert (
+                not list(continuation_reply(turn))
+                and "已停用" in turn["_continuation_error"]
+            )
             with pytest.raises(HTTPException):
                 settings.update_settings(settings.SettingsPatch(main_provider=pid))
             await manager.reload(plugin)
@@ -254,7 +278,7 @@ def test_custom_plugin_dispatch_lifecycle(tmp_path, monkeypatch):
             thread.join()
 
 
-def test_retire_does_not_interrupt_active_stream():
+def test_retire_interrupts_and_joins_paused_stream():
     from backend.runtime.adapters.base import RuntimeEvent, RuntimeTurn
 
     async def run():
@@ -268,7 +292,10 @@ def test_retire_does_not_interrupt_active_stream():
             def create_runner(self):
                 async def stream(turn, cancel):
                     yield RuntimeEvent("delta", "first")
-                    yield RuntimeEvent("delta", "second")
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        assert cancel.is_set()
 
                 return FunctionRuntimeAdapter(self.pid, stream, self.health_check)
 
@@ -282,8 +309,147 @@ def test_retire_does_not_interrupt_active_stream():
         stream = local.get_adapter("my-model").stream(RuntimeTurn([]))
         assert (await anext(stream)).value == "first"
         await local.remove_plugin("example-plugin")
-        assert local.get_adapter("my-model") is None and not finished.is_set()
-        assert [event.value async for event in stream] == ["second"]
+        assert local.get_adapter("my-model") is None and finished.is_set()
+        with pytest.raises(asyncio.CancelledError):
+            await anext(stream)
         await asyncio.wait_for(finished.wait(), 1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("replace_entry", [False, True])
+def test_detach_during_shared_refresh(replace_entry):
+    async def run():
+        local = RuntimeProviderRegistry()
+        entered = asyncio.Event()
+        package = SimpleNamespace(id="flight-test", manifest={}, timeout=2)
+        provider = Dummy("flight")
+
+        class Plugin:
+            async def get_runtime_providers(self):
+                return [provider]
+
+        async def stalled():
+            entered.set()
+            await asyncio.Event().wait()
+
+        await local.sync_plugin(package, Plugin())
+        provider.list_models = stalled
+        waiters = [
+            asyncio.create_task(local.refresh_provider("flight")) for _ in range(2)
+        ]
+        await entered.wait()
+        if replace_entry:
+            provider = Dummy("flight")
+            await local.sync_plugin(package, Plugin())
+            assert all(h.available for h in await asyncio.gather(*waiters))
+        else:
+            retired = await asyncio.to_thread(local.detach, package.id)
+            await local.close(retired)
+            assert all(
+                isinstance(e, KeyError)
+                for e in await asyncio.gather(*waiters, return_exceptions=True)
+            )
+        await local.remove_plugin(package.id)
+        assert not local._pollers and not local._refreshes
+
+    asyncio.run(run())
+
+
+def test_cold_health_and_explicit_unavailability():
+    async def run():
+        local = RuntimeProviderRegistry()
+        provider = Dummy("cold")
+
+        class Plugin:
+            async def get_runtime_providers(self):
+                return [provider]
+
+        async def cold_probe():
+            await asyncio.sleep(
+                5.1
+            )  # Inside the app-server budget, outside the old shared 5s limit.
+            return ProviderHealth(True, "ready")
+
+        provider.health_check = cold_probe
+        await local.sync_plugin(
+            SimpleNamespace(id="cold-plugin", manifest={}, timeout=15), Plugin()
+        )
+        assert local.plugin_routes() == {"cold": ["sample"]}
+
+        async def candidate():
+            return (ModelDescriptor("unverified"),)
+
+        async def unavailable():
+            return ProviderHealth(False, "unavailable")
+
+        provider.list_models = candidate
+        provider.health_check = unavailable
+        assert not (await local.refresh_provider("cold")).available
+        assert not local.plugin_routes() and local.model("cold", "sample")
+        await local.remove_plugin("cold-plugin")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_stream_result_after_owner_loop_closed(fail):
+    from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure
+    from backend.runtime.provider_registry import ManagedAdapter
+
+    class Provider(Dummy):
+        def create_runner(self):
+            async def stream(turn, cancel):
+                if fail:
+                    raise RuntimeFailure("expected")
+                yield RuntimeEvent("delta", "ok")
+
+            return FunctionRuntimeAdapter(self.pid, stream, self.health_check)
+
+    async def register():
+        adapter = ManagedAdapter(Provider("closed-loop"), lambda _: None)
+        adapter.bind_runner()
+        return adapter
+
+    adapter = asyncio.run(register())
+
+    async def consume():
+        return [event.value async for event in adapter.stream(None)]
+
+    if fail:
+        with pytest.raises(RuntimeFailure, match="expected"):
+            asyncio.run(consume())
+    else:
+        assert asyncio.run(consume()) == ["ok"]
+
+
+def test_initial_probe_retry_and_cross_loop_refresh():
+    async def run():
+        owner = asyncio.get_running_loop()
+        local = RuntimeProviderRegistry()
+        probes = 0
+
+        class Provider(Dummy):
+            async def get_runtime_providers(self):
+                return [self]
+
+            async def health_check(self):
+                nonlocal probes
+                assert asyncio.get_running_loop() is owner
+                probes += 1
+                if probes == 1:
+                    raise TimeoutError
+                return ProviderHealth(True, "ready")
+
+        await local.sync_plugin(
+            SimpleNamespace(id="retry-plugin", manifest={}, timeout=2),
+            Provider("example"),
+        )
+        assert local.plugin_routes()["example"] == ["sample"] and probes == 2
+        health = await asyncio.to_thread(
+            lambda: asyncio.run(local.refresh_provider("example"))
+        )
+        assert health.available and probes == 3
+        await local.remove_plugin("retry-plugin")
 
     asyncio.run(run())

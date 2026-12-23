@@ -62,7 +62,7 @@ def read_settings():
 
 
 def selection():
-    route = preferences.parse(preferences.read()).get("main", ("auto", ""))
+    route = preferences.parse(preferences.read(), preserve_main=True).get("main", ("auto", ""))
     if route[0] == "deepseek" and not config.DEEPSEEK_API_KEY:
         return ("auto", "")
     return route
@@ -148,16 +148,16 @@ def update_settings(body: SettingsPatch):
     )
 
     patch = {}
-    if body.main_provider is not None and (body.main_provider not in runtime_registry.known_provider_ids() or
-            runtime_registry.get(body.main_provider) and body.main_provider not in runtime_registry.plugin_routes(main=True)):
+    if body.main_provider is not None and not runtime_registry.main_selectable(body.main_provider):
         raise HTTPException(422, '未知执行器')
     if body.default_subtask_provider is not None and (body.default_subtask_provider not in runtime_registry.known_provider_ids() - {'local'} or
             runtime_registry.get(body.default_subtask_provider) and body.default_subtask_provider not in routes):
         raise HTTPException(422, '未知或不可用的执行器')
     selected = _provider_models(prev_settings)
     if body.provider_models is not None:
+        plugin_models = runtime_registry.plugin_routes() | runtime_registry.plugin_routes(main=True)
         for pid, model_id in body.provider_models.items():
-            if model_id not in runtime_registry.plugin_routes(main=True).get(pid, ()):
+            if model_id not in plugin_models.get(pid, ()):
                 raise HTTPException(400, '未知或不可用的模型')
         selected.update(body.provider_models)
         patch.update({'provider_model:' + pid: value for pid, value in body.provider_models.items()})
@@ -240,7 +240,7 @@ def update_settings(body: SettingsPatch):
         from backend.agent import cli_chat
 
         custom = {pid for pid in (prev_provider, chosen) if runtime_registry.get(pid)}
-        for pid in custom or ('codex', 'claude', 'dsh'):
+        for pid in ('codex', 'claude', 'dsh', *custom):
             cli_chat.clear_native_session(pid)
         handoff = compaction.prepare_handoff(
             prev_provider, prev_model, chosen, model

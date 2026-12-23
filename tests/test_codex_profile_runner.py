@@ -251,3 +251,42 @@ def root_cli():
             "set NEKO_TEST_CODEX_BIN to opt into installed CLI interoperability tests"
         )
     return binary
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {
+            "custom_headers": {"X-Client": "ok"},
+            "header_secret_refs": {"x-client": "ref"},
+        },
+        {"header_secret_refs": {"X-Client": "invalid ref"}},
+        {"api_key_secret_name": "invalid/ref"},
+        {"custom_headers": {"X-Session": "value"}},
+        {"custom_headers": {"Signature": "value"}},
+        {"custom_headers": {"X-Client": "  "}},
+        {"custom_headers": {"X-Client": "x" * 16385}},
+    ],
+)
+def test_profile_header_boundaries(setup, changes):
+    with pytest.raises(ValueError):
+        setup[0].create_adapter(spec(**changes))
+
+
+def test_alias_ancestor_allowed_but_target_links_rejected(tmp_path, setup):
+    from backend.runtime.provider_security import catalog
+
+    factory, _, _ = setup
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    data = alias / "models.json"
+    data.write_text('[{"id":"sample"}]')
+    assert catalog(data) == [{"id": "sample"}]
+    factory = HostCodexProfileFactory(alias / factory.root.name, factory.plugin_id)
+    home = factory.create_adapter(spec(model_catalog_path=data))._codex_home()
+    assert stat.S_IMODE((home / "models_catalog.json").stat().st_mode) == 0o600
+    (home / "config.toml").unlink()
+    (home / "config.toml").symlink_to(data)
+    with pytest.raises(ValueError):
+        factory.create_adapter(spec())
+    assert catalog(data) == [{"id": "sample"}]

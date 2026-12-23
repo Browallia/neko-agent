@@ -5,6 +5,7 @@ from threading import RLock
 
 from backend.core import storage
 from backend.knowledge.router import SECRET
+from backend.plugins.sdk import BUILTIN_PROVIDER_IDS, PROVIDER_ID_RE
 from backend.runtime.provider_registry import registry as runtime_registry
 
 LOCK = RLock()
@@ -31,7 +32,7 @@ def valid_model_id(model):
     return isinstance(model, str) and ".." not in model and bool(MODEL_ID.fullmatch(model))
 
 
-def parse(text):
+def parse(text, *, preserve_main=False):
     rules = {}
     for part in re.split(r"[,，。；;\n、]", text):
         match = RULE.fullmatch(part.strip())
@@ -45,10 +46,18 @@ def parse(text):
             (
                 p
                 for p in sorted(runtime_registry.known_provider_ids(), key=len, reverse=True)
-                if target == p or target.startswith((p + " ", p + "-"))
+                if target == p or target.startswith(p + " ")
+                or p in BUILTIN_PROVIDER_IDS and target.startswith(p + "-")
             ),
             None,
         )
+        first = target.partition(" ")[0]
+        if runtime_registry.was_removed(first) or (
+            preserve_main and key == "main" and PROVIDER_ID_RE.fullmatch(first)
+            and not (provider or first == "gpt" or first.startswith(("gpt-", "gemini-")))
+        ):
+            # A configured custom route must not turn into auto after disable or restart.
+            provider = first
         model = target.removeprefix(provider + " ").strip() if provider else target
         if provider and runtime_registry.get(provider) and target.startswith(provider + ' '):
             model = match['target'].strip()[len(provider):].strip()

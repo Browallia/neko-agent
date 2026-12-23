@@ -11,18 +11,32 @@ from threading import RLock
 
 from backend.plugins.manifest import PLUGIN_ID
 
+_lock = RLock()
 _values: dict[str, tuple[str, ...]] = {}
 
 
 def register(plugin_id, values):
-    if values:
-        _values[plugin_id] = tuple(values)
-    else:
-        _values.pop(plugin_id, None)
+    with _lock:
+        values = tuple(values)
+        if values:
+            _values[plugin_id] = values
+        else:
+            _values.pop(plugin_id, None)
+
+
+def forget_plugin(plugin_id):
+    with _lock:
+        prefixes = (plugin_id + ":",)
+        if plugin_id == "neko-plugin-custom-providers":
+            prefixes += ("custom-providers:",)  # Legacy registration namespace.
+        for key in list(_values):
+            if key == plugin_id or key.startswith(prefixes):
+                del _values[key]
 
 
 def redact(text: str, extra=()) -> str:
-    values = {value for group in _values.copy().values() for value in group}
+    with _lock:
+        values = {value for group in _values.values() for value in group}
     values.update(extra)
     for value in sorted(values, key=len, reverse=True):
         text = text.replace(value, "[已脱敏]")
@@ -177,13 +191,14 @@ class ScopedVault:
     def get(self, name):
         return self.store.read(self.plugin_id).get(self.prefix + name)
 
+    @staticmethod
+    def validate_key(name):
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", name):
+            raise ValueError("invalid vault key")
+
     async def set(self, name, value):
-        if (
-            not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", name)
-            or not isinstance(value, str)
-            or not value
-            or len(value) > 16384
-        ):
+        self.validate_key(name)
+        if not isinstance(value, str) or not value or len(value) > 16384:
             raise ValueError("invalid credential")
         self.store.update(self.plugin_id, {self.prefix + name: value})
         self.refresh_redaction()

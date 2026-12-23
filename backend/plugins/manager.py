@@ -107,6 +107,8 @@ class Package:
     unsubscribe: list = field(default_factory=list)
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=64))
     calls: set[asyncio.Task] = field(default_factory=set)
+    generation: object | None = field(default=None, repr=False)
+    provider_drains: set[asyncio.Task] = field(default_factory=set)
     failures: int = 0
     broken: bool = False
 
@@ -713,6 +715,8 @@ class PluginManager:
         module, cls = package.manifest["runtime"]["entry"].split(":")
         module_name = f"_neko_plugin_{id(self)}_{package.id.replace('-', '_')}"
         instance = None
+        generation = package.generation = object()
+        loading = True
         secrets.register(package.id, package.secrets.values())
         try:
             package.modules = PackageModules(module_name, package.source, package.files)
@@ -758,10 +762,12 @@ class PluginManager:
             vault = secrets.ScopedVault(self.vault, package.id) if 'secrets:own' in permissions else None
 
             def current():
-                return package.instance is instance and package.failures < FAILURE_LIMIT
+                return package.generation is generation and (
+                    loading or (package.instance is instance and package.failures < FAILURE_LIMIT)
+                )
 
             def result(ok):
-                if current():
+                if not loading and current():
                     self.note_result(package, ok)
 
             async def refresh(pid):
@@ -816,8 +822,12 @@ class PluginManager:
             async with asyncio.timeout(package.timeout):
                 await instance.on_load()
                 if 'runtime:provider' in permissions:
-                    await runtime_registry.sync_plugin(package, instance, result)
+                    await sync()
+                if not current():
+                    raise asyncio.CancelledError
         except (Exception, asyncio.CancelledError) as exc:
+            loading = False
+            await runtime_registry.close(runtime_registry.detach(package.id))
             logger.warning("插件 %s 加载失败", package.id)
             if instance:
                 await self.close_instance(package, instance)
@@ -827,6 +837,7 @@ class PluginManager:
             if isinstance(exc, asyncio.CancelledError):
                 raise
             return
+        loading = False
         package.instance = instance
         package.broken = False
         package.failures = 0
@@ -860,6 +871,7 @@ class PluginManager:
             logger.warning("插件 %s 卸载失败", package.id)
 
     async def unload(self, package):
+        package.generation = None
         instance, package.instance = package.instance, None
         retired = runtime_registry.detach(package.id)
         if retired:
@@ -867,6 +879,7 @@ class PluginManager:
                 for r in retired:
                     db.execute('DELETE FROM settings WHERE key GLOB ?', (f'provider_thread:{r.descriptor.provider_id}:*',))
         await runtime_registry.close(retired)
+        await asyncio.gather(*package.provider_drains)
         for remove in package.unsubscribe:
             remove()
         package.unsubscribe.clear()
@@ -949,7 +962,8 @@ class PluginManager:
             package = self.get(plugin_id)
             await self.unload(package)
             self.vault.write(plugin_id, {})
-            secrets.register(plugin_id + ":vault", ())
+            HostCodexProfileFactory(self.root, plugin_id).cleanup_all()
+            secrets.forget_plugin(plugin_id)
             shutil.rmtree(package.source)
             self.packages.pop(plugin_id)
             self.clear_webhook_buckets(plugin_id)
@@ -1023,7 +1037,9 @@ class PluginManager:
             if package.failures >= FAILURE_LIMIT:
                 retired = runtime_registry.detach(package.id)
                 if retired:
-                    asyncio.create_task(runtime_registry.close(retired))
+                    drain = asyncio.create_task(runtime_registry.close(retired))
+                    package.provider_drains.add(drain)
+                    drain.add_done_callback(package.provider_drains.discard)
             self.rebuild_skills()
             self.changed(package.id)
 

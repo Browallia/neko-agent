@@ -181,7 +181,8 @@ export type DynamicProviders = Record<string, {
   tagline: string;
   badge_color?: string;
   models: string[];
-  capabilities: { supports_main_chat: boolean };
+  health: { available: boolean };
+  capabilities: { supports_main_chat: boolean; supports_subtasks: boolean };
 }>;
 
 export function resolveProviderMeta(key: string, dynamic?: DynamicProviders): ProviderMeta {
@@ -193,4 +194,20 @@ export function resolveProviderMeta(key: string, dynamic?: DynamicProviders): Pr
 
 export function providerOrder(dynamic?: DynamicProviders): string[] {
   return [...PROVIDER_ORDER, ...Object.keys(dynamic || {}).filter(k => dynamic![k].capabilities.supports_main_chat)];
+}
+
+export function mainPluginModels(dynamic?: DynamicProviders, notices?: Record<string, string>) {
+  return Object.fromEntries(Object.entries(dynamic || {}).map(([key, p]) => [key,
+    p.capabilities.supports_main_chat && p.health.available && !notices?.[key] ? p.models : [],
+  ]));
+}
+
+export function subtaskProviders(dynamic?: DynamicProviders) {
+  return ["agy", "codex", "claude", "dsh", "deepseek", "ollama",
+    ...Object.keys(dynamic || {}).filter(key => dynamic![key].capabilities.supports_subtasks)];
+}
+
+export function dispatchPattern(dynamic?: DynamicProviders) {
+  const ids = ["auto", ...subtaskProviders(dynamic)].filter(key => /^[a-z][a-z0-9_-]*$/.test(key));
+  return new RegExp(`^/(?:dispatch|派发)\\s+(${ids.sort((a, b) => b.length - a.length).join("|")})(?:\\s+|$)`, "i");
 }

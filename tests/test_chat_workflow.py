@@ -1725,3 +1725,23 @@ def test_embeddings_revisit_previously_filtered_text_and_redact_before_indexing(
     monkeypatch.setattr(embeddings, "embed", embed)
     assert embeddings.refresh_batch("test") == 1
     assert captured == ["应用密码是什么\n打开设置。密码是 [已脱敏]。"]
+
+
+@pytest.mark.parametrize("mode", ["handoff", "auto"])
+def test_custom_route_compaction_clears_native_history(agent_home, monkeypatch, mode):
+    from backend.agent import compaction
+    from backend.plugins.sdk import ProviderCapabilities, ProviderDescriptor
+    from backend.runtime.provider_registry import RegisteredProvider, registry
+
+    descriptor = ProviderDescriptor("profile-gw", "Gateway", capabilities=ProviderCapabilities("codex_profile"))
+    monkeypatch.setitem(registry._entries, "profile-gw", RegisteredProvider("example-plugin", descriptor, None, None))
+    with storage.database() as db:
+        db.executemany("INSERT INTO messages(domain,content,reply,created_at,archived) VALUES ('work',?,'reply',datetime('now'),0)", [("message",)] * 6)
+    keys = ["codex_main_thread_id", "claude_main_thread_id", "dsh_main_thread_id", "provider_thread:profile-gw:id"]
+    storage.set_settings(dict.fromkeys(keys, "old-session"))
+    if mode == "auto":
+        monkeypatch.setattr(compaction, "_threshold", lambda *args: (0, 0, 0, 0, True))
+        assert compaction.maybe_auto_compact(provider="profile-gw", model="sample")["compacted"]
+    else:
+        assert compaction.prepare_handoff("profile-gw", "sample", "codex", "default")
+    assert all(storage.get_settings()[key] == "" for key in keys)
