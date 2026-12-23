@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from datetime import datetime, timedelta
 from threading import Lock
 
@@ -86,12 +87,13 @@ def _advance_epoch(db, epoch):
 
 
 def _latest_handoff(db, unconsumed_only: bool = False) -> dict | None:
-    where = "WHERE consumed=0" if unconsumed_only else ""
     row = db.execute(
-        f"""SELECT id, from_provider, from_model, to_provider, to_model,
+        """SELECT id, from_provider, from_model, to_provider, to_model,
                    at_message_id, compaction_id, consumed, created_at
-            FROM model_handoffs {where} ORDER BY id DESC LIMIT 1"""
+            FROM model_handoffs ORDER BY id DESC LIMIT 1"""
     ).fetchone()
+    if unconsumed_only and row and row["consumed"]:
+        return None
     return dict(row) if row else None
 
 
@@ -204,6 +206,8 @@ def _threshold(
         if provider == "ollama" or settings.get("include_profile_in_cloud") == "true":
             base += min(len(storage.read_profile()), prompt_budget(provider, model)[2])
         estimated = _estimate_tokens(chars + summary_chars + tool_chars + base + input_chars)
+    if measured and not legacy:
+        measured += _estimate_tokens(input_chars)
     tokens = (measured or estimated) if native and not legacy else max(estimated, measured)
     target = effective_rotate_tokens(provider, model, settings)
     turns = 0 if native else prompt_budget(provider, model)[0]
@@ -258,7 +262,7 @@ def turn_waterline(db, provider, model, *, before_id=None, input_chars=0) -> dic
     if provider in storage.NATIVE_PROVIDERS and context_v2_enabled():
         measured = latest_context_tokens(db, provider, model, before_id=before_id)
         if measured:
-            return _threshold(db, provider, model, 0, 1, before_id=before_id, measured=measured)
+            return _threshold(db, provider, model, 0, 1, input_chars=input_chars, before_id=before_id, measured=measured)
     counts = _recent_counts(db, comp["upto_message_id"] if comp else 0, before_id)
     return _threshold(
         db, provider, model, counts["chars"], counts["recent"], len(comp["summary"]) if comp else 0,
@@ -470,7 +474,20 @@ def _write_summary_mirror(comp: dict) -> None:
         logger.warning("写入 session_summary.md 失败 (%s)", exc)
 
 
-def _source_rows(db, upto, before_id):
+def _refresh_summary_mirror():
+    # A newer commit may have won the race. Serialize publication with writers.
+    try:
+        with storage.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if latest := _latest_compaction(db):
+                _write_summary_mirror(latest)
+    except sqlite3.Error:
+        logger.exception("刷新会话摘要镜像失败")
+
+
+def _source_rows(db, upto, before_id, *, through_id=None):
+    # Only a real current turn excludes its merged inputs, not a historical cutoff.
+    end = through_id + 1 if through_id is not None else before_id
     return db.execute(
         f"""SELECT id, domain, content, reply, archived, topic, tool_calls
             FROM messages
@@ -482,7 +499,7 @@ def _source_rows(db, upto, before_id):
                   AND pending.id <= max(messages.id, coalesce(messages.merged_into_id, messages.id))
               )
             ORDER BY id""",
-        (upto, before_id if before_id is not None else 2**63 - 1, before_id, before_id),
+        (upto, end if end is not None else 2**63 - 1, before_id, before_id),
     ).fetchall()
 
 
@@ -577,7 +594,7 @@ def compact_session(
         summary = summary or _deterministic_summary(db, previous, rows, instructions)
         comp = _insert_summary(db, epoch + 1, _metadata(prev, rows), summary, mode=mode, quality=quality, reason=mode)
         _advance_epoch(db, epoch)
-        _write_summary_mirror(comp)
+    _refresh_summary_mirror()
     from backend.runtime.adapters import dsh_acp
 
     dsh_acp.retire_main_session()
@@ -682,14 +699,16 @@ def prepare_turn_rotation(
         elif reason == "idle":
             return None
         else:
-            base = staged if staged and (before_id is None or staged["upto_message_id"] < before_id) else comp
+            future_draft = staged and before_id is not None and staged["upto_message_id"] >= before_id
+            base = comp if future_draft else staged or comp
             rows = _source_rows(db, base["upto_message_id"] if base else 0, before_id)
             if len(rows) > KEEP_RECENT_TURNS:
                 rows = rows[:-KEEP_RECENT_TURNS]
             elif len(rows) > 1:
                 rows = rows[:-1]
-            else:
-                rows = []
+            elif future_draft:
+                # An older/replayed turn must not discard a newer draft for a single row.
+                return None
             result = None
             if rows:
                 rows = _summary_input(db, rows)
@@ -697,16 +716,17 @@ def prepare_turn_rotation(
                 result = _insert_summary(
                     db, epoch + 1, _metadata(base, rows), summary, mode="auto", quality="rule", reason=reason,
                 )
-            if result is None:
+            # Filtered or pending turns may leave no safe summary source. Retire
+            # the overfull thread without advancing the history boundary.
+            if not result and not (native and settings.get(f"{provider}_main_thread_id")):
                 return None
         _advance_epoch(db, epoch)
     if result:
-        _write_summary_mirror(result)
-        from backend.runtime.adapters import dsh_acp
+        _refresh_summary_mirror()
+    from backend.runtime.adapters import dsh_acp
 
-        dsh_acp.retire_main_session()
-        return {"compacted": True, "compaction": result}
-    return None
+    dsh_acp.retire_main_session()
+    return {"compacted": bool(result), "compaction": result}
 
 
 def maybe_auto_compact(before_id=None, *, provider="", model="", input_chars=0) -> dict | None:
@@ -791,7 +811,7 @@ def _precompute(key, mid, repair):
                 ).fetchone()
                 prev = dict(row) if row else None
                 mid = target["upto_message_id"]
-            rows = _source_rows(db, prev["upto_message_id"] if prev else 0, mid + 1)
+            rows = _source_rows(db, prev["upto_message_id"] if prev else 0, None, through_id=mid)
             if not rows:
                 return
             rows = _summary_input(db, rows)
@@ -804,12 +824,13 @@ def _precompute(key, mid, repair):
                 return
             if repair:
                 db.execute("UPDATE session_compactions SET summary=?, quality='llm' WHERE id=?", (summary, target["id"]))
-                _write_summary_mirror(dict(target, summary=summary))
-                return
-            db.execute("UPDATE session_compactions SET status='superseded' WHERE status='staged' AND session_epoch=?", (epoch,))
-            _insert_summary(
-                db, epoch, _metadata(prev, rows), summary, mode="auto", quality="llm", reason="soft_limit", status="staged",
-            )
+            else:
+                db.execute("UPDATE session_compactions SET status='superseded' WHERE status='staged' AND session_epoch=?", (epoch,))
+                _insert_summary(
+                    db, epoch, _metadata(prev, rows), summary, mode="auto", quality="llm", reason="soft_limit", status="staged",
+                )
+        if repair:
+            _refresh_summary_mirror()
     except Exception:
         logger.exception("后台上下文摘要预写失败")
     finally:
@@ -817,56 +838,61 @@ def _precompute(key, mid, repair):
             _precomputing.discard(key)
 
 
-def prepare_handoff(from_provider, from_model, to_provider, to_model) -> dict | None:
+def prepare_handoff(from_provider, from_model, to_provider, to_model, db=None) -> dict | None:
     """Record a model switch and invalidate all thread/summary work from the previous epoch."""
     if (from_provider, from_model) == (to_provider, to_model):
         return None
-    mirror = None
-    with storage.database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        epoch = session_epoch(db)
-        comp = _latest_compaction(db)
-        staged = _staged(db, epoch) if async_precompute_enabled() else None
-        max_id = db.execute("SELECT coalesce(max(id), 0) FROM messages WHERE " + storage.CONTEXT_TURN_FILTER).fetchone()[0]
-        if _staged_fits(db, staged, None, KEEP_RECENT_TURNS):
-            db.execute(
-                "UPDATE session_compactions SET status='active', mode='handoff', trigger_reason='handoff', session_epoch=? WHERE id=?",
-                (epoch + 1, staged["id"]),
+    if db is None:
+        with storage.database() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            result = prepare_handoff(from_provider, from_model, to_provider, to_model, conn)
+        finish_handoff()
+        return result
+
+    db.execute("UPDATE model_handoffs SET consumed=1 WHERE consumed=0")
+    epoch = session_epoch(db)
+    comp = _latest_compaction(db)
+    staged = _staged(db, epoch) if async_precompute_enabled() else None
+    max_id = db.execute("SELECT coalesce(max(id), 0) FROM messages WHERE " + storage.CONTEXT_TURN_FILTER).fetchone()[0]
+    if _staged_fits(db, staged, None, KEEP_RECENT_TURNS):
+        db.execute(
+            "UPDATE session_compactions SET status='active', mode='handoff', trigger_reason='handoff', session_epoch=? WHERE id=?",
+            (epoch + 1, staged["id"]),
+        )
+        comp = dict(staged, status="active", mode="handoff", trigger_reason="handoff", session_epoch=epoch + 1)
+    else:
+        rows = _source_rows(db, comp["upto_message_id"] if comp else 0, None)
+        if len(rows) > KEEP_RECENT_TURNS or (not comp and len(rows) >= 2):
+            rows = rows[:-KEEP_RECENT_TURNS] if len(rows) > KEEP_RECENT_TURNS else rows[:-1]
+            rows = _summary_input(db, rows)
+            summary = _deterministic_summary(db, comp["summary"] if comp else "", rows, preferences.read())
+            comp = _insert_summary(
+                db, epoch + 1, _metadata(comp, rows), summary, mode="handoff", quality="rule", reason="handoff",
             )
-            comp = dict(staged, status="active", mode="handoff", trigger_reason="handoff", session_epoch=epoch + 1)
-            mirror = comp
-        else:
-            rows = _source_rows(db, comp["upto_message_id"] if comp else 0, None)
-            if len(rows) > KEEP_RECENT_TURNS or (not comp and len(rows) >= 2):
-                rows = rows[:-KEEP_RECENT_TURNS] if len(rows) > KEEP_RECENT_TURNS else rows[:-1]
-                rows = _summary_input(db, rows)
-                summary = _deterministic_summary(db, comp["summary"] if comp else "", rows, preferences.read())
-                comp = _insert_summary(
-                    db, epoch + 1, _metadata(comp, rows), summary, mode="handoff", quality="rule", reason="handoff",
-                )
-                mirror = comp
-        _advance_epoch(db, epoch)
-        handoff = None
-        if max_id:
-            handoff = {
-                "from_provider": from_provider, "from_model": from_model or "",
-                "to_provider": to_provider, "to_model": to_model or "",
-                "at_message_id": max_id, "compaction_id": comp["id"] if comp else None,
-                "consumed": 0, "created_at": _now(),
-            }
-            cur = db.execute(
-                """INSERT INTO model_handoffs
-                   (from_provider, from_model, to_provider, to_model, at_message_id, compaction_id, consumed, created_at)
-                   VALUES (:from_provider,:from_model,:to_provider,:to_model,:at_message_id,:compaction_id,:consumed,:created_at)""",
-                handoff,
-            )
-            handoff = dict(handoff, id=cur.lastrowid)
-    if comp:
-        _write_summary_mirror(mirror or comp)
+    _advance_epoch(db, epoch)
+    handoff = None
+    if max_id:
+        handoff = {
+            "from_provider": from_provider, "from_model": from_model or "",
+            "to_provider": to_provider, "to_model": to_model or "",
+            "at_message_id": max_id, "compaction_id": comp["id"] if comp else None,
+            "consumed": 0, "created_at": _now(),
+        }
+        cur = db.execute(
+            """INSERT INTO model_handoffs
+               (from_provider, from_model, to_provider, to_model, at_message_id, compaction_id, consumed, created_at)
+               VALUES (:from_provider,:from_model,:to_provider,:to_model,:at_message_id,:compaction_id,:consumed,:created_at)""",
+            handoff,
+        )
+        handoff = dict(handoff, id=cur.lastrowid)
+    return handoff
+
+
+def finish_handoff():
     from backend.runtime.adapters import dsh_acp
 
     dsh_acp.retire_main_session()
-    return handoff
+    _refresh_summary_mirror()
 
 
 def pending_handoff_for_prompt(db, provider: str) -> tuple[int | None, str | None]:
@@ -897,4 +923,4 @@ def mark_handoff_consumed(handoff_id: int | None) -> None:
     if not handoff_id:
         return
     with storage.database() as db:
-        db.execute("UPDATE model_handoffs SET consumed=1 WHERE id=?", (handoff_id,))
+        db.execute("UPDATE model_handoffs SET consumed=1 WHERE id=? AND consumed=0", (handoff_id,))

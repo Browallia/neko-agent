@@ -1241,7 +1241,15 @@ def test_confirmed_entry_strips_bullet_prefix_and_claude_provider_allowed(agent_
         assert row["confirmed_on"] == "2026-12-17"
 
 
-def test_agy_image_reply_emits_session_and_usage(monkeypatch):
+@pytest.mark.parametrize("text,usage_data,total,meta", [
+    ("看图", {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150}, 150,
+     {"input_tokens": 120, "output_tokens": 30, "context_tokens": 120}),
+    ("", {"inputTokens": 120}, None, {"input_tokens": 120, "context_tokens": 120}),
+    ("", {"input_tokens": 120, "output_tokens": 0}, 120,
+     {"input_tokens": 120, "output_tokens": 0, "context_tokens": 120}),
+    ("", {}, None, {"context_tokens": 210}),
+])
+def test_agy_image_reply_emits_session_and_usage(monkeypatch, text, usage_data, total, meta):
     from base64 import b64encode
     from contextlib import asynccontextmanager
 
@@ -1278,11 +1286,15 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch):
                 }
             if method == "session/prompt":
                 assert params["prompt"] == [
-                    {"type": "text", "text": "看图"},
+                    {"type": "text", "text": text},
                     {"type": "image", "mimeType": "image/png", "data": b64encode(PNG).decode()},
                     {"type": "image", "mimeType": "image/jpeg", "data": b64encode(JPEG).decode()},
                 ]
-                return {"usage": {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150}}
+                if not usage_data:
+                    self.notifs.append({"method": "session/update", "params": {
+                        "update": {"sessionUpdate": "usage_update", "used": 210},
+                    }})
+                return {"usage": usage_data}
             return {}
 
         def drain_notifications(self):
@@ -1293,7 +1305,7 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch):
 
     async def verify():
         turn = RuntimeTurn(
-            messages=[{"role": "user", "content": "看图"}],
+            messages=[{"role": "user", "content": text}],
             images=[("image/png", PNG), ("image/jpeg", JPEG)],
         )
         events = [e async for e in agy.AgyAdapter().stream(turn)]
@@ -1305,8 +1317,8 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch):
         sess = next(e for e in events if e.kind == "session")
         usage = next(e for e in events if e.kind == "usage")
         assert sess.value == "acp-sess-123"
-        assert usage.value == 150
-        assert usage.meta == {"input_tokens": 120, "output_tokens": 30, "context_tokens": 120}
+        assert usage.value == total
+        assert usage.meta == meta
 
     asyncio.run(verify())
 

@@ -12,8 +12,7 @@ from backend.agent import tools as agent_tools
 from backend.core import config, storage, telemetry
 from backend.runtime import aux_llm, subtasks
 from backend.runtime.adapters import claude, codex, dsh_acp, openai_compat
-from backend.runtime.adapters.base import RuntimeTurn
-from backend.runtime.adapters.base import RuntimeEvent
+from backend.runtime.adapters.base import RuntimeEvent, RuntimeTurn
 
 
 @pytest.fixture
@@ -401,3 +400,224 @@ def test_context_status_matches_waterline_and_staged_state(home, monkeypatch):
     work, args = submitted[0]
     work(*args)
     assert compaction.context_state()["rotation_state"] == "ready_to_rotate"
+
+
+@pytest.mark.parametrize("source", ["instructions", "settings", "tool"])
+def test_main_route_change_rolls_back_and_retries_once(home, monkeypatch, source):
+    from backend.agent import preferences
+    from backend.api import settings
+
+    monkeypatch.setattr(subtasks, "routes", lambda: {"codex": ["default", "other"]})
+    monkeypatch.setattr(settings, "_effective_auto_provider", lambda: "codex")
+    preferences.save("主 Agent：codex default\n")
+    _native(_turns(2)[-1])
+
+    def change():
+        if source == "instructions":
+            return settings.update_instructions(settings.Instructions(content="主 Agent：codex other"))
+        if source == "tool":
+            return preferences.manage({"action": "upsert", "key": "main", "provider": "codex", "model": "other"})
+        return settings.update_settings(settings.SettingsPatch(codex_model="other"))
+
+    prepare = compaction.prepare_handoff
+
+    def fail(*args):
+        prepare(*args)
+        raise RuntimeError("handoff failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(compaction, "prepare_handoff", fail)
+        with pytest.raises(RuntimeError, match="handoff failed"):
+            change()
+    assert settings.selection() == ("codex", "default")
+    assert not storage.get_settings()["codex_model"]
+    assert storage.get_settings()["codex_main_thread_id"] == "native-thread"
+    assert not (storage.MEM / "session_summary.md").exists()
+    change()
+    change()
+    assert settings.selection() == ("codex", "other")
+    with storage.database() as db:
+        assert compaction.session_epoch(db) == 1
+        assert compaction._latest_handoff(db)["to_model"] == "other"
+        assert not storage.get_settings(db)["codex_main_thread_id"]
+
+
+def test_auto_route_model_change_and_clear(home, monkeypatch):
+    from backend.api import settings
+
+    _turns(1)
+    monkeypatch.setattr(subtasks, "routes", lambda: {"codex": ["default", "other"]})
+    monkeypatch.setattr(settings, "_effective_auto_provider", lambda: "codex")
+    for model, target in (("other", "other"), ("", "default")):
+        result = settings.update_settings(settings.SettingsPatch(codex_model=model))
+        assert result["handoff"]["to_model"] == target
+        assert result["main_provider"] == "auto"
+
+
+def test_repair_includes_merged_source_at_summary_boundary(home, monkeypatch):
+    first, merged, target = _turns(3)
+    with storage.database() as db:
+        db.execute("UPDATE messages SET steer_status='merged', merged_into_id=?, content='补充条件', reply='' WHERE id=?",
+                   (target, merged))
+        assert [r["id"] for r in compaction._source_rows(db, 0, target)] == [first]
+    _native(target)
+    _trace(target, 95000)
+    result = compaction.prepare_turn_rotation(target + 1, provider="codex", model="default")
+    assert result["compaction"]["upto_message_id"] == merged
+    inputs = []
+    monkeypatch.setattr(compaction.deepseek, "summarize_context", lambda prev, turns, *a, **kw: inputs.append(turns) or "修复摘要")
+    compaction._precompute((home, 1), target, True)
+    assert "补充条件" in inputs[0] and f"[#{target} " not in inputs[0]
+    assert "修复摘要" in (storage.MEM / "session_summary.md").read_text()
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_single_hard_limit_retires_even_without_safe_rows(home, filtered):
+    mid = _turns(1)[0]
+    _native(mid)
+    _trace(mid, 110000)
+    if filtered:
+        with storage.database() as db:
+            db.execute("UPDATE messages SET system_record=1 WHERE id=?", (mid,))
+    result = compaction.prepare_turn_rotation(mid + 1, provider="codex", model="default")
+    assert not storage.get_settings()["codex_main_thread_id"]
+    with storage.database() as db:
+        assert compaction.session_epoch(db) == 1
+        assert not compaction.latest_context_tokens(db, "codex", "default")
+    if filtered:
+        assert result["compaction"] is None
+    else:
+        assert result["compaction"]["upto_message_id"] == mid
+
+
+def test_measured_depth_includes_current_input_once(home):
+    mid = _turns(1)[0]
+    _native(mid)
+    _trace(mid, 89000)
+    with storage.database() as db:
+        assert not compaction.turn_waterline(db, "codex", "default")["needs_compact"]
+        state = compaction.turn_waterline(db, "codex", "default", before_id=mid + 1, input_chars=1600)
+        assert state["context_tokens"] == 90000 and state["needs_compact"]
+        assert state["token_source"] == "measured"
+
+
+def test_tool_free_final_round_switch_preserves_calls_and_mid(home, monkeypatch):
+    import json
+
+    captured = []
+
+    class Adapter:
+        supports_mcp = True
+
+        async def stream(self, turn, cancel_event=None):
+            captured.append(turn)
+            yield RuntimeEvent("session", "fresh")
+            yield RuntimeEvent("delta", "完成", {"phase": "final_answer"})
+            yield RuntimeEvent("done")
+
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda provider: Adapter())
+    mid = _turns(2)[-1]
+    env = harness.PromptEnvelope("L0", "", "hash", ledger="账本")
+    prompt = cli_chat.NativePrompt(env, epoch=0, mid=mid, turn_start=3)
+    messages = [
+        {"role": "system", "content": "L0"}, {"role": "user", "content": "历史"},
+        {"role": "assistant", "content": "旧回复"}, {"role": "user", "content": "本轮"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}, {"id": "b"}]},
+        {"role": "tool", "tool_call_id": "a", "content": "结果一"},
+        {"role": "tool", "tool_call_id": "b", "content": "结果二"},
+    ]
+    list(cli_chat.stream("codex", "default", messages, None, prefix_hash="hash", native_prompt=prompt,
+                         session_state={"session_id": "old", "session_key": "mcp=1"}))
+    assert not captured[0].session_id
+    for text in (captured[0].user_text, captured[0].fallback_prompt):
+        assert json.loads(text[text.index('{"tools"'):]) == {"tools": [], "messages": messages[3:]}
+        assert text.count("历史") == 1
+    assert storage.get_settings()["codex_main_thread_last_mid"] == str(mid)
+
+
+def test_mirror_reads_only_committed_latest_summary(home, monkeypatch):
+    _turns(8)
+    published = []
+
+    def observe(comp):
+        with storage.database() as reader:
+            published.append((comp, compaction._latest_compaction(reader)))
+
+    monkeypatch.setattr(compaction, "_write_summary_mirror", observe)
+    compaction.compact_session(force=True, use_llm=False)
+    _turns(2)
+    compaction.prepare_handoff("codex", "default", "claude", "default")
+    mid = _turns(1)[0]
+    _native(mid)
+    _trace(mid, 95000, epoch=2)
+    compaction.prepare_turn_rotation(provider="codex", model="default")
+    monkeypatch.setattr(compaction.deepseek, "summarize_context", lambda *a, **kw: "新摘要")
+    compaction._precompute((home, 3), mid, True)
+    assert len(published) == 4
+    assert all(mirror == committed for mirror, committed in published)
+    assert published[-1][0]["summary"] == "新摘要"
+
+
+def test_handoff_chain_never_resurrects_older_pending_record(home):
+    _turns(1)
+    first = compaction.prepare_handoff("codex", "a", "auto", "b")
+    last = compaction.prepare_handoff("auto", "b", "claude", "c")
+    with storage.database() as db:
+        assert db.execute("SELECT consumed FROM model_handoffs WHERE id=?", (first["id"],)).fetchone()[0]
+    compaction.mark_handoff_consumed(first["id"])
+    with storage.database() as db:
+        assert compaction.pending_handoff_for_prompt(db, "claude")[0] == last["id"]
+    compaction.mark_handoff_consumed(last["id"])
+    compaction.mark_handoff_consumed(last["id"])
+    with storage.database() as db:
+        # Simulate legacy rows left pending by a previous release.
+        db.execute("UPDATE model_handoffs SET consumed=0 WHERE id=?", (first["id"],))
+        assert compaction.pending_handoff_for_prompt(db, "codex") == (None, None)
+
+
+def test_final_native_prompt_tracks_steered_mid_without_enabling_tools(home, monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.agent import agent
+
+    old, latest = _turns(2)
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, old)
+    monkeypatch.setattr(agent, "MAX_TOOL_ROUNDS", 2)
+    monkeypatch.setattr(agent, "execute_tool", lambda *a: (True, {"ok": True}, "完成", None))
+
+    def stream(provider, model, messages, tools, effort, **kwargs):
+        prompt = kwargs["native_prompt"]
+        if tools is not None:
+            assert prompt.mid == old
+            yield {"steered": True}
+            yield {"round_end": {"tool_calls": [
+                {"id": "a", "function": {"name": "list_todos", "arguments": "{}"}},
+            ]}}
+            return
+        assert kwargs["mcp_turn_ctx"] is None
+        assert prompt.mid == latest
+        assert [msg["role"] for msg in messages[prompt.turn_start:]] == ["user", "assistant", "tool"]
+        yield {"round_end": {"content": "已核对", "tool_calls": []}}
+
+    monkeypatch.setattr(agent.runtime_chat, "stream_round", stream)
+    events = list(agent.run_turn(turn, "继续", "codex", "default", steer_hook=SimpleNamespace(reply_id=lambda: latest)))
+    assert events[-1]["finish"]["reply"] == "已核对"
+
+
+def test_instructions_provider_change_and_deepseek_override_clear(home, monkeypatch):
+    from backend.agent import preferences
+    from backend.api import settings
+
+    _turns(1)
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    monkeypatch.setattr(config, "DEEPSEEK_MODEL", "default")
+    monkeypatch.setattr(settings, "_effective_auto_provider", lambda: "codex")
+    monkeypatch.setattr(subtasks, "routes", lambda: {"codex": ["other"], "deepseek": ["default", "other"]})
+    preferences.save("主 Agent：codex other")
+    settings.update_instructions(settings.Instructions(content="主 Agent：deepseek other"))
+    with storage.database() as db:
+        assert compaction._latest_handoff(db)["to_provider"] == "deepseek"
+    result = settings.update_settings(settings.SettingsPatch(deepseek_model=""))
+    assert result["handoff"]["to_model"] == "default"
+    assert settings.selection() == ("deepseek", "")

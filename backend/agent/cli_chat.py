@@ -290,6 +290,16 @@ class NativePrompt:
     profile: str = ""
     directives: str = ""
     epoch: int | None = None
+    mid: int | None = None
+    turn_start: int | None = None
+
+    def current_start(self, messages):
+        if self.turn_start is not None:
+            return self.turn_start
+        # Legacy callers do not supply a boundary. Keep trailing tool exchanges
+        # with their user request rather than flattening them into the bootstrap.
+        return next((i for i in range(len(messages) - 1, 0, -1)
+                     if messages[i].get("role") == "user"), 1)
 
 
 def _tagged(name: str, text: str) -> str:
@@ -380,7 +390,8 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
     wiki_delta = "\n".join(wiki_delta)[:600]
     user = str(messages[-1].get("content") or "") if len(messages) > 1 else ""
     resumed_user, full_user = bridge_payloads if bridge_payloads is not None else (user, user)
-    bootstrap, overflow, seen_full = _native_bootstrap(prompt, messages[1:-1], ledger)
+    history = messages[1:prompt.current_start(messages)]
+    bootstrap, overflow, seen_full = _native_bootstrap(prompt, history, ledger)
     directives = "\n".join(filter(None, (env.directives, prompt.directives)))
     full_delta = _tagged("turn_delta", "\n".join(filter(None, (header, directives, *overflow))))
     full = bootstrap + full_delta + full_user
@@ -660,6 +671,8 @@ def stream(
     safety_hook_url = ""
     safety_secret_path: Path | None = None
     turn_mid = (mcp_turn_ctx or {}).get("turn", {}).get("id")
+    if turn_mid is None and native_prompt is not None:
+        turn_mid = native_prompt.mid
     next_cb_revs: dict[int, int] = {}
     context_snapshots = None
     native_done = False
@@ -743,9 +756,10 @@ def stream(
             else [tool for tool in tools or [] if tool["function"]["name"] not in WEB_TOOLS]
         )
         bridge_messages = messages
-        if native_prompt is not None and not is_followup_round and len(messages) > 1:
-            # The fresh bootstrap carries the recent dialogue, and a resumed thread already has it.
-            bridge_messages = [messages[0], messages[-1]]
+        if native_prompt is not None and messages:
+            # Only history belongs in the bootstrap. Keep this turn's structured
+            # calls/results intact on a new session and in the resume fallback.
+            bridge_messages = [messages[0], *messages[native_prompt.current_start(messages):]]
         sys_static, sys_dynamic, payload = _build_round_payload(
             bridge_messages, active_tools, is_followup_round=is_followup_round
         )

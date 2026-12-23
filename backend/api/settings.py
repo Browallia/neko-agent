@@ -4,7 +4,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from backend.agent import compaction, deepseek, preferences
+from backend.agent import compaction, preferences
 from backend.core import config, storage, web_search_config
 from backend.core.storage import get_settings, set_settings
 from backend.runtime import adapters, codex_catalog, subtasks
@@ -56,7 +56,11 @@ def read_settings():
 
 
 def selection():
-    route = preferences.parse(preferences.read()).get("main", ("auto", ""))
+    return _selection(preferences.parse(preferences.read()))
+
+
+def _selection(rules):
+    route = rules.get("main", ("auto", ""))
     if route[0] == "deepseek" and not config.DEEPSEEK_API_KEY:
         return ("auto", "")
     return route
@@ -75,11 +79,47 @@ class Instructions(BaseModel):
     content: str = Field(max_length=16000)
 
 
+def _apply_route(save, patch, previous, current):
+    # Keep readers off the new instructions until the epoch and settings commit.
+    # Take the writer lock first, matching compaction's preferences.read() order.
+    with storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        with preferences.LOCK:
+            original = preferences.read()
+            try:
+                save()
+                storage.write_settings(db, patch)
+                handoff = compaction.prepare_handoff(*previous, *current, db)
+                db.commit()
+            except BaseException:
+                storage.write(storage.MEM / "instructions.md", original)
+                raise
+    compaction.finish_handoff()
+    return handoff
+
+
+def save_instructions(content, rules):
+    """Apply a validated instruction edit from either the API or the routing tool."""
+    with preferences.ROUTE_LOCK:
+        old, new = selection(), _selection(rules)
+        if old != new:
+            settings, routes = get_settings(), subtasks.routes()
+
+            def endpoint(route):
+                return route[0], resolved_model(*route, settings, routes=routes)
+
+            previous, current = endpoint(old), endpoint(new)
+            if previous != current:
+                return _apply_route(lambda: preferences.save(content), {}, previous, current)
+        preferences.save(content)
+
+
 @router.put("/api/instructions")
 def update_instructions(body: Instructions):
-    validate_rules(preferences.parse(body.content))
+    rules = preferences.parse(body.content)
+    validate_rules(rules)
     try:
-        preferences.save(body.content)
+        save_instructions(body.content, rules)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return instructions()
@@ -119,7 +159,7 @@ def resolved_model(provider: str, override: str, settings: dict, *, routes=None)
     if provider == "auto":
         return resolved_model(_effective_auto_provider(), "", settings, routes=routes)
     if provider == "deepseek":
-        return override or settings.get("deepseek_model") or deepseek.active_model()
+        return override or settings.get("deepseek_model") or config.DEEPSEEK_MODEL
     if provider in ("agy", "codex", "claude", "dsh"):
         routes = subtasks.routes() if routes is None else routes
         return (
@@ -134,6 +174,11 @@ def resolved_model(provider: str, override: str, settings: dict, *, routes=None)
 
 @router.put("/api/settings")
 def update_settings(body: SettingsPatch):
+    with preferences.ROUTE_LOCK:
+        return _update_settings(body)
+
+
+def _update_settings(body):
     prev_settings = get_settings()
     prev_provider, prev_override = selection()
     auto_provider = _effective_auto_provider()
@@ -215,15 +260,16 @@ def update_settings(body: SettingsPatch):
     if model_changed:
         validate_rules({"main": (chosen, new_override)})
         try:
-            preferences.remember({"main": (chosen, new_override)})
+            handoff = _apply_route(
+                lambda: preferences.remember({"main": (chosen, new_override)}), patch,
+                (prev_provider, prev_model), (chosen, model),
+            )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-    updated = set_settings(patch)
-    handoff = None
-    if model_changed:
-        handoff = compaction.prepare_handoff(
-            prev_provider, prev_model, chosen, model
-        )
+        updated = get_settings()
+    else:
+        updated = set_settings(patch)
+        handoff = None
     return {
         **public_settings(updated, chosen, new_override, routes=routes, auto_provider=auto_provider),
         "handoff": handoff,

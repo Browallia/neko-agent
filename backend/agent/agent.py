@@ -317,6 +317,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     external_tools = ToolRegistry(subtasks.safe_detail)
     external_loaded = False
 
+    turn_start = len(messages) - 1
     round_limit = MAX_TOOL_ROUNDS
     for round_idx in range(MAX_TOOL_ROUNDS + 4):
         if round_idx >= round_limit:
@@ -390,7 +391,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             web_settings=web_settings,
             mcp_turn_ctx=mcp_ctx,
             **({"native_prompt": runtime_chat.cli_chat.NativePrompt(
-                envelope, directives="".join(native_directives), epoch=epoch, **cold_background,
+                envelope, directives="".join(native_directives), epoch=epoch,
+                mid=turn["id"], turn_start=turn_start, **cold_background,
             )}
                if native else {}),
             **({"steer_hook": steer_hook} if provider in ("codex", "dsh") and steer_hook else {}),
