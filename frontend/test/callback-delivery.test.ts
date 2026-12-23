@@ -8,7 +8,8 @@ import "react-dom";
 import { createRoot } from "react-dom/client";
 import "react/jsx-runtime";
 import ts from "typescript";
-import type { Turn } from "../src/lib/chat-types.ts";
+import type { CallbackMeta, Turn } from "../src/lib/chat-types.ts";
+import { continuationTakeovers, decisionForTurn, latestPendingDecision } from "../src/lib/decision-ui.ts";
 import { mergeMessageUpdate, mergeTurn } from "../src/lib/message-update.ts";
 
 const window = new Window();
@@ -68,6 +69,21 @@ test("callback banner uses semantic statuses and keeps failures off the success 
     assert.equal(banner.textContent, text + " · 核验缓存");
     assert.equal(Boolean(banner.querySelector(".lucide-circle-check, .lucide-circle-check-big")), status === "done");
     if (status === "waiting_auth") assert.ok(banner.querySelector(".lucide-clock-3"));
+  }
+});
+
+test("callback banners append a label only for actionable blocker kinds", async (t) => {
+  const container = window.document.createElement("div");
+  const root = createRoot(container);
+  t.after(() => act(() => root.unmount()));
+  for (const [kind, label] of [
+    ["code", " · 代码可修"], ["human_gate", " · 需人工确认"], ["env_sandbox", " · 环境受限"],
+    ["none", ""], [null, ""], [undefined, ""],
+  ] as const) {
+    const meta: CallbackMeta = { subtask_id: 81, title: "核验缓存" };
+    if (kind !== undefined) meta.blocker_kind = kind;
+    await act(() => root.render(createElement(CallbackBanner, { status: "blocked", meta })));
+    assert.equal(container.querySelector(".callback-banner.blocked")?.textContent, `受阻${label} · 核验缓存`);
   }
 });
 
@@ -162,9 +178,27 @@ test("new and historical continuations render as a folded system event", async (
   assert.equal(container.querySelector("summary span")?.textContent, "自动续跑 · #81（已完成）");
 });
 
+test("a continuation banner distinguishes a circuit break from an ordinary failure or stop", async (t) => {
+  const container = window.document.createElement("div");
+  const root = createRoot(container);
+  t.after(() => act(() => root.unmount()));
+  for (const [status, halt_reason, label] of [
+    ["failed", "repeated_env_sandbox", "已熔断"],
+    ["cancelled", "chain_circuit_broken", "已熔断"],
+    ["failed", null, "未完成"],
+    ["cancelled", undefined, "已停止"],
+  ] as const) {
+    const turn = {
+      content: "", continuation_meta: { plan_id: 18, trigger_mode: "all_done", hop_count: 1, max_hops: 5,
+        status, halt_reason, subtasks: [] },
+    } satisfies Pick<Turn, "content" | "continuation_meta">;
+    assert.equal(isContinuationTurn(turn), true);
+    await act(() => root.render(createElement(ContinuationBanner, { turn })));
+    assert.equal(container.querySelector(".continuation-banner span")?.textContent, `自动续跑 #18 · ${label}`);
+  }
+});
+
 test("a superseded callback renders as a closed card beside the new pending decision", async (t) => {
-  const { continuationTakeovers, decisionForTurn, latestPendingDecision } =
-    await import("../src/lib/decision-ui.ts");
   const container = window.document.createElement("div");
   const root = createRoot(container);
   t.after(() => act(() => root.unmount()));
@@ -187,6 +221,38 @@ test("a superseded callback renders as a closed card beside the new pending deci
   }))));
   assert.equal(container.querySelector(".dc-closed")?.textContent, "已由自动续跑接管处理展开查看");
   assert.equal(container.querySelectorAll(".dc-card.pending").length, 1);
+});
+
+test("a breaker card folds the stale callback and leaves it read-only when expanded", async (t) => {
+  const container = window.document.createElement("div");
+  const root = createRoot(container);
+  t.after(() => act(() => root.unmount()));
+  const decision = {
+    title: "继续？", status: "pending" as const,
+    questions: [{ id: "q1", prompt: "继续？", options: [{ id: "yes", label: "继续" }] }],
+  };
+  const old = { id: 20, callback_subtask_id: 81, decision } as Turn;
+  const breaker = {
+    id: 21,
+    decision: { ...decision, circuit_break: { plan_id: 6, root_message_id: 19, blocker_kind: "code", streak: 2 } },
+    continuation_meta: {
+      status: "failed", completed_at: "2026-01-01", halt_reason: "zero_progress_circuit_break", subtasks: [{ id: 81 }],
+    },
+  } as Turn;
+  const turns = [old, breaker];
+  const takeovers = continuationTakeovers(turns);
+  assert.equal(latestPendingDecision(turns, takeovers), breaker);
+  await act(() => root.render(turns.map(turn => createElement(DecisionCard, {
+    key: turn.id, turnId: turn.id, decision: decisionForTurn(turn, takeovers)!,
+    onSubmit: () => {}, onDismiss: () => {},
+  }))));
+  assert.equal(container.querySelector(".dc-closed > span")?.textContent, "已收束至熔断确认卡");
+  assert.equal(container.querySelectorAll(".dc-card.pending").length, 1);
+  await act(() => container.querySelector<HTMLButtonElement>(".dc-closed button")!.click());
+  const expanded = container.querySelector("#decision-20")!;
+  assert.equal(expanded.querySelector(".dc-status")?.textContent, "已收束至熔断确认卡");
+  assert.equal(expanded.querySelector<HTMLButtonElement>(".dc-option")?.disabled, true);
+  assert.equal(expanded.querySelector(".dc-footer"), null);
 });
 
 test("message events insert the initial callback and polish the existing turn", () => {

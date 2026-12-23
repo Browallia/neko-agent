@@ -139,11 +139,14 @@ export type MorningBriefing = {
   )[];
 };
 
+export type BlockerKind = "none" | "code" | "human_gate" | "env_sandbox";
+
 export type CallbackStatus = "done" | "partial" | "failed" | "blocked" | "waiting_auth";
 
 export type CallbackMeta = {
   subtask_id: number;
   delivery_status?: CallbackStatus;
+  blocker_kind?: BlockerKind | null;
   closeout?: { status?: string | null; risk?: string | null };
   task_mode?: string;
   sandbox?: string | null;
@@ -164,11 +167,16 @@ export type ContinuationMeta = {
   max_hops: number;
   status: "pending" | "triggered" | "failed" | "cancelled";
   completed_at?: string | null;
+  no_progress_streak?: number;
+  halt_reason?:
+    | "zero_progress_circuit_break" | "repeated_human_gate" | "repeated_env_sandbox" | "chain_circuit_broken"
+    | null;
   subtasks: {
     id: number;
     title: string | null;
     status: Subtask["status"];
     delivery_status?: CallbackStatus;
+    blocker_kind?: BlockerKind | null;
     closeout?: { status?: string | null; risk?: string | null };
     task_mode?: string;
     sandbox?: string | null;
