@@ -654,7 +654,7 @@ def merge_closeouts(items: list[dict[str, str]]) -> dict[str, str]:
             merged["blocker_kind"] = declared
         else:
             merged.pop("blocker_kind", None)
-        if merged.get("status") == "done" and not merged.get("risk"):
+        if merged.get("status") == "done" and not delivery_risk(merged):
             merged["blocker_kind"] = "none"
         return merged
 
@@ -706,7 +706,7 @@ def merge_closeouts(items: list[dict[str, str]]) -> dict[str, str]:
                     merged[key] = val
                     break
 
-    if status == "done" and not merged.get("risk"):
+    if status == "done" and not delivery_risk(merged):
         merged["blocker_kind"] = "none"
 
     return merged

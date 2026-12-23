@@ -765,8 +765,10 @@ def execute_tool(
             report_path = row.get("report_path")
             if report_path and not include_steps and isinstance(closeout_data, dict):
                 # The source report remains authoritative for long diagnostic fields.
-                limits = {"status": 32, "answer": 350, "did": 120, "artifacts": 160,
-                          "verified": 120, "pitfalls": 80, "risk": 120, "next": 120}
+                limits = {
+                    "status": 32, "blocker_kind": 24, "answer": 350, "did": 120, "artifacts": 160,
+                    "verified": 120, "pitfalls": 80, "risk": 120, "next": 120,
+                }
                 closeout_data = {
                     key: ("、".join(map(str, value)) if isinstance(value, list) else str(value))[:limits[key]]
                     for key, value in closeout_data.items() if key in limits and value

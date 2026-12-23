@@ -123,6 +123,7 @@ tests/*
 !tests/test_markdown_artifacts.py
 !tests/test_subtask_fallback.py
 !tests/test_subtask_review.py
+!tests/test_blocker_kind.py
 !tests/test_continuations.py
 !tests/test_issue2_phase1.py
 !tests/test_morning_briefing.py

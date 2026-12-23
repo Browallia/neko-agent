@@ -1134,14 +1134,14 @@ def blocker_kind(
     if data is None:
         data = meta.get("closeout") if isinstance(meta.get("closeout"), dict) else {}
     outcome = delivery_status(row, data=data, report_path=report_path)
-    if outcome == "waiting_auth":
-        return "human_gate"
-    if outcome in ("queued", "running", "waiting_approval"):
-        return "human_gate" if db is not None and _approval_blocked(db, row) else None
-    if meta.get("blocker_override") == "human_gate" or (db is not None and _approval_blocked(db, row)):
+    if outcome in ("waiting_auth", "waiting_approval"):
         return "human_gate"
     if outcome == "done":
         return "none"
+    if outcome in ("queued", "running"):
+        return None
+    if meta.get("blocker_override") == "human_gate" or (db is not None and _approval_blocked(db, row)):
+        return "human_gate"
 
     declared = closeout.normalize_blocker_kind(data.get("blocker_kind"))
     if declared and not (declared == "none" and outcome in ("partial", "blocked", "failed")):
@@ -1156,9 +1156,8 @@ def blocker_kind(
     clues = "\n".join(str(data.get(key) or "") for key in ("risk", "verified", "next", "answer"))
     if _SAFETY_DENIAL.search(clues) or _HUMAN_GATE.search(clues):
         return "human_gate"
-    if _ENV_LIMIT.search(clues) and (
-        meta.get("sandbox") == "read-only" or _ENV_EXPLICIT.search(clues)
-    ):
+    sandbox = meta.get("sandbox") or (row["sandbox"] if "sandbox" in row.keys() else None)
+    if _ENV_LIMIT.search(clues) and (sandbox == "read-only" or _ENV_EXPLICIT.search(clues)):
         return "env_sandbox"
     if closeout.verification_failed(data):
         return "code"
@@ -1758,21 +1757,37 @@ def _defer_delivery(db, row, meta, claims, downstream=()):
     return updated
 
 
-def _failure_receipt(row, callback_state, reply):
+def _failure_receipt(db, row, callback_state, reply, *, review_callback=False):
     if row["status"] != "failed" or callback_state == "waiting_auth":
         return reply, None
     tid = row["id"]
-    decision, _ = decisions.normalize_decision({
-        "title": f"任务 #{tid} 下一步",
-        "question": FAILURE_QUESTION,
-        "allow_delegate": False,
-        "options": [
+    if (kind := blocker_kind(row)) in ("human_gate", "env_sandbox"):
+        from backend.runtime import subtask_review
+
+        # Let an enabled review own the card; otherwise supply the same defaults here.
+        if review_callback and subtask_review.should_review(
+            get_settings(db).get("post_subtask_review", "auto")
+        ):
+            return reply, None
+        data = _json_object(row["runner_meta"]).get("closeout")
+        question, options = subtask_review._default_options(
+            {"status": "failed", "blocker_kind": kind}, data if isinstance(data, dict) else {},
+        )
+    else:
+        question = FAILURE_QUESTION
+        options = [
             {"label": f"用当前模型重试任务 #{tid}", "recommended": True},
             {"label": "指定其他模型", "description": "可在执行详情选择模型，或在自定义回复中填写模型名称"},
             {"label": "暂不处理", "action": "dismiss"},
-        ],
+        ]
+        reply += f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}"
+    decision, _ = decisions.normalize_decision({
+        "title": f"任务 #{tid} 下一步",
+        "question": question,
+        "allow_delegate": False,
+        "options": options,
     })
-    return reply + f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}", decision
+    return reply, decision
 
 
 def _complete_deferred(db, row, meta):
@@ -1850,7 +1865,7 @@ def _write_deferred_callback(db, row, meta):
         reply += "\n\n" + _fallback_label(fallback)
     reply = safe_detail(reply, row["workdir"]) or reply
     status = callback_status(row, data)
-    reply, decision = _failure_receipt(row, status, reply)
+    reply, decision = _failure_receipt(db, row, status, reply)
     mid, _, _ = _write_callback(
         db, row, meta, status, reply, row["report_path"], row["report_chars"], decision,
     )
@@ -2247,7 +2262,11 @@ def finish(
         merged_meta["delivery_report_path"] = new_report_path
         if parsed_closeout:
             merged_meta["closeout"] = parsed_closeout
-        if _approval_blocked(db, row):
+        cb_status = delivery_status(
+            {"status": status, "result": result, "error": error},
+            data=parsed_closeout or {}, report_path=new_report_path,
+        )
+        if cb_status != "done" and _approval_blocked(db, row):
             merged_meta["blocker_override"] = "human_gate"
         if new_report_path:
             reports_hist = [
@@ -2369,7 +2388,6 @@ def finish(
         review_callback = False
         requeue = bool(has_pending and status == "done")
         # Keep the legacy receipt on independent tasks that immediately requeue.
-        cb_status = delivery_status(updated, data=parsed_closeout or {}, report_path=new_report_path)
         coordinated_requeue = requeue and (
             _active_scheduled_downstream_ids(db, tid, cb_status)
             or continuations.active_claims_for_subtask(db, tid)
@@ -2383,7 +2401,6 @@ def finish(
         taken_over = bool(claims.triggered_plan_ids) and not immediate
         waiting = bool(claims.pending_plan_ids or delivery_downstream) and not immediate
         deferred = taken_over or (waiting and status == "done" and cb_status in ("done", "partial"))
-        delivery_reply, failure_decision = _failure_receipt(updated, cb_status, delivery_reply)
         delivered = False
         if coordinated_requeue:
             pass
@@ -2393,16 +2410,19 @@ def finish(
             if deferred:
                 updated = _defer_delivery(db, updated, merged_meta, claims, delivery_downstream)
             else:
-                if waiting and failure_decision:
-                    delivery_reply = delivery_reply.removesuffix(f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}")
-                    failure_decision = None
+                review_callback = not waiting
+                failure_decision = None
+                if review_callback:
+                    delivery_reply, failure_decision = _failure_receipt(
+                        db, updated, cb_status, delivery_reply, review_callback=True,
+                    )
                 cb_mid, cb_meta, updated = _write_callback(
                     db, updated, merged_meta, cb_status, delivery_reply,
                     new_report_path, new_report_chars, failure_decision,
                 )
-                review_callback = not waiting
                 delivered = cb_status in ("done", "partial")
         else:
+            delivery_reply, _ = _failure_receipt(db, updated, cb_status, delivery_reply)
             media.move(db, media.pending_images(db, [tid]), updated["message_id"])
             publish(db, updated, delivery_reply)
             delivered = status == "done" and cb_status in ("done", "partial")
@@ -2410,6 +2430,7 @@ def finish(
             media.discard_pending(db, tid)
             requeued = db.execute(
                 """UPDATE subtasks SET status='queued', attempt=attempt+1,
+                     runner_meta=json_remove(runner_meta, '$.blocker_override'),
                      started_at=NULL, finished_at=NULL, progress='继续处理待注入消息…', last_activity_at=?
                    WHERE id=? AND status='done' RETURNING *""",
                 (now(), tid),
@@ -2438,8 +2459,13 @@ def finish(
                 "title": cb_meta["title"],
                 "status": status,
                 "delivery_status": cb_status,
+                "blocker_kind": cb_meta["blocker_kind"],
                 "task_mode": updated["task_mode"] or "execute",
-                "sandbox": safe_detail(merged_meta.get("sandbox"), workdir),
+                "sandbox": cb_meta["sandbox"],
+                "runner_meta": {
+                    "sandbox": cb_meta["sandbox"],
+                    "blocker_override": merged_meta.get("blocker_override"),
+                },
                 "waiting_auth": cb_status == "waiting_auth",
                 "error": safe_detail(error, workdir),
                 "closeout": parsed_closeout,
@@ -2805,6 +2831,12 @@ def recover():
                SET status='failed',
                    error='服务重启，原待确认操作已取消，可点击重试续接',
                    progress=NULL,
+                   runner_meta=json_set(
+                       CASE WHEN json_valid(runner_meta) THEN
+                           CASE WHEN json_type(runner_meta)='object' THEN runner_meta ELSE '{}' END
+                       ELSE '{}' END,
+                       '$.blocker_override', 'human_gate'
+                   ),
                    finished_at=?
                WHERE status='waiting_approval' RETURNING *""",
             (now(),),
@@ -2816,14 +2848,13 @@ def recover():
             deferred = row["delivery_mode"] == "callback" and taken_over
             delivery_downstream = _active_delivery_downstream_ids(db, row, "failed")
             waiting = bool(claims.pending_plan_ids or delivery_downstream)
-            reply, decision = _failure_receipt(row, "failed", row["error"])
+            reply, decision = row["error"], None
             if row["delivery_mode"] == "callback":
                 if deferred:
                     row = _defer_delivery(db, row, meta, claims, delivery_downstream)
                 else:
-                    if waiting:
-                        reply = reply.removesuffix(f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}")
-                        decision = None
+                    if not waiting:
+                        reply, decision = _failure_receipt(db, row, "failed", reply)
                     _, _, row = _write_callback(db, row, meta, "failed", reply, decision=decision)
             else:
                 publish(db, row, "服务重启，原待确认操作已取消，可点击重试续接。")
