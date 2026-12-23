@@ -255,7 +255,10 @@ def _migrate_subtasks_drop_unique(db):
                   quota_fallback_from TEXT,
                   last_activity_at TEXT,
                   native_session_id TEXT,
-                  retry_context TEXT
+                  retry_context TEXT,
+                  depends_on_json TEXT,
+                  on_dep_fail TEXT NOT NULL DEFAULT 'fail',
+                  dependency_mode TEXT NOT NULL DEFAULT 'queue'
                 )
             """)
             new_cols = {
@@ -504,7 +507,10 @@ def init():
           result_message_id INTEGER REFERENCES messages(id),
           last_activity_at TEXT,
           native_session_id TEXT,
-          retry_context TEXT
+          retry_context TEXT,
+          depends_on_json TEXT,
+          on_dep_fail TEXT NOT NULL DEFAULT 'fail',
+          dependency_mode TEXT NOT NULL DEFAULT 'queue'
         );
         CREATE TABLE IF NOT EXISTS continuation_plans(
           id INTEGER PRIMARY KEY,
@@ -862,6 +868,7 @@ def init():
             "retry_context": "TEXT",
             "depends_on_json": "TEXT",
             "on_dep_fail": "TEXT NOT NULL DEFAULT 'fail'",
+            "dependency_mode": "TEXT NOT NULL DEFAULT 'queue'",
         }.items():
             if name not in sub_cols:
                 db.execute(f"ALTER TABLE subtasks ADD COLUMN {name} {definition}")

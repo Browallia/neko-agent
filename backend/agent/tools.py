@@ -677,6 +677,7 @@ def execute_tool(
                 target_effort=str(args.get("target_effort") or "").strip(),
                 depends_on=depends_on,
                 on_dep_fail=on_dep_fail,
+                dependency_mode=args.get("dependency_mode"),
             )
             payload = {
                 "ok": True,
@@ -688,6 +689,7 @@ def execute_tool(
                 "target_effort": task.get("target_effort", ""),
                 "task_mode": task.get("task_mode", "execute"),
                 "task_kind": task.get("task_kind", ""),
+                "dependency_mode": task["dependency_mode"],
                 "message": "子任务已加入后台队列，执行完成后结果会自动回传到主会话。",
             }
             summary = f"已派发后台任务：{task['title']}"

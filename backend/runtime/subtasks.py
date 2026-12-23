@@ -49,6 +49,8 @@ api = APIRouter(prefix="/api/subtasks")
 TaskId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 logger = logging.getLogger(__name__)
 TASK_MODES = ("execute", "design", "review", "research")
+DEPENDENCY_MODES = ("queue", "pipeline")
+GATE_TASK_MODES = ("review", "design")
 SYSTEM = (
     "你是后台执行子任务的专家助手。请直接完成当前任务并输出最终中文结果，说明依据和不确定性，不要回复'已派发'。\n\n"
     + closeout.CLOSEOUT_PROMPT_CONTRACT
@@ -411,6 +413,7 @@ def enqueue_for_message(
     target_effort: str = "",
     depends_on: list[int] | None = None,
     on_dep_fail: str = "fail",
+    dependency_mode: str | None = "queue",
 ):
     """Create a subtask attached to an existing main-session message (used by Agent Tool Calling)."""
     norm_mode = normalize_task_mode(task_mode)
@@ -448,6 +451,11 @@ def enqueue_for_message(
     dep_policy = (on_dep_fail or "fail").strip().lower()
     if dep_policy not in ("fail", "skip", "continue"):
         raise HTTPException(400, "on_dep_fail 仅支持 fail / skip / continue")
+    dep_mode = "queue" if dependency_mode is None else str(dependency_mode).strip().lower() or "queue"
+    if dep_mode not in DEPENDENCY_MODES:
+        raise HTTPException(400, "dependency_mode 仅支持 queue / pipeline")
+    if not dep_ids:
+        dep_mode = "queue"
     depends_on_json = json.dumps(dep_ids) if dep_ids else None
     stamp = now()
     with database() as db:
@@ -472,8 +480,8 @@ def enqueue_for_message(
                  message_id, title, prompt, target_provider, target_model,
                  created_at, delivery_mode, workdir, quota_fallback_from, target_effort,
                  task_kind, task_mode,
-                 depends_on_json, on_dep_fail, progress
-               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+                 depends_on_json, on_dep_fail, dependency_mode, progress
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
             (
                 message_id,
                 clean_title,
@@ -489,6 +497,7 @@ def enqueue_for_message(
                 norm_mode,
                 depends_on_json,
                 dep_policy,
+                dep_mode,
                 initial_progress,
             ),
         ).fetchone()
@@ -1123,7 +1132,7 @@ def execution(tid: TaskId):
             finished_at,tokens,estimated,target_provider,target_model,target_effort,
             task_kind,task_mode,
             quota_fallback_from,runner_meta,report_path,report_chars,last_activity_at,
-            workdir,progress,retry_context
+            workdir,progress,retry_context,depends_on_json,on_dep_fail,dependency_mode
             FROM subtasks WHERE id=?""",
             (tid,),
         ).fetchone()
@@ -1146,6 +1155,7 @@ def execution(tid: TaskId):
         ).fetchall()
 
         task = dict(row)
+        task["depends_on"] = _parse_depends_on(task.pop("depends_on_json"))
         workdir = task.get("workdir")
         meta = _json_object(task.pop("runner_meta"))
         if meta and task["status"] in ("done", "failed"):
@@ -1586,11 +1596,12 @@ def _write_callback(db, row, meta, status, reply, report_path=None, report_chars
     return mid, cb_meta, updated
 
 
-def _active_downstream_ids(db, tid, delivered_status):
+def _active_scheduled_downstream_ids(db, tid, delivered_status, *, pipeline_only=False):
     return tuple(row["id"] for row in db.execute(
         """SELECT id FROM subtasks
            WHERE status IN ('queued','running','waiting_approval')
              AND (?='done' OR on_dep_fail='continue')
+             AND (NOT ? OR dependency_mode='pipeline')
              AND EXISTS(SELECT 1 FROM json_each(
                  CASE WHEN json_valid(depends_on_json) THEN
                      CASE WHEN json_type(depends_on_json)='array'
@@ -1600,15 +1611,25 @@ def _active_downstream_ids(db, tid, delivered_status):
                  AND (type='integer' OR (value<>'' AND value NOT GLOB '*[^0-9]*'))
                  AND CAST(value AS INTEGER)=?)
            ORDER BY id""",
-        (delivered_status, tid),
+        (delivered_status, pipeline_only, tid),
     ))
+
+
+def _allows_downstream_delivery(row):
+    return normalize_task_mode(row["task_mode"]) not in GATE_TASK_MODES
+
+
+def _active_delivery_downstream_ids(db, row, delivered_status):
+    if not _allows_downstream_delivery(row):
+        return ()
+    return _active_scheduled_downstream_ids(db, row["id"], delivered_status, pipeline_only=True)
 
 
 def is_delivery_claimed(db, tid):
     if continuations.active_claims_for_subtask(db, tid):
         return True
     row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
-    return bool(row and _active_downstream_ids(db, tid, delivery_status(row)))
+    return bool(row and _active_delivery_downstream_ids(db, row, delivery_status(row)))
 
 
 def _deferred_row(db, tid):
@@ -1670,9 +1691,12 @@ def _complete_deferred(db, row, meta):
 
 
 def _deferred_upstream_ids(db, downstream):
+    if downstream["dependency_mode"] != "pipeline":
+        return
     for tid in _parse_depends_on(downstream["depends_on_json"]):
         row, meta = _deferred_row(db, tid)
-        if row is not None and downstream["id"] in meta.get("delivery_deferred_by_downstream", []):
+        if (row is not None and _allows_downstream_delivery(row)
+                and downstream["id"] in meta.get("delivery_deferred_by_downstream", [])):
             yield tid
 
 
@@ -1702,12 +1726,15 @@ def _has_live_delivery_owner(db, row, meta):
     if continuations.active_claims_for_subtask(db, row["id"]):
         return True
     downstream_ids = meta.get("delivery_deferred_by_downstream", [])
-    if set(downstream_ids).intersection(_active_downstream_ids(db, row["id"], delivery_status(row))):
+    if not downstream_ids or not _allows_downstream_delivery(row):
+        return False
+    if set(downstream_ids).intersection(_active_delivery_downstream_ids(db, row, delivery_status(row))):
         return True
     # A completed intermediate node can itself be awaiting delivery farther down the chain.
     for tid in downstream_ids:
         downstream, _ = _deferred_row(db, tid)
-        if downstream is not None:
+        if (downstream is not None and downstream["dependency_mode"] == "pipeline"
+                and row["id"] in _parse_depends_on(downstream["depends_on_json"])):
             return True
     return False
 
@@ -1750,9 +1777,15 @@ def release_deferred_callbacks(db, ids, *, inline=False):
     if inline:
         return _collect_deferred_delivery(db, ids, unclaimed_only=True)
     pending = list(reversed(ids))
+    visited = set()
     while pending:
-        row, meta = _deferred_row(db, pending.pop())
+        tid = pending.pop()
+        if tid in visited:
+            continue
+        row, meta = _deferred_row(db, tid)
         if row is not None and not _has_live_delivery_owner(db, row, meta):
+            # A task with a live owner may be revisited once that owner is released.
+            visited.add(tid)
             _write_deferred_callback(db, row, meta)
             pending.extend(_deferred_upstream_ids(db, row))
 
@@ -1775,14 +1808,18 @@ def complete_continuation_delivery(db, ids, attempts=None):
 def _collect_deferred_delivery(db, ids, *, attempts=None, unclaimed_only=False):
     rows = []
     pending = list(ids)
+    visited = set()
     while pending:
         tid = pending.pop()
+        if tid in visited:
+            continue
         row, meta = _deferred_row(db, tid)
         if row is None or (attempts is not None and attempts.get(tid) != row["attempt"]):
             continue
         if unclaimed_only and _has_live_delivery_owner(db, row, meta):
             continue
         # Clearing this owner lets blocked upstream tasks be considered again.
+        visited.add(tid)
         _complete_deferred(db, row, meta)
         rows.append(row)
         pending.extend(_deferred_upstream_ids(db, row))
@@ -2254,15 +2291,18 @@ def finish(
         requeue = bool(has_pending and status == "done")
         # Keep the legacy receipt on independent tasks that immediately requeue.
         cb_status = delivery_status(updated, data=parsed_closeout or {}, report_path=new_report_path)
-        downstream = _active_downstream_ids(db, tid, cb_status)
-        coordinated_requeue = requeue and (downstream or continuations.active_claims_for_subtask(db, tid))
+        coordinated_requeue = requeue and (
+            _active_scheduled_downstream_ids(db, tid, cb_status)
+            or continuations.active_claims_for_subtask(db, tid)
+        )
+        delivery_downstream = _active_delivery_downstream_ids(db, updated, cb_status)
         claims = (
             continuations.on_terminal(db, tid) if not requeue and status in continuations.TERMINAL
             else continuations.TerminalClaimResult()
         )
         immediate = cb_status in ("blocked", "waiting_auth")
         taken_over = bool(claims.triggered_plan_ids) and not immediate
-        waiting = bool(claims.pending_plan_ids or downstream) and not immediate
+        waiting = bool(claims.pending_plan_ids or delivery_downstream) and not immediate
         deferred = taken_over or (waiting and status == "done" and cb_status in ("done", "partial"))
         delivery_reply, failure_decision = _failure_receipt(updated, cb_status, delivery_reply)
         delivered = False
@@ -2272,7 +2312,7 @@ def finish(
             event(db, updated)
         elif updated["delivery_mode"] == "callback":
             if deferred:
-                updated = _defer_delivery(db, updated, merged_meta, claims, downstream)
+                updated = _defer_delivery(db, updated, merged_meta, claims, delivery_downstream)
             else:
                 if waiting and failure_decision:
                     delivery_reply = delivery_reply.removesuffix(f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}")
@@ -2523,6 +2563,7 @@ def next_fallback_provider(current_provider: str) -> str | None:
 def dependency_delivery_rows(db, dep_ids: list[int]):
     if not dep_ids:
         return []
+    # Direct dependencies always supply context. Only valid pipeline owners can add ancestors.
     return db.execute(
         """WITH RECURSIVE dependencies(id) AS (
                SELECT value FROM json_each(?)
@@ -2532,11 +2573,13 @@ def dependency_delivery_rows(db, dep_ids: list[int]):
                JOIN json_each(CASE WHEN json_valid(parent.runner_meta) THEN parent.runner_meta END,
                               '$.delivery_deferred_by_downstream') AS owner
                JOIN dependencies ON owner.type='integer' AND dependencies.id=owner.value
+               JOIN subtasks AS downstream ON downstream.id=dependencies.id AND downstream.dependency_mode='pipeline'
                WHERE parent.status IN ('done','failed','cancelled') AND parent.delivery_mode='callback'
+                 AND lower(trim(parent.task_mode)) NOT IN (?,?)
            )
            SELECT * FROM subtasks
            WHERE id IN (SELECT id FROM dependencies) ORDER BY id""",
-        (json.dumps(dep_ids),),
+        (json.dumps(dep_ids), *GATE_TASK_MODES),
     ).fetchall()
 
 
@@ -2688,12 +2731,12 @@ def recover():
             meta = _json_object(row["runner_meta"])
             taken_over = bool(claims.triggered_plan_ids)
             deferred = row["delivery_mode"] == "callback" and taken_over
-            downstream = _active_downstream_ids(db, row["id"], "failed")
-            waiting = bool(claims.pending_plan_ids or downstream)
+            delivery_downstream = _active_delivery_downstream_ids(db, row, "failed")
+            waiting = bool(claims.pending_plan_ids or delivery_downstream)
             reply, decision = _failure_receipt(row, "failed", row["error"])
             if row["delivery_mode"] == "callback":
                 if deferred:
-                    row = _defer_delivery(db, row, meta, claims, downstream)
+                    row = _defer_delivery(db, row, meta, claims, delivery_downstream)
                 else:
                     if waiting:
                         reply = reply.removesuffix(f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}")

@@ -114,6 +114,20 @@ class InvariantChecker:
                 assert not subtasks.has_deferred_delivery(meta)
             return callbacks
 
+    def gate_not_deferred_by_downstream(self, tid: int):
+        row = self.harness.row(tid)
+        assert row["task_mode"] in ("review", "design")
+        assert not metadata(row).get("delivery_deferred_by_downstream")
+
+    def queue_upstream_independent(self, upstream: int, downstream: int):
+        row = self.harness.row(downstream)
+        assert row["dependency_mode"] == "queue"
+        assert upstream in json.loads(row["depends_on_json"])
+        callbacks = self.delivery_unique(upstream)
+        assert len(callbacks) == 1
+        assert not metadata(self.harness.row(upstream)).get("deferred_delivery_completed")
+        return callbacks[0]
+
 
 class OrchestrationHarness:
     def __init__(self, tmp_path, monkeypatch):
@@ -215,6 +229,17 @@ class OrchestrationHarness:
             return [dict(r) for r in db.execute(
                 "SELECT * FROM messages WHERE callback_subtask_id=? ORDER BY id", (tid,)
             )]
+
+    def add_pending_image(self, tid):
+        image_id = f"test-image-{tid}"
+        with storage.database() as db:
+            db.execute(
+                """INSERT INTO reply_media(
+                     id,subtask_id,name,mime,size_bytes,width,height,sha256,rel_path,created_at
+                   ) VALUES(?,?,'result.png','image/png',1,1,1,?,'result.png',?)""",
+                (image_id, tid, image_id, subtasks.now()),
+            )
+        return image_id
 
     def finish(self, tid, attempt, status, result=None, error=None, **kwargs):
         # Matrix tests bypass the adapter; settle the enqueued initial inbox turn first.
