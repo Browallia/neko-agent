@@ -806,7 +806,8 @@ def test_ollama_wire_payload_contains_exact_image_bytes(monkeypatch):
             pass
 
         async def aiter_lines(self):
-            yield json.dumps({"message": {"content": "看到了"}, "done": True, "done_reason": "stop"})
+            yield json.dumps({"message": {"content": "看到了"}, "done": True,
+                              "done_reason": "stop", "prompt_eval_count": 120, "eval_count": 8})
 
     class Client:
         def __init__(self, **kwargs):
@@ -833,6 +834,7 @@ def test_ollama_wire_payload_contains_exact_image_bytes(monkeypatch):
         )
         events = [event async for event in openai_compat.OllamaAdapter().stream(turn)]
         assert any(e.kind == "delta" and e.value == "看到了" for e in events)
+        assert next(e for e in events if e.kind == "usage").meta["context_tokens"] == 120
         assert observed[0]["messages"][-1] == {
             "role": "user", "content": "看图", "images": [b64encode(data).decode() for data in (PNG, JPEG)],
         }

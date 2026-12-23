@@ -4,7 +4,8 @@ import json
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
+from threading import Lock
 
 import httpx
 
@@ -26,6 +27,7 @@ PROVIDER_LABELS = {
     "agy": "AGY",
     "codex": "Codex",
     "claude": "Claude Code",
+    "dsh": "DSH",
     "deepseek": "DeepSeek",
     "ollama": "Ollama",
     "local": "本地规则",
@@ -53,10 +55,34 @@ def _clean_line(text: str, limit: int = 120) -> str:
 
 def _latest_compaction(db) -> dict | None:
     row = db.execute(
-        """SELECT id, upto_message_id, source_count, char_count_before, summary, mode, created_at
-           FROM session_compactions ORDER BY id DESC LIMIT 1"""
+        "SELECT * FROM session_compactions WHERE status='active' ORDER BY id DESC LIMIT 1"
     ).fetchone()
     return dict(row) if row else None
+
+
+def session_epoch(db) -> int:
+    row = db.execute("SELECT value FROM settings WHERE key='main_context_epoch'").fetchone()
+    return int(row[0]) if row else 0
+
+
+def _staged(db, epoch) -> dict | None:
+    row = db.execute(
+        "SELECT * FROM session_compactions WHERE status='staged' AND session_epoch=?",
+        (epoch,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def _advance_epoch(db, epoch):
+    storage.write_settings(db, {
+        "main_context_epoch": epoch + 1,
+        "main_context_trace_floor": db.execute("SELECT coalesce(max(id),0) FROM runtime_traces").fetchone()[0],
+        **{
+            f"{provider}_main_thread_{field}": ""
+            for provider in storage.NATIVE_PROVIDERS for field in storage.NATIVE_SESSION_FIELDS
+        },
+    })
+    db.execute("UPDATE session_compactions SET status='superseded' WHERE status='staged'")
 
 
 def _latest_handoff(db, unconsumed_only: bool = False) -> dict | None:
@@ -111,7 +137,8 @@ def effective_rotate_tokens(provider: str, model: str, settings: dict) -> int:
 def latest_context_tokens(db, provider: str, model: str = "", *, settings=None, before_id=None, legacy=False) -> int:
     settings = settings if settings is not None else storage.get_settings(db)
     filters = []
-    args = [int(settings["main_context_trace_floor"] or 0), provider, before_id, before_id]
+    args = [int(settings["main_context_trace_floor"] or 0), provider,
+            int(settings["main_context_epoch"] or 0), before_id, before_id]
     if provider in storage.NATIVE_PROVIDERS:
         if not settings.get(f"{provider}_main_thread_id"):
             return 0
@@ -126,6 +153,7 @@ def latest_context_tokens(db, provider: str, model: str = "", *, settings=None, 
     row = db.execute(
         f"""SELECT {column} FROM runtime_traces
             WHERE id > ? AND provider = ? AND subtask_id IS NULL AND outcome = 'ok'
+              AND (session_epoch IS NULL OR session_epoch = ?)
               AND (? IS NULL OR turn_id IS NULL OR turn_id < ?) AND {column} IS NOT NULL
               {' '.join(filters)}
             ORDER BY id DESC LIMIT 1""",
@@ -139,11 +167,7 @@ def prompt_budget(provider: str, model: str) -> tuple[int, int, int]:
     return min(40, max(8 if context_v2_enabled() else 4, window // 1800)), min(3600, max(600, window // 8)), min(12000, window // 3)
 
 
-def _threshold(db, provider, model, chars, rows, summary_chars=0, input_chars=0, *, before_id=None):
-    from backend.agent import harness
-    from backend.agent.tool_schemas import TOOLS
-
-    settings = storage.get_settings(db)
+def _context_route(provider, model, settings):
     if provider in ("", "auto"):
         from backend.api.settings import resolved_model, selection
         from backend.runtime.adapters import resolve_auto_provider
@@ -151,21 +175,35 @@ def _threshold(db, provider, model, chars, rows, summary_chars=0, input_chars=0,
         selected, override = selection()
         provider = (resolve_auto_provider() or "local") if selected == "auto" else selected
         model = resolved_model(provider, "" if selected == "auto" else override, settings)
-    window = context_window(provider, model)
-    tool_chars = len(json.dumps(TOOLS, ensure_ascii=False)) if provider != "local" else 0
-    if provider == "ollama":
-        from backend.agent.tool_schemas import LOCAL_TOOLS
+    return provider, model
 
-        tool_chars = len(json.dumps([
-            schema for schema in TOOLS if schema["function"]["name"] in LOCAL_TOOLS
-        ], ensure_ascii=False))
-    base = 750 if provider in ("ollama", "local") else len(harness.build_static_prefix(db)) + 2200
-    if provider == "ollama" or settings.get("include_profile_in_cloud") == "true":
-        base += min(len(storage.read_profile()), prompt_budget(provider, model)[2])
-    estimated = _estimate_tokens(chars + summary_chars + tool_chars + base + input_chars)
+
+def _threshold(
+    db, provider, model, chars, rows, summary_chars=0, input_chars=0, *, before_id=None, measured=None,
+):
+    from backend.agent import harness
+    from backend.agent.tool_schemas import TOOLS
+
+    settings = storage.get_settings(db)
+    provider, model = _context_route(provider, model, settings)
+    window = context_window(provider, model)
     native = provider in storage.NATIVE_PROVIDERS
     legacy = not context_v2_enabled()
-    measured = latest_context_tokens(db, provider, model, settings=settings, before_id=before_id, legacy=legacy)
+    if measured is None:
+        measured = latest_context_tokens(db, provider, model, settings=settings, before_id=before_id, legacy=legacy)
+    base = tool_chars = estimated = 0
+    if not native or not measured or legacy:
+        tool_chars = len(json.dumps(TOOLS, ensure_ascii=False)) if provider != "local" else 0
+        if provider == "ollama":
+            from backend.agent.tool_schemas import LOCAL_TOOLS
+
+            tool_chars = len(json.dumps([
+                schema for schema in TOOLS if schema["function"]["name"] in LOCAL_TOOLS
+            ], ensure_ascii=False))
+        base = 750 if provider in ("ollama", "local") else len(harness.build_static_prefix(db)) + 2200
+        if provider == "ollama" or settings.get("include_profile_in_cloud") == "true":
+            base += min(len(storage.read_profile()), prompt_budget(provider, model)[2])
+        estimated = _estimate_tokens(chars + summary_chars + tool_chars + base + input_chars)
     tokens = (measured or estimated) if native and not legacy else max(estimated, measured)
     target = effective_rotate_tokens(provider, model, settings)
     turns = 0 if native else prompt_budget(provider, model)[0]
@@ -205,9 +243,23 @@ def _turn_counts(db, upto=0, before_id=None):
     ).fetchone()
 
 
+def _recent_counts(db, upto, before_id=None):
+    return db.execute(
+        f"""SELECT count(*) AS recent,
+                   coalesce(sum(length(content) + length(reply) + length(coalesce(tool_calls,''))), 0) AS chars
+            FROM messages WHERE id > ? AND id < ? AND (? IS NULL OR merged_into_id IS NOT ?)
+              AND {storage.CONTEXT_TURN_FILTER}""",
+        (upto, before_id if before_id is not None else 2**63 - 1, before_id, before_id),
+    ).fetchone()
+
+
 def turn_waterline(db, provider, model, *, before_id=None, input_chars=0) -> dict:
     comp = _latest_compaction(db)
-    counts = _turn_counts(db, comp["upto_message_id"] if comp else 0, before_id)
+    if provider in storage.NATIVE_PROVIDERS and context_v2_enabled():
+        measured = latest_context_tokens(db, provider, model, before_id=before_id)
+        if measured:
+            return _threshold(db, provider, model, 0, 1, before_id=before_id, measured=measured)
+    counts = _recent_counts(db, comp["upto_message_id"] if comp else 0, before_id)
     return _threshold(
         db, provider, model, counts["chars"], counts["recent"], len(comp["summary"]) if comp else 0,
         input_chars, before_id=before_id,
@@ -221,14 +273,21 @@ def context_state(db=None) -> dict:
         comp = _latest_compaction(conn)
         upto = comp["upto_message_id"] if comp else 0
         counts = _turn_counts(conn, upto)
+        staged = _staged(conn, session_epoch(conn)) if async_precompute_enabled() else None
+        current_epoch = session_epoch(conn)
+        with _precompute_lock:
+            pending = (storage.ROOT, current_epoch) in _precomputing
         return {
             "active_turns": counts["total"],
             "uncompacted_turns": counts["recent"],
             "uncompacted_chars": counts["chars"],
             "keep_recent_turns": KEEP_RECENT_TURNS,
             **_threshold(conn, "", "", counts["chars"], counts["recent"], len(comp["summary"]) if comp else 0),
-            "rotation_state": "idle",
-            "pending_summary": None,
+            "rotation_state": "precomputing" if pending else "ready_to_rotate" if staged else "idle",
+            "pending_summary": (
+                {key: staged[key] for key in ("upto_message_id", "quality", "created_at")} | {"ready": True}
+                if staged else None
+            ),
             "compaction": comp,
             "handoff": _latest_handoff(conn),
         }
@@ -293,8 +352,15 @@ def _deterministic_summary(
     names = storage.labels(db)
     buckets = _parse_existing_sections(previous_summary)
 
+    done = {row[0] for row in db.execute("SELECT title FROM space_topics WHERE status='done'")}
+    buckets["goals"] = [item for item in buckets["goals"] if item.split("（", 1)[0] not in done]
+    buckets["facts"] = [item for item in buckets["facts"] if not re.search(r"(?:^|\] )选择[：:]", item)]
+    from backend.knowledge.topics import private_turn
+
     for row in rows:
-        content = _clean_line(row["content"], 110)
+        if private_turn(row):
+            continue
+        content = _clean_line(_strip_choice_noise(row["content"]), 160)
         reply = _clean_line(row["reply"], 130)
         if isinstance(row, dict) and row.get("image_hint"):
             buckets["facts"].extend(row["image_hint"].splitlines())
@@ -310,7 +376,7 @@ def _deterministic_summary(
             title = _clean_line(topic.get("title") or "", 60)
             progress = _clean_line(topic.get("progress") or "", 70)
             conclusion = _clean_line(topic.get("conclusion") or "", 90)
-            if title:
+            if title and title not in done and topic.get("status") != "done":
                 entry = f"{title}（{progress}）" if progress else title
                 buckets["goals"].append(entry)
             if conclusion:
@@ -325,7 +391,7 @@ def _deterministic_summary(
                 or re.search(r"\d|花了|预算|计划|架构|调研|股票|项目|方案", content)
                 or len(buckets["facts"]) < 4
             ):
-                buckets["facts"].append(f"[{domain_label}] {content}")
+                buckets["facts"].append(f"[{domain_label or '仅聊天'}] {content}")
 
             if re.search(r"决定|改用|设为|以后|默认|优先|确认|同意|选定|采用", content):
                 buckets["decisions"].append(content)
@@ -363,15 +429,24 @@ def _deterministic_summary(
     return md[:MAX_SUMMARY_CHARS]
 
 
+def _strip_choice_noise(text):
+    return "\n".join(line for line in (text or "").splitlines() if not re.match(r"\s*选择[：:]", line))
+
+
 def _format_turns_for_llm(rows: list) -> str:
     lines = []
     for row in rows:
-        content = _clean_line(row["content"], 320)
+        content = _clean_line(_strip_choice_noise(row["content"]), 320)
         reply = _clean_line(row["reply"], 360)
+        if content == "" and re.match(r"\s*选择[：:]", row["content"] or ""):
+            reply = ""
         image_hint = row.get("image_hint", "") if isinstance(row, dict) else ""
         if not content and not reply and not image_hint:
             continue
-        lines.append(f"[#{row['id']} {row['domain']}] 用户：{content}")
+        if content:
+            lines.append(f"[#{row['id']} {row['domain'] or '仅聊天'}] 用户：{content}")
+        else:
+            lines.append(f"[#{row['id']}]")
         if reply:
             lines.append(f"助手：{reply}")
         if image_hint:
@@ -395,6 +470,66 @@ def _write_summary_mirror(comp: dict) -> None:
         logger.warning("写入 session_summary.md 失败 (%s)", exc)
 
 
+def _source_rows(db, upto, before_id):
+    return db.execute(
+        f"""SELECT id, domain, content, reply, archived, topic, tool_calls
+            FROM messages
+            WHERE id > ? AND id < ? AND (? IS NULL OR merged_into_id IS NOT ?)
+              AND {storage.CONTEXT_TURN_FILTER}
+              AND NOT EXISTS (
+                SELECT 1 FROM messages pending
+                WHERE pending.steer_status IN ('queued','running')
+                  AND pending.id <= max(messages.id, coalesce(messages.merged_into_id, messages.id))
+              )
+            ORDER BY id""",
+        (upto, before_id if before_id is not None else 2**63 - 1, before_id, before_id),
+    ).fetchall()
+
+
+def _summary_input(db, rows):
+    images = media.by_message(db, [row["id"] for row in rows])
+    return [dict(row, image_hint=media.context_lines(images.get(row["id"], ()))) for row in rows]
+
+
+def _metadata(prev, rows):
+    return {
+        "upto_message_id": rows[-1]["id"],
+        "source_count": (prev["source_count"] if prev else 0) + len(rows),
+        "char_count_before": sum(len(row["content"] or "") + len(row["reply"] or "") for row in rows),
+    }
+
+
+def _insert_summary(db, epoch, metadata, summary, *, mode, quality, reason, status="active"):
+    comp = {
+        **metadata, "summary": summary, "mode": mode, "created_at": _now(),
+        "status": status, "quality": quality, "trigger_reason": reason, "session_epoch": epoch,
+    }
+    cursor = db.execute(
+        """INSERT INTO session_compactions(
+               upto_message_id,source_count,char_count_before,summary,mode,created_at,
+               status,quality,trigger_reason,session_epoch)
+           VALUES(:upto_message_id,:source_count,:char_count_before,:summary,:mode,:created_at,
+                  :status,:quality,:trigger_reason,:session_epoch)""",
+        comp,
+    )
+    return dict(comp, id=cursor.lastrowid)
+
+
+def _llm_summary(previous, rows, instructions, *, staged=False):
+    from backend.knowledge.topics import private_turn
+
+    turns_text = _format_turns_for_llm([row for row in rows if not private_turn(row)])
+    if not turns_text:
+        return ""
+    try:
+        args = (redact_secrets(previous), turns_text, redact_secrets(instructions))
+        candidate = deepseek.summarize_context(*args, timeout=20) if staged else deepseek.summarize_context(*args)
+        return redact_secrets(candidate or "").strip()
+    except (OSError, TimeoutError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("LLM 上下文压缩未生成摘要 (%s)", type(exc).__name__)
+        return ""
+
+
 def compact_session(
     mode: str = "manual",
     *,
@@ -403,220 +538,318 @@ def compact_session(
     before_id: int | None = None,
 ) -> dict:
     """Compact older uncompacted turns into a persistent structured context summary."""
-    instructions_text = preferences.read()
+    instructions = preferences.read()
     with storage.database() as db:
         db.execute("BEGIN")
+        epoch = session_epoch(db)
         prev = _latest_compaction(db)
-        prev_upto = prev["upto_message_id"] if prev else 0
-        prev_summary = prev["summary"] if prev else ""
-
-        active = db.execute(
-            f"""SELECT id, domain, content, reply, archived, topic, created_at
-                FROM messages
-                WHERE {storage.CONTEXT_TURN_FILTER}
-                  AND (? IS NULL OR (id < ? AND merged_into_id IS NOT ?))
-                  AND NOT EXISTS (
-                    SELECT 1 FROM messages pending
-                    WHERE pending.steer_status IN ('queued','running')
-                      AND pending.id <= max(messages.id, coalesce(messages.merged_into_id, messages.id))
-                  )
-                ORDER BY id ASC""",
-            (before_id, before_id, before_id),
-        ).fetchall()
-        if not active:
-            return {
-                "compacted": False,
-                "message": "当前主会话暂无可压缩的对话记录",
-                "state": context_state(db),
-            }
-
-        uncompacted = [r for r in active if r["id"] > prev_upto]
-        if len(uncompacted) > KEEP_RECENT_TURNS:
-            target_rows = uncompacted[:-KEEP_RECENT_TURNS]
-        elif force and len(uncompacted) >= 2:
-            # Manual compact with a short session: keep the latest turn verbatim and summarize earlier turns
-            target_rows = uncompacted[:-1]
-        elif force and len(uncompacted) == 1:
-            target_rows = uncompacted
-        elif force and prev and len(active) > 0:
-            # Already compacted up to tail; refresh summary from full active turns up to keep window
-            target_rows = (
-                active[:-KEEP_RECENT_TURNS]
-                if len(active) > KEEP_RECENT_TURNS
-                else active
-            )
-            prev_summary = ""
+        rows = _source_rows(db, prev["upto_message_id"] if prev else 0, before_id)
+        if len(rows) > KEEP_RECENT_TURNS:
+            rows = rows[:-KEEP_RECENT_TURNS]
+        elif force:
+            if not rows and prev:
+                rows = _source_rows(db, 0, before_id)
+                if len(rows) > KEEP_RECENT_TURNS:
+                    rows = rows[:-KEEP_RECENT_TURNS]
+                prev = None
+            elif len(rows) >= 2:
+                rows = rows[:-1]
         else:
+            rows = []
+        if not rows:
             return {
                 "compacted": False,
                 "message": "当前上下文已经足够精简，无需重复压缩",
                 "state": context_state(db),
             }
-
-        images = media.by_message(db, [row["id"] for row in target_rows])
-        target_rows = [dict(row, image_hint=media.context_lines(images.get(row["id"], ()))) for row in target_rows]
-
-    chars_before = sum(
-        len(r["content"] or "") + len(r["reply"] or "") + len(r["image_hint"]) for r in target_rows
-    )
-    upto_id = target_rows[-1]["id"]
-    total_covered = (prev["source_count"] if prev and prev_summary else 0) + len(
-        target_rows
-    )
-
-    summary = ""
-    if use_llm:
-        turns_text = _format_turns_for_llm(target_rows)
-        if turns_text:
-            try:
-                candidate = deepseek.summarize_context(
-                    redact_secrets(prev_summary), turns_text, redact_secrets(instructions_text)
-                )
-                if candidate:
-                    summary = redact_secrets(candidate)
-            except (
-                OSError,
-                httpx.HTTPError,
-                ValueError,
-                KeyError,
-                TypeError,
-            ) as exc:
-                logger.warning(
-                    "LLM 上下文压缩回退到本地结构化提炼 (%s)", type(exc).__name__
-                )
-
-    if not summary:
-        with storage.database() as db:
-            summary = _deterministic_summary(
-                db, prev_summary, target_rows, instructions_text
-            )
-
+        rows = _summary_input(db, rows)
+    previous = prev["summary"] if prev else ""
+    summary = _llm_summary(previous, rows, instructions) if use_llm else ""
+    quality = "llm" if summary else "rule"
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
-        latest = _latest_compaction(db)
-        if (latest and latest["id"]) != (prev and prev["id"]):
+        if session_epoch(db) != epoch:
             return {
                 "compacted": False,
                 "message": "其他请求已更新上下文摘要",
                 "state": context_state(db),
             }
-        now = _now()
-        cur = db.execute(
-            """INSERT INTO session_compactions
-               (upto_message_id, source_count, char_count_before, summary, mode, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (upto_id, total_covered, chars_before, summary, mode, now),
-        )
-        comp = {
-            "id": cur.lastrowid,
-            "upto_message_id": upto_id,
-            "source_count": total_covered,
-            "char_count_before": chars_before,
-            "summary": summary,
-            "mode": mode,
-            "created_at": now,
-        }
-        storage.write_settings(db, {"main_context_trace_floor": db.execute(
-            "SELECT coalesce(max(id),0) FROM runtime_traces"
-        ).fetchone()[0]})
+        summary = summary or _deterministic_summary(db, previous, rows, instructions)
+        comp = _insert_summary(db, epoch + 1, _metadata(prev, rows), summary, mode=mode, quality=quality, reason=mode)
+        _advance_epoch(db, epoch)
         _write_summary_mirror(comp)
-    from backend.agent import cli_chat
+    from backend.runtime.adapters import dsh_acp
 
-    cli_chat.clear_native_session("codex")
-    cli_chat.clear_native_session("claude")
-    cli_chat.clear_native_session("dsh")
+    dsh_acp.retire_main_session()
     return {
         "compacted": True,
-        "message": f"已压缩 {len(target_rows)} 轮对话（累计覆盖 {total_covered} 轮，原 {chars_before} 字 → {len(summary)} 字）",
+        "message": f"已压缩 {len(rows)} 轮对话（累计覆盖 {comp['source_count']} 轮）",
         "compaction": comp,
         "state": context_state(),
     }
 
 
-def maybe_auto_compact(before_id: int | None = None, *, provider="", model="", input_chars=0) -> dict | None:
-    """Automatically compact earlier turns when uncompacted context exceeds thresholds."""
+def async_precompute_enabled():
+    return context_v2_enabled() and os.getenv("NEKO_ASYNC_PRECOMPUTE") != "0"
+
+
+def _idle_ready(settings, provider, staged):
+    if not staged or staged["quality"] != "llm":
+        return False
+    key = f"{provider}_main_thread_"
+    if not settings.get(key + "id"):
+        return False
+    hours = os.getenv("NEKO_IDLE_ROTATE_HOURS", settings["context_idle_rotate_hours"])
+    last = settings.get(key + "last_active_at")
+    if not last or not hours.isdecimal() or int(hours) <= 0:
+        return False
+    try:
+        return datetime.now().astimezone() - datetime.fromisoformat(last).astimezone() >= timedelta(hours=int(hours))
+    except (ValueError, OverflowError):
+        return False
+
+
+def _staged_fits(db, staged, before_id, keep):
+    if not staged or (before_id is not None and staged["upto_message_id"] >= before_id):
+        return False
+    # A staged summary may be several turns old. Its uncovered tail must fit the next prompt.
+    return not db.execute(
+        f"""SELECT 1 FROM messages WHERE id > ? AND id < ? AND (? IS NULL OR merged_into_id IS NOT ?)
+               AND {storage.CONTEXT_TURN_FILTER}
+             LIMIT 1 OFFSET ?""",
+        (staged["upto_message_id"], before_id if before_id is not None else 2**63 - 1,
+         before_id, before_id, keep),
+    ).fetchone()
+
+
+def _protected_turn(db, before_id, choice):
+    return choice or db.execute(
+        """SELECT
+            EXISTS(SELECT 1 FROM approvals WHERE scope_type='main_chat' AND status='pending')
+            OR EXISTS(SELECT 1 FROM messages
+                      WHERE id < ? AND steer_status IN ('queued','running')
+                        AND (? IS NULL OR merged_into_id IS NOT ?))""",
+        (before_id if before_id is not None else 2**63 - 1, before_id, before_id),
+    ).fetchone()[0]
+
+
+def prepare_turn_rotation(
+    before_id=None, *, provider="", model="", input_chars=0, preference_choice=False,
+) -> dict | None:
+    """Consume a prepared summary in a short SQLite transaction before starting the next turn."""
+    if not context_v2_enabled():
+        return _legacy_auto_compact(before_id, provider=provider, model=model, input_chars=input_chars)
+
+    with storage.database() as db:
+        db.execute("BEGIN")
+        epoch = session_epoch(db)
+        settings = storage.get_settings(db)
+        provider, model = _context_route(provider, model, settings)
+        waterline = turn_waterline(db, provider, model, before_id=before_id, input_chars=input_chars)
+        staged = _staged(db, epoch) if async_precompute_enabled() else None
+        idle = _idle_ready(settings, provider, staged)
+        if not waterline["needs_compact"] and not idle:
+            return None
+        native = waterline["session_mode"] == "native_thread"
+        keep = KEEP_RECENT_TURNS if native else waterline["auto_compact_turns"]
+        ready = _staged_fits(db, staged, before_id, keep)
+        if not waterline["needs_compact"] and not ready:
+            return None
+        comp = _latest_compaction(db)
+        at_turn_limit = not native and bool(db.execute(
+            f"""SELECT 1 FROM messages WHERE id > ? AND id < ? AND (? IS NULL OR merged_into_id IS NOT ?)
+                   AND {storage.CONTEXT_TURN_FILTER} LIMIT 1 OFFSET ?""",
+            (comp["upto_message_id"] if comp else 0, before_id or 2**63 - 1,
+             before_id, before_id, keep - 1),
+        ).fetchone())
+        if (not at_turn_limit and waterline["context_tokens"] * 100 < waterline["rotate_limit_tokens"] * 115
+                and _protected_turn(db, before_id, preference_choice)):
+            return None
+
+    reason = "turn_limit" if at_turn_limit else "hard_limit" if waterline["needs_compact"] else "idle"
+    with storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if session_epoch(db) != epoch:
+            return None
+        # Re-read under the writer lock because a background completion can replace the draft.
+        staged = _staged(db, epoch) if async_precompute_enabled() else None
+        if _staged_fits(db, staged, before_id, keep if native else keep - 1):
+            db.execute(
+                """UPDATE session_compactions SET status='active', trigger_reason=?, session_epoch=?
+                   WHERE id=?""", (reason, epoch + 1, staged["id"]),
+            )
+            result = dict(staged, status="active", trigger_reason=reason, session_epoch=epoch + 1)
+        elif reason == "idle":
+            return None
+        else:
+            base = staged or comp
+            rows = _source_rows(db, base["upto_message_id"] if base else 0, before_id)
+            if len(rows) > KEEP_RECENT_TURNS:
+                rows = rows[:-KEEP_RECENT_TURNS]
+            elif len(rows) > 1:
+                rows = rows[:-1]
+            result = None
+            if rows:
+                rows = _summary_input(db, rows)
+                summary = _deterministic_summary(db, base["summary"] if base else "", rows, preferences.read())
+                result = _insert_summary(
+                    db, epoch + 1, _metadata(base, rows), summary, mode="auto", quality="rule", reason=reason,
+                )
+        _advance_epoch(db, epoch)
+    if result:
+        return {"compacted": True, "compaction": result}
+    return None
+
+
+def maybe_auto_compact(before_id=None, *, provider="", model="", input_chars=0) -> dict | None:
+    return prepare_turn_rotation(before_id, provider=provider, model=model, input_chars=input_chars)
+
+
+def _legacy_auto_compact(before_id, *, provider, model, input_chars):
     with storage.database() as db:
         comp = _latest_compaction(db)
-        upto = comp["upto_message_id"] if comp else 0
-        counts = _turn_counts(db, upto, before_id)
+        counts = _recent_counts(db, comp["upto_message_id"] if comp else 0, before_id)
         waterline = _threshold(
             db, provider, model, counts["chars"], counts["recent"], len(comp["summary"]) if comp else 0,
             input_chars, before_id=before_id,
         )
     if not waterline["needs_compact"]:
         return None
-    # If native thread real input_tokens crossed the bounded rotation ceiling even with few uncompacted
-    # SQL turns (e.g. heavy native tool outputs), force summary refresh + native thread rotation.
-    force_rotate = counts["recent"] <= KEEP_RECENT_TURNS
-    # Use fast deterministic distillation on the synchronous reply hot path so first-token latency stays low.
-    result = compact_session(
-        mode="auto", force=force_rotate, use_llm=False, before_id=before_id
-    )
-    if not result.get("compacted") and force_rotate and provider in ("codex", "claude", "dsh"):
-        from backend.agent import cli_chat
-
-        cli_chat.clear_native_session(provider)
+    result = compact_session(mode="auto", force=counts["recent"] <= KEEP_RECENT_TURNS, use_llm=False, before_id=before_id)
     return result if result.get("compacted") else None
 
 
-def prepare_handoff(
-    from_provider: str,
-    from_model: str,
-    to_provider: str,
-    to_model: str,
-) -> dict | None:
-    """Prepare a seamless context handoff when switching the main Agent model.
+_precompute_lock = Lock()
+_precomputing = set()
+_last_attempt = {}
 
-    Uses fast local structured distillation (never blocks model switching on remote latency)
-    while preserving any richer existing compaction summary.
-    """
+
+def maybe_schedule_precompute(provider, model, epoch, mid):
+    """Called by the completion pipeline after the turn and its telemetry are committed."""
+    from backend.knowledge.organizer import submit_context
+    from backend.runtime import aux_llm
+
+    if not async_precompute_enabled():
+        return False
+    with storage.database() as db:
+        db.execute("BEGIN")
+        if session_epoch(db) != epoch:
+            return False
+        comp = _latest_compaction(db)
+        staged = _staged(db, epoch)
+        repair = bool(comp and comp["quality"] == "rule" and comp["mode"] == "auto" and comp["session_epoch"] == epoch)
+        state = turn_waterline(db, provider, model)
+        active_upto = comp["upto_message_id"] if comp else 0
+        count = _recent_counts(db, staged["upto_message_id"] if staged else active_upto, mid + 1)["recent"]
+        above_soft = state["context_tokens"] >= state["soft_limit_tokens"] or (
+            state["session_mode"] == "stateless_window"
+            and _recent_counts(db, active_upto, mid + 1)["recent"] * 4 >= state["auto_compact_turns"] * 3
+        )
+    if not repair and (not above_soft or count < (2 if staged else 1)):
+        return False
+    if not aux_llm.routes():
+        return False
+    key = (storage.ROOT, epoch)
+    with _precompute_lock:
+        if key in _precomputing or _last_attempt.get(storage.ROOT) == (epoch, mid):
+            return False
+        _precomputing.add(key)
+        _last_attempt[storage.ROOT] = (epoch, mid)
+
+    if submit_context(_precompute, key, mid, repair):
+        return True
+    with _precompute_lock:
+        _precomputing.discard(key)
+        _last_attempt.pop(storage.ROOT, None)
+    return False
+
+
+def _precompute(key, mid, repair):
+    root, epoch = key
+    try:
+        instructions = preferences.read()
+        with storage.database() as db:
+            db.execute("BEGIN")
+            if storage.ROOT != root or session_epoch(db) != epoch:
+                return
+            prev = _latest_compaction(db)
+            if not repair:
+                prev = _staged(db, epoch) or prev
+            if repair:
+                target = prev
+                row = db.execute("""SELECT * FROM session_compactions
+                    WHERE status='active' AND id < ? AND upto_message_id < ? ORDER BY id DESC LIMIT 1""",
+                    (target["id"], target["upto_message_id"]),
+                ).fetchone()
+                prev = dict(row) if row else None
+                mid = target["upto_message_id"]
+            rows = _source_rows(db, prev["upto_message_id"] if prev else 0, mid + 1)
+            if not rows:
+                return
+            rows = _summary_input(db, rows)
+        summary = _llm_summary(prev["summary"] if prev else "", rows, instructions, staged=True)
+        if not summary:
+            return
+        with storage.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if storage.ROOT != root or session_epoch(db) != epoch:
+                return
+            if repair:
+                db.execute("UPDATE session_compactions SET summary=?, quality='llm' WHERE id=?", (summary, target["id"]))
+                _write_summary_mirror(dict(target, summary=summary))
+                return
+            db.execute("UPDATE session_compactions SET status='superseded' WHERE status='staged' AND session_epoch=?", (epoch,))
+            _insert_summary(
+                db, epoch, _metadata(prev, rows), summary, mode="auto", quality="llm", reason="soft_limit", status="staged",
+            )
+    except Exception:
+        logger.exception("后台上下文摘要预写失败")
+    finally:
+        with _precompute_lock:
+            _precomputing.discard(key)
+
+
+def prepare_handoff(from_provider, from_model, to_provider, to_model) -> dict | None:
+    """Record a model switch and invalidate all thread/summary work from the previous epoch."""
     if (from_provider, from_model) == (to_provider, to_model):
         return None
     with storage.database() as db:
-        active_count, max_id = db.execute(
-            "SELECT count(*), coalesce(max(id), 0) FROM messages WHERE filed=0 AND morning_briefing IS NULL"
-        ).fetchone()
-        if not active_count:
-            return None
+        db.execute("BEGIN IMMEDIATE")
+        epoch = session_epoch(db)
         comp = _latest_compaction(db)
-        upto = comp["upto_message_id"] if comp else 0
-        uncompacted_count = db.execute(
-            "SELECT count(*) FROM messages WHERE filed=0 AND morning_briefing IS NULL AND id > ?", (upto,)
-        ).fetchone()[0]
-
-    # Refresh structured summary quickly if there are uncompacted turns beyond the recent tail
-    # (or if no summary exists yet for a multi-turn session)
-    if uncompacted_count > KEEP_RECENT_TURNS or (not comp and active_count >= 2):
-        res = compact_session(mode="handoff", force=not comp, use_llm=False)
-        comp = res.get("compaction") or comp
-
-    with storage.database() as db:
-        now = _now()
+        staged = _staged(db, epoch) if async_precompute_enabled() else None
+        max_id = db.execute("SELECT coalesce(max(id), 0) FROM messages WHERE " + storage.CONTEXT_TURN_FILTER).fetchone()[0]
+        if _staged_fits(db, staged, None, KEEP_RECENT_TURNS):
+            db.execute(
+                "UPDATE session_compactions SET status='active', mode='handoff', trigger_reason='handoff', session_epoch=? WHERE id=?",
+                (epoch + 1, staged["id"]),
+            )
+            comp = staged
+        else:
+            rows = _source_rows(db, comp["upto_message_id"] if comp else 0, None)
+            if len(rows) > KEEP_RECENT_TURNS or (not comp and len(rows) >= 2):
+                rows = rows[:-KEEP_RECENT_TURNS] if len(rows) > KEEP_RECENT_TURNS else rows[:-1]
+                rows = _summary_input(db, rows)
+                summary = _deterministic_summary(db, comp["summary"] if comp else "", rows, preferences.read())
+                comp = _insert_summary(
+                    db, epoch + 1, _metadata(comp, rows), summary, mode="handoff", quality="rule", reason="handoff",
+                )
+        _advance_epoch(db, epoch)
+        if not max_id:
+            return None
+        handoff = {
+            "from_provider": from_provider, "from_model": from_model or "",
+            "to_provider": to_provider, "to_model": to_model or "",
+            "at_message_id": max_id, "compaction_id": comp["id"] if comp else None,
+            "consumed": 0, "created_at": _now(),
+        }
         cur = db.execute(
             """INSERT INTO model_handoffs
                (from_provider, from_model, to_provider, to_model, at_message_id, compaction_id, consumed, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, 0, ?)""",
-            (
-                from_provider,
-                from_model or "",
-                to_provider,
-                to_model or "",
-                max_id,
-                comp["id"] if comp else None,
-                now,
-            ),
+               VALUES (:from_provider,:from_model,:to_provider,:to_model,:at_message_id,:compaction_id,:consumed,:created_at)""",
+            handoff,
         )
-        return {
-            "id": cur.lastrowid,
-            "from_provider": from_provider,
-            "from_model": from_model or "",
-            "to_provider": to_provider,
-            "to_model": to_model or "",
-            "at_message_id": max_id,
-            "compaction_id": comp["id"] if comp else None,
-            "consumed": 0,
-            "created_at": now,
-        }
+        return dict(handoff, id=cur.lastrowid)
 
 
 def pending_handoff_for_prompt(db, provider: str) -> tuple[int | None, str | None]:

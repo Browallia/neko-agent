@@ -70,6 +70,8 @@ DEFAULT_SETTINGS = {
     "post_subtask_review": "auto",
     "context_rotate_max_tokens": "160000",
     "main_context_trace_floor": "0",
+    "main_context_epoch": "0",
+    "context_idle_rotate_hours": "4",
     **{
         f"{provider}_main_thread_{field}": ""
         for provider in NATIVE_PROVIDERS for field in NATIVE_SESSION_FIELDS
@@ -948,6 +950,20 @@ def init():
                           closed_reason='legacy_completion' WHERE status='done'"""
             )
 
+        compaction_cols = {row["name"] for row in db.execute("PRAGMA table_info(session_compactions)")}
+        for column, declaration in {
+            "status": "TEXT NOT NULL DEFAULT 'active'",
+            "quality": "TEXT NOT NULL DEFAULT 'rule'",
+            "trigger_reason": "TEXT NOT NULL DEFAULT ''",
+            "session_epoch": "INTEGER NOT NULL DEFAULT 0",
+        }.items():
+            if column not in compaction_cols:
+                db.execute(f"ALTER TABLE session_compactions ADD COLUMN {column} {declaration}")
+        db.execute("""CREATE INDEX IF NOT EXISTS idx_session_compactions_status
+                      ON session_compactions(status, session_epoch, id DESC)""")
+        db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_session_compactions_staged
+                      ON session_compactions(session_epoch) WHERE status='staged'""")
+
         if "topic" not in msg_cols:
             topics.migrate(db)
         for i, (slug, name) in enumerate(LABELS.items()):
@@ -1591,7 +1607,7 @@ def context_messages(
     compaction = db.execute(
         """SELECT id, upto_message_id, source_count, summary, mode, created_at
            FROM session_compactions
-           WHERE upto_message_id < ?
+           WHERE status='active' AND upto_message_id < ?
            ORDER BY id DESC LIMIT 1""",
         (before,),
     ).fetchone()

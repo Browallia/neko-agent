@@ -146,6 +146,9 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     native_directives = []
     with database() as db:
         db.execute("BEGIN")
+        epoch = turn.get("_context_epoch")
+        if epoch is None:
+            epoch = compaction.session_epoch(db)
         if not local_model:
             envelope = harness.assemble_prompt(
                 db,
@@ -387,7 +390,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             web_settings=web_settings,
             mcp_turn_ctx=mcp_ctx,
             **({"native_prompt": runtime_chat.cli_chat.NativePrompt(
-                envelope, cold_background[0], "".join(native_directives),
+                envelope, cold_background[0], "".join(native_directives), epoch=epoch,
             )}
                if native else {}),
             **({"steer_hook": steer_hook} if provider in ("codex", "dsh") and steer_hook else {}),

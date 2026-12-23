@@ -20,6 +20,7 @@ def ensure_schema(db):
     cols = {r["name"] for r in db.execute("PRAGMA table_info(runtime_traces)")}
     for name, definition in {
         "context_tokens": "INTEGER",
+        "session_epoch": "INTEGER",
         "first_step_cache_ratio": "REAL",
         "app_tool_rounds": "INTEGER NOT NULL DEFAULT 0",
         "sanitizer_hit": "INTEGER NOT NULL DEFAULT 0",
@@ -28,6 +29,8 @@ def ensure_schema(db):
         if name not in cols:
             db.execute(f"ALTER TABLE runtime_traces ADD COLUMN {name} {definition}")
     db.execute("CREATE INDEX IF NOT EXISTS runtime_traces_date ON runtime_traces(created_at)")
+    db.execute("""CREATE INDEX IF NOT EXISTS runtime_traces_main
+                  ON runtime_traces(provider, id DESC) WHERE subtask_id IS NULL""")
 
 
 class Trace:
@@ -87,20 +90,20 @@ class Trace:
         self.tool_errors += int(not ok)
         self.tool_ms += int((time.monotonic() - started) * 1000)
 
-    def save(self, db, provider, model, outcome, *, turn_id=None, subtask_id=None):
+    def save(self, db, provider, model, outcome, *, turn_id=None, subtask_id=None, session_epoch=None):
         ensure_schema(db)
         db.execute("""INSERT INTO runtime_traces(
             turn_id,subtask_id,provider,model,total_ms,ttft_ms,input_tokens,
             output_tokens,cached_input_tokens,tool_calls,tool_errors,tool_ms,outcome,
-            first_step_cache_ratio,app_tool_rounds,sanitizer_hit,native_session_resumed,context_tokens)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            first_step_cache_ratio,app_tool_rounds,sanitizer_hit,native_session_resumed,context_tokens,session_epoch)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
                 turn_id, subtask_id, provider, model or "default",
                 int((time.monotonic() - self.started) * 1000), self.ttft,
                 self.usage.get("input_tokens"), self.usage.get("output_tokens"),
                 self.usage.get("cached_input_tokens"), self.tool_calls,
                 self.tool_errors, self.tool_ms, outcome,
                 self.first_step_cache_ratio, self.app_tool_rounds,
-                self.sanitizer_hit, self.native_session_resumed, self.usage.get("context_tokens"),
+                self.sanitizer_hit, self.native_session_resumed, self.usage.get("context_tokens"), session_epoch,
         ))
 
 

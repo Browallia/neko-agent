@@ -40,6 +40,7 @@ def public_settings(settings, provider, override, *, routes=None, auto_provider=
     )
     public.pop("codex_effort_model", None)
     public.pop("main_context_trace_floor", None)
+    public.pop("main_context_epoch", None)
     for provider_key in storage.NATIVE_PROVIDERS:
         for field in storage.NATIVE_SESSION_FIELDS:
             public.pop(f"{provider_key}_main_thread_{field}", None)
@@ -93,6 +94,7 @@ class SettingsPatch(BaseModel):
     claude_model: str | None = None
     dsh_model: str | None = None
     context_rotate_max_tokens: int | None = Field(None, ge=4096)
+    context_idle_rotate_hours: int | None = Field(None, ge=0, le=8760)
     main_effort: str | None = Field(None, max_length=32)
     codex_effort: str | None = Field(None, max_length=32)
     web_search_mode: web_search_config.SearchMode | None = None
@@ -142,8 +144,9 @@ def update_settings(body: SettingsPatch):
     )
 
     patch = {}
-    if body.context_rotate_max_tokens is not None:
-        patch["context_rotate_max_tokens"] = body.context_rotate_max_tokens
+    for key in ("context_rotate_max_tokens", "context_idle_rotate_hours"):
+        if (value := getattr(body, key)) is not None:
+            patch[key] = value
     for key in web_search_config.DEFAULTS:
         value = getattr(body, key)
         if value is None:
@@ -218,11 +221,6 @@ def update_settings(body: SettingsPatch):
     updated = set_settings(patch)
     handoff = None
     if model_changed:
-        from backend.agent import cli_chat
-
-        cli_chat.clear_native_session("codex")
-        cli_chat.clear_native_session("claude")
-        cli_chat.clear_native_session("dsh")
         handoff = compaction.prepare_handoff(
             prev_provider, prev_model, chosen, model
         )

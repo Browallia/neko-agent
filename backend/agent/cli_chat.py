@@ -145,6 +145,7 @@ def _save_native_session(
     last_mid: int | None = None,
     cb_revs: dict[int, int] | None = None,
     context: dict[str, str] | None = None,
+    epoch: int | None = None,
 ) -> None:
     if not session_id:
         return
@@ -162,7 +163,15 @@ def _save_native_session(
         if context is not None:
             patch.update({f"{provider}_main_thread_{field}": value for field, value in context.items()})
             patch[f"{provider}_main_thread_last_active_at"] = datetime.now().astimezone().isoformat()
-        storage.set_settings(patch)
+        if epoch is None:
+            storage.set_settings(patch)
+        else:
+            from backend.agent.compaction import session_epoch
+
+            with storage.database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if session_epoch(db) == epoch:
+                    storage.write_settings(db, patch)
     except (OSError, sqlite3.Error):
         pass
 
@@ -277,6 +286,7 @@ class NativePrompt:
     envelope: PromptEnvelope
     background: str
     directives: str = ""
+    epoch: int | None = None
 
 
 def _utf8_prefix(text: str, budget: int) -> str:
@@ -619,6 +629,7 @@ def stream(
     native_done = False
     native_resumed = False
     native_context = None
+    native_event_key = ""
     native_cb_revs = {}
     cold_header = (
         _cold_stats_header(provider, model, turn_mid)
@@ -657,9 +668,13 @@ def stream(
                     pending_callbacks = callbacks
             if native_prompt is not None:
                 settings = storage.get_settings()
+                if native_prompt.epoch is not None and int(settings["main_context_epoch"]) != native_prompt.epoch:
+                    loaded_session = ""
+                    turn = replace(turn, session_id="")
+                    pending_callbacks = None
                 payload, fallback, incremental_snapshot, full_snapshot = _native_payloads(
                     messages, native_prompt, settings, provider, pending_callbacks or [], cold_header,
-                    resumed=bool(loaded_session),
+                    resumed=bool(turn.session_id),
                 )
                 sys_static = "\n\n".join((native_prompt.envelope.static_prefix, _MCP_PROTOCOL))
                 context_snapshots = (incremental_snapshot, full_snapshot)
@@ -877,6 +892,7 @@ def stream(
                     session_state["session_id"] = evt.value
                     session_state["session_key"] = event_session_key
                     session_state["retired_session"] = retired_session
+                native_event_key = event_session_key
                 native_resumed = bool(evt.meta.get("resumed"))
                 native_context = snapshots[0 if native_resumed else 1] if snapshots else None
                 native_cb_revs = event_cb_revs
@@ -972,10 +988,10 @@ def stream(
     if cancel_token is not None and cancel_token.is_cancelled:
         return
 
-    if native_done and prefix_hash and native_context is not None and native_session != retired_session:
+    if native_prompt and native_done and prefix_hash and native_context is not None and native_session != retired_session:
         _save_native_session(
-            provider, session_key, native_session, last_mid=native_last_mid,
-            cb_revs=native_cb_revs, context=native_context,
+            provider, native_event_key, native_session, last_mid=native_last_mid,
+            cb_revs=native_cb_revs, context=native_context, epoch=native_prompt.epoch,
         )
 
     full_raw = "".join(raw_chunks)
