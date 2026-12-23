@@ -473,6 +473,32 @@ def test_main_chat_long_reply_archives_to_memory_reports_and_returns_structured_
     assert body["filename"] == expected_filename
     assert body["content"] == long_clean
     assert body["chars"] == len(long_clean)
+    assert body["path"] == f"memory/reports/{expected_filename}"
+
+    device_token = "neko_dev_" + "x" * 24
+    report_file.write_text(f"报告：{report_file}，凭证：{device_token}\n", encoding="utf8")
+    with storage.database() as db:
+        db.execute("UPDATE messages SET content=? WHERE id=?", (device_token, mid))
+    sanitized = client.get(url, headers=headers)
+    assert sanitized.status_code == 200
+    assert str(root) not in sanitized.text
+    assert device_token not in sanitized.text
+    assert sanitized.json()["title"] == "[已隐藏]"
+    assert sanitized.json()["content"] == f"报告：memory/reports/{expected_filename}，凭证：[已隐藏]\n"
+
+    report_file.write_bytes(b"a" * reply_sanitizer.MAX_MAIN_REPORT_BYTES)
+    assert client.get(url, headers=headers).status_code == 200
+    with report_file.open("ab") as report:
+        report.write(b"a")
+    assert client.get(url, headers=headers).status_code == 404
+
+    for directory in (report_file.parent, report_file.parent.parent):
+        moved = directory.with_name(directory.name + "-moved")
+        directory.rename(moved)
+        directory.symlink_to(moved, target_is_directory=True)
+        assert client.get(url, headers=headers).status_code == 404
+        directory.unlink()
+        moved.rename(directory)
 
     with storage.database() as db:
         db.execute("UPDATE messages SET report_path='../secrets.json' WHERE id=?", (mid,))
@@ -574,6 +600,10 @@ def test_closeout_parse_finish_persistence_receipt_and_graceful_fallback(monkeyp
     assert callback["callback_status"] == "done"
     assert callback["callback_meta"] == {
         "subtask_id": tid,
+        "delivery_status": "done",
+        "closeout": {"status": "done", "risk": None},
+        "task_mode": "execute",
+        "sandbox": None,
         "title": "修复分页缓存",
         "executor": "codex",
         "elapsed_ms": 4200,
@@ -717,7 +747,6 @@ def test_available_routes_decouples_hardcoded_internal_agy_models(monkeypatch):
 
     routes = runners.available_routes()
     assert routes["agy"] == ["default"]
-    assert all("neon" not in m for m in routes["agy"])
 
     monkeypatch.setenv("AGY_MODELS", "custom-a, custom-b")
     routes_env = runners.available_routes()

@@ -11,7 +11,7 @@ from threading import Event, Lock, RLock, Timer
 
 from fastapi.responses import StreamingResponse
 
-from backend.core import config, events, storage
+from backend.core import config, events, media, storage
 from backend.core.storage import database, fetch_turn
 from backend.knowledge import organizer
 from backend.runtime.adapters.base import MidLoopSteerHook, SteerMessage
@@ -255,7 +255,7 @@ class ChatScheduler:
                 or meta.plugin_attention or expected.plugin_attention
                 or (selected and meta.legacy is not None)
                 or image_count + count > MAX_ATTACHMENTS
-                or (count and execution is not None and meta.provider != "codex")
+                or (count and execution is not None and meta.provider not in ("codex", "dsh"))
             ):
                 break
             if selected and meta.plugin_attention:
@@ -313,6 +313,10 @@ class ChatScheduler:
                 db.execute("BEGIN IMMEDIATE")
                 cards = fetch_turn(db, previous)["ui_cards"] + fetch_turn(db, target)["ui_cards"]
                 _claim(db, ids, previous)
+                rows = db.execute(
+                    "SELECT * FROM reply_media WHERE message_id=? ORDER BY ord", (previous,),
+                ).fetchall()
+                omitted_media = media.move(db, rows, target)
                 if cards:
                     db.execute(
                         "UPDATE messages SET ui_cards=? WHERE id=?",
@@ -330,6 +334,7 @@ class ChatScheduler:
             events.publish("chat_steered", target, {
                 "from_id": previous, "to_id": target, "claimed_ids": ids,
                 "merged_ids": merged_ids, "turn": turn,
+                **({"reply_media_omitted": omitted_media} if omitted_media else {}),
             })
 
     async def _schedule(self):
@@ -353,7 +358,7 @@ class ChatScheduler:
                     self.queued_meta.pop(mid, None)
                 execution = ChatExecution(ids[0], ids[-1], meta)
                 if not meta.decision and not meta.plugin_attention and (
-                    meta.provider in ("deepseek", "ollama")
+                    meta.provider in ("deepseek", "ollama", "dsh")
                     or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
                 ):
                     execution.steer_hook = MidLoopSteerHook(
@@ -398,14 +403,22 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
                 execution.live_buffer.set_status(status)
             subtask = (payload.get("tool_result") or {}).get("subtask")
             meta = {key: payload[key] for key in (
-                "decision", "decision_resolved", "ui_card", "compacted", "approval_required", "approval_resolved",
+                "decision", "decision_resolved", "ui_card", "reply_media", "compacted", "approval_required", "approval_resolved",
                 "tool_call", "tool_result",
             ) if key in payload}
+            if image := meta.get("reply_media"):
+                with database() as db:
+                    anchored = db.execute(
+                        "SELECT 1 FROM reply_media WHERE id=? AND message_id=?", (image["id"], mid),
+                    ).fetchone()
+                if not anchored:
+                    meta.pop("reply_media")
+                    payload = {key: value for key, value in payload.items() if key != "reply_media"}
             if subtask:
                 meta["subtask"] = subtask
             if meta:
                 events.publish("chat_meta", mid, meta)
-        if legacy is not None:
+        if legacy is not None and payload:
             legacy.emit(payload)
 
     def produce():

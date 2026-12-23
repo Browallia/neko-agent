@@ -235,6 +235,12 @@ def snapshots():
 
 def is_runner_quota_exhausted(provider):
     """Refresh stale data once for all providers. Unknown is not exhausted."""
+    if provider == "dsh":
+        from backend.runtime.adapters import dsh_config
+
+        if not dsh_config.shared_balance():
+            return False
+        provider = "deepseek"
     if provider == "ollama":
         return False
     snapshot = snapshots().get(provider, {})

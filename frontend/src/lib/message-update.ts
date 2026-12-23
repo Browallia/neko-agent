@@ -1,4 +1,4 @@
-import type { MorningBriefing, Turn } from "./chat-types";
+import type { BriefingTopic, MorningBriefing, Turn } from "./chat-types";
 
 type BriefingSection = MorningBriefing["sections"][number];
 
@@ -10,7 +10,13 @@ export function mergeTurn(previous: Turn | undefined, incoming: Turn, streamingI
   if (incoming.callback_subtask_id &&
       (incoming.callback_revision ?? 0) < (previous.callback_revision ?? 0)) return previous;
   return incoming.id === streamingId
-    ? { ...incoming, reply: previous.reply, decision: previous.decision }
+    ? {
+        ...incoming, reply: previous.reply, decision: previous.decision,
+        reply_media: previous.reply_media?.length
+          ? [...new Map([...(previous.reply_media ?? []), ...(incoming.reply_media ?? [])]
+            .map(item => [item.id, item])).values()].slice(0, 4)
+          : incoming.reply_media,
+      }
     : incoming;
 }
 
@@ -66,6 +72,21 @@ export function removeWikiFromBriefings(turns: Turn[], pageId: number): Turn[] {
   });
 }
 
+export function removeProposalFromBriefings(turns: Turn[], proposalId: string): Turn[] {
+  return turns.map((turn) => {
+    const briefing = turn.morning_briefing;
+    if (!briefing) return turn;
+    const sections = briefing.sections.map((section) => {
+      if (section.kind !== "proposals" || !section.items?.some((item) => item.id === proposalId)) return section;
+      const items = section.items.filter((item) => item.id !== proposalId);
+      return { ...section, count: items.length, items };
+    });
+    return sections.some((section, index) => section !== briefing.sections[index])
+      ? { ...turn, morning_briefing: { ...briefing, sections } }
+      : turn;
+  });
+}
+
 export function clearWikiCurationFromBriefings(turns: Turn[], sha?: string | null): Turn[] {
   return turns.map((turn) => {
     const briefing = turn.morning_briefing;
@@ -88,5 +109,19 @@ export function clearWikiCurationFromBriefings(turns: Turn[], sha?: string | nul
       }
     }
     return changed ? { ...turn, morning_briefing: { ...briefing, sections } } : turn;
+  });
+}
+
+export function updateTopicsInBriefings(
+  turns: Turn[], topicId: number, update: (topic: BriefingTopic) => BriefingTopic,
+): Turn[] {
+  return turns.map((turn) => {
+    const briefing = turn.morning_briefing;
+    if (!briefing) return turn;
+    const sections = briefing.sections.map((section) => section.kind === "topics" ? {
+      ...section,
+      items: section.items.map((topic) => topic.topic_id === topicId ? update(topic) : topic),
+    } : section);
+    return { ...turn, morning_briefing: { ...briefing, sections } };
   });
 }

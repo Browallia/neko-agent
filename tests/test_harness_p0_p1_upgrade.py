@@ -216,7 +216,7 @@ def test_resolve_main_effort_prefers_explicit_setting_and_aligns(monkeypatch):
     preferred = {**legacy, "main_effort": "xhigh"}
     assert codex_catalog.resolve_main_effort(preferred, "codex", "default") == "high"
     assert codex_catalog.resolve_main_effort(preferred, "claude", "default") == "xhigh"
-    assert codex_catalog.resolve_main_effort(preferred, "agy", "gemini-4-neon-high") == ""
+    assert codex_catalog.resolve_main_effort(preferred, "agy", "gemini-2.5-pro-high") == ""
     for provider in ("deepseek", "ollama", "local"):
         assert codex_catalog.resolve_main_effort(preferred, provider, "default") == ""
 
@@ -739,7 +739,7 @@ def test_p0_2_agy_adapter_passes_effort_when_supported_and_read_only_when_sandbo
     class FakeStdout:
         def __init__(self):
             self._lines = [
-                json.dumps({"type": "result", "result": {"response": "分析完成"}}).encode("utf-8") + b"\n"
+                json.dumps({"event": "result", "result": {"response": "分析完成"}}).encode("utf-8") + b"\n"
             ]
 
         async def readline(self):

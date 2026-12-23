@@ -79,6 +79,8 @@ htmlcov/
 *.egg-info/
 
 # Frontend and tools
+!/frontend/src/components/wiki/
+!/frontend/src/lib/wiki/
 .tools/
 node_modules/
 frontend/dist/
@@ -98,6 +100,8 @@ Thumbs.db
 
 # Keep private local tests ignored.
 tests/*
+!tests/orchestration/
+!tests/orchestration/*.py
 !tests/conftest.py
 !tests/test_r1_r7.py
 !tests/test_v2_harness_wiki.py
@@ -107,6 +111,7 @@ tests/*
 !tests/test_subtask_phase2_phase3.py
 !tests/test_semantic_routing.py
 !tests/test_safety_harness.py
+!tests/test_dsh_adapter.py
 
 !tests/test_todo_space_consistency.py
 !tests/test_todo_reminders.py
@@ -119,6 +124,7 @@ tests/*
 !tests/test_subtask_fallback.py
 !tests/test_subtask_review.py
 !tests/test_continuations.py
+!tests/test_issue2_phase1.py
 !tests/test_morning_briefing.py
 !tests/test_wiki_curation.py
 !tests/test_todo_summaries.py
@@ -127,6 +133,7 @@ tests/*
 !tests/test_harness_p0_p1_upgrade.py
 !tests/test_agy_catalog.py
 !tests/test_codex_channels.py
+!tests/test_agy_adapter.py
 !tests/test_plugin_platform_p1.py
 
 !tests/test_plugin_platform_p2.py
@@ -135,3 +142,4 @@ tests/*
 !tests/test_version_release.py
 
 !tests/test_updater.py
+!tests/test_devices.py

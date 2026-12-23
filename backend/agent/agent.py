@@ -297,7 +297,9 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     if choice:
         selected_tools |= PREFERENCE_TOOLS
     if local_model:
-        selected_tools = LOCAL_TOOLS | ({"search_tools"} if plugins.schemas() else set())
+        selected_tools = LOCAL_TOOLS | (selected_tools & {"attach_reply_image"})
+        if plugins.schemas():
+            selected_tools.add("search_tools")
     web_settings = WebSearchConfig.parse(settings)
     web_registry = ToolRegistry(subtasks.safe_detail)
     if web_settings.mode in ("auto", "builtin"):
@@ -348,9 +350,9 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 t for t in round_tools if t["function"]["name"] not in blocked
             ]
         if local_model:
-            local_allowed = LOCAL_TOOLS
+            local_allowed = LOCAL_TOOLS | (selected_tools & {"attach_reply_image"})
             if plugin_schemas := plugins.schemas():
-                local_allowed = LOCAL_TOOLS | {"search_tools"} | {
+                local_allowed |= {"search_tools"} | {
                     schema["function"]["name"] for schema in plugin_schemas
                 }
             round_tools = [
@@ -359,7 +361,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         if round_idx < round_limit - 1 and not (provider == "ollama" and images):
             round_tools = (round_tools or []) + web_registry.schemas()
         mcp_ctx = None
-        if provider in ("codex", "claude") and round_tools is not None:
+        if provider in ("codex", "claude", "dsh") and round_tools is not None:
             turn_serial = {
                 "id": turn.get("id"),
                 "domain": turn.get("domain"),
@@ -388,7 +390,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             allow_tools=not plugin_attention_turn,
             **(
                 {"steer_hook": steer_hook}
-                if provider == "codex" and steer_hook and not plugin_attention_turn
+                if provider in ("codex", "dsh") and steer_hook and not plugin_attention_turn
                 else {}
             ),
         )
@@ -432,6 +434,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                     if isinstance(subtask_row, dict):
                         created_subtasks.append(subtask_row)
                         known_tasks.add(subtask_row["id"])
+                    if item.get("reply_media"):
+                        yield {"reply_media": item["reply_media"]}
                     if item.get("decision"):
                         decision_card = item["decision"]
                         yield {"decision": decision_card}
@@ -570,12 +574,13 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 parsed_args = {}
 
             parsed_args = redact_data(parsed_args)
+            trace_args = {} if fn_name == "attach_reply_image" else parsed_args
             yield {"status": f"正在调用：{TOOL_LABELS.get(fn_name, fn_name)}…"}
             yield {
                 "tool_call": {
                     "id": tc_id,
                     "name": fn_name,
-                    "arguments": parsed_args,
+                    "arguments": trace_args,
                 }
             }
             started_tool = time.monotonic()
@@ -636,7 +641,10 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 ok = bool(result) and not result.startswith("工具错误")
                 result_obj, summary, subtask_row = {"ok": ok, "result": result}, "MCP 工具", None
             else:
-                ok, result_obj, summary, subtask_row = execute_tool(fn_name, parsed_args, turn)
+                tool_options = {"emit_reply_media": False} if fn_name == "attach_reply_image" else {}
+                ok, result_obj, summary, subtask_row = execute_tool(fn_name, parsed_args, turn, **tool_options)
+            if fn_name == "attach_reply_image" and ok:
+                yield {"reply_media": result_obj["media"]}
             telemetry.tool(started_tool, ok)
             if fn_name == "check_cli" and "state" not in result_obj:
                 result_obj.update(
@@ -660,7 +668,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             trace_entry = {
                 "id": tc_id,
                 "name": fn_name,
-                "arguments": parsed_args,
+                "arguments": trace_args,
                 "ok": ok,
                 "summary": summary,
                 "subtask_id": subtask_row["id"] if subtask_row else None,

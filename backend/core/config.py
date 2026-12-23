@@ -21,7 +21,7 @@ ROOT = Path(
 DEEPSEEK_BASE_URL = (
     os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").strip().rstrip("/")
 )
-DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-flash").strip()
+DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip()
 ANTHROPIC_BASE_URL = os.getenv("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
 CLAUDE_DEFAULT_MODEL = os.getenv("CLAUDE_DEFAULT_MODEL", "default").strip() or "default"
@@ -110,6 +110,7 @@ CODEX_BIN = _detect_binary(
     ),
 )
 CLAUDE_BIN = _detect_binary("CLAUDE_BIN", ("~/.local/bin/claude", "claude"))
+DSH_DEFAULT_MODEL = os.getenv("DSH_DEFAULT_MODEL", "deepseek-chat").strip() or "deepseek-chat"
 AGY_DEFAULT_MODEL = os.getenv("AGY_DEFAULT_MODEL", "default").strip() or "default"
 CODEX_DEFAULT_MODEL = os.getenv("CODEX_DEFAULT_MODEL", "default").strip() or "default"
 CODEX_SANDBOX = os.getenv("CODEX_SANDBOX", "danger-full-access").strip() or "danger-full-access"

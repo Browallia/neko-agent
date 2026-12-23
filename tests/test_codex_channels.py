@@ -7,6 +7,15 @@ from backend.core import config
 from backend.runtime import codex_catalog, codex_deepseek, quotas
 
 
+@pytest.mark.parametrize(("name", "label"), [
+    ("codex-exampleAPI", "ExampleAPI"), ("custom-bridge", "custom-bridge"), ("codex-", "codex-"),
+])
+def test_provider_channel_label(name, label):
+    channels = {}
+    codex_catalog._parse({"models": [{"slug": "gpt-4.1", "visibility": "list"}]}, channels, name)
+    assert channels["gpt-4.1"] == {"channel": label, "kind": "provider"}
+
+
 def test_channel_order_and_overrides(tmp_path, monkeypatch):
     catalog = tmp_path / "models.json"
     entries = [

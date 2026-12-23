@@ -10,10 +10,10 @@ from fastapi.testclient import TestClient
 from backend.core import config, storage
 from backend.runtime import runners, subtask_fallback, subtask_review, subtasks
 
-GEMINI = "ies-gemini-4-neon"
-GEMINI_PEER = "example/peer/gemini-4-neon"
-GPT = "ies-gpt-6.2-sol"
-GPT_PEER = "example/peer/gpt-6.2-sol"
+GEMINI = "gemini-2.5-pro"
+GEMINI_PEER = "custom/proxy/gemini-2.5-pro"
+GPT = "gpt-5.4"
+GPT_PEER = "custom/proxy/gpt-5.4"
 RULES = (
     "# 交互行为规则\n"
     "- 后台子任务失败时按互备规则自动重试："

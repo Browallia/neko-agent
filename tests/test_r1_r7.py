@@ -48,10 +48,13 @@ def add_turn(db, text="问个问题", decision=None):
 @pytest.mark.parametrize(
     "origin,allowed",
     [
-        ("http://localhost:5173", True),
-        ("https://127.0.0.1:65535", True),
-        ("http://[::1]:8000", True),
         ("http://localhost", True),
+        ("HTTP://LOCALHOST", True),
+        ("http://localhost:5173", False),
+        ("https://localhost", False),
+        ("http://127.0.0.1", False),
+        ("https://127.0.0.1:65535", False),
+        ("http://[::1]:8000", False),
         ("https://external.invalid", False),
         ("http://localhost.external.invalid", False),
         ("http://external.invalid@localhost:8000", False),
@@ -81,7 +84,8 @@ def test_r1_upload_and_referer_fallback(client, monkeypatch):
 
     assert upload({"Origin": "https://external.invalid"}).status_code == 403
     assert upload({"Referer": "https://external.invalid/path"}).status_code == 403
-    assert upload({"Referer": "http://localhost:5173/path"}).status_code == 200
+    assert upload({"Referer": "http://localhost:5173/path"}).status_code == 403
+    assert upload({"Referer": "http://localhost/path"}).status_code == 200
     assert upload({}).status_code == 200
     assert (
         upload(
@@ -327,6 +331,11 @@ def test_r4_dreaming_profile_read_modify_write_holds_lock(agent_home, monkeypatc
 
 
 def test_r5_network_summary_releases_connection_before_writing(agent_home, monkeypatch):
+    from backend.runtime.adapters import dsh_acp
+
+    retired = []
+    monkeypatch.setattr(dsh_acp, "retire_main_session", lambda: retired.append(True))
+    storage.set_settings({"dsh_main_thread_id": "old-session"})
     with storage.database() as db:
         add_turn(db)
     original_database = storage.database
@@ -353,6 +362,8 @@ def test_r5_network_summary_releases_connection_before_writing(agent_home, monke
     assert result["compacted"]
     assert result["compaction"]["summary"] == "合成摘要"
     assert "合成摘要" in (storage.MEM / "session_summary.md").read_text()
+    assert storage.get_settings()["dsh_main_thread_id"] == ""
+    assert retired == [True]
 
 
 def test_r5_simultaneous_summaries_commit_once(agent_home, monkeypatch):
@@ -536,3 +547,19 @@ def test_r7_failed_decision_retries_only_without_writes(
     assert (
         client.post("/api/chat/send", json=payload, headers=headers).status_code == 409
     )
+
+
+@pytest.mark.parametrize("field", ["web_search_tavily_api_key", "web_search_brave_api_key"])
+def test_settings_validation_does_not_echo_search_keys(monkeypatch, field):
+    monkeypatch.setattr(web, "TOKEN", "settings-test-token")
+    client = TestClient(web.app)
+    key = "synthetic-key-value-" * 40
+    response = client.put(
+        "/api/settings",
+        json={field: key},
+        headers={"Authorization": "Bearer settings-test-token"},
+    )
+    assert response.status_code == 422
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json() == {"detail": "设置参数无效，请检查输入"}
+    assert key not in response.text

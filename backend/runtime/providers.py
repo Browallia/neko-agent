@@ -18,8 +18,10 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 
 from backend.core import config
 from backend.runtime import quotas, runners
+from backend.runtime.adapters import dsh_acp, dsh_config
 
 api = APIRouter(prefix="/api/providers")
+
 Provider = Literal["agy", "codex"]
 KEY = "DEEPSEEK_API_KEY"
 _credentials = Lock()
@@ -91,6 +93,7 @@ def persist(value: str):
             raise HTTPException(500, "无法更新本机凭证文件，请检查权限与格式") from None
         config.activate_deepseek(value)
         quotas.invalidate()
+        dsh_acp.retire_main_session()
         return key_status()
 
 
@@ -240,16 +243,21 @@ async def shutdown():
 @api.get("/auth")
 async def auth(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    agy, codex, deepseek = await asyncio.gather(
+    agy, codex, deepseek, dsh = await asyncio.gather(
         asyncio.to_thread(probe, "agy"),
         asyncio.to_thread(probe, "codex"),
         asyncio.to_thread(check_deepseek),
+        dsh_config.probe_health(refresh=True),
     )
     await asyncio.to_thread(quotas.invalidate)
     return {
         "agy": dict(agy, pending="agy" in _sessions),
         "codex": dict(codex, pending="codex" in _sessions),
         "deepseek": deepseek,
+        "dsh": {
+            "status": dsh.status, "notice": dsh.detail, "command": dsh_config.INSTALL,
+            "shares_key_with": "deepseek" if dsh_config.shared_balance() else None,
+        },
     }
 
 

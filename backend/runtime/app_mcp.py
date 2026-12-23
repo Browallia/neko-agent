@@ -366,6 +366,10 @@ def execute_mcp_call(
             {"operation": "read_skill", "slug": args.get("slug")}, timeout=5,
         )
 
+    if name == "attach_reply_image":
+        turn["_app_mcp"] = True
+        turn["_background_app_mcp"] = bool(turn.get("subtask_id"))
+
     subtask_row = None
     if skill_response.get("ok") is True:
         item = skill_response["skill"]
@@ -397,12 +401,13 @@ def execute_mcp_call(
             "id": call_id,
             "kind": "tool",
             "name": name,
-            "arguments": args,
+            "arguments": {} if name == "attach_reply_image" else args,
             "ok": ok,
             "summary": summary,
             "subtask": subtask_row,
             "decision": decision_card,
             "body": body_text,
+            **({"reply_media": result_obj["media"]} if name == "attach_reply_image" and ok else {}),
         },
     )
     return result_obj
@@ -433,7 +438,29 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
 
 
 async def main() -> None:
+    reload_path = (
+        os.getenv("NEKO_APP_CONTEXT_FILE", "")
+        if os.getenv("NEKO_APP_RELOAD_CONTEXT") == "1"
+        else ""
+    )
     ctx = _load_context()
+    cached_context = None
+
+    def active_context():
+        nonlocal ctx, cached_context
+        if not reload_path:
+            return ctx
+        try:
+            raw = Path(reload_path).read_bytes()
+            if raw != cached_context:
+                value = json.loads(raw)
+                if not isinstance(value, dict) or not isinstance(value.get("turn"), dict):
+                    return None
+                ctx, cached_context = value, raw
+            return ctx
+        except (OSError, ValueError):
+            return None
+
     server = Server(APP_MCP_NAME)
     web = None
     web_names = frozenset()
@@ -442,20 +469,27 @@ async def main() -> None:
         from backend.runtime.web_tools import WEB_TOOLS
 
         web = web_mcp
-        web_names = WEB_TOOLS.difference(ctx.get("blocked_tools") or ())
+        web_names = WEB_TOOLS
 
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
-        tools = list_mcp_tools(ctx)
+        active = active_context()
+        if active is None:
+            return []
+        tools = list_mcp_tools(active)
         if web is not None:
-            tools.extend(tool for tool in await web.list_web_tools() if tool.name in web_names)
+            allowed = web_names.difference(active.get("blocked_tools") or ())
+            tools.extend(tool for tool in await web.list_web_tools() if tool.name in allowed)
         return tools
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict):
-        if web is not None and name in web_names:
+        active = active_context()
+        if active is None:
+            return {"ok": False, "error": "当前没有运行中的主会话轮次"}
+        if web is not None and name in web_names and name not in (active.get("blocked_tools") or ()):
             return await web.call_web_tool(name, arguments)
-        result = await asyncio.to_thread(execute_mcp_call, name, arguments, ctx)
+        result = await asyncio.to_thread(execute_mcp_call, name, arguments, active)
         return result
 
     async with stdio_server() as (read, write):

@@ -2,14 +2,36 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
+    <meta name="referrer" content="no-referrer" />
     <meta
       name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#faf6f0" />
+    <meta name="theme-color" content="#1c1917" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Neko" />
+    <script>
+      (() => {
+        let theme;
+        try {
+          theme = localStorage.getItem("theme");
+        } catch {
+          // Storage can be unavailable on the initial navigation.
+        }
+        const dark = theme === "dark" ||
+          (theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        document.querySelector('meta[name="theme-color"]').content = dark ? "#1c1917" : "#faf6f0";
+      })();
+    </script>
+    <style>
+      html { background-color: var(--bg-canvas, #faf6f0); }
+      html[data-theme="dark"] {
+        background-color: var(--bg-canvas, #1c1917);
+        color-scheme: dark;
+      }
+    </style>
     <link rel="icon" href="./favicon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png" />

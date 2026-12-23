@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
-from backend.core import storage
+from backend.core import media, storage
 from backend.knowledge.router import SECRET
 
 TERMINAL = {"done", "failed", "cancelled"}
@@ -166,7 +166,7 @@ def listing():
 
 def _dependencies(db, serialized):
     return db.execute(
-        """SELECT id,status FROM subtasks
+        """SELECT * FROM subtasks
            WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id""",
         (serialized,),
     ).fetchall()
@@ -239,6 +239,16 @@ def _insert_message(db, plan, content, reply):
     return mid
 
 
+def running_turn(db, mid):
+    return db.execute(f"SELECT * FROM continuation_plans {_READY} AND message_id=?", (mid,)).fetchone()
+
+
+def media_task_ids(db, plan):
+    from backend.runtime.subtasks import continuation_delivery_attempts
+
+    return continuation_delivery_attempts(db, plan_task_ids(plan)) if plan else {}
+
+
 def _save_delivery_items(db, plan, rows):
     from backend.runtime.subtasks import continuation_task_item
 
@@ -276,11 +286,16 @@ def _fail_pending(db, plan, error):
         db.execute(
             "UPDATE continuation_plans SET message_id=? WHERE id=?", (mid, plan["id"])
         )
+        media.move(db, media.pending_images(db, [row["id"] for row in rows]), mid)
         db.notify("chat_done", mid)
 
 
 def _evaluate(db, plan):
-    from backend.runtime.subtasks import dependency_delivery_rows, dependency_digest
+    from backend.runtime.subtasks import (
+        delivery_status,
+        dependency_delivery_rows,
+        dependency_digest,
+    )
 
     ids = _decode_dependencies(plan["wait_for_subtask_ids"])
     if ids is None:
@@ -292,8 +307,10 @@ def _evaluate(db, plan):
         return "failed"
     if any(row["status"] not in TERMINAL for row in rows):
         return "pending"
+    # A terminal execution may still have a partial, blocked, or auth-gated delivery.
     bad = [
-        f"#{row['id']}（{row['status']}）" for row in rows if row["status"] != "done"
+        f"#{row['id']}（{row['status'] if row['status'] == 'cancelled' else delivery_status(row)}）"
+        for row in rows if delivery_status(row) != "done"
     ]
     if plan["trigger_mode"] == "all_succeeded" and bad:
         _fail_pending(
@@ -400,10 +417,13 @@ def next_turn():
             if turn["reply"] or turn["decision"]:
                 settle_delivery(db, plan["id"], mid)
                 continue
-            turn["_continuation_context"] = plan["dependency_context"]
-            turn["_continuation_delivery_attempts"] = subtasks.continuation_delivery_attempts(
-                db, plan_task_ids(plan)
+            attempts = subtasks.continuation_delivery_attempts(db, plan_task_ids(plan))
+            images = media.continuation_images(db, attempts)
+            turn["_continuation_context"] = (
+                {"digest": plan["dependency_context"], "images": images}
+                if images else plan["dependency_context"]
             )
+            turn["_continuation_delivery_attempts"] = attempts
             return plan["id"], turn
     return None
 
@@ -458,6 +478,7 @@ def settle_delivery(db, plan_id, mid, error=None, *, stopped=False, attempts=Non
             storage.sync_message_fts(db, mid)
     else:
         rows = subtasks.complete_continuation_delivery(db, ids, attempts)
+    media.move(db, media.pending_images(db, [row["id"] for row in rows]), mid)
     _save_delivery_items(db, plan, rows)
     if turn["decision"] or not (error or stopped):
         _close_callback_decisions(db, sorted(set(ids).union(row["id"] for row in rows)), mid)

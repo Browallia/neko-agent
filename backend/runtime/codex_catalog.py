@@ -18,7 +18,7 @@ from backend.core import config
 from backend.runtime import codex_deepseek
 
 # Conservative cold start for installations with no local model metadata.
-_FALLBACK = dict.fromkeys(("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"), ())
+_FALLBACK: dict[str, tuple[str, ...]] = {}
 _SLUG_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,159}")
 _EFFORT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 
@@ -87,6 +87,8 @@ def supports_web_search(codex_home: Path, settings: dict, model: str) -> bool | 
 
 def _parse(data: dict, channels: dict | None = None, name: str = "") -> dict[str, tuple[str, ...]]:
     result: dict[str, tuple[str, ...]] = {}
+    suffix = name.removeprefix("codex-")
+    provider_label = suffix[:1].upper() + suffix[1:] if suffix and suffix != name else name
     for entry in data.get("models", []):
         if not isinstance(entry, dict):
             continue
@@ -111,7 +113,7 @@ def _parse(data: dict, channels: dict | None = None, name: str = "") -> dict[str
                 }
             else:
                 channels[slug] = {
-                    "channel": "Copilot" if name == "codex-copilot" else name,
+                    "channel": provider_label,
                     "kind": "provider",
                 }
         levels = (
@@ -392,6 +394,10 @@ def supported_efforts(provider: str, model: str = "default") -> tuple[str, ...]:
     m = (model or "").strip() or "default"
     if prov == "codex":
         return choices().get(m, ())
+    if prov == "dsh":
+        from backend.runtime import dsh_catalog
+
+        return dsh_catalog.efforts(m)
     if not _MODEL_EMBEDDED_EFFORT_RE.search(m):
         return cli_effort_levels(prov)
     return ()
@@ -407,6 +413,8 @@ def all_supported_efforts(routes: dict[str, list[str]]) -> dict[str, dict[str, l
             model: [] if _MODEL_EMBEDDED_EFFORT_RE.search(model) else list(levels)
             for model in routes[provider]
         }
+    if "dsh" in routes:
+        capabilities["dsh"] = {model: list(supported_efforts("dsh", model)) for model in routes["dsh"]}
     if "codex" in routes:
         codex_models = choices()
         capabilities["codex"] = {

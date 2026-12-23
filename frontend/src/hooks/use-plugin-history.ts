@@ -17,7 +17,7 @@ export function initialView(hash: string, routes?: Routes) {
   return isPluginHash(hash) ? "插件" : workspaceRoute(hash, routes) ?? "主会话";
 }
 
-type Entry<View> = { index: number; hash: string; view: View };
+type Entry<View> = { index: number; hash: string; view: View; target?: number };
 
 function readEntry<View>(): Entry<View> | undefined {
   const entry = window.history.state?.nekoPluginNavigation;
@@ -33,13 +33,14 @@ function writeEntry<View>(entry: Entry<View>, replace: boolean) {
 }
 
 export function usePluginHistory<View extends string>(view: View, pluginView: View, fallback: View,
-  onNavigate: (next: View, hash: string) => boolean, resolveRoute?: (hash: string) => View | undefined) {
+  onNavigate: (next: View, hash: string, target?: number) => boolean,
+  resolveHash?: (hash: string) => View | undefined) {
   const current = useRef<Entry<View> | undefined>(undefined);
   const restoring = useRef(false);
-  const write = useCallback((next: View, hash: string, replace = false) => {
+  const write = useCallback((next: View, hash: string, replace = false, target?: number) => {
     const previous = current.current;
-    if (previous?.hash === hash && previous.view === next) return;
-    const entry = { view: next, hash, index: (previous?.index ?? 0) + (replace ? 0 : 1) };
+    if (previous?.hash === hash && previous.view === next && previous.target === target) return;
+    const entry = { view: next, hash, target, index: (previous?.index ?? 0) + (replace ? 0 : 1) };
     writeEntry(entry, replace);
     current.current = entry;
   }, []);
@@ -67,10 +68,10 @@ export function usePluginHistory<View extends string>(view: View, pluginView: Vi
     const next = {
       index: entry?.index ?? previous.index + 1,
       hash,
-      view: isPluginHash(hash) ? pluginView : resolveRoute?.(hash) ??
+      view: isPluginHash(hash) ? pluginView : resolveHash?.(hash) ??
         (hash || entry?.view.startsWith("#") ? fallback : entry?.view ?? fallback),
     };
-    if (onNavigate(next.view, hash)) {
+    if (onNavigate(next.view, hash, entry?.target)) {
       current.current = next;
       if (!entry) writeEntry(next, true);
     } else if (entry && entry.index !== previous.index) {
@@ -98,17 +99,24 @@ export function usePluginHistory<View extends string>(view: View, pluginView: Vi
 }
 
 export function useAppHistory(view: string, guard: RefObject<((hash: string) => boolean) | null>,
-  showView: (next: string, id?: number) => void, routes: Routes | undefined) {
+  showView: (next: string, id?: number) => void, routes: Routes | undefined, wiki?: {
+    guard: RefObject<((hash: string) => boolean) | null>;
+    matches: (hash: string) => boolean;
+    restore: (hash: string) => void;
+    open: () => boolean;
+  }) {
   const [workspaceHash, setWorkspaceHash] = useState(() => window.location.hash);
   function allow(hash: string) {
+    if (view === "Wiki") return wiki?.guard.current?.(hash) !== false;
     return view !== "插件" || guard.current?.(hash) !== false;
   }
-  const write = usePluginHistory(view, "插件", "主会话", (next, hash) => {
+  const write = usePluginHistory(view, "插件", "主会话", (next, hash, id) => {
     if (!allow(hash)) return false;
+    if (next === "Wiki") wiki?.restore(hash);
     setWorkspaceHash(hash);
-    if (next !== view) showView(next);
+    if (next !== view || id !== undefined) showView(next, id);
     return true;
-  }, hash => workspaceRoute(hash, routes));
+  }, hash => wiki?.matches(hash) ? "Wiki" : workspaceRoute(hash, routes));
 
   // Deep links arrive before the authenticated catalog. Reconcile the current
   // URL (not the launch URL) and retire a disabled workbench without pushing
@@ -116,7 +124,7 @@ export function useAppHistory(view: string, guard: RefObject<((hash: string) => 
   useLayoutEffect(() => {
     if (!routes) return;
     const hash = window.location.hash;
-    if (isPluginHash(hash)) return;
+    if (isPluginHash(hash) || wiki?.matches(hash)) return;
     const route = workspaceRoute(hash, routes);
     if (route && route !== view) {
       write(route, hash, true);
@@ -139,15 +147,17 @@ export function useAppHistory(view: string, guard: RefObject<((hash: string) => 
   }, [write, routes, view]);
 
   function go(next: string, id?: number) {
+    if (next === "Wiki" && wiki) return wiki.open();
     const route = workspaceRoute(next, routes);
-    if (next.startsWith("#") && !route) return;
-    const leavingRoute = view === "插件" || view.startsWith("#");
+    if (next.startsWith("#") && !route) return false;
+    const leavingRoute = view === "插件" || view === "Wiki" || view.startsWith("#");
     const hash = next === "插件" ? "#plugins" : route ?? "";
-    if (!allow(hash)) return;
-    write(next, hash, !leavingRoute && !hash);
+    if (!allow(hash)) return false;
+    write(next, hash, !leavingRoute && !hash, id);
     if (route) setWorkspaceHash(hash);
     showView(next, id);
+    return true;
   }
 
-  return { go, writePluginHash, workspaceHash, writeWorkspaceHash };
+  return { go, writePluginHash, workspaceHash, writeWorkspaceHash, write, allow };
 }

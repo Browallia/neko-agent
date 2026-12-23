@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -24,6 +25,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_DOWNLOAD = 64 << 20
 MAX_EXPANDED = 256 << 20
 MAX_FILES = 8192
+logger = logging.getLogger(__name__)
 
 
 class UpdateError(ValueError):
@@ -178,60 +180,84 @@ COMMAND_DIAGNOSTICS = (
     (r"permission denied|operation not permitted", "permission denied"),
     (r"no space left on device|disk quota exceeded", "insufficient disk space"),
     (r"read-only file system", "read-only filesystem"),
+    (r"\brequires .+?, which is not installed\b", "pip check found a missing dependency"),
+    (r"\bhas requirement .+? but you have \S+", "pip check found an incompatible dependency version"),
     (r"no matching distribution found|could not find a version that satisfies", "no matching package distribution found"),
+    (r"failed building wheel|failed to build (?:installable )?wheels?", "failed to build a package wheel"),
+    (r"release version/schema mismatch", "Release version/schema mismatch"),
+    (r"modulenotfounderror:|importerror:", "Python import failed"),
     (r"certificate verify failed", "TLS certificate verification failed"),
     (r"temporary failure in name resolution|network is unreachable|connection refused|failed to download", "network or download failure"),
 )
 
 
-def command_diagnostic(exc):
-    for output in (exc.stderr, exc.stdout):
-        if not output:
-            continue
-        # Inspect both the initial setup messages and the final error summary.
-        sample = output if len(output) <= 8192 else f"{output[:4096]} {output[-4096:]}"
+def _output_diagnostic(output):
+    if not output:
+        return None
+    # Inspect bounded samples of the setup messages and final error independently.
+    samples = (output,) if len(output) <= 8192 else (output[:4096], output[-4096:])
+    for sample in samples:
+        if isinstance(sample, bytes):  # TimeoutExpired captures bytes even with text=True.
+            sample = sample.decode(errors="replace")
         sample = " ".join(sample.lower().split())
         for pattern, summary in COMMAND_DIAGNOSTICS:
             if match := re.search(pattern, sample):
                 return summary.format(*match.groups())
+    return None
+
+
+def command_diagnostic(exc):
+    for output in (exc.stderr, exc.stdout):
+        if summary := _output_diagnostic(output):
+            return summary
     return f"exit status {exc.returncode}"
 
 
-def run(argv, *, cwd=None, env=None, capture=False, timeout=300):
+def run(argv, *, cwd=None, env=None, capture=False, timeout=300, operation=None):
     command = os.path.basename(argv[0])
+    details = []
     try:
         result = subprocess.run(
             argv, check=True, cwd=cwd, env=env, timeout=timeout, text=True, errors="replace",
             stdin=subprocess.DEVNULL, capture_output=True,
         )
-    except subprocess.CalledProcessError as exc:
-        reason = command_diagnostic(exc)
-    except subprocess.TimeoutExpired:
-        reason = "timed out"
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        if isinstance(exc, subprocess.CalledProcessError):
+            reason = command_diagnostic(exc)
+            status = f"exit status {exc.returncode}"
+        else:
+            status = reason = "timed out"
+        for stream, output in (("stderr", exc.stderr), ("stdout", exc.stdout)):
+            if output:
+                # Log only recognized diagnostics. Build tooling can print arbitrary credentials.
+                summary = _output_diagnostic(output) or "unrecognized output"
+                details.append(f"{stream}: {summary}")
     except OSError as exc:
-        reason = os.strerror(exc.errno) if exc.errno else "could not start command"
+        status = reason = os.strerror(exc.errno) if exc.errno else "could not start command"
     else:
         return result.stdout if capture else None
+    logger.warning("%s failed during update (%s)", operation or command, "; ".join([status, *details]))
     raise UpdateError(f"{command} command failed during update ({reason})")
 
 
 def venv_commands(path):
     yield "venv", [sys.executable, "-m", "venv", str(path)]
-    # uv needs --seed to install pip. virtualenv seeds from bundled wheels by
-    # default, so it can provide pip offline without the system's ensurepip.
+    # uv resolves the dependencies of its seed packages. virtualenv can seed pip
+    # offline, but its bundled packages are installed without resolving dependencies.
     if uv := shutil.which("uv"):
         yield "uv", [uv, "venv", "--python", sys.executable, "--seed", str(path)]
+    pip_seed = ["--no-periodic-update", "--no-setuptools", "--no-wheel", str(path)]
     if virtualenv := shutil.which("virtualenv"):
-        yield "virtualenv", [virtualenv, "-p", sys.executable, "--no-periodic-update", str(path)]
-    yield "python -m virtualenv", [sys.executable, "-m", "virtualenv", "--no-periodic-update", str(path)]
+        yield "virtualenv", [virtualenv, "-p", sys.executable, *pip_seed]
+    yield "python -m virtualenv", [sys.executable, "-m", "virtualenv", *pip_seed]
 
 
 def create_venv(path, python):
     failures = []
     for method, argv in venv_commands(path):
         try:
-            run(argv)
-            run([str(python), "-I", "-m", "pip", "--version"])
+            run(argv, operation=method)
+            run([str(python), "-I", "-m", "pip", "--version"], operation=f"{method} pip probe")
         except UpdateError as exc:
             failures.append(f"{method}: {exc}")
             try:
@@ -269,8 +295,8 @@ def prepare_venv(path, requirements):
     try:
         # Install at the final pathname because executable scripts contain absolute shebangs.
         create_venv(path, python)
-        run([str(python), "-m", "pip", "install", "-r", str(requirements)])
-        run([str(python), "-m", "pip", "check"])
+        run([str(python), "-m", "pip", "install", "-r", str(requirements)], operation="pip install")
+        run([str(python), "-m", "pip", "check"], operation="pip check")
         (path / ".neko-ready").touch()
     except BaseException:
         shutil.rmtree(path, ignore_errors=True)

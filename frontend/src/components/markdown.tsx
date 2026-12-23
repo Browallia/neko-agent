@@ -2,16 +2,8 @@ import { createElement, Fragment, memo, useRef, useState, type ReactNode } from 
 import MarkdownIt, { type Token } from "markdown-it";
 import { Check, Copy } from "lucide-react";
 import { localMarkdownPath, markdownLinkPath } from "../lib/markdown-artifacts";
+import { isWebLink, isWikiPageLink } from "../lib/markdown-links";
 import { ArtifactText, MarkdownArtifactLink } from "./artifact-links";
-
-function isWebLink(href: string) {
-  try {
-    const { protocol } = new URL(href);
-    return protocol === "https:" || protocol === "http:";
-  } catch {
-    return false;
-  }
-}
 
 function CodeBlock({ lang, code, threshold }: { lang: string; code: string; threshold?: number }) {
   const [expanded, setExpanded] = useState(false);
@@ -59,7 +51,7 @@ function CodeBlock({ lang, code, threshold }: { lang: string; code: string; thre
 const parser = new MarkdownIt({ html: false, linkify: true }).disable("image");
 parser.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
 parser.validateLink = (url) =>
-  (/^https?:\/\//i.test(url) && isWebLink(url)) || Boolean(markdownLinkPath(url));
+  isWebLink(url) || isWikiPageLink(url) || Boolean(markdownLinkPath(url));
 
 type TutorialMarkdown = {
   renderImage: (src: string, alt: string) => ReactNode;
@@ -116,9 +108,13 @@ const classes: Record<string, string> = {
 };
 
 // Only emit known elements and attributes. Source HTML stays in text nodes.
-function renderTokens(tokens: Token[], options: { tutorial?: TutorialMarkdown; threshold?: number } = {},
+type WikiMarkdownOptions = {
+  link: (target: string, label: string) => ReactNode;
+};
+
+function renderTokens(tokens: Token[], options: { wiki?: WikiMarkdownOptions; tutorial?: TutorialMarkdown; threshold?: number } = {},
   linkArtifacts = !options.tutorial): ReactNode[] {
-  const { tutorial, threshold = tutorial?.collapsibleCodeThreshold } = options;
+  const { wiki, tutorial, threshold = tutorial?.collapsibleCodeThreshold } = options;
   let index = 0;
   function read(linkArtifacts: boolean): ReactNode[] {
     const nodes: ReactNode[] = [];
@@ -145,6 +141,8 @@ function renderTokens(tokens: Token[], options: { tutorial?: TutorialMarkdown; t
               >
                 {children}
               </a>
+            ) : !tutorial && isWikiPageLink(href) ? (
+              <a key={key} href={href}>{children}</a>
             ) : navigate ? (
               <button key={key} className="plugin-doc-link" type="button" onClick={navigate}>{children}</button>
             ) : path ? (
@@ -153,6 +151,12 @@ function renderTokens(tokens: Token[], options: { tutorial?: TutorialMarkdown; t
               <Fragment key={key}>{children}</Fragment>
             ),
           );
+        } else if (wiki && tag === "blockquote" && token.meta?.wikiCallout) {
+          const { tone, fold, title } = token.meta.wikiCallout as { tone: string; fold?: string; title: string };
+          const className = "wiki-callout is-" + tone;
+          nodes.push(fold
+            ? <details key={key} className={className} open={fold === "+"}><summary>{title}</summary>{children}</details>
+            : <div key={key} className={className} role="note"><strong>{title}</strong>{children}</div>);
         } else if (tag === "table") {
           nodes.push(
             <div className="md-table-wrap" key={key}>
@@ -163,7 +167,7 @@ function renderTokens(tokens: Token[], options: { tutorial?: TutorialMarkdown; t
           nodes.push(
             createElement(
               tag,
-              { key, className: "md-h md-h" + Math.min(4, Number(tag[1])) },
+              { key, id: wiki ? token.attrGet("id") ?? undefined : undefined, className: "md-h md-h" + Math.min(4, Number(tag[1])) },
               children,
             ),
           );
@@ -195,6 +199,8 @@ function renderTokens(tokens: Token[], options: { tutorial?: TutorialMarkdown; t
       } else if (token.type === "image" && tutorial) {
         const alt = token.children?.map((child) => child.content).join("") || content;
         nodes.push(<Fragment key={key}>{tutorial.renderImage(String(token.attrGet("src") ?? ""), alt)}</Fragment>);
+      } else if (wiki && token.type === "wiki_link") {
+        nodes.push(<Fragment key={key}>{wiki.link(String(token.meta?.target ?? ""), content)}</Fragment>);
       } else if (token.children) {
         nodes.push(
           <Fragment key={key}>{renderTokens(token.children, options, linkArtifacts)}</Fragment>,
@@ -203,7 +209,7 @@ function renderTokens(tokens: Token[], options: { tutorial?: TutorialMarkdown; t
         nodes.push(
           <CodeBlock
             key={key}
-            threshold={threshold}
+            threshold={wiki ? 25 : threshold}
             lang={token.info.trim().split(/\s+/)[0]}
             code={content.replace(/\n$/, "")}
           />,
@@ -238,8 +244,12 @@ export const Markdown = memo(function Markdown({ text, inline = false, tutorial,
   if (tutorial) return text ? <div className="md">
     {renderTokens(tutorialParser.parse(text, {}), { tutorial })}
   </div> : null;
-  if (inline) return /\.md\b/i.test(text) ? renderTokens(parser.parseInline(text, {})) : text;
+  if (inline) return /\.md\b|#wiki\/page\//i.test(text) ? renderTokens(parser.parseInline(text, {})) : text;
   return text ? (
     <div className="md">{renderTokens(parser.parse(text, {}), { threshold: collapsibleCodeThreshold })}</div>
   ) : null;
 });
+
+export function WikiMarkdownTokens({ tokens, link }: WikiMarkdownOptions & { tokens: Token[] }) {
+  return <div className="md">{renderTokens(tokens, { wiki: { link } })}</div>;
+}

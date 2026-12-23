@@ -8,10 +8,11 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field, StrictInt
 
 from backend.agent import reply_sanitizer
-from backend.core import attention, storage
+from backend.core import attention, config, storage
 from backend.core.storage import database, fetch_turn, propose_memory
 from backend.knowledge import topics, wiki
 from backend.knowledge.router import record
+from backend.runtime.step_summary import redact_sensitive
 
 router = APIRouter()
 
@@ -212,13 +213,13 @@ def get_message_report(mid: int):
     if loaded is None:
         raise HTTPException(404, "报告不存在")
     path, content = loaded
-    raw_title = " ".join((row["content"] or "").split()).strip()
+    raw_title = " ".join(redact_sensitive(row["content"], str(config.ROOT)).split())
     title = raw_title[:48] if raw_title else f"主会话报告 #{mid}"
     return {
         "id": row["id"],
         "title": title,
         "filename": row["report_path"],
-        "path": str(path),
+        "path": path.as_posix(),
         "content": content,
         "chars": len(content),
     }

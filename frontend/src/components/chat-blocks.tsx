@@ -133,7 +133,7 @@ function humanToolLine(tc: ToolTrace): string {
   return mapped?.done || "已完成";
 }
 
-export function ToolChips({ items }: { items: ToolTrace[] }) {
+export function ToolChips({ items, openWiki }: { items: ToolTrace[]; openWiki: (id: number) => void }) {
   const [expanded, setExpanded] = useState(false);
   if (!items.length) return null;
   const active = items.find((tc) => tc.pending);
@@ -143,6 +143,12 @@ export function ToolChips({ items }: { items: ToolTrace[] }) {
     : items.length === 1
       ? humanToolLine(items[0])
       : `${humanToolLine(items[items.length - 1])}（共 ${items.length} 步）`;
+
+  const wikiIds = [...new Set(items.flatMap((item) => {
+    const id = item.name === "read_wiki" ? item.arguments?.page_id : item.arguments?.wiki_page_id;
+    return ["read_wiki", "save_to_wiki"].includes(item.name) && !item.pending && item.ok !== false
+      && typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? [id] : [];
+  }))];
 
   return (
     <div
@@ -172,6 +178,9 @@ export function ToolChips({ items }: { items: ToolTrace[] }) {
           <ChevronRight className="tool-trace-chevron" aria-hidden="true" />
         )}
       </button>
+      {!!wikiIds.length && <div className="tool-trace-list">
+        {wikiIds.map((id) => <button type="button" key={id} onClick={() => openWiki(id)}>打开专页 #{id} ↗</button>)}
+      </div>}
       {expanded && items.length > 1 && (
         <div className="tool-trace-list">
           {items.map((tc, idx) => (

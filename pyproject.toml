@@ -1,11 +1,17 @@
 [project]
 name = "neko-agent"
-version = "0.9.4"
+version = "1.0.0"
 requires-python = ">=3.11"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "orchestration_p0: release gate for orchestration delivery contracts",
+    "orchestration_p1: orchestration stability and recovery contracts",
+    "orchestration_p2: orchestration trajectory contracts",
+    "phase2_breaker: reserved Phase 2 circuit breaker contract",
+]
 
 [tool.ruff]
 target-version = "py311"

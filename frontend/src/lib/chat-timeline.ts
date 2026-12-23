@@ -1,5 +1,5 @@
 import type { AppEvent } from "../hooks/use-events";
-import type { Turn } from "./chat-types";
+import type { ReplyMedia, Turn } from "./chat-types";
 
 export type ChatCursor = { id?: number; seq: number; status: string };
 export type ChatPage = {
@@ -57,6 +57,13 @@ export function chatCursorAfter(cursor: ChatCursor, event: AppEvent): ChatCursor
   return cursor;
 }
 
+function mergeReplyMedia(items?: ReplyMedia[], incoming?: ReplyMedia[]) {
+  if (!incoming?.length) return items;
+  const byId = new Map((items ?? []).map(item => [item.id, item]));
+  for (const item of incoming) byId.set(item.id, item);
+  return [...byId.values()].slice(0, 4);
+}
+
 export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEvent): Turn[] {
   const { type, id, turn, seq, delta } = event;
   if (type === "chat_user_message" || type === "chat_done") {
@@ -66,23 +73,42 @@ export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEven
     const target = event.to_id ?? id;
     const merged = event.merged_ids ?? (event.from_id === undefined
       ? [] : [event.from_id, ...event.claimed_ids?.slice(0, -1) ?? []]);
+    const migrated = type === "chat_steered"
+      ? turns.filter(item => merged.includes(item.id)).flatMap(item => item.reply_media ?? [])
+      : [];
+    const destination = turns.find(item => item.id === target);
+    const replyMedia = type === "chat_steered" ? mergeReplyMedia(
+      mergeReplyMedia(turn?.reply_media, destination?.reply_media), migrated,
+    ) : turn?.reply_media;
     const updated = turns.map((item): Turn => {
       if (merged.includes(item.id) && typeof target === "number") {
-        return { ...item, reply: "", steer_status: "merged", merged_into_id: target, ui_cards: [], subtasks: [] };
+        return { ...item, reply: "", steer_status: "merged", merged_into_id: target, ui_cards: [], reply_media: undefined, subtasks: [] };
       }
-      if (item.id === target && item.steer_status === "queued") return { ...item, steer_status: "running" };
+      if (item.id === target && (item.steer_status === "queued" || type === "chat_steered")) {
+        return {
+          ...item,
+          steer_status: item.steer_status === "queued" ? "running" : item.steer_status,
+          reply_media: type === "chat_steered" ? replyMedia : item.reply_media,
+        };
+      }
       return item;
     });
-    return turn && cursor.id !== target ? upsertChatTurn(updated, turn) : updated;
+    return turn && cursor.id !== target ? upsertChatTurn(updated,
+      type === "chat_steered" ? { ...turn, reply_media: replyMedia } : turn) : updated;
   }
   if (type === "chat_delta" && id === cursor.id && seq !== undefined && seq > cursor.seq) {
     return turns.map((item) => item.id === id && showsReply(item) ? { ...item, reply: item.reply + delta } : item);
   }
   if (type === "chat_meta") {
-    const { decision, decision_resolved, ui_card, subtask, tool_call, tool_result } = event;
+    const { decision, decision_resolved, ui_card, reply_media, subtask, tool_call, tool_result } = event;
+    const mediaTarget = reply_media ? turns.find(item => item.id === id)?.merged_into_id ?? id : id;
     const updated = turns.map((item) => {
       if (item.id === decision_resolved?.id) return { ...item, decision: decision_resolved.decision };
-      if (item.id !== id) return item;
+      if (item.id !== id) {
+        return reply_media && item.id === mediaTarget
+          ? { ...item, reply_media: mergeReplyMedia(item.reply_media, [reply_media]) } : item;
+      }
+      if (item.steer_status === "merged") return item;
       const cards = ui_card ? [...(item.ui_cards ?? []).filter(
         (card) => card.plugin_id !== ui_card.plugin_id || card.view_id !== ui_card.view_id,
       ), ui_card].slice(0, 2) : item.ui_cards;
@@ -99,7 +125,10 @@ export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEven
           subtask_id: tool_result.subtask_id ?? subtask?.id ?? call.subtask_id,
         } : call);
       }
-      return { ...item, decision: decision ?? item.decision, ui_cards: cards, subtasks, tool_calls };
+      return {
+        ...item, decision: decision ?? item.decision, ui_cards: cards, subtasks, tool_calls,
+        reply_media: reply_media ? mergeReplyMedia(item.reply_media, [reply_media]) : item.reply_media,
+      };
     });
     return updated;
   }

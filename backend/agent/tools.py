@@ -4,13 +4,15 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import date
+from pathlib import Path
 
 from fastapi import HTTPException
 
 from backend.agent import checks, decisions, preferences
 from backend.agent.tool_schemas import PREFERENCE_TOOLS
-from backend.core import storage, todos
+from backend.core import config, media, storage, todos
 from backend.core.storage import (
     database,
     get_settings,
@@ -315,6 +317,7 @@ def knowledge_tool(name, args, turn):
 
 
 TOOL_LABELS = {
+    "attach_reply_image": "附加图片",
     "web_search": "联网检索",
     "web_fetch": "网页抓取",
     "read_skill": "读取 Skill",
@@ -354,6 +357,7 @@ def execute_tool(
     *,
     request_approval: Callable[[str, dict, dict], str] | None = None,
     plugin_only: bool = False,
+    emit_reply_media: bool = True,
 ) -> tuple[bool, dict, str, dict | None]:
     """Execute a registered tool safely. Returns (ok, payload, summary, created_subtask)."""
     from backend.plugins import manager as plugins
@@ -496,6 +500,53 @@ def execute_tool(
             and (name == "update_profile" or args.get("action") != "list")
         ):
             raise ValueError("此次选择保留长期偏好，禁止写入")
+        if name == "attach_reply_image":
+            path, media_id = args.get("path"), args.get("media_id")
+            caption = args.get("caption", "")
+            if (
+                not eff_ctx.message_id or eff_ctx.scope_type != "main_chat" or turn.get("_background_app_mcp")
+                or bool(path) == bool(media_id) or not isinstance(caption, str)
+            ):
+                return False, {"ok": False, "error": "请在当前回复中提供一个图片路径或续跑图片引用"}, "附图未成功", None
+            try:
+                with ExitStack() as staged:
+                    image = None
+                    if path:
+                        local_workdir = Path(eff_ctx.workdir or config.SUBTASK_WORKDIR).expanduser().absolute()
+                        workdir = config.router_workspace() if turn.get("_app_mcp") else local_workdir
+                        roots = media.source_roots(workdir, local_workdir)
+                        try:
+                            image = staged.enter_context(media.stage_image(
+                                path, allowed_roots=roots, workdir=workdir, caption=caption,
+                            ))
+                        except media.MediaError as exc:
+                            if (
+                                not turn.get("_app_mcp") or not isinstance(exc.__cause__, FileNotFoundError)
+                                or Path(path).is_absolute() or path.startswith("~")
+                            ):
+                                raise
+                            image = staged.enter_context(media.stage_image(
+                                path, allowed_roots=roots, workdir=local_workdir, caption=caption,
+                            ))
+                    db = staged.enter_context(database())
+                    db.execute("BEGIN IMMEDIATE")
+                    mid = storage.reply_anchor(db, eff_ctx.message_id)
+                    active = db.execute("SELECT steer_status FROM messages WHERE id=?", (mid,)).fetchone()
+                    plan = continuations.running_turn(db, mid)
+                    cancelled = eff_ctx.cancel_token is not None and eff_ctx.cancel_token.is_cancelled
+                    wrong_turn = base_ctx.message_id is not None and storage.reply_anchor(db, base_ctx.message_id) != mid
+                    if active is None or cancelled or wrong_turn or (active["steer_status"] != "running" and not plan):
+                        raise media.MediaError("当前回复已结束或不存在")
+                    if media_id:
+                        item = media.attach_pending(db, media_id, mid, continuations.media_task_ids(db, plan))
+                    else:
+                        item = media.commit_image(db, image, message_id=mid)
+            except (media.MediaError, OSError, RuntimeError, UnicodeError) as exc:
+                error = str(exc) if isinstance(exc, media.MediaError) else "图片路径或存储不可用"
+                return False, {"ok": False, "error": error}, "附图未成功", None
+            if emit_reply_media and eff_ctx.emit_event is not None:
+                eff_ctx.emit_event({"reply_media": item})
+            return True, {"ok": True, "media": item}, "已附加图片", None
         if name == "check_cli":
             if (args.get("program"), args.get("probe")) not in turn.get("_checks", ()):
                 raise ValueError("当前对话没有可用的受信检查项")
@@ -593,7 +644,7 @@ def execute_tool(
             model = args.get("target_model")
             if not prompt:
                 raise ValueError("任务内容不能为空")
-            if provider not in {"auto", "agy", "codex", "claude", "deepseek", "ollama"}:
+            if provider not in {"auto", "agy", "codex", "claude", "dsh", "deepseek", "ollama"}:
                 raise ValueError("未知执行器")
             # An explicit Hub selection already reflects the current turn and memory.
             # Only auto should fall back to legacy routing rules.
@@ -626,6 +677,7 @@ def execute_tool(
                 target_effort=str(args.get("target_effort") or "").strip(),
                 depends_on=depends_on,
                 on_dep_fail=on_dep_fail,
+                dependency_mode=args.get("dependency_mode"),
             )
             payload = {
                 "ok": True,
@@ -637,6 +689,7 @@ def execute_tool(
                 "target_effort": task.get("target_effort", ""),
                 "task_mode": task.get("task_mode", "execute"),
                 "task_kind": task.get("task_kind", ""),
+                "dependency_mode": task["dependency_mode"],
                 "message": "子任务已加入后台队列，执行完成后结果会自动回传到主会话。",
             }
             summary = f"已派发后台任务：{task['title']}"
@@ -649,8 +702,8 @@ def execute_tool(
                 rows = db.execute(
                     """SELECT id, title, target_provider, target_model, target_effort, status,
                               created_at, started_at, finished_at, progress, error,
-                              report_path, workdir,
-                              substr(coalesce(result,''), 1, 950) AS _result_check,
+                              report_path, workdir, task_mode, runner_meta,
+                              substr(coalesce(result,''), 1, 950) AS result,
                               substr(coalesce(result,''), 1, 300) AS result_preview
                        FROM subtasks
                        WHERE (? IS NULL OR status=?)
@@ -659,15 +712,15 @@ def execute_tool(
                 ).fetchall()
             items = [dict(r) for r in rows]
             for item in items:
-                result_check = item.pop("_result_check", "")
-                report_path = item.pop("report_path", None)
+                item["delivery_status"] = subtasks.delivery_status(item)
+                item.pop("result", None)
+                item.pop("report_path", None)
                 workdir = item.pop("workdir", None)
-                item["waiting_auth"] = subtasks.is_waiting_for_auth(
-                    item["status"],
-                    result_check,
-                    item["error"],
-                    report_path=report_path,
+                item["task_mode"] = item.get("task_mode") or "execute"
+                item["sandbox"] = subtasks.safe_detail(
+                    subtasks._json_object(item.pop("runner_meta", None)).get("sandbox"), workdir
                 )
+                item["waiting_auth"] = item["delivery_status"] == "waiting_auth"
                 for key in ("title", "result_preview", "error", "progress"):
                     item[key] = subtasks.safe_detail(item[key], workdir)
             return (
@@ -725,6 +778,9 @@ def execute_tool(
                         "id": row["id"],
                         "title": row["title"],
                         "status": row["status"],
+                        "delivery_status": exec_data["delivery_status"],
+                        "task_mode": row.get("task_mode") or "execute",
+                        "sandbox": exec_data.get("sandbox"),
                         "target_provider": row["target_provider"],
                         "target_model": row["target_model"],
                         "target_effort": row["target_effort"],
@@ -738,12 +794,7 @@ def execute_tool(
                         "steps": raw_steps[-12:] if include_steps else [],
                         "live_buffer": subtasks.safe_detail(live_buf, row.get("workdir")) if live_buf else "",
                         "closeout": closeout_data,
-                        "waiting_auth": subtasks.is_waiting_for_auth(
-                            row["status"],
-                            row.get("result"),
-                            row.get("error"),
-                            report_path=row.get("report_path"),
-                        ),
+                        "waiting_auth": exec_data["delivery_status"] == "waiting_auth",
                         "error": subtasks.safe_detail(row.get("error"), row.get("workdir")),
                         "created_at": row["created_at"],
                         "finished_at": row.get("finished_at"),

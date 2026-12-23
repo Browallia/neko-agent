@@ -149,6 +149,31 @@ def test_l3_hard_deny_secrets_traversal_policy_tamper_and_catastrophic(safety_en
     assert policy.evaluate("run_command", {"command": "r''m -rf /"}, cwd=ws).level == "L3"
 
 
+@pytest.mark.parametrize("relative", ["token", "server.env", "runtime", "runtime/control.sock"])
+def test_agent_credentials_and_runtime_are_l3(safety_env, monkeypatch, relative):
+    home = safety_env["home"]
+    configured_root = home / "custom-data"
+    monkeypatch.setattr(config, "ROOT", configured_root)
+    for root in (configured_root, home / ".myagent", home / ".personal-agent"):
+        path = str(root / relative)
+        for tool in ("read_file", "write_file", "run_command"):
+            args = {"command": f"cat {path}"} if tool == "run_command" else {"path": path}
+            decision = safety_env["policy"].evaluate(tool, args, cwd=str(safety_env["workspace"]))
+            assert decision.level == "L3"
+            assert decision.rule_id == "l3.core_secret"
+
+    for reference, cwd in (
+        (relative, configured_root),
+        (f"$AGENT_HOME/{relative}", safety_env["workspace"]),
+        (f"${{PERSONAL_AGENT_HOME}}/{relative}", safety_env["workspace"]),
+    ):
+        decision = safety_env["policy"].evaluate(
+            "run_command", {"command": f'cat "{reference}"'}, cwd=str(cwd),
+        )
+        assert decision.level == "L3"
+        assert decision.rule_id == "l3.core_secret"
+
+
 def test_preview_redaction_and_narrow_policy_persistence(safety_env):
     policy = safety_env["policy"]
     raw = "curl -H 'Authorization: Bearer sk-secret1234567890abcdef' https://api.example.com"
@@ -394,6 +419,23 @@ def test_read_jsonl_idle_timeout_paused_during_waiting_approval():
         )
     )
     assert packet == {"ok": True}
+
+
+@pytest.mark.parametrize("proxy_header", [
+    "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP",
+    "Via", "CF-Connecting-IP", "True-Client-IP", "X-Cluster-Client-IP",
+])
+def test_internal_mcp_endpoints_reject_proxy_headers(safety_env, proxy_header):
+    client = TestClient(web.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+    headers = {"X-PA-Safety-Secret": safety_env["broker"].hook_secret}
+    for endpoint, payload, direct_status in (
+        ("/internal/safety/pre-tool", {"tool_name": "run_command", "tool_input": {"command": "ls"}}, 200),
+        ("/internal/plugins/mcp", [], 400),
+    ):
+        assert client.post(endpoint, headers=headers, json=payload).status_code == direct_status
+        response = client.post(endpoint, headers={**headers, proxy_header: "proxy"}, json=payload)
+        assert response.status_code == 403
+        assert response.json() == {"detail": "仅允许本机回环调用"}
 
 
 def test_approvals_api_and_internal_pre_tool_hook(safety_env, monkeypatch):

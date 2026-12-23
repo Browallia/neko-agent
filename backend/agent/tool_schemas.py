@@ -22,7 +22,7 @@ TOOLS = [
         "function": {
             "name": "dispatch_subtask",
             "description": (
-                "派发一个异步后台子任务给后台执行器（本地 CLI agy/codex/claude 或 API 模型 deepseek/ollama）。"
+                "派发一个异步后台子任务给后台执行器（本地 CLI agy/codex/claude/dsh 或 API 模型 deepseek/ollama）。"
                 "仅用于复杂多步工作或用户明确要求派发。简单核验用 check_cli。"
             ),
             "parameters": {
@@ -56,7 +56,7 @@ TOOLS = [
                     },
                     "target_provider": {
                         "type": "string",
-                        "enum": ["auto", "agy", "codex", "claude", "deepseek", "ollama"],
+                        "enum": ["auto", "agy", "codex", "claude", "dsh", "deepseek", "ollama"],
                         "description": "按本次指定或适用记忆明确填写执行器，无偏好再用 auto",
                     },
                     "target_model": {
@@ -72,12 +72,18 @@ TOOLS = [
                     },
                     "workdir": {
                         "type": "string",
-                        "description": "可选：仅对本地 CLI 执行器（agy/codex/claude）生效的工作目录路径",
+                        "description": "可选：仅对本地 CLI 执行器（agy/codex/claude/dsh）生效的工作目录路径",
                     },
                     "depends_on": {
                         "type": "array",
                         "items": {"type": "integer"},
-                        "description": "可选：前置依赖子任务 ID 列表，全部完成后再自动启动并注入前置结项摘要",
+                        "description": "可选：前置子任务 ID，全部进入终态后按 on_dep_fail 调度，并注入前置结项摘要",
+                    },
+                    "dependency_mode": {
+                        "type": "string",
+                        "enum": ["queue", "pipeline"],
+                        "default": "queue",
+                        "description": "queue（默认）：前置各自汇报。pipeline：同一交付物由下游汇报（如改码→复审），不接管 review/design 前置。",
                     },
                     "on_dep_fail": {
                         "type": "string",
@@ -540,7 +546,7 @@ register(
     action=choices("list", "add", "replace", "remove", "upsert"),
     required=("action",),
     key=choices(*preferences.KEYS),
-    provider=choices("auto", "local", "agy", "codex", "claude", "deepseek", "ollama"),
+    provider=choices("auto", "local", "agy", "codex", "claude", "dsh", "deepseek", "ollama"),
     model=string,
 )
 
@@ -575,6 +581,14 @@ register(
 )
 register("list_continuations", "查看最近的自动续跑计划、触发条件、交付消息和失败原因。")
 
+register(
+    "attach_reply_image",
+    "发图：将本机 PNG/JPEG/WebP/GIF 图片附到本轮回复。path 或续跑提供的 media_id 二选一。",
+    path={"type": "string", "description": "本机图片路径。相对路径以当前工作目录为准，支持 ~/ 前缀"},
+    media_id={"type": "string", "description": "本次续跑交付数据中的图片 ID"},
+    caption={"type": "string", "description": "可选图注，最多 200 字"},
+)
+
 CORE_TOOLS = {
     "search_tools",
     "search_memory",
@@ -594,6 +608,7 @@ CORE_TOOLS = {
 }
 
 TOOL_HINTS = {
+    "attach_reply_image": ("发图", "把图发", "发送图片", "展示图片", "预览图", "示意图", "设计图", "截图", "图表", "画一张", "给我看"),
     "manage_todo": ("待办", "提醒", "别忘", "to-do", "todo"),
     "cancel_continuation": ("续跑", "延续计划", "auto-continue"),
     "list_continuations": ("续跑", "延续计划", "auto-continue"),

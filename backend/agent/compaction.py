@@ -9,7 +9,7 @@ from datetime import datetime
 import httpx
 
 from backend.agent import deepseek, preferences
-from backend.core import storage
+from backend.core import media, storage
 from backend.safety.secret_detector import redact_secrets
 
 logger = logging.getLogger(__name__)
@@ -85,7 +85,7 @@ def context_window(provider: str, model: str) -> int:
             return window
     return {
         "ollama": 8192, "agy": 128_000, "codex": 128_000,
-        "claude": 200_000, "deepseek": 128_000,
+        "claude": 200_000, "dsh": 128_000, "deepseek": 128_000,
     }.get(provider, 8192)
 
 
@@ -101,7 +101,7 @@ def latest_native_input_tokens(db, provider: str = "") -> int:
     """Read the latest real input_tokens reported by runtime_traces for the active native thread."""
     try:
         settings = storage.get_settings(db)
-        if provider in ("codex", "claude") and not settings.get(f"{provider}_main_thread_id"):
+        if provider in ("codex", "claude", "dsh") and not settings.get(f"{provider}_main_thread_id"):
             return 0
         comp = _latest_compaction(db)
         upto = comp["upto_message_id"] if comp else 0
@@ -156,12 +156,12 @@ def _threshold(db, provider, model, chars, rows, summary_chars=0, input_chars=0)
     if provider == "ollama" or settings.get("include_profile_in_cloud") == "true":
         base += min(len(storage.read_profile()), prompt_budget(provider, model)[2])
     estimated = _estimate_tokens(chars + summary_chars + tool_chars + base + input_chars)
-    real_input = latest_native_input_tokens(db, provider if provider in ("codex", "claude") else "")
+    real_input = latest_native_input_tokens(db, provider if provider in ("codex", "claude", "dsh") else "")
     effective_tokens = max(estimated, real_input)
     target = int(window * 0.72)
     rotate_limit = native_rotation_limit(window)
     native_over_limit = (
-        provider in ("codex", "claude")
+        provider in ("codex", "claude", "dsh")
         and real_input >= rotate_limit
         and rows >= 1
     )
@@ -278,6 +278,8 @@ def _deterministic_summary(
     for row in rows:
         content = _clean_line(row["content"], 110)
         reply = _clean_line(row["reply"], 130)
+        if isinstance(row, dict) and row.get("image_hint"):
+            buckets["facts"].extend(row["image_hint"].splitlines())
         topic_raw = row["topic"]
         topic = None
         if isinstance(topic_raw, str) and topic_raw:
@@ -348,11 +350,14 @@ def _format_turns_for_llm(rows: list) -> str:
     for row in rows:
         content = _clean_line(row["content"], 320)
         reply = _clean_line(row["reply"], 360)
-        if not content and not reply:
+        image_hint = row.get("image_hint", "") if isinstance(row, dict) else ""
+        if not content and not reply and not image_hint:
             continue
         lines.append(f"[#{row['id']} {row['domain']}] 用户：{content}")
         if reply:
             lines.append(f"助手：{reply}")
+        if image_hint:
+            lines.append(image_hint)
     return "\n".join(lines)
 
 
@@ -446,8 +451,11 @@ def compact_session(
                 "state": context_state(db),
             }
 
+        images = media.by_message(db, [row["id"] for row in target_rows])
+        target_rows = [dict(row, image_hint=media.context_lines(images.get(row["id"], ()))) for row in target_rows]
+
     chars_before = sum(
-        len(r["content"] or "") + len(r["reply"] or "") for r in target_rows
+        len(r["content"] or "") + len(r["reply"] or "") + len(r["image_hint"]) for r in target_rows
     )
     upto_id = target_rows[-1]["id"]
     total_covered = (prev["source_count"] if prev and prev_summary else 0) + len(
@@ -511,6 +519,7 @@ def compact_session(
 
     cli_chat.clear_native_session("codex")
     cli_chat.clear_native_session("claude")
+    cli_chat.clear_native_session("dsh")
     return {
         "compacted": True,
         "message": f"已压缩 {len(target_rows)} 轮对话（累计覆盖 {total_covered} 轮，原 {chars_before} 字 → {len(summary)} 字）",
@@ -553,7 +562,7 @@ def maybe_auto_compact(before_id: int | None = None, *, provider="", model="", i
     result = compact_session(
         mode="auto", force=force_rotate, use_llm=False, before_id=before_id
     )
-    if not result.get("compacted") and force_rotate and provider in ("codex", "claude"):
+    if not result.get("compacted") and force_rotate and provider in ("codex", "claude", "dsh"):
         from backend.agent import cli_chat
 
         cli_chat.clear_native_session(provider)

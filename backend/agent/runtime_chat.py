@@ -13,7 +13,7 @@ from backend.runtime.web_tools import WEB_TOOLS
 
 
 def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True):
-    if provider in ("agy", "codex", "claude"):
+    if provider in ("agy", "codex", "claude", "dsh"):
         yield from cli_chat.stream(
             provider, model, messages, tools, effort,
             prefix_hash=prefix_hash, session_state=session_state, images=images, web_settings=web_settings,

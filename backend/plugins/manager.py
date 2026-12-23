@@ -28,8 +28,9 @@ from jsonschema import Draft202012Validator, FormatChecker
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 
-from backend.core import config, events, storage
+from backend.core import auth_token, config, events, storage
 from backend.core.attention import AttentionInbox
+from backend.ops import server_runtime
 from backend.plugins import docs, installer, secrets
 from backend.plugins import views as plugin_views
 from backend.plugins.daemon import ServiceSupervisor
@@ -176,6 +177,8 @@ class PluginManager:
         trusted_lan: bool = False,
         runtime_executor=None,
         followup_scheduler=None,
+        bind_host: str | None = None,
+        bind_port: int | None = None,
     ):
         self.runtime_executor = runtime_executor
         self.followup_scheduler = followup_scheduler
@@ -194,6 +197,7 @@ class PluginManager:
         self._host_token_digest = (
             hashlib.sha256(token.encode()).digest() if token else None
         )
+        self._host_token = token
         # Length and character distribution are a heuristic for generated tokens.
         folded = token.casefold()
         frequencies = Counter(folded)
@@ -216,8 +220,8 @@ class PluginManager:
         self.runtime_info = HostRuntimeInfo(
             bool(token),
             ("strong" if strong else "weak") if token else "none",
-            os.getenv("HOST", "127.0.0.1"),
-            int(os.getenv("PORT") or "8000"),
+            bind_host or os.getenv("HOST") or server_runtime.DEFAULT_HOST,
+            int(bind_port if bind_port is not None else (os.getenv("PORT") or server_runtime.DEFAULT_PORT)),
             trusted_lan,
         )
 
@@ -864,6 +868,14 @@ class PluginManager:
                     data_dir,
                     lambda: package.secrets,
                     partial(self.changed, package.id),
+                    host_credentials=lambda: tuple(
+                        value
+                        for value in (
+                            self._host_token,
+                            auth_token.read_probe_token(self.root),
+                        )
+                        if value
+                    ),
                 )
             instance = plugin_class(
                 PluginContext(

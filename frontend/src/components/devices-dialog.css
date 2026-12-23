@@ -1,0 +1,180 @@
+.sidebar-devices { position: relative; }
+
+.sidebar-devices-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-secondary);
+}
+
+.sidebar-devices-dot[data-status="online"] { background: var(--status-ok); }
+.sidebar-devices-dot[data-status="pending"] { background: var(--status-warn); }
+.sidebar-devices :is(.sidebar-devices-icon, .sidebar-devices-count) { display: none; }
+
+@media (min-width: 1024px) {
+  .rail .sidebar-devices {
+    justify-content: center;
+    width: 40px;
+    height: 36px;
+    padding: 0;
+    margin-inline: auto;
+  }
+
+  .rail .sidebar-devices :is(.sidebar-footer-icon, .sidebar-devices-label, .sidebar-devices-arrow) { display: none; }
+  .rail .sidebar-devices :is(.sidebar-devices-icon, .sidebar-devices-count) { display: block; }
+
+  .rail .sidebar-devices-count {
+    position: absolute;
+    top: 0;
+    right: 1px;
+    padding-inline: 3px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--text-primary);
+    font-size: 9px;
+    line-height: 13px;
+  }
+}
+
+dialog.devices-dialog {
+  inset: 0;
+  width: min(460px, calc(100% - 24px));
+  max-width: 100%;
+  height: max-content;
+  max-height: min(740px, calc(var(--app-height, 100dvh) - 24px));
+  padding: 0;
+  margin: auto;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  overflow: hidden;
+}
+
+dialog.devices-dialog[open] { display: flex; flex-direction: column; }
+
+.devices-dialog > .devices-dialog-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  margin: 0;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.devices-dialog h2,
+.devices-dialog h3,
+.devices-dialog p { margin: 0; }
+
+.devices-dialog h2 { font-size: 16px; }
+.devices-dialog h3 { font-size: 14px; }
+
+.devices-dialog-body {
+  min-height: 0;
+  padding: 16px;
+  overflow: auto;
+}
+
+dialog.devices-dialog:not(.app-drawer) section {
+  display: grid;
+  gap: 10px;
+  padding: 0 0 15px;
+  min-height: 0;
+}
+
+.devices-note,
+.devices-dialog small { color: var(--text-secondary); font-size: 12px; }
+.devices-dialog [role="alert"] { color: var(--status-danger); }
+.devices-dialog [role="status"] { color: var(--status-ok); }
+
+.devices-address {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.devices-address select,
+.devices-link input {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+}
+
+.devices-qr {
+  display: block;
+  width: min(192px, 100%);
+  height: auto;
+  margin-inline: auto;
+  border-radius: 6px;
+}
+
+.devices-link,
+.devices-pair-status,
+.devices-client,
+.devices-remote {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.devices-dialog .pill { flex: none; white-space: nowrap; }
+.devices-pair-status > small,
+.devices-remote > small,
+.devices-client > div { flex: 1; min-width: 0; }
+
+.devices-list ul { list-style: none; padding: 0; margin: 0; }
+
+.devices-list li {
+  display: grid;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.devices-client strong {
+  display: block;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.devices-remote {
+  justify-content: space-between;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.pairing-boot {
+  padding: 20px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+@media (max-width: 767px) {
+  dialog.devices-dialog {
+    inset: auto 0 max(0px, calc(100% - var(--app-offset-top, 0px) - var(--app-height, 100dvh)));
+    width: 100%;
+    margin: 0;
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  }
+
+  .devices-dialog > .devices-dialog-head { padding-top: 20px; }
+
+  dialog.devices-dialog .dialog-close {
+    display: inline-flex;
+    width: 44px;
+    height: 44px;
+  }
+
+  .devices-dialog-body { padding-bottom: max(16px, env(safe-area-inset-bottom)); }
+}

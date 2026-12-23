@@ -179,3 +179,13 @@ def test_structured_fields_redact_whole_values_and_preserve_unrelated_data():
         "secret_description": "这是一段说明，包含空格 example",
         42: ["密码政策", {"device-code": "[已脱敏]"}, None],
     }
+
+
+@pytest.mark.parametrize("suffix", ["x" * 24, "Ab3_" * 10 + "--"])
+def test_device_token_is_detected_and_redacted(suffix):
+    device_token = "neko_dev_" + suffix
+    text = f"设备凭证：`{device_token}`"
+    assert contains_secret(text)
+    assert redact_secrets(text) == "设备凭证：`[已脱敏]`"
+    assert redact_sensitive(text) == "设备凭证：`[已隐藏]`"
+    assert not contains_secret("neko_dev_" + "a" * 23)

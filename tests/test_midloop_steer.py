@@ -11,7 +11,7 @@ from backend.agent import decisions
 from backend.api.chat import ChatLiveBuffer, chat_lock, recover_chat_state
 from backend.core import config, events, storage
 from backend.knowledge import organizer
-from backend.runtime.adapters import RuntimeFailure, codex
+from backend.runtime.adapters import RuntimeFailure, RuntimeHealth, codex
 from backend.safety.broker import get_approval_broker
 from backend.safety.policy import get_safety_context
 
@@ -73,6 +73,28 @@ async def finished():
 
 def final(reply):
     return {"finish": {"reply": reply, "tool_calls": []}}
+
+
+def test_dsh_main_chat_installs_steer_hook(home, monkeypatch):
+    from backend.runtime.adapters import dsh_config
+
+    hooks = []
+    monkeypatch.setattr(dsh_config, "health", lambda **kwargs: RuntimeHealth(True, "ready", "ready"))
+    monkeypatch.setattr(web.subtasks, "routes", lambda: {"dsh": ["deepseek-chat"]})
+
+    def run(turn, prompt, provider, model, **kwargs):
+        hooks.append(turn["_execution"].steer_hook)
+        yield final("好。")
+
+    monkeypatch.setattr(web.agent, "run_turn", run)
+
+    async def verify():
+        async with client() as http:
+            await send(http, "你好", "dsh")
+            await finished()
+
+    asyncio.run(verify())
+    assert len(hooks) == 1 and hooks[0] is not None
 
 
 @pytest.mark.parametrize("provider", ["deepseek", "ollama"])

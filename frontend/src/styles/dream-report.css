@@ -39,12 +39,13 @@ button.dream-hero, button.dream-hero:hover:not(:disabled) {
 .dream-report ul { padding-inline-start: 1.1rem; }
 .dream-report li + li { margin-top: 3px; }
 .dream-proposals .row { margin-top: 6px; }
-.dream-report .dream-proposals li + li { margin-top: 8px; }
+.dream-report .dream-proposals > li + li { margin-top: 8px; }
+.dream-report .dream-proposals { list-style: none; padding-inline-start: 0; }
 .dream-topics { display: grid; gap: 8px; }
 .dream-topic { border-inline-start: 3px solid var(--topic-color); }
 .dream-topic-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 9px; }
 .dream-topic-space { display: inline-flex; align-items: center; gap: 5px; color: var(--text-secondary); font-size: .75rem; }
-.dream-next {
+.dream-topic .topic-followups {
   padding: 7px 9px;
   background: var(--accent-soft);
   border-radius: var(--radius-sm);

@@ -7,10 +7,11 @@ import re
 from collections import defaultdict
 from datetime import date, datetime
 from pathlib import PurePosixPath
+from typing import Annotated
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from backend.core import storage
 from backend.core.storage import database, labels, propose_memory, redirect, write
@@ -626,6 +627,7 @@ def compile_page(body: Compile):
 
 
 class Edit(Body):
+    expected: dict[str, Annotated[str, StringConstraints(strip_whitespace=False)] | bool] | None = None
     title: str | None = Field(None, min_length=1, max_length=160)
     summary: str | None = None
     conclusions: str | None = None
@@ -649,8 +651,15 @@ def edit_page(page_id: int, body: Edit):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         old = page(db, page_id)
-        patch = body.model_dump(exclude_none=True, mode="json")
+        patch = body.model_dump(exclude={"expected"}, exclude_none=True, mode="json")
         patch = {key: value for key, value in patch.items() if old[key] != value}
+        if body.expected is not None and any(
+            body.expected.get(key) != (old[key] if old[key] is not None else "")
+            for key in patch
+        ):
+            raise HTTPException(
+                409, "本次修改的字段已被其他更新更改。请在新标签页打开最新专页，再合并草稿。"
+            )
         if not patch:
             return old
         if "pinned" in patch:

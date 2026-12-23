@@ -20,19 +20,20 @@ const { ModelPicker } = await server.ssrLoadModule("/src/components/model-picker
 const { CustomSelect } = await server.ssrLoadModule("/src/components/ui-select.tsx");
 const { Gauges } = await server.ssrLoadModule("/src/components/insights.tsx");
 const { QuotaRingsWidget } = await server.ssrLoadModule("/src/components/quota-rings.tsx");
-const id = "api-abcdef123456--gemini-3.8-flash";
-const channel = { kind: "api", channel: "Test API", base_model: "gpt-6.2-sol" } as const;
+const id = "api-abcdef123456--gemini-2.5-flash";
+const channel = { kind: "api", channel: "Test API", base_model: "gpt-4.1" } as const;
 
 test("display strips source IDs without changing the routing value", () => {
   const fallback = formatModelDisplay("codex", id);
-  assert.equal(fallback.title, "Gemini 3.8 Flash");
+  assert.equal(fallback.title, "Gemini 2.5 Flash");
   assert.equal(fallback.channel, "外部 API");
   const fmt = formatModelDisplay("codex", id, channel);
   assert.equal(fmt.raw, id);
-  assert.equal(fmt.title, "GPT-6.2 Sol");
-  assert.equal(fmt.tier, "高速");
+  assert.equal(fmt.title, "GPT-4.1");
+  assert.equal(fmt.tier, undefined);
+  assert.equal(formatModelDisplay("codex", "api-abcdef--gpt-4.1-high").tier, "High");
   assert.equal(fmt.channelTone, "api");
-  assert.equal(formatModelDisplay("codex", "api-abcdef--gpt-6.2-sol").title, fmt.title);
+  assert.equal(formatModelDisplay("codex", "api-abcdef--gpt-4.1").title, fmt.title);
 });
 
 test("both picker layouts and select prefix the title and keep the original ID", () => {
@@ -44,7 +45,7 @@ test("both picker layouts and select prefix the title and keep the original ID",
     codexChannels: { own: { kind: "provider", channel: "Bridge" }, [id]: channel },
     onSelect: (_, value) => { selected = value; },
   })));
-  assert.equal(document.querySelector(".mp-trigger-title").textContent, "Test API · GPT-6.2 Sol");
+  assert.equal(document.querySelector(".mp-trigger-title").textContent, "Test API · GPT-4.1");
   act(() => document.querySelector(".mp-trigger").click());
   for (const layout of [".mp-split", ".mp-accordion"]) {
     const menu = document.querySelector(layout);
@@ -80,6 +81,7 @@ test("dynamic quotas render in order with safe management links and distinct min
   assert.match(cards[2].textContent, /Bridge已就绪.*19%.*重置/);
   assert.match(cards[3].textContent, /Test API.*\$12\.50/);
   assert.match(cards[4].textContent, /待配余额令牌/);
+  assert.match(cards[5].textContent, /DeepSeek DSH/);
   assert.equal(document.querySelectorAll(".quota-manage").length, 1);
   assert.equal(document.querySelector(".quota-manage").rel, "noopener noreferrer");
   act(() => root.render(createElement(QuotaRingsWidget, { quotas: data })));

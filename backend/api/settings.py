@@ -39,7 +39,7 @@ def public_settings(settings, provider, override, *, routes=None, auto_provider=
         codex_effort=codex_effort,
     )
     public.pop("codex_effort_model", None)
-    for provider_key in ("codex", "claude"):
+    for provider_key in ("codex", "claude", "dsh"):
         for suffix in ("_main_thread_id", "_main_thread_key", "_main_thread_last_mid", "_main_thread_cb_revs"):
             public.pop(provider_key + suffix, None)
     for name in ("tavily", "brave"):
@@ -85,11 +85,12 @@ def update_instructions(body: Instructions):
 
 class SettingsPatch(BaseModel):
     main_provider: (
-        Literal["auto", "agy", "codex", "claude", "deepseek", "local", "ollama"] | None
+        Literal["auto", "agy", "codex", "claude", "dsh", "deepseek", "local", "ollama"] | None
     ) = None
     agy_model: str | None = None
     codex_model: str | None = None
     claude_model: str | None = None
+    dsh_model: str | None = None
     main_effort: str | None = Field(None, max_length=32)
     codex_effort: str | None = Field(None, max_length=32)
     web_search_mode: web_search_config.SearchMode | None = None
@@ -99,7 +100,7 @@ class SettingsPatch(BaseModel):
     web_search_brave_api_key: str | None = Field(None, max_length=512, repr=False)
     model_config = ConfigDict(extra="forbid")
     default_subtask_provider: (
-        Literal["auto", "agy", "codex", "claude", "deepseek", "ollama"] | None
+        Literal["auto", "agy", "codex", "claude", "dsh", "deepseek", "ollama"] | None
     ) = None
     include_profile_in_cloud: bool | None = None
     deepseek_model: str | None = Field(None, max_length=80)
@@ -115,7 +116,7 @@ def resolved_model(provider: str, override: str, settings: dict, *, routes=None)
         return resolved_model(_effective_auto_provider(), "", settings, routes=routes)
     if provider == "deepseek":
         return override or settings.get("deepseek_model") or deepseek.active_model()
-    if provider in ("agy", "codex", "claude"):
+    if provider in ("agy", "codex", "claude", "dsh"):
         routes = subtasks.routes() if routes is None else routes
         return (
             override
@@ -165,7 +166,7 @@ def update_settings(body: SettingsPatch):
         if "\x00" in model:
             raise HTTPException(400, "无效模型名称")
         patch["deepseek_model"] = model
-    for key in ("agy", "codex", "claude"):
+    for key in ("agy", "codex", "claude", "dsh"):
         value = getattr(body, key + "_model")
         if value is not None:
             validate_rules({"main": (key, value)})
@@ -217,6 +218,7 @@ def update_settings(body: SettingsPatch):
 
         cli_chat.clear_native_session("codex")
         cli_chat.clear_native_session("claude")
+        cli_chat.clear_native_session("dsh")
         handoff = compaction.prepare_handoff(
             prev_provider, prev_model, chosen, model
         )

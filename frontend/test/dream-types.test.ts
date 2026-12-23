@@ -112,3 +112,20 @@ test("Dreaming keeps a fresh topic when the client clock is one minute slow", ()
   };
   assert.deepEqual(filterDreamReport(report, "", now - 60_000), report);
 });
+
+test("Dreaming retains external waits for fourteen days from the activity sent by the server", () => {
+  const wait = {
+    topic_id: 1, title: "接口复审", space_slug: "work", space_name: "工作", status: "active" as const,
+    summary: "", key_conclusions: [], latest_message_id: null, turn_count: 1, subtask_count: 0,
+    open_todo_count: 0, last_activity_at: new Date(now - 14 * 86_400_000).toISOString(),
+    wait_state: "waiting_external" as const,
+  };
+  const report: DreamReport = {
+    version: 2, day: "2026-12-02", headline: "每日摘要",
+    topics: [wait, { ...wait, topic_id: 2, wait_state: "" }],
+    todos: [], insights: [], proposals: [], brief_note: "", conflicts_text: "",
+    stats: { active_topics: 2, open_todos: 0, reclassified_turns: 0, proposals: 0 },
+  };
+  assert.deepEqual(filterDreamReport(report, "work", now).topics, [wait]);
+  assert.deepEqual(filterDreamReport(report, "work", now + 1).topics, []);
+});

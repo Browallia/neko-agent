@@ -1,4 +1,4 @@
-import { Badge, Connection, type Connections } from "./connections";
+import { Badge, Connection, DshConnection, type Connections } from "./connections";
 import { PROVIDER_META } from "../lib/model-meta";
 import { runnerLabels } from "./subtasks";
 
@@ -23,7 +23,7 @@ export type Quotas = Record<
 
 type QuotaKey = "agy" | "codex" | "deepseek" | "codex_provider" | `api_source:${string}`;
 
-export function quotaKeys(data?: Quotas): QuotaKey[] {
+function channelKeys(data?: Quotas): QuotaKey[] {
   const keys: QuotaKey[] = ["agy", "codex"];
   if (data?.codex_provider?.kind === "extra") keys.push("codex_provider");
   for (const key of Object.keys(data ?? {})) {
@@ -31,10 +31,15 @@ export function quotaKeys(data?: Quotas): QuotaKey[] {
       keys.push(key as `api_source:${string}`);
     }
   }
-  return [...keys, "deepseek"];
+  return keys;
 }
 
-export function quotaMeta(key: QuotaKey | "ollama") {
+export function quotaKeys(data?: Quotas): QuotaKey[] {
+  return [...channelKeys(data), "deepseek"];
+}
+
+export function quotaMeta(key: QuotaKey | "ollama" | "dsh") {
+  if (key === "dsh") return PROVIDER_META.dsh;
   if (key === "codex_provider") return PROVIDER_META.ollama;
   if (key === "agy" || key === "codex" || key === "deepseek" || key === "ollama")
     return PROVIDER_META[key];
@@ -149,7 +154,7 @@ export function Gauges({
 }) {
   return (
     <>
-      {([...quotaKeys(data), "ollama"] as const).map((key) => {
+      {([...channelKeys(data), "dsh", "deepseek", "ollama"] as const).map((key) => {
         const info = data?.[key];
         const meta = quotaMeta(key);
         const service = key === "agy" || key === "codex" || key === "deepseek" ? key : null;
@@ -160,14 +165,14 @@ export function Gauges({
           (usage[key]?.tokens || 0) - (usage[key]?.estimated || 0);
         const buckets = info?.rings || [];
         return (
-          <div className="card gauges" key={key}>
+          <div className="card gauges" key={key} data-deepseek-connection={key === "deepseek" ? "" : undefined}>
             <div className="row">
               <span className="gauge-head-title">
                 <span className="ui-dot" style={{ background: meta.color }} />
-                <b>{info?.title || runnerLabels[key]}</b>
+                <b>{key === "dsh" ? meta.name : info?.title || runnerLabels[key]}</b>
               </span>
-              {service ? (
-                <Badge state={accounts.auth?.[service]} />
+              {service || key === "dsh" ? (
+                <Badge state={accounts.auth?.[service ?? "dsh"]} />
               ) : !local ? (
                 <span className={`auth-badge ${status}`}><i />{extraLabels[status]}</span>
               ) : (
@@ -186,7 +191,9 @@ export function Gauges({
                 ? ollama
                   ? `本机运行 · ${ollama} · 无订阅限制`
                   : "未配置"
-                : info?.source || (data ? "无法读取额度" : "正在读取…")}
+                : key === "dsh"
+                  ? `${meta.tagline}${accounts.auth?.dsh?.shares_key_with === "deepseek" ? " · 余额与 DeepSeek 共享" : ""}`
+                  : info?.source || (data ? "无法读取额度" : "正在读取…")}
             </div>
             <div className="buckets">
               {buckets.map((b) => (
@@ -208,6 +215,7 @@ export function Gauges({
                 本应用累计 · 供应商已上报 {reported.toLocaleString()} Token
               </small>
             )}
+            {key === "dsh" && <DshConnection accounts={accounts} />}
             {service && <Connection service={service} accounts={accounts} />}
             {link && (
               <a className="quota-manage" href={link} target="_blank" rel="noopener noreferrer">

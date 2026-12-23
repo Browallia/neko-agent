@@ -1,10 +1,11 @@
+from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, StrictBool, StrictInt
 
 from backend.core import storage
-from backend.knowledge import topics, wiki
+from backend.knowledge import dreaming, topics, wiki
 from backend.knowledge.router import SECRET
 
 router = APIRouter(prefix="/api")
@@ -15,7 +16,16 @@ class TopicPatch(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=80)
     summary: str | None = Field(default=None, max_length=80)
     status: TopicStatus | None = None
+    status_locked: StrictBool | None = None
+    progress: str | None = Field(default=None, max_length=60)
+    conclusion: str | None = Field(default=None, max_length=160)
+    wait_state: Literal["", "waiting_external"] | None = None
+    wait_note: str | None = Field(default=None, max_length=80)
     pinned: StrictBool | None = None
+
+
+class DismissAction(BaseModel):
+    text: str = Field(min_length=1, max_length=120)
 
 
 class Merge(BaseModel):
@@ -26,12 +36,14 @@ class Merge(BaseModel):
 def space_topics(
     slug: str,
     q: str = "",
-    status: Literal["all", "active", "done", "archived"] = "all",
+    status: Literal["all", "active", "done", "paused", "archived"] = "all",
     limit: int = Query(50, ge=1, le=100),
 ):
     with storage.database() as db:
         wiki.require_space(db, slug)
-        return topics.fetch_space_topics(db, slug, q=q, status=status, limit=limit)
+        result = topics.fetch_space_topics(db, slug, q=q, status=status, limit=limit)
+        dreaming.attach_topic_followups(db, result["topics"], datetime.now().astimezone(), id_key="id")
+        return result
 
 
 def _topic(db, topic_id):
@@ -51,22 +63,66 @@ def patch_topic(topic_id: int, body: TopicPatch):
         if topics.is_followup_or_noise(patch["title"]):
             raise HTTPException(422, "请输入明确的主题名称")
         patch["locked"] = 1
-    if "summary" in patch:
-        patch["summary"] = topics.strip_markdown_plain(patch["summary"], 80)
+    for key, maximum in (("summary", 80), ("progress", 60), ("conclusion", 160), ("wait_note", 80)):
+        if key in patch:
+            patch[key] = topics.strip_markdown_plain(patch[key], maximum)
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
-        _topic(db, topic_id)
+        current = _topic(db, topic_id)
         if patch:
-            patch["updated_at"] = wiki.now()
+            stamp = patch["updated_at"] = datetime.now().astimezone().isoformat()
+            if "status" in patch:
+                active = patch["status"] == "active"
+                patch.setdefault("status_locked", not active)
+                patch.update(
+                    status_source="user", closed_at=None if active else stamp,
+                    closed_reason="" if active else "user_manual",
+                    closed_by_message_id=None, closed_by_subtask_id=None,
+                    closure_candidate_json="",
+                )
+                if active and current["status"] != "active":
+                    patch["last_activity_at"] = stamp
+            if "status" in patch and "wait_state" not in patch:
+                patch["wait_state"] = ""
+            if "wait_state" in patch:
+                patch.update(
+                    wait_message_id=None, wait_subtask_id=None,
+                    wait_evidence_at=stamp if patch["wait_state"] else None,
+                )
+                if not patch["wait_state"]:
+                    patch["wait_note"] = ""
+            if {"progress", "conclusion", "wait_state", "status"} & patch.keys():
+                patch["progress_evidence_at"] = stamp
+                patch.setdefault("closure_candidate_json", "")
             db.execute(
                 "UPDATE space_topics SET "
                 + ",".join(f"{key}=?" for key in patch)
                 + " WHERE id=?",
                 (*patch.values(), topic_id),
             )
-            db.notify("topics")
-        row = dict(_topic(db, topic_id))
-        return dict(row, pinned=bool(row["pinned"]), locked=bool(row["locked"]))
+            if "progress_evidence_at" in patch:
+                topics.refresh_activity(db, topic_id)
+            topics.notify_lifecycle(db)
+        return topics.public_topic(_topic(db, topic_id))
+
+
+@router.post("/topics/{topic_id}/dismiss-action")
+def dismiss_action(topic_id: int, body: DismissAction):
+    text = topics.strip_markdown_plain(body.text, 120)
+    if not topics.action_fingerprint(text):
+        raise HTTPException(422, "请输入有效的待跟进内容")
+    with storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = _topic(db, topic_id)
+        dismissed = topics.dismissed_actions(row)
+        if not topics.action_dismissed(text, dismissed):
+            dismissed = [*dismissed, text][-20:]
+            db.execute(
+                "UPDATE space_topics SET dismissed_actions_json=?,updated_at=? WHERE id=?",
+                (wiki.dump(dismissed), wiki.now(), topic_id),
+            )
+            topics.notify_lifecycle(db)
+        return {"dismissed_actions": dismissed}
 
 
 @router.post("/topics/{topic_id}/merge")
@@ -88,5 +144,5 @@ def merge_topic(topic_id: int, body: Merge):
             (wiki.now(), target["id"]),
         )
         topics.refresh_activity(db, target["id"])
-        db.notify("topics")
+        topics.notify_lifecycle(db)
         return {"merged": topic_id, "target_topic_id": target["id"]}

@@ -1,12 +1,15 @@
 import { ArrowUpRight, ChevronDown, Download, MoonStar } from "lucide-react";
-import { dreamDetailsAvailable, dreamMetrics, filterDreamReport, shortDay, spaceTone, type DreamEntry, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
+import { dreamDetailsAvailable, dreamMetrics, filterDreamReport, proposalLabels, shortDay, spaceTone, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type DreamEntry, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
 import { Markdown } from "./markdown";
+import { SkillProposalCard } from "./skill-proposal-card";
+import { ProposalActions } from "./proposal-actions";
+import { TopicFollowups, TopicWait } from "./topic-followups";
 import { TopicTodoRow } from "./space-topics";
 import "../styles/dream-report.css";
 
 export function DreamReportView({
   entries, day, select, space, spaceName, clearSpace, expanded, toggleExpanded, locate, enter, toggle, todoStates,
-  resolveProposal, resolving,
+  resolveProposal, resolving, updateTopic, dismissTopicAction,
 }: {
   entries: DreamEntry[]; day?: string; select: (day: string) => void;
   space: string; spaceName?: string; clearSpace: () => void;
@@ -16,6 +19,7 @@ export function DreamReportView({
   todoStates: Map<number, boolean>;
   resolveProposal: ResolveProposal;
   resolving: ProposalResolution | null;
+  updateTopic: UpdateTopic; dismissTopicAction: DismissTopicAction;
 }) {
   const entry = entries.find((item) => item.day === day) || entries[0];
   if (!entry) return null;
@@ -77,7 +81,9 @@ export function DreamReportView({
               </div>
               {topic.summary && !topic.key_conclusions.includes(topic.summary) && <p>{topic.summary}</p>}
               {topic.key_conclusions.length > 0 && <ul>{topic.key_conclusions.map((text) => <li key={text}>{text}</li>)}</ul>}
-              {topic.next_actions.length > 0 && <div className="dream-next"><b>待跟进</b><ul>{topic.next_actions.map((text) => <li key={text}>{text}</li>)}</ul></div>}
+              <TopicWait wait_state={topic.wait_state} wait_note={topic.wait_note} />
+              <TopicFollowups id={topic.topic_id} status={topic.status} actions={topicFollowupTexts(topic)}
+                update={updateTopic} dismiss={dismissTopicAction} />
               <div className="topic-actions">
                 {topic.latest_message_id != null && <button onClick={() => locate(topic.latest_message_id!)}>定位原文 <ArrowUpRight /></button>}
                 <button onClick={() => enter(topic.space_slug)}>进入空间 <ArrowUpRight /></button>
@@ -91,23 +97,19 @@ export function DreamReportView({
           {pending.length > 0 && <section className="dream-section">
             <h3>待确认提案</h3>
             <ul className="dream-proposals">{pending.map((item) => <li key={item.id}>
-              {item.text}
-              <div className="row">
-                <button type="button" className="pill" disabled={Boolean(resolving)}
-                  onClick={() => void resolveProposal(item.id, "accept")}>
-                  {resolving?.id === item.id && resolving.action === "accept" ? "采纳中…" : "采纳"}
-                </button>
-                <button type="button" className="pill" disabled={Boolean(resolving)}
-                  onClick={() => void resolveProposal(item.id, "ignore")}>
-                  {resolving?.id === item.id && resolving.action === "ignore" ? "处理中…" : "先不用"}
-                </button>
-              </div>
+              {item.kind === "skill" ? <SkillProposalCard skill={item.skill} text={item.text}
+                id={item.id} resolving={resolving} locate={locate}
+                onResolve={(action) => void resolveProposal(item.id, action)} /> : <>
+              {proposalLabels[item.kind] && <small className="topic-status">{proposalLabels[item.kind]}</small>} {item.text}
+              <ProposalActions id={item.id} resolving={resolving}
+                onResolve={(action) => void resolveProposal(item.id, action)} />
+              </>}
             </li>)}</ul>
           </section>}
           {history.length > 0 && <section className="dream-section">
             <h3>提案记录</h3>
             <ul className="dream-proposals">{history.map((item) => <li key={item.id}>
-              {item.text}{" "}
+              {item.kind === "skill" ? <SkillProposalCard skill={item.skill} text={item.text} locate={locate} /> : item.text}{" "}
               <small className={item.status === "accepted" ? "topic-status done" : "topic-status"}>
                 {item.status === "accepted" ? "已接受" : item.status === "rejected" ? "已忽略" : "状态未知"}
               </small>

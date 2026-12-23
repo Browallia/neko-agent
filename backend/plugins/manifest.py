@@ -953,7 +953,7 @@ def load_manifest(package: Path):
                 and (has_workbench or has_entry)
                 and ("workbench" not in slot or has_workbench)
                 and re.fullmatch(r"#[a-z][a-z0-9-]{1,31}", slot["route_hash"])
-                and slot["route_hash"] != "#plugins"
+                and slot["route_hash"] not in {"#plugins", "#wiki"}
                 and type(slot.get("order", 0)) is int
                 and isinstance(slot.get("icon", ""), str),
                 "无效的工作区导航声明",

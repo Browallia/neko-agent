@@ -83,12 +83,17 @@ def _deliver(queue, event):
     queue.put_nowait(event)
 
 
-def publish(kind: str, subject: int | str | None = None, payload: dict[str, Any] | None = None):
+def publish(
+    kind: str, subject: int | str | None = None, payload: dict[str, Any] | None = None,
+    *, exclude: tuple[asyncio.AbstractEventLoop, asyncio.Queue] | None = None,
+):
     event: dict[str, Any] = {"type": kind, "id": subject}
     if payload:
         event.update(payload)
     with _lock:
         for loop, queue in tuple(_subscribers):
+            if (loop, queue) == exclude:
+                continue
             try:
                 loop.call_soon_threadsafe(_deliver, queue, event)
             except RuntimeError:

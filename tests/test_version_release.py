@@ -1,6 +1,7 @@
 import hashlib
 import json
 import subprocess
+import sys
 import tarfile
 from io import BytesIO
 from pathlib import Path
@@ -153,6 +154,11 @@ def test_install_dry_run_and_bad_digest(release_assets, tmp_path):
     )
     assert str(root / "current/start.sh") in preview.stdout
     assert "<plist" in preview.stdout
+    unit = subprocess.run(
+        [*install, "--dry-run", "--service", "systemd"], capture_output=True, text=True, check=True,
+    ).stdout
+    assert "Web updates are read-only by default under systemd" in unit
+    assert ".venv/bin/python -m backend.ops.updater apply" in unit
     assert not root.exists()
 
     with archive.open("r+b") as file:
@@ -161,6 +167,56 @@ def test_install_dry_run_and_bad_digest(release_assets, tmp_path):
     assert failure.returncode
     assert "SHA-256 verification failed" in failure.stderr
     assert not (root / "current").exists()
+
+
+@pytest.mark.parametrize("success_index", [0, 1, 2, 3, None])
+def test_installer_venv_fallback_checks_pip_and_cleans_failed_attempts(tmp_path, monkeypatch, success_index):
+    source = (ROOT / "scripts/install.sh").read_text().split("<<'PY'\n", 1)[1].rsplit("\ntry:\n    main()", 1)[0]
+    installer = {}
+    exec(compile(source, "scripts/install.sh", "exec"), installer)
+    path = tmp_path / "venv"
+    requirements = tmp_path / "requirements.txt"
+    python = str(path / "bin/python")
+    monkeypatch.setattr(installer["shutil"], "which", lambda name: f"/test-bin/{name}")
+    seed = ["--no-periodic-update", "--no-setuptools", "--no-wheel", str(path)]
+    commands = [
+        [sys.executable, "-m", "venv", str(path)],
+        ["/test-bin/uv", "venv", "--python", sys.executable, "--seed", str(path)],
+        ["/test-bin/virtualenv", "-p", sys.executable, *seed],
+        [sys.executable, "-m", "virtualenv", *seed],
+    ]
+    attempts = []
+    pip_commands = []
+
+    def run(command, *, check):
+        assert check
+        if command[0] == python:
+            pip_commands.append(command)
+            if command[-1] == "--version" and len(attempts) - 1 != success_index:
+                raise subprocess.CalledProcessError(1, command)
+            return
+        assert not path.exists()
+        path.mkdir()
+        attempts.append(command)
+        if len(attempts) == 1 and success_index != 0:
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    probe = [python, "-I", "-m", "pip", "--version"]
+    if success_index is None:
+        with pytest.raises(ValueError, match="cannot bootstrap pip"):
+            installer["prepare_venv"](path, requirements)
+        assert attempts == commands
+        assert pip_commands == [probe] * 3
+        assert not path.exists()
+    else:
+        installer["prepare_venv"](path, requirements)
+        assert attempts == commands[:success_index + 1]
+        assert pip_commands == [probe] * max(1, success_index) + [
+            [python, "-m", "pip", "install", "-r", str(requirements)],
+            [python, "-m", "pip", "check"],
+        ]
+        assert (path / ".neko-ready").is_file()
 
 
 def test_install_rejects_parent_paths(release_assets, tmp_path):

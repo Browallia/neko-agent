@@ -17,11 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from backend.agent.reply_sanitizer import sanitize_reply
-from backend.core import config, storage, telemetry
+from backend.core import config, media, storage, telemetry
 from backend.core.storage import count_tokens
 from backend.knowledge.router import SECRET
 from backend.runtime import runners
-from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, get_adapter
+from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, dsh_acp, get_adapter
 from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
 from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
@@ -94,8 +94,10 @@ async def invoke(provider: str, model: str, prompt: str, effort: str = ""):
 
 def clear_native_session(provider: str = "codex") -> None:
     """Invalidate persisted native CLI thread continuity (e.g. on compaction or model switch)."""
-    if provider not in ("codex", "claude"):
+    if provider not in ("codex", "claude", "dsh"):
         return
+    if provider == "dsh":
+        dsh_acp.retire_main_session()
     try:
         storage.set_settings(
             {
@@ -204,6 +206,7 @@ def _collect_pending_callbacks(
                        ORDER BY id ASC""",
                     (last_mid, current_mid),
                 ).fetchall()
+            callback_media = media.by_message(db, [row["id"] for row in rows])
     except (OSError, sqlite3.Error):
         return callbacks, updated_revs
 
@@ -216,7 +219,8 @@ def _collect_pending_callbacks(
         if not (is_new or is_polished):
             continue
         raw_reply = (row["reply"] or "").strip()
-        if not raw_reply:
+        image_hint = media.context_lines(callback_media.get(mid, ()))
+        if not raw_reply and not image_hint:
             continue
         safe_reply = _subtasks.safe_detail(raw_reply)[:1200]
         header = _subtasks.safe_detail(row["quoted_text"]) or f"子任务 #{row['callback_subtask_id']}"
@@ -230,6 +234,8 @@ def _collect_pending_callbacks(
         body = f"【后台子任务回传 · {header}{suffix}】\n{safe_reply}"
         if dec_hint:
             body += f"\n{_subtasks.safe_detail(dec_hint)}"
+        if image_hint:
+            body += f"\n{image_hint}"
         callbacks.append({"role": "assistant", "content": body})
     return callbacks, updated_revs
 
@@ -520,7 +526,7 @@ def stream(
     retired_session = (session_state or {}).get("retired_session", "")
     base_session_key = f"{provider}|{model}|{effort}|{prefix_hash}|mcp={int(use_app_mcp)}"
     session_key = base_session_key
-    allow_native_tools = allow_tools and provider in ("codex", "claude")
+    allow_native_tools = allow_tools and provider in ("codex", "claude", "dsh")
 
     active_tools = tools
     full_system = user_payload = ""
@@ -549,7 +555,7 @@ def stream(
             and (in_turn_key == session_key or (not in_turn_key and web_settings is None))
         )
         loaded_session, last_mid, seen_cb_revs = "", 0, {}
-        if not is_followup_round and prefix_hash and provider in ("codex", "claude"):
+        if not is_followup_round and prefix_hash and provider in ("codex", "claude", "dsh"):
             loaded_session, last_mid, seen_cb_revs = _load_native_session_meta(
                 provider, session_key
             )
@@ -623,7 +629,7 @@ def stream(
         _, _, fallback = _build_round_payload(
             messages, active_tools, is_followup_round=False
         )
-        if provider in ("codex", "claude") and sys_dynamic:
+        if provider in ("codex", "claude", "dsh") and sys_dynamic:
             payload = _wrap_turn_context(payload, sys_dynamic)
             fallback = _wrap_turn_context(fallback, sys_dynamic)
             turn = replace(turn, system_static=sys_static, system_dynamic="")
@@ -678,9 +684,10 @@ def stream(
                 web_backend="" if allow_tools else "off",
                 images=images,
                 timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
-                idle_timeout=180.0 if provider in ("codex", "claude") else None,
+                idle_timeout=180.0 if provider in ("codex", "claude", "dsh") else None,
                 is_idle_paused=is_idle_paused,
-                midloop_steer=steer_hook if allow_tools and provider == "codex" and not model.lower().startswith("deepseek") else None,
+                main_session=allow_tools and provider == "dsh",
+                midloop_steer=steer_hook if provider == "dsh" or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
             )
             stream_it = (
                 stream_with_web(adapter, turn_req, web_settings, cancel_event, prepare=prepare)
@@ -715,6 +722,7 @@ def stream(
     native_last_mid = turn_mid
     non_final_phases = {"commentary", "analysis", "thinking", "reasoning", "intermediate"}
 
+    runtime_events = None
     try:
         if use_app_mcp and mcp_turn_ctx is not None:
             ctx_path, events_path = _write_mcp_context(mcp_turn_ctx)
@@ -735,7 +743,11 @@ def stream(
             except Exception:
                 safety_hook_url = ""
 
-        for evt, event_session_key, event_cb_revs in run_async_stream(factory):
+        runtime_events = (
+            run_async_stream(factory, event_loop=dsh_acp.main_loop())
+            if provider == "dsh" else run_async_stream(factory)
+        )
+        for evt, event_session_key, event_cb_revs in runtime_events:
             if cancel_token is not None and cancel_token.is_cancelled:
                 return
             if use_app_mcp and events_path is not None:
@@ -852,7 +864,7 @@ def stream(
                         last_status = "正在分析并执行…"
                         yield {"status": last_status}
                 elif use_app_mcp and not explicit_reply_body and (
-                    phase == "final_answer" or (phase is None and provider in ("claude", "codex"))
+                    phase == "final_answer" or (phase is None and provider in ("claude", "codex", "dsh"))
                 ):
                     # True streaming: in MCP mode text is never JSON tool calls, so forward live.
                     streamed_live = True
@@ -866,6 +878,8 @@ def stream(
                 explicit_reply_body = _mcp_reply_body(item) or explicit_reply_body
                 yield {"mcp_tool_event": item}
     finally:
+        if close := getattr(runtime_events, "close", None):
+            close()
         for path in (safety_secret_path, ctx_path, events_path):
             if path is not None:
                 try:

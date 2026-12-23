@@ -23,6 +23,7 @@ from backend.runtime import (
     app_mcp,
     closeout,
     codex_catalog,
+    dsh_catalog,
     mcp_tools,
 )
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, TurnControl
@@ -67,6 +68,8 @@ def available_routes() -> dict[str, list[str]]:
     if claude_adapter is not None and claude_adapter.is_configured():
         claude_models = [config.CLAUDE_DEFAULT_MODEL, "claude-sonnet-4-6", "claude-opus-4-6"]
         models["claude"] = list(dict.fromkeys(filter(None, claude_models)))
+    if (dsh := adapters.get_adapter("dsh")) is not None and dsh.is_configured():
+        models["dsh"] = dsh_catalog.choices()
     ollama = [
         os.getenv(k, "").strip() for k in ("OLLAMA_STRONG_MODEL", "OLLAMA_FAST_MODEL")
     ]
@@ -76,8 +79,8 @@ def available_routes() -> dict[str, list[str]]:
         deepseek_models = [
             os.getenv("DEEPSEEK_SUBTASK_MODEL", "").strip(),
             config.DEEPSEEK_MODEL,
-            "deepseek-flash",
             "deepseek-chat",
+            "deepseek-reasoner",
         ]
         models["deepseek"] = list(dict.fromkeys(filter(None, deepseek_models)))
     return models
@@ -97,17 +100,25 @@ READ_ONLY_TASK_MODES = frozenset({"design", "review"})
 
 _DEFAULT_EXECUTE_BOUNDARY = (
     "默认交付边界：仅做本地修改与本地验证；未明确要求时禁止 `git push`、部署/重启线上服务、对外发送消息或擅自落盘独立总结文件。"
+    "复用指定 workdir 或单一 git worktree 持续迭代；禁止在 /tmp 或仓库外反复全量复制包含 node_modules、.venv 等依赖目录的整仓。"
 )
 _DESIGN_CONTRACT = (
     "## 只读方案设计契约（task_mode=design）\n"
-    "1. 只读全链路排查：严禁写盘、改码、改库或重启服务，通读写入/存储/索引/检索/展示全链路再下结论。\n"
+    "1. 只读全链路排查：严禁改写仓库、改库或重启服务，通读写入/存储/索引/检索/展示全链路再下结论。"
+    "获准生成的示意图写入系统临时目录，并填入 <closeout> 的 images 字段。\n"
     "2. 第一性原理与二阶影响：区分症状补丁与根因机制，显式检查数据/拓扑膨胀上限、并发竞态、缓存一致性与向后兼容。\n"
     "3. 方案权衡：至少对比 2 种方案的收益/代价/回滚成本后给出明确推荐及文件级改造清单。"
+    "\n4. 物理 read-only 沙箱可能限制系统调用、守护进程 IPC 和端口监听；例如 macOS Seatbelt 可拦截 IPC，"
+    "Linux 受限沙箱可能无法绑定端口或访问外部受限服务。验证受此限制时，如实标注环境受限及证据，不得误报为代码 Bug。"
 )
 _REVIEW_CONTRACT = (
     "## 只读代码评审契约（task_mode=review）\n"
     "1. 严禁修改任何文件，仅输出基于真实文件路径与行号的实证问题。\n"
     "2. 按严重度（P0/P1/P2）聚焦正确性、并发与竞态、边界异常、安全权限、性能/缓存退化与测试缺口。"
+    "\n3. 物理 read-only 沙箱可能限制系统调用、守护进程 IPC 和端口监听；例如 macOS Seatbelt 可拦截 IPC，"
+    "Linux 受限沙箱可能无法绑定端口或访问外部受限服务。验证受此限制时，如实标注环境受限及证据，不得误报为代码 Bug。"
+    "\n4. 初审可检查本轮范围内的完整风险；修复后的增量门禁复审应围绕本轮 diff、关联路径与回归证据收敛。"
+    "不得把无法在只读沙箱内自证的外部条件无限拔高为代码 P1 阻断。"
 )
 _OUTPUT_FORMAT_NOTE = (
     "输出要求：直接用中文交付可验证的结论。长篇分析/设计/评审先在开头写「## 核心结论摘要」"
@@ -121,6 +132,13 @@ def subtask_sandbox(task: dict) -> str:
     if mode in READ_ONLY_TASK_MODES:
         return "read-only"
     return config.CODEX_SANDBOX
+
+
+def dsh_subtask_sandbox(task: dict) -> str:
+    if task.get("main") or str(task.get("task_mode") or "").strip().lower() == "research":
+        return "read-only"
+    configured = subtask_sandbox(task)
+    return "workspace-write" if configured == "danger-full-access" else configured
 
 
 def task_mode_contract(task_mode: str | None) -> str:
@@ -145,6 +163,11 @@ def build_cli_prompt(task: dict, context_messages: list[dict]) -> str:
 
     if task.get("_handoff_prompt"):
         parts.append(task["_handoff_prompt"])
+
+    # task_messages provides the same structured digest to CLI prompts and API system context.
+    dependency_digest = (task.get("_dependency_digest") or "").strip()
+    if dependency_digest:
+        parts.append(dependency_digest)
 
     # Concise relevant dialogue slice (exclude system & duplicated final user prompt)
     history_lines = []
@@ -180,6 +203,9 @@ def build_followup_prompt(
         f"你正在继续处理后台子任务「{task['title']}」。请基于已有上下文直接执行用户的最新追加要求，用中文输出清晰结论。\n\n"
         + closeout.CLOSEOUT_PROMPT_CONTRACT
     ]
+    dependency_digest = (task.get("_dependency_digest") or "").strip()
+    if dependency_digest:
+        parts.append(dependency_digest)
     lines: list[str] = []
     for item in history_messages[-8:]:
         role = "用户" if item.get("role") == "user" else "助手"
@@ -477,6 +503,8 @@ async def run_agy(
     meta["duration_ms"] = int((time.monotonic() - started) * 1000)
     if turns_run:
         meta["num_turns"] = max(int(meta.get("num_turns") or 0), turns_run)
+    if not answer and not error:
+        error = "agy CLI 输出为空"
     return RunnerResult(text=answer, tokens=tokens, error=error, meta=meta)
 
 
@@ -514,7 +542,8 @@ def _aggregate_turn_outputs(turn_outputs: list[str], *, workdir: str | None = No
     for raw in non_empty:
         parsed, visible = closeout.extract_closeout(raw, workdir=workdir)
         if parsed:
-            closeout_dicts.append(parsed)
+            # This internal result is consumed by finish() before it sanitizes the receipt.
+            closeout_dicts.append({**parsed, **closeout.image_fields(raw)})
         clean_vis = visible.strip()
         if clean_vis:
             visible_parts.append(clean_vis)
@@ -733,9 +762,12 @@ async def run_claude(
     control: TurnControl | None = None,
     is_idle_paused: Callable[[], bool] | None = None,
 ) -> RunnerResult:
-    adapter = adapters.get_adapter("claude")
-    if adapter is None or not adapter.is_configured():
-        return RunnerResult(text=None, error="未配置 Claude Code (--bare)")
+    provider = task.get("target_provider", "claude")
+    adapter = adapters.get_adapter(provider)
+    is_dsh = provider == "dsh"
+    label = "DeepSeek DSH" if is_dsh else "Claude Code"
+    if adapter is None or (not is_dsh and not adapter.is_configured()):
+        return RunnerResult(text=None, error=f"未配置 {label}")
     started = time.monotonic()
     workdir = _safe_workdir(task.get("workdir"))
     followup_text = task.get("_followup_prompt")
@@ -751,13 +783,13 @@ async def run_claude(
         prompt = build_cli_prompt(task, context_messages)
         fallback_prompt = ""
 
-    model = (task.get("target_model") or "").strip() or config.CLAUDE_DEFAULT_MODEL
+    model = (task.get("target_model") or "").strip() or (dsh_catalog.choices()[0] if is_dsh else config.CLAUDE_DEFAULT_MODEL)
     raw_effort = (task.get("target_effort") or "").strip()
     effort = ""
     if raw_effort:
-        levels = await asyncio.to_thread(codex_catalog.supported_efforts, "claude", model)
+        levels = await asyncio.to_thread(codex_catalog.supported_efforts, provider, model)
         effort = codex_catalog.align_effort(raw_effort, levels)
-    sandbox = subtask_sandbox(task)
+    sandbox = dsh_subtask_sandbox(task) if is_dsh else subtask_sandbox(task)
     turn = RuntimeTurn(
         messages=[{"role": "user", "content": prompt}],
         model=model,
@@ -793,11 +825,11 @@ async def run_claude(
             )
         ),
     )
-    meta: dict[str, Any] = {"workdir": workdir, "sandbox": sandbox, "adapter": "claude-bare"}
+    meta: dict[str, Any] = {"workdir": workdir, "sandbox": sandbox, "adapter": "dsh" if is_dsh else "claude-bare"}
     completed_turns: list[str] = []
     chunks: list[str] = []
     tokens: int | None = None
-    await on_progress("正在启动 Claude Code 执行环境…")
+    await on_progress(f"正在启动 {label} 执行环境…")
     try:
         async for evt in stream_with_web(
             adapter, turn, storage.web_search_settings(), cancel_event
@@ -820,6 +852,8 @@ async def run_claude(
                 chunks.clear()
             elif evt.kind == "web_retry":
                 chunks.clear()
+            elif evt.kind == "replace_text" and isinstance(evt.value, str):
+                chunks[:] = [evt.value]
             elif evt.kind == "delta" and isinstance(evt.value, str):
                 chunks.append(evt.value)
                 if on_delta is not None:
@@ -843,7 +877,7 @@ async def run_claude(
         raise
     except TimeoutError:
         meta["duration_ms"] = int((time.monotonic() - started) * 1000)
-        return RunnerResult(text=None, tokens=tokens, error="claude CLI 执行超时", meta=meta)
+        return RunnerResult(text=None, tokens=tokens, error=f"{provider} CLI 执行超时", meta=meta)
     except (RuntimeFailure, OSError, ValueError) as exc:
         meta["duration_ms"] = int((time.monotonic() - started) * 1000)
         return RunnerResult(text=None, tokens=tokens, error=str(exc), meta=meta)
@@ -852,7 +886,7 @@ async def run_claude(
     meta["exit_code"] = 0
     final_text = _aggregate_turn_outputs([*completed_turns, "".join(chunks).strip()], workdir=workdir)
     if not final_text:
-        return RunnerResult(text=None, tokens=tokens, error="claude CLI 输出为空", meta=meta)
+        return RunnerResult(text=None, tokens=tokens, error=f"{provider} CLI 输出为空", meta=meta)
     return RunnerResult(text=final_text, tokens=tokens, meta=meta)
 
 
@@ -962,7 +996,7 @@ async def run_api_model(
     started = time.monotonic()
     workdir = _safe_workdir(task.get("workdir"))
     reported = None
-    meta: dict[str, Any] = {}
+    meta: dict[str, Any] = {"sandbox": subtask_sandbox(task)}
     auxiliary = bool(task.get("auxiliary"))
     search_settings = (
         WebSearchConfig(mode="off") if auxiliary
@@ -1213,8 +1247,15 @@ async def run_api_model(
             index += 1
 
     timeout = config.SUBTASK_TIMEOUT
-    async with asyncio.timeout(timeout if timeout and timeout > 0 else None):
-        answer, reason = await wait_or_cancel(complete(), cancel_event)
+    try:
+        async with asyncio.timeout(timeout if timeout and timeout > 0 else None):
+            answer, reason = await wait_or_cancel(complete(), cancel_event)
+    except TimeoutError as exc:
+        meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return RunnerResult(text=None, tokens=reported, error=str(exc) or "模型执行超时", meta=meta)
+    except (RuntimeFailure, OSError) as exc:
+        meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return RunnerResult(text=None, tokens=reported, error=str(exc) or "模型执行失败", meta=meta)
     meta["duration_ms"] = int((time.monotonic() - started) * 1000)
     if not answer.strip() or not (
         reason in ("stop", "length")
@@ -1272,10 +1313,13 @@ async def run_subtask(
             on_delta=on_delta,
             control=control,
         )
-    if provider in ("codex", "claude"):
+    if provider in ("codex", "claude", "dsh"):
         runner = run_codex if provider == "codex" else run_claude
         options = dict(on_step=on_step, on_delta=on_delta, control=control)
-        if not task.get("main") and plugins.schemas():
+        dsh_readonly = provider == "dsh" and str(task.get("task_mode") or "").strip().lower() in (
+            *READ_ONLY_TASK_MODES, "research"
+        )
+        if not task.get("main") and not dsh_readonly and plugins.schemas():
             from backend.safety.broker import get_approval_broker
 
             with tempfile.TemporaryDirectory(prefix="neko-plugin-mcp-") as temp:

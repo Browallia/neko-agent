@@ -18,6 +18,7 @@ from backend import app as web
 from backend.core import events
 from backend.ops import server_ctl, server_runner
 from backend.ops import server_runtime as runtime
+from backend.runtime import app_mcp
 
 REPO = Path(__file__).resolve().parents[1]
 RUNNER = [sys.executable, "-m", "backend.ops.server_runner"]
@@ -60,13 +61,49 @@ def until(check, timeout=10):
     pytest.fail("condition did not become true before timeout")
 
 
+def test_runner_cli_port_reaches_mcp_callbacks(monkeypatch, tmp_path):
+    monkeypatch.setenv("PORT", "8000")
+    monkeypatch.delenv("PA_SAFETY_HOOK_URL", raising=False)
+    monkeypatch.setattr(sys, "argv", ["server_runner", "--host", "127.0.0.1", "--port", "8010"])
+    monkeypatch.setattr(runtime, "load_environment", lambda: tmp_path)
+    monkeypatch.setattr(server_runner.update_gate, "wait_to_boot", lambda *_: None)
+    monkeypatch.setitem(web.app.state._state, "server_launch", None)
+    monkeypatch.setitem(web.app.state._state, "auth_token", None)
+    monkeypatch.setattr(web, "TOKEN", web.TOKEN)
+    monkeypatch.setattr(web, "_SYNCED_TOKEN", web._SYNCED_TOKEN)
+    urls = []
+
+    def post(client, url, **kwargs):
+        urls.append(url)
+        return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+
+    def run(server):
+        assert server.config.port == 8010
+        assert web.app.state.server_launch["port"] == 8010
+        hook = app_mcp.safety_hook_url()
+        urls.append(hook)
+        with monkeypatch.context() as child:
+            child.setenv("PA_SAFETY_HOOK_URL", hook)
+            child.setattr(app_mcp, "_safety_secret", lambda: "synthetic-secret")
+            child.setattr(httpx.Client, "post", post)
+            app_mcp._plugin_rpc({"operation": "discover"}, timeout=1)
+
+    monkeypatch.setattr(server_runner.Server, "run", run)
+    server_runner.main()
+    assert urls == [
+        "http://127.0.0.1:8010/internal/safety/pre-tool",
+        "http://127.0.0.1:8010/internal/plugins/mcp",
+    ]
+
+
 def test_health_is_read_only_and_redacted(monkeypatch):
     monkeypatch.setattr(web, "TOKEN", TOKEN)
     monkeypatch.setattr(events, "shutdown_event", type(events.shutdown_event)())
 
     async def check():
         for peer, host, headers, full in (
-            ("127.0.0.1", "localhost", {}, True),
+            ("127.0.0.1", "localhost", {}, False),
+            ("127.0.0.1", "localhost", {"Authorization": f"Bearer {TOKEN}"}, True),
             ("127.0.0.1", "localhost", {"X-Forwarded-For": "198.51.100.1"}, False),
             ("127.0.0.1", "public.example", {}, False),
             ("198.51.100.1", "localhost", {"Authorization": "Bearer wrong"}, False),
@@ -226,7 +263,7 @@ class Backend:
 
     def health(self):
         with suppress(httpx.TransportError):
-            result = self.http.get("/api/health")
+            result = self.http.get("/api/health", headers=self.auth)
             if result.status_code == 200:
                 return result.json()
         return None

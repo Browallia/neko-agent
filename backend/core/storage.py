@@ -8,7 +8,7 @@ from contextlib import closing, contextmanager
 from datetime import date
 from pathlib import Path
 
-from backend.core import events, retrieval, telemetry, web_search_config
+from backend.core import events, media, retrieval, telemetry, web_search_config
 from backend.core.config import ROOT
 from backend.knowledge import topics
 from backend.knowledge.router import LABELS
@@ -48,6 +48,11 @@ DEFAULT_SETTINGS = {
     "agy_model": "",
     "codex_model": "",
     "claude_model": "",
+    "dsh_model": "",
+    "dsh_main_thread_id": "",
+    "dsh_main_thread_key": "",
+    "dsh_main_thread_last_mid": "",
+    "dsh_main_thread_cb_revs": "",
     "main_effort": "",
     "codex_effort": "",
     "codex_effort_model": "",
@@ -67,6 +72,7 @@ DEFAULT_SETTINGS = {
 class Connection(sqlite3.Connection):
     notifications: set[tuple[str, int | None]]
     domain_notifications: list[tuple[str, dict]]
+    media_paths: list[Path]
     uploaded_paths: list[str]
     wiki_raw_paths: list[Path]
     wiki_exports: list[tuple[str, str]]
@@ -83,6 +89,7 @@ def database():
     with closing(sqlite3.connect(ROOT / "agent.sqlite3", timeout=15, factory=Connection)) as db:
         db.notifications = set()
         db.domain_notifications = []
+        db.media_paths = []
         db.uploaded_paths = []
         db.wiki_raw_paths = []
         db.wiki_exports = []
@@ -93,6 +100,11 @@ def database():
             db.commit()
         except BaseException:
             # Keep the SQLite writer lock while removing originals created by this transaction.
+            for path in db.media_paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("回复图片回滚未完成")
             for path in db.wiki_raw_paths:
                 try:
                     path.unlink(missing_ok=True)
@@ -243,7 +255,10 @@ def _migrate_subtasks_drop_unique(db):
                   quota_fallback_from TEXT,
                   last_activity_at TEXT,
                   native_session_id TEXT,
-                  retry_context TEXT
+                  retry_context TEXT,
+                  depends_on_json TEXT,
+                  on_dep_fail TEXT NOT NULL DEFAULT 'fail',
+                  dependency_mode TEXT NOT NULL DEFAULT 'queue'
                 )
             """)
             new_cols = {
@@ -404,6 +419,10 @@ def init():
         BEGIN IMMEDIATE;
         CREATE TEMP TABLE first_install AS
           SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table');
+        CREATE TABLE IF NOT EXISTS devices(
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, alias TEXT NOT NULL DEFAULT '',
+            platform TEXT NOT NULL DEFAULT '', token_hash TEXT UNIQUE NOT NULL,
+            created_at REAL NOT NULL, last_seen_at REAL NOT NULL, revoked_at REAL);
         CREATE TABLE IF NOT EXISTS plugins(
             id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0,
             approved_digest TEXT NOT NULL DEFAULT '');
@@ -488,7 +507,10 @@ def init():
           result_message_id INTEGER REFERENCES messages(id),
           last_activity_at TEXT,
           native_session_id TEXT,
-          retry_context TEXT
+          retry_context TEXT,
+          depends_on_json TEXT,
+          on_dep_fail TEXT NOT NULL DEFAULT 'fail',
+          dependency_mode TEXT NOT NULL DEFAULT 'queue'
         );
         CREATE TABLE IF NOT EXISTS continuation_plans(
           id INTEGER PRIMARY KEY,
@@ -683,6 +705,27 @@ def init():
         )
         _migrate_messages_nullable_domain(db)
         _migrate_subtasks_drop_unique(db)
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS reply_media (
+                id TEXT PRIMARY KEY,
+                message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+                subtask_id INTEGER REFERENCES subtasks(id) ON DELETE SET NULL,
+                ord INTEGER NOT NULL DEFAULT 0,
+                name TEXT NOT NULL,
+                caption TEXT NOT NULL DEFAULT '',
+                mime TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS reply_media_by_message ON reply_media(message_id, ord);
+            CREATE INDEX IF NOT EXISTS reply_media_by_subtask ON reply_media(subtask_id, ord);
+            CREATE INDEX IF NOT EXISTS reply_media_by_sha ON reply_media(sha256);
+            CREATE INDEX IF NOT EXISTS reply_media_by_path ON reply_media(rel_path);
+        """)
 
         task_cols = {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}
         for name in ("due_at", "reminded_at", "completed_at", "summary"):
@@ -770,6 +813,9 @@ def init():
         db.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_topic ON messages(topic_id,id)"
         )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at)"
+        )
         if "highlights_json" not in {
             r["name"] for r in db.execute("PRAGMA table_info(dream_briefings)")
         }:
@@ -822,6 +868,7 @@ def init():
             "retry_context": "TEXT",
             "depends_on_json": "TEXT",
             "on_dep_fail": "TEXT NOT NULL DEFAULT 'fail'",
+            "dependency_mode": "TEXT NOT NULL DEFAULT 'queue'",
         }.items():
             if name not in sub_cols:
                 db.execute(f"ALTER TABLE subtasks ADD COLUMN {name} {definition}")
@@ -865,6 +912,32 @@ def init():
         }.items():
             if column not in wiki_cols:
                 db.execute(f"ALTER TABLE wiki_pages ADD COLUMN {column} {declaration}")
+
+        topic_cols = {r["name"] for r in db.execute("PRAGMA table_info(space_topics)")}
+        for column, declaration in {
+            "status_locked": "INTEGER NOT NULL DEFAULT 0",
+            "status_source": "TEXT NOT NULL DEFAULT 'auto'",
+            "wait_state": "TEXT NOT NULL DEFAULT ''",
+            "wait_note": "TEXT NOT NULL DEFAULT ''",
+            "wait_message_id": "INTEGER REFERENCES messages(id) ON DELETE SET NULL",
+            "wait_evidence_at": "TEXT",
+            "wait_subtask_id": "INTEGER REFERENCES subtasks(id) ON DELETE SET NULL",
+            "closed_at": "TEXT",
+            "closed_reason": "TEXT NOT NULL DEFAULT ''",
+            "closed_by_message_id": "INTEGER REFERENCES messages(id) ON DELETE SET NULL",
+            "closed_by_subtask_id": "INTEGER REFERENCES subtasks(id) ON DELETE SET NULL",
+            "progress_evidence_at": "TEXT",
+            "closure_candidate_json": "TEXT NOT NULL DEFAULT ''",
+            "dismissed_actions_json": "TEXT NOT NULL DEFAULT '[]'",
+        }.items():
+            if column not in topic_cols:
+                db.execute(f"ALTER TABLE space_topics ADD COLUMN {column} {declaration}")
+        if "status_locked" not in topic_cols:
+            # Older manual and automatic completions have indistinguishable status.
+            db.execute(
+                """UPDATE space_topics SET status_locked=1,closed_at=updated_at,
+                          closed_reason='legacy_completion' WHERE status='done'"""
+            )
 
         if "topic" not in msg_cols:
             topics.migrate(db)
@@ -1091,7 +1164,7 @@ def _hydrate_callbacks(db, turns):
     ids = list({turn["callback_subtask_id"] for turn in callbacks})
     children = {
         row["id"]: row for row in db.execute(
-            """SELECT id,title,target_provider,status,result,error,workdir,runner_meta,
+            """SELECT id,title,target_provider,status,result,error,workdir,runner_meta,task_mode,
                       started_at,finished_at,report_path,result_message_id
                FROM subtasks WHERE id IN (SELECT value FROM json_each(?))""",
             (json.dumps(ids),),
@@ -1128,7 +1201,7 @@ def _hydrate_callbacks(db, turns):
                     callback_meta=subtasks.callback_metadata(row, runner_meta, current),
                 )
                 continue
-        meta = subtasks.callback_metadata(row, {}, status) if row else {}
+        meta = subtasks.callback_metadata(row, {"sandbox": runner_meta.get("sandbox")}, status) if row else {}
         meta.pop("elapsed_ms", None)
         safe_title = subtasks.safe_detail((row["title"] if row else "") or title) or ""
         turn.update(
@@ -1187,6 +1260,7 @@ def hydrate_turns(db, rows):
     if not turns:
         return turns
     ids = [t["id"] for t in turns]
+    reply_media = media.by_message(db, ids)
     _hydrate_callbacks(db, turns)
     placeholders = ",".join("?" for _ in ids)
     _hydrate_continuations(db, turns, placeholders, ids)
@@ -1225,7 +1299,9 @@ def hydrate_turns(db, rows):
             for ref in ref_list:
                 ref["title"] = _subtasks.safe_detail(ref.get("title"))
     briefing_todos = []
+    briefing_topics = []
     briefing_wikis = []
+    briefing_proposals = []
     for turn in turns:
         raw_briefing = turn.get("morning_briefing")
         if raw_briefing is None:
@@ -1265,6 +1341,10 @@ def hydrate_turns(db, rows):
                                        for key in ("space_slug", "space_label", "title"))
                                 and (item.get("summary") is None or isinstance(item["summary"], str))
                             ]
+                            for item in items:
+                                if item.get("next_actions") and "next_action_items" not in item:
+                                    item.setdefault("last_activity_at", turn["created_at"])
+                            briefing_topics.extend(items)
                         else:
                             items = [item for item in items if type(item.get("id")) is int]
                         section["items"] = items
@@ -1290,6 +1370,10 @@ def hydrate_turns(db, rows):
                     case "proposals":
                         if type(section.get("count")) is not int:
                             continue
+                        if isinstance(items, list):
+                            briefing_proposals.append(section)
+                        else:
+                            section.pop("items", None)
                     case "plugin_sections":
                         if not isinstance(items, list):
                             continue
@@ -1334,6 +1418,14 @@ def hydrate_turns(db, rows):
                 todo["archived"] = True
             else:
                 todo.pop("archived", None)
+    if briefing_topics:
+        from backend.knowledge import topics
+
+        topics.reconcile_briefing_topics(db, briefing_topics)
+    if briefing_proposals:
+        from backend.knowledge import dreaming
+
+        dreaming.reconcile_briefing_proposals(briefing_proposals)
     if briefing_wikis:
         wiki_ids = sorted({item["id"] for section in briefing_wikis for item in section["items"]})
         existing_wiki_ids = set()
@@ -1359,6 +1451,8 @@ def hydrate_turns(db, rows):
         if t.get("system_record") and attention.is_plugin_attention_text(t.get("content")):
             t["attention_cards"] = attention.display_cards(t["content"])
             t["content"] = ""
+        if items := reply_media.get(t["id"]):
+            t["reply_media"] = items
         attachments = attachments_by_msg.get(t["id"], [])
         first = attachments[0] if attachments else {}
         t.update(attachment=first.get("name"), mime=first.get("mime"), attachments=attachments)
@@ -1562,6 +1656,7 @@ def context_messages(
             (before, before, recent_limit),
         ).fetchall()
 
+    recent_media = media.by_message(db, [row["id"] for row in recent])
     recent_attachments: dict[int, list[sqlite3.Row]] = {}
     if recent:
         params = ",".join("?" for _ in recent)
@@ -1669,15 +1764,17 @@ def context_messages(
         raw_content = redact_secrets(raw_content)
         raw_reply = redact_secrets(raw_reply)
         dec_hint = redact_secrets(dec_hint)
+        image_hint = media.context_lines(recent_media.get(row["id"], ()))
         quoted = redact_secrets(row["quoted_text"] or "")
         if not raw_content and row["callback_subtask_id"]:
             # Subtask delivery callback turn
-            if raw_reply:
+            if raw_reply or image_hint:
+                body = "\n".join(filter(None, (raw_reply[:max_turn_chars], image_hint)))
                 header = quoted or f"子任务 #{row['callback_subtask_id']}"
                 messages.append(
                     {
                         "role": "assistant",
-                        "content": f"【后台子任务回传 · {header}】\n{raw_reply[:max_turn_chars]}",
+                        "content": f"【后台子任务回传 · {header}】\n{body}",
                     }
                 )
             continue
@@ -1700,10 +1797,11 @@ def context_messages(
         else:
             messages.append({"role": "user", "content": user[:max_turn_chars]})
         assistant_msg = f"{raw_reply}\n{dec_hint}".strip() if dec_hint else raw_reply
-        if assistant_msg:
-            messages.append(
-                {"role": "assistant", "content": assistant_msg[:max_turn_chars]}
-            )
+        if assistant_msg or image_hint:
+            messages.append({
+                "role": "assistant",
+                "content": "\n".join(filter(None, (assistant_msg[:max_turn_chars], image_hint))),
+            })
     if messages[-1]["role"] == "user":
         messages[-1]["content"] += "\n\n" + text
     else:

@@ -14,8 +14,8 @@ const { createRoot } = await import("react-dom/client");
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
     return nextResolve(["../plugin-views/registry", "./plugin-status-panel", "./plugin-setup-guide", "./plugin-docs-drawer",
-      "./plugin-config-page", "./plugin-view-card", "./modal-dialog", "./markdown", "./artifact-links"].includes(specifier) ? specifier + ".tsx"
-      : ["../lib/markdown-artifacts", "../lib/artifacts", "../hooks/use-plugin-history"].includes(specifier) ? specifier + ".ts" : specifier, context);
+      "./plugin-config-page", "./qr-code", "./plugin-view-card", "./modal-dialog", "./markdown", "./artifact-links"].includes(specifier) ? specifier + ".tsx"
+      : ["../lib/markdown-artifacts", "../lib/markdown-links", "../lib/artifacts", "../hooks/use-plugin-history"].includes(specifier) ? specifier + ".ts" : specifier, context);
   },
   load(url, context, nextLoad) {
     if (url.endsWith(".css")) return { format: "module", source: "", shortCircuit: true };

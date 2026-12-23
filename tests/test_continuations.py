@@ -46,14 +46,14 @@ def new_source():
         ).lastrowid
 
 
-def task(source, *, status="running", depends_on=None, on_failure="fail"):
+def task(source, *, status="running", depends_on=None, on_failure="fail", dependency_mode="queue"):
     with storage.database() as db:
         return db.execute(
             """INSERT INTO subtasks(
                  message_id,title,prompt,target_provider,target_model,created_at,
-                 status,delivery_mode,depends_on_json,on_dep_fail
-               ) VALUES(?,'准备材料','准备材料','codex','test',?,?,'callback',?,?)""",
-            (source, subtasks.now(), status, json.dumps(depends_on), on_failure),
+                 status,delivery_mode,depends_on_json,on_dep_fail,dependency_mode
+               ) VALUES(?,'准备材料','准备材料','codex','test',?,?,'callback',?,?,?)""",
+            (source, subtasks.now(), status, json.dumps(depends_on), on_failure, dependency_mode),
         ).lastrowid
 
 
@@ -364,7 +364,8 @@ def test_all_succeeded_waits_then_blocks_with_chat_notice(source, terminal):
 def test_dependency_worker_terminal_wakes_plan(source, on_failure, terminal):
     first = task(source, status="failed")
     upstream = task(source)
-    queued = task(source, status="queued", depends_on=[first, upstream], on_failure=on_failure)
+    queued = task(source, status="queued", depends_on=[first, upstream], on_failure=on_failure,
+                  dependency_mode="pipeline")
     plan = schedule(source, queued)
     finish(upstream, result="可交付的上游结果")
     assert subtasks.claim() is None
@@ -756,13 +757,13 @@ def test_successful_plan_clears_deferred_debt_before_another_plan_cancels(source
 @pytest.mark.parametrize("outcome", ["success", "cancel", "failed_dep", "skipped_dep", "restart"])
 def test_depends_on_chain_releases_or_delivers_upstream(source, outcome):
     first = task(source)
-    middle = task(source, depends_on=[first], status="queued")
+    middle = task(source, depends_on=[first], status="queued", dependency_mode="pipeline")
     other_deps = []
     if outcome in ("failed_dep", "skipped_dep"):
         other_deps.append(task(source, status="failed"))
     last = task(
         source, depends_on=[middle, *other_deps], status="queued",
-        on_failure="skip" if outcome == "skipped_dep" else "fail",
+        on_failure="skip" if outcome == "skipped_dep" else "fail", dependency_mode="pipeline",
     )
     finish(first, result="第一阶段结论")
     assert subtasks.claim()["id"] == middle
@@ -844,7 +845,7 @@ def test_followup_keeps_the_historical_callback_while_delivery_is_deferred(sourc
 @pytest.mark.parametrize("outcome", ["success", "error", "stop", "blocked", "cancel", "missing"])
 def test_continuation_delivers_the_entire_deferred_dependency_chain(source, outcome):
     first = task(source)
-    second = task(source, status="queued", depends_on=[first])
+    second = task(source, status="queued", depends_on=[first], dependency_mode="pipeline")
     blocker = task(source) if outcome in ("blocked", "cancel") else None
     plan = schedule(
         source, *([second, blocker] if blocker else [second]),
@@ -929,7 +930,7 @@ def test_fallback_for_failed_task_keeps_retry_decision(source):
 
 def test_drawer_followup_does_not_settle_upstream_again(source, monkeypatch):
     first = task(source)
-    second = task(source, status="queued", depends_on=[first])
+    second = task(source, status="queued", depends_on=[first], dependency_mode="pipeline")
     finish(first)
     assert subtasks.claim()["id"] == second
     finish(second)

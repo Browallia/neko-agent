@@ -1,9 +1,10 @@
 import { AttentionCards } from "./components/attention-cards";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Workflow,
+  BookOpen,
   ArrowUpRight,
   LayoutDashboard,
   MessageCircleHeart,
@@ -47,13 +48,22 @@ import { PluginWorkbench } from "./plugin-views/registry";
 import { ChatComposer } from "./components/chat-composer";
 import { PluginNav, PluginsView, usePluginCatalog, WorkspaceNav } from "./components/plugins";
 import { initialView, useAppHistory } from "./hooks/use-plugin-history";
+import { parseWikiHash, wikiHash, type WikiRoute } from "./lib/wiki/wiki-route";
 import { PendingDecision } from "./components/pending-decision";
-import { clearAgentToken, readAgentToken, saveAgentToken, throwIfAgentAuthFailed } from "./lib/agent-token";
+import {
+  agentAuthHeaders, clearAgentToken, DevicePairError, nekoClientId, readAgentToken, redeemDevicePairCode, saveAgentToken,
+  submitLoginCredential,
+  takePairCode, throwIfAgentAuthFailed,
+} from "./lib/agent-token";
+import { DevicesDialog, SidebarDevicesButton } from "./components/devices-dialog";
 import { todoReminderLabel } from "./lib/todo-reminders";
 import { installAppViewport } from "./lib/app-viewport";
 import { installChatScroll } from "./lib/chat-scroll";
 import { createPwaInstall } from "./lib/pwa-install";
 import { continuationTakeovers, decisionForTurn, dismissDecision, latestPendingDecision, type DismissMode } from "./lib/decision-ui";
+import { ImageLightbox } from "./components/image-lightbox";
+import { ReplyMediaGallery } from "./components/reply-media-gallery";
+import { clearMediaCache, type PreviewImage } from "./lib/media-cache";
 import { MessageAttachments } from "./components/chat-attachment";
 import { QuoteBlock, QuoteButton, ToolChips } from "./components/chat-blocks";
 import { CatThinking } from "./components/cat-thinking";
@@ -75,6 +85,7 @@ import {
   type Space,
   type SpaceSuggestion,
   type Destination,
+  type Visit,
   type Card,
 } from "./components/library";
 import {
@@ -91,10 +102,11 @@ import { PluginViewCard, type ViewRenderFetcher } from "./components/plugin-view
 import { ChatStatusBar } from "./components/chat-status-bar";
 import { BriefingTopButton, type BriefingShortcut } from "./components/briefing-top-button";
 import { todoDisplayDetail, todoDisplaySummary } from "./lib/todo-display";
-import { clearWikiCurationFromBriefings, mergeMessageUpdate, mergeTurn, removeWikiFromBriefings } from "./lib/message-update";
+import { clearWikiCurationFromBriefings, mergeMessageUpdate, mergeTurn, removeProposalFromBriefings, removeWikiFromBriefings, updateTopicsInBriefings } from "./lib/message-update";
 import { ScheduleTimeEditor } from "./components/schedule-time-editor";
 import { SpaceTopicsView } from "./components/space-topics";
-import type { DreamEntry, ProposalResolution, SpaceTopicsResponse } from "./lib/dream-types";
+import { queueTopicChange, topicStatusLabels, type DreamEntry, type DreamTopicItem, type ProposalResolution, type SpaceTopic,
+  type SpaceTopicsResponse, type TopicFollowupFields, type TopicStatus, type UpdateTopic, type DismissTopicAction } from "./lib/dream-types";
 import {
   ContextCompactControl,
   HandoffBanner,
@@ -128,7 +140,7 @@ import { ModelPicker, PROVIDER_ICONS } from "./components/model-picker";
 import { QuotaRingsWidget } from "./components/quota-rings";
 import { CustomSelect } from "./components/ui-select";
 import {
-  SidebarVersionFooter, UpdateBanner, VersionDialog, VersionNotice, VersionPanel,
+  SidebarVersionButton, UpdateBanner, VersionDialog, VersionNotice, VersionPanel,
 } from "./components/update-banner";
 import { useVersionUpdate } from "./hooks/use-version-update";
 import { buildDrift, refreshProtected, requestBuildRefresh } from "./lib/update-client";
@@ -208,6 +220,7 @@ type Stats = {
   cloud: boolean;
   models: Record<string, string | null>;
   deepseek_models?: string[];
+  provider_notices?: Record<string, string>;
   subtask_routes?: Record<string, string[]>;
   settings?: Settings;
   usage: Record<string, { tokens: number; estimated: number }>;
@@ -220,6 +233,7 @@ const providers: Record<string, string> = {
   agy: "AGY",
   codex: "Codex",
   claude: "Claude",
+  dsh: "DeepSeek DSH",
   local: "本地规则",
   deepseek: "DeepSeek",
   ollama: "Ollama",
@@ -239,7 +253,8 @@ const WEEKDAY_OPTIONS = [
   { value: "6", label: "每周日" },
 ];
 
-type View = Scene | "主会话" | "历史" | "归档摘要" | "插件";
+type View = Scene | "主会话" | "历史" | "归档摘要" | "插件" | "Wiki";
+const WikiWorkspace = lazy(() => import("./components/wiki/wiki-workspace"));
 type Panel = "子任务" | "Dreaming 记忆" | "定时任务" | "模型与额度";
 const themes = {
   light: ["浅色", Sun],
@@ -366,11 +381,15 @@ function isTransitionalReply(
   );
 }
 
-function App() {
+function App({ pairingError = "" }: { pairingError?: string }) {
+  const [pairingNotice, setPairingNotice] = useState(pairingError);
+  const [loginPending, setLoginPending] = useState(false);
   const [theme, setTheme] = useState<keyof typeof themes>(
     localStorage.theme || "light",
   );
-  const [view, setView] = useState<View>(() => initialView(window.location.hash));
+  const [view, setView] = useState<View>(() => parseWikiHash(window.location.hash) ? "Wiki" : initialView(window.location.hash));
+  const [wikiRoute, setWikiRoute] = useState<WikiRoute>(() => parseWikiHash(window.location.hash) ?? { kind: "home" });
+  const wikiNavigationGuard = useRef<((hash: string) => boolean) | null>(null);
   const pluginNavigationGuard = useRef<((hash: string) => boolean) | null>(null);
   const [panel, setPanel] = useState<Panel>();
   const [collapsed, setCollapsed] = useState(localStorage.rail === "true");
@@ -413,6 +432,7 @@ function App() {
   const archive = view === "归档摘要";
   const plugins = view === "插件";
   const workbench = view.startsWith("#");
+  const wiki = view === "Wiki";
   const [spaces, setSpaces] = useState<Space[]>([]);
   const [spaceName, setSpaceName] = useState<string>();
   const [newSpaceIcon, setNewSpaceIcon] = useState("");
@@ -448,7 +468,8 @@ function App() {
 
   const [locked, setLocked] = useState(false);
   const [versionOpen, setVersionOpen] = useState(false);
-  const [hasAgentToken, setHasAgentToken] = useState(() => Boolean(readAgentToken()));
+  const [devicesOpen, setDevicesOpen] = useState(false);
+  const [onlineDevices, setOnlineDevices] = useState<number | null>();
   const authGeneration = useRef(0);
   const [usageRefreshKey, setUsageRefreshKey] = useState(0);
   const drawer = useRef<HTMLDialogElement>(null);
@@ -457,15 +478,20 @@ function App() {
   const panelRef = useRef<Panel | undefined>(panel);
   panelRef.current = panel;
   const [artifactPath, openMarkdownArtifact] = useState("");
+  const [preview, setPreview] = useState<{ images: PreviewImage[]; index: number }>();
+  const openImagePreview = useCallback((images: PreviewImage[], index: number) => setPreview({ images, index }), []);
   const lockSession = useCallback(() => {
+    setPreview(undefined);
+    clearMediaCache();
     authGeneration.current++;
     settledChatIds.current.clear();
     clearAgentToken();
-    setHasAgentToken(false);
     dismissDialog(drawer.current);
     openMarkdownArtifact("");
     setMobile(false);
     setVersionOpen(false);
+    setDevicesOpen(false);
+    setOnlineDevices(undefined);
     setLocked(true);
   }, []);
   const loadedBuild = useRef(document.querySelector<HTMLMetaElement>('meta[name="neko-build-id"]')?.content || "");
@@ -479,14 +505,9 @@ function App() {
   const onManualUpdate = useCallback((active: boolean) => { manualUpdate.current = active; }, []);
   const authenticatedFetch = useCallback(async (path: string, options: RequestInit = {}) => {
     const token = readAgentToken();
-    const response = await fetch("./api/" + path, {
-      ...options,
-      cache: "no-store",
-      headers: {
-        Authorization: "Bearer " + token,
-        ...options.headers,
-      },
-    });
+    const headers = agentAuthHeaders(token, options.headers);
+    if (!headers.has("X-Neko-Client-Id")) headers.set("X-Neko-Client-Id", nekoClientId());
+    const response = await fetch("./api/" + path, { cache: "no-store", ...options, headers });
     throwIfAgentAuthFailed(response, token, lockSession);
     if (response.ok) observeBuild(response.headers.get("X-Neko-Build"));
     return response;
@@ -495,8 +516,9 @@ function App() {
     const response = await authenticatedFetch(path, options);
     if (!response.ok) {
       const detail = (await response.json().catch(() => ({}))).detail;
-      throw Error(
-        typeof detail === "string" ? detail : "请求失败，请检查服务并重试",
+      throw Object.assign(
+        new Error(typeof detail === "string" ? detail : "请求失败，请检查服务并重试"),
+        { status: response.status },
       );
     }
     return response;
@@ -531,13 +553,14 @@ function App() {
 
   useEffect(() => {
     localStorage.theme = theme;
-    const system = matchMedia("(prefers-color-scheme:dark)");
+    const system = matchMedia("(prefers-color-scheme: dark)");
     function apply() {
       const dark = theme === "system" ? system.matches : theme === "dark";
-      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      const root = document.documentElement;
+      root.dataset.theme = dark ? "dark" : "light";
       document
         .querySelector('meta[name="theme-color"]')
-        ?.setAttribute("content", dark ? "#1c1917" : "#faf6f0");
+        ?.setAttribute("content", getComputedStyle(root).getPropertyValue("--bg-canvas").trim());
     }
     apply();
     system.addEventListener("change", apply);
@@ -546,7 +569,7 @@ function App() {
 
   useEffect(() => {
     if (toast) {
-      const timer = setTimeout(() => setToast(undefined), 2600);
+      const timer = setTimeout(() => setToast(undefined), toast.undo ? 4000 : 2600);
       return () => clearTimeout(timer);
     }
   }, [toast]);
@@ -574,17 +597,12 @@ function App() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
-  const [preview, setPreview] = useState<{ url: string; name: string }>();
-  useEffect(
-    () => () => {
-      if (preview) URL.revokeObjectURL(preview.url);
-    },
-    [preview],
-  );
 
   const model = provider === "auto" ? stats?.model : stats?.models[provider];
   const cloud = provider === "auto" ? stats?.cloud : provider === "deepseek";
   const [turns, setTurns] = useState<Turn[]>([]);
+  const briefingTurnIds = useRef<number[]>([]);
+  briefingTurnIds.current = turns.filter((turn) => turn.morning_briefing).map((turn) => turn.id);
   const [quote, setQuote] = useState<Quote>();
   const [draft, setDraft] = useState("");
   const [dreams, setDreams] = useState<DreamEntry[]>([]);
@@ -601,7 +619,7 @@ function App() {
   const remaining = stats?.remaining;
   const local = stats?.models.ollama ? "ollama" : "local";
   const explicitRoute =
-    /^\/(?:dispatch|派发)\s+(agy|codex|deepseek|ollama|auto)(?:\s|$)/i
+    /^\/(?:dispatch|派发)\s+(agy|codex|claude|dsh|deepseek|ollama|auto)(?:\s|$)/i
       .exec(draft.trim())?.[1]
       ?.toLowerCase();
   const explicitCloud = explicitRoute === "deepseek";
@@ -639,12 +657,12 @@ function App() {
   );
   const records = archive ? summaries : turns;
   const filterKey = archive ? source : (t: Turn) => t.domain;
-  const filters = !chat && !category && !plugins && !workbench
+  const filters = !chat && !category && !plugins && !workbench && !wiki
     ? Array.from(new Set(records.map(filterKey).filter(Boolean) as string[]))
     : [];
   if (archive && records.some((t) => t.filed)) filters.push("已收起");
   const selectedFilter = filters.includes(filter) ? filter : "";
-  const matching = chat || category || plugins || workbench ? [] : records.filter((t) =>
+  const matching = chat || category || plugins || workbench || wiki ? [] : records.filter((t) =>
     (!selectedFilter || (archive && selectedFilter === "已收起" ? t.filed : filterKey(t) === selectedFilter)) &&
     [t.content, t.reply, t.attachment, tag(t), ...(t.attention_cards?.map(c => c.title + " " + c.summary) ?? [])].join(" ").toLowerCase().includes(search.trim().toLowerCase()),
   ).reverse();
@@ -664,6 +682,13 @@ function App() {
   );
   const ready = Boolean(stats) && !locked;
   const subscribeEvents = useEvents(ready, api, observeBuild);
+  useEffect(() => subscribeEvents(event => {
+    if ((event.type === "devices" || event.type === "sync") && typeof event.online_count === "number") {
+      setOnlineDevices(event.online_count);
+    } else if (event.type === "offline" || event.type === "server_restarting") {
+      setOnlineDevices(null);
+    }
+  }), [subscribeEvents]);
   const versionUpdate = useVersionUpdate(ready, api, subscribeEvents, onManualUpdate);
   function openVersion() {
     setMobile(false);
@@ -807,11 +832,14 @@ function App() {
   }
   const [spaceData, setSpaceData] = useState<SpaceTopicsResponse | null>(null);
   const [spaceError, setSpaceError] = useState("");
+  const [topicStatus, setTopicStatus] = useState<TopicStatus | "all">("all");
+  const [topicDataRevision, setTopicDataRevision] = useState(0);
+  const topicRequests = useRef(new Map<number, Promise<boolean>>());
   useEffect(() => {
     if (!ready || !category) return;
     let timer: number | undefined;
     let abort: AbortController | undefined;
-    const params = new URLSearchParams({ q: search.trim() });
+    const params = new URLSearchParams({ q: search.trim(), status: topicStatus });
     const path = `spaces/${encodeURIComponent(category)}/topics?${params}`;
     const refresh = () => {
       window.clearTimeout(timer);
@@ -839,7 +867,7 @@ function App() {
       window.clearTimeout(timer);
       abort?.abort();
     };
-  }, [api, category, ready, search, subscribeEvents]);
+  }, [api, category, ready, search, subscribeEvents, topicStatus, topicDataRevision]);
   useEffect(() => {
     if (panel !== "Dreaming 记忆" || !jumpToDreamReport.current || !dreams.length) return;
     jumpToDreamReport.current = false;
@@ -1190,6 +1218,7 @@ function App() {
       });
       const result = await response.json();
       if (generation !== authGeneration.current) return false;
+      setTurns((current) => removeProposalFromBriefings(current, id));
       const updates = await Promise.allSettled([
         refreshDreams(),
         result.space ? load() : refreshLibrary(),
@@ -1268,13 +1297,17 @@ function App() {
       setSpaceAction("");
     }
   }
-  function visit(d: Destination) {
+  const visit: Visit = (d) => {
+    if ("wikiPage" in d) {
+      openWiki({ kind: "page", id: d.wikiPage });
+      return;
+    }
     if (panel !== "Dreaming 记忆") open("Dreaming 记忆");
     jumpToDreamReport.current = Boolean(d.dreamDay);
     setDreamDetailsOpen(Boolean(d.dreamDay));
     setDest(d);
     drawerBody.current?.scrollTo(0, 0);
-  }
+  };
   async function load() {
     const generation = authGeneration.current;
     const revision = chatRevision.current;
@@ -1377,6 +1410,71 @@ function App() {
     }
   }, [api]);
 
+  function updateTopicsInDreams(id: number, update: (item: DreamTopicItem) => DreamTopicItem) {
+    setDreams((entries) => entries.map((entry) => entry.report ? {
+      ...entry, report: { ...entry.report, topics: entry.report.topics.map((item) => item.topic_id === id ? update(item) : item) },
+    } : entry));
+  }
+
+  function writeTopicChange(path: string, method: string, body: object, id: number, apply: (result: SpaceTopic) => void) {
+    const generation = authGeneration.current;
+    return queueTopicChange(topicRequests.current, id, async () => {
+      if (generation !== authGeneration.current) return false;
+      try {
+        const result = await (await api(path, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })).json();
+        if (generation !== authGeneration.current) return false;
+        apply(result);
+        setTopicDataRevision((revision) => revision + 1);
+        if (panelRef.current === "Dreaming 记忆") void refreshDreams().catch(() => {});
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  const updateTopic: UpdateTopic = (id, patch) => writeTopicChange("topics/" + id, "PATCH", patch, id, (updated) => {
+    const actions = patch.status && updated.status !== "active" ? { next_actions: [], next_action_items: [] } : {};
+    setSpaceData((current) => current && ({
+      ...current,
+      topics: current.topics.map((item) => item.id === id ? { ...item, ...updated, ...actions } : item),
+    }));
+    if (patch.status) {
+      const { status, wait_state, wait_note, last_activity_at } = updated;
+      updateTopicsInDreams(id, (item) => ({ ...item, status, wait_state, wait_note, last_activity_at, ...actions }));
+      setTurns((current) => updateTopicsInBriefings(current, id, (item) => ({
+        ...item, status, wait_state, wait_note, done: status !== "active", ...actions,
+      })));
+      if (updated.status === "done" || updated.status === "paused") {
+        setToast({ message: topicStatusLabels[updated.status], undo: () => {
+          setToast(undefined);
+          void updateTopic(id, { status: "active", status_locked: false }).then((ok) => {
+            if (!ok) setToast({ message: "恢复失败，请重试" });
+          });
+        } });
+      }
+    }
+  });
+
+  const dismissTopicAction: DismissTopicAction = (id, text) => writeTopicChange(
+    "topics/" + id + "/dismiss-action", "POST", { text }, id, () => {
+      const remove = <T extends TopicFollowupFields>(item: T): T => ({
+        ...item,
+        next_actions: item.next_actions?.filter((action) => action !== text),
+        next_action_items: item.next_action_items?.filter((action) => action.text !== text),
+      });
+      updateTopicsInDreams(id, remove);
+      setSpaceData((current) => current && ({
+        ...current, topics: current.topics.map((item) => item.id === id ? remove(item) : item),
+      }));
+      setTurns((current) => updateTopicsInBriefings(current, id, remove));
+    },
+  );
+
   async function stopChat(id: number) {
     setStoppingId(id);
     try {
@@ -1413,6 +1511,18 @@ function App() {
   useEffect(() => {
     if (!ready) return;
     const messageRequests = new Map<number, object>();
+    let briefingRefresh: number | undefined;
+    const refreshMessage = (id: number) => {
+      const generation = authGeneration.current;
+      const request = {};
+      messageRequests.set(id, request);
+      json("messages/" + id).then((updated: Turn) => {
+        if (generation !== authGeneration.current || messageRequests.get(id) !== request) return;
+        setTurns((current) => mergeMessageUpdate(current, updated, liveChatRef.current.id, !archive || Boolean(updated.archived)));
+      }).catch(() => {}).finally(() => {
+        if (messageRequests.get(id) === request) messageRequests.delete(id);
+      });
+    };
     const unsubscribe = subscribeEvents((event) => {
       const { type, id, turn } = event;
       if (type.startsWith("chat_")) {
@@ -1429,6 +1539,7 @@ function App() {
         if (previous !== next) setLiveChat(next);
         setTurns((current) => applyChatEvent(current, previous, event));
         if (type === "chat_steered") {
+          if (event.reply_media_omitted) setToast({ message: "回复最多保留 4 张图片，本次合并已达到上限。" });
           setStoppingId((current) => current === event.from_id ? event.to_id : current);
           setApprovals((current) => current.map((item) =>
             item.scope_type === "main_chat" && item.message_id === event.from_id
@@ -1471,19 +1582,14 @@ function App() {
       if ((type === "sync" || type === "dreaming") && !manualDreamingRef.current) {
         json("dreaming/status").then(syncDreamStatus).catch(() => {});
       }
-      if (type === "message" && typeof id === "number") {
-        const generation = authGeneration.current;
-        const request = {};
-        messageRequests.set(id, request);
-        json("messages/" + id).then((updated: Turn) => {
-          if (generation !== authGeneration.current || messageRequests.get(id) !== request) return;
-          setTurns((current) => mergeMessageUpdate(current, updated, liveChatRef.current.id, !archive || Boolean(updated.archived)));
-        }).catch(() => {}).finally(() => {
-          if (messageRequests.get(id) === request) messageRequests.delete(id);
-        });
+      if (type === "message" && typeof id === "number") refreshMessage(id);
+      if (type === "briefing" || type === "sync") {
+        window.clearTimeout(briefingRefresh);
+        briefingRefresh = window.setTimeout(() => briefingTurnIds.current.forEach(refreshMessage), 100);
       }
     });
     return () => {
+      window.clearTimeout(briefingRefresh);
       messageRequests.clear();
       unsubscribe();
     };
@@ -1604,8 +1710,27 @@ function App() {
     setDecisionTarget(undefined);
   }, [decisionTarget, active, limit]);
 
-  const { go, writePluginHash, workspaceHash, writeWorkspaceHash } =
-    useAppHistory(view, pluginNavigationGuard, showView, workspaceNav);
+  const { go, writePluginHash, workspaceHash, writeWorkspaceHash, write: writeViewHistory, allow: canNavigate } =
+    useAppHistory(view, pluginNavigationGuard, (next, id) => {
+      dismissDialog(drawer.current);
+      showView(next, id);
+    }, workspaceNav, {
+      guard: wikiNavigationGuard,
+      matches: hash => !!parseWikiHash(hash),
+      restore: hash => setWikiRoute(parseWikiHash(hash) ?? { kind: "home" }),
+      open: () => openWiki({ kind: "home" }),
+    });
+
+  function openWiki(route: WikiRoute, replace = false) {
+    const hash = wikiHash(route);
+    if (!canNavigate(hash)) return false;
+    dismissDialog(drawer.current);
+    writeViewHistory("Wiki", hash, replace);
+    setWikiRoute(route);
+    if (view !== "Wiki") showView("Wiki");
+    else setMobile(false);
+    return true;
+  }
 
   function showView(next: View, id?: number) {
     if (next !== view) setSpaceData(null);
@@ -1914,14 +2039,11 @@ function App() {
     try {
       const blob = await (await api(path)).blob();
       const url = URL.createObjectURL(blob);
-      if (item.mime?.startsWith("image/")) setPreview({ url, name: item.name });
-      else {
-        const link = document.createElement("a");
-        link.download = item.name;
-        link.href = url;
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 30000);
-      }
+      const link = document.createElement("a");
+      link.download = item.name;
+      link.href = url;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
     } catch (e) {
       setError(String(e));
     }
@@ -2312,6 +2434,7 @@ function App() {
       agy: allSubtaskRoutes.agy || [],
       codex: allSubtaskRoutes.codex || [],
       claude: allSubtaskRoutes.claude || [],
+      dsh: allSubtaskRoutes.dsh || [],
       deepseek: stats?.deepseek_models?.length
         ? stats.deepseek_models
         : allSubtaskRoutes.deepseek || [],
@@ -2331,6 +2454,7 @@ function App() {
       <nav>
         {nav("主会话", <MessageCircleHeart aria-hidden="true" />)}
         <WorkspaceNav slots={workspaceNav} active={panel ? undefined : view} go={go} />
+        {nav("Wiki", <BookOpen aria-hidden="true" />, spaces.reduce((count, space) => count + space.page_count, 0))}
         <PluginNav catalog={pluginDirectory.catalog} loadError={pluginDirectory.loadError}
           active={plugins && !panel} onClick={() => go("插件")} />
         <div className="space-heading">
@@ -2493,8 +2617,10 @@ function App() {
         })}
       </div>
       <PwaInstallButton install={pwaInstall} />
-      <SidebarVersionFooter update={versionUpdate} onOpen={openVersion}
-        onLogout={hasAgentToken ? lockSession : undefined} />
+      <div className="sidebar-footer">
+        <SidebarDevicesButton count={onlineDevices} onClick={() => setDevicesOpen(true)} />
+        <SidebarVersionButton update={versionUpdate} onOpen={openVersion} />
+      </div>
     </>
   );
 
@@ -2549,7 +2675,7 @@ function App() {
   return (
     <div
       className={
-        "shell " + (collapsed ? "rail " : "") + (mobile ? "mobile" : "")
+        "shell " + (collapsed || (wiki && !locked) ? "rail " : "") + (mobile ? "mobile" : "")
       }
     >
       <OpenMarkdownArtifact.Provider value={openMarkdownArtifact}>
@@ -2578,6 +2704,7 @@ function App() {
                 autoModel={stats?.model}
                 modelsByProvider={stats?.models || {}}
                 selectableModels={selectableModels}
+                providerNotices={stats?.provider_notices}
                 autoProvider={stats?.auto_provider}
                 mainEffort={mainEffort}
                 disabled={blocked}
@@ -2677,6 +2804,10 @@ function App() {
             onLocateTodo={(id) => go("主会话", id)}
           />
         )}
+        {pairingNotice && <div role="alert">
+          {pairingNotice}
+          <button aria-label="关闭配对提示" onClick={() => setPairingNotice("")}><X /></button>
+        </div>}
         {!panel && warning}
         {chat && !locked && dreamPhase !== "idle" && (
           <div
@@ -2711,16 +2842,26 @@ function App() {
             </button>
           </div>
         )}
-        <main ref={feed} className={chat ? "chat" : workspaceSlot && !locked ? "workbench-main" : ""} id={chat ? "chat-feed" : undefined}>
+        <main ref={feed} className={chat ? "chat" : workspaceSlot && !locked ? "workbench-main" : wiki && !locked ? "wiki-main" : ""} id={chat ? "chat-feed" : undefined}>
           {locked ? (
             <form
               className="login card"
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
-                authGeneration.current++;
-                saveAgentToken(String(new FormData(e.currentTarget).get("key") || "").trim());
-                setHasAgentToken(true);
-                load();
+                if (loginPending) return;
+                const raw = String(new FormData(e.currentTarget).get("key") || "").trim();
+                if (!raw) return;
+                setPairingNotice("");
+                setLoginPending(true);
+                try {
+                  await submitLoginCredential(raw);
+                  authGeneration.current++;
+                  load();
+                } catch (error) {
+                  setPairingNotice(error instanceof Error ? error.message : "配对码无效或已过期，请重新扫码");
+                } finally {
+                  setLoginPending(false);
+                }
               }}
             >
               <img src={avatar} width="80" alt="Neko" />
@@ -2729,13 +2870,26 @@ function App() {
                 name="key"
                 type="password"
                 required
-                placeholder="访问令牌"
+                autoComplete="off"
+                placeholder="访问令牌或 8 位配对码"
               />
-              <button className="primary">进入</button>
+              <button className="primary" disabled={loginPending}>
+                {loginPending ? "连接中…" : "进入"}
+              </button>
             </form>
           ) : workspaceSlot ? (
             <PluginWorkbench slot={workspaceSlot} api={authenticatedFetch} subscribeEvents={subscribeEvents}
               hash={workspaceHash} writeHash={writeWorkspaceHash} />
+          ) : wiki ? (
+            <Suspense fallback={<p role="status">正在打开 Wiki…</p>}>
+              <WikiWorkspace api={api} route={wikiRoute} navigate={openWiki} spaces={spaces}
+                navigationGuard={wikiNavigationGuard} subscribeEvents={subscribeEvents}
+                changed={() => void refreshLibrary().catch(() => {})}
+                notify={(message) => setToast({ message })}
+                returnToMain={() => go("主会话")}
+                openConversation={(id) => go("主会话", id)}
+                openNavigation={() => setMobile(true)} />
+            </Suspense>
           ) : plugins ? (
             <PluginsView api={api} directory={pluginDirectory} navigationGuard={pluginNavigationGuard}
               writeHash={writePluginHash} />
@@ -2783,6 +2937,8 @@ function App() {
                             setScheduleJump(true);
                           }}
                           finishTodo={(id) => mutate("tasks/" + id, { done: true }, "PATCH", true)}
+                          updateTopic={updateTopic}
+                          dismissTopicAction={dismissTopicAction}
                           openSpace={(slug) => go(slug)}
                           openEcho={(id) => visit({ tab: "复盘", echo: id })}
                           openDreaming={() => visit({
@@ -2792,7 +2948,9 @@ function App() {
                             visit({ tab: "记忆" });
                             setProposalJump(true);
                           }}
-                          openWiki={(id) => visit({ tab: "Wiki", page: id })}
+                          resolveProposal={resolveProposal}
+                          resolvingProposal={resolvingProposal}
+                          openWiki={(id) => openWiki({ kind: "page", id })}
                           deleteWiki={deleteBriefingWiki}
                           rollbackWiki={rollbackBriefingWiki}
                           askPrompt={(prompt) => {
@@ -2888,7 +3046,7 @@ function App() {
                           <div className="mine">
                             <QuoteBlock value={t} />
                             <Markdown text={t.content} inline />
-                            <MessageAttachments turn={t} api={api} open={openAttachment} />
+                            <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
                           </div>
                         </div>
                       )}
@@ -2898,7 +3056,7 @@ function App() {
                           {isCallback && (
                             <CallbackBanner status={t.callback_status} meta={t.callback_meta} quotedText={t.quoted_text} />
                           )}
-                          {toolsToShow.length > 0 && <ToolChips items={toolsToShow} />}
+                          {toolsToShow.length > 0 && <ToolChips items={toolsToShow} openWiki={(id) => openWiki({ kind: "page", id })} />}
                           {isInlineOnlySubtask ? (
                             <>
                               {taskCard(turnSubtasks[0])}
@@ -2927,7 +3085,7 @@ function App() {
                                 </>
                               ) : streamedReply.display ? (
                                 <Markdown text={streamedReply.display} />
-                              ) : t.decision ? null : (
+                              ) : t.decision || t.reply_media?.length ? null : (
                                 "回复已中断"
                               )}
                               {approvals
@@ -2947,6 +3105,7 @@ function App() {
                               )}
                             </>
                           )}
+                          <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
                           {isCallback && t.callback_subtask_id && (
                             <CallbackDelivery id={t.callback_subtask_id} meta={t.callback_meta}
                               reportPath={t.subtask_report_path} reportChars={t.subtask_report_chars}
@@ -3056,24 +3215,37 @@ function App() {
                 )}
               </div>
               {category ? (
-                <SpaceTopicsView
-                  data={spaceData?.space_slug === category ? spaceData : null}
-                  error={spaceError}
-                  searched={!!search.trim()}
-                  locate={(id) => go("主会话", id)}
-                  quote={async (id) => {
-                    try {
-                      const turn: Turn = await json("messages/" + id);
-                      setQuote({ reply_to: id, quoted_role: "user", quoted_text: turn.content || "［附件］" });
-                      go("主会话");
-                      requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
-                    } catch (error) {
-                      setToast({ message: (error as Error).message });
-                    }
-                  }}
-                  toggle={(id, done) => mutate("tasks/" + id, { done })}
-                  update={async (id, patch) => Boolean(await request("topics/" + id, "PATCH", patch))}
-                />
+                <>
+                  <div className="filters" aria-label="主题状态">
+                    {(["all", "active", "paused", "done", "archived"] as const).map((status) =>
+                      <button type="button" key={status} className="pill" aria-pressed={topicStatus === status}
+                        onClick={() => { if (status !== topicStatus) { setSpaceData(null); setTopicStatus(status); } }}>
+                        {status === "all" ? "全部" : topicStatusLabels[status]}
+                      </button>)}
+                  </div>
+                  <SpaceTopicsView
+                    data={spaceData?.space_slug === category ? {
+                      ...spaceData,
+                      topics: spaceData.topics.filter((topic) => topicStatus === "all" || topic.status === topicStatus),
+                    } : null}
+                    error={spaceError}
+                    searched={!!search.trim()}
+                    locate={(id) => go("主会话", id)}
+                    quote={async (id) => {
+                      try {
+                        const turn: Turn = await json("messages/" + id);
+                        setQuote({ reply_to: id, quoted_role: "user", quoted_text: turn.content || "［附件］" });
+                        go("主会话");
+                        requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+                      } catch (error) {
+                        setToast({ message: (error as Error).message });
+                      }
+                    }}
+                    toggle={(id, done) => mutate("tasks/" + id, { done })}
+                    update={updateTopic}
+                    dismiss={dismissTopicAction}
+                  />
+                </>
               ) : (
                 <>
                   {filters.length > 0 && (
@@ -3132,11 +3304,12 @@ function App() {
                             <div className="text">
                               <QuoteBlock value={t} />
                               <Markdown text={t.content} inline />
-                              <MessageAttachments turn={t} api={api} open={openAttachment} />
+                              <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
                             </div>
                           )}
                           <div className="text">
                             {t.reply && <Markdown text={t.reply} />}
+                            <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
                             {t.callback_subtask_id && t.subtask_report_path && (
                               <ReportChip id={t.callback_subtask_id} filename={t.subtask_report_path}
                                 chars={t.subtask_report_chars} fallbackTitle="后台任务完整报告" json={json} />
@@ -3162,12 +3335,13 @@ function App() {
                             <div className="text">
                               <QuoteBlock value={t} />
                               <Markdown text={t.content} inline />
-                              <MessageAttachments turn={t} api={api} open={openAttachment} />
+                              <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
                             </div>
                           )}
-                          {(t.reply || t.decision) && (
+                          {(t.reply || t.decision || Boolean(t.reply_media?.length)) && (
                               <div className="text">
                                 {t.reply && <Markdown text={t.reply} />}
+                                <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
                                 {t.callback_subtask_id && t.subtask_report_path && (
                                   <ReportChip id={t.callback_subtask_id} filename={t.subtask_report_path}
                                     chars={t.subtask_report_chars} fallbackTitle="后台任务完整报告" json={json} />
@@ -3335,6 +3509,10 @@ function App() {
           ) : null}
         </section>
       </ModalDialog>
+      {devicesOpen && !locked && <DevicesDialog api={api} subscribe={subscribeEvents}
+        onDismiss={() => setDevicesOpen(false)} openPlugins={() => {
+          if (go("插件")) setDevicesOpen(false);
+        }} />}
       <VersionDialog open={versionOpen} onDismiss={() => setVersionOpen(false)}
         build={newBuild} onRefresh={refreshBuild} update={versionUpdate} />
       <ModalDialog
@@ -3488,7 +3666,7 @@ function App() {
                               route +
                               " " +
                               draft.replace(
-                                /^\/(?:dispatch|派发)\s+(?:agy|codex|ollama|deepseek|auto)\s+/i,
+                                /^\/(?:dispatch|派发)\s+(?:agy|codex|claude|dsh|ollama|deepseek|auto)\s+/i,
                                 "",
                               ),
                           );
@@ -3664,7 +3842,7 @@ function App() {
                   }
                 />
                 <div className="engine-list">
-                  {(["agy", "codex", "deepseek", "ollama"] as const).map(
+                  {(["agy", "codex", "dsh", "deepseek", "ollama"] as const).map(
                     (k) => {
                       const avail = Boolean(allSubtaskRoutes[k]?.length);
                       return (
@@ -3674,7 +3852,7 @@ function App() {
                           <small style={{ marginLeft: "auto" }}>
                             {avail
                               ? `已就绪 · ${allSubtaskRoutes[k][0]}`
-                              : "未配置"}
+                              : stats?.provider_notices?.[k] || "未配置"}
                           </small>
                         </div>
                       );
@@ -3851,13 +4029,12 @@ function App() {
                 request={request}
                 dest={dest}
                 visit={visit}
-                locate={(id) => {
-                  openMarkdownArtifact("");
-                  dismissDialog(drawer.current);
-                  go("主会话", id);
-                }}
               >
                 {(space, clearSpace) => {
+                  function locateDreamEvidence(id: number) {
+                    dismissDialog(drawer.current);
+                    go("主会话", id);
+                  }
                   const spaceTodos = todos.filter((item) => {
                     const slug = item.space_slug || item.domain;
                     return !space || !slug || slug === space;
@@ -3866,7 +4043,8 @@ function App() {
                     {!!cards.length && (
                       <div ref={briefingDetails} tabIndex={-1}>
                         <BriefingDetails cards={cards} resolveProposal={resolveProposal}
-                          resolving={resolvingProposal} visit={visit} onNotify={(message) => setToast({ message })} />
+                          resolving={resolvingProposal} visit={visit} locate={locateDreamEvidence}
+                          onNotify={(message) => setToast({ message })} />
                       </div>
                     )}
                     <div className={"dream" + (isDreaming ? " is-dreaming" : "")}>
@@ -3958,12 +4136,14 @@ function App() {
                         setDreamDetailsOpen(false);
                         setDest({ tab: "记忆", dreamDay });
                       }}
-                      locate={(id) => { dismissDialog(drawer.current); go("主会话", id); }}
+                      locate={locateDreamEvidence}
                       enter={(space) => { dismissDialog(drawer.current); go(space); }}
                       toggle={(id, done) => mutate("tasks/" + id, { done })}
                       todoStates={new Map(todos.map((item) => [item.id, item.status === "done"]))}
                       resolveProposal={resolveProposal}
                       resolving={resolvingProposal}
+                      updateTopic={updateTopic}
+                      dismissTopicAction={dismissTopicAction}
                     />
 
                     <h3>
@@ -4095,18 +4275,9 @@ function App() {
           </div>
         </ModalDialog>
       )}
-      {preview && (
-        <ModalDialog
-          className="preview"
-          aria-label="附件预览"
-          onDismiss={() => setPreview(undefined)}
-        >
-          <div className="preview-head"><DialogClose label="关闭预览" /></div>
-          <img src={preview.url} alt={preview.name} />
-          <a href={preview.url} download={preview.name}>
-            下载原图
-          </a>
-        </ModalDialog>
+      {!locked && preview && (
+        <ImageLightbox images={preview.images} initialIndex={preview.index} api={api}
+          close={() => setPreview(undefined)} />
       )}
       {!locked && artifactPath && (
         <MarkdownArtifactPreview key={artifactPath} path={artifactPath}
@@ -4126,7 +4297,19 @@ pwaInstall.subscribe(updateStandaloneMode);
 const disposeAppViewport = installAppViewport(window);
 import.meta.hot?.dispose(pwaInstall.dispose);
 import.meta.hot?.dispose(disposeAppViewport);
-createRoot(document.getElementById("root")!).render(<App />);
+const root = createRoot(document.getElementById("root")!);
+const pairCode = takePairCode(window.location, window.history);
+if (pairCode === null) {
+  root.render(<App />);
+} else {
+  root.render(<p className="pairing-boot" role="status">正在配对设备…</p>);
+  void redeemDevicePairCode(pairCode).then(
+    () => root.render(<App />),
+    error => root.render(<App pairingError={
+      error instanceof DevicePairError ? error.message : "设备配对失败，请重新扫码"
+    } />),
+  );
+}
 
 if (import.meta.env.PROD && "serviceWorker" in navigator) {
   void navigator.serviceWorker.register("/sw.js").catch((error: unknown) => {

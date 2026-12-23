@@ -7,12 +7,12 @@ import json
 import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from backend.agent import preferences
 from backend.core import storage
-from backend.knowledge import semantic_router, skills, wiki_engine
+from backend.knowledge import semantic_router, skills, topics, wiki_engine
 from backend.knowledge.router import LABELS
 from backend.runtime import subtasks
 
@@ -36,10 +36,12 @@ CORE_RULES = """## 核心规则与分工
    - **主聊严禁改码/构建/测试/深挖**：凡涉及修改代码（哪怕 1 行 CSS 或图标）、运行构建（`npm run build`/`vite build`/编译）、运行测试套件、改写仓库文件、代码评审（`task_mode="review"`）、仓库深度排查或多步联网长文调研（`task_mode="research"`），范围明确后**必须直接调用 `dispatch_subtask`** 异步派发，即使用户要求主聊直办也适用。安排好任务和已授权的续跑后，一句话确认安排并结束本轮，把控制权交还用户。
    - **“诊断 + 方案设计”硬边界 (`task_mode="design"`)**：涉及系统性根因定位与架构/索引/数据/交互改造方案（如“为什么出现 X / 怎么改更好 / 帮我设计方案”）时，主聊最多做 1–2 步轻量只读定位以明确范围，**严禁在主聊直接拍板出局部补丁方案**，必须派发 `task_mode="design"` 只读子任务全链路深查。
    - **反锚定 Brief 原则**：派发子任务（尤其 `design`/`review`）时，只传入目标、现象、约束、关键文件路径指针与期望输出，**不把主聊浅查猜想写成既定方案**，把探索与设计空间留给高推理强度 Worker。
+   - **依赖排队**：`depends_on` 默认用 `dependency_mode="queue"` 各自汇报。同一交付物由下游汇总时才用 `"pipeline"`（如改码→复审）。
    - **自动续跑**：用户已授权的下一步如果需要在前置子任务完成后由主会话继续推进，本轮调用 `schedule_continuation` 持久化前置任务编号与具体指令。需要全部成功时用 `all_succeeded`。
    - **子任务追问与巡检**：同主题运行中或刚完成的任务，补充/纠偏优先用 `send_subtask_message(queue/steer)`；查详情与实时进度用 `get_subtask_result`；不要把话题编号当 `subtask_id`。尊重用户指定的执行器与模型，无偏好再传 `auto`。
 2. **写入与核验红线**：
    - 本轮未调用对应写工具且收到 `ok: true` 前，不得声称已记住、规则已生效或待办已写入。
+   - 用 attach_reply_image 发图，勿写 Markdown 图片。
    - 核验外部 CLI 登录或状态用 `check_cli`（低频工具通过 `search_tools` 发现），不把历史当现状；联网用提供的原生或内置 `web_search` / `web_fetch`，禁止临时用 Shell、Python 或 curl 编写网页爬虫。
 3. **偏好、冲突与 Echo**：
    - 自然表达长期偏好或纠偏时，先读后用 `manage_behavior`（共享规则）或 `manage_profile`（私人事实）维护；仅明确改全局路由时用 `manage_routing_rule`。
@@ -83,7 +85,7 @@ def _runner_catalog_block() -> str:
         models = avail[key] or ["default"]
         desc = RUNNER_DESCRIPTIONS.get(key, key)
         extra = f"等{len(models)}项" if len(models) > 1 else ""
-        if key in ("codex", "claude", "agy"):
+        if key in ("codex", "claude", "agy", "dsh"):
             lines.append(f"- `{key}`({desc}; 默认{models[0]}{extra}, effort自动升档)")
         else:
             lines.append(f"- `{key}`({desc}; 默认{models[0]}{extra})")
@@ -109,27 +111,43 @@ def build_static_prefix(db: sqlite3.Connection | None = None) -> str:
 _DEICTIC_RE = re.compile(r"继续|这个|那个|它|上面|刚才|图里|角色|配对|展开|接着|前面")
 
 
-def active_space_topic_pointers(db: sqlite3.Connection, *, limit: int = 8) -> tuple[str, list[str]]:
-    """Return compact pointer lines from space_topics (replacing noisy message-fragment topics)."""
+def active_space_topic_pointers(
+    db: sqlite3.Connection, *, limit: int = 8, now: datetime | None = None,
+) -> tuple[str, list[str]]:
+    """Return prompt pointers and the two most recent titles for Wiki lookup."""
+    now = now or datetime.now().astimezone()
     rows = db.execute(
-        """SELECT space_slug, title, progress
-           FROM space_topics
-           WHERE status='active'
-           ORDER BY pinned DESC, last_activity_at DESC, id DESC
-           LIMIT ?""",
-        (limit,),
+        f"""SELECT t.space_slug,t.title,t.progress,t.wait_state
+            FROM space_topics t JOIN spaces p ON p.slug=t.space_slug
+            WHERE t.status='active' AND p.archived=0 AND (
+                t.pinned=1 OR julianday(t.last_activity_at) BETWEEN julianday(?) - 7 AND julianday(?)
+                OR (t.wait_state='waiting_external' AND
+                    julianday(coalesce(t.wait_evidence_at,t.last_activity_at)) BETWEEN julianday(?) - 14 AND julianday(?))
+                OR {topics.HAS_OPEN_WORK})
+            ORDER BY t.pinned DESC,julianday(t.last_activity_at) DESC,t.id DESC LIMIT ?""",
+        (now.isoformat(),) * 4 + (limit,),
     ).fetchall()
+    titles = [
+        title for row in db.execute(
+            """SELECT t.title FROM space_topics t JOIN spaces p ON p.slug=t.space_slug
+               WHERE t.status='active' AND p.archived=0
+                 AND julianday(t.last_activity_at) BETWEEN julianday(?) AND julianday(?)
+               ORDER BY julianday(t.last_activity_at) DESC,t.id DESC LIMIT 2""",
+            ((now - timedelta(hours=48)).isoformat(), now.isoformat()),
+        )
+        if (title := topics.strip_markdown_plain(row["title"], 60))
+    ]
     if not rows:
         return "", []
     lines: list[str] = []
-    titles: list[str] = []
     for r in rows:
         title = " ".join((r["title"] or "").split())[:60]
         progress = " ".join((r["progress"] or "").split())[:80]
         if not title:
             continue
-        titles.append(title)
         line = f"- [{r['space_slug']}] {title}"
+        if r['wait_state'] == 'waiting_external':
+            line += '（等外部）'
         if progress:
             line += f"｜{progress}"
         lines.append(line)
@@ -290,7 +308,7 @@ def assemble_prompt(
             dyn_parts.append(
                 "## 活跃空间\n" + semantic_router.format_spaces_for_prompt(active)
             )
-        topic_block, topic_titles = active_space_topic_pointers(db, limit=8)
+        topic_block, topic_titles = active_space_topic_pointers(db, limit=8, now=now)
         if topic_block:
             dyn_parts.append(topic_block)
         ledger = active_ledger(db)

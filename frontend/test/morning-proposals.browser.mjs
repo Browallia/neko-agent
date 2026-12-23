@@ -1,0 +1,82 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
+import { createServer } from "vite";
+
+test("375px morning briefing resolves proposals in both the feed and the Dreaming drawer", async (t) => {
+  const server = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)),
+    server: { host: "127.0.0.1", port: 0, hmr: false, watch: null } });
+  t.after(() => server.close());
+  await server.listen();
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 375, height: 812 }, hasTouch: true });
+  page.setDefaultTimeout(8_500);
+
+  const day = "2026-12-22";
+  const items = [
+    { id: "skill", kind: "skill", title: "发布验证".repeat(12), text: "准备发布时先核对变更记录" },
+    { id: "rule", kind: "route", text: "将工作发布记录归入工作空间" },
+    { id: "pref", kind: "preference", text: "保留简洁的发布说明" },
+  ];
+  const resolved = new Map();
+  const pending = () => items.filter((item) => !resolved.has(item.id));
+  const turn = () => ({
+    id: 1, content: "", reply: "", created_at: day + "T09:00:00+08:00", system_record: true,
+    morning_briefing: { date: day, sections: [{ kind: "proposals", count: pending().length, items: pending() }] },
+  });
+  await page.addInitScript(() => localStorage.setItem("agentToken", "browser-test"));
+  await page.route("**/api/**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    const reply = (json) => route.fulfill({ json });
+    const id = /^\/api\/proposals\/(.+)\/resolve$/.exec(pathname)?.[1];
+    if (id) {
+      const { action } = route.request().postDataJSON();
+      resolved.set(id, action);
+      return reply({ id, action });
+    }
+    if (pathname === "/api/messages") return reply({ messages: [turn()], models: {} });
+    if (pathname === "/api/messages/1") return reply(turn());
+    if (pathname === "/api/chat/stats") return reply({ models: {}, model: "test" });
+    if (pathname === "/api/briefing") return reply({
+      date: day, morning_enabled: false,
+      cards: pending().map((item) => ({ ...item, proposal_kind: item.kind, kind: "proposal" })),
+    });
+    if (pathname === "/api/dreams") return reply([{ day, memory: "", report: {
+      version: 2, day, headline: "发布摘要", topics: [], todos: [], insights: [],
+      stats: { active_topics: 0, open_todos: 0, proposals: pending().length, reclassified_turns: 0 },
+      proposals: items.map((item) => ({ ...item, status: resolved.get(item.id) === "accept" ? "accepted"
+        : resolved.has(item.id) ? "rejected" : "pending" })),
+      brief_note: "", conflicts_text: "",
+    } }]);
+    if (["/api/spaces", "/api/tasks", "/api/skills", "/api/echoes"].includes(pathname)) return reply([]);
+    return route.fulfill({ status: 404, json: {} });
+  });
+
+  await page.goto("http://127.0.0.1:" + server.httpServer.address().port);
+  const proposals = page.locator(".morning-proposals");
+  const rows = proposals.locator(".morning-proposal");
+  await rows.nth(1).waitFor();
+  assert.equal(await rows.count(), 2);
+  assert.equal(await rows.evaluateAll((elements) => elements.every((row) => {
+    const actions = Array.from(row.querySelectorAll("button"), (button) => button.getBoundingClientRect());
+    const bounds = row.getBoundingClientRect();
+    return bounds.right <= 375 && actions.every((button) => button.right <= bounds.right)
+      && actions[0].top === actions[1].top;
+  })), true);
+  await proposals.getByRole("button", { name: "展开其余 1 条" }).click();
+  await rows.nth(2).waitFor();
+  await rows.nth(0).getByRole("button", { name: "先不用" }).click();
+  await rows.nth(2).waitFor({ state: "detached" });
+  assert.equal(resolved.get("skill"), "dismiss");
+
+  await proposals.getByRole("button", { name: "查看详情" }).click();
+  const drawer = page.getByRole("dialog").filter({ has: page.getByText("偏好建议", { exact: true }) });
+  const rule = drawer.locator(".card").filter({ hasText: items[1].text });
+  await rule.getByRole("button", { name: "记下来" }).click();
+  await rule.waitFor({ state: "detached" });
+  assert.equal(resolved.get("rule"), "accept");
+  assert.equal(await rows.count(), 1);
+  assert.match(await rows.first().textContent(), /保留简洁的发布说明/);
+});

@@ -2,7 +2,10 @@ import { useId, useRef, useState } from "react";
 import { CalendarRange, ChevronDown, ChevronRight, RotateCcw, Sunrise, Trash2 } from "lucide-react";
 import type { BriefingPluginSection, MorningBriefing } from "../lib/chat-types";
 import { todoDisplayDetail, todoDisplaySummary } from "../lib/todo-display";
+import { proposalLabels, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
+import { TopicFollowups, TopicWait } from "./topic-followups";
 import { BriefingPluginSections } from "./briefing-plugin-sections";
+import { ProposalActions } from "./proposal-actions";
 import "./morning-briefing-card.css";
 
 type Props = {
@@ -10,10 +13,14 @@ type Props = {
   scheduledAt: string | null;
   editSchedule: () => void;
   finishTodo: (id: number) => Promise<boolean>;
+  updateTopic?: UpdateTopic;
+  dismissTopicAction?: DismissTopicAction;
   openSpace: (slug: string) => void;
   openEcho: (id: number) => void;
   openDreaming: () => void;
   openProposals: () => void;
+  resolveProposal?: ResolveProposal;
+  resolvingProposal?: ProposalResolution | null;
   openWiki?: (id: number) => void;
   deleteWiki?: (id: number) => Promise<boolean>;
   rollbackWiki?: (sha: string) => Promise<boolean>;
@@ -25,6 +32,7 @@ const dateFormat = new Intl.DateTimeFormat("zh-CN", {
   month: "long", day: "numeric", weekday: "short", timeZone: "UTC",
 });
 const collapsedWikiLimit = 2;
+const collapsedProposalLimit = 2;
 
 function spaceTone(slug: string): string {
   if (slug === "life" || slug === "daily" || slug === "work" || slug === "stock") return slug;
@@ -34,11 +42,13 @@ function spaceTone(slug: string): string {
 export function MorningBriefingCard({
   briefing, scheduledAt, editSchedule, finishTodo, openSpace, openEcho,
   openDreaming, openProposals, openWiki, deleteWiki, rollbackWiki,
-  askPrompt, openPluginDetail,
+  askPrompt, openPluginDetail, updateTopic, dismissTopicAction, resolveProposal, resolvingProposal,
 }: Props) {
   const { date, sections } = briefing;
   const titleId = useId();
   const wikiListId = useId();
+  const proposalListId = useId();
+  const [proposalsExpanded, setProposalsExpanded] = useState(false);
   const [saving, setSaving] = useState<ReadonlySet<number>>(new Set());
   const [error, setError] = useState("");
   const inFlight = useRef(new Set<number>());
@@ -156,7 +166,7 @@ export function MorningBriefingCard({
             <h3>近期进展</h3>
             <ul>
               {section.items.map((topic) => (
-                <li key={topic.topic_id}>
+                <li key={topic.topic_id} className={topic.done ? "morning-topic-inactive" : undefined}>
                   <button type="button" className="morning-topic" onClick={() => openSpace(topic.space_slug)}>
                     <span className="morning-topic-label">
                       <small>{topic.space_label}</small>{" "}
@@ -165,6 +175,10 @@ export function MorningBriefingCard({
                     <ChevronRight aria-hidden="true" />
                   </button>
                   {topic.summary && <p className="morning-topic-summary" title={topic.summary}>{topic.summary}</p>}
+                  {!topic.done && <TopicWait wait_state={topic.wait_state} wait_note={topic.wait_note} />}
+                  {Number.isInteger(topic.topic_id) && updateTopic && dismissTopicAction &&
+                    <TopicFollowups id={topic.topic_id} status={topic.status ?? "active"}
+                      actions={topicFollowupTexts(topic)} update={updateTopic} dismiss={dismissTopicAction} canRestore />}
                 </li>
               ))}
             </ul>
@@ -340,13 +354,46 @@ export function MorningBriefingCard({
             {section.items.length} 条复盘到期 <ChevronRight aria-hidden="true" />
           </button>
         );
-      case "proposals":
-        if (!section.count) return null;
-        return (
+      case "proposals": {
+        const { items, count } = section;
+        if (!items) return count > 0 ? (
           <button key={section.kind} type="button" className="morning-reminder" onClick={openProposals}>
-            {section.count} 条提案待确认 <ChevronRight aria-hidden="true" />
+            {count} 条提案待确认 <ChevronRight aria-hidden="true" />
           </button>
+        ) : null;
+        if (!items.length) return null;
+        const extraCount = items.length - collapsedProposalLimit;
+        return (
+          <section className="morning-section morning-proposals" key={section.kind}>
+            <div className="morning-wiki-header">
+              <h3>待确认提案 <span className="morning-wiki-pill">{items.length} 条</span></h3>
+              <button type="button" className="morning-proposals-open" onClick={openProposals}>
+                查看详情 <ChevronRight aria-hidden="true" />
+              </button>
+            </div>
+            <ul id={proposalListId}>
+              {(proposalsExpanded ? items : items.slice(0, collapsedProposalLimit)).map((item) => (
+                <li className="morning-proposal" key={item.id}>
+                  <div className="morning-proposal-copy">
+                    <span className="topic-status">{proposalLabels[item.kind] ?? "提案"}</span>
+                    <div className="morning-wiki-title morning-proposal-preview">{item.title || item.text}</div>
+                    {item.title && item.text && <p className="morning-wiki-summary morning-proposal-preview">{item.text}</p>}
+                  </div>
+                  {resolveProposal && <ProposalActions id={item.id} skill={item.kind === "skill"}
+                    resolving={resolvingProposal} onResolve={(action) => void resolveProposal(item.id, action)} />}
+                </li>
+              ))}
+            </ul>
+            {extraCount > 0 && (
+              <button type="button" className="morning-wiki-toggle"
+                aria-expanded={proposalsExpanded} aria-controls={proposalListId}
+                onClick={() => setProposalsExpanded(!proposalsExpanded)}>
+                {proposalsExpanded ? "收起" : `展开其余 ${extraCount} 条`} <ChevronDown aria-hidden="true" />
+              </button>
+            )}
+          </section>
         );
+      }
       case "plugin_sections":
         if (!section.items.length) return null;
         return (

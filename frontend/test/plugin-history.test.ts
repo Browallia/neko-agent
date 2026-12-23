@@ -7,6 +7,7 @@ import { act, createElement, useRef, useState } from "react";
 import ts from "typescript";
 import type { AppEvent, SubscribeEvents } from "../src/hooks/use-events.ts";
 import { initialView, useAppHistory } from "../src/hooks/use-plugin-history.ts";
+import { parseWikiHash } from "../src/lib/wiki/wiki-route.ts";
 
 const window = new Window({ url: "https://neko.example/" });
 Object.assign(window, { confirm: () => false });
@@ -76,7 +77,16 @@ async function mount(t: TestContext, hash: string) {
     const [view, setView] = useState<string>(() => initialView(window.location.hash, routes));
     const guard = useRef<((hash: string) => boolean) | null>(null);
     const directory = usePluginCatalog(true, api, subscribe);
-    navigation = useAppHistory(view, guard, setView, routes);
+    navigation = useAppHistory(view, guard, setView, routes, {
+      matches: hash => !!parseWikiHash(hash),
+      guard: useRef(() => window.confirm("Leave Wiki?")),
+      restore: () => {},
+      open: () => {
+        navigation.write("Wiki", "#wiki");
+        setView("Wiki");
+        return true;
+      },
+    });
     if (view === "插件") return createElement(PluginsView, {
       api, directory, navigationGuard: guard, writeHash: navigation.writePluginHash,
     });
@@ -86,7 +96,7 @@ async function mount(t: TestContext, hash: string) {
   await act(async () => { t.mock.timers.tick(100); });
   return {
     host,
-    go: (next: string) => act(async () => { navigation.go(next); }),
+    go: (next: string, expected = true) => act(async () => { assert.equal(navigation.go(next), expected); }),
     subhash: (next: string) => act(async () => { navigation.writeWorkspaceHash(next); }),
     traverse: (delta: number) => act(async () => {
       window.history.go(delta);
@@ -134,6 +144,20 @@ test("workspace navigation preserves history entries across ordinary views, plug
   assert.equal(ui.host.textContent, "主会话");
 });
 
+test("Wiki and workbench routes preserve the Wiki navigation guard and history", async t => {
+  const ui = await mount(t, "#workbench/a");
+  await ui.go("Wiki");
+  assert.equal(window.location.hash, "#wiki");
+  await ui.go("插件", false);
+  assert.equal(ui.host.textContent, "Wiki");
+  t.mock.method(window, "confirm", () => true);
+  await ui.go("#reader");
+  await ui.traverse(-1);
+  assert.equal(ui.host.textContent, "Wiki");
+  await ui.traverse(-1);
+  assert.equal(ui.host.textContent, "#workbench/a");
+});
+
 test("plugin config draft guards workspace jumps, traversal and hash edits until approved", async t => {
   const ui = await mount(t, "#workbench/a");
   await ui.edit("#plugins/reader");
@@ -144,7 +168,7 @@ test("plugin config draft guards workspace jumps, traversal and hash edits until
   });
   let approve = false;
   const confirm = t.mock.method(window, "confirm", () => approve);
-  await ui.go("#workbench");
+  await ui.go("#workbench", false);
   const size = window.history.length;
   await ui.traverse(-1);
   assert.equal(window.history.length, size);
@@ -295,6 +319,7 @@ test("workspace slots respect owner, active status, trust, asset path rules and 
     { ...active, manifest: { id: "other" } },
     { ...active, workspace_nav: [
       { ...slot, route_hash: "#plugins" },
+      { ...slot, route_hash: "#wiki" },
       { ...slot, route_hash: "#bad/path" },
       { ...slot, entry: "../escape.js" },
       { ...slot, entry: undefined, workbench: "unknown" },

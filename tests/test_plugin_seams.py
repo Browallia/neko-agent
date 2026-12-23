@@ -16,7 +16,7 @@ from backend.plugins.manifest import load_manifest
 PLUGIN = "/api/plugins/sample"
 BASE = PLUGIN + "/api"
 AUTH = {"Authorization": "Bearer local-test"}
-SECRET = "sk-1234abcdefGH567890XYZ"
+SECRET = "sk-" + "test1234" * 3
 
 
 @pytest.fixture
@@ -26,6 +26,8 @@ def root(monkeypatch, tmp_path):
     for obj in (storage, config):
         monkeypatch.setattr(obj, "ROOT", data)
     monkeypatch.setattr(storage, "MEM", data / "memory")
+    monkeypatch.setitem(web.app.state._state, "auth_token", None)
+    monkeypatch.setattr(web, "_SYNCED_TOKEN", "")
     monkeypatch.setattr(web, "TOKEN", "local-test")
     storage.init()
     with storage.database() as db:
@@ -225,8 +227,8 @@ class Example(PluginBase):
                 try:
                     yield self.ctx.secrets["key"][:5]
                     yield self.ctx.secrets["key"][5:] + "\\n"
-                    yield "sk-1234abcd"
-                    yield "efGH567890XYZ\\n"
+                    yield "sk-" + "test1234"
+                    yield "test1234" * 2 + "\\n"
                     self.started.set()
                     if end:
                         await asyncio.sleep(1.05)
@@ -464,10 +466,11 @@ def test_refresh_builtin_preserves_config_and_approval(sample):
     with TestClient(web.app, headers=AUTH):
         assert (package.source / "new.txt").read_text() == "local"
     manifest = load_manifest(sample)
-    manifest["ui_slots"][0]["route_hash"] = "#../bad"
-    (sample / "plugin.json").write_text(json.dumps(manifest))
-    with pytest.raises(ValueError):
-        load_manifest(sample)
+    for route in ("#../bad", "#plugins", "#wiki"):
+        manifest["ui_slots"][0]["route_hash"] = route
+        (sample / "plugin.json").write_text(json.dumps(manifest))
+        with pytest.raises(ValueError):
+            load_manifest(sample)
 
 
 def test_external_metadata_excludes_package_from_builtin_sync(sample):
@@ -631,19 +634,19 @@ def test_history_attention_is_display_only_and_preserves_model_input(root):
 def test_custom_codex_provider_bypasses_exhausted_native_subscription_quota(root, monkeypatch):
     from backend.runtime import subtasks
 
-    catalog = root / "copilot-models.json"
-    catalog.write_text(json.dumps({"models": [{"slug": "gpt-6.3-astra", "visibility": "list", "supported_reasoning_levels": [{"effort": "medium"}]}]}))
+    catalog = root / "custom-models.json"
+    catalog.write_text(json.dumps({"models": [{"slug": "gpt-4.1", "visibility": "list", "supported_reasoning_levels": [{"effort": "medium"}]}]}))
     codex_home = root / "codex-home"
     codex_home.mkdir()
-    (codex_home / "config.toml").write_text('model = "gpt-6.3-astra"\nmodel_reasoning_effort = "medium"\n')
+    (codex_home / "config.toml").write_text('model = "gpt-4.1"\nmodel_reasoning_effort = "medium"\n')
     runtime_dir = root / "runtime"
     runtime_dir.mkdir(mode=0o700, exist_ok=True)
     reg = runtime_dir / "codex_provider.json"
     reg.write_text(json.dumps({
-        "name": "codex-copilot",
+        "name": "custom-bridge",
         "base_url": "http://127.0.0.1:22690",
         "model_catalog_json": str(catalog),
-        "http_headers": {"X-Codex-Copilot-Surface": "codex"},
+        "http_headers": {"X-Example-Surface": "codex"},
         "host_pid": os.getpid(),
     }))
     reg.chmod(0o600)
@@ -651,5 +654,5 @@ def test_custom_codex_provider_bypasses_exhausted_native_subscription_quota(root
     monkeypatch.setattr(config, "CODEX_BIN", "/usr/bin/true")
     monkeypatch.setattr(subtasks, "is_runner_quota_exhausted", lambda provider: provider == "codex")
 
-    assert subtasks.resolve_route("codex", "gpt-6.3-astra", "修复 bug", "code") == ("codex", "gpt-6.3-astra", None)
-    assert subtasks.resolve_route("codex", "default", "修复 bug", "code") == ("codex", "gpt-6.3-astra", None)
+    assert subtasks.resolve_route("codex", "gpt-4.1", "修复 bug", "code") == ("codex", "gpt-4.1", None)
+    assert subtasks.resolve_route("codex", "default", "修复 bug", "code") == ("codex", "gpt-4.1", None)

@@ -328,7 +328,7 @@ def test_codex_catalog_reads_toml_model_catalog_and_slash_slugs(monkeypatch, tmp
             {
                 "models": [
                     {
-                        "slug": "gpt-6.1-sol",
+                        "slug": "gpt-5.4-mini",
                         "visibility": "list",
                         "supported_reasoning_levels": [
                             {"effort": "low"},
@@ -342,16 +342,16 @@ def test_codex_catalog_reads_toml_model_catalog_and_slash_slugs(monkeypatch, tmp
         encoding="utf8",
     )
     (codex_home / "config.toml").write_text(
-        f'model_catalog_json = "{catalog}"\nmodel = "example/peer/gemini-4-neon"\nmodel_reasoning_effort = "medium"\n',
+        f'model_catalog_json = "{catalog}"\nmodel = "custom/proxy/gemini-2.5-pro"\nmodel_reasoning_effort = "medium"\n',
         encoding="utf8",
     )
     monkeypatch.setattr(config, "CODEX_BIN", "/usr/bin/codex")
     monkeypatch.setattr(config, "resolve_codex_home", lambda: codex_home)
     choices = codex_catalog.choices()
-    assert "example/peer/gemini-4-neon" in choices
-    assert "gpt-6.1-sol" in choices
+    assert "custom/proxy/gemini-2.5-pro" in choices
+    assert "gpt-5.4-mini" in choices
     assert "hidden-model" not in choices
-    assert codex_catalog.supports("codex", "gpt-6.1-sol", "high")
+    assert codex_catalog.supports("codex", "gpt-5.4-mini", "high")
 
 
 def test_codex_quota_graceful_degradation(monkeypatch):

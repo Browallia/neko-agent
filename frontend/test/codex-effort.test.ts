@@ -47,6 +47,7 @@ const loader = registerHooks({
 
 const { EffortQuickTrigger, MainEffortControl } = await import("../src/components/codex-effort.tsx");
 const { ModelPicker } = await import("../src/components/model-picker.tsx");
+const { DshConnection, Badge } = await import("../src/components/connections.tsx");
 
 test.after(async () => {
   loader.deregister();
@@ -133,7 +134,7 @@ test("EffortQuickTrigger clamps both edges, keeps internal scrolling, and dismis
   act(() => trigger.click());
   act(() => container.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true })));
   assert.equal(popover(), null);
-  render(createElement(EffortQuickTrigger, { provider: "agy", model: "gemini-4-neon-high", onChange() {} }));
+  render(createElement(EffortQuickTrigger, { provider: "agy", model: "gemini-2.5-pro-high", onChange() {} }));
   assert.equal(container.querySelector("button"), null);
 });
 
@@ -147,7 +148,7 @@ test("MainEffortControl shows the active route, model-bound effort and unsupport
   act(() => button(container, "Low").click());
   assert.deepEqual(changes, ["low"]);
 
-  for (const [provider, model] of [["agy", "gemini-4-neon-high"], ["claude", "claude-opus-4-6:high"]]) {
+  for (const [provider, model] of [["agy", "gemini-2.5-pro-high"], ["claude", "claude-opus-4-6:high"]]) {
     render(createElement(MainEffortControl, { provider, model, onChange }));
     assert.equal(container.textContent, "推理强度由模型档位决定（High）");
     assert.equal(container.querySelector("button"), null);
@@ -163,8 +164,8 @@ test("ModelPicker exposes main effort above desktop and mobile model options", (
     provider: "auto",
     autoProvider: "claude",
     autoModel: autoEffort.model,
-    modelsByProvider: { claude: autoEffort.model, agy: "gemini-4-neon-high" },
-    selectableModels: { claude: [autoEffort.model], agy: ["gemini-4-neon-high"] },
+    modelsByProvider: { claude: autoEffort.model, agy: "gemini-2.5-pro-high" },
+    selectableModels: { claude: [autoEffort.model], agy: ["gemini-2.5-pro-high"] },
     mainEffort: { ...autoEffort, onChange: (effort: string) => changes.push(effort) },
     onSelect: () => assert.fail("changing effort should not select a model"),
   };
@@ -184,17 +185,51 @@ test("ModelPicker exposes main effort above desktop and mobile model options", (
   render(createElement(ModelPicker, {
     ...props,
     provider: "agy",
-    mainEffort: { provider: "agy", model: "gemini-4-neon-high", onChange: props.mainEffort.onChange },
+    mainEffort: { provider: "agy", model: "gemini-2.5-pro-high", onChange: props.mainEffort.onChange },
   }));
   for (const layout of [desktop, mobile]) {
     assert.equal(layout.querySelector(".mp-effort-bar")?.textContent, "推理强度由模型档位决定（High）");
   }
 });
 
+test("DSH shows a health reason and only becomes selectable when ready", (t) => {
+  const { container, render } = mount(t);
+  let checks = 0;
+  render(createElement("div", null,
+    createElement(Badge, { state: { status: "unavailable", notice: "需要 Node.js 24.22.3" } }),
+    createElement(DshConnection, { accounts: {
+      auth: { agy: { status: "ready" }, codex: { status: "ready" }, deepseek: { status: "ready" }, dsh: { status: "unavailable", notice: "需要 Node.js 24.22.3" } },
+      checking: false, error: "", check: async () => { checks++; }, send: async () => ({ status: "ready" }),
+    } }),
+  ));
+  assert.match(container.textContent!, /环境不满足.*需要 Node.js 24\.22\.3/);
+  act(() => button(container, "重新检测").click());
+  assert.equal(checks, 1);
+
+  const picks: string[] = [];
+  const props = {
+    provider: "auto", autoModel: "claude-sonnet-4-6", modelsByProvider: {},
+    providerNotices: { dsh: "需要 Node.js 24.22.3" },
+    selectableModels: { dsh: ["deepseek-chat"] },
+    mainEffort: { provider: "dsh", model: "deepseek-chat", onChange() {} },
+    onSelect: (provider: string) => picks.push(provider),
+  };
+  render(createElement(ModelPicker, props));
+  act(() => container.querySelector<HTMLButtonElement>(".mp-trigger")!.click());
+  const dsh = button(document.querySelector(".mp-rail")!, "DeepSeek DSH在模型与额度中检测环境");
+  assert.equal(dsh.disabled, true);
+  render(createElement(ModelPicker, { ...props, providerNotices: {} }));
+  const ready = button(document.querySelector(".mp-rail")!, "DeepSeek DSH1 个模型");
+  assert.equal(ready.disabled, false);
+  act(() => ready.click());
+  assert.deepEqual(picks, []);
+  assert.match(document.querySelector(".mp-detail")?.textContent || "", /deepseek-chat/i);
+});
+
 test("subtask drawer posts the chosen effort for Claude and AGY and omits it for a model-bound effort", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const routes = { claude: ["default"], agy: ["default", "gemini-4-neon-high"] };
-  const providerEfforts = { claude: { default: ["high"] }, agy: { default: ["high"], "gemini-4-neon-high": [] } };
+  const routes = { claude: ["default"], agy: ["default", "gemini-2.5-pro-high"] };
+  const providerEfforts = { claude: { default: ["high"] }, agy: { default: ["high"], "gemini-2.5-pro-high": [] } };
   const posts: object[] = [];
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     const path = url.split("?")[0];
@@ -248,12 +283,12 @@ test("subtask drawer posts the chosen effort for Claude and AGY and omits it for
   choose("执行器", /^AGY/);
   act(() => button(form, "High").click());
   await submit("AGY");
-  choose("子任务模型", /Neon.*High/);
+  choose("子任务模型", /Gemini 2\.5 Pro.*High/);
   assert.equal(form.querySelector(".effort-pills"), null);
   await submit("模型档位");
   assert.deepEqual(posts, [
     { prompt: "Claude", target_provider: "claude", target_effort: "high" },
     { prompt: "AGY", target_provider: "agy", target_effort: "high" },
-    { prompt: "模型档位", target_provider: "agy", target_model: "gemini-4-neon-high" },
+    { prompt: "模型档位", target_provider: "agy", target_model: "gemini-2.5-pro-high" },
   ]);
 });

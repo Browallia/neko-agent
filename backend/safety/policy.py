@@ -8,6 +8,7 @@ truly high-risk boundaries (L2 approval card) or unbypassable red lines (L3 hard
 from __future__ import annotations
 
 import ast
+import asyncio
 import contextvars
 import hashlib
 import json
@@ -300,6 +301,13 @@ def get_safety_context() -> SafetyContext:
     ctx = _SAFETY_CTX_VAR.get()
     if ctx is not None:
         return ctx
+    # A synchronous scope on this thread must not leak into a later asyncio task.
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        return SafetyContext()
     local_ctx = getattr(_SAFETY_CTX_LOCAL, "ctx", None)
     if local_ctx is not None:
         return local_ctx
@@ -309,17 +317,29 @@ def get_safety_context() -> SafetyContext:
 @contextmanager
 def safety_context(ctx: SafetyContext) -> Iterator[SafetyContext]:
     token = _SAFETY_CTX_VAR.set(ctx)
-    prev_local = getattr(_SAFETY_CTX_LOCAL, "ctx", None)
-    _SAFETY_CTX_LOCAL.ctx = ctx
+    # ContextVar already isolates asyncio tasks. A thread-local value shared by
+    # overlapping tasks can restore another task's context after it has exited.
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        use_thread_local = True
+        prev_local = getattr(_SAFETY_CTX_LOCAL, "ctx", None)
+        _SAFETY_CTX_LOCAL.ctx = ctx
+    else:
+        use_thread_local = False
     try:
         yield ctx
     finally:
         _SAFETY_CTX_VAR.reset(token)
-        _SAFETY_CTX_LOCAL.ctx = prev_local
+        if use_thread_local:
+            _SAFETY_CTX_LOCAL.ctx = prev_local
 
 
 def _home_dir() -> Path:
     return Path.home().resolve()
+
+
+_CORE_SECRET_FILES = frozenset({"secrets.json", "token", "server.env"})
 
 
 def _normalize_path(raw: str, cwd: str | None = None) -> Path | None:
@@ -328,9 +348,14 @@ def _normalize_path(raw: str, cwd: str | None = None) -> Path | None:
     cleaned = raw.strip().strip("'\"")
     if not cleaned:
         return None
-    # Strip shell variable braces for $HOME
     home_str = str(_home_dir())
     cleaned = cleaned.replace("${HOME}", home_str).replace("$HOME", home_str)
+    for variable in ("AGENT_HOME", "PERSONAL_AGENT_HOME"):
+        # Check the configured data directory when shell tools refer to it by variable.
+        for prefix in (f"${{{variable}}}", f"${variable}"):
+            if cleaned == prefix or cleaned.startswith(prefix + "/"):
+                cleaned = str(config.ROOT) + cleaned[len(prefix):]
+                break
     if cleaned == "~":
         cleaned = home_str
     elif cleaned.startswith("~/"):
@@ -390,11 +415,14 @@ def _secret_l3_reason(path: Path) -> tuple[str, str, str] | None:
         if path == vault or _is_under(path, vault):
             return ("l3.plugin_secret", "secret_access", "禁止访问插件凭证目录")
 
-    # Core secrets files
+        for name in _CORE_SECRET_FILES:
+            if path == (root / name).resolve(strict=False):
+                return ("l3.core_secret", "secret_access", f"禁止访问核心密钥文件：{name}")
+        runtime = (root / "runtime").resolve(strict=False)
+        if path == runtime or _is_under(path, runtime):
+            return ("l3.core_secret", "secret_access", "禁止访问核心运行时目录")
+
     for secrets_path in (
-        (config.ROOT / "secrets.json").resolve(strict=False),
-        (home / ".myagent" / "secrets.json").resolve(strict=False),
-        (home / ".personal-agent" / "secrets.json").resolve(strict=False),
         (home / ".aws" / "credentials").resolve(strict=False),
         Path("/etc/shadow"),
     ):
@@ -1322,7 +1350,14 @@ class PolicyEngine:
             candidate_raw = tok.lstrip("@")
             if "=" in candidate_raw and not candidate_raw.startswith(("/", ".", "~")):
                 candidate_raw = candidate_raw.split("=", 1)[1].lstrip("@")
-            if any(marker in candidate_raw for marker in ("/", "~", ".ssh", "secrets.json", "policy.toml", "credentials", "audit", ".env")):
+            if (
+                candidate_raw in _CORE_SECRET_FILES
+                or candidate_raw == "runtime"
+                or any(
+                    marker in candidate_raw
+                    for marker in ("/", "~", ".ssh", "secrets.json", "policy.toml", "credentials", "audit", ".env")
+                )
+            ):
                 norm = _normalize_path(candidate_raw, cwd)
                 if norm is not None:
                     l3 = _secret_l3_reason(norm)
@@ -1512,7 +1547,7 @@ class PolicyEngine:
 
         # Account login / auth commands
         if (
-            (cmd_name in {"codex", "claude", "npm", "docker", "huggingface-cli", "hf"} and len(tokens) >= 2 and tokens[1] == "login")
+            (cmd_name in {"codex", "claude", "dsh", "npm", "docker", "huggingface-cli", "hf"} and len(tokens) >= 2 and tokens[1] == "login")
             or (cmd_name == "gh" and len(tokens) >= 3 and tokens[1] == "auth" and tokens[2] in {"login", "logout", "refresh"})
             or (cmd_name == "aws" and len(tokens) >= 2 and tokens[1] in {"configure", "sso"})
         ):

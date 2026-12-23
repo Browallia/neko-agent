@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.agent.tool_schemas import TOOLS
+from backend.core.auth_token import has_proxy_headers
 from backend.runtime.app_mcp import APP_MCP_ADAPTER, APP_MCP_NAME
 from backend.safety.broker import DecisionScope, get_approval_broker
 from backend.safety.policy import SafetyContext, get_policy_engine
@@ -77,11 +78,7 @@ def resolve_approval(approval_id: str, body: ResolveApprovalBody):
 async def internal_pre_tool(request: Request, body: PreToolHookBody):
     """Loopback + process-secret authenticated endpoint for Codex/Claude PreToolUse hooks."""
     client_host = request.client.host if request.client else ""
-    if (
-        client_host not in _LOOPBACK_HOSTS
-        or "x-forwarded-for" in request.headers
-        or "forwarded" in request.headers
-    ):
+    if client_host not in _LOOPBACK_HOSTS or has_proxy_headers(request):
         raise HTTPException(403, "仅允许本机回环调用")
 
     broker = get_approval_broker()

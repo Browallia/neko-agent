@@ -148,11 +148,11 @@ function loadPackagedWorkbench(slot: WorkspaceNavSlot, api: Api): Promise<Loaded
 }
 
 export function workspaceSlots(items: readonly Plugin[]) {
-  const routes = new Set(["#plugins"]);
+  const routes = new Set(["#plugins", "#wiki"]);
   return items.flatMap(plugin => {
     if (!plugin.enabled || plugin.status !== "active" || plugin.requires_trust) return [];
     return (plugin.workspace_nav ?? []).filter(slot =>
-      slot.plugin_id === plugin.manifest.id && slot.route_hash !== "#plugins" &&
+      slot.plugin_id === plugin.manifest.id &&
       hasValidWorkbench(slot, slot.plugin_id) &&
       /^#[a-z][a-z0-9-]{1,31}$/.test(slot.route_hash));
   }).sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).filter(slot => {

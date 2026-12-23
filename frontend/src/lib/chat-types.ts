@@ -1,3 +1,4 @@
+import type { DreamProposalItem, TopicFollowupFields, TopicStatus } from "./dream-types";
 import type { DecisionData, DecisionReplyPayload } from "../components/decision-card";
 import type { Subtask } from "../components/subtasks";
 
@@ -36,7 +37,10 @@ export type BriefingTodo = {
   done: boolean;
   archived?: boolean;
 };
-type BriefingTopic = { topic_id: number; space_slug: string; space_label: string; title: string; summary: string };
+export type BriefingTopic = TopicFollowupFields & {
+  topic_id: number; space_slug: string; space_label: string; title: string; summary: string;
+  status?: TopicStatus; done?: boolean;
+};
 export type BriefingWikiItem = {
   id: number;
   title: string;
@@ -130,7 +134,7 @@ export type MorningBriefing = {
     | { kind: "topics"; items: BriefingTopic[] }
     | { kind: "echoes"; items: { id: number }[] }
     | { kind: "wiki"; items: BriefingWikiItem[]; curation?: BriefingWikiCuration }
-    | { kind: "proposals"; count: number }
+    | { kind: "proposals"; count: number; items?: (Pick<DreamProposalItem, "id" | "kind" | "text"> & { title?: string })[] }
     | { kind: "plugin_sections"; items: BriefingPluginSection[] }
   )[];
 };
@@ -139,6 +143,10 @@ export type CallbackStatus = "done" | "partial" | "failed" | "blocked" | "waitin
 
 export type CallbackMeta = {
   subtask_id: number;
+  delivery_status?: CallbackStatus;
+  closeout?: { status?: string | null; risk?: string | null };
+  task_mode?: string;
+  sandbox?: string | null;
   title?: string | null;
   executor?: string | null;
   elapsed_ms?: number | null;
@@ -160,6 +168,10 @@ export type ContinuationMeta = {
     id: number;
     title: string | null;
     status: Subtask["status"];
+    delivery_status?: CallbackStatus;
+    closeout?: { status?: string | null; risk?: string | null };
+    task_mode?: string;
+    sandbox?: string | null;
     callback_status: CallbackStatus;
     callback_meta?: CallbackMeta;
     report_path?: string | null;
@@ -277,6 +289,7 @@ export type Turn = {
   continuation_meta?: ContinuationMeta | null;
   morning_briefing?: MorningBriefing | null;
   ui_cards?: PluginViewCardData[];
+  reply_media?: ReplyMedia[];
   guardian?: { message: string; title: string; wiki_page_id?: number };
   topic?: { title?: string; progress?: string; conclusion?: string };
   topic_parent?: number;
@@ -309,4 +322,14 @@ export type Turn = {
   attachments?: MessageAttachment[];
   attachment: string | null;
   mime: string | null;
+};
+
+export type ReplyMedia = {
+  id: string;
+  name: string;
+  caption?: string;
+  mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+  size_bytes: number;
+  width: number;
+  height: number;
 };

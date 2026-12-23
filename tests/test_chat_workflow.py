@@ -59,7 +59,7 @@ def effort_routes(agent_home, monkeypatch):
     routes = {
         "codex": ["default", "smaller"],
         "claude": ["default", "claude-sonnet-4-6"],
-        "agy": ["default", "gemini-4-neon-high"],
+        "agy": ["default", "gemini-2.5-pro-high"],
     }
     monkeypatch.setattr(web, "selection", settings.selection)
     monkeypatch.setattr(web.subtasks, "routes", lambda: routes)
@@ -122,7 +122,7 @@ def test_main_effort_settings_keep_legacy_and_current_preferences(effort_routes,
 
             for provider, model, effective in (
                 ("claude", "claude-sonnet-4-6", "high"),
-                ("agy", "gemini-4-neon-high", ""),
+                ("agy", "gemini-2.5-pro-high", ""),
                 ("codex", "default", "high"),
             ):
                 updated = await client.put(
@@ -141,6 +141,44 @@ def test_main_effort_settings_keep_legacy_and_current_preferences(effort_routes,
     asyncio.run(verify())
 
 
+def test_slash_model_selection_survives_messages_reload(effort_routes, monkeypatch):
+    from backend.agent import preferences
+    from backend.api import settings
+    from backend.runtime import subtasks
+
+    model = "custom/proxy/gemini-2.5-pro"
+    effort_routes["codex"].append(model)
+    monkeypatch.setattr(settings.compaction, "prepare_handoff", lambda *args: {"prepared": True})
+
+    async def verify():
+        async with _client() as client:
+            updated = await client.put(
+                "/api/settings", json={"main_provider": "codex", "codex_model": model}
+            )
+            assert updated.status_code == 200
+            assert updated.json()["effective_model"] == model
+            assert preferences.parse(preferences.read())["main"] == ("codex", model)
+
+            messages = (await client.get("/api/messages")).json()
+            assert messages["settings"]["main_provider"] == "codex"
+            assert messages["settings"]["effective_model"] == model
+            assert settings.selection() == ("codex", model)
+
+            content = preferences.read() + f"- 写代码：codex {model}\n"
+            saved = await client.put("/api/instructions", json={"content": content})
+            assert saved.status_code == 200
+            assert saved.json()["rules"]["code"] == ["codex", model]
+            assert subtasks.dispatch_preference("修复测试", "code") == ("codex", model)
+
+            invalid = "team/../model"
+            effort_routes["codex"].append(invalid)
+            rejected = await client.put("/api/settings", json={"codex_model": invalid})
+            assert rejected.status_code == 400
+            assert settings.selection() == ("codex", model)
+
+    asyncio.run(verify())
+
+
 def test_effort_catalog_is_shared_by_messages_and_subtasks(effort_routes):
     async def verify():
         async with _client() as client:
@@ -150,7 +188,7 @@ def test_effort_catalog_is_shared_by_messages_and_subtasks(effort_routes):
         assert messages["models"]["claude"] == "default"
         assert messages["provider_efforts"] == queue["provider_efforts"]
         assert messages["provider_efforts"]["claude"]["default"] == ["low", "high", "xhigh"]
-        assert messages["provider_efforts"]["agy"]["gemini-4-neon-high"] == []
+        assert messages["provider_efforts"]["agy"]["gemini-2.5-pro-high"] == []
         assert messages["codex_efforts"] == queue["codex_efforts"]
 
     asyncio.run(verify())
@@ -194,7 +232,7 @@ def test_legacy_effort_with_empty_codex_model(effort_routes, monkeypatch, bindin
 @pytest.mark.parametrize(("provider", "model", "expected"), [
     ("claude", "", "xhigh"),
     ("agy", "", "xhigh"),
-    ("agy", "gemini-4-neon-high", ""),
+    ("agy", "gemini-2.5-pro-high", ""),
 ])
 def test_create_subtask_resolves_target_effort(effort_routes, monkeypatch, provider, model, expected):
     monkeypatch.setattr(web.subtasks, "is_runner_quota_exhausted", lambda _: False)
@@ -1201,9 +1239,10 @@ def test_confirmed_entry_strips_bullet_prefix_and_claude_provider_allowed(agent_
         assert row["confirmed_on"] == "2026-12-17"
 
 
-def test_agy_tool_free_cli_turn(agent_home, monkeypatch):
+@pytest.mark.parametrize("provider", ["agy", "dsh"])
+def test_tool_free_cli_turn(agent_home, monkeypatch, provider):
     from backend.agent import cli_chat
-    from backend.runtime.adapters import agy
+    from backend.runtime.adapters import agy, dsh
     from backend.runtime.adapters.base import RuntimeEvent
 
     turns = []
@@ -1213,10 +1252,12 @@ def test_agy_tool_free_cli_turn(agent_home, monkeypatch):
         yield RuntimeEvent("delta", "ok")
         yield RuntimeEvent("done")
 
-    monkeypatch.setattr(agy.AgyAdapter, "stream", capture)
-    list(cli_chat.stream("agy", "default", [{"role": "user", "content": "hi"}], None,
-                         allow_tools=False, web_settings=object()))
+    adapter = agy.AgyAdapter if provider == "agy" else dsh.DshAdapter
+    monkeypatch.setattr(adapter, "stream", capture)
+    list(cli_chat.stream(provider, "default", [{"role": "user", "content": "hi"}], None,
+                         allow_tools=False, web_settings=object(), steer_hook=object()))
     turn, = turns
+    assert not turn.main_session and turn.midloop_steer is None
     assert turn.auxiliary and not turn.allow_native_tools and turn.web_backend == "off"
 
 

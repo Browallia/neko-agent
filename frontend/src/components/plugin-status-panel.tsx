@@ -1,5 +1,6 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
+import { QrCode } from "./qr-code";
 import { httpsUrl, PluginSetupGuide, type SetupGuide } from "./plugin-setup-guide";
 
 export type StatusPanel = {
@@ -12,35 +13,6 @@ export type StatusPanel = {
   logs?: string[];
   setup_guide?: SetupGuide;
 };
-
-function QrCode({ url }: { url: string }) {
-  const [image, setImage] = useState<{ url: string; size: number; path: string }>();
-  useEffect(() => {
-    let cancelled = false;
-    void import("qrcode-generator").then(({ default: qrcode }) => {
-      const qr = qrcode(0, "M");
-      qr.addData(url);
-      qr.make();
-      const count = qr.getModuleCount();
-      const cells = [];
-      for (let row = 0; row < count; row++) {
-        for (let col = 0; col < count; col++) {
-          if (qr.isDark(row, col)) cells.push(`M${col + 4},${row + 4}h1v1h-1z`);
-        }
-      }
-      if (!cancelled) setImage({ url, size: count + 8, path: cells.join("") });
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [url]);
-  if (!image || image.url !== url) return null;
-  const { size, path } = image;
-  return (
-    <svg className="plugin-qr" viewBox={`0 0 ${size} ${size}`} aria-label="访问地址二维码" role="img" shapeRendering="crispEdges">
-      <rect width={size} height={size} fill="white" />
-      <path d={path} fill="black" />
-    </svg>
-  );
-}
 
 const checkLabels: Record<string, string> = { pass: "通过", fail: "失败", warn: "警告", skip: "跳过", pending: "待检查" };
 const phaseLabels: Record<string, string> = {
@@ -104,7 +76,7 @@ export function PluginStatusPanel({ panel, description, fallbackBadge, onAction,
                 <button type="button" className="pill" onClick={() => void copy()}>复制地址</button>
                 {copyMessage && <small role="status">{copyMessage}</small>}
                 {access?.ephemeral === true && <p>此地址会随服务重启变更。</p>}
-                {access?.show_qr === true && <QrCode url={url} />}
+                {access?.show_qr === true && <QrCode url={url} className="plugin-qr" />}
               </div>
             )}
             {alerts.map((alert, index) =>

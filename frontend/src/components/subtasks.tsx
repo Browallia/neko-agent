@@ -4,7 +4,7 @@ import { DialogClose, ModalDialog, SheetHandle } from "./modal-dialog";
 import { effortLabel, type ProviderEfforts } from "./codex-effort";
 import type { SubscribeEvents } from "../hooks/use-events";
 import type { CallbackMeta, CallbackStatus, Turn } from "../lib/chat-types";
-import { readAgentToken, throwIfAgentAuthFailed } from "../lib/agent-token";
+import { agentAuthHeaders, readAgentToken, throwIfAgentAuthFailed } from "../lib/agent-token";
 import {
   buildCardStatsText,
   buildDrawerMessagePayload,
@@ -63,6 +63,7 @@ export const runnerLabels: Record<string, string> = {
   agy: "AGY",
   codex: "Codex",
   claude: "Claude",
+  dsh: "DSH",
   deepseek: "DeepSeek",
   ollama: "Ollama",
   local: "本地规则",
@@ -887,10 +888,7 @@ function ExecutionDrawer({
         : fetch(`./api/subtasks/${id}/messages`, {
             method: "POST",
             cache: "no-store",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: "Bearer " + token,
-            },
+            headers: agentAuthHeaders(token, { "Content-Type": "application/json" }),
             body: JSON.stringify(payload),
           }).then(async (res) => {
             throwIfAgentAuthFailed(res, token);

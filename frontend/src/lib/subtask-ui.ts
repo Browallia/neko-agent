@@ -269,7 +269,7 @@ export function safeSnapshot(value?: string | null): string {
   return value
     .split("\n")
     .map((line) => {
-      let out = line;
+      let out = line.replace(/\bneko_dev_[A-Za-z0-9_-]{24,}/g, "[已隐藏]");
       out = out.replace(
         /\b((?:proxy-)?authorization\s*[:=][ \t]*bearer[ \t]+)(?!(?:token|access[-_]token|bearer[-_]token|your[-_]token|placeholder)\b)[A-Za-z0-9._~+/=-]+/gi,
         "$1[已隐藏]",
