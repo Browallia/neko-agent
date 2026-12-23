@@ -493,6 +493,7 @@ class CodexAppServerAdapter:
                     reasoning_bufs: dict[str, list[str]] = {}
                     reported_tokens: int | None = None
                     usage: dict[str, int] = {}
+                    context_tokens = None
                     first_step_usage: dict[str, int] | None = None
                     steer_sent = False
                     final_output = False
@@ -737,18 +738,23 @@ class CodexAppServerAdapter:
                                 last = (params.get("tokenUsage") or {}).get("last") or {}
                                 total = last.get("totalTokens")
                                 if isinstance(total, int) and total > 0:
-                                    reported_tokens = total
+                                    reported_tokens = (reported_tokens or 0) + total
                                 for field, key in (
                                     ("inputTokens", "input_tokens"),
                                     ("outputTokens", "output_tokens"),
                                     ("cachedInputTokens", "cached_input_tokens"),
                                 ):
                                     if type(last.get(field)) is int:
-                                        usage[key] = last[field]
-                                if first_step_usage is None and type(usage.get("input_tokens")) is int and usage["input_tokens"] > 0:
+                                        usage[key] = usage.get(key, 0) + last[field]
+                                depth = last.get("inputTokens")
+                                if type(depth) is not int and type(total) is int and type(last.get("outputTokens")) is int:
+                                    depth = total - last["outputTokens"]
+                                if type(depth) is int and depth >= 0:
+                                    context_tokens = depth
+                                if first_step_usage is None and type(depth) is int and depth > 0:
                                     first_step_usage = {
-                                        "first_step_input_tokens": usage["input_tokens"],
-                                        "first_step_cached_input_tokens": usage.get("cached_input_tokens", 0),
+                                        "first_step_input_tokens": depth,
+                                        "first_step_cached_input_tokens": last.get("cachedInputTokens", 0),
                                     }
                             elif method == "error":
                                 if params.get("willRetry"):
@@ -769,11 +775,12 @@ class CodexAppServerAdapter:
                                     raise RuntimeFailure(
                                         f"Codex 执行失败：{msg or '未知错误'}"[:280]
                                     )
-                                if reported_tokens is not None:
+                                if reported_tokens is not None or usage or context_tokens is not None:
+                                    reported_tokens = reported_tokens or sum(usage.get(k, 0) for k in ("input_tokens", "output_tokens"))
                                     total_tokens += reported_tokens
                                     for k, v in usage.items():
                                         usage_totals[k] = usage_totals.get(k, 0) + v
-                                    usage_meta = dict(usage_totals)
+                                    usage_meta = dict(usage, context_tokens=context_tokens)
                                     if first_step_usage:
                                         usage_meta.update(first_step_usage)
                                     yield RuntimeEvent(

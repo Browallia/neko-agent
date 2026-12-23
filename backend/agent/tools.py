@@ -736,8 +736,8 @@ def execute_tool(
                 raise ValueError(
                     "仅使用后台列表中的真实编号。核验当前状态请直接用 check_cli。"
                 )
-            include_steps = bool(args.get("include_steps", True))
-            tail_live_chars = max(0, min(8000, int(args.get("tail_live_chars", 2000))))
+            include_steps = bool(args.get("include_steps", False))
+            tail_live_chars = max(0, min(8000, int(args.get("tail_live_chars", 1000))))
             row = subtasks.detail(tid)
             exec_data = subtasks.execution(tid)
             raw_steps = [
@@ -750,17 +750,26 @@ def execute_tool(
                     "duration_ms": s.get("duration_ms"),
                 }
                 for s in (exec_data.get("steps") or [])
-                if s.get("event_type") != "lifecycle"
+                if include_steps and s.get("event_type") != "lifecycle"
             ]
             live_buf = exec_data.get("live_output") or ""
-            if tail_live_chars > 0 and live_buf:
+            if row["status"] == "running" and tail_live_chars > 0 and live_buf:
                 live_buf = live_buf[-tail_live_chars:]
             else:
                 live_buf = ""
             stats = exec_data.get("stats") or {}
             files_touched = list(stats.get("files_touched") or [])
             closeout_data = exec_data.get("closeout")
-            if isinstance(closeout_data, dict):
+            report_path = row.get("report_path")
+            if report_path and not include_steps and isinstance(closeout_data, dict):
+                # The source report remains authoritative for long diagnostic fields.
+                limits = {"status": 32, "answer": 350, "did": 120, "artifacts": 160,
+                          "verified": 120, "pitfalls": 80, "risk": 120, "next": 120}
+                closeout_data = {
+                    key: ("、".join(map(str, value)) if isinstance(value, list) else str(value))[:limits[key]]
+                    for key, value in closeout_data.items() if key in limits and value
+                }
+            if include_steps and isinstance(closeout_data, dict):
                 raw_arts = closeout_data.get("artifacts")
                 art_items = (
                     [a.strip() for a in re.split(r"[,，、;；\n]+", raw_arts) if a.strip()]
@@ -786,11 +795,14 @@ def execute_tool(
                         "target_effort": row["target_effort"],
                         "progress": row.get("progress"),
                         "result": subtasks.safe_detail(
-                            (row.get("result") or "")[:6000], row.get("workdir")
+                            (row.get("result") or "")[:(
+                                240 if report_path and closeout_data and not include_steps
+                                else 1500 if report_path or not include_steps else 6000
+                            )], row.get("workdir")
                         ),
                         "report_path": row.get("report_path"),
                         "report_chars": row.get("report_chars"),
-                        "files_touched": files_touched[:20],
+                        "files_touched": files_touched[:20] if include_steps else [],
                         "steps": raw_steps[-12:] if include_steps else [],
                         "live_buffer": subtasks.safe_detail(live_buf, row.get("workdir")) if live_buf else "",
                         "closeout": closeout_data,

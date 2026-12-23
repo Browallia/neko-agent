@@ -19,6 +19,7 @@ def ensure_schema(db):
     )""")
     cols = {r["name"] for r in db.execute("PRAGMA table_info(runtime_traces)")}
     for name, definition in {
+        "context_tokens": "INTEGER",
         "first_step_cache_ratio": "REAL",
         "app_tool_rounds": "INTEGER NOT NULL DEFAULT 0",
         "sanitizer_hit": "INTEGER NOT NULL DEFAULT 0",
@@ -53,6 +54,9 @@ class Trace:
             value = meta.get(key)
             if type(value) is int and value >= 0:
                 self.usage[key] = self.usage.get(key, 0) + value
+        depth = meta.get("context_tokens")
+        if type(depth) is int and depth >= 0:
+            self.usage["context_tokens"] = depth
         if self.first_step_cache_ratio is None:
             fs_in = meta.get("first_step_input_tokens")
             fs_cached = meta.get("first_step_cached_input_tokens")
@@ -88,15 +92,15 @@ class Trace:
         db.execute("""INSERT INTO runtime_traces(
             turn_id,subtask_id,provider,model,total_ms,ttft_ms,input_tokens,
             output_tokens,cached_input_tokens,tool_calls,tool_errors,tool_ms,outcome,
-            first_step_cache_ratio,app_tool_rounds,sanitizer_hit,native_session_resumed)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            first_step_cache_ratio,app_tool_rounds,sanitizer_hit,native_session_resumed,context_tokens)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
                 turn_id, subtask_id, provider, model or "default",
                 int((time.monotonic() - self.started) * 1000), self.ttft,
                 self.usage.get("input_tokens"), self.usage.get("output_tokens"),
                 self.usage.get("cached_input_tokens"), self.tool_calls,
                 self.tool_errors, self.tool_ms, outcome,
                 self.first_step_cache_ratio, self.app_tool_rounds,
-                self.sanitizer_hit, self.native_session_resumed,
+                self.sanitizer_hit, self.native_session_resumed, self.usage.get("context_tokens"),
         ))
 
 

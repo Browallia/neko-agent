@@ -1304,7 +1304,7 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch):
         usage = next(e for e in events if e.kind == "usage")
         assert sess.value == "acp-sess-123"
         assert usage.value == 150
-        assert usage.meta == {"input_tokens": 120, "output_tokens": 30}
+        assert usage.meta == {"input_tokens": 120, "output_tokens": 30, "context_tokens": 120}
 
     asyncio.run(verify())
 

@@ -141,6 +141,9 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     choice = turn.get("_preference_choice")
     recent_limit, max_turn_chars, profile_budget = compaction.prompt_budget(provider, model)
     handoff_id = None
+    native = provider in storage.NATIVE_PROVIDERS and compaction.context_v2_enabled()
+    cold_background = [] if native else None
+    native_directives = []
     with database() as db:
         db.execute("BEGIN")
         if not local_model:
@@ -152,7 +155,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 local_stream=False,
                 preference_choice=choice,
             )
-            system = envelope.full_system_prompt
+            system = envelope.static_prefix if native else envelope.full_system_prompt
             prefix_hash = envelope.prefix_hash
         else:
             system = (
@@ -197,7 +200,9 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             include_subtasks=not has_harness_ledger,
             include_todos=not has_harness_ledger,
             handoff_note=handoff_note,
-            recent_limit=recent_limit,
+            recent_limit=compaction.KEEP_RECENT_TURNS if native else recent_limit,
+            min_recent_turns=compaction.KEEP_RECENT_TURNS if native else 4,
+            cold_background=cold_background,
             max_turn_chars=max_turn_chars,
             profile_budget=profile_budget,
         )
@@ -270,15 +275,17 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     elif auth_request:
         approved = [(program, probe) for program, probe in approved if probe == "auth_status"]
     if not local_model and (approved or auth_request):
-        messages[0]["content"] += (
+        native_directives.append(
             "\n本轮可用程序与检查项（空则明确说明限制，勿绕过权限）：" + str(approved)
         )
     turn = {**turn, "_checks": approved, "_known_tasks": known_tasks}
     guard_answer = bool(approved) and not explicit_dispatch
     if direct:
-        messages[0]["content"] += (
+        native_directives.append(
             "\n本轮主聊直接处理，不派发。追问核验时不要重写偏好或查询旧任务。"
         )
+    if not native:
+        messages[0]["content"] += "".join(native_directives)
     corrected = False
     results = {}
 
@@ -379,6 +386,10 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             images=images if not cli_session_state.get("session_id") else (),
             web_settings=web_settings,
             mcp_turn_ctx=mcp_ctx,
+            **({"native_prompt": runtime_chat.cli_chat.NativePrompt(
+                envelope, cold_background[0], "".join(native_directives),
+            )}
+               if native else {}),
             **({"steer_hook": steer_hook} if provider in ("codex", "dsh") and steer_hook else {}),
         )
         with closing(stream):

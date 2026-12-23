@@ -78,6 +78,7 @@ class Projection:
         self.workdir = workdir
         self.tools = {}
         self.chunks = []
+        self.context_tokens: int | None = None
 
     def delta(self, text, message_id=None):
         self.chunks.append(text)
@@ -225,6 +226,8 @@ async def _stream_headless(turn: RuntimeTurn, cancel):
             final = None
             version_usage = {}
             usage_seen = False
+            context_tokens = None
+            last_step_input = None
             opened = False
             resume_error = False
             async with managed_process(
@@ -303,8 +306,13 @@ async def _stream_headless(turn: RuntimeTurn, cancel):
                         sample = usage(
                             frame.get("usage") or (frame if kind == "usage" else {})
                         )
+                        used = frame.get("used")
+                        if type(used) is int and used >= 0:
+                            context_tokens = used
                         if sample:
                             usage_seen = True
+                            if kind != "final" and "input_tokens" in sample:
+                                last_step_input = sample["input_tokens"]
                         if kind == "final":
                             final = frame
                             if sample:
@@ -357,7 +365,7 @@ async def _stream_headless(turn: RuntimeTurn, cancel):
                     yield RuntimeEvent("delta", answer[len(streamed) :])
                 else:
                     yield RuntimeEvent("replace_text", answer)
-            if usage_seen:
+            if usage_seen or context_tokens is not None:
                 for field, amount in version_usage.items():
                     totals[field] = totals.get(field, 0) + amount
                 yield RuntimeEvent(
@@ -366,7 +374,10 @@ async def _stream_headless(turn: RuntimeTurn, cancel):
                         "total_tokens",
                         totals.get("input_tokens", 0) + totals.get("output_tokens", 0),
                     ),
-                    dict(totals),
+                    dict(version_usage, context_tokens=(
+                        context_tokens if context_tokens is not None else
+                        last_step_input if last_step_input is not None else version_usage.get("input_tokens")
+                    )),
                 )
             if control is not None:
                 await control.complete_turn(message_id, answer, "done")

@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 AUTO_COMPACT_TURNS = int(os.getenv("AUTO_COMPACT_TURNS") or 16)
 AUTO_COMPACT_CHARS = int(os.getenv("AUTO_COMPACT_CHARS") or 10000)
-KEEP_RECENT_TURNS = int(os.getenv("COMPACT_KEEP_RECENT") or 4)
+KEEP_RECENT_TURNS = max(1, int(os.getenv("COMPACT_KEEP_RECENT") or 4))
 MAX_SUMMARY_CHARS = 2000
 
 COMPACT_COMMAND = re.compile(r"^/(?:compact|压缩)(?:\s+(.*))?$", re.IGNORECASE)
@@ -89,60 +89,68 @@ def context_window(provider: str, model: str) -> int:
     }.get(provider, 8192)
 
 
-NATIVE_THREAD_MAX_TOKENS = int(os.getenv("NATIVE_THREAD_MAX_TOKENS") or 64_000)
+def context_v2_enabled() -> bool:
+    return os.getenv("NEKO_CONTEXT_V2") != "0"
 
 
-def native_rotation_limit(window: int) -> int:
-    """Bounded native CLI thread rotation ceiling: min(window * 0.45, 64_000)."""
-    return min(int(window * 0.45), NATIVE_THREAD_MAX_TOKENS)
+def _legacy_native_limit(window: int) -> int:
+    return min(window * 45 // 100, int(os.getenv("NATIVE_THREAD_MAX_TOKENS") or 64_000))
 
 
-def latest_native_input_tokens(db, provider: str = "") -> int:
-    """Read the latest real input_tokens reported by runtime_traces for the active native thread."""
-    try:
-        settings = storage.get_settings(db)
-        if provider in ("codex", "claude", "dsh") and not settings.get(f"{provider}_main_thread_id"):
+def effective_rotate_tokens(provider: str, model: str, settings: dict) -> int:
+    window = context_window(provider, model)
+    maximum = os.getenv("NEKO_CONTEXT_ROTATE_MAX_TOKENS", settings.get("context_rotate_max_tokens", "160000"))
+    limits = [window * 70 // 100, int(maximum) if maximum.isdecimal() and int(maximum) > 0 else 160_000]
+    if provider in storage.NATIVE_PROVIDERS:
+        cli_limit = os.getenv(f"{provider.upper()}_CODE_AUTO_COMPACT_WINDOW", "")
+        if cli_limit.isdecimal() and int(cli_limit) > 0:
+            limits.append(int(cli_limit) * 90 // 100)
+    return max(1, min(limits))
+
+
+def latest_context_tokens(db, provider: str, model: str = "", *, settings=None, before_id=None, legacy=False) -> int:
+    settings = settings if settings is not None else storage.get_settings(db)
+    filters = []
+    args = [int(settings["main_context_trace_floor"] or 0), provider, before_id, before_id]
+    if provider in storage.NATIVE_PROVIDERS:
+        if not settings.get(f"{provider}_main_thread_id"):
             return 0
-        comp = _latest_compaction(db)
-        upto = comp["upto_message_id"] if comp else 0
-        if provider:
-            row = db.execute(
-                """SELECT input_tokens FROM runtime_traces
-                   WHERE subtask_id IS NULL AND provider = ? AND input_tokens IS NOT NULL
-                     AND (turn_id IS NULL OR turn_id > ?)
-                   ORDER BY id DESC LIMIT 1""",
-                (provider, upto),
-            ).fetchone()
-        else:
-            row = db.execute(
-                """SELECT input_tokens FROM runtime_traces
-                   WHERE subtask_id IS NULL AND input_tokens IS NOT NULL
-                     AND (turn_id IS NULL OR turn_id > ?)
-                   ORDER BY id DESC LIMIT 1""",
-                (upto,),
-            ).fetchone()
-        if row and isinstance(row["input_tokens"], int) and row["input_tokens"] > 0:
-            return row["input_tokens"]
-    except Exception:
-        pass
-    return 0
+        last_mid = settings.get(f"{provider}_main_thread_last_mid", "")
+        if last_mid.isdecimal() and int(last_mid) > 0:
+            filters.append("AND (turn_id IS NULL OR turn_id = ?)")
+            args.append(int(last_mid))
+    if model:
+        filters.append("AND model = ?")
+        args.append(model)
+    column = "input_tokens" if legacy else "coalesce(context_tokens, input_tokens)"
+    row = db.execute(
+        f"""SELECT {column} FROM runtime_traces
+            WHERE id > ? AND provider = ? AND subtask_id IS NULL AND outcome = 'ok'
+              AND (? IS NULL OR turn_id IS NULL OR turn_id < ?) AND {column} IS NOT NULL
+              {' '.join(filters)}
+            ORDER BY id DESC LIMIT 1""",
+        args,
+    ).fetchone()
+    return row[0] if row else 0
 
 
 def prompt_budget(provider: str, model: str) -> tuple[int, int, int]:
     window = context_window(provider, model)
-    return min(40, max(4, window // 1800)), min(3600, max(600, window // 8)), min(12000, window // 3)
+    return min(40, max(8 if context_v2_enabled() else 4, window // 1800)), min(3600, max(600, window // 8)), min(12000, window // 3)
 
 
-def _threshold(db, provider, model, chars, rows, summary_chars=0, input_chars=0):
+def _threshold(db, provider, model, chars, rows, summary_chars=0, input_chars=0, *, before_id=None):
     from backend.agent import harness
     from backend.agent.tool_schemas import TOOLS
 
+    settings = storage.get_settings(db)
     if provider in ("", "auto"):
-        provider, model = preferences.parse(preferences.read()).get("main", ("auto", ""))
-        if provider == "auto":
-            from backend.runtime.adapters import resolve_auto_provider
+        from backend.api.settings import resolved_model, selection
+        from backend.runtime.adapters import resolve_auto_provider
 
-            provider = resolve_auto_provider() or "local"
+        selected, override = selection()
+        provider = (resolve_auto_provider() or "local") if selected == "auto" else selected
+        model = resolved_model(provider, "" if selected == "auto" else override, settings)
     window = context_window(provider, model)
     tool_chars = len(json.dumps(TOOLS, ensure_ascii=False)) if provider != "local" else 0
     if provider == "ollama":
@@ -152,30 +160,58 @@ def _threshold(db, provider, model, chars, rows, summary_chars=0, input_chars=0)
             schema for schema in TOOLS if schema["function"]["name"] in LOCAL_TOOLS
         ], ensure_ascii=False))
     base = 750 if provider in ("ollama", "local") else len(harness.build_static_prefix(db)) + 2200
-    settings = storage.get_settings(db)
     if provider == "ollama" or settings.get("include_profile_in_cloud") == "true":
         base += min(len(storage.read_profile()), prompt_budget(provider, model)[2])
     estimated = _estimate_tokens(chars + summary_chars + tool_chars + base + input_chars)
-    real_input = latest_native_input_tokens(db, provider if provider in ("codex", "claude", "dsh") else "")
-    effective_tokens = max(estimated, real_input)
-    target = int(window * 0.72)
-    rotate_limit = native_rotation_limit(window)
-    native_over_limit = (
-        provider in ("codex", "claude", "dsh")
-        and real_input >= rotate_limit
-        and rows >= 1
+    native = provider in storage.NATIVE_PROVIDERS
+    legacy = not context_v2_enabled()
+    measured = latest_context_tokens(db, provider, model, settings=settings, before_id=before_id, legacy=legacy)
+    tokens = (measured or estimated) if native and not legacy else max(estimated, measured)
+    target = effective_rotate_tokens(provider, model, settings)
+    turns = 0 if native else prompt_budget(provider, model)[0]
+    char_cap = max(0, int(target * 1.6) - base - tool_chars)
+    needs = rows > 0 and (tokens >= target or bool(turns and rows >= turns))
+    if legacy:
+        target = _legacy_native_limit(window) if native else int(window * 0.72)
+        turns = int(os.getenv("AUTO_COMPACT_TURNS") or max(KEEP_RECENT_TURNS + 1, AUTO_COMPACT_TURNS * window // 8192))
+        char_cap = int(os.getenv("AUTO_COMPACT_CHARS") or max(AUTO_COMPACT_CHARS, int(window * 0.72 * 1.6) - base - tool_chars))
+        needs = (native and rows >= 1 and measured >= target) or (
+            rows > KEEP_RECENT_TURNS and (rows >= turns or chars >= char_cap or tokens >= int(window * 0.72))
+        )
+    return {
+        "context_tokens": tokens,
+        "rotate_limit_tokens": target,
+        "soft_limit_tokens": (target * 75 + 99) // 100,
+        "context_window": window,
+        "usage_pct": min(100, round(tokens * 100 / target)),
+        "token_source": "measured" if measured > 0 and measured == tokens else "estimated",
+        "session_mode": "native_thread" if native else "stateless_window",
+        "estimated_tokens": tokens,
+        "auto_compact_turns": turns,
+        "auto_compact_chars": char_cap,
+        "needs_compact": needs,
+    }
+
+
+def _turn_counts(db, upto=0, before_id=None):
+    return db.execute(
+        f"""SELECT count(*) AS total,
+                   count(*) FILTER (WHERE id > ?) AS recent,
+                   coalesce(sum(length(content) + length(reply) + length(coalesce(tool_calls,'')))
+                            FILTER (WHERE id > ?), 0) AS chars
+            FROM messages WHERE {storage.CONTEXT_TURN_FILTER}
+              AND (? IS NULL OR (id < ? AND merged_into_id IS NOT ?))""",
+        (upto, upto, before_id, before_id, before_id),
+    ).fetchone()
+
+
+def turn_waterline(db, provider, model, *, before_id=None, input_chars=0) -> dict:
+    comp = _latest_compaction(db)
+    counts = _turn_counts(db, comp["upto_message_id"] if comp else 0, before_id)
+    return _threshold(
+        db, provider, model, counts["chars"], counts["recent"], len(comp["summary"]) if comp else 0,
+        input_chars, before_id=before_id,
     )
-    turns = max(KEEP_RECENT_TURNS + 1, AUTO_COMPACT_TURNS * window // 8192)
-    if os.getenv("AUTO_COMPACT_TURNS"):
-        turns = AUTO_COMPACT_TURNS
-    char_cap = AUTO_COMPACT_CHARS if os.getenv("AUTO_COMPACT_CHARS") else max(
-        AUTO_COMPACT_CHARS, int(target * 1.6) - base - tool_chars,
-    )
-    needs = (
-        native_over_limit
-        or (rows > KEEP_RECENT_TURNS and (rows >= turns or chars >= char_cap or effective_tokens >= target))
-    )
-    return window, effective_tokens, turns, char_cap, needs
 
 
 def context_state(db=None) -> dict:
@@ -184,35 +220,17 @@ def context_state(db=None) -> dict:
     def _compute(conn):
         comp = _latest_compaction(conn)
         upto = comp["upto_message_id"] if comp else 0
-        active_rows = conn.execute(
-            """SELECT id, content, reply, tool_calls FROM messages
-               WHERE filed=0 AND morning_briefing IS NULL
-                 AND coalesce(steer_status,'done') NOT IN ('queued','running')
-                     AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'
-               ORDER BY id ASC"""
-        ).fetchall()
-        uncompacted = [r for r in active_rows if r["id"] > upto]
-        uncompacted_chars = sum(
-            len(r["content"] or "") + len(r["reply"] or "") + len(r["tool_calls"] or "")
-            for r in uncompacted
-        )
-        summary_chars = len(comp["summary"]) if comp else 0
-        handoff = _latest_handoff(conn, unconsumed_only=False)
-        window, estimate, turns, chars, needs = _threshold(
-            conn, "", "", uncompacted_chars, len(uncompacted), summary_chars,
-        )
+        counts = _turn_counts(conn, upto)
         return {
-            "active_turns": len(active_rows),
-            "uncompacted_turns": len(uncompacted),
-            "uncompacted_chars": uncompacted_chars,
-            "estimated_tokens": estimate,
-            "context_window": window,
+            "active_turns": counts["total"],
+            "uncompacted_turns": counts["recent"],
+            "uncompacted_chars": counts["chars"],
             "keep_recent_turns": KEEP_RECENT_TURNS,
-            "auto_compact_turns": turns,
-            "auto_compact_chars": chars,
-            "needs_compact": needs,
+            **_threshold(conn, "", "", counts["chars"], counts["recent"], len(comp["summary"]) if comp else 0),
+            "rotation_state": "idle",
+            "pending_summary": None,
             "compaction": comp,
-            "handoff": handoff,
+            "handoff": _latest_handoff(conn),
         }
 
     if db is not None:
@@ -392,35 +410,19 @@ def compact_session(
         prev_upto = prev["upto_message_id"] if prev else 0
         prev_summary = prev["summary"] if prev else ""
 
-        if before_id is not None:
-            active = db.execute(
-                """SELECT id, domain, content, reply, archived, topic, created_at
-                   FROM messages
-                   WHERE filed=0 AND morning_briefing IS NULL AND id < ?
-                     AND coalesce(steer_status,'done') NOT IN ('queued','running')
-                     AND NOT EXISTS (
-                       SELECT 1 FROM messages pending
-                       WHERE pending.steer_status IN ('queued','running')
-                         AND pending.id <= max(messages.id, coalesce(messages.merged_into_id, messages.id))
-                     )
-                     AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'
-                   ORDER BY id ASC""",
-                (before_id,),
-            ).fetchall()
-        else:
-            active = db.execute(
-                """SELECT id, domain, content, reply, archived, topic, created_at
-                   FROM messages
-                   WHERE filed=0 AND morning_briefing IS NULL
-                     AND coalesce(steer_status,'done') NOT IN ('queued','running')
-                     AND NOT EXISTS (
-                       SELECT 1 FROM messages pending
-                       WHERE pending.steer_status IN ('queued','running')
-                         AND pending.id <= max(messages.id, coalesce(messages.merged_into_id, messages.id))
-                     )
-                     AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'
-                   ORDER BY id ASC"""
-            ).fetchall()
+        active = db.execute(
+            f"""SELECT id, domain, content, reply, archived, topic, created_at
+                FROM messages
+                WHERE {storage.CONTEXT_TURN_FILTER}
+                  AND (? IS NULL OR (id < ? AND merged_into_id IS NOT ?))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM messages pending
+                    WHERE pending.steer_status IN ('queued','running')
+                      AND pending.id <= max(messages.id, coalesce(messages.merged_into_id, messages.id))
+                  )
+                ORDER BY id ASC""",
+            (before_id, before_id, before_id),
+        ).fetchall()
         if not active:
             return {
                 "compacted": False,
@@ -514,6 +516,9 @@ def compact_session(
             "mode": mode,
             "created_at": now,
         }
+        storage.write_settings(db, {"main_context_trace_floor": db.execute(
+            "SELECT coalesce(max(id),0) FROM runtime_traces"
+        ).fetchone()[0]})
         _write_summary_mirror(comp)
     from backend.agent import cli_chat
 
@@ -533,31 +538,16 @@ def maybe_auto_compact(before_id: int | None = None, *, provider="", model="", i
     with storage.database() as db:
         comp = _latest_compaction(db)
         upto = comp["upto_message_id"] if comp else 0
-        if before_id is not None:
-            rows = db.execute(
-                """SELECT id, content, reply, tool_calls FROM messages
-                   WHERE filed=0 AND morning_briefing IS NULL AND id > ? AND id < ?
-                     AND coalesce(steer_status,'done') NOT IN ('queued','running')
-                     AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'""",
-                (upto, before_id),
-            ).fetchall()
-        else:
-            rows = db.execute(
-                """SELECT id, content, reply, tool_calls FROM messages
-                   WHERE filed=0 AND morning_briefing IS NULL AND id > ?
-                     AND coalesce(steer_status,'done') NOT IN ('queued','running')
-                     AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'""",
-                (upto,),
-            ).fetchall()
-        chars = sum(len(r["content"] or "") + len(r["reply"] or "") + len(r["tool_calls"] or "") for r in rows)
-        _, _, _, _, needs = _threshold(
-            db, provider, model, chars, len(rows), len(comp["summary"]) if comp else 0, input_chars
+        counts = _turn_counts(db, upto, before_id)
+        waterline = _threshold(
+            db, provider, model, counts["chars"], counts["recent"], len(comp["summary"]) if comp else 0,
+            input_chars, before_id=before_id,
         )
-    if not needs:
+    if not waterline["needs_compact"]:
         return None
     # If native thread real input_tokens crossed the bounded rotation ceiling even with few uncompacted
     # SQL turns (e.g. heavy native tool outputs), force summary refresh + native thread rotation.
-    force_rotate = len(rows) <= KEEP_RECENT_TURNS
+    force_rotate = counts["recent"] <= KEEP_RECENT_TURNS
     # Use fast deterministic distillation on the synchronous reply hot path so first-token latency stays low.
     result = compact_session(
         mode="auto", force=force_rotate, use_llm=False, before_id=before_id

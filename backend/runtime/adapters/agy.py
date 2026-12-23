@@ -285,6 +285,7 @@ class AgyAdapter:
                 norm_meta: dict[str, int] = {}
                 if isinstance(inp, int):
                     norm_meta["input_tokens"] = inp
+                    norm_meta["context_tokens"] = inp
                 if isinstance(out, int):
                     norm_meta["output_tokens"] = out
                 if isinstance(cached, int):
@@ -462,9 +463,17 @@ class AgyAdapter:
             )
             if native_rejected and not denied_without_answer:
                 raise NativeSearchFailure("AGY 上游拒绝原生搜索")
-            total_tokens = usage.get("total_tokens")
-            if isinstance(total_tokens, int) and not isinstance(total_tokens, bool):
-                yield RuntimeEvent("usage", total_tokens)
+            if usage:
+                inp = usage.get("prompt_tokens", usage.get("input_tokens"))
+                out = usage.get("completion_tokens", usage.get("output_tokens"))
+                total = usage.get("total_tokens")
+                if type(total) is not int and type(inp) is int and type(out) is int:
+                    total = inp + out
+                if type(total) is int or type(inp) is int:
+                    yield RuntimeEvent("usage", total if type(total) is int else None, {
+                        "input_tokens": inp, "output_tokens": out, "context_tokens": inp,
+                        "cached_input_tokens": usage.get("cached_input_tokens"),
+                    })
             yield RuntimeEvent("meta", meta)
             if denied_without_answer:
                 actions = (action.get("display_name") or action.get("action") for action in denied_actions)
