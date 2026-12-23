@@ -16,6 +16,7 @@ from time import monotonic
 
 from backend.core import config
 from backend.runtime import codex_deepseek
+from backend.runtime.provider_registry import registry as runtime_registry
 
 # Conservative cold start for installations with no local model metadata.
 _FALLBACK: dict[str, tuple[str, ...]] = {}
@@ -23,9 +24,7 @@ _SLUG_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,159}")
 _EFFORT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 
 _lock = Lock()
-_last_key = None
-_stamp = None
-_last_good: dict[str, tuple[str, ...]] = _FALLBACK
+_cache = {}
 
 
 def _read_codex_toml(codex_home: Path) -> dict:
@@ -187,31 +186,36 @@ def channel_meta() -> dict[str, dict[str, str]]:
     return channels
 
 
+def resolve_default(model: str) -> str:
+    effective = (model or "").strip()
+    if effective == "default":
+        _, configured_model, _ = _catalog_sources(config.resolve_codex_home())
+        effective = configured_model or config.CODEX_DEFAULT_MODEL or "default"
+    return effective
+
+
 def provider_for(model: str) -> dict | None:
     provider = config.codex_provider()
     if not provider:
         return None
-    effective = (model or "").strip()
-    if effective == "default":
-        _, configured_model, _ = _catalog_sources(config.resolve_codex_home())
-        effective = configured_model or config.CODEX_DEFAULT_MODEL
+    effective = resolve_default(model)
     return provider if effective and effective in provider_models(provider) else None
 
 
-def visible() -> dict[str, tuple[str, ...]]:
+def visible(codex_home: Path | None = None) -> dict[str, tuple[str, ...]]:
+    if codex_home is not None:
+        return _native_visible(codex_home)
     models = _native_visible()
     provider = config.codex_provider()
     return {**models, **provider_models(provider)} if provider else models
 
 
-def _native_visible() -> dict[str, tuple[str, ...]]:
-    global _last_key, _stamp, _last_good
-    codex_home = config.resolve_codex_home()
+def _native_visible(codex_home: Path | None = None) -> dict[str, tuple[str, ...]]:
+    codex_home = codex_home or config.resolve_codex_home()
     path, configured_model, configured_effort = _catalog_sources(codex_home)
     cache_key = (codex_home, path, configured_model, configured_effort)
     with _lock:
-        if cache_key != _last_key:
-            _last_key, _stamp, _last_good = cache_key, None, _FALLBACK
+        _stamp, _last_good = _cache.get(cache_key, (None, _FALLBACK))
         try:
             models: dict[str, tuple[str, ...]] = {}
             if path is not None:
@@ -235,6 +239,9 @@ def _native_visible() -> dict[str, tuple[str, ...]]:
                 models = {configured_model: models[configured_model], **models}
             if models:
                 _last_good = models
+                _cache[cache_key] = _stamp, models
+                if len(_cache) > 64:
+                    _cache.pop(next(iter(_cache)))
         except (
             OSError,
             ValueError,
@@ -392,6 +399,8 @@ def cli_effort_levels(provider: str) -> tuple[str, ...]:
 def supported_efforts(provider: str, model: str = "default") -> tuple[str, ...]:
     prov = (provider or "").strip().lower()
     m = (model or "").strip() or "default"
+    if descriptor := runtime_registry.model(prov, m):
+        return descriptor.reasoning_efforts
     if prov == "codex":
         return choices().get(m, ())
     if prov == "dsh":
@@ -404,7 +413,8 @@ def supported_efforts(provider: str, model: str = "default") -> tuple[str, ...]:
 
 
 def all_supported_efforts(routes: dict[str, list[str]]) -> dict[str, dict[str, list[str]]]:
-    capabilities = {}
+    capabilities = {pid: {m.id: list(m.reasoning_efforts) for m in r.models}
+                    for pid, r in runtime_registry.snapshot().items()}
     for provider in ("agy", "claude"):
         if provider not in routes:
             continue

@@ -123,7 +123,9 @@ tests/*
 !tests/test_markdown_artifacts.py
 !tests/test_subtask_fallback.py
 !tests/test_subtask_review.py
+!tests/test_blocker_kind.py
 !tests/test_continuations.py
+!tests/test_continuation_breaker.py
 !tests/test_issue2_phase1.py
 !tests/test_morning_briefing.py
 !tests/test_wiki_curation.py
@@ -143,3 +145,6 @@ tests/*
 
 !tests/test_updater.py
 !tests/test_devices.py
+!tests/test_runtime_provider_plugin.py
+!tests/test_app_mcp_routes.py
+!tests/test_codex_profile_runner.py

@@ -1,0 +1,11 @@
+# Runtime provider plugins (host 1.1+)
+
+A trusted Python plugin can export `RuntimeProvider` instances through `PluginBase.get_runtime_providers()`. Declare `runtime_provider`, permission `runtime:provider` and `min_pa_version: "1.1.0"`. Each instance supplies a stable, non-reserved ID, a capability descriptor, an async model catalog and health probe, and a `RuntimeAdapter` or `FunctionRuntimeAdapter`. Keep network I/O out of descriptors and runner construction.
+
+The host refreshes model/health snapshots asynchronously. Synchronous settings, route and tool lookups never call a plugin's network methods. Notify the host after changing the instance list with `await ctx.notify_providers_changed()`. To request a fresh snapshot of one of your own instances, use `await ctx.refresh_runtime_provider(id)`. Disabled, uninstalled and circuit-broken providers are removed from routing. Auto-routing does not implicitly add plugin endpoints to its fallback list.
+
+`secrets:own` supplies a scoped `ctx.secret_vault` for dynamic credential names. Keep only references in configuration. A plugin with `runtime:codex_profile` can request an isolated CLI adapter using `ctx.codex_profiles.create_adapter(CodexProfileSpec(...))`; declare `supports_codex_profile: true` in `runtime_providers`. The host writes its own TOML and catalog, starts the CLI, and injects credentials at process creation. Do not pass CLI flags, environment dictionaries, raw TOML or credentials in the spec. Profiles require a locally installed CLI that supports the selected wire protocol. In-process plugins are trusted code, not a Python security sandbox.
+
+`GET /api/providers/custom` returns public metadata and `POST /api/providers/{provider_id}/refresh` refreshes a registered provider. Use `PUT /api/settings` with `main_provider` and `provider_models: {"my-gateway": "sample"}` to remember a selection. Subtasks use `target_provider` and `target_model` as before.
+
+For cross-repository integration tests set `NEKO_TEST_PLUGIN_REPO` to a companion plugin registry checkout. Set `NEKO_TEST_CODEX_BIN` to opt into tests of a real installed CLI against a temporary loopback Responses server. No production credentials or services are needed.

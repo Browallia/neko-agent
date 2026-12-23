@@ -26,7 +26,12 @@ from backend.runtime import (
     dsh_catalog,
     mcp_tools,
 )
-from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, TurnControl
+from backend.runtime.adapters import (
+    RuntimeEvent,
+    RuntimeFailure,
+    RuntimeTurn,
+    TurnControl,
+)
 from backend.runtime.adapters.agy import agy_env as _cli_env
 from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
 from backend.runtime.adapters.process import subtask_env, wait_or_cancel
@@ -35,6 +40,7 @@ from backend.runtime.local_tools import (
     ToolSpec,
     create_local_tool_registry,
 )
+from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.step_summary import summarize_step
 from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_text import PROTOCOL, parse_web_calls
@@ -57,8 +63,28 @@ class RunnerResult:
     meta: dict = field(default_factory=dict)
 
 
+_CLI_USAGE_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens")
+
+
+def _record_cli_usage(meta: dict, event: RuntimeEvent) -> None:
+    for name in _CLI_USAGE_FIELDS:
+        value = event.meta.get(name)
+        if type(value) is int:
+            meta[name] = meta.get(name, 0) + value
+
+
+def _record_cli_completion(meta: dict, completion: dict) -> None:
+    for name, value in completion.items():
+        if value is not None and (name not in _CLI_USAGE_FIELDS or name not in meta):
+            meta[name] = value
+
+
 def available_routes() -> dict[str, list[str]]:
-    """Return available sub-agent providers and their selectable models."""
+    return runtime_registry.available_routes()
+
+
+def _builtin_routes() -> dict[str, list[str]]:
+    """Keep native capability probes and legacy fallback order unchanged."""
     models: dict[str, list[str]] = {}
     if agy_models := agy_catalog.choices():
         models["agy"] = agy_models
@@ -578,6 +604,7 @@ async def run_codex(
     on_delta: DeltaCallback | None = None,
     control: TurnControl | None = None,
     is_idle_paused: Callable[[], bool] | None = None,
+    adapter=None,
 ) -> RunnerResult:
     if not config.CODEX_BIN:
         return RunnerResult(text=None, error="未检测到本地 codex CLI")
@@ -600,16 +627,20 @@ async def run_codex(
     model = (task.get("target_model") or "").strip() or "default"
     raw_effort = (task.get("target_effort") or "").strip()
     effort = (
-        codex_catalog.align_effort(raw_effort, codex_catalog.supported_efforts("codex", model))
+        codex_catalog.align_effort(raw_effort, codex_catalog.supported_efforts(task.get("target_provider", "codex"), model))
         if raw_effort
         else ""
     )
     sandbox = subtask_sandbox(task)
 
-    adapter = adapters.get_adapter("codex")
-    assert adapter is not None
+    pid = task.get("target_provider", "codex")
+    adapter = adapter or adapters.get_adapter(pid)
+    if adapter is None:
+        return RunnerResult(text=None, error="执行器已停用")
     turn = RuntimeTurn(
         messages=[{"role": "user", "content": prompt}],
+        provider_id=pid,
+        provider_protocol=_provider_meta(pid).get("protocol", ""),
         model=model,
         workdir=workdir,
         effort=effort,
@@ -648,6 +679,7 @@ async def run_codex(
         "bin": config.CODEX_BIN,
         "sandbox": sandbox,
         "adapter": "codex-app-server",
+        **_provider_meta(task.get("target_provider", "codex"), model),
     }
     completed_turns: list[str] = []
     chunks: list[str] = []
@@ -717,21 +749,12 @@ async def run_codex(
                     and phase not in ("commentary", "analysis", "thinking", "reasoning", "intermediate")
                 ):
                     await on_delta(chunk)
-            elif evt.kind == "usage" and isinstance(evt.value, int):
-                tokens = evt.value
-                meta.update(
-                    {
-                        name: evt.meta[name]
-                        for name in (
-                            "input_tokens",
-                            "output_tokens",
-                            "cached_input_tokens",
-                        )
-                        if type(evt.meta.get(name)) is int
-                    }
-                )
+            elif evt.kind == "usage":
+                if type(evt.value) is int:
+                    tokens = evt.value  # Adapter value is cumulative; the metadata is per turn.
+                _record_cli_usage(meta, evt)
             elif evt.kind == "done" and isinstance(evt.meta, dict):
-                meta.update({k: v for k, v in evt.meta.items() if v is not None})
+                _record_cli_completion(meta, evt.meta)
     except asyncio.CancelledError:
         raise
     except TimeoutError:
@@ -858,21 +881,12 @@ async def run_claude(
                 chunks.append(evt.value)
                 if on_delta is not None:
                     await on_delta(evt.value)
-            elif evt.kind == "usage" and isinstance(evt.value, int):
-                tokens = evt.value
-                meta.update(
-                    {
-                        name: evt.meta[name]
-                        for name in (
-                            "input_tokens",
-                            "output_tokens",
-                            "cached_input_tokens",
-                        )
-                        if type(evt.meta.get(name)) is int
-                    }
-                )
+            elif evt.kind == "usage":
+                if type(evt.value) is int:
+                    tokens = evt.value
+                _record_cli_usage(meta, evt)
             elif evt.kind == "done" and isinstance(evt.meta, dict):
-                meta.update({k: v for k, v in evt.meta.items() if v is not None})
+                _record_cli_completion(meta, evt.meta)
     except asyncio.CancelledError:
         raise
     except TimeoutError:
@@ -996,15 +1010,17 @@ async def run_api_model(
     started = time.monotonic()
     workdir = _safe_workdir(task.get("workdir"))
     reported = None
-    meta: dict[str, Any] = {"sandbox": subtask_sandbox(task)}
+    meta: dict[str, Any] = {"sandbox": subtask_sandbox(task), **_provider_meta(provider, task["target_model"])}
     auxiliary = bool(task.get("auxiliary"))
     search_settings = (
         WebSearchConfig(mode="off") if auxiliary
         else storage.web_search_settings()
     )
-    use_local_tools = compat is not None and not auxiliary
-    use_web_tools = search_settings.mode in ("auto", "builtin")
-    use_plugin_tools = not auxiliary and not task.get("main") and bool(plugins.schemas())
+    entry = runtime_registry.get(provider)
+    custom_tools = bool(entry and entry.descriptor.capabilities.supports_tools)
+    use_local_tools = (compat is not None or custom_tools and task.get('task_mode', 'execute') == 'execute') and not auxiliary
+    use_web_tools = search_settings.mode in ("auto", "builtin") and (not entry or custom_tools)
+    use_plugin_tools = not auxiliary and not task.get("main") and (not entry or custom_tools) and bool(plugins.schemas())
     calls_tools = use_local_tools or use_web_tools or use_plugin_tools
     attach_mcp = use_local_tools and registry is None
     if attach_mcp:
@@ -1028,7 +1044,10 @@ async def run_api_model(
         model=task["target_model"],
         json_mode=bool(task.get("json_mode")),
         auxiliary=bool(task.get("auxiliary")),
-        stream_response=False,
+        stream_response=bool(runtime_registry.get(provider)),
+        effort=task.get("target_effort") or "",
+        provider_id=provider,
+        provider_protocol=_provider_meta(provider).get("protocol", ""),
         max_output_tokens=compat.max_tokens if compat else None,
         timeout=180,
     )
@@ -1173,7 +1192,7 @@ async def run_api_model(
                         continue
                 return _aggregate_turn_outputs([*completed_turns, answer], workdir=workdir), reason
 
-            messages.append({"role": "assistant", **assistant})
+            messages.append({"role": "assistant", "content": "".join(chunks), "tool_calls": calls, **assistant})
             allowed = {schema["function"]["name"] for schema in active_schemas}
             for call_idx, call in enumerate(calls):
                 if cancel_event.is_set():
@@ -1291,6 +1310,15 @@ def mount_plugin_tools(registry):
     ))
 
 
+def _provider_meta(pid, model=""):
+    entry = runtime_registry.get(pid)
+    if not entry:
+        return {}
+    return {"provider_id": pid, "plugin_id": entry.plugin_id, "protocol": entry.descriptor.protocol,
+            "provider_origin": "plugin", "model": model, "adapter": "codex-app-server" if runtime_registry.is_profile(pid) else "plugin-api",
+            **({"codex_profile_id": pid} if runtime_registry.is_profile(pid) else {})}
+
+
 async def run_subtask(
     task: dict,
     context_messages: list[dict],
@@ -1313,8 +1341,8 @@ async def run_subtask(
             on_delta=on_delta,
             control=control,
         )
-    if provider in ("codex", "claude", "dsh"):
-        runner = run_codex if provider == "codex" else run_claude
+    if provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider):
+        runner = run_codex if provider == "codex" or runtime_registry.is_profile(provider) else run_claude
         options = dict(on_step=on_step, on_delta=on_delta, control=control)
         dsh_readonly = provider == "dsh" and str(task.get("task_mode") or "").strip().lower() in (
             *READ_ONLY_TASK_MODES, "research"
@@ -1347,7 +1375,7 @@ async def run_subtask(
             on_delta=on_delta,
             control=control,
         )
-    if provider == "ollama" or provider in _OPENAI_COMPAT_RESOLVERS:
+    if provider == "ollama" or provider in _OPENAI_COMPAT_RESOLVERS or runtime_registry.get(provider):
         if task.get("_handoff_prompt"):
             context_messages = [
                 *context_messages, {"role": "user", "content": task["_handoff_prompt"]},

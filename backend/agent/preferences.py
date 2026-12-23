@@ -5,8 +5,11 @@ from threading import RLock
 
 from backend.core import storage
 from backend.knowledge.router import SECRET
+from backend.plugins.sdk import BUILTIN_PROVIDER_IDS, PROVIDER_ID_RE
+from backend.runtime.provider_registry import registry as runtime_registry
 
 LOCK = RLock()
+ROUTE_LOCK = RLock()
 HEADER = "# 路由偏好\n\n"
 KEYS = {
     "main": r"主\s*(?:agent|助手|会话|模型)",
@@ -30,7 +33,7 @@ def valid_model_id(model):
     return isinstance(model, str) and ".." not in model and bool(MODEL_ID.fullmatch(model))
 
 
-def parse(text):
+def parse(text, *, preserve_main=False):
     rules = {}
     for part in re.split(r"[,，。；;\n、]", text):
         match = RULE.fullmatch(part.strip())
@@ -43,12 +46,22 @@ def parse(text):
         provider = next(
             (
                 p
-                for p in ("agy", "codex", "claude", "dsh", "deepseek", "ollama", "auto", "local")
-                if target == p or target.startswith((p + " ", p + "-"))
+                for p in sorted(runtime_registry.known_provider_ids(), key=len, reverse=True)
+                if target == p or target.startswith(p + " ")
+                or p in BUILTIN_PROVIDER_IDS and target.startswith(p + "-")
             ),
             None,
         )
+        first = target.partition(" ")[0]
+        if runtime_registry.was_removed(first) or (
+            preserve_main and key == "main" and PROVIDER_ID_RE.fullmatch(first)
+            and not (provider or first == "gpt" or first.startswith(("gpt-", "gemini-")))
+        ):
+            # A configured custom route must not turn into auto after disable or restart.
+            provider = first
         model = target.removeprefix(provider + " ").strip() if provider else target
+        if provider and runtime_registry.get(provider) and target.startswith(provider + ' '):
+            model = match['target'].strip()[len(provider):].strip()
         if model == provider:
             model = ""
         if not provider and model == "gpt":
@@ -108,13 +121,20 @@ def validate_rules(rules):
             provider == "auto" or (provider == "local" and key == "main")
         ):
             continue
-        choices = subtasks.routes().get(provider, [])
+        routes = subtasks.routes()
+        if key == "main":
+            routes = routes | runtime_registry.plugin_routes(main=True)
+        choices = routes.get(provider, [])
+        if runtime_registry.get(provider) and key == "main" and provider not in runtime_registry.plugin_routes(main=True):
+            choices = []
         if not choices or model and model not in choices:
             raise HTTPException(400, f"执行器或模型不可用：{provider} {model}")
 
 
 def manage(args):
-    with LOCK:
+    from backend.api.settings import save_instructions
+
+    with ROUTE_LOCK:
         text = read()
         rules = parse(text)
         action = args["action"]
@@ -147,5 +167,6 @@ def manage(args):
             )
             if parse(content).get(key) != target:
                 raise ValueError("无法解析路由")
-        save(content)
-        return parse(content)
+        updated = parse(content)
+        save_instructions(content, updated)
+        return updated

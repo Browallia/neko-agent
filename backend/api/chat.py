@@ -16,6 +16,7 @@ from backend.core.storage import database, fetch_turn
 from backend.knowledge import organizer
 from backend.runtime.adapters.base import MidLoopSteerHook, SteerMessage
 from backend.runtime.adapters.process import StreamCancelToken, set_current_cancel_token
+from backend.runtime.provider_registry import registry as runtime_registry
 from backend.safety.broker import get_approval_broker
 from backend.safety.policy import SafetyContext, safety_context
 
@@ -255,7 +256,10 @@ class ChatScheduler:
                 or meta.plugin_attention or expected.plugin_attention
                 or (selected and meta.legacy is not None)
                 or image_count + count > MAX_ATTACHMENTS
-                or (count and execution is not None and meta.provider not in ("codex", "dsh"))
+                or (count and execution is not None and meta.provider not in ("codex", "dsh")
+                    and not (runtime_registry.is_profile(meta.provider)
+                             and (desc := runtime_registry.get_descriptor(meta.provider))
+                             and desc.capabilities.supports_vision))
             ):
                 break
             if selected and meta.plugin_attention:
@@ -358,7 +362,7 @@ class ChatScheduler:
                     self.queued_meta.pop(mid, None)
                 execution = ChatExecution(ids[0], ids[-1], meta)
                 if not meta.decision and not meta.plugin_attention and (
-                    meta.provider in ("deepseek", "ollama", "dsh")
+                    runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "dsh")
                     or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
                 ):
                     execution.steer_hook = MidLoopSteerHook(
@@ -462,6 +466,13 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
                         storage.sync_message_fts(db, mid)
                 db.execute("UPDATE messages SET steer_status='done' WHERE id=? AND steer_status='running'", (mid,))
                 final_turn = fetch_turn(db, mid)
+        if not stopped and final_turn is not None and (rotation := turn.get("_context_precompute")):
+            from backend.agent import compaction
+
+            try:
+                compaction.maybe_schedule_precompute(*rotation, mid)
+            except Exception:
+                logger.exception("无法安排后台会话摘要预写")
         if final_turn is not None and turn.get("_organize"):
             organizer.submit(final_turn)
         return final_turn

@@ -115,6 +115,9 @@ class RuntimeTurn:
     control: TurnControl | None = field(default=None, repr=False)
     fallback_prompt: str = field(default="", repr=False)
 
+    provider_id: str = ""
+    provider_protocol: str = ""
+
     @property
     def encoded_images(self) -> list[tuple[str, str]]:
         return [(mime, b64encode(data).decode("ascii")) for mime, data in self.images]

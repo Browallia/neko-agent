@@ -223,8 +223,17 @@ def validate_codex_provider(raw: object) -> dict | None:
         if ".." in path.parts:
             return None
         if path.is_absolute():
-            if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
+            # System ancestors (e.g. macOS /tmp) may be aliases. Only guard
+            # the file and components within the user or agent data tree.
+            if path.is_symlink():
                 return None
+            roots = (Path.home().resolve(), ROOT.resolve())
+            for parent in path.parents:
+                if parent.is_symlink():
+                    # Resolve only the prefix, not the link under inspection.
+                    prefix = parent.parent.resolve()
+                    if any(prefix.is_relative_to(root) for root in roots):
+                        return None
             resolved_catalog = path
         else:
             root_real = ROOT.resolve()

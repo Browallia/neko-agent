@@ -372,3 +372,18 @@ async def login(provider: Provider, body: Login, response: Response):
             return result
         await asyncio.to_thread(quotas.invalidate)
         return await asyncio.to_thread(probe, provider)
+
+
+@api.get('/custom')
+def custom_providers():
+    from backend.runtime.provider_registry import registry
+    return registry.public_providers()
+
+
+@api.post('/{provider_id}/refresh')
+async def refresh_custom_provider(provider_id: str):
+    from backend.runtime.provider_registry import registry
+    try:
+        return await registry.refresh_provider(provider_id)
+    except KeyError as exc:
+        raise HTTPException(404, '未知执行器') from exc

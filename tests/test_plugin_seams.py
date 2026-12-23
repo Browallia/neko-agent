@@ -656,3 +656,54 @@ def test_custom_codex_provider_bypasses_exhausted_native_subscription_quota(root
 
     assert subtasks.resolve_route("codex", "gpt-4.1", "修复 bug", "code") == ("codex", "gpt-4.1", None)
     assert subtasks.resolve_route("codex", "default", "修复 bug", "code") == ("codex", "gpt-4.1", None)
+
+    (codex_home / "config.toml").unlink()
+    monkeypatch.setattr(config, "CODEX_DEFAULT_MODEL", "gpt-4.1")
+    assert subtasks.resolve_route("codex", "default") == ("codex", "gpt-4.1", None)
+    monkeypatch.setattr(subtasks, "routes", lambda: {"agy": ["a"], "codex": ["default"]})
+    monkeypatch.setattr(subtasks, "is_runner_quota_exhausted", lambda _: True)
+    assert subtasks.resolve_route("agy") == ("codex", "gpt-4.1", "agy")
+
+
+def test_catalog_allows_system_alias_but_not_user_symlinks(tmp_path, monkeypatch):
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    alias = tmp_path / "home"
+    alias.symlink_to(mount, target_is_directory=True)
+    user = alias / "user"
+    user.mkdir()
+    monkeypatch.setenv("HOME", str(user))
+    models = user / "models"
+    models.mkdir()
+    catalog = models / "catalog.json"
+    catalog.write_text("{}")
+
+    def validate(path):
+        return config.validate_codex_provider(dict(
+            name="bridge", base_url="https://example.org", model_catalog_json=str(path),
+        ))
+
+    assert validate(catalog)
+    (user / "linked").symlink_to(models, target_is_directory=True)
+    assert validate(user / "linked" / catalog.name) is None
+    (alias / "linked.json").symlink_to(catalog)
+    assert validate(alias / "linked.json") is None
+
+
+def test_runtime_invoke_does_not_declare_a_provider(sample):
+    path = sample / "plugin.json"
+    manifest = json.loads(path.read_text())
+    manifest["min_pa_version"] = "1.2.0"
+    manifest["permissions"].append("runtime:invoke")
+    path.write_text(json.dumps(manifest))
+    assert "runtime_provider" not in load_manifest(sample)["capabilities"]
+
+    for permission in ("runtime:provider", "runtime:codex_profile"):
+        path.write_text(json.dumps({**manifest, "permissions": ["runtime:invoke", permission]}))
+        with pytest.raises(ValueError, match="runtime_provider requires"):
+            load_manifest(sample)
+
+    manifest["permissions"].append("runtime:provider")
+    manifest["capabilities"].append("runtime_provider")
+    path.write_text(json.dumps(manifest))
+    assert "runtime:invoke" in load_manifest(sample)["permissions"]

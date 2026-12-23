@@ -373,14 +373,18 @@ def _update(packet, sid, projection):
         )
     elif kind == "usage_update":
         sample = usage(update.get("usage"))
-        if sample:
+        used = update.get("used")
+        if type(used) is int and used >= 0:
+            projection.context_tokens = used
+        if sample or projection.context_tokens is not None:
+            sample["context_tokens"] = projection.context_tokens
+            if sample["context_tokens"] is None:
+                sample["context_tokens"] = sample.get("input_tokens")
             tokens = sample.get(
                 "total_tokens",
                 sample.get("input_tokens", 0) + sample.get("output_tokens", 0),
             )
-            return RuntimeEvent("usage", tokens, sample)
-        if type(update.get("used")) is int:
-            return RuntimeEvent("meta", {"context_tokens": update["used"]})
+            return RuntimeEvent("usage", tokens if sample.keys() - {"context_tokens"} else None, sample)
     return None
 
 

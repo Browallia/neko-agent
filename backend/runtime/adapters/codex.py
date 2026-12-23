@@ -198,8 +198,17 @@ class CodexAppServerAdapter:
     native_web_search = True
     supports_mcp = True
 
+    def __init__(self, *, name="codex", profile=None):
+        self.profile = profile
+        self.name = profile.provider_id if profile else name
+        if profile:
+            self.native_web_search = profile.supports_web_search
+
+    def _codex_home(self):
+        return self.profile.codex_home if self.profile else config.resolve_codex_home()
+
     def web_capability_key(self):
-        home = config.resolve_codex_home()
+        home = self._codex_home()
         settings = codex_catalog._read_codex_toml(home)
         fields = ("model_provider", "openai_base_url", "chatgpt_base_url", "model")
         providers = settings.get("model_providers")
@@ -210,7 +219,7 @@ class CodexAppServerAdapter:
             else None
         )
         base_url = upstream.get("base_url") if isinstance(upstream, dict) else None
-        custom = config.codex_provider()
+        custom = None if self.profile else config.codex_provider()
         custom_key = (custom["name"], custom["base_url"]) if custom else ("", "")
         return (
             home,
@@ -221,9 +230,11 @@ class CodexAppServerAdapter:
 
     def native_web_capability(self, turn: RuntimeTurn) -> NativeCapability:
         model = (turn.model or "").strip()
+        if self.profile:
+            return "yes" if self.profile.supports_web_search else "no"
         if model.lower().startswith("deepseek"):
             return "no"
-        home = config.resolve_codex_home()
+        home = self._codex_home()
         settings = codex_catalog._read_codex_toml(home)
         if settings.get("web_search") == "disabled":
             return "no"
@@ -272,29 +283,30 @@ class CodexAppServerAdapter:
             "--disable",
             "multi_agent_v2",
         ]
-        active_provider = config.codex_provider()
-        selected_provider = codex_catalog.provider_for(model or "default")
-        reg_provider = selected_provider or (
-            active_provider
-            if active_provider and codex_catalog.provider_models(active_provider)
-            else None
-        )
-        if reg_provider:
-            name = reg_provider["name"]
-            prefix = f"model_providers.{name}."
-            overrides: dict[str, Any] = {
-                prefix + "name": name,
-                prefix + "base_url": reg_provider["base_url"],
-                prefix + "wire_api": "responses",
-                prefix + "requires_openai_auth": False,
-            }
-            if selected_provider:
-                overrides["model_provider"] = name
-                overrides["model_catalog_json"] = reg_provider["model_catalog_json"]
-            for key, value in reg_provider["http_headers"].items():
-                overrides[prefix + "http_headers." + key] = value
-            for key, value in overrides.items():
-                argv.extend(["-c", f"{key}={json.dumps(value, ensure_ascii=False)}"])
+        if not self.profile:
+            active_provider = config.codex_provider()
+            selected_provider = codex_catalog.provider_for(model or "default")
+            reg_provider = selected_provider or (
+                active_provider
+                if active_provider and codex_catalog.provider_models(active_provider)
+                else None
+            )
+            if reg_provider:
+                name = reg_provider["name"]
+                prefix = f"model_providers.{name}."
+                overrides: dict[str, Any] = {
+                    prefix + "name": name,
+                    prefix + "base_url": reg_provider["base_url"],
+                    prefix + "wire_api": "responses",
+                    prefix + "requires_openai_auth": False,
+                }
+                if selected_provider:
+                    overrides["model_provider"] = name
+                    overrides["model_catalog_json"] = reg_provider["model_catalog_json"]
+                for key, value in reg_provider["http_headers"].items():
+                    overrides[prefix + "http_headers." + key] = value
+                for key, value in overrides.items():
+                    argv.extend(["-c", f"{key}={json.dumps(value, ensure_ascii=False)}"])
         if auxiliary or not allow_native_tools:
             argv.extend(["--disable", "shell_tool"])
         if auxiliary:
@@ -305,8 +317,14 @@ class CodexAppServerAdapter:
         return argv
 
     def _env(self) -> dict[str, str]:
-        home = config.resolve_codex_home()
+        home = self._codex_home()
         env = cli_env({"CODEX_HOME": str(home)})
+        if self.profile:
+            for key in list(env):
+                if key.lower().endswith('_proxy'):
+                    del env[key]
+            env.update(self.profile.secret_env_resolver())
+            return env
         # Never mutate ~/.codex; only ensure an isolated non-~/.codex home dir exists if configured.
         default_user_codex = Path("~/.codex").expanduser().resolve()
         if home != default_user_codex and not home.exists():
@@ -346,6 +364,10 @@ class CodexAppServerAdapter:
                 rpc = await self._initialize(proc)
                 account = await rpc.request("account/read", {"refreshToken": False})
                 requires_auth = bool(account.get("requiresOpenaiAuth", True))
+                if self.profile and requires_auth:
+                    # Some CLI versions recover from invalid config using their default provider.
+                    # Never route an isolated profile through a personal OpenAI account.
+                    return RuntimeHealth(False, "unavailable", "本机 Codex 未接受隔离配置，请检查 wire_api 与模型目录")
                 has_account = bool(account.get("account"))
                 ready = has_account or not requires_auth
                 if ready:
@@ -394,12 +416,12 @@ class CodexAppServerAdapter:
         model = (turn.model or "").strip()
         raw_effort = (turn.effort or "").strip()
         effort = (
-            codex_catalog.align_effort(raw_effort, codex_catalog.supported_efforts("codex", model or "default"))
+            codex_catalog.align_effort(raw_effort, codex_catalog.supported_efforts(self.name, model or "default"))
             if raw_effort
             else ""
         )
 
-        use_bridge = model.lower().startswith("deepseek")
+        use_bridge = not self.profile and model.lower().startswith("deepseek")
         if use_bridge and (model not in codex_deepseek.MODELS or not config.DEEPSEEK_API_KEY):
             raise RuntimeFailure("DeepSeek 模型或密钥不可用")
 
@@ -435,7 +457,7 @@ class CodexAppServerAdapter:
         ) as child_env:
             async with (
                 turn.timeout_context(),
-                managed_process(argv, workdir, child_env, capture_stderr=True) as proc,
+                managed_process(argv, workdir, child_env, capture_stderr=not self.profile) as proc,
             ):
                 rpc = await self._initialize(
                     proc, cancel_event, turn.idle_timeout, turn.on_idle, turn.is_idle_paused
@@ -445,6 +467,8 @@ class CodexAppServerAdapter:
                     "approvalPolicy": "never",
                     "sandbox": turn.sandbox if allow_native_tools else "read-only",
                 }
+                if self.profile:
+                    thread_opts["modelProvider"] = "custom"
                 # KV Cache protection: keep developerInstructions strictly static when system_static is set.
                 dev_instructions = (turn.system_static or "").strip() or (turn.system_prompt or "").strip()
                 if dev_instructions:
@@ -528,6 +552,7 @@ class CodexAppServerAdapter:
                     reasoning_bufs: dict[str, list[str]] = {}
                     reported_tokens: int | None = None
                     usage: dict[str, int] = {}
+                    context_tokens = None
                     first_step_usage: dict[str, int] | None = None
                     steer_sent = False
                     final_output = False
@@ -772,18 +797,23 @@ class CodexAppServerAdapter:
                                 last = (params.get("tokenUsage") or {}).get("last") or {}
                                 total = last.get("totalTokens")
                                 if isinstance(total, int) and total > 0:
-                                    reported_tokens = total
+                                    reported_tokens = (reported_tokens or 0) + total
                                 for field, key in (
                                     ("inputTokens", "input_tokens"),
                                     ("outputTokens", "output_tokens"),
                                     ("cachedInputTokens", "cached_input_tokens"),
                                 ):
                                     if type(last.get(field)) is int:
-                                        usage[key] = last[field]
-                                if first_step_usage is None and type(usage.get("input_tokens")) is int and usage["input_tokens"] > 0:
+                                        usage[key] = usage.get(key, 0) + last[field]
+                                depth = last.get("inputTokens")
+                                if type(depth) is not int and type(total) is int and type(last.get("outputTokens")) is int:
+                                    depth = total - last["outputTokens"]
+                                if type(depth) is int and depth >= 0:
+                                    context_tokens = depth
+                                if first_step_usage is None and type(depth) is int and depth > 0:
                                     first_step_usage = {
-                                        "first_step_input_tokens": usage["input_tokens"],
-                                        "first_step_cached_input_tokens": usage.get("cached_input_tokens", 0),
+                                        "first_step_input_tokens": depth,
+                                        "first_step_cached_input_tokens": last.get("cachedInputTokens", 0),
                                     }
                             elif method == "error":
                                 if params.get("willRetry"):
@@ -804,11 +834,12 @@ class CodexAppServerAdapter:
                                     raise RuntimeFailure(
                                         f"Codex 执行失败：{msg or '未知错误'}"[:280]
                                     )
-                                if reported_tokens is not None:
+                                if reported_tokens is not None or usage or context_tokens is not None:
+                                    reported_tokens = reported_tokens or sum(usage.get(k, 0) for k in ("input_tokens", "output_tokens"))
                                     total_tokens += reported_tokens
                                     for k, v in usage.items():
                                         usage_totals[k] = usage_totals.get(k, 0) + v
-                                    usage_meta = dict(usage_totals)
+                                    usage_meta = dict(usage, context_tokens=context_tokens)
                                     if first_step_usage:
                                         usage_meta.update(first_step_usage)
                                     yield RuntimeEvent(

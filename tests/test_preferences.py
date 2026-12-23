@@ -86,3 +86,10 @@ def test_public_model_defaults_and_custom_slug_passthrough(monkeypatch, tmp_path
     (tmp_path / "memory").mkdir()
     storage.write(storage.MEM / "instructions.md", "- 主 Agent：deepseek custom-org/my-deepseek:v1\n")
     assert deepseek.active_model() == "custom-org/my-deepseek:v1"
+
+
+def test_offline_custom_main_is_not_a_shorter_provider_or_auto(monkeypatch):
+    monkeypatch.setattr(preferences.runtime_registry, 'known_provider_ids', lambda: {'gw'})
+    text = '主 Agent：gw-fast model'
+    assert not preferences.parse(text)
+    assert preferences.parse(text, preserve_main=True) == {'main': ('gw-fast', 'model')}

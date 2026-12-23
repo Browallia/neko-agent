@@ -14,8 +14,9 @@ import {
   Wand2,
 } from "lucide-react";
 import {
-  PROVIDER_META,
-  PROVIDER_ORDER,
+  resolveProviderMeta,
+  providerOrder,
+  type DynamicProviders,
   formatModelDisplay,
   type CodexChannels,
   type ModelDisplay,
@@ -51,6 +52,7 @@ function modelLogo(provider: ProviderKey, model?: string | null) {
 
 export type ModelPickerProps = {
   codexChannels?: CodexChannels;
+  dynamicProviders?: DynamicProviders;
   provider: string;
   currentModel?: string | null;
   autoModel?: string;
@@ -76,6 +78,7 @@ export const PROVIDER_ICONS: Record<ProviderKey, typeof Sparkles> = {
 
 export function ModelPicker({
   codexChannels,
+  dynamicProviders,
   provider,
   currentModel,
   autoModel,
@@ -89,7 +92,7 @@ export function ModelPicker({
 }: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const activeProvider = (
-    PROVIDER_ORDER.includes(provider as ProviderKey) ? provider : "auto"
+    providerOrder(dynamicProviders).includes(provider as ProviderKey) ? provider : "auto"
   ) as ProviderKey;
   const [focusedProvider, setFocusedProvider] =
     useState<ProviderKey>(activeProvider);
@@ -105,13 +108,16 @@ export function ModelPicker({
   const menuRef = useRef<HTMLDivElement>(null);
 
   const isConfigured = (key: ProviderKey) => {
+    if (!providerOrder(dynamicProviders).includes(key)) return false;
     if (key === "auto") return Boolean(autoModel);
     if (key === "local") return true;
+    if (dynamicProviders?.[key]) return !providerNotices?.[key] && Boolean(selectableModels[key]?.length);
     return !providerNotices?.[key] && Boolean(modelsByProvider[key] || selectableModels[key]?.length);
   };
 
   const getModels = (key: ProviderKey): string[] => {
     const list = selectableModels[key] || [];
+    if (dynamicProviders?.[key]) return list;
     const current = modelsByProvider[key];
     if (current && !list.includes(current)) {
       return [current, ...list];
@@ -178,7 +184,7 @@ export function ModelPicker({
   }, [open]);
 
   const triggerDisplay = useMemo(() => {
-    const meta = PROVIDER_META[activeProvider];
+    const meta = resolveProviderMeta(activeProvider, dynamicProviders);
     if (activeProvider === "auto") {
       const sub = autoModel ? formatModelDisplay(autoProvider || "auto", autoModel,
         autoProvider === "codex" ? codexChannels?.[autoModel] : undefined) : null;
@@ -214,7 +220,7 @@ export function ModelPicker({
       tierTone: fmt.tierTone,
       tooltip: [meta.name, fmt.channel, fmt.title, fmt.tier].filter(Boolean).join(" · "),
     };
-  }, [activeProvider, autoModel, autoProvider, currentModel, modelsByProvider, codexChannels]);
+  }, [activeProvider, autoModel, autoProvider, currentModel, modelsByProvider, dynamicProviders, codexChannels]);
 
   const tooltip = triggerDisplay.tooltip;
   const effortBar = (
@@ -229,10 +235,10 @@ export function ModelPicker({
       ? autoModel
       : currentModel || modelsByProvider[activeProvider],
   );
-  const FallbackIcon = PROVIDER_ICONS[activeProvider];
+  const FallbackIcon = PROVIDER_ICONS[activeProvider] || PROVIDER_ICONS.auto;
 
   function handlePick(p: ProviderKey, model?: string) {
-    if (disabled) return;
+    if (disabled || !isConfigured(p)) return;
     onSelect(p, model);
     setOpen(false);
     triggerRef.current?.focus();
@@ -295,7 +301,7 @@ export function ModelPicker({
 
   }
 
-  const focusedMeta = PROVIDER_META[focusedProvider];
+  const focusedMeta = resolveProviderMeta(focusedProvider, dynamicProviders);
   const focusedModels = getModels(focusedProvider);
   const focusedConfigured = isConfigured(focusedProvider);
 
@@ -316,9 +322,9 @@ export function ModelPicker({
           <div className="mp-split">
             <div className="mp-rail" role="group" aria-label="模型来源">
               <div className="mp-section-label">模型来源</div>
-              {PROVIDER_ORDER.map((key, index) => {
-                const meta = PROVIDER_META[key];
-                const Icon = PROVIDER_ICONS[key];
+              {providerOrder(dynamicProviders).map((key, index) => {
+                const meta = resolveProviderMeta(key, dynamicProviders);
+                const Icon = PROVIDER_ICONS[key] || PROVIDER_ICONS.auto;
                 const configured = isConfigured(key);
                 const isActive = activeProvider === key;
                 const isFocused = focusedProvider === key;
@@ -398,7 +404,7 @@ export function ModelPicker({
                   <small>{focusedMeta.tagline}</small>
                 </div>
               </div>
-              {focusedMeta.multiModel && focusedModels.length > 0 ? (
+              {focusedConfigured && focusedMeta.multiModel && focusedModels.length > 0 ? (
                 <div className="mp-model-list">
                   {renderModels(focusedProvider, focusedModels)}
                 </div>
@@ -441,9 +447,9 @@ export function ModelPicker({
             <div className="mp-section-label">选择主会话模型</div>
             <div className="mp-current">当前 · {tooltip}</div>
             {effortBar}
-            {PROVIDER_ORDER.map((key) => {
-              const meta = PROVIDER_META[key];
-              const Icon = PROVIDER_ICONS[key];
+            {providerOrder(dynamicProviders).map((key) => {
+              const meta = resolveProviderMeta(key, dynamicProviders);
+              const Icon = PROVIDER_ICONS[key] || PROVIDER_ICONS.auto;
               const configured = isConfigured(key);
               const isActive = activeProvider === key;
               const models = getModels(key);

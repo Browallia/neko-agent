@@ -806,7 +806,8 @@ def test_ollama_wire_payload_contains_exact_image_bytes(monkeypatch):
             pass
 
         async def aiter_lines(self):
-            yield json.dumps({"message": {"content": "看到了"}, "done": True, "done_reason": "stop"})
+            yield json.dumps({"message": {"content": "看到了"}, "done": True,
+                              "done_reason": "stop", "prompt_eval_count": 120, "eval_count": 8})
 
     class Client:
         def __init__(self, **kwargs):
@@ -833,6 +834,7 @@ def test_ollama_wire_payload_contains_exact_image_bytes(monkeypatch):
         )
         events = [event async for event in openai_compat.OllamaAdapter().stream(turn)]
         assert any(e.kind == "delta" and e.value == "看到了" for e in events)
+        assert next(e for e in events if e.kind == "usage").meta["context_tokens"] == 120
         assert observed[0]["messages"][-1] == {
             "role": "user", "content": "看图", "images": [b64encode(data).decode() for data in (PNG, JPEG)],
         }
@@ -1218,7 +1220,7 @@ def test_confirmed_entry_strips_bullet_prefix_and_claude_provider_allowed(agent_
     patch = SettingsPatch(main_provider="claude", default_subtask_provider="claude")
     assert patch.main_provider == "claude"
     assert patch.default_subtask_provider == "claude"
-    assert "claude" in app_mod.Provider.__args__
+    assert app_mod.Chat(provider="claude", text="hello").provider == "claude"
 
     with storage.database() as db:
         mid = db.execute(
@@ -1303,7 +1305,15 @@ def test_agy_text_permissions(monkeypatch, auxiliary, web, expected):
 
 
 @pytest.mark.parametrize("auxiliary", [False, True])
-def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary):
+@pytest.mark.parametrize("text,usage_data,total,meta", [
+    ("看图", {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150}, 150,
+     {"input_tokens": 120, "output_tokens": 30, "context_tokens": 120}),
+    ("", {"inputTokens": 120}, None, {"input_tokens": 120, "context_tokens": 120}),
+    ("", {"input_tokens": 120, "output_tokens": 0}, 120,
+     {"input_tokens": 120, "output_tokens": 0, "context_tokens": 120}),
+    ("", {}, None, {"context_tokens": 210}),
+])
+def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary, text, usage_data, total, meta):
     from base64 import b64encode
     from contextlib import asynccontextmanager
 
@@ -1347,11 +1357,15 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary):
                 }
             if method == "session/prompt":
                 assert params["prompt"] == [
-                    {"type": "text", "text": "看图"},
+                    {"type": "text", "text": text},
                     {"type": "image", "mimeType": "image/png", "data": b64encode(PNG).decode()},
                     {"type": "image", "mimeType": "image/jpeg", "data": b64encode(JPEG).decode()},
                 ]
-                return {"usage": {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150}}
+                if not usage_data:
+                    self.notifs.append({"method": "session/update", "params": {
+                        "update": {"sessionUpdate": "usage_update", "used": 210},
+                    }})
+                return {"usage": usage_data}
             return {}
 
         def drain_notifications(self):
@@ -1362,7 +1376,7 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary):
 
     async def verify():
         turn = RuntimeTurn(
-            messages=[{"role": "user", "content": "看图"}],
+            messages=[{"role": "user", "content": text}],
             auxiliary=auxiliary, allow_native_tools=False,
             images=[("image/png", PNG), ("image/jpeg", JPEG)],
         )
@@ -1375,8 +1389,8 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary):
         sess = next(e for e in events if e.kind == "session")
         usage = next(e for e in events if e.kind == "usage")
         assert sess.value == "acp-sess-123"
-        assert usage.value == 150
-        assert usage.meta == {"input_tokens": 120, "output_tokens": 30}
+        assert usage.value == total
+        assert usage.meta == meta
 
     asyncio.run(verify())
 
@@ -1797,3 +1811,71 @@ def test_embeddings_revisit_previously_filtered_text_and_redact_before_indexing(
     monkeypatch.setattr(embeddings, "embed", embed)
     assert embeddings.refresh_batch("test") == 1
     assert captured == ["应用密码是什么\n打开设置。密码是 [已脱敏]。"]
+
+
+@pytest.mark.parametrize("mode", ["handoff", "auto"])
+def test_custom_route_compaction_clears_native_history(agent_home, monkeypatch, mode):
+    from backend.agent import compaction
+    from backend.plugins.sdk import ProviderCapabilities, ProviderDescriptor
+    from backend.runtime.provider_registry import RegisteredProvider, registry
+
+    descriptor = ProviderDescriptor("profile-gw", "Gateway", capabilities=ProviderCapabilities("codex_profile"))
+    monkeypatch.setitem(registry._entries, "profile-gw", RegisteredProvider("example-plugin", descriptor, None, None))
+    with storage.database() as db:
+        db.executemany("INSERT INTO messages(domain,content,reply,created_at,archived) VALUES ('work',?,'reply',datetime('now'),0)", [("message",)] * 6)
+    keys = ["codex_main_thread_id", "claude_main_thread_id", "dsh_main_thread_id", "provider_thread:profile-gw:id"]
+    storage.set_settings(dict.fromkeys(keys, "old-session"))
+    if mode == "auto":
+        from backend.core import telemetry
+
+        trace = telemetry.Trace()
+        trace.add_usage({"context_tokens": 120000})
+        with storage.database() as db:
+            mid = db.execute("SELECT max(id) FROM messages").fetchone()[0]
+            trace.save(db, "profile-gw", "sample", "ok", turn_id=mid, session_epoch=0)
+        assert compaction.maybe_auto_compact(provider="profile-gw", model="sample")["compacted"]
+    else:
+        assert compaction.prepare_handoff("profile-gw", "sample", "codex", "default")
+    assert all(storage.get_settings()[key] == "" for key in keys)
+
+
+def test_profile_attention_cannot_resume_or_use_native_tools(agent_home, monkeypatch):
+    from backend.agent import agent, cli_chat, runtime_chat
+    from backend.runtime.adapters import RuntimeEvent
+
+    turns = []
+
+    class Profile:
+        supports_mcp = True
+
+        def web_capability_key(self):
+            return "isolated"
+
+        async def stream(self, turn, cancel_event=None):
+            turns.append(turn)
+            yield RuntimeEvent("delta", "ok")
+            yield RuntimeEvent("done")
+
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda _: Profile())
+    monkeypatch.setattr(cli_chat.runtime_registry, "is_profile", lambda p: p == "example-profile")
+    monkeypatch.setattr(agent.compaction, "context_v2_enabled", lambda: True)
+    monkeypatch.setattr(agent.checks, "configured", lambda: {})
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(domain,content,reply,created_at,archived,system_record) "
+            "VALUES('daily','notice','',datetime('now'),0,1)"
+        ).lastrowid
+        turn = storage.fetch_turn(db, mid)
+    turn["_plugin_attention"] = True
+    list(agent.run_turn(turn, "notice", "example-profile", "sample", steer_hook=object()))
+    list(runtime_chat.stream_round(
+        "example-profile", "sample", [{"role": "user", "content": "notice"}], None,
+        allow_tools=False, native_prompt=object(), session_state={"session_id": "prior"},
+        mcp_turn_ctx={"turn": {"id": mid}}, web_settings=object(), steer_hook=object(),
+    ))
+    assert len(turns) == 2
+    for request in turns:
+        assert request.auxiliary and not request.allow_native_tools
+        assert not request.app_mcp_context and not request.session_id
+        assert request.web_backend == "off" and not request.web_mcp
+        assert request.midloop_steer is None

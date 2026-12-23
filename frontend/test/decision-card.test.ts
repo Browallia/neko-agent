@@ -8,7 +8,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import type { DecisionData, DecisionQuestion, DecisionReplyPayload } from "../src/components/decision-card.tsx";
 import type { Turn } from "../src/lib/chat-types.ts";
-import { latestPendingDecision, type DismissMode } from "../src/lib/decision-ui.ts";
+import { postChat } from "../src/lib/chat-input.ts";
+import { dismissDecision, latestPendingDecision, type DismissMode } from "../src/lib/decision-ui.ts";
 
 const window = new Window();
 Object.assign(globalThis, {
@@ -192,3 +193,70 @@ for (const { source, closeMode, replyMode } of closeCases) {
     assert.equal(container.querySelector(".dc-card.resolved button")?.hasAttribute("disabled"), true);
   });
 }
+
+test("the breaker card submits choices and custom replies to chat, but stop only dismisses", async (t) => {
+  const container = window.document.createElement("div");
+  const root = createRoot(container);
+  t.after(() => act(() => root.unmount()));
+  const decision: DecisionData = {
+    title: "自动续跑已熔断", status: "pending", allow_custom: true, allow_delegate: false,
+    circuit_break: { plan_id: 6, root_message_id: 20, blocker_kind: "human_gate", streak: 2 },
+    questions: [{ id: "q1", prompt: "接下来如何处理这条续跑链？", options: [
+      { id: "resume", label: "我已完成授权/前置操作，恢复继续", recommended: true },
+      { id: "wrap", label: "跳过受阻项并汇总已完成部分" },
+      { id: "stop", label: "终止本条续跑链", action: "dismiss" },
+    ] }],
+  };
+  const requests: { path: string; body: Record<string, unknown> }[] = [];
+  async function api(path: string, options?: RequestInit) {
+    assert.equal(options?.method, "POST");
+    requests.push({ path, body: JSON.parse(String(options?.body)) });
+    return path === "chat/send" ? Response.json({ turn: { id: 43 } }) : Response.json({
+      id: 42, decision: { ...decision, status: "resolved", resolution: { mode: "dismiss", answers: [] } },
+    });
+  }
+  function Harness() {
+    const [card, setCard] = useState(decision);
+    return createElement(DecisionCard, {
+      turnId: 42, decision: card,
+      onSubmit: async (text, decisionReply) => {
+        await postChat(api, { text, selected: "auto", attachments: [], decisionReply });
+      },
+      onDismiss: async (mode) => { setCard((await dismissDecision(api, 42, mode)).decision!); },
+    });
+  }
+  async function click(selector: string) {
+    const button = container.querySelector<HTMLButtonElement>(selector);
+    assert.ok(button && !button.disabled, selector);
+    await act(() => button.click());
+  }
+
+  await act(() => root.render(createElement(Harness)));
+  assert.equal(container.querySelector(".dc-action-btn.delegate"), null);
+  await click(".dc-option.recommended");
+  await click(".dc-action-btn[aria-expanded='false']");
+  const textarea = container.querySelector("textarea")!;
+  await act(() => {
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!;
+    setValue.call(textarea, "改用已授权环境");
+    textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  await click(".dc-send-btn");
+  await click(".dc-option:last-child");
+  const [resume, custom, stop] = requests;
+  assert.equal(requests.length, 3);
+  assert.equal(resume.path, "chat/send");
+  assert.equal(resume.body.text, "选择：我已完成授权/前置操作，恢复继续");
+  assert.deepEqual(resume.body.decision_reply, {
+    message_id: 42, mode: "option", answers: [{ question_id: "q1", mode: "option", option_id: "resume",
+      label: "我已完成授权/前置操作，恢复继续", custom_text: "" }],
+  });
+  assert.equal(custom.path, "chat/send");
+  assert.equal(custom.body.text, "改用已授权环境");
+  assert.deepEqual(custom.body.decision_reply, {
+    message_id: 42, mode: "custom", answers: [{ question_id: "q1", mode: "custom", option_id: null,
+      label: "自定义回复", custom_text: "改用已授权环境" }],
+  });
+  assert.deepEqual(stop, { path: "messages/42/decision/dismiss", body: { mode: "dismiss" } });
+  assert.equal(container.querySelector(".dc-closed > span")?.textContent, "已关闭确认");
+});

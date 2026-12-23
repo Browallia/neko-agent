@@ -6,6 +6,7 @@ import type { ApprovalItem } from "../lib/approval-types";
 import type { PluginViewCardData, ReplyMedia, ToolTrace, Turn } from "../lib/chat-types";
 
 import type { Subtask } from "../components/subtasks";
+import type { CompactionRecord } from "../components/context-compact";
 
 type GatewayEvent = {
   type:
@@ -23,6 +24,7 @@ type GatewayEvent = {
     | "briefing"
     | "topics"
     | "plugins"
+    | "providers"
     | "skills"
     | "message"
     | "chat_user_message"
@@ -76,7 +78,7 @@ export type AppEvent = (GatewayEvent | PluginEvent | PluginNavEvent) & {
   subtask?: Subtask;
   tool_call?: ToolTrace;
   tool_result?: ToolTrace;
-  compacted?: { source_count: number };
+  compacted?: CompactionRecord;
   approval_required?: ApprovalItem;
   approval_resolved?: ApprovalItem;
 };

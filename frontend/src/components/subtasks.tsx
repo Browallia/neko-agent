@@ -3,7 +3,7 @@ import "./execution.css";
 import { DialogClose, ModalDialog, SheetHandle } from "./modal-dialog";
 import { effortLabel, type ProviderEfforts } from "./codex-effort";
 import type { SubscribeEvents } from "../hooks/use-events";
-import type { CallbackMeta, CallbackStatus, Turn } from "../lib/chat-types";
+import type { BlockerKind, CallbackMeta, CallbackStatus, Turn } from "../lib/chat-types";
 import { agentAuthHeaders, readAgentToken, throwIfAgentAuthFailed } from "../lib/agent-token";
 import {
   buildCardStatsText,
@@ -185,6 +185,13 @@ const callbackLabels: Record<CallbackStatus, string> = {
   waiting_auth: "等待授权",
 };
 
+const blockerLabels: Record<BlockerKind, string> = {
+  none: "",
+  code: "代码可修",
+  human_gate: "需人工确认",
+  env_sandbox: "环境受限",
+};
+
 const continuationPrefix = /^【自动续跑 #(\d+)】/;
 
 export function isContinuationTurn(turn: Pick<Turn, "content" | "continuation_meta">) {
@@ -198,7 +205,8 @@ export function ContinuationBanner({ turn }: { turn: Pick<Turn, "content" | "con
   const instruction = content.slice(prefix?.[0].length ?? 0).trim();
   const id = meta?.plan_id ?? prefix?.[1];
   const tasks = meta?.subtasks ?? [];
-  const status = meta?.status === "failed" ? "未完成" : meta?.status === "cancelled" ? "已停止" : "";
+  const status = meta?.halt_reason ? "已熔断"
+    : meta?.status === "failed" ? "未完成" : meta?.status === "cancelled" ? "已停止" : "";
   const linked = tasks.slice(0, 2).map(task => `#${task.id}（${callbackLabels[task.callback_status]}）`).join("、");
   const label = [
     id === undefined ? "自动续跑" : `自动续跑 #${id}`, status,
@@ -224,7 +232,8 @@ export function CallbackBanner({ status, meta, quotedText }: {
           : /未完成|失败/.test(prefix) ? "failed" : "done"
   );
   const Icon = state === "done" ? CheckCircle2 : state === "waiting_auth" ? Clock3 : AlertCircle;
-  const label = [callbackLabels[state], meta?.pending_wrapup && "待收尾", meta?.title].filter(Boolean).join(" · ");
+  const blocker = meta?.blocker_kind && blockerLabels[meta.blocker_kind];
+  const label = [callbackLabels[state], blocker, meta?.pending_wrapup && "待收尾", meta?.title].filter(Boolean).join(" · ");
   return <div className={`callback-banner ${state}`}>
     <Icon aria-hidden="true" />
     <span>{label}</span>
@@ -461,7 +470,7 @@ export function useSubtasks(
       }
       if (event.type === "sync") syncProgress = true;
       else if (event.type === "subtask_progress" && typeof event.id === "number") progress.add(event.id);
-      else if (event.type !== "subtasks") return;
+      else if (event.type !== "subtasks" && event.type !== "providers") return;
       dirty = true;
       void reconcile();
     });
@@ -664,6 +673,7 @@ export function TaskCard({
 }
 
 export type Execution = Subtask & {
+  blocker_kind?: BlockerKind | null;
   retry_model_selection?: boolean;
   metrics?: { exit_code?: number; num_turns?: number; duration_ms?: number };
   waiting_auth: boolean;

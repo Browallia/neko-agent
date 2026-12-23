@@ -266,6 +266,8 @@ class AgyAdapter:
                     if content.get("type") == "text" and isinstance(content.get("text"), str) and content["text"]:
                         emitted_text = True
                         yield RuntimeEvent("delta", content["text"])
+                if update.get("sessionUpdate") == "usage_update" and type(update.get("used")) is int:
+                    usage_meta["context_tokens"] = update["used"]
                 if isinstance(update.get("usage"), dict):
                     usage_meta.update(
                         {k: v for k, v in update["usage"].items() if isinstance(v, int)}
@@ -291,20 +293,22 @@ class AgyAdapter:
                         emitted_text = True
                         yield RuntimeEvent("delta", fallback)
             if usage_meta:
-                inp = usage_meta.get("input_tokens") or usage_meta.get("inputTokens") or usage_meta.get("prompt_tokens")
-                out = usage_meta.get("output_tokens") or usage_meta.get("outputTokens") or usage_meta.get("completion_tokens")
-                cached = usage_meta.get("cached_input_tokens") or usage_meta.get("cachedInputTokens")
-                total = usage_meta.get("total_tokens") or usage_meta.get("totalTokens")
-                if total is None and isinstance(inp, int) and isinstance(out, int):
+                def amount(*keys):
+                    return next((usage_meta[k] for k in keys
+                                 if type(usage_meta.get(k)) is int and usage_meta[k] >= 0), None)
+
+                inp = amount("input_tokens", "inputTokens", "prompt_tokens")
+                out = amount("output_tokens", "outputTokens", "completion_tokens")
+                total = amount("total_tokens", "totalTokens")
+                if total is None and inp is not None and out is not None:
                     total = inp + out
-                norm_meta: dict[str, int] = {}
-                if isinstance(inp, int):
-                    norm_meta["input_tokens"] = inp
-                if isinstance(out, int):
-                    norm_meta["output_tokens"] = out
-                if isinstance(cached, int):
-                    norm_meta["cached_input_tokens"] = cached
-                if isinstance(total, int):
+                meta = {
+                    "input_tokens": inp, "output_tokens": out,
+                    "context_tokens": amount("context_tokens", "input_tokens", "inputTokens", "prompt_tokens"),
+                    "cached_input_tokens": amount("cached_input_tokens", "cachedInputTokens", "cacheReadTokens"),
+                }
+                norm_meta = {k: v for k, v in meta.items() if v is not None}
+                if total is not None or norm_meta:
                     yield RuntimeEvent("usage", total, norm_meta)
             yield RuntimeEvent("done")
 
@@ -474,9 +478,17 @@ class AgyAdapter:
             )
             if native_rejected and not denied_without_answer:
                 raise NativeSearchFailure("AGY 上游拒绝原生搜索")
-            total_tokens = usage.get("total_tokens")
-            if isinstance(total_tokens, int) and not isinstance(total_tokens, bool):
-                yield RuntimeEvent("usage", total_tokens)
+            if usage:
+                inp = usage.get("prompt_tokens", usage.get("input_tokens"))
+                out = usage.get("completion_tokens", usage.get("output_tokens"))
+                total = usage.get("total_tokens")
+                if type(total) is not int and type(inp) is int and type(out) is int:
+                    total = inp + out
+                if type(total) is int or type(inp) is int:
+                    yield RuntimeEvent("usage", total if type(total) is int else None, {
+                        "input_tokens": inp, "output_tokens": out, "context_tokens": inp,
+                        "cached_input_tokens": usage.get("cached_input_tokens"),
+                    })
             yield RuntimeEvent("meta", meta)
             if denied_without_answer:
                 actions = (action.get("display_name") or action.get("action") for action in denied_actions)
