@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import threading
+from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -153,6 +154,40 @@ def test_progress_resets_on_code_convergence_and_all_success(source):
         deliver(turn)
 
 
+@pytest.mark.parametrize(("parent_blocked", "sibling_mode"), [
+    pytest.param(False, "all_done", id="blocked-sibling"),
+    pytest.param(False, "all_succeeded", id="sibling-failed-trigger-gate"),
+    pytest.param(True, "all_done", id="successful-sibling"),
+])
+def test_child_streak_uses_its_parent_not_its_sibling(source, parent_blocked, sibling_mode):
+    first, other = task(source), task(source)
+    parent = schedule(source, first)
+    sibling = schedule(source, other, trigger_mode=sibling_mode)
+    if parent_blocked:
+        blocker(first, "env_sandbox")
+    else:
+        finish(first)
+    turn = next_turn(parent)
+    deliver(turn)
+    tid = task(turn["id"])
+    child = schedule(turn["id"], tid)
+
+    # Even a sibling that failed its trigger gate (no executed hop) has a snapshot.
+    if parent_blocked:
+        finish(other)
+    else:
+        blocker(other, "env_sandbox")
+    stored_sibling = get_plan(sibling["id"])
+    assert stored_sibling["no_progress_streak"] == (0 if parent_blocked else 1)
+    assert stored_sibling["status"] == ("triggered" if sibling_mode == "all_done" else "failed")
+    assert not stored_sibling["halt_reason"]
+
+    blocker(tid, "env_sandbox")
+    stored = get_plan(child["id"])
+    expected = ("failed", 2, "repeated_env_sandbox") if parent_blocked else ("triggered", 1, None)
+    assert (stored["status"], stored["no_progress_streak"], stored["halt_reason"]) == expected
+
+
 @pytest.mark.parametrize("evidence", ["artifacts", "verification", "edits", "none"])
 def test_mixed_delivery_needs_new_objective_evidence(source, evidence):
     _, mid = start_chain(source)
@@ -213,6 +248,64 @@ def test_human_gate_allows_a_new_attempt_and_all_done_resets_it(source):
     turn = next_turn(plan)
     assert turn["continuation_meta"]["no_progress_streak"] == 0
     assert "human_gate" not in web.model_text(turn)
+
+
+@pytest.mark.parametrize(("terminal_path", "status", "receipt"), [
+    pytest.param("finish", "failed", "本次验证受阻。", id="finish"),
+    pytest.param("cancel", "cancelled", "已停止这项后台任务。", id="cancel"),
+    pytest.param("claim", "failed", "已中止下游任务", id="claim"),
+    pytest.param("recover", "failed", "服务重启，原待确认操作已取消", id="recover"),
+])
+def test_inline_breaker_keeps_terminal_reply_on_original_message(source, tmp_path, terminal_path, status, receipt):
+    upstream, mid = start_chain(source, "human_gate" if terminal_path == "recover" else "code")
+    original = new_source()
+    tid = task(
+        original, status="queued" if terminal_path == "claim" else "running",
+        depends_on=[upstream] if terminal_path == "claim" else None,
+    )
+    with storage.database() as db:
+        db.execute("UPDATE messages SET reply='后台执行中…' WHERE id=?", (original,))
+        db.execute("UPDATE subtasks SET delivery_mode='inline' WHERE id=?", (tid,))
+        if terminal_path == "finish":
+            db.execute("UPDATE subtasks SET started_at=? WHERE id=?", (subtasks.now(), tid))
+        else:
+            db.execute(
+                """INSERT INTO reply_media(id,subtask_id,name,mime,size_bytes,width,height,sha256,rel_path,created_at)
+                   VALUES('inline-img',?,'result.png','image/png',1,1,1,'test-hash','result.png',?)""",
+                (tid, subtasks.now()),
+            )
+    plan = schedule(mid, tid)
+
+    if terminal_path == "finish":
+        # finish() discards stale pending images and stages the current closeout's image.
+        image = tmp_path / "outputs" / "result.png"
+        image.parent.mkdir(exist_ok=True)
+        image.write_bytes(b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j2ioAAAAASUVORK5CYII="
+        ))
+        finish(tid, "failed", result=f"{receipt}\n<closeout>\nstatus: blocked\nimages: {image}\n</closeout>")
+    elif terminal_path == "cancel":
+        subtasks.cancel(tid)
+    elif terminal_path == "claim":
+        assert subtasks.claim() is None
+    else:
+        with storage.database() as db:
+            db.execute("UPDATE subtasks SET status='waiting_approval' WHERE id=?", (tid,))
+        subtasks.recover()
+
+    stored = get_plan(plan["id"])
+    expected_reason = "repeated_human_gate" if terminal_path == "recover" else "zero_progress_circuit_break"
+    assert stored["halt_reason"] == expected_reason
+    assert not callbacks(tid)
+    with storage.database() as db:
+        card = storage.fetch_turn(db, stored["message_id"])
+        assert card["decision"]["circuit_break"]["plan_id"] == plan["id"]
+        assert receipt in storage.fetch_turn(db, original)["reply"]
+        image_targets = db.execute("SELECT message_id FROM reply_media WHERE subtask_id=?", (tid,))
+        assert [row["message_id"] for row in image_targets] == [card["id"]]
+        row = db.execute("SELECT status,runner_meta FROM subtasks WHERE id=?", (tid,)).fetchone()
+        assert row["status"] == status
+        assert not json.loads(row["runner_meta"] or "{}").get("deferred_delivery_completed")
 
 
 def test_parallel_finish_cancels_siblings_closes_old_card_and_moves_deferred_image(source, monkeypatch):

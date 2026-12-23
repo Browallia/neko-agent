@@ -580,17 +580,15 @@ def _evaluate(db, plan_id, *, terminal_task_id=None):
     if any(row["status"] not in TERMINAL for row in rows):
         return "pending"
     snapshot = build_progress_snapshot(db, rows)
-    # Siblings at the same depth aren't consecutive hops. A plan that failed
-    # its trigger gate was evaluated, but never incremented its hop counter.
-    previous = db.execute(
+    # Only the plan that produced this source message is the preceding hop.
+    # Plans sharing the root can belong to different branches.
+    parent = db.execute(
         """SELECT progress_snapshot,no_progress_streak FROM continuation_plans
-           WHERE root_message_id=? AND progress_snapshot IS NOT NULL AND id<>?
-             AND hop_count + (triggered_at IS NULL) <= ?
-           ORDER BY id DESC LIMIT 1""",
-        (plan["root_message_id"], plan_id, plan["hop_count"]),
+           WHERE message_id=?""",
+        (plan["source_message_id"],),
     ).fetchone()
-    prev = _read_snapshot(previous["progress_snapshot"]) if previous else None
-    streak = 0 if evaluate_progress(snapshot, prev) else (previous["no_progress_streak"] if prev else 0) + 1
+    prev = _read_snapshot(parent["progress_snapshot"]) if parent else None
+    streak = 0 if evaluate_progress(snapshot, prev) else (parent["no_progress_streak"] if prev else 0) + 1
     progress = (streak, json.dumps(snapshot, sort_keys=True, separators=(",", ":")))
     if streak >= MAX_NO_PROGRESS_STREAK:
         return "tripped" if _trip_circuit_breaker(

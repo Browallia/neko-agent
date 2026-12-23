@@ -114,6 +114,8 @@ def test_cb01_cb02_worker_blocker_reaches_all_delivery_views(
         assert callback["callback_revision"] == 1
         options = callback["decision"]["questions"][0]["options"]
         assert [option["label"] for option in options if option.get("recommended")] == [recommended]
+        if kind == "human_gate":
+            assert callback["decision"]["allow_delegate"] is False
         if kind in ("human_gate", "env_sandbox"):
             assert not {"重试该子任务", "换执行器重跑"}.intersection(option["label"] for option in options)
     elif kind == "none":
@@ -316,6 +318,42 @@ def test_cb04_same_cause_breaks_second_hop_and_seals_root(harness, kind, reason,
     assert not harness.check.delivery_unique(tid)
     for anchor in (harness.source, mid, card["id"]):
         _assert_rejected(anchor, hold, marker=continuations.CHAIN_BROKEN_ERROR)
+
+
+@P0
+@pytest.mark.parametrize("first_planned", ["healthy", "stalled"])
+def test_cb04_interleaved_branches_use_their_own_parent(harness, first_planned):
+    healthy, stalled = (harness.dispatch(task_mode="review") for _ in range(2))
+    order = (healthy, stalled) if first_planned == "healthy" else (stalled, healthy)
+    parents = {tid: harness.plan(tid) for tid in order}
+
+    _script(harness)
+    _run_task(harness, healthy)
+    healthy_mid = _run_continuation(harness, parents[healthy])
+    healthy_child = harness.dispatch(source=healthy_mid, task_mode="review")
+    healthy_pid = harness.plan(healthy_child, source=healthy_mid)
+
+    _script(harness, status="blocked", blocker_kind="env_sandbox", risk="沙箱禁止验证")
+    _run_task(harness, stalled)
+    stalled_mid = _run_continuation(harness, parents[stalled])
+    stalled_child = harness.dispatch(source=stalled_mid, task_mode="review")
+    stalled_pid = harness.plan(stalled_child, source=stalled_mid)
+
+    assert harness.plan_row(parents[healthy])["no_progress_streak"] == 0
+    assert harness.plan_row(parents[stalled])["no_progress_streak"] == 1
+    all_plans = (*parents.values(), healthy_pid, stalled_pid)
+    assert {harness.plan_row(pid)["root_message_id"] for pid in all_plans} == {harness.source}
+
+    _script(harness, status="blocked", blocker_kind="env_sandbox", risk="沙箱禁止验证")
+    _run_task(harness, healthy_child)
+    first_block = harness.plan_row(healthy_pid)
+    assert (first_block["status"], first_block["no_progress_streak"], first_block["halt_reason"]) == ("triggered", 1, None)
+    assert harness.plan_row(stalled_pid)["status"] == "pending"
+    _run_continuation(harness, healthy_pid)
+
+    _script(harness, status="blocked", blocker_kind="env_sandbox", risk="沙箱禁止验证")
+    _run_task(harness, stalled_child)
+    _breaker(harness, stalled_pid, "env_sandbox", "repeated_env_sandbox")
 
 
 @P0

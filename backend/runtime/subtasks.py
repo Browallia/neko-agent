@@ -1822,17 +1822,17 @@ def _settle_upstream_delivery(db, downstream, *, delivered, mid=None):
 
 def _settle_without_callback(db, row, *, reply=None):
     claims = continuations.on_terminal(db, row["id"])
-    if claims.tripped_plan_ids:
-        row = _complete_deferred(db, row, _json_object(row["runner_meta"]))
+    tripped = bool(claims.tripped_plan_ids)
+    if row["delivery_mode"] == "callback":
+        if tripped:
+            row = _complete_deferred(db, row, _json_object(row["runner_meta"]))
+        elif claims.triggered_plan_ids:
+            return _defer_delivery(db, row, _json_object(row["runner_meta"]), claims)
         event(db, row)
-        return row
-    if row["delivery_mode"] == "callback" and claims.triggered_plan_ids:
-        return _defer_delivery(db, row, _json_object(row["runner_meta"]), claims)
-    if reply is not None and row["delivery_mode"] != "callback":
-        publish(db, row, reply)
     else:
-        event(db, row)
-    _settle_upstream_delivery(db, row, delivered=False)
+        publish(db, row, reply if reply is not None else row["error"])
+    if not tripped:
+        _settle_upstream_delivery(db, row, delivered=False)
     return row
 
 
@@ -2411,7 +2411,7 @@ def finish(
         deferred = taken_over or (waiting and status == "done" and cb_status in ("done", "partial"))
         delivered = False
         tripped = bool(claims.tripped_plan_ids)
-        if tripped:
+        if tripped and updated["delivery_mode"] == "callback":
             updated = _complete_deferred(db, updated, merged_meta)
             event(db, updated)
         elif coordinated_requeue:
@@ -2435,7 +2435,9 @@ def finish(
                 delivered = cb_status in ("done", "partial")
         else:
             delivery_reply, _ = _failure_receipt(db, updated, cb_status, delivery_reply)
-            media.move(db, media.pending_images(db, [tid]), updated["message_id"])
+            # The breaker already moved any pending images to its decision message.
+            if not tripped:
+                media.move(db, media.pending_images(db, [tid]), updated["message_id"])
             publish(db, updated, delivery_reply)
             delivered = status == "done" and cb_status in ("done", "partial")
         if requeue:
@@ -2865,7 +2867,7 @@ def recover():
             waiting = bool(claims.pending_plan_ids or delivery_downstream)
             reply, decision = row["error"], None
             tripped = bool(claims.tripped_plan_ids)
-            if tripped:
+            if tripped and row["delivery_mode"] == "callback":
                 row = _complete_deferred(db, row, meta)
                 event(db, row)
             elif row["delivery_mode"] == "callback":

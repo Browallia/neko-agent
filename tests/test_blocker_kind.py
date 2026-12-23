@@ -265,6 +265,8 @@ def test_failed_finish_reviews_actual_delivery(task_env, review_calls, kind, clo
     assert turn["callback_meta"]["blocker_kind"] == kind
     assert turn["callback_revision"] == 1  # The real review added the card, not finish().
     assert subtasks.FAILURE_QUESTION not in turn["reply"]
+    if kind == "human_gate":
+        assert turn["decision"]["allow_delegate"] is False
     labels = [option["label"] for option in turn["decision"]["questions"][0]["options"]]
     assert labels[0] == expected_option
     assert "指定其他模型" not in labels

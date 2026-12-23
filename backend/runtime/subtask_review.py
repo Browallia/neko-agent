@@ -481,6 +481,8 @@ def review_subtask(
         delivery = {**delivery, "task_mode": message["task_mode"]}
     raw_closeout = delivery.get("closeout")
     data = raw_closeout if isinstance(raw_closeout, dict) else {}
+    if "blocker_kind" not in delivery:
+        delivery = {**delivery, "blocker_kind": subtasks.blocker_kind(delivery, data=data)}
     status = delivery.get("status") or "done"
     waiting_auth = delivery.get("waiting_auth")
     allow_options = _allow_options(data, waiting_auth=waiting_auth) and not message["decision"]
@@ -540,6 +542,7 @@ def review_subtask(
             decision_card, _ = decisions.normalize_decision({
                 "title": f"任务 #{tid} 下一步",
                 "question": question,
+                "allow_delegate": delivery["blocker_kind"] != "human_gate",
                 "options": choices,
             }, allow_single_option=True)
         except ValueError:
