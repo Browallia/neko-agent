@@ -26,13 +26,13 @@ def source(monkeypatch, tmp_path):
         ).lastrowid
 
 
-def add_task(source, *, status="running", depends_on=None, policy="fail", mode="review"):
+def add_task(source, *, status="running", depends_on=None, policy="fail", mode="review", dependency_mode="queue"):
     with storage.database() as db:
         return db.execute(
             """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,
-               created_at,status,delivery_mode,depends_on_json,on_dep_fail,task_mode)
-               VALUES(?,'通用任务','检查交付','codex','default',? ,?,'callback',?,?,?)""",
-            (source, subtasks.now(), status, json.dumps(depends_on or []), policy, mode),
+               created_at,status,delivery_mode,depends_on_json,on_dep_fail,task_mode,dependency_mode)
+               VALUES(?,'通用任务','检查交付','codex','default',? ,?,'callback',?,?,?,?)""",
+            (source, subtasks.now(), status, json.dumps(depends_on or []), policy, mode, dependency_mode),
         ).lastrowid
 
 
@@ -48,15 +48,19 @@ def blocked_result():
     "policy, expected", [("fail", "failed"), ("skip", "cancelled"),
                          ("continue", "running"), ("unexpected", "failed")]
 )
-def test_blocked_dependency_obeys_policy_and_preserves_reason(source, policy, expected):
-    upstream = add_task(source)
-    downstream = add_task(source, status="queued", depends_on=[upstream], policy=policy)
+@pytest.mark.parametrize("mode", ["execute", "review"])
+def test_blocked_dependency_obeys_policy_and_preserves_reason(source, policy, expected, mode):
+    upstream = add_task(source, mode=mode)
+    downstream = add_task(source, status="queued", depends_on=[upstream], policy=policy, dependency_mode="pipeline")
     subtasks.finish(upstream, 1, "done", blocked_result(), meta={"sandbox": "read-only"})
 
     with storage.database() as db:
         parent = db.execute("SELECT * FROM subtasks WHERE id=?", (upstream,)).fetchone()
         assert subtasks.delivery_status(parent) == "blocked"
-        assert bool(subtasks._active_downstream_ids(db, upstream, "blocked")) == (policy == "continue")
+        assert bool(subtasks._active_scheduled_downstream_ids(db, upstream, "blocked")) == (policy == "continue")
+        assert bool(subtasks._active_delivery_downstream_ids(db, parent, "blocked")) == (
+            mode == "execute" and policy == "continue"
+        )
     claimed = subtasks.claim()
     assert (claimed["id"] if claimed else None) == (downstream if policy == "continue" else None)
     child = subtasks.detail(downstream)

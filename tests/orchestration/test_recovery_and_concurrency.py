@@ -4,12 +4,13 @@ import asyncio
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
 from fastapi import HTTPException
 
 from backend import app as web
-from backend.core import storage
+from backend.core import media, storage
 from backend.runtime import continuations, runners, subtask_review, subtasks
 from backend.safety import policy as safety_policy
 from backend.safety.policy import SafetyContext, get_safety_context, safety_context
@@ -124,7 +125,7 @@ def test_p1_02_approval_recovery_settles_upstream_by_delivery_owner(
     harness, monkeypatch, mode, plan_state,
 ):
     upstream = harness.dispatch()
-    downstream = harness.dispatch(depends_on=[upstream])
+    downstream = harness.dispatch(depends_on=[upstream], dependency_mode="pipeline")
     upstream_task = subtasks.claim()
     harness.finish(upstream, upstream_task["attempt"], "done", closeout_text(), auto_fallback=False)
     assert subtasks.has_deferred_delivery(metadata(harness.row(upstream)))
@@ -163,6 +164,28 @@ def test_p1_02_approval_recovery_settles_upstream_by_delivery_owner(
         assert not harness.callbacks(downstream)
     elif mode == "callback":
         assert len(harness.callbacks(downstream)) == 1
+
+
+@P1
+@pytest.mark.parametrize(("task_mode", "dependency_mode", "keep_decision"), [
+    ("execute", "queue", True), ("execute", "pipeline", False),
+    ("review", "pipeline", True), ("design", "pipeline", True),
+])
+def test_p1_02_approval_recovery_preserves_independent_retry_card(
+    harness, task_mode, dependency_mode, keep_decision,
+):
+    parent = harness.dispatch(task_mode=task_mode)
+    child = harness.dispatch(depends_on=[parent], dependency_mode=dependency_mode, on_dep_fail="continue")
+    assert subtasks.claim()["id"] == parent
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET status='waiting_approval' WHERE id=?", (parent,))
+    subtasks.recover()
+    continuations.recover()
+    callback, = harness.check.delivery_unique(parent)
+    assert bool(callback["decision"]) == keep_decision
+    assert subtasks.claim()["id"] == child
+    harness.finish(child, 1, "done", "下游完成", auto_fallback=False)
+    assert harness.check.delivery_unique(parent)[0]["id"] == callback["id"]
 
 
 @P1
@@ -316,6 +339,39 @@ def test_p1_03_review_loses_race_to_new_plan(harness, monkeypatch):
 
 
 @P1
+def test_p1_03_queue_downstream_does_not_abort_subtask_review(harness, monkeypatch):
+    tid = harness.dispatch()
+    assert subtasks.claim()["id"] == tid
+    harness.finish(tid, 1, "done", closeout_text(), auto_fallback=False)
+    callback, = harness.check.delivery_unique(tid)
+    entered = threading.Event()
+    release = threading.Event()
+    polished = "润色版结论：迁移脚本已通过验证，可以开始下一轮发布核查。"
+    monkeypatch.setattr(subtask_review.aux_llm, "routes", lambda: ["fake"])
+
+    def complete(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+        return {
+            "reply": polished, "options_prompt": "下一步如何安排？",
+            "options": [{"label": "核查发布候选版本"}, {"label": "执行补充回归验证"}],
+        }
+
+    monkeypatch.setattr(subtask_review.aux_llm, "complete", complete)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reviewing = pool.submit(subtask_review.review_subtask, tid, callback["id"])
+        try:
+            assert entered.wait(5)
+            child = harness.dispatch(depends_on=[tid])
+        finally:
+            release.set()
+        assert reviewing.result(timeout=5)["summary"] == polished
+    callback = harness.check.queue_upstream_independent(tid, child)
+    assert polished in callback["reply"]
+    assert json.loads(callback["decision"])["status"] == "pending"
+
+
+@P1
 def test_p1_03_continuation_worker_yields_to_queued_user(harness, monkeypatch):
     tid = harness.dispatch()
     pid = harness.plan(tid)
@@ -380,6 +436,111 @@ def test_p1_04_legacy_dirty_json_and_missing_snapshot(harness):
 
 
 @P1
+@pytest.mark.parametrize("terminal_child", [False, True])
+def test_p1_04_upgrade_migration_recovers_legacy_deferred_upstream(harness, terminal_child):
+    parent = harness.dispatch()
+    child = harness.dispatch(depends_on=[parent], dependency_mode="pipeline")
+    assert subtasks.claim()["id"] == parent
+    harness.finish(parent, 1, "done", "旧版延迟交付", auto_fallback=False)
+    assert metadata(harness.row(parent))["delivery_deferred_by_downstream"] == [child]
+    image_id = harness.add_pending_image(parent)
+    plan = harness.plan(child) if terminal_child else None
+    with storage.database() as db:
+        if terminal_child:
+            # Crash before recovering a terminal child and its continuation plan.
+            db.execute("UPDATE subtasks SET status='done' WHERE id=?", (child,))
+        db.execute("ALTER TABLE subtasks DROP COLUMN dependency_mode")
+    storage.init()
+    storage.init()
+    assert harness.row(child)["dependency_mode"] == "queue"
+    with storage.database() as db:
+        assert not subtasks.has_live_deferred_delivery(db, harness.row(parent))
+        assert [row["id"] for row in subtasks.dependency_delivery_rows(db, [child])] == [child]
+
+    for _ in range(2):
+        subtasks.recover()
+        continuations.recover()
+    callback = harness.check.queue_upstream_independent(parent, child)
+    assert "旧版延迟交付" in callback["reply"]
+    media._cleanup_pending(4_000_000_000)
+    with storage.database() as db:
+        assert db.execute("SELECT message_id FROM reply_media WHERE id=?", (image_id,)).fetchone()[0] == callback["id"]
+
+    if terminal_child:
+        assert f"子任务 #{parent}「" not in harness.plan_row(plan)["dependency_context"]
+        assert asyncio.run(harness.step_continuation())[0] == plan
+    else:
+        assert subtasks.claim()["id"] == child
+        harness.finish(child, 1, "done", "迁移后下游完成", auto_fallback=False)
+        assert len(harness.check.delivery_unique(child)) == 1
+    assert harness.check.queue_upstream_independent(parent, child)["id"] == callback["id"]
+
+
+@P1
+@pytest.mark.parametrize("dispatch_first", [False, True])
+def test_p1_04_dispatch_pipeline_finish_race_unique_delivery(harness, monkeypatch, dispatch_first):
+    parent = harness.dispatch()
+    assert subtasks.claim()["id"] == parent
+    with storage.database() as db:
+        db.execute("UPDATE subtask_messages SET status='done' WHERE subtask_id=?", (parent,))
+    locked, contending = threading.Event(), threading.Event()
+    thread = threading.local()
+    database = subtasks.database
+
+    def trace(statement):
+        if statement == "BEGIN IMMEDIATE":
+            contending.set()
+
+    @contextmanager
+    def traced_database():
+        with database() as db:
+            if getattr(thread, "contender", False):
+                db.set_trace_callback(trace)
+            yield db
+
+    def hold_write_lock(original):
+        def wrapper(db, tid):
+            locked.set()
+            assert contending.wait(5)
+            return original(db, tid)
+        return wrapper
+
+    monkeypatch.setattr(subtasks, "database", traced_database)
+    if dispatch_first:
+        monkeypatch.setattr(storage, "reply_anchor", hold_write_lock(storage.reply_anchor))
+    else:
+        monkeypatch.setattr(continuations, "on_terminal", hold_write_lock(continuations.on_terminal))
+
+    def dispatch():
+        return harness.dispatch(depends_on=[parent], dependency_mode="pipeline")
+
+    def finish():
+        subtasks.finish(parent, 1, "done", "前置成果", auto_fallback=False)
+
+    def contend(action):
+        thread.contender = True
+        return action()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = (dispatch, finish) if dispatch_first else (finish, dispatch)
+        winner = pool.submit(first)
+        assert locked.wait(5)
+        loser = pool.submit(contend, second)
+        winner.result(timeout=5)
+        loser.result(timeout=5)
+        child = (winner if dispatch_first else loser).result()
+    assert len(harness.callbacks(parent)) == (0 if dispatch_first else 1)
+    assert metadata(harness.row(parent)).get("delivery_deferred_by_downstream", []) == (
+        [child] if dispatch_first else []
+    )
+    assert subtasks.claim()["id"] == child
+    harness.finish(child, 1, "done", "下游成果", auto_fallback=False)
+    assert len(harness.check.delivery_unique(child)) == 1
+    assert len(harness.check.delivery_unique(parent)) == (0 if dispatch_first else 1)
+    assert bool(metadata(harness.row(parent)).get("deferred_delivery_completed")) == dispatch_first
+
+
+@P1
 def test_p1_05_blocked_front_32_does_not_starve_ready_tail(harness):
     parent = harness.dispatch()
     with storage.database() as db:
@@ -395,7 +556,7 @@ def test_p1_05_blocked_front_32_does_not_starve_ready_tail(harness):
 @pytest.mark.parametrize("dirty", ["object", "scalar"])
 def test_p1_05_nonarray_dependency_json_is_unblocked(harness, dirty):
     parent = harness.dispatch()
-    child = harness.dispatch(depends_on=[parent])
+    child = harness.dispatch(depends_on=[parent], dependency_mode="pipeline")
     raw = json.dumps({"id": parent}) if dirty == "object" else str(parent)
     with storage.database() as db:
         db.execute("UPDATE subtasks SET depends_on_json=? WHERE id=?", (raw, child))
@@ -424,7 +585,7 @@ def test_p1_05_string_numeric_dependencies_do_not_fill_first_batch(harness):
 @P1
 def test_p1_05_zero_padded_numeric_dependency_agrees_with_delivery_owner(harness):
     parent = harness.dispatch()
-    child = harness.dispatch(depends_on=[parent])
+    child = harness.dispatch(depends_on=[parent], dependency_mode="pipeline")
     with storage.database() as db:
         db.execute("UPDATE subtasks SET depends_on_json=? WHERE id=?",
                    (json.dumps([f"{parent:03d}"]), child))

@@ -77,7 +77,13 @@ TOOLS = [
                     "depends_on": {
                         "type": "array",
                         "items": {"type": "integer"},
-                        "description": "可选：前置依赖子任务 ID 列表，全部完成后再自动启动并注入前置结项摘要",
+                        "description": "可选：前置子任务 ID，全部进入终态后按 on_dep_fail 调度，并注入前置结项摘要",
+                    },
+                    "dependency_mode": {
+                        "type": "string",
+                        "enum": ["queue", "pipeline"],
+                        "default": "queue",
+                        "description": "queue（默认）：前置各自汇报。pipeline：同一交付物由下游汇报（如改码→复审），不接管 review/design 前置。",
                     },
                     "on_dep_fail": {
                         "type": "string",
