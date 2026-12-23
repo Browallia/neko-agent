@@ -56,7 +56,6 @@ TOOLS = [
                     },
                     "target_provider": {
                         "type": "string",
-                        "enum": ["auto", "agy", "codex", "claude", "dsh", "deepseek", "ollama"],
                         "description": "按本次指定或适用记忆明确填写执行器，无偏好再用 auto",
                     },
                     "target_model": {
@@ -546,7 +545,7 @@ register(
     action=choices("list", "add", "replace", "remove", "upsert"),
     required=("action",),
     key=choices(*preferences.KEYS),
-    provider=choices("auto", "local", "agy", "codex", "claude", "dsh", "deepseek", "ollama"),
+    provider=string,
     model=string,
 )
 

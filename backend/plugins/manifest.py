@@ -723,6 +723,7 @@ def load_manifest(package: Path):
         "permissions",
     }
     extra = {
+        "runtime_providers",
         "repository",
         "config_schema",
         "channels",
@@ -789,7 +790,7 @@ def load_manifest(package: Path):
         "views": "views",
     }
     require(
-        set(capabilities) <= (set(extensions.values()) | {"service", "briefing"}),
+        set(capabilities) <= (set(extensions.values()) | {"service", "briefing", "runtime_provider"}),
         "未知的插件能力",
     )
     for field, capability in extensions.items():
@@ -802,6 +803,21 @@ def load_manifest(package: Path):
             and (not values or capability in capabilities),
             f"无效的 {field} 声明",
         )
+    if "runtime_provider" in capabilities or "runtime_providers" in manifest or any(
+        p.startswith("runtime:") for p in permissions
+    ):
+        require(not {"process:spawn:codex", "process:spawn:codex.exe"}.intersection(permissions),
+                "Codex runtime profiles must use the host-managed adapter")
+        spec = manifest.get("runtime_providers", {})
+        require("runtime_provider" in capabilities and "runtime:provider" in permissions
+                and version_key(manifest["min_pa_version"]) >= version_key("1.1.0"),
+                "runtime_provider requires runtime:provider and host 1.1.0")
+        require(isinstance(spec, dict) and spec.keys() <= {"mode", "max_instances", "supports_codex_profile"}
+                and spec.get("mode", "dynamic") in ("static", "dynamic")
+                and type(spec.get("max_instances", 16)) is int and 1 <= spec.get("max_instances", 16) <= 32
+                and type(spec.get("supports_codex_profile", False)) is bool
+                and (not spec.get("supports_codex_profile") or "runtime:codex_profile" in permissions),
+                "invalid runtime_providers declaration")
     patterns = []
     for permission in permissions:
         if permission.startswith("events:subscribe:"):
@@ -815,6 +831,8 @@ def load_manifest(package: Path):
                     "network:outbound",
                     "secrets:own",
                     "storage:own",
+                    "runtime:provider",
+                    "runtime:codex_profile",
                     "host:info",
                     "http:webhook",
                 }

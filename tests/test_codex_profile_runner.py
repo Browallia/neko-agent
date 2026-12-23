@@ -1,0 +1,253 @@
+import asyncio
+import json
+import secrets
+import stat
+import tomllib
+from dataclasses import replace
+
+import pytest
+
+from backend.core import config
+from backend.plugins.sdk import CodexProfileSpec, ModelDescriptor
+from backend.plugins.secrets import ScopedVault, SecretStore, redact
+from backend.runtime import runners
+from backend.runtime.codex_profiles import HostCodexProfileFactory
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    sentinel = home / ".codex" / "config.toml"
+    sentinel.parent.mkdir()
+    sentinel.write_text("unchanged")
+    root = tmp_path / "data"
+    root.mkdir()
+    vault = ScopedVault(SecretStore(root), "example-plugin")
+    return HostCodexProfileFactory(root, "example-plugin", vault), sentinel, vault
+
+
+def spec(**changes):
+    return replace(
+        CodexProfileSpec("example-profile", "Example", "https://example.com/v1"),
+        **changes,
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"base_url": "http://example.com"},
+        {"base_url": "https://user:pw@example.com"},
+        {"custom_headers": {"X-Label": "a\r\nb"}},
+        {"custom_headers": {"Authorization": "invalid"}},
+        {"profile_id": "../escape"},
+    ],
+)
+def test_reject_unsafe_profile(setup, changes):
+    with pytest.raises(ValueError):
+        setup[0].create_adapter(spec(**changes))
+
+
+def test_catalog_and_symlink_guards(tmp_path, setup):
+    factory, _, _ = setup
+    path = tmp_path / "large.json"
+    path.write_bytes(bytes(2097153))
+    for catalog in (path, tmp_path / "link.json"):
+        if catalog != path:
+            catalog.symlink_to(path)
+        with pytest.raises(ValueError):
+            factory.create_adapter(spec(model_catalog_path=str(catalog)))
+    (factory.root / "runtime").symlink_to(tmp_path)
+    with pytest.raises(ValueError):
+        factory.create_adapter(spec())
+
+
+def test_isolated_app_server(tmp_path, monkeypatch, setup):
+    factory, sentinel, vault = setup
+    stamp = sentinel.stat().st_mtime_ns
+    secret = secrets.token_urlsafe(24)
+    asyncio.run(vault.set("example", secret))
+    with pytest.raises(ValueError):
+        factory.create_adapter(spec(custom_headers={"X-Client-Label": secret}))
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    adapter = factory.create_adapter(
+        spec(
+            auth_mode="api_key",
+            api_key_secret_name="example",
+            header_secret_refs={"X-Access": "example"},
+            models=(ModelDescriptor("sample"),),
+            default_model="sample",
+        )
+    )
+    home = adapter._codex_home()
+    text = (home / "config.toml").read_text()
+    conf = tomllib.loads(text)
+    assert secret not in text and secret not in redact(secret)
+    assert set(conf["shell_environment_policy"]["exclude"]) == {
+        "NEKO_CODEX_PROFILE_KEY",
+        "NEKO_CODEX_HDR_0",
+    }
+    assert (
+        stat.S_IMODE(home.stat().st_mode) == 0o700
+        and stat.S_IMODE((home / "config.toml").stat().st_mode) == 0o600
+    )
+    assert (
+        json.loads((home / "models_catalog.json").read_text())["models"][0]["slug"]
+        == "sample"
+    )
+    cli = tmp_path / "fake-codex"
+    cli.write_text("""#!/usr/bin/env python3
+import json, os, sys
+assert 'OPENAI_API_KEY' not in os.environ and os.environ['NEKO_CODEX_PROFILE_KEY'] == os.environ['NEKO_CODEX_HDR_0']
+assert os.environ['CODEX_HOME'].endswith('/example-plugin/example-profile')
+for line in sys.stdin:
+    m = json.loads(line)
+    if 'id' not in m: continue
+    method = m['method']
+    if method == 'thread/start':
+        assert m['params']['sandbox'] == 'read-only' and m['params']['modelProvider'] == 'custom'
+    result = {'thread/start':{'thread':{'id':'session'}}, 'account/read':{'requiresOpenaiAuth':False}, 'turn/start':{'turn':{'id':'turn'}}}.get(method,{})
+    print(json.dumps({'id':m['id'],'result':result}),flush=True)
+    if method == 'turn/start':
+        for kind, data in [('item/agentMessage/delta',{'delta':'verified','itemId':'msg'}), ('item/completed',{'item':{'id':'s','type':'commandExecution','command':'pwd','status':'completed','exitCode':0}}), ('thread/tokenUsage/updated',{'tokenUsage':{'last':{'totalTokens':5,'inputTokens':4,'outputTokens':1}}}), ('turn/completed',{'turn':{'status':'completed'}})]:
+            print(json.dumps({'method':kind,'params':{'threadId':'session','turnId':'turn',**data}}),flush=True)
+""")
+    cli.chmod(0o700)
+    monkeypatch.setattr(config, "CODEX_BIN", str(cli))
+
+    async def run():
+        assert (await adapter.probe_health()).available
+
+        async def progress(_):
+            pass
+
+        result = await runners.run_codex(
+            {
+                "target_provider": adapter.name,
+                "target_model": "sample",
+                "title": "test",
+                "prompt": "test",
+                "task_mode": "design",
+                "workdir": str(tmp_path),
+            },
+            [],
+            progress,
+            asyncio.Event(),
+            adapter=adapter,
+        )
+        assert result.text == "verified", result.error
+        assert result.meta["thread_id"] == "session" and result.tokens == 5
+
+    asyncio.run(run())
+    assert sentinel.stat().st_mtime_ns == stamp and sentinel.read_text() == "unchanged"
+
+
+@pytest.mark.parametrize("mode", ["design", "execute"])
+def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch, mode):
+    """Optional interoperability smoke; neither account login nor a cloud model is used."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    factory, sentinel, _ = setup
+    seen = []
+
+    class Gateway(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append((self.path, body["model"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            item = {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "verified"}],
+            }
+            response = {
+                "id": "resp_1",
+                "object": "response",
+                "status": "completed",
+                "output": [item],
+                "usage": {"input_tokens": 4, "output_tokens": 1, "total_tokens": 5},
+            }
+            for frame in [
+                {
+                    "type": "response.created",
+                    "response": {**response, "output": [], "status": "in_progress"},
+                },
+                {
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": {**item, "content": []},
+                },
+                {
+                    "type": "response.output_text.delta",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "item_id": "msg_1",
+                    "delta": "verified",
+                },
+                {"type": "response.output_item.done", "output_index": 0, "item": item},
+                {"type": "response.completed", "response": response},
+            ]:
+                self.wfile.write(
+                    f"event: {frame['type']}\ndata: {json.dumps(frame)}\n\n".encode()
+                )
+
+    monkeypatch.setattr(config, "CODEX_BIN", root_cli)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as upstream:
+        worker = Thread(target=upstream.serve_forever)
+        worker.start()
+        try:
+            adapter = factory.create_adapter(
+                spec(
+                    base_url=f"http://127.0.0.1:{upstream.server_port}/v1",
+                    models=(ModelDescriptor("sample"),),
+                    default_model="sample",
+                )
+            )
+
+            async def run():
+                assert (await adapter.probe_health()).available
+
+                async def progress(_):
+                    pass
+
+                result = await runners.run_codex(
+                    {
+                        "title": "test",
+                        "prompt": "test",
+                        "workdir": str(tmp_path),
+                        "task_mode": mode,
+                        "target_provider": adapter.name,
+                        "target_model": "sample",
+                    },
+                    [],
+                    progress,
+                    asyncio.Event(),
+                    adapter=adapter,
+                )
+                assert result.text == "verified", result.error
+
+            asyncio.run(asyncio.wait_for(run(), 30))
+            assert (
+                "/v1/responses",
+                "sample",
+            ) in seen and sentinel.read_text() == "unchanged"
+        finally:
+            upstream.shutdown()
+            worker.join()
+
+
+@pytest.fixture
+def root_cli():
+    import os
+
+    if not (binary := os.getenv("NEKO_TEST_CODEX_BIN")):
+        pytest.skip(
+            "set NEKO_TEST_CODEX_BIN to opt into installed CLI interoperability tests"
+        )
+    return binary

@@ -197,8 +197,17 @@ class CodexAppServerAdapter:
     native_web_search = True
     supports_mcp = True
 
+    def __init__(self, *, name="codex", profile=None):
+        self.profile = profile
+        self.name = profile.provider_id if profile else name
+        if profile:
+            self.native_web_search = profile.supports_web_search
+
+    def _codex_home(self):
+        return self.profile.codex_home if self.profile else config.resolve_codex_home()
+
     def web_capability_key(self):
-        home = config.resolve_codex_home()
+        home = self._codex_home()
         settings = codex_catalog._read_codex_toml(home)
         fields = ("model_provider", "openai_base_url", "chatgpt_base_url", "model")
         providers = settings.get("model_providers")
@@ -213,9 +222,11 @@ class CodexAppServerAdapter:
 
     def native_web_capability(self, turn: RuntimeTurn) -> NativeCapability:
         model = (turn.model or "").strip()
+        if self.profile:
+            return "yes" if self.profile.supports_web_search else "no"
         if model.lower().startswith("deepseek"):
             return "no"
-        home = config.resolve_codex_home()
+        home = self._codex_home()
         settings = codex_catalog._read_codex_toml(home)
         if settings.get("web_search") == "disabled":
             return "no"
@@ -270,8 +281,14 @@ class CodexAppServerAdapter:
         return argv
 
     def _env(self) -> dict[str, str]:
-        home = config.resolve_codex_home()
+        home = self._codex_home()
         env = cli_env({"CODEX_HOME": str(home)})
+        if self.profile:
+            for key in list(env):
+                if key.lower().endswith('_proxy'):
+                    del env[key]
+            env.update(self.profile.secret_env_resolver())
+            return env
         # Never mutate ~/.codex; only ensure an isolated non-~/.codex home dir exists if configured.
         default_user_codex = Path("~/.codex").expanduser().resolve()
         if home != default_user_codex and not home.exists():
@@ -311,6 +328,10 @@ class CodexAppServerAdapter:
                 rpc = await self._initialize(proc)
                 account = await rpc.request("account/read", {"refreshToken": False})
                 requires_auth = bool(account.get("requiresOpenaiAuth", True))
+                if self.profile and requires_auth:
+                    # Some CLI versions recover from invalid config using their default provider.
+                    # Never route an isolated profile through a personal OpenAI account.
+                    return RuntimeHealth(False, "unavailable", "本机 Codex 未接受隔离配置，请检查 wire_api 与模型目录")
                 has_account = bool(account.get("account"))
                 ready = has_account or not requires_auth
                 if ready:
@@ -359,12 +380,12 @@ class CodexAppServerAdapter:
         model = (turn.model or "").strip()
         raw_effort = (turn.effort or "").strip()
         effort = (
-            codex_catalog.align_effort(raw_effort, codex_catalog.supported_efforts("codex", model or "default"))
+            codex_catalog.align_effort(raw_effort, codex_catalog.supported_efforts(self.name, model or "default"))
             if raw_effort
             else ""
         )
 
-        use_bridge = model.lower().startswith("deepseek")
+        use_bridge = not self.profile and model.lower().startswith("deepseek")
         if use_bridge and (model not in codex_deepseek.MODELS or not config.DEEPSEEK_API_KEY):
             raise RuntimeFailure("DeepSeek 模型或密钥不可用")
 
@@ -400,7 +421,7 @@ class CodexAppServerAdapter:
         ) as child_env:
             async with (
                 turn.timeout_context(),
-                managed_process(argv, workdir, child_env, capture_stderr=True) as proc,
+                managed_process(argv, workdir, child_env, capture_stderr=not self.profile) as proc,
             ):
                 rpc = await self._initialize(
                     proc, cancel_event, turn.idle_timeout, turn.on_idle, turn.is_idle_paused
@@ -410,6 +431,8 @@ class CodexAppServerAdapter:
                     "approvalPolicy": "never",
                     "sandbox": turn.sandbox if allow_native_tools else "read-only",
                 }
+                if self.profile:
+                    thread_opts["modelProvider"] = "custom"
                 # KV Cache protection: keep developerInstructions strictly static when system_static is set.
                 dev_instructions = (turn.system_static or "").strip() or (turn.system_prompt or "").strip()
                 if dev_instructions:

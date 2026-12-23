@@ -10,6 +10,7 @@ import httpx
 
 from backend.agent import deepseek, preferences
 from backend.core import media, storage
+from backend.runtime.provider_registry import registry as runtime_registry
 from backend.safety.secret_detector import redact_secrets
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,9 @@ def context_window(provider: str, model: str) -> int:
     configured = os.getenv(f"{provider.upper()}_CONTEXT_WINDOW", "")
     if configured.isdecimal() and int(configured) >= 4096:
         return int(configured)
+    descriptor = runtime_registry.model(provider, model)
+    if descriptor and descriptor.context_window:
+        return descriptor.context_window
     if provider == "codex":
         from backend.runtime.codex_catalog import context_window as catalog_window
 
@@ -86,7 +90,7 @@ def context_window(provider: str, model: str) -> int:
     return {
         "ollama": 8192, "agy": 128_000, "codex": 128_000,
         "claude": 200_000, "dsh": 128_000, "deepseek": 128_000,
-    }.get(provider, 8192)
+    }.get(provider, 128_000 if runtime_registry.get(provider) else 8192)
 
 
 NATIVE_THREAD_MAX_TOKENS = int(os.getenv("NATIVE_THREAD_MAX_TOKENS") or 64_000)
@@ -101,7 +105,7 @@ def latest_native_input_tokens(db, provider: str = "") -> int:
     """Read the latest real input_tokens reported by runtime_traces for the active native thread."""
     try:
         settings = storage.get_settings(db)
-        if provider in ("codex", "claude", "dsh") and not settings.get(f"{provider}_main_thread_id"):
+        if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) and not settings.get(f"provider_thread:{provider}:id" if runtime_registry.is_profile(provider) else f"{provider}_main_thread_id"):
             return 0
         comp = _latest_compaction(db)
         upto = comp["upto_message_id"] if comp else 0
@@ -156,12 +160,12 @@ def _threshold(db, provider, model, chars, rows, summary_chars=0, input_chars=0)
     if provider == "ollama" or settings.get("include_profile_in_cloud") == "true":
         base += min(len(storage.read_profile()), prompt_budget(provider, model)[2])
     estimated = _estimate_tokens(chars + summary_chars + tool_chars + base + input_chars)
-    real_input = latest_native_input_tokens(db, provider if provider in ("codex", "claude", "dsh") else "")
+    real_input = latest_native_input_tokens(db, provider if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) else "")
     effective_tokens = max(estimated, real_input)
     target = int(window * 0.72)
     rotate_limit = native_rotation_limit(window)
     native_over_limit = (
-        provider in ("codex", "claude", "dsh")
+        (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider))
         and real_input >= rotate_limit
         and rows >= 1
     )
@@ -383,6 +387,7 @@ def compact_session(
     force: bool = False,
     use_llm: bool = True,
     before_id: int | None = None,
+    reset_sessions: tuple[str, ...] | None = None,
 ) -> dict:
     """Compact older uncompacted turns into a persistent structured context summary."""
     instructions_text = preferences.read()
@@ -517,9 +522,10 @@ def compact_session(
         _write_summary_mirror(comp)
     from backend.agent import cli_chat
 
-    cli_chat.clear_native_session("codex")
-    cli_chat.clear_native_session("claude")
-    cli_chat.clear_native_session("dsh")
+    if reset_sessions is None:
+        reset_sessions = ('codex', 'claude', 'dsh', *(pid for pid in runtime_registry.snapshot() if runtime_registry.is_profile(pid)))
+    for pid in reset_sessions:
+        cli_chat.clear_native_session(pid)
     return {
         "compacted": True,
         "message": f"已压缩 {len(target_rows)} 轮对话（累计覆盖 {total_covered} 轮，原 {chars_before} 字 → {len(summary)} 字）",
@@ -560,9 +566,10 @@ def maybe_auto_compact(before_id: int | None = None, *, provider="", model="", i
     force_rotate = len(rows) <= KEEP_RECENT_TURNS
     # Use fast deterministic distillation on the synchronous reply hot path so first-token latency stays low.
     result = compact_session(
-        mode="auto", force=force_rotate, use_llm=False, before_id=before_id
+        mode="auto", force=force_rotate, use_llm=False, before_id=before_id,
+        **({"reset_sessions": (provider,)} if runtime_registry.get(provider) else {})
     )
-    if not result.get("compacted") and force_rotate and provider in ("codex", "claude", "dsh"):
+    if not result.get("compacted") and force_rotate and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
         from backend.agent import cli_chat
 
         cli_chat.clear_native_session(provider)
@@ -597,7 +604,8 @@ def prepare_handoff(
     # Refresh structured summary quickly if there are uncompacted turns beyond the recent tail
     # (or if no summary exists yet for a multi-turn session)
     if uncompacted_count > KEEP_RECENT_TURNS or (not comp and active_count >= 2):
-        res = compact_session(mode="handoff", force=not comp, use_llm=False)
+        custom = tuple(pid for pid in (from_provider, to_provider) if runtime_registry.get(pid))
+        res = compact_session(mode="handoff", force=not comp, use_llm=False, **({"reset_sessions": custom} if custom else {}))
         comp = res.get("compaction") or comp
 
     with storage.database() as db:

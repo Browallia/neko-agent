@@ -24,6 +24,7 @@ from backend.core.storage import (
 from backend.knowledge import echoes, routines, semantic_router, skills, topics, wiki
 from backend.knowledge.router import LABELS, SECRET
 from backend.runtime import continuations, subtasks
+from backend.runtime.provider_registry import registry as runtime_registry
 
 logger = logging.getLogger(__name__)
 
@@ -644,7 +645,7 @@ def execute_tool(
             model = args.get("target_model")
             if not prompt:
                 raise ValueError("任务内容不能为空")
-            if provider not in {"auto", "agy", "codex", "claude", "dsh", "deepseek", "ollama"}:
+            if provider not in (runtime_registry.known_provider_ids() - {"local"}):
                 raise ValueError("未知执行器")
             # An explicit Hub selection already reflects the current turn and memory.
             # Only auto should fall back to legacy routing rules.

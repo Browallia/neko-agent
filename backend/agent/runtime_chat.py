@@ -8,12 +8,13 @@ from backend.core import telemetry
 from backend.core.storage import count_tokens
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, get_adapter
 from backend.runtime.adapters.process import run_async_stream
+from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
 
 def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None):
-    if provider in ("agy", "codex", "claude", "dsh"):
+    if provider in ("agy", "codex", "claude", "dsh") or runtime_registry.is_profile(provider):
         yield from cli_chat.stream(
             provider, model, messages, tools, effort,
             prefix_hash=prefix_hash, session_state=session_state, images=images, web_settings=web_settings,
@@ -25,7 +26,10 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
     adapter = get_adapter(provider)
     if adapter is None:
         raise RuntimeFailure(f"不支持的执行器：{provider}")
-    turn = RuntimeTurn(messages=messages, model=model, tools=tools, timeout=60, images=images)
+    descriptor = runtime_registry.get_descriptor(provider)
+    if descriptor and not descriptor.capabilities.supports_tools:
+        tools = None
+    turn = RuntimeTurn(provider_protocol=descriptor.protocol if descriptor else "", messages=messages, model=model, tools=tools, effort=effort, provider_id=provider, timeout=60, images=images)
     schemas = tools
 
     def prepare(request, backend):
@@ -73,6 +77,9 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
             call for call in calls
             if (name := (call.get("function") or {}).get("name")) not in WEB_TOOLS or name in allowed
         ]
+    if descriptor:
+        allowed = {tool['function']['name'] for tool in schemas or []}
+        calls = [call for call in calls if (call.get('function') or {}).get('name') in allowed]
     if provider == "ollama":
         allowed = {tool["function"]["name"] for tool in schemas or []}
         cards = [call for call in calls if call["function"]["name"] == "present_options"]

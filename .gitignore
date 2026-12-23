@@ -141,3 +141,5 @@ tests/*
 
 !tests/test_updater.py
 !tests/test_devices.py
+!tests/test_runtime_provider_plugin.py
+!tests/test_codex_profile_runner.py

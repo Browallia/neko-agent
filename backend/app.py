@@ -116,6 +116,7 @@ from backend.runtime import (
     subtasks,
 )
 from backend.runtime.adapters import dsh_acp, dsh_config
+from backend.runtime.provider_registry import registry as runtime_registry
 from backend.safety.broker import get_approval_broker
 from backend.version import DB_SCHEMA_VERSION, build_id
 
@@ -614,7 +615,7 @@ def search_endpoint(
 
 
 
-Provider = Literal["agy", "codex", "claude", "dsh", "auto", "local", "ollama", "deepseek"]
+Provider = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{1,39}$")]
 QuotedRole = Literal["user", "assistant"]
 DecisionMode = Literal["option", "custom", "delegate"]
 
@@ -692,7 +693,9 @@ def chat_stats():
             "provider_efforts": public["provider_efforts"],
             "effective_effort": public["effective_effort"],
             "cloud": config.USE_DEEPSEEK,
+            "providers": public["providers"],
             "models": {
+                **{pid: resolved_model(pid, override if chosen == pid else "", settings) for pid in runtime_registry.plugin_routes(main=True)},
                 **{
                     k: (
                         (override if chosen == k else "")
@@ -709,7 +712,9 @@ def chat_stats():
             },
             "deepseek_models": ds_models if config.DEEPSEEK_API_KEY else [],
             "subtask_routes": routes,
-            "provider_notices": {"dsh": dsh_config.health().detail} if "dsh" not in routes else {},
+            "provider_notices": {**({"dsh": dsh_config.health().detail} if "dsh" not in routes else {}),
+                                 **{pid: info['notice'] or info['status'] for pid, info in public['providers'].items()
+                                    if not info['health']['available']}},
             "codex_efforts": codex_catalog.choices(),
             "settings": public,
             "usage": usage,
@@ -1121,6 +1126,8 @@ def generate_events(turn, cloud, provider, *, images=()):
 
     effective_provider = _effective_auto_provider() if provider == "auto" else provider
     can_see_image = effective_provider in ("agy", "codex", "claude", "dsh", "ollama")
+    if custom := runtime_registry.get(effective_provider):
+        can_see_image = custom.descriptor.capabilities.supports_vision
     if images and effective_provider == "codex":
         main_provider, override = selection()
         selected_model = turn.get("_model") or (
@@ -1144,7 +1151,7 @@ def generate_events(turn, cloud, provider, *, images=()):
     local_model = bool(
         (text or images) and not offline(provider) and effective_provider == "ollama"
     )
-    if cloud or effective_provider in ("agy", "codex", "claude", "dsh") or local_model:
+    if cloud or (effective_provider in ("agy", "codex", "claude", "dsh") or runtime_registry.get(effective_provider)) or local_model:
         answer = ""
         tool_calls_trace: list[dict] = []
         pending_tools = {}
@@ -1175,7 +1182,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                         model,
                         images=images,
                     )
-            elif effective_provider in ("agy", "codex", "claude", "dsh"):
+            elif (effective_provider in ("agy", "codex", "claude", "dsh") or runtime_registry.get(effective_provider)):
                 main_provider, override = selection()
                 cur_settings = get_settings()
                 model = turn.get("_model") or resolved_model(
@@ -1600,6 +1607,8 @@ def respond(
 ):
     if provider == "auto":
         provider = selection()[0]
+    if provider not in runtime_registry.known_provider_ids() or (runtime_registry.get(provider) and provider not in runtime_registry.plugin_routes(main=True)):
+        raise HTTPException(400, '未知或不可用的主聊执行器')
     if provider == "dsh" and not (health := dsh_config.health()).available:
         raise HTTPException(400, health.detail)
     if provider in ("agy", "codex", "claude", "dsh") and provider == selection()[0]:

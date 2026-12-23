@@ -23,6 +23,7 @@ from backend.knowledge.router import SECRET
 from backend.runtime import runners
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, dsh_acp, get_adapter
 from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
+from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
@@ -92,19 +93,25 @@ async def invoke(provider: str, model: str, prompt: str, effort: str = ""):
         )
 
 
+def _thread_key(provider, suffix):
+    if provider in ("codex", "claude", "dsh"):
+        return f"{provider}_main_thread_{suffix}"
+    return f"provider_thread:{provider}:{suffix}"
+
+
 def clear_native_session(provider: str = "codex") -> None:
     """Invalidate persisted native CLI thread continuity (e.g. on compaction or model switch)."""
-    if provider not in ("codex", "claude", "dsh"):
+    if provider not in ("codex", "claude", "dsh") and not runtime_registry.is_profile(provider):
         return
     if provider == "dsh":
         dsh_acp.retire_main_session()
     try:
         storage.set_settings(
             {
-                f"{provider}_main_thread_id": "",
-                f"{provider}_main_thread_key": "",
-                f"{provider}_main_thread_last_mid": "",
-                f"{provider}_main_thread_cb_revs": "",
+                _thread_key(provider, "id"): "",
+                _thread_key(provider, "key"): "",
+                _thread_key(provider, "last_mid"): "",
+                _thread_key(provider, "cb_revs"): "",
             }
         )
     except (OSError, sqlite3.Error):
@@ -126,11 +133,11 @@ def _parse_cb_revs(raw: str) -> dict[int, int]:
 def _load_native_session_meta(provider: str, key: str) -> tuple[str, int, dict[int, int]]:
     try:
         settings = storage.get_settings()
-        if settings.get(f"{provider}_main_thread_key") == key:
-            sid = settings.get(f"{provider}_main_thread_id", "")
-            raw_mid = str(settings.get(f"{provider}_main_thread_last_mid", "") or "").strip()
+        if settings.get(_thread_key(provider, "key")) == key:
+            sid = settings.get(_thread_key(provider, "id"), "")
+            raw_mid = str(settings.get(_thread_key(provider, "last_mid"), "") or "").strip()
             last_mid = int(raw_mid) if raw_mid.isdecimal() else 0
-            cb_revs = _parse_cb_revs(settings.get(f"{provider}_main_thread_cb_revs", ""))
+            cb_revs = _parse_cb_revs(settings.get(_thread_key(provider, "cb_revs"), ""))
             return sid, last_mid, cb_revs
     except (OSError, sqlite3.Error, ValueError):
         pass
@@ -153,15 +160,15 @@ def _save_native_session(
         return
     try:
         patch = {
-            f"{provider}_main_thread_id": session_id,
-            f"{provider}_main_thread_key": key,
+            _thread_key(provider, "id"): session_id,
+            _thread_key(provider, "key"): key,
         }
         if last_mid is not None:
-            patch[f"{provider}_main_thread_last_mid"] = str(int(last_mid))
+            patch[_thread_key(provider, "last_mid")] = str(int(last_mid))
         if cb_revs is not None:
             # Retain only the latest 32 tracked callback revisions to keep settings compact.
             trimmed = dict(sorted(cb_revs.items())[-32:])
-            patch[f"{provider}_main_thread_cb_revs"] = json.dumps(trimmed, separators=(",", ":"))
+            patch[_thread_key(provider, "cb_revs")] = json.dumps(trimmed, separators=(",", ":"))
         storage.set_settings(patch)
     except (OSError, sqlite3.Error):
         pass
@@ -518,8 +525,12 @@ def stream(
     in_turn_key = (session_state or {}).get("session_key", "")
     retired_session = (session_state or {}).get("retired_session", "")
     base_session_key = f"{provider}|{model}|{effort}|{prefix_hash}|mcp={int(use_app_mcp)}"
+    if runtime_registry.is_profile(provider):
+        import hashlib
+        identity = repr(adapter.web_capability_key()).encode()
+        base_session_key += "|profile=" + hashlib.sha256(identity).hexdigest()[:24]
     session_key = base_session_key
-    allow_native_tools = provider in ("codex", "claude", "dsh")
+    allow_native_tools = (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider))
 
     active_tools = tools
     full_system = user_payload = ""
@@ -532,7 +543,7 @@ def stream(
     next_cb_revs: dict[int, int] = {}
     cold_header = (
         _cold_stats_header(provider, model, turn_mid)
-        if (use_app_mcp and provider in ("codex", "claude") and turn_mid is not None)
+        if (use_app_mcp and (provider in ("codex", "claude") or runtime_registry.is_profile(provider)) and turn_mid is not None)
         else ""
     )
     is_idle_paused = None
@@ -548,7 +559,7 @@ def stream(
             and (in_turn_key == session_key or (not in_turn_key and web_settings is None))
         )
         loaded_session, last_mid, seen_cb_revs = "", 0, {}
-        if not is_followup_round and prefix_hash and provider in ("codex", "claude", "dsh"):
+        if not is_followup_round and prefix_hash and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
             loaded_session, last_mid, seen_cb_revs = _load_native_session_meta(
                 provider, session_key
             )
@@ -597,7 +608,7 @@ def stream(
         _, _, fallback = _build_round_payload(
             messages, active_tools, is_followup_round=False
         )
-        if provider in ("codex", "claude", "dsh") and sys_dynamic:
+        if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) and sys_dynamic:
             payload = _wrap_turn_context(payload, sys_dynamic)
             fallback = _wrap_turn_context(fallback, sys_dynamic)
             turn = replace(turn, system_static=sys_static, system_dynamic="")
@@ -641,7 +652,9 @@ def stream(
 
     def factory(cancel_event: asyncio.Event):
         async def _gen():
+            desc = runtime_registry.get_descriptor(provider)
             turn_req = RuntimeTurn(
+                provider_id=provider, provider_protocol=desc.protocol if desc else "",
                 messages=[],
                 model=model or "default",
                 workdir=workdir,
@@ -650,10 +663,10 @@ def stream(
                 allow_native_tools=allow_native_tools,
                 images=images,
                 timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
-                idle_timeout=180.0 if provider in ("codex", "claude", "dsh") else None,
+                idle_timeout=180.0 if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) else None,
                 is_idle_paused=is_idle_paused,
                 main_session=provider == "dsh",
-                midloop_steer=steer_hook if provider == "dsh" or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
+                midloop_steer=steer_hook if provider == "dsh" or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
             )
             stream_it = (
                 stream_with_web(adapter, turn_req, web_settings, cancel_event, prepare=prepare)

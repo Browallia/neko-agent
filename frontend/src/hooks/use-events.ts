@@ -23,6 +23,7 @@ export type AppEvent = {
     | "briefing"
     | "topics"
     | "plugins"
+    | "providers"
     | "skills"
     | "message"
     | "chat_user_message"

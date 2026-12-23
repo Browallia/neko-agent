@@ -44,6 +44,7 @@ from backend.runtime import (
 )
 from backend.runtime.adapters import dsh_config
 from backend.runtime.adapters.base import PendingMessage, TurnControl
+from backend.runtime.provider_registry import registry as runtime_registry
 
 api = APIRouter(prefix="/api/subtasks")
 TaskId = Annotated[int, Path(gt=0, le=2**63 - 1)]
@@ -81,7 +82,7 @@ DEPENDENCY_DIGEST_LIMIT = 8000
 _UNSET = object()
 
 
-TargetProvider = Literal["auto", "agy", "codex", "claude", "dsh", "ollama", "deepseek"]
+TargetProvider = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{1,39}$")]
 
 
 class LiveStreamBuffer:
@@ -356,14 +357,16 @@ def from_chat(text, provider, allow_deep_regex=True):
     route = "auto" if command else provider
     if command:
         parts = prompt.split(maxsplit=1)
-        if parts and parts[0].lower() in ("auto", "agy", "codex", "claude", "dsh", "deepseek", "ollama"):
+        if parts and runtime_registry.was_removed(parts[0].lower()):
+            raise HTTPException(400, "所选执行器已停用")
+        if parts and parts[0].lower() in runtime_registry.known_provider_ids() - {"local"}:
             route = parts[0].lower()
             prompt = parts[1] if len(parts) > 1 else ""
         elif route == "local":
             route = "auto"
         if not prompt:
             raise HTTPException(
-                400, "用法：/dispatch [agy|codex|claude|dsh|deepseek|ollama|auto] 任务内容"
+                400, "用法：/dispatch [执行器 ID 或 auto] 任务内容"
             )
     try:
         target, model, fallback = resolve_route(route, prompt=prompt)

@@ -54,6 +54,8 @@ from backend.plugins.sdk import (
     PluginContext,
     ViewRenderContext,
 )
+from backend.runtime.codex_profiles import HostCodexProfileFactory
+from backend.runtime.provider_registry import registry as runtime_registry
 
 logger = logging.getLogger(__name__)
 BUILTINS = config.PROJECT_ROOT / "plugins"
@@ -664,7 +666,8 @@ class PluginManager:
                         MappingProxyType(old_config),
                         MappingProxyType(cfg),
                     )
-                except PluginError:
+                    await package.instance.ctx.notify_providers_changed()
+                except Exception:
                     await self.unload(package)
                     package.broken = True
                     self.changed(plugin_id)
@@ -679,7 +682,7 @@ class PluginManager:
     def save_config(self, package, cfg, encoded, values):
         if cfg == package.config:
             if values != package.secrets:
-                self.vault.write(package.id, values)
+                self.vault.write_fields(package.id, values)
             return
         path = self.config_path(package.id)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -693,12 +696,12 @@ class PluginManager:
                 file.write(encoded)
                 file.flush()
                 if values != package.secrets:
-                    self.vault.write(package.id, values)
+                    self.vault.write_fields(package.id, values)
                 try:
                     temporary.replace(path)
                 except OSError:
                     if values != package.secrets:
-                        self.vault.write(package.id, package.secrets)
+                        self.vault.write_fields(package.id, package.secrets)
                     raise
             finally:
                 temporary.unlink(missing_ok=True)
@@ -752,6 +755,25 @@ class PluginManager:
                         if value
                     ),
                 )
+            vault = secrets.ScopedVault(self.vault, package.id) if 'secrets:own' in permissions else None
+
+            def current():
+                return package.instance is instance and package.failures < FAILURE_LIMIT
+
+            def result(ok):
+                if current():
+                    self.note_result(package, ok)
+
+            async def refresh(pid):
+                entry = runtime_registry.get(pid)
+                if not current() or not entry or entry.plugin_id != package.id:
+                    raise ValueError('provider is not active')
+                return await runtime_registry.refresh_provider(pid)
+
+            async def sync():
+                if current() and 'runtime:provider' in permissions:
+                    await runtime_registry.sync_plugin(package, instance, result, current)
+
             instance = plugin_class(
                 PluginContext(
                     package.id,
@@ -759,6 +781,11 @@ class PluginManager:
                     MappingProxyType(package.secrets),
                     deliver,
                     host_info=self.runtime_info if "host:info" in permissions else None,
+                    secret_vault=vault,
+                    codex_profiles=HostCodexProfileFactory(self.root, package.id, vault)
+                    if 'runtime:codex_profile' in permissions else None,
+                    notify_providers_changed=sync,
+                    refresh_runtime_provider=refresh if "runtime:provider" in permissions else None,
                     data_dir=data_dir if "storage:own" in permissions else None,
                     services=package.services,
                     notify_state_changed=partial(self.changed, package.id),
@@ -788,6 +815,8 @@ class PluginManager:
                 self.channel(instance, channel["id"])
             async with asyncio.timeout(package.timeout):
                 await instance.on_load()
+                if 'runtime:provider' in permissions:
+                    await runtime_registry.sync_plugin(package, instance, result)
         except (Exception, asyncio.CancelledError) as exc:
             logger.warning("插件 %s 加载失败", package.id)
             if instance:
@@ -832,6 +861,12 @@ class PluginManager:
 
     async def unload(self, package):
         instance, package.instance = package.instance, None
+        retired = runtime_registry.detach(package.id)
+        if retired:
+            with storage.database() as db:
+                for r in retired:
+                    db.execute('DELETE FROM settings WHERE key GLOB ?', (f'provider_thread:{r.descriptor.provider_id}:*',))
+        await runtime_registry.close(retired)
         for remove in package.unsubscribe:
             remove()
         package.unsubscribe.clear()
@@ -912,8 +947,9 @@ class PluginManager:
     async def uninstall(self, plugin_id):
         async with self.lock:
             package = self.get(plugin_id)
-            self.vault.write(plugin_id, {})
             await self.unload(package)
+            self.vault.write(plugin_id, {})
+            secrets.register(plugin_id + ":vault", ())
             shutil.rmtree(package.source)
             self.packages.pop(plugin_id)
             self.clear_webhook_buckets(plugin_id)
@@ -984,6 +1020,10 @@ class PluginManager:
         before = package.failures >= FAILURE_LIMIT
         package.failures = 0 if ok else package.failures + 1
         if before != (package.failures >= FAILURE_LIMIT):
+            if package.failures >= FAILURE_LIMIT:
+                retired = runtime_registry.detach(package.id)
+                if retired:
+                    asyncio.create_task(runtime_registry.close(retired))
             self.rebuild_skills()
             self.changed(package.id)
 

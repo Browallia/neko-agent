@@ -1110,7 +1110,7 @@ def web_search_settings() -> web_search_config.WebSearchConfig:
 def set_settings(patch: dict):
     with database() as db:
         for key, value in patch.items():
-            if key in DEFAULT_SETTINGS and value is not None:
+            if (key in DEFAULT_SETTINGS or re.fullmatch(r"provider_model:[a-z][a-z0-9_-]{1,39}", key) or re.fullmatch(r"provider_thread:[a-z][a-z0-9_-]{1,39}:(id|key|last_mid|cb_revs)", key)) and value is not None:
                 db.execute(
                     "INSERT INTO settings(key, value) VALUES(?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

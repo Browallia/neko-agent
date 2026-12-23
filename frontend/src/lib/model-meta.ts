@@ -1,12 +1,4 @@
-export type ProviderKey =
-  | "auto"
-  | "agy"
-  | "codex"
-  | "claude"
-  | "dsh"
-  | "deepseek"
-  | "ollama"
-  | "local";
+export type ProviderKey = string;
 
 export type ProviderMeta = {
   key: ProviderKey;
@@ -182,4 +174,23 @@ export function formatModelDisplay(
     description: parsedTier?.[2] || raw,
     raw,
   };
+}
+
+export type DynamicProviders = Record<string, {
+  display_name: string;
+  tagline: string;
+  badge_color?: string;
+  models: string[];
+  capabilities: { supports_main_chat: boolean };
+}>;
+
+export function resolveProviderMeta(key: string, dynamic?: DynamicProviders): ProviderMeta {
+  if (Object.prototype.hasOwnProperty.call(PROVIDER_META, key)) return PROVIDER_META[key];
+  const d = dynamic?.[key];
+  return { ...PROVIDER_META.auto, key, multiModel: true, name: d?.display_name || key,
+    tagline: d?.tagline || "自定义执行器", color: /^#[0-9a-f]{6}$/i.test(d?.badge_color || "") ? d!.badge_color! : PROVIDER_META.auto.color };
+}
+
+export function providerOrder(dynamic?: DynamicProviders): string[] {
+  return [...PROVIDER_ORDER, ...Object.keys(dynamic || {}).filter(k => dynamic![k].capabilities.supports_main_chat)];
 }

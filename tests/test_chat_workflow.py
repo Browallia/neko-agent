@@ -1218,7 +1218,7 @@ def test_confirmed_entry_strips_bullet_prefix_and_claude_provider_allowed(agent_
     patch = SettingsPatch(main_provider="claude", default_subtask_provider="claude")
     assert patch.main_provider == "claude"
     assert patch.default_subtask_provider == "claude"
-    assert "claude" in app_mod.Provider.__args__
+    assert app_mod.Chat(provider="claude", text="hello").provider == "claude"
 
     with storage.database() as db:
         mid = db.execute(

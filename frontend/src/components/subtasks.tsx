@@ -458,7 +458,7 @@ export function useSubtasks(
       }
       if (event.type === "sync") syncProgress = true;
       else if (event.type === "subtask_progress" && typeof event.id === "number") progress.add(event.id);
-      else if (event.type !== "subtasks") return;
+      else if (event.type !== "subtasks" && event.type !== "providers") return;
       dirty = true;
       void reconcile();
     });

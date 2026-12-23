@@ -39,6 +39,7 @@ from backend.plugins.secrets import redact_data
 from backend.runtime import aux_llm, codex_catalog, mcp_tools, subtasks
 from backend.runtime.adapters.process import run_async_stream
 from backend.runtime.local_tools import ToolRegistry
+from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.web_tools import WEB_TOOLS, WebTools
 
 logger = logging.getLogger(__name__)
@@ -354,7 +355,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         if round_idx < round_limit - 1 and not (provider == "ollama" and images):
             round_tools = (round_tools or []) + web_registry.schemas()
         mcp_ctx = None
-        if provider in ("codex", "claude", "dsh") and round_tools is not None:
+        if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) and round_tools is not None:
             turn_serial = {
                 "id": turn.get("id"),
                 "domain": turn.get("domain"),

@@ -8,8 +8,13 @@ from backend.agent import compaction, deepseek, preferences
 from backend.core import config, web_search_config
 from backend.core.storage import get_settings, set_settings
 from backend.runtime import adapters, codex_catalog, subtasks
+from backend.runtime.provider_registry import registry as runtime_registry
 
 router = APIRouter()
+
+
+def _provider_models(settings):
+    return {key.removeprefix('provider_model:'): value for key, value in settings.items() if key.startswith('provider_model:')}
 
 
 def public_settings(settings, provider, override, *, routes=None, auto_provider=None):
@@ -38,6 +43,9 @@ def public_settings(settings, provider, override, *, routes=None, auto_provider=
         effective_effort=effective_effort,
         codex_effort=codex_effort,
     )
+    public['providers'] = runtime_registry.public_providers()
+    public['provider_models'] = _provider_models(settings)
+    public = {k: v for k, v in public.items() if not k.startswith(('provider_thread:', 'provider_model:'))}
     public.pop("codex_effort_model", None)
     for provider_key in ("codex", "claude", "dsh"):
         for suffix in ("_main_thread_id", "_main_thread_key", "_main_thread_last_mid", "_main_thread_cb_revs"):
@@ -84,9 +92,8 @@ def update_instructions(body: Instructions):
 
 
 class SettingsPatch(BaseModel):
-    main_provider: (
-        Literal["auto", "agy", "codex", "claude", "dsh", "deepseek", "local", "ollama"] | None
-    ) = None
+    main_provider: str | None = Field(None, pattern=r"^[a-z][a-z0-9_-]{1,39}$")
+    provider_models: dict[str, str] | None = None
     agy_model: str | None = None
     codex_model: str | None = None
     claude_model: str | None = None
@@ -99,9 +106,7 @@ class SettingsPatch(BaseModel):
     web_search_tavily_api_key: str | None = Field(None, max_length=512, repr=False)
     web_search_brave_api_key: str | None = Field(None, max_length=512, repr=False)
     model_config = ConfigDict(extra="forbid")
-    default_subtask_provider: (
-        Literal["auto", "agy", "codex", "claude", "dsh", "deepseek", "ollama"] | None
-    ) = None
+    default_subtask_provider: str | None = Field(None, pattern=r"^[a-z][a-z0-9_-]{1,39}$")
     include_profile_in_cloud: bool | None = None
     deepseek_model: str | None = Field(None, max_length=80)
     post_subtask_review: Literal["off", "auto", "always"] | None = None
@@ -114,6 +119,9 @@ def _effective_auto_provider() -> str:
 def resolved_model(provider: str, override: str, settings: dict, *, routes=None) -> str:
     if provider == "auto":
         return resolved_model(_effective_auto_provider(), "", settings, routes=routes)
+    if entry := runtime_registry.get(provider):
+        return (override or _provider_models(settings).get(provider)
+                or entry.descriptor.default_model or next((m.id for m in entry.models), 'default'))
     if provider == "deepseek":
         return override or settings.get("deepseek_model") or deepseek.active_model()
     if provider in ("agy", "codex", "claude", "dsh"):
@@ -140,6 +148,19 @@ def update_settings(body: SettingsPatch):
     )
 
     patch = {}
+    if body.main_provider is not None and (body.main_provider not in runtime_registry.known_provider_ids() or
+            runtime_registry.get(body.main_provider) and body.main_provider not in runtime_registry.plugin_routes(main=True)):
+        raise HTTPException(422, '未知执行器')
+    if body.default_subtask_provider is not None and (body.default_subtask_provider not in runtime_registry.known_provider_ids() - {'local'} or
+            runtime_registry.get(body.default_subtask_provider) and body.default_subtask_provider not in routes):
+        raise HTTPException(422, '未知或不可用的执行器')
+    selected = _provider_models(prev_settings)
+    if body.provider_models is not None:
+        for pid, model_id in body.provider_models.items():
+            if model_id not in runtime_registry.plugin_routes(main=True).get(pid, ()):
+                raise HTTPException(400, '未知或不可用的模型')
+        selected.update(body.provider_models)
+        patch.update({'provider_model:' + pid: value for pid, value in body.provider_models.items()})
     for key in web_search_config.DEFAULTS:
         value = getattr(body, key)
         if value is None:
@@ -178,6 +199,8 @@ def update_settings(body: SettingsPatch):
         if chosen == prev_provider
         else prev_settings.get(chosen + "_model", ""),
     )
+    if runtime_registry.get(chosen):
+        new_override = selected.get(chosen, new_override)
     effective_provider = auto_provider if chosen == "auto" else chosen
     candidate = {**prev_settings, **patch}
     model = resolved_model(
@@ -216,9 +239,9 @@ def update_settings(body: SettingsPatch):
     if model_changed:
         from backend.agent import cli_chat
 
-        cli_chat.clear_native_session("codex")
-        cli_chat.clear_native_session("claude")
-        cli_chat.clear_native_session("dsh")
+        custom = {pid for pid in (prev_provider, chosen) if runtime_registry.get(pid)}
+        for pid in custom or ('codex', 'claude', 'dsh'):
+            cli_chat.clear_native_session(pid)
         handoff = compaction.prepare_handoff(
             prev_provider, prev_model, chosen, model
         )

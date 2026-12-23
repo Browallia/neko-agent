@@ -5,6 +5,7 @@ from threading import RLock
 
 from backend.core import storage
 from backend.knowledge.router import SECRET
+from backend.runtime.provider_registry import registry as runtime_registry
 
 LOCK = RLock()
 HEADER = "# 路由偏好\n\n"
@@ -43,12 +44,14 @@ def parse(text):
         provider = next(
             (
                 p
-                for p in ("agy", "codex", "claude", "dsh", "deepseek", "ollama", "auto", "local")
+                for p in sorted(runtime_registry.known_provider_ids(), key=len, reverse=True)
                 if target == p or target.startswith((p + " ", p + "-"))
             ),
             None,
         )
         model = target.removeprefix(provider + " ").strip() if provider else target
+        if provider and runtime_registry.get(provider) and target.startswith(provider + ' '):
+            model = match['target'].strip()[len(provider):].strip()
         if model == provider:
             model = ""
         if not provider and model == "gpt":
@@ -108,7 +111,12 @@ def validate_rules(rules):
             provider == "auto" or (provider == "local" and key == "main")
         ):
             continue
-        choices = subtasks.routes().get(provider, [])
+        routes = subtasks.routes()
+        if key == "main":
+            routes = routes | runtime_registry.plugin_routes(main=True)
+        choices = routes.get(provider, [])
+        if runtime_registry.get(provider) and key == "main" and provider not in runtime_registry.plugin_routes(main=True):
+            choices = []
         if not choices or model and model not in choices:
             raise HTTPException(400, f"执行器或模型不可用：{provider} {model}")
 

@@ -15,6 +15,7 @@ from backend.core import storage
 from backend.knowledge import semantic_router, skills, topics, wiki_engine
 from backend.knowledge.router import LABELS
 from backend.runtime import subtasks
+from backend.runtime.provider_registry import registry
 
 RUNNER_DESCRIPTIONS = {
     "agy": "综合分析/本地执行",
@@ -83,7 +84,8 @@ def _runner_catalog_block() -> str:
     lines: list[str] = []
     for key in sorted(avail.keys()):
         models = avail[key] or ["default"]
-        desc = RUNNER_DESCRIPTIONS.get(key, key)
+        d = registry.get_descriptor(key)
+        desc = d.display_name if d else RUNNER_DESCRIPTIONS.get(key, key)
         extra = f"等{len(models)}项" if len(models) > 1 else ""
         if key in ("codex", "claude", "agy", "dsh"):
             lines.append(f"- `{key}`({desc}; 默认{models[0]}{extra}, effort自动升档)")

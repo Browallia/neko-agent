@@ -127,8 +127,9 @@ import {
   type DecisionReplyPayload,
 } from "./components/decision-card";
 import {
-  PROVIDER_META,
-  PROVIDER_ORDER,
+  resolveProviderMeta,
+  providerOrder,
+  type DynamicProviders,
   formatModelDisplay,
   type ProviderKey,
 } from "./lib/model-meta";
@@ -209,6 +210,7 @@ type Settings = WebSearchPreferences & {
   deepseek_model: string;
 };
 type Stats = {
+  providers?: DynamicProviders;
   codex_efforts?: Record<string, string[]>;
   auto_provider?: string;
   provider_efforts?: ProviderEfforts;
@@ -794,8 +796,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   const remaining = stats?.remaining;
   const local = stats?.models.ollama ? "ollama" : "local";
+  const dispatchPrefix = new RegExp(`^/(?:dispatch|派发)\\s+(${[...new Set([...providerOrder(stats?.providers), ...Object.keys(stats?.providers || {})])].filter(k => k !== "local" && /^[a-z][a-z0-9_-]*$/.test(k)).join("|")})(?:\\s+|$)`, "i");
   const explicitRoute =
-    /^\/(?:dispatch|派发)\s+(agy|codex|claude|dsh|deepseek|ollama|auto)(?:\s|$)/i
+    dispatchPrefix
       .exec(draft.trim())?.[1]
       ?.toLowerCase();
   const explicitCloud = explicitRoute === "deepseek";
@@ -1733,6 +1736,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           setToast({ message: `上下文较长，已自动压缩早期 ${event.compacted.source_count} 轮摘要` });
         }
       }
+      if (type === "providers") json("chat/stats").then(setStats).catch(() => {});
       if (type === "offline") setEventsOffline(true);
       if (type === "sync") {
         setEventsOffline(false);
@@ -2045,15 +2049,16 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }
 
   async function choose(key: ProviderKey, selectedModel?: string) {
-    const patch: Record<string, string> = { main_provider: key };
-    if (selectedModel && PROVIDER_META[key].multiModel) {
-      patch[key + "_model"] = selectedModel;
+    const patch: Record<string, string | Record<string, string>> = { main_provider: key };
+    if (selectedModel && resolveProviderMeta(key, stats?.providers).multiModel) {
+      if (stats?.providers?.[key]) patch.provider_models = { [key]: selectedModel };
+      else patch[key + "_model"] = selectedModel;
     }
     const ok = await mutate("settings", patch, "PUT");
     if (ok) {
       setDismissedHandoffId(undefined);
       if (!active.length) {
-        const meta = PROVIDER_META[key];
+        const meta = resolveProviderMeta(key, stats?.providers);
         const fmt = selectedModel
           ? formatModelDisplay(key, selectedModel)
           : null;
@@ -2525,15 +2530,15 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   function models() {
     return (
       <>
-        {PROVIDER_ORDER.map(
+        {providerOrder(stats?.providers).map(
           (key) => {
             const value = key === "auto" ? stats?.model : stats?.models[key];
-            const meta = PROVIDER_META[key];
+            const meta = resolveProviderMeta(key, stats?.providers);
             const fmt =
               value && meta.multiModel
                 ? formatModelDisplay(key, value)
                 : null;
-            const Icon = PROVIDER_ICONS[key];
+            const Icon = PROVIDER_ICONS[key] || PROVIDER_ICONS.auto;
             return (
               <button
                 className="choice"
@@ -2618,6 +2623,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   const selectableModels = useMemo<Record<string, string[]>>(
     () => ({
+      ...Object.fromEntries(Object.entries(stats?.providers || {}).map(([k, v]) => [k, v.models])),
       agy: allSubtaskRoutes.agy || [],
       codex: allSubtaskRoutes.codex || [],
       claude: allSubtaskRoutes.claude || [],
@@ -2626,7 +2632,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         ? stats.deepseek_models
         : allSubtaskRoutes.deepseek || [],
     }),
-    [allSubtaskRoutes, stats?.deepseek_models],
+    [allSubtaskRoutes, stats?.deepseek_models, stats?.providers],
   );
 
   const navBody = (
@@ -2883,6 +2889,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {!locked && chat ? (
             <>
               <ModelPicker
+                dynamicProviders={stats?.providers}
                 provider={provider}
                 currentModel={model}
                 autoModel={stats?.model}
@@ -3752,10 +3759,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         description: "依据路由记忆与可用执行器自动选择",
                       },
                       ...Object.keys(allSubtaskRoutes).map((key) => {
-                        const meta = PROVIDER_META[key as ProviderKey];
+                        const meta = resolveProviderMeta(key, stats?.providers);
                         return {
                           value: key,
-                          label: runnerLabels[key] || key,
+                          label: meta.name,
                           dotColor: meta?.color,
                           description: allSubtaskRoutes[key]?.[0]
                             ? `默认模型：${allSubtaskRoutes[key][0]}`
@@ -3853,7 +3860,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               route +
                               " " +
                               draft.replace(
-                                /^\/(?:dispatch|派发)\s+(?:agy|codex|claude|dsh|ollama|deepseek|auto)\s+/i,
+                                dispatchPrefix,
                                 "",
                               ),
                           );
@@ -3924,7 +3931,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               </div>
               <div className="card">{models()}</div>
               <RuntimeUsage api={api} refreshKey={usageRefreshKey} />
-              {PROVIDER_META[provider as ProviderKey]?.multiModel &&
+              {resolveProviderMeta(provider, stats?.providers)?.multiModel &&
                 stats.models[provider] && (
                   <div className="card drawer-field-card">
                     <div className="drawer-field-head">
@@ -3932,10 +3939,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         className="ui-dot"
                         style={{
                           background:
-                            PROVIDER_META[provider as ProviderKey]?.color,
+                            resolveProviderMeta(provider, stats?.providers)?.color,
                         }}
                       />
-                      <b>{providers[provider]} 主模型</b>
+                      <b>{resolveProviderMeta(provider, stats.providers).name} 主模型</b>
                     </div>
                     <CustomSelect
                       ariaLabel="主模型"
@@ -4023,10 +4030,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       badgeTone: "default",
                     },
                     ...Object.keys(allSubtaskRoutes).map((k) => {
-                      const meta = PROVIDER_META[k as ProviderKey];
+                      const meta = resolveProviderMeta(k, stats?.providers);
                       return {
                         value: k,
-                        label: runnerLabels[k] || k,
+                        label: meta.name,
                         dotColor: meta?.color,
                         description: allSubtaskRoutes[k]?.[0]
                           ? `默认：${allSubtaskRoutes[k][0]}`
@@ -4039,13 +4046,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   }
                 />
                 <div className="engine-list">
-                  {(["agy", "codex", "dsh", "deepseek", "ollama"] as const).map(
+                  {([...new Set(["agy", "codex", "claude", "dsh", "deepseek", "ollama", ...Object.keys(stats.providers || {})])]).map(
                     (k) => {
                       const avail = Boolean(allSubtaskRoutes[k]?.length);
                       return (
                         <div key={k} className="row engine-row">
                           <span className={"dot " + (avail ? "ok" : "off")} />
-                          <span>{runnerLabels[k]}</span>
+                          <span>{resolveProviderMeta(k, stats.providers).name}</span>
                           <small style={{ marginLeft: "auto" }}>
                             {avail
                               ? `已就绪 · ${allSubtaskRoutes[k][0]}`
