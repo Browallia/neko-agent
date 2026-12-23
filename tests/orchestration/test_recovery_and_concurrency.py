@@ -155,7 +155,7 @@ def test_p1_02_approval_recovery_settles_upstream_by_delivery_owner(
     flags = next(call[2] for call in calls if call[0] == "hook" and call[1] == downstream)
     deferred = mode == "callback" and plan_state == "triggered"
     assert flags["handled_by_continuation"] == deferred
-    assert flags["delivery_deferred"] == deferred or plan_state == "pending"
+    assert flags["delivery_deferred"] == (deferred or plan_state == "pending")
     assert bool(subtasks.has_deferred_delivery(metadata(harness.row(downstream)))) == deferred
     assert bool(subtasks.has_deferred_delivery(metadata(harness.row(upstream)))) == deferred
     assert harness.plan_row(pid)["status"] == plan_state
@@ -332,8 +332,11 @@ def test_p1_03_continuation_worker_yields_to_queued_user(harness, monkeypatch):
     started = asyncio.Event()
 
     def start_chat(_app, _lock, _plan_id, _turn):
-        started.set()
-        return asyncio.create_task(asyncio.sleep(0))
+        try:
+            started.set()
+            return asyncio.create_task(asyncio.sleep(0))
+        finally:
+            _lock.release()
 
     monkeypatch.setattr(web, "start_continuation_chat", start_chat)
 
