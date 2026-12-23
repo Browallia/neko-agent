@@ -2,25 +2,41 @@
 
 import json
 import os
+import re
 import secrets
 import stat
 from contextlib import contextmanager
 from pathlib import Path
+from threading import RLock
 
 from backend.plugins.manifest import PLUGIN_ID
 
+_lock = RLock()
 _values: dict[str, tuple[str, ...]] = {}
 
 
 def register(plugin_id, values):
-    if values:
-        _values[plugin_id] = tuple(values)
-    else:
-        _values.pop(plugin_id, None)
+    with _lock:
+        values = tuple(values)
+        if values:
+            _values[plugin_id] = values
+        else:
+            _values.pop(plugin_id, None)
+
+
+def forget_plugin(plugin_id):
+    with _lock:
+        prefixes = (plugin_id + ":",)
+        if plugin_id == "neko-plugin-custom-providers":
+            prefixes += ("custom-providers:",)  # Legacy registration namespace.
+        for key in list(_values):
+            if key == plugin_id or key.startswith(prefixes):
+                del _values[key]
 
 
 def redact(text: str, extra=()) -> str:
-    values = {value for group in _values.copy().values() for value in group}
+    with _lock:
+        values = {value for group in _values.values() for value in group}
     values.update(extra)
     for value in sorted(values, key=len, reverse=True):
         text = text.replace(value, "[已脱敏]")
@@ -53,6 +69,7 @@ def contains(data, secret):
 
 class SecretStore:
     def __init__(self, root: Path):
+        self.lock = RLock()
         self.path = root / "plugin_secrets"
 
     @contextmanager
@@ -96,6 +113,25 @@ class SecretStore:
             except FileNotFoundError:
                 return {}
 
+    def update(self, plugin_id, changes):
+        with self.lock:
+            values = self.read(plugin_id)
+            for key, value in changes.items():
+                if value is None:
+                    values.pop(key, None)
+                else:
+                    values[key] = value
+            self.write(plugin_id, values)
+
+    def write_fields(self, plugin_id, values):
+        with self.lock:
+            dynamic = {
+                k: v
+                for k, v in self.read(plugin_id).items()
+                if k.startswith(ScopedVault.prefix)
+            }
+            self.write(plugin_id, values | dynamic)
+
     def write(self, plugin_id, values):
         name = self.filename(plugin_id)
         with self.directory() as directory:
@@ -124,3 +160,49 @@ class SecretStore:
                     os.unlink(temp, dir_fd=directory)
                 except FileNotFoundError:
                     pass
+
+
+class ScopedVault:
+    """Dynamic entries share the credential file but cannot shadow manifest fields."""
+
+    prefix = "vault:"
+
+    def __init__(self, store, plugin_id):
+        self.store, self.plugin_id = store, plugin_id
+        self.refresh_redaction()
+
+    def refresh_redaction(self):
+        values = self.store.read(self.plugin_id)
+        register(
+            self.plugin_id + ":vault",
+            [v for k, v in values.items() if k.startswith(self.prefix)],
+        )
+
+    def list_keys(self):
+        return tuple(
+            k[len(self.prefix) :]
+            for k in self.store.read(self.plugin_id)
+            if k.startswith(self.prefix)
+        )
+
+    def has(self, name):
+        return self.get(name) is not None
+
+    def get(self, name):
+        return self.store.read(self.plugin_id).get(self.prefix + name)
+
+    @staticmethod
+    def validate_key(name):
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", name):
+            raise ValueError("invalid vault key")
+
+    async def set(self, name, value):
+        self.validate_key(name)
+        if not isinstance(value, str) or not value or len(value) > 16384:
+            raise ValueError("invalid credential")
+        self.store.update(self.plugin_id, {self.prefix + name: value})
+        self.refresh_redaction()
+
+    async def delete(self, name):
+        self.store.update(self.plugin_id, {self.prefix + name: None})
+        self.refresh_redaction()

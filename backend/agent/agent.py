@@ -39,6 +39,7 @@ from backend.plugins.secrets import redact_data
 from backend.runtime import aux_llm, codex_catalog, mcp_tools, subtasks
 from backend.runtime.adapters.process import run_async_stream
 from backend.runtime.local_tools import ToolRegistry
+from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.web_tools import WEB_TOOLS, WebTools
 
 logger = logging.getLogger(__name__)
@@ -141,8 +142,14 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     choice = turn.get("_preference_choice")
     recent_limit, max_turn_chars, profile_budget = compaction.prompt_budget(provider, model)
     handoff_id = None
+    native = compaction.is_native(provider) and compaction.context_v2_enabled()
+    cold_background = {} if native else None
+    native_directives = []
     with database() as db:
         db.execute("BEGIN")
+        epoch = turn.get("_context_epoch")
+        if epoch is None:
+            epoch = compaction.session_epoch(db)
         if not local_model:
             envelope = harness.assemble_prompt(
                 db,
@@ -152,7 +159,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 local_stream=False,
                 preference_choice=choice,
             )
-            system = envelope.full_system_prompt
+            system = envelope.static_prefix if native else envelope.full_system_prompt
             prefix_hash = envelope.prefix_hash
         else:
             system = (
@@ -197,7 +204,9 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             include_subtasks=not has_harness_ledger,
             include_todos=not has_harness_ledger,
             handoff_note=handoff_note,
-            recent_limit=recent_limit,
+            recent_limit=compaction.KEEP_RECENT_TURNS if native else recent_limit,
+            min_recent_turns=compaction.KEEP_RECENT_TURNS if native else 4,
+            cold_background=cold_background,
             max_turn_chars=max_turn_chars,
             profile_budget=profile_budget,
         )
@@ -270,15 +279,17 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     elif auth_request:
         approved = [(program, probe) for program, probe in approved if probe == "auth_status"]
     if not local_model and (approved or auth_request):
-        messages[0]["content"] += (
+        native_directives.append(
             "\n本轮可用程序与检查项（空则明确说明限制，勿绕过权限）：" + str(approved)
         )
     turn = {**turn, "_checks": approved, "_known_tasks": known_tasks}
     guard_answer = bool(approved) and not explicit_dispatch
     if direct:
-        messages[0]["content"] += (
+        native_directives.append(
             "\n本轮主聊直接处理，不派发。追问核验时不要重写偏好或查询旧任务。"
         )
+    if not native:
+        messages[0]["content"] += "".join(native_directives)
     corrected = False
     results = {}
 
@@ -307,6 +318,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     external_tools = ToolRegistry(subtasks.safe_detail)
     external_loaded = False
 
+    turn_start = len(messages) - 1
     round_limit = MAX_TOOL_ROUNDS
     for round_idx in range(MAX_TOOL_ROUNDS + 4):
         if round_idx >= round_limit:
@@ -354,7 +366,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         if round_idx < round_limit - 1 and not (provider == "ollama" and images):
             round_tools = (round_tools or []) + web_registry.schemas()
         mcp_ctx = None
-        if provider in ("codex", "claude", "dsh") and round_tools is not None:
+        if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) and round_tools is not None:
             turn_serial = {
                 "id": turn.get("id"),
                 "domain": turn.get("domain"),
@@ -379,7 +391,12 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             images=images if not cli_session_state.get("session_id") else (),
             web_settings=web_settings,
             mcp_turn_ctx=mcp_ctx,
-            **({"steer_hook": steer_hook} if provider in ("codex", "dsh") and steer_hook else {}),
+            **({"native_prompt": runtime_chat.cli_chat.NativePrompt(
+                envelope, directives="".join(native_directives), epoch=epoch,
+                mid=turn["id"], turn_start=turn_start, **cold_background,
+            )}
+               if native else {}),
+            **({"steer_hook": steer_hook} if (provider in ("codex", "dsh") or runtime_registry.is_profile(provider)) and steer_hook else {}),
         )
         with closing(stream):
             for ev in stream:
@@ -702,7 +719,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 err.get("error") or "无效工具请求" for err in round_tool_errors
             )
             messages.append({"role": "user", "content": f"系统提示：{errors_text}"})
-        if steer_hook and provider in ("deepseek", "ollama") and round_idx + 1 < MAX_TOOL_ROUNDS + 4:
+        if steer_hook and (provider in ("deepseek", "ollama") or (runtime_registry.get(provider) and not runtime_registry.is_profile(provider))) and round_idx + 1 < MAX_TOOL_ROUNDS + 4:
             claimed = steer_hook.claim()
             if claimed:
                 new_text = "\n\n".join(message.text for message in claimed if message.text)

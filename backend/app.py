@@ -116,6 +116,7 @@ from backend.runtime import (
     subtasks,
 )
 from backend.runtime.adapters import dsh_acp, dsh_config
+from backend.runtime.provider_registry import registry as runtime_registry
 from backend.safety.broker import get_approval_broker
 from backend.version import DB_SCHEMA_VERSION, build_id
 
@@ -614,7 +615,7 @@ def search_endpoint(
 
 
 
-Provider = Literal["agy", "codex", "claude", "dsh", "auto", "local", "ollama", "deepseek"]
+Provider = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{1,39}$")]
 QuotedRole = Literal["user", "assistant"]
 DecisionMode = Literal["option", "custom", "delegate"]
 
@@ -692,7 +693,9 @@ def chat_stats():
             "provider_efforts": public["provider_efforts"],
             "effective_effort": public["effective_effort"],
             "cloud": config.USE_DEEPSEEK,
+            "providers": public["providers"],
             "models": {
+                **{pid: resolved_model(pid, override if chosen == pid else "", settings) for pid in runtime_registry.plugin_routes(main=True)},
                 **{
                     k: (
                         (override if chosen == k else "")
@@ -709,7 +712,9 @@ def chat_stats():
             },
             "deepseek_models": ds_models if config.DEEPSEEK_API_KEY else [],
             "subtask_routes": routes,
-            "provider_notices": {"dsh": dsh_config.health().detail} if "dsh" not in routes else {},
+            "provider_notices": {**({"dsh": dsh_config.health().detail} if "dsh" not in routes else {}),
+                                 **{pid: info['notice'] or info['status'] for pid, info in public['providers'].items()
+                                    if not info['health']['available']}},
             "codex_efforts": codex_catalog.choices(),
             "settings": public,
             "usage": usage,
@@ -1120,7 +1125,14 @@ def generate_events(turn, cloud, provider, *, images=()):
         return execution.reply_message_id if execution else turn["id"]
 
     effective_provider = _effective_auto_provider() if provider == "auto" else provider
+    if not runtime_registry.main_selectable(effective_provider):
+        notice = "当前主聊执行器已停用或不可用。"
+        turn["_continuation_error"] = notice
+        yield {"delta": notice}
+        return
     can_see_image = effective_provider in ("agy", "codex", "claude", "dsh", "ollama")
+    if custom := runtime_registry.get(effective_provider):
+        can_see_image = custom.descriptor.capabilities.supports_vision
     if images and effective_provider == "codex":
         main_provider, override = selection()
         selected_model = turn.get("_model") or (
@@ -1144,7 +1156,7 @@ def generate_events(turn, cloud, provider, *, images=()):
     local_model = bool(
         (text or images) and not offline(provider) and effective_provider == "ollama"
     )
-    if cloud or effective_provider in ("agy", "codex", "claude", "dsh") or local_model:
+    if cloud or custom or effective_provider in ("agy", "codex", "claude", "dsh") or local_model:
         answer = ""
         tool_calls_trace: list[dict] = []
         pending_tools = {}
@@ -1153,6 +1165,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         runtime_trace = telemetry.Trace()
         outcome = "interrupted"
         model = ""
+        context_epoch = None
         live_chunks: list[str] = []
         streamed_failure = ""
         with database() as db:
@@ -1175,7 +1188,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                         model,
                         images=images,
                     )
-            elif effective_provider in ("agy", "codex", "claude", "dsh"):
+            elif effective_provider != "deepseek":
                 main_provider, override = selection()
                 cur_settings = get_settings()
                 model = turn.get("_model") or resolved_model(
@@ -1193,12 +1206,15 @@ def generate_events(turn, cloud, provider, *, images=()):
                     return agent.run_deepseek_turn(turn, prompt)
 
             prompt = model_text(turn)
-            auto_comp = compaction.maybe_auto_compact(
+            auto_comp = compaction.prepare_turn_rotation(
                 before_id=turn["id"], provider="ollama" if local_model else effective_provider,
-                model=model, input_chars=len(prompt),
+                model=model, input_chars=len(prompt), preference_choice=bool(turn.get("_preference_choice")),
             )
             if auto_comp and auto_comp.get("compaction"):
                 yield {"compacted": auto_comp["compaction"]}
+            with database() as db:
+                context_epoch = compaction.session_epoch(db)
+            turn["_context_epoch"] = context_epoch
             streamed_live = False
             with telemetry.track(runtime_trace):
                 for ev in guarded_stream(run, prompt, steered_texts=execution.steered_texts if execution else None):
@@ -1278,7 +1294,9 @@ def generate_events(turn, cloud, provider, *, images=()):
         finally:
             try:
                 with database() as db:
-                    runtime_trace.save(db, effective_provider, model, outcome, turn_id=reply_id())
+                    runtime_trace.save(
+                        db, effective_provider, model, outcome, turn_id=reply_id(), session_epoch=context_epoch,
+                    )
             except sqlite3.Error:
                 logger.warning("Could not persist chat trace")
         from backend.runtime.adapters.process import get_current_cancel_token
@@ -1372,6 +1390,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                 })
         if completed:
             turn["_decision_applied"] = True
+            turn["_context_precompute"] = (effective_provider, model, context_epoch)
         if (
             completed
             and not choice
@@ -1387,6 +1406,9 @@ def generate_events(turn, cloud, provider, *, images=()):
 def continuation_reply(turn):
     provider = selection()[0]
     effective_provider = _effective_auto_provider() if provider == "auto" else provider
+    if not runtime_registry.main_selectable(effective_provider):
+        turn["_continuation_error"] = "当前主聊执行器已停用或不可用。"
+        return
     cloud = effective_provider == "deepseek" and bool(config.DEEPSEEK_API_KEY)
     if offline(provider) or (effective_provider == "deepseek" and not cloud):
         turn["_continuation_error"] = "当前没有可执行续跑的主聊模型。"
@@ -1600,6 +1622,8 @@ def respond(
 ):
     if provider == "auto":
         provider = selection()[0]
+    if not runtime_registry.main_selectable(provider):
+        raise HTTPException(400, '未知或不可用的主聊执行器')
     if provider == "dsh" and not (health := dsh_config.health()).available:
         raise HTTPException(400, health.detail)
     if provider in ("agy", "codex", "claude", "dsh") and provider == selection()[0]:

@@ -17,6 +17,7 @@ from backend.plugins.manifest import WEBHOOK_DEFAULT_BODY_BYTES, WEBHOOK_DEFAULT
 from backend.plugins.sdk import WebhookRequest
 from backend.plugins.secrets import redact_data
 from backend.runtime.app_mcp import PLUGIN_BRIDGE_PATH
+from backend.runtime.provider_registry import registry as runtime_registry
 
 router = APIRouter()
 INTERNAL_PLUGIN_PATH = PLUGIN_BRIDGE_PATH
@@ -384,6 +385,8 @@ async def internal_mcp(request: Request):
     if not isinstance(body, dict):
         raise HTTPException(400, "无效的 MCP 请求")
     operation = body.get("operation")
+    if operation == "routing_snapshot":
+        return runtime_registry.routing_snapshot()
     if operation == "read_skill":
         try:
             item = await asyncio.to_thread(skills.read_skill, body.get("slug"))

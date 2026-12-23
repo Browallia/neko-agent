@@ -12,6 +12,7 @@ from backend.runtime.adapters.claude import ClaudeBareAdapter
 from backend.runtime.adapters.codex import CodexAppServerAdapter
 from backend.runtime.adapters.dsh import DshAdapter
 from backend.runtime.adapters.openai_compat import OllamaAdapter, OpenAICompatAdapter
+from backend.runtime.provider_registry import registry
 
 _ADAPTERS: dict[str, Any] = {
     "agy": AgyAdapter(),
@@ -24,11 +25,11 @@ _ADAPTERS: dict[str, Any] = {
 
 
 def get_adapter(name: str) -> RuntimeAdapter | None:
-    return _ADAPTERS.get(name)
+    return registry.get_adapter(name)
 
 
 def list_adapters() -> dict[str, RuntimeAdapter]:
-    return dict(_ADAPTERS)
+    return _ADAPTERS | {pid: r.adapter for pid, r in registry.snapshot().items()}
 
 
 def resolve_auto_provider(

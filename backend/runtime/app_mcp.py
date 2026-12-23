@@ -10,6 +10,7 @@ import sys
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -264,6 +265,7 @@ def execute_mcp_call(
     from backend.agent import decisions, reply_sanitizer, tool_schemas
     from backend.agent.tools import execute_tool
     from backend.plugins import manager as plugins
+    from backend.runtime.provider_registry import registry
 
     args = arguments if isinstance(arguments, dict) else {}
     turn = ctx.setdefault("turn", {})
@@ -381,9 +383,15 @@ def execute_mcp_call(
         result_obj = skill_response
         summary = f"读取 Skill 未成功：{skill_response['error']}"
     else:
-        ok, result_obj, summary, subtask_row = execute_tool(
-            name, args, turn, request_approval=_remote_safety_check
-        )
+        routes = nullcontext()
+        if plugins.host() is None:
+            routes = registry.remote_routes(
+                lambda: _plugin_rpc({"operation": "routing_snapshot"}, timeout=1)
+            )
+        with routes:
+            ok, result_obj, summary, subtask_row = execute_tool(
+                name, args, turn, request_approval=_remote_safety_check
+            )
     if name == "list_subtasks" and ok and isinstance(turn.get("_known_tasks"), set):
         turn["_known_tasks"].update(item["id"] for item in result_obj.get("subtasks", []))
     if subtask_row is not None and isinstance(turn.get("_known_tasks"), set):

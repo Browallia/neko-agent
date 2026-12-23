@@ -229,6 +229,15 @@ def test_same_state_step_emits_updated_output_preview(run_agy):
     assert [event.value for event in events if event.kind == "usage"] == [0]
 
 
+def test_prompt_tokens_are_context_depth_for_text_turn(run_agy):
+    events, _ = run_agy([_result(response="完成", usage={
+        "prompt_tokens": 1800, "completion_tokens": 100,
+    })])
+    usage = next(event for event in events if event.kind == "usage")
+    assert usage.meta["input_tokens"] == 1800
+    assert usage.meta["context_tokens"] == 1800
+
+
 @pytest.mark.parametrize(
     ("exit_code", "error", "stderr", "web_backend", "failure_type"),
     [

@@ -127,8 +127,9 @@ import {
   type DecisionReplyPayload,
 } from "./components/decision-card";
 import {
-  PROVIDER_META,
-  PROVIDER_ORDER,
+  resolveProviderMeta,
+  providerOrder, mainPluginModels, subtaskProviders, dispatchPattern,
+  type DynamicProviders,
   formatModelDisplay,
   type ProviderKey,
 } from "./lib/model-meta";
@@ -198,6 +199,8 @@ type DreamStatus = {
   error?: string;
 };
 type Settings = WebSearchPreferences & {
+  context_rotate_max_tokens: string;
+  context_idle_rotate_hours: string;
   main_effort?: string;
   codex_effort?: string;
   effective_effort?: string;
@@ -209,6 +212,7 @@ type Settings = WebSearchPreferences & {
   deepseek_model: string;
 };
 type Stats = {
+  providers?: DynamicProviders;
   codex_efforts?: Record<string, string[]>;
   auto_provider?: string;
   provider_efforts?: ProviderEfforts;
@@ -651,6 +655,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [onlineDevices, setOnlineDevices] = useState<number | null>();
   const authGeneration = useRef(0);
+  const contextRequest = useRef(0);
+  const contextWriteRequest = useRef(0);
+  const contextSettingsRequest = useRef(0);
   const [usageRefreshKey, setUsageRefreshKey] = useState(0);
   const drawer = useRef<HTMLDialogElement>(null);
   const drawerBody = useRef<HTMLElement>(null);
@@ -671,6 +678,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setMobile(false);
     setVersionOpen(false);
     setDevicesOpen(false);
+    setCompactOpen(false);
     setOnlineDevices(undefined);
     setLocked(true);
   }, []);
@@ -794,8 +802,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   const remaining = stats?.remaining;
   const local = stats?.models.ollama ? "ollama" : "local";
+  const dispatchPrefix = dispatchPattern(stats?.providers);
   const explicitRoute =
-    /^\/(?:dispatch|派发)\s+(agy|codex|claude|dsh|deepseek|ollama|auto)(?:\s|$)/i
+    dispatchPrefix
       .exec(draft.trim())?.[1]
       ?.toLowerCase();
   const explicitCloud = explicitRoute === "deepseek";
@@ -847,6 +856,17 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     async (path: string, signal?: AbortSignal) => (await api(path, { signal })).json(),
     [api],
   );
+  const refreshContext = useCallback(async () => {
+    const generation = authGeneration.current;
+    const request = ++contextRequest.current;
+    const state: ContextState = await json("context");
+    if (generation === authGeneration.current && request === contextRequest.current) {
+      setStats((prev) =>
+        generation === authGeneration.current && request === contextRequest.current && prev
+          ? { ...prev, context_state: state } : prev,
+      );
+    }
+  }, [json]);
   const postJson = useCallback(
     async (path: string, body: Record<string, unknown>) =>
       (await api(path, {
@@ -857,6 +877,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     [api],
   );
   const ready = Boolean(stats) && !locked;
+  useEffect(() => {
+    if (!ready || !chat) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      void refreshContext().catch(() => {});
+    }, compactOpen ? 10_000 : 30_000);
+    return () => window.clearInterval(timer);
+  }, [ready, chat, compactOpen, refreshContext]);
   const subscribeEvents = useEvents(ready, api, observeBuild);
   useEffect(() => subscribeEvents(event => {
     if ((event.type === "devices" || event.type === "sync") && typeof event.online_count === "number") {
@@ -1731,12 +1759,15 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         if (approval) setApprovals((current) => upsertApproval(current, approval));
         if (event.compacted) {
           setToast({ message: `上下文较长，已自动压缩早期 ${event.compacted.source_count} 轮摘要` });
+          void refreshContext().catch(() => {});
         }
       }
+      if (type === "providers") json("chat/stats").then(setStats).catch(() => {});
       if (type === "offline") setEventsOffline(true);
       if (type === "sync") {
         setEventsOffline(false);
         void refreshChat();
+        void refreshContext().catch(() => {});
       }
       if (type === "sync" || type === "quotas" || type === "chat_done") void refreshQuotas(true);
       if (type === "sync" || type === "skills" || type === "plugins") {
@@ -1767,7 +1798,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       messageRequests.clear();
       unsubscribe();
     };
-  }, [archive, ready, refreshChat, subscribeEvents]);
+  }, [archive, ready, refreshChat, refreshContext, subscribeEvents]);
 
   useEffect(() => {
     if (dreamPhase !== "done") {
@@ -2025,35 +2056,63 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   async function compactNow() {
     if (compacting || busy) return;
+    const generation = authGeneration.current;
+    const write = ++contextWriteRequest.current;
+    contextRequest.current++;
     setCompacting(true);
-    setError("");
     try {
-      const res = await (
+      const res: { state?: ContextState; message: string } = await (
         await api("context/compact", { method: "POST" })
       ).json();
-      if (res.state) {
+      if (generation !== authGeneration.current) return;
+      contextRequest.current++;
+      if (res.state && write === contextWriteRequest.current) {
         setStats((prev) =>
-          prev ? { ...prev, context_state: res.state } : prev,
+          generation === authGeneration.current && write === contextWriteRequest.current && prev
+            ? { ...prev, context_state: res.state } : prev,
         );
       }
-      setToast({ message: res.message || "上下文已压缩" });
-    } catch (e) {
-      setError(String(e));
+      if (write === contextWriteRequest.current) setToast({ message: res.message || "上下文已压缩" });
+      else void refreshContext().catch(() => {});
     } finally {
       setCompacting(false);
     }
   }
 
+  async function saveContextSettings(patch: { context_rotate_max_tokens: number; context_idle_rotate_hours: number }) {
+    const generation = authGeneration.current;
+    const write = ++contextWriteRequest.current;
+    const settingsRequest = ++contextSettingsRequest.current;
+    contextRequest.current++;
+    const result: Settings & { context_state: ContextState } = await (
+      await api("settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      })
+    ).json();
+    if (generation !== authGeneration.current) return;
+    contextRequest.current++;
+    setStats((prev) => generation === authGeneration.current && prev ? {
+      ...prev,
+      settings: settingsRequest === contextSettingsRequest.current ? result : prev.settings,
+      context_state: write === contextWriteRequest.current ? result.context_state : prev.context_state,
+    } : prev);
+    if (settingsRequest === contextSettingsRequest.current) setToast({ message: "上下文设置已保存" });
+    if (write !== contextWriteRequest.current) void refreshContext().catch(() => {});
+  }
+
   async function choose(key: ProviderKey, selectedModel?: string) {
-    const patch: Record<string, string> = { main_provider: key };
-    if (selectedModel && PROVIDER_META[key].multiModel) {
-      patch[key + "_model"] = selectedModel;
+    const patch: Record<string, string | Record<string, string>> = { main_provider: key };
+    if (selectedModel && resolveProviderMeta(key, stats?.providers).multiModel) {
+      if (stats?.providers?.[key]) patch.provider_models = { [key]: selectedModel };
+      else patch[key + "_model"] = selectedModel;
     }
     const ok = await mutate("settings", patch, "PUT");
     if (ok) {
       setDismissedHandoffId(undefined);
       if (!active.length) {
-        const meta = PROVIDER_META[key];
+        const meta = resolveProviderMeta(key, stats?.providers);
         const fmt = selectedModel
           ? formatModelDisplay(key, selectedModel)
           : null;
@@ -2525,20 +2584,20 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   function models() {
     return (
       <>
-        {PROVIDER_ORDER.map(
+        {providerOrder(stats?.providers).map(
           (key) => {
             const value = key === "auto" ? stats?.model : stats?.models[key];
-            const meta = PROVIDER_META[key];
+            const meta = resolveProviderMeta(key, stats?.providers);
             const fmt =
               value && meta.multiModel
                 ? formatModelDisplay(key, value)
                 : null;
-            const Icon = PROVIDER_ICONS[key];
+            const Icon = PROVIDER_ICONS[key] || PROVIDER_ICONS.auto;
             return (
               <button
                 className="choice"
                 key={key}
-                disabled={!value || blocked}
+                disabled={!value || blocked || Boolean(stats?.providers?.[key] && !selectableModels[key]?.length)}
                 aria-pressed={provider === key}
                 onClick={() => choose(key)}
               >
@@ -2618,6 +2677,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   const selectableModels = useMemo<Record<string, string[]>>(
     () => ({
+      ...mainPluginModels(stats?.providers, stats?.provider_notices),
       agy: allSubtaskRoutes.agy || [],
       codex: allSubtaskRoutes.codex || [],
       claude: allSubtaskRoutes.claude || [],
@@ -2626,7 +2686,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         ? stats.deepseek_models
         : allSubtaskRoutes.deepseek || [],
     }),
-    [allSubtaskRoutes, stats?.deepseek_models],
+    [allSubtaskRoutes, stats?.deepseek_models, stats?.providers, stats?.provider_notices],
   );
 
   const navBody = (
@@ -2883,6 +2943,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {!locked && chat ? (
             <>
               <ModelPicker
+                dynamicProviders={stats?.providers}
                 provider={provider}
                 currentModel={model}
                 autoModel={stats?.model}
@@ -2946,11 +3007,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               {chat && (
                 <ContextCompactControl
                   state={stats?.context_state}
+                  settings={stats?.settings}
                   open={compactOpen}
                   onOpenChange={setCompactOpen}
                   compacting={compacting}
                   disabled={busy}
                   onCompact={compactNow}
+                  onSaveSettings={saveContextSettings}
+                  onRefresh={refreshContext}
                 />
               )}
               <button
@@ -3752,10 +3816,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         description: "依据路由记忆与可用执行器自动选择",
                       },
                       ...Object.keys(allSubtaskRoutes).map((key) => {
-                        const meta = PROVIDER_META[key as ProviderKey];
+                        const meta = resolveProviderMeta(key, stats?.providers);
                         return {
                           value: key,
-                          label: runnerLabels[key] || key,
+                          label: meta.name,
                           dotColor: meta?.color,
                           description: allSubtaskRoutes[key]?.[0]
                             ? `默认模型：${allSubtaskRoutes[key][0]}`
@@ -3853,7 +3917,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               route +
                               " " +
                               draft.replace(
-                                /^\/(?:dispatch|派发)\s+(?:agy|codex|claude|dsh|ollama|deepseek|auto)\s+/i,
+                                dispatchPrefix,
                                 "",
                               ),
                           );
@@ -3924,7 +3988,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               </div>
               <div className="card">{models()}</div>
               <RuntimeUsage api={api} refreshKey={usageRefreshKey} />
-              {PROVIDER_META[provider as ProviderKey]?.multiModel &&
+              {resolveProviderMeta(provider, stats?.providers)?.multiModel &&
                 stats.models[provider] && (
                   <div className="card drawer-field-card">
                     <div className="drawer-field-head">
@@ -3932,10 +3996,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         className="ui-dot"
                         style={{
                           background:
-                            PROVIDER_META[provider as ProviderKey]?.color,
+                            resolveProviderMeta(provider, stats?.providers)?.color,
                         }}
                       />
-                      <b>{providers[provider]} 主模型</b>
+                      <b>{resolveProviderMeta(provider, stats.providers).name} 主模型</b>
                     </div>
                     <CustomSelect
                       ariaLabel="主模型"
@@ -4023,10 +4087,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       badgeTone: "default",
                     },
                     ...Object.keys(allSubtaskRoutes).map((k) => {
-                      const meta = PROVIDER_META[k as ProviderKey];
+                      const meta = resolveProviderMeta(k, stats?.providers);
                       return {
                         value: k,
-                        label: runnerLabels[k] || k,
+                        label: meta.name,
                         dotColor: meta?.color,
                         description: allSubtaskRoutes[k]?.[0]
                           ? `默认：${allSubtaskRoutes[k][0]}`
@@ -4039,13 +4103,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   }
                 />
                 <div className="engine-list">
-                  {(["agy", "codex", "dsh", "deepseek", "ollama"] as const).map(
+                  {subtaskProviders(stats.providers).map(
                     (k) => {
                       const avail = Boolean(allSubtaskRoutes[k]?.length);
                       return (
                         <div key={k} className="row engine-row">
                           <span className={"dot " + (avail ? "ok" : "off")} />
-                          <span>{runnerLabels[k]}</span>
+                          <span>{resolveProviderMeta(k, stats.providers).name}</span>
                           <small style={{ marginLeft: "auto" }}>
                             {avail
                               ? `已就绪 · ${allSubtaskRoutes[k][0]}`

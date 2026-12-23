@@ -339,9 +339,11 @@ def test_p0_2_core_tools_slimming_and_claude_whitelist(isolated_env, monkeypatch
     assert len(tool_schemas.CORE_TOOLS) <= 15
 
     dispatch_schema = next(t for t in tool_schemas.TOOLS if t["function"]["name"] == "dispatch_subtask")
-    assert "claude" in dispatch_schema["function"]["parameters"]["properties"]["target_provider"]["enum"]
+    assert dispatch_schema["function"]["parameters"]["properties"]["target_provider"]["type"] == "string"
+    assert "enum" not in dispatch_schema["function"]["parameters"]["properties"]["target_provider"]
     route_schema = next(t for t in tool_schemas.TOOLS if t["function"]["name"] == "manage_routing_rule")
-    assert "claude" in route_schema["function"]["parameters"]["properties"]["provider"]["enum"]
+    assert route_schema["function"]["parameters"]["properties"]["provider"]["type"] == "string"
+    assert "enum" not in route_schema["function"]["parameters"]["properties"]["provider"]
 
     monkeypatch.setattr(subtasks, "resolve_route", lambda *a, **kw: ("claude", "default", None))
     monkeypatch.setattr(subtasks, "is_runner_quota_exhausted", lambda p: False)

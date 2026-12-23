@@ -109,10 +109,9 @@ async def terminate_process_group(
                     proc.kill()
             with suppress(OSError):
                 await proc.wait()
-    else:
-        # Even if leader exited, reap any lingering descendants in the same process group.
-        with suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
+    # The leader may exit on TERM while a descendant ignores it.
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
     for pipe in (proc.stdout, None if hasattr(proc, "stderr_tail") else proc.stderr):
         if pipe is not None:
             with suppress(OSError, RuntimeError):
@@ -130,7 +129,7 @@ async def managed_process(
     capture_stderr: bool = False,
     limit: int = 4 * 1024 * 1024,
 ) -> AsyncIterator[asyncio.subprocess.Process]:
-    proc = await asyncio.create_subprocess_exec(
+    spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv,
         cwd=cwd,
         env=env,
@@ -139,7 +138,13 @@ async def managed_process(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE if capture_stderr else stderr,
         limit=limit,
-    )
+    ))
+    try:
+        proc = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        # The OS may already have spawned the leader before asyncio returns its handle.
+        await terminate_process_group(await spawn)
+        raise
     stderr_task = None
     if capture_stderr and proc.stderr is not None:
         proc.stderr_tail = bytearray()
@@ -153,10 +158,14 @@ async def managed_process(
     try:
         yield proc
     finally:
-        await terminate_process_group(proc)
-        if stderr_task is not None:
-            stderr_task.cancel()
-            await asyncio.gather(stderr_task, return_exceptions=True)
+        reap = asyncio.create_task(terminate_process_group(proc))
+        try:
+            await asyncio.shield(reap)
+        finally:
+            await reap
+            if stderr_task is not None:
+                stderr_task.cancel()
+                await asyncio.gather(stderr_task, return_exceptions=True)
 
 
 def _stderr_suffix(proc: asyncio.subprocess.Process, workdir: str | None = None) -> str:
