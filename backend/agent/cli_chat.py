@@ -284,20 +284,79 @@ def _wrap_turn_context(user_text: str, sys_dynamic: str, cold_header: str = "") 
 @dataclass(frozen=True)
 class NativePrompt:
     envelope: PromptEnvelope
-    background: str
+    summary: str = ""
+    handoff_note: str = ""
+    core_memory: str = ""
+    profile: str = ""
     directives: str = ""
     epoch: int | None = None
-
-
-def _utf8_prefix(text: str, budget: int) -> str:
-    return text.encode("utf-8")[:max(0, budget)].decode("utf-8", errors="ignore")
 
 
 def _tagged(name: str, text: str) -> str:
     return f"<{name}>\n{text.strip()}\n</{name}>\n\n" if text.strip() else ""
 
 
-def _native_payloads(messages, prompt, settings, provider, callbacks, header, *, resumed):
+_BOOTSTRAP_CHARS = 5600  # About 3,500 tokens at 1.6 characters per token.
+_WIKI_HEADING = "## 相关 Wiki 记忆（完整内容用 read_wiki）"
+
+
+def _native_bootstrap(prompt, history, ledger):
+    env = prompt.envelope
+    remaining = _BOOTSTRAP_CHARS - len(_tagged("session_bootstrap", "x")) + 1
+    sections, overflow = [], []
+    def include(text, limit):
+        nonlocal remaining
+        if not text:
+            return
+        size = min(len(text), limit, max(0, remaining - 1))
+        if size:
+            sections.append(text[:size])
+            remaining -= size + 1
+        if size < len(text):
+            overflow.append(text[size:])
+
+    include(prompt.handoff_note, 900)
+    include(prompt.summary, 1500)
+    if history:
+        user_positions = [i for i, msg in enumerate(history) if msg.get("role") == "user"]
+        recent = history[user_positions[-4]:] if len(user_positions) >= 4 else history
+        heading = "## 近期对话\n"
+        dialogue_budget = min(1900, max(0, remaining - len(heading) - 1))
+        if dialogue_budget:
+            transcript = _format_dialogue_transcript(recent)
+            if len(transcript) > dialogue_budget:
+                per_message = max(0, dialogue_budget // len(recent) - 14)
+                transcript = _format_dialogue_transcript([
+                    {**msg, "content": str(msg.get("content") or "")[:per_message]} for msg in recent
+                ])
+            if transcript:
+                include(heading + transcript, len(heading) + dialogue_budget)
+    include(ledger, 1000)
+    include(env.scope, 160)
+
+    wiki_lines = "\n".join(line for _, line in env.wiki_hits[:2])[:600]
+    wiki = _WIKI_HEADING + "\n" + wiki_lines if wiki_lines else ""
+    optional = [text for text in (prompt.core_memory, prompt.profile, env.wiki_index, env.directory, wiki) if text]
+    # Reserve a share for each section first, then redistribute unused shares.
+    if optional and remaining > len(optional):
+        remaining -= len(optional)
+        share = remaining // len(optional)
+        sizes = [min(len(text), share) for text in optional]
+        remaining -= sum(sizes)
+        for i, text in enumerate(optional):
+            extra = min(len(text) - sizes[i], remaining)
+            sizes[i] += extra
+            remaining -= extra
+        sections.extend(text[:size] for text, size in zip(optional, sizes, strict=True) if size)
+        if wiki:
+            wiki_lines = wiki[:sizes[-1]].removeprefix(_WIKI_HEADING + "\n")
+    else:
+        wiki_lines = ""
+    seen = [wiki_id for wiki_id, line in env.wiki_hits[:2] if line in wiki_lines]
+    return _tagged("session_bootstrap", "\n".join(sections)), overflow, seen
+
+
+def _native_payloads(messages, prompt, settings, provider, callbacks, header, *, resumed, bridge_payloads=None):
     env = prompt.envelope
     key = f"{provider}_main_thread_"
     ledger = env.ledger or "## 当前未闭环账本（实时真值）\n暂无未闭环事项"
@@ -310,7 +369,6 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
         seen = []
     seen = [str(value) for value in seen]
     scoped = "" if resumed and settings.get(key + "scope") == env.scope else env.scope
-    wiki_heading = "## 相关 Wiki 记忆（完整内容用 read_wiki）"
     new_ids = []
     wiki_delta = []
     for wiki_id, line in env.wiki_hits:
@@ -319,47 +377,25 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
         elif len(new_ids) < 2:
             new_ids.append(wiki_id)
             wiki_delta.append(line)
-    wiki_delta = _utf8_prefix("\n".join(wiki_delta), 1800)[:600]
-    history = messages[1:-1]
+    wiki_delta = "\n".join(wiki_delta)[:600]
     user = str(messages[-1].get("content") or "") if len(messages) > 1 else ""
-
-    # Bound the bootstrap by UTF-8 bytes, a conservative bound for byte-based tokenizers.
-    # Reserve space for recent dialogue and the summary before allocating the remaining directory budget.
-    snippets = [
-        {**msg, "content": _utf8_prefix(str(msg.get("content") or ""), 1150 // max(1, len(history)))}
-        for msg in history
-    ]
-    historical = _format_dialogue_transcript(snippets)
-    reserved_ledger = ledger if len(ledger.encode()) <= 850 else ""
-    wiki_full = _utf8_prefix("\n".join(line for _, line in env.wiki_hits[:2]), 525)[:600]
-    priority = "\n".join(filter(None, (
-        env.scope,
-        _utf8_prefix(prompt.background, 900),
-        reserved_ledger,
-        f"## 近期对话\n{historical}" if historical else "",
-        wiki_heading + "\n" + wiki_full if wiki_full else "",
-    )))
-    priority = _utf8_prefix(priority, 3450)
-    budget = 3450 - len(priority.encode())
-    bootstrap = _tagged("session_bootstrap", priority + "\n" + _utf8_prefix(env.directory, budget - 1))
+    resumed_user, full_user = bridge_payloads if bridge_payloads is not None else (user, user)
+    bootstrap, overflow, seen_full = _native_bootstrap(prompt, messages[1:-1], ledger)
     directives = "\n".join(filter(None, (env.directives, prompt.directives)))
-    full_delta = _tagged("turn_delta", "\n".join(filter(None, (
-        header, directives, ledger if not reserved_ledger else "",
-    ))))
-    full = bootstrap + full_delta + user
+    full_delta = _tagged("turn_delta", "\n".join(filter(None, (header, directives, *overflow))))
+    full = bootstrap + full_delta + full_user
     delta = _tagged("turn_delta", "\n".join(filter(None, (
         header, scoped, directives,
         ledger if settings.get(key + "ledger_hash") != ledger_hash else "",
-        wiki_heading + "\n" + wiki_delta if wiki_delta else "",
+        _WIKI_HEADING + "\n" + wiki_delta if wiki_delta else "",
         *(str(item["content"]) for item in callbacks),
     ))))
-    seen_full = [wiki_id for wiki_id, line in env.wiki_hits[:2] if line in priority]
     seen_delta = [wiki_id for wiki_id, line in env.wiki_hits if wiki_id in new_ids and line in wiki_delta]
 
     def snapshot(ids):
         return {"scope": env.scope, "ledger_hash": ledger_hash, "seen_wikis": json.dumps(list(dict.fromkeys(ids))[-256:])}
 
-    return delta + user if resumed else full, full, snapshot(seen + seen_delta), snapshot(seen_full)
+    return delta + resumed_user if resumed else full, full, snapshot(seen + seen_delta), snapshot(seen_full)
 
 
 def _strip_fence(text: str) -> str:
@@ -655,8 +691,8 @@ def stream(
             )
         turn = replace(turn, session_id=in_turn_session if is_followup_round else loaded_session)
         next_cb_revs = seen_cb_revs
-        if use_app_mcp:
-            pending_callbacks = None
+        pending_callbacks = None
+        if use_app_mcp or native_prompt is not None:
             if turn_mid is not None:
                 callbacks, next_cb_revs = _collect_pending_callbacks(
                     last_mid=last_mid if loaded_session else 0,
@@ -666,12 +702,15 @@ def stream(
                 )
                 if loaded_session and last_mid > 0:
                     pending_callbacks = callbacks
+        if native_prompt is not None:
+            settings = storage.get_settings()
+            if native_prompt.epoch is not None and int(settings["main_context_epoch"]) != native_prompt.epoch:
+                turn = replace(turn, session_id="")
+                is_followup_round = False
+                pending_callbacks = None
+                next_cb_revs = {}
+        if use_app_mcp:
             if native_prompt is not None:
-                settings = storage.get_settings()
-                if native_prompt.epoch is not None and int(settings["main_context_epoch"]) != native_prompt.epoch:
-                    loaded_session = ""
-                    turn = replace(turn, session_id="")
-                    pending_callbacks = None
                 payload, fallback, incremental_snapshot, full_snapshot = _native_payloads(
                     messages, native_prompt, settings, provider, pending_callbacks or [], cold_header,
                     resumed=bool(turn.session_id),
@@ -703,20 +742,22 @@ def stream(
             if not backend or (backend == "builtin" and not web_mcp)
             else [tool for tool in tools or [] if tool["function"]["name"] not in WEB_TOOLS]
         )
+        bridge_messages = messages
+        if native_prompt is not None and not is_followup_round and len(messages) > 1:
+            # The fresh bootstrap carries the recent dialogue, and a resumed thread already has it.
+            bridge_messages = [messages[0], messages[-1]]
         sys_static, sys_dynamic, payload = _build_round_payload(
-            messages, active_tools, is_followup_round=is_followup_round
+            bridge_messages, active_tools, is_followup_round=is_followup_round
         )
         _, _, fallback = _build_round_payload(
-            messages, active_tools, is_followup_round=False
+            bridge_messages, active_tools, is_followup_round=False
         )
         if native_prompt is not None:
-            _, full, _, _ = _native_payloads(
-                messages, native_prompt, {}, provider, [], cold_header, resumed=False,
+            payload, fallback, incremental_snapshot, full_snapshot = _native_payloads(
+                messages, native_prompt, settings, provider, pending_callbacks or [], cold_header,
+                resumed=bool(turn.session_id), bridge_payloads=(payload, fallback),
             )
-            end = full.index("</session_bootstrap>") + len("</session_bootstrap>")
-            fallback = full[:end] + "\n\n" + fallback
-            if not is_followup_round:
-                payload = fallback
+            context_snapshots = (incremental_snapshot, full_snapshot)
         if provider in ("codex", "claude", "dsh") and sys_dynamic:
             payload = _wrap_turn_context(payload, sys_dynamic)
             fallback = _wrap_turn_context(fallback, sys_dynamic)

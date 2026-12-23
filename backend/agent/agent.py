@@ -142,7 +142,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     recent_limit, max_turn_chars, profile_budget = compaction.prompt_budget(provider, model)
     handoff_id = None
     native = provider in storage.NATIVE_PROVIDERS and compaction.context_v2_enabled()
-    cold_background = [] if native else None
+    cold_background = {} if native else None
     native_directives = []
     with database() as db:
         db.execute("BEGIN")
@@ -390,7 +390,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             web_settings=web_settings,
             mcp_turn_ctx=mcp_ctx,
             **({"native_prompt": runtime_chat.cli_chat.NativePrompt(
-                envelope, cold_background[0], "".join(native_directives), epoch=epoch,
+                envelope, directives="".join(native_directives), epoch=epoch, **cold_background,
             )}
                if native else {}),
             **({"steer_hook": steer_hook} if provider in ("codex", "dsh") and steer_hook else {}),

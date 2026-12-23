@@ -161,7 +161,14 @@ def summarize_context(
         parts.append("【已有会话摘要】\n" + previous_summary.strip()[:2000])
     if instructions_text.strip():
         parts.append("【用户路由与偏好规则】\n" + instructions_text.strip()[:800])
-    parts.append("【待压缩对话记录】\n" + turns_text.strip())
+    turns = turns_text.strip()
+    max_turn_chars = 12000
+    if len(turns) > max_turn_chars:
+        omission = "\n……（省略中间较早记录）……\n"
+        head_chars = max_turn_chars // 4
+        tail_chars = max_turn_chars - head_chars - len(omission)
+        turns = turns[:head_chars] + omission + turns[-tail_chars:]
+    parts.append("【待压缩对话记录】\n" + turns)
     messages = [
         {"role": "system", "content": prompt},
         {"role": "user", "content": "\n\n".join(parts)},

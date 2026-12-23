@@ -71,6 +71,7 @@ class PromptEnvelope:
     ledger: str = ""
     directory: str = ""
     wiki_hits: tuple[tuple[str, str], ...] = ()
+    wiki_index: str = ""
 
     @property
     def full_system_prompt(self) -> str:
@@ -300,6 +301,7 @@ def assemble_prompt(
     directory: list[str] = []
     ledger = ""
     wiki_hits = ()
+    wiki_index = ""
 
     if preference_choice:
         directives.append(
@@ -329,7 +331,7 @@ def assemble_prompt(
         # Pointer-only Wiki index to avoid duplicating discipline_rule expanded in _relevant_wiki_context.
         wiki_index = wiki_engine.compact_index(db, limit=24, include_rules=False)
         if wiki_index:
-            directory.append("## Wiki 索引（指针文件：memory/notes/index.md）\n" + wiki_index)
+            wiki_index = "## Wiki 索引（指针文件：memory/notes/index.md）\n" + wiki_index
         prev_row = db.execute(
             """SELECT content FROM messages
                WHERE id < ? AND callback_subtask_id IS NULL AND coalesce(system_record, 0)=0
@@ -349,11 +351,12 @@ def assemble_prompt(
 
     return PromptEnvelope(
         static_prefix=static_prefix,
-        dynamic_suffix="\n".join(filter(None, (scope, *directives, *directory, ledger, wiki))),
+        dynamic_suffix="\n".join(filter(None, (scope, *directives, *directory, wiki_index, ledger, wiki))),
         scope=scope,
         directives="\n".join(directives),
         ledger=ledger,
         directory="\n".join(directory),
         wiki_hits=wiki_hits,
+        wiki_index=wiki_index,
         prefix_hash=prefix_hash,
     )

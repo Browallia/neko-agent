@@ -682,12 +682,14 @@ def prepare_turn_rotation(
         elif reason == "idle":
             return None
         else:
-            base = staged or comp
+            base = staged if staged and (before_id is None or staged["upto_message_id"] < before_id) else comp
             rows = _source_rows(db, base["upto_message_id"] if base else 0, before_id)
             if len(rows) > KEEP_RECENT_TURNS:
                 rows = rows[:-KEEP_RECENT_TURNS]
             elif len(rows) > 1:
                 rows = rows[:-1]
+            else:
+                rows = []
             result = None
             if rows:
                 rows = _summary_input(db, rows)
@@ -695,8 +697,14 @@ def prepare_turn_rotation(
                 result = _insert_summary(
                     db, epoch + 1, _metadata(base, rows), summary, mode="auto", quality="rule", reason=reason,
                 )
+            if result is None:
+                return None
         _advance_epoch(db, epoch)
     if result:
+        _write_summary_mirror(result)
+        from backend.runtime.adapters import dsh_acp
+
+        dsh_acp.retire_main_session()
         return {"compacted": True, "compaction": result}
     return None
 
@@ -813,6 +821,7 @@ def prepare_handoff(from_provider, from_model, to_provider, to_model) -> dict | 
     """Record a model switch and invalidate all thread/summary work from the previous epoch."""
     if (from_provider, from_model) == (to_provider, to_model):
         return None
+    mirror = None
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
         epoch = session_epoch(db)
@@ -824,7 +833,8 @@ def prepare_handoff(from_provider, from_model, to_provider, to_model) -> dict | 
                 "UPDATE session_compactions SET status='active', mode='handoff', trigger_reason='handoff', session_epoch=? WHERE id=?",
                 (epoch + 1, staged["id"]),
             )
-            comp = staged
+            comp = dict(staged, status="active", mode="handoff", trigger_reason="handoff", session_epoch=epoch + 1)
+            mirror = comp
         else:
             rows = _source_rows(db, comp["upto_message_id"] if comp else 0, None)
             if len(rows) > KEEP_RECENT_TURNS or (not comp and len(rows) >= 2):
@@ -834,22 +844,29 @@ def prepare_handoff(from_provider, from_model, to_provider, to_model) -> dict | 
                 comp = _insert_summary(
                     db, epoch + 1, _metadata(comp, rows), summary, mode="handoff", quality="rule", reason="handoff",
                 )
+                mirror = comp
         _advance_epoch(db, epoch)
-        if not max_id:
-            return None
-        handoff = {
-            "from_provider": from_provider, "from_model": from_model or "",
-            "to_provider": to_provider, "to_model": to_model or "",
-            "at_message_id": max_id, "compaction_id": comp["id"] if comp else None,
-            "consumed": 0, "created_at": _now(),
-        }
-        cur = db.execute(
-            """INSERT INTO model_handoffs
-               (from_provider, from_model, to_provider, to_model, at_message_id, compaction_id, consumed, created_at)
-               VALUES (:from_provider,:from_model,:to_provider,:to_model,:at_message_id,:compaction_id,:consumed,:created_at)""",
-            handoff,
-        )
-        return dict(handoff, id=cur.lastrowid)
+        handoff = None
+        if max_id:
+            handoff = {
+                "from_provider": from_provider, "from_model": from_model or "",
+                "to_provider": to_provider, "to_model": to_model or "",
+                "at_message_id": max_id, "compaction_id": comp["id"] if comp else None,
+                "consumed": 0, "created_at": _now(),
+            }
+            cur = db.execute(
+                """INSERT INTO model_handoffs
+                   (from_provider, from_model, to_provider, to_model, at_message_id, compaction_id, consumed, created_at)
+                   VALUES (:from_provider,:from_model,:to_provider,:to_model,:at_message_id,:compaction_id,:consumed,:created_at)""",
+                handoff,
+            )
+            handoff = dict(handoff, id=cur.lastrowid)
+    if comp:
+        _write_summary_mirror(mirror or comp)
+    from backend.runtime.adapters import dsh_acp
+
+    dsh_acp.retire_main_session()
+    return handoff
 
 
 def pending_handoff_for_prompt(db, provider: str) -> tuple[int | None, str | None]:

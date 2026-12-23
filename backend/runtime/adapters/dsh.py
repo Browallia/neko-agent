@@ -202,7 +202,7 @@ async def _stream_headless(turn: RuntimeTurn, cancel):
     sid, prompt = turn.session_id, turn.user_text
     message_id = control.initial_message_id if control else None
     mode = "read-only" if dsh_config.readonly(turn) else "workspace-write"
-    totals = {}
+    total_tokens = 0
     steered_restart = False
     with dsh_config.temporary_patch(dsh_config.patch(turn, "headless")) as path:
         while True:
@@ -366,14 +366,12 @@ async def _stream_headless(turn: RuntimeTurn, cancel):
                 else:
                     yield RuntimeEvent("replace_text", answer)
             if usage_seen or context_tokens is not None:
-                for field, amount in version_usage.items():
-                    totals[field] = totals.get(field, 0) + amount
+                total_tokens += version_usage.get(
+                    "total_tokens", version_usage.get("input_tokens", 0) + version_usage.get("output_tokens", 0)
+                )
                 yield RuntimeEvent(
                     "usage",
-                    totals.get(
-                        "total_tokens",
-                        totals.get("input_tokens", 0) + totals.get("output_tokens", 0),
-                    ),
+                    total_tokens,
                     dict(version_usage, context_tokens=(
                         context_tokens if context_tokens is not None else
                         last_step_input if last_step_input is not None else version_usage.get("input_tokens")

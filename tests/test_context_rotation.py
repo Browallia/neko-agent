@@ -212,7 +212,7 @@ def test_native_bootstrap_and_delta_skip_unchanged_cold_content(home):
     )
     assert "<session_bootstrap>" in full and "会话上下文摘要" in full
     assert fallback == full
-    assert len(full.encode()) <= 3800
+    assert len(full.split("</session_bootstrap>", 1)[0]) <= cli_chat._BOOTSTRAP_CHARS
     assert "<session_bootstrap>" not in delta
     assert "会话上下文摘要" not in delta and "Wiki 目录" not in delta
     assert "当前未闭环账本" not in delta
