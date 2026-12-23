@@ -1,0 +1,140 @@
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from backend.core import config, storage
+from backend.plugins import manager
+from backend.plugins.sdk import (
+    ModelDescriptor,
+    ProviderCapabilities,
+    ProviderDescriptor,
+    ProviderHealth,
+)
+from backend.runtime import app_mcp, subtasks
+from backend.runtime.provider_registry import (
+    RegisteredProvider,
+    RuntimeProviderRegistry,
+    registry,
+)
+
+
+@pytest.fixture
+def bridge(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    storage.init()
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(domain,content,reply,created_at,archived) "
+            "VALUES ('work','test','',?,0)",
+            (subtasks.now(),),
+        ).lastrowid
+    host = RuntimeProviderRegistry()
+    host._entries["example-worker"] = RegisteredProvider(
+        plugin_id="example-plugin",
+        descriptor=ProviderDescriptor(
+            "example-worker",
+            "Example",
+            default_model="sample",
+            capabilities=ProviderCapabilities(supports_main_chat=False),
+        ),
+        provider=None,
+        adapter=None,
+        models=(ModelDescriptor("sample", reasoning_efforts=("low", "high")),),
+        health=ProviderHealth(True, "ready", "private diagnostic"),
+        profiles=object(),
+    )
+    calls = []
+
+    def rpc(payload, *, timeout):
+        assert payload == {"operation": "routing_snapshot"} and timeout <= 2
+        calls.append(payload)
+        return host.routing_snapshot()
+
+    monkeypatch.setattr(manager, "host", lambda: None)
+    monkeypatch.setattr(app_mcp, "_plugin_rpc", rpc)
+    return host, calls, {"turn": {"id": mid, "domain": "work"}}
+
+
+def test_remote_dispatch_and_retry(bridge):
+    host, calls, ctx = bridge
+    result = app_mcp.execute_mcp_call(
+        "dispatch_subtask",
+        {
+            "prompt": "verify",
+            "target_provider": "example-worker",
+            "target_model": "sample",
+            "target_effort": "high",
+        },
+        ctx,
+    )
+    assert result["ok"], result
+    assert result["target_model"] == "sample" and result["target_effort"] == "high"
+    assert len(calls) == 1 and registry.get("example-worker") is None
+    tid = result["subtask_id"]
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET status='failed' WHERE id=?", (tid,))
+    args = {"subtask_id": tid, "target_model": "new-model"}
+    assert not app_mcp.execute_mcp_call("retry_subtask", args, ctx)["ok"]
+    host._entries["example-worker"] = replace(
+        host.get("example-worker"), models=(ModelDescriptor("new-model"),)
+    )
+    result = app_mcp.execute_mcp_call("retry_subtask", args, ctx)
+    assert result["ok"], result
+    assert subtasks.detail(tid)["target_model"] == "new-model"
+    assert len(calls) == 3 and registry.get("example-worker") is None
+
+
+def test_remote_routing_rule(bridge):
+    host, calls, ctx = bridge
+
+    def upsert(key):
+        return app_mcp.execute_mcp_call(
+            "invoke_app_tool",
+            {
+                "name": "manage_routing_rule",
+                "arguments": {
+                    "action": "upsert",
+                    "key": key,
+                    "provider": "example-worker",
+                    "model": "sample",
+                },
+            },
+            ctx,
+        )
+
+    assert not upsert("main")["ok"]
+    assert upsert("code")["rules"]["code"] == ("example-worker", "sample")
+    host._entries["example-worker"] = replace(
+        host.get("example-worker"), health=ProviderHealth(False, "unavailable")
+    )
+    assert not upsert("code")["ok"]
+    assert len(calls) == 3 and registry.get("example-worker") is None
+
+
+def test_snapshot_isolation_and_fallback(bridge, monkeypatch):
+    host, calls, ctx = bridge
+    snapshot = host.routing_snapshot()
+    assert snapshot["providers"]["example-worker"] == {
+        "available": True,
+        "supports_main_chat": False,
+        "supports_subtasks": True,
+        "execution_kind": "api",
+        "default_model": "sample",
+        "models": {"sample": ["low", "high"]},
+    }
+    with registry.remote_routes(lambda: snapshot):
+        assert registry.get_descriptor("example-worker").default_model == "sample"
+        assert not registry.main_selectable("example-worker")
+        with registry.remote_routes(lambda: {}):
+            assert registry.get("example-worker") is None
+        assert registry.supported_efforts("example-worker", "sample") == ("low", "high")
+    app_mcp.execute_mcp_call("list_subtasks", {}, ctx)
+    monkeypatch.setattr(
+        manager, "host", lambda: SimpleNamespace(binding=lambda name: None)
+    )
+    args = {"prompt": "test", "target_provider": "example-worker"}
+    assert not app_mcp.execute_mcp_call("dispatch_subtask", args, ctx)["ok"]
+    assert not calls

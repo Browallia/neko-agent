@@ -6,11 +6,15 @@ import re
 import time
 from collections.abc import Mapping
 from concurrent.futures import Future
-from contextlib import aclosing, suppress
+from contextlib import aclosing, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
+from functools import cache
 from threading import RLock
 from types import MappingProxyType
 from typing import Any
+
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from backend.core import events
 from backend.plugins import secrets
@@ -18,6 +22,7 @@ from backend.plugins.sdk import (
     BUILTIN_PROVIDER_IDS,
     PROVIDER_ID_RE,
     ModelDescriptor,
+    ProviderCapabilities,
     ProviderDescriptor,
     ProviderHealth,
     RuntimeProvider,
@@ -151,7 +156,7 @@ class ManagedAdapter:
 class RegisteredProvider:
     plugin_id: str
     descriptor: ProviderDescriptor
-    provider: RuntimeProvider
+    provider: RuntimeProvider | None  # MCP routing metadata has no live provider.
     adapter: Any
     models: tuple[ModelDescriptor, ...] = ()
     health: ProviderHealth = ProviderHealth(False, "unconfigured")
@@ -166,6 +171,46 @@ class RegisteredProvider:
         return self.descriptor.provider_id
 
 
+class _Route(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    available: bool
+    supports_main_chat: bool
+    supports_subtasks: bool
+    execution_kind: str
+    default_model: str
+    models: dict[str, list[str]]  # model ID -> reasoning efforts
+
+    def entry(self, pid):
+        capabilities = ProviderCapabilities(
+            supports_main_chat=self.supports_main_chat,
+            supports_subtasks=self.supports_subtasks,
+            execution_kind=self.execution_kind,
+        )
+        models = {
+            mid: ModelDescriptor(mid, reasoning_efforts=tuple(efforts))
+            for mid, efforts in self.models.items()
+        }
+        return RegisteredProvider(
+            plugin_id="",
+            descriptor=ProviderDescriptor(
+                pid, pid, capabilities=capabilities, default_model=self.default_model
+            ),
+            provider=None,
+            adapter=None,
+            models=tuple(models.values()),
+            model_by_id=MappingProxyType(models),
+            health=ProviderHealth(
+                self.available, "ready" if self.available else "unavailable"
+            ),
+        )
+
+
+class _RoutingSnapshot(BaseModel):
+    providers: dict[str, _Route]
+    removed: list[str]
+
+
 class RuntimeProviderRegistry:
     def __init__(self):
         self._lock = RLock()
@@ -174,16 +219,64 @@ class RuntimeProviderRegistry:
         self._pollers = {}
         self._refreshes = {}
         self._draining = {}
+        self._remote = ContextVar("remote_routes", default=None)
+
+    def routing_snapshot(self):
+        # Allowlist routing fields only. Never serialize providers, profiles or diagnostics.
+        with self._lock:
+            entries = self._entries.copy()
+            removed = list(self._retired_ids.keys() - entries.keys())
+        providers = {}
+        for pid, entry in entries.items():
+            caps = entry.descriptor.capabilities
+            providers[pid] = {
+                "available": entry.health.available,
+                "supports_main_chat": caps.supports_main_chat,
+                "supports_subtasks": caps.supports_subtasks,
+                "execution_kind": caps.execution_kind,
+                "default_model": entry.descriptor.default_model,
+                "models": {m.id: list(m.reasoning_efforts) for m in entry.models},
+            }
+        return secrets.redact_data({"providers": providers, "removed": removed})
+
+    @contextmanager
+    def remote_routes(self, fetch):
+        """Lazy, consistent view for one MCP call, never installed in live entries."""
+
+        @cache
+        def load():
+            try:
+                data = _RoutingSnapshot.model_validate(fetch())
+            except ValidationError:
+                return None  # Older host or unavailable bridge: use local routes.
+            entries = {
+                pid: route.entry(pid)
+                for pid, route in data.providers.items()
+                if PROVIDER_ID_RE.fullmatch(pid) and pid not in BUILTIN_PROVIDER_IDS
+            }
+            return entries, frozenset(data.removed)
+
+        token = self._remote.set(load)
+        try:
+            yield
+        finally:
+            self._remote.reset(token)
 
     def get(self, pid):
+        if (load := self._remote.get()) and (view := load()):
+            return view[0].get(pid)
         with self._lock:
             return self._entries.get(pid)
 
     def snapshot(self):
+        if (load := self._remote.get()) and (view := load()):
+            return view[0].copy()
         with self._lock:
             return self._entries.copy()
 
     def was_removed(self, pid):
+        if (load := self._remote.get()) and (view := load()):
+            return pid in view[1]
         with self._lock:
             return pid not in self._entries and pid in self._retired_ids
 
