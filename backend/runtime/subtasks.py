@@ -2577,9 +2577,19 @@ def claim(exclude_ids: tuple[int, ...] = ()):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         excluded = ",".join("?" for _ in exclude_ids)
-        skip = f"AND id NOT IN ({excluded})" if exclude_ids else ""
+        skip = f"AND candidate.id NOT IN ({excluded})" if exclude_ids else ""
         queued_rows = db.execute(
-            f"SELECT * FROM subtasks WHERE status='queued' {skip} ORDER BY id ASC LIMIT 32",
+            f"""SELECT candidate.* FROM subtasks AS candidate
+                WHERE candidate.status='queued' {skip}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM json_each(
+                          CASE WHEN json_valid(candidate.depends_on_json)
+                               THEN candidate.depends_on_json ELSE '[]' END
+                      ) AS dependency
+                      JOIN subtasks AS upstream ON upstream.id=dependency.value
+                      WHERE upstream.status IN ('queued','running','waiting_approval')
+                  )
+                ORDER BY candidate.id ASC LIMIT 32""",
             exclude_ids,
         ).fetchall()
         for candidate in queued_rows:
@@ -2660,15 +2670,18 @@ def recover():
         ).fetchall()
         for row in waiting_rows:
             notify_terminal_plugin_hooks(db, row)
+            claims = continuations.on_terminal(db, row["id"])
             if row["delivery_mode"] == "callback":
-                if row["result_message_id"] is None:
+                if claims.triggered_plan_ids and row["result_message_id"] is None:
+                    _defer_delivery(db, row, _json_object(row["runner_meta"]), claims)
+                elif row["result_message_id"] is None:
                     _write_callback(db, row, _json_object(row["runner_meta"]), "failed", row["error"])
                 else:
                     event(db, row)
             else:
                 publish(db, row, "服务重启，原待确认操作已取消，可点击重试续接。")
-            continuations.on_terminal(db, row["id"])
-            _settle_upstream_delivery(db, row, delivered=False)
+            if not claims.triggered_plan_ids:
+                _settle_upstream_delivery(db, row, delivered=False)
         rows = db.execute("""UPDATE subtasks SET status='queued',started_at=NULL,progress=NULL,
            last_activity_at=NULL,attempt=attempt+1
            WHERE status='running' RETURNING *""").fetchall()

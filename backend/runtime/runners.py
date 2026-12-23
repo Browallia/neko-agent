@@ -501,6 +501,8 @@ async def run_agy(
     meta["duration_ms"] = int((time.monotonic() - started) * 1000)
     if turns_run:
         meta["num_turns"] = max(int(meta.get("num_turns") or 0), turns_run)
+    if not answer and not error:
+        error = "agy CLI 输出为空"
     return RunnerResult(text=answer, tokens=tokens, error=error, meta=meta)
 
 
@@ -990,7 +992,7 @@ async def run_api_model(
     started = time.monotonic()
     workdir = _safe_workdir(task.get("workdir"))
     reported = None
-    meta: dict[str, Any] = {}
+    meta: dict[str, Any] = {"sandbox": subtask_sandbox(task)}
     auxiliary = bool(task.get("auxiliary"))
     search_settings = (
         WebSearchConfig(mode="off") if auxiliary
@@ -1241,8 +1243,12 @@ async def run_api_model(
             index += 1
 
     timeout = config.SUBTASK_TIMEOUT
-    async with asyncio.timeout(timeout if timeout and timeout > 0 else None):
-        answer, reason = await wait_or_cancel(complete(), cancel_event)
+    try:
+        async with asyncio.timeout(timeout if timeout and timeout > 0 else None):
+            answer, reason = await wait_or_cancel(complete(), cancel_event)
+    except (TimeoutError, RuntimeFailure, OSError) as exc:
+        meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return RunnerResult(text=None, tokens=reported, error=str(exc) or "模型执行超时", meta=meta)
     meta["duration_ms"] = int((time.monotonic() - started) * 1000)
     if not answer.strip() or not (
         reason in ("stop", "length")

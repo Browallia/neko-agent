@@ -8,6 +8,7 @@ truly high-risk boundaries (L2 approval card) or unbypassable red lines (L3 hard
 from __future__ import annotations
 
 import ast
+import asyncio
 import contextvars
 import hashlib
 import json
@@ -309,13 +310,22 @@ def get_safety_context() -> SafetyContext:
 @contextmanager
 def safety_context(ctx: SafetyContext) -> Iterator[SafetyContext]:
     token = _SAFETY_CTX_VAR.set(ctx)
-    prev_local = getattr(_SAFETY_CTX_LOCAL, "ctx", None)
-    _SAFETY_CTX_LOCAL.ctx = ctx
+    # ContextVar already isolates asyncio tasks. A thread-local value shared by
+    # overlapping tasks can restore another task's context after it has exited.
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        use_thread_local = True
+        prev_local = getattr(_SAFETY_CTX_LOCAL, "ctx", None)
+        _SAFETY_CTX_LOCAL.ctx = ctx
+    else:
+        use_thread_local = False
     try:
         yield ctx
     finally:
         _SAFETY_CTX_VAR.reset(token)
-        _SAFETY_CTX_LOCAL.ctx = prev_local
+        if use_thread_local:
+            _SAFETY_CTX_LOCAL.ctx = prev_local
 
 
 def _home_dir() -> Path:

@@ -100,6 +100,8 @@ Thumbs.db
 
 # Keep private local tests ignored.
 tests/*
+!tests/orchestration/
+!tests/orchestration/*.py
 !tests/conftest.py
 !tests/test_r1_r7.py
 !tests/test_v2_harness_wiki.py

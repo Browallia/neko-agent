@@ -700,8 +700,8 @@ def execute_tool(
                 rows = db.execute(
                     """SELECT id, title, target_provider, target_model, target_effort, status,
                               created_at, started_at, finished_at, progress, error,
-                              report_path, workdir,
-                              substr(coalesce(result,''), 1, 950) AS _result_check,
+                              report_path, workdir, task_mode, runner_meta,
+                              substr(coalesce(result,''), 1, 950) AS result,
                               substr(coalesce(result,''), 1, 300) AS result_preview
                        FROM subtasks
                        WHERE (? IS NULL OR status=?)
@@ -710,15 +710,15 @@ def execute_tool(
                 ).fetchall()
             items = [dict(r) for r in rows]
             for item in items:
-                result_check = item.pop("_result_check", "")
-                report_path = item.pop("report_path", None)
+                item["delivery_status"] = subtasks.delivery_status(item)
+                item.pop("result", None)
+                item.pop("report_path", None)
                 workdir = item.pop("workdir", None)
-                item["waiting_auth"] = subtasks.is_waiting_for_auth(
-                    item["status"],
-                    result_check,
-                    item["error"],
-                    report_path=report_path,
+                item["task_mode"] = item.get("task_mode") or "execute"
+                item["sandbox"] = subtasks.safe_detail(
+                    subtasks._json_object(item.pop("runner_meta", None)).get("sandbox"), workdir
                 )
+                item["waiting_auth"] = item["delivery_status"] == "waiting_auth"
                 for key in ("title", "result_preview", "error", "progress"):
                     item[key] = subtasks.safe_detail(item[key], workdir)
             return (
@@ -792,12 +792,7 @@ def execute_tool(
                         "steps": raw_steps[-12:] if include_steps else [],
                         "live_buffer": subtasks.safe_detail(live_buf, row.get("workdir")) if live_buf else "",
                         "closeout": closeout_data,
-                        "waiting_auth": subtasks.is_waiting_for_auth(
-                            row["status"],
-                            row.get("result"),
-                            row.get("error"),
-                            report_path=row.get("report_path"),
-                        ),
+                        "waiting_auth": exec_data["delivery_status"] == "waiting_auth",
                         "error": subtasks.safe_detail(row.get("error"), row.get("workdir")),
                         "created_at": row["created_at"],
                         "finished_at": row.get("finished_at"),
