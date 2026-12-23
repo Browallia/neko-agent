@@ -6,9 +6,9 @@ import pytest
 
 from backend.agent import tools
 from backend.core import storage
-from backend.runtime import subtasks
+from backend.runtime import continuations, subtasks
 
-from .harness import closeout_text, metadata
+from .harness import RuntimeEvent, RuntimeFailure, closeout_text, metadata
 
 P0 = pytest.mark.orchestration_p0
 
@@ -67,6 +67,39 @@ def test_p0_01_risk_auth_and_attempt_report_isolation(harness, monkeypatch):
         item = (next(item for item in payload["subtasks"] if item["id"] == tid)
                 if name == "list_subtasks" else payload["subtask"])
         assert item["delivery_status"] == "waiting_auth" and item["waiting_auth"]
+
+
+@P0
+@pytest.mark.parametrize("outcome", ["done", "partial", "blocked", "failed"])
+def test_p0_01_real_runner_classification_reaches_dependencies_and_plan(harness, outcome):
+    parent = harness.dispatch()
+    child = harness.dispatch(depends_on=[parent])
+    plan = harness.plan(parent, mode="all_succeeded")
+    if outcome == "failed":
+        harness.adapters["codex"].queue(failure=RuntimeFailure("执行失败"))
+    else:
+        harness.adapters["codex"].queue(
+            RuntimeEvent("delta", closeout_text(outcome)),
+            RuntimeEvent("done", meta={"finish_reason": "stop"}),
+        )
+    asyncio.run(harness.step_subtask())
+    row = harness.row(parent)
+    assert row["status"] == ("failed" if outcome == "failed" else "done")
+    assert subtasks.delivery_status(row) == outcome
+    assert subtasks.callback_metadata(row, metadata(row), outcome)["delivery_status"] == outcome
+    with storage.database() as db:
+        downstream = subtasks._active_downstream_ids(db, parent, outcome)
+    assert downstream == ((child,) if outcome == "done" else ())
+    assert harness.plan_row(plan)["status"] == ("triggered" if outcome == "done" else "failed")
+    claimed = subtasks.claim()
+    if outcome == "done":
+        assert claimed["id"] == child
+        harness.finish(child, claimed["attempt"], "done", closeout_text(), auto_fallback=False)
+        asyncio.run(harness.step_continuation())
+    else:
+        assert claimed is None
+        assert harness.row(child)["status"] == "failed"
+    assert not subtasks.has_deferred_delivery(metadata(harness.row(parent)))
 
 
 @P0
@@ -158,3 +191,62 @@ def test_p0_06_deferred_chain_has_one_delivery_owner(harness):
         for tid in (a, b, c):
             assert len(harness.check.delivery_unique(tid)) <= 1
             assert not subtasks.has_deferred_delivery(metadata(harness.row(tid)))
+
+
+@P0
+@pytest.mark.parametrize("outcome", ["partial", "blocked"])
+def test_p0_06_non_success_upstream_continues_without_duplicate_delivery(harness, outcome):
+    a = harness.dispatch()
+    b = harness.dispatch(depends_on=[a], on_dep_fail="continue")
+    c = harness.dispatch(depends_on=[b])
+    plan = harness.plan(c)
+    harness.finish(a, subtasks.claim()["attempt"], "done", closeout_text(outcome),
+                   auto_fallback=False)
+    assert len(harness.callbacks(a)) == (1 if outcome == "blocked" else 0)
+    assert subtasks.claim()["id"] == b
+    harness.finish(b, 1, "done", closeout_text(), auto_fallback=False)
+    assert subtasks.claim()["id"] == c
+    harness.finish(c, 1, "done", closeout_text(), auto_fallback=False)
+    assert harness.plan_row(plan)["status"] == "triggered"
+    asyncio.run(harness.step_continuation())
+    for tid in (a, b, c):
+        assert len(harness.check.delivery_unique(tid)) <= 1
+
+
+@P0
+def test_p0_06_failed_middle_skips_tail_and_fails_plan(harness):
+    a = harness.dispatch()
+    b = harness.dispatch(depends_on=[a])
+    c = harness.dispatch(depends_on=[b], on_dep_fail="skip")
+    plan = harness.plan(c, mode="all_succeeded")
+    harness.finish(a, subtasks.claim()["attempt"], "done", closeout_text(), auto_fallback=False)
+    assert subtasks.claim()["id"] == b
+    harness.finish(b, 1, "failed", error="执行失败", auto_fallback=False)
+    assert subtasks.claim() is None
+    assert harness.row(c)["status"] == "cancelled"
+    assert harness.plan_row(plan)["status"] == "failed"
+    assert harness.plan_row(plan)["message_id"] is not None
+    for tid in (a, b, c):
+        assert len(harness.check.delivery_unique(tid)) <= 1
+
+
+@P0
+def test_p0_06_user_stops_triggered_plan_and_settles_chain_once(harness):
+    a = harness.dispatch()
+    b = harness.dispatch(depends_on=[a])
+    c = harness.dispatch(depends_on=[b])
+    plan = harness.plan(c)
+    for tid in (a, b, c):
+        task = subtasks.claim()
+        assert task["id"] == tid
+        harness.finish(tid, task["attempt"], "done", closeout_text(), auto_fallback=False)
+    ready = continuations.next_turn()
+    assert ready[0] == plan
+    continuations.finish_delivery(plan, ready[1]["id"], stopped=True)
+    assert harness.plan_row(plan)["status"] == "cancelled"
+    assert harness.plan_row(plan)["error"] == continuations.STOPPED_ERROR
+    with storage.database() as db:
+        message = db.execute("SELECT reply FROM messages WHERE id=?", (ready[1]["id"],)).fetchone()
+    assert message["reply"]
+    for tid in (a, b, c):
+        assert len(harness.check.delivery_unique(tid)) <= 1

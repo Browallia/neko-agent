@@ -1246,9 +1246,12 @@ async def run_api_model(
     try:
         async with asyncio.timeout(timeout if timeout and timeout > 0 else None):
             answer, reason = await wait_or_cancel(complete(), cancel_event)
-    except (TimeoutError, RuntimeFailure, OSError) as exc:
+    except TimeoutError as exc:
         meta["duration_ms"] = int((time.monotonic() - started) * 1000)
         return RunnerResult(text=None, tokens=reported, error=str(exc) or "模型执行超时", meta=meta)
+    except (RuntimeFailure, OSError) as exc:
+        meta["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return RunnerResult(text=None, tokens=reported, error=str(exc) or "模型执行失败", meta=meta)
     meta["duration_ms"] = int((time.monotonic() - started) * 1000)
     if not answer.strip() or not (
         reason in ("stop", "length")

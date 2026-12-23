@@ -1,13 +1,15 @@
 """P0 context seams and P1 common executor contracts."""
 
 import asyncio
+from contextlib import aclosing, asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
 
 from backend.agent import tools
 from backend.core import storage
 from backend.runtime import closeout, runners, subtask_review, subtasks
-from backend.runtime.adapters import dsh_config
+from backend.runtime.adapters import agy, codex, dsh_config
 from backend.runtime.adapters.base import RuntimeTurn
 from backend.runtime.adapters.claude import ClaudeBareAdapter
 
@@ -173,8 +175,40 @@ def test_p1_01_runner_result_contract(harness):
                 if kind == "normal":
                     parsed, visible = closeout.extract_closeout(result.text)
                     assert parsed["status"] == "done" and "<closeout>" not in visible
-                if kind == "multi" and provider != "agy":
+                if kind == "multi":
                     assert "第一轮" in result.text and "第二轮" in result.text
+
+        adapter.queue(RuntimeEvent("delta", "取消后不得交付"))
+        cancelled = asyncio.Event()
+        cancelled.set()
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(runners.run_subtask(task, [
+                {"role": "user", "content": "完成任务"}
+            ], noop, cancelled))
+
+
+@P1
+@pytest.mark.parametrize("failure,expected", [
+    (RuntimeFailure(""), "模型执行失败"),
+    (TimeoutError(), "模型执行超时"),
+])
+def test_p1_01_api_runner_empty_errors_keep_failure_category(harness, monkeypatch, failure, expected):
+    class BrokenAdapter:
+        async def stream(self, *_args):
+            raise failure
+            yield  # pragma: no cover
+
+    monkeypatch.setattr(runners.adapters, "get_adapter", lambda _provider: BrokenAdapter())
+
+    async def noop(*_args):
+        return None
+
+    result = asyncio.run(runners.run_api_model(
+        {"target_provider": "test-api", "target_model": "test", "auxiliary": True,
+         "workdir": str(harness.root)},
+        [{"role": "user", "content": "检查"}], noop, asyncio.Event(),
+    ))
+    assert result.error == expected and result.text is None
 
 
 @P1
@@ -187,3 +221,83 @@ def test_p1_01_cli_readonly_argument_mapping(monkeypatch, tmp_path):
     monkeypatch.setattr(dsh_config, "_sandbox_probe", lambda: True)
     patch = dsh_config.patch(turn, "headless")
     assert next(item for item in patch if item.get("id") == "sandbox-policy")["config"]["mode"] == "read-only"
+
+    requests = []
+
+    class Rpc:
+        async def request(self, method, payload, **_kwargs):
+            requests.append((method, payload))
+            if method == "thread/resume":
+                raise RuntimeFailure("原会话不可用")
+            if method == "turn/start":
+                return {"turn": {"id": "new-turn"}}
+            return {"thread": {"id": "new-thread"}}
+
+        async def next_notification(self, *_args):
+            return {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}
+
+    @asynccontextmanager
+    async def codex_process(*_args, **_kwargs):
+        yield object()
+
+    async def initialize(*_args):
+        return Rpc()
+
+    codex_adapter = codex.CodexAppServerAdapter()
+    monkeypatch.setattr(codex_adapter, "is_configured", lambda: True)
+    monkeypatch.setattr(codex_adapter, "_env", lambda: {})
+    monkeypatch.setattr(codex_adapter, "_initialize", initialize)
+    monkeypatch.setattr(codex, "managed_process", codex_process)
+    monkeypatch.setattr(codex.config, "CODEX_BIN", "fake-codex")
+
+    async def codex_start():
+        async with aclosing(codex_adapter.stream(turn)) as stream:
+            assert (await anext(stream)).kind == "session"
+
+    asyncio.run(codex_start())
+    assert requests[0][0] == "thread/start"
+    assert requests[0][1]["sandbox"] == "read-only"
+    assert requests[0][1]["approvalPolicy"] == "never"
+
+    resume_turn = RuntimeTurn(
+        messages=turn.messages, workdir=turn.workdir, sandbox="read-only",
+        allow_native_tools=True, session_id="00000000-0000-0000-0000-000000000010",
+        fallback_prompt="恢复失败后重放完整上下文",
+    )
+    requests.clear()
+    asyncio.run(_consume_codex_resume(codex_adapter, resume_turn, requests))
+    assert [method for method, _ in requests[:2]] == ["thread/resume", "thread/start"]
+    assert all(payload["sandbox"] == "read-only" for _, payload in requests[:2])
+
+    captured = []
+
+    @asynccontextmanager
+    async def agy_process(argv, *_args, **_kwargs):
+        captured.extend(argv)
+        yield SimpleNamespace(stdout=object(), stdin=SimpleNamespace(close=lambda: None))
+
+    async def agy_line(*_args, **_kwargs):
+        return b'{"event":"init"}'
+
+    monkeypatch.setattr(agy, "managed_process", agy_process)
+    monkeypatch.setattr(agy, "read_stdout_line", agy_line)
+    monkeypatch.setattr(agy.config, "AGY_BIN", "fake-agy")
+
+    async def agy_start():
+        async with aclosing(agy.AgyAdapter().stream(turn)) as stream:
+            assert (await anext(stream)).kind == "progress"
+            assert (await anext(stream)).kind == "progress"
+
+    asyncio.run(agy_start())
+    assert captured[captured.index("--mode") + 1] == "plan"
+    assert "--sandbox" in captured and "--disable-slash-commands" in captured
+    assert agy._READ_ONLY_PROMPT in captured[captured.index("--print") + 1]
+
+
+async def _consume_codex_resume(adapter, turn, requests):
+    async with aclosing(adapter.stream(turn)) as stream:
+        assert (await anext(stream)).meta["resumed"] is False
+        assert (await anext(stream)).kind == "progress"
+        assert (await anext(stream)).kind == "done"
+    turn_start = next(payload for method, payload in requests if method == "turn/start")
+    assert turn_start["input"][0]["text"] == turn.fallback_prompt

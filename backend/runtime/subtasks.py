@@ -1592,8 +1592,13 @@ def _active_downstream_ids(db, tid, delivered_status):
            WHERE status IN ('queued','running','waiting_approval')
              AND (?='done' OR on_dep_fail='continue')
              AND EXISTS(SELECT 1 FROM json_each(
-                 CASE WHEN json_valid(depends_on_json) THEN depends_on_json ELSE '[]' END
-             ) WHERE type IN ('integer','text') AND CAST(value AS TEXT)=CAST(? AS TEXT))
+                 CASE WHEN json_valid(depends_on_json) THEN
+                     CASE WHEN json_type(depends_on_json)='array'
+                          THEN depends_on_json ELSE '[]' END
+                 ELSE '[]' END
+             ) WHERE type IN ('integer','text')
+                 AND (type='integer' OR (value<>'' AND value NOT GLOB '*[^0-9]*'))
+                 AND CAST(value AS INTEGER)=?)
            ORDER BY id""",
         (delivered_status, tid),
     ))
@@ -2578,77 +2583,87 @@ def claim(exclude_ids: tuple[int, ...] = ()):
         db.execute("BEGIN IMMEDIATE")
         excluded = ",".join("?" for _ in exclude_ids)
         skip = f"AND candidate.id NOT IN ({excluded})" if exclude_ids else ""
-        queued_rows = db.execute(
-            f"""SELECT candidate.* FROM subtasks AS candidate
-                WHERE candidate.status='queued' {skip}
+        last_id = 0
+        while True:
+            queued_rows = db.execute(
+                f"""SELECT candidate.* FROM subtasks AS candidate
+                WHERE candidate.status='queued' AND candidate.id>? {skip}
                   AND NOT EXISTS (
                       SELECT 1 FROM json_each(
-                          CASE WHEN json_valid(candidate.depends_on_json)
-                               THEN candidate.depends_on_json ELSE '[]' END
+                          CASE WHEN json_valid(candidate.depends_on_json) THEN
+                              CASE WHEN json_type(candidate.depends_on_json)='array'
+                                   THEN candidate.depends_on_json ELSE '[]' END
+                          ELSE '[]' END
                       ) AS dependency
-                      JOIN subtasks AS upstream ON upstream.id=dependency.value
+                      JOIN subtasks AS upstream
+                        ON dependency.type IN ('integer','text')
+                       AND (dependency.type='integer' OR
+                            (dependency.value<>'' AND dependency.value NOT GLOB '*[^0-9]*'))
+                       AND upstream.id=CAST(dependency.value AS INTEGER)
                       WHERE upstream.status IN ('queued','running','waiting_approval')
                   )
                 ORDER BY candidate.id ASC LIMIT 32""",
-            exclude_ids,
-        ).fetchall()
-        for candidate in queued_rows:
-            dep_ids = _parse_depends_on(candidate["depends_on_json"] if "depends_on_json" in candidate.keys() else None)
-            if dep_ids:
-                placeholders = ",".join("?" for _ in dep_ids)
-                dep_rows = db.execute(
-                    f"SELECT * FROM subtasks WHERE id IN ({placeholders})",
-                    tuple(dep_ids),
-                ).fetchall()
-                row_map = {r["id"]: r for r in dep_rows}
-                status_map = {d: delivery_status(row_map[d]) if d in row_map else "missing" for d in dep_ids}
-                if any(status_map.get(d) in ("queued", "running", "waiting_approval") for d in dep_ids):
-                    continue
-                bad_deps = [d for d in dep_ids if status_map[d] != "done"]
-                if bad_deps:
-                    policy = (candidate["on_dep_fail"] if "on_dep_fail" in candidate.keys() else "fail") or "fail"
-                    bad_id = bad_deps[0]
-                    bad_row = row_map.get(bad_id)
-                    bad_meta = _json_object(bad_row["runner_meta"]) if bad_row else {}
-                    bad_closeout = bad_meta.get("closeout") if isinstance(bad_meta.get("closeout"), dict) else {}
-                    reason = bad_closeout.get("risk") or (bad_row["error"] if bad_row else None)
-                    if not reason and bad_row and status_map[bad_id] in ("blocked", "partial"):
-                        reason = bad_closeout.get("answer") or bad_row["result"]
-                    reason = (safe_detail(str(reason), bad_row["workdir"] if bad_row else None) or "")[:180] if reason else ""
-                    detail = f"前置子任务 #{bad_id} 未成功（{status_map[bad_id]}）"
-                    if reason:
-                        detail += f"：{reason}"
-                    if policy == "skip":
-                        err = f"{detail}，已跳过下游任务"
-                        skipped_row = db.execute(
-                            """UPDATE subtasks SET status='cancelled', error=?, finished_at=?, progress=NULL
-                               WHERE id=? AND status='queued' RETURNING *""",
-                            (err, now(), candidate["id"]),
-                        ).fetchone()
-                        if skipped_row:
-                            _settle_without_callback(db, skipped_row)
+                (last_id, *exclude_ids),
+            ).fetchall()
+            if not queued_rows:
+                return None
+            for candidate in queued_rows:
+                last_id = candidate["id"]
+                dep_ids = _parse_depends_on(candidate["depends_on_json"] if "depends_on_json" in candidate.keys() else None)
+                if dep_ids:
+                    placeholders = ",".join("?" for _ in dep_ids)
+                    dep_rows = db.execute(
+                        f"SELECT * FROM subtasks WHERE id IN ({placeholders})",
+                        tuple(dep_ids),
+                    ).fetchall()
+                    row_map = {r["id"]: r for r in dep_rows}
+                    status_map = {d: delivery_status(row_map[d]) if d in row_map else "missing" for d in dep_ids}
+                    if any(status_map.get(d) in ("queued", "running", "waiting_approval") for d in dep_ids):
                         continue
-                    if policy != "continue":
-                        err = f"{detail}，已中止下游任务"
-                        failed_row = db.execute(
-                            """UPDATE subtasks SET status='failed', error=?, finished_at=?, progress=NULL
-                               WHERE id=? AND status='queued' RETURNING *""",
-                            (err, now(), candidate["id"]),
-                        ).fetchone()
-                        if failed_row:
-                            notify_terminal_plugin_hooks(db, failed_row)
-                            _settle_without_callback(db, failed_row)
-                        continue
-            row = db.execute(
-                """UPDATE subtasks SET status='running', started_at=?, last_activity_at=?,
-                   progress='正在准备开始…'
-                   WHERE id=? AND status='queued' RETURNING *""",
-                (now(), now(), candidate["id"]),
-            ).fetchone()
-            if row:
-                event(db, row)
-                return dict(row)
-        return None
+                    bad_deps = [d for d in dep_ids if status_map[d] != "done"]
+                    if bad_deps:
+                        policy = (candidate["on_dep_fail"] if "on_dep_fail" in candidate.keys() else "fail") or "fail"
+                        bad_id = bad_deps[0]
+                        bad_row = row_map.get(bad_id)
+                        bad_meta = _json_object(bad_row["runner_meta"]) if bad_row else {}
+                        bad_closeout = bad_meta.get("closeout") if isinstance(bad_meta.get("closeout"), dict) else {}
+                        reason = bad_closeout.get("risk") or (bad_row["error"] if bad_row else None)
+                        if not reason and bad_row and status_map[bad_id] in ("blocked", "partial"):
+                            reason = bad_closeout.get("answer") or bad_row["result"]
+                        reason = (safe_detail(str(reason), bad_row["workdir"] if bad_row else None) or "")[:180] if reason else ""
+                        detail = f"前置子任务 #{bad_id} 未成功（{status_map[bad_id]}）"
+                        if reason:
+                            detail += f"：{reason}"
+                        if policy == "skip":
+                            err = f"{detail}，已跳过下游任务"
+                            skipped_row = db.execute(
+                                """UPDATE subtasks SET status='cancelled', error=?, finished_at=?, progress=NULL
+                                   WHERE id=? AND status='queued' RETURNING *""",
+                                (err, now(), candidate["id"]),
+                            ).fetchone()
+                            if skipped_row:
+                                _settle_without_callback(db, skipped_row)
+                            continue
+                        if policy != "continue":
+                            err = f"{detail}，已中止下游任务"
+                            failed_row = db.execute(
+                                """UPDATE subtasks SET status='failed', error=?, finished_at=?, progress=NULL
+                                   WHERE id=? AND status='queued' RETURNING *""",
+                                (err, now(), candidate["id"]),
+                            ).fetchone()
+                            if failed_row:
+                                notify_terminal_plugin_hooks(db, failed_row)
+                                _settle_without_callback(db, failed_row)
+                            continue
+                row = db.execute(
+                    """UPDATE subtasks SET status='running', started_at=?, last_activity_at=?,
+                       progress='正在准备开始…'
+                       WHERE id=? AND status='queued' RETURNING *""",
+                    (now(), now(), candidate["id"]),
+                ).fetchone()
+                if row:
+                    event(db, row)
+                    return dict(row)
 
 
 def recover():
@@ -2669,19 +2684,30 @@ def recover():
             (now(),),
         ).fetchall()
         for row in waiting_rows:
-            notify_terminal_plugin_hooks(db, row)
             claims = continuations.on_terminal(db, row["id"])
+            meta = _json_object(row["runner_meta"])
+            taken_over = bool(claims.triggered_plan_ids)
+            deferred = row["delivery_mode"] == "callback" and taken_over
+            downstream = _active_downstream_ids(db, row["id"], "failed")
+            waiting = bool(claims.pending_plan_ids or downstream)
+            reply, decision = _failure_receipt(row, "failed", row["error"])
             if row["delivery_mode"] == "callback":
-                if claims.triggered_plan_ids and row["result_message_id"] is None:
-                    _defer_delivery(db, row, _json_object(row["runner_meta"]), claims)
-                elif row["result_message_id"] is None:
-                    _write_callback(db, row, _json_object(row["runner_meta"]), "failed", row["error"])
+                if deferred:
+                    row = _defer_delivery(db, row, meta, claims, downstream)
                 else:
-                    event(db, row)
+                    if waiting:
+                        reply = reply.removesuffix(f"\n\n{FAILURE_QUESTION}{FAILURE_CHOICES}")
+                        decision = None
+                    _, _, row = _write_callback(db, row, meta, "failed", reply, decision=decision)
             else:
                 publish(db, row, "服务重启，原待确认操作已取消，可点击重试续接。")
-            if not claims.triggered_plan_ids:
+            if not deferred:
                 _settle_upstream_delivery(db, row, delivered=False)
+            notify_terminal_plugin_hooks(
+                db, row, meta, reply,
+                handled_by_continuation=deferred,
+                delivery_deferred=deferred or waiting,
+            )
         rows = db.execute("""UPDATE subtasks SET status='queued',started_at=NULL,progress=NULL,
            last_activity_at=NULL,attempt=attempt+1
            WHERE status='running' RETURNING *""").fetchall()

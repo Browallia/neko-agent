@@ -301,6 +301,13 @@ def get_safety_context() -> SafetyContext:
     ctx = _SAFETY_CTX_VAR.get()
     if ctx is not None:
         return ctx
+    # A synchronous scope on this thread must not leak into a later asyncio task.
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        return SafetyContext()
     local_ctx = getattr(_SAFETY_CTX_LOCAL, "ctx", None)
     if local_ctx is not None:
         return local_ctx

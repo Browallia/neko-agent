@@ -12,8 +12,9 @@ import pytest
 
 from backend import app as web
 from backend.agent import tools
-from backend.core import config, storage
+from backend.core import config, retrieval, storage
 from backend.core.web_search_config import WebSearchConfig
+from backend.knowledge.router import SECRET
 from backend.runtime import continuations, runners, subtask_review, subtasks
 from backend.runtime.adapters import registry
 from backend.runtime.adapters.base import (
@@ -96,6 +97,17 @@ class InvariantChecker:
             plans = continuations.active_claims_for_subtask(db, tid)
             meta = subtasks._json_object(row["runner_meta"])
             assert len(callbacks) <= 1
+            for callback in callbacks:
+                assert "<closeout>" not in (callback["reply"] or "")
+                assert not SECRET.search(callback["reply"] or "")
+                indexed = db.execute(
+                    "SELECT content,reply FROM message_fts WHERE rowid=?", (callback["id"],)
+                ).fetchone()
+                expected = (
+                    " ".join(retrieval.tokenize(callback["content"] or "")),
+                    " ".join(retrieval.tokenize(callback["reply"] or "")),
+                )
+                assert indexed is not None and tuple(indexed) == expected
             if callbacks:
                 assert not subtasks.has_deferred_delivery(meta)
             if row["status"] in continuations.TERMINAL and not plans:
@@ -145,6 +157,23 @@ class OrchestrationHarness:
         storage.init()
         self.source = self.new_source()
         self.check = InvariantChecker(self)
+
+    def close(self):
+        for handle in list(subtasks._active_handles.values()):
+            if not handle.loop.is_closed():
+                handle.loop.call_soon_threadsafe(handle.cancel_event.set)
+        for _, loop, event in list(subtasks._cancel_events.values()):
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(event.set)
+        for task in list(subtasks._running_tasks.values()):
+            if not task.done() and not task.get_loop().is_closed():
+                task.get_loop().call_soon_threadsafe(task.cancel)
+        subtasks._running_tasks.clear()
+        subtasks._active_handles.clear()
+        subtasks._cancel_events.clear()
+        with subtasks._waiting_approval_lock:
+            subtasks._waiting_approval_counts.clear()
+            subtasks._waiting_approval_tids.clear()
 
     def new_source(self):
         with storage.database() as db:
@@ -251,10 +280,13 @@ class OrchestrationHarness:
 @pytest.fixture
 def harness(tmp_path, monkeypatch):
     instance = OrchestrationHarness(tmp_path, monkeypatch)
-    yield instance
-    from backend.safety.policy import get_safety_context
+    try:
+        yield instance
+        from backend.safety.policy import get_safety_context
 
-    assert get_safety_context().scope_type == "main_chat"
+        assert get_safety_context().scope_type == "main_chat"
+    finally:
+        instance.close()
 
 
 def closeout_text(status="done", risk=""):
