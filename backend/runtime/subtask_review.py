@@ -395,6 +395,8 @@ def _review_payload(tid, message, delivery, data, body):
         "title": delivery.get("title"),
         "task_mode": delivery.get("task_mode") or "execute",
         "status": "waiting_auth" if delivery.get("waiting_auth") else status,
+        "delivery_status": delivery.get("delivery_status") or subtasks.delivery_status(delivery, data=data),
+        "sandbox": delivery.get("sandbox"),
         "user_question": excerpt(message["user_question"], 400),
         "dispatch_reply": excerpt(message["dispatch_reply"], 300),
         "error": excerpt(delivery.get("error"), 300),

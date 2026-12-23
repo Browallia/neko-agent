@@ -122,6 +122,7 @@ tests/*
 !tests/test_subtask_fallback.py
 !tests/test_subtask_review.py
 !tests/test_continuations.py
+!tests/test_issue2_phase1.py
 !tests/test_morning_briefing.py
 !tests/test_wiki_curation.py
 !tests/test_todo_summaries.py

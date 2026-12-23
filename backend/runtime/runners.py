@@ -100,6 +100,7 @@ READ_ONLY_TASK_MODES = frozenset({"design", "review"})
 
 _DEFAULT_EXECUTE_BOUNDARY = (
     "默认交付边界：仅做本地修改与本地验证；未明确要求时禁止 `git push`、部署/重启线上服务、对外发送消息或擅自落盘独立总结文件。"
+    "复用指定 workdir 或单一 git worktree 持续迭代；禁止在 /tmp 或仓库外反复全量复制包含 node_modules、.venv 等依赖目录的整仓。"
 )
 _DESIGN_CONTRACT = (
     "## 只读方案设计契约（task_mode=design）\n"
@@ -107,11 +108,17 @@ _DESIGN_CONTRACT = (
     "获准生成的示意图写入系统临时目录，并填入 <closeout> 的 images 字段。\n"
     "2. 第一性原理与二阶影响：区分症状补丁与根因机制，显式检查数据/拓扑膨胀上限、并发竞态、缓存一致性与向后兼容。\n"
     "3. 方案权衡：至少对比 2 种方案的收益/代价/回滚成本后给出明确推荐及文件级改造清单。"
+    "\n4. 物理 read-only 沙箱可能限制系统调用、守护进程 IPC 和端口监听；例如 macOS Seatbelt 可拦截 IPC，"
+    "Linux 受限沙箱可能无法绑定端口或访问外部受限服务。验证受此限制时，如实标注环境受限及证据，不得误报为代码 Bug。"
 )
 _REVIEW_CONTRACT = (
     "## 只读代码评审契约（task_mode=review）\n"
     "1. 严禁修改任何文件，仅输出基于真实文件路径与行号的实证问题。\n"
     "2. 按严重度（P0/P1/P2）聚焦正确性、并发与竞态、边界异常、安全权限、性能/缓存退化与测试缺口。"
+    "\n3. 物理 read-only 沙箱可能限制系统调用、守护进程 IPC 和端口监听；例如 macOS Seatbelt 可拦截 IPC，"
+    "Linux 受限沙箱可能无法绑定端口或访问外部受限服务。验证受此限制时，如实标注环境受限及证据，不得误报为代码 Bug。"
+    "\n4. 初审可检查本轮范围内的完整风险；修复后的增量门禁复审应围绕本轮 diff、关联路径与回归证据收敛。"
+    "不得把无法在只读沙箱内自证的外部条件无限拔高为代码 P1 阻断。"
 )
 _OUTPUT_FORMAT_NOTE = (
     "输出要求：直接用中文交付可验证的结论。长篇分析/设计/评审先在开头写「## 核心结论摘要」"
@@ -156,6 +163,14 @@ def build_cli_prompt(task: dict, context_messages: list[dict]) -> str:
 
     if task.get("_handoff_prompt"):
         parts.append(task["_handoff_prompt"])
+
+    # The dependency digest is appended to the system message for API models.
+    # CLI workers receive a self-contained user prompt, so carry that digest over once.
+    if context_messages and context_messages[0].get("role") == "system":
+        system_text = context_messages[0].get("content") or ""
+        marker = "## 前置依赖子任务交付摘要"
+        if marker in system_text:
+            parts.append(system_text[system_text.index(marker):].strip())
 
     # Concise relevant dialogue slice (exclude system & duplicated final user prompt)
     history_lines = []

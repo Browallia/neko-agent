@@ -166,7 +166,7 @@ def listing():
 
 def _dependencies(db, serialized):
     return db.execute(
-        """SELECT id,status FROM subtasks
+        """SELECT * FROM subtasks
            WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id""",
         (serialized,),
     ).fetchall()
@@ -291,7 +291,11 @@ def _fail_pending(db, plan, error):
 
 
 def _evaluate(db, plan):
-    from backend.runtime.subtasks import dependency_delivery_rows, dependency_digest
+    from backend.runtime.subtasks import (
+        delivery_status,
+        dependency_delivery_rows,
+        dependency_digest,
+    )
 
     ids = _decode_dependencies(plan["wait_for_subtask_ids"])
     if ids is None:
@@ -303,8 +307,10 @@ def _evaluate(db, plan):
         return "failed"
     if any(row["status"] not in TERMINAL for row in rows):
         return "pending"
+    # A terminal execution may still have a partial, blocked, or auth-gated delivery.
     bad = [
-        f"#{row['id']}（{row['status']}）" for row in rows if row["status"] != "done"
+        f"#{row['id']}（{row['status'] if row['status'] == 'cancelled' else delivery_status(row)}）"
+        for row in rows if delivery_status(row) != "done"
     ]
     if plan["trigger_mode"] == "all_succeeded" and bad:
         _fail_pending(

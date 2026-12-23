@@ -600,6 +600,10 @@ def test_closeout_parse_finish_persistence_receipt_and_graceful_fallback(monkeyp
     assert callback["callback_status"] == "done"
     assert callback["callback_meta"] == {
         "subtask_id": tid,
+        "delivery_status": "done",
+        "closeout": {"status": "done", "risk": None},
+        "task_mode": "execute",
+        "sandbox": None,
         "title": "修复分页缓存",
         "executor": "codex",
         "elapsed_ms": 4200,

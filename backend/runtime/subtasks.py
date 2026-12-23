@@ -1037,16 +1037,29 @@ def _compute_elapsed_ms(row: dict[str, Any], meta: dict[str, Any]) -> int | None
     return None
 
 
-def callback_status(row, data: dict[str, Any], *, report_path: str | None = None) -> str:
+def delivery_status(row, *, data: dict[str, Any] | None = None, report_path: str | None = None) -> str:
+    """Classify a task's delivered outcome, including legacy rows without closeout."""
     status = row["status"]
-    if is_waiting_for_auth(status, row["result"], row["error"], report_path=report_path):
+    path = row["report_path"] if report_path is None and "report_path" in row.keys() else report_path
+    result = row["result"] if "result" in row.keys() else None
+    error = row["error"] if "error" in row.keys() else None
+    if is_waiting_for_auth(status, result, error, report_path=path):
         return "waiting_auth"
     if status in ("failed", "cancelled"):
         return "failed"
-    status = data.get("status")
-    if status in ("partial", "blocked", "failed"):
+    if status != "done":
         return status
+    if data is None:
+        meta = _json_object(row["runner_meta"]) if "runner_meta" in row.keys() else {}
+        data = meta.get("closeout") if isinstance(meta.get("closeout"), dict) else {}
+    stated = data.get("status")
+    if stated in ("partial", "blocked", "failed"):
+        return stated
     return "partial" if closeout.delivery_risk(data) else "done"
+
+
+def callback_status(row, data: dict[str, Any], *, report_path: str | None = None) -> str:
+    return delivery_status(row, data=data, report_path=report_path)
 
 
 def callback_metadata(row, meta: dict[str, Any], status: str) -> dict[str, Any]:
@@ -1075,6 +1088,10 @@ def callback_metadata(row, meta: dict[str, Any], status: str) -> dict[str, Any]:
     })
     return {
         "subtask_id": row["id"],
+        "delivery_status": status,
+        "closeout": {"status": data.get("status"), "risk": safe_detail(data.get("risk"), workdir)},
+        "task_mode": (row["task_mode"] if "task_mode" in row.keys() else None) or "execute",
+        "sandbox": meta.get("sandbox"),
         "title": safe_detail(row["title"], workdir),
         "executor": safe_detail(row["target_provider"], workdir),
         "elapsed_ms": _compute_elapsed_ms(dict(row), meta),
@@ -1145,6 +1162,8 @@ def execution(tid: TaskId):
             }
         if isinstance(meta.get("reports"), list):
             task["reports"] = meta["reports"]
+        task["delivery_status"] = delivery_status(row)
+        task["sandbox"] = safe_detail(meta.get("sandbox"), workdir)
         task["waiting_auth"] = is_waiting_for_auth(
             row["status"], row["result"], row["error"], report_path=row["report_path"]
         )
@@ -1560,7 +1579,7 @@ def _write_callback(db, row, meta, status, reply, report_path=None, report_chars
     return mid, cb_meta, updated
 
 
-def _active_downstream_ids(db, tid, status):
+def _active_downstream_ids(db, tid, delivered_status):
     return tuple(row["id"] for row in db.execute(
         """SELECT id FROM subtasks
            WHERE status IN ('queued','running','waiting_approval')
@@ -1569,15 +1588,15 @@ def _active_downstream_ids(db, tid, status):
                  CASE WHEN json_valid(depends_on_json) THEN depends_on_json ELSE '[]' END
              ) WHERE type IN ('integer','text') AND CAST(value AS TEXT)=CAST(? AS TEXT))
            ORDER BY id""",
-        (status, tid),
+        (delivered_status, tid),
     ))
 
 
 def is_delivery_claimed(db, tid):
     if continuations.active_claims_for_subtask(db, tid):
         return True
-    row = db.execute("SELECT status FROM subtasks WHERE id=?", (tid,)).fetchone()
-    return bool(row and _active_downstream_ids(db, tid, row["status"]))
+    row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+    return bool(row and _active_downstream_ids(db, tid, delivery_status(row)))
 
 
 def _deferred_row(db, tid):
@@ -1671,7 +1690,7 @@ def _has_live_delivery_owner(db, row, meta):
     if continuations.active_claims_for_subtask(db, row["id"]):
         return True
     downstream_ids = meta.get("delivery_deferred_by_downstream", [])
-    if set(downstream_ids).intersection(_active_downstream_ids(db, row["id"], row["status"])):
+    if set(downstream_ids).intersection(_active_downstream_ids(db, row["id"], delivery_status(row))):
         return True
     # A completed intermediate node can itself be awaiting delivery farther down the chain.
     for tid in downstream_ids:
@@ -1777,6 +1796,9 @@ def continuation_task_item(row):
     return {
         "id": row["id"], "title": safe_detail(row["title"], row["workdir"]),
         "status": row["status"], "report_path": row["report_path"], "report_chars": row["report_chars"],
+        "delivery_status": status, "task_mode": row["task_mode"], "sandbox": meta.get("sandbox"),
+        "closeout": {"status": data.get("status"), "risk": safe_detail(data.get("risk"), row["workdir"])}
+        if isinstance(data, dict) else {"status": None, "risk": None},
         "callback_status": status, "callback_meta": callback_metadata(row, meta, status),
         "has_callback": row["result_message_id"] is not None and not has_deferred_delivery(meta),
     }
@@ -2215,13 +2237,13 @@ def finish(
         review_callback = False
         requeue = bool(has_pending and status == "done")
         # Keep the legacy receipt on independent tasks that immediately requeue.
-        downstream = _active_downstream_ids(db, tid, status)
+        cb_status = delivery_status(updated, data=parsed_closeout or {}, report_path=new_report_path)
+        downstream = _active_downstream_ids(db, tid, cb_status)
         coordinated_requeue = requeue and (downstream or continuations.active_claims_for_subtask(db, tid))
         claims = (
             continuations.on_terminal(db, tid) if not requeue and status in continuations.TERMINAL
             else continuations.TerminalClaimResult()
         )
-        cb_status = callback_status(updated, parsed_closeout or {}, report_path=new_report_path)
         taken_over = bool(claims.triggered_plan_ids) and cb_status != "waiting_auth"
         waiting = bool(claims.pending_plan_ids or downstream) and cb_status != "waiting_auth"
         deferred = taken_over or (waiting and status == "done" and cb_status in ("done", "partial"))
@@ -2279,6 +2301,9 @@ def finish(
                 "attempt": attempt,
                 "title": cb_meta["title"],
                 "status": status,
+                "delivery_status": cb_status,
+                "task_mode": updated["task_mode"],
+                "sandbox": merged_meta.get("sandbox"),
                 "waiting_auth": cb_status == "waiting_auth",
                 "error": safe_detail(error, workdir),
                 "closeout": parsed_closeout,
@@ -2503,16 +2528,17 @@ def dependency_digest(rows, *, include_error=False):
         return ""
     lines = ["## 前置依赖子任务交付摘要"]
     for r in rows:
-        meta = {}
-        if r["runner_meta"]:
-            try:
-                parsed = json.loads(r["runner_meta"])
-                if isinstance(parsed, dict):
-                    meta = parsed
-            except (ValueError, TypeError):
-                meta = {}
+        meta = _json_object(r["runner_meta"])
         co = meta.get("closeout") if isinstance(meta.get("closeout"), dict) else None
         lines.append(f"### 子任务 #{r['id']}「{safe_detail(r['title'])}」[{r['status']}]")
+        lines.append(f"- 交付状态（delivery_status）：{delivery_status(r)}")
+        if co and co.get("status"):
+            lines.append(f"- 结项状态（closeout.status）：{safe_detail(str(co['status']))[:80]}")
+        if co and co.get("risk"):
+            lines.append(f"- 结项风险（closeout.risk）：{safe_detail(str(co['risk']))[:400]}")
+        lines.append(f"- 任务模式（task_mode）：{safe_detail(str(r['task_mode'] or 'execute'))}")
+        if meta.get("sandbox"):
+            lines.append(f"- 沙箱（sandbox）：{safe_detail(str(meta['sandbox']))[:80]}")
         if r["report_path"]:
             lines.append(f"- 报告路径：{safe_detail(r['report_path'])}")
         if include_error and r["error"]:
@@ -2544,17 +2570,39 @@ def claim(exclude_ids: tuple[int, ...] = ()):
             if dep_ids:
                 placeholders = ",".join("?" for _ in dep_ids)
                 dep_rows = db.execute(
-                    f"SELECT id, status FROM subtasks WHERE id IN ({placeholders})",
+                    f"SELECT * FROM subtasks WHERE id IN ({placeholders})",
                     tuple(dep_ids),
                 ).fetchall()
-                status_map = {r["id"]: r["status"] for r in dep_rows}
+                row_map = {r["id"]: r for r in dep_rows}
+                status_map = {d: delivery_status(row_map[d]) if d in row_map else "missing" for d in dep_ids}
                 if any(status_map.get(d) in ("queued", "running", "waiting_approval") for d in dep_ids):
                     continue
-                bad_deps = [d for d in dep_ids if status_map.get(d) in ("failed", "cancelled", None)]
+                bad_deps = [d for d in dep_ids if status_map[d] != "done"]
                 if bad_deps:
                     policy = (candidate["on_dep_fail"] if "on_dep_fail" in candidate.keys() else "fail") or "fail"
-                    if policy == "fail":
-                        err = f"前置子任务 #{bad_deps[0]} 未成功（{status_map.get(bad_deps[0]) or 'missing'}），已中止下游任务"
+                    bad_id = bad_deps[0]
+                    bad_row = row_map.get(bad_id)
+                    bad_meta = _json_object(bad_row["runner_meta"]) if bad_row else {}
+                    bad_closeout = bad_meta.get("closeout") if isinstance(bad_meta.get("closeout"), dict) else {}
+                    reason = bad_closeout.get("risk") or (bad_row["error"] if bad_row else None)
+                    if not reason and bad_row and status_map[bad_id] in ("blocked", "partial"):
+                        reason = bad_closeout.get("answer") or bad_row["result"]
+                    reason = (safe_detail(str(reason), bad_row["workdir"] if bad_row else None) or "")[:180]
+                    detail = f"前置子任务 #{bad_id} 未成功（{status_map[bad_id]}）"
+                    if reason:
+                        detail += f"：{reason}"
+                    if policy == "skip":
+                        err = f"{detail}，已跳过下游任务"
+                        skipped_row = db.execute(
+                            """UPDATE subtasks SET status='cancelled', error=?, finished_at=?, progress=NULL
+                               WHERE id=? AND status='queued' RETURNING *""",
+                            (err, now(), candidate["id"]),
+                        ).fetchone()
+                        if skipped_row:
+                            _settle_without_callback(db, skipped_row)
+                        continue
+                    if policy != "continue":
+                        err = f"{detail}，已中止下游任务"
                         failed_row = db.execute(
                             """UPDATE subtasks SET status='failed', error=?, finished_at=?, progress=NULL
                                WHERE id=? AND status='queued' RETURNING *""",
@@ -2563,16 +2611,6 @@ def claim(exclude_ids: tuple[int, ...] = ()):
                         if failed_row:
                             notify_terminal_plugin_hooks(db, failed_row)
                             _settle_without_callback(db, failed_row)
-                        continue
-                    if policy == "skip":
-                        err = f"前置子任务 #{bad_deps[0]} 未成功（{status_map.get(bad_deps[0]) or 'missing'}），已跳过下游任务"
-                        skipped_row = db.execute(
-                            """UPDATE subtasks SET status='cancelled', error=?, finished_at=?, progress=NULL
-                               WHERE id=? AND status='queued' RETURNING *""",
-                            (err, now(), candidate["id"]),
-                        ).fetchone()
-                        if skipped_row:
-                            _settle_without_callback(db, skipped_row)
                         continue
             row = db.execute(
                 """UPDATE subtasks SET status='running', started_at=?, last_activity_at=?,

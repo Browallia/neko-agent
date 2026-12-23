@@ -1133,7 +1133,7 @@ def _hydrate_callbacks(db, turns):
     ids = list({turn["callback_subtask_id"] for turn in callbacks})
     children = {
         row["id"]: row for row in db.execute(
-            """SELECT id,title,target_provider,status,result,error,workdir,runner_meta,
+            """SELECT id,title,target_provider,status,result,error,workdir,runner_meta,task_mode,
                       started_at,finished_at,report_path,result_message_id
                FROM subtasks WHERE id IN (SELECT value FROM json_each(?))""",
             (json.dumps(ids),),
@@ -1170,7 +1170,7 @@ def _hydrate_callbacks(db, turns):
                     callback_meta=subtasks.callback_metadata(row, runner_meta, current),
                 )
                 continue
-        meta = subtasks.callback_metadata(row, {}, status) if row else {}
+        meta = subtasks.callback_metadata(row, {"sandbox": runner_meta.get("sandbox")}, status) if row else {}
         meta.pop("elapsed_ms", None)
         safe_title = subtasks.safe_detail((row["title"] if row else "") or title) or ""
         turn.update(
