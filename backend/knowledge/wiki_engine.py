@@ -636,7 +636,7 @@ def search_wiki(
 
 
 def compact_index(
-    db: sqlite3.Connection, *, limit: int = 24, include_rules: bool = False
+    db: sqlite3.Connection, *, limit: int = 12, include_rules: bool = False
 ) -> str:
     """Deterministic, pointer-only Wiki index (`[[space/slug|title]]`) to keep dynamic context slim.
 
@@ -646,7 +646,7 @@ def compact_index(
     rows = db.execute(
         """SELECT space_slug, slug, title, discipline_rule
            FROM wiki_pages
-           ORDER BY space_slug ASC, slug ASC
+           ORDER BY pinned DESC, updated_at DESC, space_slug ASC, slug ASC
            LIMIT ?""",
         (limit,),
     ).fetchall()

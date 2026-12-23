@@ -1765,3 +1765,16 @@ def test_custom_route_compaction_clears_native_history(agent_home, monkeypatch, 
     else:
         assert compaction.prepare_handoff("profile-gw", "sample", "codex", "default")
     assert all(storage.get_settings()[key] == "" for key in keys)
+
+
+def test_embedding_search_skips_unconfigured_or_empty_index(agent_home, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("disabled or empty vector search should not process the query")
+
+    monkeypatch.setattr(embeddings, "embed", unexpected)
+    monkeypatch.setattr(embeddings, "redact_secrets", unexpected)
+    monkeypatch.delenv("OLLAMA_EMBED_MODEL", raising=False)
+    assert embeddings.search(None, "message", "问题", domain=None, limit=1) == []
+    monkeypatch.setenv("OLLAMA_EMBED_MODEL", "test")
+    with storage.database() as db:
+        assert embeddings.search(db, "wiki", "问题", domain=None, limit=1) == []

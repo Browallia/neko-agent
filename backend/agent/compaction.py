@@ -10,8 +10,9 @@ from threading import Lock
 
 import httpx
 
-from backend.agent import deepseek, preferences
+from backend.agent import deepseek
 from backend.core import media, storage
+from backend.core.context_budget import MAX_SUMMARY_CHARS, complete_lines
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.safety.secret_detector import redact_secrets
 
@@ -20,7 +21,6 @@ logger = logging.getLogger(__name__)
 AUTO_COMPACT_TURNS = int(os.getenv("AUTO_COMPACT_TURNS") or 16)
 AUTO_COMPACT_CHARS = int(os.getenv("AUTO_COMPACT_CHARS") or 10000)
 KEEP_RECENT_TURNS = max(1, int(os.getenv("COMPACT_KEEP_RECENT") or 4))
-MAX_SUMMARY_CHARS = 2000
 
 COMPACT_COMMAND = re.compile(r"^/(?:compact|压缩)(?:\s+(.*))?$", re.IGNORECASE)
 
@@ -360,7 +360,7 @@ def _deterministic_summary(
     db,
     previous_summary: str,
     rows: list,
-    instructions_text: str,
+    instructions_text: str = "",
 ) -> str:
     """Fast, zero-network structured distiller preserving goals, facts, decisions, and open items."""
     names = storage.labels(db)
@@ -417,11 +417,8 @@ def _deterministic_summary(
         ):
             buckets["decisions"].append(reply[:100])
 
-    # Include active routing preferences from instructions.md
-    for line in redact_secrets(instructions_text).splitlines():
-        stripped = line.strip()
-        if stripped.startswith("- "):
-            buckets["decisions"].append("路由规则：" + stripped[2:].strip())
+    # L0 already carries behavior.md and global routing. Drop legacy copies on re-compaction.
+    buckets["decisions"] = [x for x in buckets["decisions"] if not x.startswith("路由规则：")]
 
     # Open todos and active subtasks are injected live via Active Ledger (never frozen here).
     goals = _dedup_tail(buckets["goals"], 4) or ["持续中的主会话协助与个人记忆整理"]
@@ -440,7 +437,7 @@ def _deterministic_summary(
             *(f"- {x}" for x in decisions),
         ]
     )
-    return md[:MAX_SUMMARY_CHARS]
+    return complete_lines(md, MAX_SUMMARY_CHARS)
 
 
 def _strip_choice_noise(text):
@@ -542,16 +539,17 @@ def _insert_summary(db, epoch, metadata, summary, *, mode, quality, reason, stat
     return dict(comp, id=cursor.lastrowid)
 
 
-def _llm_summary(previous, rows, instructions, *, staged=False):
+def _llm_summary(previous, rows, *, staged=False):
     from backend.knowledge.topics import private_turn
 
     turns_text = _format_turns_for_llm([row for row in rows if not private_turn(row)])
     if not turns_text:
         return ""
     try:
-        args = (redact_secrets(previous), turns_text, redact_secrets(instructions))
+        # Preserve the three-argument summarizer contract without sending L0 rules.
+        args = (redact_secrets(previous), turns_text, "")
         candidate = deepseek.summarize_context(*args, timeout=20) if staged else deepseek.summarize_context(*args)
-        return redact_secrets(candidate or "").strip()
+        return complete_lines(redact_secrets(candidate or ""))
     except (OSError, TimeoutError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
         logger.warning("LLM 上下文压缩未生成摘要 (%s)", type(exc).__name__)
         return ""
@@ -565,7 +563,6 @@ def compact_session(
     before_id: int | None = None,
 ) -> dict:
     """Compact older uncompacted turns into a persistent structured context summary."""
-    instructions = preferences.read()
     with storage.database() as db:
         db.execute("BEGIN")
         epoch = session_epoch(db)
@@ -591,7 +588,7 @@ def compact_session(
             }
         rows = _summary_input(db, rows)
     previous = prev["summary"] if prev else ""
-    summary = _llm_summary(previous, rows, instructions) if use_llm else ""
+    summary = _llm_summary(previous, rows) if use_llm else ""
     quality = "llm" if summary else "rule"
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -601,7 +598,7 @@ def compact_session(
                 "message": "其他请求已更新上下文摘要",
                 "state": context_state(db),
             }
-        summary = summary or _deterministic_summary(db, previous, rows, instructions)
+        summary = summary or _deterministic_summary(db, previous, rows)
         comp = _insert_summary(db, epoch + 1, _metadata(prev, rows), summary, mode=mode, quality=quality, reason=mode)
         _advance_epoch(db, epoch)
     _refresh_summary_mirror()
@@ -722,7 +719,7 @@ def prepare_turn_rotation(
             result = None
             if rows:
                 rows = _summary_input(db, rows)
-                summary = _deterministic_summary(db, base["summary"] if base else "", rows, preferences.read())
+                summary = _deterministic_summary(db, base["summary"] if base else "", rows)
                 result = _insert_summary(
                     db, epoch + 1, _metadata(base, rows), summary, mode="auto", quality="rule", reason=reason,
                 )
@@ -805,7 +802,6 @@ def maybe_schedule_precompute(provider, model, epoch, mid):
 def _precompute(key, mid, repair):
     root, epoch = key
     try:
-        instructions = preferences.read()
         with storage.database() as db:
             db.execute("BEGIN")
             if storage.ROOT != root or session_epoch(db) != epoch:
@@ -825,7 +821,7 @@ def _precompute(key, mid, repair):
             if not rows:
                 return
             rows = _summary_input(db, rows)
-        summary = _llm_summary(prev["summary"] if prev else "", rows, instructions, staged=True)
+        summary = _llm_summary(prev["summary"] if prev else "", rows, staged=True)
         if not summary:
             return
         with storage.database() as db:
@@ -875,7 +871,7 @@ def prepare_handoff(from_provider, from_model, to_provider, to_model, db=None) -
         if len(rows) > KEEP_RECENT_TURNS or (not comp and len(rows) >= 2):
             rows = rows[:-KEEP_RECENT_TURNS] if len(rows) > KEEP_RECENT_TURNS else rows[:-1]
             rows = _summary_input(db, rows)
-            summary = _deterministic_summary(db, comp["summary"] if comp else "", rows, preferences.read())
+            summary = _deterministic_summary(db, comp["summary"] if comp else "", rows)
             comp = _insert_summary(
                 db, epoch + 1, _metadata(comp, rows), summary, mode="handoff", quality="rule", reason="handoff",
             )
@@ -915,15 +911,10 @@ def pending_handoff_for_prompt(db, provider: str) -> tuple[int | None, str | Non
         return None, None
     from_label = format_endpoint(handoff["from_provider"], handoff["from_model"])
     to_label = format_endpoint(handoff["to_provider"], handoff["to_model"])
-    rules_text = redact_secrets(preferences.read()).strip()
-    rules_block = ""
-    if rules_text and rules_text != "# 路由偏好":
-        rules_block = f"\n当前用户记忆与路由规则：\n{rules_text[:800]}\n"
     note = (
         f"## 模型无缝交接说明（Handoff）\n"
         f"用户刚刚把主会话模型从「{from_label}」切换到当前的「{to_label}」。\n"
         f"系统已为你自动注入压缩后的会话摘要、最近关键对话与子任务状态。"
-        f"{rules_block}"
         f"请自然承接上文语境直接继续对话，不要说不记得之前内容，也不要让用户重复背景。"
     )
     return handoff["id"], note

@@ -192,7 +192,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         )
         handoff_id, handoff_note = compaction.pending_handoff_for_prompt(db, provider)
         # Harness already injects active_ledger (open subtasks, pending decisions, todos, echoes)
-        # for cloud/native main chat, so suppress duplicate subtask & todo blocks in context_messages.
+        # for cloud/native main chat, so suppress the duplicate subtask block in context_messages.
         has_harness_ledger = not local_model
         messages = context_messages(
             db,
@@ -202,7 +202,6 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             turn["id"],
             include_profile=local_model or include_profile,
             include_subtasks=not has_harness_ledger,
-            include_todos=not has_harness_ledger,
             handoff_note=handoff_note,
             recent_limit=compaction.KEEP_RECENT_TURNS if native else recent_limit,
             min_recent_turns=compaction.KEEP_RECENT_TURNS if native else 4,

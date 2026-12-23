@@ -81,9 +81,9 @@ def test_manual_state_lock_prevents_cluster_reactivation(client, status):
 def test_decay_periods_and_live_work_guards(env_home):
     now = datetime.now(UTC).replace(microsecond=0)
     with storage.database() as db:
-        normal, _ = seed_topic(db, now - timedelta(days=5), "日报配置检查")
+        normal, _ = seed_topic(db, now - timedelta(hours=72), "日报配置检查")
         recent, _ = seed_topic(
-            db, now - timedelta(days=5) + timedelta(seconds=1), "校验配置变更"
+            db, now - timedelta(hours=72) + timedelta(seconds=1), "校验配置变更"
         )
         waiting, _ = seed_topic(
             db, now - timedelta(days=6), "供应商需求确认", wait_state="waiting_external"
@@ -732,8 +732,8 @@ def test_pointers_and_wiki_expansion_use_different_activity_windows(
         seed_topic(db, now - timedelta(hours=2), "最新发布进展")
         seed_topic(db, now - timedelta(hours=3), "近期复盘结果")
         seed_topic(db, now - timedelta(hours=4), "第三近期主题")
-        seed_topic(db, now - timedelta(days=5), "七天内普通主题")
-        seed_topic(db, now - timedelta(days=8), "已过期普通主题")
+        seed_topic(db, now - timedelta(hours=71), "三天内普通主题")
+        seed_topic(db, now - timedelta(hours=73), "已过期普通主题")
         seed_topic(
             db, now - timedelta(days=13), "等待作者修改", wait_state="waiting_external"
         )
@@ -750,7 +750,7 @@ def test_pointers_and_wiki_expansion_use_different_activity_windows(
         pointers, titles = harness.active_space_topic_pointers(db, now=now)
         assert titles == ["最新发布进展", "近期复盘结果"]
         for title in (
-            "七天内普通主题",
+            "三天内普通主题",
             "等待作者修改（等外部）",
             "长期置顶主题",
             "仍有待办主题",

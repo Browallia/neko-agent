@@ -128,7 +128,7 @@ def active_space_topic_pointers(
         f"""SELECT t.space_slug,t.title,t.progress,t.wait_state
             FROM space_topics t JOIN spaces p ON p.slug=t.space_slug
             WHERE t.status='active' AND p.archived=0 AND (
-                t.pinned=1 OR julianday(t.last_activity_at) BETWEEN julianday(?) - 7 AND julianday(?)
+                t.pinned=1 OR julianday(t.last_activity_at) BETWEEN (julianday(?) - {topics.QUIET_TOPIC_DAYS}) AND julianday(?)
                 OR (t.wait_state='waiting_external' AND
                     julianday(coalesce(t.wait_evidence_at,t.last_activity_at)) BETWEEN julianday(?) - 14 AND julianday(?))
                 OR {topics.HAS_OPEN_WORK})
@@ -331,9 +331,9 @@ def assemble_prompt(
             directory.append(topic_block)
         ledger = active_ledger(db)
         # Pointer-only Wiki index to avoid duplicating discipline_rule expanded in _relevant_wiki_context.
-        wiki_index = wiki_engine.compact_index(db, limit=24, include_rules=False)
+        wiki_index = wiki_engine.compact_index(db)
         if wiki_index:
-            wiki_index = "## Wiki 索引（指针文件：memory/notes/index.md）\n" + wiki_index
+            wiki_index = "## Wiki 热点索引（置顶优先，最近更新，最多 12 条；其余按需检索）\n" + wiki_index
         prev_row = db.execute(
             """SELECT content FROM messages
                WHERE id < ? AND callback_subtask_id IS NULL AND coalesce(system_record, 0)=0

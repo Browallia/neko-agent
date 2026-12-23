@@ -173,6 +173,7 @@ def subtask_conclusion(task, maximum=160):
     return strip_markdown_plain("\n\n".join(blocks), maximum)
 
 
+QUIET_TOPIC_DAYS = 3
 OPEN_SUBTASK_STATUSES = ("queued", "running", "waiting_approval")
 # Use the same live blockers for decay, cross-topic closure, and prompt pointers.
 HAS_OPEN_WORK = """EXISTS (
@@ -799,7 +800,7 @@ def _cluster_space_topics_heuristic(messages, existing_topics):
 
 def close_finished_topics(db, stamp):
     """Pause quiet topics once their grace period is exhausted."""
-    cutoff = """julianday(?) - CASE WHEN t.wait_state='waiting_external' THEN 14 ELSE 5 END"""
+    cutoff = f"""julianday(?) - CASE WHEN t.wait_state='waiting_external' THEN 14 ELSE {QUIET_TOPIC_DAYS} END"""
     changed = db.execute(
         f"""UPDATE space_topics AS t SET status='paused',status_source='auto',closed_at=?,
                    closed_reason='stale_decay',closure_candidate_json='',updated_at=?
@@ -1292,7 +1293,7 @@ def cluster_space_topics(
             historical = latest is None or (status_cutoff is not None and latest < status_cutoff)
             if item.get("status") != "active":
                 item.pop("status", None)
-            if not target and historical and latest is not None and latest > end - timedelta(days=5):
+            if not target and historical and latest is not None and latest > end - timedelta(days=QUIET_TOPIC_DAYS):
                 item.pop("status", None)
                 historical = False
             topic_id = write_topic(
