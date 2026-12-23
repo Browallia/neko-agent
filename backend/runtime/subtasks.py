@@ -2575,7 +2575,7 @@ def dependency_delivery_rows(db, dep_ids: list[int]):
                JOIN dependencies ON owner.type='integer' AND dependencies.id=owner.value
                JOIN subtasks AS downstream ON downstream.id=dependencies.id AND downstream.dependency_mode='pipeline'
                WHERE parent.status IN ('done','failed','cancelled') AND parent.delivery_mode='callback'
-                 AND lower(trim(parent.task_mode)) NOT IN (?,?)
+                 AND lower(trim(coalesce(parent.task_mode, 'execute'))) NOT IN (?,?)
            )
            SELECT * FROM subtasks
            WHERE id IN (SELECT id FROM dependencies) ORDER BY id""",
