@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.agent import compaction, deepseek, preferences
-from backend.core import config, web_search_config
+from backend.core import config, storage, web_search_config
 from backend.core.storage import get_settings, set_settings
 from backend.runtime import adapters, codex_catalog, subtasks
 
@@ -39,9 +39,11 @@ def public_settings(settings, provider, override, *, routes=None, auto_provider=
         codex_effort=codex_effort,
     )
     public.pop("codex_effort_model", None)
-    for provider_key in ("codex", "claude", "dsh"):
-        for suffix in ("_main_thread_id", "_main_thread_key", "_main_thread_last_mid", "_main_thread_cb_revs"):
-            public.pop(provider_key + suffix, None)
+    public.pop("main_context_trace_floor", None)
+    public.pop("main_context_epoch", None)
+    for provider_key in storage.NATIVE_PROVIDERS:
+        for field in storage.NATIVE_SESSION_FIELDS:
+            public.pop(f"{provider_key}_main_thread_{field}", None)
     for name in ("tavily", "brave"):
         key = f"web_search_{name}_api_key"
         public[f"{key}_configured"] = bool(public.pop(key, "").strip())
@@ -91,6 +93,8 @@ class SettingsPatch(BaseModel):
     codex_model: str | None = None
     claude_model: str | None = None
     dsh_model: str | None = None
+    context_rotate_max_tokens: int | None = Field(None, ge=4096)
+    context_idle_rotate_hours: int | None = Field(None, ge=0, le=8760)
     main_effort: str | None = Field(None, max_length=32)
     codex_effort: str | None = Field(None, max_length=32)
     web_search_mode: web_search_config.SearchMode | None = None
@@ -140,6 +144,9 @@ def update_settings(body: SettingsPatch):
     )
 
     patch = {}
+    for key in ("context_rotate_max_tokens", "context_idle_rotate_hours"):
+        if (value := getattr(body, key)) is not None:
+            patch[key] = value
     for key in web_search_config.DEFAULTS:
         value = getattr(body, key)
         if value is None:
@@ -214,11 +221,6 @@ def update_settings(body: SettingsPatch):
     updated = set_settings(patch)
     handoff = None
     if model_changed:
-        from backend.agent import cli_chat
-
-        cli_chat.clear_native_session("codex")
-        cli_chat.clear_native_session("claude")
-        cli_chat.clear_native_session("dsh")
         handoff = compaction.prepare_handoff(
             prev_provider, prev_model, chosen, model
         )

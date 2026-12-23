@@ -130,11 +130,11 @@ TOOLS = [
                     },
                     "include_steps": {
                         "type": "boolean",
-                        "description": "可选：是否返回最近执行步骤与触及文件，默认 true",
+                        "description": "可选：是否返回最近执行步骤与触及文件，默认 false",
                     },
                     "tail_live_chars": {
                         "type": "integer",
-                        "description": "可选：返回运行中实时输出缓冲尾段字符数，默认 2000，上限 8000",
+                        "description": "可选：返回运行中实时输出缓冲尾段字符数，默认 1000，上限 8000",
                     },
                 },
                 "required": ["subtask_id"],

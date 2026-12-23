@@ -56,6 +56,7 @@ def _usage_event(usage: dict) -> RuntimeEvent | None:
     )
     return RuntimeEvent("usage", total, {
         "input_tokens": prompt, "output_tokens": completion, "cached_input_tokens": cached,
+        "context_tokens": prompt,
     })
 
 
@@ -305,7 +306,7 @@ class OllamaAdapter:
                             prompt = int(pkt["prompt_eval_count"])
                             completion = int(pkt["eval_count"])
                             yield RuntimeEvent("usage", prompt + completion, {
-                                "input_tokens": prompt, "output_tokens": completion,
+                                "input_tokens": prompt, "output_tokens": completion, "context_tokens": prompt,
                             })
                         break
         if failed_tools:

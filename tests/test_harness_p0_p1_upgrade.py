@@ -566,7 +566,7 @@ def test_p0_1_compaction_triggers_on_real_input_tokens_and_rotates_native_thread
     with storage.database() as db:
         telemetry.ensure_schema(db)
         # Only 2 short turns in SQLite (well below SQL turn/char thresholds),
-        # but native thread already accumulated 65,000 real input_tokens!
+        # but native thread already accumulated 95,000 legacy input_tokens!
         m1 = db.execute(
             "INSERT INTO messages(domain,content,reply,created_at,archived) VALUES ('work','问题1','简短回答1',?,0)",
             (now,),
@@ -582,7 +582,7 @@ def test_p0_1_compaction_triggers_on_real_input_tokens_and_rotates_native_thread
         db.execute(
             """INSERT INTO runtime_traces(
                  turn_id, subtask_id, provider, model, total_ms, input_tokens, tool_calls, tool_errors, tool_ms, outcome
-               ) VALUES (?, NULL, 'codex', 'default', 5000, 65000, 2, 0, 100, 'ok')""",
+               ) VALUES (?, NULL, 'codex', 'default', 5000, 95000, 2, 0, 100, 'ok')""",
             (m2,),
         )
     storage.set_settings(
@@ -593,8 +593,8 @@ def test_p0_1_compaction_triggers_on_real_input_tokens_and_rotates_native_thread
         }
     )
 
-    assert compaction.native_rotation_limit(128_000) == 57_600
-    assert compaction.native_rotation_limit(200_000) == 64_000
+    assert compaction.effective_rotate_tokens("codex", "default", {}) == 89_600
+    assert compaction.effective_rotate_tokens("claude", "default", {}) == 140_000
 
     res = compaction.maybe_auto_compact(before_id=m3, provider="codex", model="default")
     assert res is not None

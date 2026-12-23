@@ -26,7 +26,12 @@ from backend.runtime import (
     dsh_catalog,
     mcp_tools,
 )
-from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, TurnControl
+from backend.runtime.adapters import (
+    RuntimeEvent,
+    RuntimeFailure,
+    RuntimeTurn,
+    TurnControl,
+)
 from backend.runtime.adapters.agy import agy_env as _cli_env
 from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
 from backend.runtime.adapters.process import subtask_env, wait_or_cancel
@@ -55,6 +60,22 @@ class RunnerResult:
     tokens: int | None = None
     error: str | None = None
     meta: dict = field(default_factory=dict)
+
+
+_CLI_USAGE_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens")
+
+
+def _record_cli_usage(meta: dict, event: RuntimeEvent) -> None:
+    for name in _CLI_USAGE_FIELDS:
+        value = event.meta.get(name)
+        if type(value) is int:
+            meta[name] = meta.get(name, 0) + value
+
+
+def _record_cli_completion(meta: dict, completion: dict) -> None:
+    for name, value in completion.items():
+        if value is not None and (name not in _CLI_USAGE_FIELDS or name not in meta):
+            meta[name] = value
 
 
 def available_routes() -> dict[str, list[str]]:
@@ -714,21 +735,12 @@ async def run_codex(
                     and phase not in ("commentary", "analysis", "thinking", "reasoning", "intermediate")
                 ):
                     await on_delta(chunk)
-            elif evt.kind == "usage" and isinstance(evt.value, int):
-                tokens = evt.value
-                meta.update(
-                    {
-                        name: evt.meta[name]
-                        for name in (
-                            "input_tokens",
-                            "output_tokens",
-                            "cached_input_tokens",
-                        )
-                        if type(evt.meta.get(name)) is int
-                    }
-                )
+            elif evt.kind == "usage":
+                if type(evt.value) is int:
+                    tokens = evt.value  # Adapter value is cumulative; the metadata is per turn.
+                _record_cli_usage(meta, evt)
             elif evt.kind == "done" and isinstance(evt.meta, dict):
-                meta.update({k: v for k, v in evt.meta.items() if v is not None})
+                _record_cli_completion(meta, evt.meta)
     except asyncio.CancelledError:
         raise
     except TimeoutError:
@@ -854,21 +866,12 @@ async def run_claude(
                 chunks.append(evt.value)
                 if on_delta is not None:
                     await on_delta(evt.value)
-            elif evt.kind == "usage" and isinstance(evt.value, int):
-                tokens = evt.value
-                meta.update(
-                    {
-                        name: evt.meta[name]
-                        for name in (
-                            "input_tokens",
-                            "output_tokens",
-                            "cached_input_tokens",
-                        )
-                        if type(evt.meta.get(name)) is int
-                    }
-                )
+            elif evt.kind == "usage":
+                if type(evt.value) is int:
+                    tokens = evt.value
+                _record_cli_usage(meta, evt)
             elif evt.kind == "done" and isinstance(evt.meta, dict):
-                meta.update({k: v for k, v in evt.meta.items() if v is not None})
+                _record_cli_completion(meta, evt.meta)
     except asyncio.CancelledError:
         raise
     except TimeoutError:

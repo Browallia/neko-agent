@@ -255,7 +255,7 @@ class ClaudeBareAdapter:
         active_session_id = resume_id
         turn_num = 0
         total_tokens = 0
-        usage_totals: dict[str, int] = {}
+        context_tokens = None
 
         # Outer loop supports both initial resume-fallback and steer restarts via --resume
         session_candidates = ([resume_id] if turn.require_session else [resume_id, ""]) if resume_id else [""]
@@ -457,7 +457,15 @@ class ClaudeBareAdapter:
                                         "step", step, {"builtin_web": _builtin_web_tool(info["name"])}
                                     )
                         elif kind == "assistant":
-                            msg_content = (frame.get("message") or {}).get("content")
+                            message = frame.get("message") or {}
+                            step_usage = message.get("usage") or {}
+                            if type(step_usage.get("input_tokens")) is int:
+                                context_tokens = sum(
+                                    step_usage.get(key) or 0 for key in (
+                                        "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"
+                                    )
+                                )
+                            msg_content = message.get("content")
                             if isinstance(msg_content, list):
                                 for b_idx, blk in enumerate(msg_content):
                                     if not isinstance(blk, dict):
@@ -552,23 +560,21 @@ class ClaudeBareAdapter:
                                 total_tokens += in_tok + out_tok
                                 cache_read = usage.get("cache_read_input_tokens", 0)
                                 cache_create = usage.get("cache_creation_input_tokens", 0)
-                                usage_totals["input_tokens"] = (
-                                    usage_totals.get("input_tokens", 0) + in_tok + cache_read + cache_create
-                                )
-                                usage_totals["output_tokens"] = usage_totals.get("output_tokens", 0) + out_tok
-                                usage_totals["cached_input_tokens"] = (
-                                    usage_totals.get("cached_input_tokens", 0) + cache_read
-                                )
+                                in_tok += cache_read + cache_create
                                 yield RuntimeEvent(
                                     "usage",
                                     total_tokens,
                                     {
                                         "raw_usage": usage,
-                                        "input_tokens": usage_totals["input_tokens"],
-                                        "output_tokens": usage_totals["output_tokens"],
-                                        "cached_input_tokens": usage_totals["cached_input_tokens"],
+                                        "input_tokens": in_tok,
+                                        "output_tokens": out_tok,
+                                        "cached_input_tokens": cache_read,
+                                        "context_tokens": context_tokens,
                                     },
                                 )
+                            elif context_tokens is not None:
+                                yield RuntimeEvent("usage", total_tokens, {"context_tokens": context_tokens})
+                            context_tokens = None
                             turn_num += 1
                             if control is not None:
                                 await control.complete_turn(

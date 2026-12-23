@@ -806,7 +806,8 @@ def test_ollama_wire_payload_contains_exact_image_bytes(monkeypatch):
             pass
 
         async def aiter_lines(self):
-            yield json.dumps({"message": {"content": "看到了"}, "done": True, "done_reason": "stop"})
+            yield json.dumps({"message": {"content": "看到了"}, "done": True,
+                              "done_reason": "stop", "prompt_eval_count": 120, "eval_count": 8})
 
     class Client:
         def __init__(self, **kwargs):
@@ -833,6 +834,7 @@ def test_ollama_wire_payload_contains_exact_image_bytes(monkeypatch):
         )
         events = [event async for event in openai_compat.OllamaAdapter().stream(turn)]
         assert any(e.kind == "delta" and e.value == "看到了" for e in events)
+        assert next(e for e in events if e.kind == "usage").meta["context_tokens"] == 120
         assert observed[0]["messages"][-1] == {
             "role": "user", "content": "看图", "images": [b64encode(data).decode() for data in (PNG, JPEG)],
         }
@@ -1304,7 +1306,7 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch):
         usage = next(e for e in events if e.kind == "usage")
         assert sess.value == "acp-sess-123"
         assert usage.value == 150
-        assert usage.meta == {"input_tokens": 120, "output_tokens": 30}
+        assert usage.meta == {"input_tokens": 120, "output_tokens": 30, "context_tokens": 120}
 
     asyncio.run(verify())
 

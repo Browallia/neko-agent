@@ -177,6 +177,7 @@ async def _headless_stream(monkeypatch, tmp_path):
     assert [event.kind for event in events] == ["session", "delta", "delta", "usage", "done"]
     assert events[0].value == "sid"
     assert events[3].meta["input_tokens"] == 3
+    assert events[3].meta["context_tokens"] == 3
     assert seen["args"][:3] == ["/tmp/dsh", "--profile", "headless"]
     assert seen["args"][-1] == "-"
     assert seen["args"][seen["args"].index("--permission-mode") + 1] == "read-only"

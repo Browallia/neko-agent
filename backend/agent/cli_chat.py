@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import sqlite3
@@ -12,10 +13,12 @@ import uuid
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from backend.agent.harness import PromptEnvelope
 from backend.agent.reply_sanitizer import sanitize_reply
 from backend.core import config, media, storage, telemetry
 from backend.core.storage import count_tokens
@@ -93,20 +96,13 @@ async def invoke(provider: str, model: str, prompt: str, effort: str = ""):
 
 
 def clear_native_session(provider: str = "codex") -> None:
-    """Invalidate persisted native CLI thread continuity (e.g. on compaction or model switch)."""
-    if provider not in ("codex", "claude", "dsh"):
+    """Invalidate persisted native CLI thread continuity."""
+    if provider not in storage.NATIVE_PROVIDERS:
         return
     if provider == "dsh":
         dsh_acp.retire_main_session()
     try:
-        storage.set_settings(
-            {
-                f"{provider}_main_thread_id": "",
-                f"{provider}_main_thread_key": "",
-                f"{provider}_main_thread_last_mid": "",
-                f"{provider}_main_thread_cb_revs": "",
-            }
-        )
+        storage.set_settings({f"{provider}_main_thread_{field}": "" for field in storage.NATIVE_SESSION_FIELDS})
     except (OSError, sqlite3.Error):
         pass
 
@@ -148,6 +144,8 @@ def _save_native_session(
     session_id: str,
     last_mid: int | None = None,
     cb_revs: dict[int, int] | None = None,
+    context: dict[str, str] | None = None,
+    epoch: int | None = None,
 ) -> None:
     if not session_id:
         return
@@ -162,7 +160,18 @@ def _save_native_session(
             # Retain only the latest 32 tracked callback revisions to keep settings compact.
             trimmed = dict(sorted(cb_revs.items())[-32:])
             patch[f"{provider}_main_thread_cb_revs"] = json.dumps(trimmed, separators=(",", ":"))
-        storage.set_settings(patch)
+        if context is not None:
+            patch.update({f"{provider}_main_thread_{field}": value for field, value in context.items()})
+            patch[f"{provider}_main_thread_last_active_at"] = datetime.now().astimezone().isoformat()
+        if epoch is None:
+            storage.set_settings(patch)
+        else:
+            from backend.agent.compaction import session_epoch
+
+            with storage.database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if session_epoch(db) == epoch:
+                    storage.write_settings(db, patch)
     except (OSError, sqlite3.Error):
         pass
 
@@ -172,6 +181,7 @@ def _collect_pending_callbacks(
     last_mid: int,
     current_mid: int | None,
     seen_cb_revs: dict[int, int],
+    compact: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[int, int]]:
     """Fetch all subtask callbacks arriving after `last_mid` or updated (polished) since last seen."""
     from backend.agent.decisions import format_context_hint
@@ -188,7 +198,8 @@ def _collect_pending_callbacks(
                 placeholders = ",".join("?" for _ in tracked_ids)
                 rows = db.execute(
                     f"""SELECT id, reply, quoted_text, callback_subtask_id,
-                              coalesce(callback_revision, 0) AS callback_revision, decision
+                              coalesce(callback_revision, 0) AS callback_revision, decision,
+                              (SELECT report_path FROM subtasks WHERE id=callback_subtask_id) AS report_path
                        FROM messages
                        WHERE callback_subtask_id IS NOT NULL
                          AND id < ?
@@ -199,7 +210,8 @@ def _collect_pending_callbacks(
             else:
                 rows = db.execute(
                     """SELECT id, reply, quoted_text, callback_subtask_id,
-                              coalesce(callback_revision, 0) AS callback_revision, decision
+                              coalesce(callback_revision, 0) AS callback_revision, decision,
+                              (SELECT report_path FROM subtasks WHERE id=callback_subtask_id) AS report_path
                        FROM messages
                        WHERE callback_subtask_id IS NOT NULL
                          AND id > ? AND id < ?
@@ -222,7 +234,7 @@ def _collect_pending_callbacks(
         image_hint = media.context_lines(callback_media.get(mid, ()))
         if not raw_reply and not image_hint:
             continue
-        safe_reply = _subtasks.safe_detail(raw_reply)[:1200]
+        safe_reply = _subtasks.safe_detail(raw_reply)[:900 if compact else 1200]
         header = _subtasks.safe_detail(row["quoted_text"]) or f"子任务 #{row['callback_subtask_id']}"
         suffix = "（已润色更新）" if is_polished and not is_new else ""
         dec_hint = ""
@@ -232,6 +244,8 @@ def _collect_pending_callbacks(
             except (ValueError, TypeError):
                 dec_hint = ""
         body = f"【后台子任务回传 · {header}{suffix}】\n{safe_reply}"
+        if compact and row["report_path"]:
+            body += f"\n报告：{_subtasks.safe_detail(row['report_path'])}"
         if dec_hint:
             body += f"\n{_subtasks.safe_detail(dec_hint)}"
         if image_hint:
@@ -246,13 +260,12 @@ def _cold_stats_header(provider: str, model: str, turn_mid: int | None) -> str:
         from backend.agent import compaction as _compaction
 
         with storage.database() as db:
-            window = _compaction.context_window(provider, model)
-            real_in = _compaction.latest_native_input_tokens(db, provider)
+            state = _compaction.turn_waterline(db, provider, model, before_id=turn_mid)
             active_subs = db.execute(
                 "SELECT count(*) FROM subtasks WHERE status IN ('queued','running','waiting_approval')"
             ).fetchone()[0]
-        rotate_cap = _compaction.native_rotation_limit(window)
-        ctx_str = f"{real_in // 1000}k/{rotate_cap // 1000}k" if real_in > 0 else f"fresh/{rotate_cap // 1000}k"
+        depth, limit = state["context_tokens"], state["rotate_limit_tokens"]
+        ctx_str = f"{depth / 1000:g}k/{limit / 1000:g}k ({state['usage_pct']}%)"
         turn_str = f"#{turn_mid}" if turn_mid is not None else "-"
         return f"[ctx:{ctx_str} | active_subtasks:{active_subs} | turn:{turn_str}]"
     except Exception:
@@ -266,6 +279,123 @@ def _wrap_turn_context(user_text: str, sys_dynamic: str, cold_header: str = "") 
         return user_text
     ctx_block = "<turn_context>\n" + "\n".join(parts) + "\n</turn_context>"
     return f"{ctx_block}\n\n{user_text}" if user_text else ctx_block
+
+
+@dataclass(frozen=True)
+class NativePrompt:
+    envelope: PromptEnvelope
+    summary: str = ""
+    handoff_note: str = ""
+    core_memory: str = ""
+    profile: str = ""
+    directives: str = ""
+    epoch: int | None = None
+
+
+def _tagged(name: str, text: str) -> str:
+    return f"<{name}>\n{text.strip()}\n</{name}>\n\n" if text.strip() else ""
+
+
+_BOOTSTRAP_CHARS = 5600  # About 3,500 tokens at 1.6 characters per token.
+_WIKI_HEADING = "## 相关 Wiki 记忆（完整内容用 read_wiki）"
+
+
+def _native_bootstrap(prompt, history, ledger):
+    env = prompt.envelope
+    remaining = _BOOTSTRAP_CHARS - len(_tagged("session_bootstrap", "x")) + 1
+    sections, overflow = [], []
+    def include(text, limit):
+        nonlocal remaining
+        if not text:
+            return
+        size = min(len(text), limit, max(0, remaining - 1))
+        if size:
+            sections.append(text[:size])
+            remaining -= size + 1
+        if size < len(text):
+            overflow.append(text[size:])
+
+    include(prompt.handoff_note, 900)
+    include(prompt.summary, 1500)
+    if history:
+        user_positions = [i for i, msg in enumerate(history) if msg.get("role") == "user"]
+        recent = history[user_positions[-4]:] if len(user_positions) >= 4 else history
+        heading = "## 近期对话\n"
+        dialogue_budget = min(1900, max(0, remaining - len(heading) - 1))
+        if dialogue_budget:
+            transcript = _format_dialogue_transcript(recent)
+            if len(transcript) > dialogue_budget:
+                per_message = max(0, dialogue_budget // len(recent) - 14)
+                transcript = _format_dialogue_transcript([
+                    {**msg, "content": str(msg.get("content") or "")[:per_message]} for msg in recent
+                ])
+            if transcript:
+                include(heading + transcript, len(heading) + dialogue_budget)
+    include(ledger, 1000)
+    include(env.scope, 160)
+
+    wiki_lines = "\n".join(line for _, line in env.wiki_hits[:2])[:600]
+    wiki = _WIKI_HEADING + "\n" + wiki_lines if wiki_lines else ""
+    optional = [text for text in (prompt.core_memory, prompt.profile, env.wiki_index, env.directory, wiki) if text]
+    # Reserve a share for each section first, then redistribute unused shares.
+    if optional and remaining > len(optional):
+        remaining -= len(optional)
+        share = remaining // len(optional)
+        sizes = [min(len(text), share) for text in optional]
+        remaining -= sum(sizes)
+        for i, text in enumerate(optional):
+            extra = min(len(text) - sizes[i], remaining)
+            sizes[i] += extra
+            remaining -= extra
+        sections.extend(text[:size] for text, size in zip(optional, sizes, strict=True) if size)
+        if wiki:
+            wiki_lines = wiki[:sizes[-1]].removeprefix(_WIKI_HEADING + "\n")
+    else:
+        wiki_lines = ""
+    seen = [wiki_id for wiki_id, line in env.wiki_hits[:2] if line in wiki_lines]
+    return _tagged("session_bootstrap", "\n".join(sections)), overflow, seen
+
+
+def _native_payloads(messages, prompt, settings, provider, callbacks, header, *, resumed, bridge_payloads=None):
+    env = prompt.envelope
+    key = f"{provider}_main_thread_"
+    ledger = env.ledger or "## 当前未闭环账本（实时真值）\n暂无未闭环事项"
+    ledger_hash = hashlib.sha256(ledger.encode()).hexdigest()[:16]
+    try:
+        seen = json.loads(settings.get(key + "seen_wikis") or "[]") if resumed else []
+    except ValueError:
+        seen = []
+    if not isinstance(seen, list):
+        seen = []
+    seen = [str(value) for value in seen]
+    scoped = "" if resumed and settings.get(key + "scope") == env.scope else env.scope
+    new_ids = []
+    wiki_delta = []
+    for wiki_id, line in env.wiki_hits:
+        if wiki_id in seen:
+            wiki_delta.append(f"- page_id={wiki_id}")
+        elif len(new_ids) < 2:
+            new_ids.append(wiki_id)
+            wiki_delta.append(line)
+    wiki_delta = "\n".join(wiki_delta)[:600]
+    user = str(messages[-1].get("content") or "") if len(messages) > 1 else ""
+    resumed_user, full_user = bridge_payloads if bridge_payloads is not None else (user, user)
+    bootstrap, overflow, seen_full = _native_bootstrap(prompt, messages[1:-1], ledger)
+    directives = "\n".join(filter(None, (env.directives, prompt.directives)))
+    full_delta = _tagged("turn_delta", "\n".join(filter(None, (header, directives, *overflow))))
+    full = bootstrap + full_delta + full_user
+    delta = _tagged("turn_delta", "\n".join(filter(None, (
+        header, scoped, directives,
+        ledger if settings.get(key + "ledger_hash") != ledger_hash else "",
+        _WIKI_HEADING + "\n" + wiki_delta if wiki_delta else "",
+        *(str(item["content"]) for item in callbacks),
+    ))))
+    seen_delta = [wiki_id for wiki_id, line in env.wiki_hits if wiki_id in new_ids and line in wiki_delta]
+
+    def snapshot(ids):
+        return {"scope": env.scope, "ledger_hash": ledger_hash, "seen_wikis": json.dumps(list(dict.fromkeys(ids))[-256:])}
+
+    return delta + resumed_user if resumed else full, full, snapshot(seen + seen_delta), snapshot(seen_full)
 
 
 def _strip_fence(text: str) -> str:
@@ -506,6 +636,7 @@ def stream(
     web_settings=None,
     mcp_turn_ctx: dict[str, Any] | None = None,
     steer_hook=None,
+    native_prompt: NativePrompt | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Stream one CLI-backed main-session round with native MCP, session persistence, and cancel safety."""
     adapter = get_adapter(provider)
@@ -530,15 +661,21 @@ def stream(
     safety_secret_path: Path | None = None
     turn_mid = (mcp_turn_ctx or {}).get("turn", {}).get("id")
     next_cb_revs: dict[int, int] = {}
+    context_snapshots = None
+    native_done = False
+    native_resumed = False
+    native_context = None
+    native_event_key = ""
+    native_cb_revs = {}
     cold_header = (
         _cold_stats_header(provider, model, turn_mid)
-        if (use_app_mcp and provider in ("codex", "claude") and turn_mid is not None)
+        if (use_app_mcp and (provider in ("codex", "claude") or native_prompt is not None) and turn_mid is not None)
         else ""
     )
     is_idle_paused = None
 
     def prepare(turn, backend):
-        nonlocal active_tools, full_system, user_payload, session_key, next_cb_revs
+        nonlocal active_tools, full_system, user_payload, session_key, next_cb_revs, context_snapshots
         web_mcp = bool(supports_mcp and backend in ("builtin", "hybrid"))
         session_key = base_session_key
         if web_settings is not None:
@@ -554,23 +691,37 @@ def stream(
             )
         turn = replace(turn, session_id=in_turn_session if is_followup_round else loaded_session)
         next_cb_revs = seen_cb_revs
-        if use_app_mcp:
-            pending_callbacks = None
+        pending_callbacks = None
+        if use_app_mcp or native_prompt is not None:
             if turn_mid is not None:
                 callbacks, next_cb_revs = _collect_pending_callbacks(
                     last_mid=last_mid if loaded_session else 0,
                     current_mid=turn_mid,
                     seen_cb_revs=seen_cb_revs if loaded_session else {},
+                    compact=native_prompt is not None,
                 )
                 if loaded_session and last_mid > 0:
                     pending_callbacks = callbacks
-            sys_static, sys_dynamic, payload, fallback = _build_mcp_payload(
-                messages,
-                incremental=bool(loaded_session),
-                pending_callbacks=pending_callbacks,
-                cold_header=cold_header,
-            )
-            # Only system_static goes to developerInstructions / --system-prompt; sys_dynamic is in <turn_context>.
+        if native_prompt is not None:
+            settings = storage.get_settings()
+            if native_prompt.epoch is not None and int(settings["main_context_epoch"]) != native_prompt.epoch:
+                turn = replace(turn, session_id="")
+                is_followup_round = False
+                pending_callbacks = None
+                next_cb_revs = {}
+        if use_app_mcp:
+            if native_prompt is not None:
+                payload, fallback, incremental_snapshot, full_snapshot = _native_payloads(
+                    messages, native_prompt, settings, provider, pending_callbacks or [], cold_header,
+                    resumed=bool(turn.session_id),
+                )
+                sys_static = "\n\n".join((native_prompt.envelope.static_prefix, _MCP_PROTOCOL))
+                context_snapshots = (incremental_snapshot, full_snapshot)
+            else:
+                sys_static, _, payload, fallback = _build_mcp_payload(
+                    messages, incremental=bool(loaded_session), pending_callbacks=pending_callbacks,
+                    cold_header=cold_header,
+                )
             turn = replace(turn, system_static=sys_static, system_dynamic="")
             if backend:
                 turn = prepare_turn(turn, backend)
@@ -591,12 +742,22 @@ def stream(
             if not backend or (backend == "builtin" and not web_mcp)
             else [tool for tool in tools or [] if tool["function"]["name"] not in WEB_TOOLS]
         )
+        bridge_messages = messages
+        if native_prompt is not None and not is_followup_round and len(messages) > 1:
+            # The fresh bootstrap carries the recent dialogue, and a resumed thread already has it.
+            bridge_messages = [messages[0], messages[-1]]
         sys_static, sys_dynamic, payload = _build_round_payload(
-            messages, active_tools, is_followup_round=is_followup_round
+            bridge_messages, active_tools, is_followup_round=is_followup_round
         )
         _, _, fallback = _build_round_payload(
-            messages, active_tools, is_followup_round=False
+            bridge_messages, active_tools, is_followup_round=False
         )
+        if native_prompt is not None:
+            payload, fallback, incremental_snapshot, full_snapshot = _native_payloads(
+                messages, native_prompt, settings, provider, pending_callbacks or [], cold_header,
+                resumed=bool(turn.session_id), bridge_payloads=(payload, fallback),
+            )
+            context_snapshots = (incremental_snapshot, full_snapshot)
         if provider in ("codex", "claude", "dsh") and sys_dynamic:
             payload = _wrap_turn_context(payload, sys_dynamic)
             fallback = _wrap_turn_context(fallback, sys_dynamic)
@@ -663,7 +824,7 @@ def stream(
             async with aclosing(stream_it) as events:
                 async for evt in events:
                     # A retry can change the session key before queued events are consumed.
-                    yield evt, session_key, next_cb_revs
+                    yield evt, session_key, next_cb_revs, context_snapshots
 
         return _gen()
 
@@ -713,7 +874,7 @@ def stream(
             run_async_stream(factory, event_loop=dsh_acp.main_loop())
             if provider == "dsh" else run_async_stream(factory)
         )
-        for evt, event_session_key, event_cb_revs in runtime_events:
+        for evt, event_session_key, event_cb_revs, snapshots in runtime_events:
             if cancel_token is not None and cancel_token.is_cancelled:
                 return
             if use_app_mcp and events_path is not None:
@@ -731,7 +892,9 @@ def stream(
                     session_state.pop("session_id", None)
                     session_state.pop("session_key", None)
                     session_state["retired_session"] = retired_session
-                if prefix_hash:
+                native_done = False
+                native_context = None
+                if prefix_hash and native_prompt is None:
                     _save_native_session(provider, "", retired_session)
                 segments.clear()
                 raw_chunks.clear()
@@ -755,10 +918,13 @@ def stream(
                     for callback_id in crossed:
                         next_cb_revs.setdefault(callback_id, -1)
                     native_last_mid = latest
-                    _save_native_session(
-                        provider, session_key, native_session, last_mid=native_last_mid,
-                        cb_revs=next_cb_revs if use_app_mcp else None,
-                    )
+                    if native_prompt is None:
+                        _save_native_session(
+                            provider, session_key, native_session, last_mid=native_last_mid,
+                            cb_revs=next_cb_revs if use_app_mcp else None,
+                        )
+                    else:
+                        native_cb_revs = next_cb_revs
                 yield {"steered": True}
                 yield {"status": "收到新消息，调整执行方向…"}
             elif evt.kind == "session" and isinstance(evt.value, str):
@@ -767,7 +933,11 @@ def stream(
                     session_state["session_id"] = evt.value
                     session_state["session_key"] = event_session_key
                     session_state["retired_session"] = retired_session
-                if prefix_hash and evt.value != retired_session:
+                native_event_key = event_session_key
+                native_resumed = bool(evt.meta.get("resumed"))
+                native_context = snapshots[0 if native_resumed else 1] if snapshots else None
+                native_cb_revs = event_cb_revs
+                if prefix_hash and evt.value != retired_session and native_prompt is None:
                     _save_native_session(
                         provider,
                         event_session_key,
@@ -775,10 +945,13 @@ def stream(
                         last_mid=native_last_mid,
                         cb_revs=event_cb_revs if use_app_mcp else None,
                     )
-                if evt.meta.get("resumed"):
+                if native_resumed:
                     telemetry.record_harness(native_session_resumed=True)
-            elif evt.kind == "usage" and isinstance(evt.value, int):
-                reported_tokens = evt.value
+            elif evt.kind == "done":
+                native_done = True
+            elif evt.kind == "usage":
+                if isinstance(evt.value, int):
+                    reported_tokens = evt.value
                 telemetry.usage(evt.meta)
             elif evt.kind == "progress" and isinstance(evt.value, str) and evt.value.strip():
                 status_line = SECRET.sub("[已脱敏]", evt.value.strip())[:96]
@@ -855,6 +1028,12 @@ def stream(
 
     if cancel_token is not None and cancel_token.is_cancelled:
         return
+
+    if native_prompt and native_done and prefix_hash and native_context is not None and native_session != retired_session:
+        _save_native_session(
+            provider, native_event_key, native_session, last_mid=native_last_mid,
+            cb_revs=native_cb_revs, context=native_context, epoch=native_prompt.epoch,
+        )
 
     full_raw = "".join(raw_chunks)
     count_tokens(provider, reported_tokens, full_system, user_payload, full_raw)

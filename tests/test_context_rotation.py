@@ -1,0 +1,403 @@
+"""Context depth, staged summaries, and native prompt rotation contracts."""
+
+import asyncio
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+
+import pytest
+
+from backend.agent import cli_chat, compaction, harness
+from backend.agent import tools as agent_tools
+from backend.core import config, storage, telemetry
+from backend.runtime import aux_llm, subtasks
+from backend.runtime.adapters import claude, codex, dsh_acp, openai_compat
+from backend.runtime.adapters.base import RuntimeTurn
+from backend.runtime.adapters.base import RuntimeEvent
+
+
+@pytest.fixture
+def home(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    monkeypatch.delenv("NEKO_CONTEXT_V2", raising=False)
+    monkeypatch.delenv("NEKO_ASYNC_PRECOMPUTE", raising=False)
+    storage.init()
+    yield tmp_path
+
+
+def _turns(count, *, content="讨论项目"):
+    with storage.database() as db:
+        ids = [db.execute(
+            "INSERT INTO messages(domain,content,reply,created_at,archived) "
+            "VALUES('work',?,'已经处理',datetime('now'),0)", (content,),
+        ).lastrowid for _ in range(count)]
+    return ids
+
+
+def _trace(mid, depth, *, epoch=0, provider="codex"):
+    trace = telemetry.Trace()
+    trace.add_usage({"input_tokens": depth * 3, "context_tokens": depth})
+    with storage.database() as db:
+        trace.save(db, provider, "default", "ok", turn_id=mid, session_epoch=epoch)
+
+
+def _native(mid):
+    storage.set_settings({"codex_main_thread_id": "native-thread", "codex_main_thread_last_mid": str(mid)})
+
+
+def test_trace_uses_last_step_depth_and_legacy_rows_remain_readable(home):
+    ids = _turns(2)
+    _native(ids[-1])
+    trace = telemetry.Trace()
+    trace.add_usage({"input_tokens": 22000, "context_tokens": 22000})
+    trace.add_usage({"input_tokens": 23000, "context_tokens": 23000})
+    trace.add_usage({"input_tokens": 24000, "context_tokens": 24000})
+    with storage.database() as db:
+        trace.save(db, "codex", "default", "ok", turn_id=ids[-1], session_epoch=0)
+        row = db.execute("SELECT input_tokens,context_tokens FROM runtime_traces ORDER BY id DESC LIMIT 1").fetchone()
+        assert tuple(row) == (69000, 24000)
+        assert compaction.latest_context_tokens(db, "codex", "default") == 24000
+        db.execute("DELETE FROM runtime_traces")
+        db.execute(
+            "INSERT INTO runtime_traces(turn_id,provider,model,total_ms,input_tokens,tool_calls,tool_errors,tool_ms,outcome) "
+            "VALUES(?,'codex','default',1,1234,0,0,0,'ok')", (ids[-1],),
+        )
+        assert compaction.latest_context_tokens(db, "codex", "default") == 1234
+
+
+def test_stateless_and_acp_usage_report_prompt_depth():
+    event = openai_compat._usage_event({"prompt_tokens": 2300, "completion_tokens": 100})
+    assert event.meta["context_tokens"] == 2300
+    assert event.meta["input_tokens"] == 2300
+    projection = dsh_acp.Projection("/tmp")
+    event = dsh_acp._update({
+        "method": "session/update", "params": {"sessionId": "s", "update": {
+            "sessionUpdate": "usage_update", "used": 7100,
+            "usage": {"inputTokens": 22000, "outputTokens": 100},
+        }},
+    }, "s", projection)
+    assert event.meta["context_tokens"] == 7100
+    assert event.meta["input_tokens"] == 22000
+
+
+def test_codex_multi_step_bill_does_not_inflate_depth(home, monkeypatch):
+    adapter = codex.CodexAppServerAdapter()
+    monkeypatch.setattr(adapter, "is_configured", lambda: True)
+    monkeypatch.setattr(adapter, "_command", lambda **kw: ["codex"])
+    monkeypatch.setattr(adapter, "_env", lambda: {})
+
+    @asynccontextmanager
+    async def process(*args, **kwargs):
+        yield None
+
+    class Rpc:
+        def __init__(self):
+            self.frames = iter([
+                {"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"last": {
+                    "inputTokens": 22000, "outputTokens": 100,
+                }}}},
+                {"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"last": {
+                    "inputTokens": 23000, "outputTokens": 100,
+                }}}},
+                {"method": "turn/completed", "params": {"turn": {"status": "completed"}}},
+            ])
+
+        async def request(self, method, params, **kwargs):
+            return {"thread": {"id": "session"}} if method == "thread/start" else {"turn": {"id": "turn"}}
+
+        async def next_notification(self, cancel_event):
+            return next(self.frames)
+
+    async def initialize(*args, **kwargs):
+        return Rpc()
+
+    monkeypatch.setattr(codex, "managed_process", process)
+    monkeypatch.setattr(adapter, "_initialize", initialize)
+
+    async def collect():
+        return [event async for event in adapter.stream(RuntimeTurn(
+            messages=[{"role": "user", "content": "继续"}], workdir=str(home),
+        ))]
+
+    usage = next(event for event in asyncio.run(collect()) if event.kind == "usage")
+    assert usage.meta["input_tokens"] == 45000
+    assert usage.meta["context_tokens"] == 23000
+
+
+def test_claude_multi_step_result_keeps_last_assistant_depth(home, monkeypatch):
+    adapter = claude.ClaudeBareAdapter()
+    monkeypatch.setattr(adapter, "is_configured", lambda: True)
+    frames = iter([
+        {"type": "system", "subtype": "init", "session_id": "session"},
+        {"type": "assistant", "message": {"usage": {
+            "input_tokens": 10, "cache_read_input_tokens": 90,
+        }, "content": []}},
+        {"type": "assistant", "message": {"usage": {
+            "input_tokens": 20, "cache_read_input_tokens": 110,
+        }, "content": []}},
+        {"type": "result", "subtype": "success", "is_error": False,
+         "result": "完成", "usage": {"input_tokens": 200, "output_tokens": 10}},
+    ])
+
+    @asynccontextmanager
+    async def process(*args, **kwargs):
+        yield None
+
+    async def read(*args, **kwargs):
+        return next(frames), False
+
+    async def send(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(claude, "managed_process", process)
+    monkeypatch.setattr(claude, "_read_frame_or_steer", read)
+    monkeypatch.setattr(claude, "send_jsonl", send)
+
+    async def collect():
+        return [event async for event in adapter.stream(RuntimeTurn(
+            messages=[{"role": "user", "content": "继续"}], workdir=str(home),
+        ))]
+
+    usage = next(event for event in asyncio.run(collect()) if event.kind == "usage")
+    assert usage.meta["input_tokens"] == 200
+    assert usage.meta["context_tokens"] == 130
+
+
+@pytest.mark.parametrize("window,expected", [
+    (8192, 5734), (32000, 22400), (128000, 89600),
+    (200000, 140000), (983000, 160000), (1000000, 160000),
+])
+def test_shared_waterline_scales_and_caps(home, monkeypatch, window, expected):
+    monkeypatch.setenv("CODEX_CONTEXT_WINDOW", str(window))
+    assert compaction.effective_rotate_tokens("codex", "default", storage.get_settings()) == expected
+    monkeypatch.setenv("CODEX_CODE_AUTO_COMPACT_WINDOW", "10000")
+    assert compaction.effective_rotate_tokens("codex", "default", storage.get_settings()) == min(expected, 9000)
+
+
+def test_stateless_turn_limit_covers_every_dropped_turn(home):
+    limit = compaction.prompt_budget("deepseek", "default")[0]
+    assert limit == 40
+    ids = _turns(limit)
+    next_id = ids[-1] + 1
+    result = compaction.prepare_turn_rotation(before_id=next_id, provider="deepseek", model="default")
+    assert result and result["compaction"]["quality"] == "rule"
+    with storage.database() as db:
+        boundary = result["compaction"]["upto_message_id"]
+        assert boundary == ids[-compaction.KEEP_RECENT_TURNS - 1]
+        messages = storage.context_messages(db, "system", "新问题", None, next_id, recent_limit=limit)
+        visible = "\n".join(str(message["content"]) for message in messages)
+        assert len([m for m in messages if m["role"] == "assistant"]) == compaction.KEEP_RECENT_TURNS
+        assert "会话上下文摘要" in visible
+        assert compaction.turn_waterline(db, "deepseek", "default")["auto_compact_turns"] == limit
+
+
+def test_native_bootstrap_and_delta_skip_unchanged_cold_content(home):
+    env = harness.PromptEnvelope(
+        "L0 static", "", "hash", scope="空间索引 " + "甲" * 700,
+        directory="Wiki 目录 " + "乙" * 1600,
+        ledger="## 当前未闭环账本（实时真值）\n- #1 任务",
+        wiki_hits=(("7", "- page_id=7 · 重要摘要"),),
+    )
+    prompt = cli_chat.NativePrompt(env, "会话上下文摘要\n" + "丙" * 500)
+    messages = [{"role": "system", "content": "L0 static"}, {"role": "user", "content": "继续"}]
+    settings = {"codex_main_thread_scope": env.scope, "codex_main_thread_ledger_hash": ""}
+    full, fallback, _, saved = cli_chat._native_payloads(
+        messages, prompt, settings, "codex", [], "[ctx: 1k/160k]", resumed=False,
+    )
+    settings.update({f"codex_main_thread_{key}": value for key, value in saved.items()})
+    delta, _, _, _ = cli_chat._native_payloads(
+        messages, prompt, settings, "codex", [], "[ctx: 1k/160k]", resumed=True,
+    )
+    assert "<session_bootstrap>" in full and "会话上下文摘要" in full
+    assert fallback == full
+    assert len(full.split("</session_bootstrap>", 1)[0]) <= cli_chat._BOOTSTRAP_CHARS
+    assert "<session_bootstrap>" not in delta
+    assert "会话上下文摘要" not in delta and "Wiki 目录" not in delta
+    assert "当前未闭环账本" not in delta
+    assert len(delta.encode()) < len(full.encode()) * 0.2
+    settings["codex_main_thread_ledger_hash"] = "changed"
+    changed, _, _, _ = cli_chat._native_payloads(
+        messages, prompt, settings, "codex", [], "", resumed=True,
+    )
+    assert "当前未闭环账本" in changed
+
+
+def test_in_turn_native_followup_keeps_bootstrap_single_use(home, monkeypatch):
+    captured = []
+
+    class FakeCodex:
+        supports_mcp = True
+
+        async def stream(self, turn, cancel_event=None):
+            captured.append(turn)
+            yield RuntimeEvent("session", turn.session_id or "session", {"resumed": bool(turn.session_id)})
+            yield RuntimeEvent("delta", "完成", {"phase": "final_answer"})
+            yield RuntimeEvent("done")
+
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda provider: FakeCodex())
+    mid = _turns(1)[0]
+    env = harness.PromptEnvelope("L0", "", "hash", directory="目录条目", ledger="账本条目")
+    prompt = cli_chat.NativePrompt(env, "旧摘要", epoch=0)
+    session_state = {}
+    context = {"turn": {"id": mid}, "core_tools": [], "blocked_tools": []}
+    for text in ("第一步", "第二步"):
+        list(cli_chat.stream(
+            "codex", "default", [{"role": "system", "content": "L0"}, {"role": "user", "content": text}],
+            [], prefix_hash="hash", session_state=session_state, mcp_turn_ctx=context, native_prompt=prompt,
+        ))
+    assert len(captured) == 2
+    assert "<session_bootstrap>" in captured[0].user_text
+    assert "<session_bootstrap>" not in captured[1].user_text
+    assert "<turn_delta>" in captured[1].user_text
+    assert "<session_bootstrap>" in captured[1].fallback_prompt
+
+
+def _stage(monkeypatch, ids):
+    submitted = []
+    monkeypatch.setattr(aux_llm, "routes", lambda: ["test"])
+    monkeypatch.setattr(compaction.deepseek, "summarize_context", lambda *a, **k: "### 当前目标与进行中话题\n- 高质量摘要")
+    from backend.knowledge import organizer
+
+    monkeypatch.setattr(organizer, "submit_context", lambda work, *args: submitted.append((work, args)) or True)
+    assert compaction.maybe_schedule_precompute("codex", "default", 0, ids[-1])
+    assert not compaction.maybe_schedule_precompute("codex", "default", 0, ids[-1])
+    assert len(submitted) == 1
+    return submitted
+
+
+def test_soft_stage_is_async_deduplicated_and_hard_cut_is_fast(home, monkeypatch):
+    ids = _turns(8)
+    _native(ids[-1])
+    _trace(ids[-1], 70000)
+    submitted = _stage(monkeypatch, ids)
+    assert storage.get_settings()["codex_main_thread_id"] == "native-thread"
+    work, args = submitted[0]
+    work(*args)
+    with storage.database() as db:
+        pending = compaction.context_state(db)["pending_summary"]
+        assert pending and pending["quality"] == "llm"
+        assert db.execute("SELECT count(*) FROM session_compactions WHERE status='active'").fetchone()[0] == 0
+    _trace(ids[-1], 95000)
+    started = time.perf_counter()
+    result = compaction.prepare_turn_rotation(before_id=ids[-1] + 1, provider="codex", model="default")
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    assert result["compaction"]["quality"] == "llm"
+    assert elapsed_ms < 10
+    assert storage.get_settings()["codex_main_thread_id"] == ""
+    with storage.database() as db:
+        assert compaction.session_epoch(db) == 1
+        assert db.execute("SELECT count(*) FROM session_compactions WHERE status='staged'").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("change", ["handoff", "manual"])
+def test_old_background_job_cannot_write_after_context_change(home, monkeypatch, change):
+    ids = _turns(8)
+    _native(ids[-1])
+    _trace(ids[-1], 70000)
+    submitted = _stage(monkeypatch, ids)
+    if change == "handoff":
+        compaction.prepare_handoff("codex", "default", "claude", "default")
+    else:
+        assert compaction.compact_session(force=True, use_llm=False)["compacted"]
+    work, args = submitted[0]
+    work(*args)
+    with storage.database() as db:
+        assert compaction.session_epoch(db) == 1
+        assert db.execute("SELECT count(*) FROM session_compactions WHERE status='staged'").fetchone()[0] == 0
+
+
+def test_failed_prewrite_falls_back_then_repairs_in_background(home, monkeypatch):
+    ids = _turns(8)
+    _native(ids[-1])
+    _trace(ids[-1], 70000)
+    submitted = _stage(monkeypatch, ids)
+    monkeypatch.setattr(compaction.deepseek, "summarize_context", lambda *a, **k: "")
+    work, args = submitted[0]
+    work(*args)
+    _trace(ids[-1], 95000)
+    result = compaction.prepare_turn_rotation(before_id=ids[-1] + 1, provider="codex", model="default")
+    assert result["compaction"]["quality"] == "rule"
+    monkeypatch.setattr(compaction.deepseek, "summarize_context", lambda *a, **k: "### 当前目标与进行中话题\n- 修复摘要")
+    new_id = _turns(1)[0]
+    assert compaction.maybe_schedule_precompute("codex", "default", 1, new_id)
+    assert len(submitted) == 2
+    work, args = submitted[1]
+    work(*args)
+    with storage.database() as db:
+        assert db.execute("SELECT quality FROM session_compactions WHERE status='active'").fetchone()[0] == "llm"
+    assert not compaction.maybe_schedule_precompute("codex", "default", 1, new_id)
+
+
+def test_idle_uses_only_existing_llm_summary(home, monkeypatch):
+    ids = _turns(8)
+    _native(ids[-1])
+    _trace(ids[-1], 70000)
+    old = (datetime.now().astimezone() - timedelta(hours=5)).isoformat()
+    storage.set_settings({"codex_main_thread_last_active_at": old})
+    assert compaction.prepare_turn_rotation(before_id=ids[-1] + 1, provider="codex", model="default") is None
+    submitted = _stage(monkeypatch, ids)
+    work, args = submitted[0]
+    work(*args)
+    result = compaction.prepare_turn_rotation(before_id=ids[-1] + 1, provider="codex", model="default")
+    assert result["compaction"]["trigger_reason"] == "idle"
+
+
+def test_preference_choice_defers_native_rotation_until_safety_margin(home):
+    ids = _turns(8)
+    _native(ids[-1])
+    _trace(ids[-1], 95000)
+    assert compaction.prepare_turn_rotation(
+        before_id=ids[-1] + 1, provider="codex", model="default", preference_choice=True,
+    ) is None
+    assert storage.get_settings()["codex_main_thread_id"] == "native-thread"
+    _trace(ids[-1], 105000)
+    result = compaction.prepare_turn_rotation(
+        before_id=ids[-1] + 1, provider="codex", model="default", preference_choice=True,
+    )
+    assert result and storage.get_settings()["codex_main_thread_id"] == ""
+
+
+def test_subtask_report_defaults_to_small_pointer(home, monkeypatch):
+    huge = "详情" * 5000
+    row = {
+        "id": 7, "title": "调查", "status": "done", "target_provider": "codex",
+        "target_model": "default", "target_effort": "high", "result": huge,
+        "report_path": "/tmp/report.md", "report_chars": len(huge),
+        "created_at": "2026-01-01", "finished_at": "2026-01-02", "tokens": 100,
+    }
+    execution = {
+        "delivery_status": "done", "steps": [{"kind": "analysis", "output_preview": huge}],
+        "stats": {}, "closeout": {"status": "done", "answer": "已完成", "did": "调查"},
+        "live_output": huge,
+    }
+    monkeypatch.setattr(subtasks, "detail", lambda tid: row)
+    monkeypatch.setattr(subtasks, "execution", lambda tid: execution)
+    ok, payload, _, _ = agent_tools.execute_tool("get_subtask_result", {"subtask_id": 7},
+                                                   {"id": 1, "_known_tasks": {7}})
+    assert ok
+    subtask = payload["subtask"]
+    assert subtask["report_path"] == "/tmp/report.md"
+    assert subtask["closeout"]["answer"] == "已完成"
+    assert subtask["steps"] == [] and subtask["live_buffer"] == ""
+    assert len(str(payload)) < 1500
+
+
+def test_context_status_matches_waterline_and_staged_state(home, monkeypatch):
+    from backend.api import settings as api_settings
+
+    monkeypatch.setattr(api_settings, "selection", lambda: ("codex", "default"))
+    ids = _turns(8)
+    _native(ids[-1])
+    _trace(ids[-1], 70000)
+    submitted = _stage(monkeypatch, ids)
+    with storage.database() as db:
+        state = compaction.context_state(db)
+    assert state["session_mode"] == "native_thread"
+    assert state["context_tokens"] == 70000
+    assert state["rotate_limit_tokens"] == 89600
+    assert state["rotation_state"] == "precomputing"
+    work, args = submitted[0]
+    work(*args)
+    assert compaction.context_state()["rotation_state"] == "ready_to_rotate"
