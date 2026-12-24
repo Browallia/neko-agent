@@ -352,4 +352,13 @@ def public(
             if not action.get("requires_configured", True)
         ],
         "missing": package.missing(),
+        **(
+            {
+                "compatibility_warnings": secrets.redact_data(
+                    list(package.audit_warnings), package.secrets.values()
+                )
+            }
+            if package.audit_warnings
+            else {}
+        ),
     }

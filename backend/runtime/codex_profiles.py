@@ -1,10 +1,8 @@
 """Construct isolated Codex homes from typed, validated profile settings only."""
 
 import json
-import os
 import re
 import shutil
-import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +10,7 @@ from pathlib import Path
 from backend.plugins import secrets
 from backend.plugins.manifest import PLUGIN_ID
 from backend.plugins.sdk import PROVIDER_ID_RE, CodexProfileSpec, ModelDescriptor
+from backend.plugins.sdk import atomic_write_text as atomic_text
 from backend.runtime.provider_security import catalog, credential_env, endpoint, header
 
 
@@ -23,24 +22,6 @@ class CodexProfileRuntimeConfig:
     secret_env_resolver: Callable[[], dict[str, str]]
     models: tuple[ModelDescriptor, ...]
     supports_web_search: bool
-
-
-def atomic_text(path, text):
-    if path.is_symlink():
-        raise ValueError("unsafe configuration file")
-    if secrets.redact(text) != text:
-        raise ValueError("public configuration contains a registered credential")
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf8", dir=path.parent, delete=False
-    ) as file:
-        temp = Path(file.name)
-        try:
-            os.fchmod(file.fileno(), 0o600)
-            file.write(text)
-            file.flush()
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
 
 
 class HostCodexProfileFactory:

@@ -43,7 +43,7 @@ jobs:
       - name: Test backend
         run: |
           python -m pip install -r requirements.txt ruff pytest
-          ruff check backend tests scripts
+          ruff check backend neko_plugin_sdk tests scripts
           test_home=$(mktemp -d "$RUNNER_TEMP/neko-tests.XXXXXX")
           PERSONAL_AGENT_HOME="$test_home" python -m pytest -q
           bash -n scripts/install.sh

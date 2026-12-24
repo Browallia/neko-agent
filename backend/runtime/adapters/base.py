@@ -9,6 +9,16 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+READ_ONLY_TASK_MODES = frozenset({"design", "review"})
+
+
+@dataclass
+class RunnerResult:
+    text: str | None
+    tokens: int | None = None
+    error: str | None = None
+    meta: dict = field(default_factory=dict)
+
 
 class RuntimeFailure(ValueError):
     """Raised when a runtime adapter fails to complete a turn."""

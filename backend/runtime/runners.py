@@ -33,6 +33,8 @@ from backend.runtime.adapters import (
     TurnControl,
 )
 from backend.runtime.adapters.agy import agy_env as _cli_env
+from backend.runtime.adapters.base import READ_ONLY_TASK_MODES as READ_ONLY_TASK_MODES
+from backend.runtime.adapters.base import RunnerResult as RunnerResult
 from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
 from backend.runtime.adapters.process import subtask_env, wait_or_cancel
 from backend.runtime.local_tools import (
@@ -53,14 +55,6 @@ StepCallback = Callable[[dict[str, Any]], Awaitable[None]]
 DeltaCallback = Callable[[str], Awaitable[None]]
 SessionCallback = Callable[[str], Awaitable[None]]
 ActivityCallback = Callable[[], Awaitable[None]]
-
-
-@dataclass
-class RunnerResult:
-    text: str | None
-    tokens: int | None = None
-    error: str | None = None
-    meta: dict = field(default_factory=dict)
 
 
 _CLI_USAGE_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens")
@@ -122,7 +116,6 @@ def _safe_workdir(requested: str | None) -> str:
     return str(config.PROJECT_ROOT)
 
 
-READ_ONLY_TASK_MODES = frozenset({"design", "review"})
 
 _DEFAULT_EXECUTE_BOUNDARY = (
     "默认交付边界：仅做本地修改与本地验证；未明确要求时禁止 `git push`、部署/重启线上服务、对外发送消息或擅自落盘独立总结文件。"

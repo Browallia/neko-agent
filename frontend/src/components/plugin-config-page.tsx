@@ -72,6 +72,8 @@ const capabilityLabels: EnumLabels = {
 const permissionLabels: EnumLabels = {
   "network:outbound": "可向外部服务发起网络请求",
   "network:outbound:*": "可向任意域名发起网络请求",
+  "network:loopback": "可访问本机回环地址（127.0.0.1 / localhost）",
+  "network:private": "可向局域网或私有 VPN 发起 HTTPS 请求",
   "secrets:own": "可读取和管理此插件自己的密钥与令牌",
   "attention:publish": "可向主会话发布提醒和待确认事项",
   "runtime:invoke": "可调用宿主的模型运行时执行任务",

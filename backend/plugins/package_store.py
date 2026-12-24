@@ -23,6 +23,7 @@ from backend.plugins.manifest import (
     workbench_asset_path,
 )
 from backend.plugins.models import (
+    PLUGIN_HOST_PREFS_PREFIX,
     Package,
     PluginError,
     is_package_ready,
@@ -522,3 +523,46 @@ def prepare_config(package, patch, clear, validate_values):
         except ValueError:
             raise PluginError("插件配置值无效") from None
     return cfg, encoded, values
+
+
+def persist_enabled(package, enabled, fingerprint, *, confirm):
+    plugin_id = package.id
+    if enabled and (
+        (fingerprint is not None and fingerprint != package.fingerprint)
+        or (confirm and not (package.official or package.approved) and not fingerprint)
+    ):
+        raise PluginError("请确认当前插件指纹后启用", 409)
+    with storage.database() as db:
+        if enabled:
+            db.execute(
+                "UPDATE plugins SET enabled=1, approved_digest=? WHERE id=?",
+                ("" if package.official else package.fingerprint, plugin_id),
+            )
+        else:
+            db.execute("UPDATE plugins SET enabled=0 WHERE id=?", (plugin_id,))
+    if enabled:
+        package.approved = True
+    package.enabled = enabled
+
+
+def remove_package_files(package, *, vault, cleanup_profiles):
+    plugin_id = package.id
+    vault.write(plugin_id, {})
+    cleanup_profiles()
+    secrets.forget_plugin(plugin_id)
+    shutil.rmtree(package.source)
+
+
+def record_uninstall(plugin_id):
+    # Keep the disabled row so a bundled package stays uninstalled on restart.
+    with storage.database() as db:
+        db.execute(
+            "UPDATE plugins SET enabled=0, approved_digest='' WHERE id=?",
+            (plugin_id,),
+        )
+        db.execute("DELETE FROM plugin_delivery_log WHERE plugin_id=?", (plugin_id,))
+        storage.delete_plugin_briefing_sections(db, plugin_id)
+        db.execute(
+            "DELETE FROM settings WHERE key=?",
+            (PLUGIN_HOST_PREFS_PREFIX + plugin_id,),
+        )

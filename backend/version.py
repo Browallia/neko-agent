@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 DB_SCHEMA_VERSION = 1
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 

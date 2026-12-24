@@ -56,6 +56,7 @@
 - **展示与提醒**：插件可提供技能、指标看板、晨间简报／每周回顾区块，以及主会话提醒或待确认卡片。提醒不会作为普通对话排队调用模型。
 - **独立工作台与接口**：可注册导航和角标，加载随包提供的 UI；插件也可提供宿主路由或在声明 `runtime:invoke` 权限后调用宿主模型。自定义 HTML 看板在离线沙箱中渲染；独立工作台的脚本以宿主同源权限执行，**只安装和启用可信插件**。
 - **宿主兼容性**：安装前检查 `min_pa_version`。`api`、`attention`、`workspace.nav`、`runtime:invoke` 要求宿主 ≥ 1.2.0；[`runtime_provider`](docs/runtime-providers.md) 要求 ≥ 1.1.0。提醒须声明 `attention:publish`；插件 API 响应需显式设置对应的 `Content-Type` 才能进入宿主的文本脱敏流程。
+- **插件开发**：新插件使用 [`neko_plugin_sdk` 与受管 `ctx.http`](docs/plugin-sdk.md)；宿主继续兼容旧清单和导入入口。
 
 <p align="center">
   <img src="assets/screenshots/tide-plugin-center.webp" alt="插件中心已安装页，显示健康、推送和示例工作台插件的状态与配置入口" width="100%" />

@@ -196,6 +196,24 @@ class ScopedVault:
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", name):
             raise ValueError("invalid vault key")
 
+    def register_redaction(self, scope, values):
+        if (
+            not isinstance(scope, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*", scope)
+            or len(scope) > 100
+        ):
+            raise ValueError("invalid redaction scope")
+        if (
+            isinstance(values, (str, bytes))
+            or len(values) > 64
+            or any(
+                not isinstance(value, str) or not value or len(value) > 16384
+                for value in values
+            )
+        ):
+            raise ValueError("invalid redaction values")
+        register(f"{self.plugin_id}:redaction:{scope}", values)
+
     async def set(self, name, value):
         self.validate_key(name)
         if not isinstance(value, str) or not value or len(value) > 16384:

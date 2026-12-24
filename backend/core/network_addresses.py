@@ -6,10 +6,13 @@ import os
 import re
 import socket
 import sys
+from itertools import islice
 from urllib.parse import urlsplit, urlunsplit
 
 from backend.ops import server_runtime
-from backend.plugins import manager
+from backend.plugins import manager, secrets
+from backend.plugins.sdk import RemoteEndpoint
+from backend.safety.secret_detector import redact_secrets
 
 VIRTUAL_PREFIXES = (
     "docker", "br-", "veth", "virbr", "cni", "vmnet", "podman", "vboxnet",
@@ -127,6 +130,23 @@ def plugin_endpoints():
     endpoints = []
     for package in host.packages.values():
         if not package.enabled:
+            continue
+        explicit = []
+        get_endpoints = getattr(getattr(package, "instance", None), "get_remote_endpoints", None)
+        if callable(get_endpoints):
+            try:
+                for entry in islice(get_endpoints() or (), 16):
+                    if not isinstance(entry, RemoteEndpoint) or not (url := remote_url(entry.url)):
+                        continue
+                    if secrets.redact(redact_secrets(url)) != url:
+                        continue
+                    label = secrets.redact(redact_secrets(entry.label)) if isinstance(entry.label, str) else ""
+                    explicit.append({"url": url, "label": label.strip()[:80] or package.id,
+                                     "scope": "remote", "ephemeral": entry.ephemeral is True})
+            except Exception:
+                explicit = []
+        if explicit:
+            endpoints.extend(explicit)
             continue
         item = host.public(package)
         panel = item.get("status_panel")

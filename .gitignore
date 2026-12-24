@@ -148,3 +148,5 @@ tests/*
 !tests/test_runtime_provider_plugin.py
 !tests/test_app_mcp_routes.py
 !tests/test_codex_profile_runner.py
+!tests/test_plugin_outbound_http.py
+!tests/test_plugin_sdk_contract.py

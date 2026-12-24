@@ -805,12 +805,15 @@ def test_webhook_timeout_circuit_and_recovery(
         ("get_and_refresh", {"risk_level": "L1", "side_effect": "external_write"}, True),
     ],
 )
+@pytest.mark.parametrize("permission", ["network:outbound:*", "network:private", "network:loopback"])
 def test_outbound_plugin_tools_request_approval_by_tool(
-    root, monkeypatch, name, metadata, approval_required,
+    root, monkeypatch, name, metadata, approval_required, permission,
 ):
+    if permission == "network:loopback" and name in {"get_remote_summary", "get_and_refresh"}:
+        approval_required = False
     qualified_name = f"plugin__neko-post-reader__{name}"
     package = SimpleNamespace(
-        official=False, manifest={"permissions": ["network:outbound:*"]},
+        official=False, manifest={"permissions": [permission]},
     )
     binding = (package, {"name": name, **metadata}, object())
     invocations = []

@@ -375,7 +375,8 @@ def execute_tool(
         package, tool, _ = binding
         risk = tool["risk_level"]
         if risk in ("L0", "L1") and not package.official and any(
-            p.startswith("network:outbound") for p in package.manifest["permissions"]
+            p == "network:private" or p.startswith("network:outbound")
+            for p in package.manifest["permissions"]
         ):
             # Package permissions describe what the plugin may do. Classify
             # each tool by its own effects or fall back to MCP name semantics.

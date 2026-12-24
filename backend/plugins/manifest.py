@@ -50,6 +50,36 @@ SEMVER = re.compile(
 EMPTY_SCHEMA = {"type": "object", "properties": {}, "additionalProperties": False}
 
 
+OUTBOUND_PREFIX = "network:outbound:"
+NETWORK_TIERS = frozenset({"network:loopback", "network:private"})
+DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
+
+
+def canonical_dns_name(value: str) -> str:
+    host = value.removesuffix(".").encode("idna").decode("ascii").lower()
+    if len(host) > 253 or not all(DNS_LABEL.fullmatch(label) for label in host.split(".")):
+        raise ValueError("无效的网络域名")
+    return host
+
+
+def outbound_pattern(permission: str) -> str | None:
+    if permission == "network:outbound":
+        return "*"
+    if not permission.startswith(OUTBOUND_PREFIX):
+        return None
+    target = permission.removeprefix(OUTBOUND_PREFIX)
+    if target == "*":
+        return target
+    wildcard = target.startswith("*.")
+    try:
+        host = canonical_dns_name(target.removeprefix("*."))
+    except ValueError:
+        return None
+    if wildcard and "." not in host:
+        return None
+    return "*." + host if wildcard else host
+
+
 def version_key(value):
     match = SEMVER.fullmatch(value) if isinstance(value, str) else None
     require(match is not None, "版本必须使用 SemVer")
@@ -841,7 +871,12 @@ def load_manifest(package: Path):
                 "invalid runtime_providers declaration")
     patterns = []
     for permission in permissions:
-        if permission.startswith("events:subscribe:"):
+        if permission in NETWORK_TIERS or permission.startswith(OUTBOUND_PREFIX + "*."):
+            require(version_key(manifest["min_pa_version"]) >= version_key("1.3.0"),
+                    "新的网络权限要求 min_pa_version 至少为 1.3.0")
+            require(permission in NETWORK_TIERS or outbound_pattern(permission) is not None,
+                    "无效的网络目标通配符")
+        elif permission.startswith("events:subscribe:"):
             pattern = permission.removeprefix("events:subscribe:")
             require(EVENT.fullmatch(pattern), "无效的事件权限")
             patterns.append(pattern)
@@ -866,7 +901,9 @@ def load_manifest(package: Path):
                         permission.removeprefix("process:spawn:")
                     )
                 )
-                or re.fullmatch(r"network:outbound:(?:\*|[A-Za-z0-9.-]+)", permission),
+                or re.fullmatch(r"network:outbound:(?:\*|[A-Za-z0-9.-]+)", permission)
+                or (version_key(manifest["min_pa_version"]) >= version_key("1.3.0")
+                    and outbound_pattern(permission) is not None),
                 "当前宿主不支持所声明的权限",
             )
     if "repository" in manifest:

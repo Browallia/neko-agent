@@ -3,18 +3,32 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+from backend.runtime.adapters.base import (
+    READ_ONLY_TASK_MODES,
+    PendingMessage,
+    RunnerResult,
+    RuntimeAdapter,
+    RuntimeEvent,
+    RuntimeFailure,
+    RuntimeHealth,
+    RuntimeTurn,
+    TurnControl,
+)
 
 if TYPE_CHECKING:
     from fastapi import APIRouter
 
     from backend.core.attention import AttentionInbox
-    from backend.plugins.daemon import ServiceSupervisor
-    from backend.runtime.adapters.base import RuntimeAdapter
 
+
+SDK_API_VERSION = "1.3"
 
 VIEW_DECLARATIVE_BLOCKS = frozenset(
     {
@@ -241,6 +255,7 @@ class PluginSecretVault(Protocol):
     def get(self, name: str) -> str | None: ...
     async def set(self, name: str, value: str) -> None: ...
     async def delete(self, name: str) -> None: ...
+    def register_redaction(self, scope: str, values: Sequence[str]) -> None: ...
 
 
 class CodexProfileFactory(Protocol):
@@ -323,6 +338,50 @@ class RuntimeExecutionPort:
             ),
         )
 
+    @property
+    def subtask_timeout(self) -> float:
+        from backend.core import config
+
+        return config.SUBTASK_TIMEOUT
+
+    def available_routes(self) -> dict[str, list[str]]:
+        from backend.runtime import runners
+
+        return runners.available_routes()
+
+    def supported_efforts(
+        self, routes: Mapping[str, Sequence[str]]
+    ) -> dict[str, dict[str, list[str]]]:
+        from backend.runtime import codex_catalog
+
+        return codex_catalog.all_supported_efforts(
+            {k: list(v) for k, v in routes.items()}
+        )
+
+    def codex_provider(self) -> dict[str, Any] | None:
+        from backend.core import config
+
+        return config.codex_provider()
+
+    def validate_codex_provider(self, raw: Mapping[str, Any]) -> dict[str, Any] | None:
+        from backend.core import config
+
+        return config.validate_codex_provider(dict(raw))
+
+    def codex_provider_models(
+        self, provider: Mapping[str, Any]
+    ) -> dict[str, tuple[str, ...]]:
+        from backend.runtime import codex_catalog
+
+        return codex_catalog.provider_models(dict(provider))
+
+
+@dataclass(frozen=True)
+class RemoteEndpoint:
+    url: str
+    label: str = ""
+    ephemeral: bool = False
+
 
 @dataclass
 class PluginContext:
@@ -334,7 +393,7 @@ class PluginContext:
     ]
     host_info: HostRuntimeInfo | None = None
     data_dir: Path | None = None
-    services: ServiceSupervisor | None = None
+    services: ServiceSupervisorPort | None = None
     notify_state_changed: Callable[[], None] = lambda: None
     spawn_allowed: frozenset[str] = frozenset()
 
@@ -345,6 +404,7 @@ class PluginContext:
     runtime: RuntimeExecutionPort | None = None
     attention: AttentionInbox | None = None
     update_badge: Callable | None = None
+    http: PluginHttpPort | None = None
 
     def publish_event(self, event: str, payload: dict, *, droppable: bool = False):
         from backend.core.events import publish_plugin_event
@@ -393,6 +453,9 @@ class PluginBase:
     ) -> None:
         pass
 
+    def get_remote_endpoints(self) -> Sequence[RemoteEndpoint]:
+        return ()
+
     def get_status_panel(self) -> dict | None:
         return None
 
@@ -408,3 +471,318 @@ class PluginBase:
         ctx: ViewRenderContext,
     ) -> ViewPayload | dict[str, Any] | None:
         return None
+
+
+def atomic_write_text(
+    path: Path | str,
+    text: str,
+    *,
+    mode: int = 0o600,
+    reject_secrets: bool = True,
+) -> None:
+    """Atomically replace a regular configuration file (0600 by default)."""
+    import os
+    import tempfile
+
+    path = Path(path)
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("unsafe configuration file")
+    if reject_secrets and redact(text) != text:
+        raise ValueError("public configuration contains a registered credential")
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf8", dir=path.parent, delete=False
+    ) as file:
+        temp = Path(file.name)
+        try:
+            os.fchmod(file.fileno(), mode)
+            file.write(text)
+            file.flush()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def redact(text: str, extra: Sequence[str] = ()) -> str:
+    from backend.plugins import secrets
+
+    return secrets.redact(text, extra)
+
+
+def redact_data(value: Any, extra: Sequence[str] = ()) -> Any:
+    from backend.plugins import secrets
+
+    return secrets.redact_data(value, extra)
+
+
+def redact_secrets(text: str, replacement: str = "[已脱敏]") -> str:
+    from backend.safety import secret_detector
+
+    return secret_detector.redact_secrets(text, replacement)
+
+
+def redact_secret_fields(value: Any) -> Any:
+    from backend.safety import secret_detector
+
+    return secret_detector.redact_secret_fields(value)
+
+
+def is_public_address(address: str) -> bool:
+    from backend.core import public_network
+
+    return public_network.is_public_address(address)
+
+
+def validate_provider_endpoint(url: str) -> str:
+    from backend.runtime.provider_security import endpoint
+
+    return endpoint(url)
+
+
+def validate_http_header(name: str, value: str, *, public: bool = False) -> str:
+    from backend.runtime.provider_security import header
+
+    return header(name, value, public=public)
+
+
+def read_credential_env(name: str) -> str | None:
+    from backend.runtime.provider_security import credential_env
+
+    return credential_env(name)
+
+
+def read_provider_catalog(path: Path | str) -> Any:
+    from backend.runtime.provider_security import catalog
+
+    return catalog(path)
+
+
+def extract_closeout(
+    text: str | None, *, workdir: str | None = None
+) -> tuple[dict[str, str] | None, str]:
+    from backend.runtime import closeout
+
+    return closeout.extract_closeout(text, workdir=workdir)
+
+
+def summarize_step(
+    kind: str,
+    payload: Mapping[str, Any],
+    workdir: str | None = None,
+    *,
+    status: str | None = None,
+    duration_ms: int | None = None,
+) -> dict[str, Any]:
+    from backend.runtime import step_summary
+
+    return step_summary.summarize_step(
+        kind, dict(payload), workdir, status=status, duration_ms=duration_ms
+    )
+
+
+class ServiceSupervisorPort(Protocol):
+    allowed: frozenset[str]
+
+    def resolve_binary(self, binary: str, *, binary_path: str | None = None) -> str: ...
+    async def probe(
+        self,
+        binary: str,
+        args: Sequence[str] = (),
+        *,
+        binary_path: str | None = None,
+        timeout: float = 5.0,  # noqa: ASYNC109 - enforced by the host
+        max_output_bytes: int = 256 * 1024,
+    ) -> str: ...
+    async def spawn(
+        self,
+        binary: str,
+        args: Sequence[str] = (),
+        *,
+        secret_env: Mapping[str, str] | None = None,
+        binary_path: str | None = None,
+    ) -> Any: ...
+
+
+class PluginSdkError(Exception):
+    """Base error raised by host-managed SDK ports."""
+
+
+class PluginHttpError(PluginSdkError):
+    """Base error for ctx.http outbound requests."""
+
+
+class PluginHttpPermissionError(PluginHttpError):
+    """The target or operation is not authorized by the declared permissions."""
+
+
+class PluginHttpSSRFError(PluginHttpPermissionError):
+    """The destination violates the host's network address policy."""
+
+
+class PluginHttpConnectError(PluginHttpError):
+    """Unable to resolve or establish a connection to the target."""
+
+
+class PluginHttpTimeoutError(PluginHttpError):
+    """The connection or request deadline was exceeded."""
+
+
+class PluginHttpLimitError(PluginHttpError):
+    """Response or redirect limits were exceeded."""
+
+
+class PluginHttpStatusError(PluginHttpError):
+    def __init__(self, status_code: int, message: str = ""):
+        self.status_code = status_code
+        super().__init__(
+            redact(redact_secrets(message)) if message else f"HTTP {status_code}"
+        )
+
+
+@dataclass(frozen=True)
+class PluginHttpResponse:
+    status_code: int
+    headers: Mapping[str, str] = field(repr=False)
+    content: bytes = field(repr=False)
+    url: str = field(repr=False)
+
+    @property
+    def is_success(self) -> bool:
+        return 200 <= self.status_code < 300
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", errors="replace")
+
+    def json(self) -> Any:
+        import json
+
+        return json.loads(self.content)
+
+    def raise_for_status(self) -> PluginHttpResponse:
+        if not self.is_success:
+            raise PluginHttpStatusError(self.status_code)
+        return self
+
+
+class PluginHttpStream(Protocol):
+    @property
+    def status_code(self) -> int: ...
+    @property
+    def headers(self) -> Mapping[str, str]: ...
+    @property
+    def url(self) -> str: ...
+    @property
+    def is_success(self) -> bool: ...
+    def raise_for_status(self) -> None: ...
+    def aiter_bytes(self, chunk_size: int = 16384) -> AsyncIterator[bytes]: ...
+    def aiter_lines(self) -> AsyncIterator[str]: ...
+    async def aread(self, *, max_bytes: int | None = None) -> bytes: ...
+    async def json(self, *, max_bytes: int | None = None) -> Any: ...
+
+
+class PluginHttpPort(Protocol):
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        content: bytes | str | None = None,
+        json: Any = None,
+        timeout: float = 15.0,  # noqa: ASYNC109 - enforced by the host
+        connect_timeout: float | None = None,
+        max_response_bytes: int = 2 * 1024 * 1024,
+        follow_redirects: bool = False,
+        max_redirects: int = 5,
+        allow_loopback: bool = False,
+        allow_private: bool = False,
+        allow_env_proxy: bool = False,
+    ) -> PluginHttpResponse: ...
+
+    async def get(self, url: str, **kwargs) -> PluginHttpResponse: ...
+    async def post(self, url: str, **kwargs) -> PluginHttpResponse: ...
+    async def head(self, url: str, **kwargs) -> PluginHttpResponse: ...
+
+    def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        content: bytes | str | None = None,
+        json: Any = None,
+        timeout: float = 30.0,
+        connect_timeout: float | None = None,
+        max_response_bytes: int = 16 * 1024 * 1024,
+        follow_redirects: bool = False,
+        max_redirects: int = 5,
+        allow_loopback: bool = False,
+        allow_private: bool = False,
+        allow_env_proxy: bool = False,
+    ) -> AbstractAsyncContextManager[PluginHttpStream]: ...
+
+
+__all__ = [
+    "SDK_API_VERSION",
+    "ActionResult",
+    "BriefingRequest",
+    "BriefingSection",
+    "CodexProfileFactory",
+    "CodexProfileSpec",
+    "DeliveryResult",
+    "FunctionRuntimeAdapter",
+    "HostRuntimeInfo",
+    "ModelDescriptor",
+    "NotificationChannel",
+    "NotificationMessage",
+    "PendingMessage",
+    "PluginBase",
+    "PluginContext",
+    "PluginHttpConnectError",
+    "PluginHttpError",
+    "PluginHttpLimitError",
+    "PluginHttpPermissionError",
+    "PluginHttpPort",
+    "PluginHttpResponse",
+    "PluginHttpSSRFError",
+    "PluginHttpStatusError",
+    "PluginHttpStream",
+    "PluginHttpTimeoutError",
+    "PluginSdkError",
+    "PluginSecretVault",
+    "ProviderCapabilities",
+    "ProviderDescriptor",
+    "ProviderHealth",
+    "READ_ONLY_TASK_MODES",
+    "RemoteEndpoint",
+    "RunnerResult",
+    "RuntimeAdapter",
+    "RuntimeEvent",
+    "RuntimeExecutionPort",
+    "RuntimeFailure",
+    "RuntimeHealth",
+    "RuntimeProvider",
+    "RuntimeTurn",
+    "ServiceSupervisorPort",
+    "TurnControl",
+    "ViewPayload",
+    "ViewRenderContext",
+    "WebhookRequest",
+    "atomic_write_text",
+    "extract_closeout",
+    "is_public_address",
+    "read_credential_env",
+    "read_provider_catalog",
+    "redact",
+    "redact_data",
+    "redact_secret_fields",
+    "redact_secrets",
+    "summarize_step",
+    "validate_http_header",
+    "validate_provider_endpoint",
+]
+
+# Fall back to the same module even in older embeddings that only ship backend/.
+sys.modules.setdefault("neko_plugin_sdk", sys.modules[__name__])

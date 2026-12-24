@@ -2,15 +2,20 @@
 
 import asyncio
 import logging
+import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 from backend.core import auth_token
+from backend.plugins import secrets
 from backend.runtime.adapters.process import cli_env
+from backend.safety.secret_detector import redact_secrets
 
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 UNSAFE_ENV_PREFIXES = ("LD_", "DYLD_", "PYTHON")
@@ -51,7 +56,9 @@ class ServiceProcess:
 
 
 class ServiceSupervisor:
-    def __init__(self, allowed, data_dir, get_secrets, changed, *, host_credentials=None):
+    def __init__(
+        self, allowed, data_dir, get_secrets, changed, *, host_credentials=None
+    ):
         self.allowed = frozenset(allowed)
         self.data_dir = data_dir
         self.get_secrets = get_secrets
@@ -60,6 +67,122 @@ class ServiceSupervisor:
         self.closed = False
         self.lock = asyncio.Lock()
         self.processes = {}
+        self._probes = set()
+
+    @staticmethod
+    def _environment():
+        # Proxy URLs may carry host credentials.
+        return {
+            key: value
+            for key, value in cli_env().items()
+            if not key.lower().endswith("_proxy")
+        }
+
+    def resolve_binary(self, binary, *, binary_path=None):
+        if self.closed or binary not in self.allowed:
+            raise ValueError("插件无权启动该程序")
+        if binary_path is not None:
+            return resolve_binary_override(binary, binary_path)
+        executable = shutil.which(binary, path=self._environment().get("PATH"))
+        if not executable:
+            raise ValueError("找不到已声明的服务程序")
+        return os.path.abspath(executable)
+
+    def _credentials(self, values):
+        extra = (
+            tuple(self.host_credentials()) if callable(self.host_credentials) else ()
+        )
+        probe_token = auth_token.read_probe_token()
+        return (
+            tuple(values.values())
+            + tuple(os.environ.get(key, "") for key in HOST_TOKEN_NAMES)
+            + extra
+            + ((probe_token,) if probe_token else ())
+        )
+
+    async def probe(
+        self,
+        binary,
+        args=(),
+        *,
+        binary_path=None,
+        timeout=5.0,  # noqa: ASYNC109 - deadline encompasses execution and output
+        max_output_bytes=256 * 1024,
+    ):
+        if (
+            type(timeout) not in (int, float)
+            or not math.isfinite(timeout)
+            or not 0 < timeout <= 30
+            or type(max_output_bytes) is not int
+            or not 0 <= max_output_bytes <= 256 * 1024
+        ):
+            raise ValueError("无效的服务探测上限")
+        if self.closed or binary not in self.allowed:
+            raise ValueError("插件无权启动该程序")
+        if (
+            isinstance(args, (bytes, str))
+            or len(args) > 64
+            or any(
+                not isinstance(arg, str) or len(arg) > 4096 or "\0" in arg
+                for arg in args
+            )
+        ):
+            raise ValueError("无效的服务探测参数")
+        args = tuple(args)
+        credentials = tuple(
+            value for value in self._credentials(self.get_secrets()) if value
+        )
+        if any(secrets.redact(redact_secrets(arg), credentials) != arg for arg in args):
+            raise ValueError("进程参数禁止包含凭证")
+        if len(self._probes) >= 4:
+            raise ValueError("服务探测并发数超限")
+        task = asyncio.current_task()
+        self._probes.add(task)
+        launch = process = None
+        try:
+            async with asyncio.timeout(timeout):
+                executable = await asyncio.to_thread(
+                    self.resolve_binary, binary, binary_path=binary_path
+                )
+                launch = asyncio.create_task(
+                    asyncio.create_subprocess_exec(
+                        executable,
+                        *args,
+                        env=self._environment(),
+                        start_new_session=True,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                    )
+                )
+                process = await asyncio.shield(launch)
+                try:
+                    await process.stdout.readexactly(max_output_bytes + 1)
+                except asyncio.IncompleteReadError as exc:
+                    if await process.wait() == 0:
+                        return secrets.redact(
+                            redact_secrets(exc.partial.decode(errors="replace")),
+                            credentials,
+                        )
+                    raise ValueError("服务探测失败") from None
+                raise ValueError("服务探测输出超限")
+        except (TimeoutError, OSError):
+            raise ValueError("服务探测超时或无法启动") from None
+        finally:
+            try:
+                if process is None and launch is not None:
+                    with suppress(OSError):
+                        process = await launch
+                if process is not None:
+                    # Also reap descendants that inherited stdout or outlived their leader.
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    # Drain the pipe after kill to allow asyncio's transport to reap.
+                    while await process.stdout.read(65536):
+                        pass
+                    await process.wait()
+            finally:
+                self._probes.discard(task)
 
     async def spawn(
         self, binary, args=(), *, secret_env=None, binary_path: str | None = None
@@ -67,34 +190,12 @@ class ServiceSupervisor:
         async with self.lock:
             if self.closed or binary not in self.allowed:
                 raise ValueError("插件无权启动该程序")
-            env = cli_env()
-            # Proxy URLs may carry host credentials.
-            env = {
-                key: value
-                for key, value in env.items()
-                if not key.lower().endswith("_proxy")
-            }
-            if binary_path is None:
-                executable = shutil.which(binary, path=env.get("PATH"))
-                if not executable:
-                    raise ValueError("找不到已声明的服务程序")
-            else:
-                executable = await asyncio.to_thread(
-                    resolve_binary_override, binary, binary_path
-                )
+            env = self._environment()
+            executable = await asyncio.to_thread(
+                self.resolve_binary, binary, binary_path=binary_path
+            )
             values = self.get_secrets()
-            extra_credentials = (
-                tuple(self.host_credentials())
-                if callable(self.host_credentials)
-                else ()
-            )
-            probe_token = auth_token.read_probe_token()
-            active_credentials = (
-                tuple(values.values())
-                + tuple(os.environ.get(key, "") for key in HOST_TOKEN_NAMES)
-                + extra_credentials
-                + ((probe_token,) if probe_token else ())
-            )
+            active_credentials = self._credentials(values)
             if any(
                 value and any(value in arg for arg in args)
                 for value in active_credentials
@@ -145,6 +246,10 @@ class ServiceSupervisor:
     async def close(self):
         async with self.lock:
             self.closed = True
+            probes = tuple(self._probes)
+            for probe in probes:
+                probe.cancel()
+            await asyncio.gather(*probes, return_exceptions=True)
             processes = tuple(self.processes.items())
             for process, _ in processes:
                 try:

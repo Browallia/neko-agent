@@ -2,15 +2,9 @@
 
 import asyncio
 import hashlib
-import importlib
-import inspect
 import logging
-import math
 import os
-import shutil
-import sys
 import time
-from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager
 from functools import partial
@@ -24,7 +18,6 @@ from starlette.requests import ClientDisconnect
 
 from backend.core import auth_token, events, storage
 from backend.core.attention import AttentionInbox
-from backend.ops import server_runtime
 from backend.plugins import (
     briefing_bus,
     package_store,
@@ -34,9 +27,7 @@ from backend.plugins import (
 )
 from backend.plugins.daemon import ServiceSupervisor
 from backend.plugins.event_bus import EventBus
-from backend.plugins.manifest import (
-    PLUGIN_ID,
-)
+from backend.plugins.manifest import NETWORK_TIERS, PLUGIN_ID
 from backend.plugins.models import BRIEFING_TIMEOUT as BRIEFING_TIMEOUT
 from backend.plugins.models import BUILTINS as BUILTINS
 from backend.plugins.models import DELIVERY_WINDOW as DELIVERY_WINDOW
@@ -47,12 +38,16 @@ from backend.plugins.models import WEBHOOK_WINDOW as WEBHOOK_WINDOW
 from backend.plugins.models import Package as Package
 from backend.plugins.models import PluginError as PluginError
 from backend.plugins.models import PluginSkillRecord as PluginSkillRecord
-from backend.plugins.modules import PackageModules
+from backend.plugins.models import make_runtime_info
+from backend.plugins.modules import (
+    PackageModules,
+    audit_package_imports,
+    validate_entry,
+)
+from backend.plugins.outbound_http import PluginHttpClient
 from backend.plugins.sdk import (
     DeliveryResult,
-    HostRuntimeInfo,
     NotificationMessage,
-    PluginBase,
     PluginContext,
     RuntimeExecutionPort,
 )
@@ -91,36 +86,7 @@ class PluginManager:
             hashlib.sha256(token.encode()).digest() if token else None
         )
         self._host_token = token
-        # Length and character distribution are a heuristic for generated tokens.
-        folded = token.casefold()
-        frequencies = Counter(folded)
-        estimated_bits = sum(
-            count * math.log2(len(folded) / count) for count in frequencies.values()
-        )
-        predictable = "abcdefghijklmnopqrstuvwxyz0123456789"
-        strong = (
-            len(token) >= 24
-            and estimated_bits >= 80
-            and not any(
-                folded == folded[:period] * (len(folded) // period)
-                for period in range(1, len(folded) // 2 + 1)
-                if len(folded) % period == 0
-            )
-            and not any(
-                predictable[i : i + 12] in folded for i in range(len(predictable) - 11)
-            )
-        )
-        self.runtime_info = HostRuntimeInfo(
-            bool(token),
-            ("strong" if strong else "weak") if token else "none",
-            bind_host or os.getenv("HOST") or server_runtime.DEFAULT_HOST,
-            int(
-                bind_port
-                if bind_port is not None
-                else (os.getenv("PORT") or server_runtime.DEFAULT_PORT)
-            ),
-            trusted_lan,
-        )
+        self.runtime_info = make_runtime_info(token, bind_host, bind_port, trusted_lan)
 
     @property
     def tools(self):
@@ -311,12 +277,19 @@ class PluginManager:
         loading = True
         secrets.register(package.id, package.secrets.values())
         try:
+            if not package.audit_complete:
+                package.audit_warnings = audit_package_imports(package.files)
+                package.audit_complete = True
+                if package.audit_warnings:
+                    logger.warning(
+                        "插件 %s 使用旧版 SDK 边界（%d 条兼容性提示）",
+                        package.id,
+                        len(package.audit_warnings),
+                    )
+            if package.audit_warnings and os.getenv("NEKO_STRICT_PLUGIN_SDK") == "1":
+                raise PluginError("插件不符合 SDK 导入边界")
             package.modules = PackageModules(module_name, package.source, package.files)
-            sys.meta_path.insert(0, package.modules)
-            entry = importlib.import_module(f"{module_name}.{module}")
-            plugin_class = getattr(entry, cls)
-            if not issubclass(plugin_class, PluginBase):
-                raise TypeError("插件入口必须继承 PluginBase")
+            plugin_class = package.modules.load_entry(module, cls)
 
             async def deliver(channel, message):
                 if package.instance is not instance:
@@ -332,6 +305,19 @@ class PluginManager:
 
             permissions = package.manifest["permissions"]
             data_dir = self.config_path(package.id).parent
+            if NETWORK_TIERS.intersection(permissions) or preferences.outbound_network(
+                package
+            ):
+                package.http_client = PluginHttpClient(
+                    permissions,
+                    proxy_allowed=lambda: (
+                        os.getenv("NEKO_PLUGIN_ALLOW_ENV_PROXY") == "1"
+                        or self.host_preferences(package)
+                        .get("network", {})
+                        .get("allow_env_proxy")
+                        is True
+                    ),
+                )
             if "service" in package.manifest["capabilities"]:
                 package.services = ServiceSupervisor(
                     [
@@ -406,33 +392,14 @@ class PluginManager:
                     else None,
                     data_dir=data_dir if "storage:own" in permissions else None,
                     services=package.services,
+                    http=package.http_client,
                     notify_state_changed=partial(self.changed, package.id),
                     spawn_allowed=package.services.allowed
                     if package.services
                     else frozenset(),
                 )
             )
-            instance.validate_config(instance.ctx.config)
-            for hook in package.manifest.get("hooks", []):
-                if not callable(getattr(instance, hook["handler"], None)):
-                    raise ValueError("缺少 Hook")
-            for webhook in package.manifest.get("webhooks", []):
-                if not inspect.iscoroutinefunction(
-                    getattr(instance, webhook["handler"], None)
-                ):
-                    raise ValueError("缺少异步 Webhook 处理器")
-            if package.manifest.get("tools") and not callable(
-                getattr(instance, "invoke_tool", None)
-            ):
-                raise ValueError("缺少工具入口")
-            if "briefing" in package.manifest.get(
-                "capabilities", []
-            ) and not inspect.iscoroutinefunction(
-                getattr(instance, "build_briefing_section", None)
-            ):
-                raise ValueError("缺少异步简报构建入口")
-            for channel in package.manifest.get("channels", []):
-                self.channel(instance, channel["id"])
+            validate_entry(package, instance, self.channel)
             async with asyncio.timeout(package.timeout):
                 await instance.on_load()
                 if "api" in package.manifest["capabilities"]:
@@ -449,11 +416,15 @@ class PluginManager:
             loading = False
             await runtime_registry.close(runtime_registry.detach(package.id))
             logger.warning("插件 %s 加载失败", package.id)
-            if instance:
-                await self.close_instance(package, instance)
-            await self.close_runtime(package)
-            secrets.register(package.id, ())
-            package.broken = True
+            try:
+                if instance:
+                    await self.close_instance(package, instance)
+            finally:
+                try:
+                    await self.close_runtime(package)
+                finally:
+                    secrets.register(package.id, ())
+                    package.broken = True
             if isinstance(exc, asyncio.CancelledError):
                 raise
             return
@@ -519,49 +490,36 @@ class PluginManager:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         package.queue = asyncio.Queue(maxsize=64)
-        if instance:
-            await self.close_instance(package, instance)
-        await self.close_runtime(package)
-        secrets.register(package.id, ())
+        try:
+            if instance:
+                await self.close_instance(package, instance)
+        finally:
+            try:
+                await self.close_runtime(package)
+            finally:
+                secrets.register(package.id, ())
 
     async def close_runtime(self, package):
         try:
-            if package.services:
-                await package.services.close()
+            if package.http_client:
+                await package.http_client.aclose()
         finally:
-            package.services = None
-            if package.modules:
-                namespace = package.modules.namespace
-                for name in list(sys.modules):
-                    if name == namespace or name.startswith(namespace + "."):
-                        sys.modules.pop(name, None)
-                if package.modules in sys.meta_path:
-                    sys.meta_path.remove(package.modules)
-                package.modules = None
+            package.http_client = None
+            try:
+                if package.services:
+                    await package.services.close()
+            finally:
+                package.services = None
+                if package.modules:
+                    package.modules.close()
+                    package.modules = None
 
     async def enable(self, plugin_id, enabled, fingerprint=None, *, confirm=False):
         async with self.lock:
             package = self.get(plugin_id)
-            if enabled and (
-                (fingerprint is not None and fingerprint != package.fingerprint)
-                or (
-                    confirm
-                    and not (package.official or package.approved)
-                    and not fingerprint
-                )
-            ):
-                raise PluginError("请确认当前插件指纹后启用", 409)
-            with storage.database() as db:
-                if enabled:
-                    db.execute(
-                        "UPDATE plugins SET enabled=1, approved_digest=? WHERE id=?",
-                        ("" if package.official else package.fingerprint, plugin_id),
-                    )
-                else:
-                    db.execute("UPDATE plugins SET enabled=0 WHERE id=?", (plugin_id,))
-            if enabled:
-                package.approved = True
-            package.enabled = enabled
+            package_store.persist_enabled(
+                package, enabled, fingerprint, confirm=confirm
+            )
             if enabled and not package.instance:
                 await self.load(package)
             elif not enabled:
@@ -587,27 +545,18 @@ class PluginManager:
         async with self.lock:
             package = self.get(plugin_id)
             await self.unload(package)
-            self.vault.write(plugin_id, {})
-            HostCodexProfileFactory(self.root, plugin_id).cleanup_all()
-            secrets.forget_plugin(plugin_id)
-            shutil.rmtree(package.source)
+            package_store.remove_package_files(
+                package,
+                vault=self.vault,
+                cleanup_profiles=partial(self._cleanup_profiles, plugin_id),
+            )
             self.packages.pop(plugin_id)
             self.clear_webhook_buckets(plugin_id)
-            # Keep the disabled row so a bundled package stays uninstalled on restart.
-            with storage.database() as db:
-                db.execute(
-                    "UPDATE plugins SET enabled=0, approved_digest='' WHERE id=?",
-                    (plugin_id,),
-                )
-                db.execute(
-                    "DELETE FROM plugin_delivery_log WHERE plugin_id=?", (plugin_id,)
-                )
-                storage.delete_plugin_briefing_sections(db, plugin_id)
-                db.execute(
-                    "DELETE FROM settings WHERE key=?",
-                    (PLUGIN_HOST_PREFS_PREFIX + plugin_id,),
-                )
+            package_store.record_uninstall(plugin_id)
             self.changed(plugin_id)
+
+    def _cleanup_profiles(self, plugin_id):
+        HostCodexProfileFactory(self.root, plugin_id).cleanup_all()
 
     async def close(self):
         async with self.lock:

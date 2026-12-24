@@ -16,9 +16,9 @@ from backend.version import DB_SCHEMA_VERSION, VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE_PATHS = (
-    "backend", "frontend/package.json", "requirements.txt", "start.sh",
+    "backend", "neko_plugin_sdk", "frontend/package.json", "requirements.txt", "start.sh",
     "pyproject.toml", ".env.example", "CHANGELOG.md", "LICENSE", "README.md",
-    "scripts/install.sh",
+    "scripts/install.sh", "docs/plugin-sdk.md",
 )
 
 

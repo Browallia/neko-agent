@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import os
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from backend.core import config
+from backend.ops import server_runtime
 from backend.plugins.manifest import EMPTY_SCHEMA, matches_config
+from backend.plugins.sdk import HostRuntimeInfo
 
 if TYPE_CHECKING:
     from fastapi import APIRouter
 
     from backend.plugins.daemon import ServiceSupervisor
     from backend.plugins.modules import PackageModules
+    from backend.plugins.outbound_http import PluginHttpClient
     from backend.plugins.sdk import PluginBase
 
 BUILTINS = config.PROJECT_ROOT / "plugins"
@@ -78,6 +84,9 @@ class Package:
     provider_drains: set[asyncio.Task] = field(default_factory=set)
     failures: int = 0
     broken: bool = False
+    http_client: PluginHttpClient | None = field(default=None, repr=False)
+    audit_warnings: tuple[str, ...] = ()
+    audit_complete: bool = False
 
     @property
     def id(self):
@@ -131,4 +140,37 @@ def is_package_ready(package: Package, *, require_config: bool = True) -> bool:
         and not package.broken
         and package.failures < FAILURE_LIMIT
         and (not require_config or not package.missing())
+    )
+
+
+def make_runtime_info(token, bind_host, bind_port, trusted_lan):
+    # Length and character distribution are a heuristic for generated tokens.
+    folded = token.casefold()
+    frequencies = Counter(folded)
+    estimated_bits = sum(
+        count * math.log2(len(folded) / count) for count in frequencies.values()
+    )
+    predictable = "abcdefghijklmnopqrstuvwxyz0123456789"
+    strong = (
+        len(token) >= 24
+        and estimated_bits >= 80
+        and not any(
+            folded == folded[:period] * (len(folded) // period)
+            for period in range(1, len(folded) // 2 + 1)
+            if len(folded) % period == 0
+        )
+        and not any(
+            predictable[i : i + 12] in folded for i in range(len(predictable) - 11)
+        )
+    )
+    return HostRuntimeInfo(
+        bool(token),
+        ("strong" if strong else "weak") if token else "none",
+        bind_host or os.getenv("HOST") or server_runtime.DEFAULT_HOST,
+        int(
+            bind_port
+            if bind_port is not None
+            else (os.getenv("PORT") or server_runtime.DEFAULT_PORT)
+        ),
+        trusted_lan,
     )

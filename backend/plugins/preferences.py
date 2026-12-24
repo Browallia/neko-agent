@@ -1,16 +1,14 @@
 """Persisted host-side presentation preferences."""
 
 import json
-import logging
 
 from backend.core import storage
 from backend.plugins.manifest import (
     briefing_period_config,
     normalize_view_spec,
+    outbound_pattern,
 )
 from backend.plugins.models import PLUGIN_HOST_PREFS_PREFIX, Package, PluginError
-
-logger = logging.getLogger(__name__)
 
 
 def declared_views(package: Package) -> list[dict]:
@@ -33,7 +31,7 @@ def default_host_preferences(package: Package) -> dict:
         }
         for spec in declared_views(package)
     }
-    return {
+    defaults = {
         "briefing": {
             "daily_enabled": bool(daily_cfg["enabled_by_default"])
             if daily_cfg
@@ -53,6 +51,10 @@ def default_host_preferences(package: Package) -> dict:
             "items": view_items,
         },
     }
+
+    if outbound_network(package):
+        defaults["network"] = {"allow_env_proxy": False}
+    return defaults
 
 
 def host_preferences(package: Package) -> dict:
@@ -83,6 +85,12 @@ def host_preferences(package: Package) -> dict:
             },
         },
     }
+    if "network" in defaults:
+        network = saved.get("network")
+        merged["network"] = {
+            "allow_env_proxy": isinstance(network, dict)
+            and network.get("allow_env_proxy") is True
+        }
     saved_brief = saved.get("briefing")
     if isinstance(saved_brief, dict):
         for key in (
@@ -136,9 +144,23 @@ def view_preferences(package: Package, view_id: str) -> dict[str, bool]:
 
 
 def update_host_preferences(package: Package, patch: dict) -> None:
-    if not isinstance(patch, dict) or not (patch.keys() <= {"briefing", "views"}):
+    allowed = (
+        {"briefing", "views", "network"}
+        if outbound_network(package)
+        else {"briefing", "views"}
+    )
+    if not isinstance(patch, dict) or not (patch.keys() <= allowed):
         raise PluginError("无效的插件展示偏好设置")
     current = host_preferences(package)
+    if "network" in patch:
+        network = patch["network"]
+        if (
+            not isinstance(network, dict)
+            or not network.keys() <= {"allow_env_proxy"}
+            or any(type(value) is not bool for value in network.values())
+        ):
+            raise PluginError("无效的插件代理偏好设置")
+        current["network"].update(network)
     if "briefing" in patch:
         bpatch = patch["briefing"]
         if not isinstance(bpatch, dict):
@@ -216,3 +238,10 @@ def update_host_preferences(package: Package, patch: dict) -> None:
                 json.dumps(current, ensure_ascii=False),
             ),
         )
+
+
+def outbound_network(package: Package) -> bool:
+    return any(
+        outbound_pattern(permission)
+        for permission in package.manifest.get("permissions", ())
+    )
