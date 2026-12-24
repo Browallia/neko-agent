@@ -46,8 +46,9 @@ def test_source_versions_agree():
 @pytest.fixture
 def source_repo(tmp_path):
     root = tmp_path / "source"
+    representative_files = {"backend": "backend/version.py", "neko_plugin_sdk": "neko_plugin_sdk/__init__.py"}
     for name in (*build_release.RELEASE_PATHS, "frontend/package-lock.json"):
-        path = root / (f"{name}/version.py" if name == "backend" else name)
+        path = root / representative_files.get(name, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes((ROOT / path.relative_to(root)).read_bytes())
     (root / "start.sh").chmod(0o755)
@@ -158,7 +159,8 @@ def test_release_contract(release_assets, source_repo):
     assert result["release_notes_url"] == f"https://github.com/example/neko/releases/tag/{TAG}"
     with tarfile.open(tarball) as archive:
         names = archive.getnames()
-        assert {"backend/version.py", ".env.example", "frontend/dist/index.html", "RELEASE_META.json"} <= set(names)
+        assert {"backend/version.py", "neko_plugin_sdk/__init__.py", "docs/plugin-sdk.md",
+                ".env.example", "frontend/dist/index.html", "RELEASE_META.json"} <= set(names)
         assert "frontend/dist/assets/index-BWF6aK7Y.js" in names
         assert not set(names) & {
             ".git", ".env", "backend/credentials.json", "frontend/src/main.tsx", "frontend/dist/.env", "tests",

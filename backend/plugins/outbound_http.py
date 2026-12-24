@@ -463,13 +463,13 @@ class PluginHttpClient:
         host = url.raw_host.decode("ascii")
         port = url.port or (443 if url.scheme == "https" else 80)
         loopback = (
-            allow_loopback
+            allow_loopback is True
             and "network:loopback" in self._permissions
             and host in LOOPBACK_NAMES
         )
         private = (
             host not in LOOPBACK_NAMES
-            and allow_private
+            and allow_private is True
             and "network:private" in self._permissions
             and url.scheme == "https"
         )
@@ -650,7 +650,7 @@ class PluginHttpClient:
                         )
                         use_proxy = (
                             target.tier == "public"
-                            and allow_env_proxy
+                            and allow_env_proxy is True
                             and self._proxy_allowed()
                         )
                         try:

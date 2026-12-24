@@ -48,20 +48,29 @@ def test_domain_authorization_and_url_syntax(monkeypatch):
                 "network:outbound:*.example.test",
                 "network:outbound:Exact.TEST.",
                 "network:outbound:xn--tda.test",
+                "network:outbound:faß.test",
             )
         )
-        for host in ("x.example.test", "x.Y.example.test.", "EXACT.TEST", "ü.test"):
+        for host in (
+            "x.example.test",
+            "x.Y.example.test.",
+            "EXACT.TEST",
+            "ü.test",
+            "faß.test",
+        ):
             assert (await port.get(f"https://{host}")).json() == {"ok": True}
         assert queried == [
             "x.example.test",
             "x.y.example.test",
             "exact.test",
             "xn--tda.test",
+            "xn--fa-hia.test",
         ]
         for url in (
             "https://example.test",
             "https://evil-example.test",
             "https://example.test.evil.test",
+            "https://fass.test",
             "http://exact.test",
             "https://user:pass@exact.test",
             "https://exact.test:0",
@@ -77,7 +86,7 @@ def test_domain_authorization_and_url_syntax(monkeypatch):
         ):
             with pytest.raises(PluginHttpPermissionError):
                 await port.get(url)
-        assert len(queried) == 4  # No unauthorized URL reached the resolver.
+        assert len(queried) == 5  # No unauthorized URL reached the resolver.
         for name in (
             "Host",
             "Transfer-Encoding",

@@ -5,7 +5,6 @@ import hashlib
 import hmac
 import logging
 import math
-import time
 from collections import OrderedDict, deque
 
 from backend.core import storage
@@ -99,17 +98,17 @@ class EventBus:
                 (state, *key, stamp),
             )
 
-    async def deliver(self, package, channel, message):
+    async def deliver(self, package, channel, message, *, clock, reserve, settle):
         if not message.dedup_key:
             return await channel.send(message)
         key = (package.id, channel.channel_id, message.dedup_key)
-        stamp = time.time()
-        reservation = asyncio.create_task(asyncio.to_thread(self.reserve, key, stamp))
+        stamp = clock()
+        reservation = asyncio.create_task(asyncio.to_thread(reserve, key, stamp))
         try:
             reserved = await asyncio.shield(reservation)
         except asyncio.CancelledError:
             if await reservation:
-                await asyncio.to_thread(self.settle, key, stamp, "failed")
+                await asyncio.to_thread(settle, key, stamp, "failed")
             raise
         if not reserved:
             return DeliveryResult(
@@ -127,7 +126,7 @@ class EventBus:
             )
             return result
         finally:
-            await asyncio.to_thread(self.settle, key, stamp, state)
+            await asyncio.to_thread(settle, key, stamp, state)
 
     async def notify_user(
         self,
@@ -164,11 +163,11 @@ class EventBus:
         return await asyncio.gather(*selected)
 
     async def notify_channel(
-        self, package, instance, channel, message, *, perform, note_result
+        self, package, instance, channel, message, *, perform, deliver, note_result
     ):
         try:
             result = await perform(
-                package, instance, self.deliver, package, channel, message
+                package, instance, deliver, package, channel, message
             )
         except PluginError as exc:
             return DeliveryResult(False, channel.channel_id, error=str(exc))

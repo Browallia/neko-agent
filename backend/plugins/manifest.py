@@ -6,6 +6,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import idna
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
@@ -56,7 +57,8 @@ DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
 
 
 def canonical_dns_name(value: str) -> str:
-    host = value.removesuffix(".").encode("idna").decode("ascii").lower()
+    host = (value.lower() if value.isascii() else idna.encode(value, uts46=True).decode("ascii"))
+    host = host.removesuffix(".")
     if len(host) > 253 or not all(DNS_LABEL.fullmatch(label) for label in host.split(".")):
         raise ValueError("无效的网络域名")
     return host

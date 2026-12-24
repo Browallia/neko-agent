@@ -17,7 +17,6 @@ from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 
 from backend.core import auth_token, events, storage
-from backend.core.attention import AttentionInbox
 from backend.plugins import (
     briefing_bus,
     package_store,
@@ -25,7 +24,6 @@ from backend.plugins import (
     secrets,
     view_runtime,
 )
-from backend.plugins.daemon import ServiceSupervisor
 from backend.plugins.event_bus import EventBus
 from backend.plugins.manifest import NETWORK_TIERS, PLUGIN_ID
 from backend.plugins.models import BRIEFING_TIMEOUT as BRIEFING_TIMEOUT
@@ -41,15 +39,13 @@ from backend.plugins.models import PluginSkillRecord as PluginSkillRecord
 from backend.plugins.models import make_runtime_info
 from backend.plugins.modules import (
     PackageModules,
+    PluginGeneration,
     audit_package_imports,
     validate_entry,
 )
 from backend.plugins.outbound_http import PluginHttpClient
 from backend.plugins.sdk import (
-    DeliveryResult,
     NotificationMessage,
-    PluginContext,
-    RuntimeExecutionPort,
 )
 from backend.plugins.skill_bridge import SkillBridge
 from backend.plugins.tool_bridge import ToolBridge
@@ -273,8 +269,12 @@ class PluginManager:
         module, cls = package.manifest["runtime"]["entry"].split(":")
         module_name = f"_neko_plugin_{id(self)}_{package.id.replace('-', '_')}"
         instance = None
-        generation = package.generation = object()
-        loading = True
+        generation = package.generation = PluginGeneration(
+            package,
+            deliver=self.deliver,
+            perform=self.perform,
+            note_result=self.note_result,
+        )
         secrets.register(package.id, package.secrets.values())
         try:
             if not package.audit_complete:
@@ -291,18 +291,6 @@ class PluginManager:
             package.modules = PackageModules(module_name, package.source, package.files)
             plugin_class = package.modules.load_entry(module, cls)
 
-            async def deliver(channel, message):
-                if package.instance is not instance:
-                    return DeliveryResult(
-                        False, channel.channel_id, skipped_reason="disabled"
-                    )
-                task = asyncio.current_task()
-                if task is package.worker or task in package.calls:
-                    return await self.deliver(package, channel, message)
-                return await self.perform(
-                    package, instance, self.deliver, package, channel, message
-                )
-
             permissions = package.manifest["permissions"]
             data_dir = self.config_path(package.id).parent
             if NETWORK_TIERS.intersection(permissions) or preferences.outbound_network(
@@ -318,85 +306,16 @@ class PluginManager:
                         is True
                     ),
                 )
-            if "service" in package.manifest["capabilities"]:
-                package.services = ServiceSupervisor(
-                    [
-                        p.removeprefix("process:spawn:")
-                        for p in permissions
-                        if p.startswith("process:spawn:")
-                    ],
-                    data_dir,
-                    lambda: package.secrets,
-                    partial(self.changed, package.id),
-                    host_credentials=lambda: tuple(
-                        value
-                        for value in (
-                            self._host_token,
-                            auth_token.read_probe_token(self.root),
-                        )
-                        if value
-                    ),
-                )
-            vault = (
-                secrets.ScopedVault(self.vault, package.id)
-                if "secrets:own" in permissions
-                else None
-            )
-
-            def current():
-                return package.generation is generation and (
-                    loading
-                    or (
-                        package.instance is instance
-                        and package.failures < FAILURE_LIMIT
-                    )
-                )
-
-            def result(ok):
-                if not loading and current():
-                    self.note_result(package, ok)
-
-            async def refresh(pid):
-                entry = runtime_registry.get(pid)
-                if not current() or not entry or entry.plugin_id != package.id:
-                    raise ValueError("provider is not active")
-                return await runtime_registry.refresh_provider(pid)
-
-            async def sync():
-                if current() and "runtime:provider" in permissions:
-                    await runtime_registry.sync_plugin(
-                        package, instance, result, current
-                    )
-
-            instance = plugin_class(
-                PluginContext(
-                    package.id,
-                    MappingProxyType(package.config),
-                    MappingProxyType(package.secrets),
-                    deliver,
-                    runtime=RuntimeExecutionPort(self.runtime_executor)
-                    if "runtime:invoke" in permissions
-                    else None,
-                    attention=AttentionInbox(package.id)
-                    if "attention:publish" in permissions
-                    else None,
-                    update_badge=partial(self.set_badge, package),
-                    host_info=self.runtime_info if "host:info" in permissions else None,
-                    secret_vault=vault,
-                    codex_profiles=HostCodexProfileFactory(self.root, package.id, vault)
-                    if "runtime:codex_profile" in permissions
-                    else None,
-                    notify_providers_changed=sync,
-                    refresh_runtime_provider=refresh
-                    if "runtime:provider" in permissions
-                    else None,
-                    data_dir=data_dir if "storage:own" in permissions else None,
-                    services=package.services,
-                    http=package.http_client,
-                    notify_state_changed=partial(self.changed, package.id),
-                    spawn_allowed=package.services.allowed
-                    if package.services
-                    else frozenset(),
+            instance = generation.instance = plugin_class(
+                generation.context(
+                    root=self.root,
+                    data_dir=data_dir,
+                    secret_store=self.vault,
+                    runtime_executor=self.runtime_executor,
+                    host_info=self.runtime_info,
+                    host_credentials=self._service_credentials,
+                    changed=partial(self.changed, package.id),
+                    badge=partial(self.set_badge, package),
                 )
             )
             validate_entry(package, instance, self.channel)
@@ -408,12 +327,11 @@ class PluginManager:
                         package.router, APIRouter
                     ):
                         raise TypeError("插件 API 必须使用 APIRouter")
-                if "runtime:provider" in permissions:
-                    await sync()
-                if not current():
+                await generation.sync()
+                if not generation.current():
                     raise asyncio.CancelledError
         except (Exception, asyncio.CancelledError) as exc:
-            loading = False
+            generation.loading = False
             await runtime_registry.close(runtime_registry.detach(package.id))
             logger.warning("插件 %s 加载失败", package.id)
             try:
@@ -428,7 +346,7 @@ class PluginManager:
             if isinstance(exc, asyncio.CancelledError):
                 raise
             return
-        loading = False
+        generation.loading = False
         package.instance = instance
         package.broken = False
         package.failures = 0
@@ -441,6 +359,11 @@ class PluginManager:
             ]
         self.rebuild_tools()
         self.rebuild_skills()
+
+    def _service_credentials(self):
+        return tuple(
+            filter(None, (self._host_token, auth_token.read_probe_token(self.root)))
+        )
 
     @staticmethod
     def channel(instance, channel_id):
@@ -595,7 +518,14 @@ class PluginManager:
     settle = staticmethod(EventBus.settle)
 
     async def deliver(self, package, channel, message):
-        return await self._event_bus.deliver(package, channel, message)
+        return await self._event_bus.deliver(
+            package,
+            channel,
+            message,
+            clock=time.time,
+            reserve=self.reserve,
+            settle=self.settle,
+        )
 
     async def notify_user(self, message: NotificationMessage, channels=None):
         return await self._event_bus.notify_user(
@@ -613,6 +543,7 @@ class PluginManager:
             channel,
             message,
             perform=self.perform,
+            deliver=self.deliver,
             note_result=self.note_result,
         )
 

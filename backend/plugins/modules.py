@@ -1,13 +1,24 @@
-"""Import relative Python modules from the same snapshot that was approved."""
+"""Load the approved snapshot and bind capabilities to its active generation."""
 
 import ast
+import asyncio
 import importlib.abc
 import importlib.util
 import inspect
 import sys
 from pathlib import PurePosixPath
+from types import MappingProxyType
 
-from backend.plugins.sdk import PluginBase
+from backend.plugins import secrets
+from backend.plugins.daemon import ServiceSupervisor
+from backend.plugins.models import FAILURE_LIMIT
+from backend.plugins.sdk import (
+    DeliveryResult,
+    PluginBase,
+    PluginContext,
+    RuntimeExecutionPort,
+)
+from backend.runtime.provider_registry import registry as runtime_registry
 
 
 class PackageModules(importlib.abc.MetaPathFinder, importlib.abc.Loader):
@@ -176,3 +187,111 @@ def validate_entry(package, instance, resolve_channel):
         raise ValueError("缺少异步简报构建入口")
     for channel in package.manifest.get("channels", []):
         resolve_channel(instance, channel["id"])
+
+
+class PluginGeneration:
+    """Bind callbacks to this instance, never to the plugin ID alone on reload."""
+
+    def __init__(self, package, *, deliver, perform, note_result):
+        self.package = package
+        self.permissions = frozenset(package.manifest["permissions"])
+        self.instance = None
+        self.loading = True
+        self._deliver = deliver
+        self._perform = perform
+        self._note_result = note_result
+
+    def current(self):
+        package = self.package
+        return package.generation is self and (
+            self.loading
+            or (package.instance is self.instance and package.failures < FAILURE_LIMIT)
+        )
+
+    def result(self, ok):
+        if not self.loading and self.current():
+            self._note_result(self.package, ok)
+
+    async def refresh(self, pid):
+        entry = runtime_registry.get(pid)
+        if not self.current() or not entry or entry.plugin_id != self.package.id:
+            raise ValueError("provider is not active")
+        return await runtime_registry.refresh_provider(pid)
+
+    async def sync(self):
+        if self.current() and "runtime:provider" in self.permissions:
+            await runtime_registry.sync_plugin(
+                self.package, self.instance, self.result, self.current
+            )
+
+    async def deliver(self, channel, message):
+        package = self.package
+        if package.instance is not self.instance:
+            return DeliveryResult(False, channel.channel_id, skipped_reason="disabled")
+        task = asyncio.current_task()
+        if task is package.worker or task in package.calls:
+            return await self._deliver(package, channel, message)
+        return await self._perform(
+            package, self.instance, self._deliver, package, channel, message
+        )
+
+    def context(
+        self,
+        *,
+        root,
+        data_dir,
+        secret_store,
+        runtime_executor,
+        host_info,
+        host_credentials,
+        changed,
+        badge,
+    ):
+        from backend.core.attention import AttentionInbox
+        from backend.runtime.codex_profiles import HostCodexProfileFactory
+
+        package, permissions = self.package, self.permissions
+        if "service" in package.manifest["capabilities"]:
+            package.services = ServiceSupervisor(
+                (
+                    p.removeprefix("process:spawn:")
+                    for p in permissions
+                    if p.startswith("process:spawn:")
+                ),
+                data_dir,
+                lambda: package.secrets,
+                changed,
+                host_credentials=host_credentials,
+            )
+        vault = (
+            secrets.ScopedVault(secret_store, package.id)
+            if "secrets:own" in permissions
+            else None
+        )
+        return PluginContext(
+            package.id,
+            MappingProxyType(package.config),
+            MappingProxyType(package.secrets),
+            self.deliver,
+            runtime=RuntimeExecutionPort(runtime_executor)
+            if "runtime:invoke" in permissions
+            else None,
+            attention=AttentionInbox(package.id)
+            if "attention:publish" in permissions
+            else None,
+            update_badge=badge,
+            host_info=host_info if "host:info" in permissions else None,
+            secret_vault=vault,
+            codex_profiles=HostCodexProfileFactory(root, package.id, vault)
+            if "runtime:codex_profile" in permissions
+            else None,
+            notify_providers_changed=self.sync,
+            refresh_runtime_provider=self.refresh
+            if "runtime:provider" in permissions
+            else None,
+            data_dir=data_dir if "storage:own" in permissions else None,
+            services=package.services,
+            http=package.http_client,
+            notify_state_changed=changed,
+            spawn_allowed=package.services.allowed if package.services else frozenset(),
+        )
