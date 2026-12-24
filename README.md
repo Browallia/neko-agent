@@ -13,9 +13,9 @@
 
 [核心功能](#核心功能) · [快速开始](#快速开始) · [手机扫码直连](#手机扫码直连) · [版本检查与更新](#版本检查与更新) · [部署与运维](docs/deployment-and-ops.md) · [更新日志](CHANGELOG.md)
 
-<img src="assets/screenshots/tide-chat.webp" alt="潮汐 v2 桌面主会话，左侧显示自动归类空间和底栏入口，会话内显示后台任务进度" width="100%" />
+<img src="assets/screenshots/tide-chat.webp" alt="桌面端主会话，左侧显示自动归类空间，会话内实时呈现后台任务进度" width="100%" />
 
-<sub>潮汐 v2 主会话 · 所有产品截图均取自本地构建，使用虚构演示数据。</sub>
+<sub>桌面端主会话 · 所有产品截图均取自本地构建，使用虚构演示数据。</sub>
 
 </div>
 
@@ -23,9 +23,9 @@
 
 ## 核心功能
 
-### 潮汐 v2：主会话与空间主题
+### 主会话与实时主题聚合
 
-- 在主会话里问答、跟进待办和阅读晨报；从侧边栏进入 Wiki、插件中心、归类空间和后台任务。左下角集中放置模型与额度、设备、版本和外观等入口。外观可选**潮汐青（Tide，默认）、琥珀暖纸（Hearth）、墨白极简（Ink）**三套配色，每套都支持浅色、深色和跟随系统。
+- **轻量主会话**：在单一主会话中完成日常问答、待办跟进与晨报阅读；复杂任务异步交给后台执行，零散对话则按主题自动沉淀到对应空间。
 - **实时主题聚合**：配置辅助模型后，符合条件的回合在答复结束（如有后台任务，则等任务结束）后异步归类到空间，延续或新建主题并更新进展。空间面板汇集相关回合、子任务和待办，不必等到夜间整理。
 - **Dreaming 与简报**：夜间整理会补聚合近期漏归类的记录，检查停滞事项、过期待办和知识库链接；可在晨报或空间面板将跟进主题标记完成、暂停或恢复。已有数据可按[存量会话补聚合指南](docs/deployment-and-ops.md#存量会话主题补聚合)处理。
 
@@ -123,7 +123,7 @@ cp .env.example .env
 ### 接入模型
 
 - 本机已登录 `codex` 或 `claude` CLI 时，Neko 会自动检测并加入模型选择器；
-- 使用 DeepSeek 或 OpenAI 兼容接口，可在启动后点击左下角「模型与额度」图形化填写，或在 `.env` 中设置 `FAST_PROVIDER=deepseek` 与 `DEEPSEEK_API_KEY`；
+- 使用 DeepSeek 或 OpenAI 兼容接口，可在启动后进入「模型与额度」图形化填写，或在 `.env` 中设置 `FAST_PROVIDER=deepseek` 与 `DEEPSEEK_API_KEY`；
 - 使用独立的 DeepSeek DSH 执行器时，在目标机器安装支持的 Node.js（`^24.22.3` 或 `>=26.13.1`）与 `@deepseek-ai/dsh`（`npm i -g @deepseek-ai/dsh`），并确保 Linux 的 `bwrap` 用户命名空间或 macOS 的 Seatbelt 可用。DSH 复用已绑定的 DeepSeek API Key，使用独立的 `native/dsh-local` 数据目录。环境探测通过后才会出现在主会话与子任务模型选择器；后台执行使用 Headless，主会话按需启动 ACP。
 - 不使用外部模型服务时，可启动本机 Ollama 并配置 `OLLAMA_FAST_MODEL`（可选 `OLLAMA_EMBED_MODEL=bge-m3` 开启本地语义检索）。
 
@@ -133,19 +133,19 @@ cp .env.example .env
 
 Neko 默认监听 `0.0.0.0:8000` 并自动在 `$AGENT_HOME/token`（`0600`）生成强随机主令牌：本机回环免密直开，手机与局域网设备走一次性配对码安全直连。
 
-1. **获取二维码**：前台运行 `./start.sh` 时终端会直接打印紧凑的手机配对二维码；后台运行时可在侧边栏点「设备」，或随时在终端执行 `.venv/bin/python -m backend.ops.server_ctl pair`。
+1. **获取二维码**：前台运行 `./start.sh` 时终端会直接打印紧凑的手机配对二维码；后台运行时可在网页端打开「设备」，或随时在终端执行 `.venv/bin/python -m backend.ops.server_ctl pair`。
 2. **手机扫码或输码**：使用手机扫描二维码即可自动换取独立设备令牌；不便扫码时，打开地址后在登录页输入框直接输入 8 位一次性配对码即可完成连接。
 3. **跨网 / 反代接入**：在「设备」弹窗中会自动适配局域网 IP、VPN 地址以及通过 `NEKO_PUBLIC_URL` 配置的自定义 HTTPS 反代地址；iOS Safari 可「添加到主屏幕」作为独立应用使用。
 
 <p align="center">
-  <img src="assets/screenshots/tide-mobile-dark.webp" alt="潮汐 v2 深色移动端主会话，显示竖屏聊天、子任务进度与输入区" width="360" />
+  <img src="assets/screenshots/tide-mobile-dark.webp" alt="移动端主会话，显示竖屏聊天与后台任务进度" width="360" />
 </p>
 
 ---
 
 ## 版本检查与更新
 
-点击侧边栏底部版本号，或进入「模型与额度 → 应用版本」，可检查 Release 版本、查看发布清单中的更新要点并打开完整发布说明。符合条件的安装可从网页发起更新：更新器会校验发布信息、等待会话与后台工作排空，再平滑重启；排队期间可取消。
+进入「模型与额度 → 应用版本」，可检查 Release 版本、查看发布清单中的更新要点并打开完整发布说明。符合条件的安装可从网页发起更新：更新器会校验发布信息、等待会话与后台工作排空，再平滑重启；排队期间可取消。
 
 | 安装方式 | 更新方式 |
 | --- | --- |
@@ -204,7 +204,7 @@ Neko 默认监听 `0.0.0.0:8000` 并自动在 `$AGENT_HOME/token`（`0600`）生
 │   ├── plugins/                # 插件安装、权限校验、看板、密钥和 Webhook
 │   └── safety/                 # 操作风险分级、审批和敏感信息处理
 ├── frontend/
-│   ├── src/                    # 潮汐 v2、Wiki 与插件 UI（React / TypeScript）
+│   ├── src/                    # Web 前端源码（React / TypeScript）
 │   └── test/                   # 前端单元与 Playwright 浏览器测试
 ├── tests/                      # 后端自动化测试套件
 └── assets/screenshots/         # README 展示截图
