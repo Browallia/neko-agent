@@ -112,7 +112,7 @@
   font-size: 11.5px;
   color: var(--text-secondary);
 }
-.subtask-capsule:is(.done, .queued) .subtask-bar:has(.subtask-action-line) {
+.subtask-capsule:is(.done, .queued):not(.board-row) .subtask-bar:has(.subtask-action-line) {
   grid-template-columns: 16px minmax(22%, 1fr) minmax(12%, .7fr) minmax(0, auto);
   grid-template-areas: "mark title progress meta";
 }
@@ -129,7 +129,7 @@
 .app-drawer-body:has(.subtask-capsule) { container-type: inline-size; }
 @container (max-width: 500px) {
   .subtask-capsule .subtask-bar,
-  .subtask-capsule:is(.done, .queued) .subtask-bar:has(.subtask-action-line) {
+  .subtask-capsule:is(.done, .queued):not(.board-row) .subtask-bar:has(.subtask-action-line) {
     grid-template-columns: 16px minmax(0, 1fr);
     grid-template-areas: "mark title" "mark meta" "mark progress";
   }
@@ -142,7 +142,7 @@
   .track-meter { width: 26px; flex-shrink: 2; }
   .subtask-capsule { grid-template-columns: minmax(0, 1fr) auto; }
   .subtask-capsule .subtask-bar,
-  .subtask-capsule:is(.done, .queued) .subtask-bar:has(.subtask-action-line) {
+  .subtask-capsule:is(.done, .queued):not(.board-row) .subtask-bar:has(.subtask-action-line) {
     grid-template-columns: 16px minmax(0, 1fr);
     grid-template-areas: "mark title" "mark meta" "mark progress";
     min-height: var(--touch);
