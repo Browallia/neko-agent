@@ -1,0 +1,798 @@
+import asyncio
+import json
+from dataclasses import FrozenInstanceError, replace
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+import neko_plugin_sdk as sdk
+from backend.api.plugins import HostPreferencesPatch
+from backend.core import config, storage
+from backend.knowledge import dreaming
+from backend.plugins import briefing_bus, digest_bus, manager, preferences
+from backend.plugins.manifest import (
+    digest_scope_config,
+    load_manifest,
+    workspace_nav_spec,
+)
+from backend.plugins.models import FAILURE_LIMIT, Package
+
+PID = "digest-demo"
+DAY = date(2026, 12, 24)
+NOW = datetime(2026, 12, 24, 12).astimezone()
+REQUEST = sdk.DigestRequest("daily", DAY.isoformat(), "2026-12-23", "2026-12-23")
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    monkeypatch.setattr(manager, "_host", None)
+    storage.init()
+    return tmp_path
+
+
+def _manifest(**changes):
+    return {
+        "id": PID,
+        "schema_version": "2.0",
+        "name": "Digest demo",
+        "description": "A digest contract fixture",
+        "author": {"name": "Test"},
+        "license": "MIT",
+        "version": "1.0.0",
+        "min_pa_version": "1.4.0",
+        "runtime": {"type": "python_inproc", "entry": "plugin:Demo"},
+        "capabilities": ["digest"],
+        "permissions": [],
+        "digest": {
+            "domain": "dev",
+            "scopes": {
+                "daily": {"icon": "activity", "target_offset_days": -2},
+                "weekly": {"priority": 20},
+                "dreaming": {"sensitivity": "sensitive", "enabled_by_default": False},
+            },
+        },
+        **changes,
+    }
+
+
+def _write(root, manifest, source=None):
+    path = root / manifest["id"]
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "plugin.json").write_text(json.dumps(manifest))
+    (path / "plugin.py").write_text(
+        source
+        or "from neko_plugin_sdk import PluginBase\nclass Demo(PluginBase): pass\n"
+    )
+    return path
+
+
+def _nav(**changes):
+    return {
+        "slot": "workspace.nav",
+        "id": "board",
+        "label": "Board",
+        "route_hash": "#board",
+        "workbench": "board",
+        **changes,
+    }
+
+
+def _package(instance, **changes):
+    return Package(
+        _manifest(**changes), Path("."), True, {}, "", True, {}, {}, instance=instance
+    )
+
+
+@pytest.mark.parametrize("schema_version", ["1.0", "2.0"])
+def test_manifest_dual_schema_reads_normalized_without_changing_package_json(
+    root, schema_version
+):
+    v1 = schema_version == "1.0"
+    nav = _nav()
+    manifest = _manifest(schema_version=schema_version, ui_slots=[nav])
+    manifest["capabilities"].append("ui_slots")
+    if v1:
+        manifest.pop("digest")
+        manifest["min_pa_version"] = "1.2.0"
+        manifest["capabilities"] = ["briefing", "views", "ui_slots"]
+        manifest["briefing"] = {
+            "supports_daily": True,
+            "title": "Old",
+            "supports_weekly": False,
+            "target_offset_days": -2,
+        }
+        manifest["views"] = [
+            {
+                "id": "board",
+                "title": "Old",
+                "renderer": "declarative",
+                "parameters": {"type": "object"},
+            }
+        ]
+        manifest["i18n"] = {"legacy": True}
+    else:
+        manifest["optional_capabilities"] = []
+    path = _write(root, manifest)
+
+    async def scenario():
+        host = manager.PluginManager(root, root / "builtins")
+        pkg = host.read_package(path)  # exercises the snapshot equality check
+        assert (
+            load_manifest(path)
+            == json.loads(pkg.files["plugin.json"])
+            == pkg.manifest
+            == manifest
+        )
+        assert digest_scope_config(pkg.manifest, "daily")["target_offset_days"] == -2
+        expected = "trusted_esm" if v1 else "sandbox_iframe"
+        assert workspace_nav_spec(pkg.manifest, nav)["isolation"] == expected
+        assert [slot["isolation"] for slot in host.navigation(pkg)] == (
+            [expected] if v1 else []
+        )
+        assert "isolation" not in pkg.manifest["ui_slots"][0]
+        assert pkg.manifest == manifest
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "change,match",
+    [
+        ({"min_pa_version": "1.3.0"}, "1.4.0"),
+        ({"min_pa_version": "1.4.0-rc.1"}, "1.4.0"),
+        ({"briefing": {"daily": {}}}, "不可混写"),
+        ({"i18n": {}}, "清单字段"),
+        ({"ui_slots": [_nav(isolation="unknown")]}, "isolation"),
+        ({"digest": {"scopes": {"other": {}}}}, "digest.scopes"),
+        ({"digest": {"scopes": {"weekly": {"sensitivity": []}}}}, "sensitivity"),
+        (
+            {"digest": {"scopes": {"daily": {"sensitivity": "sensitive"}}}},
+            "enabled_by_default",
+        ),
+        (
+            {
+                "digest": {
+                    "scopes": {
+                        "dreaming": {
+                            "sensitivity": "sensitive",
+                            "enabled_by_default": True,
+                        }
+                    }
+                }
+            },
+            "enabled_by_default",
+        ),
+        (
+            {"digest": {"scopes": {"dreaming": {"enabled_by_default": False}}}},
+            "sensitivity",
+        ),
+        (
+            {"digest": {"scopes": {"weekly": {"target_offset_days": -1}}}},
+            "digest.scopes.weekly",
+        ),
+        (
+            {
+                "digest": {
+                    "scopes": {
+                        "dreaming": {
+                            "sensitivity": "normal",
+                            "enabled_by_default": False,
+                            "max_fact_chars": 321,
+                        }
+                    }
+                }
+            },
+            "max_fact_chars",
+        ),
+    ],
+)
+def test_manifest_rejects_invalid_v2(tmp_path, change, match):
+    path = _write(tmp_path, _manifest(capabilities=["digest", "ui_slots"], **change))
+    with pytest.raises(ValueError, match=match):
+        load_manifest(path)
+
+
+@pytest.mark.parametrize(
+    "legacy_spec",
+    [
+        {"briefing": {"supports_daily": True}},
+        {"briefing": {"supports_weekly": True}},
+        {"views": [{"id": "board", "title": "Board", "renderer": "declarative"}]},
+        {
+            "views": [
+                {"id": "board", "title": "Board", "parameters": {"type": "object"}}
+            ]
+        },
+        {"ui_slots": [{"slot": "settings.status_card", "renderer": "status_panel"}]},
+    ],
+)
+def test_manifest_rejects_v2_aliases_but_v1_still_accepts_them(tmp_path, legacy_spec):
+    manifest = _manifest(capabilities=list(legacy_spec), **legacy_spec)
+    manifest.pop("digest")
+    path = _write(tmp_path, manifest)
+    with pytest.raises(ValueError):
+        load_manifest(path)
+    assert load_manifest(_write(tmp_path, {**manifest, "schema_version": "1.0"}))
+
+
+def test_v1_gradual_digest_and_isolation_require_host_1_4(tmp_path):
+    manifest = _manifest(
+        schema_version="1.0",
+        capabilities=["digest", "ui_slots"],
+        ui_slots=[_nav(isolation="sandbox_iframe")],
+    )
+    assert load_manifest(_write(tmp_path, manifest)) == manifest
+    manifest["min_pa_version"] = "1.3.0"
+    with pytest.raises(ValueError, match="digest"):
+        load_manifest(_write(tmp_path, manifest))
+    manifest.pop("digest")
+    manifest["capabilities"].remove("digest")
+    with pytest.raises(ValueError, match="isolation"):
+        load_manifest(_write(tmp_path, manifest))
+
+
+def test_v1_adapter_passes_dates_timezone_and_force_with_no_facts(root):
+    class Old(sdk.PluginBase):
+        def __init__(self):
+            self.requests = []
+
+        async def build_briefing_section(self, request):
+            self.requests.append(request)
+            # The legacy bus also accepted plain dicts.
+            return {
+                "section_id": "old",
+                "title": "Old",
+                "facts": ["must not cross over"],
+            }
+
+    old = Old()
+    pkg = _package(
+        old,
+        schema_version="1.0",
+        capabilities=["briefing"],
+        briefing={"daily": {"target_offset_days": -3}},
+    )
+    pkg.manifest.pop("digest")
+    bus = digest_bus.DigestAggregator({pkg.id: pkg})
+
+    async def scenario():
+        adapter = digest_bus.V1BriefingAdapter(old)
+        assert await adapter.collect_digest(replace(REQUEST, scope="dreaming")) is None
+        item = await adapter.collect_digest(REQUEST)
+        assert item == sdk.DigestItem("old", "Old") and item.facts == []
+        with pytest.raises(FrozenInstanceError):
+            item.title = "changed"
+        req = replace(
+            REQUEST, include_facts=True, timezone="Asia/Shanghai", force_refresh=True
+        )
+        [card] = await bus.collect(req, base_date=REQUEST.period_key)
+        assert card["facts"] == []
+        assert old.requests[-1] == sdk.BriefingRequest(
+            "daily",
+            REQUEST.period_key,
+            "2026-12-21",
+            "2026-12-21",
+            "Asia/Shanghai",
+            True,
+        )
+        assert briefing_bus.briefing_providers(
+            period_type="daily", packages={pkg.id: pkg}
+        )
+        assert not await bus.collect(replace(req, scope="dreaming"))
+        assert await sdk.PluginBase.collect_digest(old, REQUEST) is None
+
+    asyncio.run(scenario())
+
+
+def _seed_attention(db, plugin_id, *, count=10, enabled=True):
+    db.execute("INSERT INTO plugins(id,enabled) VALUES(?,?)", (plugin_id, enabled))
+    for i in range(count):
+        updated_minute = i + 50 if i < 2 else i
+        db.execute(
+            """INSERT INTO attention_items
+           (plugin_id,item_key,level,status,title,summary,deep_link,created_at,updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?)""",
+            (
+                plugin_id,
+                f"key-{i}",
+                "badge" if i == 0 else "digest",
+                "resolved" if i == 1 else "open",
+                f"Item {i}",
+                f"Summary {i}",
+                f"#board/{i}",
+                f"2026-12-20T12:{i:02d}",
+                f"2026-12-20T12:{updated_minute:02d}",
+            ),
+        )
+
+
+def test_attention_dedup_cache_projection_and_api_history_isolation(root):
+    class Native(sdk.PluginBase):
+        keys = ("key-9",)
+        calls = 0
+
+        async def collect_digest(self, request):
+            self.calls += 1
+            return sdk.DigestItem(
+                "attention",
+                "Pull",
+                dedup_keys=self.keys,
+                facts=[sdk.DigestFact("private", "dev", "facts never in display")],
+            )
+
+    async def scenario():
+        host = manager.PluginManager(root, root / "builtins")
+        manager.set_host(host)
+        instance = Native(None)
+        pkg = host.packages[PID] = _package(instance)
+        with storage.database() as db:
+            _seed_attention(db, pkg.id)
+            _seed_attention(db, "digest-disabled", enabled=False)
+        current = await dreaming.briefing()
+        pull, push = current["plugin_sections"]
+        assert (
+            push["plugin_name"] == pkg.manifest["name"] and push["icon"] == "activity"
+        )
+        assert push["section_id"] != pull["section_id"]
+        assert push["deep_link"] == "#board/8"
+        assert [item["deep_link"] for item in push["attention_items"]] == [
+            f"#board/{i}" for i in range(8, 3, -1)
+        ]
+        assert "facts" not in pull and "dedup_keys" not in pull
+        with storage.database() as db:
+            [cached] = storage.list_plugin_briefing_sections(
+                db, "daily", current["date"]
+            )
+        assert cached["dedup_keys"] == ["key-9"] and "facts" not in cached
+        assert (await dreaming.briefing())["plugin_sections"][-1] == push
+        assert instance.calls == 1
+
+        now = datetime.now().astimezone()
+        past_day = (now.date() - timedelta(days=1)).isoformat()
+        past_week = digest_bus.previous_completed_week_key(
+            now.date() - timedelta(weeks=2)
+        )
+        with storage.database() as db:
+            # A legacy baked reminder can also have a collision-prefixed ID.
+            storage.upsert_plugin_briefing_section(
+                db,
+                "daily",
+                past_day,
+                PID,
+                ":attention",
+                "Stale",
+                50,
+                "ok",
+                {},
+                past_day,
+            )
+        assert [
+            card["title"]
+            for card in (await dreaming.briefing(date=past_day))["plugin_sections"]
+        ] == ["Pull"]
+        assert [
+            card["title"]
+            for card in (await dreaming.briefing_weekly(week=past_week))[
+                "plugin_sections"
+            ]
+        ] == ["Pull"]
+        assert [
+            card["title"]
+            for card in (await dreaming.briefing_weekly())["plugin_sections"]
+        ] == ["Pull", "待关注"]
+        assert [
+            card["title"]
+            for card in (
+                await dreaming.refresh_briefing(
+                    dreaming.BriefingRefreshBody(
+                        period_type="weekly",
+                        period_key=past_week,
+                    )
+                )
+            )["plugin_sections"]
+        ] == ["Pull"]
+
+        instance.keys = ("*",)
+        result = await dreaming.refresh_briefing(
+            dreaming.BriefingRefreshBody(plugin_id=PID)
+        )
+        assert [card["title"] for card in result["plugin_sections"]] == ["Pull"]
+        assert len((await dreaming.briefing())["plugin_sections"]) == 1
+
+    asyncio.run(scenario())
+
+
+def test_card_budgets_redaction_and_in_memory_facts(root):
+    credential = "custom-digest-credential"
+    detected = "ghp_" + "Z4" * 18
+
+    class Native(sdk.PluginBase):
+        async def collect_digest(self, request):
+            return [
+                sdk.DigestItem(
+                    str(i),
+                    "plain title",
+                    summary="z" * 312 + credential,
+                    metrics=[{"label": "cap", "value": detected}],
+                    detail_view={
+                        "view_id": "board",
+                        "params": {"token": "notARegularPrefix74!"},
+                    },
+                    facts=[
+                        sdk.DigestFact(
+                            "same", "dev", "<fact>hi</fact>\n```" + credential
+                        )
+                    ],
+                    deep_link="javascript:invalid",
+                )
+                for i in range(10)
+            ]
+
+    async def scenario():
+        packages = {
+            f"plugin-{i}": _package(Native(None), id=f"plugin-{i}") for i in range(6)
+        }
+        for pkg in packages.values():
+            pkg.secrets["credential"] = credential
+        bus = digest_bus.DigestAggregator(packages)
+        rendered = await bus.briefing_sections(REQUEST, now=NOW)
+        assert len(rendered) == 16
+        assert sum(card["plugin_id"] == "plugin-0" for card in rendered) == 3
+        assert [card["section_id"] for card in rendered[:3]] == ["0", "1", "2"]
+        first = rendered[0]
+        assert first["summary"] == "z" * 312 + "[已脱敏]"
+        assert first["metrics"][0]["value"] == "[已脱敏]"
+        assert first["detail_view"]["params"] == {"token": "[已脱敏]"}
+        assert first["deep_link"] == ""
+        assert "facts" not in first
+        raw = await bus.collect(
+            replace(REQUEST, include_facts=True, max_items=99), plugin_ids={"plugin-0"}
+        )
+        assert len(raw) == 4
+        assert raw[0]["facts"][0]["text"] == "hi [已脱敏]"
+        assert raw[1]["facts"] == []
+
+    asyncio.run(scenario())
+
+
+def test_single_flight_shields_waiters_and_force_refresh_cannot_be_overwritten(root):
+    class Native(sdk.PluginBase):
+        def __init__(self):
+            self.calls = []
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def collect_digest(self, request):
+            self.calls.append(request.force_refresh)
+            if request.force_refresh:
+                return sdk.DigestItem("new", "Forced")
+            self.started.set()
+            await self.release.wait()
+            return sdk.DigestItem("old", "Old")
+
+    async def scenario():
+        plugin = Native()
+        bus = digest_bus.DigestAggregator({PID: _package(plugin)})
+        first = asyncio.create_task(bus.briefing_sections(REQUEST, now=NOW))
+        await plugin.started.wait()
+        second = asyncio.create_task(bus.briefing_sections(REQUEST, now=NOW))
+        await asyncio.sleep(0)
+        assert plugin.calls == [False]
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        forced = await bus.briefing_sections(
+            replace(REQUEST, force_refresh=True), now=NOW
+        )
+        assert plugin.calls == [False, True]
+        assert forced[0]["title"] == "Forced"
+        plugin.release.set()
+        assert await second == forced == await bus.briefing_sections(REQUEST, now=NOW)
+        assert plugin.calls == [False, True]
+        assert not bus._inflight
+
+    asyncio.run(scenario())
+
+
+def _seed_cache(db, plugin_id, periods):
+    for scope, key in periods:
+        storage.upsert_plugin_briefing_section(
+            db,
+            scope,
+            key,
+            plugin_id,
+            "card",
+            "Cache",
+            50,
+            "ok",
+            {"display": {}},
+            key,
+        )
+
+
+def test_manager_lifecycle_invalidates_current_only_until_uninstall(root, monkeypatch):
+    today = datetime.now().astimezone().date()
+    current_iso = today.isocalendar()
+    current = {
+        ("daily", today.isoformat()),
+        ("weekly", digest_bus.previous_completed_week_key(today)),
+        ("weekly", f"{current_iso.year:04d}-W{current_iso.week:02d}"),
+    }
+    history = {
+        ("daily", (today - timedelta(days=1)).isoformat()),
+        ("weekly", digest_bus.previous_completed_week_key(today - timedelta(weeks=2))),
+    }
+    source = _write(
+        root / "src",
+        _manifest(),
+        """
+from neko_plugin_sdk import DigestItem, PluginBase
+class Demo(PluginBase):
+    async def collect_digest(self, request):
+        return DigestItem('card', 'Fresh')
+""",
+    )
+
+    def present(plugin_id):
+        with storage.database() as db:
+            return {
+                (row[0], row[1])
+                for row in db.execute(
+                    "SELECT period_type,period_key FROM plugin_briefing_sections WHERE plugin_id=?",
+                    (plugin_id,),
+                )
+            }
+
+    async def scenario():
+        host = manager.PluginManager(root, root / "builtins")
+        await host.start()
+        state = await host.external("local", str(source), PID)
+        await host.enable(PID, True, state["fingerprint"], confirm=True)
+        with storage.database() as db:
+            _seed_cache(db, PID, history)
+            _seed_cache(db, "other-plugin", current | history)
+
+        async def broken(_old, _new):
+            raise RuntimeError("configuration callback failed")
+
+        for action in (
+            lambda: host.configure(PID, {}, []),
+            lambda: host.update_host_preferences(
+                PID, {"digest": {"density": "compact"}}
+            ),
+            lambda: host.reload(PID),
+            lambda: host.enable(PID, False),
+        ):
+            with storage.database() as db:
+                _seed_cache(db, PID, current)
+            await action()
+            assert present(PID) == history
+            assert present("other-plugin") == current | history
+
+        await host.enable(PID, True)
+        pkg = host.get(PID)
+        monkeypatch.setattr(pkg.instance, "on_config_changed", broken)
+        with storage.database() as db:
+            _seed_cache(db, PID, current)
+        with pytest.raises(manager.PluginError, match="配置已保存"):
+            await host.configure(PID, {}, [])
+        assert present(PID) == history
+        with storage.database() as db:
+            _seed_cache(db, PID, current)
+        await host.uninstall(PID)
+        assert not present(PID)
+        assert present("other-plugin") == current | history
+
+    asyncio.run(scenario())
+
+
+def test_invalidation_rejects_stale_current_inflight_cache_write(root):
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        class Native(sdk.PluginBase):
+            async def collect_digest(self, request):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    started.set()
+                    await release.wait()
+                    return sdk.DigestItem("card", "Old")
+                return sdk.DigestItem("card", "New")
+
+        bus = digest_bus.DigestAggregator({PID: _package(Native(None))})
+        pending = asyncio.create_task(bus.briefing_sections(REQUEST, now=NOW))
+        await started.wait()
+        bus.invalidate_current_digest_cache(PID, now=NOW)
+        [new] = await bus.briefing_sections(REQUEST, now=NOW)
+        assert new["title"] == "New"
+        release.set()
+        assert await pending == [new]
+        assert calls == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("scope", ["daily", "weekly", "dreaming"])
+def test_digest_cooldown_isolated_from_global_failure_limit(
+    root, monkeypatch, caplog, scope
+):
+    now = [100.0]
+    monkeypatch.setattr(digest_bus, "monotonic", lambda: now[0])
+    monkeypatch.setattr(digest_bus, "DREAMING_TIMEOUT", 0.015)
+    monkeypatch.setattr(manager, "BRIEFING_TIMEOUT", 0.015)
+
+    class Bad(sdk.PluginBase):
+        calls = 0
+        healthy = False
+
+        async def collect_digest(self, request):
+            self.calls += 1
+            if self.healthy:
+                return sdk.DigestItem("good", "Recovered")
+            if self.calls == 1:
+                await asyncio.sleep(1)  # first failure is a timeout
+            raise ValueError("exception payload is never logged")
+
+    class Good(sdk.PluginBase):
+        async def collect_digest(self, request):
+            return sdk.DigestItem("good", "Unaffected")
+
+    async def scenario():
+        host = manager.PluginManager(root, root / "builtins")
+        bad = Bad(None)
+        pkg = host.packages[PID] = _package(bad)
+        peer = host.packages["digest-other"] = _package(Good(None), id="digest-other")
+        pkg.failures = FAILURE_LIMIT - 1
+        for candidate in (pkg, peer):
+            preferences.update_host_preferences(
+                candidate, {"digest": {"dreaming_enabled": True}}
+            )
+        req = replace(REQUEST, scope=scope)
+        for _ in range(4):
+            assert [card["title"] for card in await host.digest_bus.collect(req)] == [
+                "Unaffected"
+            ]
+        assert bad.calls == 3 and pkg.failures == FAILURE_LIMIT - 1 and not pkg.broken
+        assert not pkg.calls
+        assert "超时" in caplog.text and "exception payload" not in caplog.text
+        bad.healthy = True
+        now[0] += 899
+        assert not await host.digest_bus.collect(req, plugin_ids={PID})
+        now[0] += 1
+        assert (await host.digest_bus.collect(req, plugin_ids={PID}))[0][
+            "title"
+        ] == "Recovered"
+
+        bad.healthy = False
+        for _ in range(3):
+            assert not await host.digest_bus.collect(req, plugin_ids={PID})
+        assert bad.calls == 7
+        bad.healthy = True
+        assert not await host.digest_bus.collect(req, plugin_ids={PID})
+        assert await host.digest_bus.collect(
+            replace(req, force_refresh=True), plugin_ids={PID}
+        )
+        assert bad.calls == 8 and pkg.failures == FAILURE_LIMIT - 1
+
+    asyncio.run(scenario())
+
+
+def test_reload_resets_digest_cooldown(root):
+    source = _write(
+        root / "src",
+        _manifest(permissions=["storage:own"]),
+        """
+from neko_plugin_sdk import DigestItem, PluginBase
+class Demo(PluginBase):
+    calls = 0
+    async def collect_digest(self, request):
+        self.calls += 1
+        if not (self.ctx.data_dir / 'ready').exists():
+            raise RuntimeError('fail test')
+        return DigestItem('ready', 'Ready')
+""",
+    )
+
+    async def scenario():
+        host = manager.PluginManager(root, root / "builtins")
+        await host.start()
+        state = await host.external("local", str(source), PID)
+        await host.enable(PID, True, state["fingerprint"], confirm=True)
+        instance = host.get(PID).instance
+        for _ in range(3):
+            assert not await host.digest_bus.collect(REQUEST)
+        instance.ctx.data_dir.mkdir(parents=True, exist_ok=True)
+        (instance.ctx.data_dir / "ready").touch()
+        assert not await host.digest_bus.collect(REQUEST)
+        await host.reload(PID)
+        assert (await host.digest_bus.collect(REQUEST))[0]["title"] == "Ready"
+        await host.close()
+
+    asyncio.run(scenario())
+
+
+def test_preferences_read_legacy_and_write_through_both_spellings(root):
+    pkg = _package(sdk.PluginBase(None), permissions=["network:outbound"])
+    with storage.database() as db:
+        db.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?)",
+            (
+                preferences.PLUGIN_HOST_PREFS_PREFIX + PID,
+                json.dumps(
+                    {"briefing": {"daily_enabled": False, "density": "compact"}}
+                ),
+            ),
+        )
+    old = preferences.host_preferences(pkg)
+    assert old["digest"]["daily_enabled"] is False
+    assert old["digest"]["density"] == "compact"
+    assert (
+        old["digest"]["dreaming_enabled"]
+        is old["digest"]["allow_cloud_dreaming"]
+        is False
+    )
+    patch = HostPreferencesPatch.model_validate(
+        {
+            "network": {"allow_env_proxy": True},
+            "digest": {
+                "daily_enabled": True,
+                "dreaming_enabled": True,
+                "allow_cloud_dreaming": True,
+            },
+        }
+    ).model_dump(exclude_none=True)
+    preferences.update_host_preferences(pkg, patch)
+    preferences.update_host_preferences(pkg, {"briefing": {"show_metrics": False}})
+    result = preferences.host_preferences(pkg)
+    assert result["network"] == {"allow_env_proxy": True}
+    assert all(
+        result["digest"][key] is True
+        for key in ("daily_enabled", "dreaming_enabled", "allow_cloud_dreaming")
+    )
+    assert (
+        result["briefing"]["show_metrics"] is result["digest"]["show_metrics"] is False
+    )
+    with storage.database() as db:
+        row = db.execute(
+            "SELECT value FROM settings WHERE key=?",
+            (preferences.PLUGIN_HOST_PREFS_PREFIX + PID,),
+        ).fetchone()
+        assert json.loads(row["value"]) == result
+    with pytest.raises(manager.PluginError, match="dreaming_enabled"):
+        preferences.update_host_preferences(
+            pkg, {"digest": {"dreaming_enabled": "yes"}}
+        )
+
+
+def test_normal_cache_miss_does_not_supersede_running_force_refresh(root):
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class Native(sdk.PluginBase):
+            async def collect_digest(self, request):
+                if request.force_refresh:
+                    started.set()
+                    await release.wait()
+                    return sdk.DigestItem("card", "Forced")
+                return sdk.DigestItem("card", "Normal")
+
+        bus = digest_bus.DigestAggregator({PID: _package(Native(None))})
+        forced = asyncio.create_task(
+            bus.briefing_sections(replace(REQUEST, force_refresh=True), now=NOW)
+        )
+        await started.wait()
+        assert await bus.briefing_sections(REQUEST, now=NOW) == []
+        release.set()
+        [card] = await forced
+        assert card["title"] == "Forced"
+        assert await bus.briefing_sections(REQUEST, now=NOW) == [card]
+
+    asyncio.run(scenario())

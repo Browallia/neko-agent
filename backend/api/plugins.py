@@ -38,7 +38,9 @@ class HostPreferencesPatch(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     briefing: dict[str, Any] | None = None
+    digest: dict[str, Any] | None = None
     views: dict[str, Any] | None = None
+    network: dict[str, Any] | None = None
 
 
 class ViewRenderRequest(BaseModel):

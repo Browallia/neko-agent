@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from backend.core.attention import AttentionInbox
 
 
-SDK_API_VERSION = "1.3"
+SDK_API_VERSION = "1.4"
 
 VIEW_DECLARATIVE_BLOCKS = frozenset(
     {
@@ -131,6 +131,70 @@ class BriefingSection:
     detail_view: dict[str, Any] | None = None
     ask_prompt: str = ""
     data_as_of: str = ""
+
+
+DigestScope = Literal["daily", "weekly", "dreaming"]
+DigestSensitivity = Literal["normal", "personal", "sensitive"]
+
+
+@dataclass(frozen=True)
+class DigestRequest:
+    """Summarize the supplied date range; the host applies any manifest offset."""
+
+    scope: DigestScope
+    period_key: str
+    start_date: str
+    end_date: str
+    timezone: str = "UTC"
+    include_facts: bool = False
+    force_refresh: bool = False
+    max_items: int = 3
+    max_fact_chars: int = 320
+
+
+@dataclass(frozen=True)
+class DigestFact:
+    """Optional offline evidence with an ID stable within a plugin and period."""
+
+    fact_id: str
+    domain: str
+    text: str
+    kind: Literal["metric", "trend", "alert", "milestone", "blocker"] = "metric"
+    tone: Literal["ok", "warn", "danger", "neutral", "info"] = "neutral"
+    sensitivity: DigestSensitivity = "normal"
+    as_of: str = ""
+    deep_link: str = ""
+    dedup_key: str = ""
+
+
+@dataclass(frozen=True)
+class DigestItem:
+    """A display card with optional evidence and same-plugin reminder dedup keys."""
+
+    section_id: str
+    title: str
+    subtitle: str = ""
+    icon: str = ""
+    status: Literal["ok", "empty", "stale", "error"] = "ok"
+    badge: dict[str, Any] | None = None
+    summary: str = ""
+    metrics: list[dict[str, Any]] = field(default_factory=list)
+    highlights: list[str] = field(default_factory=list)
+    alerts: list[dict[str, Any]] = field(default_factory=list)
+    sparkline: dict[str, Any] | None = None
+    detail_view: dict[str, Any] | None = None
+    deep_link: str = ""
+    ask_prompt: str = ""
+    data_as_of: str = ""
+    priority: int | None = None
+    dedup_keys: tuple[str, ...] = ()
+    facts: list[DigestFact] = field(default_factory=list)
+
+
+class DigestProvider(Protocol):
+    async def collect_digest(
+        self, request: DigestRequest
+    ) -> Sequence[DigestItem] | DigestItem | None: ...
 
 
 @dataclass(frozen=True)
@@ -466,6 +530,11 @@ class PluginBase:
     ) -> BriefingSection | None:
         return None
 
+    async def collect_digest(
+        self, request: DigestRequest
+    ) -> Sequence[DigestItem] | DigestItem | None:
+        return None
+
     async def render_view(
         self,
         view_id: str,
@@ -735,6 +804,12 @@ __all__ = [
     "CodexProfileFactory",
     "CodexProfileSpec",
     "DeliveryResult",
+    "DigestFact",
+    "DigestItem",
+    "DigestProvider",
+    "DigestRequest",
+    "DigestScope",
+    "DigestSensitivity",
     "FunctionRuntimeAdapter",
     "HostRuntimeInfo",
     "ModelDescriptor",

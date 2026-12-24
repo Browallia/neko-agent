@@ -150,3 +150,5 @@ tests/*
 !tests/test_codex_profile_runner.py
 !tests/test_plugin_outbound_http.py
 !tests/test_plugin_sdk_contract.py
+
+!tests/test_plugin_digest_bus.py

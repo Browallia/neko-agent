@@ -789,11 +789,11 @@ def _enable_test_provider(client, root, plugin_id):
     assert enabled.status_code == 200, enabled.text
 
 
-def _add_digest(db):
-    db.execute("INSERT INTO plugins(id,enabled) VALUES('neko-reminders',1)")
+def _add_digest(db, plugin_id="neko-reminders"):
+    db.execute("INSERT OR IGNORE INTO plugins(id,enabled) VALUES(?,1)", (plugin_id,))
     db.execute("""INSERT INTO attention_items(
         plugin_id,item_key,revision,level,title,summary,created_at,updated_at
-    ) VALUES('neko-reminders','review',1,'digest','待审阅','新项目','2026-12-20','2026-12-20')""")
+    ) VALUES(?,'review',1,'digest','待审阅','新项目','2026-12-20','2026-12-20')""", (plugin_id,))
 
 
 @pytest.mark.parametrize("period_type", ["daily", "weekly"])
@@ -851,14 +851,14 @@ def test_weekly_refresh_hides_cached_provider_with_weekly_disabled(env_root):
         weekly = client.get("/api/briefing/weekly", headers=HOST_AUTH).json()
         key = weekly["period_key"]
         assert [sec["plugin_id"] for sec in weekly["plugin_sections"]] == ["neko-metrics"]
-        # Keep the old weekly row, as happens when changing presentation preferences.
+        # Updating preferences clears the current weekly provider row.
         prefs = client.patch(
             "/api/plugins/neko-metrics/preferences", headers=HOST_AUTH,
             json={"briefing": {"weekly_enabled": False}},
         )
         assert prefs.status_code == 200, prefs.text
         with storage.database() as db:
-            assert storage.list_plugin_briefing_sections(db, "weekly", key)
+            assert not storage.list_plugin_briefing_sections(db, "weekly", key)
             _add_digest(db)
         result = client.post(
             "/api/briefing/refresh", headers=HOST_AUTH,
@@ -874,33 +874,36 @@ def test_weekly_refresh_hides_cached_provider_with_weekly_disabled(env_root):
 def test_briefing_publication_collects_outside_writer_and_merges_digest(
     env_root, monkeypatch, kind, feed_only,
 ):
-    from backend.knowledge import dreaming
+    from neko_plugin_sdk import BriefingSection
 
-    with storage.database() as db:
-        _add_digest(db)
-    schedule = routines.create(routines.Schedule(kind=kind, at="08:30"))
-    collected_keys = []
-
-    def collect(*, period_type, period_key, **kwargs):
+    with TestClient(web.app) as client:
+        pid = "neko-metrics"
+        _enable_test_provider(client, env_root / "providers", pid)
         with storage.database() as db:
-            db.execute("PRAGMA busy_timeout=0")
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("UPDATE attention_items SET summary='采集期间已变更'")
-        collected_keys.append((period_type, period_key))
-        return [dict(plugin_id="neko-reminders", section_id="attention", title="插件数据", display={})]
+            _add_digest(db, pid)
+        schedule = routines.create(routines.Schedule(kind=kind, at="08:30"))
+        collected_keys = []
 
-    monkeypatch.setattr(dreaming, "_collect_plugin_sections_sync", collect)
-    mid = routines.run_now(schedule["id"], feed_only=feed_only)["message_id"]
-    [(period_type, period_key)] = collected_keys
-    with storage.database() as db:
-        turn = storage.fetch_turn(db, mid)
-        cached = storage.list_plugin_briefing_sections(db, period_type, period_key)
-    [section] = [sec for sec in turn["morning_briefing"]["sections"] if sec["kind"] == "plugin_sections"]
-    provider, reminder = section["items"]
-    assert provider["title"] == "插件数据"
-    assert reminder["highlights"] == ["待审阅 采集期间已变更"]
-    assert provider["section_id"] != reminder["section_id"]
-    assert [sec["title"] for sec in cached] == ([] if feed_only else ["插件数据"])
+        async def build(request):
+            with storage.database() as db:
+                db.execute("PRAGMA busy_timeout=0")
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("UPDATE attention_items SET summary='采集期间已变更'")
+            collected_keys.append((request.period_type, request.period_key))
+            return BriefingSection("attention", "插件数据")
+
+        monkeypatch.setattr(manager.host().get(pid).instance, "build_briefing_section", build)
+        mid = routines.run_now(schedule["id"], feed_only=feed_only)["message_id"]
+        [(period_type, period_key)] = collected_keys
+        with storage.database() as db:
+            turn = storage.fetch_turn(db, mid)
+            cached = storage.list_plugin_briefing_sections(db, period_type, period_key)
+        [section] = [sec for sec in turn["morning_briefing"]["sections"] if sec["kind"] == "plugin_sections"]
+        provider, reminder = section["items"]
+        assert provider["title"] == "插件数据"
+        assert reminder["highlights"] == ["待审阅 采集期间已变更"]
+        assert provider["section_id"] != reminder["section_id"]
+        assert [sec["title"] for sec in cached] == ([] if feed_only else ["插件数据"])
 
 
 def test_mcp_search_returns_compact_call_schema_only_on_demand(monkeypatch):

@@ -10,6 +10,7 @@ from jsonschema import Draft202012Validator
 from backend.core import events
 from backend.plugins import docs, secrets
 from backend.plugins import views as plugin_views
+from backend.plugins.manifest import workspace_nav_spec
 from backend.plugins.models import (
     FAILURE_LIMIT,
     Package,
@@ -258,6 +259,13 @@ def resolve_tool_ui_view_sync(
 
 
 def navigation(package):
+    slots = (
+        workspace_nav_spec(package.manifest, slot)
+        for slot in package.manifest.get("ui_slots", [])
+        if slot["slot"] == "workspace.nav"
+    )
+    # This host only has a same-origin workbench loader. Fail closed until
+    # sandbox_iframe has a runtime rather than silently executing it as ESM.
     return [
         dict(
             plugin_id=package.id,
@@ -268,12 +276,13 @@ def navigation(package):
             entry=slot.get("entry", ""),
             style=slot.get("style", ""),
             fingerprint=package.fingerprint,
+            isolation=slot["isolation"],
             order=slot.get("order", 0),
             icon=slot.get("icon", ""),
             **package.badge,
         )
-        for slot in package.manifest.get("ui_slots", [])
-        if slot["slot"] == "workspace.nav"
+        for slot in slots
+        if slot["isolation"] == "trusted_esm"
     ]
 
 

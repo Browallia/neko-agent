@@ -122,23 +122,12 @@ def _close_card(db, mid, summary, stamp):
 
 
 def digest_sections(db):
-    rows = db.execute("""SELECT a.* FROM attention_items a JOIN plugins p ON p.id=a.plugin_id
-        WHERE p.enabled AND a.level='digest' AND a.status='open' ORDER BY a.updated_at DESC""")
-    grouped = {}
-    for row in rows:
-        grouped.setdefault(row["plugin_id"], []).append(
-            row["title"] + " " + row["summary"]
-        )
-    return [
-        dict(
-            plugin_id=pid,
-            section_id="attention",
-            title="待关注",
-            status="ok",
-            highlights=items,
-        )
-        for pid, items in grouped.items()
-    ]
+    """Compatibility projection for callers already looking at the live inbox."""
+    from backend.plugins.digest_bus import AttentionDigestSource
+
+    return AttentionDigestSource().sections(
+        db, is_current_period=True, scope="daily", packages={}, pull_sections=(),
+    )
 
 
 class AttentionInbox:

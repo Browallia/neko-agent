@@ -18,7 +18,7 @@ from starlette.requests import ClientDisconnect
 
 from backend.core import auth_token, events, storage
 from backend.plugins import (
-    briefing_bus,
+    digest_bus,
     package_store,
     preferences,
     secrets,
@@ -76,6 +76,9 @@ class PluginManager:
         self._tool_bridge = ToolBridge()
         self._skill_bridge = SkillBridge()
         self._event_bus = EventBus()
+        self.digest_bus = digest_bus.DigestAggregator(
+            self.packages, track_call=self.track_call, section_timeout=BRIEFING_TIMEOUT,
+        )
         self.lock = asyncio.Lock()
         self.loop = asyncio.get_running_loop()
         self._host_token_digest = (
@@ -225,28 +228,31 @@ class PluginManager:
                 package, patch, clear, self.validate_values
             )
             await asyncio.to_thread(self.save_config, package, cfg, encoded, values)
-            old_config, old_values = package.config, package.secrets
-            package.config, package.secrets = cfg, values
-            if package.instance:
-                secrets.register(plugin_id, (*old_values.values(), *values.values()))
-                package.instance.ctx.config = MappingProxyType(cfg)
-                package.instance.ctx.secrets = MappingProxyType(values)
-                try:
-                    await self.perform(
-                        package,
-                        package.instance,
-                        package.instance.on_config_changed,
-                        MappingProxyType(old_config),
-                        MappingProxyType(cfg),
-                    )
-                    await package.instance.ctx.notify_providers_changed()
-                except Exception:
-                    await self.unload(package)
-                    package.broken = True
-                    self.changed(plugin_id)
-                    raise PluginError("配置已保存，插件应用配置失败", 502) from None
-            if package.enabled and package.broken:
-                await self.load(package)
+            try:
+                old_config, old_values = package.config, package.secrets
+                package.config, package.secrets = cfg, values
+                if package.instance:
+                    secrets.register(plugin_id, (*old_values.values(), *values.values()))
+                    package.instance.ctx.config = MappingProxyType(cfg)
+                    package.instance.ctx.secrets = MappingProxyType(values)
+                    try:
+                        await self.perform(
+                            package,
+                            package.instance,
+                            package.instance.on_config_changed,
+                            MappingProxyType(old_config),
+                            MappingProxyType(cfg),
+                        )
+                        await package.instance.ctx.notify_providers_changed()
+                    except Exception:
+                        await self.unload(package)
+                        package.broken = True
+                        self.changed(plugin_id)
+                        raise PluginError("配置已保存，插件应用配置失败", 502) from None
+                if package.enabled and package.broken:
+                    await self.load(package)
+            finally:
+                self.invalidate_current_digest_cache(plugin_id)
             self.rebuild_tools()
             self.rebuild_skills()
             self.changed(plugin_id)
@@ -446,21 +452,27 @@ class PluginManager:
             if enabled and not package.instance:
                 await self.load(package)
             elif not enabled:
-                await self.unload(package)
+                try:
+                    await self.unload(package)
+                finally:
+                    self.invalidate_current_digest_cache(plugin_id)
             self.changed(plugin_id)
             return self.public(package)
 
     async def reload(self, plugin_id):
         async with self.lock:
-            package = self.packages.get(plugin_id)
-            if package:
-                await self.unload(package)
-                self.packages.pop(plugin_id)
             if not PLUGIN_ID.fullmatch(plugin_id):
                 raise PluginError("无效的插件 ID")
-            self.clear_webhook_buckets(plugin_id)
-            if not await self.discover(plugin_id):
-                raise PluginError("插件包不存在或校验失败", 404)
+            try:
+                package = self.packages.get(plugin_id)
+                if package:
+                    await self.unload(package)
+                    self.packages.pop(plugin_id)
+                self.clear_webhook_buckets(plugin_id)
+                if not await self.discover(plugin_id):
+                    raise PluginError("插件包不存在或校验失败", 404)
+            finally:
+                self.invalidate_current_digest_cache(plugin_id, reset_cooldown=True)
             self.changed(plugin_id)
             return self.public(self.get(plugin_id))
 
@@ -476,6 +488,7 @@ class PluginManager:
             self.packages.pop(plugin_id)
             self.clear_webhook_buckets(plugin_id)
             package_store.record_uninstall(plugin_id)
+            self.invalidate_current_digest_cache(plugin_id, uninstall=True)
             self.changed(plugin_id)
 
     def _cleanup_profiles(self, plugin_id):
@@ -640,8 +653,8 @@ class PluginManager:
         async with self.lock:
             package = self.get(plugin_id)
             preferences.update_host_preferences(package, patch)
+            self.invalidate_current_digest_cache(plugin_id)
             self.changed(package.id)
-            events.publish("briefing")
             return self.public(package)
 
     view_preferences = staticmethod(preferences.view_preferences)
@@ -713,47 +726,22 @@ class PluginManager:
     def package_skills_view(self, package: Package) -> list[dict]:
         return self._skill_bridge.package_skills_view(package)
 
+    def invalidate_current_digest_cache(self, plugin_id, **kwargs):
+        self.digest_bus.invalidate_current_digest_cache(plugin_id, **kwargs)
+        events.publish("briefing")
+
     def briefing_providers(self, period_type: str) -> list[tuple[Package, dict]]:
-        return briefing_bus.briefing_providers(period_type, packages=self.packages)
+        return self.digest_bus.providers(period_type)
 
-    _sanitize_briefing_section = staticmethod(briefing_bus._sanitize_briefing_section)
+    _sanitize_briefing_section = staticmethod(digest_bus._sanitize_briefing_section)
 
-    async def collect_briefing_sections(
-        self,
-        *,
-        period_type: str,
-        period_key: str,
-        start_date: str,
-        end_date: str,
-        timezone_name: str = "UTC",
-        force_refresh: bool = False,
-        plugin_id: str | None = None,
-        plugin_ids: set[str] | None = None,
-        history_only: bool = False,
-        base_date: str | None = None,
-    ) -> list[dict]:
-        return await briefing_bus.collect_briefing_sections(
-            period_type=period_type,
-            period_key=period_key,
-            start_date=start_date,
-            end_date=end_date,
-            timezone_name=timezone_name,
-            force_refresh=force_refresh,
-            plugin_id=plugin_id,
-            plugin_ids=plugin_ids,
-            history_only=history_only,
-            base_date=base_date,
-            briefing_providers=self.briefing_providers,
-            track_call=self.track_call,
-            section_timeout=BRIEFING_TIMEOUT,
-        )
+    async def collect_briefing_sections(self, **kwargs) -> list[dict]:
+        request, options = digest_bus.pull_request(**kwargs)
+        return await self.digest_bus.collect_display(request, **options)
 
     def collect_briefing_sections_sync(self, **kwargs) -> list[dict]:
-        return briefing_bus.collect_briefing_sections_sync(
-            loop=self.loop,
-            collect_briefing_sections=self.collect_briefing_sections,
-            timeout=BRIEFING_TIMEOUT,
-            **kwargs,
+        return digest_bus.collect_sync(
+            loop=self.loop, collect=self.collect_briefing_sections, timeout=BRIEFING_TIMEOUT, **kwargs,
         )
 
 
