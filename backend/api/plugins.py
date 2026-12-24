@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import ClientDisconnect
 
 from backend.core.auth_token import has_proxy_headers
+from backend.plugins import http as plugin_http
 from backend.plugins import installer, manager
 from backend.plugins.manifest import WEBHOOK_DEFAULT_BODY_BYTES, WEBHOOK_DEFAULT_RATE
 from backend.plugins.sdk import WebhookRequest
@@ -87,6 +88,20 @@ async def run(operation, *args, **kwargs):
         raise HTTPException(400, "插件文件或配置无效") from None
 
 
+_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+
+
+@router.api_route("/api/plugins/{plugin_id}/api", methods=_METHODS)
+async def plugin_root(plugin_id: str, request: Request):
+    return await plugin_api(plugin_id, "", request)
+
+
+@router.api_route("/api/plugins/{plugin_id}/api/{subpath:path}", methods=_METHODS)
+async def plugin_api(plugin_id: str, subpath: str, request: Request):
+    service = get_host()
+    return await run(plugin_http.invoke, service, service.packages.get(plugin_id), request, subpath)
+
+
 @router.get("/api/plugins")
 async def list_plugins(response: Response):
     response.headers["Cache-Control"] = "no-store"
@@ -153,6 +168,20 @@ async def plugin_doc_asset(plugin_id: str, asset_path: str):
         media_type=media_type,
         headers={**DOC_HEADERS, "Content-Disposition": "inline"},
     )
+
+
+WORKBENCH_ASSET_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+@router.get("/api/plugins/{plugin_id}/ui/{asset_path:path}")
+async def plugin_workbench_asset(plugin_id: str, asset_path: str):
+    data, media_type = await run(
+        get_host().read_workbench_asset, plugin_id, asset_path
+    )
+    return Response(data, media_type=media_type, headers=WORKBENCH_ASSET_HEADERS)
 
 
 @router.patch("/api/plugins/{plugin_id}/config")

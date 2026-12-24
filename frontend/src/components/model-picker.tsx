@@ -1,5 +1,5 @@
 import { mainEffortLabel, MainEffortControl, type MainEffortProps } from "./codex-effort";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Check,
@@ -11,12 +11,15 @@ import {
   providerOrder,
   type DynamicProviders,
   formatModelDisplay,
+  type CodexChannels,
+  type ModelDisplay,
   type ProviderKey,
 } from "../lib/model-meta";
 
 import { ModelBrand } from "./model-brand";
 
 export type ModelPickerProps = {
+  codexChannels?: CodexChannels;
   dynamicProviders?: DynamicProviders;
   provider: string;
   currentModel?: string | null;
@@ -31,6 +34,7 @@ export type ModelPickerProps = {
 };
 
 export function ModelPicker({
+  codexChannels,
   dynamicProviders,
   provider,
   currentModel,
@@ -139,13 +143,15 @@ export function ModelPicker({
   const triggerDisplay = useMemo(() => {
     const meta = resolveProviderMeta(activeProvider, dynamicProviders);
     if (activeProvider === "auto") {
-      const sub = autoModel ? formatModelDisplay(autoProvider || "auto", autoModel) : null;
+      const sub = autoModel ? formatModelDisplay(autoProvider || "auto", autoModel,
+        autoProvider === "codex" ? codexChannels?.[autoModel] : undefined) : null;
+      const label = sub && [sub.channel, sub.title].filter(Boolean).join(" · ");
       return {
         prefix: "",
         title: "智能自动",
-        tier: sub?.title || undefined,
+        tier: label || undefined,
         tierTone: "default" as const,
-        tooltip: `智能自动 · ${autoModel || "跟随服务端"}`,
+        tooltip: `智能自动 · ${label || "跟随服务端"}`,
       };
     }
     if (activeProvider === "local" || activeProvider === "ollama") {
@@ -161,15 +167,17 @@ export function ModelPicker({
       };
     }
     const effectiveModel = currentModel || modelsByProvider[activeProvider];
-    const fmt = formatModelDisplay(activeProvider, effectiveModel);
+    const fmt = formatModelDisplay(activeProvider, effectiveModel,
+      activeProvider === "codex" && effectiveModel ? codexChannels?.[effectiveModel] : undefined);
     return {
-      prefix: meta.name,
+      prefix: fmt.channel || meta.name,
+      channel: fmt.channel,
       title: fmt.raw === "default" ? "默认模型" : fmt.title,
       tier: fmt.raw === "default" ? undefined : fmt.tier,
       tierTone: fmt.tierTone,
-      tooltip: `${meta.name} · ${fmt.raw}`,
+      tooltip: [meta.name, fmt.channel, fmt.title, fmt.tier].filter(Boolean).join(" · "),
     };
-  }, [activeProvider, autoModel, autoProvider, currentModel, modelsByProvider, dynamicProviders]);
+  }, [activeProvider, autoModel, autoProvider, currentModel, modelsByProvider, dynamicProviders, codexChannels]);
 
   const tooltip = triggerDisplay.tooltip;
   const effortBar = (
@@ -187,8 +195,21 @@ export function ModelPicker({
     triggerRef.current?.focus();
   }
 
-  function renderModelRow(p: ProviderKey, modelId: string) {
-    const fmt = formatModelDisplay(p, modelId);
+  function renderModels(p: ProviderKey, ids: string[]) {
+    const rows = ids.map(id => formatModelDisplay(p, id, p === "codex" ? codexChannels?.[id] : undefined));
+    const grouped = new Set(rows.map(row => row.channel).filter(Boolean)).size > 1;
+    return rows.map((row, i) => (
+      <Fragment key={row.raw}>
+        {grouped && row.channel && row.channel !== rows[i - 1]?.channel && (
+          <div className="mp-channel-group-head">{row.channel}</div>
+        )}
+        {renderModelRow(p, row)}
+      </Fragment>
+    ));
+  }
+
+  function renderModelRow(p: ProviderKey, fmt: ModelDisplay) {
+    const modelId = fmt.raw;
     const activeForProvider = modelsByProvider[p] || getModels(p)[0];
     const isSelected = activeProvider === p && activeForProvider === modelId;
     return (
@@ -203,6 +224,11 @@ export function ModelPicker({
         <ModelBrand provider={p} model={modelId} />
         <div className="mp-model-main">
           <div className="mp-model-top">
+            {fmt.channel && (
+              <span className="model-channel" data-tone={fmt.channelTone} title={fmt.channel}>
+                {fmt.channel}
+              </span>
+            )}
             <span className="mp-model-title">{fmt.title}</span>
             {fmt.tier && (
               <span
@@ -217,7 +243,7 @@ export function ModelPicker({
           {fmt.description !== fmt.raw && (
             <div className="mp-model-desc">{fmt.description}</div>
           )}
-          {fmt.raw !== "default" && (
+          {fmt.raw !== "default" && fmt.channelTone !== "api" && (
             <div className="mp-model-raw">{fmt.raw}</div>
           )}
         </div>
@@ -331,7 +357,7 @@ export function ModelPicker({
               </div>
               {focusedConfigured && focusedMeta.multiModel && focusedModels.length > 0 ? (
                 <div className="mp-model-list">
-                  {focusedModels.map((m) => renderModelRow(focusedProvider, m))}
+                  {renderModels(focusedProvider, focusedModels)}
                 </div>
               ) : (
                 <div className="mp-single-card">
@@ -421,7 +447,7 @@ export function ModelPicker({
                   </button>
                   {multi && configured && expanded && (
                     <div className="mp-acc-body">
-                      {models.map((m) => renderModelRow(key, m))}
+                      {renderModels(key, models)}
                     </div>
                   )}
                 </div>
@@ -439,6 +465,7 @@ export function ModelPicker({
         ref={triggerRef}
         type="button"
         className={"mp-trigger" + (open ? " open" : "")}
+        data-channel={triggerDisplay.channel}
         aria-label={`切换主会话模型，当前 ${tooltip}${effort ? `，推理强度 ${effort}` : ""}`}
         aria-expanded={open}
         aria-haspopup="dialog"
@@ -451,7 +478,7 @@ export function ModelPicker({
         {effort && <span className="mp-mobile-effort">{effort}</span>}
         <span className="mp-trigger-title">
           {triggerDisplay.prefix && (
-            <span className="mp-trigger-prefix">{triggerDisplay.prefix} / </span>
+            <span className="mp-trigger-prefix">{triggerDisplay.prefix} · </span>
           )}
           {triggerDisplay.title}
         </span>

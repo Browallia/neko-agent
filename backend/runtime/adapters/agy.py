@@ -177,6 +177,19 @@ def _agy_step_item(update: dict) -> dict:
     }
 
 
+def _permission_args(turn: RuntimeTurn, *, acp: bool = False) -> list[str]:
+    if turn.auxiliary and not turn.allow_native_tools:
+        deny = [
+            "read_file(*)", "write_file(*)", "command(*)", "mcp(*)",
+            "read_url(*)", "execute_url(*)", "download_url(*)",
+        ]
+    elif not acp and turn.web_backend in ("builtin", "off"):
+        deny = ["read_url(*)", "execute_url(*)"]
+    else:
+        return []
+    return ["--settings", json.dumps({"permissions": {"deny": deny}})]
+
+
 class AgyAdapter:
     name = "agy"
     native_web_search = True
@@ -194,9 +207,11 @@ class AgyAdapter:
         return RuntimeHealth(False, "not_installed", "未检测到本地 agy CLI")
 
     async def _image_reply(self, turn, cancel_event):
+        # --settings is a global flag, not an acp subcommand flag.
+        cmd = [config.AGY_BIN, *_permission_args(turn, acp=True), "acp", "--sandbox"]
         async with (
             turn.timeout_context(),
-            managed_process([config.AGY_BIN, "acp", "--sandbox"], turn.workdir,
+            managed_process(cmd, turn.workdir,
                             {**agy_env(), **subtask_env(turn.subtask_id)}, capture_stderr=True) as proc,
         ):
             rpc = JsonRpcChannel(proc, version=True)
@@ -324,10 +339,7 @@ class AgyAdapter:
                 cmd.extend(["--effort", aligned_effort])
         if read_only:
             cmd.extend(["--disable-slash-commands", "--sandbox"])
-        if turn.web_backend in ("builtin", "off"):
-            cmd.extend(["--settings", json.dumps({
-                "permissions": {"deny": ["read_url(*)", "execute_url(*)"]},
-            })])
+        cmd.extend(_permission_args(turn))
         prompt = turn.user_text
         if turn.system_static and turn.system_prompt:
             prompt = turn.system_prompt + "\n\n" + prompt

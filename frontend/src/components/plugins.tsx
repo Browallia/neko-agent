@@ -1,7 +1,8 @@
-import { Bell, BookOpen, Cloud, CodeXml, LayoutDashboard, Puzzle, Search, Send, Sunrise } from "lucide-react";
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from "react";
+import { Bell, BookOpen, Cloud, FolderGit2, CodeXml, LayoutDashboard, Puzzle, Search, Send, Sunrise } from "lucide-react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react";
 import { isPluginHash } from "../hooks/use-plugin-history";
-import type { SubscribeEvents } from "../hooks/use-events";
+import type { PluginNavEvent, SubscribeEvents } from "../hooks/use-events";
+import { workspaceSlots, type WorkspaceNavSlot } from "../plugin-views/registry";
 import type { StatusPanel } from "./plugin-status-panel";
 import { matchesConfig, type DocsMeta, type Match } from "./plugin-docs-drawer";
 import { PluginConfigPage, PluginHealth, PluginSwitch, PluginTabs, dirty, effectiveConfig,
@@ -123,6 +124,7 @@ export type Plugin = {
   host_preferences?: PluginHostPreferences;
   bundled_skills?: PluginBundledSkillItem[];
   views?: PluginViewMeta[];
+  workspace_nav?: WorkspaceNavSlot[];
   has_docs?: boolean;
   docs_meta?: DocsMeta;
   enabled: boolean;
@@ -143,6 +145,19 @@ type RegistryEntry = AvailablePlugin & { latest_version?: string; min_pa_version
 type Catalog = { items: Plugin[]; available: AvailablePlugin[]; default_registry_url?: string };
 export type Api = (path: string, options?: RequestInit) => Promise<Response>;
 export type Patch = { config: Record<string, Value>; clear_secrets: string[] };
+
+function applyBadge(catalog: Catalog, event: PluginNavEvent): Catalog {
+  const plugin = catalog.items.find(item => item.manifest.id === event.plugin_id);
+  const slot = plugin?.workspace_nav?.find(nav => nav.id === event.nav_id && nav.plugin_id === event.plugin_id);
+  if (!slot || !plugin?.enabled || plugin.status !== "active") return catalog;
+  const { badge_count, badge_label, badge_tone } = event;
+  return { ...catalog, items: catalog.items.map(item => item !== plugin ? item : {
+    ...item, workspace_nav: item.workspace_nav?.map(nav => nav !== slot ? nav : {
+      ...nav, badge_count, badge_label, badge_tone,
+    }),
+  }) };
+}
+
 export function usePluginCatalog(enabled: boolean, api: Api, subscribeEvents: SubscribeEvents) {
   const [catalog, setCatalog] = useState<Catalog>();
   const [loadError, setLoadError] = useState("");
@@ -157,30 +172,39 @@ export function usePluginCatalog(enabled: boolean, api: Api, subscribeEvents: Su
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     let request: AbortController | undefined;
+    // Replay only badge changes that could have raced the current snapshot.
+    let pending: Map<string, PluginNavEvent> | undefined;
     function schedule() {
       if (timer !== undefined) return;
+      request?.abort();
+      const badges = new Map<string, PluginNavEvent>();
+      pending = badges;
       timer = setTimeout(async () => {
         timer = undefined;
-        request?.abort();
         const controller = new AbortController();
         request = controller;
         try {
           const response = await api("plugins", { signal: controller.signal });
           const data: Catalog = await response.json();
           if (controller.signal.aborted) return;
-          setCatalog(data);
+          setCatalog([...badges.values()].reduce(applyBadge, data));
           setLoadError("");
         } catch (err) {
           if (!controller.signal.aborted) {
             setLoadError(err instanceof Error ? err.message : "插件请求失败");
           }
+        } finally {
+          if (pending === badges) pending = undefined;
         }
       }, 100);
     }
     scheduleRef.current = schedule;
     schedule();
-    const unsubscribe = subscribeEvents(({ type }) => {
-      if (type === "plugins" || type === "skills" || type === "sync") schedule();
+    const unsubscribe = subscribeEvents(event => {
+      if (event.type === "plugin_nav") {
+        pending?.set(JSON.stringify([event.plugin_id, event.nav_id]), event);
+        setCatalog(previous => previous && applyBadge(previous, event));
+      } else if (event.type === "plugins" || event.type === "skills" || event.type === "sync") schedule();
     });
     return () => {
       unsubscribe();
@@ -190,7 +214,30 @@ export function usePluginCatalog(enabled: boolean, api: Api, subscribeEvents: Su
     };
   }, [api, enabled, subscribeEvents]);
 
-  return { catalog, setCatalog, loadError, refresh };
+  const workspaceNav = useMemo(() => enabled && catalog ? workspaceSlots(catalog.items) : undefined, [enabled, catalog]);
+  return { catalog, setCatalog, loadError, refresh, workspaceNav };
+}
+
+export function WorkspaceNav({ slots, active, go, mobile = false }: {
+  slots?: WorkspaceNavSlot[];
+  active?: string;
+  go: (route: string) => void;
+  mobile?: boolean;
+}) {
+  if (!slots?.length) return null;
+  const buttons = slots.map(slot => {
+    const Icon = slot.icon === "folder-git-2" ? FolderGit2 : slot.icon === "book-open" ? BookOpen : Puzzle;
+    const badge = slot.badge_count > 0 ? String(slot.badge_count) : slot.badge_label;
+    const label = [slot.label, slot.badge_count > 0 && slot.badge_count, slot.badge_label].filter(Boolean).join(" · ");
+    return <button type="button" key={slot.route_hash} onClick={() => go(slot.route_hash)}
+      className={mobile ? "workspace-mobile-nav" : "nav primary-nav workspace-nav"}
+      title={label} aria-label={label} aria-current={active === slot.route_hash ? "page" : undefined}>
+      <Icon aria-hidden />
+      {!mobile && <span>{slot.label}</span>}
+      {badge && <strong className="workspace-badge" data-tone={slot.badge_tone} aria-hidden>{badge}</strong>}
+    </button>;
+  });
+  return mobile ? <div className="workspace-mobile-group">{buttons}</div> : <>{buttons}</>;
 }
 
 export function PluginNav({ catalog, loadError, active, onClick }: {
@@ -235,7 +282,7 @@ function jsonPost(body: object): RequestInit {
 function confirmTrust(item: Plugin) {
   const permissions = item.manifest.permissions.map((permission) => `• ${permissionLabel(permission)}（${permission}）`);
   return window.confirm(
-    `「${item.manifest.name}」会在 Neko 宿主进程中执行。\n权限\n${permissions.join("\n") || "无"}\nSHA-256 指纹：${item.fingerprint}\n确认信任并启用？`,
+    `「${item.manifest.name}」会在 Neko 宿主进程中执行。若插件包含工作台，打包的工作台脚本会以宿主同源权限执行。\n权限\n${permissions.join("\n") || "无"}\nSHA-256 指纹：${item.fingerprint}\n确认信任并启用？`,
   );
 }
 

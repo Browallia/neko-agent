@@ -72,6 +72,8 @@ def test_public_model_defaults_and_custom_slug_passthrough(monkeypatch, tmp_path
 
     codex_home = tmp_path / "empty-codex"
     codex_home.mkdir()
+    # Provider catalogs live under the agent root, independently of Codex home.
+    monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(config, "CODEX_BIN", "/usr/bin/codex")
     monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "")
     monkeypatch.setattr(config, "resolve_codex_home", lambda: codex_home)

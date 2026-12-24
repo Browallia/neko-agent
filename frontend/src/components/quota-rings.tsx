@@ -13,7 +13,7 @@ type QuotaBucket = {
 };
 
 type RingSource = {
-  key: ProviderKey;
+  key: string;
   name: string;
   color: string;
   track: string;
@@ -129,9 +129,9 @@ export function QuotaRingsWidget({
       let fillPercent = 0;
       let headline = isLoading ? "…" : "—";
 
-      if (key === "deepseek") {
-        const bal = buckets[0];
-        if (bal?.amount != null) headline = formatCompactCurrency(bal.label, bal.amount);
+      const bal = buckets.find(bucket => bucket.amount != null);
+      if (bal?.amount != null) {
+        headline = formatCompactCurrency(bal.label, bal.amount);
       } else {
         const numeric = buckets.filter(
           (b): b is QuotaBucket & { percent: number } =>
@@ -147,7 +147,7 @@ export function QuotaRingsWidget({
 
       return {
         key,
-        name: meta.name,
+        name: info?.title || meta.name,
         color: meta.color,
         track: meta.track,
         fillPercent,
@@ -160,7 +160,8 @@ export function QuotaRingsWidget({
     });
   }, [quotas, modelsByProvider, subtaskRoutes, providers]);
 
-  const orbits = sources.filter(src => !["deepseek", "local", "ollama"].includes(src.key));
+  const orbits = sources.filter(src => !["deepseek", "local", "ollama"].includes(src.key) &&
+    !src.buckets.some(bucket => bucket.amount != null));
   const tooltip = sources.map(src => `${src.name} ${src.headline}`).join(" · ");
 
   const scheduleClose = () => {
@@ -270,8 +271,7 @@ export function QuotaRingsWidget({
                   </small>
                 </div>
 
-                {src.key === "deepseek" ? (
-                  src.buckets.length > 0 ? (
+                {src.buckets[0]?.amount != null ? (
                     <div className="qr-balance-row">
                       {src.buckets.map((b) => (
                         <div className="qr-balance-pill" key={b.label}>
@@ -284,9 +284,6 @@ export function QuotaRingsWidget({
                         </div>
                       ))}
                     </div>
-                  ) : (
-                    <div className="qr-empty-note">{src.sourceLabel}</div>
-                  )
                 ) : src.buckets.length > 0 ? (
                   <div className="qr-bucket-bars">
                     {src.buckets.map((b) => {

@@ -23,9 +23,13 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from fastapi import APIRouter
 from jsonschema import Draft202012Validator, FormatChecker
+from starlette.exceptions import HTTPException
+from starlette.requests import ClientDisconnect
 
 from backend.core import auth_token, config, events, storage
+from backend.core.attention import AttentionInbox
 from backend.ops import server_runtime
 from backend.plugins import docs, installer, secrets
 from backend.plugins import views as plugin_views
@@ -33,6 +37,7 @@ from backend.plugins.daemon import ServiceSupervisor
 from backend.plugins.manifest import (
     EMPTY_SCHEMA,
     MAX_BUNDLED_SKILL_BYTES,
+    MAX_WORKBENCH_UI_BYTES,
     PLUGIN_ID,
     briefing_period_config,
     load_manifest,
@@ -41,6 +46,7 @@ from backend.plugins.manifest import (
     normalize_bundled_skill,
     normalize_view_spec,
     skill_path,
+    workbench_asset_path,
 )
 from backend.plugins.modules import PackageModules
 from backend.plugins.sdk import (
@@ -52,6 +58,7 @@ from backend.plugins.sdk import (
     NotificationMessage,
     PluginBase,
     PluginContext,
+    RuntimeExecutionPort,
     ViewRenderContext,
 )
 from backend.runtime.codex_profiles import HostCodexProfileFactory
@@ -107,6 +114,13 @@ class Package:
     unsubscribe: list = field(default_factory=list)
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=64))
     calls: set[asyncio.Task] = field(default_factory=set)
+    active_streams: set[asyncio.Task] = field(default_factory=set)
+    router: APIRouter | None = None
+    badge: dict = field(
+        default_factory=lambda: dict(
+            badge_count=0, badge_label="", badge_tone="attention"
+        )
+    )
     generation: object | None = field(default=None, repr=False)
     provider_drains: set[asyncio.Task] = field(default_factory=set)
     failures: int = 0
@@ -165,9 +179,11 @@ class PluginManager:
         *,
         token: str = "",
         trusted_lan: bool = False,
+        runtime_executor=None,
         bind_host: str | None = None,
         bind_port: int | None = None,
     ):
+        self.runtime_executor = runtime_executor
         self.root = root
         self.builtins = BUILTINS if builtins is None else builtins
         self.directory = root / "plugins"
@@ -233,14 +249,26 @@ class PluginManager:
                 continue
             with storage.database() as db:
                 known = db.execute(
-                    "SELECT 1 FROM plugins WHERE id=?", (plugin_id,)
+                    "SELECT approved_digest FROM plugins WHERE id=?", (plugin_id,)
                 ).fetchone()
             dest = self.directory / plugin_id
-            if not known and not dest.exists() and not dest.is_symlink():
-                try:
+            metadata = dest / installer.METADATA
+            try:
+                if not known and not dest.exists() and not dest.is_symlink():
                     self.copy_builtin(source.parent, dest)
-                except (OSError, installer.SourceError) as exc:
-                    logger.warning("内置插件 %s 无法安装：%s", plugin_id, exc)
+                elif (
+                    known
+                    and not known["approved_digest"]
+                    and dest.is_dir()
+                    and not dest.is_symlink()
+                    and not metadata.exists()
+                    and not metadata.is_symlink()
+                    and installer.package_files(source.parent)
+                    != installer.package_files(dest)
+                ):
+                    self.copy_builtin(source.parent, dest, refresh=True)
+            except (OSError, installer.SourceError, ValueError, PluginError) as exc:
+                logger.warning("内置插件 %s 无法安装：%s", plugin_id, exc)
         for package in sorted(self.directory.iterdir()):
             if PLUGIN_ID.fullmatch(package.name):
                 await self.discover(package.name)
@@ -266,14 +294,29 @@ class PluginManager:
             )
         return available
 
-    def copy_builtin(self, source, dest):
+    def copy_builtin(self, source, dest, *, refresh=False):
         with tempfile.TemporaryDirectory(dir=self.directory) as staging:
             copy = Path(staging) / dest.name
             shutil.copytree(
-                source, copy, symlinks=True, ignore=shutil.ignore_patterns("__pycache__")
+                source,
+                copy,
+                symlinks=True,
+                ignore=shutil.ignore_patterns("__pycache__"),
             )
             installer.validate_doc_sizes(installer.package_files(copy))
-            os.rename(copy, dest)
+            if not refresh:
+                os.rename(copy, dest)
+                return
+            if not self.read_package(copy).official:
+                raise PluginError("内置插件校验失败")
+            backup = self.directory / f".backup-{dest.name}"
+            dest.rename(backup)
+            try:
+                copy.rename(dest)
+            except OSError:
+                backup.rename(dest)
+                raise
+            shutil.rmtree(backup)
 
     async def install_builtin(self, plugin_id):
         async with self.lock:
@@ -477,10 +520,18 @@ class PluginManager:
                     "INSERT OR IGNORE INTO plugins (id) VALUES (?)", (plugin_id,)
                 )
                 row = db.execute(
-                    "SELECT enabled,approved_digest FROM plugins WHERE id=?",
+                    "SELECT enabled,approved_digest,builtin_digest FROM plugins WHERE id=?",
                     (plugin_id,),
                 ).fetchone()
-                package.approved = row["approved_digest"] == package.fingerprint
+                package.approved = package.fingerprint in (
+                    row["approved_digest"],
+                    row["builtin_digest"],
+                )
+                if package.official and not row["approved_digest"]:
+                    db.execute(
+                        "UPDATE plugins SET builtin_digest=? WHERE id=?",
+                        (package.fingerprint, plugin_id),
+                    )
                 package.enabled = bool(row["enabled"]) and (
                     package.official or package.approved
                 )
@@ -555,6 +606,75 @@ class PluginManager:
             raise PluginError("文档图片格式无效", 415)
         return data, media_type
 
+    async def read_workbench_asset(self, plugin_id, path):
+        package = self.get(plugin_id)
+        if (
+            not package.enabled
+            or package.instance is None
+            or not (package.official or package.approved)
+            or package.broken
+            or package.failures >= FAILURE_LIMIT
+            or package.missing()
+        ):
+            raise PluginError("插件工作台未启用", 404)
+        declared = {}
+        for slot in package.manifest.get("ui_slots", []):
+            if slot.get("slot") != "workspace.nav":
+                continue
+            if entry := slot.get("entry"):
+                declared[entry] = "text/javascript; charset=utf-8"
+            if style := slot.get("style"):
+                declared[style] = "text/css; charset=utf-8"
+        media_type = declared.get(path)
+        if (
+            not media_type
+            or not (
+                workbench_asset_path(path, ".js") or workbench_asset_path(path, ".css")
+            )
+            or path not in package.files
+        ):
+            raise PluginError("工作台资源不存在", 404)
+        data = package.files[path]
+        if len(data) > MAX_WORKBENCH_UI_BYTES:
+            raise PluginError("工作台资源大小超限", 413)
+        return data, media_type
+
+    def navigation(self, package):
+        return [
+            dict(
+                plugin_id=package.id,
+                id=slot["id"],
+                label=slot["label"],
+                route_hash=slot["route_hash"],
+                workbench=slot.get("workbench", ""),
+                entry=slot.get("entry", ""),
+                style=slot.get("style", ""),
+                fingerprint=package.fingerprint,
+                order=slot.get("order", 0),
+                icon=slot.get("icon", ""),
+                **package.badge,
+            )
+            for slot in package.manifest.get("ui_slots", [])
+            if slot["slot"] == "workspace.nav"
+        ]
+
+    def set_badge(self, package, count, label, tone):
+        from backend.safety.secret_detector import redact_secrets
+
+        if not package.enabled or self.packages.get(package.id) is not package:
+            return
+        package.badge = dict(
+            badge_count=count,
+            badge_label=secrets.redact(redact_secrets(label)),
+            badge_tone=tone,
+        )
+        for nav in self.navigation(package):
+            events.publish(
+                "plugin_nav",
+                package.id,
+                dict(plugin_id=package.id, nav_id=nav["id"], **package.badge),
+            )
+
     def public(self, package):
         fields = package.schema.get("properties", {})
         cfg = dict(package.config)
@@ -584,6 +704,9 @@ class PluginManager:
                 logger.warning("插件 %s 状态面板读取失败", package.id)
         docs_meta = docs.metadata(package.manifest, package.files)
         return {
+            "workspace_nav": secrets.redact_data(self.navigation(package))
+            if status == "active" and package.instance
+            else [],
             "has_docs": docs_meta is not None,
             "docs_meta": secrets.redact_data(docs_meta, package.secrets.values()),
             "manifest": secrets.redact_data(package.manifest, package.secrets.values()),
@@ -786,6 +909,13 @@ class PluginManager:
                     MappingProxyType(package.config),
                     MappingProxyType(package.secrets),
                     deliver,
+                    runtime=RuntimeExecutionPort(self.runtime_executor)
+                    if "runtime:invoke" in permissions
+                    else None,
+                    attention=AttentionInbox(package.id)
+                    if "attention:publish" in permissions
+                    else None,
+                    update_badge=partial(self.set_badge, package),
                     host_info=self.runtime_info if "host:info" in permissions else None,
                     secret_vault=vault,
                     codex_profiles=HostCodexProfileFactory(self.root, package.id, vault)
@@ -813,7 +943,9 @@ class PluginManager:
                 getattr(instance, "invoke_tool", None)
             ):
                 raise ValueError("缺少工具入口")
-            if "briefing" in package.manifest.get("capabilities", []) and not inspect.iscoroutinefunction(
+            if "briefing" in package.manifest.get(
+                "capabilities", []
+            ) and not inspect.iscoroutinefunction(
                 getattr(instance, "build_briefing_section", None)
             ):
                 raise ValueError("缺少异步简报构建入口")
@@ -821,6 +953,12 @@ class PluginManager:
                 self.channel(instance, channel["id"])
             async with asyncio.timeout(package.timeout):
                 await instance.on_load()
+                if "api" in package.manifest["capabilities"]:
+                    package.router = instance.get_api_router()
+                    if package.router is not None and not isinstance(
+                        package.router, APIRouter
+                    ):
+                        raise TypeError("插件 API 必须使用 APIRouter")
                 if 'runtime:provider' in permissions:
                     await sync()
                 if not current():
@@ -864,6 +1002,8 @@ class PluginManager:
         return channel
 
     async def close_instance(self, package, instance):
+        if instance.ctx.attention:
+            instance.ctx.attention.close()
         try:
             async with asyncio.timeout(package.timeout):
                 await instance.on_unload()
@@ -885,7 +1025,8 @@ class PluginManager:
         package.unsubscribe.clear()
         self.rebuild_tools()
         self.rebuild_skills()
-        tasks = set(package.calls)
+        package.router = None
+        tasks = package.calls | package.active_streams
         if package.worker:
             tasks.add(package.worker)
             package.worker = None
@@ -929,7 +1070,7 @@ class PluginManager:
                 if enabled:
                     db.execute(
                         "UPDATE plugins SET enabled=1, approved_digest=? WHERE id=?",
-                        (package.fingerprint, plugin_id),
+                        ("" if package.official else package.fingerprint, plugin_id),
                     )
                 else:
                     db.execute("UPDATE plugins SET enabled=0 WHERE id=?", (plugin_id,))
@@ -1207,6 +1348,8 @@ class PluginManager:
             try:
                 async with asyncio.timeout(package.timeout):
                     return await task
+            except (HTTPException, ClientDisconnect):
+                raise
             except Exception:
                 self.note_result(package, False)
                 raise PluginError("插件操作失败", 502) from None
@@ -1315,7 +1458,6 @@ class PluginManager:
             raise PluginError("插件工具返回无效", 502)
         self.note_result(package, bool(result.get("ok")), result.get("skipped", ""))
         return secrets.redact_data(result)
-
 
     @staticmethod
     def _parse_bundled_skill(raw_bytes: bytes, fallback_slug: str) -> dict | None:

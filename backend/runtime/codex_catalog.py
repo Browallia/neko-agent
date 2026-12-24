@@ -84,8 +84,10 @@ def supports_web_search(codex_home: Path, settings: dict, model: str) -> bool | 
         return None
 
 
-def _parse(data: dict) -> dict[str, tuple[str, ...]]:
+def _parse(data: dict, channels: dict | None = None, name: str = "") -> dict[str, tuple[str, ...]]:
     result: dict[str, tuple[str, ...]] = {}
+    suffix = name.removeprefix("codex-")
+    provider_label = suffix[:1].upper() + suffix[1:] if suffix and suffix != name else name
     for entry in data.get("models", []):
         if not isinstance(entry, dict):
             continue
@@ -99,6 +101,20 @@ def _parse(data: dict) -> dict[str, tuple[str, ...]]:
             or slug == "default"
         ):
             continue
+        if channels is not None:
+            source = entry.get("api_source")
+            label = source.get("label") if isinstance(source, dict) else None
+            if isinstance(label, str) and label.strip():
+                channels[slug] = {
+                    "channel": label.strip()[:40],
+                    "kind": "api",
+                    "base_model": str(source.get("model") or "").strip(),
+                }
+            else:
+                channels[slug] = {
+                    "channel": provider_label,
+                    "kind": "provider",
+                }
         levels = (
             item.get("effort", "")
             for item in entry.get("supported_reasoning_levels", [])
@@ -138,7 +154,63 @@ def _catalog_sources(codex_home: Path) -> tuple[Path | None, str, str]:
     return (candidates[0] if candidates else None), configured_model, configured_effort
 
 
+@lru_cache(maxsize=8)
+def _custom_models(path: Path, stamp: tuple[int, ...], name: str):
+    channels = {}
+    models = _parse(json.loads(path.read_text(encoding="utf8")), channels, name)
+    return models, channels
+
+
+def _provider_catalog(provider: dict):
+    try:
+        path = Path(provider["model_catalog_json"])
+        info = path.stat()
+        if S_ISREG(info.st_mode):
+            return _custom_models(path, _file_stamp(info), provider["name"])
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError):
+        pass
+    return {}, {}
+
+
+def provider_models(provider: dict) -> dict[str, tuple[str, ...]]:
+    return _provider_catalog(provider)[0]
+
+
+def channel_meta() -> dict[str, dict[str, str]]:
+    channels = {key: {"channel": "原生", "kind": "native"} for key in _native_visible()}
+    provider = config.codex_provider()
+    if provider:
+        channels.update(_provider_catalog(provider)[1])
+    for key in codex_deepseek.MODELS:
+        channels[key] = {"channel": "DeepSeek", "kind": "deepseek"}
+    return channels
+
+
+def resolve_default(model: str) -> str:
+    effective = (model or "").strip()
+    if effective == "default":
+        _, configured_model, _ = _catalog_sources(config.resolve_codex_home())
+        effective = configured_model or config.CODEX_DEFAULT_MODEL or "default"
+    return effective
+
+
+def provider_for(model: str) -> dict | None:
+    provider = config.codex_provider()
+    if not provider:
+        return None
+    effective = resolve_default(model)
+    return provider if effective and effective in provider_models(provider) else None
+
+
 def visible(codex_home: Path | None = None) -> dict[str, tuple[str, ...]]:
+    if codex_home is not None:
+        return _native_visible(codex_home)
+    models = _native_visible()
+    provider = config.codex_provider()
+    return {**models, **provider_models(provider)} if provider else models
+
+
+def _native_visible(codex_home: Path | None = None) -> dict[str, tuple[str, ...]]:
     codex_home = codex_home or config.resolve_codex_home()
     path, configured_model, configured_effort = _catalog_sources(codex_home)
     cache_key = (codex_home, path, configured_model, configured_effort)
@@ -185,15 +257,24 @@ def visible(codex_home: Path | None = None) -> dict[str, tuple[str, ...]]:
 def choices() -> dict[str, tuple[str, ...]]:
     if not config.CODEX_BIN:
         return {}
-    vis = visible()
-    default_levels: tuple[str, ...] = ()
-    if vis:
-        first_levels = next(iter(vis.values()))
-        if first_levels:
-            default_levels = first_levels
-    models: dict[str, tuple[str, ...]] = {"default": default_levels, **vis}
+    native = _native_visible()
+    provider = config.codex_provider()
+    custom, channels = _provider_catalog(provider) if provider else ({}, {})
+    # Display order must not change the CLI default's effort capabilities.
+    default_levels = next(iter({**native, **custom}.values()), ())
+    models = {"default": default_levels}
+    external: dict[str, dict] = {}
+    for key, levels in custom.items():
+        info = channels[key]
+        if info["kind"] == "api":
+            external.setdefault(info["channel"], {})[key] = levels
+        else:
+            models[key] = levels
+    models.update((k, v) for k, v in native.items() if k not in custom)
     if config.DEEPSEEK_API_KEY:
         models.update(dict.fromkeys(codex_deepseek.MODELS, ()))
+    for group in external.values():
+        models.update(group)
     preferred = config.CODEX_DEFAULT_MODEL
     if preferred in models:
         return {preferred: models[preferred], **models}
@@ -429,7 +510,11 @@ def resolve_main_effort(settings: dict, provider: str, model: str) -> str:
 
 
 def context_window(model: str) -> int | None:
-    path, _, _ = _catalog_sources(config.resolve_codex_home())
+    provider = provider_for(model)
+    if provider:
+        path = Path(provider["model_catalog_json"])
+    else:
+        path, _, _ = _catalog_sources(config.resolve_codex_home())
     if not path:
         return None
     try:

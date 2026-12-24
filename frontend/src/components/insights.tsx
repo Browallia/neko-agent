@@ -12,8 +12,25 @@ type Bucket = {
 };
 export type Quotas = Record<
   string,
-  { source: string; at?: string; rings?: Bucket[] }
+  {
+    source: string;
+    at?: string;
+    rings?: Bucket[];
+    kind?: "extra";
+    title?: string;
+    badge_status?: "ready" | "logged_out" | "unconfigured" | "error";
+    manage_url?: string;
+  }
 >;
+
+const extraLabels = {
+  ready: "已就绪", logged_out: "待登录", unconfigured: "待配余额令牌", error: "查询异常",
+};
+
+function localLink(url?: string) {
+  const match = url?.match(/^http:\/\/(?:127\.0\.0\.1|localhost):([0-9]{1,5})\/[^\s\\]*$/);
+  return match && +match[1] > 0 && +match[1] <= 65535 ? url : undefined;
+}
 
 function QuotaLine({ bucket, now, color, track }: {
   bucket: Bucket; now: number; color: string; track: string;
@@ -55,13 +72,17 @@ export function Gauges({
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, [data]);
-  const keys = new Set(["agy", "codex", ...quotaProviders(models, routes, data, providers), "dsh", "deepseek", "ollama"]);
+  const sources = quotaProviders(models, routes, data, providers);
+  const extras = Object.keys(data ?? {}).filter(key => data?.[key].kind === "extra");
+  const keys = new Set(["agy", "codex", ...sources, ...extras, "dsh", "deepseek", "ollama"]);
   return (
     <>
       {[...keys].map((key) => {
         const info = data?.[key];
         const meta = resolveProviderMeta(key, providers);
         const service = key === "agy" || key === "codex" || key === "deepseek" ? key : undefined;
+        const status = info?.badge_status ?? "error";
+        const link = info?.kind === "extra" && localLink(info.manage_url);
         const local = key === "ollama";
         const reported =
           (usage[key]?.tokens || 0) - (usage[key]?.estimated || 0);
@@ -71,10 +92,12 @@ export function Gauges({
             <div className="row">
               <span className="gauge-head-title">
                 <BrandImage provider={key} className="quota-logo" fallback={<span className="ui-dot" style={{ background: meta.color }} />} />
-                <b>{key === "dsh" ? meta.name : runnerLabels[key] || meta.name}</b>
+                <b>{key === "dsh" ? meta.name : info?.title || runnerLabels[key] || meta.name}</b>
               </span>
               {service || key === "dsh" ? (
                 <Badge state={accounts.auth?.[service ?? "dsh"]} />
+              ) : info?.kind === "extra" ? (
+                <span className={`auth-badge ${status}`}><i />{extraLabels[status]}</span>
               ) : (
                 <small>
                   {info?.at &&
@@ -117,6 +140,11 @@ export function Gauges({
               </small>
             )}
             {key === "dsh" ? <DshConnection accounts={accounts} /> : service && <Connection service={service} accounts={accounts} />}
+            {link && (
+              <a className="quota-manage" href={link} target="_blank" rel="noopener noreferrer">
+                配置模型源与余额令牌 ↗
+              </a>
+            )}
           </div>
         );
       })}

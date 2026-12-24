@@ -66,7 +66,7 @@ def codex():
             }
     if isinstance(payload, dict) and payload.get("custom_provider_ready"):
         return {
-            "source": "本地 Codex · 自定义通道就绪（无外部限额接口）",
+            "source": "本地 Codex · 自定义通道就绪",
             "rings": [],
         }
     return {}
@@ -101,6 +101,77 @@ def deepseek(api_key=None):
             for b in data["balance_infos"]
         ],
     }
+
+
+def _extra_ring(raw):
+    if not isinstance(raw, dict) or not isinstance(raw.get("label"), str):
+        return None
+    ring = {"label": raw["label"]}
+    percent = raw.get("percent")
+    if type(percent) in (int, float) and 0 <= percent <= 100:
+        ring["percent"] = percent
+        remaining = raw.get("remaining_percent")
+        if type(remaining) in (int, float) and 0 <= remaining <= 100:
+            ring["remaining_percent"] = remaining
+        if isinstance(raw.get("reset"), str):
+            ring["reset"] = raw["reset"]
+    elif re.fullmatch(r"-?\d{1,15}(?:\.\d{1,12})?", str(raw.get("amount"))):
+        ring["amount"] = str(raw["amount"])
+    else:
+        return None
+    return ring
+
+
+def _extra_card(item):
+    status = item.get("status")
+    rings = item.get("rings")
+    card = {
+        "kind": "extra",
+        "title": item["title"],
+        "badge_status": status if status in ("ready", "logged_out", "unconfigured") else "error",
+        "source": item.get("source") if isinstance(item.get("source"), str) else "",
+        "at": item.get("at") if isinstance(item.get("at"), str) else None,
+        "rings": [r for raw in rings if (r := _extra_ring(raw))] if isinstance(rings, list) else [],
+    }
+    url = item.get("manage_url")
+    if isinstance(url, str):
+        match = re.fullmatch(
+            r"http://(?:127\.0\.0\.1|localhost):([0-9]{1,5})/[^\s\\\x00-\x1f]*", url
+        )
+        if match and 0 < int(match[1]) <= 65535:
+            card["manage_url"] = url
+    return card
+
+
+def custom_codex_quotas() -> dict[str, dict]:
+    provider = config.codex_provider()
+    if not provider:
+        return {}
+    try:
+        response = httpx.get(
+            provider["base_url"].rstrip("/") + "/quotas", timeout=8, trust_env=False
+        )
+        if response.status_code == 404:
+            return {}
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, ValueError, OSError, RecursionError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("schemaVersion") != 1:
+        return {}
+    cards = {}
+    sources = payload.get("sources")
+    items = [payload.get("provider")]
+    if isinstance(sources, list):
+        items.extend(sources)
+    for index, item in enumerate(items):
+        if not isinstance(item, dict) or not isinstance(item.get("title"), str):
+            continue
+        if index == 0:
+            cards["codex_provider"] = _extra_card(item)
+        elif isinstance(item.get("id"), str) and item["id"].strip():
+            cards["api_source:" + item["id"]] = _extra_card(item)
+    return cards
 
 
 def fetch(key):
@@ -152,8 +223,10 @@ def snapshots():
                     return _cache["data"]
                 version = _generation
             keys = ["agy", "codex", "deepseek"]
-            with ThreadPoolExecutor(3) as pool:
+            with ThreadPoolExecutor(4) as pool:
+                extras = pool.submit(custom_codex_quotas)
                 data = dict(zip(keys, pool.map(fetch, keys), strict=True))
+                data.update(extras.result())
             with _lock:
                 if version == _generation:
                     _cache.update(data=data, until=time.monotonic() + 60)

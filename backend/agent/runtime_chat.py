@@ -13,19 +13,23 @@ from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
 
-def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, native_prompt=None):
+def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True, native_prompt=None):
     if provider in ("agy", "codex", "claude", "dsh") or runtime_registry.is_profile(provider):
         yield from cli_chat.stream(
             provider, model, messages, tools, effort,
             prefix_hash=prefix_hash, session_state=session_state, images=images, web_settings=web_settings,
             mcp_turn_ctx=mcp_turn_ctx,
             steer_hook=steer_hook, native_prompt=native_prompt,
+            allow_tools=allow_tools,
         )
         return
 
     adapter = get_adapter(provider)
     if adapter is None:
         raise RuntimeFailure(f"不支持的执行器：{provider}")
+    if not allow_tools:
+        tools = None
+        web_settings = None
     descriptor = runtime_registry.get_descriptor(provider)
     if descriptor and not descriptor.capabilities.supports_tools:
         tools = None
@@ -71,6 +75,8 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
         ] + [str(call["function"]) for call in calls]
         count_tokens(provider, reported, *inputs, *tool_texts, "".join(chunks))
     tool_errors = []
+    if not allow_tools:
+        calls = []
     if provider != "ollama" and web_settings is not None:
         allowed = {tool["function"]["name"] for tool in schemas or []}
         calls = [

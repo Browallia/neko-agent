@@ -8,7 +8,7 @@ import type { PluginViewCardData, ReplyMedia, ToolTrace, Turn } from "../lib/cha
 import type { Subtask } from "../components/subtasks";
 import type { CompactionRecord } from "../components/context-compact";
 
-export type AppEvent = {
+type GatewayEvent = {
   type:
     | "sync"
     | "devices"
@@ -36,6 +36,27 @@ export type AppEvent = {
     | "chat_done"
     | "approval_required"
     | "approval_resolved";
+};
+
+export type PluginEvent = {
+  type: "plugin_event";
+  plugin_id: string;
+  event: string;
+  payload: Record<string, unknown>;
+  droppable: boolean;
+};
+
+export type PluginNavEvent = {
+  type: "plugin_nav";
+  id: string;
+  plugin_id: string;
+  nav_id: string;
+  badge_count: number;
+  badge_label: string;
+  badge_tone: "default" | "attention" | "active";
+};
+
+export type AppEvent = (GatewayEvent | PluginEvent | PluginNavEvent) & {
   build_id?: string;
   online_count?: number;
   pair_changed?: boolean;

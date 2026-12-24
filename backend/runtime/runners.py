@@ -223,6 +223,8 @@ def build_followup_prompt(
     handoff: str | None = None,
 ) -> str:
     """Build a self-contained continuation prompt when native session resume is unavailable."""
+    if task.get("main"):
+        return f"{handoff}\n\n{new_instruction}" if handoff else new_instruction
     parts = [
         f"你正在继续处理后台子任务「{task['title']}」。请基于已有上下文直接执行用户的最新追加要求，用中文输出清晰结论。\n\n"
         + closeout.CLOSEOUT_PROMPT_CONTRACT
@@ -645,6 +647,7 @@ async def run_codex(
         sandbox=sandbox,
         allow_native_tools=not task.get("main"),
         subtask_id=None if task.get("main") else task.get("id"),
+        require_session=bool(task.get("require_session")),
         timeout=timeout,
         idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
         on_idle=(
@@ -818,6 +821,7 @@ async def run_claude(
         sandbox=sandbox,
         allow_native_tools=not task.get("main"),
         subtask_id=None if task.get("main") else task.get("id"),
+        require_session=bool(task.get("require_session")),
         timeout=config.SUBTASK_TIMEOUT,
         idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
         on_idle=(

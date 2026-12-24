@@ -1,3 +1,4 @@
+import { AttentionCards } from "./components/attention-cards";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
@@ -27,7 +28,6 @@ import {
   Sparkles,
   Plus,
   Copy,
-  Reply,
   BookmarkPlus,
   ArchiveRestore,
   Feather,
@@ -45,9 +45,10 @@ import {
   UserRound,
 } from "lucide-react";
 import "./styles/style.css";
+import { PluginWorkbench } from "./plugin-views/registry";
 import { ChatComposer } from "./components/chat-composer";
-import { PluginNav, PluginsView, usePluginCatalog } from "./components/plugins";
-import { isPluginHash, usePluginHistory } from "./hooks/use-plugin-history";
+import { PluginNav, PluginsView, usePluginCatalog, WorkspaceNav } from "./components/plugins";
+import { initialView, useAppHistory } from "./hooks/use-plugin-history";
 import { parseWikiHash, wikiHash, type WikiRoute } from "./lib/wiki/wiki-route";
 import { PendingDecision } from "./components/pending-decision";
 import {
@@ -65,12 +66,13 @@ import { ImageLightbox } from "./components/image-lightbox";
 import { ReplyMediaGallery } from "./components/reply-media-gallery";
 import { clearMediaCache, type PreviewImage } from "./lib/media-cache";
 import { MessageAttachments } from "./components/chat-attachment";
+import { QuoteBlock, QuoteButton, ToolChips, ToolSteps } from "./components/chat-blocks";
 import { CatThinking } from "./components/cat-thinking";
 import { dismissDialog, DialogClose, ModalDialog, SheetHandle } from "./components/modal-dialog";
 import { PwaInstallButton } from "./components/pwa-install-button";
 import { SpaceIcon, SpaceIconPicker } from "./components/space-icon-picker";
 import { useEvents, type AppEvent } from "./hooks/use-events";
-import type { ChatSubmission, MessageAttachment, Quote, ToolTrace, Turn , BriefingPluginSection, PluginViewCardData} from "./lib/chat-types";
+import type { ChatSubmission, MessageAttachment, Quote, Turn , BriefingPluginSection, PluginViewCardData} from "./lib/chat-types";
 import { applyChatEvent, chatCursorAfter, showsReply, snapshotCursor, snapshotTurns, upsertChatTurn, type ChatCursor, type ChatPage } from "./lib/chat-timeline";
 import { appendAttachments, postChat } from "./lib/chat-input";
 import { RuntimeUsage } from "./components/runtime-usage";
@@ -132,6 +134,7 @@ import {
   providerOrder, mainPluginModels, subtaskProviders, dispatchPattern,
   type DynamicProviders,
   formatModelDisplay,
+  type CodexChannels,
   type ProviderKey,
 } from "./lib/model-meta";
 import { EffortQuickTrigger, EffortSelector, MainEffortControl, type MainEffortProps, type ProviderEfforts } from "./components/codex-effort";
@@ -218,6 +221,7 @@ type Settings = WebSearchPreferences & {
   deepseek_model: string;
 };
 type Stats = {
+  codex_channels?: CodexChannels;
   providers?: DynamicProviders;
   codex_efforts?: Record<string, string[]>;
   auto_provider?: string;
@@ -370,117 +374,6 @@ function Welcome({
   );
 }
 
-function QuoteBlock({ value }: { value: Turn | Quote }) {
-  if (!value.quoted_text) return null;
-  return (
-    <blockquote className="quote">
-      <b>{value.quoted_role === "assistant" ? "助手" : "我"}</b>
-      <span>{value.quoted_text}</span>
-    </blockquote>
-  );
-}
-
-const TOOL_HUMAN: Record<string, { pending: string; done: string }> = {
-  dispatch_subtask: {
-    pending: "派发后台任务…",
-    done: "已派发后台任务",
-  },
-  list_subtasks: {
-    pending: "查看后台任务…",
-    done: "已查看后台任务",
-  },
-  get_subtask_result: {
-    pending: "读取任务结果…",
-    done: "已读取任务结果",
-  },
-  cancel_subtask: {
-    pending: "取消后台任务…",
-    done: "已取消后台任务",
-  },
-  retry_subtask: {
-    pending: "重试后台任务…",
-    done: "已重试后台任务",
-  },
-  search_memory: {
-    pending: "检索历史记忆…",
-    done: "已检索历史记忆",
-  },
-  list_todos: {
-    pending: "查看待办…",
-    done: "已查看待办",
-  },
-  toggle_todo: {
-    pending: "更新待办状态…",
-    done: "已更新待办",
-  },
-  manage_schedule: {
-    pending: "管理定时任务…",
-    done: "已更新定时任务",
-  },
-  update_profile: {
-    pending: "更新个人画像…",
-    done: "已更新个人画像",
-  },
-  manage_space: {
-    pending: "管理空间…",
-    done: "已更新空间",
-  },
-  assign_space: {
-    pending: "归类空间…",
-    done: "已归类空间",
-  },
-  read_wiki: {
-    pending: "查阅 Wiki…",
-    done: "已查阅 Wiki",
-  },
-  read_skill: {
-    pending: "读取 Skill…",
-    done: "已读取 Skill",
-  },
-  save_to_wiki: {
-    pending: "写入 Wiki…",
-    done: "已写入 Wiki",
-  },
-  manage_echo: {
-    pending: "处理决策复盘…",
-    done: "已预约复盘",
-  },
-  present_options: {
-    pending: "整理确认选项…",
-    done: "已生成确认选项",
-  },
-};
-
-function humanToolLine(tc: ToolTrace): string {
-  const mapped = TOOL_HUMAN[tc.name];
-  if (tc.pending) {
-    return mapped?.pending || "执行中…";
-  }
-  if (tc.name === "dispatch_subtask") {
-    const title =
-      typeof tc.arguments?.title === "string" ? tc.arguments.title.trim() : "";
-    if (tc.ok === false) return "派发后台任务失败";
-    return title ? `已派发后台调研 · ${title}` : "已派发后台任务";
-  }
-  const summary = (tc.summary || "").trim();
-  if (
-    summary &&
-    !/^(dispatch_subtask|read_wiki|read_skill|save_to_wiki|manage_space|manage_echo|search_memory|list_subtasks|get_subtask_result|cancel_subtask|retry_subtask|list_todos|toggle_todo|manage_schedule|update_profile)\b/i.test(
-      summary,
-    ) &&
-    !/子任务 #\d+\s*\(/.test(summary)
-  ) {
-    return summary
-      .replace(/收入专页/g, "写入 Wiki")
-      .replace(/读取专页/g, "查阅 Wiki")
-      .replace(/决策回音/g, "决策复盘");
-  }
-  if (tc.ok === false) {
-    return (mapped?.done || "操作") + "失败";
-  }
-  return mapped?.done || "已完成";
-}
-
 function isTransitionalReply(
   t: Turn,
   turnSubtasks: Subtask[],
@@ -496,93 +389,13 @@ function isTransitionalReply(
   );
 }
 
-function ToolSteps({ items }: { items: ToolTrace[] }) {
-  return (
-    <div className="tool-trace-list">
-      {items.map((tc, idx) => (
-        <div
-          key={tc.id || idx}
-          className={
-            "tool-trace-row " +
-            (tc.pending ? "pending" : tc.ok === false ? "err" : "ok")
-          }
-        >
-          {tc.pending ? (
-            <Loader2 className="spin" />
-          ) : tc.ok === false ? (
-            <AlertCircle />
-          ) : (
-            <Check />
-          )}
-          <span>{humanToolLine(tc)}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function ToolChips({ items, openWiki }: { items: ToolTrace[]; openWiki: (id: number) => void }) {
-  const [expanded, setExpanded] = useState(false);
-  if (!items.length) return null;
-  const active = items.find((tc) => tc.pending);
-  const hasErr = items.some((tc) => tc.ok === false);
-  const headline = active
-    ? humanToolLine(active)
-    : items.length === 1
-      ? humanToolLine(items[0])
-      : `${humanToolLine(items[items.length - 1])}（共 ${items.length} 步）`;
-
-  const wikiIds = [...new Set(items.flatMap((item) => {
-    const id = item.name === "read_wiki" ? item.arguments?.page_id : item.arguments?.wiki_page_id;
-    return ["read_wiki", "save_to_wiki"].includes(item.name) && !item.pending && item.ok !== false
-      && typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? [id] : [];
-  }))];
-
-  return (
-    <div
-      className={
-        "tool-trace " +
-        (active ? "pending" : hasErr ? "err" : "ok") +
-        (expanded ? " expanded" : "")
-      }
-    >
-      <button
-        type="button"
-        className="tool-trace-bar"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
-      >
-        <span className="tool-trace-icon" aria-hidden="true">
-          {active ? (
-            <span className="subtask-pulse-dot" />
-          ) : hasErr ? (
-            <AlertCircle />
-          ) : (
-            <CheckCircle2 />
-          )}
-        </span>
-        <span className="tool-trace-text">{headline}</span>
-        {items.length > 1 && (
-          <ChevronRight className="tool-trace-chevron" aria-hidden="true" />
-        )}
-      </button>
-      {!!wikiIds.length && <div className="tool-trace-list">
-        {wikiIds.map((id) => <button type="button" key={id} onClick={() => openWiki(id)}>打开专页 #{id} ↗</button>)}
-      </div>}
-      {items.length > 1 && (
-        <div className="tide-fold" inert={!expanded}><div><ToolSteps items={items} /></div></div>
-      )}
-    </div>
-  );
-}
-
 function App({ pairingError = "" }: { pairingError?: string }) {
   const [pairingNotice, setPairingNotice] = useState(pairingError);
   const [loginPending, setLoginPending] = useState(false);
   const [theme, setTheme] = useState<keyof typeof themes>(
     localStorage.theme || "light",
   );
-  const [view, setView] = useState<View>(() => isPluginHash(window.location.hash) ? "插件" : parseWikiHash(window.location.hash) ? "Wiki" : "主会话");
+  const [view, setView] = useState<View>(() => parseWikiHash(window.location.hash) ? "Wiki" : initialView(window.location.hash));
   const [wikiRoute, setWikiRoute] = useState<WikiRoute>(() => parseWikiHash(window.location.hash) ?? { kind: "home" });
   const wikiNavigationGuard = useRef<((hash: string) => boolean) | null>(null);
   const pluginNavigationGuard = useRef<((hash: string) => boolean) | null>(null);
@@ -640,6 +453,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const chat = view === "主会话";
   const archive = view === "归档摘要";
   const plugins = view === "插件";
+  const workbench = view.startsWith("#");
   const wiki = view === "Wiki";
   const [spaces, setSpaces] = useState<Space[]>([]);
   const [spaceName, setSpaceName] = useState<string>();
@@ -715,12 +529,17 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setNewBuild(current => buildDrift(loadedBuild.current, build) || (current === "reload" ? current : ""));
   }, []);
   const onManualUpdate = useCallback((active: boolean) => { manualUpdate.current = active; }, []);
-  const api = useCallback(async (path: string, options: RequestInit = {}) => {
+  const authenticatedFetch = useCallback(async (path: string, options: RequestInit = {}) => {
     const token = readAgentToken();
     const headers = agentAuthHeaders(token, options.headers);
     if (!headers.has("X-Neko-Client-Id")) headers.set("X-Neko-Client-Id", nekoClientId());
     const response = await fetch("./api/" + path, { cache: "no-store", ...options, headers });
     throwIfAgentAuthFailed(response, token, lockSession);
+    if (response.ok) observeBuild(response.headers.get("X-Neko-Build"));
+    return response;
+  }, [lockSession, observeBuild]);
+  const api = useCallback(async (path: string, options?: RequestInit) => {
+    const response = await authenticatedFetch(path, options);
     if (!response.ok) {
       const detail = (await response.json().catch(() => ({}))).detail;
       throw Object.assign(
@@ -728,9 +547,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         { status: response.status },
       );
     }
-    observeBuild(response.headers.get("X-Neko-Build"));
     return response;
-  }, [lockSession, observeBuild]);
+  }, [authenticatedFetch]);
   const readMarkdownArtifact = useCallback(async (path: string, signal: AbortSignal): Promise<MarkdownArtifact> => {
     const query = new URLSearchParams({ path });
     const response = await api("artifacts/markdown?" + query, { signal });
@@ -860,20 +678,20 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       turns.filter(
         (t) =>
           t.id !== thinkingId && showsReply(t) &&
-          (t.content.trim() || t.attachment || t.reply.trim() || Boolean(t.decision)),
+          (t.attention_cards?.length || t.content.trim() || t.attachment || t.reply.trim() || Boolean(t.decision)),
       ),
     [turns, thinkingId],
   );
   const records = archive ? summaries : turns;
   const filterKey = archive ? source : (t: Turn) => t.domain;
-  const filters = !chat && !category && !plugins && !wiki
+  const filters = !chat && !category && !plugins && !workbench && !wiki
     ? Array.from(new Set(records.map(filterKey).filter(Boolean) as string[]))
     : [];
   if (archive && records.some((t) => t.filed)) filters.push("已收起");
   const selectedFilter = filters.includes(filter) ? filter : "";
-  const matching = chat || category || plugins || wiki ? [] : records.filter((t) =>
+  const matching = chat || category || plugins || workbench || wiki ? [] : records.filter((t) =>
     (!selectedFilter || (archive && selectedFilter === "已收起" ? t.filed : filterKey(t) === selectedFilter)) &&
-    [t.content, t.reply, t.attachment, tag(t)].join(" ").toLowerCase().includes(search.trim().toLowerCase()),
+    [t.content, t.reply, t.attachment, tag(t), ...(t.attention_cards?.map(c => c.title + " " + c.summary) ?? [])].join(" ").toLowerCase().includes(search.trim().toLowerCase()),
   ).reverse();
 
   const json = useCallback(
@@ -945,6 +763,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
   }, [newBuild, draft, files, quote]);
   const pluginDirectory = usePluginCatalog(ready, api, subscribeEvents);
+  const { workspaceNav } = pluginDirectory;
+  const workspaceSlot = workspaceNav?.find(slot => slot.route_hash === view);
   const [quickEntryBusy, setQuickEntryBusy] = useState<string>("");
   const [quickEntryError, setQuickEntryError] = useState("");
   const [detailViewCard, setDetailViewCard] = useState<PluginViewCardData | null>(null);
@@ -1932,25 +1752,16 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setDecisionTarget(undefined);
   }, [decisionTarget, active, limit]);
 
-  function canNavigate(hash: string) {
-    if (view === "插件") return pluginNavigationGuard.current?.(hash) !== false;
-    if (view === "Wiki") return wikiNavigationGuard.current?.(hash) !== false;
-    return true;
-  }
-
-  const writeViewHistory = usePluginHistory(view, "插件", "主会话", (next, hash, id) => {
-    if (!canNavigate(hash)) return false;
-    if (next === "Wiki") setWikiRoute(parseWikiHash(hash) ?? { kind: "home" });
-    if (next !== view || id !== undefined) {
+  const { go, writePluginHash, workspaceHash, writeWorkspaceHash, write: writeViewHistory, allow: canNavigate } =
+    useAppHistory(view, pluginNavigationGuard, (next, id) => {
       dismissDialog(drawer.current);
       showView(next, id);
-    }
-    return true;
-  }, (hash) => parseWikiHash(hash) ? "Wiki" : undefined);
-
-  const writePluginHash = useCallback((hash: string, replace?: boolean) => {
-    writeViewHistory("插件", hash, replace);
-  }, [writeViewHistory]);
+    }, workspaceNav, {
+      guard: wikiNavigationGuard,
+      matches: hash => !!parseWikiHash(hash),
+      restore: hash => setWikiRoute(parseWikiHash(hash) ?? { kind: "home" }),
+      open: () => openWiki({ kind: "home" }),
+    });
 
   function openWiki(route: WikiRoute, replace = false) {
     const hash = wikiHash(route);
@@ -1960,16 +1771,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setWikiRoute(route);
     if (view !== "Wiki") showView("Wiki");
     else setMobile(false);
-    return true;
-  }
-
-  function go(next: View, id?: number) {
-    if (next === "Wiki") return openWiki({ kind: "home" });
-    const tracked = view === "插件" || view === "Wiki" || next === "插件";
-    const hash = next === "插件" ? "#plugins" : tracked ? "" : window.location.hash;
-    if (!canNavigate(hash)) return false;
-    if (view !== next || hash !== window.location.hash) writeViewHistory(next, hash, !tracked, id);
-    showView(next, id);
     return true;
   }
 
@@ -1984,7 +1785,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     fetchedMissingTargetRef.current = undefined;
     setView(next);
     setTarget(id);
-    document.title = "Neko · " + (scenes[next as Scene]?.name || next);
+    document.title = "Neko · " + (workspaceNav?.find(slot => slot.route_hash === next)?.label || scenes[next as Scene]?.name || next);
   }
 
   const schedulesRequest = useRef(0);
@@ -2131,11 +1932,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       if (!active.length) {
         const meta = resolveProviderMeta(key, stats?.providers);
         const fmt = selectedModel
-          ? formatModelDisplay(key, selectedModel)
+          ? displayModel(key, selectedModel)
           : null;
         const label =
           fmt && fmt.raw !== "default"
-            ? `${meta.name} · ${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`
+            ? `${fmt.channel || meta.name} · ${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`
             : meta.name;
         setToast({ message: `已切换至 ${label}` });
       }
@@ -2263,9 +2064,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   function send(override?: { text: string; decision_reply?: DecisionReplyPayload }) {
     const text = (override ? override.text : draft).trim();
     const attachments = override ? [] : files;
-    if ((!text && !attachments.length) || changing || (exhausted && !canFallback) || !model)
-      return;
     const decisionReply = override?.decision_reply;
+    const pluginDecision = decisionReply && turns.find(turn => turn.id === decisionReply.message_id)?.decision?.attention_source;
+    if ((!text && !attachments.length) || changing ||
+        (!pluginDecision && (!model || (exhausted && !canFallback)))) return;
     if (decisionReply) {
       if (pendingDecisionIds.current.has(decisionReply.message_id) ||
           dismissingDecision.current === decisionReply.message_id) return;
@@ -2323,19 +2125,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     const text = role === "assistant" ? t.reply : t.content || "［附件］";
     if (!text.trim()) return null;
     return (
-      <button
-        aria-label={role === "assistant" ? "引用助手回复" : "引用我的消息"}
-        title={role === "assistant" ? "引用助手回复" : "引用我的消息"}
-        disabled={changing}
-        onClick={() => {
-          setQuote({ reply_to: t.id, quoted_role: role, quoted_text: text });
+      <QuoteButton quote={{ reply_to: t.id, quoted_role: role, quoted_text: text }}
+        compact={chat} disabled={changing} onQuote={value => {
+          setQuote(value);
           if (!chat) go("主会话");
           requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
-        }}
-      >
-        <Reply />
-        {chat ? "引用" : role === "assistant" ? "引用回复" : "引用原文"}
-      </button>
+        }} />
     );
   }
 
@@ -2608,7 +2403,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             const meta = resolveProviderMeta(key, stats?.providers);
             const fmt =
               value && meta.multiModel
-                ? formatModelDisplay(key, value)
+                ? displayModel(key, value)
                 : null;
             return (
               <button
@@ -2634,7 +2429,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     {fmt
                       ? fmt.raw === "default"
                         ? "CLI 默认"
-                        : `${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`
+                        : `${fmt.channel ? fmt.channel + " · " : ""}${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`
                       : value || "未配置"}
                   </small>
                 </span>
@@ -2670,11 +2465,23 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     </button>
   );
 
-  const title = category ? scenes[category].name : view;
+  const title = category ? scenes[category].name : workspaceSlot?.label ?? view;
   const allSubtaskRoutes = stats?.subtask_routes ?? queue.routes;
 
   const providerEfforts = stats?.provider_efforts ?? queue.providerEfforts;
   const codexEfforts = stats?.codex_efforts ?? queue.codexEfforts;
+  const codexChannels = stats?.codex_channels ?? queue.codexChannels;
+  function displayModel(key: string, id: string) {
+    return formatModelDisplay(key, id, key === "codex" ? codexChannels[id] : undefined);
+  }
+  function modelOption(key: string, value: string) {
+    const fmt = displayModel(key, value);
+    return {
+      value, label: fmt.title, prefixBadge: fmt.channel, prefixTone: fmt.channelTone,
+      badge: fmt.tier, badgeTone: fmt.tierTone, description: fmt.description,
+      meta: fmt.raw !== "default" && fmt.channelTone !== "api" ? fmt.raw : undefined,
+    };
+  }
   function effortLevels(key: string | undefined, modelId: string | null | undefined) {
     if (!key || !modelId) return undefined;
     return providerEfforts[key]?.[modelId] ?? (key === "codex" ? codexEfforts[modelId] : undefined);
@@ -2719,6 +2526,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       </div>
       <nav>
         {nav("主会话", <MessageCircleHeart aria-hidden="true" />)}
+        <WorkspaceNav slots={workspaceNav} active={panel ? undefined : view} go={go} />
         {nav("Wiki", <BookOpen aria-hidden="true" />, spaces.reduce((count, space) => count + space.page_count, 0))}
         <PluginNav catalog={pluginDirectory.catalog} loadError={pluginDirectory.loadError}
           active={plugins && !panel} onClick={() => go("插件")} />
@@ -2965,10 +2773,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       <div className="workspace" inert={mobile}>
         <header className={category ? `space-page-header ${tone(category)}` : ""}>
           {!locked && brand}
+          {!locked && chat && <WorkspaceNav slots={workspaceNav} go={go} mobile />}
           {!locked && chat ? (
             <>
               <strong className="chat-heading">主会话</strong>
               <ModelPicker
+                codexChannels={codexChannels}
                 dynamicProviders={stats?.providers}
                 provider={provider}
                 currentModel={model}
@@ -3118,7 +2928,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             </button>
           </div>
         )}
-        <main ref={feed} className={chat ? "chat" : wiki && !locked ? "wiki-main" : ""} id={chat ? "chat-feed" : undefined}>
+        <main ref={feed} className={chat ? "chat" : workspaceSlot && !locked ? "workbench-main" : wiki && !locked ? "wiki-main" : ""} id={chat ? "chat-feed" : undefined}>
           {locked ? (
             <form
               className="login card"
@@ -3153,6 +2963,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 {loginPending ? "连接中…" : "进入"}
               </button>
             </form>
+          ) : workspaceSlot ? (
+            <PluginWorkbench slot={workspaceSlot} api={authenticatedFetch} subscribeEvents={subscribeEvents}
+              hash={workspaceHash} writeHash={writeWorkspaceHash} />
           ) : wiki ? (
             <Suspense fallback={<p role="status">正在打开 Wiki…</p>}>
               <WikiWorkspace api={api} route={wikiRoute} navigate={openWiki} spaces={spaces}
@@ -3242,7 +3055,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     );
                   }
                   const isUiCardOnly =
-                    Boolean(t.ui_cards?.length) &&
+                    Boolean(t.ui_cards?.length || t.decision || t.attention_cards?.length) &&
                     !t.content &&
                     !t.attachment &&
                     !t.callback_subtask_id;
@@ -3316,6 +3129,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     >
                       {show && <time>{timestamp}</time>}
                       {isContinuation && <ContinuationBanner turn={t} />}
+                      {t.attention_cards && <AttentionCards cards={t.attention_cards} />}
                       {!isContinuation && !isCallback && !isUiCardOnly && (
                         <div className="mine-row">
                           <div className="actions">
@@ -3337,7 +3151,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           {isCallback && (
                             <CallbackBanner status={t.callback_status} meta={t.callback_meta} quotedText={t.quoted_text} />
                           )}
-                          {!isStreaming && <ToolChips items={toolsToShow} openWiki={(id) => openWiki({ kind: "page", id })} />}
+                          {toolsToShow.length > 0 && <ToolChips items={toolsToShow} openWiki={(id) => openWiki({ kind: "page", id })} />}
                           {isInlineOnlySubtask ? (
                             <>
                               {taskCard(turnSubtasks[0])}
@@ -3409,8 +3223,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               decision={turnDecision}
                               disabled={
                                 changing || isStreaming ||
-                                !model ||
-                                (exhausted && !canFallback)
+                                (!turnDecision.attention_source && (!model || (exhausted && !canFallback)))
                               }
                               submitting={submittingDecisionId === t.id || dismissingDecisionId === t.id}
                               onSubmit={(text, decision_reply) =>
@@ -3570,12 +3383,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         <details>
                           <summary>
                             <span>
-                              {excerpt(t.content || t.quoted_text || "", 48) ||
+                              {excerpt(t.attention_cards?.[0]?.title || t.content || t.quoted_text || "", 48) ||
                                 t.attachment}
                               {t.reply && <small>{excerpt(t.reply, 80)}</small>}
                             </span>
                             <ChevronDown />
                           </summary>
+                          {t.attention_cards && <AttentionCards cards={t.attention_cards} />}
                           {(t.content || t.attachment) && (
                             <div className="text">
                               <QuoteBlock value={t} />
@@ -3606,6 +3420,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         </details>
                       ) : (
                         <>
+                          {t.attention_cards && <AttentionCards cards={t.attention_cards} />}
                           {(t.content || t.attachment) && (
                             <div className="text">
                               <QuoteBlock value={t} />
@@ -3878,23 +3693,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         value={newTaskModel}
                         options={[
                           {
+                            ...modelOption(newTaskProvider, activeSubtaskModels[0]),
                             value: "",
                             label: "默认模型",
-                            badge: activeSubtaskModels[0],
+                            badge: displayModel(newTaskProvider, activeSubtaskModels[0]).title,
                             badgeTone: "default",
                             description: "跟随该执行器的首选模型",
                           },
-                          ...activeSubtaskModels.map((m) => {
-                            const fmt = formatModelDisplay(newTaskProvider, m);
-                            return {
-                              value: m,
-                              label: fmt.title,
-                              badge: fmt.tier,
-                              badgeTone: fmt.tierTone,
-                              description: fmt.description,
-                              meta: fmt.raw !== "default" ? fmt.raw : undefined,
-                            };
-                          }),
+                          ...activeSubtaskModels.map((m) => modelOption(newTaskProvider, m)),
                         ]}
                         onChange={(val) => {
                           if (val !== newTaskModel) setTaskEffort("");
@@ -4047,17 +3853,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       ariaLabel="主模型"
                       disabled={blocked}
                       value={stats.models[provider] || ""}
-                      options={(selectableModels[provider] || []).map((m) => {
-                        const fmt = formatModelDisplay(provider, m);
-                        return {
-                          value: m,
-                          label: fmt.title,
-                          badge: fmt.tier,
-                          badgeTone: fmt.tierTone,
-                          description: fmt.description,
-                          meta: fmt.raw !== "default" ? fmt.raw : undefined,
-                        };
-                      })}
+                      options={(selectableModels[provider] || []).map((m) => modelOption(provider, m))}
                       onChange={(val) => choose(provider as ProviderKey, val)}
                     />
                   </div>

@@ -69,6 +69,7 @@ from backend.api.settings import (
 )
 from backend.api.versioned_static import VersionedStaticFiles
 from backend.core import (
+    attention,
     auth_token,
     config,
     devices,
@@ -216,6 +217,7 @@ async def lifespan(app):
         trusted_lan=LAN is not None,
         bind_host=bind_host,
         bind_port=bind_port,
+        runtime_executor=getattr(app.state, "runtime_executor", None),
     )
     try:
         await plugin_host.start()
@@ -272,9 +274,9 @@ async def lifespan(app):
             if scheduler.task is not None:
                 await asyncio.gather(scheduler.task, return_exceptions=True)
             await dsh_acp.shutdown()
-            await providers.shutdown()
             plugin_manager.set_host(None)
             await plugin_host.close()
+            await providers.shutdown()
             app.state.chat_scheduler = None
         finally:
             if registered is None:
@@ -670,6 +672,7 @@ def messages(
     return {"messages": turns, **live, **chat_stats()}
 
 
+@app.get("/api/stats")
 @app.get("/api/chat/stats")
 def chat_stats():
     with database() as db:
@@ -716,6 +719,7 @@ def chat_stats():
                                  **{pid: info['notice'] or info['status'] for pid, info in public['providers'].items()
                                     if not info['health']['available']}},
             "codex_efforts": codex_catalog.choices(),
+            "codex_channels": codex_catalog.channel_meta(),
             "settings": public,
             "usage": usage,
             "remaining": max(0, budget - used) if budget > 0 else None,
@@ -1116,6 +1120,8 @@ def guarded_stream(run, prompt, *, steered_texts=None):
 
 def generate_events(turn, cloud, provider, *, images=()):
     """Unified generator yielding structured events: delta / tool_call / tool_result."""
+    if turn.get("attention_cards"):
+        return
     if turn.get("subtask_id") and "_continuation_context" not in turn:
         yield {"delta": turn["reply"]}
         return
@@ -1625,6 +1631,25 @@ def respond(
 ):
     if provider == "auto":
         provider = selection()[0]
+    if "\x00" in text or SECRET.search(text):
+        raise HTTPException(400, "可能含有密钥或密码，请移除后再发送")
+    validated_decision = None
+    if decision_reply is not None:
+        validated_decision = _validate_decision_reply(decision_reply)
+        if validated_decision.get("attention_source"):
+            mid = decision_reply.message_id
+            turn = from_thread.run(
+                attention.submit,
+                mid,
+                validated_decision,
+                validated_decision["resolution"]["mode"],
+                text,
+            )
+            events.publish("chat_user_message", turn["id"], {"turn": turn})
+            events.publish("chat_done", turn["id"], {"turn": turn})
+            if "text/event-stream" in request.headers.get("accept", ""):
+                return from_thread.run_sync(immediate_chat, turn)
+            return {**turn, "turn": turn, "status": "started"}
     if not runtime_registry.main_selectable(provider):
         raise HTTPException(400, '未知或不可用的主聊执行器')
     if provider == "dsh" and not (health := dsh_config.health()).available:
@@ -1640,12 +1665,10 @@ def respond(
         and not (FAST or STRONG)
     ):
         raise HTTPException(400, "请先在服务端配置模型")
-    if "\x00" in text or SECRET.search(text):
-        raise HTTPException(400, "可能含有密钥或密码，请移除后再发送")
     if attachments and subtasks.COMMAND.match(text):
         raise HTTPException(400, "子任务仅支持文字，请移除附件")
     if decision_reply is not None:
-        validated = _validate_decision_reply(decision_reply)
+        validated = validated_decision
         if validated.get("preference_conflict") and offline(provider):
             raise HTTPException(409, "请切换到可用主聊模型后提交，原选择卡仍保留")
     elif reply_to:

@@ -622,8 +622,10 @@ subprocess.Popen([str(slot / '.venv/bin/python'), '-m', 'backend.ops.server_runn
         if server:
             with suppress(ProcessLookupError):
                 os.kill(server["pid"], signal.SIGTERM)
-        with suppress(ProcessLookupError):
-            os.killpg(initial.pid, signal.SIGTERM)
+        # Reap an exited launcher first. On macOS killpg on a zombie can return EPERM.
+        if initial.poll() is None:
+            with suppress(ProcessLookupError):
+                os.killpg(initial.pid, signal.SIGTERM)
         initial.wait(timeout=5)
 
 

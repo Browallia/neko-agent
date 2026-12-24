@@ -400,6 +400,28 @@ def test_p0_2_run_codex_filters_commentary_phase_from_subtask_result(isolated_en
 # ===========================================================================
 
 
+def test_codex_mcp_streams_unphased_deltas_without_commentary(isolated_env, monkeypatch):
+    class Adapter:
+        name = "codex"
+        supports_mcp = True
+
+        async def stream(self, turn, cancel_event=None):
+            yield RuntimeEvent("delta", "internal", {"phase": "commentary", "message_id": "a"})
+            yield RuntimeEvent("delta", "hello", {"message_id": "b"})
+            yield RuntimeEvent("delta", " world", {"message_id": "b"})
+            yield RuntimeEvent("done")
+
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda p: Adapter())
+    output = list(cli_chat.stream(
+        "codex", "default", [{"role": "user", "content": "hi"}], [],
+        mcp_turn_ctx={"turn": {"id": 1}, "core_tools": [], "blocked_tools": []},
+    ))
+    assert [e for e in output if "delta" in e] == [
+        {"delta": "hello", "live": True}, {"delta": " world", "live": True},
+    ]
+    assert output[-1]["round_end"]["content"] == "hello world"
+
+
 def test_p0_3_persistent_native_session_resume_and_invalidation(isolated_env, monkeypatch):
     seen: list[RuntimeTurn] = []
 

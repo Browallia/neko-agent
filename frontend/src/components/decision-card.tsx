@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  attentionLink,
   CIRCUIT_BREAK_TAKEOVER_LABEL,
   CONTINUATION_TAKEOVER_LABEL,
   decisionDismissMode,
@@ -51,6 +52,7 @@ export type DecisionResolution = {
 };
 
 export type DecisionData = {
+  attention_source?: { plugin_id: string; deep_link?: string };
   version?: number;
   title: string;
   allow_custom?: boolean;
@@ -67,8 +69,8 @@ export type DecisionData = {
   };
 };
 
-export type DecisionReplyPayload = {
-  message_id: number;
+export type DecisionReplyPayload<Id extends number | string = number> = {
+  message_id: Id;
   mode: "option" | "custom" | "delegate";
   answers: DecisionAnswer[];
 };
@@ -99,7 +101,7 @@ type DraftAnswer =
 
 const DELEGATE_PROMPT_TEXT = "交给助手自主决策，请按你的最佳判断直接处理并继续。";
 
-export function DecisionCard({
+export function DecisionCard<Id extends number | string>({
   turnId,
   decision,
   disabled = false,
@@ -108,14 +110,15 @@ export function DecisionCard({
   onSubmit,
   onDismiss,
 }: {
-  turnId: number;
+  turnId: Id;
   decision: DecisionData;
   disabled?: boolean;
   submitting?: boolean;
   readOnly?: boolean;
-  onSubmit?: (text: string, reply: DecisionReplyPayload) => void;
+  onSubmit?: (text: string, reply: DecisionReplyPayload<Id>) => void;
   onDismiss?: (mode: DismissMode) => void;
 }) {
+  const link = attentionLink(decision.attention_source?.deep_link);
   const questions = decision.questions || [];
   const isMulti = questions.length > 1;
   const resolutionMode = decision.resolution?.mode;
@@ -191,7 +194,7 @@ export function DecisionCard({
   function submitSingleOption(q: DecisionQuestion, opt: DecisionOption) {
     if (locked || !onSubmit) return;
     setCustomOpen({});
-    const payload: DecisionReplyPayload = {
+    const payload: DecisionReplyPayload<Id> = {
       message_id: turnId,
       mode: "option",
       answers: [
@@ -212,7 +215,7 @@ export function DecisionCard({
     const d = drafts[q.id];
     const customText = d?.mode === "custom" ? d.custom_text.trim() : "";
     if (!customText) return;
-    const payload: DecisionReplyPayload = {
+    const payload: DecisionReplyPayload<Id> = {
       message_id: turnId,
       mode: "custom",
       answers: [
@@ -230,7 +233,7 @@ export function DecisionCard({
 
   function submitDelegate() {
     if (locked || !onSubmit || !allowDelegate) return;
-    const payload: DecisionReplyPayload = {
+    const payload: DecisionReplyPayload<Id> = {
       message_id: turnId,
       mode: "delegate",
       answers: questions.map((q) => ({
@@ -277,7 +280,7 @@ export function DecisionCard({
       }
     }
 
-    const payload: DecisionReplyPayload = {
+    const payload: DecisionReplyPayload<Id> = {
       message_id: turnId,
       mode: allCustom ? "custom" : "option",
       answers,
@@ -378,6 +381,7 @@ export function DecisionCard({
         )}
       </div>
 
+      {link && <a className="dc-inline-link" href={link.href}>{link.label}</a>}
       <div className="dc-body">
         {questions.map((q, qIdx) => {
           const resolvedAns = resolvedMap.get(q.id);

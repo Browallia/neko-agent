@@ -65,6 +65,7 @@ def test_catalog_and_symlink_guards(tmp_path, setup):
 
 
 def test_isolated_app_server(tmp_path, monkeypatch, setup):
+    monkeypatch.setattr(config, "codex_provider", lambda: pytest.fail("profile read host provider"))
     factory, sentinel, vault = setup
     stamp = sentinel.stat().st_mtime_ns
     secret = secrets.token_urlsafe(24)

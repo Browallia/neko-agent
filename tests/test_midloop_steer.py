@@ -478,6 +478,9 @@ def test_live_buffer_throttle_and_pressure():
             live = ChatLiveBuffer(1)
             for i in range(300):
                 live.append(str(i))
+                if i == 0:
+                    assert live.snapshot()["generating_reply"] == "0"
+                    assert live.timer is None
                 if i in (100, 200):
                     await asyncio.sleep(0.05)
             live.flush()

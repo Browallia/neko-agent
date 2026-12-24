@@ -112,7 +112,9 @@ type WikiMarkdownOptions = {
   link: (target: string, label: string) => ReactNode;
 };
 
-function renderTokens(tokens: Token[], linkArtifacts = true, tutorial?: TutorialMarkdown, wiki?: WikiMarkdownOptions): ReactNode[] {
+function renderTokens(tokens: Token[], options: { wiki?: WikiMarkdownOptions; tutorial?: TutorialMarkdown; threshold?: number } = {},
+  linkArtifacts = !options.tutorial): ReactNode[] {
+  const { wiki, tutorial, threshold = tutorial?.collapsibleCodeThreshold } = options;
   let index = 0;
   function read(linkArtifacts: boolean): ReactNode[] {
     const nodes: ReactNode[] = [];
@@ -204,13 +206,13 @@ function renderTokens(tokens: Token[], linkArtifacts = true, tutorial?: Tutorial
         nodes.push(<Fragment key={key}>{wiki.link(String(token.meta?.target ?? ""), content)}</Fragment>);
       } else if (token.children) {
         nodes.push(
-          <Fragment key={key}>{renderTokens(token.children, linkArtifacts, tutorial, wiki)}</Fragment>,
+          <Fragment key={key}>{renderTokens(token.children, options, linkArtifacts)}</Fragment>,
         );
       } else if (token.type === "fence" || token.type === "code_block") {
         nodes.push(
           <CodeBlock
             key={key}
-            threshold={wiki ? 25 : tutorial?.collapsibleCodeThreshold}
+            threshold={wiki ? 25 : threshold}
             lang={token.info.trim().split(/\s+/)[0]}
             code={content.replace(/\n$/, "")}
           />,
@@ -239,20 +241,21 @@ function renderTokens(tokens: Token[], linkArtifacts = true, tutorial?: Tutorial
   return read(linkArtifacts);
 }
 
-export const Markdown = memo(function Markdown({ text, inline = false, tutorial }: {
+export const Markdown = memo(function Markdown({ text, inline = false, tutorial, collapsibleCodeThreshold }: {
   text: string;
   inline?: boolean;
   tutorial?: TutorialMarkdown;
+  collapsibleCodeThreshold?: number;
 }) {
   if (tutorial) return text ? <div className="md">
-    {renderTokens(tutorialParser.parse(text, {}), false, tutorial)}
+    {renderTokens(tutorialParser.parse(text, {}), { tutorial })}
   </div> : null;
   if (inline) return /\.md\b|#wiki\/page\//i.test(text) ? renderTokens(parser.parseInline(text, {})) : text;
   return text ? (
-    <div className="md">{renderTokens(parser.parse(text, {}))}</div>
+    <div className="md">{renderTokens(parser.parse(text, {}), { threshold: collapsibleCodeThreshold })}</div>
   ) : null;
 });
 
 export function WikiMarkdownTokens({ tokens, link }: WikiMarkdownOptions & { tokens: Token[] }) {
-  return <div className="md">{renderTokens(tokens, true, undefined, { link })}</div>;
+  return <div className="md">{renderTokens(tokens, { wiki: { link } })}</div>;
 }

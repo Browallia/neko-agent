@@ -11,7 +11,7 @@ from threading import Event, Lock, RLock, Timer
 
 from fastapi.responses import StreamingResponse
 
-from backend.core import config, events, media, storage
+from backend.core import attention, config, events, media, storage
 from backend.core.storage import database, fetch_turn
 from backend.knowledge import organizer
 from backend.runtime.adapters.base import MidLoopSteerHook, SteerMessage
@@ -86,8 +86,10 @@ class ChatLiveBuffer:
     def append(self, delta):
         with self.lock:
             self.pending.append(delta)
-            if self.timer is None:
-                timer = Timer(0.08, lambda: self._flush_timer(timer))
+            if self.seq == 0:
+                self._flush()
+            elif self.timer is None:
+                timer = Timer(0.04, lambda: self._flush_timer(timer))
                 timer.daemon = True
                 self.timer = timer
                 timer.start()
@@ -165,6 +167,7 @@ class ChatExecution:
 
 def recover_chat_state():
     with database() as db:
+        attention.settle_pending_followups(db)
         rows = db.execute(
             """UPDATE messages SET steer_status='done',
                reply=CASE WHEN reply='' AND decision IS NULL THEN '服务重启，回复已中断。' ELSE reply END

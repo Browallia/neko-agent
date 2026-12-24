@@ -690,6 +690,7 @@ def stream(
     web_settings=None,
     mcp_turn_ctx: dict[str, Any] | None = None,
     steer_hook=None,
+    allow_tools: bool = True,
     native_prompt: NativePrompt | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Stream one CLI-backed main-session round with native MCP, session persistence, and cancel safety."""
@@ -697,6 +698,14 @@ def stream(
     if adapter is None:
         raise ValueError(f"不支持的执行器：{provider}")
 
+    if not allow_tools:
+        tools = None
+        native_prompt = None
+        session_state = None
+        mcp_turn_ctx = None
+        web_settings = None
+        steer_hook = None
+        prefix_hash = ""
     supports_mcp = getattr(adapter, "supports_mcp", False)
     use_app_mcp = bool(supports_mcp and mcp_turn_ctx is not None)
     in_turn_session = (session_state or {}).get("session_id", "")
@@ -707,7 +716,7 @@ def stream(
         identity = repr(adapter.web_capability_key()).encode()
         base_session_key += "|profile=" + hashlib.sha256(identity).hexdigest()[:24]
     session_key = base_session_key
-    allow_native_tools = (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider))
+    allow_native_tools = allow_tools and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider))
 
     active_tools = tools
     full_system = user_payload = ""
@@ -796,6 +805,31 @@ def stream(
                 safety_secret_file=str(safety_secret_path) if safety_secret_path else "",
             )
 
+        if not allow_tools:
+            system_prompt = ""
+            dialogue: list[dict[str, Any]] = []
+            for msg in messages:
+                if msg.get("role") == "system" and not system_prompt:
+                    system_prompt = str(msg.get("content") or "")
+                else:
+                    dialogue.append(msg)
+            sys_static, sys_dynamic = _split_system(system_prompt)
+            payload = _format_dialogue_transcript(dialogue)
+            if (provider in ("codex", "claude") or runtime_registry.is_profile(provider)) and sys_dynamic:
+                payload = _wrap_turn_context(payload, sys_dynamic)
+                turn = replace(turn, system_static=sys_static, system_dynamic="")
+            else:
+                turn = replace(turn, system_static=sys_static, system_dynamic=sys_dynamic)
+            if provider == "agy":
+                payload = turn.system_prompt + "\n\n" + payload
+                turn = replace(turn, system_static="", system_dynamic="")
+            full_system, user_payload = turn.system_prompt, payload
+            return replace(
+                turn,
+                messages=[{"role": "user", "content": payload}],
+                fallback_prompt=payload,
+                web_mcp=False,
+            )
         active_tools = (
             tools
             if not backend or (backend == "builtin" and not web_mcp)
@@ -871,11 +905,13 @@ def stream(
                 effort=effort,
                 sandbox="read-only",
                 allow_native_tools=allow_native_tools,
+                auxiliary=not allow_tools,
+                web_backend="" if allow_tools else "off",
                 images=images,
                 timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
                 idle_timeout=180.0 if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) else None,
                 is_idle_paused=is_idle_paused,
-                main_session=provider == "dsh",
+                main_session=allow_tools and provider == "dsh",
                 midloop_steer=steer_hook if provider == "dsh" or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
             )
             stream_it = (
@@ -1065,7 +1101,7 @@ def stream(
                         last_status = "正在分析并执行…"
                         yield {"status": last_status}
                 elif use_app_mcp and not explicit_reply_body and (
-                    phase == "final_answer" or (phase is None and provider in ("claude", "dsh"))
+                    phase == "final_answer" or (phase is None and provider in ("claude", "codex", "dsh"))
                 ):
                     # True streaming: in MCP mode text is never JSON tool calls, so forward live.
                     streamed_live = True
@@ -1148,7 +1184,7 @@ def stream(
     if not final_text:
         raise RuntimeFailure(f"{provider} 未返回最终答复，请重试")
 
-    if not use_app_mcp:
+    if allow_tools and not use_app_mcp:
         stripped = final_text.lstrip()
         if provider == "agy" or (stripped and stripped[0] in ("{", "`")):
             obj = _parse_protocol_json(final_text)

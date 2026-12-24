@@ -36,12 +36,19 @@ export function MarkdownArtifactPreview({ path, read, close }: {
 }) {
   const title = useId();
   const [result, setResult] = useState<MarkdownArtifact>();
+  const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const fullPath = result?.path ?? path;
 
   useEffect(() => {
+    setError("");
+    setResult(undefined);
     const controller = new AbortController();
+    const timeout = setTimeout(() => {
+      controller.abort();
+      setError("读取 Markdown 文件超时，请检查网络后重试。");
+    }, 12_000);
     read(path, controller.signal).then(
       (artifact) => {
         if (!controller.signal.aborted) setResult(artifact);
@@ -52,9 +59,12 @@ export function MarkdownArtifactPreview({ path, read, close }: {
             ? reason.message
             : "读取 Markdown 文件失败，请重试。");
       },
-    );
-    return () => controller.abort();
-  }, [path, read]);
+    ).finally(() => clearTimeout(timeout));
+    return () => {
+      clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [path, read, attempt]);
 
   async function copyPath(button: HTMLButtonElement) {
     try {
@@ -88,7 +98,12 @@ export function MarkdownArtifactPreview({ path, read, close }: {
       </header>
       <div className="subtask-report-content" aria-busy={!result && !error}>
         {copyStatus && <small role="status">{copyStatus}</small>}
-        {error ? <p role="alert">{error}</p> : result ? (
+        {error ? (
+          <>
+            <p role="alert">{error}</p>
+            <button type="button" onClick={() => setAttempt(n => n + 1)}>重试</button>
+          </>
+        ) : result ? (
           <>
             {result.truncated && <p role="status">文件超过 512 KB，预览仅显示开头 512 KB。</p>}
             {result.content ? <Markdown text={result.content} /> : <p>文件为空。</p>}

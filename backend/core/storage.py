@@ -993,7 +993,7 @@ def init():
             )
         for domain in labels(db):
             propose_memory(db, domain)
-        from backend.core import embeddings
+        from backend.core import attention, embeddings
         from backend.knowledge import memory_review, wiki, wiki_engine
 
         wiki_engine.ensure_schema(db)
@@ -1001,26 +1001,34 @@ def init():
         embeddings.ensure_schema(db)
         telemetry.ensure_schema(db)
         memory_review.ensure_schema(db)
+        attention.ensure_schema(db)
+        if "builtin_digest" not in {r[1] for r in db.execute("PRAGMA table_info(plugins)")}:
+            db.execute("ALTER TABLE plugins ADD COLUMN builtin_digest TEXT NOT NULL DEFAULT ''")
         wiki.export(db)
         db.execute(f"PRAGMA user_version={DB_SCHEMA_VERSION}")
+
+
+def _message_content_tokens(content: str | None, system_record: bool) -> str:
+    from backend.core import attention
+
+    if attention.is_followup_record(content, system_record):
+        return ""
+    return " ".join(retrieval.tokenize(content or ""))
 
 
 def sync_message_fts(
     db, message_id: int, content: str | None = None, reply: str | None = None
 ):
     """Synchronize message_fts at the application layer without SQLite UDF triggers."""
-    if content is None or reply is None:
-        row = db.execute(
-            "SELECT content, reply FROM messages WHERE id=?",
-            (message_id,),
-        ).fetchone()
-        if not row:
-            db.execute("DELETE FROM message_fts WHERE rowid=?", (message_id,))
-            return
-        content = row["content"]
-        reply = row["reply"]
+    row = db.execute(
+        "SELECT content, reply, system_record FROM messages WHERE id=?", (message_id,),
+    ).fetchone()
     db.execute("DELETE FROM message_fts WHERE rowid=?", (message_id,))
-    c_tokens = " ".join(retrieval.tokenize(content or ""))
+    if not row:
+        return
+    content = row["content"] if content is None else content
+    reply = row["reply"] if reply is None else reply
+    c_tokens = _message_content_tokens(content, row["system_record"])
     r_tokens = " ".join(retrieval.tokenize(reply or ""))
     if c_tokens or r_tokens:
         db.execute(
@@ -1039,12 +1047,26 @@ def _ensure_message_search(db):
     db.execute("""CREATE TRIGGER IF NOT EXISTS message_fts_delete AFTER DELETE ON messages BEGIN
         DELETE FROM message_fts WHERE rowid=old.id;
     END""")
-    if not exists:
-        rows = db.execute("SELECT id, content, reply FROM messages").fetchall()
+    if exists:
+        # Repair both indexed system envelopes and earlier false positives on user quotes.
+        from backend.core import attention
+
+        candidates = db.execute("""
+            SELECT m.id, m.content, m.system_record FROM messages m
+            LEFT JOIN message_fts f ON f.rowid=m.id
+            WHERE instr(m.content, '<plugin_attention ') > 0
+              AND ((m.system_record AND f.content <> '')
+                   OR (NOT m.system_record AND coalesce(f.content, '') = ''))
+        """).fetchall()
+        for row in candidates:
+            if attention.is_plugin_attention_text(row["content"]):
+                sync_message_fts(db, row["id"])
+    else:
+        rows = db.execute("SELECT id, content, reply, system_record FROM messages").fetchall()
         batch = [
             (
                 row["id"],
-                " ".join(retrieval.tokenize(row["content"] or "")),
+                _message_content_tokens(row["content"], row["system_record"]),
                 " ".join(retrieval.tokenize(row["reply"] or "")),
             )
             for row in rows
@@ -1280,6 +1302,8 @@ def _hydrate_continuations(db, turns, placeholders, ids):
 
 
 def hydrate_turns(db, rows):
+    from backend.core import attention
+
     turns = [dict(r) for r in rows]
     if not turns:
         return turns
@@ -1472,6 +1496,9 @@ def hydrate_turns(db, rows):
                 or sec.get("curation")
             ]
     for t in turns:
+        if attention.is_followup_record(t.get("content"), t.get("system_record")):
+            t["attention_cards"] = attention.display_cards(t["content"])
+            t["content"] = ""
         if items := reply_media.get(t["id"]):
             t["reply_media"] = items
         attachments = attachments_by_msg.get(t["id"], [])

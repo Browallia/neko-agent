@@ -1,5 +1,10 @@
 import type { Turn } from "./chat-types";
 
+export function attentionLink(value: unknown) {
+  if (typeof value !== "string" || !/^#[a-zA-Z0-9][a-zA-Z0-9/_-]{0,127}$/.test(value)) return;
+  return { href: value, label: value.startsWith("#projects/") ? "查看项目" : "查看详情" };
+}
+
 export type DismissMode = "dismiss" | "cancel";
 export const CONTINUATION_TAKEOVER_LABEL = "已由自动续跑接管处理";
 export const CIRCUIT_BREAK_TAKEOVER_LABEL = "已收束至熔断确认卡";

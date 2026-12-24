@@ -3,11 +3,12 @@ from datetime import UTC, datetime
 from typing import Literal
 from urllib.parse import quote
 
+from anyio import from_thread
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field, StrictInt
 
 from backend.agent import reply_sanitizer
-from backend.core import config, storage
+from backend.core import attention, config, storage
 from backend.core.storage import database, fetch_turn, propose_memory
 from backend.knowledge import topics, wiki
 from backend.knowledge.router import record
@@ -47,6 +48,9 @@ def dismiss_decision(mid: int, body: DismissDecision):
             raise HTTPException(404, "消息没有确认卡")
         if decision.get("status") == "resolved":
             return turn
+        if decision.get("attention_source"):
+            db.rollback()
+            return from_thread.run(attention.submit, mid, decision, body.mode)
         decision["status"] = "resolved"
         decision["resolution"] = {
             "mode": body.mode,

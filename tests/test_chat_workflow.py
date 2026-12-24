@@ -1241,6 +1241,70 @@ def test_confirmed_entry_strips_bullet_prefix_and_claude_provider_allowed(agent_
         assert row["confirmed_on"] == "2026-12-17"
 
 
+@pytest.mark.parametrize("provider", ["agy", "dsh"])
+def test_tool_free_cli_turn(agent_home, monkeypatch, provider):
+    from backend.agent import cli_chat
+    from backend.runtime.adapters import agy, dsh
+    from backend.runtime.adapters.base import RuntimeEvent
+
+    turns = []
+
+    async def capture(self, turn, cancel_event=None):
+        turns.append(turn)
+        yield RuntimeEvent("delta", "ok")
+        yield RuntimeEvent("done")
+
+    adapter = agy.AgyAdapter if provider == "agy" else dsh.DshAdapter
+    monkeypatch.setattr(adapter, "stream", capture)
+    list(cli_chat.stream(provider, "default", [{"role": "user", "content": "hi"}], None,
+                         allow_tools=False, web_settings=object(), steer_hook=object()))
+    turn, = turns
+    assert not turn.main_session and turn.midloop_steer is None
+    assert turn.auxiliary and not turn.allow_native_tools and turn.web_backend == "off"
+
+
+AGY_DENY = {
+    "read_file(*)", "write_file(*)", "command(*)", "mcp(*)",
+    "read_url(*)", "execute_url(*)", "download_url(*)",
+}
+
+
+@pytest.mark.parametrize("auxiliary,web,expected", [
+    (True, "off", AGY_DENY),
+    (False, "off", {"read_url(*)", "execute_url(*)"}),
+    (False, "native", set()),
+])
+def test_agy_text_permissions(monkeypatch, auxiliary, web, expected):
+    from backend.runtime.adapters import agy
+    from backend.runtime.adapters.base import RuntimeTurn
+
+    monkeypatch.setattr(agy.config, "AGY_BIN", "agy")
+    commands = []
+
+    class Captured(Exception):
+        pass
+
+    def capture(cmd, *args, **kwargs):
+        commands.append(cmd)
+        raise Captured
+
+    monkeypatch.setattr(agy, "managed_process", capture)
+
+    async def verify():
+        turn = RuntimeTurn(messages=[{"role": "user", "content": "hi"}],
+                           auxiliary=auxiliary, allow_native_tools=False, web_backend=web)
+        with pytest.raises(Captured):
+            async for _ in agy.AgyAdapter().stream(turn):
+                pass
+
+    asyncio.run(verify())
+    cmd, = commands
+    assert cmd.count("--settings") == int(bool(expected))
+    if expected:
+        assert set(json.loads(cmd[cmd.index("--settings") + 1])["permissions"]["deny"]) == expected
+
+
+@pytest.mark.parametrize("auxiliary", [False, True])
 @pytest.mark.parametrize("text,usage_data,total,meta", [
     ("看图", {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150}, 150,
      {"input_tokens": 120, "output_tokens": 30, "context_tokens": 120}),
@@ -1249,7 +1313,7 @@ def test_confirmed_entry_strips_bullet_prefix_and_claude_provider_allowed(agent_
      {"input_tokens": 120, "output_tokens": 0, "context_tokens": 120}),
     ("", {}, None, {"context_tokens": 210}),
 ])
-def test_agy_image_reply_emits_session_and_usage(monkeypatch, text, usage_data, total, meta):
+def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary, text, usage_data, total, meta):
     from base64 import b64encode
     from contextlib import asynccontextmanager
 
@@ -1260,6 +1324,13 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, text, usage_data, 
 
     @asynccontextmanager
     async def fake_proc(*args, **kwargs):
+        cmd = args[0]
+        assert cmd[-2:] == ["acp", "--sandbox"]
+        if auxiliary:
+            assert cmd[1] == "--settings"
+            assert set(json.loads(cmd[2])["permissions"]["deny"]) == AGY_DENY
+        else:
+            assert "--settings" not in cmd
         yield object()
 
     class FakeRpc:
@@ -1306,6 +1377,7 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, text, usage_data, 
     async def verify():
         turn = RuntimeTurn(
             messages=[{"role": "user", "content": text}],
+            auxiliary=auxiliary, allow_native_tools=False,
             images=[("image/png", PNG), ("image/jpeg", JPEG)],
         )
         events = [e async for e in agy.AgyAdapter().stream(turn)]
@@ -1766,6 +1838,37 @@ def test_custom_route_compaction_clears_native_history(agent_home, monkeypatch, 
         assert compaction.prepare_handoff("profile-gw", "sample", "codex", "default")
     assert all(storage.get_settings()[key] == "" for key in keys)
 
+
+def test_profile_auxiliary_round_cannot_resume_or_use_native_tools(agent_home, monkeypatch):
+    from backend.agent import cli_chat, runtime_chat
+    from backend.runtime.adapters import RuntimeEvent
+
+    turns = []
+
+    class Profile:
+        supports_mcp = True
+
+        def web_capability_key(self):
+            return "isolated"
+
+        async def stream(self, turn, cancel_event=None):
+            turns.append(turn)
+            yield RuntimeEvent("delta", "ok")
+            yield RuntimeEvent("done")
+
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda _: Profile())
+    monkeypatch.setattr(cli_chat.runtime_registry, "is_profile", lambda p: p == "example-profile")
+    list(runtime_chat.stream_round(
+        "example-profile", "sample", [{"role": "user", "content": "notice"}], None,
+        allow_tools=False, native_prompt=object(), session_state={"session_id": "prior"},
+        mcp_turn_ctx={"turn": {"id": 1}}, web_settings=object(), steer_hook=object(),
+    ))
+    assert len(turns) == 1
+    for request in turns:
+        assert request.auxiliary and not request.allow_native_tools
+        assert not request.app_mcp_context and not request.session_id
+        assert request.web_backend == "off" and not request.web_mcp
+        assert request.midloop_steer is None
 
 def test_embedding_search_skips_unconfigured_or_empty_index(agent_home, monkeypatch):
     def unexpected(*args, **kwargs):

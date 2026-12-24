@@ -122,6 +122,11 @@ test("recovering a failed message restores every attachment", (t) => {
 
 test("message renders each thumbnail and opens the exact attachment, including legacy messages", async (t) => {
   const { container, root } = mount(t);
+  // Response.blob() can finish after the initial React render in Node 24.
+  const thumbnails = (count: number) => t.waitFor(async () => {
+    await act(async () => new Promise<void>(resolve => setImmediate(resolve)));
+    return container.querySelectorAll(".message-attachments img").length === count;
+  });
   const api = t.mock.fn(async () => new Response(picture("photo.png")));
   const open = t.mock.fn();
   const preview = t.mock.fn();
@@ -134,7 +139,7 @@ test("message renders each thumbnail and opens the exact attachment, including l
     turn: { id: 12, attachment: "same.png", mime: "image/png", attachments },
     api, open, preview,
   })));
-  assert.equal(container.querySelectorAll(".message-attachments img").length, 2);
+  await thumbnails(2);
   assert.deepEqual(api.mock.calls.map(({ arguments: [path] }) => path), [
     "messages/12/attachments/31", "messages/12/attachments/32",
   ]);
@@ -150,7 +155,7 @@ test("message renders each thumbnail and opens the exact attachment, including l
     turn: { id: 7, attachment: "legacy.png", mime: "image/png" },
     api, open, preview,
   })));
-  assert.equal(container.querySelectorAll(".message-attachments img").length, 1);
+  await thumbnails(1);
   assert.equal(api.mock.calls.at(-1)?.arguments[0], "messages/7/attachment");
 });
 
@@ -266,6 +271,26 @@ test("a second tab builds its timeline from global SSE alone", async (t) => {
   assert.deepEqual(tabB.mock.calls.map((call) => call.arguments), [["events"]]);
 });
 
+test("streaming tool events update only the matching turn and call", () => {
+  const cursor = { id: 11, seq: 0, status: "" };
+  const other = chatTurn(10, "done");
+  const call = { id: "a", name: "dispatch_subtask", arguments: { title: "test" } };
+  const start = { type: "chat_meta", id: 11, tool_call: call };
+  let turns = applyChatEvent([other, chatTurn(11, "running")], cursor, start);
+  assert.deepEqual(turns[1].tool_calls, [{ ...call, pending: true }]);
+  turns = applyChatEvent(turns, cursor, start);
+  turns = applyChatEvent(turns, cursor, { ...start, tool_call: { id: "b", name: "read" } });
+  turns = applyChatEvent(turns, cursor, {
+    type: "chat_meta", id: 11, tool_result: { id: "a", name: call.name, ok: true, summary: "started" },
+    subtask: { id: 42 },
+  });
+  assert.equal(turns[0], other);
+  assert.deepEqual(turns[1].tool_calls, [
+    { ...call, pending: false, ok: true, summary: "started", subtask_id: 42 },
+    { id: "b", name: "read", pending: true },
+  ]);
+});
+
 test("composer only sends, including drafts and attachments, and never renders stop", (t) => {
   const { container, root } = mount(t);
   const send = t.mock.fn();
@@ -286,4 +311,17 @@ test("composer only sends, including drafts and attachments, and never renders s
   assert.deepEqual(send.mock.calls[0].arguments, []);
   assert.equal(render("", [picture("image.png")]).disabled, false);
   assert.equal(render("草稿", [], true).disabled, true);
+});
+
+test("a live plugin reminder inserts a card without taking over the active reply", async () => {
+  const { mergeMessageUpdate } = await import("../src/lib/message-update.ts");
+  const active = { ...chatTurn(11, "running"), reply: "仍在生成" };
+  const reminder = { ...chatTurn(12, "done"), content: "", reply: "",
+    attention_cards: [{ title: "已更新", summary: "查看工作台", receipts: [] }] };
+  const turns = mergeMessageUpdate([active], reminder, active.id);
+  assert.deepEqual(turns, [active, reminder]);
+  assert.equal(showsReply(turns[0]), true);
+  assert.equal(showsReply(turns[1]), false);
+  assert.equal(showsReply({ ...reminder, reply: "旧提醒的回复" }), true);
+  assert.deepEqual(mergeMessageUpdate([active], reminder, active.id, false), [active]);
 });

@@ -20,7 +20,7 @@ export function mergeTurn(previous: Turn | undefined, incoming: Turn, streamingI
     : incoming;
 }
 
-export function mergeMessageUpdate(turns: Turn[], updated: Turn, streamingId?: number, insertCallback = true) {
+export function mergeMessageUpdate(turns: Turn[], updated: Turn, streamingId?: number, insertLiveRecord = true) {
   const next = turns.map((turn) => {
     if (turn.id === updated.id) {
       return mergeTurn(turn, updated, streamingId);
@@ -39,7 +39,7 @@ export function mergeMessageUpdate(turns: Turn[], updated: Turn, streamingId?: n
     } : section);
     return { ...turn, morning_briefing: { ...briefing, sections } };
   });
-  if ((updated.morning_briefing || (insertCallback && updated.callback_subtask_id))
+  if ((updated.morning_briefing || (insertLiveRecord && (updated.callback_subtask_id || updated.attention_cards?.length)))
     && !turns.some((turn) => turn.id === updated.id)) {
     next.push(updated);
     next.sort((a, b) => a.id - b.id);
