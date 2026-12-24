@@ -2920,18 +2920,6 @@ dialog .drawer-card-hint {
   .mp-trigger-chevron {
     display: none;
   }
-  .mp-trigger[data-channel] {
-    width: auto;
-    text-align: left;
-  }
-  .mp-trigger[data-channel] .mp-brand { display: none; }
-  .mp-trigger[data-channel] .mp-trigger-title,
-  .mp-trigger[data-channel] .mp-trigger-prefix {
-    display: block;
-    font-size: 12px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
 }
 
 /* Custom Warm-Paper Select (Drawers) */
