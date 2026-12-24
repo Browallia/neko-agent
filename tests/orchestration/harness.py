@@ -156,7 +156,7 @@ class OrchestrationHarness:
 
         monkeypatch.setattr(runners.mcp_tools, "mount", no_mcp)
         monkeypatch.setattr(subtask_review, "submit", lambda *_a, **_k: None)
-        monkeypatch.setattr(subtasks.semantic_router, "classify_subtask_completion", lambda _t: None)
+        monkeypatch.setattr("backend.knowledge.organizer.submit", lambda _turn: None)
         monkeypatch.setattr("backend.knowledge.organizer.submit_subtask_wiki", lambda _t: None)
         monkeypatch.setattr(web, "selection", lambda: ("ollama", "test"))
         monkeypatch.setattr(web, "offline", lambda _p: False)

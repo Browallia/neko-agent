@@ -30,6 +30,7 @@ const loader = registerHooks({
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
+    if (url.endsWith(".svg")) return { format: "module", source: `export default ${JSON.stringify(url)}`, shortCircuit: true };
     if (url.endsWith(".css")) {
       return { format: "module", source: "", shortCircuit: true };
     }
@@ -128,9 +129,9 @@ test("populated briefing sections link to their destinations", (t) => {
   }));
   assert.equal(container.querySelector(".morning-empty"), null);
   const buttons = [...container.querySelectorAll<HTMLButtonElement>(".morning-topic, .morning-reminder")];
-  assert.deepEqual(buttons.map((button) => button.textContent?.trim()), ["工作 发布", "1 条复盘到期", "2 条提案待确认"]);
+  assert.deepEqual(buttons.map((button) => button.textContent?.trim()), ["去复盘", "工作 发布", "2 条提案待确认"]);
   act(() => buttons.forEach((button) => button.click()));
-  assert.deepEqual(calls, ["work", 7, "proposals"]);
+  assert.deepEqual(calls, [7, "work", "proposals"]);
 });
 
 test("morning proposals show two previews, expand, and share Dreaming resolution actions", async (t) => {
@@ -209,27 +210,27 @@ test("overdue todos show their date and a failed save restores the checkbox and 
 
   const input = container.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
   const count = () => container.querySelector(".morning-todo-count")?.textContent?.trim();
-  assert.equal(count(), "2 项");
+  assert.equal(count(), "0 / 2 已完成");
   act(() => input.click());
   assert.deepEqual(ids, [42]);
   assert.equal(input.checked, true);
   assert.equal(input.disabled, true);
-  assert.equal(count(), "1 项");
+  assert.equal(count(), "1 / 2 已完成");
   await act(async () => complete(false));
   assert.equal(input.checked, false);
   assert.equal(input.disabled, false);
-  assert.equal(count(), "2 项");
+  assert.equal(count(), "0 / 2 已完成");
   assert.match(container.querySelector('[role="alert"]')!.textContent!, /请重试/);
 
   act(() => input.click());
   show([{ ...items[0], done: true }, items[1]]);
   await act(async () => complete(true));
   assert.equal(input.checked, true);
-  assert.equal(count(), "1 项");
+  assert.equal(count(), "1 / 2 已完成");
   assert.equal(container.querySelector('[role="alert"]'), null);
   show();
   assert.equal(input.checked, false);
-  assert.equal(count(), "2 项");
+  assert.equal(count(), "0 / 2 已完成");
 });
 
 test("an archived briefing todo is checked, struck through and cannot submit", (t) => {
@@ -254,7 +255,7 @@ test("an archived briefing todo is checked, struck through and cannot submit", (
   assert.equal(input.disabled, true);
   assert.equal(row.querySelector(".morning-todo-content")?.textContent, "已清理的待办");
   assert.equal(row.querySelector("small")?.textContent, "已归档");
-  assert.equal(container.querySelector(".morning-todo-count")?.textContent?.trim(), "1 项");
+  assert.equal(container.querySelector(".morning-todo-count")?.textContent?.trim(), "0 / 1 已完成");
   act(() => { row.click(); input.click(); });
   assert.equal(requests, 0);
 });
@@ -471,7 +472,7 @@ test("wiki section renders pages, opens page detail, deletes with two-step confi
   }));
 
   // Header + pill + curation summary
-  assert.match(container.querySelector(".morning-wiki-header h3")!.textContent!, /知识沉淀\s*2 篇/);
+  assert.match(container.querySelector(".morning-wiki-header h3")!.textContent!, /昨夜 Dreaming\s*更新 2 篇 Wiki/);
   assert.match(
     container.querySelector(".morning-wiki-curation-text")!.textContent!,
     /昨夜 Dreaming 合并 2 篇 · 清理 3 篇/,
@@ -493,7 +494,7 @@ test("wiki section renders pages, opens page detail, deletes with two-step confi
   await act(async () => { confirmDel!.click(); });
   assert.deepEqual(deletedPages, [11]);
   assert.equal(container.querySelectorAll(".morning-wiki-item").length, 1);
-  assert.match(container.querySelector(".morning-wiki-header h3")!.textContent!, /知识沉淀\s*1 篇/);
+  assert.match(container.querySelector(".morning-wiki-header h3")!.textContent!, /昨夜 Dreaming\s*更新 1 篇 Wiki/);
 
   // Two-step rollback confirmation invokes rollbackWiki with rollback_sha
   const rollbackBtn = container.querySelector<HTMLButtonElement>(".morning-wiki-rollback-btn");
@@ -667,4 +668,34 @@ test("App sends immediate Toast undo after the original topic change", async () 
     ["topics/7", { status: "active", status_locked: false }],
   ]);
   assert.equal(pending.size, 0);
+});
+
+test("the daily spread orders sections independent of API order and anchors the sleep chart to its issue date", t => {
+  const { container, render } = mount(t);
+  const plugin = {
+    plugin_id: "health", section_id: "sleep", title: "健康与运动",
+    metrics: [{ label: "昨夜睡眠", value: "7时42分" }, { label: "昨日步数", value: "8,426步" }, { label: "运动时长", value: "36分钟" }],
+    sparkline: { label: "近 7 天睡眠", values: [6.6, 7.3, 6.9, 8.1, 7.4, 7.1, 7.7] },
+    detail_view: { view_id: "health" }, ask_prompt: "看看睡眠",
+  };
+  const detail = t.mock.fn(), ask = t.mock.fn();
+  const briefing: MorningBriefing = { date: "2026-12-24", sections: [
+    { kind: "topics", items: [{ topic_id: 1, space_slug: "work", space_label: "工作", title: "周报", summary: "" }] },
+    { kind: "echoes", items: [{ id: 7, decision_quote: "晨跑一周" }] },
+    { kind: "wiki", items: [{ id: 8, title: "日记", space_name: "生活", space_slug: "life" }] },
+    { kind: "plugin_sections", items: [plugin] },
+  ] };
+  render(createElement(MorningBriefingCard, { ...actions, briefing, askPrompt: ask, openPluginDetail: detail }));
+  assert.equal(container.querySelector(".morning-columns > div:first-child > :first-child blockquote")?.textContent, "晨跑一周");
+  const right = container.querySelector(".morning-columns > div:last-child > :first-child")!;
+  assert.equal(right.querySelectorAll(".briefing-plugin-metric").length, 3);
+  assert.equal(right.querySelectorAll(".briefing-trend circle").length, 7);
+  assert.equal(right.querySelector(".briefing-trend-axis")?.textContent, "五六日一二三四");
+  assert.match(right.textContent!, /平均 7 小时 18 分/);
+  assert.match(right.querySelector('.briefing-trend path[fill="none"]')!.getAttribute("d")!, /C/);
+  assert.ok(right.querySelector(".briefing-trend line[stroke-dasharray]"));
+  const buttons = right.querySelectorAll<HTMLButtonElement>(".briefing-plugin-action");
+  act(() => buttons.forEach(button => button.click()));
+  assert.equal(detail.mock.calls[0].arguments[0], plugin);
+  assert.equal(ask.mock.calls[0].arguments[0], "看看睡眠");
 });

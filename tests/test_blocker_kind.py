@@ -36,6 +36,7 @@ def task_env(monkeypatch, tmp_path):
 
 @pytest.fixture
 def review_calls(monkeypatch):
+    monkeypatch.setattr("backend.knowledge.organizer.submit", lambda _: None)
     calls = []
     payloads = []
     submit = subtask_review.submit

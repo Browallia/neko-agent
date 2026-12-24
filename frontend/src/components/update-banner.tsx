@@ -1,4 +1,3 @@
-import { ChevronRight, Info } from "lucide-react";
 import type { VersionUpdate } from "../hooks/use-version-update";
 import { DialogClose, ModalDialog } from "./modal-dialog";
 import "./update-banner.css";
@@ -66,13 +65,8 @@ export function SidebarVersionButton({ update, onOpen }: {
         onOpen();
         if (canCheck && !update.latest) void update.action("check");
       }}>
-      <Info className="sidebar-version-icon" aria-hidden="true" />
       <span className="sidebar-version-number">{label}</span>
-      <span className="sidebar-version-meta" aria-hidden="true">
-        {update.latest && <span className="sidebar-version-dot" />}
-        <span className="sidebar-version-hint">{hint}</span>
-        <ChevronRight className="sidebar-footer-arrow sidebar-version-arrow" aria-hidden="true" />
-      </span>
+      {update.latest && <span aria-hidden="true" className="sidebar-version-dot" />}
     </button>
   );
 }

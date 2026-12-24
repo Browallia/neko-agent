@@ -78,7 +78,7 @@ test("dynamic quotas render in order with safe management links and distinct min
   };
   act(() => root.render(createElement(Gauges, { data, usage: {}, accounts: {} })));
   const cards = document.querySelectorAll(".gauges");
-  assert.match(cards[2].textContent, /Bridge已就绪.*19%.*重置/);
+  assert.match(cards[2].textContent, /Bridge已就绪.*重置.*19%/);
   assert.match(cards[3].textContent, /Test API.*\$12\.50/);
   assert.match(cards[4].textContent, /待配余额令牌/);
   assert.match(cards[5].textContent, /DeepSeek DSH/);
@@ -86,7 +86,9 @@ test("dynamic quotas render in order with safe management links and distinct min
   assert.equal(document.querySelector(".quota-manage").rel, "noopener noreferrer");
   act(() => root.render(createElement(QuotaRingsWidget, { quotas: data })));
   const radii = [...document.querySelectorAll(".qr-svg g")].map(g => g.firstElementChild.getAttribute("r"));
-  assert.equal(new Set(radii).size, 5);
+  assert.deepEqual([...document.querySelectorAll(".qr-svg g")].map(g => g.getAttribute("data-provider")),
+    ["agy", "codex", "codex_provider"]);
+  assert.equal(new Set(radii).size, 3);
   act(() => document.querySelector(".qr-trigger").focus());
   assert.match(document.querySelector(".qr-hover-list").textContent, /Bridge.*19%.*Test API.*\$12\.50/);
   act(() => root.unmount());

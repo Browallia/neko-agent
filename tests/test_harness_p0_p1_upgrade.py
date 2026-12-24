@@ -439,7 +439,7 @@ def test_p0_1_storage_context_messages_eliminates_double_injection_when_ledger_p
         sys_text = msgs[0]["content"]
         assert "最近后台子任务状态" not in sys_text
         assert "提交季度报告" not in sys_text
-        assert "架构评审纪要" in sys_text
+        assert "架构评审纪要" not in sys_text
 
 
 def test_p0_1_last_mid_watermark_catches_interleaved_and_polished_callbacks(isolated_env, monkeypatch):
@@ -1068,3 +1068,20 @@ def test_p0_3_dispatch_subtask_tool_passes_task_mode_through(isolated_env, monke
     assert payload["target_effort"] == "xhigh"
     assert row["task_mode"] == "design"
     assert row["target_effort"] == "xhigh"
+
+
+def test_wiki_index_pinned_then_recent_top_twelve(isolated_env):
+    with storage.database() as db:
+        for i in range(15):
+            db.execute(
+                "INSERT INTO wiki_pages(space_slug,slug,title,pinned,updated_at) VALUES ('work',?,?,?,?)",
+                (f"page-{i:02}", f"标题{i}", i == 1, f"2026-01-{i+1:02}"),
+            )
+        expected = [f"- [[work/page-{i:02}|标题{i}]]" for i in [1, *range(14, 3, -1)]]
+        assert wiki_engine.compact_index(db).splitlines() == expected
+        env = harness.assemble_prompt(
+            db, domain="work", turn={"id": 1, "domain": "work", "content": "你好"}, text_for_model="你好",
+        )
+        heading, *pointers = env.wiki_index.splitlines()
+        assert "最多 12 条" in heading and "index.md" not in heading
+        assert pointers == expected

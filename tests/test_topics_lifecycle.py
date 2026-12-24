@@ -81,9 +81,9 @@ def test_manual_state_lock_prevents_cluster_reactivation(client, status):
 def test_decay_periods_and_live_work_guards(env_home):
     now = datetime.now(UTC).replace(microsecond=0)
     with storage.database() as db:
-        normal, _ = seed_topic(db, now - timedelta(days=5), "日报配置检查")
+        normal, _ = seed_topic(db, now - timedelta(hours=72), "日报配置检查")
         recent, _ = seed_topic(
-            db, now - timedelta(days=5) + timedelta(seconds=1), "校验配置变更"
+            db, now - timedelta(hours=72) + timedelta(seconds=1), "校验配置变更"
         )
         waiting, _ = seed_topic(
             db, now - timedelta(days=6), "供应商需求确认", wait_state="waiting_external"
@@ -423,15 +423,12 @@ def test_organizer_offers_first_classification_candidates_and_limits_writes(env_
     quote = "等待供应商提交修订后再复审"
     with storage.database() as db:
         omitted, _ = seed_topic(db, now - timedelta(days=10), "更早的供应商接口设计", space="work")
-        for number in range(8):
+        for number in range(12):
             seed_topic(db, now - timedelta(days=2), f"近期工作计划 {number}", space="work")
         target, _ = seed_topic(db, now - timedelta(days=1), "供应商接口设计", space="work")
         linked, _ = seed_topic(db, now - timedelta(days=1), "供应商接入评审", space="work")
         other, _ = seed_topic(db, now - timedelta(days=1), "个人订阅更新", space="daily")
         mid = add_turn(db, now, "同步供应商接入评审结果", domain=None, archived=0, reply=quote)
-    monkeypatch.setattr(organizer.semantic_router, "classify_and_update_turn", lambda _: (
-        organizer.semantic_router.SemanticDecision("work", "low")
-    ))
     original_apply = topics.apply_turn_updates
 
     def verify_candidates(db, mid, space, updates, candidates):
@@ -447,7 +444,7 @@ def test_organizer_offers_first_classification_candidates_and_limits_writes(env_
         assert {target, linked} <= offered["work"]
         assert other in offered["daily"] and omitted not in offered["work"]
         return {
-            "domain": "work", "archived": True, "topic_id": linked,
+            "domain": "work", "archived": True, "domain_confidence": "high", "topic_id": linked,
             "topic_updates": [
                 {"topic_id": tid, "progress": quote, "evidence": quote, "closure_signal": "waiting_external"}
                 for tid in (target, other, omitted)
@@ -732,8 +729,8 @@ def test_pointers_and_wiki_expansion_use_different_activity_windows(
         seed_topic(db, now - timedelta(hours=2), "最新发布进展")
         seed_topic(db, now - timedelta(hours=3), "近期复盘结果")
         seed_topic(db, now - timedelta(hours=4), "第三近期主题")
-        seed_topic(db, now - timedelta(days=5), "七天内普通主题")
-        seed_topic(db, now - timedelta(days=8), "已过期普通主题")
+        seed_topic(db, now - timedelta(hours=71), "三天内普通主题")
+        seed_topic(db, now - timedelta(hours=73), "已过期普通主题")
         seed_topic(
             db, now - timedelta(days=13), "等待作者修改", wait_state="waiting_external"
         )
@@ -750,7 +747,7 @@ def test_pointers_and_wiki_expansion_use_different_activity_windows(
         pointers, titles = harness.active_space_topic_pointers(db, now=now)
         assert titles == ["最新发布进展", "近期复盘结果"]
         for title in (
-            "七天内普通主题",
+            "三天内普通主题",
             "等待作者修改（等外部）",
             "长期置顶主题",
             "仍有待办主题",

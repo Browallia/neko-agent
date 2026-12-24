@@ -74,7 +74,7 @@ def test_chinese_bootstrap_keeps_priority_fields_and_four_recent_turns():
     assert all(f"第{i}轮提问" in bootstrap for i in range(2, 6))
     assert "第1轮提问" not in bootstrap
     assert len(bootstrap) <= cli_chat._BOOTSTRAP_CHARS
-    assert "核心记忆" in bootstrap
+    assert "核心记忆" not in payload
 
 
 def test_context_messages_exposes_native_background_fields(agent_home):
@@ -91,7 +91,7 @@ def test_context_messages_exposes_native_background_fields(agent_home):
         )
     assert "中文摘要" in background["summary"]
     assert background["handoff_note"] == "交接说明"
-    assert "核心记忆摘要" in background["core_memory"]
+    assert "core_memory" not in background
     assert "profile" in background
 
 
@@ -238,3 +238,83 @@ def test_handoff_rule_summary_refreshes_mirror_and_retires_dsh(agent_home, monke
     assert "触发方式：handoff" in mirror
     assert "用户消息" in mirror
     assert retired == [True]
+
+
+def test_archived_notes_stay_in_database_not_prompts(agent_home):
+    first = add_turns(6)[0]
+    with storage.database() as db:
+        db.execute("UPDATE messages SET archived=1, filed=1 WHERE id=?", (first,))
+        for background in (None, {}):
+            messages = storage.context_messages(
+                db, "系统", "当前消息", "daily", recent_limit=4, cold_background=background,
+            )
+            assert "用户消息 0" not in str((messages, background))
+        assert db.execute("SELECT content FROM messages WHERE id=?", (first,)).fetchone()[0] == "用户消息 0"
+
+
+def test_whole_summary_lines_survive_llm_and_bootstrap(monkeypatch):
+    kept = "### 关键事实与已确认信息\n" + "- 已确认完整事实。\n" * 175 + "- 最后一项。"
+    long = kept + "\n- 不应出现" + "长" * 500
+    assert 1500 < len(kept) < compaction.MAX_SUMMARY_CHARS < len(long)
+
+    def complete(messages):
+        assert "behavior.md" in messages[0]["content"] and "全局路由规则" in messages[0]["content"]
+        assert messages[1]["content"].startswith("【已有会话摘要】\n" + kept + "\n\n")
+        return long
+
+    monkeypatch.setattr(deepseek.aux_llm, "complete", complete)
+    assert deepseek.summarize_context(long, "继续") == kept
+    prompt = cli_chat.NativePrompt(envelope(), summary=long)
+    bootstrap, overflow, _ = cli_chat._native_bootstrap(prompt, [], "")
+    assert kept in bootstrap and "不应出现" not in bootstrap and not overflow
+
+
+def test_rule_summary_does_not_copy_l0_routes(agent_home):
+    with storage.database() as db:
+        result = compaction._deterministic_summary(
+            db, "### 已做决策与偏好约定\n- 路由规则：旧规则\n- 本次决定", [], "- 新规则",
+        )
+    assert "本次决定" in result and "规则" not in result
+
+
+def test_recent_dialogue_keeps_whole_turns_without_delta_spill():
+    history = [
+        {"role": "user", "content": "旧问题"},
+        {"role": "assistant", "content": "旧答" * 1300},
+        {"role": "user", "content": "完整问题"},
+        {"role": "assistant", "content": "答" * 1800 + "完整结尾"},
+        {"role": "user", "content": "最后问题"},
+        {"role": "assistant", "content": "最后回复"},
+    ]
+    payload, *_ = cli_chat._native_payloads(
+        [{"role": "system"}, *history, {"role": "user", "content": "本轮"}],
+        cli_chat.NativePrompt(envelope()), {}, "codex", [], "", resumed=False,
+    )
+    assert "旧问题" not in payload and "旧答" not in payload
+    assert payload.count(cli_chat._format_dialogue_transcript(history[2:])) == 1
+    assert payload.count("最后回复") == 1 and "<turn_delta>" not in payload
+    assert cli_chat._recent_dialogue(history[-2:], 10) == "[助手]\n最后回复"
+    history[-1]["content"] = "过长" * 200 + "\n完整末行。"
+    tail = cli_chat._recent_dialogue(history, 60)
+    assert tail.endswith("完整末行。") and "过长过长" not in tail and len(tail) <= 60
+    history[-1]["content"] = "超长" * 200 + "。保留这句话。"
+    assert cli_chat._recent_dialogue(history, 60).endswith("\n保留这句话。")
+
+
+def test_native_storage_and_bootstrap_use_body_budget_without_preclipping(agent_home):
+    ids = add_turns(5)
+    body = "- " + "甲" * (compaction.MAX_SUMMARY_CHARS - 2)
+    with storage.database() as db:
+        compaction._insert_summary(
+            db, 1, {"upto_message_id": ids[0], "source_count": 1, "char_count_before": 3000},
+            body + "\n- 超出预算", mode="manual", quality="llm", reason="manual",
+        )
+        background = {}
+        messages = storage.context_messages(
+            db, "系统", "本轮", "daily", max_turn_chars=2, cold_background=background,
+        )
+    prompt = cli_chat.NativePrompt(envelope(), **background)
+    payload, *_ = cli_chat._native_payloads(messages, prompt, {}, "codex", [], "", resumed=False)
+    assert body in payload and "超出预算" not in payload
+    assert "用户消息 4" in payload and "助手回复 4" in payload
+    assert len(payload) <= cli_chat._BOOTSTRAP_CHARS + len("本轮")

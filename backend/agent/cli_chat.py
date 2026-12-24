@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -21,6 +22,7 @@ from typing import Any
 from backend.agent.harness import PromptEnvelope
 from backend.agent.reply_sanitizer import sanitize_reply
 from backend.core import config, media, storage, telemetry
+from backend.core.context_budget import complete_lines
 from backend.core.storage import count_tokens
 from backend.knowledge.router import SECRET
 from backend.runtime import runners
@@ -290,7 +292,7 @@ class NativePrompt:
     envelope: PromptEnvelope
     summary: str = ""
     handoff_note: str = ""
-    core_memory: str = ""
+    core_memory: str = ""  # Legacy constructor argument; never injected.
     profile: str = ""
     directives: str = ""
     epoch: int | None = None
@@ -314,43 +316,78 @@ _BOOTSTRAP_CHARS = 5600  # About 3,500 tokens at 1.6 characters per token.
 _WIKI_HEADING = "## 相关 Wiki 记忆（完整内容用 read_wiki）"
 
 
+def _recent_dialogue(history, budget: int) -> str:
+    """Keep a contiguous suffix of up to four turns, including their tool exchanges."""
+    starts = [i for i, msg in enumerate(history) if msg.get("role") == "user"]
+    transcript = ""
+    for start in reversed(starts[-4:] or [0]):
+        candidate = _format_dialogue_transcript(history[start:])
+        if len(candidate) > budget:
+            break
+        transcript = candidate
+    if transcript:
+        return transcript
+
+    # An oversized final turn can still have a useful final message or closing lines.
+    for msg in reversed(history):
+        content = str(msg.get("content") or "").strip()
+        if not content:
+            continue
+        tail = _format_dialogue_transcript([msg])
+        if len(tail) <= budget:
+            return tail
+        label = tail.partition("\n")[0] + "\n（前文过长，已省略）"
+        available = budget - len(label) - 1
+        if available <= 0:
+            return label if len(label) <= budget else ""
+        # Include the boundary just before the suffix, even for an exact fit.
+        window = content[-(available + 1):]
+        boundary = re.search(r"[\n。！？]|[.!?](?=\s)", window)
+        suffix = window[boundary.end():].strip() if boundary else ""
+        return f"{label}\n{suffix}" if suffix else label
+    return ""
+
+
 def _native_bootstrap(prompt, history, ledger):
     env = prompt.envelope
     remaining = _BOOTSTRAP_CHARS - len(_tagged("session_bootstrap", "x")) + 1
     sections, overflow = [], []
-    def include(text, limit):
+
+    def include_complete(text):
         nonlocal remaining
+        if text and len(text) < remaining:
+            sections.append(text)
+            remaining -= len(text) + 1
+
+    def include(text, limit):
         if not text:
             return
         size = min(len(text), limit, max(0, remaining - 1))
-        if size:
-            sections.append(text[:size])
-            remaining -= size + 1
+        include_complete(text[:size])
         if size < len(text):
             overflow.append(text[size:])
 
     include(prompt.handoff_note, 900)
-    include(prompt.summary, 1500)
+    # Storage adds a safety heading outside the summary body budget.
+    heading, sep, body = prompt.summary.partition("\n")
+    if sep and heading.startswith("## 会话上下文摘要"):
+        summary = heading + sep + complete_lines(body)
+    else:
+        summary = complete_lines(prompt.summary)
+    include_complete(summary)
     if history:
-        user_positions = [i for i, msg in enumerate(history) if msg.get("role") == "user"]
-        recent = history[user_positions[-4]:] if len(user_positions) >= 4 else history
         heading = "## 近期对话\n"
-        dialogue_budget = min(1900, max(0, remaining - len(heading) - 1))
-        if dialogue_budget:
-            transcript = _format_dialogue_transcript(recent)
-            if len(transcript) > dialogue_budget:
-                per_message = max(0, dialogue_budget // len(recent) - 14)
-                transcript = _format_dialogue_transcript([
-                    {**msg, "content": str(msg.get("content") or "")[:per_message]} for msg in recent
-                ])
-            if transcript:
-                include(heading + transcript, len(heading) + dialogue_budget)
+        reserve = min(len(ledger), 1000) + min(len(env.scope), 160) + 3
+        budget = min(2600, remaining - reserve - len(heading))
+        transcript = _recent_dialogue(history, budget)
+        if transcript:
+            include_complete(heading + transcript)
     include(ledger, 1000)
     include(env.scope, 160)
 
     wiki_lines = "\n".join(line for _, line in env.wiki_hits[:2])[:600]
     wiki = _WIKI_HEADING + "\n" + wiki_lines if wiki_lines else ""
-    optional = [text for text in (prompt.core_memory, prompt.profile, env.wiki_index, env.directory, wiki) if text]
+    optional = [text for text in (prompt.profile, env.wiki_index, env.directory, wiki) if text]
     # Reserve a share for each section first, then redistribute unused shares.
     if optional and remaining > len(optional):
         remaining -= len(optional)
@@ -361,7 +398,9 @@ def _native_bootstrap(prompt, history, ledger):
             extra = min(len(text) - sizes[i], remaining)
             sizes[i] += extra
             remaining -= extra
-        sections.extend(text[:size] for text, size in zip(optional, sizes, strict=True) if size)
+        for text, size in zip(optional, sizes, strict=True):
+            if size:
+                sections.append(complete_lines(text, size) if text == env.wiki_index else text[:size])
         if wiki:
             wiki_lines = wiki[:sizes[-1]].removeprefix(_WIKI_HEADING + "\n")
     else:

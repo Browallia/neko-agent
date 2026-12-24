@@ -1,5 +1,5 @@
 import { useState, useSyncExternalStore } from "react";
-import { ChevronRight, Download } from "lucide-react";
+import { Download } from "lucide-react";
 import type { createPwaInstall } from "../lib/pwa-install";
 import { DialogClose, ModalDialog } from "./modal-dialog";
 
@@ -27,11 +27,7 @@ function InstallButton({ install }: { install: InstallControl }) {
         aria-label={label}
         onClick={handleClick}
       >
-        <span className="pwa-install-icon">
-          <Download aria-hidden="true" />
-        </span>
-        <span className="pwa-install-label">{label}</span>
-        <ChevronRight className="pwa-install-arrow" aria-hidden="true" />
+        <Download aria-hidden="true" />
       </button>
       {guideOpen && (
         <ModalDialog

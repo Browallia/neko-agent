@@ -646,6 +646,7 @@ def test_p1_1_review_and_notification_agree(
     expected_prompt_sub,
 ):
     events_seen = []
+    monkeypatch.setattr(organizer, "submit", lambda _: None)
     monkeypatch.setattr(subtasks, "resolve_route", lambda *a, **kw: ("codex", "default", None))
     monkeypatch.setattr(events, "has_domain_listeners", lambda: True)
     monkeypatch.setattr(events, "emit_domain_event", lambda event, data: events_seen.append((event, data)))

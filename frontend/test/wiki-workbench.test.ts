@@ -9,7 +9,7 @@ import { isPluginHash, usePluginHistory } from "../src/hooks/use-plugin-history.
 import { allowWikiNavigation, parseWikiHash, wikiHash } from "../src/lib/wiki/wiki-route.ts";
 import { wikiIndex } from "../src/lib/wiki/wiki-index.ts";
 import { localGraph } from "../src/lib/wiki/wiki-local-graph.ts";
-import { filterGraph, fitGraph, hitNode, labelBudget, makeLayout, nodeTree, zoomAt } from "../src/lib/wiki/wiki-graph-engine.ts";
+import { filterGraph, fitGraph, hitNode, labelBudget, makeLayout, neighborhood, nodeTree, zoomAt } from "../src/lib/wiki/wiki-graph-engine.ts";
 import type { WikiGraphData, WikiGraphNode } from "../src/lib/wiki/wiki-types.ts";
 
 const window = new Window({ url: "https://neko.example/" });
@@ -260,4 +260,25 @@ test("snapshot rollback requires a second confirmation, sends the selected SHA a
   assert.equal(calls[2][1]?.method, "POST");
   assert.deepEqual(JSON.parse(String(calls[2][1]?.body)), { sha: "abcd123" });
   assert.deepEqual(recovered, [12]);
+});
+
+test("full-screen local graph follows both directions and applies hop limits after filtering", () => {
+  const data: WikiGraphData = {
+    nodes: [node(1), node(2), node(3), node(4), node(5)], spaces: [],
+    stats: { node_count: 5, edge_count: 4, orphan_count: 0 },
+    edges: [{ source: 2, target: 1, kind: "wikilink" }, { source: 1, target: 3, kind: "relation" },
+      { source: 4, target: 2, kind: "wikilink" }, { source: 3, target: 5, kind: "semantic" }],
+  };
+  const filtered = filterGraph(data, { kinds: new Set(["wikilink", "relation"]) });
+  assert.deepEqual(neighborhood(filtered, 1, 1).nodes.map(n => n.id), [1, 2, 3]);
+  const local = neighborhood(filtered, 1, 2);
+  assert.deepEqual(local.nodes.map(n => n.id), [1, 2, 3, 4]);
+  assert.equal(local.edges.length, 3);
+  for (const width of [390, 960]) {
+    const layout = makeLayout(local.nodes, local.edges, { root: 1, width, height: 600 });
+    layout.simulation.tick(130);
+    assert.ok(layout.points.every(p => Number.isFinite(p.x) && Number.isFinite(p.y)));
+    const center = layout.byId.get(1)!;
+    assert.equal(hitNode(nodeTree(layout.points), { x: center.x + 25, y: center.y }, 1, false, new Map([[1, 27]]))?.id, 1);
+  }
 });

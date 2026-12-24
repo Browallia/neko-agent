@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, BookOpen, ListTree, Menu, Network, Search, Waypoints } from "lucide-react";
+import { BookOpen, ChevronDown, ChevronRight, Ellipsis, Folder, History, ListTree, Menu, Moon, PanelLeft, PanelRight, Pencil, Pin, Search, Sun, Trash2, Waypoints } from "lucide-react";
 import type { Space } from "../library";
 import type { AppEvent } from "../../hooks/use-events";
 import type { WikiGraphData, WikiGraphNode } from "../../lib/wiki/wiki-types";
@@ -47,14 +47,17 @@ type Props = {
   returnToMain: () => void;
   openConversation: (id: number) => void;
   openNavigation: () => void;
+  toggleTheme: () => void;
 };
 
 export default function WikiWorkspace({ api, route, spaces, navigate, navigationGuard, subscribeEvents,
-  changed, notify, returnToMain, openConversation, openNavigation }: Props) {
+  changed, notify, returnToMain, openConversation, openNavigation, toggleTheme }: Props) {
   const [mobile, setMobile] = useState(() => matchMedia(mobileQuery).matches);
   const [directoryPanel, setDirectoryPanel] = useState(false);
   const [dialogBusy, setDialogBusy] = useState(false);
   const [directoryCollapsed, setDirectoryCollapsed] = useState(false);
+  const [graphDirectory, setGraphDirectory] = useState(false);
+  const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
   const [infoPanel, setInfoPanel] = useState(false);
   const [snapshots, setSnapshots] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -85,11 +88,21 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   const cache = useRef(new Map<number, { version: number; page: WikiPage }>());
   const detailRequest = useRef<AbortController | null>(null);
   const reader = useRef<HTMLDivElement>(null);
+  const readingOffsets = useRef(new Map<number, number>());
   const search = useRef<HTMLInputElement>(null);
   const searchRequested = useRef(false);
   const index = useMemo(() => wikiIndex(graph?.nodes ?? []), [graph]);
   const editing = route.kind === "page" && Boolean(route.edit);
   const graphMode = route.kind === "graph";
+  const hideDirectory = graphMode ? !graphDirectory : directoryCollapsed;
+  const more = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    const dismiss = (event: PointerEvent) => {
+      if (more.current && !more.current.contains(event.target as Node)) more.current.open = false;
+    };
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, []);
 
   const pages = useMemo(() => {
     const all = new Map<number, WikiCatalogPage>(graph?.nodes.map((node) => [node.id, {
@@ -235,6 +248,17 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     reader.current?.scrollTo(0, 0);
   }, [pageId, editing, graphMode]);
 
+  // Keep reading positions within this workspace, never in the editor or across accounts.
+  useLayoutEffect(() => {
+    const element = reader.current;
+    const id = page?.id;
+    if (editing || id === undefined || !element) return;
+    element.scrollTop = readingOffsets.current.get(id) ?? 0;
+    const remember = () => readingOffsets.current.set(id, element.scrollTop);
+    element.addEventListener("scroll", remember, { passive: true });
+    return () => element.removeEventListener("scroll", remember);
+  }, [editing, page?.id]);
+
   useEffect(() => {
     if (route.kind === "page" && page?.id === route.id) {
       rememberPage(route.id);
@@ -278,13 +302,14 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     if (!searchRequested.current || !search.current) return;
     searchRequested.current = false;
     search.current.focus();
-  }, [directoryPanel, directoryCollapsed]);
+  }, [directoryPanel, hideDirectory]);
 
   function focusSearch() {
     if (search.current) { search.current.focus(); return; }
     searchRequested.current = true;
-    setDirectoryCollapsed(false);
     if (mobile) setDirectoryPanel(true);
+    else if (graphMode) setGraphDirectory(true);
+    else setDirectoryCollapsed(false);
   }
   function retainHomePage() {
     if (route.kind === "home" && page) navigate({ kind: "page", id: page.id }, true);
@@ -386,30 +411,62 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
 
   return <div className="wiki-workspace">
     <div className="wiki-toolbar">
-      {mobile && <button type="button" aria-label="打开主导航" onClick={openNavigation}><Menu size={18} /></button>}
-      <button type="button" className="wiki-return" aria-label="返回主会话" title="返回主会话" onClick={returnToMain}>
-        <ArrowLeft size={18} aria-hidden="true" />{!mobile && "返回主会话"}
-      </button>
-      <button type="button" aria-label={directoryCollapsed || mobile ? "打开目录" : "折叠目录"} onClick={() =>
-        mobile ? route.kind === "home" ? focusSearch() : setDirectoryPanel(true) : setDirectoryCollapsed(!directoryCollapsed)}><ListTree size={17} />目录</button>
-      <div className="wiki-mode" role="group" aria-label="Wiki 模式">
-        <button aria-pressed={!graphMode} onClick={() => {
-          if (graphMode) lastPage ? openPage(lastPage) : navigate({ kind: "home" });
-        }}><BookOpen size={15} />阅读</button>
-        <button aria-pressed={graphMode} onClick={() => { if (!graphMode) openGraph(); }}><Network size={15} />图谱</button>
+      <div className="wiki-brand">
+        <button type="button" className="wiki-nav" aria-label="打开主导航" title="打开主导航" onClick={openNavigation}>
+          {mobile ? <Menu /> : <><span>Wiki</span><ChevronDown /></>}
+        </button>
+        <button type="button" className="wiki-return" aria-label="返回主会话" title="返回主会话" onClick={returnToMain}>
+          <img src="./avatar.png" alt="" />{!mobile && <strong>Neko</strong>}
+        </button>
+        <button type="button" className="wiki-tree-toggle" aria-label={hideDirectory || mobile ? "打开目录" : "折叠目录"}
+          title={hideDirectory || mobile ? "打开目录" : "折叠目录"} onClick={() => {
+            if (mobile) route.kind === "home" ? focusSearch() : setDirectoryPanel(true);
+            else if (graphMode) setGraphDirectory(!graphDirectory);
+            else setDirectoryCollapsed(!directoryCollapsed);
+          }}>{graphMode ? <ListTree /> : <PanelLeft />}</button>
       </div>
-      <button type="button" aria-label="搜索 Wiki 目录" title="搜索 Wiki（⌘/Ctrl+K）" onClick={focusSearch}><Search size={18} /></button>
-      <span className="wiki-toolbar-title">{page?.title ?? "Wiki"}</span>
-      {page && !editing && <button className="wiki-inspect-toggle" onClick={() => setInfoPanel(true)}>
-        <Waypoints size={17} />关联与大纲{page.backlinks?.length ? ` · ${page.backlinks.length}` : ""}
-      </button>}
+      <div className="wiki-crumb">
+        {graphMode ? <><Waypoints /><strong>知识图谱</strong></> : <><Folder />{spaceName}<ChevronRight />
+          <span className="wiki-toolbar-title" title={page?.title}>{page?.title ?? "Wiki"}</span></>}
+      </div>
+      <div className="wiki-mode" data-graph={graphMode} role="group" aria-label="Wiki 模式">
+        <button type="button" aria-pressed={!graphMode} onClick={() => {
+          if (graphMode) lastPage ? openPage(lastPage) : navigate({ kind: "home" });
+        }}><BookOpen />阅读</button>
+        <button type="button" aria-pressed={graphMode} onClick={() => { if (!graphMode) openGraph(); }}><Waypoints />图谱</button>
+      </div>
+      <div className="wiki-page-actions">
+        {(mobile || hideDirectory) && <button type="button" aria-label="搜索 Wiki 目录" title="搜索 Wiki（⌘/Ctrl+K）" onClick={focusSearch}><Search /></button>}
+        <button type="button" className="wiki-theme" aria-label="切换日夜主题" title="切换日夜主题" onClick={toggleTheme}><Sun /><Moon /></button>
+        {!mobile && <button type="button" className="wiki-history" onClick={() => setSnapshots(true)}><History />快照历史</button>}
+        {page && !editing && <>
+          {!mobile && <button type="button" className="primary" onClick={() => openPage(page.id, true)}><Pencil />编辑</button>}
+          <details ref={more} className="wiki-more" key={page.id}
+            onBlur={(event) => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}
+            onKeyDown={event => { if (event.key === "Escape") {
+              event.currentTarget.open = false;
+              event.currentTarget.querySelector("summary")?.focus();
+            } }}>
+            <summary aria-label="更多专页操作" title="更多专页操作"><Ellipsis /></summary>
+            <div onClick={() => { if (more.current) more.current.open = false; }}>
+              <button type="button" onClick={() => openGraph(page.id)}><Waypoints />在图谱中定位 ↗</button>
+              <button type="button" aria-pressed={Boolean(page.pinned)} disabled={saving} onClick={() => void write("PUT", { pinned: !page.pinned })}><Pin />{page.pinned ? "取消置顶" : "置顶"}</button>
+              <button type="button" className="wiki-danger" onClick={() => { setOperationError(""); setDeleting(true); }}><Trash2 />删除</button>
+            </div>
+          </details>
+          {!mobile && <button type="button" aria-label="关联与大纲" title="关联与大纲" onClick={() => {
+            if (matchMedia("(min-width: 1200px)").matches) setInspectorCollapsed(!inspectorCollapsed);
+            else setInfoPanel(true);
+          }}><PanelRight /></button>}
+        </>}
+      </div>
     </div>
-    <div className={`wiki-columns${directoryCollapsed ? " is-directory-collapsed" : ""}${graphMode ? " is-graph" : ""}${page && !editing ? " has-inspector" : ""}`}>
-      {!mobile && !directoryCollapsed && <aside className="wiki-sidebar" aria-label="Wiki 目录">{sidebar}</aside>}
+    <div className={`wiki-columns${hideDirectory ? " is-directory-collapsed" : ""}${page && !editing && !inspectorCollapsed ? " has-inspector" : ""}`}>
+      {!mobile && !hideDirectory && <aside className="wiki-sidebar" aria-label="Wiki 目录">{sidebar}</aside>}
       {graphMode ? <div className="wiki-global-slot">
-        {graphError && <p role="alert">{graphError} <button onClick={() => refreshData()}>重试</button></p>}
+        {graphError && <p role="alert">{graphError} <button type="button" onClick={() => refreshData()}>重试</button></p>}
         {graph ? <Suspense fallback={<p role="status">正在加载图谱…</p>}>
-          <WikiGlobalGraph data={graph} space={route.space} focus={route.focus} mobile={mobile}
+          <WikiGlobalGraph data={graph} space={route.space} focus={route.focus} lastPage={lastPage} mobile={mobile}
             selectSpace={(space) => navigate({ kind: "graph", space })} openPage={openPage} />
         </Suspense> : !graphError && <p role="status">正在读取图谱…</p>}
       </div> : mobile && route.kind === "home" ? <div className="wiki-home-directory">{sidebar}</div> :
@@ -439,14 +496,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
                 <WikiBody content={parseWikiMarkdown(draft.conclusions, "wiki-preview")} {...bodyProps} />
               </WikiReader>} />
           </Suspense> : <>
-            <div className="wiki-page-actions">
-              <button onClick={() => openGraph(page.id)}>在图谱中定位 ↗</button>
-              <button aria-pressed={Boolean(page.pinned)} disabled={saving} onClick={() => void write("PUT", { pinned: !page.pinned })}>{page.pinned ? "取消置顶" : "置顶"}</button>
-              <button onClick={() => setSnapshots(true)}>快照历史</button>
-              <button onClick={() => openPage(page.id, true)}>编辑</button>
-              <button className="wiki-warn" onClick={() => { setOperationError(""); setDeleting(true); }}>删除</button>
-            </div>
-            <WikiReader page={page} spaceName={spaceName ?? page.space_slug}>
+            <WikiReader key={page.id} page={page} spaceName={spaceName ?? page.space_slug}>
               {page.conclusions && <WikiBody content={content} {...bodyProps} />}
               {mobile && <div className="wiki-inline-inspector"><WikiInspector page={page} nodes={index.byId}
                 edges={(graph ?? emptyGraph).edges} toc={content.toc} active={activeHeading} jump={jump} openPage={openPage}
@@ -455,22 +505,22 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
           </> : <div className="wiki-placeholder">
             <BookOpen size={28} />
             <p role={pageError ? "alert" : "status"}>{pageError || (pageId ? "正在打开专页…" : catalog ? "从目录选择或新建专页。" : "正在打开 Wiki…")}</p>
-            {pageError && <button onClick={() => navigate({ kind: "home" })}>返回目录</button>}
+            {pageError && <button type="button" onClick={() => navigate({ kind: "home" })}>返回目录</button>}
           </div>}
         </div>}
-      {page && !editing && <aside className="wiki-inspector" aria-label="关联与大纲">{inspector}</aside>}
+      {page && !editing && !inspectorCollapsed && <aside className="wiki-inspector" aria-label="关联与大纲">{inspector}</aside>}
     </div>
     {mobile && page && !editing && <div className="wiki-bottom">
-      <button onClick={() => setDirectoryPanel(true)}>目录</button>
-      <button onClick={() => setInfoPanel(true)}>大纲与关联</button>
-      <button onClick={() => openPage(page.id, true)}>编辑</button>
-      <button onClick={() => setSnapshots(true)}>快照</button>
+      <button type="button" onClick={() => setDirectoryPanel(true)}><ListTree size={15} />目录</button>
+      <button type="button" aria-label="大纲与关联" onClick={() => setInfoPanel(true)}><Waypoints size={15} />关联</button>
+      <button type="button" className="wiki-edit-action" onClick={() => openPage(page.id, true)}><Pencil size={14} aria-hidden="true" />编辑</button>
+      <button type="button" onClick={() => setSnapshots(true)}><History size={15} />快照</button>
     </div>}
     {mobile && directoryPanel && route.kind !== "home" && <WikiDialog title="Wiki 目录" variant="wiki-directory-sheet" onDismiss={() => setDirectoryPanel(false)}>{sidebar}</WikiDialog>}
     {page && infoPanel && <WikiDialog title="关联与大纲" variant="wiki-inspector-sheet" onDismiss={() => setInfoPanel(false)}>{inspector}</WikiDialog>}
     {preview && <WikiDialog title={preview.title} variant="wiki-node-sheet" onDismiss={() => setPreview(undefined)}>
       <WikiNodeSummary node={preview} />
-      <button className="primary" onClick={() => openPage(preview.id)}>打开专页 →</button>
+      <button type="button" className="primary" onClick={() => openPage(preview.id)}>打开专页 →</button>
     </WikiDialog>}
     {creating && <WikiCreateDialog api={api} spaces={spaces} pages={pages} initial={creating} onPending={dialogPending} onDismiss={() => setCreating(undefined)}
       onCreate={(created) => {
@@ -496,6 +546,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
         setDetail(undefined);
         setGraph(undefined);
         setCatalog(undefined);
+        readingOffsets.current.clear();
         setIssues([]);
         setSnapshots(false);
         refresh();
@@ -505,8 +556,8 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
       <p>删除「{page.title}」？原件仍保留。</p>
       {operationError && <p role="alert">{operationError}</p>}
       <div className="wiki-action-row">
-        <button disabled={saving} onClick={() => setDeleting(false)}>取消</button>
-        <button disabled={saving} className="wiki-danger" onClick={() => void write("DELETE", undefined, () => {
+        <button type="button" disabled={saving} onClick={() => setDeleting(false)}>取消</button>
+        <button type="button" disabled={saving} className="wiki-danger" onClick={() => void write("DELETE", undefined, () => {
           setDeleting(false);
           navigate({ kind: "home" }, true);
           notify("Wiki 专页已删除");

@@ -1066,10 +1066,13 @@ export function PluginConfigPage({ plugin, api, busy, leave, toggle, initiallyOp
     <header className="plugin-config-header">
       <div className="plugin-toolbar">
         <button ref={back} className="pill plugin-back" type="button" disabled={busy} onClick={leave}>
-          <ArrowLeft size={16} aria-hidden="true" /> 插件中心
+          <span><ArrowLeft size={14} aria-hidden="true" /> 插件中心</span>
         </button>
         <div className="plugin-heading">
-          <h2 id={prefix + "-title"}>{plugin.manifest.name}</h2>
+          <div>
+            <h2 id={prefix + "-title"}>{plugin.manifest.name}</h2>
+            <small>v{plugin.manifest.version} · {source}</small>
+          </div>
           <PluginHealth plugin={plugin} />
         </div>
         <div className="plugin-header-controls">
@@ -1082,7 +1085,7 @@ export function PluginConfigPage({ plugin, api, busy, leave, toggle, initiallyOp
                 setDocsOpen(true);
               }
             }}>
-            <BookOpen size={16} aria-hidden="true" /> 图文教程
+            <span><BookOpen size={14} aria-hidden="true" /> 图文教程</span>
           </button>}
           <PluginSwitch plugin={plugin} disabled={busy} toggle={toggle} />
         </div>

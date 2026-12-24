@@ -222,7 +222,7 @@ def test_dreaming_extract_wiki_relations_and_pipeline(env_home, client, monkeypa
 
     # 3. Verify routines._dream invokes extract_wiki_relations right after curate_wiki
     order: list[str] = []
-    monkeypatch.setattr(dreaming, "reclassify_unassigned_turns", lambda now=None: [])
+    monkeypatch.setattr(dreaming, "reclassify_unassigned_turns", lambda **kwargs: [])
     monkeypatch.setattr(dreaming, "cluster_all_spaces", lambda **kwargs: None)
     monkeypatch.setattr(dreaming, "discover_spaces", lambda *a, **k: None)
     monkeypatch.setattr(dreaming, "discover_skills", lambda *a, **k: ("", [], []))

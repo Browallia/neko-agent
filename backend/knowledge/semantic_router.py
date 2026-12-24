@@ -54,7 +54,8 @@ _BATCH_SYSTEM_PROMPT = """你是个人助理夜间整理（Dreaming）的语义�
 1. 仅从给定的活跃空间 slug 中选择，严禁新建空间或编造不存在的 slug。
 2. 只有当对话（结合用户输入、助手回复及已完成子任务摘要）语义非常明确地属于某个已有活跃空间时，才返回该 slug 并标注 confidence="high"。
 3. 「日常」（daily）绝不是默认兜底分类！只有明确的日常事务、待办提醒、日程琐事才归入 daily。
-4. 普通闲聊、寒暄、随口追问热点/热梗、讨论系统自身能力、以及语义模糊或更像新独立主题的对话，一律返回 domain: null，不强行归类。"""
+4. space_hint 是可纠正的弱提示。结合 neighbors 和 context，仅在同一目标延续时继承空间；不要因孤立关键词跨空间归类。
+5. 普通闲聊、寒暄、随口追问热点/热梗、讨论系统自身能力、以及语义模糊的对话返回 domain: null。不要用近邻替代明确的新任务语义。"""
 
 _SIDE_TABLES = (
     "life_logs",
@@ -210,7 +211,7 @@ def classify_batch_semantic(
         {"role": "system", "content": _BATCH_SYSTEM_PROMPT},
         {"role": "user", "content": raw_json},
     ]
-    raw = aux_llm.complete(messages, structured=True, timeout=timeout, adapter=adapter)
+    raw = aux_llm.complete(messages, structured=True, timeout=timeout, adapter=adapter, max_attempts=1)
     if not isinstance(raw, dict):
         return {}
     assignments = raw.get("assignments")
@@ -242,6 +243,7 @@ def apply_domain_update(
     sync_record: bool = True,
     notify: bool = True,
     include_unarchived: bool = False,
+    missing_only: bool = False,
 ) -> bool:
     """Atomically assign `domain` to an unlocked, unassigned message inside an open transaction."""
     row = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
@@ -251,6 +253,8 @@ def apply_domain_update(
     if slug not in storage.labels(db, True):
         return False
     prev_domain = row["domain"]
+    if row["topic_locked"] and prev_domain != slug:
+        return False
     db.execute(
         "UPDATE messages SET domain=?, archived=1 WHERE id=? AND coalesce(domain_locked,0)=0",
         (slug, mid),
@@ -263,6 +267,7 @@ def apply_domain_update(
         )
         topics.refresh_activity(db, row["topic_id"])
         db.notify("topics")
+    topics.sync_merged_turns(db, mid, missing_only=missing_only)
     if sync_record and (row["content"] or "").strip():
         for table in _SIDE_TABLES:
             db.execute(f"DELETE FROM {table} WHERE source_msg_id=?", (mid,))
@@ -275,12 +280,12 @@ def apply_domain_update(
     return True
 
 
-def _has_active_subtasks(db, mid: int) -> bool:
+def has_active_subtasks(db, mid: int) -> bool:
     return bool(
         db.execute(
             """SELECT 1 FROM subtasks
                WHERE (message_id=? OR anchor_message_id=?)
-                 AND status IN ('queued', 'running')
+                 AND status IN ('queued', 'running', 'waiting_approval')
                LIMIT 1""",
             (mid, mid),
         ).fetchone()
@@ -296,9 +301,9 @@ def classify_and_update_turn(
     """Post-turn lightweight semantic classification for an unassigned main-chat turn."""
     with storage.database() as db:
         row = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-        if not row or not is_unassigned_row(row) or not (row["reply"] or "").strip():
+        if not row or not is_unassigned_row(row, include_unarchived=True) or not (row["reply"] or "").strip():
             return None
-        if _has_active_subtasks(db, mid):
+        if has_active_subtasks(db, mid):
             return None
         if topics.private_turn(row):
             return None
@@ -323,9 +328,9 @@ def classify_and_update_turn(
     if decision.domain and decision.confidence in ("high", "medium"):
         with storage.database() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not _has_active_subtasks(db, mid):
+            if not has_active_subtasks(db, mid):
                 apply_domain_update(
-                    db, mid, decision.domain, sync_record=True, notify=True
+                    db, mid, decision.domain, sync_record=True, notify=True, include_unarchived=True
                 )
     return decision
 
@@ -339,13 +344,13 @@ def classify_subtask_completion(
     """Semantically classify the anchor + callback turns when a subtask finishes."""
     with storage.database() as db:
         task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
-        if not task or task["status"] != "done":
+        if not task or task["status"] not in ("done", "failed", "cancelled"):
             return None
         anchor_id = task["anchor_message_id"] or task["message_id"]
         anchor = db.execute(
             "SELECT * FROM messages WHERE id=?", (anchor_id,)
         ).fetchone()
-        if not anchor:
+        if not anchor or has_active_subtasks(db, anchor_id):
             return None
 
         result_mid = task["result_message_id"]
@@ -365,13 +370,13 @@ def classify_subtask_completion(
             user_text = f"{anchor_text}\n任务说明：{prompt_text[:800]}".strip()
 
         cb_reply = ""
-        if result_mid:
+        if result_mid and task["status"] == "done":
             cb_row = db.execute(
                 "SELECT reply FROM messages WHERE id=?", (result_mid,)
             ).fetchone()
             if cb_row:
                 cb_reply = (cb_row["reply"] or "").strip()
-        subtask_summary = cb_reply or (task["result"] or "").strip()[:2000]
+        subtask_summary = (cb_reply or (task["result"] or "").strip()[:2000]) if task["status"] == "done" else ""
         subtask_title = (task["title"] or "").strip()
 
     if SECRET.search("\n".join((user_text, subtask_title, subtask_summary))):
@@ -389,6 +394,8 @@ def classify_subtask_completion(
     if decision.domain and decision.confidence in ("high", "medium"):
         with storage.database() as db:
             db.execute("BEGIN IMMEDIATE")
+            if has_active_subtasks(db, anchor_id):
+                return decision
             updated = apply_domain_update(
                 db, anchor_id, decision.domain, sync_record=True, notify=True
             )

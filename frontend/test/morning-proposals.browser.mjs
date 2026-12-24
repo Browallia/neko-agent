@@ -80,3 +80,69 @@ test("375px morning briefing resolves proposals in both the feed and the Dreamin
   assert.equal(await rows.count(), 1);
   assert.match(await rows.first().textContent(), /保留简洁的发布说明/);
 });
+
+test("Tide brief switches from live actions to the matching day and keeps the report readable at 390px", async (t) => {
+  const server = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)),
+    server: { host: "127.0.0.1", port: 0, hmr: false, watch: null } });
+  t.after(() => server.close());
+  await server.listen();
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(8500);
+  await page.addInitScript(() => { localStorage.theme = "dark"; localStorage.agentToken = "browser-test"; });
+  const day = "2026-12-21";
+  const brief = { date: day, headline: "当天摘要", sections: [
+    { kind: "echoes", items: [{ id: 7 }] },
+    { kind: "plugin_sections", items: [{ plugin_id: "health", section_id: "sleep", title: "健康与运动",
+      metrics: [{ label: "昨夜睡眠", value: "7时42分" }, { label: "昨日步数", value: "8,426步" }, { label: "运动时长", value: "36分钟" }],
+      sparkline: { values: [6.6, 7.3, 6.9, 8.1, 7.4, 7.1, 7.7], unit: "小时" },
+      ask_prompt: "解读本周睡眠", detail_view: { view_id: "health" },
+    }] },
+  ] };
+  await page.route("**/api/**", route => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    const responses = {
+      "/api/messages": { messages: [{ id: 1, created_at: day, content: "", reply: "", morning_briefing: brief }], models: {} },
+      "/api/briefing": { cards: [], date: searchParams.get("date") || "2026-12-22", morning_briefing: brief },
+      "/api/briefing/calendar": { month: "2026-12", dates: [day], days: [{ date: day, has_plugin: true }] },
+      "/api/dreams": [{ day, memory: "记忆内容", report: null }],
+      "/api/spaces": [], "/api/tasks": [], "/api/schedules": [], "/api/skills": [],
+    };
+    return responses[pathname] ? route.fulfill({ json: responses[pathname] }) : route.fulfill({ status: 404, json: {} });
+  });
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}`);
+  const briefCard = page.locator(".morning-briefing");
+  await briefCard.getByText("当天摘要").waitFor();
+  const columns = () => briefCard.locator(".morning-columns").evaluate(el => getComputedStyle(el).gridTemplateColumns.split(" ").length);
+  assert.equal(await columns(), 1);
+  await briefCard.getByRole("button", { name: "健康与记忆" }).click();
+  const trend = briefCard.getByRole("img", { name: /近 7 天睡眠/ });
+  assert.equal(await trend.locator("circle").count(), 7);
+  assert.equal(await briefCard.locator(".briefing-trend-axis").textContent(), "二三四五六日一");
+  for (const width of [390, 320, 768, 1360]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.equal(await columns(), width < 700 ? 1 : 2);
+    const chart = await trend.boundingBox();
+    assert.ok(chart.width > 210 && chart.height > 28);
+    assert.ok(await briefCard.locator(".briefing-plugin-metrics").evaluate(el =>
+      new Set([...el.children].map(child => child.offsetTop)).size === 1 && el.scrollWidth <= el.clientWidth));
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  await briefCard.getByRole("button", { name: "让 Neko 解读" }).click();
+  assert.equal(await page.locator(".composer textarea[aria-label=消息]").inputValue(), "解读本周睡眠");
+  await briefCard.getByText("简报回看").click();
+  const selected = page.locator('.briefing-day-pill[aria-pressed="true"]');
+  assert.equal(await selected.getAttribute("title"), `${day} · 含插件内容`);
+  assert.equal(await selected.evaluate(el => getComputedStyle(el, "::after").content), "none");
+  assert.equal(await page.getByLabel("选择简报日期").inputValue(), day);
+  await page.keyboard.press("Escape");
+  await briefCard.getByText("查看完整 Dreaming").click();
+  await page.locator(".dream-details").getByText("记忆内容").waitFor();
+  await page.locator(".dream-hero").click();
+  assert.ok(await page.locator(".dream-details").evaluate(el => el.inert && !el.offsetHeight));
+  assert.ok(await page.locator("dialog[open] > .app-drawer-body").evaluate(el => el.scrollWidth === el.clientWidth));
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 1360, height: 900 });
+  assert.equal(await columns(), 2);
+});

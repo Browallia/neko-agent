@@ -1,0 +1,58 @@
+/* One clipping child keeps the grid reversible while inert drops focus immediately. */
+.tide-fold {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows var(--expand) var(--flow);
+}
+.tide-fold > div {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  transition: transform var(--slide) var(--flow) 40ms, opacity 160ms var(--flow) 40ms;
+}
+.tide-fold[inert] {
+  grid-template-rows: 0fr;
+  transition-duration: var(--turn);
+}
+.tide-fold[inert] > div {
+  transform: translateY(-4px);
+  opacity: 0;
+  transition: transform var(--turn) var(--flow), opacity 120ms var(--flow);
+}
+.tide-chevron { transition: transform var(--turn) var(--flow); }
+[aria-expanded="true"] > .tide-chevron { transform: rotate(90deg); }
+
+@keyframes tide-page {
+  from { transform: translateX(var(--page-offset, 18px)); opacity: .15; }
+}
+@keyframes tide-drawer { from { transform: translateX(100%); } }
+@keyframes tide-sheet { from { transform: translateY(100%); } }
+@keyframes tide-dim { from { opacity: 0; } }
+
+@keyframes tide-reveal { from { opacity: 0; transform: translateY(-4px); } }
+@keyframes tide-left { from { transform: translateX(-100%); } }
+
+/* Leave native details (including form validation) in charge of visibility and focus. */
+@supports (interpolate-size: allow-keywords) and selector(details::details-content) {
+  @media (prefers-reduced-motion: no-preference) {
+    :is(.plugin-group, .skill-preview, .wiki-lint, .wiki-edit-properties)::details-content {
+      interpolate-size: allow-keywords;
+      block-size: 0;
+      overflow: clip;
+      transition: block-size var(--turn) var(--flow), content-visibility var(--turn) allow-discrete;
+    }
+    :is(.plugin-group, .skill-preview, .wiki-lint, .wiki-edit-properties)[open]::details-content {
+      block-size: auto;
+      transition-duration: var(--expand);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after, dialog::backdrop {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+    backdrop-filter: none !important;
+  }
+}

@@ -132,6 +132,75 @@ async function setup(browser, width, height, touch = false) {
     setRecord: (id, record) => record ? records.set(id, record) : records.delete(id) };
 }
 
+// Exercise actual Markdown tokens and the first visible content, not just list/code wrappers.
+const headingFollowers = [
+  ["p", "正文段落"],
+  ["ul > li:first-child", "- **多形态入口适配**：列表首项\n- 列表第二项"],
+  ["ol > li:first-child", "1. **多形态入口适配**：列表首项\n2. 列表第二项"],
+  ["blockquote", "> 引用正文"],
+  [".md-code > pre", "```text\n代码示例\n```"],
+  [".md-table-wrap > table", "| 字段 | 说明 |\n| --- | --- |\n| 示例 | 内容 |"],
+  ["hr", "---"],
+];
+const headingCases = [1, 2, 3, 4, 5, 6].flatMap(level => headingFollowers.map(([selector, markdown], i) => ({
+  selector, level, title: `标题 ${level}.${i + 1} 多端设备在线统计与连接地址聚合适配示例`, markdown,
+})));
+
+for (const engine of [chromium, webkit]) {
+  test(`Wiki Markdown headings leave room for rules and following blocks (${engine.name()})`, async () => {
+    const browser = await engine.launch();
+    try {
+      for (const width of [1440, 390]) {
+        const { page, heading, setRecord, errors } = await setup(browser, width, 844, width === 390);
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        const conclusions = headingCases.map(({ level, title, markdown }) =>
+          `---\n\n${"#".repeat(level)} ${title}\n\n${markdown}`).join("\n\n");
+        setRecord(39, { ...mainPage, conclusions });
+        await page.goto(url + "/#wiki/page/39");
+        await heading("架构决策");
+        for (const theme of ["light", "dark"]) {
+          if (theme === "dark") await page.getByRole("button", { name: "切换日夜主题" }).click();
+          await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
+          await page.evaluate(() => document.fonts.ready.then(() => undefined));
+          const boxes = await page.locator(".wiki-prose .md > .md-h").evaluateAll((headings, cases) =>
+            headings.map((heading, i) => {
+              const before = heading.previousElementSibling;
+              const block = heading.nextElementSibling;
+              const selector = cases[i].selector;
+              const after = block.matches(selector) ? block : block.querySelector(selector);
+              const rect = heading.getBoundingClientRect();
+              const range = document.createRange();
+              range.selectNodeContents(heading);
+              return {
+                tag: heading.tagName, text: heading.textContent, beforeTag: before?.tagName,
+                height: rect.height, textLines: range.getClientRects().length,
+                lineHeight: parseFloat(getComputedStyle(heading).lineHeight),
+                beforeGap: rect.top - before?.getBoundingClientRect().bottom,
+                afterGap: after?.getBoundingClientRect().top - rect.bottom,
+                blockGap: block.getBoundingClientRect().top - rect.bottom,
+              };
+            }), headingCases);
+          assert.equal(boxes.length, headingCases.length);
+          for (const [i, box] of boxes.entries()) {
+            const { level, title, selector } = headingCases[i];
+            const context = `${width}px ${theme} h${level} + ${selector}: ${JSON.stringify(box)}`;
+            assert.equal(box.tag, `H${level}`, context);
+            assert.equal(box.text, title, context);
+            assert.equal(box.beforeTag, "HR", context);
+            assert.ok(box.height >= box.lineHeight * box.textLines - 1, context);
+            assert.ok(box.beforeGap >= 18 && box.beforeGap <= 28, context);
+            assert.ok(box.blockGap >= 7 && box.blockGap <= 18, context);
+            assert.ok(box.afterGap >= 7, context);
+            if (selector.includes("li:first-child")) assert.ok(box.afterGap <= 18, context);
+          }
+        }
+        assert.deepEqual(errors, []);
+        await page.close();
+      }
+    } finally { await browser.close(); }
+  });
+}
+
 test("Wiki hides the sidebar footer on the 56px rail and restores it in the drawer", async () => {
   const browser = await chromium.launch();
   try {
@@ -142,12 +211,18 @@ test("Wiki hides the sidebar footer on the 56px rail and restores it in the draw
     const footer = sidebar.locator(".sidebar-footer");
     const devices = sidebar.locator(".sidebar-devices");
     const install = sidebar.locator(".pwa-install-button");
+    assert.equal(await sidebar.isVisible(), false);
+    await page.getByRole("button", { name: "打开主导航" }).click();
     await footer.waitFor();
     await install.waitFor();
+    await page.getByRole("button", { name: "收起侧边栏" }).click();
+    await sidebar.waitFor({ state: "hidden" });
 
     for (const width of [1023, 900, 840]) {
       await page.setViewportSize({ width, height: 768 });
       await page.waitForFunction(() => document.querySelector(".shell > aside").getBoundingClientRect().width === 56);
+      assert.ok(await sidebar.isVisible());
+      assert.equal((await sidebar.boundingBox()).x, 0);
       assert.equal(await footer.evaluate(el => getComputedStyle(el).display), "none", `${width}px footer`);
       assert.equal(await devices.isVisible(), false, `${width}px devices`);
       assert.equal(await install.isVisible(), false, `${width}px install`);
@@ -191,7 +266,7 @@ test("desktop Wiki visits, edits, searches, creates, deletes and rolls back thro
     await page.setViewportSize({ width: 1024, height: 768 });
     assert.equal(await page.locator(".wiki-inspector").isVisible(), false);
     await page.getByRole("button", { name: "关联与大纲" }).click();
-    await page.getByRole("dialog", { name: "关联与大纲" }).getByText("出链 · 1").waitFor();
+    await page.getByRole("dialog", { name: "关联与大纲" }).getByRole("group", { name: "出链 · 1" }).waitFor();
     await page.keyboard.press("Escape");
 
     await page.locator(".wiki-page-actions").getByRole("button", { name: "编辑" }).click();
@@ -224,6 +299,7 @@ test("desktop Wiki visits, edits, searches, creates, deletes and rolls back thro
     await create.getByRole("textbox", { name: "初始正文" }).fill("独立专页的正文");
     await create.getByRole("button", { name: "创建专页" }).click();
     await heading("独立专页");
+    await page.locator(".wiki-more summary").click();
     await page.locator(".wiki-page-actions").getByRole("button", { name: "删除" }).click();
     await page.getByRole("button", { name: "确认删除" }).click();
     await page.waitForURL("**/#wiki");
@@ -233,6 +309,7 @@ test("desktop Wiki visits, edits, searches, creates, deletes and rolls back thro
     assert.equal(requests.some(([, path]) => path.endsWith("/rollback")), false);
     await page.getByRole("button", { name: "确认回滚整个 Wiki" }).click();
     await heading("架构决策");
+    await page.locator(".wiki-more summary").click();
     await page.getByRole("button", { name: "在图谱中定位 ↗" }).click();
     const canvas = page.locator(".wiki-graph-canvas");
     await canvas.waitFor();
@@ -422,6 +499,8 @@ test("WebKit keeps topic actions and long follow-ups aligned across all three su
     await checkDone(briefing.locator(".topic-followup-actions").filter({ hasText: "已完成" }));
     await briefing.getByRole("button", { name: "查看完整 Dreaming" }).click();
     const dream = page.locator(".dream-report");
+    // Sample the final layout, not WebKit's fractional coordinates during sheet entrance.
+    await dream.evaluate(el => Promise.all(el.closest("dialog").getAnimations().map(animation => animation.finished)));
     await checkActive(dream);
     await dream.getByRole("button", { name: "进入空间" }).click();
     const topics = page.locator(".space-topics");
@@ -435,9 +514,9 @@ test("WebKit applies the saved PWA theme before the app loads", async () => {
   const browser = await webkit.launch();
   try {
     const cases = [
-      ["dark", "light", "dark", "#1c1917", "rgb(28, 25, 23)"],
-      ["light", "dark", "light", "#faf6f0", "rgb(250, 246, 240)"],
-      ["system", "dark", "dark", "#1c1917", "rgb(28, 25, 23)"],
+      ["dark", "light", "dark", "#181e25", "rgb(24, 30, 37)"],
+      ["light", "dark", "light", "#fffefa", "rgb(255, 254, 250)"],
+      ["system", "dark", "dark", "#181e25", "rgb(24, 30, 37)"],
     ];
     for (const [saved, system, theme, themeColor, background] of cases) {
       const page = await browser.newPage({ colorScheme: system });
@@ -477,13 +556,13 @@ test("WebKit standalone toolbars cover the inset and keep controls below it", as
     await page.evaluate(() => document.documentElement.style.setProperty("--safe-area-top", "59px"));
     await checkToolbar(header, 111);
     assert.equal((await shell.boundingBox()).height, 844);
-    assert.equal(await themeColor.getAttribute("content"), "#1c1917");
-    assert.equal(await page.locator("body").evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(28, 25, 23)");
+    assert.equal(await themeColor.getAttribute("content"), "#181e25");
+    assert.equal(await page.locator("body").evaluate((el) => getComputedStyle(el).backgroundColor), "rgb(24, 30, 37)");
     await page.getByRole("button", { name: "打开侧边栏" }).click();
     const logo = page.locator("aside .logo");
     await checkToolbar(logo, 119);
     await page.emulateMedia({ colorScheme: "light" });
-    await page.waitForFunction(() => document.querySelector('meta[name="theme-color"]')?.content === "#faf6f0");
+    await page.waitForFunction(() => document.querySelector('meta[name="theme-color"]')?.content === "#fffefa");
     assert.match(await logo.evaluate((el) => getComputedStyle(el).backgroundImage), /linear-gradient.*59px/);
     await page.getByRole("button", { name: "关闭导航", exact: true }).click({ position: { x: 380, y: 100 } });
     await page.goto(url + "/#plugins");
@@ -515,7 +594,7 @@ for (const type of [chromium, webkit]) {
           const { display, borderTopWidth, backgroundColor } = getComputedStyle(el);
           return { display, borderTopWidth, backgroundColor };
         }), { display: "flex", borderTopWidth: "0px", backgroundColor: "rgba(0, 0, 0, 0)" });
-        assert.equal(await dialog.evaluate((el) => getComputedStyle(el).animationName), "rise");
+        assert.equal(await dialog.evaluate((el) => getComputedStyle(el).animationName), "tide-sheet");
         await dialog.evaluate((el) => Promise.all(el.getAnimations().map((animation) => animation.finished)));
         const { x, y, width: w, height: h } = await handle.boundingBox();
         await page.mouse.move(x + w / 2, y + h / 2);
@@ -549,9 +628,12 @@ for (const type of [chromium, webkit]) {
         assert.equal(await page.locator(".wiki-main").evaluate((el) => el.scrollWidth), width);
         assert.ok(await page.locator(".wiki-toolbar").evaluate((el) => el.scrollWidth <= el.clientWidth
           && [...el.querySelectorAll("button")].filter((button) => button.getClientRects().length)
-            .every((button) => button.getBoundingClientRect().height >= 44)));
+            .every((button) => button.getBoundingClientRect().height >= (button.closest(".wiki-mode") ? 34 : 44))));
         assert.equal(await page.locator(".wiki-wikilink").first().evaluate((el) => getComputedStyle(el).userSelect), "none");
-        assert.ok(await page.locator(".wiki-bottom button").first().evaluate((el) => el.getBoundingClientRect().height) >= 44);
+        assert.ok(await page.locator(".wiki-bottom button").first().evaluate((el) => {
+          const { x, y, width, height } = el.getBoundingClientRect();
+          return height === 34 && el.contains(document.elementFromPoint(x + width / 2, y - 4));
+        }));
         await page.getByRole("button", { name: "预览 底层规范" }).tap();
         await page.getByRole("dialog", { name: "底层规范" }).getByText("来源说明").waitFor();
         await page.getByRole("button", { name: "关闭", exact: true }).tap();
@@ -593,7 +675,10 @@ test("Chromium touch graph pans, pinches, long-drags and opens the tapped node",
     const touch = (type, ...touchPoints) => session.send("Input.dispatchTouchEvent", { type, touchPoints });
     const link = page.locator(".wiki-wikilink").first();
     await link.waitFor();
+    // CDP touch coordinates must be sampled after the reading pane has finished entering.
+    await page.locator(".wiki-paper").evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
     const linkBox = await link.boundingBox();
+    assert.ok(linkBox);
     await touch("touchStart", { x: linkBox.x + linkBox.width / 2, y: linkBox.y + linkBox.height / 2, id: 0 });
     await page.getByRole("dialog", { name: "底层规范" }).waitFor();
     await touch("touchEnd");
@@ -654,6 +739,47 @@ test("Chromium touch graph pans, pinches, long-drags and opens the tapped node",
     const preview = page.getByRole("dialog");
     await preview.getByRole("button", { name: "打开专页 →" }).tap();
     await page.waitForURL(/#wiki\/page\/\d+$/);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("Tide Wiki keeps the directory reversible and phone graph previews non-modal", async () => {
+  const browser = await chromium.launch();
+  try {
+    const { page, errors, heading } = await setup(browser, 390, 844, true);
+    await page.goto(url + "/#wiki/page/39");
+    await heading("架构决策");
+    const open = page.locator(".wiki-toolbar").getByRole("button", { name: "打开目录" });
+    await open.click();
+    const directory = page.getByRole("dialog", { name: "Wiki 目录" });
+    assert.equal(await directory.evaluate(el => getComputedStyle(el).animationName), "tide-left");
+    const group = directory.locator(".wiki-tree-group");
+    await group.click();
+    assert.equal(await directory.locator(".tide-fold").evaluate(el => el.inert), true);
+    await group.click();
+    assert.equal(await directory.locator(".tide-fold").evaluate(el => el.inert), false);
+    await directory.getByRole("button", { name: "关闭", exact: true }).click();
+    await directory.waitFor({ state: "hidden" });
+    assert.equal(await open.evaluate(el => el === document.activeElement), true);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto(url + "/#wiki/graph?focus=39");
+    const preview = page.locator(".wiki-graph-sheet");
+    await preview.waitFor();
+    assert.deepEqual(await preview.evaluate(el => [el.matches(":modal"), getComputedStyle(el).animationName]), [false, "none"]);
+    const legend = page.locator(".wiki-legend");
+    assert.equal(await legend.locator("i").evaluateAll(els => new Set(els.map(el => getComputedStyle(el).backgroundColor)).size), 4);
+    const canvas = await page.locator(".wiki-graph-canvas").boundingBox();
+    assert.ok(canvas.height > 120 && canvas.y + canvas.height <= (await legend.boundingBox()).y);
+    const local = page.getByRole("button", { name: "局部", exact: true });
+    await local.click();
+    assert.equal(await local.getAttribute("aria-pressed"), "true");
+    await page.getByRole("button", { name: "一跳", exact: true }).click();
+    await page.getByRole("button", { name: "两跳", exact: true }).waitFor();
+    await page.getByRole("button", { name: "全局", exact: true }).click();
+    assert.equal(await local.getAttribute("aria-pressed"), "false");
+    await page.getByRole("button", { name: "节点列表" }).click();
+    await page.locator(".wiki-graph-results").getByText(/底层规范/).click();
+    await preview.getByRole("heading", { name: "底层规范" }).waitFor();
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

@@ -72,7 +72,21 @@ export type WikiCatalogPage = Pick<WikiGraphNode, "id" | "slug" | "title" | "spa
   _via_link?: boolean;
 };
 
-export type WikiLocalNode = Pick<WikiGraphNode, "id" | "title" | "degree">;
+export type WikiLocalNode = Pick<WikiGraphNode, "id" | "title" | "degree" | "entities"> & { space_name?: string };
+
+export const graphCategories = { concept: "概念", space: "空间", decision: "决策", review: "复盘" } as const;
+
+/** Presentation only: a space index is still a regular page, not a new kind of graph record. */
+export function graphCategory(node?: Pick<WikiLocalNode, "title" | "entities" | "space_name">): keyof typeof graphCategories {
+  if (!node) return "concept";
+  for (const kind of Object.keys(graphCategories) as (keyof typeof graphCategories)[]) {
+    if (node.entities?.some(tag => tag === graphCategories[kind] || tag.toLowerCase() === kind)) return kind;
+  }
+  if (node.title === node.space_name) return "space";
+  if (/复盘|回顾|retrospective/i.test(node.title)) return "review";
+  if (/决策|\b(?:ADR|decision)\b/i.test(node.title)) return "decision";
+  return "concept";
+}
 export type WikiLink = { id: number; title: string; relation_label?: string | null };
 export type WikiPage = WikiCatalogPage & {
   conclusions: string;

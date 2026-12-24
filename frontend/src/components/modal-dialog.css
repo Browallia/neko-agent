@@ -1,7 +1,7 @@
 dialog.modal-dialog {
   outline: none;
   overscroll-behavior: contain;
-  translate: 0 var(--sheet-offset, 0px);
+  translate: var(--sheet-x, 0px) var(--sheet-offset, 0px);
 }
 
 dialog.modal-dialog::backdrop {
@@ -13,18 +13,19 @@ dialog.modal-dialog[data-sheet-motion] {
 }
 
 dialog.modal-dialog[data-sheet-motion="returning"] {
-  transition: translate 300ms cubic-bezier(.22, 1.35, .44, 1);
+  transition: translate var(--drawer-enter) var(--float);
 }
 
 dialog.modal-dialog[data-sheet-motion="closing"] {
-  transition: translate 220ms ease-in;
+  transition: translate var(--drawer-exit) var(--exit);
 }
 
 dialog.modal-dialog:is([data-sheet-motion="returning"], [data-sheet-motion="closing"])::backdrop {
-  transition: background-color 220ms ease;
+  transition: background-color var(--turn) var(--flow);
 }
 
 dialog.modal-dialog .dialog-close {
+  --hit-block: 7px;
   display: inline-flex;
   flex: none;
   align-items: center;

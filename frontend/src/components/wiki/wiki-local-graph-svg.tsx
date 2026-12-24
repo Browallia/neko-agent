@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import type { WikiGraphEdge, WikiLocalNode } from "../../lib/wiki/wiki-types";
+import { Maximize2 } from "lucide-react";
+import { graphCategory, type WikiGraphEdge, type WikiLocalNode } from "../../lib/wiki/wiki-types";
 import { localGraph } from "../../lib/wiki/wiki-local-graph";
 
 export function WikiLocalGraph({ id, nodes, edges, openPage, openGraph }: {
@@ -8,12 +9,23 @@ export function WikiLocalGraph({ id, nodes, edges, openPage, openGraph }: {
 }) {
   const [hops, setHops] = useState(1);
   const layout = useMemo(() => localGraph(nodes, edges, id, hops), [nodes, edges, id, hops]);
+  const [hover, setHover] = useState<number>();
+  const [focus, setFocus] = useState<number>();
+  const target = hover ?? focus;
+  const adjacent = new Set([target]);
+  for (const { source, target: end } of layout.edges) {
+    if (source === target) adjacent.add(end);
+    if (end === target) adjacent.add(source);
+  }
   return <>
-    <svg className="wiki-local-svg" viewBox="0 0 260 140" role="group" aria-label={hops === 1 ? "当前专页的一跳关系图" : "当前专页的两跳关系图"}>
+    <svg className="wiki-local-svg" viewBox="0 0 260 150" role="group" aria-label={hops === 1 ? "当前专页的一跳关系图" : "当前专页的两跳关系图"}>
       {layout.edges.map((edge, i) => {
         const a = layout.positions.get(edge.source)!;
         const b = layout.positions.get(edge.target)!;
-        return <line key={i} className={`is-${edge.kind}`} x1={a.x} y1={a.y} x2={b.x} y2={b.y} />;
+        const neighbor = edge.target === id ? edge.source : edge.target;
+        return <path key={i} stroke={`var(--graph-${graphCategory(nodes.get(neighbor))})`}
+          d={`M${a.x} ${a.y} Q${(a.x + b.x) / 2 + 4} ${(a.y + b.y) / 2 - 5} ${b.x} ${b.y}`} className={`is-${edge.kind}`}
+          data-active={target === undefined ? undefined : edge.source === target || edge.target === target} />;
       })}
       {[...layout.positions.values()].map((point) => {
         const title = nodes.get(point.id)?.title ?? "当前专页";
@@ -21,6 +33,10 @@ export function WikiLocalGraph({ id, nodes, edges, openPage, openGraph }: {
         const label = title.length > 9 ? title.slice(0, 9) + "…" : title;
         return <g key={point.id} role={active ? undefined : "button"} tabIndex={active ? undefined : 0}
           aria-label={active ? undefined : title} className={active ? "is-current" : ""}
+          style={{ color: `var(--graph-${graphCategory(nodes.get(point.id))})` }}
+          data-active={target === undefined ? undefined : adjacent.has(point.id)}
+          onPointerEnter={() => setHover(point.id)} onPointerLeave={() => setHover(undefined)}
+          onFocus={() => setFocus(point.id)} onBlur={() => setFocus(undefined)}
           onClick={() => { if (!active) openPage(point.id); }}
           onKeyDown={(event) => {
             if (!active && (event.key === "Enter" || event.key === " ")) {
@@ -29,14 +45,15 @@ export function WikiLocalGraph({ id, nodes, edges, openPage, openGraph }: {
             }
           }}>
           <title>{title}</title>
-          <circle cx={point.x} cy={point.y} r={active ? 9 : 5} />
-          {(active || layout.positions.size <= 9) && <text x={point.x} y={point.y + 18}>{label}</text>}
+          {active && <circle className="wiki-node-ring" cx={point.x} cy={point.y} r={18} />}
+          <circle cx={point.x} cy={point.y} r={active ? 10 : 6} />
+          {(target === point.id) && <text x={Math.max(56, Math.min(204, point.x))} y={point.y > 118 ? point.y - 14 : point.y + 20}>{label}</text>}
         </g>;
       })}
     </svg>
     <div className="wiki-action-row wiki-inspector-action">
-      <button onClick={() => setHops(hops === 1 ? 2 : 1)}>{hops === 1 ? "显示两跳" : "显示一跳"}</button>
-      <button onClick={openGraph}>展开全局图谱 ↗</button>
+      <button type="button" aria-label={hops === 1 ? "显示两跳" : "显示一跳"} onClick={() => setHops(hops === 1 ? 2 : 1)}>{hops === 1 ? "一跳" : "两跳"}</button>
+      <button type="button" aria-label="展开全局图谱" title="展开全局图谱" onClick={openGraph}><Maximize2 /></button>
     </div>
   </>;
 }

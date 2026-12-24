@@ -25,12 +25,30 @@ export function filterGraph(data: WikiGraphData, filter: GraphFilter) {
   return { nodes: nodes.filter((node) => connected.has(node.id)), edges };
 }
 
+/** Expand from the filtered graph, never reintroducing excluded links or spaces. */
+export function neighborhood(graph: Pick<WikiGraphData, "nodes" | "edges">, root: number, hops: 1 | 2) {
+  const ids = new Set([root]);
+  for (let hop = 0; hop < hops; hop++) {
+    const frontier = new Set(ids);
+    for (const { source, target } of graph.edges) {
+      if (frontier.has(source)) ids.add(target);
+      if (frontier.has(target)) ids.add(source);
+    }
+  }
+  return {
+    nodes: graph.nodes.filter(node => ids.has(node.id)),
+    edges: graph.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)),
+  };
+}
+
 export type GraphPoint = PositionedNode & { fx?: number | null; fy?: number | null };
 type ForceEdge = Omit<WikiGraphEdge, "source" | "target"> & { source: GraphPoint; target: GraphPoint };
 export type Point = { x: number; y: number };
 export type Camera = Point & { scale: number };
 
-export function makeLayout(nodes: WikiGraphNode[], edges: WikiGraphEdge[]) {
+export function makeLayout(nodes: WikiGraphNode[], edges: WikiGraphEdge[], viewport?: {
+  width: number; height: number; root?: number;
+}) {
   const spaces = [...new Set(nodes.map((node) => node.space_slug))].sort();
   const clusters = new Map(spaces.map((space, index) => {
     const angle = 2 * Math.PI * index / spaces.length;
@@ -55,16 +73,29 @@ export function makeLayout(nodes: WikiGraphNode[], edges: WikiGraphEdge[]) {
     .force("collide", forceCollide<GraphPoint>((node) => node.radius + 4))
     .force("space-x", forceX<GraphPoint>((node) => clusters.get(node.space_slug)!.x).strength(.05))
     .force("space-y", forceY<GraphPoint>((node) => clusters.get(node.space_slug)!.y).strength(.05));
+  // Small maps can afford a legible radial seed. Large libraries retain the
+  // space-clustered simulation and quadtree, with no per-node DOM required.
+  if (viewport && points.length >= 3 && points.length <= 90) {
+    const hub = viewport.root !== undefined && byId.has(viewport.root) ? viewport.root
+      : [...points].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.degree - a.degree)[0].id;
+    const targets = radialTargets(points, links, hub, viewport.width, viewport.height);
+    simulation.force("space-x", forceX<GraphPoint>(node => targets.get(node.id)!.x).strength(.22))
+      .force("space-y", forceY<GraphPoint>(node => targets.get(node.id)!.y).strength(.22))
+      .force("links", forceLink<GraphPoint, ForceEdge>(links).distance(110).strength(.025))
+      .force("collide", forceCollide<GraphPoint>(node => node.radius + (viewport.width < 500 ? 18 : 32)));
+    for (const node of points) Object.assign(node, targets.get(node.id));
+  }
   return { points, byId, links, simulation };
 }
 
 export const nodeTree = (points: readonly GraphPoint[]) =>
   quadtree<GraphPoint>().x((node) => node.x).y((node) => node.y).addAll([...points]);
 
-export function hitNode(tree: Quadtree<GraphPoint>, point: Point, scale: number, touch: boolean) {
-  const closest = tree.find(point.x, point.y, Math.max(touch ? 24 / scale : 5 / scale, touch ? 24 : 15));
+export function hitNode(tree: Quadtree<GraphPoint>, point: Point, scale: number, touch: boolean, displayRadii?: ReadonlyMap<number, number>) {
+  const closest = tree.find(point.x, point.y, Math.max(32 / scale, touch ? 24 : 15));
   if (!closest) return;
-  const radius = touch ? Math.max(closest.radius + 12, 24 / scale) : closest.radius + 3 / scale;
+  const visual = (displayRadii?.get(closest.id) ?? closest.radius * scale) / scale;
+  const radius = touch ? Math.max(visual + 5 / scale, 24 / scale) : visual + 3 / scale;
   if (Math.hypot(point.x - closest.x, point.y - closest.y) <= radius) return closest;
 }
 
@@ -92,4 +123,63 @@ export function zoomAt(camera: Camera, from: Point, to: Point, factor: number): 
 
 export function labelBudget(scale: number) {
   return scale < .7 ? 8 : scale < 1.15 ? 25 : Infinity;
+}
+
+// Keep each first-hop branch in its own sector. Subtrees share that sector,
+// leaving the hub and its direct links clear even in portrait orientation.
+function radialTargets(points: GraphPoint[], links: ForceEdge[], hub: number, width: number, height: number) {
+  const adjacent = new Map(points.map(node => [node.id, new Set<number>()]));
+  for (const { source, target } of links) {
+    adjacent.get(source.id)!.add(target.id);
+    adjacent.get(target.id)!.add(source.id);
+  }
+  const seen = new Set([hub]);
+  const roots = [...adjacent.get(hub)!].filter(id => id !== hub);
+  const branches = roots.map(id => [id]);
+  roots.forEach(id => seen.add(id));
+  const queue = [...roots];
+  const branchOf = new Map(roots.map((id, i) => [id, branches[i]]));
+  for (const id of queue) {
+    const branch = branchOf.get(id)!;
+    for (const neighbor of adjacent.get(id)!) {
+      if (seen.has(neighbor)) continue;
+      seen.add(neighbor);
+      branchOf.set(neighbor, branch);
+      branch.push(neighbor);
+      queue.push(neighbor);
+    }
+  }
+  // Walk adjacent branches together to avoid long cross-map edges. Use the
+  // original order to break ties so identical snapshots remain stable.
+  const connections = new Map(branches.map(branch => [branch, new Set<number>()]));
+  for (const [id, branch] of branchOf) {
+    for (const neighbor of adjacent.get(id)!) {
+      const other = branchOf.get(neighbor);
+      if (other && other !== branch) connections.get(branch)!.add(other[0]);
+    }
+  }
+  for (let i = 1; i < branches.length; i++) {
+    const near = connections.get(branches[i - 1])!;
+    const next = branches.findIndex(([id], j) => j >= i && near.has(id));
+    if (next > i) branches.splice(i, 0, ...branches.splice(next, 1));
+  }
+  for (const point of points) if (!seen.has(point.id)) branches.push([point.id]);
+  const targets = new Map<number, Point>([[hub, { x: 0, y: 0 }]]);
+  const weights = branches.map(branch => Math.sqrt(branch.length));
+  const total = weights.reduce((a, b) => a + b, 0);
+  let angle = -Math.PI;
+  branches.forEach((branch, i) => {
+    const span = 2 * Math.PI * weights[i] / total;
+    branch.forEach((id, j) => {
+      const fraction = j === 0 ? .5 : (j - .5) / (branch.length - 1);
+      const theta = angle + span * fraction;
+      const radius = j === 0 ? (seen.size === roots.length + 1 ? .9 : .49) : j % 2 ? .82 : 1;
+      targets.set(id, {
+        x: Math.cos(theta) * radius * Math.max(100, width / 2 - 45),
+        y: Math.sin(theta) * radius * Math.max(100, height / 2 - 52),
+      });
+    });
+    angle += span;
+  });
+  return targets;
 }

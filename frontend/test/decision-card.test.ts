@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { Window } from "happy-dom";
 import { act, createElement, Fragment, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -61,16 +61,15 @@ test("project reminders render links and collapsed, escaped receipts", () => {
   assert.doesNotMatch(html, /<script>/);
 });
 
+const scope: DecisionQuestion = {
+  id: "scope", prompt: "先修哪项？", options: [
+    { id: "both", label: "一起修", recommended: true },
+    { id: "first", label: "先修第一项" },
+  ],
+};
+
 test("a single question uses compact choices and keeps recommendation and custom reply", () => {
-  const first = {
-    id: "scope",
-    prompt: "先修哪项？",
-    options: [
-      { id: "both", label: "一起修", recommended: true },
-      { id: "first", label: "先修第一项" },
-    ],
-  };
-  function render(questions: typeof first[], deep_link?: string) {
+  function render(questions: DecisionQuestion[], deep_link?: string) {
     return renderToStaticMarkup(createElement(DecisionCard, {
       turnId: 42,
       decision: { title: "行动方案", status: "pending", questions, attention_source: { plugin_id: "demo", deep_link } },
@@ -78,17 +77,129 @@ test("a single question uses compact choices and keeps recommendation and custom
     }));
   }
 
-  assert.match(render([first], "#inbox/item_1"), /href="#inbox\/item_1">查看详情/);
-  assert.doesNotMatch(render([first], "https://example.org"), /href=/);
-  const compact = render([first]);
+  assert.match(render([scope], "#inbox/item_1"), /href="#inbox\/item_1">查看详情/);
+  assert.doesNotMatch(render([scope], "https://example.org"), /href=/);
+  const compact = render([scope]);
   assert.match(compact, /class="dc-card dc-single pending"/);
   assert.match(compact, /class="dc-rec-badge">推荐/);
   assert.match(compact, /自定义回复/);
-  assert.doesNotMatch(compact, /待确认|确认提交/);
+  assert.match(compact, /待确认/);
+  assert.doesNotMatch(compact, /确认提交/);
 
-  const multi = render([first, { ...first, id: "timing", prompt: "何时开始？" }]);
+  const multi = render([scope, { ...scope, id: "timing", prompt: "何时开始？" }]);
   assert.doesNotMatch(multi, /dc-single/);
   assert.match(multi, /确认提交 \(0\/2\)/);
+});
+
+function mountCard(t: TestContext, questions: DecisionQuestion[]) {
+  const container = window.document.createElement("div");
+  window.document.body.append(container);
+  const root = createRoot(container);
+  t.after(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+  const replies: [string, DecisionReplyPayload][] = [];
+  const closures: DismissMode[] = [];
+  const decision: DecisionData = { title: "行动方案", status: "pending", questions };
+  function render(overrides: Partial<Parameters<typeof DecisionCard>[0]> = {}) {
+    act(() => root.render(createElement(DecisionCard, {
+      turnId: 42, decision,
+      onSubmit: (text, reply) => replies.push([text, reply]),
+      onDismiss: mode => closures.push(mode),
+      ...overrides,
+    })));
+  }
+  const button = (selector: string) => {
+    const node = container.querySelector<HTMLButtonElement>(selector);
+    assert.ok(node, selector);
+    return node;
+  };
+  render();
+  return { container, replies, closures, render, button, click: (selector: string) => act(() => button(selector).click()) };
+}
+
+test("single options only select, move the inline confirmation, and submit the current choice once while pending", t => {
+  const { container, replies, render, button, click } = mountCard(t, [scope]);
+  const first = ".dc-option-row:first-child";
+  const second = ".dc-option-row:last-child";
+  const confirm = ".dc-inline-confirm";
+  assert.equal(container.querySelector(confirm), null);
+  render({ disabled: true });
+  assert.equal(button(`${first} .dc-option`).disabled, true);
+  click(`${first} .dc-option`);
+  assert.equal(container.querySelector(confirm), null);
+
+  render();
+  click(`${first} .dc-option`);
+  assert.equal(button(`${first} .dc-option`).getAttribute("aria-checked"), "true");
+  assert.equal(button(`${first} ${confirm}`).getAttribute("aria-label"), "确认选择：一起修");
+  click(`${second} .dc-option`);
+  assert.equal(button(`${first} .dc-option`).getAttribute("aria-checked"), "false");
+  assert.equal(button(`${second} .dc-option`).getAttribute("aria-checked"), "true");
+  assert.equal(container.querySelector(`${first} ${confirm}`), null);
+  assert.equal(container.querySelectorAll(confirm).length, 1);
+  assert.equal(replies.length, 0);
+
+  act(() => button(confirm).dispatchEvent(new window.MouseEvent("click", { bubbles: true, detail: 2 })));
+  assert.equal(replies.length, 0, "a repeat click landing on the new button must not submit");
+  click(`${second} ${confirm}`);
+  assert.deepEqual(replies, [["选择：先修第一项", {
+    message_id: 42, mode: "option", answers: [{
+      question_id: "scope", mode: "option", option_id: "first", label: "先修第一项", custom_text: "",
+    }],
+  }]]);
+  render({ submitting: true });
+  assert.equal(button(confirm).disabled, true);
+  click(confirm);
+  click(`${first} .dc-option`);
+  assert.equal(replies.length, 1);
+  assert.equal(button(`${second} .dc-option`).getAttribute("aria-checked"), "true");
+
+  render({ readOnly: true });
+  assert.equal(container.querySelector(confirm), null);
+  assert.equal(button(`${second} .dc-option`).disabled, true);
+});
+
+test("multi-question options and custom drafts wait for the final submit button", t => {
+  const { container, replies, button, click } = mountCard(t, [scope, { ...scope, id: "time", prompt: "何时开始？" }]);
+  const first = ".dc-question:first-child";
+  const second = ".dc-question:last-child";
+  click(`${first} .dc-option-row:first-child .dc-option`);
+  click(`${first} .dc-option-row:last-child .dc-option`);
+  assert.equal(button(".dc-submit-btn").disabled, true);
+  assert.match(button(".dc-submit-btn").textContent, /1\/2/);
+  click(`${second} .dc-inline-link`);
+  assert.equal(button(".dc-submit-btn").disabled, true);
+  const textarea = container.querySelector("textarea")!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "  明天  ");
+    textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  assert.equal(container.querySelector(".dc-inline-confirm"), null);
+  assert.equal(replies.length, 0);
+  assert.equal(button(".dc-submit-btn").disabled, false);
+  click(".dc-submit-btn");
+  assert.deepEqual(replies, [["确认以下选择：\n- 先修哪项？：先修第一项\n- 何时开始？：明天", {
+    message_id: 42, mode: "option", answers: [
+      { question_id: "scope", mode: "option", option_id: "first", label: "先修第一项", custom_text: "" },
+      { question_id: "time", mode: "custom", option_id: null, label: "自定义回复", custom_text: "明天" },
+    ],
+  }]]);
+});
+
+test("a multi-question cancel row needs confirmation and never counts as an answer", t => {
+  const { replies, closures, button, click } = mountCard(t, [scope, {
+    id: "time", prompt: "何时开始？", options: [{ id: "cancel", label: "暂时关闭", action: "cancel" }],
+  }]);
+  click(".dc-question:first-child .dc-option");
+  click(".dc-question:last-child .dc-option");
+  assert.equal(closures.length, 0);
+  assert.equal(button(".dc-submit-btn").disabled, true);
+  assert.match(button(".dc-submit-btn").textContent, /1\/2/);
+  click(".dc-inline-confirm");
+  assert.deepEqual(closures, ["cancel"]);
+  assert.equal(replies.length, 0);
 });
 
 const closeCases = [
@@ -159,6 +270,10 @@ for (const { source, closeMode, replyMode } of closeCases) {
     act(() => root.render(createElement(Harness)));
     assert.equal(container.querySelector(".pending-decision strong")?.textContent, "Knock");
     click(source === "Knock" ? "关闭 Knock" : source);
+    if (closeMode === "dismiss") {
+      assert.ok(container.querySelector(".pending-decision"));
+      click(`确认关闭：${source}`);
+    }
     assert.equal(container.querySelector(".pending-decision"), null);
     assert.equal(container.querySelector(".dc-card"), null);
     const closedLabel = closeMode === "cancel" ? "已取消确认" : "已关闭确认";
@@ -172,6 +287,8 @@ for (const { source, closeMode, replyMode } of closeCases) {
 
     if (replyMode === "option") {
       click("部署");
+      assert.equal(submitted.length, 0);
+      click("确认选择：部署");
     } else if (replyMode === "custom") {
       click("自定义回复");
       const textarea = container.querySelector("textarea");
@@ -190,7 +307,18 @@ for (const { source, closeMode, replyMode } of closeCases) {
     assert.equal(submitted.length, 1);
     assert.equal(submitted[0].mode, replyMode);
     assert.equal(container.querySelector(".dc-closed"), null);
+    const receipt = container.querySelector<HTMLButtonElement>("#decision-42.dc-receipt")!;
+    assert.equal(receipt.textContent, { option: "部署", custom: "今晚再部署", delegate: "交给助手自主决策" }[replyMode]);
+    assert.equal(receipt.getAttribute("aria-expanded"), "false");
+    assert.equal(container.querySelector(".dc-card"), null);
+    act(() => receipt.click());
+    assert.equal(receipt.getAttribute("aria-expanded"), "true");
     assert.equal(container.querySelector(".dc-card.resolved button")?.hasAttribute("disabled"), true);
+    assert.equal(container.querySelector(".dc-inline-confirm"), null);
+    if (replyMode === "option") assert.match(container.querySelector('[aria-checked="true"]')!.textContent!, /部署/);
+    if (replyMode === "custom") assert.match(container.querySelector(".dc-resolved-note")!.textContent!, /今晚再部署/);
+    act(() => receipt.click());
+    assert.equal(container.querySelector(".dc-card"), null);
   });
 }
 
@@ -234,7 +362,10 @@ test("the breaker card submits choices and custom replies to chat, but stop only
   await act(() => root.render(createElement(Harness)));
   assert.equal(container.querySelector(".dc-action-btn.delegate"), null);
   await click(".dc-option.recommended");
+  assert.equal(requests.length, 0);
+  await click(".dc-inline-confirm");
   await click(".dc-action-btn[aria-expanded='false']");
+  assert.equal(container.querySelector(".dc-inline-confirm"), null);
   const textarea = container.querySelector("textarea")!;
   await act(() => {
     const setValue = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!;
@@ -242,7 +373,9 @@ test("the breaker card submits choices and custom replies to chat, but stop only
     textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
   });
   await click(".dc-send-btn");
-  await click(".dc-option:last-child");
+  await click(".dc-option-row:last-child .dc-option");
+  assert.equal(requests.length, 2);
+  await click(".dc-inline-confirm");
   const [resume, custom, stop] = requests;
   assert.equal(requests.length, 3);
   assert.equal(resume.path, "chat/send");

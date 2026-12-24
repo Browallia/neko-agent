@@ -23,7 +23,7 @@ import {
   CheckSquare,
   ChevronRight,
   AlertCircle,
-  CircleStop,
+  Folders,
   Square as SquareIcon,
   Sparkles,
   Plus,
@@ -40,6 +40,7 @@ import {
   Trash2,
   Terminal,
   Send,
+  Settings,
   SlidersHorizontal,
   UserRound,
 } from "lucide-react";
@@ -65,7 +66,7 @@ import { ImageLightbox } from "./components/image-lightbox";
 import { ReplyMediaGallery } from "./components/reply-media-gallery";
 import { clearMediaCache, type PreviewImage } from "./lib/media-cache";
 import { MessageAttachments } from "./components/chat-attachment";
-import { QuoteBlock, QuoteButton, ToolChips } from "./components/chat-blocks";
+import { QuoteBlock, QuoteButton, ToolChips, ToolSteps } from "./components/chat-blocks";
 import { CatThinking } from "./components/cat-thinking";
 import { dismissDialog, DialogClose, ModalDialog, SheetHandle } from "./components/modal-dialog";
 import { PwaInstallButton } from "./components/pwa-install-button";
@@ -137,7 +138,8 @@ import {
   type ProviderKey,
 } from "./lib/model-meta";
 import { EffortQuickTrigger, EffortSelector, MainEffortControl, type MainEffortProps, type ProviderEfforts } from "./components/codex-effort";
-import { ModelPicker, PROVIDER_ICONS } from "./components/model-picker";
+import { ModelBrand } from "./components/model-brand";
+import { ModelPicker } from "./components/model-picker";
 import { QuotaRingsWidget } from "./components/quota-rings";
 import { CustomSelect } from "./components/ui-select";
 import {
@@ -146,17 +148,21 @@ import {
 import { useVersionUpdate } from "./hooks/use-version-update";
 import { buildDrift, refreshProtected, requestBuildRefresh } from "./lib/update-client";
 import { WebSearchSettings, type WebSearchPreferences } from "./components/web-search-settings";
+import { SubtaskBoard } from "./components/subtask-board";
+import type { BoardFilter } from "./lib/subtask-board";
 import {
   CallbackBanner,
   CallbackDelivery,
   ContinuationBanner,
   isContinuationTurn,
   TaskCard,
+  TaskTrack,
   ReportChip,
   pending,
   runnerLabels,
   useSubtasks,
   type Subtask,
+  type BoardRow,
 } from "./components/subtasks";
 
 type SpaceScene = { slug: string; name: string; sample: string; icon?: string | null };
@@ -267,6 +273,8 @@ const themes = {
 } as const;
 const avatar = "./avatar.png";
 
+const turnClock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+
 function stamp(date: string) {
   const d = new Date(date);
   return (
@@ -274,11 +282,7 @@ function stamp(date: string) {
       ? "今天"
       : d.toLocaleDateString("zh-CN")) +
     " " +
-    d.toLocaleTimeString("zh-CN", {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    })
+    (Number.isFinite(+d) ? turnClock.format(d) : "")
   );
 }
 function source(t: Turn) {
@@ -398,11 +402,25 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [panel, setPanel] = useState<Panel>();
   const [collapsed, setCollapsed] = useState(localStorage.rail === "true");
   const [mobile, setMobile] = useState(false);
+  const [spacesOpen, setSpacesOpen] = useState(false);
+  const navClose = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!mobile) return;
+    const opener = document.activeElement;
+    navClose.current?.focus({ preventScroll: true });
+    return () => {
+      requestAnimationFrame(() => {
+        if (opener instanceof HTMLElement && document.activeElement === document.body) {
+          opener.focus({ preventScroll: true });
+        }
+      });
+    };
+  }, [mobile]);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("");
-  const [taskFilter, setTaskFilter] = useState<
-    "all" | "active" | "done" | "error"
-  >("all");
+  const [taskFilter, setTaskFilter] = useState<BoardFilter>("all");
+  const [boardExpansion, setBoardExpansion] = useState<Record<string, boolean>>({});
+  const [taskComposerOpen, setTaskComposerOpen] = useState(false);
   const [limit, setLimit] = useState(100);
   const [target, setTarget] = useState<number>();
   const [briefingDate, setBriefingDate] = useState<string>(() => new Date().toLocaleDateString("sv-SE"));
@@ -584,7 +602,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   useEffect(() => {
     function escape(e: KeyboardEvent) {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !document.querySelector(".theme-picker:popover-open")) {
         setMobile(false);
       }
     }
@@ -1004,7 +1022,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
   });
 
-  const tasks = Object.values(queue.tasks).sort((a, b) => b.id - a.id);
+  const tasks = useMemo(() => Object.values(queue.tasks), [queue.tasks]);
   const pendingCount = tasks.filter(pending).length;
   const pendingTaskTurnIds = useMemo(() => {
     const ids = new Set<number>();
@@ -1022,19 +1040,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
     return ids;
   }, [queue.tasks, turns]);
-  const filteredTasks = tasks.filter((t) => {
-    if (taskFilter === "active") return pending(t);
-    if (taskFilter === "done") return t.status === "done";
-    if (taskFilter === "error")
-      return t.status === "failed" || t.status === "cancelled";
-    return true;
-  });
-
-  function taskCard(task: Subtask, inDrawer = false) {
+  function taskCard(task: Subtask, board?: BoardRow) {
     return (
       <TaskCard
         key={task.id}
         task={task}
+        board={board}
         blocked={changing}
         json={json}
         api={api}
@@ -1046,7 +1057,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           mutate("subtasks/" + task.id + "/" + action, body ?? {}, "POST")
         }
         onLocate={
-          inDrawer
+          board
             ? () => {
                 dismissDialog(drawer.current);
                 go("主会话", task.result_message_id || task.anchor_message_id || task.message_id);
@@ -1228,7 +1239,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }));
     if (typeof brief.date === "string" && brief.date) setBriefingDate(brief.date);
     setHasMorningSchedule(Boolean(brief.morning_enabled));
-    setMorningTime(brief.morning_enabled ? brief.morning_briefing.scheduled_at : null);
+    setMorningTime(brief.morning_enabled ? brief.morning_briefing?.scheduled_at ?? null : null);
     if (brief.dreaming) syncDreamStatus(brief.dreaming);
   }
 
@@ -2168,7 +2179,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         {!chat && t.content && quoteButton(t, "user")}
         {quoteButton(t, "assistant")}
         {!t.archived && (
-          <button
+          <button type="button" aria-label="记住" title="记住"
             disabled={blocked}
             onClick={() => change(t, { domain: t.domain || domains[0] || "daily" })}
           >
@@ -2176,7 +2187,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             记住
           </button>
         )}
-        <button
+        <button type="button" aria-label={t.filed ? "移回会话" : "归档此轮"} title={t.filed ? "移回会话" : "归档此轮"}
           disabled={blocked}
           onClick={() => change(t, { filed: !t.filed })}
         >
@@ -2193,7 +2204,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           )}
         </button>
         {t.reply.trim() && (
-          <button
+          <button type="button" aria-label="复制" title="复制"
             onClick={async () => {
               try {
                 await navigator.clipboard.writeText(t.reply);
@@ -2393,7 +2404,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               value && meta.multiModel
                 ? displayModel(key, value)
                 : null;
-            const Icon = PROVIDER_ICONS[key] || PROVIDER_ICONS.auto;
             return (
               <button
                 className="choice"
@@ -2409,7 +2419,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     background: value ? meta.soft : undefined,
                   }}
                 >
-                  <Icon />
+                  <ModelBrand provider={key === "auto" ? stats?.auto_provider || key : key} model={value} />
                 </span>
                 <span>
                   {meta.name}
@@ -2432,6 +2442,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }
 
   const toggle = () => {
+    if (wiki) { setMobile(!mobile); return; }
     if (matchMedia("(min-width:1024px)").matches) {
       localStorage.rail = String(!collapsed);
       setCollapsed(!collapsed);
@@ -2441,14 +2452,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const warning = error && (
     <div role="alert">
       {error}
-      <button aria-label="清除提示" onClick={() => setError("")}>
+      <button type="button" aria-label="清除提示" title="清除提示" onClick={() => setError("")}>
         <X />
       </button>
     </div>
   );
 
   const brand = (
-    <button className="brand" aria-label="打开侧边栏" onClick={toggle}>
+    <button type="button" className="brand" aria-label="打开侧边栏" title="打开侧边栏" onClick={toggle}>
       <img src={avatar} alt="" />
     </button>
   );
@@ -2502,12 +2513,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     [allSubtaskRoutes, stats?.deepseek_models, stats?.providers, stats?.provider_notices],
   );
 
+  const [themeName, ThemeIcon] = themes[theme] ?? themes.system;
   const navBody = (
     <>
       <div className="logo">
         {brand}
         <strong>Neko</strong>
-        <button aria-label="收起侧边栏" onClick={toggle}>
+        <button type="button" ref={navClose} aria-label="收起侧边栏" title="收起侧边栏" onClick={toggle}>
           {mobile ? <X /> : <PanelLeftClose />}
         </button>
       </div>
@@ -2518,7 +2530,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         <PluginNav catalog={pluginDirectory.catalog} loadError={pluginDirectory.loadError}
           active={plugins && !panel} onClick={() => go("插件")} />
         <div className="space-heading">
-          <h4>自动归类</h4>
+          <button className="nav space-toggle" type="button" title="自动归类" aria-label="自动归类"
+            aria-controls="nav-spaces" aria-expanded={spacesOpen} onClick={() => setSpacesOpen(!spacesOpen)}>
+            <Folders /><span>自动归类</span><ChevronRight className="tide-chevron" />
+          </button>
           <div className="space-controls">
             <button
               ref={newSpaceButton}
@@ -2582,6 +2597,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 (await spaceRequest("spaces", "create", "POST", { name, icon: newSpaceIcon }))
               ) {
                 setSpaceName(undefined);
+                setSpacesOpen(true);
                 setToast({ message: `已创建空间「${name}」` });
               }
             }}
@@ -2600,7 +2616,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               disabled={!!spaceAction}
               onSelect={setNewSpaceIcon}
             />
-            <button aria-label="创建空间" disabled={!spaceName.trim() || !!spaceAction}>
+            <button type="submit" aria-label="创建空间" title="创建空间" disabled={!spaceName.trim() || !!spaceAction}>
               <Check />
             </button>
           </form>
@@ -2609,7 +2625,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           <section className="space-suggestions" aria-label="空间建议">
             <div className="space-suggestion-heading">
               <b>空间建议</b>
-              <button type="button" aria-label="关闭空间建议" onClick={() => setSpaceSuggestions([])}>
+              <button type="button" aria-label="关闭空间建议" title="关闭空间建议" onClick={() => setSpaceSuggestions([])}>
                 <X />
               </button>
             </div>
@@ -2625,6 +2641,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   onClick={async () => {
                     const result = await spaceRequest("spaces/apply", suggestion.slug, "POST", suggestion);
                     if (result) {
+                      setSpacesOpen(true);
                       setSpaceSuggestions((current) => current.filter((s) => s.slug !== suggestion.slug));
                       setToast({ message: `已创建「${suggestion.name}」，归类 ${result.count} 条记录` });
                     }
@@ -2636,9 +2653,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             ))}
           </section>
         )}
-        {domains.map((d) =>
-          nav(d, <SpaceIcon space={scenes[d]} />, spaces.find((s) => s.slug === d)?.topic_count ?? 0),
-        )}
+        <div id="nav-spaces" className="tide-fold" inert={!spacesOpen}>
+          <div>{domains.map((d) =>
+            nav(d, <SpaceIcon space={scenes[d]} />, spaces.find((s) => s.slug === d)?.topic_count ?? 0),
+          )}</div>
+        </div>
         <h4>记忆与后台</h4>
         {nav("子任务", <Workflow aria-hidden="true" />, tasks.filter(pending).length)}
         {nav("Dreaming 记忆", <MoonStar aria-hidden="true" />)}
@@ -2646,40 +2665,44 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         {nav("历史", <History aria-hidden="true" />)}
         {nav("归档摘要", <Archive aria-hidden="true" />, summaries.length)}
       </nav>
-      <QuotaRingsWidget
-        quotas={quotas}
-        loading={quotasLoading}
-        modelsByProvider={stats?.models}
-        subtaskRoutes={allSubtaskRoutes}
-        collapsed={collapsed}
-        onOpenDrawer={() => {
-          open("模型与额度");
-          requestAnimationFrame(() =>
-            document.getElementById("limits")?.scrollIntoView(),
-          );
-        }}
-        onRefresh={() => refreshQuotas(false)}
-      />
-      <div className="themes" role="group" aria-label="外观主题">
-        {(Object.keys(themes) as (keyof typeof themes)[]).map((k) => {
-          const [label, Icon] = themes[k];
-          return (
-            <button
-              key={k}
-              title={label}
-              aria-label={"外观主题：" + label}
-              aria-pressed={theme === k}
-              onClick={() => setTheme(k)}
-            >
-              <Icon />
-            </button>
-          );
-        })}
+      <div className="sidebar-rest" aria-hidden="true">
+        <img src="./curled.png" alt="" /><img src="./lamp.png" alt="" />
       </div>
-      <PwaInstallButton install={pwaInstall} />
       <div className="sidebar-footer">
+        <QuotaRingsWidget
+          quotas={quotas}
+          providers={stats?.providers}
+          loading={quotasLoading}
+          modelsByProvider={stats?.models}
+          subtaskRoutes={allSubtaskRoutes}
+          collapsed={collapsed}
+          onOpenDrawer={() => {
+            open("模型与额度");
+            requestAnimationFrame(() =>
+              document.getElementById("limits")?.scrollIntoView(),
+            );
+          }}
+          onRefresh={() => refreshQuotas(false)}
+        />
         <SidebarDevicesButton count={onlineDevices} onClick={() => setDevicesOpen(true)} />
         <SidebarVersionButton update={versionUpdate} onOpen={openVersion} />
+        <button type="button" className="sidebar-theme" aria-label={`外观主题：${themeName}`} title={`外观主题：${themeName}`}
+          popoverTarget="sidebar-theme-picker"><ThemeIcon aria-hidden="true" /></button>
+        <div popover="auto" id="sidebar-theme-picker" className="theme-picker" role="group" aria-label="切换外观主题">
+          {(Object.keys(themes) as (keyof typeof themes)[]).map(k => {
+            const [label, Icon] = themes[k];
+            return <button type="button" key={k} aria-pressed={theme === k} onClick={() => setTheme(k)}
+              popoverTarget="sidebar-theme-picker" popoverTargetAction="hide">
+              <Icon aria-hidden="true" />{label}{theme === k && <Check aria-hidden="true" />}
+            </button>;
+          })}
+        </div>
+        <PwaInstallButton install={pwaInstall} />
+        <button type="button" className="sidebar-settings" title="模型设置" aria-label="模型设置" aria-haspopup="dialog"
+          onClick={() => {
+            open("模型与额度");
+            requestAnimationFrame(() => document.getElementById("main-model")?.scrollIntoView());
+          }}><Settings aria-hidden="true" /></button>
       </div>
     </>
   );
@@ -2735,20 +2758,15 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   return (
     <div
       className={
-        "shell " + (collapsed || (wiki && !locked) ? "rail " : "") + (mobile ? "mobile" : "")
+        "shell " + ((wiki && !locked ? !mobile : collapsed) ? "rail " : "") + (mobile ? "mobile" : "")
       }
     >
       <OpenMarkdownArtifact.Provider value={openMarkdownArtifact}>
       {!locked && (
         <>
           <aside>{navBody}</aside>
-          {mobile && (
-            <button
-              className="mask"
-              aria-label="关闭导航"
-              onClick={() => setMobile(false)}
-            />
-          )}
+          <button className="mask" aria-label="关闭导航" title="关闭导航"
+            inert={!mobile} onClick={() => setMobile(false)} />
         </>
       )}
       <div className="workspace" inert={mobile}>
@@ -2757,6 +2775,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {!locked && chat && <WorkspaceNav slots={workspaceNav} go={go} mobile />}
           {!locked && chat ? (
             <>
+              <strong className="chat-heading">主会话</strong>
               <ModelPicker
                 codexChannels={codexChannels}
                 dynamicProviders={stats?.providers}
@@ -2786,6 +2805,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 <button
                   type="button"
                   className="approval-top-pill"
+                  title="查看待确认操作"
                   aria-label={`${pendingApprovals.length} 项操作等待安全确认`}
                   onClick={() => setApprovalModalOpen(true)}
                 >
@@ -2795,8 +2815,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 </button>
               )}
               {pendingCount > 0 && (
-                <button
+                <button type="button"
                   className="pill active-tasks-pill"
+                  title="查看后台任务"
                   aria-label={`${pendingCount} 项后台处理中，查看详情`}
                   onClick={() => open("子任务")}
                 >
@@ -2870,7 +2891,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         )}
         {pairingNotice && <div role="alert">
           {pairingNotice}
-          <button aria-label="关闭配对提示" onClick={() => setPairingNotice("")}><X /></button>
+          <button type="button" aria-label="关闭配对提示" title="关闭配对提示" onClick={() => setPairingNotice("")}><X /></button>
         </div>}
         {!panel && warning}
         {chat && !locked && dreamPhase !== "idle" && (
@@ -2952,6 +2973,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 notify={(message) => setToast({ message })}
                 returnToMain={() => go("主会话")}
                 openConversation={(id) => go("主会话", id)}
+                toggleTheme={() => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark")}
                 openNavigation={() => setMobile(true)} />
             </Suspense>
           ) : plugins ? (
@@ -2983,6 +3005,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 {visible.map((t, i) => {
                   const prev = visible[i - 1],
                     date = new Date(t.created_at);
+                  const timestamp = stamp(t.created_at);
                   const show =
                     !prev ||
                     date.toDateString() !==
@@ -2991,7 +3014,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   if (t.morning_briefing) {
                     return (
                       <article key={t.id} id={"turn" + t.id} data-turn-id={t.id} className={target === t.id ? "flash" : undefined}>
-                        {show && <time>{stamp(t.created_at)}</time>}
+                        {show && <time>{timestamp}</time>}
                         <MorningBriefingCard
                           briefing={t.morning_briefing}
                           scheduledAt={morningTime}
@@ -3005,6 +3028,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           dismissTopicAction={dismissTopicAction}
                           openSpace={(slug) => go(slug)}
                           openEcho={(id) => visit({ tab: "复盘", echo: id })}
+                          openHistory={() => visit({ tab: "记忆", history: {
+                            date: t.morning_briefing!.date,
+                            week: t.morning_briefing!.period_type === "weekly" ? t.morning_briefing!.period_key || "" : undefined,
+                          } })}
                           openDreaming={() => visit({
                             tab: "记忆", dreamDay: t.morning_briefing?.date,
                           })}
@@ -3099,7 +3126,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         (isCallback ? "callback-turn" : "")
                       }
                     >
-                      {show && <time>{stamp(t.created_at)}</time>}
+                      {show && <time>{timestamp}</time>}
                       {isContinuation && <ContinuationBanner turn={t} />}
                       {t.attention_cards && <AttentionCards cards={t.attention_cards} />}
                       {!isContinuation && !isCallback && !isUiCardOnly && (
@@ -3117,6 +3144,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       {showsReply(t) && <div className="reply">
                         <img src={avatar} alt="助手" />
                         <div className="reply-body">
+                          <div className="reply-byline">
+                            <strong>Neko</strong><time dateTime={t.created_at} title={timestamp}>{timestamp.slice(-5)}</time>
+                          </div>
                           {isCallback && (
                             <CallbackBanner status={t.callback_status} meta={t.callback_meta} quotedText={t.quoted_text} />
                           )}
@@ -3136,16 +3166,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                   {streamedReply.display && (
                                     <Markdown text={streamedReply.display} />
                                   )}
-                                  <CatThinking liveStatus={liveStatus} />
-                                  <button
-                                    type="button"
-                                    className="dc-inline-link stop-reply-btn"
-                                    disabled={stoppingId === t.id}
-                                    onClick={() => void stopChat(t.id)}
-                                  >
-                                    <CircleStop />
-                                    {stoppingId === t.id ? "正在停止…" : "停止回复"}
-                                  </button>
+                                  <CatThinking liveStatus={liveStatus} since={t.created_at}
+                                    stop={() => void stopChat(t.id)} stopping={stoppingId === t.id}>
+                                    {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
+                                  </CatThinking>
                                 </>
                               ) : streamedReply.display ? (
                                 <Markdown text={streamedReply.display} />
@@ -3224,7 +3248,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               ))}
                             </div>
                           )}
-                          {!isInlineOnlySubtask && turnSubtasks.map((s) => taskCard(s))}
+                          {!isInlineOnlySubtask && turnSubtasks.length > 0 && (
+                            <TaskTrack tasks={turnSubtasks}>{turnSubtasks.map((s) => taskCard(s))}</TaskTrack>
+                          )}
                           {!isCallback && t.report_path && (
                             <ReportChip id={t.id} endpoint={`messages/${t.id}/report`}
                               filename={t.report_path} chars={t.report_chars}
@@ -3464,7 +3490,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           <div className="chat-return" inert={!showReturnButton}>
             <button
               type="button"
-              aria-label="回到底部"
+              aria-label="回到底部" title="回到底部"
               aria-controls="chat-feed"
               onClick={() => chatScroll.current?.scrollToBottom(
                 matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
@@ -3493,7 +3519,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <div className="warning">
                 云端预算已用完
                 {canFallback ? "，将使用本机模型" : "，草稿已保留"}
-                <button
+                <button type="button"
                   onClick={() => {
                     choose(local);
                     if (explicitCloud)
@@ -3581,12 +3607,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         build={newBuild} onRefresh={refreshBuild} update={versionUpdate} />
       <ModalDialog
         ref={drawer}
-        className="app-drawer"
+        className={panel === "子任务" ? "app-drawer subtask-board-drawer" : "app-drawer"}
         open={Boolean(panel)}
         sheet
         aria-label={panel}
         onDismiss={() => {
           setPanel(undefined);
+          setTaskComposerOpen(false);
           setQuickEntryError("");
         }}
       >
@@ -3594,6 +3621,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           <SheetHandle />
           <h2>{panel}</h2>
           <div className="spacer" />
+          {panel === "子任务" && <button type="button" className="board-new-task" aria-expanded={taskComposerOpen}
+            aria-controls="board-task-composer" onClick={() => setTaskComposerOpen(open => !open)}>
+            {taskComposerOpen ? "收起新建" : "新建任务"}
+          </button>}
           <DialogClose />
         </header>
         <section className="app-drawer-body" key={panel} ref={drawerBody}>
@@ -3601,188 +3632,193 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {warning}
           {panel === "子任务" && (
             <>
-              <form
-                className="card"
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  const prompt = newTaskPrompt.trim();
-                  if (!prompt) return;
-                  const payload: Record<string, any> = {
-                    prompt,
-                    target_provider: newTaskProvider,
-                  };
-                  if (newTaskTitle.trim()) payload.title = newTaskTitle.trim();
-                  if (newTaskModel) payload.target_model = newTaskModel;
-                  if (taskLevels?.length) {
-                    payload.target_effort = taskLevels.includes(taskEffort) ? taskEffort : "";
-                  }
-                  const ok = await mutate("subtasks", payload, "POST");
-                  if (ok) {
-                    setNewTaskTitle("");
-                    setNewTaskPrompt("");
-                    setToast({ message: "已加入后台处理队列" });
-                  }
-                }}
-              >
-                <strong>新建后台任务</strong>
-                <div className="drawer-select-stack">
-                  <CustomSelect
-                    ariaLabel="执行器"
-                    value={newTaskProvider}
-                    options={[
-                      {
-                        value: "auto",
-                        label: "智能自动",
-                        badge: "优先本机 CLI",
-                        badgeTone: "default",
-                        description: "依据路由记忆与可用执行器自动选择",
-                      },
-                      ...Object.keys(allSubtaskRoutes).map((key) => {
-                        const meta = resolveProviderMeta(key, stats?.providers);
-                        return {
-                          value: key,
-                          label: meta.name,
-                          dotColor: meta?.color,
-                          description: allSubtaskRoutes[key]?.[0]
-                            ? `默认模型：${allSubtaskRoutes[key][0]}`
-                            : undefined,
-                        };
-                      }),
-                    ]}
-                    onChange={(val) => {
-                      setNewTaskProvider(val);
-                      setNewTaskModel("");
-                      setTaskEffort("");
-                    }}
-                  />
-                  {activeSubtaskModels.length > 0 && (
+              <div id="board-task-composer" hidden={!taskComposerOpen}>
+                <form
+                  className="card"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const prompt = newTaskPrompt.trim();
+                    if (!prompt) return;
+                    const payload: Record<string, any> = {
+                      prompt,
+                      target_provider: newTaskProvider,
+                    };
+                    if (newTaskTitle.trim()) payload.title = newTaskTitle.trim();
+                    if (newTaskModel) payload.target_model = newTaskModel;
+                    if (taskLevels?.length) {
+                      payload.target_effort = taskLevels.includes(taskEffort) ? taskEffort : "";
+                    }
+                    const ok = await mutate("subtasks", payload, "POST");
+                    if (ok) {
+                      setNewTaskTitle("");
+                      setNewTaskPrompt("");
+                      setToast({ message: "已加入后台处理队列" });
+                    }
+                  }}
+                >
+                  <strong>新建后台任务</strong>
+                  <div className="drawer-select-stack">
                     <CustomSelect
-                      ariaLabel="子任务模型"
-                      value={newTaskModel}
+                      ariaLabel="执行器"
+                      value={newTaskProvider}
                       options={[
                         {
-                          ...modelOption(newTaskProvider, activeSubtaskModels[0]),
-                          value: "",
-                          label: "默认模型",
-                          badge: displayModel(newTaskProvider, activeSubtaskModels[0]).title,
+                          value: "auto",
+                          label: "智能自动",
+                          badge: "优先本机 CLI",
                           badgeTone: "default",
-                          description: "跟随该执行器的首选模型",
+                          description: "依据路由记忆与可用执行器自动选择",
                         },
-                        ...activeSubtaskModels.map((m) => modelOption(newTaskProvider, m)),
+                        ...Object.keys(allSubtaskRoutes).map((key) => {
+                          const meta = resolveProviderMeta(key, stats?.providers);
+                          return {
+                            value: key,
+                            label: meta.name,
+                            dotColor: meta?.color,
+                            description: allSubtaskRoutes[key]?.[0]
+                              ? `默认模型：${allSubtaskRoutes[key][0]}`
+                              : undefined,
+                          };
+                        }),
                       ]}
                       onChange={(val) => {
-                        if (val !== newTaskModel) setTaskEffort("");
-                        setNewTaskModel(val);
+                        setNewTaskProvider(val);
+                        setNewTaskModel("");
+                        setTaskEffort("");
                       }}
                     />
-                  )}
-                  <EffortSelector
-                    options={taskLevels}
-                    value={taskEffort}
-                    onChange={setTaskEffort}
-                  />
-                </div>
-                <input
-                  type="text"
-                  placeholder="任务标题（可选）"
-                  maxLength={100}
-                  value={newTaskTitle}
-                  onChange={(e) => setNewTaskTitle(e.target.value)}
-                />
-                <textarea
-                  rows={3}
-                  className="drawer-textarea"
-                  placeholder="写下想交给后台深入调研或处理的事项…"
-                  value={newTaskPrompt}
-                  onChange={(e) => setNewTaskPrompt(e.target.value)}
-                  required
-                />
-                <button
-                  className="primary"
-                  type="submit"
-                  disabled={
-                    changing ||
-                    !newTaskPrompt.trim() ||
-                    !Object.keys(allSubtaskRoutes).length
-                  }
-                >
-                  <Send />
-                  开始处理
-                </button>
-              </form>
-              <div className="card">
-                <small>或在对话框快捷填入：</small>
-                <div
-                  className="filters"
-                  style={{ marginTop: 8, marginBottom: 0 }}
-                >
-                  {Object.entries(allSubtaskRoutes).map(
-                    ([route, routeModels]) => (
-                      <button
-                        key={route}
-                        className="pill"
-                        disabled={busy || files.length > 0}
-                        onClick={() => {
-                          dismissDialog(drawer.current);
-                          go("主会话");
-                          setDraft(
-                            "/dispatch " +
-                              route +
-                              " " +
-                              draft.replace(
-                                dispatchPrefix,
-                                "",
-                              ),
-                          );
-                          requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+                    {activeSubtaskModels.length > 0 && (
+                      <CustomSelect
+                        ariaLabel="子任务模型"
+                        value={newTaskModel}
+                        options={[
+                          {
+                            ...modelOption(newTaskProvider, activeSubtaskModels[0]),
+                            value: "",
+                            label: "默认模型",
+                            badge: displayModel(newTaskProvider, activeSubtaskModels[0]).title,
+                            badgeTone: "default",
+                            description: "跟随该执行器的首选模型",
+                          },
+                          ...activeSubtaskModels.map((m) => modelOption(newTaskProvider, m)),
+                        ]}
+                        onChange={(val) => {
+                          if (val !== newTaskModel) setTaskEffort("");
+                          setNewTaskModel(val);
                         }}
-                      >
-                        <Terminal />
-                        {runnerLabels[route] || route} ({routeModels[0]})
-                      </button>
-                    ),
-                  )}
+                      />
+                    )}
+                    <EffortSelector
+                      options={taskLevels}
+                      value={taskEffort}
+                      onChange={setTaskEffort}
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="任务标题（可选）"
+                    maxLength={100}
+                    value={newTaskTitle}
+                    onChange={(e) => setNewTaskTitle(e.target.value)}
+                  />
+                  <textarea
+                    rows={3}
+                    className="drawer-textarea"
+                    placeholder="写下想交给后台深入调研或处理的事项…"
+                    value={newTaskPrompt}
+                    onChange={(e) => setNewTaskPrompt(e.target.value)}
+                    required
+                  />
+                  <button
+                    className="primary"
+                    type="submit"
+                    disabled={
+                      changing ||
+                      !newTaskPrompt.trim() ||
+                      !Object.keys(allSubtaskRoutes).length
+                    }
+                  >
+                    <Send />
+                    开始处理
+                  </button>
+                </form>
+                <div className="card">
+                  <small>或在对话框快捷填入：</small>
+                  <div
+                    className="filters"
+                    style={{ marginTop: 8, marginBottom: 0 }}
+                  >
+                    {Object.entries(allSubtaskRoutes).map(
+                      ([route, routeModels]) => (
+                        <button
+                          key={route}
+                          className="pill"
+                          disabled={busy || files.length > 0}
+                          onClick={() => {
+                            dismissDialog(drawer.current);
+                            go("主会话");
+                            setDraft(
+                              "/dispatch " +
+                                route +
+                                " " +
+                                draft.replace(
+                                  dispatchPrefix,
+                                  "",
+                                ),
+                            );
+                            requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+                          }}
+                        >
+                          <Terminal />
+                          {runnerLabels[route] || route} ({routeModels[0]})
+                        </button>
+                      ),
+                    )}
+                  </div>
                 </div>
               </div>
               {queue.warning && <p role="alert">{queue.warning}</p>}
-              <div className="filters">
-                {(
-                  [
-                    ["all", `全部 (${tasks.length})`],
-                    ["active", `进行中 (${tasks.filter(pending).length})`],
-                    [
-                      "done",
-                      `已完成 (${tasks.filter((t) => t.status === "done").length})`,
-                    ],
-                    [
-                      "error",
-                      `失败/取消 (${tasks.filter((t) => t.status === "failed" || t.status === "cancelled").length})`,
-                    ],
-                  ] as const
-                ).map(([k, label]) => (
-                  <button
-                    key={k}
-                    className="pill"
-                    aria-pressed={taskFilter === k}
-                    onClick={() => setTaskFilter(k)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              {filteredTasks.length ? (
-                filteredTasks.map((t) => taskCard(t, true))
-              ) : (
-                <p>这里还没有后台任务</p>
-              )}
+              <SubtaskBoard tasks={tasks} filter={taskFilter} setFilter={setTaskFilter} expansion={boardExpansion}
+                setExpansion={(key, expanded) => setBoardExpansion(previous => ({ ...previous, [key]: expanded }))}
+                renderTask={taskCard} />
             </>
           )}
-          {panel === "模型与额度" && <VersionPanel update={versionUpdate} />}
           {panel === "模型与额度" && stats && (
             <>
-              <div className="row model-nav">
-                <h3>主会话模型</h3>
+              <nav className="quota-nav" aria-label="模型设置快捷入口">
+                <button type="button" onClick={() => document.getElementById("usage")?.scrollIntoView()}>运行统计</button>
+                <button type="button" onClick={() => document.getElementById("main-model")?.scrollIntoView()}>主会话模型</button>
+                <button type="button" onClick={() => document.getElementById("routing")?.scrollIntoView()}>路由规则</button>
+              </nav>
+              <div className="row section-head-row" id="limits">
+                <h3>账号与额度</h3>
                 <button
+                  type="button"
+                  className="pill refresh-pill"
+                  disabled={quotasLoading || accounts.checking}
+                  onClick={() => { setUsageRefreshKey((key) => key + 1); void accounts.check(); }}
+                >
+                  <RefreshCw className={quotasLoading ? "spin" : ""} />
+                  刷新
+                </button>
+              </div>
+              {accounts.error && <p role="alert">{accounts.error}</p>}
+              {!window.isSecureContext && (
+                <p>
+                  当前连接未加密。请在服务器本机或 HTTPS 页面输入密钥和授权码。
+                </p>
+              )}
+              <Gauges
+                accounts={accounts}
+                providers={stats.providers} models={stats.models} routes={allSubtaskRoutes}
+                ollama={stats.models.ollama}
+                data={quotas}
+                usage={stats.usage}
+              />
+              <RuntimeUsage api={api} refreshKey={usageRefreshKey} />
+              <div className="row model-nav" id="main-model">
+                <h3>主会话模型</h3>
+                <button type="button"
                   className="pill"
                   onClick={() =>
                     document.getElementById("limits")?.scrollIntoView()
@@ -3790,7 +3826,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 >
                   账号与额度
                 </button>
-                <button
+                <button type="button"
                   className="pill"
                   onClick={() =>
                     document.getElementById("routing")?.scrollIntoView()
@@ -3800,7 +3836,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 </button>
               </div>
               <div className="card">{models()}</div>
-              <RuntimeUsage api={api} refreshKey={usageRefreshKey} />
               {resolveProviderMeta(provider, stats?.providers)?.multiModel &&
                 stats.models[provider] && (
                   <div className="card drawer-field-card">
@@ -3826,30 +3861,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <div className="card drawer-field-card">
                 <MainEffortControl {...mainEffort} />
               </div>
-              <div className="row section-head-row" id="limits">
-                <h3>账号与额度</h3>
-                <button
-                  type="button"
-                  className="pill refresh-pill"
-                  disabled={quotasLoading || accounts.checking}
-                  onClick={() => void accounts.check()}
-                >
-                  <RefreshCw className={quotasLoading ? "spin" : ""} />
-                  刷新
-                </button>
-              </div>
-              {accounts.error && <p role="alert">{accounts.error}</p>}
-              {!window.isSecureContext && (
-                <p>
-                  当前连接未加密。请在服务器本机或 HTTPS 页面输入密钥和授权码。
-                </p>
-              )}
-              <Gauges
-                accounts={accounts}
-                ollama={stats.models.ollama}
-                data={quotas}
-                usage={stats.usage}
-              />
               <h3 id="routing">路由规则 (instructions.md)</h3>
               <div className="card">
                 <b>instructions.md</b>
@@ -3864,7 +3875,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   onChange={(e) => setInstructions(e.target.value)}
                   rows={7}
                 />
-                <button
+                <button type="button"
                   className="pill"
                   disabled={blocked}
                   onClick={() =>
@@ -3971,6 +3982,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               )}
             </>
           )}
+          {panel === "模型与额度" && <VersionPanel update={versionUpdate} />}
           {panel === "定时任务" && (
             <>
               <p>按服务器本地时间每日运行，错过时当天补跑。</p>
@@ -4104,6 +4116,28 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     return !space || !slug || slug === space;
                   });
                   return <>
+                    <DreamReportView
+                      entries={dreams}
+                      day={dest.dreamDay}
+                      space={space}
+                      spaceName={spaces.find((item) => item.slug === space)?.name}
+                      clearSpace={clearSpace}
+                      expanded={dreamDetailsOpen}
+                      toggleExpanded={() => setDreamDetailsOpen((open) => !open)}
+                      select={(dreamDay) => {
+                        setDreamDetailsOpen(false);
+                        setDest({ tab: "记忆", dreamDay });
+                      }}
+                      locate={locateDreamEvidence}
+                      enter={(space) => { dismissDialog(drawer.current); go(space); }}
+                      toggle={(id, done) => mutate("tasks/" + id, { done })}
+                      todoStates={new Map(todos.map((item) => [item.id, item.status === "done"]))}
+                      resolveProposal={resolveProposal}
+                      resolving={resolvingProposal}
+                      updateTopic={updateTopic}
+                      dismissTopicAction={dismissTopicAction}
+                    />
+
                     {!!cards.length && (
                       <div ref={briefingDetails} tabIndex={-1}>
                         <BriefingDetails cards={cards} resolveProposal={resolveProposal}
@@ -4112,7 +4146,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       </div>
                     )}
                     <div className={"dream" + (isDreaming ? " is-dreaming" : "")}>
-                      <img className={isDreaming ? "thinking" : ""} src="./dream.png" alt="" />
+                      <img className={isDreaming ? "thinking" : ""} src={isDreaming ? "./dream.png" : "./curled.png"} alt="" />
                       <div className="dream-body">
                         <b>
                           {isDreaming
@@ -4175,6 +4209,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     <h3>每日 / 每周简报回看</h3>
                     <BriefingHistoryPanel
                       todayIso={briefingDate}
+                      initial={dest.history}
                       fetchJson={json}
                       postJson={postJson}
                       onAskPrompt={(prompt) => {
@@ -4186,28 +4221,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         dismissDialog(drawer.current);
                         void openBriefingPluginDetail(sec);
                       }}
-                    />
-
-                    <DreamReportView
-                      entries={dreams}
-                      day={dest.dreamDay}
-                      space={space}
-                      spaceName={spaces.find((item) => item.slug === space)?.name}
-                      clearSpace={clearSpace}
-                      expanded={dreamDetailsOpen}
-                      toggleExpanded={() => setDreamDetailsOpen((open) => !open)}
-                      select={(dreamDay) => {
-                        setDreamDetailsOpen(false);
-                        setDest({ tab: "记忆", dreamDay });
-                      }}
-                      locate={locateDreamEvidence}
-                      enter={(space) => { dismissDialog(drawer.current); go(space); }}
-                      toggle={(id, done) => mutate("tasks/" + id, { done })}
-                      todoStates={new Map(todos.map((item) => [item.id, item.status === "done"]))}
-                      resolveProposal={resolveProposal}
-                      resolving={resolvingProposal}
-                      updateTopic={updateTopic}
-                      dismissTopicAction={dismissTopicAction}
                     />
 
                     <h3>

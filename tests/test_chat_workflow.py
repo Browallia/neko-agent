@@ -1879,3 +1879,15 @@ def test_profile_attention_cannot_resume_or_use_native_tools(agent_home, monkeyp
         assert not request.app_mcp_context and not request.session_id
         assert request.web_backend == "off" and not request.web_mcp
         assert request.midloop_steer is None
+
+def test_embedding_search_skips_unconfigured_or_empty_index(agent_home, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("disabled or empty vector search should not process the query")
+
+    monkeypatch.setattr(embeddings, "embed", unexpected)
+    monkeypatch.setattr(embeddings, "redact_secrets", unexpected)
+    monkeypatch.delenv("OLLAMA_EMBED_MODEL", raising=False)
+    assert embeddings.search(None, "message", "问题", domain=None, limit=1) == []
+    monkeypatch.setenv("OLLAMA_EMBED_MODEL", "test")
+    with storage.database() as db:
+        assert embeddings.search(db, "wiki", "问题", domain=None, limit=1) == []

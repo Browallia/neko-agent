@@ -118,8 +118,7 @@ def refresh_batch(model: str, limit: int = 24) -> int:
 
 def search(db, kind: str, query: str, *, domain: str | None, limit: int) -> list[dict]:
     model = _model()
-    query = redact_secrets(query).strip()
-    if not model or not query or query == "[已脱敏]":
+    if not model or not query:
         return []
     table, domain_col, _ = _SOURCES[kind]
     try:
@@ -129,6 +128,9 @@ def search(db, kind: str, query: str, *, domain: str | None, limit: int) -> list
               AND (? IS NULL OR s.{domain_col}=?)""", (kind, model, domain, domain))
         first = candidates.fetchone()
         if first is None:
+            return []
+        query = redact_secrets(query).strip()
+        if not query or query == "[已脱敏]":
             return []
         target = embed(model, [query[:1800]], timeout=1.5)[0]
         scores = []

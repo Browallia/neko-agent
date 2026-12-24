@@ -195,8 +195,9 @@ def test_subtask_completion_backfills_anchor_domain_and_respects_user_lock(env_h
     published: list[tuple[str, int | None]] = []
     monkeypatch.setattr(events, "publish", lambda kind, subject=None: published.append((kind, subject)))
 
+    monkeypatch.setattr(organizer, "submit", lambda turn: organizer._organize(turn["id"]))
     mock_adapter = MockRuntimeAdapter(
-        lambda turn: {"domain": "stock", "confidence": "high", "reason": "长桥港美股交易CLI调研"}
+        lambda turn: {"domain": "stock", "domain_confidence": "high", "archived": True, "new_topic": {"title": "长桥交易接口"}}
     )
     monkeypatch.setattr(aux_llm, "routes", lambda: [("mock-semantic", "mock-v1")])
     monkeypatch.setattr(adapters, "get_adapter", lambda name: mock_adapter if name == "mock-semantic" else None)
@@ -245,7 +246,7 @@ def test_subtask_completion_backfills_anchor_domain_and_respects_user_lock(env_h
     assert res.status_code == 200
     calls_before = len(mock_adapter.calls)
     subtasks.finish(tid2, 1, "done", result="长桥 CLI 接入文档总结完成。")
-    assert len(mock_adapter.calls) == calls_before  # Skipped classifying locked anchor
+    assert len(mock_adapter.calls) == calls_before + 1  # Topic pass may run, but cannot change the locked space.
 
     with storage.database() as db:
         locked_row = db.execute("SELECT domain, domain_locked FROM messages WHERE id=?", (locked_anchor,)).fetchone()

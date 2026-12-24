@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { BrandImage } from "./model-brand";
 
 type Usage = {
   provider: string;
@@ -39,19 +40,27 @@ export function RuntimeUsage({
   }, [api, refreshKey]);
 
   return (
-    <section className="card">
+    <section className="card runtime-usage" id="usage">
       <h3>近 30 天运行统计</h3>
       {failed ? <p>暂无法加载统计</p> : !rows ? <p>正在加载…</p> : !rows.length && <p>暂无运行记录</p>}
-      {rows?.map((row) => (
-        <p key={row.provider}>
-          <b>{row.provider}</b> · {row.runs} 次运行 · {row.failed} 次未正常完成
-          {row.ttft_ms !== null && ` · 平均首字 ${row.ttft_ms} ms`}
-          {row.input_tokens !== null && ` · 输入 ${row.input_tokens.toLocaleString()} tokens`}
-          {row.output_tokens !== null && ` · 输出 ${row.output_tokens.toLocaleString()} tokens`}
-          {row.cache_observed_input_tokens && row.cached_input_tokens !== null
-            ? ` · 缓存命中 ${(100 * row.cached_input_tokens / row.cache_observed_input_tokens).toFixed(1)}%` : ""}
-          {row.tool_calls > 0 && ` · 工具成功 ${row.tool_calls - row.tool_errors}/${row.tool_calls}`}
-        </p>
+      {rows?.map(row => (
+        <div className="usage-provider" key={row.provider}>
+          <b className="gauge-head-title">
+            <BrandImage provider={row.provider} className="quota-logo" />
+            {row.provider}
+          </b>
+          <dl>
+            <dt>运行</dt><dd>{row.runs} 次</dd>
+            <dt>未正常完成</dt><dd>{row.failed} 次</dd>
+            {row.ttft_ms != null && <><dt>平均首字</dt><dd>{row.ttft_ms} ms</dd></>}
+            {row.input_tokens != null && <><dt>输入</dt><dd>{row.input_tokens.toLocaleString()} tokens</dd></>}
+            {row.output_tokens != null && <><dt>输出</dt><dd>{row.output_tokens.toLocaleString()} tokens</dd></>}
+            {!!row.cache_observed_input_tokens && row.cached_input_tokens != null && <>
+              <dt>缓存命中</dt><dd>{(100 * row.cached_input_tokens / row.cache_observed_input_tokens).toFixed(1)}%</dd>
+            </>}
+            {row.tool_calls > 0 && <><dt>工具成功</dt><dd>{row.tool_calls - row.tool_errors}/{row.tool_calls}</dd></>}
+          </dl>
+        </div>
       ))}
     </section>
   );

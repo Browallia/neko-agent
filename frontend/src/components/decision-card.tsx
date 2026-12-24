@@ -96,7 +96,8 @@ export function cleanStreamingDecisionText(text: string): {
 
 type DraftAnswer =
   | { mode: "option"; option_id: string; label: string }
-  | { mode: "custom"; custom_text: string };
+  | { mode: "custom"; custom_text: string }
+  | { mode: "close"; option_id: string };
 
 const DELEGATE_PROMPT_TEXT = "交给助手自主决策，请按你的最佳判断直接处理并继续。";
 
@@ -134,10 +135,11 @@ export function DecisionCard<Id extends number | string>({
   const allowDelegate = decision.allow_delegate !== false;
   const delegateLabel = decision.delegate_label || "交给助手自主决策";
 
-  // Local draft selections (for multi-question, or inline custom reply)
+  // Selecting a row only edits the local draft. Closing is never an answer.
   const [drafts, setDrafts] = useState<Record<string, DraftAnswer>>({});
   const [customOpen, setCustomOpen] = useState<Record<string, boolean>>({});
   const [closedExpanded, setClosedExpanded] = useState(false);
+  const [resolvedExpanded, setResolvedExpanded] = useState(false);
   const singleCustomRef = useRef<HTMLTextAreaElement>(null);
 
   const singleQ = questions[0];
@@ -166,6 +168,10 @@ export function DecisionCard<Id extends number | string>({
   }
 
   function dismiss(mode: DismissMode) {
+    if (dismissLocked) return;
+    setDrafts(prev => Object.fromEntries(Object.entries(prev).filter(([, draft]) =>
+      draft.mode !== "close" && (isMulti || draft.mode !== "option"),
+    )));
     if (closed) {
       setClosedExpanded(false);
     } else {
@@ -178,11 +184,11 @@ export function DecisionCard<Id extends number | string>({
     resolvedMap.set(ans.question_id, ans);
   }
 
-  const answeredCount = questions.filter((q) => {
+  const answeredCount = isMulti ? questions.filter((q) => {
     const d = drafts[q.id];
     if (!d) return false;
-    return d.mode === "option" ? Boolean(d.option_id) : Boolean(d.custom_text.trim());
-  }).length;
+    return d.mode === "option" ? Boolean(d.option_id) : d.mode === "custom" && Boolean(d.custom_text.trim());
+  }).length : 0;
   const allAnswered = answeredCount === questions.length;
 
   function submitSingleOption(q: DecisionQuestion, opt: DecisionOption) {
@@ -249,7 +255,7 @@ export function DecisionCard<Id extends number | string>({
 
     for (const q of questions) {
       const d = drafts[q.id];
-      if (!d) return;
+      if (!d || d.mode === "close") return;
       if (d.mode === "option") {
         allCustom = false;
         answers.push({
@@ -282,12 +288,14 @@ export function DecisionCard<Id extends number | string>({
     onSubmit(`确认以下选择：\n${lines.join("\n")}`, payload);
   }
 
-  function selectMultiOption(q: DecisionQuestion, opt: DecisionOption) {
-    if (locked) return;
+  function selectOption(q: DecisionQuestion, opt: DecisionOption, dismissMode?: DismissMode) {
+    if (dismissMode ? dismissLocked : locked) return;
     setCustomOpen((prev) => ({ ...prev, [q.id]: false }));
     setDrafts((prev) => ({
       ...prev,
-      [q.id]: { mode: "option", option_id: opt.id, label: opt.label },
+      [q.id]: dismissMode
+        ? { mode: "close", option_id: opt.id }
+        : { mode: "option", option_id: opt.id, label: opt.label },
     }));
   }
 
@@ -336,9 +344,20 @@ export function DecisionCard<Id extends number | string>({
     <span className="dc-status pending">待确认</span>
   );
 
-  return (
-    <section
-      id={readOnly ? undefined : `decision-${turnId}`}
+  const choiceText = isDelegated ? summary || delegateLabel : decision.resolution?.answers?.map(answer =>
+    answer.mode === "custom" ? answer.custom_text?.trim() || answer.label : answer.label,
+  ).filter(Boolean).join(" · ") || summary || "已确认";
+
+  const receipt = resolved && <button type="button" className="dc-receipt"
+    id={readOnly ? undefined : `decision-${turnId}`} aria-expanded={resolvedExpanded}
+    aria-label={`已确认：${choiceText}，${resolvedExpanded ? "收起" : "展开"}详情`}
+    onClick={() => setResolvedExpanded(value => !value)}>
+    <Check aria-hidden="true" /><span>{choiceText}</span><ChevronDown aria-hidden="true" />
+  </button>;
+  return <>
+    {receipt}
+    {(!resolved || resolvedExpanded) && <section
+      id={readOnly || resolved ? undefined : `decision-${turnId}`}
       className={
         "dc-card" +
         (!isMulti ? " dc-single" : "") +
@@ -349,10 +368,10 @@ export function DecisionCard<Id extends number | string>({
     >
       <div className="dc-head">
         <div className="dc-head-title">
-          {isMulti && <ListChecks aria-hidden="true" />}
+          <ListChecks aria-hidden="true" />
           <span>{(!isMulti && singleQ.prompt) || decision.title || "请确认"}</span>
         </div>
-        {(isMulti || resolved || closed || submitting) && statusPill}
+        {statusPill}
         {closed && (
           <button type="button" className="dc-action-btn" aria-expanded={true}
             onClick={() => setClosedExpanded(false)}>
@@ -391,54 +410,66 @@ export function DecisionCard<Id extends number | string>({
                     resolvedAns.option_id === opt.id;
                   const isSelectedDraft =
                     !resolved &&
-                    isMulti &&
-                    draftAns?.mode === "option" &&
+                    draftAns?.mode === (dismissMode ? "close" : "option") &&
                     draftAns.option_id === opt.id;
                   const isHighlighted = isChosenResolved || isSelectedDraft;
                   const isDimmed = resolved && !isChosenResolved;
+                  const showConfirm = canInteract && isSelectedDraft && (!isMulti || Boolean(dismissMode));
 
                   return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={isHighlighted}
-                      disabled={dismissMode ? dismissLocked : locked}
-                      className={
-                        "dc-option" +
-                        (opt.recommended && !resolved ? " recommended" : "") +
-                        (isHighlighted ? " chosen" : "") +
-                        (isDimmed ? " dimmed" : "")
-                      }
-                      onClick={() =>
-                        dismissMode
-                          ? dismiss(dismissMode)
-                          : isMulti
-                          ? selectMultiOption(q, opt)
-                          : submitSingleOption(q, opt)
-                      }
-                    >
-                      {(isMulti || isChosenResolved) && <span className="dc-radio" aria-hidden="true">
-                        {isChosenResolved ? (
-                          <CheckCircle2 />
-                        ) : isSelectedDraft ? (
-                          <Check />
-                        ) : null}
-                      </span>}
-                      <span className="dc-option-body">
-                        <span className="dc-option-top">
-                          <span className="dc-option-label">{opt.label}</span>
-                          {opt.recommended && (
-                            <span className="dc-rec-badge">推荐</span>
+                    <div key={opt.id} className="dc-option-row">
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={isHighlighted}
+                        disabled={dismissMode ? dismissLocked : locked}
+                        className={
+                          "dc-option" +
+                          (opt.recommended && !resolved ? " recommended" : "") +
+                          (isHighlighted ? " chosen" : "") +
+                          (isDimmed ? " dimmed" : "")
+                        }
+                        onClick={() => selectOption(q, opt, dismissMode)}
+                      >
+                        <span className="dc-radio" aria-hidden="true">
+                          {isChosenResolved ? (
+                            <CheckCircle2 />
+                          ) : isSelectedDraft ? (
+                            <Check />
+                          ) : null}
+                        </span>
+                        <span className="dc-option-body">
+                          <span className="dc-option-top">
+                            <span className="dc-option-label">{opt.label}</span>
+                            {opt.recommended && (
+                              <span className="dc-rec-badge">推荐</span>
+                            )}
+                          </span>
+                          {opt.description && (
+                            <span className="dc-option-desc">
+                              {opt.description}
+                            </span>
                           )}
                         </span>
-                        {opt.description && (
-                          <span className="dc-option-desc">
-                            {opt.description}
-                          </span>
-                        )}
-                      </span>
-                    </button>
+                      </button>
+                      {showConfirm && (
+                        <button
+                          type="button"
+                          className="dc-inline-confirm"
+                          aria-label={`${dismissMode ? "确认关闭" : "确认选择"}：${opt.label}`}
+                          disabled={dismissMode ? dismissLocked : locked}
+                          onClick={(event) => {
+                            // A double click on the row can land on the newly shown button.
+                            if (event.detail > 1) return;
+                            if (dismissMode) dismiss(dismissMode);
+                            else submitSingleOption(q, opt);
+                          }}
+                        >
+                          <Check aria-hidden="true" />
+                          确认
+                        </button>
+                      )}
+                    </div>
                   );
                 })}
               </div>
@@ -633,6 +664,6 @@ export function DecisionCard<Id extends number | string>({
           )}
         </div>
       )}
-    </section>
-  );
+    </section>}
+  </>;
 }

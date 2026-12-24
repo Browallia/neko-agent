@@ -13,6 +13,7 @@ export function QuoteButton({ quote, compact = true, disabled, onQuote }: {
     <button
       type="button"
       aria-label={assistant ? "引用助手回复" : "引用我的消息"}
+      title={assistant ? "引用助手回复" : "引用我的消息"}
       disabled={disabled}
       onClick={() => onQuote(quote)}
     >
@@ -181,28 +182,34 @@ export function ToolChips({ items, openWiki }: { items: ToolTrace[]; openWiki: (
       {!!wikiIds.length && <div className="tool-trace-list">
         {wikiIds.map((id) => <button type="button" key={id} onClick={() => openWiki(id)}>打开专页 #{id} ↗</button>)}
       </div>}
-      {expanded && items.length > 1 && (
-        <div className="tool-trace-list">
-          {items.map((tc, idx) => (
-            <div
-              key={tc.id || idx}
-              className={
-                "tool-trace-row " +
-                (tc.pending ? "pending" : tc.ok === false ? "err" : "ok")
-              }
-            >
-              {tc.pending ? (
-                <Loader2 className="spin" />
-              ) : tc.ok === false ? (
-                <AlertCircle />
-              ) : (
-                <Check />
-              )}
-              <span>{humanToolLine(tc)}</span>
-            </div>
-          ))}
-        </div>
+      {items.length > 1 && (
+        <div className="tide-fold" inert={!expanded}><div><ToolSteps items={items} /></div></div>
       )}
+    </div>
+  );
+}
+
+export function ToolSteps({ items }: { items: ToolTrace[] }) {
+  return (
+    <div className="tool-trace-list">
+      {items.map((tc, idx) => (
+        <div
+          key={tc.id || idx}
+          className={
+            "tool-trace-row " +
+            (tc.pending ? "pending" : tc.ok === false ? "err" : "ok")
+          }
+        >
+          {tc.pending ? (
+            <Loader2 className="spin" />
+          ) : tc.ok === false ? (
+            <AlertCircle />
+          ) : (
+            <Check />
+          )}
+          <span>{humanToolLine(tc)}</span>
+        </div>
+      ))}
     </div>
   );
 }

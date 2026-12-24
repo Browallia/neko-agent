@@ -1,17 +1,10 @@
-import { MainEffortControl, type MainEffortProps } from "./codex-effort";
+import { mainEffortLabel, MainEffortControl, type MainEffortProps } from "./codex-effort";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Check,
   ChevronDown,
   ChevronRight,
-  Cloud,
-  Feather,
-  Laptop,
-  MessageSquare,
-  Sparkles,
-  Terminal,
-  Wand2,
 } from "lucide-react";
 import {
   resolveProviderMeta,
@@ -23,32 +16,7 @@ import {
   type ProviderKey,
 } from "../lib/model-meta";
 
-// Local SVGs from @lobehub/icons-static-svg 1.107.0 (see assets/brands/LICENSE).
-import antigravity from "../assets/brands/antigravity-color.svg";
-import claude from "../assets/brands/claude-color.svg";
-import codex from "../assets/brands/codex-color.svg";
-import deepseek from "../assets/brands/deepseek-color.svg";
-import gemini from "../assets/brands/gemini-color.svg";
-import ollama from "../assets/brands/ollama.svg";
-import openai from "../assets/brands/openai.svg";
-import qwen from "../assets/brands/qwen-color.svg";
-
-function modelLogo(provider: ProviderKey, model?: string | null) {
-  const id = model?.trim().toLowerCase().split("/").pop();
-  if (!id || id === "default") {
-    if (provider === "agy") return antigravity;
-    if (provider === "codex") return codex;
-    if (provider === "claude") return claude;
-    if (provider === "deepseek" || provider === "dsh") return deepseek;
-  }
-  if (id?.startsWith("gemini")) return gemini;
-  if (id?.startsWith("claude")) return claude;
-  if (id?.startsWith("deepseek")) return deepseek;
-  if (id?.startsWith("qwen")) return qwen;
-  if (id?.startsWith("codex")) return codex;
-  if (/^(gpt|openai|o[134])([-.:_]|$)/.test(id || "")) return openai;
-  if (provider === "ollama") return ollama;
-}
+import { ModelBrand } from "./model-brand";
 
 export type ModelPickerProps = {
   codexChannels?: CodexChannels;
@@ -63,17 +31,6 @@ export type ModelPickerProps = {
   autoProvider?: string;
   disabled?: boolean;
   onSelect: (provider: ProviderKey, model?: string) => void;
-};
-
-export const PROVIDER_ICONS: Record<ProviderKey, typeof Sparkles> = {
-  auto: Wand2,
-  agy: Sparkles,
-  codex: Terminal,
-  claude: MessageSquare,
-  dsh: Terminal,
-  deepseek: Cloud,
-  ollama: Laptop,
-  local: Feather,
 };
 
 export function ModelPicker({
@@ -229,13 +186,7 @@ export function ModelPicker({
     </div>
   );
 
-  const logo = modelLogo(
-    activeProvider,
-    activeProvider === "auto"
-      ? autoModel
-      : currentModel || modelsByProvider[activeProvider],
-  );
-  const FallbackIcon = PROVIDER_ICONS[activeProvider] || PROVIDER_ICONS.auto;
+  const effort = mainEffortLabel(mainEffort);
 
   function handlePick(p: ProviderKey, model?: string) {
     if (disabled || !isConfigured(p)) return;
@@ -270,6 +221,7 @@ export function ModelPicker({
         className={"mp-model-item" + (isSelected ? " selected" : "")}
         onClick={() => handlePick(p, modelId)}
       >
+        <ModelBrand provider={p} model={modelId} />
         <div className="mp-model-main">
           <div className="mp-model-top">
             {fmt.channel && (
@@ -324,7 +276,6 @@ export function ModelPicker({
               <div className="mp-section-label">模型来源</div>
               {providerOrder(dynamicProviders).map((key, index) => {
                 const meta = resolveProviderMeta(key, dynamicProviders);
-                const Icon = PROVIDER_ICONS[key] || PROVIDER_ICONS.auto;
                 const configured = isConfigured(key);
                 const isActive = activeProvider === key;
                 const isFocused = focusedProvider === key;
@@ -360,7 +311,7 @@ export function ModelPicker({
                           background: configured ? meta.soft : undefined,
                         }}
                       >
-                        <Icon />
+                        <ModelBrand provider={key} />
                       </span>
                       <span className="mp-provider-text">
                         <span className="mp-provider-name">{meta.name}</span>
@@ -449,7 +400,6 @@ export function ModelPicker({
             {effortBar}
             {providerOrder(dynamicProviders).map((key) => {
               const meta = resolveProviderMeta(key, dynamicProviders);
-              const Icon = PROVIDER_ICONS[key] || PROVIDER_ICONS.auto;
               const configured = isConfigured(key);
               const isActive = activeProvider === key;
               const models = getModels(key);
@@ -482,7 +432,7 @@ export function ModelPicker({
                         background: configured ? meta.soft : undefined,
                       }}
                     >
-                      <Icon />
+                      <ModelBrand provider={key} />
                     </span>
                     <span className="mp-provider-text">
                       <span className="mp-provider-name">{meta.name}</span>
@@ -516,24 +466,16 @@ export function ModelPicker({
         type="button"
         className={"mp-trigger" + (open ? " open" : "")}
         data-channel={triggerDisplay.channel}
-        aria-label={`切换主会话模型，当前 ${tooltip}`}
+        aria-label={`切换主会话模型，当前 ${tooltip}${effort ? `，推理强度 ${effort}` : ""}`}
         aria-expanded={open}
         aria-haspopup="dialog"
         title={tooltip}
         disabled={disabled}
         onClick={() => !disabled && setOpen((v) => !v)}
       >
-        <span className="mp-brand" aria-hidden="true">
-          {logo ? (
-            <img
-              src={logo}
-              alt=""
-              className={logo === openai || logo === ollama ? "mono" : undefined}
-            />
-          ) : (
-            <FallbackIcon />
-          )}
-        </span>
+        <ModelBrand provider={activeProvider === "auto" ? autoProvider || "auto" : activeProvider}
+          model={activeProvider === "auto" ? autoModel : currentModel || modelsByProvider[activeProvider]} />
+        {effort && <span className="mp-mobile-effort">{effort}</span>}
         <span className="mp-trigger-title">
           {triggerDisplay.prefix && (
             <span className="mp-trigger-prefix">{triggerDisplay.prefix} · </span>

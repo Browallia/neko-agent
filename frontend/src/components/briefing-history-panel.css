@@ -1,10 +1,16 @@
 .briefing-history-card {
+  font-variant-numeric: tabular-nums;
+  scroll-margin-top: 12px;
+  padding-bottom: 22px;
+  border-bottom: var(--hairline);
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
 .briefing-history-topbar {
+  border-bottom: var(--hairline);
+  padding-block: 4px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -13,29 +19,23 @@
 }
 
 .briefing-mode-tabs {
-  display: inline-flex;
-  padding: 2px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
+  display: inline-grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 12px;
+  position: relative;
 }
-
-.briefing-mode-tab {
-  border: 0;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  padding: 4px 11px;
-  border-radius: var(--radius-pill);
-  cursor: pointer;
+.briefing-mode-tabs::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  width: calc(50% - 6px);
+  height: 2px;
+  background: var(--accent-primary);
+  transition: transform var(--slide) var(--flow);
 }
-
-.briefing-mode-tab.is-active {
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
-}
+.briefing-mode-tabs:has(:last-child.is-active)::after { transform: translateX(calc(100% + 12px)); }
+.briefing-mode-tab { font-size: 13px; padding: 6px 2px; }
+.briefing-mode-tab.is-active { color: var(--accent-primary); }
 
 .briefing-refresh-btn {
   display: inline-flex;
@@ -56,7 +56,10 @@
   flex-wrap: wrap;
 }
 
-.briefing-nav-btn {
+.briefing-date-nav .briefing-nav-btn {
+  min-width: 0;
+  min-height: 28px;
+  --hit-block: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -120,18 +123,19 @@
 
 .briefing-calendar-strip {
   display: flex;
-  flex-wrap: wrap;
+  overflow: auto;
+  padding: 2px 0;
   gap: 5px;
 }
 
 .briefing-day-pill {
-  position: relative;
+  flex: none;
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   color: var(--text-secondary);
   font-size: 11.5px;
   padding: 2px 8px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-xs);
   cursor: pointer;
 }
 
@@ -140,17 +144,6 @@
   color: var(--accent-primary);
   background: color-mix(in srgb, var(--accent-primary) 10%, transparent);
   font-weight: 600;
-}
-
-.briefing-day-pill.has-plugin::after {
-  content: "";
-  display: inline-block;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  margin-left: 4px;
-  vertical-align: middle;
-  background: var(--accent-primary);
 }
 
 .briefing-history-body {
@@ -162,18 +155,20 @@
 .briefing-history-headline {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  min-height: 128px;
+  justify-content: center;
+  gap: 6px;
 }
 
 .briefing-history-headline strong {
-  font-size: 13px;
+  font: 650 20px/1.4 var(--font-serif);
   color: var(--text-primary);
 }
 
 .briefing-history-headline p {
   margin: 0;
-  font-size: 12px;
-  color: var(--text-secondary);
+  font-size: 13px;
+  color: var(--text-body);
 }
 
 .briefing-history-muted {
@@ -186,4 +181,14 @@
   margin: 0;
   font-size: 12px;
   color: var(--status-danger);
+}
+
+.briefing-history-body .briefing-plugin-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
+@container (min-width: 700px) {
+  .briefing-history-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .briefing-history-card > :not(.briefing-history-topbar, .briefing-date-nav) { grid-column: 1 / -1; }
+}
+@container (max-width: 500px) {
+  .briefing-history-card .briefing-nav-btn { width: 34px; height: 34px; min-height: 34px; }
+  .briefing-date-input-wrap input { font-size: 16px; }
 }

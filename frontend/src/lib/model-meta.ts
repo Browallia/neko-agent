@@ -232,3 +232,55 @@ export function dispatchPattern(dynamic?: DynamicProviders) {
   const ids = ["auto", ...subtaskProviders(dynamic)].filter(key => /^[a-z][a-z0-9_-]*$/.test(key));
   return new RegExp(`^/(?:dispatch|派发)\\s+(${ids.sort((a, b) => b.length - a.length).join("|")})(?:\\s+|$)`, "i");
 }
+
+/** Cloud balances and local models remain in the details, not in the CLI count. */
+export function quotaProviders(
+  models: Record<string, string | null> = {},
+  routes: Record<string, string[]> = {},
+  quotas: Record<string, { source: string; rings?: unknown[]; kind?: "extra" }> = {},
+  providers: DynamicProviders = {},
+) {
+  const keys = new Set(["agy", "codex", "claude", "dsh", "codex_provider", ...Object.keys(routes),
+    ...Object.keys(models), ...Object.keys(quotas), ...Object.keys(providers)]);
+  return [...keys].filter(key => {
+    if (["auto", "local", "ollama", "deepseek"].includes(key)) return false;
+    const info = quotas[key];
+    if (info?.kind === "extra") return Boolean(info.rings?.length);
+    return Boolean(models[key] || routes[key]?.length || info?.rings?.length ||
+      (info?.source && info.source !== "未配置") || providers[key]?.health.available);
+  });
+}
+
+export function quotaOrbit(count: number, index: number) {
+  const step = count <= 2 ? 4.5 : 7.5 / (count - 1);
+  return { r: 12.5 - index * step, strokeWidth: Math.min(count < 3 ? 2.3 : 2.05, step * .66) };
+}
+
+export function formatBucketLabel(label: string) {
+  return label
+    .replace("Claude and GPT", "Claude / GPT")
+    .replace("weekly", "7 天")
+    .replace("168h", "7 天")
+    .replace("5h", "5 小时");
+}
+
+/** Quota percentages are remaining capacity, never spend or currency. */
+export function quotaTone(percent?: number) {
+  if (percent == null || !Number.isFinite(percent)) return "unknown";
+  return percent <= 15 ? "danger" : percent <= 30 ? "warn" : "normal";
+}
+
+export function quotaReset(reset: string | undefined, now: number) {
+  if (!reset) return;
+  const time = Date.parse(reset);
+  if (!Number.isFinite(time)) return;
+  const exact = new Date(time).toLocaleString("zh-CN", {
+    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+  }) + " 重置";
+  const minutes = Math.ceil((time - now) / 60000);
+  const hours = Math.floor(minutes / 60);
+  const remaining = minutes <= 0 ? "已到重置时间" : hours >= 24
+    ? `${Math.floor(hours / 24)} 天 ${hours % 24} 小时后重置`
+    : `${hours ? hours + " 小时 " : ""}${minutes % 60} 分钟后重置`;
+  return { exact, remaining };
+}
