@@ -5,7 +5,7 @@ import { chromium, webkit } from "playwright";
 import { createServer } from "vite";
 
 const tasks = ["done", "running"].map((status, i) => ({
-  id: i + 1, message_id: 3, status, title: ["核对日期", "整理本周日程"][i], progress: i ? "读取日程中" : "",
+  id: i + 1, depends_on: i ? [i] : [], message_id: 3, status, title: ["核对日期", "整理本周日程"][i], progress: i ? "读取日程中" : "",
   target_provider: "codex", target_model: "gpt-5", step_count: 3, attempt: 1, tokens: 0,
 }));
 const messages = ["done", "cancelled"].map((status, i) => ({

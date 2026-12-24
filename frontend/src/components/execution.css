@@ -1,4 +1,4 @@
-/* One rail per turn. Each step opens its drawer; controls are sibling buttons. */
+/* Each card opens its drawer; controls are sibling buttons. */
 .task-track, .subtask-capsule {
   margin: 9px 0;
   border-block: var(--hairline);
@@ -70,6 +70,24 @@
   pointer-events: none;
 }
 .subtask-capsule.running { background: color-mix(in srgb, var(--accent-soft) 60%, transparent); }
+.chat-subtask-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  margin-block: 9px;
+}
+.chat-subtask-stack > :is(.subtask-capsule, .task-track) { margin: 0; }
+.chat-subtask-stack > .subtask-capsule {
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  padding-inline: 6px;
+  background: var(--bg-surface);
+}
+.chat-subtask-stack > .subtask-capsule.running {
+  background: color-mix(in srgb, var(--accent-soft) 60%, var(--bg-canvas));
+}
+.chat-subtask-stack > .task-track .subtask-capsule::before,
+.chat-subtask-stack > .task-track .subtask-capsule::after { border-color: var(--meter); }
 .subtask-bar {
   display: grid;
   grid-template-columns: 16px minmax(22%, 1fr) minmax(0, auto);
@@ -765,4 +783,7 @@ dialog.subtask-report-viewer[open] {
   color: var(--status-warn);
 }
 .subtask-capsule.waiting_approval { background: color-mix(in srgb, var(--status-warn) 9%, transparent); }
+.chat-subtask-stack > .subtask-capsule.waiting_approval {
+  background: color-mix(in srgb, var(--status-warn) 9%, var(--bg-surface));
+}
 .subtask-indicator.waiting_approval .subtask-pulse-dot, .exec-life-dot.waiting_approval { background: var(--status-warn); }

@@ -1,0 +1,70 @@
+type TaskDependencies = {
+  id: number;
+  depends_on?: readonly number[] | null;
+  depends_on_json?: string | null;
+};
+
+export function readDependencies(task: TaskDependencies): number[] {
+  let ids: unknown = task.depends_on;
+  // The list/event API exposes the stored JSON; execution uses the decoded array.
+  if (ids == null && task.depends_on_json) {
+    try { ids = JSON.parse(task.depends_on_json); } catch { return []; }
+  }
+  if (!Array.isArray(ids)) return [];
+  return [...new Set(ids.map(id => typeof id === "string" && /^\d+$/.test(id) ? Number(id) : id)
+    .filter((id): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0 && id !== task.id))]
+    .sort((a, b) => a - b);
+}
+
+/** Group only the tasks displayed in one chat message, ignoring external references. */
+export function groupMessageSubtasks<T extends TaskDependencies>(tasks: readonly T[]): { id: number; tasks: T[] }[] {
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  const upstream = new Map<number, number[]>();
+  const downstream = new Map<number, number[]>();
+  for (const [id, task] of byId) {
+    const deps = readDependencies(task).filter(dep => byId.has(dep));
+    upstream.set(id, deps);
+    for (const dep of deps) {
+      let children = downstream.get(dep);
+      if (!children) downstream.set(dep, children = []);
+      children.push(id);
+    }
+  }
+
+  const seen = new Set<number>();
+  const groups = [];
+  // The first encountered member is the component's minimum ID, not necessarily its root task.
+  for (const id of [...byId.keys()].sort((a, b) => a - b)) {
+    if (seen.has(id)) continue;
+    const members = [id];
+    seen.add(id);
+    for (const node of members) {
+      for (const neighbor of [...upstream.get(node)!, ...(downstream.get(node) ?? [])]) {
+        if (seen.has(neighbor)) continue;
+        seen.add(neighbor);
+        members.push(neighbor);
+      }
+    }
+    members.sort((a, b) => a - b);
+
+    const indegree = new Map(members.map(node => [node, upstream.get(node)!.length]));
+    const ready = members.filter(node => indegree.get(node) === 0);
+    const ordered: number[] = [];
+    while (ready.length) {
+      const node = ready.shift()!;
+      ordered.push(node);
+      for (const child of downstream.get(node) ?? []) {
+        const remaining = indegree.get(child)! - 1;
+        indegree.set(child, remaining);
+        if (remaining === 0) {
+          const next = ready.findIndex(other => other > child);
+          ready.splice(next === -1 ? ready.length : next, 0, child);
+        }
+      }
+    }
+    // Malformed cycles have no topological order. Keep unresolved cards visible in ID order.
+    for (const node of members) if (indegree.get(node)! > 0) ordered.push(node);
+    groups.push({ id, tasks: ordered.map(node => byId.get(node)!) });
+  }
+  return groups;
+}

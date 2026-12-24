@@ -5,6 +5,7 @@ import { effortLabel, type ProviderEfforts } from "./codex-effort";
 import type { SubscribeEvents } from "../hooks/use-events";
 import type { BlockerKind, CallbackMeta, CallbackStatus, Turn } from "../lib/chat-types";
 import { agentAuthHeaders, readAgentToken, throwIfAgentAuthFailed } from "../lib/agent-token";
+import { groupMessageSubtasks } from "../lib/subtask-dependencies.ts";
 import {
   buildCardStatsText,
   buildDrawerMessagePayload,
@@ -25,7 +26,7 @@ import {
   type SubtaskStats,
   type SubtaskStep,
 } from "../lib/subtask-ui";
-import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -527,7 +528,8 @@ function formatDuration(task: Subtask, liveMs: number | null): string | null {
   return formatElapsedMs(ms);
 }
 
-export function TaskTrack({ tasks, children }: { tasks: Subtask[]; children: ReactNode }) {
+// Layout-only: the caller supplies the group and the children in display order.
+export function TaskTrack({ tasks, children, label = "子任务" }: { tasks: Subtask[]; children: ReactNode; label?: string }) {
   const [expanded, setExpanded] = useState(true);
   const id = useId();
   const grouped = tasks.length > 1;
@@ -538,7 +540,7 @@ export function TaskTrack({ tasks, children }: { tasks: Subtask[]; children: Rea
     <div className={grouped ? "task-track" : undefined}>
       {grouped && <button type="button" className="track-heading" aria-controls={id} aria-expanded={expanded}
         onClick={() => setExpanded(!expanded)}>
-        <Workflow aria-hidden="true" /><strong>子任务</strong>
+        <Workflow aria-hidden="true" /><strong>{label}</strong>
         <span>{completed} / {tasks.length} 已完成</span>
         <span className="track-meter" aria-hidden="true">
           <i style={{ transform: `scaleX(${completed / tasks.length})` }} />
@@ -547,6 +549,22 @@ export function TaskTrack({ tasks, children }: { tasks: Subtask[]; children: Rea
         <span className="spacer" />{expanded ? "收起" : "展开"}<ChevronDown aria-hidden="true" />
       </button>}
       <div className={grouped ? "tide-fold" : undefined} inert={grouped && !expanded} id={id}><div>{children}</div></div>
+    </div>
+  );
+}
+
+export function ChatSubtaskCards({ tasks, renderTask }: {
+  tasks: readonly Subtask[];
+  renderTask: (task: Subtask) => ReactNode;
+}) {
+  if (!tasks.length) return null;
+  return (
+    <div className="chat-subtask-stack">
+      {groupMessageSubtasks(tasks).map(group => group.tasks.length === 1
+        ? <Fragment key={group.id}>{renderTask(group.tasks[0])}</Fragment>
+        : <TaskTrack key={group.id} tasks={group.tasks} label="依赖链">
+            {group.tasks.map(task => renderTask(task))}
+          </TaskTrack>)}
     </div>
   );
 }
