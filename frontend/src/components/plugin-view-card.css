@@ -104,7 +104,7 @@
 .pvc-btn.is-primary {
   background: var(--accent-primary);
   border-color: var(--accent-primary);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .pvc-btn.is-primary:hover:not(:disabled) {
@@ -540,8 +540,8 @@
 
 .pvc-heat-cell[data-level="1"] { background: color-mix(in srgb, var(--status-ok) 22%, var(--bg-surface)); }
 .pvc-heat-cell[data-level="2"] { background: color-mix(in srgb, var(--status-ok) 44%, var(--bg-surface)); color: var(--text-primary); }
-.pvc-heat-cell[data-level="3"] { background: color-mix(in srgb, var(--status-ok) 68%, var(--bg-surface)); color: #fff; }
-.pvc-heat-cell[data-level="4"] { background: var(--status-ok); color: #fff; }
+.pvc-heat-cell[data-level="3"] { background: color-mix(in srgb, var(--status-ok) 68%, var(--bg-surface)); color: var(--on-accent); }
+.pvc-heat-cell[data-level="4"] { background: var(--status-ok); color: var(--on-accent); }
 
 /* 5. alert_list */
 .pvc-alert-list {

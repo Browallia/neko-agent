@@ -67,8 +67,10 @@ test("six scenes pair their SVG with the chosen line and rotate without repeatin
     assert.equal(container.textContent, expected[index][line + 1]);
   };
 
-  rolls = [.99, 0];
   act(() => root.render(createElement(CatThinking)));
+  assertScene(0, 2);
+  rolls = [.99, 0];
+  act(() => tick());
   assertScene(5, 0);
   for (let line = 0; line < 3; line++) {
     for (let index = 0; index < expected.length; index++) {
@@ -91,20 +93,41 @@ test("raw steps appear only on click and follow status updates while expanded", 
   render(first);
   const button = container.querySelector("button")!;
   assert.equal(button.getAttribute("aria-expanded"), "false");
-  assert.equal(container.textContent?.includes("python3"), false);
+  assert.ok(container.querySelector(".tide-fold[inert]"));
 
   act(() => button.click());
   assert.equal(button.getAttribute("aria-expanded"), "true");
   assert.equal(container.querySelector("code")?.textContent, first);
   const detail = window.document.getElementById(button.getAttribute("aria-controls")!);
   assert.equal(detail?.textContent, first);
+  assert.equal(detail?.hasAttribute("inert"), false);
 
   render("正在读取结果…");
   assert.equal(container.querySelector("code")?.textContent, "正在读取结果…");
   act(() => button.click());
   assert.equal(button.getAttribute("aria-expanded"), "false");
-  assert.equal(container.querySelector("code"), null);
+  assert.ok(container.querySelector(".tide-fold[inert] code"));
 
   render("正在联网检索…");
   assert.equal(container.querySelector(".cat-thinking__caption")?.textContent, "正在联网检索…");
+});
+
+test("stop is independent of expanded steps and locks while cancellation is pending", t => {
+  const { container, root } = mount(t);
+  const stop = t.mock.fn();
+  const render = (stopping: boolean) => act(() => root.render(createElement(CatThinking, {
+    liveStatus: "核对路线", stop, stopping,
+  })));
+  render(false);
+  const button = container.querySelector<HTMLButtonElement>('button[aria-label="停止回复"]')!;
+  assert.equal(button.type, "button");
+  assert.equal(button.title, "停止回复");
+  assert.equal(button.textContent, "");
+  act(() => button.click());
+  assert.equal(container.querySelector(".cat-thinking__toggle")?.getAttribute("aria-expanded"), "false");
+  render(true);
+  assert.equal(button.disabled, true);
+  assert.equal(button.getAttribute("aria-busy"), "true");
+  act(() => button.click());
+  assert.equal(stop.mock.callCount(), 1);
 });

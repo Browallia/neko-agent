@@ -236,6 +236,11 @@ test("plugin headers size to their contents when the mobile controls wrap", asyn
   assert.ok(parseFloat(computed(header).marginBlockEnd) > 0);
   assert.ok(container.querySelector(`${header} + [role="tabpanel"] .plugin-tile`));
 
+  const search = container.querySelector<HTMLInputElement>('input[aria-label="搜索已安装插件"]')!;
+  await inputText(search, "无匹配");
+  assert.equal(container.querySelectorAll(".plugin-tile").length, 0);
+  await inputText(search, "健身");
+  assert.equal(container.querySelectorAll(".plugin-tile").length, 1);
   await click(container, ".plugin-hub-controls button");
   assertNaturalHeight(header);
   assert.ok(container.querySelector(`${header} + [role="tabpanel"] .plugin-market .plugin-tile`));

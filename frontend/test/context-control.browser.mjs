@@ -89,8 +89,11 @@ test("context bar and management panel match the context API on desktop and mobi
       assert.equal(await panel.getByText(/原生线程|模式说明/).count(), 0);
       assert.equal(await panel.getByText("38%").count(), 1);
       assert.equal(await panel.getByText("实测 3,800 / 10,000 tokens（轮换阈值）").count(), 1);
+      const rect = await panel.boundingBox();
+      const anchor = await trigger.boundingBox();
+      assert.ok(rect.width <= 320 && rect.x + rect.width <= width);
+      assert.ok(Math.abs(rect.y - anchor.y - anchor.height - 4) <= 2);
       if (width < 768) {
-        assert.equal(await panel.evaluate(el => getComputedStyle(el).bottom), "0px");
         assert.equal(await panel.evaluate(el => el.scrollWidth <= el.clientWidth), true);
         assert.ok((await panel.getByRole("button", { name: "关闭上下文管理" }).boundingBox()).height >= 44);
       }
@@ -124,14 +127,14 @@ test("context bar and management panel match the context API on desktop and mobi
       await page.waitForFunction(() => document.querySelector(".cc-trigger")?.getAttribute("aria-label")?.includes("100%"));
       assert.equal(await trigger.locator(".cc-segments > .lit").count(), 6);
       assert.equal(await panel.getByRole("progressbar", { name: "上下文水位" }).getAttribute("aria-valuenow"), "100");
-      assert.equal(await panel.locator(".cc-meter-fill").evaluate(el => el.style.width), "100%");
+      assert.equal(await panel.locator(".cc-meter-fill").evaluate(el => el.style.transform), "scaleX(1)");
       state = waterline(-20);
       await panel.getByRole("button", { name: "关闭上下文管理" }).click();
       await trigger.click();
       await page.waitForFunction(() => document.querySelector(".cc-trigger")?.getAttribute("aria-label")?.endsWith("的 0%"));
       assert.equal(await trigger.locator(".cc-segments > .lit").count(), 0);
       assert.equal(await panel.getByRole("progressbar", { name: "上下文水位" }).getAttribute("aria-valuenow"), "0");
-      assert.equal(await panel.locator(".cc-meter-fill").evaluate(el => el.style.width), "0%");
+      assert.equal(await panel.locator(".cc-meter-fill").evaluate(el => el.style.transform), "scaleX(0)");
       if (width === 1280) {
         state = waterline(92);
         holdNextContext = true;

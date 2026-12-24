@@ -1065,7 +1065,10 @@ export function PluginConfigPage({ plugin, api, busy, leave, toggle, initiallyOp
           <ArrowLeft size={16} aria-hidden="true" /> 插件中心
         </button>
         <div className="plugin-heading">
-          <h2 id={prefix + "-title"}>{plugin.manifest.name}</h2>
+          <div>
+            <h2 id={prefix + "-title"}>{plugin.manifest.name}</h2>
+            <small>v{plugin.manifest.version} · {source}</small>
+          </div>
           <PluginHealth plugin={plugin} />
         </div>
         <div className="plugin-header-controls">

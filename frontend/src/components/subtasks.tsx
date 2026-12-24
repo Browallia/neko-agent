@@ -25,7 +25,7 @@ import {
   type SubtaskStats,
   type SubtaskStep,
 } from "../lib/subtask-ui";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -40,7 +40,8 @@ import {
   Pause,
   Play,
   RotateCcw,
-  Send,
+  ArrowUp,
+  Workflow,
   Slash,
   Square,
 } from "lucide-react";
@@ -517,6 +518,30 @@ function formatDuration(task: Subtask, liveMs: number | null): string | null {
   return formatElapsedMs(ms);
 }
 
+export function TaskTrack({ tasks, children }: { tasks: Subtask[]; children: ReactNode }) {
+  const [expanded, setExpanded] = useState(true);
+  const id = useId();
+  const grouped = tasks.length > 1;
+  const completed = tasks.filter(task => task.status === "done").length;
+  const attention = tasks.find(task => task.status === "waiting_approval")
+    ?? tasks.find(task => task.status === "failed");
+  return (
+    <div className={grouped ? "task-track" : undefined}>
+      {grouped && <button type="button" className="track-heading" aria-controls={id} aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}>
+        <Workflow aria-hidden="true" /><strong>子任务</strong>
+        <span>{completed} / {tasks.length} 已完成</span>
+        <span className="track-meter" aria-hidden="true">
+          <i style={{ transform: `scaleX(${completed / tasks.length})` }} />
+        </span>
+        {attention && <span className="track-alert">{statusLabels[attention.status]}</span>}
+        <span className="spacer" />{expanded ? "收起" : "展开"}<ChevronDown aria-hidden="true" />
+      </button>}
+      <div className={grouped ? "tide-fold" : undefined} inert={grouped && !expanded} id={id}><div>{children}</div></div>
+    </div>
+  );
+}
+
 export function TaskCard({
   task,
   blocked,
@@ -567,84 +592,35 @@ export function TaskCard({
             : "任务已停止 · 点击继续对话或重试";
 
   return (
-    <div className={"subtask-capsule subtask-card-2row " + status}>
-      <div
-        className="subtask-bar subtask-bar-2row"
-        role="button"
-        tabIndex={0}
-        aria-haspopup="dialog"
-        onClick={() => setExpanded((v) => !v)}
-        onKeyDown={(e) => {
-          if (e.target !== e.currentTarget) return;
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            setExpanded((v) => !v);
-          }
-        }}
-      >
-        <div className="subtask-card-main">
-          <div className="subtask-card-row1">
-            <span className={"subtask-indicator " + status} aria-hidden="true">
-              {isActive ? (
-                <span className="subtask-pulse-dot" />
-              ) : status === "done" ? (
-                <CheckCircle2 />
-              ) : status === "failed" ? (
-                <AlertCircle />
-              ) : (
-                <Slash />
-              )}
-            </span>
-            <span className="subtask-title">{safeSnapshot(task.title)}</span>
-            {(status === "waiting_approval" || pendingApprovals.length > 0) && (
-              <span className="subtask-waiting-badge">待确认</span>
-            )}
-            <span className="subtask-model-tag">{runnerName}</span>
-            {duration && (
-              <span className={"subtask-duration" + (status === "running" ? " live" : "")}>
-                {duration}
-              </span>
-            )}
-          </div>
-          <div className="subtask-card-row2">
-            <span className="subtask-action-line">{actionLine}</span>
-            {statsText && <span className="subtask-stats-line">{statsText}</span>}
-          </div>
-          {task.model_fallback && <p className="subtask-note">{formatModelFallback(task.model_fallback)}</p>}
-        </div>
-
-        <span
-          className="subtask-bar-right"
-          onClick={(e) => { if (e.target !== e.currentTarget) e.stopPropagation(); }}
-        >
-          {isActive && (
-            <button
-              type="button"
-              className="subtask-stop-btn"
-              disabled={blocked}
-              onClick={() => act("cancel")}
-            >
-              <Square fill="currentColor" />
-              停止
-            </button>
-          )}
-          {(status === "failed" || status === "cancelled") && (
-            <button
-              type="button"
-              className="subtask-retry-btn"
-              disabled={blocked}
-              onClick={() => act("retry")}
-            >
-              <RotateCcw />
-              重试
-            </button>
-          )}
+    <div className={"subtask-capsule " + status}>
+      <button type="button" className="subtask-bar" aria-haspopup="dialog"
+        title={`${safeSnapshot(task.title)} · ${runnerName} · ${actionLine}`}
+        onClick={() => setExpanded(true)}>
+        <span className={"subtask-indicator " + status} aria-hidden="true">
+          {status === "queued" ? <Clock3 /> : isActive ? <span className="subtask-pulse-dot" />
+            : status === "done" ? <Check /> : status === "failed" ? <AlertCircle /> : <Slash />}
         </span>
-
-        <ChevronRight className="subtask-chevron" aria-hidden="true" />
-      </div>
-
+        <span className="subtask-title">{safeSnapshot(task.title)}</span>
+        <span className="subtask-meta">
+          <span className="subtask-model-tag">{runnerName}</span>
+          {statsText && <span className="subtask-stats-line" title={statsText}>{statsText}</span>}
+          {duration && <span className={"subtask-duration" + (isActive ? " live" : "")}>{duration}</span>}
+          <span className="subtask-state">{pendingApprovals.length ? "待确认" : statusLabels[status]}</span>
+          <ChevronRight className="subtask-chevron" aria-hidden="true" />
+        </span>
+        {(status !== "done" && status !== "queued" || task.progress || pendingApprovals.length > 0) &&
+          <span className="subtask-action-line" title={actionLine}>{actionLine}</span>}
+      </button>
+      {isActive && <button type="button" className="subtask-stop-btn" disabled={blocked} onClick={() => act("cancel")}>
+        <Square />停止
+      </button>}
+      {(status === "failed" || status === "cancelled") && (
+        <button type="button" className="subtask-retry-btn" disabled={blocked} onClick={() => act("retry")}>
+          <RotateCcw />重试
+        </button>
+      )}
       {task.report_path && <ReportChip id={task.id} filename={task.report_path} chars={task.report_chars} json={json} />}
+      {task.model_fallback && <p className="subtask-note">{formatModelFallback(task.model_fallback)}</p>}
 
       {onResolveApproval && pendingApprovals.length > 0 && !expanded && (
         <div className="subtask-inline-approval">
@@ -937,11 +913,11 @@ function ExecutionDrawer({
             <button
               type="button"
               className="subtask-stop-btn"
+              aria-label="停止子任务" title="停止子任务"
               disabled={blocked}
               onClick={() => act("cancel")}
             >
               <Square fill="currentColor" />
-              停止
             </button>
           ) : (task.status === "failed" || task.status === "cancelled") ? (
             <button
@@ -1308,9 +1284,9 @@ function ExecutionDrawer({
             className="exec-send-btn"
             disabled={sending || !draft.trim()}
             aria-label="发送给子任务"
+            title={isActive ? (sendMode === "steer" ? "立即纠偏" : "顺延追加") : "续聊"}
           >
-            <Send size={15} aria-hidden="true" />
-            <span>{isActive ? (sendMode === "steer" ? "纠偏" : "追加") : "续聊"}</span>
+            <ArrowUp aria-hidden="true" />
           </button>
         </form>
       </footer>

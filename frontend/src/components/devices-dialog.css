@@ -10,7 +10,7 @@
 
 .sidebar-devices-dot[data-status="online"] { background: var(--status-ok); }
 .sidebar-devices-dot[data-status="pending"] { background: var(--status-warn); }
-.sidebar-devices :is(.sidebar-devices-icon, .sidebar-devices-count) { display: none; }
+.sidebar-devices .sidebar-devices-icon { color: var(--text-tertiary); }
 
 @media (min-width: 1024px) {
   .rail .sidebar-devices {
@@ -20,9 +20,6 @@
     padding: 0;
     margin-inline: auto;
   }
-
-  .rail .sidebar-devices :is(.sidebar-footer-icon, .sidebar-devices-label, .sidebar-devices-arrow) { display: none; }
-  .rail .sidebar-devices :is(.sidebar-devices-icon, .sidebar-devices-count) { display: block; }
 
   .rail .sidebar-devices-count {
     position: absolute;

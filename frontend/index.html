@@ -7,7 +7,7 @@
       name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#1c1917" />
+    <meta name="theme-color" content="#181e25" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Neko" />
@@ -22,13 +22,13 @@
         const dark = theme === "dark" ||
           (theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
         document.documentElement.dataset.theme = dark ? "dark" : "light";
-        document.querySelector('meta[name="theme-color"]').content = dark ? "#1c1917" : "#faf6f0";
+        document.querySelector('meta[name="theme-color"]').content = dark ? "#181e25" : "#fffefa";
       })();
     </script>
     <style>
-      html { background-color: var(--bg-canvas, #faf6f0); }
+      html { background-color: var(--bg-canvas, #fffefa); }
       html[data-theme="dark"] {
-        background-color: var(--bg-canvas, #1c1917);
+        background-color: var(--bg-canvas, #181e25);
         color-scheme: dark;
       }
     </style>

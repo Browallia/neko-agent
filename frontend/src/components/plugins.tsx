@@ -1,4 +1,4 @@
-import { BookOpen, Puzzle } from "lucide-react";
+import { Bell, BookOpen, Cloud, CodeXml, LayoutDashboard, Puzzle, Search, Send, Sunrise } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import { isPluginHash } from "../hooks/use-plugin-history";
 import type { SubscribeEvents } from "../hooks/use-events";
@@ -385,6 +385,13 @@ function pluginHash(id: string) {
 
 type HubTab = "installed" | "market";
 
+function PluginMark({ manifest }: { manifest: Plugin["manifest"] }) {
+  const has = (name: string) => manifest.capabilities?.includes(name);
+  const Icon = has("briefing") ? Sunrise : has("runtime_provider") ? CodeXml : has("channel") ? Send
+    : has("hooks") ? Bell : has("views") ? LayoutDashboard : has("service") ? Cloud : Puzzle;
+  return <Icon size={20} aria-hidden="true" />;
+}
+
 function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
   focusOnReturn }: {
   catalog: Catalog;
@@ -397,6 +404,10 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
   focusOnReturn: boolean;
 }) {
   const [tab, setTab] = useState<HubTab>("installed");
+  const [query, setQuery] = useState("");
+  const term = query.trim().toLowerCase();
+  const installed = catalog.items.filter(({ manifest }) =>
+    [manifest.name, manifest.id, manifest.description].some(text => text?.toLowerCase().includes(term)));
   const prefix = useId();
   const hub = useRef<HTMLElement>(null);
   const enabled = catalog.items.filter((item) => item.enabled).length;
@@ -428,27 +439,34 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
           <p>还没有安装插件</p>
           <button type="button" className="primary" disabled={busy} onClick={() => changeTab("market")}>浏览插件市场</button>
         </div> :
-        <ul className="plugin-grid">
-          {catalog.items.map((item) => <li key={item.manifest.id} className="plugin-group plugin-tile">
-            <div className="plugin-tile-heading">
-              <Puzzle size={20} aria-hidden="true" />
-              <div><h3>{item.manifest.name}</h3><small>v{item.manifest.version}</small></div>
-              <PluginSwitch plugin={item} disabled={busy} toggle={() => toggle(item)} />
-            </div>
-            <PluginHealth plugin={item} />
-            <p className="plugin-tile-summary">{item.status_panel?.summary || item.manifest.description}</p>
-            <div className="plugin-actions">
-              <button className={item.status === "needs_config" ? "primary plugin-select" : "pill plugin-select"}
-                type="button" disabled={busy} onClick={() => open(item.manifest.id)}>
-                {item.status === "needs_config" ? "去配置" : "配置"}
-              </button>
-              {item.has_docs && item.docs_meta && <button type="button" className="pill plugin-hub-tutorial"
-                disabled={busy} onClick={() => open(item.manifest.id, true)}>
-                <BookOpen size={15} aria-hidden="true" /> 教程
-              </button>}
-            </div>
-          </li>)}
-        </ul>) : <div className="plugin-market">
+        <div className="plugin-installed">
+          <label className="plugin-search"><Search size={15} aria-hidden="true" />
+            <input aria-label="搜索已安装插件" type="search" placeholder="搜索已安装插件" value={query}
+              onChange={event => setQuery(event.target.value)} />
+          </label>
+          {!installed.length && <p role="status">没有匹配的插件</p>}
+          <ul className="plugin-grid">
+            {installed.map((item) => <li key={item.manifest.id} className="plugin-group plugin-tile">
+              <div className="plugin-tile-heading">
+                <PluginMark manifest={item.manifest} />
+                <div><h3>{item.manifest.name}</h3><small>v{item.manifest.version}</small></div>
+                <PluginSwitch plugin={item} disabled={busy} toggle={() => toggle(item)} />
+              </div>
+              <PluginHealth plugin={item} />
+              <p className="plugin-tile-summary">{item.status_panel?.summary || item.manifest.description}</p>
+              <div className="plugin-actions">
+                <button className={item.status === "needs_config" ? "primary plugin-select" : "pill plugin-select"}
+                  type="button" disabled={busy} onClick={() => open(item.manifest.id)}>
+                  {item.status === "needs_config" ? "去配置" : "配置"}
+                </button>
+                {item.has_docs && item.docs_meta && <button type="button" className="pill plugin-hub-tutorial"
+                  disabled={busy} onClick={() => open(item.manifest.id, true)}>
+                  <BookOpen size={15} aria-hidden="true" /> 教程
+                </button>}
+              </div>
+            </li>)}
+          </ul>
+        </div>) : <div className="plugin-market">
         {catalog.available.length > 0 && <section aria-labelledby={prefix + "-available"}>
           <h3 id={prefix + "-available"}>内置可安装</h3>
           <ul className="plugin-grid">

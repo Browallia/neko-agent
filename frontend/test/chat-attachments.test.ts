@@ -265,3 +265,25 @@ test("a second tab builds its timeline from global SSE alone", async (t) => {
   assert.equal(container.querySelector(".reply")?.textContent, done.reply);
   assert.deepEqual(tabB.mock.calls.map((call) => call.arguments), [["events"]]);
 });
+
+test("composer only sends, including drafts and attachments, and never renders stop", (t) => {
+  const { container, root } = mount(t);
+  const send = t.mock.fn();
+  function render(draft = "", files: File[] = [], disabled = false) {
+    act(() => root.render(createElement(ChatComposer, {
+      files, draft, disabled, input: { current: null }, quotePreview: null, failedChat: [],
+      onFiles() {}, onQuote() {}, onDraft() {}, removeFailed() {}, chooseAttachments() {}, send,
+    })));
+    assert.equal(container.querySelector(".stop-reply-btn"), null);
+    return container.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!;
+  }
+  assert.equal(render().disabled, true);
+  const button = render("追加");
+  assert.equal(button.textContent, "");
+  assert.equal(button.title, "发送");
+  act(() => button.click());
+  assert.equal(send.mock.callCount(), 1);
+  assert.deepEqual(send.mock.calls[0].arguments, []);
+  assert.equal(render("", [picture("image.png")]).disabled, false);
+  assert.equal(render("草稿", [], true).disabled, true);
+});

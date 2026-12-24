@@ -29,6 +29,7 @@ export function ChatComposer({
   quote, quotePreview, files, draft, disabled, input, failedChat,
   onQuote, onFiles, onDraft, chooseAttachments, removeFailed, send,
 }: Props) {
+  const hasPayload = !!draft.trim() || files.length > 0;
   const picker = useRef<HTMLInputElement>(null);
   const measure = useRef<HTMLTextAreaElement>(null);
 
@@ -52,8 +53,8 @@ export function ChatComposer({
       {quote && (
         <div className="quote-preview">
           {quotePreview}
-          <button
-            aria-label="取消引用"
+          <button type="button"
+            aria-label="取消引用" title="取消引用"
             onClick={() => {
               onQuote(undefined);
               input.current?.focus();
@@ -68,7 +69,7 @@ export function ChatComposer({
           {failedChat.map((value, index) => (
             <li key={index}>
               <span>发送未确认 · {value.text || value.attachments.map((file) => file.name).join("、")}</span>
-              <button disabled={!!draft || files.length > 0 || !!quote} onClick={() => {
+              <button type="button" disabled={!!draft || files.length > 0 || !!quote} onClick={() => {
                 onDraft(value.text);
                 onFiles(value.attachments);
                 onQuote(value.reference);
@@ -137,16 +138,16 @@ export function ChatComposer({
             if (chosen.length) chooseAttachments(chosen);
           }}
         />
-        <button
-          aria-label="上传图片或文件"
+        <button type="button"
+          aria-label="上传图片或文件" title="上传图片或文件"
           onClick={() => picker.current?.click()}
         >
           <Paperclip size={20} />
         </button>
         <div className="spacer" />
-        <button className="send" aria-label="发送"
-          disabled={disabled || (!draft.trim() && !files.length)} onClick={() => send()}>
-          <ArrowUp />
+        <button type="button" className="send" aria-label="发送" title="发送"
+          disabled={disabled || !hasPayload} onClick={() => send()}>
+          <ArrowUp aria-hidden="true" />
         </button>
       </div>
     </div>

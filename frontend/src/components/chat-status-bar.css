@@ -225,7 +225,7 @@
   border: 1.5px solid var(--border-default);
   border-radius: 5px;
   background: var(--bg-surface);
-  color: #fff;
+  color: var(--on-accent);
   flex: none;
   cursor: pointer;
   transition:

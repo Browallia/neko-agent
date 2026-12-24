@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Eye } from "lucide-react";
+import { BookOpen, CalendarDays, Eye, Pin, ShieldCheck } from "lucide-react";
 import { Markdown, WikiMarkdownTokens } from "../markdown";
 import type { WikiGraphNode } from "../../lib/wiki/wiki-types";
 import type { WikiIndex } from "../../lib/wiki/wiki-index";
@@ -88,15 +88,21 @@ export function WikiReader({ page, spaceName, children }: {
   page: WikiPage; spaceName: string; children: React.ReactNode;
 }) {
   return <article className="wiki-paper">
-    <div className="wiki-page-meta">
-      <span>{spaceName}</span><time>{page.updated_at?.slice(0, 10)}</time>
-      <span>{page.edit_lock === "manual_body" ? "已受手工保护" : "自动沉淀"}</span>
-      {page.as_of && <span>截至 {page.as_of}</span>}
-      {page.review_after && <span>复核日 {page.review_after}</span>}
-      {!!page.entities?.length && <span>{page.entities.join(" · ")}</span>}
+    <div className="wiki-title-block tide-scene">
+      <div className="wiki-page-meta">
+        <span><BookOpen size={14} aria-hidden="true" />{spaceName}</span>
+        {!!page.pinned && <span><Pin size={13} aria-hidden="true" />置顶</span>}
+      </div>
+      <h1>{page.title}</h1>
+      <div className="wiki-page-meta">
+        <time><CalendarDays size={13} aria-hidden="true" />{page.updated_at?.slice(0, 10)} 更新</time>
+        <span><ShieldCheck size={13} aria-hidden="true" />{page.edit_lock === "manual_body" ? "手工保护" : "自动沉淀"}</span>
+        {page.as_of && <span>截至 {page.as_of}</span>}
+        {page.review_after && <span>复核日 {page.review_after}</span>}
+        {!!page.entities?.length && <span>{page.entities.join(" · ")}</span>}
+      </div>
     </div>
-    <h1>{page.title}</h1>
-    {page.summary && <div className="wiki-summary"><strong>摘要</strong><Markdown text={page.summary} inline /></div>}
+    {page.summary && <div className="wiki-summary" aria-label="摘要"><Markdown text={page.summary} inline /></div>}
     {page.discipline_rule && <div className="wiki-callout is-tip"><strong>个人原则</strong><Markdown text={page.discipline_rule} inline /></div>}
     {page.conflict_note && <div className="wiki-callout is-warning"><strong>待核对</strong><Markdown text={page.conflict_note} inline /></div>}
     {children}

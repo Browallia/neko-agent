@@ -3,10 +3,10 @@
   padding: 12px 14px;
   border-radius: 12px;
   border: 1px solid rgba(201, 117, 50, 0.34);
-  border-left: 3.5px solid #c96f2d;
-  background: linear-gradient(180deg, #fffaf4 0%, #fbf5ec 100%);
-  box-shadow: 0 2px 10px rgba(139, 77, 32, 0.06);
-  color: var(--ink, #2c241e);
+  border-left: 3.5px solid var(--status-warn);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  color: var(--text-primary);
   max-width: 100%;
   box-sizing: border-box;
   overflow: hidden;
@@ -39,11 +39,11 @@
   align-items: center;
   gap: 4px;
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: var(--radius-xs);
   font-size: 11px;
   font-weight: 600;
   background: rgba(201, 111, 45, 0.14);
-  color: #a14b12;
+  color: var(--status-warn);
   letter-spacing: 0.02em;
 }
 
@@ -57,10 +57,10 @@
   display: inline-flex;
   align-items: center;
   padding: 2px 7px;
-  border-radius: 999px;
+  border-radius: var(--radius-xs);
   font-size: 11px;
-  background: rgba(44, 36, 30, 0.06);
-  color: var(--muted, #6f6257);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
 }
 
 .ac-timer {
@@ -69,12 +69,12 @@
   gap: 4px;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  color: #9e5a28;
+  color: var(--status-warn);
   white-space: nowrap;
 }
 
 .ac-timer.urgent {
-  color: #b9382c;
+  color: var(--status-danger);
   font-weight: 600;
 }
 
@@ -88,15 +88,15 @@
   font-size: 13.5px;
   font-weight: 600;
   line-height: 1.45;
-  color: var(--ink, #2c241e);
+  color: var(--text-primary);
   word-break: break-word;
 }
 
 .ac-preview-wrap {
   margin-bottom: 8px;
   border-radius: 8px;
-  background: #27221f;
-  color: #f4ece3;
+  background: #181e25;
+  color: #f2f1ea;
   overflow: hidden;
 }
 
@@ -122,7 +122,7 @@
   border: 0;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
   background: rgba(255, 255, 255, 0.04);
-  color: #d7c8b8;
+  color: #dee2e4;
   font-size: 11px;
   padding: 4px 8px;
   cursor: pointer;
@@ -144,8 +144,8 @@
   font-size: 11px;
   padding: 2px 7px;
   border-radius: 6px;
-  background: rgba(44, 36, 30, 0.06);
-  color: var(--muted, #6b5e53);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -154,7 +154,7 @@
 
 .ac-scope-chip.warn {
   background: rgba(185, 56, 44, 0.1);
-  color: #9e2d22;
+  color: var(--status-danger);
 }
 
 .ac-rule-hint {
@@ -163,7 +163,7 @@
   border-radius: 7px;
   font-size: 11.5px;
   background: rgba(201, 111, 45, 0.08);
-  color: #7d451c;
+  color: var(--status-warn);
   word-break: break-word;
 }
 
@@ -184,9 +184,9 @@
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-  border: 1px solid rgba(44, 36, 30, 0.14);
-  background: #ffffff;
-  color: var(--ink, #2c241e);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
   transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
   white-space: nowrap;
 }
@@ -198,8 +198,8 @@
 }
 
 .ac-btn:hover:not(:disabled) {
-  background: #f6efe7;
-  border-color: rgba(44, 36, 30, 0.24);
+  background: var(--bg-hover);
+  border-color: var(--accent-primary);
 }
 
 .ac-btn:disabled {
@@ -208,18 +208,18 @@
 }
 
 .ac-btn.primary {
-  background: #c56228;
-  border-color: #c56228;
-  color: #fff;
+  background: var(--accent-button);
+  border-color: var(--accent-button);
+  color: var(--on-accent);
 }
 
 .ac-btn.primary:hover:not(:disabled) {
-  background: #ae5420;
-  border-color: #ae5420;
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .ac-btn.danger {
-  color: #a93226;
+  color: var(--status-danger);
   border-color: rgba(169, 50, 38, 0.28);
   background: rgba(185, 56, 44, 0.05);
 }
@@ -241,14 +241,14 @@
   padding: 7px 9px;
   border-radius: 8px;
   border: 1px solid rgba(169, 50, 38, 0.3);
-  background: #fff;
+  background: var(--bg-surface);
   font-size: 12.5px;
-  color: var(--ink, #2c241e);
+  color: var(--text-primary);
   outline: none;
 }
 
 .ac-deny-input:focus {
-  border-color: #b9382c;
+  border-color: var(--status-danger);
 }
 
 .ac-deny-actions {
@@ -260,7 +260,7 @@
 .ac-error {
   margin: 6px 0 0;
   font-size: 12px;
-  color: #b9382c;
+  color: var(--status-danger);
 }
 
 /* Collapsed single-line receipt after resolution */
@@ -317,10 +317,10 @@
   align-items: center;
   gap: 6px;
   padding: 5px 11px;
-  border-radius: 999px;
+  border-radius: var(--radius-xs);
   border: 1px solid rgba(197, 98, 40, 0.36);
-  background: #fff5ea;
-  color: #a84812;
+  background: var(--domain-life-bg);
+  color: var(--status-warn);
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
@@ -328,7 +328,7 @@
 }
 
 .approval-top-pill:hover {
-  background: #ffe9d3;
+  background: var(--bg-hover);
 }
 
 .approval-pulse-dot {
@@ -402,7 +402,7 @@ dialog .approval-modal-head {
 /* Subtask drawer pinned approval banner */
 .subtask-approval-banner {
   padding: 8px 14px 4px;
-  background: #fff8ef;
+  background: var(--domain-life-bg);
   border-bottom: 1px solid rgba(201, 117, 50, 0.24);
   flex-shrink: 0;
 }

@@ -20,15 +20,21 @@ function outside(e: PointerEvent<HTMLDialogElement>) {
 }
 
 function resetDrag(dialog: HTMLDialogElement) {
+  if (dialog.dataset.sheetMotion === "closing") dialog.inert = false;
   delete dialog.dataset.sheetMotion;
   dialog.style.removeProperty("--sheet-offset");
+  dialog.style.removeProperty("--sheet-x");
   dialog.style.removeProperty("--sheet-mask-strength");
 }
 
-export function dismissDialog(dialog: HTMLDialogElement | null) {
+// Keep navigation-driven dismissal synchronous: callers immediately transfer focus or open another panel.
+const animatedDismissals = new WeakSet<Event>();
+export function dismissDialog(dialog: HTMLDialogElement | null, animate = false) {
   if (!dialog?.open) return;
   const DialogEvent = dialog.ownerDocument.defaultView?.Event ?? Event;
-  dialog.dispatchEvent(new DialogEvent("cancel", { cancelable: true }));
+  const event = new DialogEvent("cancel", { cancelable: true });
+  if (animate) animatedDismissals.add(event);
+  dialog.dispatchEvent(event);
 }
 
 export function ModalDialog({ ref, open = true, sheet = false, sheetQuery = "(max-width: 767px)", modal = true, onDismiss, onCancel, onKeyDown, className, children, ...props }: DialogProps) {
@@ -70,14 +76,7 @@ export function ModalDialog({ ref, open = true, sheet = false, sheetQuery = "(ma
     const distance = e.clientY - current.y;
     const flick = distance > 24 && current.velocity > .45 && e.timeStamp - current.lastTime < 90;
     if (!cancelled && (distance >= 80 || flick)) {
-      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-        dismissDialog(dialog);
-        return;
-      }
-      dialog.dataset.sheetMotion = "closing";
-      dialog.style.setProperty("--sheet-offset", `${dialog.offsetHeight + 8}px`);
-      dialog.style.setProperty("--sheet-mask-strength", "0%");
-      closeTimer.current = window.setTimeout(() => dismissDialog(dialog), 220);
+      dismissDialog(dialog, true);
     } else {
       dialog.dataset.sheetMotion = "returning";
       dialog.style.setProperty("--sheet-offset", "0px");
@@ -94,20 +93,46 @@ export function ModalDialog({ ref, open = true, sheet = false, sheetQuery = "(ma
       onCancel={(e) => {
         if (e.target !== e.currentTarget || !e.currentTarget.open) return;
         onCancel?.(e);
-        if (e.defaultPrevented) return;
+        if (e.defaultPrevented) {
+          if (e.currentTarget.dataset.sheetMotion === "dragging") resetDrag(e.currentTarget);
+          return;
+        }
         e.preventDefault();
+        const dialog = e.currentTarget;
+        const userDismissal = e.nativeEvent.isTrusted || animatedDismissals.has(e.nativeEvent);
+        if (userDismissal && dialog.dataset.sheetMotion === "closing") return;
         window.clearTimeout(closeTimer.current);
         drag.current = null;
-        resetDrag(e.currentTarget);
-        e.currentTarget.close();
-        onDismiss();
+        const finish = () => {
+          resetDrag(dialog);
+          dialog.close();
+          onDismiss();
+        };
+        if (!userDismissal || !sheet || typeof dialog.getAnimations !== "function" ||
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          finish();
+          return;
+        }
+        const style = window.getComputedStyle(dialog);
+        const duration = parseFloat(style.getPropertyValue("--drawer-exit"));
+        if (!duration) {
+          finish();
+          return;
+        }
+        const bottom = window.matchMedia(sheetQuery).matches && !style.getPropertyValue("--drawer-side");
+        dialog.dataset.sheetMotion = "closing";
+        dialog.inert = true;
+        dialog.style.setProperty("--sheet-x", bottom ? "0px" : "var(--drawer-side, 100%)");
+        dialog.style.setProperty("--sheet-mask-strength", "0%");
+        dialog.style.setProperty("--sheet-offset", bottom ? `${dialog.offsetHeight + 8}px` : "0px");
+        closeTimer.current = window.setTimeout(finish, duration);
       }}
       onKeyDown={(e) => {
         onKeyDown?.(e);
         if (!modal && e.key === "Escape" && !e.defaultPrevented &&
           (e.target as Element).closest("dialog") === e.currentTarget) {
           e.preventDefault();
-          dismissDialog(e.currentTarget);
+          dismissDialog(e.currentTarget, true);
         }
       }}
       onPointerDown={(e) => {
@@ -153,7 +178,7 @@ export function ModalDialog({ ref, open = true, sheet = false, sheetQuery = "(ma
         }
       }}
       onClick={(e) => {
-        if (e.target === e.currentTarget && backdrop.current) dismissDialog(e.currentTarget);
+        if (e.target === e.currentTarget && backdrop.current) dismissDialog(e.currentTarget, true);
       }}
     >
       {children}
@@ -163,7 +188,7 @@ export function ModalDialog({ ref, open = true, sheet = false, sheetQuery = "(ma
 
 export function SheetHandle() {
   return (
-    <button className="sheet-handle" type="button" aria-label="关闭抽屉" onClick={(e) => dismissDialog(e.currentTarget.closest("dialog"))}>
+    <button className="sheet-handle" type="button" aria-label="关闭抽屉" title="关闭抽屉" onClick={(e) => dismissDialog(e.currentTarget.closest("dialog"), true)}>
       <span aria-hidden="true" />
     </button>
   );
@@ -171,7 +196,7 @@ export function SheetHandle() {
 
 export function DialogClose({ label = "关闭" }: { label?: string }) {
   return (
-    <button className="dialog-close" type="button" aria-label={label} onClick={(e) => dismissDialog(e.currentTarget.closest("dialog"))}>
+    <button className="dialog-close" type="button" aria-label={label} title={label} onClick={(e) => dismissDialog(e.currentTarget.closest("dialog"), true)}>
       <X aria-hidden="true" />
     </button>
   );

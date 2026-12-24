@@ -452,3 +452,25 @@ test("PluginConfigPage exposes briefing/skills/views display preferences and com
   assert.match(compactText, /提醒保留/);
   assert.doesNotMatch(compactText, /隐藏指标/);
 });
+
+test("plugin charts respect presentation preferences, reject invalid samples and keep separate gradient ids", t => {
+  const { container, render } = mount(t);
+  const base = { plugin_id: "health", title: "睡眠", summary: "保留摘要" };
+  const trend = { label: "完成率", unit: "%", values: [50, 50, 50] };
+  render(createElement(BriefingPluginSections, { endDate: "2026-01-02", items: [
+    { ...base, section_id: "compact", display: { density: "compact" }, sparkline: trend },
+    { ...base, section_id: "off", display: { show_sparkline: false }, sparkline: trend },
+    { ...base, section_id: "short", sparkline: { values: [1] } },
+    { ...base, section_id: "invalid", sparkline: { values: [6, NaN, Infinity] } },
+    { ...base, section_id: "constant", sparkline: trend },
+    { ...base, section_id: "sleep", sleep_hours_7d: Array(7).fill(7.9999) },
+  ] }));
+  assert.equal(container.querySelectorAll(".briefing-plugin-summary").length, 6);
+  const charts = container.querySelectorAll(".briefing-trend");
+  assert.equal(charts.length, 2);
+  assert.notEqual(charts[0].querySelector("[id]")!.id, charts[1].querySelector("[id]")!.id);
+  assert.match(charts[0].textContent!, /平均 50 %/);
+  assert.match(charts[1].textContent!, /平均 8 小时 0 分/);
+  assert.match(charts[1].querySelector("svg")!.getAttribute("aria-label")!, /2025-12-27/);
+  assert.doesNotMatch(container.innerHTML, /NaN|Infinity/);
+});
