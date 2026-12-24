@@ -1,3 +1,4 @@
+import { parseTopicHash } from "../lib/topic-navigation.ts";
 import { useCallback, useEffectEvent, useLayoutEffect, useRef, useState, type RefObject } from "react";
 
 export function isPluginHash(hash: string) {
@@ -14,7 +15,7 @@ function workspaceRoute(hash: string, routes?: Routes) {
 }
 
 export function initialView(hash: string, routes?: Routes) {
-  return isPluginHash(hash) ? "插件" : workspaceRoute(hash, routes) ?? "主会话";
+  return isPluginHash(hash) ? "插件" : parseTopicHash(hash) ? hash : workspaceRoute(hash, routes) ?? "主会话";
 }
 
 type Entry<View> = { index: number; hash: string; view: View; target?: number };
@@ -116,7 +117,7 @@ export function useAppHistory(view: string, guard: RefObject<((hash: string) => 
     setWorkspaceHash(hash);
     if (next !== view || id !== undefined) showView(next, id);
     return true;
-  }, hash => wiki?.matches(hash) ? "Wiki" : workspaceRoute(hash, routes));
+  }, hash => wiki?.matches(hash) ? "Wiki" : parseTopicHash(hash) ? hash : workspaceRoute(hash, routes));
 
   // Deep links arrive before the authenticated catalog. Reconcile the current
   // URL (not the launch URL) and retire a disabled workbench without pushing
@@ -124,7 +125,7 @@ export function useAppHistory(view: string, guard: RefObject<((hash: string) => 
   useLayoutEffect(() => {
     if (!routes) return;
     const hash = window.location.hash;
-    if (isPluginHash(hash) || wiki?.matches(hash)) return;
+    if (isPluginHash(hash) || wiki?.matches(hash) || parseTopicHash(hash)) return;
     const route = workspaceRoute(hash, routes);
     if (route && route !== view) {
       write(route, hash, true);
@@ -148,7 +149,7 @@ export function useAppHistory(view: string, guard: RefObject<((hash: string) => 
 
   function go(next: string, id?: number) {
     if (next === "Wiki" && wiki) return wiki.open();
-    const route = workspaceRoute(next, routes);
+    const route = parseTopicHash(next) ? next : workspaceRoute(next, routes);
     if (next.startsWith("#") && !route) return false;
     const leavingRoute = view === "插件" || view === "Wiki" || view.startsWith("#");
     const hash = next === "插件" ? "#plugins" : route ?? "";

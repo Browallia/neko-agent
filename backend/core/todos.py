@@ -208,6 +208,7 @@ def purge_completed(db, today: date):
         for row in removed:
             db.notify("message", row["source_msg_id"])
         db.notify("briefing")
+        db.notify("topics")
 
 
 def dispatch_due(now: datetime):

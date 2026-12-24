@@ -485,10 +485,11 @@ test("WebKit keeps topic actions and long follow-ups aligned across all three su
       });
       assert.deepEqual(style, ["12px", "15px", "32px"]);
     }
-    async function checkActive(root) {
+    async function checkActive(root, withFollowups = true) {
       for (const name of ["标记完成", "暂停"]) {
         await checkControl(root.getByRole("button", { name, exact: true }));
       }
+      if (!withFollowups) return; // Summary lists deliberately do not hydrate follow-ups.
       const rows = await root.locator(".topic-followups li").evaluateAll((elements) => elements.map((el) => {
         const text = el.firstElementChild.getBoundingClientRect();
         const dismiss = el.lastElementChild.getBoundingClientRect();
@@ -521,7 +522,7 @@ test("WebKit keeps topic actions and long follow-ups aligned across all three su
     await checkActive(dream);
     await dream.getByRole("button", { name: "进入空间" }).click();
     const topics = page.locator(".space-topics");
-    await checkActive(topics);
+    await checkActive(topics, false);
     await checkDone(topics.locator(".topic-followup-actions").filter({ hasText: "已完成" }));
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }

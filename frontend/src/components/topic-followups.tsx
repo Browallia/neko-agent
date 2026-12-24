@@ -15,9 +15,12 @@ type Props = {
   dismiss: DismissTopicAction;
   actions?: string[];
   canRestore?: boolean;
+  restoreArchived?: boolean;
+  hideStatusControls?: boolean;
+  locateAction?: (text: string) => (() => void) | undefined;
 };
 
-export function TopicFollowups({ id, status, update, dismiss, actions, canRestore }: Props) {
+export function TopicFollowups({ id, status, update, dismiss, actions, canRestore, restoreArchived, hideStatusControls, locateAction }: Props) {
   const pending = useRef(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -41,22 +44,25 @@ export function TopicFollowups({ id, status, update, dismiss, actions, canRestor
   return <>
     {status === "active" && !!actions?.length && <div className="topic-followups">
       <b>待跟进</b>
-      <ul role="list">{actions.map((text) => <li key={text}>
-        <span>{text}</span>
-        <button className="topic-followup-dismiss" type="button" disabled={saving} onClick={() => void save(() => dismiss(id, text))}
-          aria-label={`忽略待跟进：${text}`} title="忽略该待跟进"><X size={14} aria-hidden="true" /></button>
-      </li>)}</ul>
+      <ul role="list">{actions.map((text) => {
+        const locate = locateAction?.(text);
+        return <li key={text}>
+          <span>{text}{locate && <button type="button" className="topic-action-source" onClick={locate}>定位原文 ↗</button>}</span>
+          <button className="topic-followup-dismiss" type="button" disabled={saving} onClick={() => void save(() => dismiss(id, text))}
+            aria-label={`忽略待跟进：${text}`} title="忽略该待跟进"><X size={14} aria-hidden="true" /></button>
+        </li>;
+      })}</ul>
     </div>}
-    <div className="topic-actions topic-followup-actions">
+    {!hideStatusControls && <div className="topic-actions topic-followup-actions">
       {status === "active" ? <>
         <button type="button" disabled={saving} onClick={() => setStatus("done")}><CheckCircle2 size={14} aria-hidden="true" /> 标记完成</button>
         <button type="button" disabled={saving} onClick={() => setStatus("paused")}><Pause size={14} aria-hidden="true" /> 暂停</button>
       </> : <>
         <span className={`topic-status ${status}`}>{topicStatusLabels[status]}</span>
-        {canRestore && status !== "archived" &&
+        {canRestore && (status !== "archived" || restoreArchived) &&
           <button type="button" disabled={saving} onClick={() => setStatus("active")}>恢复进行</button>}
       </>}
-    </div>
+    </div>}
     {error && <small role="alert">{error}</small>}
   </>;
 }

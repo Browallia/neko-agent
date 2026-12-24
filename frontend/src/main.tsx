@@ -106,8 +106,12 @@ import { todoDisplayDetail, todoDisplaySummary } from "./lib/todo-display";
 import { clearWikiCurationFromBriefings, mergeMessageUpdate, mergeTurn, removeProposalFromBriefings, removeWikiFromBriefings, updateTopicsInBriefings } from "./lib/message-update";
 import { ScheduleTimeEditor } from "./components/schedule-time-editor";
 import { SpaceTopicsView } from "./components/space-topics";
+import { TopicDetailView } from "./components/topic-detail";
+import { TurnTopicEntry } from "./components/chat-blocks";
+import { useTopicResource } from "./hooks/use-topic-resource";
+import { parseTopicHash, topicHash } from "./lib/topic-navigation";
 import { queueTopicChange, topicStatusLabels, type DreamEntry, type DreamTopicItem, type ProposalResolution, type SpaceTopic,
-  type SpaceTopicsResponse, type TopicFollowupFields, type TopicStatus, type UpdateTopic, type DismissTopicAction } from "./lib/dream-types";
+  type SpaceTopicsResponse, type TopicDetail, type TopicFollowupFields, type TopicStatus, type UpdateTopic, type DismissTopicAction } from "./lib/dream-types";
 import {
   ContextCompactControl,
   HandoffBanner,
@@ -443,6 +447,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const manualDreamingRef = useRef(false);
   const prevDreamRunningRef = useRef(false);
   const isDreaming = dreamPhase === "running" || dreamStatus.running;
+  const topicRoute = parseTopicHash(view);
   const chat = view === "主会话";
   const archive = view === "归档摘要";
   const plugins = view === "插件";
@@ -853,44 +858,24 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       setDetailViewLoading(false);
     }
   }
-  const [spaceData, setSpaceData] = useState<SpaceTopicsResponse | null>(null);
-  const [spaceError, setSpaceError] = useState("");
+  const [topicSearch, setTopicSearch] = useState("");
   const [topicStatus, setTopicStatus] = useState<TopicStatus | "all">("all");
   const [topicDataRevision, setTopicDataRevision] = useState(0);
   const topicRequests = useRef(new Map<number, Promise<boolean>>());
+  const listSource = useRef<{ space: string; search: string }>(undefined);
   useEffect(() => {
-    if (!ready || !category) return;
-    let timer: number | undefined;
-    let abort: AbortController | undefined;
-    const params = new URLSearchParams({ q: search.trim(), status: topicStatus });
-    const path = `spaces/${encodeURIComponent(category)}/topics?${params}`;
-    const refresh = () => {
-      window.clearTimeout(timer);
-      abort?.abort();
-      timer = window.setTimeout(async () => {
-        const signal = (abort = new AbortController()).signal;
-        try {
-          const data = await (await api(path, { signal })).json();
-          if (!signal.aborted) {
-            setSpaceData(data);
-            setSpaceError("");
-          }
-        } catch (error) {
-          if (!signal.aborted) setSpaceError((error as Error).message);
-        }
-      }, 100);
-    };
-    setSpaceError("");
-    refresh();
-    const unsubscribe = subscribeEvents(({ type }) => {
-      if (["sync", "topics", "message", "subtasks", "dreaming", "briefing"].includes(type)) refresh();
-    });
-    return () => {
-      unsubscribe();
-      window.clearTimeout(timer);
-      abort?.abort();
-    };
-  }, [api, category, ready, search, subscribeEvents, topicStatus, topicDataRevision]);
+    if (!category || search.trim() === topicSearch) return;
+    const timer = window.setTimeout(() => setTopicSearch(search.trim()), 180);
+    return () => window.clearTimeout(timer);
+  }, [category, search, topicSearch]);
+  const topicParams = new URLSearchParams({ view: "summary", q: topicSearch, status: topicStatus });
+  const spaceResource = useTopicResource<SpaceTopicsResponse>(
+    ready && !locked && category ? `spaces/${encodeURIComponent(category)}/topics?${topicParams}` : null,
+    api, subscribeEvents, topicDataRevision,
+  );
+  const detailResource = useTopicResource<TopicDetail>(
+    ready && !locked && topicRoute ? `topics/${topicRoute.id}` : null, api, subscribeEvents, topicDataRevision, true,
+  );
   useEffect(() => {
     if (panel !== "Dreaming 记忆" || !jumpToDreamReport.current || !dreams.length) return;
     jumpToDreamReport.current = false;
@@ -1455,10 +1440,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   const updateTopic: UpdateTopic = (id, patch) => writeTopicChange("topics/" + id, "PATCH", patch, id, (updated) => {
     const actions = patch.status && updated.status !== "active" ? { next_actions: [], next_action_items: [] } : {};
-    setSpaceData((current) => current && ({
+    spaceResource.update((current) => ({
       ...current,
       topics: current.topics.map((item) => item.id === id ? { ...item, ...updated, ...actions } : item),
     }));
+    detailResource.update((item) => item.id === id ? { ...item, ...updated, ...actions } : item);
+    setTurns((current) => current.map((turn) => turn.topic_id === id ? {
+      ...turn, topic_title: updated.title, topic_status: updated.status,
+    } : turn));
     if (patch.status) {
       const { status, wait_state, wait_note, last_activity_at } = updated;
       updateTopicsInDreams(id, (item) => ({ ...item, status, wait_state, wait_note, last_activity_at, ...actions }));
@@ -1484,7 +1473,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         next_action_items: item.next_action_items?.filter((action) => action.text !== text),
       });
       updateTopicsInDreams(id, remove);
-      setSpaceData((current) => current && ({
+      detailResource.update((item) => item.id === id ? remove(item) : item);
+      spaceResource.update((current) => ({
         ...current, topics: current.topics.map((item) => item.id === id ? remove(item) : item),
       }));
       setTurns((current) => updateTopicsInBriefings(current, id, remove));
@@ -1752,9 +1742,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }
 
   function showView(next: View, id?: number) {
-    if (next !== view) setSpaceData(null);
     setMobile(false);
-    setSearch("");
+    const restoredSearch = topicRoute && listSource.current?.space === next ? listSource.current.search : "";
+    setSearch(restoredSearch);
+    setTopicSearch(restoredSearch.trim());
     setFilter("");
     const index = id ? active.findIndex((turn) => turn.id === id) : -1;
     setLimit(index >= 0 ? Math.max(100, active.length - index) : 100);
@@ -1762,7 +1753,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     fetchedMissingTargetRef.current = undefined;
     setView(next);
     setTarget(id);
-    document.title = "Neko · " + (workspaceNav?.find(slot => slot.route_hash === next)?.label || scenes[next as Scene]?.name || next);
+    document.title = "Neko · " + (workspaceNav?.find(slot => slot.route_hash === next)?.label || scenes[next as Scene]?.name || (parseTopicHash(next) ? "话题详情" : next));
   }
 
   const schedulesRequest = useRef(0);
@@ -1960,6 +1951,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         if (res.turn) {
           setTurns((current) => mergeMessageUpdate(current, res.turn, liveChatRef.current.id));
         }
+        detailResource.update((item) => {
+          if (!item.todos.some((todo) => todo.message_id === res.id)) return item;
+          const todos = item.todos.map((todo) => todo.message_id === res.id ? { ...todo, status: res.status } : todo);
+          return { ...item, todos, open_todo_count: todos.filter((todo) => todo.status === "todo").length };
+        });
         setTodos((current) =>
           current.map((item) =>
             item.id === res.id ? { ...item, status: res.status } : item,
@@ -2111,6 +2107,24 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     );
   }
 
+  async function quoteTopicTurn(id: number) {
+    try {
+      const turn: Turn = await json("messages/" + id);
+      setQuote({ reply_to: id, quoted_role: "user", quoted_text: turn.content || "［附件］" });
+      go("主会话");
+      requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+    } catch (error) {
+      setToast({ message: (error as Error).message });
+    }
+  }
+
+  function backFromTopic() {
+    if (!topicRoute) return;
+    const { source } = topicRoute;
+    if ("space" in source) go(domains.includes(source.space) ? source.space : "主会话");
+    else go("主会话", source.message);
+  }
+
   function showTurnSpace(t: Turn) {
     return generatingId !== t.id && !pendingTaskTurnIds.has(t.id);
   }
@@ -2124,7 +2138,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             disabled={blocked}
             ariaLabel="修改分类"
             placeholder="仅聊天"
-            value={t.archived && t.domain ? t.domain : ""}
+            value={t.domain && (t.archived || (t.topic_id && t.topic_title)) ? t.domain : ""}
             options={[
               { value: "", label: "仅聊天" },
               ...domains.map((d) => ({
@@ -2136,6 +2150,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             onChange={(domain) => change(t, { domain: domain as Scene | "" })}
           />
         )}
+        {showTurnSpace(t) && <TurnTopicEntry turn={t} disabled={blocked}
+          open={(id) => go(topicHash(id, { message: t.id }))}
+          load={async (slug, signal) => {
+            const response = await api(`spaces/${encodeURIComponent(slug)}/topics?view=summary&status=active&limit=100`, { signal });
+            const data: SpaceTopicsResponse = await response.json();
+            return data.topics;
+          }}
+          assign={(id) => mutate(`messages/${t.id}`, { topic_id: id })} />}
         {t.is_task ? (
           <button
             className={"todo-pill " + (t.task_status === "done" ? "done" : "")}
@@ -2442,7 +2464,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     </button>
   );
 
-  const title = category ? scenes[category].name : workspaceSlot?.label ?? view;
+  const title = topicRoute ? "话题详情" : category ? scenes[category].name : workspaceSlot?.label ?? view;
   const allSubtaskRoutes = stats?.subtask_routes ?? queue.routes;
 
   const providerEfforts = stats?.provider_efforts ?? queue.providerEfforts;
@@ -2792,7 +2814,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   {pendingCount}<span>项后台处理中</span>
                 </button>
               )}
-              {!chat && (
+              {!chat && !topicRoute && (
                 <button className="pill" onClick={() => go("主会话")}>
                   回到主会话 <ArrowUpRight />
                 </button>
@@ -2929,6 +2951,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 {loginPending ? "连接中…" : "进入"}
               </button>
             </form>
+          ) : topicRoute ? (
+            <TopicDetailView key={topicRoute.id} topic={detailResource.data} error={detailResource.error}
+              spaceName={detailResource.data && scenes[detailResource.data.space_slug]?.name || undefined}
+              backLabel={"space" in topicRoute.source ? "返回自动归类" : "返回主会话"} back={backFromTopic}
+              locate={(id) => go("主会话", id)} quote={quoteTopicTurn}
+              retry={() => setTopicDataRevision((revision) => revision + 1)}
+              toggle={(id, done) => mutate("tasks/" + id, { done })}
+              update={updateTopic} dismiss={dismissTopicAction} />
           ) : workspaceSlot ? (
             <PluginWorkbench slot={workspaceSlot} api={authenticatedFetch} subscribeEvents={subscribeEvents}
               hash={workspaceHash} writeHash={writeWorkspaceHash} />
@@ -3244,7 +3274,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               </section>
             )
           ) : (
-            <section className="list">
+            <section className={category ? "list topic-overview" : "list"}>
               <div className={category ? "space-toolbar" : undefined}>
                 <label className="search">
                   <Search />
@@ -3275,29 +3305,22 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   <div className="filters" aria-label="主题状态">
                     {(["all", "active", "paused", "done", "archived"] as const).map((status) =>
                       <button type="button" key={status} className="pill" aria-pressed={topicStatus === status}
-                        onClick={() => { if (status !== topicStatus) { setSpaceData(null); setTopicStatus(status); } }}>
+                        onClick={() => setTopicStatus(status)}>
                         {status === "all" ? "全部" : topicStatusLabels[status]}
                       </button>)}
                   </div>
                   <SpaceTopicsView
-                    data={spaceData?.space_slug === category ? {
-                      ...spaceData,
-                      topics: spaceData.topics.filter((topic) => topicStatus === "all" || topic.status === topicStatus),
-                    } : null}
-                    error={spaceError}
-                    searched={!!search.trim()}
+                    data={spaceResource.data && topicStatus !== "all" ? {
+                      ...spaceResource.data, topics: spaceResource.data.topics.filter((topic) => topic.status === topicStatus),
+                    } : spaceResource.data}
+                    error={spaceResource.error}
+                    searched={!!topicSearch}
                     locate={(id) => go("主会话", id)}
-                    quote={async (id) => {
-                      try {
-                        const turn: Turn = await json("messages/" + id);
-                        setQuote({ reply_to: id, quoted_role: "user", quoted_text: turn.content || "［附件］" });
-                        go("主会话");
-                        requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
-                      } catch (error) {
-                        setToast({ message: (error as Error).message });
-                      }
+                    quote={quoteTopicTurn}
+                    open={(id) => {
+                      listSource.current = { space: category, search };
+                      go(topicHash(id, { space: category }));
                     }}
-                    toggle={(id, done) => mutate("tasks/" + id, { done })}
                     update={updateTopic}
                     dismiss={dismissTopicAction}
                   />

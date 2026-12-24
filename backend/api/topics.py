@@ -38,9 +38,14 @@ def space_topics(
     q: str = "",
     status: Literal["all", "active", "done", "paused", "archived"] = "all",
     limit: int = Query(50, ge=1, le=100),
+    view: Literal["summary", "full"] = "full",
 ):
     with storage.database() as db:
+        if view == "summary":
+            db.execute("BEGIN")
         wiki.require_space(db, slug)
+        if view == "summary":
+            return topics.fetch_space_topic_summaries(db, slug, q=q, status=status, limit=limit)
         result = topics.fetch_space_topics(db, slug, q=q, status=status, limit=limit)
         dreaming.attach_topic_followups(db, result["topics"], datetime.now().astimezone(), id_key="id")
         return result
@@ -51,6 +56,16 @@ def _topic(db, topic_id):
     if not row:
         raise HTTPException(404, "主题不存在")
     return row
+
+
+@router.get("/topics/{topic_id}")
+def get_topic(topic_id: int):
+    with storage.database() as db:
+        db.execute("BEGIN")
+        row = _topic(db, topic_id)
+        detail = topics.fetch_topic_detail(db, row)
+        dreaming.attach_topic_followups(db, [detail], datetime.now().astimezone(), id_key="id")
+        return {"next_action_items": [], **detail}
 
 
 @router.patch("/topics/{topic_id}")

@@ -559,6 +559,8 @@ def enqueue_for_message(
                ) VALUES(?, 1, 'user', 'main_chat', 'queue', ?, 'pending', ?)""",
             (row["id"], clean_prompt, stamp),
         )
+        if domain:
+            db.notify("topics")
         event(db, row)
         return dict(row)
 
@@ -645,6 +647,8 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None):
                ) VALUES(?, 1, 'user', 'main_chat', 'queue', ?, 'pending', ?)""",
             (row["id"], prompt, stamp),
         )
+        if domain:
+            db.notify("topics")
         topics.link(db, mid)
         event(db, row)
         return dict(row)

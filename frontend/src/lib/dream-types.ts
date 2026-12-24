@@ -16,7 +16,7 @@ export type TopicTodo = {
 };
 export type TopicTurn = {
   id: number; content: string; reply_excerpt: string; created_at: string;
-  has_attachment: boolean; is_noise: boolean;
+  has_attachment: boolean; is_noise: boolean; subtask_ids?: number[]; has_report?: boolean;
 };
 export type TopicSubtask = {
   id: number; title: string; status: "queued" | "running" | "waiting_approval" | "done" | "failed" | "cancelled";
@@ -41,7 +41,7 @@ export type UpdateTopic = (id: number, patch: { title?: string; status?: TopicSt
 export type DismissTopicAction = (id: number, text: string) => Promise<boolean>;
 
 export function topicFollowupTexts(topic: TopicFollowupFields): string[] {
-  return topic.next_action_items?.map((action) => action.text) ?? topic.next_actions ?? [];
+  return topic.next_action_items?.length ? topic.next_action_items.map((action) => action.text) : topic.next_actions ?? [];
 }
 
 export function queueTopicChange(
@@ -89,9 +89,10 @@ export type SpaceTopic = TopicFollowupFields & {
   title_locked?: boolean; status_locked?: boolean; closed_at?: string | null; closed_reason?: string;
   last_activity_at: string; turn_count: number; todo_count: number;
   open_todo_count: number; subtask_count: number;
-  turns: TopicTurn[]; subtasks: TopicSubtask[]; todos: TopicTodo[];
 };
-export type SpaceTopicsResponse = { space_slug: string; topics: SpaceTopic[]; ungrouped_turns: TopicTurn[] };
+export type TopicDetail = SpaceTopic & { turns: TopicTurn[]; subtasks: TopicSubtask[]; todos: TopicTodo[] };
+export type UngroupedTurn = Pick<TopicTurn, "id" | "content" | "created_at">;
+export type SpaceTopicsResponse = { space_slug: string; topics: SpaceTopic[]; ungrouped_turns: UngroupedTurn[] };
 
 export function spaceTone(slug: string) {
   return ["daily", "work", "stock", "life"].includes(slug) ? slug : "custom-space";

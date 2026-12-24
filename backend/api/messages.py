@@ -136,6 +136,8 @@ def change(mid: int, body: Change):
                     db, task["id"], refresh_summary=False
                 )
             db.notify("topics")
+        if filed != row["filed"] and (domain or row["domain"]):
+            db.notify("topics")
         if clearing_domain or (
             remember and (domain != row["domain"] or not row["archived"])
         ):

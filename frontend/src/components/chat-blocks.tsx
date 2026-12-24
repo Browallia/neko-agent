@@ -1,6 +1,81 @@
-import { useState } from "react";
-import { AlertCircle, Check, CheckCircle2, ChevronRight, Loader2, Reply } from "lucide-react";
-import type { Quote, ToolTrace } from "../lib/chat-types";
+import { useEffect, useRef, useState } from "react";
+import { ArrowUpRight, AlertCircle, Check, CheckCircle2, ChevronRight, Loader2, Reply } from "lucide-react";
+import type { Quote, ToolTrace, Turn } from "../lib/chat-types";
+
+import { topicStatusLabels, type SpaceTopic } from "../lib/dream-types";
+
+export function TurnTopicEntry({ turn, disabled, open, load, assign }: {
+  turn: Turn;
+  disabled?: boolean;
+  open: (id: number) => void;
+  load: (space: string, signal: AbortSignal) => Promise<SpaceTopic[]>;
+  assign: (id: number) => Promise<boolean>;
+}) {
+  if (!turn.domain) return null;
+  // Automatically assigned turns may not have been explicitly remembered yet.
+  if (turn.topic_id && turn.topic_title) return <span className="turn-topic-entry">
+    <span aria-hidden="true">/</span>
+    <button type="button" className="turn-topic-link" title={turn.topic_title}
+      aria-label={`进入话题：${turn.topic_title}`}
+      onClick={() => open(turn.topic_id!)}>
+      <span>{turn.topic_title}</span><ArrowUpRight aria-hidden="true" />
+    </button>
+  </span>;
+  if (!turn.archived) return null;
+  return <TopicPicker key={turn.domain} space={turn.domain} disabled={disabled} load={load} assign={assign} />;
+}
+
+function TopicPicker({ space, disabled, load, assign }: {
+  space: string;
+  disabled?: boolean;
+  load: (space: string, signal: AbortSignal) => Promise<SpaceTopic[]>;
+  assign: (id: number) => Promise<boolean>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [options, setOptions] = useState<SpaceTopic[] | null>(null);
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const loadTopics = useRef(load);
+  loadTopics.current = load;
+  useEffect(() => {
+    if (!open) return;
+    const request = new AbortController();
+    setOptions(null);
+    setError("");
+    loadTopics.current(space, request.signal).then((items) => {
+      if (!request.signal.aborted) setOptions(items);
+    }).catch(() => {
+      if (!request.signal.aborted) setError("无法读取话题，请重新打开");
+    });
+    return () => request.abort();
+  }, [open, space]);
+  return <span className="turn-topic-entry" onBlur={(event) => {
+    if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+  }} onKeyDown={(event) => {
+    if (open && event.key === "Escape") {
+      event.stopPropagation();
+      setOpen(false);
+      trigger.current?.focus();
+    }
+  }}>
+    <button type="button" ref={trigger} className="turn-topic-add" disabled={disabled || saving}
+      aria-expanded={open} onClick={() => setOpen(!open)}>+ 归入话题</button>
+    {open && <span className="turn-topic-picker" aria-label="选择进行中的话题">
+      {error && <span role="alert">{error}</span>}
+      {!options ? (!error && <span role="status">正在读取话题…</span>) : options.length ? options.map((topic) => (
+        <button key={topic.id} type="button" disabled={saving} onClick={async () => {
+          setSaving(true);
+          setError("");
+          try {
+            if (await assign(topic.id)) setOpen(false);
+            else setError("归类失败，请重试");
+          } finally { setSaving(false); }
+        }}>{topic.title} <small>{topicStatusLabels[topic.status]}</small></button>
+      )) : <span>暂无进行中的话题</span>}
+    </span>}
+  </span>;
+}
 
 export function QuoteButton({ quote, compact = true, disabled, onQuote }: {
   quote: Quote;
