@@ -77,10 +77,30 @@ export type ResolveProposal = (id: string, action: ProposalResolution["action"])
 export const proposalLabels: Partial<Record<string, string>> = {
   skill: "Skill 建议", space: "空间建议", memory: "记忆合并", route: "归类规则", preference: "偏好建议",
 };
+export type DigestSensitivity = "normal" | "personal" | "sensitive";
+export const digestSensitivityLabels: Record<DigestSensitivity, string> = {
+  normal: "常规", personal: "个人", sensitive: "敏感",
+};
+export type DreamPluginSource = { plugin_id: string; plugin_name: string };
+export type DreamPluginSignal = DreamPluginSource & {
+  facts: {
+    fact_id: string; domain: string; text: string; sensitivity: DigestSensitivity;
+    kind: "metric" | "trend" | "alert" | "milestone" | "blocker";
+    tone: "ok" | "warn" | "danger" | "neutral" | "info";
+  }[];
+};
+export type DreamCrossDomainNote = {
+  text: string;
+  evidence: ({ source: "plugin_fact"; plugin_id: string; fact_id: string; quote: string } |
+    { source: "topic"; topic_id: number })[];
+};
 export type DreamReport = {
   version: 2; day: string; headline: string; stats: DreamStats; topics: DreamTopicItem[];
   todos: DreamTodoItem[]; insights: DreamInsightItem[]; proposals: DreamProposalItem[];
   brief_note: string; conflicts_text: string;
+  plugin_signals?: DreamPluginSignal[];
+  cross_domain_notes?: DreamCrossDomainNote[];
+  plugin_signal_meta?: { cloud_skipped: DreamPluginSource[] };
 };
 export type DreamEntry = { day: string; memory: string; report: DreamReport | null };
 export type SpaceTopic = TopicFollowupFields & {
@@ -151,12 +171,16 @@ export function filterDreamReport(report: DreamReport, space: string, now = Date
     },
     brief_note: "",
     conflicts_text: "",
+    plugin_signals: undefined,
+    cross_domain_notes: undefined,
+    plugin_signal_meta: undefined,
   };
 }
 
 export function dreamDetailsAvailable(report: DreamReport): boolean {
   return Boolean(report.todos.length || report.topics.length || report.insights.length ||
-    report.proposals.length || report.conflicts_text || report.brief_note);
+    report.proposals.length || report.conflicts_text || report.brief_note || report.plugin_signals?.length ||
+    report.cross_domain_notes?.length || report.plugin_signal_meta?.cloud_skipped.length);
 }
 
 export function topicPreview({ conclusion, summary, progress }: Pick<SpaceTopic, "conclusion" | "summary" | "progress">) {

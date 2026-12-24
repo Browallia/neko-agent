@@ -129,3 +129,19 @@ test("Dreaming retains external waits for fourteen days from the activity sent b
   assert.deepEqual(filterDreamReport(report, "work", now).topics, [wait]);
   assert.deepEqual(filterDreamReport(report, "work", now + 1).topics, []);
 });
+
+test("global Dreaming signals, notes and skip metadata are not retained in a single space", () => {
+  const report: DreamReport = {
+    version: 2, day: "2026-12-19", headline: "报告",
+    topics: [], todos: [], insights: [], proposals: [], brief_note: "", conflicts_text: "",
+    stats: { active_topics: 0, open_todos: 0, reclassified_turns: 0, proposals: 0 },
+    plugin_signal_meta: { cloud_skipped: [{ plugin_id: "demo", plugin_name: "示例" }] },
+  };
+  assert.equal(dreamDetailsAvailable(filterDreamReport(report, "", now)), true);
+  const scoped = filterDreamReport(report, "work", now);
+  assert.equal(scoped.plugin_signals, undefined);
+  assert.equal(scoped.cross_domain_notes, undefined);
+  assert.equal(scoped.plugin_signal_meta, undefined);
+  assert.equal(dreamDetailsAvailable(scoped), false);
+  assert.equal(report.plugin_signal_meta?.cloud_skipped.length, 1);
+});

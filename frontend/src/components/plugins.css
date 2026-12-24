@@ -1118,3 +1118,62 @@ main.workbench-main {
 @media (max-width: 767px) {
   .plugin-toolbar .pill:is(.plugin-back, .plugin-tutorial) { min-height: var(--touch); }
 }
+
+.plugin-dreaming-privacy h4, .plugin-dream-route-head, .plugin-dream-route-head > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.plugin-dreaming-privacy svg { width: 14px; height: 14px; color: var(--accent-primary); }
+.plugin-digest-sensitivity {
+  --label-ink: var(--accent-primary);
+  display: inline-block;
+  border-radius: 5px;
+  padding: 1px 6px;
+  color: var(--label-ink);
+  background: color-mix(in srgb, var(--label-ink) 10%, var(--bg-surface));
+}
+.plugin-digest-sensitivity[data-sensitivity="personal"] { --label-ink: var(--status-warn); }
+.plugin-digest-sensitivity[data-sensitivity="sensitive"] { --label-ink: var(--status-danger); }
+.plugin-privacy-description { display: block; margin-top: 4px; }
+.plugin-dream-route {
+  padding: 8px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-surface));
+}
+.plugin-dream-route-head {
+  justify-content: space-between;
+  margin-bottom: 6px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.plugin-dream-route-head small { font-size: inherit; font-weight: 400; color: var(--text-secondary); }
+.plugin-dream-switch { cursor: pointer; min-height: 44px; }
+.plugin-dream-switch:has(:disabled) { cursor: default; }
+.plugin-dream-switch input[role="switch"] {
+  appearance: none;
+  position: relative;
+  width: 34px;
+  height: 20px;
+  border-radius: 12px;
+  background: var(--text-secondary);
+}
+.plugin-dream-switch input[role="switch"]:checked { background: var(--accent-primary); }
+.plugin-dream-switch input[role="switch"]::before {
+  content: '';
+  position: absolute;
+  inset: 3px auto auto 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--bg-canvas);
+}
+.plugin-dream-switch input[role="switch"]:checked::before { transform: translateX(14px); }
+.plugin-dream-switch input[role="switch"]:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 3px; }
+.plugin-dream-switch input[role="switch"]:disabled { opacity: .5; cursor: default; }
+@media (forced-colors: active) {
+  .plugin-dream-switch input[role="switch"] { appearance: auto; }
+  .plugin-dream-switch input[role="switch"]::before { content: none; }
+}

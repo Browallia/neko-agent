@@ -152,3 +152,4 @@ tests/*
 !tests/test_plugin_sdk_contract.py
 
 !tests/test_plugin_digest_bus.py
+!tests/test_dreaming_plugin_digest.py

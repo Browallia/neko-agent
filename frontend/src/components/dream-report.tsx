@@ -1,11 +1,53 @@
-import { ArrowUpRight, BookOpen, ChevronDown, Download, History, ListTodo, MoonStar, NotebookPen, ShieldCheck, Sparkles } from "lucide-react";
-import { dreamDetailsAvailable, dreamMetrics, filterDreamReport, proposalLabels, shortDay, spaceTone, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type DreamEntry, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
+import { ArrowUpRight, BookOpen, ChevronDown, Download, History, ListTodo, LockKeyhole, MoonStar, NotebookPen, ShieldCheck, Sparkles } from "lucide-react";
+import { digestSensitivityLabels, dreamDetailsAvailable, dreamMetrics, filterDreamReport, proposalLabels, shortDay, spaceTone, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type DreamEntry, type DreamReport, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
 import { Markdown } from "./markdown";
 import { SkillProposalCard } from "./skill-proposal-card";
 import { ProposalActions } from "./proposal-actions";
 import { TopicFollowups, TopicWait } from "./topic-followups";
 import { TopicTodoRow } from "./space-topics";
 import "../styles/dream-report.css";
+
+function CrossDomainSignals({ report }: { report: DreamReport }) {
+  const signals = report.plugin_signals ?? [];
+  const notes = report.cross_domain_notes ?? [];
+  const skipped = report.plugin_signal_meta?.cloud_skipped ?? [];
+  if (!signals.length && !notes.length && !skipped.length) return null;
+  const groups = new Map(signals.map(group => [group.plugin_id, group]));
+  const topics = new Map(report.topics.map(topic => [topic.topic_id, topic.title]));
+  const total = signals.reduce((count, group) => count + group.facts.length, 0);
+  const privacy = skipped.length > 0 && <p className="dream-privacy-note">
+    <LockKeyhole aria-hidden="true" />
+    <span>云端路由已跳过敏感事实：{skipped.map(source => source.plugin_name).join("、")}。</span>
+  </p>;
+  return <section className="dream-section dream-cross-domain" aria-label="跨领域关联与插件摘要">
+    {notes.length > 0 && <>
+      <h3><Sparkles aria-hidden="true" />跨领域关联</h3>
+      {notes.map(note => <article key={note.text} className="dream-cross-note">
+        <p>{note.text}</p>
+        <ul className="dream-evidence" aria-label="已核对的证据来源">
+          {note.evidence.map(ref => ref.source === "topic" ?
+            <li key={`topic:${ref.topic_id}`} title="整理时引用的主题">主题 · {topics.get(ref.topic_id) || `#${ref.topic_id}`}</li> :
+            <li key={JSON.stringify([ref.plugin_id, ref.fact_id, ref.quote])} title={ref.quote}>
+              {groups.get(ref.plugin_id)?.plugin_name ?? ref.plugin_id} · <code>{ref.fact_id}</code>
+            </li>)}
+        </ul>
+      </article>)}
+    </>}
+    {signals.length > 0 ? <details className="dream-plugin-signals">
+      <summary><ChevronDown aria-hidden="true" /><strong>插件原始信号</strong><small>{signals.length} 个来源 · {total} 条事实</small></summary>
+      <div className="dream-signal-groups">
+        {signals.map(group => <div key={group.plugin_id} className="dream-signal-group">
+          <h4>{group.plugin_name}</h4>
+          <ul>{group.facts.map(fact => <li key={fact.fact_id} data-tone={fact.tone}>
+            <span>{fact.text}</span>
+            <small><code>{fact.fact_id}</code> · {digestSensitivityLabels[fact.sensitivity]}</small>
+          </li>)}</ul>
+        </div>)}
+        {privacy}
+      </div>
+    </details> : privacy}
+  </section>;
+}
 
 export function DreamReportView({
   entries, day, select, space, spaceName, clearSpace, expanded, toggleExpanded, locate, enter, toggle, todoStates,
@@ -35,6 +77,8 @@ export function DreamReportView({
     <span className="topic-metrics">
       {space && <small>{spaceName || space}</small>}
       {report && dreamMetrics(report.stats).map((metric) => <small key={metric}><b>{metric.split(" ")[0]}</b> {metric.slice(metric.indexOf(" ") + 1)}</small>)}
+      {!!report?.cross_domain_notes?.length && <small><b>{report.cross_domain_notes.length}</b> 条跨领域关联</small>}
+      {!!report?.plugin_signals?.length && <small><b>{report.plugin_signals.reduce((n, group) => n + group.facts.length, 0)}</b> 条插件事实</small>}
     </span>
   </>;
   return (
@@ -45,9 +89,9 @@ export function DreamReportView({
             aria-label={item.day} aria-pressed={entry.day === item.day}
             onClick={() => { if (entry.day !== item.day) select(item.day); }}>{shortDay(item.day)}</button>)}
         </div>
-        <a download={entry.day + ".md"} href={"data:text/markdown;charset=utf-8," + encodeURIComponent(entry.memory)}>
+        {!space && <a download={entry.day + ".md"} href={"data:text/markdown;charset=utf-8," + encodeURIComponent(entry.memory)}>
           <Download /> 导出 MD
-        </a>
+        </a>}
       </div>
       {!hasDetails ? <>
         <div className="dream-hero tide-scene">{heroContent}</div>
@@ -68,6 +112,7 @@ export function DreamReportView({
         <div key={entry.day}>
           {hasDetails && (!report ? <div className="dream-section"><Markdown text={entry.memory} /></div> : <div className="dream-columns">
             <div>
+              <CrossDomainSignals report={report} />
               {report.todos.length > 0 && <section className="dream-section">
                 <h3><ListTodo aria-hidden="true" />待办与提醒</h3>
                 {report.todos.map((item) => <TopicTodoRow key={item.message_id} item={item}

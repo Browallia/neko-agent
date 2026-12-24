@@ -60,3 +60,58 @@
   .dream-hero .topic-metrics > small + small { border: 0; padding: 0; }
   .dream-hero .topic-metrics b { font-size: 15px; }
 }
+
+.dream-cross-domain { overflow-wrap: anywhere; }
+.dream-cross-domain h3 svg { color: var(--dream-accent); }
+.dream-cross-note {
+  display: grid;
+  gap: 8px;
+  background: var(--bg-surface);
+  border-inline-start: 2px solid var(--dream-accent);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.dream-report .dream-evidence { display: flex; flex-wrap: wrap; gap: 4px 6px; list-style: none; padding: 0; }
+.dream-report .dream-evidence li {
+  margin: 0;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.dream-plugin-signals { border-radius: 8px; background: var(--bg-surface); }
+.dream-plugin-signals summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-height: 44px;
+  color: var(--text-primary);
+  padding: 5px 10px;
+  font-size: 13px;
+}
+.dream-plugin-signals summary::-webkit-details-marker { display: none; }
+.dream-plugin-signals summary svg { width: 14px; height: 14px; rotate: -90deg; color: var(--accent-primary); }
+.dream-plugin-signals[open] summary svg { rotate: 0deg; }
+.dream-plugin-signals summary small, .dream-signal-group small { color: var(--text-secondary); font-size: 11px; }
+.dream-signal-groups { display: grid; gap: 10px; padding: 0 10px 10px; }
+.dream-signal-group { border-top: var(--hairline); padding-block-start: 8px; }
+.dream-signal-group h4 { margin-block-end: 4px; }
+.dream-signal-group ul { padding-inline-start: 16px; }
+.dream-signal-group li { padding-block: 2px; }
+.dream-signal-group li[data-tone="warn"]::marker { color: var(--status-warn); }
+.dream-signal-group li[data-tone="danger"]::marker { color: var(--status-danger); }
+.dream-signal-group li small { margin-inline-start: 7px; white-space: normal; }
+.dream-section .dream-privacy-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--accent-primary);
+  background: var(--accent-soft);
+}
+.dream-privacy-note svg { width: 14px; height: 14px; flex: none; margin-top: 2px; }
