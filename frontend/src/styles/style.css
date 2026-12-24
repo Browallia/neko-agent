@@ -1888,7 +1888,8 @@ details a {
 .callback-delivery {
   display: flex;
   flex-wrap: wrap;
-  align-items: start;
+  align-items: center;
+  justify-content: flex-start;
   gap: 6px;
   margin: 8px 0 4px;
   font-size: 12px;
@@ -1896,20 +1897,27 @@ details a {
 .callback-details {
   min-width: 0;
   max-width: 100%;
+  margin: 0; /* Row gap, not the document-wide details margin, controls placement. */
 }
-.callback-details summary,
-.callback-execution {
-  display: inline-flex;
+.callback-details[open] { flex-basis: 100%; }
+.callback-details > summary { width: fit-content; }
+.callback-delivery :is(summary, .callback-execution, .subtask-report-chip) {
+  display: flex;
   align-items: center;
   gap: 5px;
-  min-height: 28px;
+  min-height: var(--control-md);
   max-width: 100%;
+  margin: 0;
   padding: 4px 9px;
   border: 1px solid var(--border-default);
   border-radius: var(--radius-pill);
+  font-size: inherit;
+  line-height: 1.5;
+}
+.callback-details summary,
+.callback-execution {
   background: var(--bg-surface);
   color: var(--text-secondary);
-  cursor: pointer;
 }
 .callback-details summary::-webkit-details-marker { display: none; }
 .callback-details summary span {
@@ -1932,11 +1940,6 @@ details a {
 .callback-details-body ul {
   margin: 3px 0 8px;
   padding-inline-start: 18px;
-}
-.callback-delivery .subtask-report-chip {
-  min-height: 28px;
-  margin: 0;
-  padding-block: 4px;
 }
 .thinking-text {
   color: var(--text-tertiary);
