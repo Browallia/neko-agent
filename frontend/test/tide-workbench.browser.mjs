@@ -20,6 +20,13 @@ const stats = {
   settings: { effective_effort: "high", main_provider: "codex", context_rotate_max_tokens: "10000", context_idle_rotate_hours: "4" },
   usage: {}, remaining: null, context_state: context,
 };
+const pluginSlot = {
+  plugin_id: "demo", id: "projects", label: "项目工作台", route_hash: "#demo-projects",
+  entry: "ui/workbench.js", style: "ui/workbench.css", fingerprint: "sample", badge_count: 1,
+};
+const plugins = { items: [{
+  manifest: { id: "demo", name: "示例插件" }, status: "active", enabled: true, workspace_nav: [pluginSlot],
+}], available: [] };
 const messages = [
   { id: 1, content: "周末的日程安排", reply: "这周末可以安排一次短途旅行。" },
   { id: 2, content: "把交通也加上", reply: "我会核对交通时间。", subtasks: tasks },
@@ -52,6 +59,12 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
           }
           return route.fulfill({ json: {} });
         }
+        if (path === "/api/plugins/demo/ui/ui/workbench.js") return route.fulfill({
+          contentType: "text/javascript", body: 'export default sdk => () => sdk.React.createElement("h2", {className:"demo-projects"}, "独立项目页面");',
+        });
+        if (path === "/api/plugins/demo/ui/ui/workbench.css") return route.fulfill({
+          contentType: "text/css", body: ".demo-projects { padding: 8px; }",
+        });
         const data = {
           "/api/messages": { ...stats, messages, generating_message_id: 3, generating_status: "读取候选路线" },
           "/api/chat/stats": stats, "/api/context": context,
@@ -67,7 +80,7 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
           },
           "/api/tasks": [], "/api/spaces": [], "/api/briefing": { cards: [] },
           "/api/runtime/usage": [{ provider: "claude", runs: 21, failed: 1, ttft_ms: 840, input_tokens: 310,
-            output_tokens: 119, cached_input_tokens: 80, cache_observed_input_tokens: 100, tool_calls: 5, tool_errors: 1 }], "/api/version": { current_version: "1.1.0", pending_update: {} }, "/api/plugins": { items: [], available: [] },
+            output_tokens: 119, cached_input_tokens: 80, cache_observed_input_tokens: 100, tool_calls: 5, tool_errors: 1 }], "/api/version": { current_version: "1.1.0", pending_update: {} }, "/api/plugins": plugins,
         };
         if (offlineDecisions && ["/api/messages", "/api/chat/stats"].includes(path)) {
           return route.fulfill({ json: { ...stats, model: null, models: {}, messages: offlineDecisions } });
@@ -78,6 +91,8 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       await page.goto(`http://127.0.0.1:${server.httpServer.address().port}`);
       const track = page.locator(".task-track");
       await track.waitFor();
+      const workbenchNav = page.locator(phone ? ".workspace-mobile-nav" : "aside .workspace-nav");
+      await workbenchNav.getByText("1", { exact: true }).waitFor();
       const reminder = page.locator("#turn4");
       assert.equal(await reminder.locator(".attention-card").count(), 1);
       assert.equal(await reminder.locator(".mine, .reply").count(), 0);
@@ -224,6 +239,14 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
           message_id: 5, mode: "option", answers: [{ question_id: "gate", mode: "option", option_id: "yes", label: "批准", custom_text: "" }],
         });
         await page.getByText("已记录你的决定。").waitFor();
+        await workbenchNav.click();
+        await page.locator("main.workbench-main").getByRole("heading", { name: "独立项目页面" }).waitFor();
+        assert.match(page.url(), /#demo-projects$/);
+        const pluginStyle = page.locator('style[data-plugin-workbench="demo:projects"]');
+        assert.equal(await pluginStyle.count(), 1);
+        await page.goBack();
+        await page.locator("#chat-feed").waitFor();
+        await pluginStyle.waitFor({ state: "detached" });
       }
       assert.deepEqual(errors, []);
       await page.close();
