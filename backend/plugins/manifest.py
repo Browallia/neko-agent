@@ -34,6 +34,7 @@ WEBHOOK_RESERVED_HANDLERS = {
     "validate_config",
     "get_status_panel",
     "build_briefing_section",
+    "collect_digest",
     "render_view",
 }
 PROCESS_BINARY = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
@@ -200,7 +201,88 @@ def validate_bundled_skills(entries, capabilities, fields, package=None):
             )
 
 
-def validate_briefing(spec, capabilities):
+PERIOD_FIELDS = {
+    "enabled_by_default", "title", "icon", "supports_history", "priority",
+    "target_offset_days",
+}
+DIGEST_SCOPES = ("daily", "weekly", "dreaming")
+DIGEST_SENSITIVITIES = ("normal", "personal", "sensitive")
+
+
+def validate_period_fields(spec):
+    for field in ("enabled_by_default", "supports_history"):
+        if field in spec:
+            require(type(spec[field]) is bool, f"{field} 必须为布尔值")
+    for field, limit, label in (("title", 80, "标题"), ("icon", 40, "图标")):
+        if field in spec:
+            require(
+                isinstance(spec[field], str) and 0 < len(spec[field].strip()) <= limit,
+                f"无效的简报{label}",
+            )
+    if "priority" in spec:
+        require(type(spec["priority"]) is int and 0 <= spec["priority"] <= 100,
+                "简报优先级必须为 0–100 的整数")
+    if "target_offset_days" in spec:
+        offset = spec["target_offset_days"]
+        require(type(offset) is int and -30 <= offset <= 0,
+                "target_offset_days 必须为 -30 至 0 的整数")
+
+
+def validate_digest(spec, capabilities):
+    require("digest" in capabilities, "声明 digest 配置需要 digest 能力")
+    require(isinstance(spec, dict) and spec.keys() <= {"domain", "scopes"},
+            "无效的 digest 声明")
+    require(isinstance(spec.get("domain", "general"), str)
+            and NAME.fullmatch(spec.get("domain", "general")), "无效的 digest.domain")
+    scopes = spec.get("scopes")
+    require(isinstance(scopes, dict) and scopes and scopes.keys() <= set(DIGEST_SCOPES),
+            "无效的 digest.scopes 声明")
+    for scope, period in scopes.items():
+        allowed = PERIOD_FIELDS | {"sensitivity", "max_fact_chars"}
+        if scope != "daily":
+            allowed -= {"target_offset_days"}
+        require(isinstance(period, dict) and period.keys() <= allowed,
+                f"无效的 digest.scopes.{scope} 声明")
+        validate_period_fields(period)
+        if scope == "dreaming":
+            require({"sensitivity", "enabled_by_default"} <= period.keys(),
+                    "dreaming 必须显式声明 sensitivity 和 enabled_by_default")
+        sensitivity = period.get("sensitivity", "normal")
+        require(sensitivity in DIGEST_SENSITIVITIES, "无效的 digest sensitivity")
+        require(sensitivity != "sensitive" or period.get("enabled_by_default") is False,
+                "sensitive 摘要必须声明 enabled_by_default=false")
+        limit = period.get("max_fact_chars", 320)
+        require(type(limit) is int and 0 <= limit <= 320, "max_fact_chars 必须为 0–320 的整数")
+
+
+def digest_scope_config(manifest, scope, *, legacy_fallback=True):
+    """Read a scope without changing the raw package manifest or its fingerprint."""
+    spec = manifest.get("digest", {})
+    if "digest" in manifest.get("capabilities", []) and scope in spec.get("scopes", {}):
+        period = spec["scopes"][scope]
+        return {
+            "domain": spec.get("domain", "general"),
+            "enabled_by_default": scope != "dreaming",
+            "title": manifest.get("name", ""),
+            "icon": "",
+            "supports_history": True,
+            "priority": 50,
+            "sensitivity": "normal",
+            "max_fact_chars": 320,
+            **({"target_offset_days": -1} if scope == "daily" else {}),
+            **period,
+        }
+    if legacy_fallback and (period := briefing_period_config(manifest, scope)):
+        return {**period, "domain": "general", "sensitivity": "normal", "max_fact_chars": 0}
+    return None
+
+
+def workspace_nav_spec(manifest, slot):
+    default = "sandbox_iframe" if manifest.get("schema_version") == "2.0" else "trusted_esm"
+    return {**slot, "isolation": slot.get("isolation", default)}
+
+
+def validate_briefing(spec, capabilities, *, legacy=True):
     if spec is None:
         return
     require("briefing" in capabilities, "声明 briefing 配置需要 briefing 能力")
@@ -217,94 +299,22 @@ def validate_briefing(spec, capabilities):
         "supports_history",
         "enabled_by_default",
     }
-    require(spec.keys() <= allowed_top, "briefing 包含未知字段")
-
-    def validate_period(period_spec, *, allow_offset):
-        require(isinstance(period_spec, dict), "无效的简报周期声明")
-        allowed = {
-            "enabled_by_default",
-            "title",
-            "icon",
-            "supports_history",
-            "priority",
-        }
-        if allow_offset:
-            allowed.add("target_offset_days")
-        require(period_spec.keys() <= allowed, "简报周期配置包含未知字段")
-        if "enabled_by_default" in period_spec:
-            require(
-                type(period_spec["enabled_by_default"]) is bool,
-                "enabled_by_default 必须为布尔值",
-            )
-        if "supports_history" in period_spec:
-            require(
-                type(period_spec["supports_history"]) is bool,
-                "supports_history 必须为布尔值",
-            )
-        if "title" in period_spec:
-            require(
-                isinstance(period_spec["title"], str)
-                and 0 < len(period_spec["title"].strip()) <= 80,
-                "无效的简报标题",
-            )
-        if "icon" in period_spec:
-            require(
-                isinstance(period_spec["icon"], str)
-                and 0 < len(period_spec["icon"].strip()) <= 40,
-                "无效的简报图标",
-            )
-        if "priority" in period_spec:
-            require(
-                type(period_spec["priority"]) is int
-                and 0 <= period_spec["priority"] <= 100,
-                "简报优先级必须为 0–100 的整数",
-            )
-        if allow_offset and "target_offset_days" in period_spec:
-            offset = period_spec["target_offset_days"]
-            require(
-                type(offset) is int and -30 <= offset <= 0,
-                "target_offset_days 必须为 -30 至 0 的整数",
-            )
+    if not legacy:
+        allowed_top -= {"supports_daily", "supports_weekly"}
+    require(spec.keys() <= allowed_top, "briefing 包含未知字段或旧别名")
 
     if "supports_daily" in spec:
         require(type(spec["supports_daily"]) is bool, "supports_daily 必须为布尔值")
     if "supports_weekly" in spec:
         require(type(spec["supports_weekly"]) is bool, "supports_weekly 必须为布尔值")
-    if "enabled_by_default" in spec:
-        require(
-            type(spec["enabled_by_default"]) is bool,
-            "enabled_by_default 必须为布尔值",
-        )
-    if "supports_history" in spec:
-        require(
-            type(spec["supports_history"]) is bool,
-            "supports_history 必须为布尔值",
-        )
-    if "target_offset_days" in spec:
-        offset = spec["target_offset_days"]
-        require(
-            type(offset) is int and -30 <= offset <= 0,
-            "target_offset_days 必须为 -30 至 0 的整数",
-        )
-    if "title" in spec:
-        require(
-            isinstance(spec["title"], str) and 0 < len(spec["title"].strip()) <= 80,
-            "无效的简报标题",
-        )
-    if "icon" in spec:
-        require(
-            isinstance(spec["icon"], str) and 0 < len(spec["icon"].strip()) <= 40,
-            "无效的简报图标",
-        )
-    if "priority" in spec:
-        require(
-            type(spec["priority"]) is int and 0 <= spec["priority"] <= 100,
-            "简报优先级必须为 0–100 的整数",
-        )
-    if "daily" in spec:
-        validate_period(spec["daily"], allow_offset=True)
-    if "weekly" in spec:
-        validate_period(spec["weekly"], allow_offset=False)
+    validate_period_fields(spec)
+    for scope in ("daily", "weekly"):
+        if scope in spec:
+            period = spec[scope]
+            require(isinstance(period, dict), "无效的简报周期声明")
+            allowed = PERIOD_FIELDS if scope == "daily" else PERIOD_FIELDS - {"target_offset_days"}
+            require(period.keys() <= allowed, "简报周期配置包含未知字段")
+            validate_period_fields(period)
     has_daily = "daily" in spec or spec.get("supports_daily") is True
     has_weekly = "weekly" in spec or spec.get("supports_weekly") is True
     require(has_daily or has_weekly, "briefing 必须声明 daily 或 weekly 支持")
@@ -399,7 +409,7 @@ def normalize_view_spec(raw: dict) -> dict:
     }
 
 
-def validate_views(views, capabilities):
+def validate_views(views, capabilities, *, legacy=True):
     if views or "views" in capabilities:
         require(
             isinstance(views, list) and "views" in capabilities,
@@ -424,6 +434,8 @@ def validate_views(views, capabilities):
         "parameters",
         "surfaces",
     }
+    if not legacy:
+        allowed_fields -= {"renderer", "parameters"}
     seen_ids = set()
     for raw in views:
         require(isinstance(raw, dict), "无效的视图声明")
@@ -775,12 +787,18 @@ def load_manifest(package: Path):
         "webhooks",
         "bundled_skills",
         "briefing",
+        "digest",
         "views",
         "i18n",
         "docs",
     }
+    schema_version = manifest.get("schema_version")
+    require(schema_version in ("1.0", "2.0"), "不支持的清单版本")
+    legacy = schema_version == "1.0"
+    if not legacy:
+        extra = (extra - {"i18n"}) | {"optional_capabilities"}
+        require(not {"digest", "briefing"} <= manifest.keys(), "digest 与 briefing 不可混写")
     require(base <= manifest.keys() <= base | extra, "清单字段缺失或未知")
-    require(manifest["schema_version"] == "1.0", "不支持的清单版本")
     require(
         isinstance(manifest["id"], str)
         and PLUGIN_ID.fullmatch(manifest["id"])
@@ -799,10 +817,11 @@ def load_manifest(package: Path):
         "缺少插件作者",
     )
     version_key(manifest["version"])
-    require(
-        version_key(manifest["min_pa_version"]) <= version_key(HOST_VERSION),
-        "宿主版本过低",
-    )
+    min_version = version_key(manifest["min_pa_version"])
+    require(min_version <= version_key(HOST_VERSION), "宿主版本过低")
+    supports_digest = min_version >= version_key("1.4.0")
+    if not legacy or "digest" in manifest:
+        require(supports_digest, "Manifest 2.0 / digest 要求 min_pa_version 至少为 1.4.0")
     runtime = manifest["runtime"]
     require(
         isinstance(runtime, dict) and runtime.get("type") == "python_inproc",
@@ -831,10 +850,14 @@ def load_manifest(package: Path):
         "bundled_skills": "skills",
         "views": "views",
     }
-    require(
-        set(capabilities) <= (set(extensions.values()) | {"service", "briefing", "runtime_provider", "api", "attention"}),
-        "未知的插件能力",
-    )
+    known_capabilities = set(extensions.values()) | {
+        "service", "briefing", "digest", "runtime_provider", "api", "attention",
+    }
+    require(set(capabilities) <= known_capabilities, "未知的插件能力")
+    optional = manifest.get("optional_capabilities", [])
+    require(isinstance(optional, list) and all(isinstance(cap, str) for cap in optional)
+            and len(set(optional)) == len(optional) and set(optional) <= known_capabilities
+            and not set(optional).intersection(capabilities), "无效的 optional_capabilities 声明")
     for field, capability in extensions.items():
         if field == "bundled_skills":
             continue
@@ -924,11 +947,13 @@ def load_manifest(package: Path):
             manifest["bundled_skills"], capabilities, fields, package=package
         )
     if "briefing" in manifest:
-        validate_briefing(manifest["briefing"], capabilities)
+        validate_briefing(manifest["briefing"], capabilities, legacy=legacy)
     elif "briefing" in capabilities:
         raise ValueError("声明 briefing 能力必须提供 briefing 配置")
+    if "digest" in manifest or "digest" in capabilities:
+        validate_digest(manifest.get("digest"), capabilities)
     if "views" in manifest:
-        validate_views(manifest["views"], capabilities)
+        validate_views(manifest["views"], capabilities, legacy=legacy)
     elif "views" in capabilities:
         raise ValueError("声明 views 能力必须提供 views 配置")
     require(
@@ -994,6 +1019,10 @@ def load_manifest(package: Path):
         names.add(name)
     action_ids = set()
     for slot in manifest.get("ui_slots", []):
+        if not legacy:
+            require("renderer" not in slot, "Manifest 2.0 禁止使用 renderer 别名")
+            require("isolation" not in slot or slot.get("slot") == "workspace.nav",
+                    "仅 workspace.nav 支持 isolation")
         if slot.get("slot") == "workspace.nav":
             allowed_nav_keys = {
                 "slot",
@@ -1006,7 +1035,12 @@ def load_manifest(package: Path):
                 "entry",
                 "style",
                 "actions",
+                "isolation",
             }
+            if "isolation" in slot:
+                require(supports_digest, "工作台 isolation 要求 min_pa_version 至少为 1.4.0")
+            require(workspace_nav_spec(manifest, slot)["isolation"] in
+                    ("sandbox_iframe", "trusted_esm"), "无效的工作台 isolation")
             has_workbench = isinstance(slot.get("workbench"), str) and bool(
                 slot["workbench"].strip()
             )
@@ -1056,7 +1090,7 @@ def load_manifest(package: Path):
             isinstance(slot.get("slot"), str)
             and (
                 slot["slot"] != "settings.status_card"
-                or slot.get("renderer") == "status_panel"
+                or slot.get("renderer" if legacy else "mode") == "status_panel"
             )
             and isinstance(actions, list)
             and all(
@@ -1066,7 +1100,13 @@ def load_manifest(package: Path):
                 and isinstance(action.get("label"), str)
                 and type(action.get("requires_configured", True)) is bool
                 and action["id"]
-                not in {"on_load", "on_unload", "on_config_changed", "get_status_panel"}
+                not in {
+                    "on_load",
+                    "on_unload",
+                    "on_config_changed",
+                    "get_status_panel",
+                    "collect_digest",
+                }
                 for action in actions
             ),
             "无效的 UI 扩展位",

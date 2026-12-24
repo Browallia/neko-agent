@@ -185,6 +185,10 @@ def validate_entry(package, instance, resolve_channel):
         getattr(instance, "build_briefing_section", None)
     ):
         raise ValueError("缺少异步简报构建入口")
+    if "digest" in package.manifest.get("capabilities", []) and not inspect.iscoroutinefunction(
+        getattr(instance, "collect_digest", None)
+    ):
+        raise ValueError("缺少异步摘要采集入口")
     for channel in package.manifest.get("channels", []):
         resolve_channel(instance, channel["id"])
 

@@ -351,6 +351,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
             week_key = dreaming.previous_completed_week_key(now.date())
             week_key, start_date, end_date = dreaming._iso_week_bounds(week_key)
             plugin_sections = dreaming._collect_plugin_sections_sync(
+                now=now,
                 period_type="weekly",
                 period_key=week_key,
                 start_date=start_date,
@@ -361,6 +362,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
             day = now.date().isoformat()
             yesterday = (now.date() - timedelta(days=1)).isoformat()
             plugin_sections = dreaming._collect_plugin_sections_sync(
+                now=now,
                 period_type="daily",
                 period_key=day,
                 start_date=yesterday,
@@ -419,9 +421,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
             else:
                 result = digest(db, now)
                 day = now.date().isoformat()
-                dreaming.save_daily_briefing_snapshot(
-                    db, now, plugin_sections=plugin_sections
-                )
+                dreaming.save_daily_briefing_snapshot(db, now)
                 if manual:
                     db.execute(
                         """INSERT INTO settings(key,value) VALUES (?,?)
@@ -435,7 +435,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                         db,
                         now,
                         None if manual else day,
-                        plugin_sections=dreaming.merge_digest_sections(db, plugin_sections),
+                        plugin_sections=plugin_sections,
                     )
                 if events.has_domain_listeners():
                     domain_events = morning_events(db, day, result)
@@ -492,6 +492,8 @@ def run_now(sid: int, feed_only: bool = False):
     yesterday = (now_local.date() - timedelta(days=1)).isoformat()
     tz_name = getattr(now_local.tzinfo, "key", None) or now_local.tzname() or "UTC"
     feed_plugins = dreaming._collect_plugin_sections_sync(
+        now=now_local,
+        persist=False,
         period_type="daily",
         period_key=day,
         start_date=yesterday,
@@ -503,7 +505,7 @@ def run_now(sid: int, feed_only: bool = False):
         db.execute("BEGIN IMMEDIATE")
         _require_morning_schedule(db, sid)
         message_id = _publish_morning_message(
-            db, now_local, plugin_sections=dreaming.merge_digest_sections(db, feed_plugins),
+            db, now_local, plugin_sections=feed_plugins,
         )
     return {"message_id": message_id}
 

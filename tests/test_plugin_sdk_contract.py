@@ -63,10 +63,12 @@ def test_public_sdk_identity_surface_and_import_is_lightweight():
     assert sdk.PluginBase is PluginBase and sdk.PluginContext is PluginContext
     assert sdk.RunnerResult is runners.RunnerResult
     assert sdk.READ_ONLY_TASK_MODES is runners.READ_ONLY_TASK_MODES
-    assert sdk.SDK_API_VERSION == "1.3"
+    assert sdk.SDK_API_VERSION == "1.4"
     assert {"VIEW_DECLARATIVE_BLOCKS", "PROVIDER_ID_RE", "BUILTIN_PROVIDER_IDS"} <= set(
         sdk.__all__
     )
+    assert {"DigestRequest", "DigestItem", "DigestFact", "DigestProvider", "DigestScope",
+            "DigestSensitivity"} <= set(sdk.__all__)
     assert "neko_plugin_sdk" in RELEASE_PATHS
     assert not {
         "Path",
@@ -425,7 +427,7 @@ def test_plugin_collaborators_follow_dependency_layers():
             "tool_bridge",
             "views",
         },
-        {"view_runtime", "briefing_bus", "event_bus", "http"},
+        {"view_runtime", "briefing_bus", "digest_bus", "event_bus", "http"},
         {"manager"},
     ]
     rank = {module: i for i, layer in enumerate(layers) for module in layer}

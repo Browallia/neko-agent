@@ -4,7 +4,7 @@ import json
 
 from backend.core import storage
 from backend.plugins.manifest import (
-    briefing_period_config,
+    digest_scope_config,
     normalize_view_spec,
     outbound_pattern,
 )
@@ -20,9 +20,33 @@ def declared_views(package: Package) -> list[dict]:
     return [normalize_view_spec(v) for v in raw_views if isinstance(v, dict)]
 
 
+BRIEFING_DEFAULTS = {
+    "daily_enabled": False,
+    "weekly_enabled": False,
+    "density": "detailed",
+    "show_metrics": True,
+    "show_highlights": True,
+    "show_alerts": True,
+    "show_sparkline": True,
+}
+DIGEST_DEFAULTS = {
+    **BRIEFING_DEFAULTS,
+    "dreaming_enabled": False,
+    "allow_cloud_dreaming": False,
+}
+
+
+def _valid_digest_preference(key, value):
+    if key == "density":
+        return value in ("compact", "detailed")
+    return type(value) is bool
+
+
 def default_host_preferences(package: Package) -> dict:
-    daily_cfg = briefing_period_config(package.manifest, "daily")
-    weekly_cfg = briefing_period_config(package.manifest, "weekly")
+    digest = dict(DIGEST_DEFAULTS)
+    for scope in ("daily", "weekly", "dreaming"):
+        if cfg := digest_scope_config(package.manifest, scope):
+            digest[f"{scope}_enabled"] = cfg["enabled_by_default"]
     view_items = {
         spec["id"]: {
             "enabled": bool(spec["enabled_by_default"]),
@@ -32,19 +56,8 @@ def default_host_preferences(package: Package) -> dict:
         for spec in declared_views(package)
     }
     defaults = {
-        "briefing": {
-            "daily_enabled": bool(daily_cfg["enabled_by_default"])
-            if daily_cfg
-            else False,
-            "weekly_enabled": bool(weekly_cfg["enabled_by_default"])
-            if weekly_cfg
-            else False,
-            "density": "detailed",
-            "show_metrics": True,
-            "show_highlights": True,
-            "show_alerts": True,
-            "show_sparkline": True,
-        },
+        "briefing": {key: digest[key] for key in BRIEFING_DEFAULTS},
+        "digest": digest,
         "views": {
             "quick_entry_enabled": True,
             "default_renderer": "auto",
@@ -75,36 +88,26 @@ def host_preferences(package: Package) -> dict:
         return defaults
     if not isinstance(saved, dict):
         return defaults
-    merged = {
-        "briefing": dict(defaults["briefing"]),
-        "views": {
-            "quick_entry_enabled": defaults["views"]["quick_entry_enabled"],
-            "default_renderer": defaults["views"]["default_renderer"],
-            "items": {
-                vid: dict(vpref) for vid, vpref in defaults["views"]["items"].items()
-            },
-        },
-    }
+    merged = defaults
     if "network" in defaults:
         network = saved.get("network")
         merged["network"] = {
             "allow_env_proxy": isinstance(network, dict)
             and network.get("allow_env_proxy") is True
         }
-    saved_brief = saved.get("briefing")
-    if isinstance(saved_brief, dict):
-        for key in (
-            "daily_enabled",
-            "weekly_enabled",
-            "show_metrics",
-            "show_highlights",
-            "show_alerts",
-            "show_sparkline",
-        ):
-            if type(saved_brief.get(key)) is bool:
-                merged["briefing"][key] = saved_brief[key]
-        if saved_brief.get("density") in ("compact", "detailed"):
-            merged["briefing"]["density"] = saved_brief["density"]
+    # Older installations only have briefing. Canonical digest values win if
+    # both spellings exist; subsequent writes keep their shared fields in sync.
+    for field, keys in (("briefing", BRIEFING_DEFAULTS), ("digest", DIGEST_DEFAULTS)):
+        if isinstance(overrides := saved.get(field), dict):
+            merged["digest"].update(
+                {
+                    key: overrides[key]
+                    for key in keys
+                    if key in overrides
+                    and _valid_digest_preference(key, overrides[key])
+                }
+            )
+    merged["briefing"] = {key: merged["digest"][key] for key in BRIEFING_DEFAULTS}
     saved_views = saved.get("views")
     if isinstance(saved_views, dict):
         if type(saved_views.get("quick_entry_enabled")) is bool:
@@ -144,11 +147,9 @@ def view_preferences(package: Package, view_id: str) -> dict[str, bool]:
 
 
 def update_host_preferences(package: Package, patch: dict) -> None:
-    allowed = (
-        {"briefing", "views", "network"}
-        if outbound_network(package)
-        else {"briefing", "views"}
-    )
+    allowed = {"briefing", "digest", "views"}
+    if outbound_network(package):
+        allowed.add("network")
     if not isinstance(patch, dict) or not (patch.keys() <= allowed):
         raise PluginError("无效的插件展示偏好设置")
     current = host_preferences(package)
@@ -161,37 +162,17 @@ def update_host_preferences(package: Package, patch: dict) -> None:
         ):
             raise PluginError("无效的插件代理偏好设置")
         current["network"].update(network)
-    if "briefing" in patch:
-        bpatch = patch["briefing"]
-        if not isinstance(bpatch, dict):
-            raise PluginError("无效的简报偏好设置")
-        allowed_b = {
-            "daily_enabled",
-            "weekly_enabled",
-            "density",
-            "show_metrics",
-            "show_highlights",
-            "show_alerts",
-            "show_sparkline",
-        }
-        if not (bpatch.keys() <= allowed_b):
-            raise PluginError("简报偏好包含未知字段")
-        for key in (
-            "daily_enabled",
-            "weekly_enabled",
-            "show_metrics",
-            "show_highlights",
-            "show_alerts",
-            "show_sparkline",
-        ):
-            if key in bpatch:
-                if type(bpatch[key]) is not bool:
-                    raise PluginError(f"{key} 必须为布尔值")
-                current["briefing"][key] = bpatch[key]
-        if "density" in bpatch:
-            if bpatch["density"] not in ("compact", "detailed"):
-                raise PluginError("density 必须为 compact 或 detailed")
-            current["briefing"]["density"] = bpatch["density"]
+    for field, keys in (("briefing", BRIEFING_DEFAULTS), ("digest", DIGEST_DEFAULTS)):
+        if field not in patch:
+            continue
+        updates = patch[field]
+        if not isinstance(updates, dict) or not updates.keys() <= keys.keys():
+            raise PluginError(f"{field} 偏好包含无效字段")
+        for key, value in updates.items():
+            if not _valid_digest_preference(key, value):
+                raise PluginError(f"{key} 偏好值无效")
+            current["digest"][key] = value
+    current["briefing"] = {key: current["digest"][key] for key in BRIEFING_DEFAULTS}
     if "views" in patch:
         vpatch = patch["views"]
         if not isinstance(vpatch, dict):
