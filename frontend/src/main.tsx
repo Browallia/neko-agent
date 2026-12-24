@@ -2064,9 +2064,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   function send(override?: { text: string; decision_reply?: DecisionReplyPayload }) {
     const text = (override ? override.text : draft).trim();
     const attachments = override ? [] : files;
-    if ((!text && !attachments.length) || changing || (exhausted && !canFallback) || !model)
-      return;
     const decisionReply = override?.decision_reply;
+    const pluginDecision = decisionReply && turns.find(turn => turn.id === decisionReply.message_id)?.decision?.attention_source;
+    if ((!text && !attachments.length) || changing ||
+        (!pluginDecision && (!model || (exhausted && !canFallback)))) return;
     if (decisionReply) {
       if (pendingDecisionIds.current.has(decisionReply.message_id) ||
           dismissingDecision.current === decisionReply.message_id) return;
@@ -3222,8 +3223,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               decision={turnDecision}
                               disabled={
                                 changing || isStreaming ||
-                                !model ||
-                                (exhausted && !canFallback)
+                                (!turnDecision.attention_source && (!model || (exhausted && !canFallback)))
                               }
                               submitting={submittingDecisionId === t.id || dismissingDecisionId === t.id}
                               onSubmit={(text, decision_reply) =>

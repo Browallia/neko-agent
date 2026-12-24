@@ -343,7 +343,7 @@ class PluginContext:
     notify_providers_changed: Callable[[], Awaitable[None]] = _noop
     refresh_runtime_provider: Callable[[str], Awaitable[ProviderHealth]] | None = None
     runtime: RuntimeExecutionPort | None = None
-    attention: "AttentionInbox | None" = None
+    attention: AttentionInbox | None = None
     update_badge: Callable | None = None
 
     def publish_event(self, event: str, payload: dict, *, droppable: bool = False):
@@ -368,7 +368,7 @@ class PluginBase:
     def __init__(self, ctx: PluginContext):
         self.ctx = ctx
 
-    def get_api_router(self) -> "APIRouter | None":
+    def get_api_router(self) -> APIRouter | None:
         return None
 
     async def resolve_attention_decision(

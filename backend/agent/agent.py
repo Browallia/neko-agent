@@ -142,15 +142,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     choice = turn.get("_preference_choice")
     recent_limit, max_turn_chars, profile_budget = compaction.prompt_budget(provider, model)
     handoff_id = None
-    plugin_attention_turn = bool(
-        turn.get("_plugin_attention")
-        or (
-            turn.get("system_record")
-            and "<plugin_attention " in (turn.get("content") or "")
-        )
-    )
-
-    native = not plugin_attention_turn and compaction.is_native(provider) and compaction.context_v2_enabled()
+    native = compaction.is_native(provider) and compaction.context_v2_enabled()
     cold_background = {} if native else None
     native_directives = []
     with database() as db:
@@ -326,7 +318,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     external_loaded = False
 
     turn_start = len(messages) - 1
-    round_limit = 1 if plugin_attention_turn else MAX_TOOL_ROUNDS
+    round_limit = MAX_TOOL_ROUNDS
     for round_idx in range(MAX_TOOL_ROUNDS + 4):
         if round_idx >= round_limit:
             break
@@ -373,10 +365,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         if round_idx < round_limit - 1 and not (provider == "ollama" and images):
             round_tools = (round_tools or []) + web_registry.schemas()
         mcp_ctx = None
-        if (
-            not plugin_attention_turn and round_tools is not None
-            and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider))
-        ):
+        if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) and round_tools is not None:
             turn_serial = {
                 "id": turn.get("id"),
                 "domain": turn.get("domain"),
@@ -397,18 +386,16 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         mcp_body_fallback = ""
         stream = runtime_chat.stream_round(
             provider, model, messages, round_tools, effort,
-            prefix_hash="" if plugin_attention_turn else prefix_hash,
-            session_state=cli_session_state,
+            prefix_hash=prefix_hash, session_state=cli_session_state,
             images=images if not cli_session_state.get("session_id") else (),
-            web_settings=None if plugin_attention_turn else web_settings,
+            web_settings=web_settings,
             mcp_turn_ctx=mcp_ctx,
-            allow_tools=not plugin_attention_turn,
             **({"native_prompt": runtime_chat.cli_chat.NativePrompt(
                 envelope, directives="".join(native_directives), epoch=epoch,
                 mid=turn["id"], turn_start=turn_start, **cold_background,
             )}
                if native else {}),
-            **({"steer_hook": steer_hook} if (provider in ("codex", "dsh") or runtime_registry.is_profile(provider)) and steer_hook and not plugin_attention_turn else {}),
+            **({"steer_hook": steer_hook} if (provider in ("codex", "dsh") or runtime_registry.is_profile(provider)) and steer_hook else {}),
         )
         with closing(stream):
             for ev in stream:

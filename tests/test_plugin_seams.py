@@ -48,7 +48,7 @@ def sample(root, tmp_path, monkeypatch):
         version="1.0.0",
         author=dict(name="Test"),
         license="MIT",
-        min_pa_version="0.9.0",
+        min_pa_version="1.2.0",
         runtime=dict(type="python_inproc", entry="plugin:Example", timeout_sec=1),
         capabilities=["api", "attention", "ui_slots"],
         permissions=["secrets:own", "storage:own", "attention:publish"],
@@ -357,8 +357,7 @@ def test_main_chat_and_workspace_close_each_other(sample):
 
 def test_followup_coalescing_digest_and_backpressure(root):
     async def scenario():
-        scheduled = []
-        inbox = attention.AttentionInbox("demo", lambda: scheduled.append(1))
+        inbox = attention.AttentionInbox("demo")
         with storage.database() as db:
             db.execute("INSERT INTO plugins(id,enabled) VALUES('demo',1)")
         for level in ("badge", "digest", "followup"):
@@ -378,11 +377,10 @@ def test_followup_coalescing_digest_and_backpressure(root):
         assert inbox.resolve("second", revision=2)
         await asyncio.sleep(0)
         inbox.flush()
-        assert scheduled == [1]
         with storage.database() as db:
             assert len(attention.digest_sections(db)) == 1
             rows = db.execute(
-                "SELECT content FROM messages WHERE steer_status='queued'"
+                "SELECT content FROM messages WHERE system_record=1 AND steer_status='done'"
             ).fetchall()
             assert len(rows) == 1
             text = rows[0][0]
@@ -539,72 +537,62 @@ def test_review_hardening_guards(sample, root, monkeypatch):
         )
         assert accepted.is_success, accepted.text
 
-    # 3. plugin_attention rows do not enter message_fts or merge with user messages.
+def test_attention_fts_rebuild_and_upgrade_keep_user_quotes_and_legacy_reply(root):
+    raw = '<plugin_attention plugin="demo">quotedpayload</plugin_attention>'
     with storage.database() as db:
-        m1 = db.execute(
-            "INSERT INTO messages(content,reply,created_at,archived,system_record,steer_status) VALUES(?,'','now',0,1,'queued')",
-            ('仅汇报\n<plugin_attention plugin="demo">[{"title":"unique_secret_token_xyz"}]</plugin_attention>',),
-        ).lastrowid
-        storage.sync_message_fts(db, m1)
-        assert not db.execute("SELECT 1 FROM message_fts WHERE message_fts MATCH 'unique_secret_token_xyz'").fetchall()
-        m2 = db.execute(
-            "INSERT INTO messages(content,reply,created_at,archived,system_record,steer_status) VALUES('真实用户消息','','now',0,0,'queued')"
-        ).lastrowid
-        scheduler = web.get_chat_scheduler(web.app)
-        prefix = scheduler._prefix(db)
-        assert [mid for mid, _ in prefix] == [m1] and m2 not in [mid for mid, _ in prefix]
+        system, user = [db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived,system_record) VALUES(?, 'publicreply', 'now', 0, ?)",
+            (raw, flag),
+        ).lastrowid for flag in (1, 0)]
+        storage.sync_message_fts(db, system, raw, "publicreply")
+        storage.sync_message_fts(db, user)
 
-
-def test_attention_fts_rebuild_and_upgrade_keep_reply(root):
-    with storage.database() as db:
-        mid = db.execute(
-            "INSERT INTO messages(content,reply,created_at,archived) VALUES(?, 'publicreply', 'now', 0)",
-            ('<plugin_attention plugin="demo">hiddenpayload</plugin_attention>',),
-        ).lastrowid
-        db.execute("DROP TABLE message_fts")
-
-    def matches(token):
+    def matching(token):
         with storage.database() as db:
-            return db.execute(
-                "SELECT rowid FROM message_fts WHERE rowid=? AND message_fts MATCH ?", (mid, token)
-            ).fetchone()
+            return {r[0] for r in db.execute("SELECT rowid FROM message_fts WHERE message_fts MATCH ?", (token,))}
 
-    storage.init()
-    assert not matches("hiddenpayload")
-    assert matches("publicreply")
+    assert matching("quotedpayload") == {user}
     with storage.database() as db:
-        db.execute("UPDATE message_fts SET content='hiddenpayload' WHERE rowid=?", (mid,))
-    assert matches("hiddenpayload")
+        db.execute("DROP TABLE message_fts")
     storage.init()
-    assert not matches("hiddenpayload")
-    assert matches("publicreply")
+    assert matching("quotedpayload") == {user}
+    assert matching("publicreply") == {system, user}
+    with storage.database() as db:
+        db.execute("UPDATE message_fts SET content='quotedpayload' WHERE rowid=?", (system,))
+        db.execute("DELETE FROM message_fts WHERE rowid=?", (user,))
+    storage.init()
+    assert matching("quotedpayload") == {user}
+    assert matching("publicreply") == {system, user}
 
 
 def test_followup_revision_dedup_and_reopen(root):
     async def scenario():
-        scheduled = []
-        inbox = attention.AttentionInbox("demo", lambda: scheduled.append(1))
+        inbox = attention.AttentionInbox("demo")
 
         async def send(revision, proof):
             assert inbox.upsert("done", revision=revision, title="verified", level="followup", facts={"proof": proof})
             await asyncio.sleep(0)
             inbox.flush()
 
+        def count():
+            with storage.database() as db:
+                return db.execute("SELECT count(*) FROM messages WHERE system_record=1").fetchone()[0]
+
         await send(1, "a")
         await send(3, "a")
-        assert scheduled == [1]
+        assert count() == 1
         assert not inbox.resolve("done", revision=2)
         await send(4, "b")
-        assert scheduled == [1, 1]
+        assert count() == 2
         assert inbox.resolve("done", revision=5)
         await send(6, "b")
-        assert scheduled == [1, 1, 1]
+        assert count() == 3
         inbox.close()
 
     asyncio.run(scenario())
 
 
-def test_history_attention_is_display_only_and_preserves_model_input(root):
+def test_history_attention_is_display_only_and_does_not_reclassify_user_quotes(root):
     items = [
         dict(title="#279", summary="web", deep_link="#inbox/abc-123", facts=dict(receipts=["one", 42, "two"])),
         dict(title="other", deep_link="javascript:alert(1)", facts=dict(receipts=False)),
@@ -624,8 +612,6 @@ def test_history_attention_is_display_only_and_preserves_model_input(root):
             dict(title="#279", summary="web", deep_link="#inbox/abc-123", receipts=["one", "two"]),
             dict(title="other", summary="", receipts=[]),
         ]
-        message = web.get_chat_scheduler(web.app)._inputs(db, [mid])[0]
-        assert message.content == message.text == raw
         assert storage.fetch_turn(db, insert(0, raw))["content"] == raw
         broken = storage.fetch_turn(db, insert(1, raw.replace("[{", "!")))
         assert not broken["content"] and broken["attention_cards"][0]["title"] == "插件提醒"
@@ -699,7 +685,7 @@ def test_runtime_invoke_does_not_declare_a_provider(sample):
     assert "runtime_provider" not in load_manifest(sample)["capabilities"]
 
     for permission in ("runtime:provider", "runtime:codex_profile"):
-        path.write_text(json.dumps({**manifest, "permissions": ["runtime:invoke", permission]}))
+        path.write_text(json.dumps({**manifest, "permissions": [*manifest["permissions"], permission]}))
         with pytest.raises(ValueError, match="runtime_provider requires"):
             load_manifest(sample)
 
@@ -707,3 +693,101 @@ def test_runtime_invoke_does_not_declare_a_provider(sample):
     manifest["capabilities"].append("runtime_provider")
     path.write_text(json.dumps(manifest))
     assert "runtime:invoke" in load_manifest(sample)["permissions"]
+
+
+def test_followups_never_enter_main_execution_even_on_restart(root, monkeypatch):
+    from backend.agent import compaction, harness
+    from backend.api.chat import recover_chat_state
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a plugin followup touched main chat execution")
+
+    for obj, names in (
+        (web, ("model_text", "_effective_auto_provider")),
+        (storage, ("previous_interrupted_images",)),
+        (compaction, ("prepare_turn_rotation", "pending_handoff_for_prompt", "mark_handoff_consumed")),
+        (harness, ("assemble_prompt",)),
+    ):
+        for name in names:
+            monkeypatch.setattr(obj, name, unexpected)
+
+    with storage.database() as db:
+        prior = db.execute(
+            "INSERT INTO messages (content,reply,created_at,archived) VALUES('private','已停止生成','now',0)"
+        ).lastrowid
+        db.execute("INSERT INTO attachments(message_id,mime,data) VALUES(?,'image/png',?)", (prior, b"private"))
+        db.execute("""INSERT INTO model_handoffs (from_provider,from_model,to_provider,to_model,created_at)
+                      VALUES ('codex','a','codex','b','now')""")
+        for status in ("queued", "running"):
+            db.execute(
+                "INSERT INTO messages(content,reply,created_at,archived,system_record,steer_status) VALUES(?,'','now',0,1,?)",
+                ('legacy\n<plugin_attention plugin="demo">[{"title":"Legacy"}]</plugin_attention>', status),
+            )
+        user = db.execute(
+            """INSERT INTO messages(content,reply,created_at,archived,steer_status)
+               VALUES('<plugin_attention plugin="demo">quoted by user</plugin_attention>','','now',0,'queued')"""
+        ).lastrowid
+
+    async def scenario():
+        subscriber = events.subscribe()
+        inbox = attention.AttentionInbox("demo")
+        try:
+            assert inbox.upsert("fresh", revision=1, level="followup", title="Newest")
+            await asyncio.sleep(0)
+            inbox.flush()
+            await asyncio.sleep(0)
+            assert subscriber[1].get_nowait()["type"] == "message"
+        finally:
+            inbox.close()
+            events.unsubscribe(subscriber)
+
+    asyncio.run(scenario())
+    recover_chat_state()
+    with storage.database() as db:
+        assert [r[0] for r in db.execute("SELECT id FROM messages WHERE steer_status='queued'")] == [user]
+        reminders = [storage.fetch_turn(db, r[0]) for r in db.execute(
+            "SELECT id FROM messages WHERE system_record=1 ORDER BY id"
+        )]
+        assert [r["attention_cards"][0]["title"] for r in reminders] == ["Legacy", "Legacy", "Newest"]
+        assert all(r["steer_status"] == "done" and not r["reply"] and not r["attachments"] for r in reminders)
+        assert all(not list(web.generate_events(r, False, "codex")) for r in reminders)
+        assert db.execute("SELECT consumed FROM model_handoffs").fetchone()[0] == 0
+        assert db.execute("SELECT data FROM attachments WHERE message_id=?", (prior,)).fetchone()[0] == b"private"
+
+
+@pytest.mark.parametrize("feature", ["api", "attention", "workspace.nav", "runtime:invoke"])
+def test_workbench_feature_requires_accurate_host_floor(sample, monkeypatch, feature):
+    from backend.plugins import manifest as validator
+    from backend.version import VERSION
+
+    path = sample / "plugin.json"
+    data = json.loads(path.read_text())
+    data["capabilities"] = []
+    data["permissions"] = ["secrets:own", "storage:own"]
+    slots = data.pop("ui_slots")
+    if feature == "workspace.nav":
+        data["capabilities"] = ["ui_slots"]
+        data["ui_slots"] = slots
+    elif feature == "runtime:invoke":
+        data["permissions"].append(feature)
+    else:
+        data["capabilities"] = [feature]
+        if feature == "attention":
+            data["permissions"].append("attention:publish")
+    path.write_text(json.dumps({**data, "min_pa_version": "1.1.0"}))
+    with pytest.raises(ValueError, match="min_pa_version.*1.2.0"):
+        load_manifest(sample)
+    path.write_text(json.dumps(data))
+    assert VERSION == load_manifest(sample)["min_pa_version"] == "1.2.0"
+    monkeypatch.setattr(validator, "HOST_VERSION", "1.1.0")
+    with pytest.raises(ValueError, match="宿主版本过低"):
+        load_manifest(sample)
+
+
+def test_attention_declaration_cannot_implicitly_grant_permission(sample):
+    path = sample / "plugin.json"
+    data = json.loads(path.read_text())
+    for field, name in (("capabilities", "attention"), ("permissions", "attention:publish")):
+        path.write_text(json.dumps({**data, field: [v for v in data[field] if v != name]}))
+        with pytest.raises(ValueError, match="attention:publish"):
+            load_manifest(sample)

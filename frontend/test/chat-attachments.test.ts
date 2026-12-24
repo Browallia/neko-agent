@@ -312,3 +312,16 @@ test("composer only sends, including drafts and attachments, and never renders s
   assert.equal(render("", [picture("image.png")]).disabled, false);
   assert.equal(render("草稿", [], true).disabled, true);
 });
+
+test("a live plugin reminder inserts a card without taking over the active reply", async () => {
+  const { mergeMessageUpdate } = await import("../src/lib/message-update.ts");
+  const active = { ...chatTurn(11, "running"), reply: "仍在生成" };
+  const reminder = { ...chatTurn(12, "done"), content: "", reply: "",
+    attention_cards: [{ title: "已更新", summary: "查看工作台", receipts: [] }] };
+  const turns = mergeMessageUpdate([active], reminder, active.id);
+  assert.deepEqual(turns, [active, reminder]);
+  assert.equal(showsReply(turns[0]), true);
+  assert.equal(showsReply(turns[1]), false);
+  assert.equal(showsReply({ ...reminder, reply: "旧提醒的回复" }), true);
+  assert.deepEqual(mergeMessageUpdate([active], reminder, active.id, false), [active]);
+});

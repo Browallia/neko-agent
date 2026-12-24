@@ -11,7 +11,7 @@ from threading import Event, Lock, RLock, Timer
 
 from fastapi.responses import StreamingResponse
 
-from backend.core import config, events, media, storage
+from backend.core import attention, config, events, media, storage
 from backend.core.storage import database, fetch_turn
 from backend.knowledge import organizer
 from backend.runtime.adapters.base import MidLoopSteerHook, SteerMessage
@@ -138,11 +138,10 @@ class QueuedMeta:
     cloud: bool
     decision: tuple[dict, str] | None = None
     legacy: object = None
-    plugin_attention: bool = False
 
     @property
     def key(self):
-        return self.provider, self.model, self.cloud, self.plugin_attention
+        return self.provider, self.model, self.cloud
 
 
 @dataclass
@@ -168,6 +167,7 @@ class ChatExecution:
 
 def recover_chat_state():
     with database() as db:
+        attention.settle_pending_followups(db)
         rows = db.execute(
             """UPDATE messages SET steer_status='done',
                reply=CASE WHEN reply='' AND decision IS NULL THEN '服务重启，回复已中断。' ELSE reply END
@@ -253,7 +253,6 @@ class ChatScheduler:
             count = row["image_count"]
             if expected is not None and (
                 meta.key != expected.key or meta.decision or expected.decision
-                or meta.plugin_attention or expected.plugin_attention
                 or (selected and meta.legacy is not None)
                 or image_count + count > MAX_ATTACHMENTS
                 or (count and execution is not None and meta.provider not in ("codex", "dsh")
@@ -262,8 +261,6 @@ class ChatScheduler:
                              and desc.capabilities.supports_vision))
             ):
                 break
-            if selected and meta.plugin_attention:
-                break
             if selected and count and meta.provider == "ollama":
                 break
             if image_count and meta.provider == "ollama":
@@ -271,7 +268,7 @@ class ChatScheduler:
             selected.append((mid, meta))
             image_count += count
             expected = meta
-            if meta.decision or meta.legacy is not None or meta.plugin_attention:
+            if meta.decision or meta.legacy is not None:
                 break
         return selected
 
@@ -279,9 +276,6 @@ class ChatScheduler:
         inputs = []
         for mid in ids:
             turn = fetch_turn(db, mid)
-            # Only the model consumes the envelope. Public turns carry display cards.
-            if turn.get("attention_cards"):
-                turn["content"] = db.execute("SELECT content FROM messages WHERE id=?", (mid,)).fetchone()[0]
             text = self.model_text(turn)
             images = []
             for item in db.execute(
@@ -295,8 +289,6 @@ class ChatScheduler:
         return inputs
 
     def _peek(self, execution):
-        if execution.meta and execution.meta.plugin_attention:
-            return []
         if execution.cancel_token.is_cancelled or get_approval_broker().is_waiting_for_message(
             execution.reply_message_id
         ):
@@ -361,7 +353,7 @@ class ChatScheduler:
                 for mid in ids:
                     self.queued_meta.pop(mid, None)
                 execution = ChatExecution(ids[0], ids[-1], meta)
-                if not meta.decision and not meta.plugin_attention and (
+                if not meta.decision and (
                     runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "dsh")
                     or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
                 ):

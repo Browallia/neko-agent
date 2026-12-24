@@ -1839,8 +1839,8 @@ def test_custom_route_compaction_clears_native_history(agent_home, monkeypatch, 
     assert all(storage.get_settings()[key] == "" for key in keys)
 
 
-def test_profile_attention_cannot_resume_or_use_native_tools(agent_home, monkeypatch):
-    from backend.agent import agent, cli_chat, runtime_chat
+def test_profile_auxiliary_round_cannot_resume_or_use_native_tools(agent_home, monkeypatch):
+    from backend.agent import cli_chat, runtime_chat
     from backend.runtime.adapters import RuntimeEvent
 
     turns = []
@@ -1858,22 +1858,12 @@ def test_profile_attention_cannot_resume_or_use_native_tools(agent_home, monkeyp
 
     monkeypatch.setattr(cli_chat, "get_adapter", lambda _: Profile())
     monkeypatch.setattr(cli_chat.runtime_registry, "is_profile", lambda p: p == "example-profile")
-    monkeypatch.setattr(agent.compaction, "context_v2_enabled", lambda: True)
-    monkeypatch.setattr(agent.checks, "configured", lambda: {})
-    with storage.database() as db:
-        mid = db.execute(
-            "INSERT INTO messages(domain,content,reply,created_at,archived,system_record) "
-            "VALUES('daily','notice','',datetime('now'),0,1)"
-        ).lastrowid
-        turn = storage.fetch_turn(db, mid)
-    turn["_plugin_attention"] = True
-    list(agent.run_turn(turn, "notice", "example-profile", "sample", steer_hook=object()))
     list(runtime_chat.stream_round(
         "example-profile", "sample", [{"role": "user", "content": "notice"}], None,
         allow_tools=False, native_prompt=object(), session_state={"session_id": "prior"},
-        mcp_turn_ctx={"turn": {"id": mid}}, web_settings=object(), steer_hook=object(),
+        mcp_turn_ctx={"turn": {"id": 1}}, web_settings=object(), steer_hook=object(),
     ))
-    assert len(turns) == 2
+    assert len(turns) == 1
     for request in turns:
         assert request.auxiliary and not request.allow_native_tools
         assert not request.app_mcp_context and not request.session_id

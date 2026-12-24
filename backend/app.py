@@ -218,7 +218,6 @@ async def lifespan(app):
         bind_host=bind_host,
         bind_port=bind_port,
         runtime_executor=getattr(app.state, "runtime_executor", None),
-        followup_scheduler=scheduler.kick,
     )
     try:
         await plugin_host.start()
@@ -1121,6 +1120,8 @@ def guarded_stream(run, prompt, *, steered_texts=None):
 
 def generate_events(turn, cloud, provider, *, images=()):
     """Unified generator yielding structured events: delta / tool_call / tool_result."""
+    if turn.get("attention_cards"):
+        return
     if turn.get("subtask_id") and "_continuation_context" not in turn:
         yield {"delta": turn["reply"]}
         return
@@ -1781,7 +1782,7 @@ def respond(
     return {**turn, "turn": turn, "status": "started"}
 
 
-def chat_meta(provider="auto", *, cloud=None, decision=None, plugin_attention: bool = False):
+def chat_meta(provider="auto", *, cloud=None, decision=None):
     effective = _effective_auto_provider() if provider == "auto" else provider
     chosen, override = selection()
     override = override if chosen == effective else ""
@@ -1793,19 +1794,10 @@ def chat_meta(provider="auto", *, cloud=None, decision=None, plugin_attention: b
         model = resolved_model(effective, override, get_settings())
     if cloud is None:
         cloud = effective == "deepseek" and bool(config.DEEPSEEK_API_KEY)
-    return QueuedMeta(effective, model, cloud, decision, plugin_attention=plugin_attention)
+    return QueuedMeta(effective, model, cloud, decision)
 
 
 def recovered_chat_meta(db, mid):
-    msg = db.execute(
-        "SELECT content, system_record FROM messages WHERE id=?",
-        (mid,),
-    ).fetchone()
-    plugin_attention = bool(
-        msg
-        and msg["system_record"]
-        and attention.is_plugin_attention_text(msg["content"])
-    )
     source = db.execute(
         """SELECT id FROM messages
            WHERE CASE WHEN json_valid(decision)
@@ -1818,7 +1810,7 @@ def recovered_chat_meta(db, mid):
         turn = fetch_turn(db, source["id"])
         pending = {**turn["decision"], "status": "pending", "resolution": None}
         decision = turn, json.dumps(pending, ensure_ascii=False)
-    return chat_meta(decision=decision, plugin_attention=plugin_attention)
+    return chat_meta(decision=decision)
 
 
 def get_chat_scheduler(app):
@@ -1853,7 +1845,6 @@ def queued_chat_reply(turn, execution, inputs):
     meta = execution.meta
     turn["_execution"] = execution
     turn["_model"] = meta.model
-    turn["_plugin_attention"] = bool(meta.plugin_attention)
     turn["_batch_prompt"] = "\n\n".join(message.text for message in inputs if message.text)
     turn["_batch_request"] = "\n\n".join(message.content for message in inputs if message.content)
     images = [image for message in inputs for image in message.images]

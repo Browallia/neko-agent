@@ -11,7 +11,8 @@ export type ChatPage = {
 };
 
 export function showsReply(turn: Turn) {
-  return turn.steer_status !== "queued" && turn.steer_status !== "merged";
+  return turn.steer_status !== "queued" && turn.steer_status !== "merged"
+    && (!turn.attention_cards?.length || Boolean(turn.reply || turn.decision || turn.reply_media?.length));
 }
 
 export function upsertChatTurn(turns: Turn[], incoming: Turn) {

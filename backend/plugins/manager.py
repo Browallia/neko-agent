@@ -180,12 +180,10 @@ class PluginManager:
         token: str = "",
         trusted_lan: bool = False,
         runtime_executor=None,
-        followup_scheduler=None,
         bind_host: str | None = None,
         bind_port: int | None = None,
     ):
         self.runtime_executor = runtime_executor
-        self.followup_scheduler = followup_scheduler
         self.root = root
         self.builtins = BUILTINS if builtins is None else builtins
         self.directory = root / "plugins"
@@ -914,7 +912,7 @@ class PluginManager:
                     runtime=RuntimeExecutionPort(self.runtime_executor)
                     if "runtime:invoke" in permissions
                     else None,
-                    attention=AttentionInbox(package.id, self.followup_scheduler)
+                    attention=AttentionInbox(package.id)
                     if "attention:publish" in permissions
                     else None,
                     update_badge=partial(self.set_badge, package),

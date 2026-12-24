@@ -814,6 +814,15 @@ def load_manifest(package: Path):
             f"无效的 {field} 声明",
         )
     if (
+        {"api", "attention"}.intersection(capabilities)
+        or {"runtime:invoke", "attention:publish"}.intersection(permissions)
+        or any(slot.get("slot") == "workspace.nav" for slot in manifest.get("ui_slots", []))
+    ):
+        require(version_key(manifest["min_pa_version"]) >= version_key("1.2.0"),
+                "工作台与宿主调用契约要求 min_pa_version 至少为 1.2.0")
+    require(("attention" in capabilities) == ("attention:publish" in permissions),
+            "attention 能力与 attention:publish 权限必须同时声明")
+    if (
         "runtime_provider" in capabilities
         or "runtime_providers" in manifest
         or {"runtime:provider", "runtime:codex_profile"}.intersection(permissions)

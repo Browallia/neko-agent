@@ -24,6 +24,8 @@ const messages = [
   { id: 1, content: "周末的日程安排", reply: "这周末可以安排一次短途旅行。" },
   { id: 2, content: "把交通也加上", reply: "我会核对交通时间。", subtasks: tasks },
   { id: 3, content: "再加一个备选", reply: "", steer_status: "running" },
+  { id: 4, content: "", reply: "", steer_status: "done",
+    attention_cards: [{ title: "项目状态已更新", summary: "来自插件", receipts: ["检查完成"] }] },
 ].map(turn => ({ ...turn, created_at: new Date().toISOString(), archived: 0, filed: 0 }));
 
 test("Tide workbench keeps real controls accessible at desktop and phone widths", async () => {
@@ -37,6 +39,7 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       const page = await browser.newPage({ viewport: { width, height: 844 }, reducedMotion: "reduce" });
       const errors = [];
       const sent = [];
+      let offlineDecisions;
       page.on("pageerror", e => errors.push(e.message));
       page.setDefaultTimeout(8000);
       await page.addInitScript(theme => localStorage.theme = theme, width === 390 ? "dark" : "light");
@@ -44,6 +47,9 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
         const path = new URL(route.request().url()).pathname;
         if (route.request().method() === "POST") {
           sent.push([path, route.request().postData()]);
+          if (path === "/api/chat/send") {
+            return route.fulfill({ json: { turn: { id: 7, content: "批准", reply: "已记录你的决定。", created_at: new Date().toISOString(), steer_status: "done" } } });
+          }
           return route.fulfill({ json: {} });
         }
         const data = {
@@ -63,12 +69,19 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
           "/api/runtime/usage": [{ provider: "claude", runs: 21, failed: 1, ttft_ms: 840, input_tokens: 310,
             output_tokens: 119, cached_input_tokens: 80, cache_observed_input_tokens: 100, tool_calls: 5, tool_errors: 1 }], "/api/version": { current_version: "1.1.0", pending_update: {} }, "/api/plugins": { items: [], available: [] },
         };
+        if (offlineDecisions && ["/api/messages", "/api/chat/stats"].includes(path)) {
+          return route.fulfill({ json: { ...stats, model: null, models: {}, messages: offlineDecisions } });
+        }
         if (path === "/api/events") return route.fulfill({ contentType: "text/event-stream", body: 'data: {"type":"sync","online_count":2}\n\n' });
         return route.fulfill({ json: data[path] ?? { items: [] } });
       });
       await page.goto(`http://127.0.0.1:${server.httpServer.address().port}`);
       const track = page.locator(".task-track");
       await track.waitFor();
+      const reminder = page.locator("#turn4");
+      assert.equal(await reminder.locator(".attention-card").count(), 1);
+      assert.equal(await reminder.locator(".mine, .reply").count(), 0);
+      assert.equal(await reminder.locator("details").getAttribute("open"), null);
       const trigger = page.locator(".mp-trigger");
       assert.equal(await trigger.locator(".mp-trigger-title").isVisible(), !phone);
       assert.equal(await trigger.locator(".mp-mobile-effort").isVisible(), phone);
@@ -189,6 +202,29 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
         page.waitForResponse(res => res.url().endsWith("/api/runtime/usage")),
         page.locator("#limits .refresh-pill").click(),
       ]);
+      if (width === 390) {
+        const decision = { title: "请确认", status: "pending", questions: [{ id: "gate", prompt: "是否批准？",
+          options: [{ id: "yes", label: "批准" }, { id: "no", label: "拒绝" }] }] };
+        offlineDecisions = [
+          { ...messages[3], id: 5, reply: "项目需要确认", attention_cards: undefined,
+            decision: { ...decision, attention_source: { plugin_id: "demo", deep_link: "#demo/item" } } },
+          { ...messages[3], id: 6, reply: "普通确认", attention_cards: undefined, decision },
+        ];
+        await page.reload();
+        const gate = page.locator("#turn5");
+        assert.equal(await gate.getByRole("link", { name: "查看详情" }).getAttribute("href"), "#demo/item");
+        assert.equal(await page.locator("#turn6 .dc-option").first().isDisabled(), true);
+        const select = gate.getByRole("radio", { name: "批准" });
+        const previousPosts = sent.length;
+        await select.click();
+        assert.equal(sent.length, previousPosts);
+        const posted = page.waitForRequest("**/api/chat/send");
+        await gate.getByRole("button", { name: "确认选择：批准" }).click();
+        assert.deepEqual((await posted).postDataJSON().decision_reply, {
+          message_id: 5, mode: "option", answers: [{ question_id: "gate", mode: "option", option_id: "yes", label: "批准", custom_text: "" }],
+        });
+        await page.getByText("已记录你的决定。").waitFor();
+      }
       assert.deepEqual(errors, []);
       await page.close();
     }
