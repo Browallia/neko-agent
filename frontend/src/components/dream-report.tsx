@@ -33,7 +33,7 @@ function CrossDomainSignals({ report }: { report: DreamReport }) {
         </ul>
       </article>)}
     </>}
-    {signals.length > 0 ? <details className="dream-plugin-signals">
+    {signals.length > 0 && <details className="dream-plugin-signals">
       <summary><ChevronDown aria-hidden="true" /><strong>插件原始信号</strong><small>{signals.length} 个来源 · {total} 条事实</small></summary>
       <div className="dream-signal-groups">
         {signals.map(group => <div key={group.plugin_id} className="dream-signal-group">
@@ -43,9 +43,9 @@ function CrossDomainSignals({ report }: { report: DreamReport }) {
             <small><code>{fact.fact_id}</code> · {digestSensitivityLabels[fact.sensitivity]}</small>
           </li>)}</ul>
         </div>)}
-        {privacy}
       </div>
-    </details> : privacy}
+    </details>}
+    {privacy}
   </section>;
 }
 

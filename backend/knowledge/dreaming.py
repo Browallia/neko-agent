@@ -2446,10 +2446,11 @@ _DREAM_FENCE = re.compile(r"(?m)^[ \t]*(?:`{3,}|~{3,})[^\n]*$|`{3,}|~{3,}")
 _DREAM_PRIVATE = re.compile(
     r"""(?P<file>\bfile:/+[^\s<>"'`，。；、）】]+)"""
     r"""|(?P<url>\b(?:(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>"'`，。；、）】]+"""
-    r"""|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>"'`?，。；、）】]*)?\?[^\s<>"'`，。；、）】]+))"""
+    r"""|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>"'`?#，。；、）】]*)?[?#][^\s<>"'`，。；、）】]+))"""
     r"""|(?P<email>[\w.!#$%&*+=?^{}|~'-]+@[\w-]+(?:\.[\w-]+)+)"""
-    r"""|(?P<quoted>["'`](?:/|[a-z]:[\\/]|\\\\)[^"'`\n]+["'`])"""
-    r"""|(?P<path>(?<![a-z0-9_.~/\\-])(?:/|[a-z]:[\\/]|\\\\)[^\s<>"'`，。；、）】]+)""",
+    r"""|(?P<quoted>["'`](?:~?/|[a-z]:[\\/]|\\\\)[^"'`\n]+["'`])"""
+    # The Unicode word boundary keeps units and phrases like 次/分 and 睡眠/恢复 intact.
+    r"""|(?P<path>(?<![\w.~/\\-])(?:~?/|[a-z]:[\\/]|\\\\)[^\s<>"'`，。；、）】]+)""",
     re.IGNORECASE,
 )
 _DREAM_EMAIL = re.compile(r"[\w.!#$%&*+=?^{}|~'-]+@[\w-]+(?:\.[\w-]+)+")
@@ -2458,7 +2459,8 @@ _DREAM_SENSITIVITY_LABELS = ("normal", "personal", "sensitive")
 
 def _redact_dream_private(match):
     if match.group("url"):
-        return _DREAM_EMAIL.sub("[邮箱已隐藏]", match["url"].split("?", 1)[0])
+        url = re.split(r"[?#]", match["url"], maxsplit=1)[0]
+        return _DREAM_EMAIL.sub("[邮箱已隐藏]", url)
     return "[邮箱已隐藏]" if match.group("email") else "[路径已隐藏]"
 
 
@@ -2917,7 +2919,7 @@ brief_note 只写最多80字的务实提醒，无内容留空。禁止计数型�
 def _plugin_signals_markdown(report):
     signals = report.get("plugin_signals", ())
     notes = report.get("cross_domain_notes", ())
-    skipped = report.get("plugin_signal_meta", {}).get("cloud_skipped", ())
+    skipped = (report.get("plugin_signal_meta") or {}).get("cloud_skipped") or ()
     if not (signals or notes or skipped):
         return []
 

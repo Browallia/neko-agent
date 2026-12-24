@@ -143,5 +143,18 @@ test("global Dreaming signals, notes and skip metadata are not retained in a sin
   assert.equal(scoped.cross_domain_notes, undefined);
   assert.equal(scoped.plugin_signal_meta, undefined);
   assert.equal(dreamDetailsAvailable(scoped), false);
-  assert.equal(report.plugin_signal_meta?.cloud_skipped.length, 1);
+  assert.equal(report.plugin_signal_meta?.cloud_skipped?.length, 1);
+});
+
+test("Dreaming treats missing, null and empty cloud skip metadata as no details", () => {
+  const report: DreamReport = {
+    version: 2, day: "2026-12-19", headline: "报告",
+    topics: [], todos: [], insights: [], proposals: [], brief_note: "", conflicts_text: "",
+    stats: { active_topics: 0, open_todos: 0, reclassified_turns: 0, proposals: 0 },
+  };
+  assert.equal(dreamDetailsAvailable(report), false);
+  const emptyMetadata: DreamReport["plugin_signal_meta"][] = [null, {}, { cloud_skipped: null }, { cloud_skipped: [] }];
+  for (const plugin_signal_meta of emptyMetadata) {
+    assert.equal(dreamDetailsAvailable({ ...report, plugin_signal_meta }), false);
+  }
 });

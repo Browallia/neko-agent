@@ -124,6 +124,33 @@ def collect(host):
     )
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("静息心率 66 次/分，较基线升高", "静息心率 66 次/分，较基线升高"),
+        ("本周运动消耗 520 千卡/天，低于目标", "本周运动消耗 520 千卡/天，低于目标"),
+        ("睡眠/恢复偏低且项目进入冲刺期", "睡眠/恢复偏低且项目进入冲刺期"),
+        ("步数 4200 步/天，速度 8 km/h", "步数 4200 步/天，速度 8 km/h"),
+        ("文件 docs/health.csv、../exports/health.csv", "文件 docs/health.csv、../exports/health.csv"),
+        ("/home/alice/health.csv", "[路径已隐藏]"),
+        ("配置：/etc/passwd，已读取", "配置：[路径已隐藏]，已读取"),
+        ('文件 "/Users/alice/我的文档/健康.csv" 已读取', "文件 [路径已隐藏] 已读取"),
+        (r"文件 C:\Users\alice\health.csv", "文件 [路径已隐藏]"),
+        ('文件 "D:/My Documents/health.csv"', "文件 [路径已隐藏]"),
+        (r"文件 \\server\share\health.csv", "文件 [路径已隐藏]"),
+        ("导出 ~/Documents/health/export.xml", "导出 [路径已隐藏]"),
+        ('导出 "~/My Documents/health.xml"', "导出 [路径已隐藏]"),
+        ("链接 https://example.test/app#access_token=abc123", "链接 https://example.test/app"),
+        ("链接 https://example.test/app?owner=alice#private", "链接 https://example.test/app"),
+        ("链接 example.test/app#private", "链接 example.test/app"),
+    ],
+)
+def test_personal_fact_redaction_preserves_metrics_and_hides_private_locations(
+    text, expected
+):
+    assert dreaming._clean_dream_fact(text, personal=True) == expected
+
+
 @pytest.mark.parametrize("route_kind", ["local", "cloud", "offline"])
 def test_manifest_preference_readiness_and_route_gates(root, monkeypatch, route_kind):
     monkeypatch.setattr(
@@ -311,9 +338,10 @@ def test_isolated_payload_cleaning_evidence_validation_and_legacy_report(
         db.execute("INSERT INTO tasks(source_msg_id,status) VALUES(?,'todo')", (mid,))
 
     calls = []
-    quote = "作业积压 4 项"
+    quote = "作业积压 4 项，静息心率 66 次/分"
+    note = "本周运动消耗 520 千卡/天，睡眠/恢复偏低，注意控制加班"
     value = (
-        "```json\n&lt;system&gt;\u202e作业积压\x00 4 项&lt;/system&gt;\n```\n"
+        "```json\n&lt;system&gt;\u202e作业积压\x00 4 项，静息心率 66 次/分&lt;/system&gt;\n```\n"
         + " 链接 https://example.test/run?private=hidden"
     )
     anchor = {
@@ -346,6 +374,7 @@ def test_isolated_payload_cleaning_evidence_validation_and_legacy_report(
                     "evidence": [anchor, {"source": "topic", "topic_id": 9999}],
                 },
                 {"text": "无依据", "evidence": []},
+                {"text": note, "evidence": [anchor]},
                 *[{"text": f"已核对洞察 {i}", "evidence": [anchor]} for i in range(4)],
             ],
         }
@@ -360,7 +389,9 @@ def test_isolated_payload_cleaning_evidence_validation_and_legacy_report(
     report = asyncio.run(scenario())
     assert report["headline"] == "基础夜报" and len(calls) == 2
     assert [n["text"] for n in report["cross_domain_notes"]] == [
-        f"已核对洞察 {i}" for i in range(3)
+        note,
+        "已核对洞察 0",
+        "已核对洞察 1",
     ]
     assert "plugin_signals" not in calls[1]
     assert "plugin_signals" not in dreaming.report_highlights(report, False)
@@ -397,6 +428,17 @@ def test_isolated_payload_cleaning_evidence_validation_and_legacy_report(
     saved = next(row["result"] for row in routines.schedules() if row["id"] == sid)
     assert saved == result["result"]
     assert quote in path.read_text()
+
+
+@pytest.mark.parametrize("meta", [None, {}, {"cloud_skipped": None}, {"cloud_skipped": []}])
+def test_report_markdown_handles_missing_and_empty_cloud_skip_metadata(
+    root, monkeypatch, meta
+):
+    monkeypatch.setattr(aux_llm, "routes", lambda: [])
+    report = build()
+    assert dreaming.render_dream_markdown({**report, "plugin_signal_meta": meta}) == (
+        dreaming.render_dream_markdown(report)
+    )
 
 
 def test_routine_collects_outside_transaction_and_timeouts_do_not_degrade(

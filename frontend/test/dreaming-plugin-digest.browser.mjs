@@ -73,6 +73,7 @@ test("Dreaming privacy and evidence controls at desktop and 390px in Tide light 
         await summary.waitFor({ timeout: 8000 });
         assert.ok((await summary.boundingBox()).height >= 44);
         assert.equal(await page.getByText("发布队列 4 项待审核，已持续 2 天。").isVisible(), false);
+        assert.equal(await page.getByText("云端路由已跳过敏感事实：账目核对。").isVisible(), true);
         await summary.focus();
         await summary.press("Enter");
         assert.equal(await page.getByText("发布队列 4 项待审核，已持续 2 天。").isVisible(), true);

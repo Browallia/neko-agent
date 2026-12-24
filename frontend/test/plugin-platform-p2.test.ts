@@ -607,6 +607,8 @@ test("digest-only plugin preferences reflect manifest defaults and PATCH canonic
   assert.deepEqual(apiCalls, ["plugins/dreaming-route"]);
   assert.match(container.textContent, /sensitive · 敏感 · 默认关闭/);
   assert.match(container.textContent, /首选路由：云端/);
+  assert.match(container.textContent, /首选路由未配置时，敏感事实不参与复盘/);
+  assert.match(container.textContent, /首选路由为云端时，报告标注跳过的敏感来源/);
   assert.match(container.textContent, /参与每日简报/);
   const participation = () => container.querySelector<HTMLInputElement>('input[aria-label="参与 Dreaming 夜间复盘"]')!;
   const cloud = () => container.querySelector<HTMLInputElement>('input[aria-label="允许云端处理敏感事实"]')!;
@@ -625,6 +627,7 @@ test("digest-only plugin preferences reflect manifest defaults and PATCH canonic
   saved.host_preferences.digest.allow_cloud_dreaming = true;
   render(createElement(PluginConfigPage, { ...props, plugin: saved }));
   assert.equal(cloud().checked, true);
+  assert.match(container.textContent, /首选路由未配置时，敏感事实不参与复盘/);
   assert.match(container.textContent, /敏感事实也可能发往云端模型/);
 });
 
@@ -650,10 +653,19 @@ test("Dreaming renders verified source labels, collapsed raw facts and cloud ski
   const disclosure = container.querySelector(".dream-plugin-signals");
   assert.ok(disclosure);
   assert.equal(disclosure.hasAttribute("open"), false);
-  assert.match(disclosure.textContent ?? "", /队列积压 4 项.*云端路由已跳过敏感事实：敏感来源/);
+  assert.match(disclosure.textContent ?? "", /队列积压 4 项/);
+  const privacy = disclosure.nextElementSibling;
+  assert.ok(privacy?.matches(".dream-privacy-note"));
+  assert.equal(privacy.closest("details"), null);
+  assert.equal(privacy.textContent, "云端路由已跳过敏感事实：敏感来源。");
   assert.ok(container.querySelector("a[download]"));
   render(createElement(DreamReportView, { ...props, space: "work" }));
   assert.equal(container.querySelector(".dream-cross-domain"), null);
   assert.equal(container.querySelector("a[download]"), null);
   assert.doesNotMatch(container.textContent ?? "", /积压|敏感来源/);
+
+  const skippedOnly = { ...report, plugin_signals: undefined, cross_domain_notes: undefined };
+  render(createElement(DreamReportView, { ...props, space: "", entries: [{ day: report.day, memory: "", report: skippedOnly }] }));
+  assert.equal(container.querySelector(".dream-plugin-signals"), null);
+  assert.equal(container.querySelector(".dream-privacy-note")?.textContent, "云端路由已跳过敏感事实：敏感来源。");
 });

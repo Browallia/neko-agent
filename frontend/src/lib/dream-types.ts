@@ -100,7 +100,7 @@ export type DreamReport = {
   brief_note: string; conflicts_text: string;
   plugin_signals?: DreamPluginSignal[];
   cross_domain_notes?: DreamCrossDomainNote[];
-  plugin_signal_meta?: { cloud_skipped: DreamPluginSource[] };
+  plugin_signal_meta?: { cloud_skipped?: DreamPluginSource[] | null } | null;
 };
 export type DreamEntry = { day: string; memory: string; report: DreamReport | null };
 export type SpaceTopic = TopicFollowupFields & {
@@ -180,7 +180,7 @@ export function filterDreamReport(report: DreamReport, space: string, now = Date
 export function dreamDetailsAvailable(report: DreamReport): boolean {
   return Boolean(report.todos.length || report.topics.length || report.insights.length ||
     report.proposals.length || report.conflicts_text || report.brief_note || report.plugin_signals?.length ||
-    report.cross_domain_notes?.length || report.plugin_signal_meta?.cloud_skipped.length);
+    report.cross_domain_notes?.length || report.plugin_signal_meta?.cloud_skipped?.length);
 }
 
 export function topicPreview({ conclusion, summary, progress }: Pick<SpaceTopic, "conclusion" | "summary" | "progress">) {

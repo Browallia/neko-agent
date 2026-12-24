@@ -573,7 +573,7 @@ function PluginDreamingPrivacy({ plugin, scope, api, busy, savePreferences }: {
         {scope.sensitivity} · {digestSensitivityLabels[scope.sensitivity]}{scope.sensitivity === "sensitive" && " · 默认关闭"}
       </span>
       <span className="plugin-privacy-description">{scope.sensitivity === "normal" ? "常规事实可由本地或云端模型处理。" :
-        scope.sensitivity === "personal" ? "发送前移除路径、邮箱、链接查询参数和凭证。" : "敏感事实默认不发往云端；以下开关可单独授权。"}</span>
+        scope.sensitivity === "personal" ? "发送前移除路径、邮箱、链接查询参数与片段，以及凭证。" : "敏感事实默认不发往云端；以下开关可单独授权。"}</span>
     </p>
     <div className="plugin-dream-route">
       <div className="plugin-dream-route-head"><span><LockKeyhole aria-hidden="true" />夜间模型门禁</span>
@@ -582,7 +582,7 @@ function PluginDreamingPrivacy({ plugin, scope, api, busy, savePreferences }: {
       <label className="plugin-pref-row plugin-dream-switch">
         <span>
           <strong>允许云端处理敏感事实</strong>
-          <small>{allowCloud ? "允许云端 · 开启后，敏感事实也可能发往云端模型。" :
+          <small>首选路由未配置时，敏感事实不参与复盘。{allowCloud ? "允许云端 · 敏感事实也可能发往云端模型。" :
             "仅本地模型 · 首选路由为云端时，报告标注跳过的敏感来源。"}</small>
         </span>
         <input type="checkbox" role="switch" aria-label="允许云端处理敏感事实" checked={allowCloud}
