@@ -1,11 +1,14 @@
 """Task summaries live on source turns. Group links survive pagination and restarts."""
 
 import json
+import logging
 import re
 from datetime import UTC, datetime, timedelta
 
 from backend.knowledge.router import SECRET, TASK
 from backend.safety.secret_detector import redact_secrets
+
+logger = logging.getLogger(__name__)
 
 NOISE = re.compile(
     r"^(?:继续(?:吧|啊|呢|执行)?|接着说|然后呢|还有呢|好的?|行|嗯+|收到|谢谢你?|在吗|你好|嗨|hi|hello|"
@@ -85,20 +88,29 @@ def migrate(db):
 
 def private_turn(row):
     """Keep private profile operations out of background model inputs."""
-    try:
-        calls = json.loads(row["tool_calls"] or "[]")
-        if not isinstance(calls, list):
+    calls = row["tool_calls"]
+    if calls is None:
+        return False
+    if isinstance(calls, str):
+        try:
+            calls = json.loads(calls)
+        except (json.JSONDecodeError, RecursionError):
+            logger.warning("主题归类跳过：tool_calls JSON 无效")
             return True
-        return any(
-            c["name"] == "update_profile"
-            or (
-                c["name"] == "manage_profile"
-                and c.get("arguments", {}).get("scope") != "behavior"
-            )
-            for c in calls
-        )
-    except (KeyError, ValueError, TypeError, AttributeError, RecursionError):
+    if not isinstance(calls, list):
+        logger.warning("主题归类跳过：tool_calls 类型无效 (%s)", type(calls).__name__)
         return True
+    for call in calls:
+        if not isinstance(call, dict) or not isinstance(call.get("name"), str):
+            logger.warning("主题归类跳过：工具记录结构无效")
+            return True
+        if call["name"] == "update_profile":
+            return True
+        if call["name"] == "manage_profile":
+            args = call.get("arguments")
+            if not isinstance(args, dict) or args.get("scope") != "behavior":
+                return True
+    return False
 
 
 def clean_text(value):
@@ -431,6 +443,34 @@ def write_topic(db, space, item, stamp, topic_id=None, *, historical=False, evid
     ).lastrowid
 
 
+def sync_merged_turns(db, mid):
+    """Copy a safe host's classification, preserving manual overrides on sources."""
+    host = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+    if not host or not host["domain"] or not safe_turn(host):
+        return
+    domain, topic_id = host["domain"], host["topic_id"]
+    if topic_id and not db.execute(
+        "SELECT 1 FROM space_topics WHERE id=? AND space_slug=?", (topic_id, domain)
+    ).fetchone():
+        topic_id = None
+    prior = set()
+    for row in db.execute(
+        """SELECT * FROM messages WHERE merged_into_id=? AND NOT domain_locked AND NOT topic_locked
+           AND (domain IS NOT ? OR topic_id IS NOT ? OR NOT archived)""",
+        (mid, domain, topic_id),
+    ).fetchall():
+        if not safe_turn(row):
+            continue
+        db.execute("UPDATE messages SET domain=?,archived=1,topic_id=? WHERE id=?",
+                   (domain, topic_id, row["id"]))
+        prior.update((row["topic_id"], topic_id))
+        db.notify("message", row["id"])
+    for target in prior:
+        refresh_activity(db, target)
+    if prior:
+        db.notify("topics")
+
+
 def assign_or_create_topic(db, mid, *, topic_id=None, new_topic=None):
     row = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
     if (
@@ -462,6 +502,7 @@ def assign_or_create_topic(db, mid, *, topic_id=None, new_topic=None):
     if not topic_id:
         return
     db.execute("UPDATE messages SET topic_id=? WHERE id=?", (topic_id, mid))
+    sync_merged_turns(db, mid)
     for tid in {row["topic_id"], topic_id}:
         refresh_activity(db, tid)
     for task in db.execute(

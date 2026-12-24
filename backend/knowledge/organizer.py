@@ -59,8 +59,10 @@ class Summary(BaseModel):
 
 
 def submit(turn):
-    if aux_llm.routes():
-        submit_context(organize, turn["id"])
+    if not aux_llm.routes():
+        logger.debug("回合 #%s 整理跳过：未配置辅助模型", turn["id"])
+    elif not submit_context(organize, turn["id"]):
+        logger.warning("回合 #%s 整理延后：后台队列不可用", turn["id"])
 
 
 def submit_context(work, *args) -> bool:
@@ -81,7 +83,7 @@ def organize(mid):
         _organize(mid)
     except Exception as exc:
         # This detached job must never replace a successful answer or retry a write.
-        logger.debug("回合 #%s 整理跳过 (%s)", mid, type(exc).__name__)
+        logger.warning("回合 #%s 整理失败 (%s)", mid, type(exc).__name__)
 
 
 def _organize(mid):
@@ -89,11 +91,22 @@ def _organize(mid):
     semantic_decision = semantic_router.classify_and_update_turn(mid)
 
     with storage.database() as db:
+        row = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+        if not row or row["filed"] or row["callback_subtask_id"] or row["merged_into_id"]:
+            logger.debug("回合 #%s 整理跳过：不存在、已归档、回调或 Steer 源", mid)
+            return
+        if topics.private_turn(row):
+            logger.debug("回合 #%s 整理跳过：隐私或无效工具记录", mid)
+            return
+        if semantic_router._has_active_subtasks(db, mid):
+            logger.debug("回合 #%s 整理延后：等待子任务终态", mid)
+            return
+        if not row["reply"] and not db.execute(
+            "SELECT 1 FROM subtasks WHERE message_id=? OR anchor_message_id=?", (mid, mid)
+        ).fetchone():
+            logger.debug("回合 #%s 整理跳过：无回复", mid)
+            return
         turn = storage.fetch_turn(db, mid)
-        if not turn or turn["filed"] or not turn["reply"]:
-            return
-        if topics.private_turn(turn):
-            return
         spaces = semantic_router.active_spaces(db)
         active_slugs = {space["slug"] for space in spaces}
         recent = topics.recent(db, mid)
@@ -105,15 +118,6 @@ def _organize(mid):
         space_topics = redact_secret_fields([
             topic for slug in candidate_spaces for topic in topics.recent_space_topics(db, slug)
         ])
-        has_active_subtasks = bool(
-            db.execute(
-                """SELECT 1 FROM subtasks
-                   WHERE (message_id=? OR anchor_message_id=?)
-                     AND status IN ('queued', 'running')
-                   LIMIT 1""",
-                (mid, mid),
-            ).fetchone()
-        )
         merged_content = storage.merged_user_content(db, mid, turn["content"])
     safe_turn = redact_secret_fields({key: turn[key] for key in ("reply", "quoted_text")} | {"content": merged_content})
     raw_summary = deepseek.summarize(
@@ -124,9 +128,11 @@ def _organize(mid):
         space_topics=space_topics,
     )
     if not raw_summary:
+        logger.warning("回合 #%s 整理延后：辅助模型未返回摘要", mid)
         return
     result = Summary.model_validate(raw_summary)
     if SECRET.search(result.model_dump_json()):
+        logger.warning("回合 #%s 整理跳过：摘要命中敏感信息规则", mid)
         return
     if result.domain is not None and result.domain not in active_slugs:
         result = result.model_copy(update={"domain": None})
@@ -134,7 +140,7 @@ def _organize(mid):
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
         current = storage.fetch_turn(db, mid)
-        if not current or any(
+        if not current or semantic_router._has_active_subtasks(db, mid) or any(
             current[k] != turn[k]
             for k in (
                 "content",
@@ -144,8 +150,12 @@ def _organize(mid):
                 "filed",
                 "topic",
                 "topic_parent",
+                "topic_id",
+                "topic_locked",
+                "domain_locked",
             )
         ):
+            logger.debug("回合 #%s 整理延后：状态已变更", mid)
             return
         # Never overwrite user-locked domain, already-archived domain, or wait-for-subtask turn.
         domain = current["domain"]
@@ -153,7 +163,6 @@ def _organize(mid):
         if (
             not current.get("domain_locked")
             and not archived
-            and not has_active_subtasks
             and (semantic_decision is None or semantic_decision.confidence == "low")
             and result.archived
             and result.domain in active_slugs
@@ -175,6 +184,7 @@ def _organize(mid):
                     [update.model_dump() for update in result.topic_updates],
                     candidates,
                 )
+        topics.sync_merged_turns(db, mid)
         db.notify("message", mid)
         if (
             not archived

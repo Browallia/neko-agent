@@ -263,6 +263,7 @@ def apply_domain_update(
         )
         topics.refresh_activity(db, row["topic_id"])
         db.notify("topics")
+    topics.sync_merged_turns(db, mid)
     if sync_record and (row["content"] or "").strip():
         for table in _SIDE_TABLES:
             db.execute(f"DELETE FROM {table} WHERE source_msg_id=?", (mid,))
@@ -280,7 +281,7 @@ def _has_active_subtasks(db, mid: int) -> bool:
         db.execute(
             """SELECT 1 FROM subtasks
                WHERE (message_id=? OR anchor_message_id=?)
-                 AND status IN ('queued', 'running')
+                 AND status IN ('queued', 'running', 'waiting_approval')
                LIMIT 1""",
             (mid, mid),
         ).fetchone()
@@ -339,13 +340,13 @@ def classify_subtask_completion(
     """Semantically classify the anchor + callback turns when a subtask finishes."""
     with storage.database() as db:
         task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
-        if not task or task["status"] != "done":
+        if not task or task["status"] not in ("done", "failed", "cancelled"):
             return None
         anchor_id = task["anchor_message_id"] or task["message_id"]
         anchor = db.execute(
             "SELECT * FROM messages WHERE id=?", (anchor_id,)
         ).fetchone()
-        if not anchor:
+        if not anchor or _has_active_subtasks(db, anchor_id):
             return None
 
         result_mid = task["result_message_id"]
@@ -365,13 +366,13 @@ def classify_subtask_completion(
             user_text = f"{anchor_text}\n任务说明：{prompt_text[:800]}".strip()
 
         cb_reply = ""
-        if result_mid:
+        if result_mid and task["status"] == "done":
             cb_row = db.execute(
                 "SELECT reply FROM messages WHERE id=?", (result_mid,)
             ).fetchone()
             if cb_row:
                 cb_reply = (cb_row["reply"] or "").strip()
-        subtask_summary = cb_reply or (task["result"] or "").strip()[:2000]
+        subtask_summary = (cb_reply or (task["result"] or "").strip()[:2000]) if task["status"] == "done" else ""
         subtask_title = (task["title"] or "").strip()
 
     if SECRET.search("\n".join((user_text, subtask_title, subtask_summary))):
@@ -389,6 +390,8 @@ def classify_subtask_completion(
     if decision.domain and decision.confidence in ("high", "medium"):
         with storage.database() as db:
             db.execute("BEGIN IMMEDIATE")
+            if _has_active_subtasks(db, anchor_id):
+                return decision
             updated = apply_domain_update(
                 db, anchor_id, decision.domain, sync_record=True, notify=True
             )

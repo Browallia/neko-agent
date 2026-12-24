@@ -2391,7 +2391,7 @@ def finish(
             "SELECT 1 FROM subtask_messages WHERE subtask_id=? AND role='user' AND status='pending' LIMIT 1",
             (tid,),
         ).fetchone()
-        should_classify = status == "done" and not drawer_only and not has_pending
+        should_classify = status in continuations.TERMINAL and not drawer_only and not has_pending
         cb_mid = None
         review_callback = False
         requeue = bool(has_pending and status == "done")
@@ -2490,10 +2490,7 @@ def finish(
         except Exception as exc:
             logger.debug("子任务 #%s Router 验收调度跳过 (%s)", tid, type(exc).__name__)
     if should_classify:
-        try:
-            semantic_router.classify_subtask_completion(tid)
-        except Exception as exc:
-            logger.warning("子任务 #%s 语义归类跳过 (%s)", tid, type(exc).__name__)
+        _classify_terminal(tid)
     if status == "done" and not has_pending:
         try:
             from backend.knowledge import organizer
@@ -2501,6 +2498,23 @@ def finish(
             organizer.submit_subtask_wiki(tid)
         except Exception as exc:
             logger.debug("子任务 #%s Wiki 自动沉淀调度跳过 (%s)", tid, type(exc).__name__)
+
+
+def _classify_terminal(tid):
+    from backend.knowledge import organizer
+
+    try:
+        semantic_router.classify_subtask_completion(tid)
+    except Exception as exc:
+        logger.warning("子任务 #%s 空间归类失败 (%s)", tid, type(exc).__name__)
+    with database() as db:
+        anchor = db.execute(
+            """SELECT m.* FROM subtasks s JOIN messages m ON m.id=coalesce(s.anchor_message_id,s.message_id)
+               WHERE s.id=? AND s.status IN ('done','failed','cancelled')""", (tid,),
+        ).fetchone()
+        if (anchor and not anchor["topic_id"] and not anchor["topic_locked"]
+                and not semantic_router._has_active_subtasks(db, anchor["id"])):
+            organizer.submit({"id": anchor["id"]})
 
 
 def publish(db, row, reply):
@@ -2543,6 +2557,7 @@ def cancel(tid: TaskId):
         except RuntimeError:
             if not loop.is_closed():
                 raise
+    _classify_terminal(tid)
     return _redact_subtask_item(dict(row))
 
 
@@ -2743,6 +2758,14 @@ def dependency_digest(rows, *, include_error=False):
 
 
 def claim(exclude_ids: tuple[int, ...] = ()):
+    settled = []
+    claimed = _claim(exclude_ids, settled)
+    for tid in settled:
+        _classify_terminal(tid)
+    return claimed
+
+
+def _claim(exclude_ids, settled):
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         excluded = ",".join("?" for _ in exclude_ids)
@@ -2809,6 +2832,7 @@ def claim(exclude_ids: tuple[int, ...] = ()):
                             ).fetchone()
                             if skipped_row:
                                 _settle_without_callback(db, skipped_row)
+                                settled.append(skipped_row["id"])
                             continue
                         if policy != "continue":
                             err = f"{detail}，已中止下游任务"
@@ -2820,6 +2844,7 @@ def claim(exclude_ids: tuple[int, ...] = ()):
                             if failed_row:
                                 notify_terminal_plugin_hooks(db, failed_row)
                                 _settle_without_callback(db, failed_row)
+                                settled.append(failed_row["id"])
                             continue
                 row = db.execute(
                     """UPDATE subtasks SET status='running', started_at=?, last_activity_at=?,
