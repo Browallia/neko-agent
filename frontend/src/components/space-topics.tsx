@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ArrowUpRight, ChevronDown, Pencil, Reply } from "lucide-react";
-import { shortDay, spaceTone, topicPreview, topicStatusLabels, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type SpaceTopic, type SpaceTopicsResponse, type TopicTodo, type TopicTurn } from "../lib/dream-types";
+import { shortDay, spaceTone, topicPreview, topicStatusLabels, type UpdateTopic, type DismissTopicAction, type SpaceTopic, type SpaceTopicsResponse, type TopicTodo } from "../lib/dream-types";
 import { todoDisplayDetail, todoDisplaySummary } from "../lib/todo-display";
 import { TopicFollowups, TopicWait } from "./topic-followups";
 import { statusLabels } from "./subtasks";
@@ -32,36 +32,35 @@ export function TopicTodoRow({ item, done, toggle, context }: {
   );
 }
 
-type TurnActions = { locate: (id: number) => void; quote: (id: number) => void };
-function Timeline({ turns, locate, quote }: TurnActions & { turns: TopicTurn[] }) {
-  return (
-    <ol className="topic-timeline">
-      {turns.map((turn) => (
-        <li key={turn.id} className={turn.is_noise ? "topic-noise" : ""}>
-          <time dateTime={turn.created_at}>{turn.created_at.slice(5, 10)} {turn.created_at.slice(11, 16)}</time>
-          {turn.content && <b>{turn.content}</b>}
-          {turn.reply_excerpt && !turn.is_noise && <p>{turn.reply_excerpt}</p>}
-          <div className="topic-actions">
-            <button onClick={() => locate(turn.id)}>定位原文 <ArrowUpRight /></button>
-            <button onClick={() => quote(turn.id)}>引用原文 <Reply /></button>
-          </div>
-        </li>
-      ))}
-    </ol>
-  );
-}
+export type TurnActions = { locate: (id: number) => void; quote: (id: number) => void };
 
-type TopicActions = TurnActions & {
-  toggle: (mid: number, done: boolean) => Promise<boolean>;
-  update: UpdateTopic;
-  dismiss: DismissTopicAction;
-};
+type TopicActions = { update: UpdateTopic; dismiss: DismissTopicAction };
 
-function TopicCard({ topic: t, toggle, update, dismiss, locate, quote }: TopicActions & { topic: SpaceTopic }) {
+export function TopicRename({ topic: t, update }: { topic: SpaceTopic; update: UpdateTopic }) {
   const [renaming, setRenaming] = useState(false);
   const [title, setTitle] = useState(t.title);
   const [saving, setSaving] = useState(false);
-  const [renameError, setRenameError] = useState("");
+  const [error, setError] = useState("");
+  if (!renaming) return <button type="button" onClick={() => { setTitle(t.title); setError(""); setRenaming(true); }}>
+    <Pencil aria-hidden="true" /> 重命名
+  </button>;
+  return <form onSubmit={async (event) => {
+    event.preventDefault();
+    setSaving(true);
+    setError("");
+    try {
+      if (await update(t.id, { title: title.trim() })) setRenaming(false);
+      else setError("名称保存失败，请检查内容后重试");
+    } finally { setSaving(false); }
+  }}>
+    <input aria-label="主题名称" value={title} maxLength={80} required onChange={(event) => setTitle(event.target.value)} />
+    <button type="submit" disabled={saving || !title.trim()}>保存</button>
+    <button type="button" disabled={saving} onClick={() => setRenaming(false)}>取消</button>
+    {error && <small role="alert">{error}</small>}
+  </form>;
+}
+
+function TopicCard({ topic: t, update, dismiss, open }: TopicActions & { topic: SpaceTopic; open: (id: number) => void }) {
   const preview = topicPreview(t);
   const counts = [
     t.turn_count && `${t.turn_count} 轮对话`,
@@ -70,79 +69,57 @@ function TopicCard({ topic: t, toggle, update, dismiss, locate, quote }: TopicAc
   ].filter(Boolean);
   return (
     <article className={`topic-card ${spaceTone(t.space_slug)}`}>
-      <details>
-        <summary>
-          <span className="topic-card-heading">
-            <i className="topic-dot" />
-            <strong>{t.title}</strong>
-            {t.status === "active" && <span className="topic-status active">{topicStatusLabels.active}</span>}
-            <time dateTime={t.last_activity_at}>{shortDay(t.last_activity_at)}</time>
-          </span>
-          {preview && <p>{preview}</p>}
-          {t.status === "active" && <TopicWait wait_state={t.wait_state} wait_note={t.wait_note} />}
-          <span className="topic-card-footer">
-            <span className="topic-metrics">{counts.map((count) => <small key={count}>{count}</small>)}</span>
-            <span className="topic-expand"><span>展开</span><ChevronDown /></span>
-          </span>
-        </summary>
-        <div className="topic-card-body">
-          {t.conclusion && t.conclusion !== preview && <p>{t.conclusion}</p>}
-          {t.progress && t.progress !== preview && t.progress !== t.conclusion && <p>{t.progress}</p>}
-          {t.todos.length > 0 && <section>
-            <h4>待办</h4>
-            {t.todos.map((item) => <TopicTodoRow key={item.message_id} item={item} done={item.status === "done"} toggle={toggle} />)}
-          </section>}
-          {t.subtasks.length > 0 && <section>
-            <h4>子任务</h4>
-            {t.subtasks.map((s) => <div className="topic-subtask" key={s.id}>
-              <span className="topic-status">{statusLabels[s.status]}</span> <b>{s.title}</b>
-              {s.conclusion && <p>{s.conclusion}</p>}
-              <div className="topic-actions">
-                <button onClick={() => locate(s.result_message_id || s.anchor_message_id || s.message_id)}>
-                  {s.result_message_id ? "查看结果" : "定位原文"} <ArrowUpRight />
-                </button>
-              </div>
-            </div>)}
-          </section>}
-          {t.turns.length > 0 && <section><h4>对话</h4><Timeline turns={[...t.turns].reverse()} locate={locate} quote={quote} /></section>}
-          <div className="topic-actions">
-            {renaming ? <form onSubmit={async (event) => {
-              event.preventDefault();
-              setSaving(true);
-              setRenameError("");
-              try {
-                if (await update(t.id, { title: title.trim() })) setRenaming(false);
-                else setRenameError("名称保存失败，请检查内容后重试");
-              }
-              finally { setSaving(false); }
-            }}>
-              <input aria-label="主题名称" value={title} maxLength={80} required onChange={(event) => setTitle(event.target.value)} />
-              <button type="submit" disabled={saving || !title.trim()}>保存</button>
-              <button type="button" onClick={() => setRenaming(false)}>取消</button>
-            </form> : <button onClick={() => { setTitle(t.title); setRenameError(""); setRenaming(true); }}><Pencil /> 重命名</button>}
-          </div>
-          {renameError && renaming && <small role="alert">{renameError}</small>}
-        </div>
-      </details>
+      <button type="button" className="topic-card-link" onClick={() => open(t.id)}>
+        <span className="topic-card-heading">
+          <i aria-hidden="true" className="topic-dot" />
+          <strong>{t.title}</strong>
+          {t.pinned && <small>置顶</small>}
+          {t.status === "active" && <span className="topic-status active">{topicStatusLabels.active}</span>}
+          <time dateTime={t.last_activity_at}>{shortDay(t.last_activity_at)}</time>
+        </span>
+        {preview && <span className="topic-card-preview">{preview}</span>}
+        {t.status === "active" && <TopicWait wait_state={t.wait_state} wait_note={t.wait_note} />}
+        <span className="topic-card-footer">
+          <span className="topic-metrics">{counts.map((count) => <small key={count}>{count}</small>)}</span>
+          <span className="topic-expand">进入话题 <ArrowUpRight aria-hidden="true" /></span>
+        </span>
+      </button>
       <div className="topic-card-controls">
-        <TopicFollowups id={t.id} status={t.status} actions={topicFollowupTexts(t)} update={update} dismiss={dismiss} canRestore />
+        <TopicFollowups id={t.id} status={t.status} update={update} dismiss={dismiss} canRestore />
+        <div className="topic-actions"><TopicRename topic={t} update={update} /></div>
       </div>
     </article>
   );
 }
 
-export function SpaceTopicsView({ data, error, searched, ...actions }: TopicActions & {
-  data: SpaceTopicsResponse | null; error: string; searched: boolean;
+export function TopicLoading({ label }: { label: string }) {
+  return <div className="topic-loading" role="status">
+    {label}
+    <div aria-hidden="true"><span /><span /><span /></div>
+  </div>;
+}
+
+export function SpaceTopicsView({ data, error, searched, locate, quote, open, ...actions }: TopicActions & TurnActions & {
+  data: SpaceTopicsResponse | null; error: string; searched: boolean; open: (id: number) => void;
 }) {
-  if (error) return <p role="alert">{error}</p>;
-  if (!data) return <p aria-live="polite">正在读取主题…</p>;
-  if (!data.topics.length && !data.ungrouped_turns.length) return <p>{searched ? "没有匹配的主题或记录" : "暂无主题记录"}</p>;
+  if (!data) return error ? <p role="alert">{error}</p> : <TopicLoading label="正在读取主题…" />;
+  if (!data.topics.length && !data.ungrouped_turns.length) return <p>{error || (searched ? "没有匹配的主题或记录" : "暂无主题记录")}</p>;
   return (
     <div className="space-topics">
-      {data.topics.map((topic) => <TopicCard key={topic.id} topic={topic} {...actions} />)}
+      {error && <p role="alert">{error}</p>}
+      {data.topics.map((topic) => <TopicCard key={topic.id} topic={topic} open={open} {...actions} />)}
       {data.ungrouped_turns.length > 0 && <details className="topic-card topic-ungrouped">
         <summary>待整理记录 · {data.ungrouped_turns.length} 条 <ChevronDown /></summary>
-        <div className="topic-card-body"><Timeline turns={data.ungrouped_turns} {...actions} /></div>
+        <div className="topic-card-body"><ol className="topic-timeline">
+          {data.ungrouped_turns.map((turn) => <li key={turn.id}>
+            <time dateTime={turn.created_at}>{shortDay(turn.created_at)}</time>
+            <b>{turn.content || "会话记录"}</b>
+            <div className="topic-actions">
+              <button onClick={() => locate(turn.id)}>定位原文 <ArrowUpRight /></button>
+              <button onClick={() => quote(turn.id)}>引用原文 <Reply /></button>
+            </div>
+          </li>)}
+        </ol></div>
       </details>}
     </div>
   );

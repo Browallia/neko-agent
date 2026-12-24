@@ -1,6 +1,104 @@
-import { useState } from "react";
-import { AlertCircle, Check, CheckCircle2, ChevronRight, Loader2, Reply } from "lucide-react";
-import type { Quote, ToolTrace } from "../lib/chat-types";
+import { useEffect, useRef, useState } from "react";
+import { ArrowUpRight, AlertCircle, Check, CheckCircle2, ChevronRight, Loader2, Reply } from "lucide-react";
+import type { Quote, ToolTrace, Turn } from "../lib/chat-types";
+
+import { topicStatusLabels, type SpaceTopic } from "../lib/dream-types";
+
+export function TurnTopicEntry({ turn, disabled, open, load, assign }: {
+  turn: Turn;
+  disabled?: boolean;
+  open: (id: number) => void;
+  load: (space: string, signal: AbortSignal) => Promise<SpaceTopic[]>;
+  assign: (id: number) => Promise<boolean>;
+}) {
+  // Callbacks are reached through the subtask card, not the topic timeline.
+  if (!turn.domain || turn.callback_subtask_id != null) return null;
+  // Automatically assigned turns may not have been explicitly remembered yet.
+  if (turn.topic_id && turn.topic_title) return <span className="turn-topic-entry">
+    <span aria-hidden="true">/</span>
+    <button type="button" className="turn-topic-link" title={turn.topic_title}
+      aria-label={`进入话题：${turn.topic_title}`}
+      onClick={() => open(turn.topic_id!)}>
+      <span>{turn.topic_title}</span><ArrowUpRight aria-hidden="true" />
+    </button>
+  </span>;
+  if (!turn.archived) return null;
+  return <TopicPicker key={turn.domain} space={turn.domain} disabled={disabled} load={load} assign={assign} />;
+}
+
+function TopicPicker({ space, disabled, load, assign }: {
+  space: string;
+  disabled?: boolean;
+  load: (space: string, signal: AbortSignal) => Promise<SpaceTopic[]>;
+  assign: (id: number) => Promise<boolean>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [options, setOptions] = useState<SpaceTopic[] | null>(null);
+  const [query, setQuery] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const root = useRef<HTMLSpanElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const loadTopics = useRef(load);
+  loadTopics.current = load;
+  useEffect(() => {
+    if (!open) return;
+    function onPointerDown(event: PointerEvent) {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      trigger.current?.focus();
+    }
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    const request = new AbortController();
+    setOptions(null);
+    setQuery("");
+    setError("");
+    loadTopics.current(space, request.signal).then((items) => {
+      if (!request.signal.aborted) setOptions(items);
+    }).catch(() => {
+      if (!request.signal.aborted) setError("无法读取话题，请重新打开");
+    });
+    return () => request.abort();
+  }, [open, space]);
+  const term = query.trim().toLowerCase();
+  const matches = term ? options?.filter((topic) => topic.title.toLowerCase().includes(term)) : options;
+  return <span className="turn-topic-entry" ref={root} onBlur={(event) => {
+    // Close for focus moving to another control (e.g. Tab), not a scrollbar
+    // click or a WebKit click on an option that does not take focus.
+    if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+  }}>
+    <button type="button" ref={trigger} className="turn-topic-add" disabled={disabled || saving}
+      aria-expanded={open} onClick={() => setOpen(!open)}>+ 归入话题</button>
+    {open && <span className="turn-topic-picker" aria-label="选择进行中的话题">
+      {error && <span role="alert">{error}</span>}
+      {!!options?.length && <input type="search" aria-label="搜索话题" placeholder="搜索话题"
+        value={query} onChange={(event) => setQuery(event.target.value)} />}
+      {!matches ? (!error && <span role="status">正在读取话题…</span>) : matches.length ? matches.map((topic) => (
+        <button key={topic.id} type="button" disabled={saving} onClick={async () => {
+          setSaving(true);
+          setError("");
+          try {
+            if (await assign(topic.id)) setOpen(false);
+            else setError("归类失败，请重试");
+          } finally { setSaving(false); }
+        }}>{topic.title} <small>{topicStatusLabels[topic.status]}</small></button>
+      )) : <span>{term ? "未找到匹配的话题" : "暂无进行中的话题"}</span>}
+    </span>}
+  </span>;
+}
 
 export function QuoteButton({ quote, compact = true, disabled, onQuote }: {
   quote: Quote;

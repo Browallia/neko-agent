@@ -475,7 +475,9 @@ def test_curate_wiki_merge_prune_guardrails_and_rollback(env_home, client, monke
 
 
 def test_morning_briefing_wiki_section_and_delete_sync(env_home, client, monkeypatch):  # noqa: F811
-    now = datetime.now().astimezone()
+    now = datetime.now().astimezone().replace(microsecond=0)
+    # Keep the seeded Wiki update inside the briefing's cutoff across clock ticks.
+    monkeypatch.setattr(wiki, "now", lambda: now.isoformat(timespec="seconds"))
     with storage.database() as db:
         p1 = wiki.compile_to_wiki(
             db, space_slug="work", title="LLM Wiki 准入架构", content="结论：先判准入默认拒绝。", source="subtask"

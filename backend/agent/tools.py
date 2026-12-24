@@ -137,6 +137,7 @@ def write_record(name, args, turn):
                 raise ValueError("待办不存在")
             propose_memory(db, "daily")
             db.notify("message", mid)
+            db.notify("topics")
             db.notify("briefing")
             result = {"message_id": mid}
             if action == "reschedule":
@@ -232,6 +233,7 @@ def write_record(name, args, turn):
                     (mid, due_at, computed_summary or None),
                 )
                 db.notify("message", mid)
+            db.notify("topics")
         elif args["category"] == "trade":
             symbol = args.get("symbol")
             db.execute(

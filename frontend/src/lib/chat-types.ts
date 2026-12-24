@@ -302,6 +302,9 @@ export type Turn = {
   guardian?: { message: string; title: string; wiki_page_id?: number };
   topic?: { title?: string; progress?: string; conclusion?: string };
   topic_parent?: number;
+  topic_id?: number | null;
+  topic_title?: string | null;
+  topic_status?: TopicStatus | null;
   reply_to: number | null;
   quoted_role: Quote["quoted_role"] | null;
   quoted_text: string | null;

@@ -20,7 +20,7 @@ MEM = ROOT / "memory"
 logger = logging.getLogger(__name__)
 FILES = {key: ("investing" if key == "stock" else key) for key in LABELS}
 
-TURN_SQL = """SELECT m.*,
+TURN_SQL = """SELECT m.*, st.title AS topic_title, st.status AS topic_status,
             (SELECT id FROM subtasks WHERE anchor_message_id=m.id
               OR (message_id=m.id AND anchor_message_id IS NULL) ORDER BY id LIMIT 1) AS subtask_id,
             CASE WHEN m.callback_subtask_id IS NOT NULL THEN
@@ -38,7 +38,7 @@ TURN_SQL = """SELECT m.*,
             (SELECT due_at FROM tasks WHERE source_msg_id=m.id) AS due_at,
             (SELECT completed_at FROM tasks WHERE source_msg_id=m.id) AS completed_at,
             (SELECT summary FROM tasks WHERE source_msg_id=m.id) AS task_summary
-            FROM messages m """
+            FROM messages m LEFT JOIN space_topics st ON st.id=m.topic_id AND st.space_slug=m.domain """
 
 MORNING_MANUAL_DAY_KEY = "morning_briefing_manual_day"
 
@@ -1307,6 +1307,9 @@ def hydrate_turns(db, rows):
     turns = [dict(r) for r in rows]
     if not turns:
         return turns
+    for turn in turns:
+        if turn.get("topic_title"):
+            turn["topic_title"] = topics.strip_markdown_plain(turn["topic_title"], 80)
     ids = [t["id"] for t in turns]
     reply_media = media.by_message(db, ids)
     _hydrate_callbacks(db, turns)
@@ -1467,8 +1470,6 @@ def hydrate_turns(db, rows):
             else:
                 todo.pop("archived", None)
     if briefing_topics:
-        from backend.knowledge import topics
-
         topics.reconcile_briefing_topics(db, briefing_topics)
     if briefing_proposals:
         from backend.knowledge import dreaming

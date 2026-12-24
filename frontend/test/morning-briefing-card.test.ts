@@ -369,6 +369,7 @@ test("a briefing completion refreshes the library without global loading or erro
     const setChanging = (value) => changing.push(value);
     const setError = (value) => errors.push(value);
     const setTodos = (update) => todos = update(todos);
+    const detailResource = { update: () => {} };
     const setTurns = (update) => update([]);
     const api = async (path, request) => {
       if (path !== "tasks/42" || request.method !== "PATCH") throw new Error("Rejected");
@@ -647,7 +648,8 @@ test("App sends immediate Toast undo after the original topic change", async () 
     const topicRequests = { current: pending };
     const authGeneration = { current: 0 };
     const panelRef = { current: "" };
-    const setSpaceData = () => {};
+    const spaceResource = { update: () => {} };
+    const detailResource = { update: () => {} };
     const setTurns = () => {};
     const setTopicDataRevision = () => {};
     const updateTopicsInDreams = () => {};

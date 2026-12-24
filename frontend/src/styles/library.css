@@ -394,3 +394,59 @@ dialog.space-management-dialog[open] {
   .turn-toolbar .turn-actions svg.lucide, .mine-row .actions button svg.lucide { width: 16px; height: 16px; }
   .turn-toolbar .toolbar-sep { width: 0; margin-inline: 0 auto; }
 }
+
+.turn-meta-left:has(.turn-topic-entry) { min-width: 0; max-width: 100%; flex-wrap: wrap; }
+.turn-topic-entry { display: inline-flex; align-items: center; gap: 4px; position: relative; min-width: 0; max-width: 100%; color: var(--text-tertiary); }
+.turn-toolbar .turn-meta-left button.turn-topic-link,
+.turn-toolbar .turn-meta-left button.turn-topic-add { display: inline-flex; align-items: center; border-radius: var(--radius-pill); max-width: min(196px, 42vw); }
+.turn-topic-link { min-width: 0; color: var(--accent-primary); background: var(--accent-soft); }
+.turn-topic-link:hover { color: var(--accent-hover); }
+.turn-topic-link > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.turn-topic-link svg { flex: none; }
+.turn-topic-add { border: 1px dashed var(--border-default); }
+.turn-topic-add:hover { color: var(--text-primary); background: var(--bg-hover); }
+.turn-topic-picker {
+  position: absolute;
+  z-index: 5;
+  inset-inline-start: 0;
+  top: calc(100% + 4px);
+  display: grid;
+  gap: 3px;
+  width: min(240px, 49vw);
+  max-height: 168px;
+  overflow: auto;
+  padding: 6px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-card);
+}
+.turn-topic-picker input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+}
+@media (pointer: coarse) {
+  .turn-topic-picker input { font-size: 16px; }
+}
+.turn-toolbar .turn-meta-left .turn-topic-picker button {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  height: auto;
+  padding-block: 4px;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.turn-topic-picker button:hover { background: var(--bg-hover); }
+.turn-topic-picker small { color: var(--text-secondary); }
+@media (max-width: 640px) {
+  .turn-toolbar .turn-meta-left:has(.turn-topic-entry) { flex-basis: 100%; }
+}

@@ -596,6 +596,8 @@ def test_wait_followup_survives_six_days_then_dismisses_everywhere(client):
         dreaming.write_report(report, dreaming.render_dream_markdown(report))
         briefing = dreaming.morning_message(db, now)
         bid = add_turn(db, now, "", morning_briefing=json.dumps(briefing))
+    detail_path = f"/api/topics/{topic}"
+    assert client.get(detail_path).json()["next_action_items"] == [proposal]
     space_path = "/api/spaces/daily/topics"
     assert client.get(space_path).json()["topics"][0]["next_actions"] == [quote]
     assert client.get(space_path).json()["topics"][0]["wait_state"] == "waiting_external"
@@ -611,6 +613,7 @@ def test_wait_followup_survives_six_days_then_dismisses_everywhere(client):
     assert (
         client.get("/api/dreams").json()[0]["report"]["topics"][0]["next_actions"] == []
     )
+    assert client.get(detail_path).json()["next_action_items"] == []
     assert client.get(space_path).json()["topics"][0]["next_actions"] == []
     with storage.database() as db:
         assert make_report(db, now, adapter)["topics"][0]["next_actions"] == []

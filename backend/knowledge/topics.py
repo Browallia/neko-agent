@@ -661,10 +661,14 @@ DECISION = re.compile(
 )
 
 
-def _space_rows(db, space, *, cutoff=None, limit=None):
+def _space_rows(db, space, *, cutoff=None, limit=None, topic_id=None):
     clauses = ["m.domain=?", "m.callback_subtask_id IS NULL"]
     args = [space]
     related = "(s.message_id=m.id OR s.anchor_message_id=m.id)"
+    if topic_id is not None:
+        clauses.append("m.topic_id=?")
+        args.append(topic_id)
+    order = "julianday(m.created_at) DESC,m.id DESC" if topic_id is not None else "m.id DESC"
     if cutoff:
         clauses.append(f"""(julianday(m.created_at)>=julianday(?) OR EXISTS(
             SELECT 1 FROM subtasks s WHERE {related}
@@ -673,7 +677,7 @@ def _space_rows(db, space, *, cutoff=None, limit=None):
     sql = f"""SELECT m.*,t.status AS todo_status,t.summary AS todo_summary,t.due_at AS todo_due_at,(SELECT name FROM attachments WHERE message_id=m.id ORDER BY id LIMIT 1) AS attachment,
               EXISTS(SELECT 1 FROM subtasks s WHERE {related}) AS has_subtask
               FROM messages m LEFT JOIN tasks t ON t.source_msg_id=m.id
-              WHERE {" AND ".join(clauses)} ORDER BY m.id DESC"""
+              WHERE {" AND ".join(clauses)} ORDER BY {order}"""
     rows = (
         r
         for r in db.execute(sql, args)
@@ -1504,30 +1508,11 @@ def fetch_space_topics(
         items = by_topic.get(topic["id"], [])
         if not items and not (topic["locked"] or topic["pinned"] or topic["status_locked"]):
             continue
-        data = public_topic(topic)
-        for key, maximum in (
-            ("title", 80),
-            ("summary", 80),
-            ("progress", 60),
-            ("conclusion", 160),
-        ):
-            data[key] = strip_markdown_plain(data[key], maximum)
+        data = _topic_metadata(topic)
         if not data["title"]:
             continue
         tasks = [
-            {
-                "id": s["id"],
-                "title": strip_markdown_plain(s["title"], 120),
-                "status": s["status"],
-                "conclusion": subtask_conclusion(s, 200),
-                "message_id": s["message_id"],
-                "anchor_message_id": s["anchor_message_id"],
-                "result_message_id": s["result_message_id"],
-                "created_at": s["created_at"],
-                "finished_at": s["finished_at"],
-                "task_mode": s["task_mode"],
-                "next": strip_markdown_plain(subtask_closeout(s).get("next"), 120),
-            }
+            _subtask_item(s)
             for row in items
             for s in subtasks.get(row["id"], [])
             if (s["anchor_message_id"] or s["message_id"]) == row["id"]
@@ -1567,3 +1552,123 @@ def fetch_space_topics(
         else []
     )
     return {"space_slug": space_slug, "topics": result, "ungrouped_turns": ungrouped}
+
+
+# Use the canonical dispatch anchor, falling back to the source message.
+# The two arms can use the separate anchor and source indexes.
+_TOPIC_TASK_LINK = "(s.anchor_message_id=m.id OR (s.anchor_message_id IS NULL AND s.message_id=m.id))"
+_TOPIC_MEMBERS = "m.topic_id=t.id AND m.domain=t.space_slug AND m.callback_subtask_id IS NULL"
+
+
+def _topic_metadata(row):
+    data = public_topic(row)
+    for key, maximum in (("title", 80), ("summary", 80), ("progress", 60), ("conclusion", 160)):
+        data[key] = strip_markdown_plain(data[key], maximum)
+    return data
+
+
+def _subtask_item(s):
+    return {
+        "id": s["id"],
+        "title": strip_markdown_plain(s["title"], 120),
+        "status": s["status"],
+        "conclusion": subtask_conclusion(s, 200),
+        "message_id": s["message_id"],
+        "anchor_message_id": s["anchor_message_id"],
+        "result_message_id": s["result_message_id"],
+        "created_at": s["created_at"],
+        "finished_at": s["finished_at"],
+        "task_mode": s["task_mode"],
+        "next": strip_markdown_plain(subtask_closeout(s).get("next"), 120),
+    }
+
+
+def fetch_topic_detail(db, topic):
+    rows = _space_rows(db, topic["space_slug"], topic_id=topic["id"])
+    visible_ids = {row["id"] for row in rows}
+    tasks = []
+    by_anchor = {}
+    for row in db.execute(
+        f"""SELECT s.* FROM messages m JOIN subtasks s ON {_TOPIC_TASK_LINK}
+            WHERE m.topic_id=? AND m.domain=? AND m.callback_subtask_id IS NULL
+            ORDER BY julianday(s.created_at) DESC,s.id DESC""",
+        (topic["id"], topic["space_slug"]),
+    ):
+        anchor = row["anchor_message_id"] or row["message_id"]
+        if anchor in visible_ids and valid_subtask(row):
+            tasks.append(_subtask_item(row))
+            by_anchor.setdefault(anchor, []).append(row["id"])
+    turns = [
+        dict(_turn_item(row), subtask_ids=by_anchor.get(row["id"], []), has_report=bool(row["report_path"]))
+        for row in rows if not (row["filed"] and row["todo_status"])
+    ]
+    todos = [todo_item(row) for row in rows if row["todo_status"]]
+    return dict(
+        _topic_metadata(topic), turns=turns, subtasks=tasks, todos=todos,
+        turn_count=len(turns), subtask_count=len(tasks), todo_count=len(todos),
+        open_todo_count=sum(item["status"] == "todo" for item in todos),
+    )
+
+
+def fetch_space_topic_summaries(db, space_slug, *, q="", status="all", limit=50):
+    """Count stored memberships in SQL without loading bodies or report snapshots.
+
+    Safety filtering happens on text matches/excerpts, not on stored counts.
+    """
+    args = {"space": space_slug, "status": status, "limit": limit, "q": q.strip().casefold()}
+    search = ungrouped_search = ""
+    if args["q"] or status == "all":
+        db.create_function("topic_safe_turn", 4, lambda content, reply, quoted_text, tool_calls: safe_turn(
+            dict(content=content, reply=reply, quoted_text=quoted_text, tool_calls=tool_calls)), deterministic=True)
+    safe = "topic_safe_turn(m.content,m.reply,m.quoted_text,m.tool_calls)"
+    if args["q"]:
+        db.create_function("topic_fold", 1, lambda value: (value or "").casefold(), deterministic=True)
+        db.create_function("topic_safe_task", 3, lambda title, prompt, result: (
+            valid_subtask(dict(title=title, prompt=prompt)) and not SECRET.search(result or "")
+        ), deterministic=True)
+        message_search = "instr(topic_fold(m.content || char(10) || m.reply), :q)>0"
+        search = f"""AND (
+            instr(topic_fold(t.title || char(10) || t.summary || char(10) || t.progress || char(10) || t.conclusion), :q)>0
+            OR EXISTS(SELECT 1 FROM messages m WHERE {_TOPIC_MEMBERS} AND {message_search} AND {safe})
+            OR EXISTS(SELECT 1 FROM messages m JOIN subtasks s ON {_TOPIC_TASK_LINK}
+               WHERE {_TOPIC_MEMBERS} AND instr(topic_fold(s.title || char(10) || coalesce(s.result,'')), :q)>0
+               AND {safe} AND topic_safe_task(s.title,s.prompt,s.result))
+        )"""
+        ungrouped_search = f"AND {message_search}"
+    status_filter = "AND t.status=:status" if status != "all" else ""
+    summaries = [
+        _topic_metadata(row) for row in db.execute(
+            f"""WITH selected AS MATERIALIZED (
+                SELECT t.* FROM space_topics t WHERE t.space_slug=:space {status_filter}
+                AND trim(t.title)<>'' AND (t.locked OR t.pinned OR t.status_locked
+                    OR EXISTS(SELECT 1 FROM messages m WHERE {_TOPIC_MEMBERS}))
+                {search}
+                ORDER BY t.pinned DESC,t.last_activity_at DESC,t.id DESC LIMIT :limit
+            ) SELECT t.*,
+                (SELECT count(*) FROM messages m LEFT JOIN tasks a ON a.source_msg_id=m.id
+                 WHERE {_TOPIC_MEMBERS} AND NOT (coalesce(m.filed,0)<>0 AND coalesce(a.status,'')<>'')) AS turn_count,
+                (SELECT count(*) FROM messages m JOIN tasks a ON a.source_msg_id=m.id
+                 WHERE {_TOPIC_MEMBERS} AND coalesce(a.status,'')<>'') AS todo_count,
+                (SELECT count(*) FROM messages m JOIN tasks a ON a.source_msg_id=m.id
+                 WHERE {_TOPIC_MEMBERS} AND a.status='todo') AS open_todo_count,
+                (SELECT count(*) FROM messages m JOIN subtasks s ON {_TOPIC_TASK_LINK}
+                 WHERE {_TOPIC_MEMBERS}) AS subtask_count
+                FROM selected t ORDER BY t.pinned DESC,t.last_activity_at DESC,t.id DESC""", args,
+        )
+    ]
+    ungrouped = []
+    if status == "all":
+        db.create_function("topic_decision", 1, lambda content: bool(DECISION.search(content or "")),
+                           deterministic=True)
+        db.create_function("topic_inbox_preview", 1, lambda content: strip_markdown_plain(content, 160),
+                           deterministic=True)
+        ungrouped = [dict(row) for row in db.execute(
+            f"""SELECT m.id,m.created_at,coalesce(nullif(topic_inbox_preview(m.content),''),
+                CASE WHEN EXISTS(SELECT 1 FROM attachments WHERE message_id=m.id) THEN '附件' ELSE '' END) AS content
+                FROM messages m WHERE m.domain=:space AND m.topic_id IS NULL AND m.callback_subtask_id IS NULL
+                {ungrouped_search} AND (m.archived OR EXISTS(SELECT 1 FROM tasks WHERE source_msg_id=m.id)
+                    OR EXISTS(SELECT 1 FROM subtasks s WHERE s.anchor_message_id=m.id OR s.message_id=m.id)
+                    OR topic_decision(m.content)) AND {safe}
+                ORDER BY m.id DESC LIMIT :limit""", args,
+        )]
+    return {"space_slug": space_slug, "topics": summaries, "ungrouped_turns": ungrouped}

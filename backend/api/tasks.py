@@ -50,6 +50,7 @@ def add_task(body: TaskCreate):
             (mid, body.due_at, summary or None),
         )
         propose_memory(db, domain)
+        db.notify("topics")
         db.notify("message", mid)
         db.notify("briefing")
         return fetch_turn(db, mid)
@@ -113,6 +114,8 @@ def toggle_task(mid: int, body: TaskToggle):
         if not turn or not turn["is_task"]:
             raise HTTPException(404, "待办不存在")
         propose_memory(db, "daily")
+        if turn["domain"]:
+            db.notify("topics")
         db.notify("message", mid)
         db.notify("briefing")
         return {
