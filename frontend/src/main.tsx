@@ -145,6 +145,8 @@ import {
 import { useVersionUpdate } from "./hooks/use-version-update";
 import { buildDrift, refreshProtected, requestBuildRefresh } from "./lib/update-client";
 import { WebSearchSettings, type WebSearchPreferences } from "./components/web-search-settings";
+import { SubtaskBoard } from "./components/subtask-board";
+import type { BoardFilter } from "./lib/subtask-board";
 import {
   CallbackBanner,
   CallbackDelivery,
@@ -157,6 +159,7 @@ import {
   runnerLabels,
   useSubtasks,
   type Subtask,
+  type BoardRow,
 } from "./components/subtasks";
 
 type SpaceScene = { slug: string; name: string; sample: string; icon?: string | null };
@@ -602,9 +605,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }, [mobile]);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("");
-  const [taskFilter, setTaskFilter] = useState<
-    "all" | "active" | "done" | "error"
-  >("all");
+  const [taskFilter, setTaskFilter] = useState<BoardFilter>("all");
+  const [boardExpansion, setBoardExpansion] = useState<Record<string, boolean>>({});
+  const [taskComposerOpen, setTaskComposerOpen] = useState(false);
   const [limit, setLimit] = useState(100);
   const [target, setTarget] = useState<number>();
   const [briefingDate, setBriefingDate] = useState<string>(() => new Date().toLocaleDateString("sv-SE"));
@@ -1199,7 +1202,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
   });
 
-  const tasks = Object.values(queue.tasks).sort((a, b) => b.id - a.id);
+  const tasks = useMemo(() => Object.values(queue.tasks), [queue.tasks]);
   const pendingCount = tasks.filter(pending).length;
   const pendingTaskTurnIds = useMemo(() => {
     const ids = new Set<number>();
@@ -1217,19 +1220,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
     return ids;
   }, [queue.tasks, turns]);
-  const filteredTasks = tasks.filter((t) => {
-    if (taskFilter === "active") return pending(t);
-    if (taskFilter === "done") return t.status === "done";
-    if (taskFilter === "error")
-      return t.status === "failed" || t.status === "cancelled";
-    return true;
-  });
-
-  function taskCard(task: Subtask, inDrawer = false) {
+  function taskCard(task: Subtask, board?: BoardRow) {
     return (
       <TaskCard
         key={task.id}
         task={task}
+        board={board}
         blocked={changing}
         json={json}
         api={api}
@@ -1241,7 +1237,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           mutate("subtasks/" + task.id + "/" + action, body ?? {}, "POST")
         }
         onLocate={
-          inDrawer
+          board
             ? () => {
                 dismissDialog(drawer.current);
                 go("主会话", task.result_message_id || task.anchor_message_id || task.message_id);
@@ -3796,12 +3792,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         build={newBuild} onRefresh={refreshBuild} update={versionUpdate} />
       <ModalDialog
         ref={drawer}
-        className="app-drawer"
+        className={panel === "子任务" ? "app-drawer subtask-board-drawer" : "app-drawer"}
         open={Boolean(panel)}
         sheet
         aria-label={panel}
         onDismiss={() => {
           setPanel(undefined);
+          setTaskComposerOpen(false);
           setQuickEntryError("");
         }}
       >
@@ -3809,6 +3806,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           <SheetHandle />
           <h2>{panel}</h2>
           <div className="spacer" />
+          {panel === "子任务" && <button type="button" className="board-new-task" aria-expanded={taskComposerOpen}
+            aria-controls="board-task-composer" onClick={() => setTaskComposerOpen(open => !open)}>
+            {taskComposerOpen ? "收起新建" : "新建任务"}
+          </button>}
           <DialogClose />
         </header>
         <section className="app-drawer-body" key={panel} ref={drawerBody}>
@@ -3816,189 +3817,164 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {warning}
           {panel === "子任务" && (
             <>
-              <form
-                className="card"
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  const prompt = newTaskPrompt.trim();
-                  if (!prompt) return;
-                  const payload: Record<string, any> = {
-                    prompt,
-                    target_provider: newTaskProvider,
-                  };
-                  if (newTaskTitle.trim()) payload.title = newTaskTitle.trim();
-                  if (newTaskModel) payload.target_model = newTaskModel;
-                  if (taskLevels?.length) {
-                    payload.target_effort = taskLevels.includes(taskEffort) ? taskEffort : "";
-                  }
-                  const ok = await mutate("subtasks", payload, "POST");
-                  if (ok) {
-                    setNewTaskTitle("");
-                    setNewTaskPrompt("");
-                    setToast({ message: "已加入后台处理队列" });
-                  }
-                }}
-              >
-                <strong>新建后台任务</strong>
-                <div className="drawer-select-stack">
-                  <CustomSelect
-                    ariaLabel="执行器"
-                    value={newTaskProvider}
-                    options={[
-                      {
-                        value: "auto",
-                        label: "智能自动",
-                        badge: "优先本机 CLI",
-                        badgeTone: "default",
-                        description: "依据路由记忆与可用执行器自动选择",
-                      },
-                      ...Object.keys(allSubtaskRoutes).map((key) => {
-                        const meta = resolveProviderMeta(key, stats?.providers);
-                        return {
-                          value: key,
-                          label: meta.name,
-                          dotColor: meta?.color,
-                          description: allSubtaskRoutes[key]?.[0]
-                            ? `默认模型：${allSubtaskRoutes[key][0]}`
-                            : undefined,
-                        };
-                      }),
-                    ]}
-                    onChange={(val) => {
-                      setNewTaskProvider(val);
-                      setNewTaskModel("");
-                      setTaskEffort("");
-                    }}
-                  />
-                  {activeSubtaskModels.length > 0 && (
+              <div id="board-task-composer" hidden={!taskComposerOpen}>
+                <form
+                  className="card"
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const prompt = newTaskPrompt.trim();
+                    if (!prompt) return;
+                    const payload: Record<string, any> = {
+                      prompt,
+                      target_provider: newTaskProvider,
+                    };
+                    if (newTaskTitle.trim()) payload.title = newTaskTitle.trim();
+                    if (newTaskModel) payload.target_model = newTaskModel;
+                    if (taskLevels?.length) {
+                      payload.target_effort = taskLevels.includes(taskEffort) ? taskEffort : "";
+                    }
+                    const ok = await mutate("subtasks", payload, "POST");
+                    if (ok) {
+                      setNewTaskTitle("");
+                      setNewTaskPrompt("");
+                      setToast({ message: "已加入后台处理队列" });
+                    }
+                  }}
+                >
+                  <strong>新建后台任务</strong>
+                  <div className="drawer-select-stack">
                     <CustomSelect
-                      ariaLabel="子任务模型"
-                      value={newTaskModel}
+                      ariaLabel="执行器"
+                      value={newTaskProvider}
                       options={[
                         {
-                          value: "",
-                          label: "默认模型",
-                          badge: activeSubtaskModels[0],
+                          value: "auto",
+                          label: "智能自动",
+                          badge: "优先本机 CLI",
                           badgeTone: "default",
-                          description: "跟随该执行器的首选模型",
+                          description: "依据路由记忆与可用执行器自动选择",
                         },
-                        ...activeSubtaskModels.map((m) => {
-                          const fmt = formatModelDisplay(newTaskProvider, m);
+                        ...Object.keys(allSubtaskRoutes).map((key) => {
+                          const meta = resolveProviderMeta(key, stats?.providers);
                           return {
-                            value: m,
-                            label: fmt.title,
-                            badge: fmt.tier,
-                            badgeTone: fmt.tierTone,
-                            description: fmt.description,
-                            meta: fmt.raw !== "default" ? fmt.raw : undefined,
+                            value: key,
+                            label: meta.name,
+                            dotColor: meta?.color,
+                            description: allSubtaskRoutes[key]?.[0]
+                              ? `默认模型：${allSubtaskRoutes[key][0]}`
+                              : undefined,
                           };
                         }),
                       ]}
                       onChange={(val) => {
-                        if (val !== newTaskModel) setTaskEffort("");
-                        setNewTaskModel(val);
+                        setNewTaskProvider(val);
+                        setNewTaskModel("");
+                        setTaskEffort("");
                       }}
                     />
-                  )}
-                  <EffortSelector
-                    options={taskLevels}
-                    value={taskEffort}
-                    onChange={setTaskEffort}
-                  />
-                </div>
-                <input
-                  type="text"
-                  placeholder="任务标题（可选）"
-                  maxLength={100}
-                  value={newTaskTitle}
-                  onChange={(e) => setNewTaskTitle(e.target.value)}
-                />
-                <textarea
-                  rows={3}
-                  className="drawer-textarea"
-                  placeholder="写下想交给后台深入调研或处理的事项…"
-                  value={newTaskPrompt}
-                  onChange={(e) => setNewTaskPrompt(e.target.value)}
-                  required
-                />
-                <button
-                  className="primary"
-                  type="submit"
-                  disabled={
-                    changing ||
-                    !newTaskPrompt.trim() ||
-                    !Object.keys(allSubtaskRoutes).length
-                  }
-                >
-                  <Send />
-                  开始处理
-                </button>
-              </form>
-              <div className="card">
-                <small>或在对话框快捷填入：</small>
-                <div
-                  className="filters"
-                  style={{ marginTop: 8, marginBottom: 0 }}
-                >
-                  {Object.entries(allSubtaskRoutes).map(
-                    ([route, routeModels]) => (
-                      <button
-                        key={route}
-                        className="pill"
-                        disabled={busy || files.length > 0}
-                        onClick={() => {
-                          dismissDialog(drawer.current);
-                          go("主会话");
-                          setDraft(
-                            "/dispatch " +
-                              route +
-                              " " +
-                              draft.replace(
-                                dispatchPrefix,
-                                "",
-                              ),
-                          );
-                          requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+                    {activeSubtaskModels.length > 0 && (
+                      <CustomSelect
+                        ariaLabel="子任务模型"
+                        value={newTaskModel}
+                        options={[
+                          {
+                            value: "",
+                            label: "默认模型",
+                            badge: activeSubtaskModels[0],
+                            badgeTone: "default",
+                            description: "跟随该执行器的首选模型",
+                          },
+                          ...activeSubtaskModels.map((m) => {
+                            const fmt = formatModelDisplay(newTaskProvider, m);
+                            return {
+                              value: m,
+                              label: fmt.title,
+                              badge: fmt.tier,
+                              badgeTone: fmt.tierTone,
+                              description: fmt.description,
+                              meta: fmt.raw !== "default" ? fmt.raw : undefined,
+                            };
+                          }),
+                        ]}
+                        onChange={(val) => {
+                          if (val !== newTaskModel) setTaskEffort("");
+                          setNewTaskModel(val);
                         }}
-                      >
-                        <Terminal />
-                        {runnerLabels[route] || route} ({routeModels[0]})
-                      </button>
-                    ),
-                  )}
+                      />
+                    )}
+                    <EffortSelector
+                      options={taskLevels}
+                      value={taskEffort}
+                      onChange={setTaskEffort}
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="任务标题（可选）"
+                    maxLength={100}
+                    value={newTaskTitle}
+                    onChange={(e) => setNewTaskTitle(e.target.value)}
+                  />
+                  <textarea
+                    rows={3}
+                    className="drawer-textarea"
+                    placeholder="写下想交给后台深入调研或处理的事项…"
+                    value={newTaskPrompt}
+                    onChange={(e) => setNewTaskPrompt(e.target.value)}
+                    required
+                  />
+                  <button
+                    className="primary"
+                    type="submit"
+                    disabled={
+                      changing ||
+                      !newTaskPrompt.trim() ||
+                      !Object.keys(allSubtaskRoutes).length
+                    }
+                  >
+                    <Send />
+                    开始处理
+                  </button>
+                </form>
+                <div className="card">
+                  <small>或在对话框快捷填入：</small>
+                  <div
+                    className="filters"
+                    style={{ marginTop: 8, marginBottom: 0 }}
+                  >
+                    {Object.entries(allSubtaskRoutes).map(
+                      ([route, routeModels]) => (
+                        <button
+                          key={route}
+                          className="pill"
+                          disabled={busy || files.length > 0}
+                          onClick={() => {
+                            dismissDialog(drawer.current);
+                            go("主会话");
+                            setDraft(
+                              "/dispatch " +
+                                route +
+                                " " +
+                                draft.replace(
+                                  dispatchPrefix,
+                                  "",
+                                ),
+                            );
+                            requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+                          }}
+                        >
+                          <Terminal />
+                          {runnerLabels[route] || route} ({routeModels[0]})
+                        </button>
+                      ),
+                    )}
+                  </div>
                 </div>
               </div>
               {queue.warning && <p role="alert">{queue.warning}</p>}
-              <div className="filters">
-                {(
-                  [
-                    ["all", `全部 (${tasks.length})`],
-                    ["active", `进行中 (${tasks.filter(pending).length})`],
-                    [
-                      "done",
-                      `已完成 (${tasks.filter((t) => t.status === "done").length})`,
-                    ],
-                    [
-                      "error",
-                      `失败/取消 (${tasks.filter((t) => t.status === "failed" || t.status === "cancelled").length})`,
-                    ],
-                  ] as const
-                ).map(([k, label]) => (
-                  <button
-                    key={k}
-                    className="pill"
-                    aria-pressed={taskFilter === k}
-                    onClick={() => setTaskFilter(k)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              {filteredTasks.length ? (
-                filteredTasks.map((t) => taskCard(t, true))
-              ) : (
-                <p>这里还没有后台任务</p>
-              )}
+              <SubtaskBoard tasks={tasks} filter={taskFilter} setFilter={setTaskFilter} expansion={boardExpansion}
+                setExpansion={(key, expanded) => setBoardExpansion(previous => ({ ...previous, [key]: expanded }))}
+                renderTask={taskCard} />
             </>
           )}
           {panel === "模型与额度" && stats && (
