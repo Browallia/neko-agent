@@ -18,7 +18,7 @@ const loader = registerHooks({
     if (url.endsWith(".css")) return { format: "module", source: "", shortCircuit: true };
     if (url.endsWith(".tsx")) {
       const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
-        compilerOptions: { module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX },
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX },
       });
       return { format: "module", source: outputText, shortCircuit: true };
     }
@@ -78,4 +78,88 @@ test("zoom and download wait for the image load; a decode error reloads the blob
   act(() => container.querySelector("img")!.dispatchEvent(new window.Event("load")));
   assert.equal(enlarge.disabled, false);
   assert.equal(container.querySelector("a[download]")?.getAttribute("download"), "One");
+});
+
+function fittedBitmap(container: HTMLElement) {
+  const stage = container.querySelector<HTMLElement>(".image-lightbox-stage")!;
+  const img = stage.querySelector("img")!;
+  Object.defineProperties(stage, {
+    clientWidth: { value: 390 }, clientHeight: { value: 740 },
+  });
+  stage.getBoundingClientRect = () => new window.DOMRect(0, 52, 390, 740) as unknown as DOMRect;
+  Object.defineProperties(img, {
+    complete: { value: true }, naturalWidth: { value: 2880 },
+    offsetWidth: { value: 390 }, offsetHeight: { value: 293 },
+  });
+  act(() => img.dispatchEvent(new window.Event("load")));
+  return { stage, img };
+}
+
+function pointer(target: EventTarget, type: string, pointerId: number, clientX: number, clientY: number, pointerType = "touch") {
+  target.dispatchEvent(new window.PointerEvent(type, {
+    bubbles: true, button: type === "pointermove" ? -1 : 0, pointerId, clientX, clientY, pointerType,
+  }) as unknown as Event);
+}
+
+test("mouse drag clamps to the fitted bitmap bounds and releases outside the stage even if capture throws", async t => {
+  const { container, render } = setup(t, async () => new Response("image"));
+  await render();
+  const { img } = fittedBitmap(container);
+  const capture = t.mock.fn(() => { throw new Error("capture unavailable"); });
+  img.setPointerCapture = capture;
+  const enlarge = container.querySelector<HTMLButtonElement>('button[aria-label="放大"]')!;
+  act(() => enlarge.click());
+  assert.equal(img.style.transform, "translate(0px, 0px) scale(1.25)");
+  const footer = container.querySelector(".image-lightbox-footer")!;
+  act(() => {
+    pointer(img, "pointerdown", 1, 195, 420, "mouse");
+    pointer(footer, "pointermove", 1, 380, 810, "mouse");
+    pointer(footer, "pointerup", 1, 380, 810, "mouse");
+    pointer(img, "pointermove", 1, 10, 420, "mouse");
+  });
+  assert.equal(capture.mock.callCount(), 1);
+  assert.equal(img.style.transform, "translate(48.75px, 0px) scale(1.25)");
+});
+
+test("pinch hands off to the remaining finger; cancelled swipes do not change slides", async t => {
+  const { container, render } = setup(t, async () => new Response("image"));
+  await render();
+  const { stage, img } = fittedBitmap(container);
+  act(() => {
+    pointer(img, "pointerdown", 1, 145, 422);
+    pointer(img, "pointerdown", 2, 245, 422);
+    pointer(img, "pointermove", 2, 345, 422);
+    pointer(img, "pointerup", 2, 345, 422);
+    pointer(img, "pointermove", 1, 65, 422);
+    pointer(img, "pointerup", 1, 65, 422);
+  });
+  assert.equal(img.style.transform, "translate(-30px, 0px) scale(2)");
+  const fit = container.querySelector<HTMLButtonElement>('button[aria-label="适配屏幕"]')!;
+  act(() => fit.click());
+  act(() => {
+    pointer(img, "pointerdown", 1, 200, 422);
+    pointer(stage, "pointermove", 1, 80, 422);
+    pointer(stage, "pointercancel", 1, 80, 422);
+    pointer(stage, "pointerup", 1, 80, 422);
+  });
+  assert.equal(container.querySelector("img")?.alt, "One");
+  await act(async () => {
+    pointer(img, "pointerdown", 1, 200, 422);
+    pointer(stage, "pointermove", 1, 80, 422);
+    pointer(stage, "pointerup", 1, 80, 422);
+  });
+  assert.equal(container.querySelector("img")?.alt, "Two");
+});
+
+test("touch double-tap uses where the gesture started when pointerup targets the stage", async t => {
+  const { container, render } = setup(t, async () => new Response("image"));
+  await render();
+  const { stage, img } = fittedBitmap(container);
+  for (let i = 0; i < 2; i++) {
+    act(() => {
+      pointer(img, "pointerdown", 1, 195, 422);
+      pointer(stage, "pointerup", 1, 195, 422);
+    });
+  }
+  assert.equal(img.style.transform, "translate(0px, 0px) scale(2)");
 });

@@ -2,6 +2,7 @@ dialog.image-lightbox[open] {
   position: fixed;
   inset: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   width: 100%;
   max-width: none;
@@ -16,18 +17,28 @@ dialog.image-lightbox[open] {
   background: #161516;
   color: #f4f2ee;
   overscroll-behavior: contain;
+  animation: none;
+}
+
+.image-lightbox-toolbar,
+.image-lightbox-footer,
+.image-lightbox-zoom,
+.image-lightbox-actions {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 4px;
 }
 
 .image-lightbox-toolbar,
 .image-lightbox-footer {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 4px;
   padding: 4px;
   background: #222022;
 }
+
+.image-lightbox-toolbar { flex-wrap: wrap; }
+.image-lightbox-actions { margin-inline-start: auto; }
+.image-lightbox-footer { justify-content: center; }
 
 dialog.image-lightbox :is(button, a) {
   display: inline-flex;
@@ -43,11 +54,27 @@ dialog.image-lightbox :is(button, a) {
   touch-action: manipulation;
 }
 
+.image-lightbox-toolbar :is(button, a),
+.image-lightbox-footer :is(button, a) {
+  flex: none;
+  white-space: nowrap;
+}
+
+dialog.image-lightbox .image-lightbox-actions .dialog-close {
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  color: inherit;
+}
+
 dialog.image-lightbox :is(button, a):hover { background: #3a373a; }
 dialog.image-lightbox button:disabled { opacity: .45; }
 dialog.image-lightbox svg { width: 18px; height: 18px; }
 
 .image-lightbox-stage {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
   display: grid;
   place-items: center;
   overflow: hidden;
@@ -55,13 +82,26 @@ dialog.image-lightbox svg { width: 18px; height: 18px; }
   overscroll-behavior: contain;
 }
 
+.image-lightbox-stage > :is(button, [role="status"]) {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .image-lightbox-stage img {
+  /* Size against the stage, without contributing intrinsic grid track sizes. */
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: auto;
+  height: auto;
   display: block;
   max-width: 100%;
   max-height: 100%;
   min-width: 0;
   min-height: 0;
   object-fit: contain;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
   user-select: none;
   transform-origin: center;
 }
@@ -77,6 +117,10 @@ dialog.image-lightbox svg { width: 18px; height: 18px; }
   font-size: 13px;
 }
 
-.image-lightbox-label > :not(:last-child) { flex: none; }
+.image-lightbox-label > :not(:last-child) { flex: none; white-space: nowrap; }
 .image-lightbox-label > :last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .image-lightbox-open { font-size: 13px; }
+
+@media (max-width: 640px) {
+  .image-lightbox-label { flex: 1; }
+}

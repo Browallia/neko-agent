@@ -8,9 +8,11 @@ import { createServer } from "vite";
 // Keep the test independent of README screenshots.
 const png = readFileSync(new URL("../src/assets/02-curled.png", import.meta.url));
 const token = "reply-media-test";
+const largeSizes = [[2880, 2162], [2880, 3168]];
 const media = Array.from({ length: 4 }, (_, index) => ({
   id: "img_" + String(index + 1).padStart(32, "0"),
-  name: `preview-${index + 1}.png`, caption: `示意图 ${index + 1}`,
+  name: `preview-${index + 1}.png`,
+  caption: `示意图 ${index + 1}` + (index < 2 ? " · 不应把工具栏和关闭按钮挤出屏幕的长标题".repeat(6) : ""),
   mime: "image/png", width: png.readUInt32BE(16), height: png.readUInt32BE(20), size_bytes: png.length,
 }));
 let server;
@@ -50,6 +52,74 @@ after(async () => {
   await server?.close();
 });
 
+async function assertFitted(lightbox, { width, height }, mobile) {
+  await lightbox.getByRole("link", { name: "下载原图" }).waitFor();
+  const layout = await lightbox.evaluate(async dialog => {
+    await Promise.all(dialog.getAnimations().map(animation => animation.finished));
+    const [toolbar, stage, footer] = dialog.children;
+    const img = stage.querySelector("img");
+    const rect = element => element.getBoundingClientRect().toJSON();
+    const caption = footer.querySelector(".image-lightbox-label > :last-child");
+    const row = bar => [...bar.querySelectorAll("button, a")].map(rect);
+    return {
+      width: innerWidth, height: innerHeight, frames: [dialog, toolbar, stage, footer].map(rect),
+      toolbar: row(toolbar), footer: row(footer), close: rect(toolbar.querySelector(".dialog-close")),
+      img: rect(img), natural: [img.naturalWidth, img.naturalHeight],
+      truncated: caption.scrollWidth > caption.clientWidth,
+    };
+  });
+  assert.deepEqual(layout.natural, [width, height]);
+  if (mobile) assert.deepEqual([layout.width, layout.height], [390, 844]);
+  for (const [index, bounds] of layout.frames.entries()) {
+    assert.ok(bounds.left >= 0 && bounds.right <= layout.width,
+      `${["dialog", "toolbar", "stage", "footer"][index]} extends to ${bounds.right} in viewport ${layout.width}`);
+    assert.ok(bounds.top >= 0 && bounds.bottom <= layout.height);
+  }
+  assert.ok(layout.close.right <= layout.width && layout.close.width >= 44 && layout.close.height >= 44);
+  assert.ok(Math.abs(layout.close.right - (layout.frames[1].right - 4)) < 1);
+  assert.equal(layout.toolbar.length, 6);
+  assert.equal(layout.footer.length, 3);
+  for (const row of [layout.toolbar, layout.footer]) {
+    assert.ok(row.every(rect => rect.left >= 0 && rect.right <= layout.width));
+    assert.ok(row.every(rect => Math.abs(rect.top + rect.height / 2 - row[0].top - row[0].height / 2) < 1));
+  }
+  const stage = layout.frames[2];
+  const scale = Math.min(1, stage.width / width, stage.height / height);
+  assert.ok(Math.abs(layout.img.width - width * scale) < 1, `${layout.img.width} vs ${width * scale}`);
+  assert.ok(Math.abs(layout.img.height - height * scale) < 1, `${layout.img.height} vs ${height * scale}`);
+  assert.ok(Math.abs(layout.img.left + layout.img.width / 2 - stage.left - stage.width / 2) < 1);
+  assert.ok(Math.abs(layout.img.top + layout.img.height / 2 - stage.top - stage.height / 2) < 1);
+  if (mobile) assert.equal(layout.truncated, true);
+}
+
+// Chromium can send browser-native multi-touch. WebKit's Playwright touchscreen
+// only exposes tap(), so drive its PointerEvents directly for continuous gestures.
+async function touchGesture(stage, cdp, ...frames) {
+  if (cdp) {
+    for (const [index, frame] of frames.entries()) {
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: index === 0 ? "touchStart" : frame.length ? "touchMove" : "touchEnd",
+        touchPoints: frame.map(([x, y], id) => ({ x, y, id })),
+      });
+    }
+    return;
+  }
+  await stage.evaluate((stage, frames) => {
+    let previous = [];
+    for (const frame of frames) {
+      const type = !previous.length ? "pointerdown" : frame.length ? "pointermove" : "pointerup";
+      for (const [id, [clientX, clientY]] of (frame.length ? frame : previous).entries()) {
+        const target = document.elementFromPoint(clientX, clientY) ?? stage;
+        target.dispatchEvent(new PointerEvent(type, {
+          bubbles: true, pointerId: id + 1, pointerType: "touch", isPrimary: id === 0,
+          clientX, clientY, button: type === "pointermove" ? -1 : 0,
+        }));
+      }
+      previous = frame;
+    }
+  }, frames);
+}
+
 for (const [engine, mobile] of [[chromium, false], [chromium, true], [webkit, true]]) {
   test(`${engine.name()} ${mobile ? "mobile" : "desktop"} media gallery, gestures and auth lifecycle`, async () => {
     revoked = false;
@@ -61,6 +131,21 @@ for (const [engine, mobile] of [[chromium, false], [chromium, true], [webkit, tr
       });
       const page = await context.newPage();
       page.setDefaultTimeout(6000);
+      const cdp = mobile && engine === chromium ? await context.newCDPSession(page) : null;
+      const bitmaps = (await page.evaluate(sizes => sizes.map(([width, height]) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#09458a";
+        ctx.fillRect(0, 0, width, height);
+        ctx.fillStyle = "#b5d2ee";
+        ctx.fillRect(0, 0, width / 2, height / 2);
+        return canvas.toDataURL("image/png").split(",")[1];
+      }), largeSizes)).map(base64 => Buffer.from(base64, "base64"));
+      const galleryMedia = media.map((item, index) => bitmaps[index] ? {
+        ...item, width: largeSizes[index][0], height: largeSizes[index][1], size_bytes: bitmaps[index].length,
+      } : item);
       await page.addInitScript(value => {
         localStorage.setItem("agentToken", value);
         window.activeImageUrls = new Set();
@@ -82,7 +167,7 @@ for (const [engine, mobile] of [[chromium, false], [chromium, true], [webkit, tr
       let failFourth = true;
       const turn = {
         id: 9, content: "请发预览图", reply: "可以查看预览。", steer_status: "running",
-        created_at: "2026-01-01T00:00:00", archived: 0, filed: 0, reply_media: [media[0]],
+        created_at: "2026-01-01T00:00:00", archived: 0, filed: 0, reply_media: [galleryMedia[0]],
         attachments: [{ id: 51, name: "用户图.png", mime: "image/png" }],
       };
       const state = {
@@ -107,7 +192,8 @@ for (const [engine, mobile] of [[chromium, false], [chromium, true], [webkit, tr
             failFourth = false;
             return route.fulfill({ status: 503, json: { detail: "网络暂不可用" } });
           }
-          return route.fulfill({ contentType: "image/png", body: png });
+          const index = galleryMedia.findIndex(item => url.pathname.endsWith(item.id));
+          return route.fulfill({ contentType: "image/png", body: bitmaps[index] ?? png });
         }
         return route.fulfill({ json: { items: [] } });
       });
@@ -122,7 +208,7 @@ for (const [engine, mobile] of [[chromium, false], [chromium, true], [webkit, tr
         release();
         await first.locator("img").waitFor();
         assert.equal(Math.round((await first.boundingBox()).height), Math.round(skeleton.height));
-        for (const bitmap of media.slice(1)) {
+        for (const bitmap of galleryMedia.slice(1)) {
           turn.reply_media.push(bitmap);
           publish({ type: "chat_meta", id: 9, reply_media: bitmap });
           await gallery.locator(`[aria-label="查看图片 ${bitmap.caption}"], [aria-label="重试加载 ${bitmap.name}"], .reply-media-tile:has([title="${bitmap.caption}"]) [role=status]`).waitFor();
@@ -137,27 +223,33 @@ for (const [engine, mobile] of [[chromium, false], [chromium, true], [webkit, tr
         await first.click();
         const lightbox = page.getByRole("dialog", { name: "图片预览" });
         const stage = lightbox.locator(".image-lightbox-stage");
-        await lightbox.getByAltText("示意图 1").waitFor();
+        await lightbox.getByAltText(galleryMedia[0].caption).waitFor();
+        await assertFitted(lightbox, galleryMedia[0], mobile);
         assert.equal(await lightbox.getByText("1 / 4").count(), 1);
         const enlarge = lightbox.getByRole("button", { name: "放大", exact: true });
         await enlarge.click();
-        assert.equal(await lightbox.getByRole("button", { name: "重置缩放" }).textContent(), "125%");
-        await lightbox.getByRole("button", { name: "适配屏幕" }).click();
+        const percentage = lightbox.getByRole("button", { name: "重置缩放" });
+        assert.equal(await percentage.textContent(), "125%");
+        await lightbox.getByRole("button", { name: "缩小", exact: true }).click();
+        assert.equal(await percentage.textContent(), "100%");
+        const close = lightbox.getByRole("button", { name: "关闭预览" });
+        if (mobile) await close.tap();
+        else await close.click();
+        await lightbox.waitFor({ state: "detached" });
+        await first.click();
+        await lightbox.getByRole("link", { name: "下载原图" }).waitFor();
         if (mobile) {
-          await stage.evaluate(element => {
-            const send = (type, id, x, y) => element.dispatchEvent(new PointerEvent(type, {
-              bubbles: true, pointerId: id, pointerType: "touch", clientX: x, clientY: y,
-            }));
-            const capture = element.setPointerCapture;
-            element.setPointerCapture = () => {};
-            send("pointerdown", 1, 100, 300);
-            send("pointerdown", 2, 200, 300);
-            send("pointermove", 2, 300, 300);
-            send("pointerup", 2, 300, 300);
-            send("pointerup", 1, 100, 300);
-            element.setPointerCapture = capture;
-          });
+          await page.touchscreen.tap(195, 422);
+          await page.touchscreen.tap(195, 422);
           await lightbox.getByText("200%", { exact: true }).waitFor();
+          await lightbox.getByRole("button", { name: "适配屏幕" }).tap();
+          await touchGesture(stage, cdp, [[125, 422], [225, 422]], [[125, 422], [325, 422]], []);
+          await lightbox.getByText("200%", { exact: true }).waitFor();
+          const translation = () => stage.locator("img").evaluate(img => new DOMMatrix(getComputedStyle(img).transform).m41);
+          const before = await translation();
+          await touchGesture(stage, cdp, [[195, 422]], [[165, 442]], [[125, 472]], []);
+          assert.ok(await translation() < before, "single-finger drag should change x translation");
+          await lightbox.getByText("1 / 4").waitFor();
         } else {
           await stage.hover();
           await page.mouse.wheel(0, -280);
@@ -173,9 +265,10 @@ for (const [engine, mobile] of [[chromium, false], [chromium, true], [webkit, tr
           assert.notEqual(await stage.locator("img").evaluate(img => img.style.transform), before);
         }
         await lightbox.getByRole("button", { name: "下一张" }).click();
-        await lightbox.getByAltText("示意图 2").waitFor();
+        await lightbox.getByAltText(galleryMedia[1].caption).waitFor();
+        await assertFitted(lightbox, galleryMedia[1], mobile);
         await page.keyboard.press("ArrowLeft");
-        await lightbox.getByAltText("示意图 1").waitFor();
+        await lightbox.getByAltText(galleryMedia[0].caption).waitFor();
         const save = lightbox.getByRole("link", { name: "下载原图" });
         assert.match(await save.getAttribute("href"), /^blob:/);
         assert.equal(await save.getAttribute("download"), "preview-1.png");
@@ -185,19 +278,13 @@ for (const [engine, mobile] of [[chromium, false], [chromium, true], [webkit, tr
           assert.equal((await download).suggestedFilename(), "preview-1.png");
         }
         if (mobile) {
-          const swipe = (endX, endY) => stage.evaluate((element, [x, y]) => {
-            element.setPointerCapture = () => {};
-            for (const [type, clientX, clientY] of [
-              ["pointerdown", 200, 300], ["pointermove", x, y], ["pointerup", x, y],
-            ]) {
-              element.dispatchEvent(new PointerEvent(type, {
-                bubbles: true, pointerId: 10, pointerType: "touch", clientX, clientY,
-              }));
-            }
-          }, [endX, endY]);
-          await swipe(80, 300);
-          await lightbox.getByAltText("示意图 2").waitFor();
-          await swipe(200, 420);
+          await touchGesture(stage, cdp, [[200, 422]], [[80, 422]], []);
+          await lightbox.getByAltText(galleryMedia[1].caption).waitFor();
+          await lightbox.getByRole("link", { name: "下载原图" }).waitFor();
+          await touchGesture(stage, cdp, [[200, 422]], [[320, 422]], []);
+          await lightbox.getByAltText(galleryMedia[0].caption).waitFor();
+          await lightbox.getByRole("link", { name: "下载原图" }).waitFor();
+          await touchGesture(stage, cdp, [[200, 422]], [[200, 545]], []);
         } else {
           await stage.locator("img").dblclick();
           await lightbox.getByText("200%", { exact: true }).waitFor();
