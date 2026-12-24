@@ -111,6 +111,7 @@ export type BriefingPluginSection = {
   alerts?: BriefingAlert[];
   sparkline?: BriefingSparkline | null;
   detail_view?: BriefingDetailView | null;
+  deep_link?: string;
   ask_prompt?: string;
   data_as_of?: string;
   priority?: number;

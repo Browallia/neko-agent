@@ -195,8 +195,10 @@ class PluginManager:
     async def read_doc_asset(self, plugin_id, path):
         return await package_store.read_doc_asset(plugin_id, path, get=self.get)
 
-    async def read_workbench_asset(self, plugin_id, path):
-        return await package_store.read_workbench_asset(plugin_id, path, get=self.get)
+    async def read_workbench_asset(self, plugin_id, path, fingerprint=None):
+        return await package_store.read_workbench_asset(
+            plugin_id, path, fingerprint=fingerprint, get=self.get
+        )
 
     def navigation(self, package):
         return view_runtime.navigation(package)

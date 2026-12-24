@@ -1,8 +1,10 @@
 import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
-import { ArrowUp, Paperclip, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, CircleAlert, Paperclip, Puzzle, ShieldCheck, X } from "lucide-react";
 import { clipboardImages } from "../lib/chat-input";
 import { DraftAttachment } from "./chat-attachment";
 import type { ChatSubmission, Quote } from "../lib/chat-types";
+import type { ComposeChoice, PluginDraft } from "../plugin-views/workbench-context";
+import "./workbench-chat.css";
 
 type Props = {
   quote?: Quote;
@@ -18,6 +20,11 @@ type Props = {
   chooseAttachments: (files: File[]) => void;
   removeFailed: (index: number) => void;
   send: () => void;
+  pluginDraft?: PluginDraft;
+  pluginTextTooLong?: boolean;
+  onPluginChoice?: (choice: ComposeChoice) => void;
+  onClearPluginQuote?: () => void;
+  onReturnWorkbench?: () => void;
 };
 
 function fitInput(input: HTMLTextAreaElement, measure: HTMLTextAreaElement) {
@@ -28,8 +35,10 @@ function fitInput(input: HTMLTextAreaElement, measure: HTMLTextAreaElement) {
 export function ChatComposer({
   quote, quotePreview, files, draft, disabled, input, failedChat,
   onQuote, onFiles, onDraft, chooseAttachments, removeFailed, send,
+  pluginDraft, pluginTextTooLong, onPluginChoice, onClearPluginQuote, onReturnWorkbench,
 }: Props) {
-  const hasPayload = !!draft.trim() || files.length > 0;
+  const { reference, pending } = pluginDraft ?? {};
+  const hasPayload = !!draft.trim() || files.length > 0 || !!reference;
   const picker = useRef<HTMLInputElement>(null);
   const measure = useRef<HTMLTextAreaElement>(null);
 
@@ -64,12 +73,42 @@ export function ChatComposer({
           </button>
         </div>
       )}
+      {reference?.quote && <div className="quote-preview workbench-quote" aria-label="插件引用">
+        <Puzzle aria-hidden="true" className="workbench-quote-icon" />
+        <div className="workbench-quote-copy">
+          <div className="workbench-quote-title">
+            <span className="workbench-quote-source" title={reference.pluginName}>{reference.pluginName}</span>
+            <strong title={reference.quote.label}>{reference.quote.label}</strong>
+          </div>
+          {reference.quote.summary && <span className="workbench-quote-summary" title={reference.quote.summary}>{reference.quote.summary}</span>}
+        </div>
+        {onReturnWorkbench && <button className="workbench-quote-return" type="button" onClick={onReturnWorkbench}>
+          <span>返回工作台</span><ArrowUpRight aria-hidden="true" />
+        </button>}
+        <button className="workbench-quote-close" type="button" aria-label="取消插件引用" onClick={() => {
+          onClearPluginQuote?.();
+          input.current?.focus();
+        }}><X aria-hidden="true" /></button>
+      </div>}
+      {pending && <div className="quote-preview workbench-compose-conflict">
+        <CircleAlert aria-hidden="true" />
+        <div role="status" className="workbench-compose-conflict-copy">
+          <strong>收到「{pending.pluginName}」的{pending.quote ? "插件引用" : "草稿建议"}</strong>
+          <span>已保留你未发送的内容，不会自动覆盖。</span>
+        </div>
+        <div className="workbench-compose-choices">
+          {pending.quote && <button className="primary" type="button" onClick={() => onPluginChoice?.("attach")}>仅附加引用</button>}
+          {pending.text && <button className={pending.quote ? "pill" : "primary"} type="button" onClick={() => onPluginChoice?.("replace")}>替换草稿</button>}
+          <button className="workbench-quote-close" type="button" aria-label="忽略插件建议" title="忽略" onClick={() => onPluginChoice?.("ignore")}><X aria-hidden="true" /></button>
+        </div>
+      </div>}
+      {pluginTextTooLong && <p className="workbench-quote-limit" role="status">草稿与插件引用合计超过 1800 字，请缩短草稿或取消插件引用。</p>}
       {failedChat.length > 0 && (
         <ul className="chat-failed" aria-live="polite">
           {failedChat.map((value, index) => (
             <li key={index}>
               <span>发送未确认 · {value.text || value.attachments.map((file) => file.name).join("、")}</span>
-              <button type="button" disabled={!!draft || files.length > 0 || !!quote} onClick={() => {
+              <button type="button" disabled={!!draft || files.length > 0 || !!quote || !!reference || !!pending} onClick={() => {
                 onDraft(value.text);
                 onFiles(value.attachments);
                 onQuote(value.reference);
@@ -112,7 +151,7 @@ export function ChatComposer({
               !e.nativeEvent.isComposing
             ) {
               e.preventDefault();
-              send();
+              if (!pluginTextTooLong) send();
             }
           }}
         />
@@ -144,9 +183,10 @@ export function ChatComposer({
         >
           <Paperclip size={20} />
         </button>
+        {reference && <span className="workbench-quote-hint"><ShieldCheck aria-hidden="true" />仅回填草稿 · 永不自动发送</span>}
         <div className="spacer" />
         <button type="button" className="send" aria-label="发送" title="发送"
-          disabled={disabled || !hasPayload} onClick={() => send()}>
+          disabled={disabled || !hasPayload || pluginTextTooLong} onClick={() => send()}>
           <ArrowUp aria-hidden="true" />
         </button>
       </div>

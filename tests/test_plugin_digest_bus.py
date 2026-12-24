@@ -131,9 +131,7 @@ def test_manifest_dual_schema_reads_normalized_without_changing_package_json(
         assert digest_scope_config(pkg.manifest, "daily")["target_offset_days"] == -2
         expected = "trusted_esm" if v1 else "sandbox_iframe"
         assert workspace_nav_spec(pkg.manifest, nav)["isolation"] == expected
-        assert [slot["isolation"] for slot in host.navigation(pkg)] == (
-            [expected] if v1 else []
-        )
+        assert [slot["isolation"] for slot in host.navigation(pkg)] == [expected]
         assert "isolation" not in pkg.manifest["ui_slots"][0]
         assert pkg.manifest == manifest
 

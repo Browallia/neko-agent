@@ -179,9 +179,11 @@ WORKBENCH_ASSET_HEADERS = {
 
 
 @router.get("/api/plugins/{plugin_id}/ui/{asset_path:path}")
-async def plugin_workbench_asset(plugin_id: str, asset_path: str):
+async def plugin_workbench_asset(
+    plugin_id: str, asset_path: str, fingerprint: str | None = None
+):
     data, media_type = await run(
-        get_host().read_workbench_asset, plugin_id, asset_path
+        get_host().read_workbench_asset, plugin_id, asset_path, fingerprint
     )
     return Response(data, media_type=media_type, headers=WORKBENCH_ASSET_HEADERS)
 

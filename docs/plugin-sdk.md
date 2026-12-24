@@ -28,3 +28,15 @@ async with self.ctx.http.stream("GET", endpoint, timeout=10, max_response_bytes=
 宿主按需注入 `ctx.runtime`（`runtime:invoke`）、`ctx.secret_vault`（`secrets:own`）和 `ctx.services`（`service` 能力 + 指定 `process:spawn:<binary>`）。使用 `register_redaction` 注册本插件作用域的外部密钥；CLI 短探测用 `ctx.services.probe`，无需启动常驻服务。
 
 `python_inproc` **不是安全沙箱**：只启用可信插件。旧版插件直接导入 `httpx` 或宿主私有模块时，宿主默认只记录一次快照审计，并在插件详情返回 `compatibility_warnings`，不拦截。迁移验证可显式设置 `NEKO_STRICT_PLUGIN_SDK=1` 拒载存在审计提示的插件。此 AST 审计不是运行时隔离，也不能覆盖所有动态导入。
+
+## 工作台与 HostBridge v1
+
+`workspace.nav` 的 `isolation` 可声明 `sandbox_iframe` 或 `trusted_esm`。Manifest 2.0 默认使用沙箱；1.0 继续默认使用原有同源加载器。工作台入口是 `ui/` 中已声明的单文件 ESM（沙箱每项资产上限为 1 MiB，同源为 512 KiB），可另带一份 CSS。沙箱插件须自带 UI 运行时，不可从外部加载依赖，也不能读取宿主 DOM、令牌或存储。沙箱内的 CSP 阻止直连 API、外链子资源与 Worker；iframe 自身导航由宿主销毁桥接，但这不是浏览器级的网络零出站保证。隔离只适用于工作台前端，并不隔离 `python_inproc` 插件后端；`trusted_esm` 则始终与宿主共享浏览器上下文，桥接限制不是同源脚本的安全隔离。
+
+可复制 [`workbench-bridge.d.ts`](workbench-bridge.d.ts) 作为插件仓的类型契约：
+
+- 沙箱工作台导出 `createWorkbench(bridge, root, routeHash)`（也可默认导出）；宿主通过私有通道初始化，在 iframe 内将同一对象暴露为 `window.nekoBridge`。在 `root` 内挂载 UI，卸载时整个 iframe 被销毁。不要在加载过程中等待用户交互才返回。
+- 同源工作台保留 `createWorkbench(sdk) → React 组件` 与旧 `api`、`subscribeEvents`、`hash`、`writeHash` props；统一桥通过 `props.bridge` 注入。沙箱不会注入宿主 React 或 UI 组件。
+- 声明 `api` 后，`bridge.api.fetch("orders?limit=10")` 请求本插件 `/api`。旧 `plugins/<自身 ID>/api/...` 写法仍可使用。需要流式响应时，可读取 `Response.body` 或调用 `bridge.api.stream(path, init, onChunk)`；调用方须消费或取消响应体，避免占用在途配额。不支持请求重定向。`bridge.events.subscribe` 仅提供本插件事件与连接状态，可用返回函数取消订阅。
+- `bridge.storage` 只存字符串，最多 32 键，键和值合计 64 KiB（UTF-8）。`bridge.theme.get/subscribe` 提供宿主主题、视口和 CSS Token，沙箱会自动更新根元素。`bridge.nav.setHash` 只能写当前工作台的哈希；需要打开宿主页面时请使用 `bridge.nav.openHostRoute` 的有限目标。
+- 从工作台的按钮等明确交互调用 `bridge.chat.compose({ text, quote: { label, summary, deep_link } })`。宿主保留已有草稿并让用户选择；没有自动发送方法，只有用户实际发送时才会在该条消息中附上可见引用。简报 `deep_link` 同样只能直达该插件已启用的工作台。

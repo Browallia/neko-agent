@@ -26,6 +26,8 @@ type Props = {
   deleteWiki?: (id: number) => Promise<boolean>;
   rollbackWiki?: (sha: string) => Promise<boolean>;
   askPrompt?: (prompt: string) => void;
+  canOpenWorkbench?: (section: BriefingPluginSection) => boolean;
+  openWorkbench?: (section: BriefingPluginSection) => void;
   openPluginDetail?: (section: BriefingPluginSection) => void;
 };
 
@@ -43,7 +45,7 @@ function spaceTone(slug: string): string {
 export function MorningBriefingCard({
   briefing, scheduledAt, editSchedule, finishTodo, openSpace, openEcho, openHistory,
   openDreaming, openProposals, openWiki, deleteWiki, rollbackWiki,
-  askPrompt, openPluginDetail, updateTopic, dismissTopicAction, resolveProposal, resolvingProposal,
+  askPrompt, openPluginDetail, canOpenWorkbench, openWorkbench, updateTopic, dismissTopicAction, resolveProposal, resolvingProposal,
 }: Props) {
   const { date, sections } = briefing;
   const titleId = useId();
@@ -424,6 +426,7 @@ export function MorningBriefingCard({
               endDate={briefing.end_date ?? date}
               onAsk={askPrompt}
               onOpenDetail={openPluginDetail}
+              canOpenWorkbench={canOpenWorkbench} onOpenWorkbench={openWorkbench}
             />
           </section>
         );

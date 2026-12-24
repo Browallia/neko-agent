@@ -73,6 +73,7 @@ async function mount(t: TestContext, hash: string) {
   }], available: [] });
   const subscribe = () => () => {};
   let navigation: ReturnType<typeof useAppHistory>;
+  const auth = new AbortController();
   function Shell() {
     const [view, setView] = useState<string>(() => initialView(window.location.hash, routes));
     const guard = useRef<((hash: string) => boolean) | null>(null);
@@ -191,7 +192,7 @@ const slot = {
 
 function catalog(enabled: boolean) {
   return Response.json({ items: [{
-    manifest: { id: slot.plugin_id }, enabled, status: enabled ? "active" : "disabled",
+    manifest: { id: slot.plugin_id, name: "Demo", capabilities: ["api"] }, enabled, status: enabled ? "active" : "disabled",
     workspace_nav: enabled ? [slot] : [],
   }], available: [] });
 }
@@ -232,15 +233,16 @@ async function workbenchShell(t: TestContext, hash: string) {
   const snapshots: ReturnType<typeof Promise.withResolvers<Response>>[] = [];
   async function api(path: string) {
     calls.push(path);
+    const resource = path.split("?", 1)[0];
     if (path === "plugins") {
       const pending = Promise.withResolvers<Response>();
       snapshots.push(pending);
       return pending.promise;
     }
-    if (path === "plugins/neko-plugin-demo/ui/ui/workbench.js") {
+    if (resource === "plugins/neko-plugin-demo/ui/ui/workbench.js") {
       return new Response(packagedJs, { headers: { "content-type": "text/javascript" } });
     }
-    if (path === "plugins/neko-plugin-demo/ui/ui/workbench.css") {
+    if (resource === "plugins/neko-plugin-demo/ui/ui/workbench.css") {
       return new Response(".demo-workbench { color: inherit; }", { headers: { "content-type": "text/css" } });
     }
     if (path === "plugins/neko-plugin-demo/api/items") {
@@ -248,16 +250,19 @@ async function workbenchShell(t: TestContext, hash: string) {
     }
     throw Error("Unexpected call " + path);
   }
+  const auth = new AbortController();
   function Shell() {
     const [view, show] = useState(() => initialView(window.location.hash));
-    const { workspaceNav } = usePluginCatalog(true, api, subscribeEvents);
+    const { workspaceNav, catalog } = usePluginCatalog(true, api, subscribeEvents);
     const navigation = useAppHistory(view, useRef(null), show, workspaceNav);
     const current = workspaceNav?.find(item => item.route_hash === view);
     return createElement("div", null,
       createElement(WorkspaceNav, { slots: workspaceNav, active: view, go: navigation.go }),
       view === "主会话" && createElement(WorkspaceNav, { slots: workspaceNav, go: navigation.go, mobile: true }),
       current ? createElement(PluginWorkbench, {
-        slot: current, api, subscribeEvents, hash: navigation.workspaceHash, writeHash: navigation.writeWorkspaceHash,
+        slot: current, plugin: catalog!.items[0], api, subscribeEvents, hash: navigation.workspaceHash,
+        authSignal: auth.signal, revision: 0, actions: { writeHash: navigation.writeWorkspaceHash,
+          compose() {}, openView() {}, toast() {}, openHostRoute() {} },
       }) : view);
   }
   await act(async () => { root.render(createElement(Shell)); });
@@ -307,7 +312,7 @@ test("packaged workbench assets stay unrequested until opened and mount CSS + ho
   await act(async () => { (ui.host.querySelector(".workspace-mobile-nav") as HTMLElement).click(); });
   assert.equal(styles().length, 1);
   assert.match(styles()[0].textContent ?? "", /demo-workbench/);
-  assert.equal(ui.calls.filter(path => path.endsWith(".css")).length, 1);
+  assert.equal(ui.calls.filter(path => path.includes(".css?fingerprint=")).length, 1);
 });
 
 test("workspace slots respect owner, active status, trust, asset path rules and order", () => {

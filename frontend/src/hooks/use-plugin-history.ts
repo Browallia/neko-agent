@@ -152,11 +152,11 @@ export function useAppHistory(view: string, guard: RefObject<((hash: string) => 
     const route = parseTopicHash(next) ? next : workspaceRoute(next, routes);
     if (next.startsWith("#") && !route) return false;
     const leavingRoute = view === "插件" || view === "Wiki" || view.startsWith("#");
-    const hash = next === "插件" ? "#plugins" : route ?? "";
+    const hash = next === "插件" ? "#plugins" : route ? next : "";
     if (!allow(hash)) return false;
-    write(next, hash, !leavingRoute && !hash, id);
+    write(route ?? next, hash, !leavingRoute && !hash, id);
     if (route) setWorkspaceHash(hash);
-    showView(next, id);
+    showView(route ?? next, id);
     return true;
   }
 

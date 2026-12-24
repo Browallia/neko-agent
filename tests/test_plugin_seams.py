@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from backend import app as web
 from backend.core import attention, config, events, storage
-from backend.plugins import manager
+from backend.plugins import manager, package_store
 from backend.plugins.http import ManagedStream
 from backend.plugins.manifest import load_manifest
 
@@ -275,6 +275,7 @@ def test_disabled_workbench_assets_and_reactivation(sample):
         nav = api.get(PLUGIN).json()["workspace_nav"][0]
         assert nav["id"] == "demo" and nav["route_hash"] == "#demo"
         assert nav["entry"] == "ui/workbench.js" and nav["style"] == "ui/workbench.css"
+        assert nav["isolation"] == "trusted_esm"
         assert nav["fingerprint"] == package.fingerprint
         js = api.get(PLUGIN + "/ui/ui/workbench.js")
         css = api.get(PLUGIN + "/ui/ui/workbench.css")
@@ -286,6 +287,41 @@ def test_disabled_workbench_assets_and_reactivation(sample):
         assert api.post(PLUGIN + "/disable").json()["workspace_nav"] == []
         assert api.get(PLUGIN + "/ui/ui/workbench.js").status_code == 404
         assert api.get(BASE).status_code == 404
+
+
+@pytest.mark.parametrize("tier,limit", [("sandbox_iframe", 1024 * 1024), ("trusted_esm", 512 * 1024)])
+def test_workbench_tier_asset_limits_and_stale_fingerprint(sample, tier, limit):
+    manifest_file = sample / "plugin.json"
+    manifest = json.loads(manifest_file.read_text())
+    manifest.update(schema_version="2.0", min_pa_version="1.4.0")
+    if tier == "trusted_esm":
+        manifest["ui_slots"][0]["isolation"] = tier
+    manifest_file.write_text(json.dumps(manifest))
+    entry = sample / "ui/workbench.js"
+    entry.write_bytes(b" " * (limit + 1))
+    with pytest.raises(ValueError, match="工作台资源文件过大"):
+        load_manifest(sample)
+    entry.write_bytes(b" " * limit)
+    with TestClient(web.app, headers=AUTH) as api:
+        package = activate(api)
+        nav, = api.get(PLUGIN).json()["workspace_nav"]
+        assert nav["isolation"] == tier
+        url = PLUGIN + "/ui/ui/workbench.js"
+        assert api.get(url, params={"fingerprint": "stale"}).status_code == 409
+        response = api.get(url, params={"fingerprint": package.fingerprint})
+        assert response.status_code == 200
+        assert len(response.content) == limit
+
+
+def test_shared_asset_uses_stricter_tier_in_any_manifest_order(sample):
+    manifest = json.loads((sample / "plugin.json").read_text())
+    manifest.update(schema_version="2.0", min_pa_version="1.4.0")
+    sandbox, = manifest["ui_slots"]
+    trusted = {**sandbox, "id": "other", "route_hash": "#other", "isolation": "trusted_esm"}
+    for slots in ([sandbox, trusted], [trusted, sandbox]):
+        manifest["ui_slots"] = slots
+        assets = package_store.workbench_assets(manifest)
+        assert assets["ui/workbench.js"][1] == assets["ui/workbench.css"][1] == 512 * 1024
 
 
 def gate(api, rev, option="yes"):
