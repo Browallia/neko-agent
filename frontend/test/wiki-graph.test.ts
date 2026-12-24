@@ -43,21 +43,21 @@ test("the SVG shows one hop, opens nodes by keyboard and expands into the global
     id: 1, nodes, edges: [{ source: 1, target: 2, kind: "relation" }, { source: 2, target: 3, kind: "semantic" }],
     openPage: (id) => opened.push(id), openGraph: () => { expands++; },
   })));
-  assert.equal(el.querySelectorAll("line").length, 1);
-  assert.ok(el.querySelector("line.is-relation"));
+  assert.equal(el.querySelectorAll(".wiki-local-svg > path").length, 1);
+  assert.ok(el.querySelector("path.is-relation"));
   assert.equal(el.querySelectorAll("svg circle:not(.wiki-node-ring)").length, 2);
   assert.equal(el.querySelectorAll(".wiki-node-ring").length, 1);
   assert.doesNotMatch(el.textContent!, /节点 3/);
-  act(() => [...el.querySelectorAll("button")].find(button => button.textContent === "显示两跳")!.click());
-  assert.equal(el.querySelectorAll("line").length, 2);
+  act(() => [...el.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === "显示两跳")!.click());
+  assert.equal(el.querySelectorAll(".wiki-local-svg > path").length, 2);
   const far = el.querySelector('[aria-label="节点 3"]')!;
   act(() => far.dispatchEvent(new window.FocusEvent("focusin", { bubbles: true })));
-  assert.equal(el.querySelector("line.is-semantic")?.getAttribute("data-active"), "true");
-  assert.equal(el.querySelector("line.is-relation")?.getAttribute("data-active"), "false");
+  assert.equal(el.querySelector("path.is-semantic")?.getAttribute("data-active"), "true");
+  assert.equal(el.querySelector("path.is-relation")?.getAttribute("data-active"), "false");
   assert.equal(el.querySelector(".is-current")?.getAttribute("data-active"), "false");
   const node = el.querySelector('[role="button"][aria-label="节点 2"]')!;
   act(() => node.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
-  act(() => [...el.querySelectorAll("button")].find((button) => button.textContent?.startsWith("展开"))!.click());
+  act(() => [...el.querySelectorAll("button")].find((button) => button.getAttribute("aria-label") === "展开全局图谱")!.click());
   assert.deepEqual(opened, [2]);
   assert.equal(expands, 1);
 });

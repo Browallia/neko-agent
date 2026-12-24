@@ -87,8 +87,8 @@ export function DreamReportView({
                   <TopicFollowups id={topic.topic_id} status={topic.status} actions={topicFollowupTexts(topic)}
                     update={updateTopic} dismiss={dismissTopicAction} />
                   <div className="topic-actions">
-                    {topic.latest_message_id != null && <button onClick={() => locate(topic.latest_message_id!)}>定位原文 <ArrowUpRight /></button>}
-                    <button onClick={() => enter(topic.space_slug)}>进入空间 <ArrowUpRight /></button>
+                    {topic.latest_message_id != null && <button type="button" onClick={() => locate(topic.latest_message_id!)}>定位原文 <ArrowUpRight /></button>}
+                    <button type="button" onClick={() => enter(topic.space_slug)}>进入空间 <ArrowUpRight /></button>
                   </div>
                 </article>)}
               </section>}

@@ -1,5 +1,5 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, Loader2, Square } from "lucide-react";
 import "./cat-thinking.css";
 
 const scenes = [
@@ -103,7 +103,9 @@ function TurnElapsed({ since }: { since: string }) {
   </span>;
 }
 
-export function CatThinking({ liveStatus, since, children }: { liveStatus?: string; since?: string; children?: ReactNode }) {
+export function CatThinking({ liveStatus, since, children, stop, stopping }: {
+  liveStatus?: string; since?: string; children?: ReactNode; stop?: () => void; stopping?: boolean;
+}) {
   const [{ scene, line }, setCurrent] = useState<{ scene: Scene; line: string }>({
     scene: scenes[0], line: scenes[0].lines[2],
   });
@@ -158,7 +160,13 @@ export function CatThinking({ liveStatus, since, children }: { liveStatus?: stri
       ) : (
         <div className="cat-thinking__row">{caption}</div>
       )}
-      {since && <TurnElapsed since={since} />}
+      <div className="cat-thinking__actions">
+        {since && <TurnElapsed since={since} />}
+        {stop && <button type="button" className="stop-reply-btn" aria-label="停止回复"
+          title={stopping ? "正在停止…" : "停止回复"} aria-busy={stopping} disabled={stopping} onClick={stop}>
+          {stopping ? <Loader2 className="spin" aria-hidden="true" /> : <Square fill="currentColor" aria-hidden="true" />}
+        </button>}
+      </div>
       {hasStatus && (
         <div className="tide-fold" inert={!expanded} id={detailId}>
           <div><div className="cat-thinking__detail">

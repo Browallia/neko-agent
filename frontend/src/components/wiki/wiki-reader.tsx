@@ -96,13 +96,13 @@ export function WikiReader({ page, spaceName, children }: {
       <h1>{page.title}</h1>
       <div className="wiki-page-meta">
         <time><CalendarDays size={13} aria-hidden="true" />{page.updated_at?.slice(0, 10)} 更新</time>
-        <span><ShieldCheck size={13} aria-hidden="true" />{page.edit_lock === "manual_body" ? "已受手工保护" : "自动沉淀"}</span>
+        <span><ShieldCheck size={13} aria-hidden="true" />{page.edit_lock === "manual_body" ? "手工保护" : "自动沉淀"}</span>
         {page.as_of && <span>截至 {page.as_of}</span>}
         {page.review_after && <span>复核日 {page.review_after}</span>}
         {!!page.entities?.length && <span>{page.entities.join(" · ")}</span>}
       </div>
     </div>
-    {page.summary && <div className="wiki-summary"><strong>摘要</strong><Markdown text={page.summary} inline /></div>}
+    {page.summary && <div className="wiki-summary" aria-label="摘要"><Markdown text={page.summary} inline /></div>}
     {page.discipline_rule && <div className="wiki-callout is-tip"><strong>个人原则</strong><Markdown text={page.discipline_rule} inline /></div>}
     {page.conflict_note && <div className="wiki-callout is-warning"><strong>待核对</strong><Markdown text={page.conflict_note} inline /></div>}
     {children}

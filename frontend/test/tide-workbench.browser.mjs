@@ -93,8 +93,13 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       await page.locator(".cat-thinking__toggle").click();
       await page.getByText("读取候选路线").waitFor();
       await page.locator(".composer textarea[aria-label=消息]").fill("补充要求");
-      assert.equal(await page.locator(".composer button.send, .composer .stop-reply-btn").count(), 2);
-      assert.equal(await page.locator(".composer .stop-reply-btn").textContent(), "");
+      assert.equal(await page.locator(".composer button.send").count(), 1);
+      assert.equal(await page.locator(".composer .stop-reply-btn").count(), 0);
+      const stop = page.locator("#turn3 .cat-thinking").getByRole("button", { name: "停止回复" });
+      assert.equal(await stop.textContent(), "");
+      await page.locator(".cat-thinking__toggle").focus();
+      await page.keyboard.press("Tab");
+      assert.ok(await stop.evaluate(el => el.matches(":focus-visible") && getComputedStyle(el).outlineWidth === "2px"));
       const cancel = page.waitForRequest("**/api/chat/3/cancel");
       await page.locator(".stop-reply-btn").click();
       assert.equal((await cancel).method(), "POST");

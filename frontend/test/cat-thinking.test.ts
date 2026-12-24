@@ -111,3 +111,23 @@ test("raw steps appear only on click and follow status updates while expanded", 
   render("正在联网检索…");
   assert.equal(container.querySelector(".cat-thinking__caption")?.textContent, "正在联网检索…");
 });
+
+test("stop is independent of expanded steps and locks while cancellation is pending", t => {
+  const { container, root } = mount(t);
+  const stop = t.mock.fn();
+  const render = (stopping: boolean) => act(() => root.render(createElement(CatThinking, {
+    liveStatus: "核对路线", stop, stopping,
+  })));
+  render(false);
+  const button = container.querySelector<HTMLButtonElement>('button[aria-label="停止回复"]')!;
+  assert.equal(button.type, "button");
+  assert.equal(button.title, "停止回复");
+  assert.equal(button.textContent, "");
+  act(() => button.click());
+  assert.equal(container.querySelector(".cat-thinking__toggle")?.getAttribute("aria-expanded"), "false");
+  render(true);
+  assert.equal(button.disabled, true);
+  assert.equal(button.getAttribute("aria-busy"), "true");
+  act(() => button.click());
+  assert.equal(stop.mock.callCount(), 1);
+});

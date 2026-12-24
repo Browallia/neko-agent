@@ -95,10 +95,13 @@ export function BriefingHistoryPanel({
 }) {
   const panel = useRef<HTMLElement>(null);
   useEffect(() => {
+    setMode(initial?.week != null ? "weekly" : "daily");
+    setSelectedDate(initial?.date || todayIso);
+    setSelectedWeek(initial?.week ?? "");
     if (!initial) return;
     panel.current?.focus({ preventScroll: true });
     panel.current?.scrollIntoView({ block: "start" });
-  }, [initial]);
+  }, [initial?.date, initial?.week]);
   const [mode, setMode] = useState<"daily" | "weekly">(initial?.week != null ? "weekly" : "daily");
   const [selectedDate, setSelectedDate] = useState<string>(initial?.date || todayIso);
   const [selectedWeek, setSelectedWeek] = useState<string>(initial?.week || "");

@@ -142,8 +142,12 @@ test("Wiki hides the sidebar footer on the 56px rail and restores it in the draw
     const footer = sidebar.locator(".sidebar-footer");
     const devices = sidebar.locator(".sidebar-devices");
     const install = sidebar.locator(".pwa-install-button");
+    assert.equal(await sidebar.isVisible(), false);
+    await page.getByRole("button", { name: "打开主导航" }).click();
     await footer.waitFor();
     await install.waitFor();
+    await page.getByRole("button", { name: "收起侧边栏" }).click();
+    await sidebar.waitFor({ state: "hidden" });
 
     for (const width of [1023, 900, 840]) {
       await page.setViewportSize({ width, height: 768 });
@@ -193,7 +197,7 @@ test("desktop Wiki visits, edits, searches, creates, deletes and rolls back thro
     await page.setViewportSize({ width: 1024, height: 768 });
     assert.equal(await page.locator(".wiki-inspector").isVisible(), false);
     await page.getByRole("button", { name: "关联与大纲" }).click();
-    await page.getByRole("dialog", { name: "关联与大纲" }).getByText("出链 · 1").waitFor();
+    await page.getByRole("dialog", { name: "关联与大纲" }).getByRole("group", { name: "出链 · 1" }).waitFor();
     await page.keyboard.press("Escape");
 
     await page.locator(".wiki-page-actions").getByRole("button", { name: "编辑" }).click();
@@ -226,6 +230,7 @@ test("desktop Wiki visits, edits, searches, creates, deletes and rolls back thro
     await create.getByRole("textbox", { name: "初始正文" }).fill("独立专页的正文");
     await create.getByRole("button", { name: "创建专页" }).click();
     await heading("独立专页");
+    await page.locator(".wiki-more summary").click();
     await page.locator(".wiki-page-actions").getByRole("button", { name: "删除" }).click();
     await page.getByRole("button", { name: "确认删除" }).click();
     await page.waitForURL("**/#wiki");
@@ -235,6 +240,7 @@ test("desktop Wiki visits, edits, searches, creates, deletes and rolls back thro
     assert.equal(requests.some(([, path]) => path.endsWith("/rollback")), false);
     await page.getByRole("button", { name: "确认回滚整个 Wiki" }).click();
     await heading("架构决策");
+    await page.locator(".wiki-more summary").click();
     await page.getByRole("button", { name: "在图谱中定位 ↗" }).click();
     const canvas = page.locator(".wiki-graph-canvas");
     await canvas.waitFor();
@@ -692,6 +698,13 @@ test("Tide Wiki keeps the directory reversible and phone graph previews non-moda
     assert.equal(await legend.locator("i").evaluateAll(els => new Set(els.map(el => getComputedStyle(el).backgroundColor)).size), 4);
     const canvas = await page.locator(".wiki-graph-canvas").boundingBox();
     assert.ok(canvas.height > 120 && canvas.y + canvas.height <= (await legend.boundingBox()).y);
+    const local = page.getByRole("button", { name: "局部", exact: true });
+    await local.click();
+    assert.equal(await local.getAttribute("aria-pressed"), "true");
+    await page.getByRole("button", { name: "一跳", exact: true }).click();
+    await page.getByRole("button", { name: "两跳", exact: true }).waitFor();
+    await page.getByRole("button", { name: "全局", exact: true }).click();
+    assert.equal(await local.getAttribute("aria-pressed"), "false");
     await page.getByRole("button", { name: "节点列表" }).click();
     await page.locator(".wiki-graph-results").getByText(/底层规范/).click();
     await preview.getByRole("heading", { name: "底层规范" }).waitFor();

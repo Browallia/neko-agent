@@ -95,6 +95,10 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function count(value?: number) {
+  return value != null && Number.isFinite(value) ? value.toLocaleString() : "—";
+}
+
 function formatEndpointLabel(provider: string, model: string) {
   const meta = PROVIDER_META[provider as ProviderKey];
   const pName = meta?.name || provider;
@@ -237,9 +241,9 @@ export function ContextCompactControl({
   const status = level === "critical" ? "临界" : level === "high" ? "偏高" : "正常";
   const label = state ? `主会话上下文${status}，已使用轮换阈值的 ${usage}%` : "主会话上下文水位加载中";
   const comp = state?.compaction;
-  const limit = state?.rotate_limit_tokens ?? 0;
-  const used = state?.context_tokens ?? 0;
-  const available = Math.max(0, Math.min(limit, state?.soft_limit_tokens ?? limit) - used);
+  const limit = Number.isFinite(state?.rotate_limit_tokens) ? state!.rotate_limit_tokens : 0;
+  const used = Number.isFinite(state?.context_tokens) ? state!.context_tokens : 0;
+  const available = Math.max(0, Math.min(limit, Number.isFinite(state?.soft_limit_tokens) ? state!.soft_limit_tokens : limit) - used);
   const reserve = Math.max(0, limit - used - available);
   const maxValue = Number(maxTokens);
   const idleValue = Number(idleHours);
@@ -302,7 +306,7 @@ export function ContextCompactControl({
               {limit > 0 && <span className="cc-reserve" style={{ width: `${reserve / limit * 100}%` }} />}
             </div>
             <small className="cc-meter-hint">
-              {state ? `${state.token_source === "measured" ? "实测" : "估算"} ${state.context_tokens.toLocaleString()} / ${state.rotate_limit_tokens.toLocaleString()} tokens（轮换阈值）` : "正在读取上下文水位…"}
+              {state ? `${state.token_source === "measured" ? "实测" : "估算"} ${count(state.context_tokens)} / ${count(state.rotate_limit_tokens)} tokens（轮换阈值）` : "正在读取上下文水位…"}
             </small>
           </div>
 
@@ -310,7 +314,7 @@ export function ContextCompactControl({
             <dt>{state.token_source === "measured" ? "实测" : "估算"}已用</dt><dd>{used.toLocaleString()}</dd>
             <dt>预备前可用</dt><dd>{available.toLocaleString()}</dd>
             <dt>轮换缓冲</dt><dd>{reserve.toLocaleString()}</dd>
-            <dt>未压缩对话</dt><dd>{state.uncompacted_turns} 轮 · {state.uncompacted_chars?.toLocaleString()} 字符</dd>
+            <dt>未压缩对话</dt><dd>{count(state.uncompacted_turns)} 轮 · {count(state.uncompacted_chars)} 字符</dd>
           </dl>}
           <div className="cc-rotation-status">
             <span>轮换状态</span>
@@ -322,7 +326,7 @@ export function ContextCompactControl({
               <span>当前摘要</span>
               {comp && (
                 <small>
-                  {formatModeLabel(comp.mode)} · 覆盖 {comp.source_count} 轮
+                  {formatModeLabel(comp.mode)} · 覆盖 {count(comp.source_count)} 轮
                 </small>
               )}
             </div>

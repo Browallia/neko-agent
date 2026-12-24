@@ -66,7 +66,8 @@ test("a single question uses compact choices and keeps recommendation and custom
   assert.match(compact, /class="dc-card dc-single pending"/);
   assert.match(compact, /class="dc-rec-badge">推荐/);
   assert.match(compact, /自定义回复/);
-  assert.doesNotMatch(compact, /待确认|确认提交/);
+  assert.match(compact, /待确认/);
+  assert.doesNotMatch(compact, /确认提交/);
 
   const multi = render([first, { ...first, id: "timing", prompt: "何时开始？" }]);
   assert.doesNotMatch(multi, /dc-single/);

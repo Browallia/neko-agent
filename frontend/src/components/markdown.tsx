@@ -180,12 +180,15 @@ function renderTokens(tokens: Token[], linkArtifacts = true, tutorial?: Tutorial
           /^(p|ol|ul|li|blockquote|strong|em|s|thead|tbody|tr)$/.test(tag)
         ) {
           const start = tag === "ol" ? token.attrGet("start") : null;
+          const palette = wiki && tag === "ul" && tokens.slice(key + 1, index - 1).every(item =>
+            item.type === "inline" ? /^[^`\n]{1,20}\s+`#[\da-f]{6}`$/i.test(item.content)
+              : item.tag === "li" || item.tag === "p");
           nodes.push(
             createElement(
               tag === "s" ? "del" : tag,
               {
                 key,
-                className: classes[tag],
+                className: palette ? "wiki-palette" : classes[tag],
                 start: start ?? undefined,
               },
               children,
@@ -214,7 +217,10 @@ function renderTokens(tokens: Token[], linkArtifacts = true, tutorial?: Tutorial
         );
       } else if (token.type === "code_inline") {
         const path = linkArtifacts && localMarkdownPath(content);
-        const code = <code className="md-inline" key={key}>{content}</code>;
+        const swatch = wiki && /^#[\da-f]{6}$/i.test(content);
+        const code = <code className="md-inline" key={key}>
+          {swatch && <i className="wiki-swatch" aria-hidden="true" style={{ backgroundColor: content }} />}{content}
+        </code>;
         nodes.push(path
           ? <MarkdownArtifactLink key={key} path={path}>{code}</MarkdownArtifactLink>
           : code);

@@ -152,3 +152,14 @@ test("save error keeps its message and draft across settings refresh", async (t)
   assert.equal(tokenInput.value, "200000");
   assert.equal(document.querySelector(".cc-error")?.textContent, "阈值暂不可用");
 });
+
+test("sparse context uses placeholders without losing real zeroes or settings", t => {
+  const { render } = mount(t);
+  render({ state: state(10) });
+  assert.equal(document.querySelector(".cc-breakdown dd:last-child")?.textContent, "— 轮 · — 字符");
+  render({ state: { ...state(10), uncompacted_turns: 0, uncompacted_chars: 0 } });
+  assert.equal(document.querySelector(".cc-breakdown dd:last-child")?.textContent, "0 轮 · 0 字符");
+  render({ state: {} as ContextState });
+  assert.match(document.querySelector(".cc-meter-hint")!.textContent!, /— \/ — tokens/);
+  assert.equal(document.querySelectorAll(".cc-settings input").length, 2);
+});

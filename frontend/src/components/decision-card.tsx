@@ -346,10 +346,10 @@ export function DecisionCard({
     >
       <div className="dc-head">
         <div className="dc-head-title">
-          {isMulti && <ListChecks aria-hidden="true" />}
+          <ListChecks aria-hidden="true" />
           <span>{(!isMulti && singleQ.prompt) || decision.title || "请确认"}</span>
         </div>
-        {(isMulti || resolved || closed || submitting) && statusPill}
+        {statusPill}
         {closed && (
           <button type="button" className="dc-action-btn" aria-expanded={true}
             onClick={() => setClosedExpanded(false)}>
@@ -414,13 +414,13 @@ export function DecisionCard({
                           : submitSingleOption(q, opt)
                       }
                     >
-                      {(isMulti || isChosenResolved) && <span className="dc-radio" aria-hidden="true">
+                      <span className="dc-radio" aria-hidden="true">
                         {isChosenResolved ? (
                           <CheckCircle2 />
                         ) : isSelectedDraft ? (
                           <Check />
                         ) : null}
-                      </span>}
+                      </span>
                       <span className="dc-option-body">
                         <span className="dc-option-top">
                           <span className="dc-option-label">{opt.label}</span>

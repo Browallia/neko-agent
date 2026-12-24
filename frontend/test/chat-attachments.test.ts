@@ -266,35 +266,24 @@ test("a second tab builds its timeline from global SSE alone", async (t) => {
   assert.deepEqual(tabB.mock.calls.map((call) => call.arguments), [["events"]]);
 });
 
-test("generating composer has a separate icon-only cancel even with files, a draft or disabled sending", (t) => {
+test("composer only sends, including drafts and attachments, and never renders stop", (t) => {
   const { container, root } = mount(t);
   const send = t.mock.fn();
-  const stop = t.mock.fn();
-  function render(draft = "", files: File[] = [], disabled = false, stopping = false) {
+  function render(draft = "", files: File[] = [], disabled = false) {
     act(() => root.render(createElement(ChatComposer, {
-      files, draft, disabled, stopping, input: { current: null }, quotePreview: null, failedChat: [],
-      onFiles() {}, onQuote() {}, onDraft() {}, removeFailed() {}, chooseAttachments() {}, send, stop,
+      files, draft, disabled, input: { current: null }, quotePreview: null, failedChat: [],
+      onFiles() {}, onQuote() {}, onDraft() {}, removeFailed() {}, chooseAttachments() {}, send,
     })));
+    assert.equal(container.querySelector(".stop-reply-btn"), null);
+    return container.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!;
   }
-  const trigger = (label: string) => container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
-  render();
-  assert.equal(trigger("发送"), null);
-  assert.equal(trigger("停止回复")!.textContent, "");
-  render("追加");
-  for (const label of ["发送", "停止回复"]) {
-    assert.equal(trigger(label)!.title, label);
-    assert.equal(trigger(label)!.textContent, "");
-  }
-  act(() => trigger("发送")!.click());
+  assert.equal(render().disabled, true);
+  const button = render("追加");
+  assert.equal(button.textContent, "");
+  assert.equal(button.title, "发送");
+  act(() => button.click());
   assert.equal(send.mock.callCount(), 1);
-  assert.equal(stop.mock.callCount(), 0);
-  render("", [picture("image.png")]);
-  assert.equal(trigger("发送")!.disabled, false);
-  render("草稿", [], true);
-  assert.equal(trigger("发送")!.disabled, true);
-  act(() => trigger("停止回复")!.click());
-  assert.equal(stop.mock.callCount(), 1);
-  render("草稿", [], false, true);
-  assert.equal(trigger("正在停止…")!.disabled, true);
-  assert.equal(trigger("发送")!.disabled, false);
+  assert.deepEqual(send.mock.calls[0].arguments, []);
+  assert.equal(render("", [picture("image.png")]).disabled, false);
+  assert.equal(render("草稿", [], true).disabled, true);
 });

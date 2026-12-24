@@ -2387,7 +2387,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         {!chat && t.content && quoteButton(t, "user")}
         {quoteButton(t, "assistant")}
         {!t.archived && (
-          <button aria-label="记住" title="记住"
+          <button type="button" aria-label="记住" title="记住"
             disabled={blocked}
             onClick={() => change(t, { domain: t.domain || domains[0] || "daily" })}
           >
@@ -2395,7 +2395,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             记住
           </button>
         )}
-        <button aria-label={t.filed ? "移回会话" : "归档此轮"} title={t.filed ? "移回会话" : "归档此轮"}
+        <button type="button" aria-label={t.filed ? "移回会话" : "归档此轮"} title={t.filed ? "移回会话" : "归档此轮"}
           disabled={blocked}
           onClick={() => change(t, { filed: !t.filed })}
         >
@@ -2412,7 +2412,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           )}
         </button>
         {t.reply.trim() && (
-          <button aria-label="复制" title="复制"
+          <button type="button" aria-label="复制" title="复制"
             onClick={async () => {
               try {
                 await navigator.clipboard.writeText(t.reply);
@@ -2651,6 +2651,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }
 
   const toggle = () => {
+    if (wiki) { setMobile(!mobile); return; }
     if (matchMedia("(min-width:1024px)").matches) {
       localStorage.rail = String(!collapsed);
       setCollapsed(!collapsed);
@@ -2660,14 +2661,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const warning = error && (
     <div role="alert">
       {error}
-      <button aria-label="清除提示" title="清除提示" onClick={() => setError("")}>
+      <button type="button" aria-label="清除提示" title="清除提示" onClick={() => setError("")}>
         <X />
       </button>
     </div>
   );
 
   const brand = (
-    <button className="brand" aria-label="打开侧边栏" title="打开侧边栏" onClick={toggle}>
+    <button type="button" className="brand" aria-label="打开侧边栏" title="打开侧边栏" onClick={toggle}>
       <img src={avatar} alt="" />
     </button>
   );
@@ -2714,7 +2715,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       <div className="logo">
         {brand}
         <strong>Neko</strong>
-        <button ref={navClose} aria-label="收起侧边栏" title="收起侧边栏" onClick={toggle}>
+        <button type="button" ref={navClose} aria-label="收起侧边栏" title="收起侧边栏" onClick={toggle}>
           {mobile ? <X /> : <PanelLeftClose />}
         </button>
       </div>
@@ -2810,7 +2811,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               disabled={!!spaceAction}
               onSelect={setNewSpaceIcon}
             />
-            <button aria-label="创建空间" title="创建空间" disabled={!spaceName.trim() || !!spaceAction}>
+            <button type="submit" aria-label="创建空间" title="创建空间" disabled={!spaceName.trim() || !!spaceAction}>
               <Check />
             </button>
           </form>
@@ -2952,7 +2953,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   return (
     <div
       className={
-        "shell " + (collapsed || (wiki && !locked) ? "rail " : "") + (mobile ? "mobile" : "")
+        "shell " + ((wiki && !locked ? !mobile : collapsed) ? "rail " : "") + (mobile ? "mobile" : "")
       }
     >
       <OpenMarkdownArtifact.Provider value={openMarkdownArtifact}>
@@ -3007,7 +3008,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 </button>
               )}
               {pendingCount > 0 && (
-                <button
+                <button type="button"
                   className="pill active-tasks-pill"
                   title="查看后台任务"
                   aria-label={`${pendingCount} 项后台处理中，查看详情`}
@@ -3083,7 +3084,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         )}
         {pairingNotice && <div role="alert">
           {pairingNotice}
-          <button aria-label="关闭配对提示" title="关闭配对提示" onClick={() => setPairingNotice("")}><X /></button>
+          <button type="button" aria-label="关闭配对提示" title="关闭配对提示" onClick={() => setPairingNotice("")}><X /></button>
         </div>}
         {!panel && warning}
         {chat && !locked && dreamPhase !== "idle" && (
@@ -3162,6 +3163,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 notify={(message) => setToast({ message })}
                 returnToMain={() => go("主会话")}
                 openConversation={(id) => go("主会话", id)}
+                toggleTheme={() => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark")}
                 openNavigation={() => setMobile(true)} />
             </Suspense>
           ) : plugins ? (
@@ -3353,7 +3355,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                   {streamedReply.display && (
                                     <Markdown text={streamedReply.display} />
                                   )}
-                                  <CatThinking liveStatus={liveStatus} since={t.created_at}>
+                                  <CatThinking liveStatus={liveStatus} since={t.created_at}
+                                    stop={() => void stopChat(t.id)} stopping={stoppingId === t.id}>
                                     {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
                                   </CatThinking>
                                 </>
@@ -3703,7 +3706,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <div className="warning">
                 云端预算已用完
                 {canFallback ? "，将使用本机模型" : "，草稿已保留"}
-                <button
+                <button type="button"
                   onClick={() => {
                     choose(local);
                     if (explicitCloud)
@@ -3742,8 +3745,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               chooseAttachments={chooseAttachments}
               removeFailed={(index) => setFailedChat((current) => current.filter((_, i) => i !== index))}
               send={send}
-              stop={thinkingId === undefined ? undefined : () => void stopChat(thinkingId)}
-              stopping={stoppingId !== undefined && stoppingId === thinkingId}
             />
           </footer>
         )}
@@ -4001,9 +4002,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {panel === "模型与额度" && stats && (
             <>
               <nav className="quota-nav" aria-label="模型设置快捷入口">
-                <button onClick={() => document.getElementById("usage")?.scrollIntoView()}>运行统计</button>
-                <button onClick={() => document.getElementById("main-model")?.scrollIntoView()}>主会话模型</button>
-                <button onClick={() => document.getElementById("routing")?.scrollIntoView()}>路由规则</button>
+                <button type="button" onClick={() => document.getElementById("usage")?.scrollIntoView()}>运行统计</button>
+                <button type="button" onClick={() => document.getElementById("main-model")?.scrollIntoView()}>主会话模型</button>
+                <button type="button" onClick={() => document.getElementById("routing")?.scrollIntoView()}>路由规则</button>
               </nav>
               <div className="row section-head-row" id="limits">
                 <h3>账号与额度</h3>
@@ -4033,7 +4034,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <RuntimeUsage api={api} refreshKey={usageRefreshKey} />
               <div className="row model-nav" id="main-model">
                 <h3>主会话模型</h3>
-                <button
+                <button type="button"
                   className="pill"
                   onClick={() =>
                     document.getElementById("limits")?.scrollIntoView()
@@ -4041,7 +4042,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 >
                   账号与额度
                 </button>
-                <button
+                <button type="button"
                   className="pill"
                   onClick={() =>
                     document.getElementById("routing")?.scrollIntoView()
@@ -4100,7 +4101,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   onChange={(e) => setInstructions(e.target.value)}
                   rows={7}
                 />
-                <button
+                <button type="button"
                   className="pill"
                   disabled={blocked}
                   onClick={() =>

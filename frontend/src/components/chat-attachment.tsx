@@ -24,7 +24,7 @@ export function DraftAttachment({ file, remove }: { file: File; remove: () => vo
   return (
     <div className="chat-attachment">
       {url && <img src={url} alt={file.name} />}
-      <button className="file" aria-label={`移除附件 ${file.name}`} title={`移除附件 ${file.name}`} onClick={remove}>
+      <button type="button" className="file" aria-label={`移除附件 ${file.name}`} title={`移除附件 ${file.name}`} onClick={remove}>
         <Paperclip />
         <span title={file.name}>{file.name}</span>
         <X />

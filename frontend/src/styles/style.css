@@ -999,15 +999,13 @@ a,
   color: var(--on-accent);
   border-radius: var(--radius-xs);
 }
-.composer .tools :is(.send, .stop-reply-btn) {
+.composer .tools .send {
   width: 32px;
   height: 32px;
   min-width: 32px;
   border-radius: 50%;
   padding: 0;
 }
-.composer .stop-reply-btn.secondary { border: 1px solid currentColor; }
-.composer .stop-reply-btn svg.lucide { width: 12px; height: 12px; }
 .send svg.lucide {
   width: 18px;
   height: 18px;
@@ -3746,75 +3744,29 @@ dialog .drawer-card-hint {
   color: var(--accent-primary);
 }
 
+/* Pending options and the confirmed receipt keep the same reading order. */
 .dc-card {
   width: 100%;
-  margin: 12px 0 8px;
-  padding: 14px 15px 13px;
-  border-radius: 16px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  box-shadow: var(--shadow-card);
+  margin: 14px 0 8px;
+  padding: 16px 18px 12px;
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--bg-hover) 64%, var(--bg-canvas));
+  box-shadow: inset 0 0 0 1px var(--border-subtle), var(--shadow-card);
   white-space: normal;
+  overflow-wrap: anywhere;
   letter-spacing: normal;
   line-height: 1.5;
-  animation: mp-pop 0.18s var(--ease-out-soft);
+  animation: mp-pop var(--slide) var(--float);
 }
-.dc-card.resolved {
-  background: var(--bg-surface);
-  border-color: var(--border-subtle);
-  box-shadow: none;
-}
-
-.dc-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 11px;
-}
-.dc-head-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-.dc-head-title svg.lucide {
-  width: 15px;
-  height: 15px;
-  color: var(--accent-primary);
-  flex: none;
-}
-.dc-card.resolved .dc-head-title svg.lucide {
-  color: var(--status-ok);
-}
-
-.dc-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-  padding: 2px 9px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
-  line-height: 1.45;
-  white-space: nowrap;
-}
-.dc-status svg.lucide {
-  width: 12.5px;
-  height: 12.5px;
-}
-.dc-status.pending {
-  background: var(--accent-soft);
-  color: var(--accent-primary);
-}
-.dc-status.resolved {
-  background: var(--domain-daily-bg);
-  color: var(--status-ok);
-}
+.dc-card.resolved { box-shadow: inset 0 0 0 1px var(--border-subtle); padding-bottom: 16px; }
+.dc-head, .dc-head-title, .dc-status { display: flex; align-items: center; gap: 8px; }
+.dc-head { margin-bottom: 14px; flex-wrap: wrap; }
+.dc-head-title { flex: 1 1 140px; font-size: 15px; font-weight: 620; color: var(--text-primary); }
+.dc-head-title svg.lucide { color: var(--accent-primary); flex: none; }
+.dc-status { gap: 4px; font: 550 12px/1.5 var(--font-sans); color: var(--text-secondary); }
+.dc-status svg.lucide { width: 14px; height: 14px; }
+.dc-status.pending::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--reserve); }
+.dc-status.resolved { color: var(--accent-primary); }
 
 .dc-body {
   display: flex;
@@ -3868,63 +3820,32 @@ dialog .drawer-card-hint {
   min-height: 44px;
   display: flex;
   align-items: flex-start;
-  justify-content: flex-start;
-  text-align: left;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 12px;
+  text-align: start;
+  white-space: normal;
+  gap: 11px;
+  padding: 12px 14px;
+  border-radius: 10px;
   background: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
   font-weight: 400;
-  transition:
-    background 0.16s,
-    border-color 0.16s,
-    box-shadow 0.16s,
-    transform 0.12s;
+  transition: background var(--turn), box-shadow var(--turn);
 }
-.dc-option:hover:not(:disabled) {
-  background: var(--bg-elevated);
-  border-color: var(--accent-primary);
-  box-shadow: 0 1px 4px rgba(43, 36, 31, 0.05);
-}
-.dc-option:active:not(:disabled) {
-  transform: scale(0.994);
-}
-
-.dc-option.recommended {
-  background: var(--bg-elevated);
-  border-color: var(--accent-ring);
-  box-shadow: inset 3px 0 0 var(--accent-primary);
-}
-.dc-option.recommended:hover:not(:disabled) {
+.dc-option.recommended { background: color-mix(in srgb, var(--accent-soft) 46%, var(--bg-canvas)); box-shadow: inset 0 0 0 1px var(--accent-ring); }
+.dc-option.chosen, .dc-option:hover:not(:disabled) {
+  opacity: 1;
   background: var(--accent-soft);
-  border-color: var(--accent-primary);
+  box-shadow: inset 0 0 0 1px var(--meter);
 }
-
-.dc-option.chosen {
-  background: var(--bg-active);
-  border-color: var(--accent-primary);
-  opacity: 1;
-}
-.dc-card.resolved .dc-option.chosen,
-.dc-card.resolved .dc-option.chosen:disabled {
-  opacity: 1;
-  background: var(--domain-daily-bg);
-  border-color: var(--status-ok);
-}
-.dc-option.dimmed:disabled {
-  opacity: 0.52;
-  background: var(--bg-canvas);
-}
+.dc-option.dimmed:disabled { opacity: 1; background: transparent; box-shadow: none; }
+.dc-option.dimmed .dc-option-label { color: var(--text-secondary); }
 
 .dc-radio {
   width: 17px;
   height: 17px;
   margin-top: 2px;
   border-radius: 50%;
-  border: 1.5px solid var(--border-default);
-  background: var(--bg-surface);
+  border: 1.5px solid color-mix(in srgb, var(--text-tertiary) 65%, transparent);
+  background: transparent;
   display: inline-grid;
   place-items: center;
   flex: none;
@@ -3986,8 +3907,8 @@ dialog .drawer-card-hint {
   align-items: center;
   padding: 1px 7px;
   border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent-primary);
+  background: var(--accent-ring);
+  color: var(--accent-hover);
   font-size: 11px;
   font-weight: 600;
   line-height: 1.45;
@@ -3997,7 +3918,7 @@ dialog .drawer-card-hint {
   opacity: 0.78;
 }
 .dc-option-desc {
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-secondary);
   line-height: 1.48;
   overflow-wrap: anywhere;
@@ -4095,137 +4016,30 @@ dialog .drawer-card-hint {
   height: 13.5px;
 }
 
-.dc-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 12px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border-subtle);
-}
-.dc-footer-secondary {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
+.dc-footer, .dc-footer-secondary { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.dc-footer { margin-top: 10px; }
+.dc-footer-secondary { flex: 1; min-width: min(100%, 320px); }
 .dc-action-btn {
-  min-height: 36px;
-  padding: 6px 12px;
-  border-radius: 10px;
-  background: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
+  min-height: 34px;
+  padding: 4px 8px;
   font-size: 13px;
-  font-weight: 500;
-  gap: 6px;
-  white-space: nowrap;
-}
-.dc-action-btn svg.lucide {
-  width: 14px;
-  height: 14px;
-}
-.dc-action-btn:hover:not(:disabled),
-.dc-action-btn.active {
-  background: var(--bg-hover);
-  border-color: var(--border-default);
-  color: var(--text-primary);
-}
-.dc-action-btn.delegate {
-  background: var(--accent-soft);
-  border-color: transparent;
-  color: var(--accent-primary);
-}
-.dc-action-btn.delegate:hover:not(:disabled) {
-  background: var(--bg-active);
-  border-color: var(--accent-ring);
-  color: var(--accent-hover);
-}
-.dc-submit-btn {
-  min-height: 36px;
-  padding: 6px 15px;
-  border-radius: 10px;
-  font-size: 13px;
-  font-weight: 600;
-  gap: 6px;
-  margin-left: auto;
-  white-space: nowrap;
-}
-.dc-submit-btn svg.lucide {
-  width: 14px;
-  height: 14px;
-}
-
-@media (max-width: 639px) {
-  .dc-card {
-    padding: 12px 12px 11px;
-    border-radius: 14px;
-    margin: 10px 0 6px;
-  }
-  .dc-option {
-    padding: 10px 11px;
-    gap: 9px;
-  }
-  .dc-footer {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
-  }
-  .dc-footer-secondary {
-    width: 100%;
-    display: flex;
-    gap: 8px;
-  }
-  .dc-action-btn {
-    flex: 1;
-    justify-content: center;
-    padding: 7px 10px;
-    font-size: 12.5px;
-  }
-  .dc-submit-btn {
-    width: 100%;
-    margin-left: 0;
-    justify-content: center;
-    min-height: 40px;
-  }
-}
-
-.dc-card.dc-single {
-  margin: 8px 0 5px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-}
-.dc-single .dc-head {
-  margin-bottom: 5px;
-}
-.dc-single .dc-options {
-  flex-flow: row wrap;
-  gap: 6px;
-}
-.dc-single .dc-option {
-  width: auto;
-  max-width: 100%;
-  align-items: center;
-  min-height: 40px;
-  padding: 5px 12px;
   gap: 5px;
-  border-radius: 20px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-.dc-single .dc-footer {
-  display: block;
-  margin-top: 3px;
-  padding: 0;
-  border: 0;
-}
-.dc-single .dc-action-btn {
-  flex: none;
-  background: transparent;
-  border-color: transparent;
-  padding: 3px 5px;
+.dc-action-btn svg.lucide { width: 14px; height: 14px; flex: none; }
+.dc-action-btn.delegate { color: var(--accent-primary); }
+.dc-action-btn:hover:not(:disabled), .dc-action-btn.active { background: var(--bg-active); color: var(--accent-hover); }
+.dc-footer-secondary .dc-action-btn:last-child:not(.delegate, [aria-expanded]) { margin-left: auto; }
+.dc-submit-btn { min-height: 36px; padding: 6px 15px; margin-left: auto; }
+@media (max-width: 639px) {
+  .dc-card { padding: 14px 12px 9px; margin-block: 10px 6px; }
+  .dc-head { margin-bottom: 11px; }
+  .dc-head-title { font-size: 14px; }
+  .dc-option { padding: 11px; gap: 9px; }
+  .dc-footer-secondary { gap: 2px; }
+  .dc-action-btn { min-height: var(--touch); padding-inline: 4px; font-size: 12px; gap: 3px; }
+  .dc-submit-btn { width: 100%; min-height: var(--touch); }
 }
 
 .effort-pills {
@@ -4438,12 +4252,11 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
   .reply-byline { padding-left: 36px; margin-bottom: 8px; }
   .thread article + article { margin-top: 15px; }
   .mine { padding: 9px 12px; max-width: calc(100% - 52px); }
-  .composer .tools > button, .composer .tools :is(.send, .stop-reply-btn) {
+  .composer .tools > button, .composer .tools .send {
     width: var(--touch);
     height: var(--touch);
   }
   .composer .tools .send { border: 5px solid transparent; background-clip: padding-box; }
-  .composer .stop-reply-btn.secondary { border: none; outline: 1px solid currentColor; outline-offset: -7px; }
   dialog.modal-sheet[open] { animation-name: tide-sheet; }
 }
 @media (max-width: 375px) {

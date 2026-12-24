@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
-import { ArrowUp, Loader2, Paperclip, Square, X } from "lucide-react";
+import { ArrowUp, Paperclip, X } from "lucide-react";
 import { clipboardImages } from "../lib/chat-input";
 import { DraftAttachment } from "./chat-attachment";
 import type { ChatSubmission, Quote } from "../lib/chat-types";
@@ -18,8 +18,6 @@ type Props = {
   chooseAttachments: (files: File[]) => void;
   removeFailed: (index: number) => void;
   send: () => void;
-  stop?: () => void;
-  stopping?: boolean;
 };
 
 function fitInput(input: HTMLTextAreaElement, measure: HTMLTextAreaElement) {
@@ -29,10 +27,9 @@ function fitInput(input: HTMLTextAreaElement, measure: HTMLTextAreaElement) {
 
 export function ChatComposer({
   quote, quotePreview, files, draft, disabled, input, failedChat,
-  onQuote, onFiles, onDraft, chooseAttachments, removeFailed, send, stop, stopping,
+  onQuote, onFiles, onDraft, chooseAttachments, removeFailed, send,
 }: Props) {
   const hasPayload = !!draft.trim() || files.length > 0;
-  const stopLabel = stopping ? "正在停止…" : "停止回复";
   const picker = useRef<HTMLInputElement>(null);
   const measure = useRef<HTMLTextAreaElement>(null);
 
@@ -56,7 +53,7 @@ export function ChatComposer({
       {quote && (
         <div className="quote-preview">
           {quotePreview}
-          <button
+          <button type="button"
             aria-label="取消引用" title="取消引用"
             onClick={() => {
               onQuote(undefined);
@@ -72,7 +69,7 @@ export function ChatComposer({
           {failedChat.map((value, index) => (
             <li key={index}>
               <span>发送未确认 · {value.text || value.attachments.map((file) => file.name).join("、")}</span>
-              <button disabled={!!draft || files.length > 0 || !!quote} onClick={() => {
+              <button type="button" disabled={!!draft || files.length > 0 || !!quote} onClick={() => {
                 onDraft(value.text);
                 onFiles(value.attachments);
                 onQuote(value.reference);
@@ -141,25 +138,17 @@ export function ChatComposer({
             if (chosen.length) chooseAttachments(chosen);
           }}
         />
-        <button
+        <button type="button"
           aria-label="上传图片或文件" title="上传图片或文件"
           onClick={() => picker.current?.click()}
         >
           <Paperclip size={20} />
         </button>
         <div className="spacer" />
-        {(!stop || hasPayload) && (
-          <button type="button" className="send" aria-label="发送" title="发送"
-            disabled={disabled || !hasPayload} onClick={() => send()}>
-            <ArrowUp aria-hidden="true" />
-          </button>
-        )}
-        {stop && (
-          <button type="button" className={hasPayload ? "stop-reply-btn secondary" : "stop-reply-btn send"}
-            aria-label={stopLabel} title={stopLabel} disabled={stopping} onClick={stop}>
-            {stopping ? <Loader2 className="spin" /> : <Square fill="currentColor" />}
-          </button>
-        )}
+        <button type="button" className="send" aria-label="发送" title="发送"
+          disabled={disabled || !hasPayload} onClick={() => send()}>
+          <ArrowUp aria-hidden="true" />
+        </button>
       </div>
     </div>
   );

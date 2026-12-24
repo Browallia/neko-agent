@@ -76,9 +76,9 @@ function mount(t: Parameters<Parameters<typeof test>[1]>[0], postJson = async (_
     container.remove();
   });
   const requests: (ReturnType<typeof deferred<unknown>> & { path: string; signal?: AbortSignal })[] = [];
-  function render() {
+  function render(initial?: { date: string; week?: string }) {
     act(() => root.render(createElement(BriefingHistoryPanel, {
-      todayIso: today,
+      todayIso: today, initial,
       postJson,
       fetchJson: (path, signal) => {
         const request = { path, signal, ...deferred<unknown>() };
@@ -244,4 +244,17 @@ test("host header and footer styles match only dialog titles and the workspace c
   assert.match(styles, /dialog\s*>\s*header\s*\{[^}]*position:\s*sticky/);
   assert.match(styles, /main\s*>\s*section,\s*\.workspace\s*>\s*footer\s*\{/);
   assert.match(styles, /\.workspace\s*>\s*footer\s*\{[^}]*padding:\s*8px 0 var\(--bottom\)/);
+});
+
+test("external history links switch periods without resetting local navigation on rerender", (t) => {
+  const { render, requests, click } = mount(t);
+  render();
+  render({ date: today, week: "2026-W49" });
+  assert.equal(requests[0].signal?.aborted, true);
+  assert.equal(requests.at(-1)?.path, "briefing/weekly?week=2026-W49");
+  click("上一周");
+  render({ date: today, week: "2026-W49" });
+  assert.equal(requests.at(-1)?.path, "briefing/weekly?week=2026-W48");
+  render({ date: "2026-12-10" });
+  assert.equal(requests.at(-2)?.path, dailyPath("2026-12-10"));
 });
