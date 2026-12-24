@@ -699,6 +699,41 @@ test("closing the tutorial restores focus without scrolling the configuration", 
   }
 });
 
+test("pointer dismissal does not force tutorial focus, while keyboard dismissal restores it", async (t) => {
+  const item = { ...plugin, has_docs: true, docs_meta: { title: "使用教程", entry: "README.md" } };
+  const container = await render(t, async (path) => Response.json(path === "plugins"
+    ? { items: [item], available: [] }
+    : { path: "README.md", title: "使用教程", content: "# 使用教程", base_dir: "", quick_links: [] }));
+  await click(container, ".plugin-select");
+  const tutorial = container.querySelector<HTMLButtonElement>(".plugin-tutorial");
+  assert.ok(tutorial);
+  const focus = t.mock.method(tutorial, "focus");
+  const pointerOpen = async () => act(async () => {
+    tutorial.dispatchEvent(new window.MouseEvent("click", { bubbles: true, detail: 1 }));
+  });
+
+  await pointerOpen();
+  assert.equal(focus.mock.callCount(), 0);
+  let close = container.querySelector<HTMLButtonElement>('dialog [aria-label="关闭图文配置教程"]');
+  assert.ok(close);
+  await act(async () => {
+    close.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));
+    close.dispatchEvent(new window.MouseEvent("click", { bubbles: true, detail: 1 }));
+  });
+  assert.equal(container.querySelector("dialog"), null);
+  assert.equal(focus.mock.callCount(), 0);
+
+  await pointerOpen();
+  close = container.querySelector<HTMLButtonElement>('dialog [aria-label="关闭图文配置教程"]');
+  assert.ok(close);
+  await act(async () => {
+    close.dispatchEvent(new window.KeyboardEvent("keydown", { bubbles: true, key: "Enter" }));
+    close.click();
+  });
+  assert.equal(container.querySelector("dialog"), null);
+  assert.deepEqual(focus.mock.calls.map(({ arguments: args }) => args), [[{ preventScroll: true }]]);
+});
+
 test("tutorial responds to native cancel, companion Escape and a drawer backdrop click", async (t) => {
   const matchMedia = window.matchMedia.bind(window);
   const companionMedia = new window.EventTarget();

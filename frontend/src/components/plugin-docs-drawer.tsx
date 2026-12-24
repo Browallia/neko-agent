@@ -166,15 +166,17 @@ function PluginDocsArticle({ pluginId, meta, config, api, initialPath }: DocsPro
   </div>;
 }
 
-export function PluginDocsPanel({ id, close, companion, ...props }: DocsProps & {
+export function PluginDocsPanel({ id, close, companion, onInputModality, ...props }: DocsProps & {
   id: string;
   close: () => void;
   companion: boolean;
+  onInputModality: (keyboard: boolean) => void;
 }) {
   const titleId = useId();
   return <ModalDialog id={id} modal={!companion} sheet={!companion}
     className={`subtask-report-viewer ${companion ? "plugin-docs-companion" : "drawer plugin-docs-drawer"}`}
-    role={companion ? "complementary" : undefined} aria-labelledby={titleId} onDismiss={close}>
+    role={companion ? "complementary" : undefined} aria-labelledby={titleId} onDismiss={close}
+    onPointerDownCapture={() => onInputModality(false)} onKeyDownCapture={() => onInputModality(true)}>
     <header data-sheet-header>
       <h2 id={titleId}>{props.meta.title}</h2>
       {!companion && <SheetHandle key="handle" />}

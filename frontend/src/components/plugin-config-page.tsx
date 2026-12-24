@@ -1057,6 +1057,7 @@ export function PluginConfigPage({ plugin, api, busy, leave, toggle, initiallyOp
   const prefix = useId();
   const back = useRef<HTMLButtonElement>(null);
   const tutorialButton = useRef<HTMLButtonElement>(null);
+  const restoreTutorialFocus = useRef(initiallyOpenDocs);
   const wide = useSyncExternalStore(subscribeWideDocs, wideDocsSnapshot);
   const panel = plugin.status_panel;
   const hasDiagnostics = hasPluginDiagnostics(panel);
@@ -1081,7 +1082,7 @@ export function PluginConfigPage({ plugin, api, busy, leave, toggle, initiallyOp
 
   function closeDocs() {
     setDocsOpen(false);
-    tutorialButton.current?.focus({ preventScroll: true });
+    if (restoreTutorialFocus.current) tutorialButton.current?.focus({ preventScroll: true });
   }
 
   function tabPanel(id: ConfigTab) {
@@ -1104,10 +1105,11 @@ export function PluginConfigPage({ plugin, api, busy, leave, toggle, initiallyOp
         <div className="plugin-header-controls">
           {meta && <button ref={tutorialButton} className="pill plugin-tutorial" type="button"
             aria-expanded={Boolean(docs)} aria-controls={docs ? docsId : undefined} onClick={(event) => {
+              restoreTutorialFocus.current = event.detail === 0;
               if (docs) closeDocs();
               else {
-                // Safari does not always focus a button on pointer activation.
-                event.currentTarget.focus({ preventScroll: true });
+                // Pointer activation should not leave a focus ring after the drawer closes.
+                if (restoreTutorialFocus.current) event.currentTarget.focus({ preventScroll: true });
                 setDocsOpen(true);
               }
             }}>
@@ -1183,7 +1185,8 @@ export function PluginConfigPage({ plugin, api, busy, leave, toggle, initiallyOp
           </>}
         </div>
       </div>
-      {docs && <PluginDocsPanel {...docs} id={docsId} close={closeDocs} companion={wide} />}
+      {docs && <PluginDocsPanel {...docs} id={docsId} close={closeDocs} companion={wide}
+        onInputModality={(keyboard) => { restoreTutorialFocus.current = keyboard; }} />}
     </div>
   </section>;
 }

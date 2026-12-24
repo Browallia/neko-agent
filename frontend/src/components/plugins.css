@@ -1111,6 +1111,13 @@ main.workbench-main {
   border-radius: var(--radius-pill);
   background: var(--bg-glass);
 }
+.plugin-toolbar .pill:is(.plugin-back, .plugin-tutorial):focus-visible {
+  outline: none;
+}
+.plugin-toolbar .pill:is(.plugin-back, .plugin-tutorial):focus-visible > span {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
 .plugin-toolbar :is(.plugin-back, .plugin-tutorial):is(:hover, [aria-expanded="true"]) > span {
   color: var(--text-primary);
   background: var(--bg-active);
