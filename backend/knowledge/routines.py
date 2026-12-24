@@ -245,6 +245,8 @@ def _dream(now, at, manual):
             logger.exception("Dreaming Wiki 语义关系抽取跳过")
         topics.close_finished_topics(db, now.isoformat(timespec="seconds"))
         review_data = dreaming.collect_review_delta(db, now.date())
+    tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
+    plugin_facts = dreaming._collect_plugin_dreaming_facts_sync(now, tz_name, briefing_day)
     with database() as db:
         report = dreaming.build_dream_report(
             db,
@@ -253,6 +255,7 @@ def _dream(now, at, manual):
             reclassified=reclassified,
             verified_lint=verified,
             conflicts_text=conflicts,
+            plugin_facts=plugin_facts,
         )
     summary = report["headline"]
     if reclassified:
@@ -346,7 +349,12 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
             report, summary, briefing_day, conflicts, skills = _dream(
                 now, probe["at"], manual
             )
-            result = dreaming.render_dream_markdown(report)
+            markdown = dreaming.render_dream_markdown(report)
+            # The existing schedule tool can return result to main chat. Keep
+            # offline plugin evidence confined to the report artifacts.
+            result = markdown
+            if "plugin_signals" in report or "plugin_signal_meta" in report:
+                result = dreaming.render_dream_markdown(report, include_plugin_signals=False)
         elif is_weekly:
             week_key = dreaming.previous_completed_week_key(now.date())
             week_key, start_date, end_date = dreaming._iso_week_bounds(week_key)
@@ -380,7 +388,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                     dreaming.abort_run()
                 return
             if is_dream:
-                dreaming.write_report(report, result)
+                dreaming.write_report(report, markdown)
                 dreaming.queue_summary(
                     db,
                     briefing_day,

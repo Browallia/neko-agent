@@ -1,5 +1,6 @@
+import { digestSensitivityLabels, type DigestSensitivity } from "../lib/dream-types.ts";
 import { currentResolvedTheme } from "../lib/theme";
-import { ArrowLeft, BookOpen, X } from "lucide-react";
+import { ArrowLeft, BookOpen, LockKeyhole, ShieldCheck, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { hasPluginDiagnostics, PluginStatusPanel } from "./plugin-status-panel";
 import { PluginDocsPanel, matchesConfig } from "./plugin-docs-drawer";
@@ -66,6 +67,7 @@ const capabilityLabels: EnumLabels = {
   service: "后台服务",
   skills: "内置技能",
   briefing: "每日/每周简报",
+  digest: "摘要与 Dreaming 事实",
   views: "交互式看板",
 };
 
@@ -484,6 +486,7 @@ type ConfigTab = "config" | "diagnostics" | "manage";
 
 type PreferencesPatch = {
   briefing?: Partial<PluginHostPreferences["briefing"]>;
+  digest?: Partial<NonNullable<PluginHostPreferences["digest"]>>;
   views?: {
     quick_entry_enabled?: boolean;
     default_renderer?: "auto" | "declarative" | "sandbox_html";
@@ -528,6 +531,67 @@ function normalizeDeclaredViews(plugin: Plugin): PluginViewMeta[] {
   });
 }
 
+const routeLabels = { local: "本地", cloud: "云端", offline: "未配置", unknown: "无法确认" } as const;
+
+function PluginDreamingPrivacy({ plugin, scope, api, busy, savePreferences }: {
+  plugin: Plugin;
+  scope: { enabled_by_default: boolean; sensitivity: DigestSensitivity };
+  api: Api;
+  busy: boolean;
+  savePreferences?: (patch: PreferencesPatch) => Promise<void>;
+}) {
+  const [route, setRoute] = useState<keyof typeof routeLabels | null>(null);
+  useEffect(() => {
+    const request = new AbortController();
+    void api("plugins/dreaming-route", { signal: request.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error("无法读取模型路由");
+        const { kind } = await response.json();
+        if (!request.signal.aborted) setRoute(kind === "local" || kind === "cloud" || kind === "offline" ? kind : "unknown");
+      })
+      .catch(() => { if (!request.signal.aborted) setRoute("unknown"); });
+    return () => request.abort();
+  }, [api]);
+  const prefs = plugin.host_preferences?.digest;
+  const enabled = prefs?.dreaming_enabled ?? scope.enabled_by_default;
+  const allowCloud = prefs?.allow_cloud_dreaming === true;
+  function update(digest: NonNullable<PreferencesPatch["digest"]>) {
+    if (!busy && savePreferences) void savePreferences({ digest }).catch(() => {});
+  }
+  return <div className="plugin-pref-block plugin-dreaming-privacy">
+    <h4><ShieldCheck aria-hidden="true" />摘要与 Dreaming 隐私控制</h4>
+    <label className="plugin-pref-row plugin-dream-switch">
+      <span>
+        <strong>参与 Dreaming 夜间复盘</strong>
+        <small>每次最多采纳 5 条、320 字插件事实，不加入主会话上下文。设置只影响后续复盘。</small>
+      </span>
+      <input type="checkbox" role="switch" aria-label="参与 Dreaming 夜间复盘" checked={enabled}
+        disabled={busy || !savePreferences} onChange={e => update({ dreaming_enabled: e.target.checked })} />
+    </label>
+    <p className="plugin-field-description">
+      清单敏感度 <span className="plugin-digest-sensitivity" data-sensitivity={scope.sensitivity}>
+        {scope.sensitivity} · {digestSensitivityLabels[scope.sensitivity]}{scope.sensitivity === "sensitive" && " · 默认关闭"}
+      </span>
+      <span className="plugin-privacy-description">{scope.sensitivity === "normal" ? "常规事实可由本地或云端模型处理。" :
+        scope.sensitivity === "personal" ? "发送前移除路径、邮箱、链接查询参数与片段，以及凭证。" : "敏感事实默认不发往云端；以下开关可单独授权。"}</span>
+    </p>
+    <div className="plugin-dream-route">
+      <div className="plugin-dream-route-head"><span><LockKeyhole aria-hidden="true" />夜间模型门禁</span>
+        <small>首选路由：{route ? routeLabels[route] : "读取中"}</small>
+      </div>
+      <label className="plugin-pref-row plugin-dream-switch">
+        <span>
+          <strong>允许云端处理敏感事实</strong>
+          <small>首选路由未配置时，敏感事实不参与复盘。{allowCloud ? "允许云端 · 敏感事实也可能发往云端模型。" :
+            "仅本地模型 · 首选路由为云端时，报告标注跳过的敏感来源。"}</small>
+        </span>
+        <input type="checkbox" role="switch" aria-label="允许云端处理敏感事实" checked={allowCloud}
+          disabled={busy || !savePreferences || (!enabled && !allowCloud)} onChange={e => update({ allow_cloud_dreaming: e.target.checked })} />
+      </label>
+    </div>
+  </div>;
+}
+
 function PluginDisplayPreferences({
   plugin,
   api,
@@ -542,13 +606,15 @@ function PluginDisplayPreferences({
   toggleBundledSkill?: (slug: string, enabled: boolean) => Promise<void>;
 }) {
   const capabilities = plugin.manifest.capabilities ?? [];
-  const hasBriefing = capabilities.includes("briefing") && Boolean(plugin.manifest.briefing);
+  const digestScopes = capabilities.includes("digest") ? plugin.manifest.digest?.scopes : undefined;
+  const legacyBriefing = capabilities.includes("briefing") ? plugin.manifest.briefing : undefined;
   const supportsDaily = Boolean(
-    plugin.manifest.briefing?.daily || plugin.manifest.briefing?.supports_daily,
+    digestScopes?.daily || legacyBriefing?.daily || legacyBriefing?.supports_daily,
   );
   const supportsWeekly = Boolean(
-    plugin.manifest.briefing?.weekly || plugin.manifest.briefing?.supports_weekly,
+    digestScopes?.weekly || legacyBriefing?.weekly || legacyBriefing?.supports_weekly,
   );
+  const hasBriefing = supportsDaily || supportsWeekly;
   const bundledSkills = plugin.bundled_skills ?? [];
   const hasSkills = capabilities.includes("skills") && bundledSkills.length > 0;
   const declaredViews = normalizeDeclaredViews(plugin);
@@ -644,11 +710,11 @@ function PluginDisplayPreferences({
     activePreviewMeta?.ready,
   ]);
 
-  if (!hasBriefing && !hasSkills && !hasViews) return null;
+  if (!hasBriefing && !hasSkills && !hasViews && !digestScopes?.dreaming) return null;
 
-  const briefingPrefs: PluginHostPreferences["briefing"] = plugin.host_preferences?.briefing ?? {
-    daily_enabled: supportsDaily,
-    weekly_enabled: supportsWeekly,
+  const briefingPrefs: PluginHostPreferences["briefing"] = plugin.host_preferences?.digest ?? plugin.host_preferences?.briefing ?? {
+    daily_enabled: digestScopes?.daily?.enabled_by_default ?? legacyBriefing?.daily?.enabled_by_default ?? supportsDaily,
+    weekly_enabled: digestScopes?.weekly?.enabled_by_default ?? legacyBriefing?.weekly?.enabled_by_default ?? supportsWeekly,
     density: "detailed",
     show_metrics: true,
     show_highlights: true,
@@ -665,7 +731,7 @@ function PluginDisplayPreferences({
 
   function updateBriefing(patch: Partial<PluginHostPreferences["briefing"]>) {
     if (!savePreferences || busy) return;
-    void savePreferences({ briefing: patch }).catch(() => {});
+    void savePreferences(digestScopes ? { digest: patch } : { briefing: patch }).catch(() => {});
   }
 
   function updateViews(patch: NonNullable<PreferencesPatch["views"]>) {
@@ -682,7 +748,7 @@ function PluginDisplayPreferences({
     <section className="plugin-group plugin-display-prefs" aria-label="展示与能力偏好">
       <h3>展示与能力偏好</h3>
       <p className="plugin-field-description">
-        按插件粒度控制其在简报、内置 Skill 与主会话看板中的展示方式，修改后立即生效。
+        按插件设置简报、夜间复盘、内置 Skill 与看板偏好。
       </p>
 
       {hasBriefing && (
@@ -790,6 +856,9 @@ function PluginDisplayPreferences({
         </div>
       )}
 
+      {digestScopes?.dreaming && <PluginDreamingPrivacy plugin={plugin} scope={digestScopes.dreaming}
+        api={api} busy={busy} savePreferences={savePreferences} />}
+
       {hasSkills && (
         <div className="plugin-pref-block">
           <h4>内置 Skill 开关</h4>
@@ -829,7 +898,7 @@ function PluginDisplayPreferences({
       )}
 
       {/* Phase 2 views configuration + live preview */}
-      <div className="plugin-pref-block plugin-views-pref-slot" data-has-views={hasViews}>
+      {(hasViews || !digestScopes?.dreaming) && <div className="plugin-pref-block plugin-views-pref-slot" data-has-views={hasViews}>
         <h4>插件看板偏好</h4>
         {hasViews ? (
           <div className="plugin-pref-switches">
@@ -949,7 +1018,7 @@ function PluginDisplayPreferences({
             当前插件未声明看板视图（views）。声明后，可在此配置视图展示、渲染方式、Dreaming 快捷入口并实时预览。
           </p>
         )}
-      </div>
+      </div>}
     </section>
   );
 }

@@ -16,6 +16,7 @@ from backend.core import storage
 from backend.plugins import secrets
 from backend.plugins.manifest import (
     DIGEST_SENSITIVITIES,
+    NAME,
     briefing_period_config,
     digest_scope_config,
 )
@@ -348,7 +349,7 @@ def _legacy_item(raw):
     )
 
 
-def _sanitize_facts(package, cfg, item, budget, seen):
+def _sanitize_facts(package, cfg, item, budget, seen, *, dreaming=False):
     facts = []
     for fact in _sequence(item.facts, 6):
         if not budget:
@@ -361,8 +362,17 @@ def _sanitize_facts(package, cfg, item, budget, seen):
             or _redact(fact.fact_id, package) != fact.fact_id
         ):
             continue
-        text = CONTROLS.sub(" ", _redact(str(fact.text or ""), package))
-        text = " ".join(re.sub(r"<[^<>]*>|```", " ", text).split())[: min(120, budget)]
+        if dreaming:
+            # Bound candidates without cutting PII in half. Dreaming cleans and
+            # budgets across items, with urgent facts ahead of ordinary ones.
+            if not isinstance(fact.text, str) or len(fact.text) > 4096:
+                continue
+            text = _redact(fact.text, package)
+        else:
+            text = CONTROLS.sub(" ", _redact(str(fact.text or ""), package))
+            text = " ".join(re.sub(r"<[^<>]*>|```", " ", text).split())[
+                : min(120, budget)
+            ]
         if not text:
             continue
         declared = cfg.get("sensitivity", "normal")
@@ -370,11 +380,22 @@ def _sanitize_facts(package, cfg, item, budget, seen):
             fact.sensitivity if fact.sensitivity in DIGEST_SENSITIVITIES else declared
         )
         sensitivity = max((declared, sensitivity), key=DIGEST_SENSITIVITIES.index)
+        domain = (
+            _text(fact.domain, 48, package)
+            if not dreaming
+            else (
+                fact.domain
+                if isinstance(fact.domain, str)
+                and NAME.fullmatch(fact.domain)
+                and _redact(fact.domain, package) == fact.domain
+                else ""
+            )
+        )
         facts.append(
             asdict(
                 DigestFact(
                     fact.fact_id,
-                    _text(fact.domain, 48, package) or cfg["domain"],
+                    domain or cfg["domain"],
                     text,
                     kind=fact.kind
                     if fact.kind in ("metric", "trend", "alert", "milestone", "blocker")
@@ -388,7 +409,8 @@ def _sanitize_facts(package, cfg, item, budget, seen):
             )
         )
         seen.add(fact.fact_id)
-        budget -= len(text)
+        if not dreaming:
+            budget -= len(text)
     return facts, budget
 
 
@@ -522,7 +544,7 @@ class DigestAggregator:
         for key in list(self._inflight):
             request, ids, _, _ = key
             if plugin_id in ids and (
-                uninstall or (request.scope, request.period_key) in current
+                uninstall or request.scope == "dreaming" or (request.scope, request.period_key) in current
             ):
                 self._inflight.pop(key, None)
         for identity in list(self._writers):
@@ -644,7 +666,8 @@ class DigestAggregator:
                 if isinstance(outcome, list)
                 for card in outcome
             ]
-            return _limit_cards(cards, max_items=request.max_items)
+            total = None if request.scope == "dreaming" and request.include_facts else MAX_SECTIONS
+            return _limit_cards(cards, max_items=request.max_items, total=total)
         finally:
             for identity in identities:
                 if self._writers.get(identity) is token:
@@ -699,7 +722,8 @@ class DigestAggregator:
                     continue
                 if request.include_facts:
                     card["facts"], fact_budget = _sanitize_facts(
-                        package, cfg, item, fact_budget, seen_facts
+                        package, cfg, item, fact_budget, seen_facts,
+                        dreaming=request.scope == "dreaming",
                     )
                 cards.append(card)
         except Exception as exc:

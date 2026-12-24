@@ -1,3 +1,4 @@
+import type { DigestSensitivity } from "../lib/dream-types";
 import { Bell, ShieldCheck, TriangleAlert, BookOpen, Cloud, FolderGit2, CodeXml, LayoutDashboard, Puzzle, Search, Send, Sunrise } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react";
 import { isPluginHash } from "../hooks/use-plugin-history";
@@ -77,6 +78,7 @@ export type PluginHostPreferences = {
     show_alerts: boolean;
     show_sparkline: boolean;
   };
+  digest?: PluginHostPreferences["briefing"] & { dreaming_enabled: boolean; allow_cloud_dreaming: boolean };
   views: {
     quick_entry_enabled: boolean;
     default_renderer: "auto" | "declarative" | "sandbox_html";
@@ -109,6 +111,11 @@ export type Plugin = {
       supports_daily?: boolean;
       supports_weekly?: boolean;
     };
+    digest?: { scopes: {
+      daily?: { enabled_by_default: boolean };
+      weekly?: { enabled_by_default: boolean };
+      dreaming?: { enabled_by_default: boolean; sensitivity: DigestSensitivity };
+    } };
     bundled_skills?: (string | { slug?: string; path: string; priority?: number })[];
     views?: {
       id: string;

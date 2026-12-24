@@ -17,6 +17,7 @@ from backend.plugins import installer, manager
 from backend.plugins.manifest import WEBHOOK_DEFAULT_BODY_BYTES, WEBHOOK_DEFAULT_RATE
 from backend.plugins.sdk import WebhookRequest
 from backend.plugins.secrets import redact_data
+from backend.runtime import aux_llm
 from backend.runtime.app_mcp import PLUGIN_BRIDGE_PATH
 from backend.runtime.provider_registry import registry as runtime_registry
 
@@ -134,6 +135,14 @@ async def install_external(body: ExternalSource):
 @router.post("/api/plugins/{plugin_id}/update")
 async def update_external(plugin_id: str):
     return await run(get_host().external, None, None, plugin_id, update=True)
+
+
+@router.get("/api/plugins/dreaming-route")
+def dreaming_route(response: Response):
+    # Settings UI only needs locality. Never expose endpoint URLs or credentials.
+    response.headers["Cache-Control"] = "no-store"
+    _, kind = aux_llm.primary_route()
+    return {"kind": kind}
 
 
 @router.get("/api/plugins/{plugin_id}")

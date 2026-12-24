@@ -214,8 +214,11 @@ class OllamaAdapter:
 
     name = "ollama"
 
+    def __init__(self, base_url: str | None = None):
+        self._configured_url = base_url
+
     def _base_url(self) -> str:
-        base = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/")
+        base = self._configured_url or os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/")
         parsed = urlsplit(base)
         if (
             parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
