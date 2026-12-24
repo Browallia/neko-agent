@@ -250,6 +250,7 @@ class PluginGeneration:
         host_credentials,
         changed,
         badge,
+        invalidate_digest_cache,
     ):
         from backend.core.attention import AttentionInbox
         from backend.runtime.codex_profiles import HostCodexProfileFactory
@@ -296,6 +297,7 @@ class PluginGeneration:
             data_dir=data_dir if "storage:own" in permissions else None,
             services=package.services,
             http=package.http_client,
+            _invalidate_digest_cache=invalidate_digest_cache,
             notify_state_changed=changed,
             spawn_allowed=package.services.allowed if package.services else frozenset(),
         )

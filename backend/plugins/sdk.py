@@ -471,6 +471,18 @@ class PluginContext:
     attention: AttentionInbox | None = None
     update_badge: Callable | None = None
     http: PluginHttpPort | None = None
+    _invalidate_digest_cache: Callable[[], None] | None = field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
+
+    def invalidate_digest_cache(self) -> None:
+        """Invalidate this plugin's current daily and weekly cards after committing data.
+
+        The next briefing read fills the missing cards. Calls from a worker thread
+        are queued on the host loop. Retired contexts have no effect.
+        """
+        if self._invalidate_digest_cache is not None:
+            self._invalidate_digest_cache()
 
     def publish_event(self, event: str, payload: dict, *, droppable: bool = False):
         from backend.core.events import publish_plugin_event

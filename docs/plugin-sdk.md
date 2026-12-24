@@ -29,6 +29,18 @@ async with self.ctx.http.stream("GET", endpoint, timeout=10, max_response_bytes=
 
 `python_inproc` **不是安全沙箱**：只启用可信插件。旧版插件直接导入 `httpx` 或宿主私有模块时，宿主默认只记录一次快照审计，并在插件详情返回 `compatibility_warnings`，不拦截。迁移验证可显式设置 `NEKO_STRICT_PLUGIN_SDK=1` 拒载存在审计提示的插件。此 AST 审计不是运行时隔离，也不能覆盖所有动态导入。
 
+## 插件早报缓存
+
+在 webhook、手动 action 或后台同步成功提交数据后，调用同步方法 `ctx.invalidate_digest_cache() -> None`。宿主清除本插件的当天早报、本 ISO 周以及默认周报所对应的缓存，并发送早报更新事件。下一次读取时按需重算卡片。工作线程中的调用会排入宿主事件循环。兼容旧宿主时可按能力检测：
+
+```python
+invalidate = getattr(self.ctx, "invalidate_digest_cache", None)
+if callable(invalidate):
+    invalidate()
+```
+
+如果插件提供 `sparkline.dates`，使用与 `values` 一一对应的 `YYYY-MM-DD` 日期列表，最多 31 项。宿主会忽略无效或无法对齐的日期。
+
 ## 工作台与 HostBridge v1
 
 `workspace.nav` 的 `isolation` 可声明 `sandbox_iframe` 或 `trusted_esm`。Manifest 2.0 默认使用沙箱；1.0 继续默认使用原有同源加载器。工作台入口是 `ui/` 中已声明的单文件 ESM（沙箱每项资产上限为 1 MiB，同源为 512 KiB），可另带一份 CSS。沙箱插件须自带 UI 运行时，不可从外部加载依赖，也不能读取宿主 DOM、令牌或存储。沙箱内的 CSP 阻止直连 API、外链子资源与 Worker；iframe 自身导航由宿主销毁桥接，但这不是浏览器级的网络零出站保证。隔离只适用于工作台前端，并不隔离 `python_inproc` 插件后端；`trusted_esm` 则始终与宿主共享浏览器上下文，桥接限制不是同源脚本的安全隔离。

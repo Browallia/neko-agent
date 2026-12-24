@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 MAX_ITEMS = 3
 HARD_MAX_ITEMS = 4
 MAX_SECTIONS = 16
+MAX_SPARKLINE_POINTS = 31
 DREAMING_TIMEOUT = 4.0
 FAILURES_BEFORE_COOLDOWN = 3
 COOLDOWN_SECONDS = 15 * 60
@@ -217,6 +218,16 @@ def _json_params(params, package):
     return {}
 
 
+def _is_display_date(value, package):
+    if not isinstance(value, str) or len(value) != 10:
+        return False
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.isoformat() == value and _redact(value, package) == value
+
+
 def _sanitize_item(package, cfg, item: DigestItem):
     def text(value, limit):
         return _text(value, limit, package)
@@ -265,9 +276,10 @@ def _sanitize_item(package, cfg, item: DigestItem):
     ]
     sparkline = None
     if isinstance(spark := item.sparkline, dict):
+        raw_values = spark.get("values")
         values = [
             float(v)
-            for v in _sequence(spark.get("values"), 31)
+            for v in _sequence(raw_values, MAX_SPARKLINE_POINTS)
             if type(v) in (int, float)
             and (type(v) is not int or v.bit_length() <= 256)
             and math.isfinite(v)
@@ -278,6 +290,15 @@ def _sanitize_item(package, cfg, item: DigestItem):
                 "values": values,
                 "unit": text(spark.get("unit"), 16),
             }
+            dates = spark.get("dates")
+            # A dated series must retain all original sample positions.
+            if (
+                isinstance(dates, list)
+                and len(dates) <= MAX_SPARKLINE_POINTS
+                and len(dates) == len(raw_values) == len(values)
+                and all(_is_display_date(day, package) for day in dates)
+            ):
+                sparkline["dates"] = list(dates)
     detail_view = None
     if (
         isinstance(view := item.detail_view, dict)
@@ -536,21 +557,15 @@ class DigestAggregator:
         return digest_providers(scope, packages=self.packages)
 
     def invalidate_current_digest_cache(
-        self, plugin_id, *, now=None, uninstall=False, reset_cooldown=False
+        self,
+        plugin_id,
+        *,
+        now=None,
+        uninstall=False,
+        reset_cooldown=False,
+        detach_dreaming=True,
     ):
         current = _current_periods((now or datetime.now().astimezone()).date())
-        if uninstall or reset_cooldown:
-            self._failures.pop(plugin_id, None)
-        for key in list(self._inflight):
-            request, ids, _, _ = key
-            if plugin_id in ids and (
-                uninstall or request.scope == "dreaming" or (request.scope, request.period_key) in current
-            ):
-                self._inflight.pop(key, None)
-        for identity in list(self._writers):
-            scope, period_key, pid = identity
-            if pid == plugin_id and (uninstall or (scope, period_key) in current):
-                self._writers.pop(identity, None)
         with storage.database() as db:
             if uninstall:
                 storage.delete_plugin_briefing_sections(db, plugin_id)
@@ -559,6 +574,22 @@ class DigestAggregator:
                     storage.delete_plugin_briefing_sections(
                         db, plugin_id, period_type=scope, period_key=key
                     )
+
+        # The host loop cannot run a writer between the commit and token removal.
+        if uninstall or reset_cooldown:
+            self._failures.pop(plugin_id, None)
+        for key in list(self._inflight):
+            request, ids, _, _ = key
+            if plugin_id in ids and (
+                uninstall
+                or (detach_dreaming and request.scope == "dreaming")
+                or (request.scope, request.period_key) in current
+            ):
+                self._inflight.pop(key, None)
+        for identity in list(self._writers):
+            scope, period_key, pid = identity
+            if pid == plugin_id and (uninstall or (scope, period_key) in current):
+                self._writers.pop(identity, None)
 
     async def collect(
         self,
@@ -828,6 +859,7 @@ class DigestAggregator:
         cards = []
         if read_cache and persist and not request.force_refresh:
             cards = self.cached(request.scope, request.period_key, current=current)
+            # Backfill absent cards even after the edition rolls into history.
             missing = {pkg.id for pkg, _ in providers} - {
                 card["plugin_id"] for card in cards
             }
