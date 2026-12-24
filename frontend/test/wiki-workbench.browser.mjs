@@ -132,6 +132,75 @@ async function setup(browser, width, height, touch = false) {
     setRecord: (id, record) => record ? records.set(id, record) : records.delete(id) };
 }
 
+// Exercise actual Markdown tokens and the first visible content, not just list/code wrappers.
+const headingFollowers = [
+  ["p", "正文段落"],
+  ["ul > li:first-child", "- **多形态入口适配**：列表首项\n- 列表第二项"],
+  ["ol > li:first-child", "1. **多形态入口适配**：列表首项\n2. 列表第二项"],
+  ["blockquote", "> 引用正文"],
+  [".md-code > pre", "```text\n代码示例\n```"],
+  [".md-table-wrap > table", "| 字段 | 说明 |\n| --- | --- |\n| 示例 | 内容 |"],
+  ["hr", "---"],
+];
+const headingCases = [1, 2, 3, 4, 5, 6].flatMap(level => headingFollowers.map(([selector, markdown], i) => ({
+  selector, level, title: `标题 ${level}.${i + 1} 多端设备在线统计与连接地址聚合适配示例`, markdown,
+})));
+
+for (const engine of [chromium, webkit]) {
+  test(`Wiki Markdown headings leave room for rules and following blocks (${engine.name()})`, async () => {
+    const browser = await engine.launch();
+    try {
+      for (const width of [1440, 390]) {
+        const { page, heading, setRecord, errors } = await setup(browser, width, 844, width === 390);
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        const conclusions = headingCases.map(({ level, title, markdown }) =>
+          `---\n\n${"#".repeat(level)} ${title}\n\n${markdown}`).join("\n\n");
+        setRecord(39, { ...mainPage, conclusions });
+        await page.goto(url + "/#wiki/page/39");
+        await heading("架构决策");
+        for (const theme of ["light", "dark"]) {
+          if (theme === "dark") await page.getByRole("button", { name: "切换日夜主题" }).click();
+          await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
+          await page.evaluate(() => document.fonts.ready.then(() => undefined));
+          const boxes = await page.locator(".wiki-prose .md > .md-h").evaluateAll((headings, cases) =>
+            headings.map((heading, i) => {
+              const before = heading.previousElementSibling;
+              const block = heading.nextElementSibling;
+              const selector = cases[i].selector;
+              const after = block.matches(selector) ? block : block.querySelector(selector);
+              const rect = heading.getBoundingClientRect();
+              const range = document.createRange();
+              range.selectNodeContents(heading);
+              return {
+                tag: heading.tagName, text: heading.textContent, beforeTag: before?.tagName,
+                height: rect.height, textLines: range.getClientRects().length,
+                lineHeight: parseFloat(getComputedStyle(heading).lineHeight),
+                beforeGap: rect.top - before?.getBoundingClientRect().bottom,
+                afterGap: after?.getBoundingClientRect().top - rect.bottom,
+                blockGap: block.getBoundingClientRect().top - rect.bottom,
+              };
+            }), headingCases);
+          assert.equal(boxes.length, headingCases.length);
+          for (const [i, box] of boxes.entries()) {
+            const { level, title, selector } = headingCases[i];
+            const context = `${width}px ${theme} h${level} + ${selector}: ${JSON.stringify(box)}`;
+            assert.equal(box.tag, `H${level}`, context);
+            assert.equal(box.text, title, context);
+            assert.equal(box.beforeTag, "HR", context);
+            assert.ok(box.height >= box.lineHeight * box.textLines - 1, context);
+            assert.ok(box.beforeGap >= 18 && box.beforeGap <= 28, context);
+            assert.ok(box.blockGap >= 7 && box.blockGap <= 18, context);
+            assert.ok(box.afterGap >= 7, context);
+            if (selector.includes("li:first-child")) assert.ok(box.afterGap <= 18, context);
+          }
+        }
+        assert.deepEqual(errors, []);
+        await page.close();
+      }
+    } finally { await browser.close(); }
+  });
+}
+
 test("Wiki hides the sidebar footer on the 56px rail and restores it in the drawer", async () => {
   const browser = await chromium.launch();
   try {

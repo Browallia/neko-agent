@@ -1443,7 +1443,8 @@ input {
     padding: 0;
     background: none;
   }
-  .rail h4 {
+  /* Only the sidebar label becomes a divider; the rail class is on the shell. */
+  .shell.rail > aside > nav > h4 {
     height: 1px;
     background: var(--border-default);
     font-size: 0;
