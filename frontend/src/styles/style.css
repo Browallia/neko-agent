@@ -3776,6 +3776,13 @@ dialog .drawer-card-hint {
   gap: 7px;
 }
 
+.dc-option-row {
+  --dc-confirm-width: 62px;
+  position: relative;
+  min-width: 0;
+}
+.dc-option, .dc-inline-confirm { -webkit-tap-highlight-color: transparent; }
+
 .dc-option {
   width: 100%;
   min-height: 44px;
@@ -3884,6 +3891,38 @@ dialog .drawer-card-hint {
   line-height: 1.48;
   overflow-wrap: anywhere;
 }
+.dc-option-row:has(.dc-inline-confirm) .dc-option {
+  padding-inline-end: calc(var(--dc-confirm-width) + 24px);
+}
+.dc-inline-confirm {
+  position: absolute;
+  inset-inline-end: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  isolation: isolate;
+  min-width: var(--dc-confirm-width);
+  min-height: 34px;
+  padding: 0 8px;
+  gap: 4px;
+  font: 600 12px/1.4 var(--font-sans);
+  white-space: nowrap;
+  color: var(--on-accent);
+}
+/* Keep the painted pill compact independently of the touch target. */
+.dc-inline-confirm::before {
+  content: "";
+  position: absolute;
+  inset: 3px 0;
+  z-index: -1;
+  border-radius: var(--radius-xs);
+  background: var(--accent-button);
+}
+.dc-inline-confirm svg.lucide { width: 13px; height: 13px; stroke-width: 2.25; }
+.dc-inline-confirm:hover:not(:disabled) { background: transparent; color: var(--on-accent); }
+.dc-inline-confirm:hover:not(:disabled)::before { background: var(--accent-hover); }
+.dc-inline-confirm:focus-visible { outline-offset: 0; }
+.dc-inline-confirm:disabled { opacity: 1; color: var(--text-secondary); }
+.dc-inline-confirm:disabled::before { background: var(--bg-hover); box-shadow: inset 0 0 0 1px var(--border-subtle); }
 .dc-resolved-note {
   display: flex;
   align-items: flex-start;
@@ -3998,6 +4037,23 @@ dialog .drawer-card-hint {
   .dc-head { margin-bottom: 11px; }
   .dc-head-title { font-size: 14px; }
   .dc-option { padding: 11px; gap: 9px; }
+  .dc-option-row:has(.dc-inline-confirm) .dc-option { padding-inline-end: 11px; }
+  .dc-option-row:has(.dc-inline-confirm) .dc-option-desc {
+    padding-inline-end: calc(var(--dc-confirm-width) + 10px);
+    min-height: var(--touch);
+    text-wrap: balance;
+  }
+  .dc-option-row:has(.dc-inline-confirm) .dc-option-body:not(:has(.dc-option-desc)) {
+    padding-block-end: var(--touch);
+  }
+  .dc-inline-confirm {
+    inset-inline-end: 10px;
+    top: auto;
+    bottom: 4px;
+    transform: none;
+    min-height: var(--touch);
+  }
+  .dc-inline-confirm::before { inset-block: 8px; }
   .dc-footer-secondary { gap: 2px; }
   .dc-action-btn { min-height: var(--touch); padding-inline: 4px; font-size: 12px; gap: 3px; }
   .dc-submit-btn { width: 100%; min-height: var(--touch); }
