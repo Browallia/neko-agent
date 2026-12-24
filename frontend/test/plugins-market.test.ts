@@ -347,7 +347,7 @@ test("an unavailable official index keeps installed plugins visible and permits 
   assert.ok(!container.querySelector("form"));
 });
 
-test("plugin settings translate enum labels and save original values, including an empty sound", async (t) => {
+test("plugin settings prefer manifest labels and keep unlabeled legacy values selectable", async (t) => {
   const item = {
     ...plugin,
     manifest: {
@@ -357,7 +357,7 @@ test("plugin settings translate enum labels and save original values, including 
         required: ["device_key"],
         properties: {
           device_key: { type: "string", title: "Device Key", description: "在 Bark 首页复制设备密钥。", "x-secret": true },
-          default_level: { type: "string", title: "提醒级别", enum: ["active", "passive"],
+          default_level: { type: "string", title: "提醒级别", description: "active=亮屏提示", enum: ["active", "passive"],
             "x-enum-labels": { active: "即时提醒", passive: "  " }, "x-group": "通知样式", "x-collapsed": true },
           sound: { type: "string", enum: ["", "minuet"], "x-group": "通知样式" },
           subscribed_events: { type: "array", "x-group": "免打扰与触发规则", "x-collapsed": true,
@@ -385,7 +385,7 @@ test("plugin settings translate enum labels and save original values, including 
   const secret = form.querySelector('input[type="password"]');
   assert.ok(secret);
   const secretField = secret.closest(".plugin-field");
-  assert.match(secretField?.textContent ?? "", /设备密钥必填.*在 Bark 首页复制设备密钥/);
+  assert.match(secretField?.textContent ?? "", /Device Key必填.*在 Bark 首页复制设备密钥/);
   assert.equal(secretField?.querySelector("label + small + .plugin-secret-input input"), secret);
   assert.equal(secret.getAttribute("autocomplete"), "new-password");
   assert.ok(secret.hasAttribute("data-1p-ignore"));
@@ -397,11 +397,12 @@ test("plugin settings translate enum labels and save original values, including 
   await act(async () => groups[0].querySelector("summary")?.click());
   assert.equal(groups[0].open, true);
   const [level, sound] = groups[0].querySelectorAll("select");
-  assert.deepEqual(Array.from(level.options, (option) => option.textContent), ["请选择", "即时提醒", "静默提醒"]);
+  assert.deepEqual(Array.from(level.options, (option) => option.textContent), ["请选择", "即时提醒", "passive"]);
   assert.equal(level.selectedOptions[0].textContent, "请选择");
-  assert.equal(sound.selectedOptions[0].textContent, "小步舞曲");
+  assert.equal(groups[0].querySelector(".plugin-field-description")?.textContent, "active=亮屏提示");
+  assert.equal(sound.selectedOptions[0].textContent, "minuet");
   assert.equal(sound.options[0].textContent, "关闭");
-  assert.equal(sound.options[1].textContent, "小步舞曲");
+  assert.equal(sound.options[1].textContent, "minuet");
   await act(async () => {
     level.value = level.options[2].value;
     level.dispatchEvent(new window.Event("change", { bubbles: true }));

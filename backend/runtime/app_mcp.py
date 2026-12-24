@@ -222,6 +222,67 @@ def _plugin_schemas():
     return _plugin_rpc({"operation": "discover"}, timeout=2).get("schemas", [])
 
 
+# Only discovery pays for these summaries; the advertised MCP tools are unchanged.
+_SEARCH_RESULT_BYTES = 2000
+_PARAM_KEYS = (
+    "type", "enum", "const", "minimum", "maximum", "exclusiveMinimum",
+    "exclusiveMaximum", "minLength", "maxLength", "minItems", "maxItems",
+    "pattern", "format",
+)
+
+
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _json_size(value: Any) -> int:
+    return len(_compact_json(value).encode("utf-8"))
+
+
+def _compact_parameter(schema: Any, *, allow_items: bool = True) -> dict:
+    if not isinstance(schema, dict):
+        return {}
+    summary: dict[str, Any] = {}
+    for key in _PARAM_KEYS:
+        if key in schema:
+            if _json_size(schema[key]) <= 350:
+                summary[key] = schema[key]
+            else:
+                summary["truncated"] = True
+    if allow_items and isinstance(schema.get("items"), dict):
+        summary["items"] = _compact_parameter(schema["items"], allow_items=False)
+    if description := schema.get("description"):
+        summary["description"] = description[:60]
+    return summary
+
+
+def _compact_tool(fn: dict) -> dict:
+    schema = fn.get("parameters") or {}
+    required = schema.get("required", [])
+    props = schema.get("properties", {})
+    result = {
+        "name": fn["name"],
+        "description": fn.get("description", "")[:160],
+        "required": required,
+        "parameters": {},
+    }
+    # Leave space for the list envelope and a truncation marker. Keep required
+    # fields first, and never present a partial enum as the allowed values.
+    budget = _SEARCH_RESULT_BYTES - 32
+    if _json_size(result) > budget:
+        result.pop("required")
+        result["truncated"] = True
+    summary = result["parameters"]
+    for key in dict.fromkeys([*required, *props]):
+        if key not in props:
+            continue
+        summary[key] = _compact_parameter(props[key])
+        if _json_size(result) > budget:
+            del summary[key]
+            result["truncated"] = True
+    return result
+
+
 def _search_secondary_tools(
     query: str, blocked: set[str], *, plugin_only=False, plugin_schemas=None,
 ) -> list[dict[str, Any]]:
@@ -241,19 +302,15 @@ def _search_secondary_tools(
         if schema in plugin_schemas and plugin_terms:
             score = max(score, len(plugin_terms.intersection(retrieval.tokenize(hay))))
         if score:
-            props = list((fn.get("parameters") or {}).get("properties", {}).keys())
-            matches.append(
-                (
-                    score,
-                    {
-                        "name": name,
-                        "description": fn.get("description", ""),
-                        "parameters": props,
-                    },
-                )
-            )
+            matches.append((score, fn))
     matches.sort(key=lambda item: (-item[0], item[1]["name"]))
-    return [item[1] for item in matches[:10]]
+    found = []
+    for _, fn in matches[:10]:
+        summary = _compact_tool(fn)
+        if _json_size([*found, summary]) > _SEARCH_RESULT_BYTES:
+            break
+        found.append(summary)
+    return found
 
 
 def execute_mcp_call(
@@ -498,6 +555,9 @@ async def main() -> None:
         if web is not None and name in web_names and name not in (active.get("blocked_tools") or ()):
             return await web.call_web_tool(name, arguments)
         result = await asyncio.to_thread(execute_mcp_call, name, arguments, active)
+        if name == "search_tools":
+            # Preserve structuredContent without the SDK's pretty-printed, ASCII-escaped text copy.
+            return [types.TextContent(type="text", text=_compact_json(result))], result
         return result
 
     async with stdio_server() as (read, write):

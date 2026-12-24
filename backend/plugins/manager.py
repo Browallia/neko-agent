@@ -2152,6 +2152,7 @@ class PluginManager:
         timezone_name: str = "UTC",
         force_refresh: bool = False,
         plugin_id: str | None = None,
+        plugin_ids: set[str] | None = None,
         history_only: bool = False,
         base_date: str | None = None,
     ) -> list[dict]:
@@ -2161,6 +2162,8 @@ class PluginManager:
         providers = self.briefing_providers(period_type)
         if plugin_id:
             providers = [(pkg, cfg) for pkg, cfg in providers if pkg.id == plugin_id]
+        if plugin_ids is not None:
+            providers = [(pkg, cfg) for pkg, cfg in providers if pkg.id in plugin_ids]
         if history_only:
             providers = [(pkg, cfg) for pkg, cfg in providers if cfg.get("supports_history", True)]
         if not providers:

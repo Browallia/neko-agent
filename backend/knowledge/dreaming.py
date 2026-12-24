@@ -1487,6 +1487,7 @@ async def _collect_plugin_sections_async(
     timezone_name: str,
     force_refresh: bool = False,
     plugin_id: str | None = None,
+    plugin_ids: set[str] | None = None,
     history_only: bool = False,
     base_date: str | None = None,
 ) -> list[dict]:
@@ -1504,6 +1505,7 @@ async def _collect_plugin_sections_async(
             timezone_name=timezone_name,
             force_refresh=force_refresh,
             plugin_id=plugin_id,
+            plugin_ids=plugin_ids,
             history_only=history_only,
             base_date=base_date,
         )
@@ -1596,7 +1598,7 @@ def build_weekly_core(db, week_key: str, start_date: str, end_date: str) -> dict
 
 
 def save_daily_briefing_snapshot(
-    db, now, *, plugin_sections: list[dict] | None = None
+    db, now, *, plugin_sections: list[dict]
 ) -> tuple[dict, list[dict]]:
     day = now.date().isoformat()
     yesterday = (now.date() - timedelta(days=1)).isoformat()
@@ -1607,24 +1609,12 @@ def save_daily_briefing_snapshot(
     storage.upsert_briefing_snapshot(
         db, "daily", day, yesterday, yesterday, core, now_iso
     )
-    sections = plugin_sections
-    if sections is None:
-        tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
-        sections = _collect_plugin_sections_sync(
-            period_type="daily",
-            period_key=day,
-            start_date=yesterday,
-            end_date=yesterday,
-            timezone_name=tz_name,
-            base_date=day,
-        )
-    if sections:
-        _persist_plugin_sections(db, "daily", day, sections, now_iso)
-    return core, sections
+    _persist_plugin_sections(db, "daily", day, plugin_sections, now_iso)
+    return core, plugin_sections
 
 
 def save_weekly_briefing_snapshot(
-    db, now, *, week_key: str | None = None, plugin_sections: list[dict] | None = None
+    db, now, *, week_key: str | None = None, plugin_sections: list[dict]
 ) -> tuple[dict, list[dict]]:
     resolved_key = week_key or previous_completed_week_key(now.date())
     resolved_key, start_date, end_date = _iso_week_bounds(resolved_key)
@@ -1633,19 +1623,8 @@ def save_weekly_briefing_snapshot(
     storage.upsert_briefing_snapshot(
         db, "weekly", resolved_key, start_date, end_date, core, now_iso
     )
-    sections = plugin_sections
-    if sections is None:
-        tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
-        sections = _collect_plugin_sections_sync(
-            period_type="weekly",
-            period_key=resolved_key,
-            start_date=start_date,
-            end_date=end_date,
-            timezone_name=tz_name,
-        )
-    if sections:
-        _persist_plugin_sections(db, "weekly", resolved_key, sections, now_iso)
-    return core, sections
+    _persist_plugin_sections(db, "weekly", resolved_key, plugin_sections, now_iso)
+    return core, plugin_sections
 
 
 def morning_message(db, now, *, plugin_sections: list[dict] | None = None):
@@ -1697,7 +1676,7 @@ def reconcile_briefing_proposals(sections):
         section["count"] = len(section["items"])
 
 
-def weekly_message(db, now, *, week_key: str | None = None, plugin_sections: list[dict] | None = None):
+def weekly_message(db, now, *, week_key: str | None = None, plugin_sections: list[dict]):
     core, resolved_sections = save_weekly_briefing_snapshot(
         db, now, week_key=week_key, plugin_sections=plugin_sections
     )
@@ -1706,6 +1685,7 @@ def weekly_message(db, now, *, week_key: str | None = None, plugin_sections: lis
         sections.append({"kind": "topics", "items": core["topics"]})
     if core.get("wiki"):
         sections.append({"kind": "wiki", "items": core["wiki"]})
+    resolved_sections = merge_digest_sections(db, resolved_sections)
     if resolved_sections:
         sections.append({"kind": "plugin_sections", "items": resolved_sections})
     return {
@@ -1719,18 +1699,12 @@ def weekly_message(db, now, *, week_key: str | None = None, plugin_sections: lis
     }
 
 
-def _active_plugin_ids(period_type: str | None = None) -> set[str] | None:
+def _active_plugin_ids(period_type: str) -> set[str] | None:
     from backend.plugins import manager as plugin_manager
 
     host = plugin_manager.host()
     if not host:
         return None
-    if period_type is None:
-        return {
-            pid
-            for pid, pkg in host.packages.items()
-            if pkg.enabled and pkg.instance is not None
-        }
     return {pkg.id for pkg, _ in host.briefing_providers(period_type)}
 
 
@@ -1762,6 +1736,52 @@ def _apply_plugin_display_preferences(sections: list[dict]) -> list[dict]:
     return updated
 
 
+def merge_digest_sections(db, sections: list[dict]) -> list[dict]:
+    from backend.core.attention import digest_sections
+
+    # Pull-card preferences must not hide the contents of a push reminder.
+    merged = list(_apply_plugin_display_preferences(sections))
+    keys = {(sec["plugin_id"], sec["section_id"]) for sec in merged}
+    for sec in digest_sections(db):
+        pid, section_id = sec["plugin_id"], sec["section_id"]
+        while (pid, section_id) in keys:
+            section_id = ":" + section_id
+        merged.append({**sec, "section_id": section_id})
+    return merged
+
+
+def _cached_provider_sections(db, period_type, period_key, active_plugins):
+    cached = storage.list_plugin_briefing_sections(
+        db, period_type, period_key, plugin_ids=active_plugins,
+    )
+    # Old scheduled runs cached live reminders without the display metadata
+    # attached to every provider row. Do not let them mask a cache miss or
+    # resurrect a resolved reminder.
+    return [sec for sec in cached if sec["section_id"] != "attention" or "display" in sec]
+
+
+async def _briefing_plugin_sections(now, *, period_type, period_key, **request):
+    active_plugins = _active_plugin_ids(period_type)
+    with storage.database() as db:
+        cached = _cached_provider_sections(db, period_type, period_key, active_plugins)
+        missing = (active_plugins or set()) - {sec["plugin_id"] for sec in cached}
+        if not missing:
+            return merge_digest_sections(db, cached)
+
+    collected = await _collect_plugin_sections_async(
+        period_type=period_type, period_key=period_key, plugin_ids=missing, **request,
+    )
+    active_plugins = _active_plugin_ids(period_type)
+    with storage.database() as db:
+        _persist_plugin_sections(
+            db, period_type, period_key,
+            [sec for sec in collected if sec["plugin_id"] in (active_plugins or set())],
+            now.isoformat(timespec="seconds"),
+        )
+        cached = _cached_provider_sections(db, period_type, period_key, active_plugins)
+        return merge_digest_sections(db, cached)
+
+
 class BriefingRefreshBody(BaseModel):
     period_type: Literal["daily", "weekly"] = "daily"
     period_key: str | None = None
@@ -1788,7 +1808,6 @@ async def briefing(date: str | None = None):
         target_day_obj = now.date()
 
     is_today = target_day == today_iso
-    active_plugins = _active_plugin_ids("daily")
 
     with storage.database() as db:
         db.execute("BEGIN")
@@ -1807,9 +1826,6 @@ async def briefing(date: str | None = None):
         )
         dream_status = status(db)
         snapshot = storage.get_briefing_snapshot(db, "daily", target_day)
-        cached_plugin_sections = storage.list_plugin_briefing_sections(
-            db, "daily", target_day, plugin_ids=active_plugins
-        )
         if is_today:
             ready = _briefing_ready(db, now, scheduled_at)
             legacy_cards = hub_cards(db, now, ready=ready)
@@ -1841,26 +1857,15 @@ async def briefing(date: str | None = None):
                     "target_date": yesterday,
                 }
 
-    plugin_sections = cached_plugin_sections
-    # On demand: if no cached plugin sections exist yet, query active briefing providers.
-    if not plugin_sections and active_plugins:
-        yesterday = (target_day_obj - timedelta(days=1)).isoformat()
-        collected = await _collect_plugin_sections_async(
-            period_type="daily",
-            period_key=target_day,
-            start_date=yesterday,
-            end_date=yesterday,
-            timezone_name=tz_name,
-            history_only=not is_today,
-            base_date=target_day,
-        )
-        if collected:
-            now_iso = now.isoformat(timespec="seconds")
-            with storage.database() as db:
-                _persist_plugin_sections(db, "daily", target_day, collected, now_iso)
-            plugin_sections = collected
-
-    plugin_sections = _apply_plugin_display_preferences(plugin_sections)
+    yesterday = (target_day_obj - timedelta(days=1)).isoformat()
+    plugin_sections = await _briefing_plugin_sections(
+        now, period_type="daily", period_key=target_day,
+        start_date=yesterday,
+        end_date=yesterday,
+        timezone_name=tz_name,
+        history_only=not is_today,
+        base_date=target_day,
+    )
     core_with_plugins = dict(core)
     if plugin_sections:
         core_with_plugins["plugin_sections"] = plugin_sections
@@ -1955,13 +1960,9 @@ async def briefing_weekly(week: str | None = None):
     tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
     target_week = week or previous_completed_week_key(now.date())
     week_key, start_date, end_date = _iso_week_bounds(target_week)
-    active_plugins = _active_plugin_ids("weekly")
 
     with storage.database() as db:
         snapshot = storage.get_briefing_snapshot(db, "weekly", week_key)
-        cached_sections = storage.list_plugin_briefing_sections(
-            db, "weekly", week_key, plugin_ids=active_plugins
-        )
         available_weeks = [
             row["period_key"]
             for row in db.execute(
@@ -1972,22 +1973,12 @@ async def briefing_weekly(week: str | None = None):
         ]
         core = snapshot["core"] if snapshot else build_weekly_core(db, week_key, start_date, end_date)
 
-    plugin_sections = cached_sections
-    if not plugin_sections and active_plugins:
-        collected = await _collect_plugin_sections_async(
-            period_type="weekly",
-            period_key=week_key,
-            start_date=start_date,
-            end_date=end_date,
-            timezone_name=tz_name,
-        )
-        if collected:
-            now_iso = now.isoformat(timespec="seconds")
-            with storage.database() as db:
-                _persist_plugin_sections(db, "weekly", week_key, collected, now_iso)
-            plugin_sections = collected
-
-    plugin_sections = _apply_plugin_display_preferences(plugin_sections)
+    plugin_sections = await _briefing_plugin_sections(
+        now, period_type="weekly", period_key=week_key,
+        start_date=start_date,
+        end_date=end_date,
+        timezone_name=tz_name,
+    )
     return {
         "period_type": "weekly",
         "period_key": week_key,
@@ -2037,13 +2028,13 @@ async def _refresh_briefing(body):
                 storage.delete_plugin_briefing_sections(
                     db, body.plugin_id, period_type="daily", period_key=period_key
                 )
-            if collected:
-                _persist_plugin_sections(db, "daily", period_key, collected, now_iso)
             if not body.plugin_id and period_key == now.date().isoformat():
                 save_daily_briefing_snapshot(db, now, plugin_sections=collected)
-            all_sections = storage.list_plugin_briefing_sections(
-                db, "daily", period_key, plugin_ids=_active_plugin_ids("daily")
-            )
+            else:
+                _persist_plugin_sections(db, "daily", period_key, collected, now_iso)
+            all_sections = merge_digest_sections(db, _cached_provider_sections(
+                db, "daily", period_key, _active_plugin_ids("daily"),
+            ))
         events.publish("briefing")
         return {
             "ok": True,
@@ -2069,15 +2060,15 @@ async def _refresh_briefing(body):
             storage.delete_plugin_briefing_sections(
                 db, body.plugin_id, period_type="weekly", period_key=week_key
             )
-        if collected:
-            _persist_plugin_sections(db, "weekly", week_key, collected, now_iso)
         if not body.plugin_id:
             save_weekly_briefing_snapshot(
                 db, now, week_key=week_key, plugin_sections=collected
             )
-        all_sections = storage.list_plugin_briefing_sections(
-            db, "weekly", week_key, plugin_ids=_active_plugin_ids()
-        )
+        else:
+            _persist_plugin_sections(db, "weekly", week_key, collected, now_iso)
+        all_sections = merge_digest_sections(db, _cached_provider_sections(
+            db, "weekly", week_key, _active_plugin_ids("weekly"),
+        ))
     events.publish("briefing")
     return {
         "ok": True,

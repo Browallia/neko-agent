@@ -463,14 +463,32 @@ test("plugin charts respect presentation preferences, reject invalid samples and
     { ...base, section_id: "short", sparkline: { values: [1] } },
     { ...base, section_id: "invalid", sparkline: { values: [6, NaN, Infinity] } },
     { ...base, section_id: "constant", sparkline: trend },
-    { ...base, section_id: "sleep", sleep_hours_7d: Array(7).fill(7.9999) },
+    { ...base, section_id: "throughput", sparkline: { label: "处理速度", unit: "件/日", values: Array(7).fill(7.9999) } },
   ] }));
   assert.equal(container.querySelectorAll(".briefing-plugin-summary").length, 6);
   const charts = container.querySelectorAll(".briefing-trend");
   assert.equal(charts.length, 2);
   assert.notEqual(charts[0].querySelector("[id]")!.id, charts[1].querySelector("[id]")!.id);
   assert.match(charts[0].textContent!, /平均 50 %/);
-  assert.match(charts[1].textContent!, /平均 8 小时 0 分/);
+  assert.match(charts[1].textContent!, /平均 8 件\/日/);
   assert.match(charts[1].querySelector("svg")!.getAttribute("aria-label")!, /2025-12-27/);
   assert.doesNotMatch(container.innerHTML, /NaN|Infinity/);
+});
+
+
+test("briefing sections use declared icons and render values without inferring a plugin domain", t => {
+  const { container, render } = mount(t);
+  render(createElement(BriefingPluginSections, { items: [
+    { plugin_id: "demo", plugin_name: "项目工作台", section_id: "activity", title: "今日动态", icon: "activity",
+      metrics: [{ label: "单位原样显示", value: "7时42分 · 38%" }], sparkline: { values: [1, 2], unit: "项" } },
+    { plugin_id: "legacy-health", section_id: "sleep", title: "睡眠", icon: "constructor" },
+  ] }));
+  const [declared, unknown] = container.querySelectorAll("article");
+  assert.ok(declared.querySelector(".lucide-activity"));
+  assert.match(declared.textContent!, /项目工作台/);
+  assert.match(declared.textContent!, /变化趋势平均 1.5 项/);
+  assert.equal(declared.querySelector(".briefing-plugin-metric-value")?.textContent, "7时42分 · 38%");
+  assert.equal(declared.querySelector(".briefing-plugin-metric-value small"), null);
+  assert.ok(unknown.querySelector(".lucide-puzzle"));
+  assert.equal(unknown.querySelector(".briefing-trend"), null);
 });

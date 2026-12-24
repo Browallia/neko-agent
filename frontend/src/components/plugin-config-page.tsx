@@ -69,36 +69,6 @@ const capabilityLabels: EnumLabels = {
   views: "交互式看板",
 };
 
-const enumLabels: EnumLabels = {
-  ...eventLabels,
-  ...capabilityLabels,
-  active: "普通提醒",
-  timeSensitive: "时效性提醒",
-  passive: "静默提醒",
-  alarm: "警报",
-  anticipate: "期待",
-  bell: "铃声",
-  calypso: "卡利普索",
-  chime: "风铃",
-  glass: "玻璃轻响",
-  minuet: "小步舞曲",
-  newmail: "新邮件",
-  telegraph: "电报",
-  daily_steps: "每日步数",
-  weekly_running_km: "每周跑步距离（公里）",
-  weekly_workouts: "每周锻炼次数",
-  daily_sleep_hours: "每日睡眠时长（小时）",
-  target_weight_kg: "目标体重（公斤）",
-  tailscale_serve: "Tailscale 私网访问",
-  cloudflare_named: "Cloudflare 固定隧道",
-  cloudflare_quick: "Cloudflare 临时隧道",
-  auto: "自动选择",
-  http2: "HTTP/2",
-  quic: "QUIC",
-  true: "开启",
-  false: "关闭",
-};
-
 const permissionLabels: EnumLabels = {
   "network:outbound": "可向外部服务发起网络请求",
   "network:outbound:*": "可向任意域名发起网络请求",
@@ -113,26 +83,17 @@ const permissionLabels: EnumLabels = {
   "webhooks:ingress": "可通过专用回调地址接收外部请求",
 };
 
-const legacyFieldTitles: EnumLabels = {
-  "Device Key": "设备密钥",
-  "Cloudflare Tunnel Token": "Cloudflare 隧道令牌",
-  device_key: "设备密钥",
-  server_url: "服务器地址",
-  subscribed_events: "自动推送事件",
-  default_level: "默认提醒级别",
-  sound: "默认提示音",
-  goal_key: "目标类型",
-  goal_metric: "目标类型",
-};
-
 function getLabel(labels: EnumLabels | undefined, key: string) {
-  return labels && Object.hasOwn(labels, key) ? labels[key].trim() : "";
+  const label = labels && Object.hasOwn(labels, key) ? labels[key] : undefined;
+  return typeof label === "string" ? label.trim() : "";
 }
 
 function optionLabel(field: Field, option: Scalar) {
   const key = String(option);
-  return getLabel(field["x-enum-labels"], key) || getLabel(field.items?.["x-enum-labels"], key)
-    || getLabel(enumLabels, key) || key || "关闭";
+  const label = getLabel(field["x-enum-labels"], key) || getLabel(field.items?.["x-enum-labels"], key);
+  if (label) return label;
+  if (typeof option === "boolean") return option ? "开启" : "关闭";
+  return getLabel(eventLabels, key) || getLabel(capabilityLabels, key) || key || "关闭";
 }
 
 export function permissionLabel(permission: string) {
@@ -149,14 +110,12 @@ export function permissionLabel(permission: string) {
 
 function fieldHeading(name: string, field: Field, required: boolean) {
   const title = field.title?.trim() || name;
-  return <>{getLabel(legacyFieldTitles, title) || title}{required && <span className="plugin-required">必填</span>}</>;
+  return <>{title}{required && <span className="plugin-required">必填</span>}</>;
 }
 
 function fieldDescription(field: Field, id: string) {
   if (!field.description) return null;
-  const text = field.description.replace(/\bDevice Key\b/g, "设备密钥")
-    .replace(/\b(active|timeSensitive|passive)=/g, (_, option: string) => optionLabel(field, option) + "：");
-  return <small className="plugin-field-description" id={id}>{text}</small>;
+  return <small className="plugin-field-description" id={id}>{field.description}</small>;
 }
 
 function OptionField({ name, field, required, value, onChange }: {

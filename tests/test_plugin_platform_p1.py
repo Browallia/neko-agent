@@ -769,3 +769,183 @@ def test_plugin_host_preferences_affect_briefing_and_sync_skills(env_root):
             json={"briefing": {"density": "huge"}},
         )
         assert bad.status_code == 400
+
+
+def _enable_test_provider(client, root, plugin_id):
+    source = make_plugin(
+        root,
+        plugin_id,
+        manifest_overrides={"config_schema": {"type": "object", "properties": {}}},
+    )
+    installed = client.post(
+        "/api/plugins/install", headers=HOST_AUTH,
+        json={"kind": "local", "location": str(source), "plugin_id": plugin_id},
+    )
+    assert installed.status_code == 201, installed.text
+    enabled = client.post(
+        f"/api/plugins/{plugin_id}/enable", headers=HOST_AUTH,
+        json={"fingerprint": installed.json()["fingerprint"]},
+    )
+    assert enabled.status_code == 200, enabled.text
+
+
+def _add_digest(db):
+    db.execute("INSERT INTO plugins(id,enabled) VALUES('neko-reminders',1)")
+    db.execute("""INSERT INTO attention_items(
+        plugin_id,item_key,revision,level,title,summary,created_at,updated_at
+    ) VALUES('neko-reminders','review',1,'digest','待审阅','新项目','2026-12-20','2026-12-20')""")
+
+
+@pytest.mark.parametrize("period_type", ["daily", "weekly"])
+def test_briefing_backfills_only_missing_providers_and_projects_live_digest(
+    env_root, monkeypatch, period_type,
+):
+    path = "/api/briefing" if period_type == "daily" else "/api/briefing/weekly"
+    with TestClient(web.app) as client:
+        _enable_test_provider(client, env_root / "providers", "neko-first")
+        first = client.get(path, headers=HOST_AUTH).json()
+        key = first["period_key"]
+        [original] = first["plugin_sections"]
+        assert original["plugin_id"] == "neko-first"
+        _enable_test_provider(client, env_root / "providers", "neko-new")
+        calls = []
+        for pid in ("neko-first", "neko-new"):
+            instance = manager.host().packages[pid].instance
+
+            async def build(request, *, pid=pid, original_build=instance.build_briefing_section):
+                calls.append(pid)
+                # A separate connection must be able to acquire a writer during collection.
+                with storage.database() as db:
+                    db.execute("PRAGMA busy_timeout=0")
+                    db.execute("BEGIN IMMEDIATE")
+                return await original_build(request)
+
+            monkeypatch.setattr(instance, "build_briefing_section", build)
+
+        with storage.database() as db:
+            _add_digest(db)
+            # Before Phase 1, scheduled runs cached attention sections as provider rows.
+            stale = {"plugin_id": "neko-new", "section_id": "attention", "title": "旧提醒"}
+            storage.upsert_plugin_briefing_section(
+                db, period_type, key, "neko-new", "attention", "旧提醒", 50, "ok", stale, key,
+            )
+        for _ in range(2):
+            sections = client.get(path, headers=HOST_AUTH).json()["plugin_sections"]
+            assert [sec["plugin_id"] for sec in sections] == ["neko-first", "neko-new", "neko-reminders"]
+            assert sections[0] == original
+            assert sections[-1]["highlights"] == ["待审阅 新项目"]
+        assert calls == ["neko-new"]
+        with storage.database() as db:
+            assert not storage.list_plugin_briefing_sections(
+                db, period_type, key, plugin_ids={"neko-reminders"},
+            )
+            db.execute("UPDATE attention_items SET status='resolved'")
+        sections = client.get(path, headers=HOST_AUTH).json()["plugin_sections"]
+        assert [sec["plugin_id"] for sec in sections] == ["neko-first", "neko-new"]
+        assert calls == ["neko-new"]
+
+
+def test_weekly_refresh_hides_cached_provider_with_weekly_disabled(env_root):
+    with TestClient(web.app) as client:
+        _enable_test_provider(client, env_root / "providers", "neko-metrics")
+        weekly = client.get("/api/briefing/weekly", headers=HOST_AUTH).json()
+        key = weekly["period_key"]
+        assert [sec["plugin_id"] for sec in weekly["plugin_sections"]] == ["neko-metrics"]
+        # Keep the old weekly row, as happens when changing presentation preferences.
+        prefs = client.patch(
+            "/api/plugins/neko-metrics/preferences", headers=HOST_AUTH,
+            json={"briefing": {"weekly_enabled": False}},
+        )
+        assert prefs.status_code == 200, prefs.text
+        with storage.database() as db:
+            assert storage.list_plugin_briefing_sections(db, "weekly", key)
+            _add_digest(db)
+        result = client.post(
+            "/api/briefing/refresh", headers=HOST_AUTH,
+            json={"period_type": "weekly", "period_key": key},
+        )
+        assert result.status_code == 200, result.text
+        assert [sec["plugin_id"] for sec in result.json()["plugin_sections"]] == ["neko-reminders"]
+        daily = client.get("/api/briefing", headers=HOST_AUTH).json()
+        assert [sec["plugin_id"] for sec in daily["plugin_sections"]] == ["neko-metrics", "neko-reminders"]
+
+
+@pytest.mark.parametrize("kind,feed_only", [("morning", True), ("morning", False), ("weekly_briefing", False)])
+def test_briefing_publication_collects_outside_writer_and_merges_digest(
+    env_root, monkeypatch, kind, feed_only,
+):
+    from backend.knowledge import dreaming
+
+    with storage.database() as db:
+        _add_digest(db)
+    schedule = routines.create(routines.Schedule(kind=kind, at="08:30"))
+    collected_keys = []
+
+    def collect(*, period_type, period_key, **kwargs):
+        with storage.database() as db:
+            db.execute("PRAGMA busy_timeout=0")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE attention_items SET summary='采集期间已变更'")
+        collected_keys.append((period_type, period_key))
+        return [dict(plugin_id="neko-reminders", section_id="attention", title="插件数据", display={})]
+
+    monkeypatch.setattr(dreaming, "_collect_plugin_sections_sync", collect)
+    mid = routines.run_now(schedule["id"], feed_only=feed_only)["message_id"]
+    [(period_type, period_key)] = collected_keys
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, mid)
+        cached = storage.list_plugin_briefing_sections(db, period_type, period_key)
+    [section] = [sec for sec in turn["morning_briefing"]["sections"] if sec["kind"] == "plugin_sections"]
+    provider, reminder = section["items"]
+    assert provider["title"] == "插件数据"
+    assert reminder["highlights"] == ["待审阅 采集期间已变更"]
+    assert provider["section_id"] != reminder["section_id"]
+    assert [sec["title"] for sec in cached] == ([] if feed_only else ["插件数据"])
+
+
+def test_mcp_search_returns_compact_call_schema_only_on_demand(monkeypatch):
+    fn = {
+        "name": "plugin__neko-demo__watch_project",
+        "description": "设置项目关注级别",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "revision": {"type": "integer", "minimum": 1, "description": "版" * 100},
+                "level": {"type": "string", "enum": ["off", "decisions"], "default": "off"},
+                "tags": {"type": "array", "items": {"type": "string", "pattern": "^[a-z]+$"}},
+            },
+            "required": ["revision", "level"],
+            "additionalProperties": False,
+        },
+    }
+    monkeypatch.setattr(app_mcp, "_plugin_schemas", lambda: [{"function": fn}])
+    exposed = {tool.name for tool in app_mcp.list_mcp_tools({"plugin_only": True})}
+    assert exposed == {"search_tools", "invoke_app_tool"}
+    result = app_mcp.execute_mcp_call("search_tools", {"query": "关注级别"}, {})
+    [tool] = result["tools"]
+    assert tool == {
+        "name": fn["name"], "description": fn["description"], "required": ["revision", "level"],
+        "parameters": {
+            "revision": {"type": "integer", "minimum": 1, "description": "版" * 60},
+            "level": {"type": "string", "enum": ["off", "decisions"]},
+            "tags": {"type": "array", "items": {"type": "string", "pattern": "^[a-z]+$"}},
+        },
+    }
+    assert app_mcp._search_secondary_tools("watch_project", {fn["name"]}, plugin_only=True) == []
+
+
+def test_mcp_search_bounds_tool_count_and_wire_size():
+    def schemas(parameters):
+        return [{"function": {"name": f"tool_{i:02}", "parameters": parameters}} for i in range(12)]
+
+    find = app_mcp._search_secondary_tools
+    compact = find("tool", set(), plugin_only=True, plugin_schemas=schemas({}))
+    assert len(compact) == 10
+    large = find("tool", set(), plugin_only=True, plugin_schemas=schemas({"properties": {
+        "level": {"type": "string", "enum": ["x" * 1000]},
+        **{f"param_{i}": {"type": "string", "description": "详" * 300} for i in range(50)},
+    }}))
+    assert large
+    assert app_mcp._json_size(large) <= 2000
+    assert large[0]["truncated"] is True
+    assert large[0]["parameters"]["level"] == {"type": "string", "truncated": True}

@@ -688,6 +688,8 @@
   gap: 6px;
 }
 
+.briefing-plugin-metrics[data-count="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
 .briefing-plugin-metric {
   padding-inline-start: 12px;
   border-inline-start: var(--hairline);
@@ -695,13 +697,12 @@
   flex-direction: column;
   gap: 1px;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .briefing-plugin-metric:first-child { border: 0; padding-left: 0; }
 .briefing-plugin-metric-label { font-size: 12px; color: var(--text-secondary); }
 .briefing-plugin-metric-value { font-size: clamp(16px, 6.5cqi, 22px); font-weight: 600; color: var(--text-primary); }
-.briefing-plugin-metric-value small { margin-inline: 2px; font-size: 12px; color: var(--text-secondary); font-weight: 500; }
-.briefing-plugin-card[data-health] .briefing-plugin-metrics[data-count="3"] { grid-template-columns: 1.2fr 1fr .86fr; }
 .briefing-trend { margin: 0; width: 100%; max-width: 520px; align-self: center; color: var(--text-secondary); font-size: 12px; }
 .briefing-trend figcaption { display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
 .briefing-trend svg { margin: 5px 0 1px; display: block; width: 100%; height: auto; color: var(--meter); }
@@ -710,7 +711,6 @@
 .briefing-trend-axis span:last-child { color: var(--accent-primary); font-weight: 600; }
 @container (max-width: 290px) {
   .briefing-plugin-metric { padding-left: 6px; }
-  .briefing-plugin-metric-value small { font-size: 11px; margin-inline: 1px; }
   .briefing-plugin-title { font-size: 14px; }
   .briefing-plugin-head { font-size: 11px; gap: 5px; }
   .briefing-plugin-titles { flex-basis: 76px; }

@@ -675,7 +675,7 @@ test("the daily spread orders sections independent of API order and anchors the 
   const plugin = {
     plugin_id: "health", section_id: "sleep", title: "健康与运动",
     metrics: [{ label: "昨夜睡眠", value: "7时42分" }, { label: "昨日步数", value: "8,426步" }, { label: "运动时长", value: "36分钟" }],
-    sparkline: { label: "近 7 天睡眠", values: [6.6, 7.3, 6.9, 8.1, 7.4, 7.1, 7.7] },
+    sparkline: { label: "近 7 天睡眠", unit: "小时", values: [6.6, 7.3, 6.9, 8.1, 7.4, 7.1, 7.7] },
     detail_view: { view_id: "health" }, ask_prompt: "看看睡眠",
   };
   const detail = t.mock.fn(), ask = t.mock.fn();
@@ -691,7 +691,7 @@ test("the daily spread orders sections independent of API order and anchors the 
   assert.equal(right.querySelectorAll(".briefing-plugin-metric").length, 3);
   assert.equal(right.querySelectorAll(".briefing-trend circle").length, 7);
   assert.equal(right.querySelector(".briefing-trend-axis")?.textContent, "五六日一二三四");
-  assert.match(right.textContent!, /平均 7 小时 18 分/);
+  assert.match(right.textContent!, /平均 7.3 小时/);
   assert.match(right.querySelector('.briefing-trend path[fill="none"]')!.getAttribute("d")!, /C/);
   assert.ok(right.querySelector(".briefing-trend line[stroke-dasharray]"));
   const buttons = right.querySelectorAll<HTMLButtonElement>(".briefing-plugin-action");
