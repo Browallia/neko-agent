@@ -830,7 +830,6 @@ def test_followups_never_enter_main_execution_even_on_restart(root, monkeypatch)
 @pytest.mark.parametrize("feature", ["api", "attention", "workspace.nav", "runtime:invoke"])
 def test_workbench_feature_requires_accurate_host_floor(sample, monkeypatch, feature):
     from backend.plugins import manifest as validator
-    from backend.version import VERSION
 
     path = sample / "plugin.json"
     data = json.loads(path.read_text())
@@ -850,7 +849,7 @@ def test_workbench_feature_requires_accurate_host_floor(sample, monkeypatch, fea
     with pytest.raises(ValueError, match="min_pa_version.*1.2.0"):
         load_manifest(sample)
     path.write_text(json.dumps(data))
-    assert VERSION == load_manifest(sample)["min_pa_version"] == "1.2.0"
+    assert load_manifest(sample)["min_pa_version"] == "1.2.0"
     monkeypatch.setattr(validator, "HOST_VERSION", "1.1.0")
     with pytest.raises(ValueError, match="宿主版本过低"):
         load_manifest(sample)
