@@ -45,6 +45,7 @@ import {
   Slash,
   Square,
 } from "lucide-react";
+import { ModelBrand } from "./model-brand";
 import { formatModelDisplay } from "../lib/model-meta";
 import { Markdown } from "./markdown";
 import { ApprovalCard } from "./approval-card";
@@ -602,7 +603,7 @@ export function TaskCard({
         </span>
         <span className="subtask-title">{safeSnapshot(task.title)}</span>
         <span className="subtask-meta">
-          <span className="subtask-model-tag">{runnerName}</span>
+          <span className="subtask-model-tag"><ModelBrand provider={task.target_provider} model={task.target_model} />{runnerName}</span>
           {statsText && <span className="subtask-stats-line" title={statsText}>{statsText}</span>}
           {duration && <span className={"subtask-duration" + (isActive ? " live" : "")}>{duration}</span>}
           <span className="subtask-state">{pendingApprovals.length ? "待确认" : statusLabels[status]}</span>

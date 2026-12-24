@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronRight, RefreshCw } from "lucide-react";
 import type { Quotas } from "./insights";
-import { modelLogo } from "./model-picker";
+import { modelLogo } from "./model-brand";
 import { PROVIDER_META, formatBucketLabel, quotaTone, quotaOrbit, quotaProviders, resolveProviderMeta, type DynamicProviders, type ProviderKey } from "../lib/model-meta";
 
 type QuotaBucket = {

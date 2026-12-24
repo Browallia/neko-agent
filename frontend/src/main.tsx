@@ -135,7 +135,8 @@ import {
   type ProviderKey,
 } from "./lib/model-meta";
 import { EffortQuickTrigger, EffortSelector, MainEffortControl, type MainEffortProps, type ProviderEfforts } from "./components/codex-effort";
-import { ModelPicker, PROVIDER_ICONS } from "./components/model-picker";
+import { ModelBrand } from "./components/model-brand";
+import { ModelPicker } from "./components/model-picker";
 import { QuotaRingsWidget } from "./components/quota-rings";
 import { CustomSelect } from "./components/ui-select";
 import {
@@ -2613,7 +2614,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               value && meta.multiModel
                 ? formatModelDisplay(key, value)
                 : null;
-            const Icon = PROVIDER_ICONS[key] || PROVIDER_ICONS.auto;
             return (
               <button
                 className="choice"
@@ -2629,7 +2629,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     background: value ? meta.soft : undefined,
                   }}
                 >
-                  <Icon />
+                  <ModelBrand provider={key === "auto" ? stats?.auto_provider || key : key} model={value} />
                 </span>
                 <span>
                   {meta.name}

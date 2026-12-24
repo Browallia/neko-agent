@@ -173,7 +173,17 @@ for (const { source, closeMode, replyMode } of closeCases) {
     assert.equal(submitted.length, 1);
     assert.equal(submitted[0].mode, replyMode);
     assert.equal(container.querySelector(".dc-closed"), null);
+    const receipt = container.querySelector<HTMLButtonElement>("#decision-42.dc-receipt")!;
+    assert.equal(receipt.textContent, { option: "部署", custom: "今晚再部署", delegate: "交给助手自主决策" }[replyMode]);
+    assert.equal(receipt.getAttribute("aria-expanded"), "false");
+    assert.equal(container.querySelector(".dc-card"), null);
+    act(() => receipt.click());
+    assert.equal(receipt.getAttribute("aria-expanded"), "true");
     assert.equal(container.querySelector(".dc-card.resolved button")?.hasAttribute("disabled"), true);
+    if (replyMode === "option") assert.match(container.querySelector('[aria-checked="true"]')!.textContent!, /部署/);
+    if (replyMode === "custom") assert.match(container.querySelector(".dc-resolved-note")!.textContent!, /今晚再部署/);
+    act(() => receipt.click());
+    assert.equal(container.querySelector(".dc-card"), null);
   });
 }
 

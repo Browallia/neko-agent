@@ -36,11 +36,15 @@ type EffortProps = {
   disabled?: boolean;
 };
 
+function selectedEffort({ options, value }: Pick<EffortProps, "options" | "value">) {
+  return value && options?.includes(value) ? value : "";
+}
+
 export function EffortSelector({
   options, value, onChange, disabled, variant = "pills",
 }: EffortProps & { variant?: "pills" | "menu" }) {
   if (!options?.length) return null;
-  const selected = value && options.includes(value) ? value : "";
+  const selected = selectedEffort({ options, value });
   return (
     <div className={variant === "menu" ? "effort-menu" : "effort-pills"} role="group" aria-label="推理强度">
       {variant === "pills" && <span>推理强度</span>}
@@ -74,12 +78,21 @@ export type MainEffortProps = EffortProps & {
   automatic?: boolean;
 };
 
-export function MainEffortControl({ provider, model, automatic, ...props }: MainEffortProps) {
-  const meta = PROVIDER_META[provider as ProviderKey];
-  const display = meta && model ? formatModelDisplay(provider!, model) : null;
+function embeddedEffort(provider?: string, model?: string | null) {
   const embedded = ["agy", "claude"].includes(provider || "")
     ? model?.match(/[-:](none|minimal|low|medium|high|xhigh|max|ultra)$/i)?.[1].toLowerCase()
     : undefined;
+  return embedded ? effortLabel(embedded) : undefined;
+}
+
+export function mainEffortLabel(props: MainEffortProps) {
+  return props.options?.length ? effortLabel(selectedEffort(props)) : embeddedEffort(props.provider, props.model);
+}
+
+export function MainEffortControl({ provider, model, automatic, ...props }: MainEffortProps) {
+  const meta = PROVIDER_META[provider as ProviderKey];
+  const display = meta && model ? formatModelDisplay(provider!, model) : null;
+  const embedded = embeddedEffort(provider, model);
   return (
     <>
       {automatic && display && (
@@ -90,7 +103,7 @@ export function MainEffortControl({ provider, model, automatic, ...props }: Main
       ) : (
         <small className="main-effort-hint">
           {embedded
-            ? `推理强度由模型档位决定（${effortLabel(embedded)}）`
+            ? `推理强度由模型档位决定（${embedded}）`
             : "当前模型不支持自定义推理强度"}
         </small>
       )}

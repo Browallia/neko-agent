@@ -30,6 +30,7 @@ const loader = registerHooks({
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
+    if (url.endsWith(".svg")) return { format: "module", source: `export default ${JSON.stringify(url)}`, shortCircuit: true };
     if (url.endsWith(".css")) {
       return { format: "module", source: "", shortCircuit: true };
     }

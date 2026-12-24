@@ -4,9 +4,10 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import { chromium } from "playwright";
 
+const model = "route/Gemini-4";
 const tasks = ["done", "running", "queued"].map((status, i) => ({
   id: i + 1, message_id: 2, status, title: ["检查日程", "查找交通方案", "整理行程"][i],
-  target_provider: "codex", target_model: "test-model", step_count: i < 2 ? 3 : 0,
+  target_provider: "codex", target_model: model, step_count: i < 2 ? 3 : 0,
   progress: i === 1 ? "正在读取出发时刻" : null, attempt: 1, tokens: 0,
   runner_meta: i === 0 ? JSON.stringify({ duration_ms: 32000 }) : null,
 }));
@@ -15,8 +16,8 @@ const context = {
   context_tokens: 4800, soft_limit_tokens: 7000, rotate_limit_tokens: 10000, keep_recent_turns: 4,
 };
 const stats = {
-  model: "test-model", models: { codex: "test-model", claude: "default", agy: "default" },
-  settings: { main_provider: "codex", context_rotate_max_tokens: "10000", context_idle_rotate_hours: "4" },
+  model, provider_efforts: { codex: { [model]: ["low", "high"] } }, models: { codex: model, claude: "default", agy: "default" },
+  settings: { effective_effort: "high", main_provider: "codex", context_rotate_max_tokens: "10000", context_idle_rotate_hours: "4" },
   usage: {}, remaining: null, context_state: context,
 };
 const messages = [
@@ -68,6 +69,13 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       await page.goto(`http://127.0.0.1:${server.httpServer.address().port}`);
       const track = page.locator(".task-track");
       await track.waitFor();
+      const trigger = page.locator(".mp-trigger");
+      assert.equal(await trigger.locator(".mp-trigger-title").isVisible(), !phone);
+      assert.equal(await trigger.locator(".mp-mobile-effort").isVisible(), phone);
+      assert.equal(await trigger.locator(".mp-mobile-effort").textContent(), "High");
+      const logo = await trigger.locator("img").getAttribute("src");
+      assert.match(logo, /gemini/i);
+      assert.equal(await track.locator(".subtask-model-tag img").first().getAttribute("src"), logo);
       assert.equal(await track.locator(".subtask-bar").count(), 3);
       assert.equal(await page.locator(".workspace > header, .thread, .task-track, .composer").evaluateAll(els =>
         els.every(el => el.scrollWidth <= el.clientWidth)), true, `${width}: overflow`);

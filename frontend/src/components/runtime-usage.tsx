@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { modelLogo } from "./model-picker";
+import { modelLogo } from "./model-brand";
 
 type Usage = {
   provider: string;

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Badge, Connection, DshConnection, type Connections } from "./connections";
-import { modelLogo } from "./model-picker";
+import { modelLogo } from "./model-brand";
 import { formatBucketLabel, quotaTone, quotaReset, quotaProviders, resolveProviderMeta, type DynamicProviders } from "../lib/model-meta";
 import { runnerLabels } from "./subtasks";
 

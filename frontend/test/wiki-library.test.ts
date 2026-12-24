@@ -24,6 +24,7 @@ const extensions = new Map([
   ["./space-topics", ".tsx"],
   ["./topic-followups", ".tsx"],
   ["./subtasks", ".tsx"],
+  ["./model-brand", ".tsx"],
   ["./codex-effort", ".tsx"],
   ["./approval-card", ".tsx"],
   ["../lib/approval-types", ".ts"],
@@ -43,6 +44,7 @@ const loader = registerHooks({
     return nextResolve(specifier + (extensions.get(specifier) ?? ""), context);
   },
   load(url, context, nextLoad) {
+    if (url.endsWith(".svg")) return { format: "module", source: `export default ${JSON.stringify(url)}`, shortCircuit: true };
     if (url.endsWith(".css"))
       return { format: "module", source: "", shortCircuit: true };
     if (!url.endsWith(".tsx")) return nextLoad(url, context);
