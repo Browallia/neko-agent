@@ -27,6 +27,7 @@ def changelog_heading(version):
 
 
 def extract_changelog_section(changelog: str, version: str) -> tuple[str, list[str], bool]:
+    changelog = changelog.replace("\r\n", "\n")
     heading = re.search(changelog_heading(version), changelog, re.MULTILINE)
     if heading is None:
         raise ValueError(f"CHANGELOG.md is missing a release heading for {version}")

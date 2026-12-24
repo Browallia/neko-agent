@@ -172,18 +172,31 @@ def recover_in_place(path, tx, current, old, policy, db):
                + ("和数据库快照" if tx["restore_snapshot"] else "")
                + "，但无法自动回退源码；请手动切回旧提交后重启")
     # Recovery does not actively relaunch the same candidate (including via a hook).
-    try:
-        stop(path, current, policy, state)
-    except ERRORS:
+    with ExitStack() as offline:
+        try:
+            stop(path, current, policy, state)
+        except ERRORS as stop_error:
+            # SIGKILL leaves server.json behind. Probe the runner's lock without
+            # waiting, and keep it through recovery if the runner has exited.
+            try:
+                offline.enter_context(lock(path, "server.lock"))
+            except UpdateError:
+                if (runtime.same_instance(active_server(path), current)
+                        and server_ctl.process_identity(current["pid"]) is not None):
+                    raise stop_error from None
+                # The runner may be exiting or another instance may hold the
+                # lock. Never restore until we have exclusive access.
+                offline.enter_context(lock(path, "server.lock", timeout=TIMEOUT))
+        else:
+            offline.enter_context(lock(path, "server.lock", timeout=TIMEOUT))
+
         if runtime.same_instance(active_server(path), current):
-            raise
-        # It may have exited while we were contacting its control socket.
-        # The lock below still guarantees the database is offline.
-    with lock(path, "server.lock", timeout=TIMEOUT):
+            (path / "server.json").unlink(missing_ok=True)
         update_deploy.switch(tx, forward=False)
         if tx["restore_snapshot"]:
             storage.restore_database(tx["backup_path"], db)
-        save(path, tx, "failed", boot_blocked=False, withhold=False, rollback_error=message)
+    # A waiting supervisor should not start until the recovery lock is free.
+    save(path, tx, "failed", boot_blocked=False, withhold=False, rollback_error=message)
     server_ctl.update(path, state, "failed", error=message)
     cleanup_unapplied(tx)
 

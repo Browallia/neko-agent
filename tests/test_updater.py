@@ -574,17 +574,143 @@ def wait_for(predicate, timeout=10):
     pytest.fail("isolated process did not reach expected state")
 
 
+@pytest.mark.parametrize("mode", ["standalone", "supervised", "hook"])
+def test_manual_recovery_after_candidate_crash(tmp_path, monkeypatch, mode):
+    home = tmp_path / "data"
+    path = runtime.runtime_dir(home)
+    root = tmp_path / "checkout"
+    dist = root / "frontend/dist"
+    dist.mkdir(parents=True)
+    index = dist / "index.html"
+    index.write_text("candidate frontend")
+    (root / ".gitignore").write_text("/frontend/dist/\n*.tmp/\n")
+    git(root, "init", "-b", "main")
+    git(root, "add", ".gitignore")
+    git(root, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "target")
+    target = git(root, "rev-parse", "HEAD")
+    stage = root / "update.tmp"
+    (stage / "release/frontend").mkdir(parents=True)
+    (stage / "old-dist").mkdir()
+    (stage / "old-dist/index.html").write_text("old frontend")
+
+    monkeypatch.setattr(storage, "ROOT", home)
+    db = home / "agent.sqlite3"
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("CREATE TABLE documents (text TEXT)")
+        connection.execute("INSERT INTO documents VALUES ('before update')")
+        connection.execute("PRAGMA user_version=1")
+    backup = updater.snapshot(path, {"id": "manual"}, "pre-upgrade")
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("UPDATE documents SET text='migrated'")
+        connection.execute("PRAGMA user_version=2")
+
+    # A live runner holds the real flock but has no usable control socket.
+    # SIGKILL releases the flock without running registration's cleanup.
+    child = subprocess.Popen([sys.executable, "-c", """
+import os, signal, sys
+from pathlib import Path
+from backend.ops import server_runtime as runtime
+
+home = Path(sys.argv[1])
+path = runtime.runtime_dir(home)
+fd = runtime.lock_file(path / "server.lock")
+try:
+    launch = {"control_socket": os.path.relpath(path / "missing.sock"), "managed_by": sys.argv[2]}
+    with runtime.registration(home, launch, "candidate"):
+        signal.pause()
+finally:
+    os.close(fd)
+""", str(home), mode], cwd=PROJECT_ROOT)
+    try:
+        record = wait_for(lambda: updater.active_server(path))
+        assert record["pid"] == child.pid
+        tx = {
+            "id": "manual", "root": str(root), "deploy_mode": "git", "old": target, "new": target,
+            "git_already_at_target": True, "had_dist": True, "staging": str(stage),
+            "old_server": {"pid": child.pid, "started_at": "old", "managed_by": mode},
+            "policy": [mode, ["hook-must-not-run"]], "candidate_started": True, "backup_path": backup,
+        }
+        updater.save(path, tx, "failed", boot_blocked=True, withhold=True)
+        updater.perform(path, root, tx, "rollback", None)
+        still_blocked = update_gate.transaction(path)
+        assert still_blocked["error"] == "update failed (FileNotFoundError)"
+        assert still_blocked["boot_blocked"] and still_blocked["withhold"]
+        assert updater.active_server(path) == record
+        assert index.read_text() == "candidate frontend"
+        assert storage.schema_version(db) == 2
+
+        child.kill()
+        assert child.wait(timeout=5) == -signal.SIGKILL
+        assert updater.active_server(path) == record
+        result = subprocess.run(
+            [sys.executable, "-m", "backend.ops.updater", "rollback"], cwd=PROJECT_ROOT,
+            env={**os.environ, "PERSONAL_AGENT_HOME": str(home)}, capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 1, result.stderr  # Source still needs a manual checkout.
+        restored = json.loads(result.stdout)
+        assert restored["status"] == "failed" and "无法自动回退源码" in restored["rollback_error"]
+        assert not restored["boot_blocked"] and not update_gate.withheld(path)
+        assert not (path / "server.json").exists()
+        assert not stage.exists()
+        assert git(root, "rev-parse", "HEAD") == target
+        assert index.read_text() == "old frontend"
+        assert storage.schema_version(db) == 1
+        with closing(sqlite3.connect(db)) as connection:
+            assert connection.execute("SELECT text FROM documents").fetchone() == ("before update",)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+@pytest.mark.parametrize("lock_held", [False, True])
+def test_in_place_recovery_preserves_changed_registration(tmp_path, monkeypatch, lock_held):
+    path = runtime.runtime_dir(tmp_path)
+    record = {"pid": os.getpid(), "started_at": "candidate", "managed_by": "external"}
+    replacement = {**record, "started_at": "replacement"}
+    runtime.write_json(path / "server.json", record)
+    tx = {"id": "update", "restore_snapshot": False}
+    updater.save(path, tx, "rolling_back", boot_blocked=True, withhold=True)
+    switches = []
+
+    def failed_stop(*args):
+        runtime.write_json(path / "server.json", replacement)
+        raise ConnectionRefusedError
+
+    def switch(transaction, *, forward):
+        with pytest.raises(BlockingIOError):
+            runtime.lock_file(path / "server.lock")
+        switches.append(forward)
+
+    monkeypatch.setattr(updater, "stop", failed_stop)
+    monkeypatch.setattr(updater, "TIMEOUT", 0)
+    monkeypatch.setattr(update_deploy, "switch", switch)
+    args = (path, tx, record, record, ["supervised", []], tmp_path / "agent.sqlite3")
+    if lock_held:
+        with updater.lock(path, "server.lock"), pytest.raises(updater.UpdateError, match="server.lock is held"):
+            updater.recover_in_place(*args)
+        assert not switches
+        assert update_gate.transaction(path)["boot_blocked"] and update_gate.withheld(path)
+    else:
+        updater.recover_in_place(*args)
+        assert switches == [False]
+        assert not update_gate.transaction(path)["boot_blocked"] and not update_gate.withheld(path)
+    assert updater.active_server(path) == replacement
+
+
 @pytest.mark.parametrize(("deployment", "mode", "failure"), [
     ("slot", "standalone", None), ("slot", "standalone", "candidate"),
     ("slot", "supervised", "candidate"), ("slot", "hook", "candidate"),
     ("git", "standalone", None), ("git", "supervised", None),
     ("git", "standalone", "candidate"), ("git", "standalone", "before_stop"),
-    ("git", "supervised", "candidate"),
+    ("git", "supervised", "candidate"), ("git", "hook", "candidate"),
+    ("git", "standalone", "crash"),
 ])
 def test_real_update_and_rollback(tmp_path, monkeypatch, deployment, mode, failure):
     fail = failure == "candidate"
     in_place = deployment == "git"
-    monkeypatch.setattr(updater, "TIMEOUT", 4)
+    # Leave enough time for cold imports in the isolated server processes.
+    monkeypatch.setattr(updater, "TIMEOUT", 12)
     monkeypatch.setattr(server_ctl, "IDLE_SETTLE", 0.1)
     home = tmp_path / "data"
     path = runtime.runtime_dir(home)
@@ -624,9 +750,9 @@ def test_real_update_and_rollback(tmp_path, monkeypatch, deployment, mode, failu
     # migration failure. Production storage/ASGI behavior is tested separately.
     fixture_app = """
 import os
+import signal
 import sqlite3
 from contextlib import asynccontextmanager, closing
-from pathlib import Path
 from fastapi import FastAPI
 from backend.ops import server_runtime as runtime
 from backend.version import VERSION, DB_SCHEMA_VERSION, build_id
@@ -641,6 +767,8 @@ async def lifespan(app):
     app.state.started = runtime.timestamp()
     app.state.build = build_id()
     with runtime.registration(home, app.state.server_launch, app.state.started):
+        if {crash!r} and DB_SCHEMA_VERSION == 2:
+            os.kill(os.getpid(), signal.SIGKILL)
         yield
 
 app = FastAPI(lifespan=lifespan, version=VERSION)
@@ -652,7 +780,7 @@ def health():
     return {{'status': 'ok', 'pid': os.getpid(), 'started_at': app.state.started,
             'version': VERSION, 'build_id': app.state.build, 'active_chat': False, 'active_subtasks': 0}}
 """
-    (root / "backend/app.py").write_text(fixture_app.format(fail=False))
+    (root / "backend/app.py").write_text(fixture_app.format(fail=False, crash=False))
     version_source = (root / "backend/version.py").read_text()
     package = {
         str(file.relative_to(root)): file.read_bytes()
@@ -663,7 +791,7 @@ def health():
         "frontend/dist/index.html": b"<html>candidate</html>",
         "RELEASE_META.json": json.dumps(target_meta).encode(),
         "requirements.txt": deps,
-        "backend/app.py": fixture_app.format(fail=fail).encode(),
+        "backend/app.py": fixture_app.format(fail=fail, crash=failure == "crash").encode(),
         "backend/version.py": version_source.replace(
             f'VERSION = "{VERSION}"', f'VERSION = "{TARGET}"',
         ).replace("DB_SCHEMA_VERSION = 1", "DB_SCHEMA_VERSION = 2").encode(),
@@ -693,9 +821,12 @@ def health():
 
     if mode == "hook":
         hook = tmp_path / "hook.py"
+        hook_calls = tmp_path / "hook-calls"
         hook.write_text(f"""
 import json, os, signal, subprocess, time
 from pathlib import Path
+with Path({str(hook_calls)!r}).open('a') as log:
+    log.write('hook\\n')
 record = Path({str(path / 'server.json')!r})
 if record.exists():
     os.kill(json.loads(record.read_text())['pid'], signal.SIGTERM)
@@ -760,6 +891,12 @@ subprocess.Popen([str(slot / '.venv/bin/python'), '-m', 'backend.ops.server_runn
                         assert "无法自动回退源码" in result["rollback_error"]
                         assert updater.active_server(path) is None
                         assert Path(result["backup_path"]).is_file()
+                        assert storage.schema_version(db) == DB_SCHEMA_VERSION
+                        if mode == "hook":
+                            assert hook_calls.read_text().splitlines() == ["hook"]
+                        if failure == "crash":
+                            assert "replacement exited with status" in result["error"]
+                            assert not (path / "server.json").exists()
                     return
 
                 assert result["status"] == "verified", result

@@ -97,6 +97,25 @@ def release_assets(source_repo, tmp_path):
     return output, result
 
 
+def test_packages_crlf_changelog_with_undated_heading(source_repo, tmp_path):
+    body = "- 修正更新弹窗\n  并改进恢复提示。\n\n- 补充发布说明。"
+    changelog = f"## [{version.VERSION}]\n\n{body}\n\n## [0.0.1]\n- 旧内容\n"
+    raw = changelog.replace("\n", "\r\n").encode()
+    (source_repo / "CHANGELOG.md").write_bytes(raw)
+    build_release.git(
+        source_repo, "-c", "core.autocrlf=false", "-c", "user.name=Release Test",
+        "-c", "user.email=test@example.invalid", "commit", "-qam", "CRLF changelog",
+    )
+    assert build_release.git(source_repo, "show", "HEAD:CHANGELOG.md") == raw
+    output = tmp_path / "release"
+    manifest = build_release.package_release(
+        source_repo, source_repo / "frontend/dist", output, TAG, "example/neko",
+    )
+    assert manifest["highlights"] == ["修正更新弹窗 并改进恢复提示。", "补充发布说明。"]
+    assert not manifest["highlights_truncated"]
+    assert (output / "RELEASE_NOTES.md").read_bytes() == (body + "\n").encode()
+
+
 @pytest.mark.parametrize(("body", "expected"), [
     ("", []),
     ("### 优化\n\n一段 **说明**。\n续行。\n\n其它段落不进入摘要。", ["一段 说明。 续行。"]),

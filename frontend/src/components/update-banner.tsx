@@ -22,8 +22,21 @@ function matchingRelease(info: VersionUpdate["info"], latest: VersionUpdate["lat
 
 function releaseHighlights(release: ReturnType<typeof matchingRelease>) {
   return Array.isArray(release?.highlights)
-    ? release.highlights.slice(0, 4).filter(item => typeof item === "string" && item.trim())
+    ? release.highlights.filter(item => typeof item === "string" && item.trim()).slice(0, 4)
     : [];
+}
+
+function releaseDate(value?: string | null) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T/.test(value)
+    || !Number.isFinite(Date.parse(value))) return null;
+  const date = value.slice(0, 10);
+  const utc = new Date(`${date}T00:00:00Z`);
+  return !date.startsWith("0000") && Number.isFinite(utc.getTime()) && utc.toISOString().slice(0, 10) === date
+    ? date : null;
+}
+
+function needsManualUpgrade(release: ReturnType<typeof matchingRelease>) {
+  return release?.breaking || release?.requires_manual_upgrade;
 }
 
 export function UpdateBanner({ build, onRefresh }: { build: string; onRefresh: () => void }) {
@@ -47,11 +60,12 @@ export function VersionNotice({ build, onRefresh, update, onOpen }: {
   const transaction = update.info?.pending_update;
   const version = update.noticeVersion;
   const updating = update.pending || update.busy === "apply";
-  const canApply = update.info?.can_apply && update.latest && version === update.latest;
+  const release = matchingRelease(update.info, update.latest);
+  const canApply = update.info?.can_apply && update.latest && version === update.latest && !needsManualUpgrade(release);
   const relevant = !transaction?.target_version || transaction.target_version === version;
   const stage = update.busy === "apply" ? "正在发起更新" : relevant ? update.stage : "";
   const firstHighlight = !updating && version === update.latest
-    ? releaseHighlights(matchingRelease(update.info, update.latest))[0] : null;
+    ? releaseHighlights(release)[0] : null;
   const error = update.applyError || (relevant && (transaction?.error || transaction?.rollback_error));
 
   return (
@@ -124,8 +138,9 @@ export function VersionPanel({ update, inDialog = false }: { update: VersionUpda
   const release = matchingRelease(info, latest);
   const highlights = releaseHighlights(release);
   const notesUrl = safeNotesUrl(release?.notes_url);
-  const date = typeof release?.published_at === "string" ? release.published_at.slice(0, 10) : null;
-  const manual = release?.breaking || release?.requires_manual_upgrade;
+  const date = releaseDate(release?.published_at);
+  const manual = needsManualUpgrade(release);
+  const canApply = info?.can_apply && !manual;
   const diskVersion = info?.restart_required ? info.disk_version : null;
   const status = busy === "check" ? "正在检查更新"
     : busy === "apply" ? "正在发起更新"
@@ -158,7 +173,7 @@ export function VersionPanel({ update, inDialog = false }: { update: VersionUpda
         {manual && <p className="version-warning">此版本需要手动升级，请先阅读完整发布说明。</p>}
         {diskVersion && info && <p className="version-drift">
           本地代码已同步至 {displayVersion(diskVersion)}，当前运行 {displayVersion(info.current_version)}。
-          {diskVersion === latest && info?.can_apply
+          {diskVersion === latest && canApply
             ? "平滑更新将校验前端产物与依赖，再重启生效。"
             : <>准备好前端产物与依赖后，请按部署方式重启服务（<code>python -m backend.ops.server_ctl restart</code>）。</>}
         </p>}
@@ -174,7 +189,7 @@ export function VersionPanel({ update, inDialog = false }: { update: VersionUpda
       <div className="row">
         <button type="button" className="pill" disabled={Boolean(busy) || !canCheck || pending}
           onClick={() => void action("check")}>检查更新</button>
-        {latest && info?.can_apply && <button type="button" className="pill version-apply"
+        {latest && canApply && <button type="button" className="pill version-apply"
           disabled={Boolean(busy) || pending} onClick={() => void action("apply")}>一键平滑更新</button>}
         {canCancel && <button type="button" className="pill"
           disabled={Boolean(busy)} onClick={() => void action("cancel")}>取消更新</button>}

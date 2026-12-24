@@ -333,9 +333,10 @@ test("details opens a frameless sheet with matching release notes, safe link and
   const app = mount(t, { latest: "0.9.2" });
   app.info.restart_required = true;
   app.info.disk_version = "0.9.2";
+  const highlights = ["精简更新弹窗", "<script>alert('plain text')</script>", "第三项", "第四项", "第五项"];
   app.info.latest_release = {
     version: "0.9.2", published_at: "2026-12-24T10:00:00Z",
-    highlights: ["精简更新弹窗", "<script>alert('plain text')</script>", "第三项", "第四项", "第五项"],
+    highlights: ["", highlights[0], " \t", null as unknown as string, ...highlights.slice(1)],
     notes_url: "https://example.test/notes",
   };
   await app.render();
@@ -344,9 +345,11 @@ test("details opens a frameless sheet with matching release notes, safe link and
   const dialog = app.container.querySelector("dialog[open]")!;
   assert.ok(dialog.matches(".modal-sheet") && dialog.querySelector("[data-sheet-header] .sheet-handle"));
   assert.ok(dialog.querySelector(".version-panel:not(.card)"));
-  assert.equal(dialog.querySelector(".version-compare time")?.textContent, "2026-12-24");
+  const date = dialog.querySelector(".version-compare time");
+  assert.equal(date?.textContent, "2026-12-24");
+  assert.equal(date?.getAttribute("datetime"), "2026-12-24");
   const items = [...dialog.querySelectorAll(".version-highlights li")].map(item => item.textContent);
-  assert.deepEqual(items, app.info.latest_release.highlights.slice(0, 4));
+  assert.deepEqual(items, highlights.slice(0, 4));
   assert.equal(dialog.querySelector("script"), null);
   const link = dialog.querySelector("a")!;
   assert.equal(link.href, "https://example.test/notes");
@@ -358,13 +361,21 @@ test("details opens a frameless sheet with matching release notes, safe link and
 
 test("legacy release without highlights shows just a link; unsafe or stale notes are omitted", async (t) => {
   const app = mount(t, { latest: "0.9.2" });
-  const release = { version: "0.9.2", highlights: [], notes_url: "https://example.test/legacy" };
+  const release = {
+    version: "0.9.2", highlights: ["", " \t"], notes_url: "https://example.test/legacy", published_at: "",
+  };
   app.info.latest_release = release;
   await app.render();
   await app.click("详情", ".release-notice");
   const dialog = app.container.querySelector("dialog[open]")!;
   assert.match(dialog.querySelector(".version-notes-link a")!.textContent, /查看 v0.9.2 完整发布说明/);
   assert.equal(dialog.querySelector(".version-highlights"), null);
+  for (const invalid of ["", "not a date", "2026-12-24", "2026-12-24Tinvalid", "2026-02-30T00:00:00Z", {}]) {
+    release.published_at = invalid as string;
+    await app.publish();
+    assert.equal(dialog.querySelector("time"), null);
+    assert.ok(dialog.querySelector(".version-notes-link a"));
+  }
   for (const url of ["javascript:alert(1)", "https://name@example.test/", "https://example.test:8000/"]) {
     release.notes_url = url;
     await app.publish();
@@ -374,6 +385,28 @@ test("legacy release without highlights shows just a link; unsafe or stale notes
   await app.publish();
   assert.equal(dialog.querySelector(".version-notes-link, .version-highlights, a"), null);
 });
+
+for (const flag of ["breaking", "requires_manual_upgrade"] as const) {
+  test(`${flag} shows a single manual upgrade warning and no apply action`, async (t) => {
+    const app = mount(t, { latest: "0.9.2", canApply: false });
+    app.info.latest_release = { version: "0.9.2", highlights: [], [flag]: true };
+    await app.render();
+    await app.click("查看详情", ".release-notice");
+    const dialog = app.container.querySelector("dialog[open]")!;
+    assert.equal(dialog.querySelectorAll(".version-warning").length, 1);
+    assert.match(dialog.querySelector(".version-warning")!.textContent, /需要手动升级/);
+    assert.doesNotMatch(dialog.textContent, /一键平滑更新|网页更新不可用|当前会话无法从网页安装/);
+
+    // If older or inconsistent API data still allows apply, both entry points stay safe.
+    app.info.can_apply = true;
+    await app.publish();
+    assert.equal(dialog.querySelector(".version-apply"), null);
+    await app.click("关闭", "dialog[open]");
+    const notice = app.container.querySelector(".release-notice")!;
+    assert.equal(notice.querySelector(".update-primary")?.textContent, "查看详情");
+    assert.ok(app.requests.every(request => request === "GET version"));
+  });
+}
 
 test("a newer disk version without a release shows source restart guidance", async (t) => {
   const app = mount(t);
