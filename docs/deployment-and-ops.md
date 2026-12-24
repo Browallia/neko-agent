@@ -126,6 +126,26 @@ bash install.sh --service runit
 - 若更新过程意外中断，先用 `updater status` 查看当前事务状态，再执行 `updater rollback` 恢复切换。
 - 当回滚涉及已升级的数据库 schema 时，系统会先将当前数据库快照备份到 `$AGENT_HOME/backups/pre-rollback-*.sqlite3`，再恢复升级前的数据库快照，避免升级后产生的新数据丢失。
 
+### 存量会话主题补聚合
+
+新版上线后，Dreaming 会按消息 ID 分批补齐最近 14 天的漏归类记录。夜间最多扫描 5 批未定空间（每批 12 条）和 6 批未挂主题（每批 25 条）；日间空闲且近 24 小时有足够积压时，每两小时最多再处理一批。Steer 历史源消息也可从已经归类的宿主补挂。无需重启即可触发额外的手动补聚合；CLI 与定时回填互斥，不暂停主会话。
+
+1. **先对一致的备份或测试数据目录预览**。请通过 SQLite 在线备份机制获得一致的快照，不要直接复制运行库的单一主文件（可能有 WAL 中的提交）。预览只读、不调用模型，报告的是满足结构条件的候选上限，不是预计写入数。
+
+   ```bash
+   .venv/bin/python -m backend.ops.topic_backfill --home "$SNAPSHOT_HOME" \
+     --days 30 --batch-size 25 --max-batches 1 --dry-run
+   ```
+
+2. **正式执行前备份数据，确保目标目录已升级，并使用该实例同样的环境变量和辅助模型配置**。在低负载时，由管理员明确加 `--apply`，先跑一轮小批量：
+
+   ```bash
+   .venv/bin/python -m backend.ops.topic_backfill --home "$LIVE_DATA_HOME" \
+     --days 30 --batch-size 25 --max-batches 1 --apply
+   ```
+
+3. 查看输出中的 `reclassified`、各空间的 `scanned` / `assigned` 和 `merged_assigned`，抽查少量短句、选卡和带工具回合的空间及主题。用同一 `--days` 重复命令可继续游标；若 `open_cursors` 大于 0，即使单轮写入是 0，也可能还有未扫描记录。结束一次扫描后，未决策/失败的记录会在后续扫描重试，不应强制填满。CLI 执行后，可刷新页面查看归类。已有主题链接与手动锁定不会被历史回填覆盖。CLI 退出码 2 且输出 `busy` 表示已有回填运行，请稍后再试。
+
 ---
 
 ## 环境变量与配置加载优先级

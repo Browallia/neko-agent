@@ -1126,7 +1126,7 @@ def get_settings(db=None):
         rows = {
             r["key"]: r["value"]
             for r in conn.execute(
-                "SELECT key,value FROM settings WHERE key!=?", (MORNING_MANUAL_DAY_KEY,)
+                "SELECT key,value FROM settings WHERE key!=? AND key NOT GLOB 'internal:topic-backfill:*'", (MORNING_MANUAL_DAY_KEY,)
             )
         }
         settings = {**DEFAULT_SETTINGS, **web_search_config.configured_defaults(), **rows}

@@ -21,6 +21,8 @@ from backend.knowledge import (
     skill_discovery,
     skills,
     space_discovery,
+    topic_backfill,
+    topic_context,
     topics,
     wiki,
     wiki_engine,
@@ -429,147 +431,72 @@ def discover_skills(briefing_day=None, *, now=None):
 
 
 def reclassify_unassigned_turns(
-    *,
-    days: int = 14,
-    limit: int = 24,
-    batch_size: int = 12,
-    now: datetime | None = None,
-    adapter=None,
+    *, days=14, limit=60, batch_size=12, now=None, adapter=None, lane="nightly",
 ) -> list[dict]:
-    """Nightly semantic backfill for recent unassigned ('仅聊天') turns.
-
-    Runs before discover_spaces(): only high-confidence matches to existing active
-    spaces are backfilled; private, secret, locked, filed, or casual turns are skipped.
-    """
-    topics.sync_callbacks()
+    """Advance the domain sweep even past abstentions; retry leftovers next sweep."""
     if adapter is None and not aux_llm.routes():
         return []
-    cutoff = ((now or datetime.now().astimezone()) - timedelta(days=days)).isoformat()
-    with storage.database() as db:
-        spaces = semantic_router.active_spaces(db)
-        if not spaces:
-            return []
-        rows = db.execute(
-            """SELECT id, domain, content, reply, tool_calls, quoted_text, archived, filed,
-                      coalesce(domain_locked, 0) AS domain_locked
-               FROM messages
-               WHERE callback_subtask_id IS NULL
-                 AND morning_briefing IS NULL
-                 AND NOT filed
-                 AND coalesce(domain_locked, 0) = 0
-                 AND (
-                   domain IS NULL
-                   OR trim(domain) = ''
-                   OR domain = '仅聊天'
-                   OR archived = 0
-                 )
-                 AND (
-                   julianday(created_at) >= julianday(?)
-                   OR EXISTS (
-                     SELECT 1 FROM subtasks
-                     WHERE (message_id = messages.id OR anchor_message_id = messages.id)
-                       AND status = 'done'
-                       AND julianday(coalesce(finished_at, created_at)) >= julianday(?)
-                   )
-                 )
-               ORDER BY id DESC
-               LIMIT ?""",
-            (cutoff, cutoff, max(limit * 3, 48)),
-        ).fetchall()
+    now = now or datetime.now().astimezone()
+    batch_size = max(1, min(12, batch_size))
+    applied = []
+    while limit > 0:
+        updates, page = _reclassify_page(days=days, size=min(limit, batch_size), now=now, adapter=adapter, lane=lane)
+        applied.extend(updates)
+        if page.done:
+            break
+        limit -= len(page.rows)
+    return applied
 
-        candidates: list[dict] = []
-        for row in rows:
-            if len(candidates) >= limit:
-                break
+
+def _reclassify_page(*, days, size, now, adapter, lane):
+    with storage.database() as db:
+        page = topic_backfill.page(db, lane=lane, days=days, now=now, size=size, kind="domain")
+        spaces = semantic_router.active_spaces(db)
+        candidates = []
+        snapshot = {}
+        for row in page.rows:
             if not topics.safe_turn(row):
                 continue
-            content = (row["content"] or "").strip()
-            reply = (row["reply"] or "").strip()
-            if SECRET.search(content + "\n" + reply):
-                continue
-
-            sub_rows = db.execute(
-                """SELECT id, title, result, result_message_id FROM subtasks
-                   WHERE (message_id = ? OR anchor_message_id = ?)
-                     AND status = 'done'
-                   ORDER BY id DESC LIMIT 3""",
-                (row["id"], row["id"]),
-            ).fetchall()
-            subtasks_info: list[dict] = []
-            for st in sub_rows:
-                title = (st["title"] or "").strip()
-                summary = ""
-                if st["result_message_id"]:
-                    cb = db.execute(
-                        "SELECT reply FROM messages WHERE id=?",
-                        (st["result_message_id"],),
-                    ).fetchone()
-                    if cb and cb["reply"]:
-                        summary = cb["reply"].strip()
-                if not summary:
-                    summary = (st["result"] or "").strip()
-                if SECRET.search(title + "\n" + summary):
-                    continue
-                if title or summary:
-                    subtasks_info.append(
-                        {"title": title[:120], "summary": summary[:360]}
-                    )
-
-            if not subtasks_info and (
+            content = row["content"].strip()
+            neighbors = topic_context.adjacent_classified(db, row)
+            context = topic_context.routing_context(db, row)
+            tasks = topic_context.terminal_subtasks(db, row["id"])
+            if not (tasks or any(neighbors.values()) or topic_context.has_context(row, context)) and (
                 len(content) < 3 or semantic_router.is_pure_chitchat(content)
             ):
                 continue
+            candidates.append({
+                "id": row["id"], "user": content[:500], "assistant": row["reply"][:500],
+                "space_hint": row["domain"], "subtasks": tasks, "neighbors": neighbors, "context": context,
+            })
+            snapshot[row["id"]] = row
 
-            item: dict = {
-                "id": row["id"],
-                "user": content[:500],
-                "assistant": reply[:500],
-            }
-            if subtasks_info:
-                item["subtasks"] = subtasks_info
-            candidates.append(item)
-
-    if not candidates:
-        return []
-
-    high_confidence: dict[int, semantic_router.SemanticDecision] = {}
-    active_slugs = {s["slug"] for s in spaces}
-    for start in range(0, len(candidates), max(1, batch_size)):
-        chunk = candidates[start : start + max(1, batch_size)]
-        decisions = semantic_router.classify_batch_semantic(
-            chunk, spaces, adapter=adapter
-        )
-        for mid, decision in decisions.items():
-            if decision.domain in active_slugs and decision.confidence == "high":
-                high_confidence[mid] = decision
-
-    if not high_confidence:
-        return []
-
-    applied: list[dict] = []
+    applied = []
+    if not page.rows and not page.previous:
+        return applied, page
+    decisions = semantic_router.classify_batch_semantic(candidates, spaces, adapter=adapter)
+    if candidates and not decisions:
+        logger.warning("空间回填批次无有效决策（%s 条），留待下一轮扫描", len(candidates))
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
-        for mid, decision in high_confidence.items():
-            if not decision.domain:
+        if not page.current(db):
+            return applied, page
+        for mid, decision in decisions.items():
+            if not decision.domain or decision.confidence != "high":
                 continue
-            if semantic_router.apply_domain_update(
-                db,
-                mid,
-                decision.domain,
-                sync_record=True,
-                notify=True,
-                include_unarchived=True,
-            ):
+            current = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+            if (not current or any(current[k] != snapshot[mid][k] for k in current.keys())
+                    or semantic_router.has_active_subtasks(db, mid)):
+                continue
+            if semantic_router.apply_domain_update(db, mid, decision.domain, include_unarchived=True, missing_only=True):
                 slug = storage.redirect(db, decision.domain)
                 for task in db.execute(
-                    "SELECT id FROM subtasks WHERE message_id=? OR anchor_message_id=?",
-                    (mid, mid),
+                    "SELECT id FROM subtasks WHERE message_id=? OR anchor_message_id=?", (mid, mid),
                 ).fetchall():
-                    topics.sync_subtask_topic_and_domain(
-                        db, task["id"], refresh_summary=False
-                    )
+                    topics.sync_subtask_topic_and_domain(db, task["id"], refresh_summary=False, missing_only=True)
                 applied.append({"id": mid, "domain": slug, "reason": decision.reason})
-    return applied
+        page.advance(db)
+    return applied, page
 
 
 def discover_spaces(briefing_day=None, *, now=None):
@@ -2241,15 +2168,43 @@ def resolve(proposal_id: str, body: Resolve):
         return result
 
 
-def cluster_all_spaces(*, now=None, adapter=None, status_window=None):
+def cluster_all_spaces(
+    *, now=None, adapter=None, status_window=None, days=14, batch_size=25, max_batches=6,
+    lane="nightly", preferred=(),
+):
+    """Share the page budget across spaces, resuming round-robin on the next run."""
+    now = now or datetime.now().astimezone()
+    key = f"{lane}:{days}:last-space"
     with storage.database() as db:
-        slugs = [s["slug"] for s in storage.spaces(db, active=True)]
-    return {
-        slug: topics.cluster_space_topics(
-            slug, now=now, adapter=adapter, status_window=status_window
+        slugs = sorted(s["slug"] for s in storage.spaces(db, active=True))
+        last = topic_backfill.setting(db, key)
+    if last in slugs:
+        offset = slugs.index(last) + 1
+        slugs = slugs[offset:] + slugs[:offset]
+    # On the first pass, newly routed rows can immediately reach topic clustering.
+    # Once a round-robin position exists it takes priority to avoid starvation.
+    if last is None:
+        slugs.sort(key=lambda slug: slug not in preferred)
+    if status_window is not None:
+        for slug in slugs:
+            topics.reopen_topics_with_running_work(slug, now, status_window)
+    stats = {slug: {"assigned": 0, "topics": 0, "scanned": 0} for slug in slugs}
+    queue = list(slugs)
+    batches = 0
+    while queue and batches < max_batches:
+        slug = queue.pop(0)
+        batch, page = topics._cluster_topic_page(
+            slug, now=now, adapter=adapter, status_window=status_window, days=days, batch_size=batch_size, lane=lane,
         )
-        for slug in slugs
-    }
+        for name in batch:
+            stats[slug][name] += batch[name]
+        if batch["scanned"]:
+            batches += 1
+            with storage.database() as db:
+                topic_backfill.save_setting(db, key, slug)
+        if not page.done:
+            queue.append(slug)
+    return stats
 
 
 DREAM_STATUS = {"active": "进行中", "done": "已完成", "paused": "已暂停"}

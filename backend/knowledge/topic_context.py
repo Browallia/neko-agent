@@ -67,7 +67,7 @@ def routing_context(db, turn):
 
 def has_context(turn, context):
     return bool(context.get("quote") or context.get("decision_source") or context["continuation"]
-                or topics.clean_text(turn["quoted_text"]) or any(r["active_within_15m"] for r in context["recent_turns"]))
+                or (not turn["reply_to"] and topics.clean_text(turn["quoted_text"])) or any(r["active_within_15m"] for r in context["recent_turns"]))
 
 
 def candidate_topics(db, spaces, context):
@@ -81,3 +81,22 @@ def candidate_topics(db, spaces, context):
         recent = topics.recent_space_topics(db, slug, 12)
         result.extend(list({**anchored, **{row["id"]: row for row in recent}}.values())[:12])
     return result
+
+
+def adjacent_classified(db, turn, *, space=None, size=100):
+    """At most one safe classified neighbor in each direction, within 30 minutes."""
+    def neighbor(op, order):
+        for row in db.execute(
+            f"""SELECT m.* FROM messages m JOIN space_topics t ON t.id=m.topic_id AND t.space_slug=m.domain
+                JOIN spaces p ON p.slug=m.domain AND NOT p.archived
+                WHERE m.id{op}? AND m.archived AND NOT m.system_record AND m.merged_into_id IS NULL
+                  AND m.callback_subtask_id IS NULL AND t.status!='archived' AND (? IS NULL OR m.domain=?)
+                  AND julianday(m.created_at) BETWEEN julianday(?, '-30 minutes') AND julianday(?, '+30 minutes')
+                ORDER BY m.id {order} LIMIT 3""",
+            (turn["id"], space, space, turn["created_at"], turn["created_at"]),
+        ):
+            if topics.safe_turn(row):
+                return _entry(row, size)
+        return None
+
+    return {"before": neighbor("<", "DESC"), "after": neighbor(">", "ASC")}

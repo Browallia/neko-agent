@@ -11,7 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from backend.core import events, storage, todos
 from backend.core.storage import database, propose_memory
-from backend.knowledge import dreaming, topics
+from backend.knowledge import dreaming, organizer, topic_backfill, topics
+from backend.runtime import aux_llm
 
 logger = logging.getLogger(__name__)
 api = APIRouter(prefix="/api")
@@ -213,8 +214,8 @@ def morning_events(db, day, digest_text):
 
 
 def _dream(now, at, manual):
-    reclassified = dreaming.reclassify_unassigned_turns(now=now)
-    dreaming.cluster_all_spaces(now=now, status_window=dreaming.TOPIC_ACTIVITY_WINDOW)
+    result = topics.backfill_topics(now, status_window=dreaming.TOPIC_ACTIVITY_WINDOW)
+    reclassified = result["reclassified"]
     topics.reconcile_open_topics(now=now)
     with database() as db:
         briefing_day = (
@@ -505,6 +506,45 @@ def run_now(sid: int, feed_only: bool = False):
     return {"message_id": message_id}
 
 
+def _incremental_topics(now):
+    if events.activity_reasons() or not organizer.idle():
+        return
+    key = "daytime:last-probe"
+    with database() as db:
+        last = topics.activity_instant(topic_backfill.setting(db, key))
+        if last is not None and now - last < timedelta(hours=2):
+            return
+    if not aux_llm.routes():
+        return
+    with events.activity("topic_backfill") as admitted:
+        if not admitted:
+            return
+        with topic_backfill.exclusive() as available:
+            if not available:
+                return
+            with database() as db:
+                last = topics.activity_instant(topic_backfill.setting(db, key))
+                if last is not None and now - last < timedelta(hours=2):
+                    return
+                counts = topic_backfill.counts(db, days=1, now=now, limit=5)
+                lane = "daytime"
+                topic_backfill.save_setting(db, key, now.isoformat())
+                order = ("domain", "topic", "merged")
+                kinds = [kind for kind in order if counts[kind] >= 5]
+                if not kinds:
+                    return
+                last_kind = topic_backfill.setting(db, f"{lane}:last-kind")
+                start = order.index(last_kind) + 1 if last_kind in order else 0
+                selected = next(kind for kind in order[start:] + order[:start] if kind in kinds)
+                topic_backfill.save_setting(db, f"{lane}:last-kind", selected)
+            if selected == "domain":
+                dreaming.reclassify_unassigned_turns(now=now, days=1, limit=12, lane=lane)
+            elif selected == "topic":
+                dreaming.cluster_all_spaces(now=now, days=1, max_batches=1, lane=lane)
+            else:
+                topics._backfill_merged_turns(now=now, days=1, batch_size=25, max_batches=1, lane=lane)
+
+
 def tick(now):
     for job in schedules():
         if _due(job, now):
@@ -512,6 +552,10 @@ def tick(now):
                 run(job["id"], now=now)
             except Exception:
                 logger.exception("定时任务执行失败")
+    try:
+        _incremental_topics(now)
+    except Exception:
+        logger.exception("日间主题增量回填失败")
 
 
 def publish_minute(now, previous):

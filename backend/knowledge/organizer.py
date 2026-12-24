@@ -4,7 +4,7 @@ import json
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 # Serialize follow-ups so recent() can see the preceding turn. Never wait for capacity.
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="turn-organizer")
 _capacity = BoundedSemaphore(32)
+_pending_lock = Lock()
+_pending = 0
 _wiki_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wiki-ingest")
 _wiki_capacity = BoundedSemaphore(32)
 
@@ -66,16 +68,31 @@ def submit(turn):
         logger.warning("回合 #%s 整理延后：后台队列不可用", turn["id"])
 
 
+def idle():
+    with _pending_lock:
+        return _pending == 0
+
+
+def _release_context(_job=None):
+    global _pending
+    with _pending_lock:
+        _pending -= 1
+        _capacity.release()
+
+
 def submit_context(work, *args) -> bool:
     """Use the existing bounded post-turn worker for context summaries."""
-    if not _capacity.acquire(blocking=False):
-        return False
+    global _pending
+    with _pending_lock:
+        if not _capacity.acquire(blocking=False):
+            return False
+        _pending += 1
     try:
         job = _pool.submit(work, *args)
     except RuntimeError:  # shutting down
-        _capacity.release()
+        _release_context()
         return False
-    job.add_done_callback(lambda _: _capacity.release())
+    job.add_done_callback(_release_context)
     return True
 
 
@@ -92,6 +109,9 @@ def _organize(mid):
         row = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
         if not row or row["filed"] or row["system_record"] or row["callback_subtask_id"] or row["merged_into_id"]:
             logger.debug("回合 #%s 整理跳过：不存在、系统记录、已归档、回调或 Steer 源", mid)
+            return
+        if row["steer_status"] in ("queued", "running"):
+            logger.debug("回合 #%s 整理延后：主会话尚未结束", mid)
             return
         if topics.private_turn(row):
             logger.debug("回合 #%s 整理跳过：隐私或无效工具记录", mid)
