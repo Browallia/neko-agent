@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { modelLogo } from "./model-picker";
+import { BrandImage } from "./model-brand";
 
 type Usage = {
   provider: string;
@@ -43,11 +43,10 @@ export function RuntimeUsage({
     <section className="card runtime-usage" id="usage">
       <h3>近 30 天运行统计</h3>
       {failed ? <p>暂无法加载统计</p> : !rows ? <p>正在加载…</p> : !rows.length && <p>暂无运行记录</p>}
-      {rows?.map(row => {
-        const logo = modelLogo(row.provider);
-        return <div className="usage-provider" key={row.provider}>
+      {rows?.map(row => (
+        <div className="usage-provider" key={row.provider}>
           <b className="gauge-head-title">
-            {logo && <img className="quota-logo" data-provider={row.provider} src={logo} alt="" />}
+            <BrandImage provider={row.provider} className="quota-logo" />
             {row.provider}
           </b>
           <dl>
@@ -61,8 +60,8 @@ export function RuntimeUsage({
             </>}
             {row.tool_calls > 0 && <><dt>工具成功</dt><dd>{row.tool_calls - row.tool_errors}/{row.tool_calls}</dd></>}
           </dl>
-        </div>;
-      })}
+        </div>
+      ))}
     </section>
   );
 }

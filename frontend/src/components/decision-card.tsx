@@ -135,6 +135,7 @@ export function DecisionCard({
   const [drafts, setDrafts] = useState<Record<string, DraftAnswer>>({});
   const [customOpen, setCustomOpen] = useState<Record<string, boolean>>({});
   const [closedExpanded, setClosedExpanded] = useState(false);
+  const [resolvedExpanded, setResolvedExpanded] = useState(false);
   const singleCustomRef = useRef<HTMLTextAreaElement>(null);
 
   const singleQ = questions[0];
@@ -333,9 +334,20 @@ export function DecisionCard({
     <span className="dc-status pending">待确认</span>
   );
 
-  return (
-    <section
-      id={readOnly ? undefined : `decision-${turnId}`}
+  const choiceText = isDelegated ? summary || delegateLabel : decision.resolution?.answers?.map(answer =>
+    answer.mode === "custom" ? answer.custom_text?.trim() || answer.label : answer.label,
+  ).filter(Boolean).join(" · ") || summary || "已确认";
+
+  const receipt = resolved && <button type="button" className="dc-receipt"
+    id={readOnly ? undefined : `decision-${turnId}`} aria-expanded={resolvedExpanded}
+    aria-label={`已确认：${choiceText}，${resolvedExpanded ? "收起" : "展开"}详情`}
+    onClick={() => setResolvedExpanded(value => !value)}>
+    <Check aria-hidden="true" /><span>{choiceText}</span><ChevronDown aria-hidden="true" />
+  </button>;
+  return <>
+    {receipt}
+    {(!resolved || resolvedExpanded) && <section
+      id={readOnly || resolved ? undefined : `decision-${turnId}`}
       className={
         "dc-card" +
         (!isMulti ? " dc-single" : "") +
@@ -629,6 +641,6 @@ export function DecisionCard({
           )}
         </div>
       )}
-    </section>
-  );
+    </section>}
+  </>;
 }

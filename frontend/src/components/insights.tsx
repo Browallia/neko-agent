@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Badge, Connection, DshConnection, type Connections } from "./connections";
-import { modelLogo } from "./model-picker";
+import { BrandImage } from "./model-brand";
 import { formatBucketLabel, quotaTone, quotaReset, quotaProviders, resolveProviderMeta, type DynamicProviders } from "../lib/model-meta";
 import { runnerLabels } from "./subtasks";
 
@@ -62,7 +62,6 @@ export function Gauges({
         const info = data?.[key];
         const meta = resolveProviderMeta(key, providers);
         const service = key === "agy" || key === "codex" || key === "deepseek" ? key : undefined;
-        const logo = modelLogo(key);
         const local = key === "ollama";
         const reported =
           (usage[key]?.tokens || 0) - (usage[key]?.estimated || 0);
@@ -71,8 +70,7 @@ export function Gauges({
           <div className="card gauges" key={key} data-deepseek-connection={key === "deepseek" ? "" : undefined}>
             <div className="row">
               <span className="gauge-head-title">
-                {logo ? <img className="quota-logo" src={logo} alt="" data-provider={key} />
-                  : <span className="ui-dot" style={{ background: meta.color }} />}
+                <BrandImage provider={key} className="quota-logo" fallback={<span className="ui-dot" style={{ background: meta.color }} />} />
                 <b>{key === "dsh" ? meta.name : runnerLabels[key] || meta.name}</b>
               </span>
               {service || key === "dsh" ? (
