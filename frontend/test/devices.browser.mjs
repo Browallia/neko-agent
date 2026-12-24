@@ -196,16 +196,19 @@ test("sidebar footer adapts version and install controls to expanded, rail, and 
       }
       await initial.click();
       const dialog = page.getByRole("dialog", { name: "应用版本" });
-      await dialog.getByText("可更新到 v0.9.5").waitFor();
+      const target = dialog.locator(".version-target");
+      await target.waitFor();
+      assert.equal(await target.getAttribute("aria-label"), "可更新到 v0.9.5");
       assert.equal(checks, 1);
       if (mobile) await sidebar.waitFor({ state: "hidden" });
-      await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+      await dialog.getByRole("button", { name: mobile ? "关闭抽屉" : "关闭", exact: true }).click();
       await openSidebar();
       const available = sidebar.getByRole("button", { name: `v${version} · 有新版本` });
       await available.locator(".sidebar-version-dot").waitFor();
       assert.equal(await available.getAttribute("title"), `v${version} · 有新版本`);
       await available.click();
-      await dialog.getByText("可更新到 v0.9.5").waitFor();
+      await target.waitFor();
+      assert.equal(await target.getAttribute("aria-label"), "可更新到 v0.9.5");
       assert.equal(checks, 1);
       await page.close();
     }
