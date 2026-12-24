@@ -11,7 +11,7 @@
 [![React](https://img.shields.io/badge/Frontend-React_19_+_Vite-61DAFB?logo=react&logoColor=111)](frontend/package.json)
 [![Plugin Host](https://img.shields.io/badge/Plugin_Host-neko--plugins-d97757)](https://github.com/Browallia/neko-plugins)
 
-[核心功能](#核心功能) · [快速开始](#快速开始) · [手机扫码直连](#手机扫码直连) · [版本检查与更新](#版本检查与更新) · [部署与运维](docs/deployment-and-ops.md) · [更新日志](CHANGELOG.md)
+[核心功能](#核心功能) · [快速开始](#快速开始) · [版本检查与更新](#版本检查与更新) · [部署与运维](docs/deployment-and-ops.md) · [更新日志](CHANGELOG.md)
 
 <img src="assets/screenshots/tide-chat.webp" alt="桌面端主会话，左侧显示自动归类空间，会话内实时呈现后台任务进度" width="100%" />
 
@@ -127,19 +127,9 @@ cp .env.example .env
 - 使用独立的 DeepSeek DSH 执行器时，在目标机器安装支持的 Node.js（`^24.22.3` 或 `>=26.13.1`）与 `@deepseek-ai/dsh`（`npm i -g @deepseek-ai/dsh`），并确保 Linux 的 `bwrap` 用户命名空间或 macOS 的 Seatbelt 可用。DSH 复用已绑定的 DeepSeek API Key，使用独立的 `native/dsh-local` 数据目录。环境探测通过后才会出现在主会话与子任务模型选择器；后台执行使用 Headless，主会话按需启动 ACP。
 - 不使用外部模型服务时，可启动本机 Ollama 并配置 `OLLAMA_FAST_MODEL`（可选 `OLLAMA_EMBED_MODEL=bge-m3` 开启本地语义检索）。
 
----
+### 远程与移动端访问
 
-## 手机扫码直连
-
-Neko 默认监听 `0.0.0.0:8000` 并自动在 `$AGENT_HOME/token`（`0600`）生成强随机主令牌：本机回环免密直开，手机与局域网设备走一次性配对码安全直连。
-
-1. **获取二维码**：前台运行 `./start.sh` 时终端会直接打印紧凑的手机配对二维码；后台运行时可在网页端打开「设备」，或随时在终端执行 `.venv/bin/python -m backend.ops.server_ctl pair`。
-2. **手机扫码或输码**：使用手机扫描二维码即可自动换取独立设备令牌；不便扫码时，打开地址后在登录页输入框直接输入 8 位一次性配对码即可完成连接。
-3. **跨网 / 反代接入**：在「设备」弹窗中会自动适配局域网 IP、VPN 地址以及通过 `NEKO_PUBLIC_URL` 配置的自定义 HTTPS 反代地址；iOS Safari 可「添加到主屏幕」作为独立应用使用。
-
-<p align="center">
-  <img src="assets/screenshots/tide-mobile-dark.webp" alt="移动端主会话，显示竖屏聊天与后台任务进度" width="360" />
-</p>
+Neko 默认监听 `0.0.0.0:8000` 并自动生成主令牌（本机回环免密直开）；在局域网、VPN 或配置 `NEKO_PUBLIC_URL` 的反代/隧道环境下，可通过网页「设备」或 `server_ctl pair` 生成二维码与一次性配对码供手机端扫码访问，详细配置见[部署与运维进阶指南](docs/deployment-and-ops.md)。
 
 ---
 
