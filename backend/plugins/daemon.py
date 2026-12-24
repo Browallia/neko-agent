@@ -173,8 +173,9 @@ class ServiceSupervisor:
                 if process is None and launch is not None:
                     with suppress(OSError):
                         process = await launch
-                if process is not None:
-                    # Also reap descendants that inherited stdout or outlived their leader.
+                if process is not None and process.returncode is None:
+                    # Never signal a process group after its leader has been
+                    # reaped: its PID may already refer to an unrelated group.
                     with suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGKILL)
                     # Drain the pipe after kill to allow asyncio's transport to reap.

@@ -341,7 +341,7 @@ class PluginManager:
                 try:
                     await self.close_runtime(package)
                 finally:
-                    secrets.register(package.id, ())
+                    secrets.forget_plugin(package.id)
                     package.broken = True
             if isinstance(exc, asyncio.CancelledError):
                 raise
@@ -420,7 +420,7 @@ class PluginManager:
             try:
                 await self.close_runtime(package)
             finally:
-                secrets.register(package.id, ())
+                secrets.forget_plugin(package.id)
 
     async def close_runtime(self, package):
         try:

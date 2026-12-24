@@ -1,12 +1,13 @@
 import asyncio
 import socket
+from types import SimpleNamespace
 
 import httpcore
 import httpx
 import pytest
 
 from backend.plugins import outbound_http as outbound
-from backend.plugins import secrets
+from backend.plugins import package_store, secrets
 from neko_plugin_sdk import (
     PluginHttpConnectError,
     PluginHttpError,
@@ -212,15 +213,19 @@ def test_separate_loopback_private_permissions_and_mixed_dns(monkeypatch):
 class Wire(httpcore.AsyncNetworkStream):
     """In-memory TCP peer. Exercise httpcore's actual HTTP/1.1 and CONNECT paths."""
 
-    def __init__(self):
+    def __init__(self, *, connect_reply=None, reply=None):
+        self.connect_reply = (
+            connect_reply or b"HTTP/1.1 200 Connection established\r\n\r\n"
+        )
+        self.reply = reply or b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
         self.sent = []
         self.sni = []
         self.closed = False
 
     async def read(self, max_bytes, timeout=None):  # noqa: ASYNC109
         if self.sent[-1].startswith(b"CONNECT "):
-            return b"HTTP/1.1 200 Connection established\r\n\r\n"
-        return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            return self.connect_reply
+        return self.reply
 
     async def write(self, buffer, timeout=None):  # noqa: ASYNC109
         if buffer:
@@ -238,11 +243,11 @@ class Wire(httpcore.AsyncNetworkStream):
         return False if info == "is_readable" else None
 
 
-def patch_dial(monkeypatch):
+def patch_dial(monkeypatch, wire_factory=Wire):
     dials = []
 
     async def dial(self, host, port, *args, **kwargs):
-        wire = Wire()
+        wire = wire_factory()
         dials.append((host, port, wire))
         return wire
 
@@ -325,7 +330,6 @@ def test_proxy_dual_opt_in_pins_connect_and_keeps_tls_hostname(
             assert b"Authorization:" not in wire.sent[1]
             assert b"Host: origin.test\r\n" in wire.sent[1]
             assert wire.sni == ["proxy.test", "origin.test"]
-            assert "proxy+password" not in secrets.redact("proxy+password")
             monkeypatch.setenv("no_proxy", "origin.test:443")
             assert (
                 await port.get("https://origin.test", allow_env_proxy=True)
@@ -333,7 +337,133 @@ def test_proxy_dual_opt_in_pins_connect_and_keeps_tls_hostname(
             assert len(dials) == 2 and b"Authorization:" not in dials[0][2].sent[-1]
         finally:
             await port.aclose()
-            secrets.register("__host_proxy__", ())
+
+    asyncio.run(run())
+
+
+def test_pinned_connection_falls_back_to_next_verified_ip(monkeypatch):
+    resolve(monkeypatch, lambda *_: ("2001:4860::8888", "8.8.8.8"))
+    attempted = []
+    wire = Wire()
+
+    async def dial(self, host, port, *args, **kwargs):
+        attempted.append((host, port))
+        if host == "8.8.8.8":
+            raise httpcore.ConnectError("unreachable")
+        return wire
+
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", dial)
+
+    async def run():
+        port = outbound.PluginHttpClient(("network:outbound",))
+        try:
+            assert (await port.get("https://origin.test")).text == "ok"
+            assert attempted == [("8.8.8.8", 443), ("2001:4860::8888", 443)]
+            assert wire.sni == ["origin.test"]
+        finally:
+            await port.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.fixture
+def proxy_environment(monkeypatch):
+    for name in ("https_proxy", "no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:secret%2Bpass@proxy.test:8080")
+
+
+@pytest.mark.parametrize(
+    ("userinfo", "auth"),
+    [
+        ("user:secret%2Bpass", (b"user", b"secret+pass")),
+        ("user:x", (b"user", b"x")),
+        ("user:", (b"user", b"")),
+        ("user", (b"user", b"")),
+    ],
+)
+def test_proxy_credentials_do_not_pollute_global_redaction(
+    monkeypatch, proxy_environment, userinfo, auth
+):
+    monkeypatch.setenv("HTTPS_PROXY", f"http://{userinfo}@proxy.test:8080")
+    # Isolate and keep a pre-existing registration to detect either pollution or clearing.
+    registry = {"another-plugin": ("another-plugin-credential",)}
+    monkeypatch.setattr(secrets, "_values", registry.copy())
+    target = outbound._Target("origin.test", 443, "public", ("8.8.8.8",))
+    proxy_url, actual = outbound._proxy_config(target)
+    assert str(proxy_url) == "http://proxy.test:8080" and actual == auth
+    assert secrets._values == registry
+    assert secrets.redact("another-plugin-credential") == "[已脱敏]"
+    plain_config = {"user": "alice", "username": "example-user", "role": "user"}
+    assert secrets.redact_data(plain_config) == plain_config
+    package = SimpleNamespace(
+        schema={"properties": {key: {"type": "string"} for key in plain_config}},
+        config={},
+        secrets={},
+        instance=None,
+    )
+    assert (
+        package_store.prepare_config(
+            package, plain_config, (), package_store.validate_values
+        )[0]
+        == plain_config
+    )
+
+
+def test_proxy_errors_do_not_expose_userinfo(monkeypatch, proxy_environment):
+    resolve(monkeypatch, lambda *_: ("8.8.8.8",))
+    dials = patch_dial(
+        monkeypatch,
+        lambda: Wire(
+            connect_reply=b"HTTP/1.1 407 user:secret+pass\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+
+    async def run():
+        port = outbound.PluginHttpClient(
+            ("network:outbound",), proxy_allowed=lambda: True
+        )
+        try:
+            for invalid in (False, True):
+                if invalid:
+                    monkeypatch.setenv(
+                        "HTTPS_PROXY", "http://user:secret+pass@proxy.test:bad"
+                    )
+                with pytest.raises(PluginHttpConnectError) as error:
+                    await port.get("https://origin.test", allow_env_proxy=True)
+                assert "user" not in str(error.value) and "secret" not in str(
+                    error.value
+                )
+                assert error.value.__context__ is None
+            assert len(dials) == 1 and dials[0][2].closed
+        finally:
+            await port.aclose()
+
+    asyncio.run(run())
+
+
+def test_proxy_redirect_is_not_followed(monkeypatch, proxy_environment):
+    resolve(monkeypatch, lambda *_: ("8.8.8.8",))
+    dials = patch_dial(
+        monkeypatch,
+        lambda: Wire(
+            reply=b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+
+    async def run():
+        port = outbound.PluginHttpClient(
+            ("network:outbound",), proxy_allowed=lambda: True
+        )
+        url = "https://origin.test/start"
+        try:
+            assert (await port.get(url, allow_env_proxy=True)).status_code == 302
+            with pytest.raises(PluginHttpPermissionError, match="host proxy"):
+                await port.get(url, allow_env_proxy=True, follow_redirects=True)
+            assert len(dials) == 2
+            assert all(wire.closed and len(wire.sent) == 2 for _, _, wire in dials)
+        finally:
+            await port.aclose()
 
     asyncio.run(run())
 
@@ -391,6 +521,168 @@ def test_redirects_are_revalidated_and_strip_all_cross_origin_credentials(monkey
             )
         assert "cookie" not in requests[-1].headers
         await port.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("start", "location", "message"),
+    [
+        ("https://public.test", "https://private.test/check", "network tier"),
+        ("https://public.test", "https://127.0.0.1/check", "network tier"),
+        ("https://private.test", "https://127.0.0.1/check", "network tier"),
+        ("https://private.test", "https://public.test/check", "network tier"),
+        ("https://public.test", "http://127.0.0.1/check", "downgrades HTTPS"),
+        ("https://127.0.0.1", "http://127.0.0.1/check", "downgrades HTTPS"),
+    ],
+)
+def test_redirects_stay_within_initial_tier_and_do_not_downgrade_tls(
+    monkeypatch, start, location, message
+):
+    answers = {"public.test": ("8.8.8.8",), "private.test": ("100.64.0.9",)}
+    resolve(monkeypatch, lambda host, _: answers[host])
+    requests = []
+
+    def handler(request):
+        requests.append(str(request.url))
+        return httpx.Response(302, headers={"Location": location})
+
+    async def run():
+        port = mock(
+            handler,
+            ("network:outbound:public.test", "network:private", "network:loopback"),
+        )
+        try:
+            with pytest.raises(PluginHttpSSRFError, match=message):
+                await port.get(
+                    start + "/start",
+                    follow_redirects=True,
+                    allow_private=True,
+                    allow_loopback=True,
+                )
+            assert requests == [start + "/start"]
+        finally:
+            await port.aclose()
+
+    asyncio.run(run())
+
+
+def test_same_origin_redirect_rechecks_all_dns_answers(monkeypatch):
+    answers = iter([("8.8.8.8",), ("8.8.8.8", "192.168.0.1")])
+    resolve(monkeypatch, lambda *_: next(answers))
+
+    def handler(request):
+        assert request.url.path == "/start"
+        return httpx.Response(302, headers={"Location": "/next"})
+
+    async def run():
+        port = mock(handler, ("network:outbound:origin.test", "network:private"))
+        try:
+            with pytest.raises(PluginHttpSSRFError, match="Mixed network tiers"):
+                await port.get(
+                    "https://origin.test/start",
+                    follow_redirects=True,
+                    allow_private=True,
+                )
+        finally:
+            await port.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("status", "method", "next_method"),
+    [
+        (301, "POST", "GET"),
+        (302, "POST", "GET"),
+        (303, "PUT", "GET"),
+        (303, "HEAD", "HEAD"),
+        (307, "POST", "POST"),
+        (308, "POST", "POST"),
+    ],
+)
+def test_same_origin_redirect_method_body_and_headers(
+    monkeypatch, status, method, next_method
+):
+    resolve(monkeypatch, lambda *_: ("8.8.8.8",))
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.url.path == "/start":
+            return httpx.Response(status, headers={"Location": "/end"})
+        return httpx.Response(204)
+
+    async def run():
+        port = mock(handler)
+        try:
+            options = {"json": {"input": "value"}} if method != "HEAD" else {}
+            result = await port.request(
+                method,
+                "https://origin.test/start",
+                headers={
+                    "Authorization": "Bearer sample",
+                    "X-Custom": "preserved",
+                },
+                follow_redirects=True,
+                **options,
+            )
+            assert result.status_code == 204
+            first, next_request = requests
+            assert (
+                next_request.method == next_method and next_request.url.path == "/end"
+            )
+            assert next_request.headers["authorization"] == "Bearer sample"
+            assert next_request.headers["x-custom"] == "preserved"
+            if next_method == "GET":
+                assert (
+                    not next_request.content
+                    and "content-type" not in next_request.headers
+                )
+            else:
+                assert next_request.content == first.content
+                assert next_request.headers.get("content-type") == first.headers.get(
+                    "content-type"
+                )
+        finally:
+            await port.aclose()
+
+    asyncio.run(run())
+
+
+def test_http_concurrency_limits_in_flight_exchanges():
+    async def run():
+        full, release, started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        count = 0
+
+        async def handler(request):
+            nonlocal count
+            count += 1
+            if count == 16:
+                full.set()
+            await release.wait()
+            return httpx.Response(204)
+
+        port = mock(handler)
+        url = "https://8.8.8.8"
+        pending = [asyncio.create_task(port.get(url)) for _ in range(16)]
+
+        async def queued():
+            started.set()
+            return await port.get(url)
+
+        try:
+            await asyncio.wait_for(full.wait(), 2)
+            pending.append(asyncio.create_task(queued()))
+            await asyncio.wait_for(started.wait(), 2)
+            assert count == 16 and not pending[-1].done()
+            release.set()
+            responses = await asyncio.wait_for(asyncio.gather(*pending), 2)
+            assert count == 17 and all(r.status_code == 204 for r in responses)
+        finally:
+            release.set()
+            await port.aclose()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     asyncio.run(run())
 

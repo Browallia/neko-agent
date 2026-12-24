@@ -1,16 +1,18 @@
 import ast
 import asyncio
 import json
+import signal
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
 import neko_plugin_sdk as sdk
+from backend.agent import preferences
 from backend.core import config, network_addresses, storage
-from backend.plugins import manager, secrets
+from backend.plugins import daemon, manager, secrets
 from backend.plugins.daemon import ServiceSupervisor
 from backend.plugins.manifest import load_manifest
 from backend.plugins.modules import audit_package_imports
@@ -62,6 +64,9 @@ def test_public_sdk_identity_surface_and_import_is_lightweight():
     assert sdk.RunnerResult is runners.RunnerResult
     assert sdk.READ_ONLY_TASK_MODES is runners.READ_ONLY_TASK_MODES
     assert sdk.SDK_API_VERSION == "1.3"
+    assert {"VIEW_DECLARATIVE_BLOCKS", "PROVIDER_ID_RE", "BUILTIN_PROVIDER_IDS"} <= set(
+        sdk.__all__
+    )
     assert "neko_plugin_sdk" in RELEASE_PATHS
     assert not {
         "Path",
@@ -128,7 +133,81 @@ def test_sdk_helpers_use_shared_validation_and_atomic_secrets(tmp_path, monkeypa
     assert sdk.RuntimeExecutionPort().available_routes() == {"codex": ["default"]}
 
 
-def test_redaction_vault_scopes_and_uninstall_cleanup(root):
+def test_runtime_execution_port_provider_catalog_and_routing(root, monkeypatch):
+    catalog = root / "catalog.json"
+    catalog.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "fixture-model",
+                        "visibility": "list",
+                        "supported_reasoning_levels": [
+                            {"effort": "low"},
+                            {"effort": "high"},
+                        ],
+                    }
+                ]
+            }
+        )
+    )
+    raw = {
+        "name": "codex-fixture",
+        "base_url": "https://provider.test/",
+        "model_catalog_json": catalog.name,
+    }
+    monkeypatch.setattr(
+        config, "read_toml_config", lambda: {"runtimes": {"codex": {"provider": raw}}}
+    )
+    monkeypatch.setattr(config, "CODEX_BIN", "/unused/codex")  # No CLI invocation.
+    monkeypatch.setattr(
+        preferences,
+        "read",
+        lambda: "- 写代码：codex fixture-model\n- 复杂分析：codex other-model",
+    )
+    port = sdk.RuntimeExecutionPort()
+    assert all(
+        port.validate_codex_provider(value) is None for value in (None, [], "bad")
+    )
+    provider = port.validate_codex_provider(MappingProxyType(raw))
+    assert (
+        provider
+        == port.codex_provider()
+        == {
+            **raw,
+            "base_url": "https://provider.test",
+            "model_catalog_json": str(catalog),
+            "http_headers": {},
+        }
+    )
+    assert port.codex_provider_models(MappingProxyType(provider)) == {
+        "fixture-model": ("low", "high")
+    }
+    assert port.supported_efforts({"codex": ("fixture-model", "unknown")})["codex"] == {
+        "fixture-model": ["low", "high"],
+        "unknown": [],
+    }
+    assert port.resolve_route("execute", effort="high") == {
+        "provider": "codex",
+        "model": "fixture-model",
+        "effort": "high",
+    }
+    assert port.resolve_route("design", effort="high") == {
+        "provider": "codex",
+        "model": "other-model",
+        "effort": "",
+    }
+    monkeypatch.setattr(preferences, "read", lambda: "")
+    assert port.resolve_route(
+        "execute", fallback=("codex", "fixture-model"), effort="low"
+    ) == {
+        "provider": "codex",
+        "model": "fixture-model",
+        "effort": "low",
+    }
+
+
+def test_redaction_vault_scopes_and_unload_uninstall_cleanup(root):
     make_package(root, "neko-first", ["secrets:own"])
     make_package(root, "neko-second", ["secrets:own"])
 
@@ -149,10 +228,18 @@ def test_redaction_vault_scopes_and_uninstall_cleanup(root):
                 vault.register_redaction("auth:provider", [""])
             with pytest.raises(ValueError):
                 sdk.atomic_write_text(root / "unsafe.json", value)
-        await host.uninstall(ids[0])
+        first = host.get(ids[0]).instance.ctx.secret_vault
+        await first.set("persisted", "example-persisted-secret")
+        await host.enable(ids[0], False)
         assert sdk.redact("example-vault-one") == "example-vault-one"
+        assert sdk.redact("example-persisted-secret") == "example-persisted-secret"
         assert sdk.redact("example-vault-two") == "[已脱敏]"
+        await host.enable(ids[0], True)
+        assert sdk.redact("example-vault-one") == "example-vault-one"
+        assert sdk.redact("example-persisted-secret") == "[已脱敏]"
+        await host.uninstall(ids[0])
         await host.uninstall(ids[1])
+        assert sdk.redact("example-vault-two") == "example-vault-two"
         await host.close()
 
     try:
@@ -189,12 +276,13 @@ def test_ctx_http_lazy_injection_active_stream_cleanup_and_on_load_failure(root)
     make_package(
         root,
         "neko-broken",
-        ["network:outbound"],
+        ["network:outbound", "secrets:own"],
         source="""
 from neko_plugin_sdk import PluginBase
 class Demo(PluginBase):
     async def on_load(self):
         self.ctx.notify_state_changed()
+        self.ctx.secret_vault.register_redaction("rollback", ["failed-load-secret"])
         raise ValueError("broken on purpose")
 """,
     )
@@ -227,6 +315,7 @@ class Demo(PluginBase):
             assert (
                 failed.broken and failed.http_client is None and failed.modules is None
             )
+            assert sdk.redact("failed-load-secret") == "failed-load-secret"
             await host.enable("neko-loop", True)
             package = host.get("neko-loop")
             port = package.instance.ctx.http
@@ -395,9 +484,14 @@ def test_service_probe_bounds_credentials_and_process_group(root, monkeypatch):
         assert service.resolve_binary(fixture.name, binary_path=str(fixture)) == str(
             fixture
         )
-        assert (
-            await service.probe(fixture.name, binary_path=str(fixture)) == "test output"
-        )
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
+                daemon.os, "killpg", lambda *_: pytest.fail("signaled an exited probe")
+            )
+            assert (
+                await service.probe(fixture.name, binary_path=str(fixture))
+                == "test output"
+            )
         with pytest.raises(ValueError, match="无权"):
             await service.probe("sh", binary_path="/bin/sh")
         with pytest.raises(ValueError, match="路径"):
@@ -416,6 +510,68 @@ def test_service_probe_bounds_credentials_and_process_group(root, monkeypatch):
             )
         await service.close()
         assert not service._probes
+
+    asyncio.run(run())
+
+
+def test_service_probe_concurrency_limit_and_close_cancellation(root, monkeypatch):
+    async def run():
+        full = asyncio.Event()
+        processes = {}
+        signaled = []
+        reading = 0
+
+        class Process:
+            returncode = None
+
+            def __init__(self, pid):
+                self.pid = pid
+                self.stdout = self
+
+            async def readexactly(self, size):
+                nonlocal reading
+                reading += 1
+                if reading == 4:
+                    full.set()
+                await asyncio.Future()
+
+            async def read(self, size):
+                return b""
+
+            async def wait(self):
+                assert self.pid in signaled
+                self.returncode = -signal.SIGKILL
+                return self.returncode
+
+        async def launch(*args, **kwargs):
+            assert kwargs["start_new_session"]
+            pid = len(processes) + 1
+            processes[pid] = Process(pid)
+            return processes[pid]
+
+        def killpg(pid, sig):
+            assert sig == signal.SIGKILL and processes[pid].returncode is None
+            signaled.append(pid)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+        monkeypatch.setattr(daemon.os, "killpg", killpg)
+        service = ServiceSupervisor(["probe"], root, dict, lambda: None)
+        monkeypatch.setattr(
+            service, "resolve_binary", lambda *a, **kw: "/fixture/probe"
+        )
+        probes = [asyncio.create_task(service.probe("probe")) for _ in range(4)]
+        try:
+            await asyncio.wait_for(full.wait(), 2)
+            with pytest.raises(ValueError, match="并发数超限"):
+                await service.probe("probe")
+            assert len(processes) == 4
+        finally:
+            await asyncio.wait_for(service.close(), 2)
+        assert all(task.cancelled() for task in probes) and not service._probes
+        assert sorted(signaled) == sorted(processes)
+        assert all(p.returncode == -signal.SIGKILL for p in processes.values())
+        with pytest.raises(ValueError, match="无权"):
+            await service.probe("probe")
 
     asyncio.run(run())
 

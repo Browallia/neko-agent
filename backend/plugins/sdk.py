@@ -363,10 +363,12 @@ class RuntimeExecutionPort:
 
         return config.codex_provider()
 
-    def validate_codex_provider(self, raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    def validate_codex_provider(self, raw: object) -> dict[str, Any] | None:
         from backend.core import config
 
-        return config.validate_codex_provider(dict(raw))
+        return config.validate_codex_provider(
+            dict(raw) if isinstance(raw, Mapping) else raw
+        )
 
     def codex_provider_models(
         self, provider: Mapping[str, Any]
@@ -729,6 +731,7 @@ __all__ = [
     "ActionResult",
     "BriefingRequest",
     "BriefingSection",
+    "BUILTIN_PROVIDER_IDS",
     "CodexProfileFactory",
     "CodexProfileSpec",
     "DeliveryResult",
@@ -752,6 +755,7 @@ __all__ = [
     "PluginHttpTimeoutError",
     "PluginSdkError",
     "PluginSecretVault",
+    "PROVIDER_ID_RE",
     "ProviderCapabilities",
     "ProviderDescriptor",
     "ProviderHealth",
@@ -767,6 +771,7 @@ __all__ = [
     "RuntimeTurn",
     "ServiceSupervisorPort",
     "TurnControl",
+    "VIEW_DECLARATIVE_BLOCKS",
     "ViewPayload",
     "ViewRenderContext",
     "WebhookRequest",

@@ -20,7 +20,6 @@ import httpcore
 import httpx
 
 from backend.core.public_network import is_public_address
-from backend.plugins import secrets
 from backend.plugins.manifest import canonical_dns_name, outbound_pattern
 from backend.plugins.sdk import (
     PluginHttpConnectError,
@@ -299,20 +298,21 @@ def _proxy_config(target: _Target):
             or parts.fragment
         ):
             raise ValueError
+        # Keep userinfo out of the URL passed to httpcore (and diagnostic
+        # URLs). Credentials are for CONNECT only, not process-wide redaction.
         authority = parts.netloc.rsplit("@", 1)[-1]
-        proxy_url = _url(f"{parts.scheme}://{authority}")
         auth = (
             None
             if parts.username is None
-            else (unquote(parts.username), unquote(parts.password or ""))
+            else (
+                unquote(parts.username).encode("utf-8"),
+                unquote(parts.password or "").encode("utf-8"),
+            )
         )
+        return _url(f"{parts.scheme}://{authority}"), auth
     except (ValueError, PluginHttpPermissionError):
-        raise PluginHttpConnectError("Invalid host HTTPS proxy configuration") from None
-    if auth:
-        secrets.register(
-            "__host_proxy__", [v for v in (*auth, parts.username, parts.password) if v]
-        )
-    return proxy_url, tuple(v.encode("utf-8") for v in auth) if auth else None
+        pass
+    raise PluginHttpConnectError("Invalid host HTTPS proxy configuration")
 
 
 def _headers(values):
@@ -519,7 +519,7 @@ class PluginHttpClient:
         )
 
     @asynccontextmanager
-    async def _exchange(self, request, target, use_proxy):
+    async def _exchange(self, request, target, proxy):
         if self._transport is not None:
             response = await _network_call(
                 self._transport.handle_async_request(request)
@@ -538,7 +538,6 @@ class PluginHttpClient:
                 await response.aclose()
             return
 
-        proxy = _proxy_config(target) if use_proxy and target.tier == "public" else None
         host = request.url.raw_host
         if proxy:
             proxy_url, auth = proxy
@@ -644,14 +643,23 @@ class PluginHttpClient:
                     raise PluginHttpError("Outbound HTTP port is closed")
                 self._active[task] = self._active.get(task, 0) + 1
                 try:
+                    initial_tier = None
                     for hop in range(max_redirects + 1):
                         target = await self._target(
                             url, allow_loopback, allow_private, connect_timeout
                         )
-                        use_proxy = (
-                            target.tier == "public"
+                        if hop == 0:
+                            initial_tier = target.tier
+                        elif target.tier != initial_tier:
+                            raise PluginHttpSSRFError(
+                                "Outbound HTTP redirect crosses the initial network tier"
+                            )
+                        proxy = (
+                            _proxy_config(target)
+                            if target.tier == "public"
                             and allow_env_proxy is True
                             and self._proxy_allowed()
+                            else None
                         )
                         try:
                             request = httpx.Request(
@@ -668,7 +676,7 @@ class PluginHttpClient:
                             raise PluginHttpError(
                                 "Invalid outbound HTTP request"
                             ) from None
-                        async with self._exchange(request, target, use_proxy) as (
+                        async with self._exchange(request, target, proxy) as (
                             status,
                             reply_headers,
                             body,
@@ -694,6 +702,10 @@ class PluginHttpClient:
                                 finally:
                                     response._closed = True
                                 return
+                            if proxy is not None:
+                                raise PluginHttpPermissionError(
+                                    "Outbound HTTP redirects through the host proxy are not supported"
+                                )
                             if hop == max_redirects:
                                 raise PluginHttpLimitError(
                                     "Too many outbound HTTP redirects"
@@ -704,6 +716,10 @@ class PluginHttpClient:
                                     "Invalid outbound HTTP redirect"
                                 )
                             next_url = _url(urljoin(str(url), location))
+                            if url.scheme == "https" and next_url.scheme != "https":
+                                raise PluginHttpSSRFError(
+                                    "Outbound HTTP redirect downgrades HTTPS"
+                                )
                             if (status in {301, 302} and method == "POST") or (
                                 status == 303 and method != "HEAD"
                             ):
