@@ -1,3 +1,4 @@
+import { APPEARANCE_ATTRIBUTES } from "../../lib/theme";
 import { useEffect, useEffectEvent, useRef } from "react";
 import { fitGraph, hitNode, labelBudget, makeLayout, nodeTree, zoomAt, type Camera, type GraphPoint, type Point } from "../../lib/wiki/wiki-graph-engine";
 import { graphCategory, type WikiGraphEdge, type WikiGraphNode } from "../../lib/wiki/wiki-types";
@@ -296,7 +297,7 @@ export function WikiGraphCanvas({ root, nodes, edges, selected, hits, focus, onS
     const resizeObserver = new ResizeObserver(resize);
     resizeObserver.observe(el);
     const theme = new MutationObserver(() => { palette = readPalette(); schedule(); });
-    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: APPEARANCE_ATTRIBUTES });
     resize();
     if (layout.points.length <= 120) {
       layout.simulation.tick(24);

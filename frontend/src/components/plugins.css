@@ -211,8 +211,8 @@
   margin: 0;
   border-radius: 10px;
   padding: 10px;
-  background: #292524;
-  color: #f5ede4;
+  background: var(--bg-code-dark);
+  color: var(--on-code-dark);
 }
 
 .plugin-market-item {
@@ -1047,7 +1047,20 @@ main.workbench-main {
 .plugin-toolbar {
   padding: 12px;
   border-radius: var(--radius-md);
-  background: linear-gradient(90deg, var(--bg-sidebar) 32%, transparent 72%), var(--air) right center / auto 100% no-repeat var(--bg-sidebar);
+  position: relative;
+  isolation: isolate;
+  background: var(--bg-sidebar);
+}
+.plugin-toolbar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: var(--air) right center / auto 100% no-repeat;
+  mask-image: linear-gradient(90deg, transparent 32%, black 72%);
+  filter: var(--scene-filter);
 }
 
 .plugin-config .plugin-group:not(.plugin-scheme) { border-radius: 0; border: 0; border-bottom: var(--hairline); background: transparent; }

@@ -223,12 +223,12 @@ dialog.execution.execution-3band[open] {
 }
 .execution-status-pill.done {
   color: var(--status-ok);
-  background: rgba(74, 155, 110, 0.12);
+  background: var(--status-ok-surface);
   border-color: transparent;
 }
 .execution-status-pill.failed {
   color: var(--status-danger);
-  background: rgba(198, 91, 75, 0.12);
+  background: var(--status-danger-surface);
   border-color: transparent;
 }
 .execution-header-actions {
@@ -354,7 +354,7 @@ dialog.execution.execution-3band[open] {
   font-size: 11px;
   padding: 1px 7px;
   border-radius: var(--radius-xs);
-  background: rgba(198, 91, 75, 0.12);
+  background: var(--status-danger-surface);
   color: var(--status-danger);
 }
 .exec-muted-hint {
@@ -405,7 +405,7 @@ dialog.execution.execution-3band[open] {
   overflow: hidden;
 }
 .execution li.exec-step-card.failed {
-  border-color: rgba(198, 91, 75, 0.4);
+  border-color: color-mix(in srgb, var(--status-danger) 40%, transparent);
 }
 .execution li.exec-step-card.running {
   border-color: var(--accent-primary);
@@ -470,11 +470,11 @@ dialog.execution.execution-3band[open] {
 }
 .exec-step-state.done {
   color: var(--status-ok);
-  background: rgba(74, 155, 110, 0.1);
+  background: var(--status-ok-surface);
 }
 .exec-step-state.failed {
   color: var(--status-danger);
-  background: rgba(198, 91, 75, 0.12);
+  background: var(--status-danger-surface);
 }
 .exec-step-caret {
   flex: none;
@@ -495,7 +495,7 @@ dialog.execution.execution-3band[open] {
 }
 .exec-step-preview.error {
   color: var(--status-danger);
-  background: rgba(198, 91, 75, 0.06);
+  background: var(--status-danger-surface);
 }
 
 /* ─── Block 4: Multi-Turn Conversation Thread ─── */
@@ -546,7 +546,7 @@ dialog.execution.execution-3band[open] {
 }
 .exec-msg-mode.steer {
   color: var(--status-danger);
-  background: rgba(198, 91, 75, 0.12);
+  background: var(--status-danger-surface);
 }
 .exec-msg-status {
   padding: 1px 6px;
@@ -597,7 +597,7 @@ dialog.execution.execution-3band[open] {
   font-weight: 500;
 }
 .exec-mode-pill.steer.active {
-  background: rgba(198, 91, 75, 0.12);
+  background: var(--status-danger-surface);
   border-color: var(--status-danger);
   color: var(--status-danger);
 }

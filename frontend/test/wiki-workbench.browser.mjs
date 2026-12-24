@@ -112,8 +112,16 @@ async function setup(browser, width, height, touch = false) {
     };
     const arc = CanvasRenderingContext2D.prototype.arc;
     const clear = CanvasRenderingContext2D.prototype.clearRect;
+    const fill = CanvasRenderingContext2D.prototype.fill;
+    CanvasRenderingContext2D.prototype.fill = function (...args) {
+      if (this.canvas.matches(".wiki-graph-canvas")) window.wikiInks?.push(this.fillStyle);
+      return fill.apply(this, args);
+    };
     CanvasRenderingContext2D.prototype.clearRect = function (...args) {
-      if (this.canvas.matches(".wiki-graph-canvas")) window.wikiPoints = [];
+      if (this.canvas.matches(".wiki-graph-canvas")) {
+        window.wikiPoints = [];
+        window.wikiInks = [];
+      }
       return clear.apply(this, args);
     };
     CanvasRenderingContext2D.prototype.arc = function (x, y, ...args) {
@@ -314,6 +322,15 @@ test("desktop Wiki visits, edits, searches, creates, deletes and rolls back thro
     const canvas = page.locator(".wiki-graph-canvas");
     await canvas.waitFor();
     await page.getByRole("complementary", { name: "图谱节点预览" }).getByText("底层规范").waitFor();
+    await page.waitForFunction(() => window.wikiInks?.includes("#236b64"));
+    await page.getByRole("button", { name: "打开主导航" }).click();
+    await page.locator(".sidebar-theme").click();
+    await page.getByRole("button", { name: /琥珀暖纸 Hearth/ }).click();
+    // Check the actual selected node ink, without a mode or route change that could remount the canvas.
+    await page.waitForFunction(() => window.wikiInks?.includes("#9e4a1f"));
+    await page.keyboard.press("Escape");
+    await page.locator(".theme-picker").waitFor({ state: "hidden" });
+    await page.keyboard.press("Escape");
     await page.getByText("筛选", { exact: true }).click();
     const semantic = page.getByRole("checkbox", { name: "共现连线" });
     await semantic.uncheck();
@@ -514,16 +531,24 @@ test("WebKit applies the saved PWA theme before the app loads", async () => {
   const browser = await webkit.launch();
   try {
     const cases = [
-      ["dark", "light", "dark", "#181e25", "rgb(24, 30, 37)"],
-      ["light", "dark", "light", "#fffefa", "rgb(255, 254, 250)"],
-      ["system", "dark", "dark", "#181e25", "rgb(24, 30, 37)"],
+      ["dark", "light", "dark", "tide", "#181e25", "rgb(24, 30, 37)"],
+      ["light", "dark", "light", "tide", "#fffefa", "rgb(255, 254, 250)"],
+      ["system", "dark", "dark", "hearth", "#1c1816", "rgb(28, 24, 22)"],
+      ["system", "light", "light", "hearth", "#faf6f0", "rgb(250, 246, 240)"],
+      ["light", "dark", "light", "ink", "#f8f8f8", "rgb(248, 248, 248)"],
+      ["dark", "light", "dark", "ink", "#121212", "rgb(18, 18, 18)"],
     ];
-    for (const [saved, system, theme, themeColor, background] of cases) {
+    for (const [saved, system, theme, palette, themeColor, background] of cases) {
       const page = await browser.newPage({ colorScheme: system });
       await page.route("**/src/main.tsx", (route) => route.abort());
-      await page.addInitScript((value) => localStorage.setItem("theme", value), saved);
+      await page.addInitScript(([theme, palette]) => {
+        localStorage.setItem("theme", theme);
+        localStorage.setItem("palette", palette);
+      }, [saved, palette]);
       await page.goto(url);
-      assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
+      assert.equal(await page.locator("html").getAttribute("data-theme"), saved);
+      assert.equal(await page.locator("html").getAttribute("data-resolved-theme"), theme);
+      assert.equal(await page.locator("html").getAttribute("data-palette"), palette);
       assert.equal(await page.locator("html").evaluate((el) => getComputedStyle(el).backgroundColor), background);
       assert.equal(await page.locator('meta[name="theme-color"]').getAttribute("content"), themeColor);
       assert.equal(await page.locator('meta[name="apple-mobile-web-app-status-bar-style"]').getAttribute("content"), "black-translucent");

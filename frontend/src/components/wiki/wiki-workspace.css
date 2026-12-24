@@ -58,8 +58,8 @@ main.wiki-main {
 .wiki-crumb { margin-left: 20px; max-width: calc(50% - 370px); white-space: nowrap; overflow: hidden; gap: 10px; }
 .wiki-crumb strong { font-size: 15px; }
 .wiki-toolbar-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 550; color: var(--text-body); }
-.wiki-theme .lucide-moon, [data-theme="dark"] .wiki-theme .lucide-sun { display: none; }
-[data-theme="dark"] .wiki-theme .lucide-moon { display: block; }
+.wiki-theme .lucide-moon, [data-resolved-theme="dark"] .wiki-theme .lucide-sun { display: none; }
+[data-resolved-theme="dark"] .wiki-theme .lucide-moon { display: block; }
 .wiki-page-actions .wiki-history { border-left: 1px solid var(--border-default); padding-left: 15px; margin-left: 5px; }
 .wiki-more { position: relative; }
 .wiki-more summary { width: 32px; min-height: 30px; border-radius: 6px; vertical-align: middle; }
@@ -217,7 +217,7 @@ main.wiki-main {
 .wiki-prose .md-code-head { padding: 5px 10px 0 17px; border: 0; text-transform: uppercase; }
 .wiki-prose .md-code-head span::before { content: "</> "; }
 .wiki-prose .md-code pre { padding: 2px 19px 14px; font-size: 13.5px; }
-.wiki-swatch { display: inline-block; vertical-align: middle; width: 1em; height: 1em; border: 1px solid #80808044; border-radius: 4px; margin-right: 5px; }
+.wiki-swatch { display: inline-block; vertical-align: middle; width: 1em; height: 1em; border: 1px solid var(--border-default); border-radius: 4px; margin-right: 5px; }
 .wiki-prose { container-type: inline-size; }
 .wiki-prose .wiki-palette { display: flex; flex-wrap: wrap; padding: 0; gap: 8px; list-style: none; margin: 16px 0; }
 .wiki-palette li { flex: 1; position: relative; padding-left: 44px; margin: 0; font-size: 13px; font-weight: 550; line-height: 1.5; }

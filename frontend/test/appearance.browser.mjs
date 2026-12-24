@@ -1,0 +1,130 @@
+import assert from "node:assert/strict";
+import test, { after, before } from "node:test";
+import { fileURLToPath } from "node:url";
+import { chromium, webkit } from "playwright";
+import { createServer } from "vite";
+
+let server, browser, url;
+before(async () => {
+  server = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)),
+    server: { host: "127.0.0.1", port: 0, hmr: false, watch: null } });
+  await server.listen();
+  url = `http://127.0.0.1:${server.httpServer.address().port}`;
+  browser = await chromium.launch();
+});
+after(async () => { await browser?.close(); await server?.close(); });
+
+async function open(t, width, height, { rail = false, engine = browser, hasTouch = false } = {}) {
+  const page = await engine.newPage({ viewport: { width, height }, colorScheme: "light", reducedMotion: "reduce", hasTouch });
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
+  page.setDefaultTimeout(8500);
+  await page.addInitScript(rail => {
+    if (window !== window.top) return;
+    localStorage.agentToken = "browser-test";
+    if (rail) localStorage.rail = "true";
+  }, rail);
+  const sandbox = {
+    mode: "sandbox_html", status: "ok", rendered: true, live_render: true,
+    plugin_id: "example", plugin_name: "示例", view_id: "sandbox", title: "色板预览沙箱",
+    height_hint: 160, max_height: 300,
+    html: '<button onclick="this.textContent=\'已保留\'">插件状态</button><p class="chart" style="color:var(--neko-chart-2)">图表文字</p>',
+  };
+  await page.route("**/api/**", route => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === "/api/events") return route.fulfill({ contentType: "text/event-stream", body: 'data: {"type":"sync"}\n\n' });
+    const responses = {
+      "/api/messages": { messages: [{ id: 1, content: "看看主题", reply: "示例代码：\n\n```txt\n主题预览\n```",
+        created_at: new Date().toISOString(), archived: 0, filed: 0, ui_cards: [sandbox] }], models: {} },
+      "/api/chat/stats": { models: {} }, "/api/spaces": [], "/api/tasks": [], "/api/quotas": {},
+      "/api/briefing": { cards: [] }, "/api/plugins": { items: [], available: [] },
+      "/api/subtasks": { items: [], cursor: 0, routes: {} }, "/api/subtasks/events": [],
+    };
+    return pathname in responses ? route.fulfill({ json: responses[pathname] }) : route.fulfill({ status: 404, json: {} });
+  });
+  await page.goto(url);
+  return page;
+}
+
+test("keyboard, theme persistence, live system changes and sandbox palette updates", async t => {
+  const page = await open(t, 1280, 850);
+  const trigger = page.locator(".sidebar-theme");
+  const panel = page.getByRole("group", { name: "切换外观主题" });
+  const iframe = page.frameLocator("iframe.pvc-sandbox-frame");
+  const iframeState = iframe.getByRole("button", { name: "插件状态" });
+  await iframeState.click();
+  const srcDoc = await page.locator("iframe.pvc-sandbox-frame").getAttribute("srcdoc");
+  assert.equal(await iframe.locator("html").evaluate(el => getComputedStyle(el).backgroundColor), "rgb(255, 254, 250)");
+  assert.equal(await page.locator(".md-code").evaluate(el => getComputedStyle(el).backgroundColor), "rgb(244, 243, 237)");
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+  const active = page.locator(":focus");
+  await page.waitForFunction(() => document.activeElement?.textContent === "浅色");
+  await page.keyboard.press("Tab");
+  assert.equal(await active.textContent(), "深色");
+  await page.keyboard.press("Tab");
+  assert.equal(await active.textContent(), "跟随系统");
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  assert.match(await active.textContent(), /琥珀暖纸 Hearth/);
+  await page.keyboard.press("Enter");
+  assert.equal(await panel.getByRole("button", { pressed: true }).count(), 2);
+  assert.equal(await panel.locator(".theme-swatches i").count(), 9);
+  const swatch = page.locator('.theme-swatches[data-palette="hearth"] i').first();
+  assert.equal(await swatch.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(250, 246, 240)");
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.waitForFunction(() => document.documentElement.dataset.resolvedTheme === "dark");
+  assert.equal(await page.locator("html").getAttribute("data-theme"), "system");
+  assert.equal(await swatch.evaluate(el => getComputedStyle(el).backgroundColor), "rgb(28, 24, 22)");
+  assert.ok(await panel.locator(".theme-summary-dark").isVisible());
+  assert.equal(await page.locator('meta[name="theme-color"]').getAttribute("content"), "#1c1816");
+  await iframe.locator('html[data-theme="dark"]').waitFor();
+  assert.equal(await iframe.locator("html").evaluate(el => getComputedStyle(el).backgroundColor), "rgb(28, 24, 22)");
+  const oldChartInk = await iframe.locator(".chart").evaluate(el => getComputedStyle(el).color);
+  assert.equal(await page.locator(".md-code").evaluate(el => getComputedStyle(el).backgroundColor), "rgb(22, 19, 17)");
+  if (process.env.NEKO_THEME_SHOTS) await page.screenshot({ path: `${process.env.NEKO_THEME_SHOTS}/theme-desktop.png` });
+  await panel.getByRole("button", { name: /墨白极简 Ink/ }).click();
+  await iframe.locator('html[style*="#121212"]').waitFor();
+  assert.notEqual(await iframe.locator(".chart").evaluate(el => getComputedStyle(el).color), oldChartInk);
+  assert.equal(await iframe.getByRole("button", { name: "已保留" }).count(), 1, "palette swaps must not reload iframe");
+  assert.equal(await page.locator("iframe.pvc-sandbox-frame").getAttribute("srcdoc"), srcDoc);
+  await page.keyboard.press("Escape");
+  await panel.waitFor({ state: "hidden" });
+  assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
+  await trigger.click();
+  await panel.getByRole("button", { name: "浅色" }).click();
+  assert.equal(await page.locator("html").getAttribute("data-palette"), "ink");
+  await page.mouse.click(1150, 100);
+  await panel.waitFor({ state: "hidden" });
+  await page.reload();
+  await trigger.waitFor();
+  assert.deepEqual(await page.evaluate(() => [localStorage.theme, localStorage.palette]), ["light", "ink"]);
+  assert.equal(await page.locator('meta[name="theme-color"]').getAttribute("content"), "#f8f8f8");
+});
+
+test("appearance picker stays within the viewport in the narrow drawer and desktop rail", async t => {
+  const safari = await webkit.launch();
+  t.after(() => safari.close());
+  for (const [width, height, rail, engine] of [[320, 410, false, browser], [1080, 600, true, browser], [390, 480, false, safari]]) {
+    const page = await open(t, width, height, { rail, engine, hasTouch: !rail });
+    const trigger = page.locator(".sidebar-theme");
+    const panel = page.getByRole("group", { name: "切换外观主题" });
+    if (!rail) await page.getByRole("button", { name: "打开侧边栏" }).click();
+    await trigger.click();
+    const { x, y, width: w, height: h } = await panel.boundingBox();
+    assert.ok(x >= 0 && y >= 0 && x + w <= width && y + h <= height, JSON.stringify({ x, y, w, h }));
+    if (rail) assert.ok(y + h < (await trigger.boundingBox()).y);
+    else assert.ok(await panel.getByRole("button").evaluateAll(buttons => buttons.every(button => button.offsetHeight >= 44)));
+    await panel.getByRole("button", { name: /琥珀暖纸/ }).click();
+    if (width === 320 && process.env.NEKO_THEME_SHOTS) await page.screenshot({ path: `${process.env.NEKO_THEME_SHOTS}/theme-mobile.png` });
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "hidden" });
+    assert.ok(await trigger.isVisible(), "first Escape must not dismiss the drawer");
+    if (!rail) {
+      await page.keyboard.press("Escape");
+      await trigger.waitFor({ state: "hidden" });
+    }
+  }
+});

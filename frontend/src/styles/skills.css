@@ -297,8 +297,8 @@
 }
 
 .skill-override-badge {
-  color: var(--status-warning, #b45309);
-  background: color-mix(in srgb, var(--status-warning, #b45309) 13%, transparent);
+  color: var(--status-warn);
+  background: var(--status-warn-surface);
 }
 
 .skill-muted-badge {

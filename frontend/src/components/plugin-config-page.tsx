@@ -1,3 +1,4 @@
+import { currentResolvedTheme } from "../lib/theme";
 import { ArrowLeft, BookOpen, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { hasPluginDiagnostics, PluginStatusPanel } from "./plugin-status-panel";
@@ -649,16 +650,11 @@ function PluginDisplayPreferences({
     let cancelled = false;
     setPreviewLoading(true);
     setPreviewError("");
-    const theme =
-      typeof document !== "undefined" &&
-      document.documentElement.getAttribute("data-theme") === "dark"
-        ? "dark"
-        : "light";
     void renderViewViaApi(
       plugin.manifest.id,
       activePreviewId,
       activePreviewMeta.default_params ?? {},
-      { theme, surface: "plugin_preview", allow_disabled: true },
+      { theme: currentResolvedTheme(), surface: "plugin_preview", allow_disabled: true },
     )
       .then((card) => {
         if (!cancelled) setPreviewCard({ ...card, live_render: true, rendered: true });

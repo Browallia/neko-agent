@@ -35,7 +35,7 @@
 .wiki-graph-controls, .wiki-graph-filters .wiki-mode, .wiki-graph-search, .wiki-hops, .wiki-graph-settings summary,
 .wiki-workspace .wiki-graph-stage > .wiki-graph-preview {
   background: var(--bg-glass);
-  box-shadow: 0 4px 16px -5px #152b3010, 0 0 0 1px var(--border-default);
+  box-shadow: var(--shadow-card), 0 0 0 1px var(--border-default);
   border-radius: 10px;
   backdrop-filter: blur(12px);
   font-size: 13px;

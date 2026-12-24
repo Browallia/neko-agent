@@ -2,7 +2,7 @@
   margin: 10px 0 8px;
   padding: 12px 14px;
   border-radius: 12px;
-  border: 1px solid rgba(201, 117, 50, 0.34);
+  border: 1px solid color-mix(in srgb, var(--status-warn) 34%, transparent);
   border-left: 3.5px solid var(--status-warn);
   background: var(--bg-surface);
   box-shadow: var(--shadow-card);
@@ -42,7 +42,7 @@
   border-radius: var(--radius-xs);
   font-size: 11px;
   font-weight: 600;
-  background: rgba(201, 111, 45, 0.14);
+  background: var(--status-warn-surface);
   color: var(--status-warn);
   letter-spacing: 0.02em;
 }
@@ -95,8 +95,8 @@
 .ac-preview-wrap {
   margin-bottom: 8px;
   border-radius: 8px;
-  background: #181e25;
-  color: #f2f1ea;
+  background: var(--bg-code-dark);
+  color: var(--on-code-dark);
   overflow: hidden;
 }
 
@@ -120,9 +120,9 @@
   display: block;
   width: 100%;
   border: 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.04);
-  color: #dee2e4;
+  border-top: 1px solid color-mix(in srgb, var(--on-code-dark) 8%, transparent);
+  background: color-mix(in srgb, var(--on-code-dark) 4%, transparent);
+  color: var(--on-code-dark);
   font-size: 11px;
   padding: 4px 8px;
   cursor: pointer;
@@ -130,7 +130,7 @@
 }
 
 .ac-expand-btn:hover {
-  background: rgba(255, 255, 255, 0.1);
+  background: color-mix(in srgb, var(--on-code-dark) 10%, transparent);
 }
 
 .ac-scope-row {
@@ -153,7 +153,7 @@
 }
 
 .ac-scope-chip.warn {
-  background: rgba(185, 56, 44, 0.1);
+  background: var(--status-danger-surface);
   color: var(--status-danger);
 }
 
@@ -162,7 +162,7 @@
   padding: 6px 8px;
   border-radius: 7px;
   font-size: 11.5px;
-  background: rgba(201, 111, 45, 0.08);
+  background: var(--status-warn-surface);
   color: var(--status-warn);
   word-break: break-word;
 }
@@ -220,12 +220,12 @@
 
 .ac-btn.danger {
   color: var(--status-danger);
-  border-color: rgba(169, 50, 38, 0.28);
-  background: rgba(185, 56, 44, 0.05);
+  border-color: color-mix(in srgb, var(--status-danger) 28%, transparent);
+  background: var(--status-danger-surface);
 }
 
 .ac-btn.danger:hover:not(:disabled) {
-  background: rgba(185, 56, 44, 0.12);
+  background: color-mix(in srgb, var(--status-danger) 16%, var(--bg-surface));
 }
 
 .ac-deny-box {
@@ -240,7 +240,7 @@
   box-sizing: border-box;
   padding: 7px 9px;
   border-radius: 8px;
-  border: 1px solid rgba(169, 50, 38, 0.3);
+  border: 1px solid color-mix(in srgb, var(--status-danger) 30%, transparent);
   background: var(--bg-surface);
   font-size: 12.5px;
   color: var(--text-primary);
@@ -318,7 +318,7 @@
   gap: 6px;
   padding: 5px 11px;
   border-radius: var(--radius-xs);
-  border: 1px solid rgba(197, 98, 40, 0.36);
+  border: 1px solid color-mix(in srgb, var(--status-warn) 36%, transparent);
   background: var(--domain-life-bg);
   color: var(--status-warn);
   font-size: 12.5px;
@@ -335,21 +335,21 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #d94a38;
-  box-shadow: 0 0 0 0 rgba(217, 74, 56, 0.55);
+  background: var(--status-danger);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--status-danger) 55%, transparent);
   animation: acPulse 1.6s infinite;
   flex-shrink: 0;
 }
 
 @keyframes acPulse {
   0% {
-    box-shadow: 0 0 0 0 rgba(217, 74, 56, 0.55);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--status-danger) 55%, transparent);
   }
   70% {
-    box-shadow: 0 0 0 6px rgba(217, 74, 56, 0);
+    box-shadow: 0 0 0 6px transparent;
   }
   100% {
-    box-shadow: 0 0 0 0 rgba(217, 74, 56, 0);
+    box-shadow: 0 0 0 0 transparent;
   }
 }
 
@@ -403,7 +403,7 @@ dialog .approval-modal-head {
 .subtask-approval-banner {
   padding: 8px 14px 4px;
   background: var(--domain-life-bg);
-  border-bottom: 1px solid rgba(201, 117, 50, 0.24);
+  border-bottom: 1px solid color-mix(in srgb, var(--status-warn) 24%, transparent);
   flex-shrink: 0;
 }
 

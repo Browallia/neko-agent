@@ -1,4 +1,4 @@
-/* 潮汐 v2 · semantic surfaces, ink and controls. Brand hues are for marks, not text. */
+/* Shared structure and motion. Brand hues are for marks, not text. */
 :root {
   --flow: cubic-bezier(.2, .8, .2, 1);
   --float: cubic-bezier(.22, 1, .36, 1);
@@ -26,17 +26,36 @@
   --touch: 44px;
 }
 
-:root, [data-theme="light"] {
+/* Third-party marks vary by light/dark, not by palette. */
+:root {
   color-scheme: light;
+  --brand-agy: #00944a;
+  --brand-claude: #d97757;
+  --brand-codex: #3941ff;
+  --brand-deepseek: #4d6bfe;
+}
+:root[data-resolved-theme="dark"] {
+  color-scheme: dark;
+  --brand-agy: #00b95c;
+  --brand-claude: #d97757;
+  --brand-codex: #7a9dff;
+  --brand-deepseek: #779bff;
+}
+
+/* #410 palette specification. Tide is also the no-preference fallback.
+   Scope the same palette values to preview swatches so they never drift from
+   the page. Palette blocks are ordered after Tide's resolved-dark override. */
+:root, .theme-swatches[data-palette="tide"] {
   --bg-canvas: #fffefa;
   --bg-sidebar: #f4f3ed;
-  --bg-surface: #fff;
-  --bg-elevated: #fff;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
   --bg-glass: rgb(255 254 250 / 92%);
   --bg-user-bubble: #e9f1ed;
   --bg-hover: #f7f7f2;
   --bg-active: #e2ece6;
   --bg-mask: rgb(24 38 42 / 22%);
+  --bg-code-dark: #181e25;
   --text-primary: #202b2c;
   --text-body: #313c3c;
   --text-secondary: #596361;
@@ -44,7 +63,7 @@
   --text-placeholder: #606c69;
   --accent-primary: #236b64;
   --accent-button: #216760;
-  --on-accent: #fff;
+  --on-accent: #ffffff;
   --accent-hover: #1b5851;
   --accent-soft: #e2ece6;
   --accent-ring: rgb(35 107 100 / 16%);
@@ -67,19 +86,20 @@
   --status-ok: #236b64;
   --status-warn: #a05421;
   --status-danger: #aa3e34;
-  --brand-agy: #00944a;
-  --brand-claude: #d97757;
-  --brand-codex: #3941ff;
-  --brand-deepseek: #4d6bfe;
   --brand-ollama: #202b2c;
   --brand-local: #606c69;
   --shadow-card: 0 1px 2px #2a2f2310;
   --shadow-composer: 0 2px 5px #2a2f2308, 0 6px 20px #2a2f2311;
   --shadow-popover: 0 4px 12px #1b312c0e, 0 16px 38px #1b312c1c;
+  --graph-concept: #398e82;
+  --graph-space: #638dbb;
+  --graph-decision: #ce893b;
+  --graph-review: #bd706b;
+  --scene-filter: none;
+  --on-code-dark: #dee2e4;
 }
 
-[data-theme="dark"] {
-  color-scheme: dark;
+:root[data-resolved-theme="dark"], :root[data-resolved-theme="dark"] .theme-swatches[data-palette="tide"] {
   --bg-canvas: #181e25;
   --bg-sidebar: #141920;
   --bg-surface: #222a33;
@@ -89,6 +109,7 @@
   --bg-hover: #1e252d;
   --bg-active: #233b3d;
   --bg-mask: rgb(4 10 16 / 44%);
+  --bg-code-dark: #11161c;
   --text-primary: #f2f1ea;
   --text-body: #dee2e4;
   --text-secondary: #b0bac4;
@@ -119,18 +140,240 @@
   --status-ok: #97d6c8;
   --status-warn: #f4af77;
   --status-danger: #ff9c91;
-  --brand-agy: #00b95c;
-  --brand-claude: #d97757;
-  --brand-codex: #7a9dff;
-  --brand-deepseek: #779bff;
   --brand-ollama: #f2f1ea;
   --brand-local: #b0bac4;
   --shadow-card: 0 1px 2px #0002;
   --shadow-composer: 0 6px 24px #0003;
   --shadow-popover: 0 10px 32px #0006;
+  --graph-concept: #8ad4c3;
+  --graph-space: #9bc1ee;
+  --graph-decision: #f5c480;
+  --graph-review: #f2a39b;
+  --scene-filter: none;
+  --on-code-dark: #dee2e4;
 }
 
-:root, [data-theme] {
+:root[data-palette="hearth"], .theme-swatches[data-palette="hearth"] {
+  --bg-canvas: #faf6f0;
+  --bg-sidebar: #f2ece2;
+  --bg-surface: #fffdf9;
+  --bg-elevated: #fffdf9;
+  --bg-glass: rgb(250 246 240 / 92%);
+  --bg-user-bubble: #f3e6d8;
+  --bg-hover: #f5efe6;
+  --bg-active: #f5e6d8;
+  --bg-mask: rgb(38 28 20 / 24%);
+  --bg-code-dark: #231e1b;
+  --text-primary: #2b241f;
+  --text-body: #3d332c;
+  --text-secondary: #63564c;
+  --text-tertiary: #716358;
+  --text-placeholder: #716358;
+  --accent-primary: #9e4a1f;
+  --accent-button: #98451c;
+  --on-accent: #fffaf5;
+  --accent-hover: #833a16;
+  --accent-soft: #f6e7da;
+  --accent-ring: rgb(158 74 31 / 18%);
+  --meter: #bf6c3d;
+  --track: #eae0d4;
+  --available: #6e869c;
+  --reserve: #b8793e;
+  --border-subtle: #e8dfd4;
+  --border-default: #ddd2c4;
+  --domain-life: #96461b;
+  --domain-life-bg: #f9eadb;
+  --domain-daily: #3a6b5c;
+  --domain-daily-bg: #e9f0eb;
+  --domain-work: #47607a;
+  --domain-work-bg: #eaeff4;
+  --domain-stock: #75517e;
+  --domain-stock-bg: #f2ebf4;
+  --dream-bg: linear-gradient(135deg, #f5eee4, #f0e9f0);
+  --dream-accent: #6f5378;
+  --status-ok: #2f6b56;
+  --status-warn: #9e511c;
+  --status-danger: #a63b32;
+  --brand-ollama: #2b241f;
+  --brand-local: #716358;
+  --shadow-card: 0 1px 2px #3c2a1a12;
+  --shadow-composer: 0 2px 5px #3c2a1a0a, 0 6px 20px #3c2a1a14;
+  --shadow-popover: 0 4px 12px #3c2a1a10, 0 16px 38px #3c2a1a1f;
+  --graph-concept: #b56134;
+  --graph-space: #6682a3;
+  --graph-decision: #c68335;
+  --graph-review: #b36460;
+  --scene-filter: sepia(.32) hue-rotate(-14deg) saturate(.88);
+  --on-code-dark: #e2d9cf;
+}
+
+:root[data-palette="hearth"][data-resolved-theme="dark"], :root[data-resolved-theme="dark"] .theme-swatches[data-palette="hearth"] {
+  --bg-canvas: #1c1816;
+  --bg-sidebar: #161311;
+  --bg-surface: #25201d;
+  --bg-elevated: #25201d;
+  --bg-glass: rgb(28 24 22 / 92%);
+  --bg-user-bubble: #362a22;
+  --bg-hover: #2a2420;
+  --bg-active: #3a2a21;
+  --bg-mask: rgb(14 10 8 / 48%);
+  --bg-code-dark: #13100e;
+  --text-primary: #f3ece4;
+  --text-body: #e2d9cf;
+  --text-secondary: #b9aba0;
+  --text-tertiary: #9d8f84;
+  --text-placeholder: #9d8f84;
+  --accent-primary: #e59666;
+  --accent-button: #e59666;
+  --on-accent: #26150c;
+  --accent-hover: #f0aa7e;
+  --accent-soft: #3a2a21;
+  --accent-ring: rgb(229 150 102 / 22%);
+  --meter: #dc8c5c;
+  --track: #3a322c;
+  --available: #8aa5c4;
+  --reserve: #e8ae72;
+  --border-subtle: #322b26;
+  --border-default: #3f3630;
+  --domain-life: #f0a974;
+  --domain-life-bg: #3b2c22;
+  --domain-daily: #95cdb8;
+  --domain-daily-bg: #24352f;
+  --domain-work: #a1bedc;
+  --domain-work-bg: #25303d;
+  --domain-stock: #d4b0dc;
+  --domain-stock-bg: #352939;
+  --dream-bg: linear-gradient(135deg, #26201d, #2f2833);
+  --dream-accent: #c9b3d6;
+  --status-ok: #8fcba9;
+  --status-warn: #f0aa70;
+  --status-danger: #ff998e;
+  --brand-ollama: #f3ece4;
+  --brand-local: #b9aba0;
+  --shadow-card: 0 1px 2px #0003;
+  --shadow-composer: 0 6px 24px #0004;
+  --shadow-popover: 0 10px 32px #0007;
+  --graph-concept: #e59666;
+  --graph-space: #9cb9dd;
+  --graph-decision: #f0be7a;
+  --graph-review: #ee9e96;
+  --scene-filter: sepia(.32) hue-rotate(-14deg) saturate(.88);
+  --on-code-dark: #e2d9cf;
+}
+
+:root[data-palette="ink"], .theme-swatches[data-palette="ink"] {
+  --bg-canvas: #f8f8f8;
+  --bg-sidebar: #efefef;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-glass: rgb(248 248 248 / 92%);
+  --bg-user-bubble: #eaeaea;
+  --bg-hover: #f0f0f0;
+  --bg-active: #e4e4e4;
+  --bg-mask: rgb(18 18 18 / 26%);
+  --bg-code-dark: #161616;
+  --text-primary: #141414;
+  --text-body: #292929;
+  --text-secondary: #555555;
+  --text-tertiary: #666666;
+  --text-placeholder: #666666;
+  --accent-primary: #1c1c1c;
+  --accent-button: #181818;
+  --on-accent: #fafafa;
+  --accent-hover: #333333;
+  --accent-soft: #e6e6e6;
+  --accent-ring: rgb(28 28 28 / 16%);
+  --meter: #3d3d3d;
+  --track: #e0e0e0;
+  --available: #6e6e6e;
+  --reserve: #8c8c8c;
+  --border-subtle: #e4e4e4;
+  --border-default: #d4d4d4;
+  --domain-life: #4a4a4a;
+  --domain-life-bg: #ededed;
+  --domain-daily: #1c1c1c;
+  --domain-daily-bg: #e6e6e6;
+  --domain-work: #3d4652;
+  --domain-work-bg: #eaedf0;
+  --domain-stock: #4d4554;
+  --domain-stock-bg: #edeaef;
+  --dream-bg: linear-gradient(135deg, #f1f1f1, #e8e8e8);
+  --dream-accent: #383838;
+  --status-ok: #2e5e4a;
+  --status-warn: #8a531f;
+  --status-danger: #9e332d;
+  --brand-ollama: #141414;
+  --brand-local: #666666;
+  --shadow-card: 0 1px 2px #0000000f;
+  --shadow-composer: 0 2px 6px #00000009, 0 8px 22px #00000012;
+  --shadow-popover: 0 4px 12px #0000000e, 0 16px 38px #0000001c;
+  --graph-concept: #2e2e2e;
+  --graph-space: #5e6875;
+  --graph-decision: #78664e;
+  --graph-review: #7d5555;
+  --scene-filter: grayscale(1) contrast(1.04);
+  --on-code-dark: #dedede;
+}
+
+:root[data-palette="ink"][data-resolved-theme="dark"], :root[data-resolved-theme="dark"] .theme-swatches[data-palette="ink"] {
+  --bg-canvas: #121212;
+  --bg-sidebar: #0d0d0d;
+  --bg-surface: #1c1c1c;
+  --bg-elevated: #1f1f1f;
+  --bg-glass: rgb(18 18 18 / 92%);
+  --bg-user-bubble: #282828;
+  --bg-hover: #1e1e1e;
+  --bg-active: #2a2a2a;
+  --bg-mask: rgb(0 0 0 / 56%);
+  --bg-code-dark: #0a0a0a;
+  --text-primary: #f2f2f2;
+  --text-body: #dedede;
+  --text-secondary: #adadad;
+  --text-tertiary: #919191;
+  --text-placeholder: #919191;
+  --accent-primary: #e8e8e8;
+  --accent-button: #ededed;
+  --on-accent: #121212;
+  --accent-hover: #ffffff;
+  --accent-soft: #282828;
+  --accent-ring: rgb(232 232 232 / 22%);
+  --meter: #c7c7c7;
+  --track: #303030;
+  --available: #9c9c9c;
+  --reserve: #b8b8b8;
+  --border-subtle: #262626;
+  --border-default: #363636;
+  --domain-life: #cccccc;
+  --domain-life-bg: #292929;
+  --domain-daily: #e8e8e8;
+  --domain-daily-bg: #2b2b2b;
+  --domain-work: #bcc5d1;
+  --domain-work-bg: #25292e;
+  --domain-stock: #c9c0d1;
+  --domain-stock-bg: #29252e;
+  --dream-bg: linear-gradient(135deg, #1b1b1b, #242424);
+  --dream-accent: #d4d4d4;
+  --status-ok: #8dc2a8;
+  --status-warn: #e0ae78;
+  --status-danger: #f0968e;
+  --brand-ollama: #f2f2f2;
+  --brand-local: #adadad;
+  --shadow-card: 0 1px 2px #0004;
+  --shadow-composer: 0 6px 24px #0005;
+  --shadow-popover: 0 10px 34px #0008;
+  --graph-concept: #d9d9d9;
+  --graph-space: #a4b1c2;
+  --graph-decision: #ccb699;
+  --graph-review: #cca19e;
+  --scene-filter: grayscale(1) contrast(1.06);
+  --on-code-dark: #dedede;
+}
+
+:root {
+  /* Opaque even on tinted chips / cards, with AA contrast against the status ink. */
+  --status-ok-surface: color-mix(in srgb, var(--status-ok) 10%, var(--bg-surface));
+  --status-warn-surface: color-mix(in srgb, var(--status-warn) 10%, var(--bg-surface));
+  --status-danger-surface: color-mix(in srgb, var(--status-danger) 10%, var(--bg-surface));
   --brand-agy-soft: color-mix(in srgb, var(--brand-agy) 12%, transparent);
   --brand-agy-track: color-mix(in srgb, var(--brand-agy) 20%, transparent);
   --brand-codex-soft: color-mix(in srgb, var(--brand-codex) 12%, transparent);
@@ -146,25 +389,17 @@
 }
 
 /* Original Tide prints, rasterized once at 2x; cats stay independent of the crop. */
-:root, [data-theme="light"] {
+:root {
   --coast: url('../assets/tide/coast-day.webp');
   --dream-sea: url('../assets/tide/dream-day.webp');
   --air: url('../assets/tide/air-day.webp');
   --companion: url('../assets/02-curled.png');
   --morning-cat: url('../assets/03-listen.png');
-  --graph-concept: #398e82;
-  --graph-space: #638dbb;
-  --graph-decision: #ce893b;
-  --graph-review: #bd706b;
 }
-[data-theme="dark"] {
+:root[data-resolved-theme="dark"] {
   --coast: url('../assets/tide/coast-night.webp');
   --dream-sea: url('../assets/tide/dream-night.webp');
   --air: url('../assets/tide/air-night.webp');
   --companion: url('../assets/04-lamp.png');
   --morning-cat: var(--companion);
-  --graph-concept: #8ad4c3;
-  --graph-space: #9bc1ee;
-  --graph-decision: #f5c480;
-  --graph-review: #f2a39b;
 }

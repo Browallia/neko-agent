@@ -1,3 +1,6 @@
+import { AppearancePicker } from "./components/appearance-picker";
+import { useAppearance } from "./hooks/use-appearance";
+import { currentResolvedTheme } from "./lib/theme";
 import { AttentionCards } from "./components/attention-cards";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -9,9 +12,6 @@ import {
   LayoutDashboard,
   MessageCircleHeart,
   MoonStar,
-  Sun,
-  Monitor,
-  Moon,
   PanelLeftClose,
   History,
   Archive,
@@ -266,11 +266,6 @@ const WEEKDAY_OPTIONS = [
 type View = Scene | "主会话" | "历史" | "归档摘要" | "插件" | "Wiki";
 const WikiWorkspace = lazy(() => import("./components/wiki/wiki-workspace"));
 type Panel = "子任务" | "Dreaming 记忆" | "定时任务" | "模型与额度";
-const themes = {
-  light: ["浅色", Sun],
-  dark: ["深色", Moon],
-  system: ["跟随系统", Monitor],
-} as const;
 const avatar = "./avatar.png";
 
 const turnClock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -392,9 +387,7 @@ function isTransitionalReply(
 function App({ pairingError = "" }: { pairingError?: string }) {
   const [pairingNotice, setPairingNotice] = useState(pairingError);
   const [loginPending, setLoginPending] = useState(false);
-  const [theme, setTheme] = useState<keyof typeof themes>(
-    localStorage.theme || "light",
-  );
+  const appearance = useAppearance();
   const [view, setView] = useState<View>(() => parseWikiHash(window.location.hash) ? "Wiki" : initialView(window.location.hash));
   const [wikiRoute, setWikiRoute] = useState<WikiRoute>(() => parseWikiHash(window.location.hash) ?? { kind: "home" });
   const wikiNavigationGuard = useRef<((hash: string) => boolean) | null>(null);
@@ -576,22 +569,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [compactOpen, setCompactOpen] = useState(false);
   const [compacting, setCompacting] = useState(false);
   const [dismissedHandoffId, setDismissedHandoffId] = useState<number>();
-
-  useEffect(() => {
-    localStorage.theme = theme;
-    const system = matchMedia("(prefers-color-scheme: dark)");
-    function apply() {
-      const dark = theme === "system" ? system.matches : theme === "dark";
-      const root = document.documentElement;
-      root.dataset.theme = dark ? "dark" : "light";
-      document
-        .querySelector('meta[name="theme-color"]')
-        ?.setAttribute("content", getComputedStyle(root).getPropertyValue("--bg-canvas").trim());
-    }
-    apply();
-    system.addEventListener("change", apply);
-    return () => system.removeEventListener("change", apply);
-  }, [theme]);
 
   useEffect(() => {
     if (toast) {
@@ -781,7 +758,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           params: params ?? {},
           theme:
             opts?.theme ??
-            (document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light"),
+            currentResolvedTheme(),
           viewport: opts?.viewport ?? (window.innerWidth <= 640 ? "mobile" : "desktop"),
           surface: opts?.surface ?? "chat_card",
           allow_disabled: opts?.allow_disabled ?? false,
@@ -2514,7 +2491,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     [allSubtaskRoutes, stats?.deepseek_models, stats?.providers, stats?.provider_notices],
   );
 
-  const [themeName, ThemeIcon] = themes[theme] ?? themes.system;
   const navBody = (
     <>
       <div className="logo">
@@ -2687,17 +2663,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         />
         <SidebarDevicesButton count={onlineDevices} onClick={() => setDevicesOpen(true)} />
         <SidebarVersionButton update={versionUpdate} onOpen={openVersion} />
-        <button type="button" className="sidebar-theme" aria-label={`外观主题：${themeName}`} title={`外观主题：${themeName}`}
-          popoverTarget="sidebar-theme-picker"><ThemeIcon aria-hidden="true" /></button>
-        <div popover="auto" id="sidebar-theme-picker" className="theme-picker" role="group" aria-label="切换外观主题">
-          {(Object.keys(themes) as (keyof typeof themes)[]).map(k => {
-            const [label, Icon] = themes[k];
-            return <button type="button" key={k} aria-pressed={theme === k} onClick={() => setTheme(k)}
-              popoverTarget="sidebar-theme-picker" popoverTargetAction="hide">
-              <Icon aria-hidden="true" />{label}{theme === k && <Check aria-hidden="true" />}
-            </button>;
-          })}
-        </div>
+        <AppearancePicker {...appearance} />
         <PwaInstallButton install={pwaInstall} />
         <button type="button" className="sidebar-settings" title="模型设置" aria-label="模型设置" aria-haspopup="dialog"
           onClick={() => {
@@ -2974,7 +2940,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 notify={(message) => setToast({ message })}
                 returnToMain={() => go("主会话")}
                 openConversation={(id) => go("主会话", id)}
-                toggleTheme={() => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark")}
+                toggleTheme={() => appearance.setTheme(currentResolvedTheme() === "dark" ? "light" : "dark")}
                 openNavigation={() => setMobile(true)} />
             </Suspense>
           ) : plugins ? (

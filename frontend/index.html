@@ -7,30 +7,35 @@
       name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#181e25" />
+    <meta name="theme-color" content="#fffefa" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Neko" />
     <script>
       (() => {
-        let theme;
-        try {
-          theme = localStorage.getItem("theme");
-        } catch {
-          // Storage can be unavailable on the initial navigation.
+        // Keep this synchronous: the app stylesheet and bundle may not have loaded yet.
+        // The canvas fallback values mirror tokens.css (checked by theme.test.ts).
+        const canvases = { tide: ["#fffefa", "#181e25"], hearth: ["#faf6f0", "#1c1816"], ink: ["#f8f8f8", "#121212"] };
+        function read(key) {
+          try { return localStorage.getItem(key); } catch { return null; }
         }
-        const dark = theme === "dark" ||
-          (theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
-        document.documentElement.dataset.theme = dark ? "dark" : "light";
-        document.querySelector('meta[name="theme-color"]').content = dark ? "#181e25" : "#fffefa";
+        const savedTheme = read("theme");
+        const savedPalette = read("palette");
+        const theme = savedTheme === "dark" || savedTheme === "system" ? savedTheme : "light";
+        const palette = Object.hasOwn(canvases, savedPalette) ? savedPalette : "tide";
+        const dark = theme === "dark" || (theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
+        const root = document.documentElement;
+        root.dataset.theme = theme;
+        root.dataset.resolvedTheme = dark ? "dark" : "light";
+        root.dataset.palette = palette;
+        const canvas = canvases[palette][Number(dark)];
+        root.style.setProperty("--initial-canvas", canvas);
+        document.querySelector('meta[name="theme-color"]').content = canvas;
       })();
     </script>
     <style>
-      html { background-color: var(--bg-canvas, #fffefa); }
-      html[data-theme="dark"] {
-        background-color: var(--bg-canvas, #181e25);
-        color-scheme: dark;
-      }
+      html { background-color: var(--bg-canvas, var(--initial-canvas, #fffefa)); }
+      html[data-resolved-theme="dark"] { color-scheme: dark; }
     </style>
     <link rel="icon" href="./favicon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />

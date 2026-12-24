@@ -1,3 +1,4 @@
+import { APPEARANCE_ATTRIBUTES, currentResolvedTheme } from "../lib/theme";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Info, LayoutDashboard, Loader2, Play, RefreshCw, Sparkles } from "lucide-react";
 import type {
@@ -50,56 +51,34 @@ function toneClass(tone?: BriefingTone): string {
   }
 }
 
-function currentHostTheme(): "light" | "dark" {
-  if (typeof document === "undefined") return "light";
-  const attr = document.documentElement.getAttribute("data-theme");
-  return attr === "dark" ? "dark" : "light";
-}
-
 function currentHostViewport(): "mobile" | "desktop" {
   if (typeof window === "undefined") return "desktop";
   return window.innerWidth <= 640 ? "mobile" : "desktop";
 }
 
-function hostThemeTokens(theme: "light" | "dark"): Record<string, string> {
-  if (theme === "dark") {
-    return {
-      "--neko-bg": "#181e25",
-      "--neko-surface": "#222a33",
-      "--neko-elevated": "#222a33",
-      "--neko-text": "#f2f1ea",
-      "--neko-text-muted": "#b0bac4",
-      "--neko-border": "#343e48",
-      "--neko-accent": "#97d6c8",
-      "--neko-ok": "#97d6c8",
-      "--neko-warn": "#f4af77",
-      "--neko-danger": "#ff9c91",
-      "--neko-chart-1": "#97d6c8",
-      "--neko-chart-2": "#9ec2ed",
-      "--neko-chart-3": "#dec488",
-      "--neko-chart-4": "#b291c4",
-      "--neko-chart-5": "#f4af77",
-      "--neko-chart-6": "#ff9c91",
-    };
-  }
-  return {
-    "--neko-bg": "#fffefa",
-    "--neko-surface": "#ffffff",
-    "--neko-elevated": "#ffffff",
-    "--neko-text": "#202b2c",
-    "--neko-text-muted": "#596361",
-    "--neko-border": "#dedfd7",
-    "--neko-accent": "#236b64",
-    "--neko-ok": "#236b64",
-    "--neko-warn": "#a05421",
-    "--neko-danger": "#aa3e34",
-    "--neko-chart-1": "#236b64",
-    "--neko-chart-2": "#406484",
-    "--neko-chart-3": "#895217",
-    "--neko-chart-4": "#836296",
-    "--neko-chart-5": "#a05421",
-    "--neko-chart-6": "#aa3e34",
-  };
+const HOST_THEME_TOKENS = {
+  "--neko-bg": "--bg-canvas",
+  "--neko-surface": "--bg-surface",
+  "--neko-elevated": "--bg-elevated",
+  "--neko-text": "--text-primary",
+  "--neko-text-muted": "--text-secondary",
+  "--neko-border": "--border-default",
+  "--neko-accent": "--accent-primary",
+  "--neko-ok": "--status-ok",
+  "--neko-warn": "--status-warn",
+  "--neko-danger": "--status-danger",
+  "--neko-chart-1": "--accent-primary",
+  "--neko-chart-2": "--domain-work",
+  "--neko-chart-3": "--domain-life",
+  "--neko-chart-4": "--domain-stock",
+  "--neko-chart-5": "--status-warn",
+  "--neko-chart-6": "--status-danger",
+} as const;
+
+function hostThemeTokens(): Record<string, string> {
+  const css = window.getComputedStyle(document.documentElement);
+  return Object.fromEntries(Object.entries(HOST_THEME_TOKENS)
+    .map(([name, token]) => [name, css.getPropertyValue(token).trim()]));
 }
 
 export function buildSandboxedSrcDoc(
@@ -107,7 +86,7 @@ export function buildSandboxedSrcDoc(
   theme: "light" | "dark",
   bridgeToken: string,
 ): string {
-  const tokens = hostThemeTokens(theme);
+  const tokens = hostThemeTokens();
   const cssVars = Object.entries(tokens)
     .map(([k, v]) => `${k}: ${v};`)
     .join(" ");
@@ -121,6 +100,7 @@ export function buildSandboxedSrcDoc(
 <meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}">
 <style>
 :root { ${cssVars} }
+:root[data-theme="dark"] { color-scheme: dark; }
 * { box-sizing: border-box; }
 html, body {
   margin: 0;
@@ -832,40 +812,26 @@ export function SandboxedHtmlFrame({
   const uid = useId();
   const bridgeToken = useMemo(() => `neko-view-${uid}`, [uid]);
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  const [theme, setTheme] = useState<"light" | "dark">(() => currentHostTheme());
   const [height, setHeight] = useState<number>(Math.max(120, Math.min(maxHeight, heightHint)));
 
+  // Snapshot the host when the content changes. Subsequent theme changes must
+  // not replace srcDoc, which would reset the plugin's own UI state.
   const srcDoc = useMemo(
-    () => buildSandboxedSrcDoc(html, theme, bridgeToken),
-    [html, theme, bridgeToken],
+    () => buildSandboxedSrcDoc(html, currentResolvedTheme(), bridgeToken),
+    [html, bridgeToken],
   );
-
-  // Sync host theme changes into sandboxed iframe without full reload
-  useEffect(() => {
-    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
-    const observer = new MutationObserver(() => {
-      const next = currentHostTheme();
-      setTheme((prev) => {
-        if (prev !== next && iframeRef.current?.contentWindow) {
-          iframeRef.current.contentWindow.postMessage(
-            {
-              type: "neko:theme",
-              token: bridgeToken,
-              theme: next,
-              tokens: hostThemeTokens(next),
-            },
-            "*",
-          );
-        }
-        return next;
-      });
-    });
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme"],
-    });
-    return () => observer.disconnect();
+  const syncTheme = useCallback(() => {
+    iframeRef.current?.contentWindow?.postMessage(
+      { type: "neko:theme", token: bridgeToken, theme: currentResolvedTheme(), tokens: hostThemeTokens() },
+      "*",
+    );
   }, [bridgeToken]);
+
+  useEffect(() => {
+    const observer = new MutationObserver(syncTheme);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: APPEARANCE_ATTRIBUTES });
+    return () => observer.disconnect();
+  }, [syncTheme]);
 
   useEffect(() => {
     function onMessage(ev: MessageEvent) {
@@ -897,6 +863,7 @@ export function SandboxedHtmlFrame({
         className="pvc-sandbox-frame"
         title={title}
         srcDoc={srcDoc}
+        onLoad={syncTheme}
         sandbox="allow-scripts"
         referrerPolicy="no-referrer"
         style={{ height: `${height}px` }}
@@ -959,7 +926,7 @@ export function PluginViewCard({
           current.view_id,
           overrideParams ?? current.params ?? {},
           {
-            theme: currentHostTheme(),
+            theme: currentResolvedTheme(),
             viewport: currentHostViewport(),
             surface,
             allow_disabled: allowDisabled,

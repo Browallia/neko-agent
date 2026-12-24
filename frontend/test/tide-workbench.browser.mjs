@@ -188,8 +188,10 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       const theme = footer.locator(".sidebar-theme");
       await theme.click();
       const picker = footer.getByRole("group", { name: "切换外观主题" });
-      assert.equal(await picker.getByRole("button").count(), 3);
+      assert.equal(await picker.getByRole("button").count(), 6);
       await picker.getByRole("button", { name: "深色" }).click();
+      assert.ok(await picker.isVisible());
+      await page.keyboard.press("Escape");
       await picker.waitFor({ state: "hidden" });
       assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
       const rings = nav.locator(".qr-svg");

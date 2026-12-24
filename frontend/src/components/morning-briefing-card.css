@@ -29,8 +29,8 @@
 .morning-briefing h2 > span { min-width: 0; overflow-wrap: anywhere; }
 .morning-briefing svg.lucide { width: 16px; height: 16px; flex: none; }
 .thread .morning-briefing time { display: inline; margin: 0; color: var(--text-secondary); font: inherit; white-space: nowrap; }
-.morning-night, [data-theme="dark"] .morning-day { display: none; }
-[data-theme="dark"] .morning-night { display: inline; }
+.morning-night, [data-resolved-theme="dark"] .morning-day { display: none; }
+[data-resolved-theme="dark"] .morning-night { display: inline; }
 .morning-greeting, .morning-briefing.is-weekly h2 { font: 680 clamp(23px, 4cqi, 31px)/1.35 var(--font-serif); color: var(--text-primary); }
 .morning-briefing .morning-weekly-headline { color: var(--text-body); font-size: 14px; line-height: 1.65; }
 .morning-briefing .morning-jump { display: none; }
@@ -426,28 +426,28 @@
 }
 
 .morning-wiki-space-work {
-  background: color-mix(in srgb, var(--domain-work, #4c7294) 13%, transparent);
-  color: color-mix(in srgb, var(--domain-work, #4c7294) 65%, var(--text-primary));
+  background: color-mix(in srgb, var(--domain-work) 13%, transparent);
+  color: color-mix(in srgb, var(--domain-work) 65%, var(--text-primary));
 }
-.morning-wiki-space-work .morning-wiki-dot { background: var(--domain-work, #4c7294); }
+.morning-wiki-space-work .morning-wiki-dot { background: var(--domain-work); }
 
 .morning-wiki-space-life {
-  background: color-mix(in srgb, var(--domain-life, #c27d38) 14%, transparent);
-  color: color-mix(in srgb, var(--domain-life, #c27d38) 55%, var(--text-primary));
+  background: color-mix(in srgb, var(--domain-life) 14%, transparent);
+  color: color-mix(in srgb, var(--domain-life) 55%, var(--text-primary));
 }
-.morning-wiki-space-life .morning-wiki-dot { background: var(--domain-life, #c27d38); }
+.morning-wiki-space-life .morning-wiki-dot { background: var(--domain-life); }
 
 .morning-wiki-space-daily {
-  background: color-mix(in srgb, var(--domain-daily, #4a866b) 13%, transparent);
-  color: color-mix(in srgb, var(--domain-daily, #4a866b) 60%, var(--text-primary));
+  background: color-mix(in srgb, var(--domain-daily) 13%, transparent);
+  color: color-mix(in srgb, var(--domain-daily) 60%, var(--text-primary));
 }
-.morning-wiki-space-daily .morning-wiki-dot { background: var(--domain-daily, #4a866b); }
+.morning-wiki-space-daily .morning-wiki-dot { background: var(--domain-daily); }
 
 .morning-wiki-space-stock {
-  background: color-mix(in srgb, var(--domain-stock, #836296) 13%, transparent);
-  color: color-mix(in srgb, var(--domain-stock, #836296) 65%, var(--text-primary));
+  background: color-mix(in srgb, var(--domain-stock) 13%, transparent);
+  color: color-mix(in srgb, var(--domain-stock) 65%, var(--text-primary));
 }
-.morning-wiki-space-stock .morning-wiki-dot { background: var(--domain-stock, #836296); }
+.morning-wiki-space-stock .morning-wiki-dot { background: var(--domain-stock); }
 
 .morning-wiki-title {
   font-size: 14px;
@@ -488,8 +488,8 @@
 }
 
 .morning-briefing .morning-wiki-delete-btn:hover {
-  background: color-mix(in srgb, var(--status-danger, #c65b4b) 12%, transparent);
-  color: var(--status-danger, #c65b4b);
+  background: var(--status-danger-surface);
+  color: var(--status-danger);
   text-decoration: none;
 }
 
@@ -507,12 +507,12 @@
 }
 
 .morning-briefing .morning-wiki-confirm-delete {
-  background: color-mix(in srgb, var(--status-danger, #c65b4b) 14%, transparent);
-  color: var(--status-danger, #c65b4b);
+  background: var(--status-danger-surface);
+  color: var(--status-danger);
 }
 
 .morning-briefing .morning-wiki-confirm-delete:hover {
-  background: color-mix(in srgb, var(--status-danger, #c65b4b) 22%, transparent);
+  background: color-mix(in srgb, var(--status-danger) 16%, var(--bg-surface));
   text-decoration: none;
 }
 
@@ -656,18 +656,18 @@
 }
 
 .briefing-plugin-badge.is-ok {
-  color: var(--status-ok, #15803d);
-  background: color-mix(in srgb, var(--status-ok, #15803d) 14%, transparent);
+  color: var(--status-ok);
+  background: var(--status-ok-surface);
 }
 
 .briefing-plugin-badge.is-warn {
   color: var(--status-warn);
-  background: color-mix(in srgb, var(--status-warn) 14%, transparent);
+  background: var(--status-warn-surface);
 }
 
 .briefing-plugin-badge.is-danger {
-  color: var(--status-danger, #b91c1c);
-  background: color-mix(in srgb, var(--status-danger, #b91c1c) 14%, transparent);
+  color: var(--status-danger);
+  background: var(--status-danger-surface);
 }
 
 .briefing-plugin-badge.is-info {
@@ -723,7 +723,7 @@
 }
 
 .briefing-plugin-metric.is-ok .briefing-plugin-metric-delta {
-  color: var(--status-ok, #15803d);
+  color: var(--status-ok);
 }
 
 .briefing-plugin-metric.is-warn .briefing-plugin-metric-delta {
@@ -731,7 +731,7 @@
 }
 
 .briefing-plugin-metric.is-danger .briefing-plugin-metric-delta {
-  color: var(--status-danger, #b91c1c);
+  color: var(--status-danger);
 }
 
 .briefing-plugin-highlights {
@@ -760,13 +760,13 @@
   border-radius: 8px;
   font-size: 12px;
   line-height: 1.45;
-  background: color-mix(in srgb, var(--status-warn) 10%, transparent);
+  background: var(--status-warn-surface);
   color: var(--status-warn);
 }
 
 .briefing-plugin-alert.is-danger {
-  background: color-mix(in srgb, var(--status-danger, #b91c1c) 10%, transparent);
-  color: var(--status-danger, #b91c1c);
+  background: var(--status-danger-surface);
+  color: var(--status-danger);
 }
 
 .briefing-plugin-alert.is-info {
