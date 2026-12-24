@@ -2428,7 +2428,7 @@ dialog .drawer-card-hint {
   width: 21px;
   height: 21px;
 }
-[data-theme="dark"] .mp-brand .mono {
+[data-theme="dark"] img[data-mono-brand] {
   filter: invert(1);
 }
 .mp-mobile-effort { display: none; }
@@ -2537,9 +2537,9 @@ dialog .drawer-card-hint {
   background: var(--bg-hover);
   color: var(--text-tertiary);
 }
-.mp-provider-icon svg.lucide {
-  width: 15px;
-  height: 15px;
+.mp-provider-icon :is(svg.lucide, img) {
+  width: 16px;
+  height: 16px;
 }
 .mp-provider-text {
   min-width: 0;
@@ -2991,7 +2991,6 @@ dialog .drawer-card-hint {
 .qr-arc { transition: stroke-dashoffset var(--meter-time) var(--flow); }
 .qr-track-pulse { animation: qr-pulse 1.6s ease-in-out infinite; }
 .quota-logo { width: 20px; height: 20px; object-fit: contain; }
-[data-theme="dark"] .quota-logo:is([data-provider="ollama"], [data-provider="openai"]) { filter: invert(1); }
 
 /* Hover Floating Detail Card */
 .qr-hover-card {

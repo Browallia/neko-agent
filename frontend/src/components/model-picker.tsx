@@ -14,7 +14,7 @@ import {
   type ProviderKey,
 } from "../lib/model-meta";
 
-import { ModelBrand, PROVIDER_ICONS } from "./model-brand";
+import { ModelBrand } from "./model-brand";
 
 export type ModelPickerProps = {
   dynamicProviders?: DynamicProviders;
@@ -250,7 +250,6 @@ export function ModelPicker({
               <div className="mp-section-label">模型来源</div>
               {providerOrder(dynamicProviders).map((key, index) => {
                 const meta = resolveProviderMeta(key, dynamicProviders);
-                const Icon = PROVIDER_ICONS[key] || PROVIDER_ICONS.auto;
                 const configured = isConfigured(key);
                 const isActive = activeProvider === key;
                 const isFocused = focusedProvider === key;
@@ -286,7 +285,7 @@ export function ModelPicker({
                           background: configured ? meta.soft : undefined,
                         }}
                       >
-                        <Icon />
+                        <ModelBrand provider={key} />
                       </span>
                       <span className="mp-provider-text">
                         <span className="mp-provider-name">{meta.name}</span>
@@ -375,7 +374,6 @@ export function ModelPicker({
             {effortBar}
             {providerOrder(dynamicProviders).map((key) => {
               const meta = resolveProviderMeta(key, dynamicProviders);
-              const Icon = PROVIDER_ICONS[key] || PROVIDER_ICONS.auto;
               const configured = isConfigured(key);
               const isActive = activeProvider === key;
               const models = getModels(key);
@@ -408,7 +406,7 @@ export function ModelPicker({
                         background: configured ? meta.soft : undefined,
                       }}
                     >
-                      <Icon />
+                      <ModelBrand provider={key} />
                     </span>
                     <span className="mp-provider-text">
                       <span className="mp-provider-name">{meta.name}</span>

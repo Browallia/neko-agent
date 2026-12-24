@@ -171,6 +171,10 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       assert.deepEqual(await rings.locator(".qr-arc").evaluateAll(els => els.map(el => el.getAttribute("stroke-dashoffset"))), ["58", "58", "58"]);
       await nav.locator(".qr-trigger").click();
       await page.locator('.gauges img[data-provider="claude"]').waitFor();
+      for (const [provider, filter] of [["codex", "invert(1)"], ["agy", "none"]]) {
+        const mark = page.locator(`.gauges img[data-provider="${provider}"]`);
+        assert.equal(await mark.evaluate(img => getComputedStyle(img).filter), filter);
+      }
       assert.equal(await page.locator(".gauges .quota-track").count(), 6);
       assert.equal(await page.locator("[data-deepseek-connection] .bucket b").textContent(), "¥9.30");
       assert.match(await page.locator(".bucket time").first().textContent(), /小时 .*分钟后重置/);

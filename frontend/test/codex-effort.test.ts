@@ -46,7 +46,7 @@ const loader = registerHooks({
 });
 
 const { EffortQuickTrigger, MainEffortControl } = await import("../src/components/codex-effort.tsx");
-const { modelLogo } = await import("../src/components/model-brand.tsx");
+const { BrandImage, modelLogo } = await import("../src/components/model-brand.tsx");
 const { ModelPicker } = await import("../src/components/model-picker.tsx");
 const { DshConnection, Badge } = await import("../src/components/connections.tsx");
 
@@ -301,7 +301,24 @@ test("model branding follows the model before its namespace and executor", () =>
     "route/prefix-GeMiNi-4": "gemini-color", "prefix-ANTHROPIC": "claude-color", "r/claude-opus": "claude-color",
     "ollama/DeepSeek-r1": "deepseek-color", "OpenAI/Qwen3": "qwen-color", "group-ollama": "ollama",
     "route-gpt5": "openai", "prefix-o1": "openai", "r/o3-mini": "openai", "route_o4": "openai",
-    "video134": "codex-color", "default": "codex-color", "unknown": "codex-color",
+    "codex-mini": "openai", "default": "openai", "unknown": "openai",
   })) assert.ok(modelLogo("codex", model)?.endsWith(`/${asset}.svg`), model);
+  assert.equal(modelLogo("codex"), modelLogo("openai"));
+  assert.ok(modelLogo("agy", "default")?.endsWith("/antigravity-color.svg"));
+  assert.equal(modelLogo("agy", "video134"), modelLogo("agy"));
   assert.equal(modelLogo("local", "unknown"), undefined);
+});
+
+test("theme inversion follows the SVG, not the executor hosting the model", (t) => {
+  const { render, container } = mount(t);
+  for (const [provider, model, mono] of [
+    ["codex", "default", true], ["codex", "gemini-pro", false],
+    ["agy", "default", false], ["agy", "gpt-5", true],
+  ] as const) {
+    render(createElement(BrandImage, { provider, model }));
+    assert.equal(container.querySelector("img")?.hasAttribute("data-mono-brand"), mono);
+  }
+  const svg = readFileSync(new URL(modelLogo("agy")!), "utf8");
+  assert.match(svg, /<path\b/);
+  assert.doesNotMatch(svg, /<(?:filter|image|mask)\b|data:image/i);
 });

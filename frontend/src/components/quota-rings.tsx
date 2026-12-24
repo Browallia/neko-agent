@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronRight, RefreshCw } from "lucide-react";
 import type { Quotas } from "./insights";
-import { modelLogo } from "./model-brand";
+import { BrandImage } from "./model-brand";
 import { PROVIDER_META, formatBucketLabel, quotaTone, quotaOrbit, quotaProviders, resolveProviderMeta, type DynamicProviders, type ProviderKey } from "../lib/model-meta";
 
 type QuotaBucket = {
@@ -263,8 +263,7 @@ export function QuotaRingsWidget({
             {sources.map((src) => (
               <div className="qr-hover-source" key={src.key}>
                 <div className="qr-hover-source-head">
-                  {modelLogo(src.key) ? <img className="quota-logo" src={modelLogo(src.key)} alt="" data-provider={src.key} />
-                    : <span className="ui-dot" style={{ background: src.color }} />}
+                  <BrandImage provider={src.key} className="quota-logo" fallback={<span className="ui-dot" style={{ background: src.color }} />} />
                   <span className="qr-hover-source-name">{src.name}</span>
                   <small className="qr-hover-source-sub">
                     {src.sourceLabel}
