@@ -4,20 +4,18 @@
 
 # Neko
 
-**可自部署的开源个人 AI 助手——把日常对话、本地长期记忆、后台多模型任务与开放插件装进同一个工作台**
+**可自部署的开源个人 AI 助手：一边对话，一边整理知识、编排后台任务，还能通过插件接入更多工具。**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![React](https://img.shields.io/badge/Frontend-React_19_+_Vite-61DAFB?logo=react&logoColor=111)](frontend/package.json)
 [![Plugin Host](https://img.shields.io/badge/Plugin_Host-neko--plugins-d97757)](https://github.com/Browallia/neko-plugins)
 
-在一个连贯的主会话里完成日常交流、待办跟进与晨间简报阅读；值得留存的个人偏好、研究笔记和项目决策会默认保存在本机，整理成可检索、可回溯的 SQLite 索引与独立全屏 Living Wiki 知识库。遇到代码改动、测试评审或多步调研，可以直接交由后台并行调度 Codex、Claude Code、DeepSeek 或本机 Ollama 执行，不打断当前对话。基于 Plugin Host 开放插件架构，你还可以接入苹果健康、Bark 推送以及自定义看板与简报，让助手贴合自己的生活与工程节奏。
+[核心功能](#核心功能) · [快速开始](#快速开始) · [手机扫码直连](#手机扫码直连) · [版本检查与更新](#版本检查与更新) · [部署与运维](docs/deployment-and-ops.md) · [更新日志](CHANGELOG.md)
 
-[核心功能](#核心功能) · [快速开始](#快速开始) · [手机扫码直连](#手机扫码直连) · [一键无感更新](#一键无感更新) · [运维进阶](docs/deployment-and-ops.md) · [插件市场](https://github.com/Browallia/neko-plugins)
+<img src="assets/screenshots/tide-chat.webp" alt="潮汐 v2 桌面主会话，左侧显示自动归类空间和底栏入口，会话内显示后台任务进度" width="100%" />
 
-<br/>
-
-<img src="assets/screenshots/hero-showcase.png" alt="Neko 桌面端插件设置和 iOS 健康看板" width="96%" />
+<sub>潮汐 v2 主会话 · 所有产品截图均取自本地构建，使用虚构演示数据。</sub>
 
 </div>
 
@@ -25,53 +23,50 @@
 
 ## 核心功能
 
-### 本地记忆与知识库
+### 潮汐 v2：主会话与空间主题
 
-1. **原始会话**：历史消息和附件信息保存在 SQLite 中，原文以只读文件保存。
-2. **个人资料与交互规则**：分别保存在 `memory/profile.md` 和 `memory/behavior.md`。个人资料默认留在设备上。
-3. **知识库（Living Wiki）**：将值得长期保留的研究、规范和决策归入 Markdown 专页，相同主题会合并。自动整理会保留手工编辑的内容，知识库可通过本地 Git 快照恢复。
-4. **独立全屏工作台与知识图谱**：从侧边栏「Wiki」直达全屏阅读/编辑工作台，顶部一键「返回主会话」；支持中英文全文搜索、局部/全局交互式知识图谱（桌面端与移动端触控均可用），可选用 Ollama 在本机按语义搜索。
+- 在主会话里问答、跟进待办和阅读晨报；从侧边栏进入 Wiki、插件中心、归类空间和后台任务。左下角集中放置模型与额度、设备、版本和外观等入口。外观可选**潮汐青（Tide，默认）、琥珀暖纸（Hearth）、墨白极简（Ink）**三套配色，每套都支持浅色、深色和跟随系统。
+- **实时主题聚合**：配置辅助模型后，符合条件的回合在答复结束（如有后台任务，则等任务结束）后异步归类到空间，延续或新建主题并更新进展。空间面板汇集相关回合、子任务和待办，不必等到夜间整理。
+- **Dreaming 与简报**：夜间整理会补聚合近期漏归类的记录，检查停滞事项、过期待办和知识库链接；可在晨报或空间面板将跟进主题标记完成、暂停或恢复。已有数据可按[存量会话补聚合指南](docs/deployment-and-ops.md#存量会话主题补聚合)处理。
 
-夜间整理（界面中的「Dreaming 记忆」）会先检查停滞事项、过期待办和失效的知识库链接，再找出重复条目和互相矛盾的记录。需要确认的事项会汇入晨间简报或每周回顾，并支持在简报与空间面板中直接对跟进事项执行标记完成、暂停或恢复。
+### 本地记忆与 Living Wiki
 
-<p align="center">
-  <img src="assets/screenshots/desktop-wiki-graph.png" alt="独立全屏 Wiki 工作台与交互式知识图谱" width="94%" />
-</p>
+历史消息和附件索引存放在本机 SQLite；个人资料与交互规则分别保存在 `memory/profile.md` 和 `memory/behavior.md`。使用外部模型或插件时，被发送的上下文仍受相应服务的数据政策约束。
 
-### 主会话与后台任务
-
-- 日常问答、待办和偏好设置在主会话中完成。修改代码、运行测试、评审和多步调研可以交给后台处理，期间仍可继续聊天。
-- 后台任务会推送进度和结果，隐藏令牌、邮箱和其他敏感信息。任务运行中可追加或修正指令，也可用 `/dispatch` 手动指定执行工具和模型。
-- 支持 Codex、Claude Code、DeepSeek、OpenAI 兼容接口和本机 Ollama。
-- 系统按操作风险决定是否放行、请求确认或直接阻止。iOS 用户可将网页应用添加到主屏幕。
+把值得长期保留的研究、规范和决策写成 Markdown 专页。独立全屏 Wiki 工作台支持搜索、阅读、编辑、双链预览及局部／全局交互式知识图谱，图谱也支持移动端触控。可配置 Ollama 做本地语义检索，通过 Git 快照恢复知识库内容。
 
 <p align="center">
-  <img src="assets/screenshots/desktop-subtask-orchestration.png" alt="主会话中的后台任务进度与结果" width="94%" />
+  <img src="assets/screenshots/tide-wiki-graph.webp" alt="独立 Wiki 工作台的全局知识图谱，显示专页之间的连线及节点详情" width="100%" />
 </p>
 
-### 插件平台（Plugin Host）
+### 后台任务与多模型编排
 
-[官方插件市场](https://github.com/Browallia/neko-plugins)提供苹果健康、Bark 推送等插件。宿主在安装和更新时校验包的 SHA-256 指纹，检查声明的权限，并分别保存各插件的密钥。
+- 把代码改动、测试、只读评审或多步调研派给后台，按需选择执行器与模型，主会话仍可继续使用。支持 Codex、Claude Code、DeepSeek（含可选的 DSH 执行器）等，见[接入模型](#接入模型)。
+- 独立任务可并发执行，也可声明上游依赖串成流水线。子任务看板按编排分组，按状态筛选时保留可展开的上下游上下文；点开任务可查看执行记录、追加指令或阅读已生成的报告。
+- 执行过程会回传进度与结果。宿主对文本进行敏感信息处理，并按操作风险放行、要求确认或阻止；请仍然避免在提示词、日志及报告中写入密钥。
 
-- **插件技能（Skill）**：插件启用后可载入随包提供的操作说明，用户可单独启停或用本地同名技能覆盖。
-- **看板**：插件可用内置组件展示指标、双轴趋势图、堆叠条形图、热力图、提醒列表和数据表，也可用隔离且无法联网的 HTML 展示自定义图表。各视图可设置为立即显示或点击后加载，并在配置页预览。
-- **简报**：插件可在晨间简报和每周回顾中加入自己的内容，单个插件超时或失败时其余内容仍可生成。可按日期查看历史简报。
+<p align="center">
+  <img src="assets/screenshots/tide-subtask-board.webp" alt="子任务看板，显示流水线分组、上游依赖、进行中与失败等状态" width="100%" />
+</p>
 
-当前源码还支持以下扩展。安装前请核对插件声明的最低宿主版本（`min_pa_version`）。
+### 插件中心与官方生态
 
-- **工作台与接口**：插件可注册导航入口、角标和独立工作台，按需加载随包提供的脚本和样式。工作台脚本以宿主同源权限执行，请只启用可信来源的插件。插件可通过 `api` 提供接口，文本响应应显式声明 `Content-Type` 以启用宿主文本脱敏。未声明类型的响应按原始字节透传。
-- **宿主版本**：使用 `api`、`attention`、`workspace.nav` 或 `runtime:invoke` 的插件须声明 `min_pa_version >= 1.2.0`；提醒能力须同时声明 `attention:publish`。这不改变已有 `runtime_provider` 的 1.1.0 门槛。
-- **主会话提醒**：具有 `attention:publish` 权限的插件可提交提醒和待确认事项。`followup` 直接显示为提醒卡，不排入主聊队列、不调用模型，也不读取主聊历史、附件或上下文交接。消息全文索引会排除系统提醒原文，保留旧提醒已有的助手回复。
-- **模型调用**：授予 `runtime:invoke` 后，插件可通过宿主运行时调用模型执行任务。
+在「已安装」管理配置、启停和诊断，在「插件市场」浏览[官方插件仓库](https://github.com/Browallia/neko-plugins)的苹果健康、Bark 推送、自定义模型与代理等插件，也可使用自定义索引。宿主校验发布包的 SHA-256、检查声明的权限，并按插件隔离密钥。
 
-例如，苹果健康插件可通过本地 Webhook 或 WebDAV 同步睡眠、静息心率、步数和心率变异性。顶部主图展示了桌面端的插件看板设置和 iOS 上的健康看板。
+- **展示与提醒**：插件可提供技能、指标看板、晨间简报／每周回顾区块，以及主会话提醒或待确认卡片。提醒不会作为普通对话排队调用模型。
+- **独立工作台与接口**：可注册导航和角标，加载随包提供的 UI；插件也可提供宿主路由或在声明 `runtime:invoke` 权限后调用宿主模型。自定义 HTML 看板在离线沙箱中渲染；独立工作台的脚本以宿主同源权限执行，**只安装和启用可信插件**。
+- **宿主兼容性**：安装前检查 `min_pa_version`。`api`、`attention`、`workspace.nav`、`runtime:invoke` 要求宿主 ≥ 1.2.0；[`runtime_provider`](docs/runtime-providers.md) 要求 ≥ 1.1.0。提醒须声明 `attention:publish`；插件 API 响应需显式设置对应的 `Content-Type` 才能进入宿主的文本脱敏流程。
+
+<p align="center">
+  <img src="assets/screenshots/tide-plugin-center.webp" alt="插件中心已安装页，显示健康、推送和示例工作台插件的状态与配置入口" width="100%" />
+</p>
 
 ---
 
 ## 快速开始
 
 > **启动建议**：请始终通过 **`./start.sh`**（源码安装）或 **`current/start.sh`**（Release 安装）启动。
-> 它会自动拉起受控运行器 `server_runner`，开箱即支持 **本机免密访问 + 手机扫码配对 + 网页一键无感更新**。
+> 它会自动拉起受控运行器 `server_runner`，支持本机免密访问、手机扫码配对，并在符合条件的安装中支持网页发起更新。
 > 请勿直接裸跑 `uvicorn backend.app:app`，否则将无法使用网页平滑更新与安全重启。
 
 ### 方式 1：Release 一键安装（推荐，无需 Node.js）
@@ -88,7 +83,7 @@ bash install.sh
 
 ### 方式 2：源码手动 3 步启动
 
-需要 Python `3.11+`、Node.js `20+`（含 `npm`）和 Git：
+需要 Python `3.11+`、Node.js `22.12+`（含 `npm`，建议使用 LTS）和 Git：
 
 ```bash
 # 1. 克隆仓库并安装 Python 依赖
@@ -113,7 +108,7 @@ cp .env.example .env
 请帮我在当前工作目录部署并启动个人 AI 助手 Neko：
 
 1. 如果当前已在仓库目录内，直接使用；否则克隆 `https://github.com/Browallia/neko-agent.git`。
-2. 检查本机环境：确认 Python >= 3.11、Node.js >= 20、npm 与 git 可用；如有缺失请先提示我安装。
+2. 检查本机环境：确认 Python >= 3.11、Node.js >= 22.12、npm 与 git 可用；如有缺失请先提示我安装。
 3. 创建虚拟环境并安装后端依赖：`python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`。
 4. 进入 `frontend/` 执行 `npm ci && npm run build` 构建前端静态资源。
 5. 如根目录还没有 `.env`，从 `.env.example` 复制一份：
@@ -125,11 +120,12 @@ cp .env.example .env
 
 </details>
 
-> **接入模型提示**：
-> - 本机已登录 `codex` 或 `claude` CLI 时，Neko 会自动检测并加入模型选择器；
-> - 使用 DeepSeek 或 OpenAI 兼容接口，可在启动后点击左下角「模型与额度」图形化填写，或在 `.env` 中设置 `FAST_PROVIDER=deepseek` 与 `DEEPSEEK_API_KEY`；
-> - 使用独立的 DeepSeek DSH 执行器时，在目标机器安装支持的 Node.js（`^24.22.3` 或 `>=26.13.1`）与 `@deepseek-ai/dsh`（`npm i -g @deepseek-ai/dsh`），并确保 Linux 的 `bwrap` 用户命名空间或 macOS 的 Seatbelt 可用。DSH 复用已绑定的 DeepSeek API Key，使用独立的 `native/dsh-local` 数据目录。环境探测通过后才会出现在主会话与子任务模型选择器；后台执行使用 Headless，主会话按需启动 ACP。
-> - 纯离线模式可启动本机 Ollama 并配置 `OLLAMA_FAST_MODEL`（可选 `OLLAMA_EMBED_MODEL=bge-m3` 开启本地语义检索）。
+### 接入模型
+
+- 本机已登录 `codex` 或 `claude` CLI 时，Neko 会自动检测并加入模型选择器；
+- 使用 DeepSeek 或 OpenAI 兼容接口，可在启动后点击左下角「模型与额度」图形化填写，或在 `.env` 中设置 `FAST_PROVIDER=deepseek` 与 `DEEPSEEK_API_KEY`；
+- 使用独立的 DeepSeek DSH 执行器时，在目标机器安装支持的 Node.js（`^24.22.3` 或 `>=26.13.1`）与 `@deepseek-ai/dsh`（`npm i -g @deepseek-ai/dsh`），并确保 Linux 的 `bwrap` 用户命名空间或 macOS 的 Seatbelt 可用。DSH 复用已绑定的 DeepSeek API Key，使用独立的 `native/dsh-local` 数据目录。环境探测通过后才会出现在主会话与子任务模型选择器；后台执行使用 Headless，主会话按需启动 ACP。
+- 不使用外部模型服务时，可启动本机 Ollama 并配置 `OLLAMA_FAST_MODEL`（可选 `OLLAMA_EMBED_MODEL=bge-m3` 开启本地语义检索）。
 
 ---
 
@@ -141,24 +137,32 @@ Neko 默认监听 `0.0.0.0:8000` 并自动在 `$AGENT_HOME/token`（`0600`）生
 2. **手机扫码或输码**：使用手机扫描二维码即可自动换取独立设备令牌；不便扫码时，打开地址后在登录页输入框直接输入 8 位一次性配对码即可完成连接。
 3. **跨网 / 反代接入**：在「设备」弹窗中会自动适配局域网 IP、VPN 地址以及通过 `NEKO_PUBLIC_URL` 配置的自定义 HTTPS 反代地址；iOS Safari 可「添加到主屏幕」作为独立应用使用。
 
+<p align="center">
+  <img src="assets/screenshots/tide-mobile-dark.webp" alt="潮汐 v2 深色移动端主会话，显示竖屏聊天、子任务进度与输入区" width="360" />
+</p>
+
 ---
 
-## 一键无感更新
+## 版本检查与更新
 
-只要是通过 `./start.sh`（源码）或 `current/start.sh`（Release）启动的 Neko，即可支持排队排空、校验并平滑重启的**无感更新**：
+点击侧边栏底部版本号，或进入「模型与额度 → 应用版本」，可检查 Release 版本、查看发布清单中的更新要点并打开完整发布说明。符合条件的安装可从网页发起更新：更新器会校验发布信息、等待会话与后台工作排空，再平滑重启；排队期间可取消。
 
-- **网页一键更新**：点击侧边栏底部版本号，或进入「模型与额度 → 应用版本」检查并点击更新（会等待当前对话与后台子任务完成后再切换，排队期间可取消）。
-- **命令行更新与回滚**：在安装目录下运行：
-  ```bash
-  .venv/bin/python -m backend.ops.updater check     # 检查新版本
-  .venv/bin/python -m backend.ops.updater apply     # 排空并应用更新
-  .venv/bin/python -m backend.ops.updater rollback  # 回滚到上一版本
-  ```
-- **两个常见前置条件**：
-  1. **`systemd` 托管部署**：默认出于安全限制网页端仅允许检查版本，请从服务外部终端运行上面的 `updater apply` 命令。
-  2. **Debian / Ubuntu 缺少 `venv` 模块**：若新版本新增了 Python 依赖且机器缺少 `ensurepip`，安装 `python3-venv`（或执行 `.venv/bin/pip install virtualenv` / 安装 `uv`）后再点更新即可；预检失败不会影响当前运行中的旧服务。
+| 安装方式 | 更新方式 |
+| --- | --- |
+| Release（`current/start.sh`） | 更新器切换 Release 槽位，持久化数据留在槽位之外。 |
+| Git 源码（`./start.sh`） | 跟踪上游且工作区干净时，可快进到目标 Release 标签。若源码已到目标提交而进程仍是旧版，可重新准备产物和依赖后原地切换；此时没有旧源码可供自动回滚。 |
+| 托管服务与容器 | `systemd` 默认在网页仅允许检查，可在服务外部终端执行更新；容器镜像等外部管理的安装应通过原部署方式更新。 |
 
-> 需要接入 **systemd / launchd / runit / 容器托管**、配置 **健康探针与 `server_ctl` 安全重启**、自定义 **`NEKO_RESTART_CMD` / `NEKO_ROLLBACK_CMD` / 镜像源** 或了解 **数据库回滚与故障排查**，请阅读进阶文档：[**部署与运维进阶指南（docs/deployment-and-ops.md）**](docs/deployment-and-ops.md)。
+网页发起更新需从允许本机免密访问的回环地址直连，或使用主令牌；普通配对设备令牌无权操作。也可在当前安装目录执行：
+
+```bash
+.venv/bin/python -m backend.ops.updater check
+.venv/bin/python -m backend.ops.updater apply
+.venv/bin/python -m backend.ops.updater status
+.venv/bin/python -m backend.ops.updater rollback
+```
+
+托管服务、HTTPS 反代、安全重启、虚拟环境预检和数据恢复见[部署与运维进阶指南](docs/deployment-and-ops.md)及[更新与回滚限制](docs/deployment-and-ops.md#检查无感更新与回滚机制)。
 
 ---
 
@@ -176,7 +180,7 @@ Neko 默认监听 `0.0.0.0:8000` 并自动在 `$AGENT_HOME/token`（`0600`）生
 | `NEKO_PUBLIC_URL` | 空 | 可选，自定义 HTTPS 反代基址（用于手机扫码出码） |
 | `FAST_PROVIDER` | `local` | 默认模型服务，可选 `deepseek` 或 `local` |
 | `DEEPSEEK_API_KEY` | — | DeepSeek / OpenAI 兼容密钥（推荐在「模型与额度」中填写） |
-| `OLLAMA_URL` / `OLLAMA_EMBED_MODEL` | `http://127.0.0.1:11434` | 本机 Ollama 地址与可选本地向量模型（如 `bge-m3`） |
+| `OLLAMA_URL` / `OLLAMA_EMBED_MODEL` | `http://127.0.0.1:11434` / 空 | 本机 Ollama 地址与可选本地向量模型（如 `bge-m3`） |
 | `SUBTASK_CONCURRENCY` | `3` | 后台并发子任务上限 |
 
 ### 仓库目录结构
@@ -187,18 +191,21 @@ Neko 默认监听 `0.0.0.0:8000` 并自动在 `$AGENT_HOME/token`（`0600`）生
 ├── requirements.txt            # Python 后端依赖
 ├── pyproject.toml              # 项目元数据、Ruff 与 Pytest 配置（Python 3.11+）
 ├── .env.example                # 环境变量配置模板
-├── docs/                       # 部署与运维进阶文档
+├── docs/                       # 部署运维与运行时插件接入
+├── scripts/                    # Release 打包及安装
 ├── backend/
 │   ├── app.py                  # FastAPI 应用入口、鉴权与路由装配
 │   ├── api/                    # 主会话、消息、审批、插件、技能、待办和话题接口
 │   ├── core/                   # 配置、SQLite 存储、搜索和事件分发
 │   ├── agent/                  # 主会话、工具调用和上下文管理
 │   ├── runtime/                # 模型接入、后台任务、联网搜索和用量查询
-│   ├── knowledge/              # 知识库、Git 快照、夜间整理和简报
-│   ├── ops/                    # 受控运行器、安全重启、版本发现与无感更新器
+│   ├── knowledge/              # 实时归类、Wiki、Git 快照、Dreaming 和简报
+│   ├── ops/                    # 受控运行器、安全重启、更新器与主题补聚合命令
 │   ├── plugins/                # 插件安装、权限校验、看板、密钥和 Webhook
 │   └── safety/                 # 操作风险分级、审批和敏感信息处理
-├── frontend/                   # React 19、TypeScript 和 Vite 前端
+├── frontend/
+│   ├── src/                    # 潮汐 v2、Wiki 与插件 UI（React / TypeScript）
+│   └── test/                   # 前端单元与 Playwright 浏览器测试
 ├── tests/                      # 后端自动化测试套件
 └── assets/screenshots/         # README 展示截图
 ```
@@ -214,12 +221,15 @@ Neko 默认监听 `0.0.0.0:8000` 并自动在 `$AGENT_HOME/token`（`0600`）生
 .venv/bin/python -m pytest -q
 
 # 前端类型检查、构建与单元测试
-(cd frontend && npm run build && npm test)
+(cd frontend && npm ci && npm run build && npm test)
+
+# 浏览器测试（首次执行需安装浏览器及系统依赖）
+(cd frontend && npx playwright install chromium webkit && node --test --test-concurrency=1 test/*.browser.mjs)
 ```
 
 ---
 
 ## 插件与贡献
 
-- **官方插件市场**：**[https://github.com/Browallia/neko-plugins](https://github.com/Browallia/neko-plugins)**（MIT 协议）——收录苹果健康、Bark 推送等官方与社区插件，以及插件清单（`manifest.json`）开发规范。
+- **官方插件市场**：**[https://github.com/Browallia/neko-plugins](https://github.com/Browallia/neko-plugins)**（MIT 协议）——收录苹果健康、Bark 推送等官方与社区插件，以及插件清单（`plugin.json`）开发规范。
 - **参与贡献**：欢迎提交 Issue 反馈问题或发起 Pull Request。提交前请确保后端 `ruff check` / `pytest` 与前端 `npm run build` / `npm test` 全部通过，且不要在代码、测试或文档中引入真实密钥与本机绝对路径。版本发布流程见 [部署与运维进阶指南](docs/deployment-and-ops.md#版本发布流程维护者)。

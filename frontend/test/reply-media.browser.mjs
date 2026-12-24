@@ -5,12 +5,13 @@ import { fileURLToPath } from "node:url";
 import { chromium, webkit } from "playwright";
 import { createServer } from "vite";
 
-const png = readFileSync(new URL("../../assets/screenshots/desktop-chat-briefing.png", import.meta.url));
+// Keep the test independent of README screenshots.
+const png = readFileSync(new URL("../src/assets/02-curled.png", import.meta.url));
 const token = "reply-media-test";
 const media = Array.from({ length: 4 }, (_, index) => ({
   id: "img_" + String(index + 1).padStart(32, "0"),
   name: `preview-${index + 1}.png`, caption: `示意图 ${index + 1}`,
-  mime: "image/png", width: 2880, height: 1800, size_bytes: png.length,
+  mime: "image/png", width: png.readUInt32BE(16), height: png.readUInt32BE(20), size_bytes: png.length,
 }));
 let server;
 let base;
