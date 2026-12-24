@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, us
 import { BookOpen, ChevronDown, ChevronRight, Ellipsis, Folder, History, ListTree, Menu, Moon, PanelLeft, PanelRight, Pencil, Pin, Search, Sun, Trash2, Waypoints } from "lucide-react";
 import type { Space } from "../library";
 import type { AppEvent } from "../../hooks/use-events";
+import { resolveThemeAsset } from "../../lib/theme-assets.ts";
 import type { WikiGraphData, WikiGraphNode } from "../../lib/wiki/wiki-types";
 import { matchesWiki, wikiIndex } from "../../lib/wiki/wiki-index";
 import { parseWikiMarkdown } from "../../lib/wiki/wiki-markdown";
@@ -416,7 +417,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
           {mobile ? <Menu /> : <><span>Wiki</span><ChevronDown /></>}
         </button>
         <button type="button" className="wiki-return" aria-label="返回主会话" title="返回主会话" onClick={returnToMain}>
-          <img src="./avatar.png" alt="" />{!mobile && <strong>Neko</strong>}
+          <img src={resolveThemeAsset("avatar")} alt="" />{!mobile && <strong>Neko</strong>}
         </button>
         <button type="button" className="wiki-tree-toggle" aria-label={hideDirectory || mobile ? "打开目录" : "折叠目录"}
           title={hideDirectory || mobile ? "打开目录" : "折叠目录"} onClick={() => {

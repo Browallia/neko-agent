@@ -103,7 +103,7 @@
 .ac-preview {
   margin: 0;
   padding: 8px 10px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-command);
   font-size: 12px;
   line-height: 1.45;
   white-space: pre-wrap;

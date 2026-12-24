@@ -1,5 +1,16 @@
 /* Shared structure and motion. Brand hues are for marks, not text. */
 :root {
+  --font-sans:
+    "PingFang SC", "Hiragino Sans GB", "HarmonyOS Sans SC", "MiSans", "Inter",
+    -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif:
+    "Songti SC", "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC",
+    "STSong", Georgia, serif;
+  --font-mono:
+    "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+  --font-sandbox: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+  --font-command: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-thinking-detail: ui-monospace, monospace;
   --flow: cubic-bezier(.2, .8, .2, 1);
   --float: cubic-bezier(.22, 1, .36, 1);
   --exit: cubic-bezier(.4, 0, 1, 1);
@@ -20,6 +31,8 @@
   --radius-lg: 16px;
   --radius-xl: 20px;
   --radius-pill: 9999px;
+  --radius-sandbox-kpi: 10px;
+  --radius-sandbox-pill: 999px;
   --hairline: 1px solid var(--border-subtle);
   --control-sm: 24px;
   --control-md: 28px;
@@ -388,8 +401,10 @@
   --brand-local-track: color-mix(in srgb, var(--brand-local) 20%, transparent);
 }
 
-/* Original Tide prints, rasterized once at 2x; cats stay independent of the crop. */
+/* CSS artwork slots. Image element URLs are registered in theme-assets.ts. */
 :root {
+  --briefing-cat: url('../assets/01-dream.png');
+  --dream-cat: url('../assets/01-dream.png');
   --coast: url('../assets/tide/coast-day.webp');
   --dream-sea: url('../assets/tide/dream-day.webp');
   --air: url('../assets/tide/air-day.webp');

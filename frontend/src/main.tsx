@@ -1,6 +1,7 @@
 import { AppearancePicker } from "./components/appearance-picker";
 import { useAppearance } from "./hooks/use-appearance";
 import { currentResolvedTheme } from "./lib/theme";
+import { resolveThemeAsset } from "./lib/theme-assets";
 import { AttentionCards } from "./components/attention-cards";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -273,7 +274,6 @@ const WEEKDAY_OPTIONS = [
 type View = Scene | "主会话" | "历史" | "归档摘要" | "插件" | "Wiki";
 const WikiWorkspace = lazy(() => import("./components/wiki/wiki-workspace"));
 type Panel = "子任务" | "Dreaming 记忆" | "定时任务" | "模型与额度";
-const avatar = "./avatar.png";
 
 const turnClock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 
@@ -343,15 +343,15 @@ function Welcome({
 }) {
   const now = new Date(),
     minutes = now.getHours() * 60 + now.getMinutes();
-  const [art, title] =
+  const [art, slot, title] =
     minutes < 300 || minutes >= 1140
-      ? ["lamp", "晚安前，把今天轻轻收好吧。"]
+      ? ["lamp", "welcome_night", "晚安前，把今天轻轻收好吧。"] as const
       : minutes < 690
-        ? ["listen", "早安，今天也慢慢来。"]
-        : ["curled", "午后好，有什么想随手记下的吗？"];
+        ? ["listen", "welcome_morning", "早安，今天也慢慢来。"] as const
+        : ["curled", "welcome_day", "午后好，有什么想随手记下的吗？"] as const;
   return (
-    <section className="welcome">
-      <img className={art} src={"./" + art + ".png"} alt="" />
+    <section className="welcome" data-neko-part="welcome">
+      <img className={art} src={resolveThemeAsset(slot)} alt="" />
       <h1>{title}</h1>
       <p>
         和 Neko 随手说一句，即可自动归类、沉淀 Wiki，或交给后台执行器深度调研。
@@ -2523,7 +2523,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   const brand = (
     <button type="button" className="brand" aria-label="打开侧边栏" title="打开侧边栏" onClick={toggle}>
-      <img src={avatar} alt="" />
+      <img src={resolveThemeAsset("avatar")} alt="" />
     </button>
   );
 
@@ -2728,7 +2728,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         {nav("归档摘要", <Archive aria-hidden="true" />, summaries.length)}
       </nav>
       <div className="sidebar-rest" aria-hidden="true">
-        <img src="./curled.png" alt="" /><img src="./lamp.png" alt="" />
+        <img src={resolveThemeAsset("sidebar_rest_light")} alt="" />
+        <img src={resolveThemeAsset("sidebar_rest_dark")} alt="" />
       </div>
       <div className="sidebar-footer">
         <QuotaRingsWidget
@@ -2812,11 +2813,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       className={
         "shell " + ((wiki && !locked ? !mobile : collapsed) ? "rail " : "") + (mobile ? "mobile" : "")
       }
+      data-neko-part="shell"
     >
       <OpenMarkdownArtifact.Provider value={openMarkdownArtifact}>
       {!locked && (
         <>
-          <aside>{navBody}</aside>
+          <aside data-neko-part="sidebar">{navBody}</aside>
           <button className="mask" aria-label="关闭导航" title="关闭导航"
             inert={!mobile} onClick={() => setMobile(false)} />
         </>
@@ -2857,6 +2859,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 <button
                   type="button"
                   className="approval-top-pill"
+                  data-neko-protected="approval-card"
                   title="查看待确认操作"
                   aria-label={`${pendingApprovals.length} 项操作等待安全确认`}
                   onClick={() => setApprovalModalOpen(true)}
@@ -2941,7 +2944,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             onLocateTodo={(id) => go("主会话", id)}
           />
         )}
-        {pairingNotice && <div role="alert">
+        {pairingNotice && <div role="alert" data-neko-protected="device-pairing">
           {pairingNotice}
           <button type="button" aria-label="关闭配对提示" title="关闭配对提示" onClick={() => setPairingNotice("")}><X /></button>
         </div>}
@@ -2983,6 +2986,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {locked ? (
             <form
               className="login card"
+              data-neko-protected="login-gate"
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (loginPending) return;
@@ -3001,7 +3005,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 }
               }}
             >
-              <img src={avatar} width="80" alt="Neko" />
+              <img src={resolveThemeAsset("avatar")} width="80" alt="Neko" />
               <h2>访问主会话</h2>
               <input
                 name="key"
@@ -3054,7 +3058,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 />
               </>
             ) : (
-              <section ref={thread} className="thread" aria-live="polite">
+              <section ref={thread} className="thread" data-neko-part="chat-thread" aria-live="polite">
                 {active.length > limit && (
                   <button
                     className="pill older"
@@ -3197,7 +3201,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           <div className="actions">
                             {quoteButton(t, "user")}
                           </div>
-                          <div className="mine">
+                          <div className="mine" data-neko-part="bubble-user">
                             <QuoteBlock value={t} />
                             <Markdown text={t.content} inline />
                             <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
@@ -3205,8 +3209,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         </div>
                       )}
                       {showsReply(t) && <div className="reply">
-                        <img src={avatar} alt="助手" />
-                        <div className="reply-body">
+                        <img src={resolveThemeAsset("avatar")} alt="助手" />
+                        <div className="reply-body" data-neko-part="bubble-assistant">
                           <div className="reply-byline">
                             <strong>Neko</strong><time dateTime={t.created_at} title={timestamp}>{timestamp.slice(-5)}</time>
                           </div>
@@ -3413,7 +3417,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   {!matching.length && !indexing && (
                     <div className="empty">
                       <img
-                        src={search || selectedFilter ? "./search-empty.png" : "./empty.png"}
+                        src={resolveThemeAsset(search || selectedFilter ? "empty_search" : "empty_default")}
                         alt=""
                       />
                       {search || selectedFilter
@@ -4206,7 +4210,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       </div>
                     )}
                     <div className={"dream" + (isDreaming ? " is-dreaming" : "")}>
-                      <img className={isDreaming ? "thinking" : ""} src={isDreaming ? "./dream.png" : "./curled.png"} alt="" />
+                      <img className={isDreaming ? "thinking" : ""} src={resolveThemeAsset(isDreaming ? "dream_active" : "dream_idle")} alt="" />
                       <div className="dream-body">
                         <b>
                           {isDreaming
@@ -4385,6 +4389,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       {approvalModalOpen && pendingApprovals.length > 0 && (
         <ModalDialog
           className="approval-modal"
+          data-neko-protected="approval-card"
           sheet
           aria-label="待确认高危操作队列"
           onDismiss={() => setApprovalModalOpen(false)}
@@ -4441,7 +4446,7 @@ const pairCode = takePairCode(window.location, window.history);
 if (pairCode === null) {
   root.render(<App />);
 } else {
-  root.render(<p className="pairing-boot" role="status">正在配对设备…</p>);
+  root.render(<p className="pairing-boot" role="status" data-neko-protected="device-pairing">正在配对设备…</p>);
   void redeemDevicePairCode(pairCode).then(
     () => root.render(<App />),
     error => root.render(<App pairingError={

@@ -1,14 +1,6 @@
 @import "./tokens.css";
 @import "./motion.css";
 :root {
-  --font-sans:
-    "PingFang SC", "Hiragino Sans GB", "HarmonyOS Sans SC", "MiSans", "Inter",
-    -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-serif:
-    "Songti SC", "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC",
-    "STSong", Georgia, serif;
-  --font-mono:
-    "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
   --width: clamp(760px, 72vw, 960px);
   --pad: 32px;
   --bottom: 20px;

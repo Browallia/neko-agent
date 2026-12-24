@@ -97,6 +97,7 @@ export function ApprovalCard({
   return (
     <section
       className={"ac-card" + (compact ? " compact" : "")}
+      data-neko-protected="approval-card"
       aria-label="高危操作安全确认"
     >
       <div className="ac-head">

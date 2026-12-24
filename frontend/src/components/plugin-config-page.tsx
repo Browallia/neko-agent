@@ -437,7 +437,7 @@ export function PluginSwitch({ plugin, disabled, toggle }: {
   toggle: () => void;
 }) {
   return (
-    <button className="plugin-switch" type="button" role="switch"
+    <button className="plugin-switch" data-neko-protected="plugin-controls" type="button" role="switch"
       aria-label={`启用 ${plugin.manifest.name}`} aria-checked={plugin.enabled}
       disabled={disabled} onClick={toggle} />
   );

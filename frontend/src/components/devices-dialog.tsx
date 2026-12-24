@@ -44,7 +44,7 @@ export function SidebarDevicesButton({ count, onClick }: { count?: number | null
   const status = count === undefined ? "连接中" : count === null ? "重连中" : `${count} 在线`;
   const label = `设备 · ${status}`;
   return (
-    <button type="button" className="sidebar-footer-row sidebar-devices" aria-label={label} title={label}
+    <button type="button" className="sidebar-footer-row sidebar-devices" data-neko-protected="device-pairing" aria-label={label} title={label}
       aria-haspopup="dialog" onClick={onClick}>
       <MonitorSmartphone className="sidebar-devices-icon" size={16} aria-hidden="true" />
       <span className="sidebar-devices-count" aria-hidden="true">
@@ -235,7 +235,7 @@ export function DevicesDialog({ api, subscribe, onDismiss, openPlugins }: {
   }
 
   return (
-    <ModalDialog className="devices-dialog" sheet aria-labelledby="devices-title" onDismiss={onDismiss}>
+    <ModalDialog className="devices-dialog" data-neko-protected="device-pairing" sheet aria-labelledby="devices-title" onDismiss={onDismiss}>
       <header className="devices-dialog-head" data-sheet-header>
         <SheetHandle />
         <h2 id="devices-title">设备与连接</h2>

@@ -12,7 +12,7 @@ function CodeBlock({ lang, code, threshold }: { lang: string; code: string; thre
   const long = threshold !== undefined && code.split("\n").length > threshold;
   const [copied, setCopied] = useState(false);
   return (
-    <div className="md-code">
+    <div className="md-code" data-neko-part="md-code">
       <div className="md-code-head">
         <span>{lang || "code"}</span>
         <button
@@ -160,7 +160,7 @@ function renderTokens(tokens: Token[], options: { wiki?: WikiMarkdownOptions; tu
         } else if (tag === "table") {
           nodes.push(
             <div className="md-table-wrap" key={key}>
-              <table className="md-table">{children}</table>
+              <table className="md-table" data-neko-part="md-table">{children}</table>
             </div>,
           );
         } else if (/^h[1-6]$/.test(tag)) {
@@ -247,15 +247,15 @@ export const Markdown = memo(function Markdown({ text, inline = false, tutorial,
   tutorial?: TutorialMarkdown;
   collapsibleCodeThreshold?: number;
 }) {
-  if (tutorial) return text ? <div className="md">
+  if (tutorial) return text ? <div className="md" data-neko-part="md-root">
     {renderTokens(tutorialParser.parse(text, {}), { tutorial })}
   </div> : null;
   if (inline) return /\.md\b|#wiki\/page\//i.test(text) ? renderTokens(parser.parseInline(text, {})) : text;
   return text ? (
-    <div className="md">{renderTokens(parser.parse(text, {}), { threshold: collapsibleCodeThreshold })}</div>
+    <div className="md" data-neko-part="md-root">{renderTokens(parser.parse(text, {}), { threshold: collapsibleCodeThreshold })}</div>
   ) : null;
 });
 
 export function WikiMarkdownTokens({ tokens, link }: WikiMarkdownOptions & { tokens: Token[] }) {
-  return <div className="md">{renderTokens(tokens, { wiki: { link } })}</div>;
+  return <div className="md" data-neko-part="md-root">{renderTokens(tokens, { wiki: { link } })}</div>;
 }

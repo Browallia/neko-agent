@@ -96,7 +96,7 @@
 }
 
 .cat-thinking__detail code {
-  font: 11px/1.5 ui-monospace, monospace;
+  font: 11px/1.5 var(--font-thinking-detail);
   color: var(--text-secondary);
   white-space: pre-wrap;
   overflow-wrap: anywhere;

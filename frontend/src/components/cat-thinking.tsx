@@ -144,7 +144,7 @@ export function CatThinking({ liveStatus, since, children, stop, stopping }: {
   );
 
   return (
-    <div className="cat-thinking">
+    <div className="cat-thinking" data-neko-part="thinking">
       {hasStatus ? (
         <button
           className="cat-thinking__row cat-thinking__toggle"

@@ -1,4 +1,4 @@
-import { APPEARANCE_ATTRIBUTES, currentResolvedTheme } from "../lib/theme";
+import { APPEARANCE_ATTRIBUTES, currentResolvedTheme, readSandboxThemeAliases } from "../lib/theme";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Info, LayoutDashboard, Loader2, Play, RefreshCw, Sparkles } from "lucide-react";
 import type {
@@ -57,29 +57,8 @@ function currentHostViewport(): "mobile" | "desktop" {
   return window.innerWidth <= 640 ? "mobile" : "desktop";
 }
 
-const HOST_THEME_TOKENS = {
-  "--neko-bg": "--bg-canvas",
-  "--neko-surface": "--bg-surface",
-  "--neko-elevated": "--bg-elevated",
-  "--neko-text": "--text-primary",
-  "--neko-text-muted": "--text-secondary",
-  "--neko-border": "--border-default",
-  "--neko-accent": "--accent-primary",
-  "--neko-ok": "--status-ok",
-  "--neko-warn": "--status-warn",
-  "--neko-danger": "--status-danger",
-  "--neko-chart-1": "--accent-primary",
-  "--neko-chart-2": "--domain-work",
-  "--neko-chart-3": "--domain-life",
-  "--neko-chart-4": "--domain-stock",
-  "--neko-chart-5": "--status-warn",
-  "--neko-chart-6": "--status-danger",
-} as const;
-
 function hostThemeTokens(): Record<string, string> {
-  const css = window.getComputedStyle(document.documentElement);
-  return Object.fromEntries(Object.entries(HOST_THEME_TOKENS)
-    .map(([name, token]) => [name, css.getPropertyValue(token).trim()]));
+  return readSandboxThemeAliases(window.getComputedStyle(document.documentElement));
 }
 
 export function buildSandboxedSrcDoc(
@@ -87,20 +66,18 @@ export function buildSandboxedSrcDoc(
   theme: "light" | "dark",
   bridgeToken: string,
 ): string {
-  const tokens = hostThemeTokens();
-  const cssVars = Object.entries(tokens)
-    .map(([k, v]) => `${k}: ${v};`)
-    .join(" ");
+  // Keep token values out of HTML markup and apply each through the CSSOM.
+  const initialTokens = JSON.stringify(hostThemeTokens()).replace(/</g, "\\u003c");
   // Defense-in-depth: strip any residual forbidden meta/base tags on client too
   const safeFragment = fragmentHtml.replace(/<\s*(?:meta|base)\b[^>]*>/gi, "");
-  const safeToken = JSON.stringify(bridgeToken);
+  const safeToken = JSON.stringify(bridgeToken).replace(/</g, "\\u003c");
   return `<!DOCTYPE html>
 <html lang="zh-CN" data-theme="${theme}">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}">
-<style>
-:root { ${cssVars} }
+<style id="neko-card-theme">
+:root {}
 :root[data-theme="dark"] { color-scheme: dark; }
 * { box-sizing: border-box; }
 html, body {
@@ -108,7 +85,7 @@ html, body {
   padding: 0;
   background: var(--neko-bg);
   color: var(--neko-text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+  font-family: var(--neko-font-sandbox);
   font-size: 13px;
   line-height: 1.5;
   overflow-x: hidden;
@@ -116,10 +93,16 @@ html, body {
 body { padding: 12px; }
 svg { max-width: 100%; height: auto; }
 .neko-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
-.neko-kpi { background: var(--neko-surface); border: 1px solid var(--neko-border); border-radius: 10px; padding: 10px; }
-.neko-pill { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--neko-border); font-size: 11px; color: var(--neko-text-muted); }
+.neko-kpi { background: var(--neko-surface); border: 1px solid var(--neko-border); border-radius: var(--neko-radius-sandbox-kpi); padding: 10px; }
+.neko-pill { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--neko-radius-sandbox-pill); border: 1px solid var(--neko-border); font-size: 11px; color: var(--neko-text-muted); }
 @media (max-width: 560px) { body { padding: 10px; } .neko-grid { grid-template-columns: 1fr; } }
 </style>
+<script>
+(function() {
+  var style = document.getElementById("neko-card-theme").sheet.cssRules[0].style;
+  Object.entries(${initialTokens}).forEach(function(entry) { style.setProperty(entry[0], entry[1]); });
+})();
+</script>
 </head>
 <body>
 ${safeFragment}
@@ -149,7 +132,7 @@ ${safeFragment}
   };
   window.addEventListener("message", function(ev) {
     var msg = ev.data;
-    if (!msg || msg.token !== TOKEN) return;
+    if (ev.source !== window.parent || !msg || msg.token !== TOKEN) return;
     if (msg.type === "neko:theme" && msg.tokens && typeof msg.tokens === "object") {
       if (msg.theme) document.documentElement.setAttribute("data-theme", msg.theme);
       var root = document.documentElement.style;
@@ -952,6 +935,7 @@ export function PluginViewCard({
   return (
     <article
       className={`pvc-card${compact ? " is-compact" : ""}`}
+      data-neko-part="viz-card"
       data-plugin-id={current.plugin_id}
       data-view-id={current.view_id}
       data-view-mode={current.mode}

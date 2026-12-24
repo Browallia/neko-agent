@@ -232,7 +232,7 @@
   flex: none;
   width: 52px;
   height: 52px;
-  background: url('../assets/01-dream.png') center / contain no-repeat;
+  background: var(--briefing-cat) center / contain no-repeat;
 }
 .morning-wiki-section h3 small { display: block; font-size: 12px; font-weight: 450; margin-top: 3px; color: var(--text-secondary); }
 .morning-briefing .morning-report-link { color: var(--accent-primary); white-space: nowrap; font-size: 12.5px; gap: 3px; }

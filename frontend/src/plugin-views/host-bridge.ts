@@ -1,6 +1,6 @@
 import type { Api } from "../components/plugins";
 import type { SubscribeEvents } from "../hooks/use-events";
-import { APPEARANCE_ATTRIBUTES, currentResolvedTheme } from "../lib/theme.ts";
+import { APPEARANCE_ATTRIBUTES, currentResolvedTheme, readSandboxThemeAliases } from "../lib/theme.ts";
 import { ownWorkbenchHash, type ComposeRequest, type PluginCompose } from "./workbench-context.ts";
 
 import type { HostBridge, HostRoute, PluginRequest, ScopedEvent, ThemeSnapshot, ToastTone } from "../../../docs/workbench-bridge";
@@ -214,12 +214,7 @@ function readTheme(): ThemeSnapshot {
     const key = computed.item(index);
     if (key.startsWith("--")) tokens[key] = computed.getPropertyValue(key).trim();
   }
-  for (const [name, key] of Object.entries({
-    bg: "bg-canvas", surface: "bg-surface", elevated: "bg-elevated", text: "text-primary", "text-muted": "text-secondary",
-    border: "border-default", accent: "accent-primary", ok: "status-ok", warn: "status-warn", danger: "status-danger",
-  })) {
-    tokens[`--neko-${name}`] ??= tokens[`--${key}`] ?? "";
-  }
+  for (const [name, value] of Object.entries(readSandboxThemeAliases(computed))) tokens[name] ??= value;
   return {
     theme: currentResolvedTheme(), palette: root.dataset.palette ?? "tide",
     viewport: window.innerWidth <= 640 ? "mobile" : "desktop",

@@ -106,6 +106,7 @@ test("device launcher works expanded, on the 40px rail, and in the mobile drawer
       await launcher.click();
       const dialog = page.getByRole("dialog", { name: "设备与连接" });
       await dialog.getByRole("img", { name: "设备连接二维码" }).waitFor();
+      assert.equal(await dialog.getAttribute("data-neko-protected"), "device-pairing");
       assert.equal(await dialog.getByText(/当前仅监听本机/).count(), 0);
       const link = dialog.getByRole("textbox", { name: "设备连接链接" });
       assert.equal(await link.inputValue(), "https://example.net/neko/?pair=ABCD2345");
@@ -242,6 +243,7 @@ test("pairing cleans the address before redemption and locks on device revocatio
     activeToken = "revoked";
     publish({ type: "device_revoked" });
     await page.getByRole("heading", { name: "访问主会话" }).waitFor();
+    assert.equal(await page.locator("form.login").getAttribute("data-neko-protected"), "login-gate");
     assert.equal(await page.evaluate(() => localStorage.getItem("agentToken")), null);
   } finally {
     await browser.close();

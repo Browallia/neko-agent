@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { Window } from "happy-dom";
+import { resolveThemeAsset, type ThemeAssetSlot } from "../src/lib/theme-assets.ts";
 import {
-  applyAppearance, PALETTES, persistAppearance, readAppearance, resolveTheme, THEME_MODES,
+  APPEARANCE_ATTRIBUTES, applyAppearance, PALETTES, persistAppearance, readAppearance, resolveTheme, THEME_MODES,
   type Appearance,
 } from "../src/lib/theme.ts";
 
@@ -12,6 +13,26 @@ const css = readFileSync(new URL("../src/styles/tokens.css", import.meta.url), "
 const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
 const bootstrap = html.match(/<script>([\s\S]*?)<\/script>/)![1];
 const blocks = Array.from(css.matchAll(/([^{}]+)\{([^{}]*)\}/g));
+
+test("built-in image slots keep the original artwork", () => {
+  const assets: Record<ThemeAssetSlot, string> = {
+    avatar: "avatar.png",
+    welcome_morning: "03-listen.png",
+    welcome_day: "02-curled.png",
+    welcome_night: "04-lamp.png",
+    sidebar_rest_light: "02-curled.png",
+    sidebar_rest_dark: "04-lamp.png",
+    empty_default: "empty.png",
+    empty_search: "search-empty.png",
+    dream_idle: "02-curled.png",
+    dream_active: "01-dream.png",
+  };
+  for (const [slot, file] of Object.entries(assets)) {
+    const url = resolveThemeAsset(slot as ThemeAssetSlot);
+    assert.equal(url, new URL("../src/assets/" + file, import.meta.url).href);
+    assert.equal(readFileSync(new URL(url)).subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+  }
+});
 
 function tokens(palette: string, mode: string) {
   const block = blocks.find(([, selector]) => selector.includes(`.theme-swatches[data-palette="${palette}"]`) &&
@@ -115,4 +136,10 @@ test("persist mode and palette independently; denied storage does not prevent ap
   assert.equal(window.document.documentElement.dataset.resolvedTheme, "dark");
   assert.equal(window.document.documentElement.dataset.theme, "system");
   assert.equal(window.document.querySelector('meta[name="theme-color"]')?.getAttribute("content"), "#121212");
+  const root = window.document.documentElement;
+  const revision = root.dataset.themeRevision;
+  assert.ok(revision);
+  assert.ok(APPEARANCE_ATTRIBUTES.includes("data-theme-revision"));
+  applyAppearance(window.document, { theme: "system", palette: "ink" }, true);
+  assert.notEqual(root.dataset.themeRevision, revision);
 });

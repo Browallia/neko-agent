@@ -354,7 +354,12 @@ test("PluginViewCard Mode B sandbox_html enforces sandbox='allow-scripts' withou
 
   // Defense-in-depth: buildSandboxedSrcDoc strips residual <meta> tags from fragment
   window.document.documentElement.style.setProperty("--bg-canvas", "#1c1816");
-  t.after(() => window.document.documentElement.style.removeProperty("--bg-canvas"));
+  const tokenValue = '"</script><p id=unexpected>"';
+  window.document.documentElement.style.setProperty("--font-sandbox", tokenValue);
+  t.after(() => {
+    window.document.documentElement.style.removeProperty("--bg-canvas");
+    window.document.documentElement.style.removeProperty("--font-sandbox");
+  });
   const built = buildSandboxedSrcDoc(
     '<meta http-equiv="refresh" content="0;url=https://evil.example"><p>safe</p>',
     "dark",
@@ -362,7 +367,9 @@ test("PluginViewCard Mode B sandbox_html enforces sandbox='allow-scripts' withou
   );
   assert.ok(!built.includes("evil.example"));
   assert.ok(built.includes('data-theme="dark"'));
-  assert.match(built, /--neko-bg: #1c1816;/);
+  assert.ok(built.includes('"--neko-bg":"#1c1816"'));
+  assert.ok(built.includes('\\u003c/script>\\u003cp id=unexpected>'));
+  assert.ok(!built.includes(tokenValue));
 });
 
 test("PluginViewCard live_render=false renders placeholder and expands on click via renderView", async (t) => {

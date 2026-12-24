@@ -73,7 +73,10 @@ const sandboxSource = `export function createWorkbench(bridge, root, routeHash) 
   root.append(heading, detail);
   root.dataset.hash = bridge.nav.getHash();
   bridge.nav.subscribe(hash => root.dataset.hash = hash);
-  bridge.theme.subscribe(theme => root.dataset.themeEvents = theme.theme);
+  bridge.theme.subscribe(theme => {
+    root.dataset.themeEvents = theme.theme;
+    root.dataset.chart2 = theme.tokens['--neko-chart-2'];
+  });
   bridge.events.subscribe(event => {
     if (event.type === 'plugin_event') root.dataset.lastPluginEvent = event.event;
     else if (event.type !== 'sync') root.dataset.otherEvent = event.type;
@@ -226,6 +229,10 @@ for (const [browserType, width] of [[chromium, 1280], [webkit, 390]]) {
     await page.evaluate(() => document.documentElement.dataset.resolvedTheme = "dark");
     await frame.locator('[data-theme-events="dark"]').waitFor();
     assert.equal(await frame.locator("html").evaluate(el => getComputedStyle(el).getPropertyValue("--domain-work-bg").trim()), "#243447");
+    await page.addStyleTag({ content: ':root[data-palette][data-resolved-theme] { --domain-work: #123456; }' });
+    await page.evaluate(() => { document.documentElement.dataset.themeRevision = "100"; });
+    await frame.locator('[data-chart2="#123456"]').waitFor();
+    assert.equal(await frame.locator("html").evaluate(el => getComputedStyle(el).getPropertyValue("--neko-chart-2").trim()), "#123456");
     await frame.getByRole("button", { name: "隔离自检" }).click();
     await frame.locator('#detail').filter({ hasText: /"origin":"null","allowed":\[\]/ }).waitFor();
     assert.equal(api.probe(), 0);
@@ -291,9 +298,12 @@ test("Trust confirmation distinguishes a sandbox from same-origin opt-in on a 39
   const api = await mock(page);
   for (const [item, tier, buttonLabel] of [[trustSandbox, "sandbox_iframe", "信任并启用"], [trustTrusted, "trusted_esm", "确认高信任并启用"]]) {
     await page.goto(base + `/#plugins/${item.manifest.id}`);
-    await page.getByRole("switch", { name: `启用 ${item.manifest.name}` }).click();
+    const toggle = page.getByRole("switch", { name: `启用 ${item.manifest.name}` });
+    assert.equal(await toggle.getAttribute("data-neko-protected"), "plugin-controls");
+    await toggle.click();
     const dialog = page.getByRole("dialog", { name: `启用「${item.manifest.id}」` });
     await dialog.getByText(tier, { exact: true }).waitFor();
+    assert.equal(await dialog.getAttribute("data-neko-protected"), "plugin-trust-dialog");
     const confirm = dialog.getByRole("button", { name: buttonLabel, exact: true });
     const box = await confirm.boundingBox();
     assert.ok(box.height >= 44 && box.x + box.width <= 390);
@@ -305,6 +315,8 @@ test("Trust confirmation distinguishes a sandbox from same-origin opt-in on a 39
     await confirm.click();
     await request;
     await dialog.waitFor({ state: "detached" });
+    await page.locator('button[role="switch"]:enabled').filter({ visible: true })
+      .and(toggle).waitFor();
   }
   assert.deepEqual(api.enables.map(([, body]) => body.fingerprint), [trustSandbox.fingerprint, trustTrusted.fingerprint]);
 });

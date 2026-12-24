@@ -113,6 +113,11 @@ async function setup(browser, width, height, touch = false) {
     const arc = CanvasRenderingContext2D.prototype.arc;
     const clear = CanvasRenderingContext2D.prototype.clearRect;
     const fill = CanvasRenderingContext2D.prototype.fill;
+    const fillText = CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText = function (...args) {
+      if (this.canvas.matches(".wiki-graph-canvas")) window.wikiLabelFont = this.font;
+      return fillText.apply(this, args);
+    };
     CanvasRenderingContext2D.prototype.fill = function (...args) {
       if (this.canvas.matches(".wiki-graph-canvas")) window.wikiInks?.push(this.fillStyle);
       return fill.apply(this, args);
@@ -328,6 +333,11 @@ test("desktop Wiki visits, edits, searches, creates, deletes and rolls back thro
     await page.getByRole("button", { name: /琥珀暖纸 Hearth/ }).click();
     // Check the actual selected node ink, without a mode or route change that could remount the canvas.
     await page.waitForFunction(() => window.wikiInks?.includes("#9e4a1f"));
+    const originalCanvas = await canvas.elementHandle();
+    await page.addStyleTag({ content: ':root[data-palette][data-resolved-theme] { --font-sans: Georgia, serif; --accent-primary: #123456; }' });
+    await page.evaluate(() => { document.documentElement.dataset.themeRevision = "100"; });
+    await page.waitForFunction(() => window.wikiInks?.includes("#123456") && window.wikiLabelFont?.includes("Georgia"));
+    assert.equal(await originalCanvas.evaluate(el => el === document.querySelector(".wiki-graph-canvas")), true);
     await page.keyboard.press("Escape");
     await page.locator(".theme-picker").waitFor({ state: "hidden" });
     await page.keyboard.press("Escape");

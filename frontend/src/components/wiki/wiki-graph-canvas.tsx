@@ -36,7 +36,7 @@ export function WikiGraphCanvas({ root, nodes, edges, selected, hits, focus, onS
     let pulseStart = -Infinity;
     let hoverStart = -Infinity;
     let palette = readPalette();
-    const font = getComputedStyle(el).fontFamily || "sans-serif";
+    let font = readFont();
     // All glyphs use a 24-unit view box. Cache paths across animation frames.
     const glyphs = {
       concept: new Path2D("M2 6q3 -3 6 0t6 0t7 0 M2 12q3 -3 6 0t6 0t7 0 M2 18q3 -3 6 0t6 0t7 0"),
@@ -59,6 +59,10 @@ export function WikiGraphCanvas({ root, nodes, edges, selected, hits, focus, onS
       return { ...result, x: result.x + 14, y: result.y + 5 };
     }
     const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+    function readFont() {
+      return getComputedStyle(el).fontFamily || "sans-serif";
+    }
 
     function readPalette() {
       const style = getComputedStyle(document.documentElement);
@@ -296,8 +300,13 @@ export function WikiGraphCanvas({ root, nodes, edges, selected, hits, focus, onS
     }
     const resizeObserver = new ResizeObserver(resize);
     resizeObserver.observe(el);
-    const theme = new MutationObserver(() => { palette = readPalette(); schedule(); });
+    const theme = new MutationObserver(() => {
+      palette = readPalette();
+      font = readFont();
+      schedule();
+    });
     theme.observe(document.documentElement, { attributes: true, attributeFilter: APPEARANCE_ATTRIBUTES });
+    document.fonts.addEventListener("loadingdone", schedule);
     resize();
     if (layout.points.length <= 120) {
       layout.simulation.tick(24);
@@ -433,6 +442,7 @@ export function WikiGraphCanvas({ root, nodes, edges, selected, hits, focus, onS
       cancelAnimationFrame(frame);
       resizeObserver.disconnect();
       theme.disconnect();
+      document.fonts.removeEventListener("loadingdone", schedule);
       el.removeEventListener("pointerdown", down);
       el.removeEventListener("pointermove", move);
       el.removeEventListener("pointerup", end);

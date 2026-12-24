@@ -29,7 +29,7 @@ async function open(t, width, height, { rail = false, engine = browser, hasTouch
     mode: "sandbox_html", status: "ok", rendered: true, live_render: true,
     plugin_id: "example", plugin_name: "示例", view_id: "sandbox", title: "色板预览沙箱",
     height_hint: 160, max_height: 300,
-    html: '<button onclick="this.textContent=\'已保留\'">插件状态</button><p class="chart" style="color:var(--neko-chart-2)">图表文字</p>',
+    html: '<button onclick="this.textContent=\'已保留\'">插件状态</button><p class="chart neko-kpi" style="color:var(--neko-chart-2)">图表文字</p>',
   };
   await page.route("**/api/**", route => {
     const { pathname } = new URL(route.request().url());
@@ -52,9 +52,13 @@ test("keyboard, theme persistence, live system changes and sandbox palette updat
   const trigger = page.locator(".sidebar-theme");
   const panel = page.getByRole("group", { name: "切换外观主题" });
   const iframe = page.frameLocator("iframe.pvc-sandbox-frame");
+  const chart = iframe.locator(".chart");
   const iframeState = iframe.getByRole("button", { name: "插件状态" });
   await iframeState.click();
   const srcDoc = await page.locator("iframe.pvc-sandbox-frame").getAttribute("srcdoc");
+  assert.equal(await trigger.getAttribute("data-neko-protected"), "appearance-picker");
+  assert.equal(await page.locator(".pvc-card").getAttribute("data-neko-part"), "viz-card");
+  assert.equal(await chart.evaluate(el => getComputedStyle(el).borderRadius), "10px");
   assert.equal(await iframe.locator("html").evaluate(el => getComputedStyle(el).backgroundColor), "rgb(255, 254, 250)");
   assert.equal(await page.locator(".md-code").evaluate(el => getComputedStyle(el).backgroundColor), "rgb(244, 243, 237)");
   await trigger.focus();
@@ -82,12 +86,19 @@ test("keyboard, theme persistence, live system changes and sandbox palette updat
   assert.equal(await page.locator('meta[name="theme-color"]').getAttribute("content"), "#1c1816");
   await iframe.locator('html[data-theme="dark"]').waitFor();
   assert.equal(await iframe.locator("html").evaluate(el => getComputedStyle(el).backgroundColor), "rgb(28, 24, 22)");
-  const oldChartInk = await iframe.locator(".chart").evaluate(el => getComputedStyle(el).color);
+  const oldChartInk = await chart.evaluate(el => getComputedStyle(el).color);
   assert.equal(await page.locator(".md-code").evaluate(el => getComputedStyle(el).backgroundColor), "rgb(22, 19, 17)");
   if (process.env.NEKO_THEME_SHOTS) await page.screenshot({ path: `${process.env.NEKO_THEME_SHOTS}/theme-desktop.png` });
   await panel.getByRole("button", { name: /墨白极简 Ink/ }).click();
   await iframe.locator('html[style*="#121212"]').waitFor();
-  assert.notEqual(await iframe.locator(".chart").evaluate(el => getComputedStyle(el).color), oldChartInk);
+  assert.notEqual(await chart.evaluate(el => getComputedStyle(el).color), oldChartInk);
+  await page.addStyleTag({ content: ':root[data-palette][data-resolved-theme] { --font-sandbox: Georgia, serif; --radius-sandbox-kpi: 18px; --domain-work: #123456; }' });
+  await page.evaluate(() => { document.documentElement.dataset.themeRevision = "100"; });
+  const iframeContext = await (await page.locator("iframe.pvc-sandbox-frame").elementHandle()).contentFrame();
+  await iframeContext.waitForFunction(() => {
+    const style = getComputedStyle(document.querySelector(".chart"));
+    return style.fontFamily === "Georgia, serif" && style.borderRadius === "18px" && style.color === "rgb(18, 52, 86)";
+  });
   assert.equal(await iframe.getByRole("button", { name: "已保留" }).count(), 1, "palette swaps must not reload iframe");
   assert.equal(await page.locator("iframe.pvc-sandbox-frame").getAttribute("srcdoc"), srcDoc);
   await page.keyboard.press("Escape");

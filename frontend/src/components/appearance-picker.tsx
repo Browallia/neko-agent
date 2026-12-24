@@ -21,9 +21,9 @@ export function AppearancePicker({ theme, palette, setTheme, setPalette }: Appea
   const title = `外观主题：${label} · ${palettes[palette][0]}`;
   return (
     <>
-      <button type="button" className="sidebar-theme" aria-label={title} title={title}
+      <button type="button" className="sidebar-theme" data-neko-protected="appearance-picker" aria-label={title} title={title}
         popoverTarget="sidebar-theme-picker"><Icon aria-hidden="true" /></button>
-      <div popover="auto" id="sidebar-theme-picker" className="theme-picker" role="group" aria-label="切换外观主题"
+      <div popover="auto" id="sidebar-theme-picker" className="theme-picker" data-neko-protected="appearance-picker" role="group" aria-label="切换外观主题"
         onToggle={event => {
           if (event.newState === "open") {
             event.currentTarget.querySelector<HTMLButtonElement>('.theme-modes [aria-pressed="true"]')?.focus();

@@ -11,7 +11,7 @@
 .dream-report-toolbar a { white-space: nowrap; color: var(--accent-hover); font-size: 12px; }
 .dream-report .dream-hero {
   --scene: var(--dream-sea);
-  --cat: url('../assets/01-dream.png');
+  --cat: var(--dream-cat);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 10px;

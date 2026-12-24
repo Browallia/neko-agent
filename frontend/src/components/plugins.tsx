@@ -316,7 +316,7 @@ function PluginTrustDialog({ item, confirm, dismiss }: { item: Plugin; confirm()
   const high = tier === "trusted_esm";
   const [acknowledged, setAcknowledged] = useState(false);
   const Icon = high || !tier ? TriangleAlert : ShieldCheck;
-  return <ModalDialog className="plugin-trust" sheet data-risk={high ? "high" : "standard"}
+  return <ModalDialog className="plugin-trust" data-neko-protected="plugin-trust-dialog" sheet data-risk={high ? "high" : "standard"}
     aria-labelledby={heading} onDismiss={dismiss}>
     <header data-sheet-header>
       <SheetHandle />

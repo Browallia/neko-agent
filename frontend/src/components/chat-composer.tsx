@@ -58,7 +58,7 @@ export function ChatComposer({
   }, [input]);
 
   return (
-    <div className="composer">
+    <div className="composer" data-neko-part="composer">
       {quote && (
         <div className="quote-preview">
           {quotePreview}
