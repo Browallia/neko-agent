@@ -6,9 +6,10 @@ from functools import partial
 from pathlib import Path
 
 import pytest
+from starlette.requests import Request
 
 import neko_plugin_sdk as sdk
-from backend.api.plugins import HostPreferencesPatch
+from backend.api.plugins import HostPreferencesPatch, receive_webhook
 from backend.core import config, events, storage
 from backend.knowledge import dreaming
 from backend.plugins import briefing_bus, digest_bus, manager, preferences
@@ -269,6 +270,13 @@ def test_manifest_reserves_collect_digest_for_host_protocol(tmp_path, surface):
 
 
 def test_v1_adapter_passes_dates_timezone_and_force_with_no_facts(root):
+    sparkline = {
+        "label": "Trend",
+        "values": [1, 2],
+        "unit": "h",
+        "dates": ["2026-12-20", "2026-12-21"],
+    }
+
     class Old(sdk.PluginBase):
         def __init__(self):
             self.requests = []
@@ -280,6 +288,7 @@ def test_v1_adapter_passes_dates_timezone_and_force_with_no_facts(root):
                 "section_id": "old",
                 "title": "Old",
                 "facts": ["must not cross over"],
+                "sparkline": sparkline,
             }
 
     old = Old()
@@ -296,7 +305,7 @@ def test_v1_adapter_passes_dates_timezone_and_force_with_no_facts(root):
         adapter = digest_bus.V1BriefingAdapter(old)
         assert await adapter.collect_digest(replace(REQUEST, scope="dreaming")) is None
         item = await adapter.collect_digest(REQUEST)
-        assert item == sdk.DigestItem("old", "Old") and item.facts == []
+        assert item == sdk.DigestItem("old", "Old", sparkline=sparkline)
         with pytest.raises(FrozenInstanceError):
             item.title = "changed"
         req = replace(
@@ -304,6 +313,7 @@ def test_v1_adapter_passes_dates_timezone_and_force_with_no_facts(root):
         )
         [card] = await bus.collect(req, base_date=REQUEST.period_key)
         assert card["facts"] == []
+        assert card["sparkline"] == {**sparkline, "values": [1.0, 2.0]}
         assert old.requests[-1] == sdk.BriefingRequest(
             "daily",
             REQUEST.period_key,
@@ -347,6 +357,51 @@ def test_v1_adapter_passes_dates_timezone_and_force_with_no_facts(root):
         assert old.requests[-2:] == [expected_request, expected_request]
         assert not await bus.collect(replace(req, scope="dreaming"))
         assert await sdk.PluginBase.collect_digest(old, REQUEST) is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "values, dates, expected_values, keep_dates",
+    [
+        ([1, 2], ["2026-12-22", "2026-12-24"], [1.0, 2.0], True),
+        ([1, 2], None, [1.0, 2.0], False),
+        ([1, 2], ["2026-12-22"], [1.0, 2.0], False),
+        ([1, 2], ["2026-12-22", "2026-02-29"], [1.0, 2.0], False),
+        ([1, 2], ["2026-12-22", "2026-W52-3"], [1.0, 2.0], False),
+        ([1, 2], ["2026-12-22", 20261223], [1.0, 2.0], False),
+        ([1, 2], "2026-12-22", [1.0, 2.0], False),
+        (
+            [1, float("nan"), 3],
+            ["2026-12-22", "2026-12-23", "2026-12-24"],
+            [1.0, 3.0],
+            False,
+        ),
+        ([1, float("nan"), 3], ["2026-12-22", "2026-12-23"], [1.0, 3.0], False),
+        ([1] * 31, ["2026-12-22"] * 31, [1.0] * 31, True),
+        ([1] * 32, ["2026-12-22"] * 32, [1.0] * 31, False),
+        ([1] * 32, ["2026-12-22"] * 31, [1.0] * 31, False),
+    ],
+)
+def test_sparkline_dates_are_validated_and_cached(
+    root, values, dates, expected_values, keep_dates
+):
+    class Native(sdk.PluginBase):
+        async def collect_digest(self, request):
+            sparkline = {"label": "Trend", "values": values, "unit": "h"}
+            if dates is not None:
+                sparkline["dates"] = dates
+            return sdk.DigestItem("chart", "Trend", sparkline=sparkline)
+
+    async def scenario():
+        bus = digest_bus.DigestAggregator({PID: _package(Native(None))})
+        [card] = await bus.briefing_sections(REQUEST, now=NOW)
+        expected = {"label": "Trend", "values": expected_values, "unit": "h"}
+        if keep_dates:
+            expected["dates"] = dates
+        assert card["sparkline"] == expected
+        [cached] = bus.cached(REQUEST.scope, REQUEST.period_key, current=True)
+        assert cached["sparkline"] == expected
 
     asyncio.run(scenario())
 
@@ -671,6 +726,171 @@ def _seed_cache(db, plugin_id, periods):
             {"display": {}},
             key,
         )
+
+
+@pytest.mark.parametrize(
+    "entrypoint", ["webhook", "action", "background_task", "worker_thread"]
+)
+def test_plugin_data_write_invalidates_only_own_current_cards(
+    root, monkeypatch, entrypoint
+):
+    now = NOW
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(digest_bus, "datetime", Clock)
+    monkeypatch.setattr(dreaming, "datetime", Clock)
+    published = []
+    monkeypatch.setattr(events, "publish", lambda kind, *args: published.append(kind))
+    token = "digest-webhook-token-for-testing"
+    manifest = _manifest(
+        capabilities=["digest", "webhooks", "ui_slots"],
+        permissions=["storage:own", "secrets:own", "http:webhook"],
+        config_schema={
+            "type": "object",
+            "properties": {"token": {"type": "string", "x-secret": True}},
+            "additionalProperties": False,
+        },
+        webhooks=[
+            {
+                "endpoint": "updates",
+                "methods": ["POST"],
+                "auth": {"type": "bearer_secret", "secret_field": "token"},
+                "handler": "ingest",
+            },
+        ],
+        ui_slots=[
+            {
+                "slot": "settings.panel",
+                "actions": [{"id": "sync_now", "label": "Sync now"}],
+            },
+        ],
+    )
+    source = _write(
+        root / "src",
+        manifest,
+        """
+from neko_plugin_sdk import DigestItem, PluginBase, atomic_write_text
+class Demo(PluginBase):
+    def persist(self, value):
+        self.ctx.data_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(self.ctx.data_dir / "digest.txt", value)
+        self.ctx.invalidate_digest_cache()
+
+    async def sync_now(self):
+        self.persist("fresh")
+        return {"ok": True}
+
+    async def ingest(self, request):
+        self.persist(request.body_bytes.decode())
+        return {"ok": True}
+
+    async def collect_digest(self, request):
+        value = (self.ctx.data_dir / "digest.txt").read_text()
+        return DigestItem("card", value, subtitle=request.start_date)
+""",
+    )
+    today = NOW.date()
+    daily_key = today.isoformat()
+    iso_week = today.isocalendar()
+    current_week = f"{iso_week.year:04d}-W{iso_week.week:02d}"
+    default_week = digest_bus.previous_completed_week_key(today)
+    history_day = (today - timedelta(days=1)).isoformat()
+    history_week = digest_bus.previous_completed_week_key(today - timedelta(weeks=2))
+    current = {("daily", daily_key), ("weekly", current_week), ("weekly", default_week)}
+    history = {("daily", history_day), ("weekly", history_week)}
+    peer = "digest-peer"
+
+    async def scenario():
+        nonlocal now
+        host = manager.PluginManager(root, root / "builtins")
+        manager.set_host(host)
+        await host.start()
+        installed = await host.external("local", str(source), PID)
+        await host.configure(PID, {"token": token}, [])
+        await host.enable(PID, True, installed["fingerprint"], confirm=True)
+        package = host.get(PID)
+        instance = package.instance
+        instance.persist("old")
+        for scope, key in current | history:
+            request = replace(REQUEST, scope=scope, period_key=key)
+            [card] = await host.digest_bus.briefing_sections(request, now=NOW)
+            assert card["title"] == "old"
+
+        with storage.database() as db:
+            _seed_cache(db, peer, current | history)
+            before = {
+                (scope, key): storage.list_plugin_briefing_sections(db, scope, key)
+                for scope, key in current | history
+            }
+        published.clear()
+        if entrypoint == "action":
+            assert await host.action(PID, "sync_now") == {"ok": True}
+        elif entrypoint == "webhook":
+            async def receive():
+                return {"type": "http.request", "body": b"fresh"}
+
+            request = Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "query_string": b"",
+                    "headers": [(b"authorization", f"Bearer {token}".encode())],
+                },
+                receive,
+            )
+            response = await receive_webhook(host, PID, "updates", request)
+            assert response.status_code == 200
+        elif entrypoint == "worker_thread":
+            await asyncio.to_thread(instance.persist, "fresh")
+        else:
+            await asyncio.create_task(instance.sync_now())
+        assert published == ["briefing"]
+
+        with storage.database() as db:
+            for (scope, key), old_cards in before.items():
+                expected = (
+                    [card for card in old_cards if card["plugin_id"] == peer]
+                    if (scope, key) in current
+                    else old_cards
+                )
+                assert storage.list_plugin_briefing_sections(db, scope, key) == expected
+        historical = await dreaming.briefing(date=history_day)
+        [card] = [
+            card for card in historical["plugin_sections"] if card["plugin_id"] == PID
+        ]
+        assert card["title"] == "old"
+        assert (await dreaming.briefing())["plugin_sections"][0]["title"] == "fresh"
+        for key in (current_week, default_week):
+            [card] = (await dreaming.briefing_weekly(week=key))["plugin_sections"]
+            assert card["title"] == "fresh"
+
+        retired_context = instance.ctx
+        await host.reload(PID)
+        assert (await dreaming.briefing())["plugin_sections"][0]["title"] == "fresh"
+        published.clear()
+        retired_context.invalidate_digest_cache()
+        assert not published
+        [cached] = host.digest_bus.cached("daily", daily_key, current=True)
+        assert cached["title"] == "fresh"
+
+        # The first read after midnight backfills the edition invalidated on its own day.
+        host.get(PID).instance.persist("updated before midnight")
+        now += timedelta(days=1)
+        historical = await dreaming.briefing(date=daily_key)
+        assert historical["is_today"] is False
+        [rebuilt] = [
+            card for card in historical["plugin_sections"] if card["plugin_id"] == PID
+        ]
+        assert rebuilt["title"] == "updated before midnight"
+        assert rebuilt["subtitle"] == (today - timedelta(days=2)).isoformat()
+        assert (await dreaming.briefing(date=daily_key)) == historical
+        await host.close()
+
+    asyncio.run(scenario())
 
 
 def test_manager_lifecycle_invalidates_current_only_until_uninstall(root, monkeypatch):

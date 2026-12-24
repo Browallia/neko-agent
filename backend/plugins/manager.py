@@ -325,6 +325,9 @@ class PluginManager:
                     host_credentials=self._service_credentials,
                     changed=partial(self.changed, package.id),
                     badge=partial(self.set_badge, package),
+                    invalidate_digest_cache=partial(
+                        self._invalidate_plugin_digest_cache, generation
+                    ),
                 )
             )
             validate_entry(package, instance, self.channel)
@@ -731,6 +734,24 @@ class PluginManager:
 
     def package_skills_view(self, package: Package) -> list[dict]:
         return self._skill_bridge.package_skills_view(package)
+
+    def _invalidate_plugin_digest_cache(self, generation: PluginGeneration) -> None:
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is self.loop:
+            package = generation.package
+            if self.packages.get(package.id) is package and generation.current():
+                self.invalidate_current_digest_cache(package.id, detach_dreaming=False)
+        elif self.loop.is_running():
+            try:
+                self.loop.call_soon_threadsafe(
+                    self._invalidate_plugin_digest_cache, generation
+                )
+            except RuntimeError:
+                if not self.loop.is_closed():
+                    raise
 
     def invalidate_current_digest_cache(self, plugin_id, **kwargs):
         self.digest_bus.invalidate_current_digest_cache(plugin_id, **kwargs)
