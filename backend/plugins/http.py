@@ -5,9 +5,10 @@ import codecs
 import json
 import re
 
+import anyio
 from fastapi import HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
@@ -118,15 +119,14 @@ class ManagedStream(StreamingResponse):
             await send({"type": "http.response.start", "status": 404, "headers": []})
             await send({"type": "http.response.body", "body": b""})
             return
-        await send(
-            {
-                "type": "http.response.start",
-                "status": self.status_code,
-                "headers": self.raw_headers,
-            }
-        )
+        # Register before sending headers, but don't pull any body until ASGI
+        # accepts the start frame. Unload can cancel the pump even at that await.
+        headers_sent = asyncio.Event()
 
         async def pump():
+            await headers_sent.wait()
+            if self.package.instance is not self.instance or events.is_shutting_down():
+                return
             try:
                 async for chunk in self.body_iterator:
                     body = (
@@ -149,19 +149,31 @@ class ManagedStream(StreamingResponse):
         self.package.active_streams.add(task)
         events.track_stream(task)
         try:
-            await task
-        except asyncio.CancelledError:
-            if asyncio.current_task().cancelling():
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": self.status_code,
+                    "headers": self.raw_headers,
+                }
+            )
+            headers_sent.set()
+            try:
+                await task
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+            except ClientDisconnect:
+                pass
+            except OSError:
+                return
+            except Exception:
+                self.service.note_result(self.package, False)
                 raise
-        except ClientDisconnect:
-            pass
-        except OSError:
-            return
-        except Exception:
-            self.service.note_result(self.package, False)
-            raise
         finally:
             self.package.active_streams.discard(task)
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
@@ -189,10 +201,35 @@ async def invoke(service, package, request, subpath):
         (key, sanitize(value.decode("latin-1")).encode("latin-1", "replace"))
         for key, value in response.raw_headers
     ]
+    media = _media_type(response.headers)
+    if isinstance(response, FileResponse):
+        if not _is_text_media(media):
+            # Keep Starlette's byte-range support for unmodified downloads.
+            return response
+
+        async def file_chunks():
+            if request.method == "HEAD":
+                return
+            async with await anyio.open_file(response.path, "rb") as file:
+                while chunk := await file.read(response.chunk_size):
+                    yield chunk
+
+        # Redaction can change byte offsets, length and validators.
+        stream = StreamingResponse(
+            file_chunks(),
+            status_code=response.status_code,
+            background=response.background,
+        )
+        stream.raw_headers = [
+            (key, value)
+            for key, value in response.raw_headers
+            if key.lower()
+            not in {b"accept-ranges", b"content-range", b"etag", b"last-modified"}
+        ]
+        return ManagedStream(service, package, instance, stream)
     if isinstance(response, StreamingResponse):
         return ManagedStream(service, package, instance, response)
     if response.body:
-        media = _media_type(response.headers)
         if _is_json_media(media):
             try:
                 parsed = json.loads(response.body)

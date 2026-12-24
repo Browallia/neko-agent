@@ -6,11 +6,13 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 
 from backend import app as web
 from backend.core import attention, config, events, storage
 from backend.plugins import manager
+from backend.plugins.http import ManagedStream
 from backend.plugins.manifest import load_manifest
 
 PLUGIN = "/api/plugins/sample"
@@ -80,7 +82,7 @@ import asyncio
 import json
 from threading import Event
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 from backend.plugins.sdk import PluginBase
 
@@ -197,6 +199,14 @@ class Example(PluginBase):
         @router.get("/binary")
         def binary():
             return Response(b"\\x89PNG\\r\\n\\x1a\\n\\xff\\xd8", media_type="image/png")
+
+        @router.get("/download")
+        def download(text: bool = False):
+            path = self.ctx.data_dir / ("sample.txt" if text else "sample.bin")
+            secret = self.ctx.secrets["key"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((secret + "\\n").encode() if text else bytes([255, 0, 128]))
+            return FileResponse(path, filename=path.name, headers={"x-note": secret})
 
         @router.get("/untyped")
         def untyped(stream: bool = False):
@@ -439,6 +449,68 @@ def test_stream_lifetime_and_api_status(sample, shutdown):
             assert "private-value" not in pending.result(timeout=4).text
         assert instance.closed.wait(timeout=2)
         assert not package.active_streams and not package.failures
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_stream_can_be_cancelled_during_response_start(sample, shutdown):
+    with TestClient(web.app, headers=AUTH) as api:
+        package = activate(api)
+
+        async def scenario():
+            frames = []
+            pulled = []
+
+            async def body():
+                pulled.append(True)
+                yield b"unexpected"
+
+            async def send(frame):
+                frames.append(frame)
+                if frame["type"] == "http.response.start":
+                    (pump,) = package.active_streams
+                    if shutdown:
+                        events.begin_shutdown()
+                        # Only shutdown (not the test timeout) should cancel the pump.
+                        with pytest.raises(asyncio.CancelledError):
+                            await asyncio.wait_for(asyncio.shield(pump), timeout=2)
+                    else:
+                        await manager.host().enable("sample", False)
+                    assert pump.cancelled()
+
+            stream = ManagedStream(
+                manager.host(), package, package.instance, StreamingResponse(body())
+            )
+            await stream.stream_response(send)
+            assert not pulled
+            assert [frame["type"] for frame in frames] == [
+                "http.response.start",
+                "http.response.body",
+            ]
+            assert frames[-1]["body"] == b"" and not frames[-1]["more_body"]
+            assert not package.active_streams and not package.failures
+
+        api.portal.call(scenario)
+
+
+def test_file_response_preserves_downloads_and_redacts_text(sample):
+    with TestClient(web.app, headers=AUTH) as api:
+        activate(api)
+        url = f"{BASE}/download"
+        download = api.get(url)
+        assert download.status_code == 200 and download.content == bytes([255, 0, 128])
+        assert download.headers["content-disposition"] == (
+            'attachment; filename="sample.bin"'
+        )
+        assert download.headers["content-length"] == "3"
+        assert "private-value" not in download.headers["x-note"]
+
+        partial = api.get(url, headers={"Range": "bytes=1-2"})
+        assert partial.status_code == 206 and partial.content == bytes([0, 128])
+        assert partial.headers["content-range"] == "bytes 1-2/3"
+
+        text = api.get(url, params={"text": True}, headers={"Range": "bytes=0-2"})
+        assert text.status_code == 200 and text.text == "[已脱敏]\n"
+        assert "content-range" not in text.headers and "accept-ranges" not in text.headers
 
 
 def test_refresh_builtin_preserves_config_and_approval(sample):
