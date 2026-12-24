@@ -436,6 +436,7 @@ def test_openai_compat_appends_inbox_message_at_tool_boundary(monkeypatch):
 
 def test_drawer_resume_preserves_session_and_does_not_spam_main_chat(monkeypatch, tmp_path):
     _init_temp_home(monkeypatch, tmp_path)
+    monkeypatch.setattr("backend.knowledge.organizer.submit", lambda _: None)
     monkeypatch.setattr(config, "CODEX_BIN", "codex")
     monkeypatch.setattr(
         subtasks, "resolve_route", lambda *args, **kwargs: ("codex", "default", None)

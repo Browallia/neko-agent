@@ -2504,17 +2504,27 @@ def _classify_terminal(tid):
     from backend.knowledge import organizer
 
     try:
-        semantic_router.classify_subtask_completion(tid)
+        with database() as db:
+            task = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+            if not task or task["status"] not in continuations.TERMINAL:
+                return
+            mid = task["anchor_message_id"] or task["message_id"]
+            if semantic_router.has_active_subtasks(db, mid):
+                return
+            anchor = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+            if not anchor:
+                return
+            needs_summary = (
+                semantic_router.is_unassigned_row(anchor, include_unarchived=True)
+                or (not anchor["topic_id"] and not anchor["topic_locked"])
+            )
+            if not semantic_router.is_unassigned_row(anchor, include_unarchived=True):
+                db.execute("BEGIN IMMEDIATE")
+                topics.sync_subtask_topic_and_domain(db, tid)
+        if needs_summary:
+            organizer.submit({"id": mid})
     except Exception as exc:
-        logger.warning("子任务 #%s 空间归类失败 (%s)", tid, type(exc).__name__)
-    with database() as db:
-        anchor = db.execute(
-            """SELECT m.* FROM subtasks s JOIN messages m ON m.id=coalesce(s.anchor_message_id,s.message_id)
-               WHERE s.id=? AND s.status IN ('done','failed','cancelled')""", (tid,),
-        ).fetchone()
-        if (anchor and not anchor["topic_id"] and not anchor["topic_locked"]
-                and not semantic_router._has_active_subtasks(db, anchor["id"])):
-            organizer.submit({"id": anchor["id"]})
+        logger.warning("子任务 #%s 归类调度失败 (%s)", tid, type(exc).__name__)
 
 
 def publish(db, row, reply):

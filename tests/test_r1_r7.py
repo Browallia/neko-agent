@@ -254,7 +254,7 @@ def sse_events(response):
     ]
 
 
-def test_r3_guardian_persisted_and_streamed_for_real_domain(
+def test_r3_guardian_persisted_and_streamed_for_explicit_reminders(
     agent_home, client, monkeypatch
 ):
     monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "synthetic-test")
@@ -265,7 +265,7 @@ def test_r3_guardian_persisted_and_streamed_for_real_domain(
             db.execute("INSERT INTO tasks(source_msg_id,status) VALUES (?, 'todo')", (add_turn(db),))
         db.execute("UPDATE spaces SET keywords='财报分析' WHERE slug='stock'")
     for text, domain, has_guard in (
-        ("讨论财报分析", "stock", False),
+        ("讨论财报分析", None, False),
         ("提醒我拿快递", "daily", True),
     ):
         events = sse_events(

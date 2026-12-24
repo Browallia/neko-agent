@@ -102,7 +102,7 @@ from backend.knowledge import (
     wiki,
 )
 from backend.knowledge.guardian import evaluate_guardian
-from backend.knowledge.router import SECRET, classify, keyword_match, record
+from backend.knowledge.router import SECRET, classify, record
 from backend.ops import server_runtime, update_gate
 from backend.plugins import manager as plugin_manager
 from backend.plugins.manifest import NAME, PLUGIN_ID
@@ -809,12 +809,8 @@ def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=N
         with database() as db:
             active_spaces = storage.spaces(db)
             active_ids = {s["slug"] for s in active_spaces}
-            # Online mode relies on semantic routing (not hardcoded regex lists).
-            # Only apply an explicit user-configured space keyword or direct todo cue upfront;
-            # otherwise leave domain=None ("仅聊天") until the model or semantic classifier assigns it.
-            domain = keyword_match(routing_text, active_spaces)
-            if domain is None and "daily" in active_ids and re.search("提醒我|待办|别忘了", routing_text):
-                domain = "daily"
+            # Keep the explicit reminder hint, but leave other routing to the organizer.
+            domain = "daily" if "daily" in active_ids and re.search("提醒我|待办|别忘了", routing_text) else None
             guard = evaluate_guardian(db, text, domain)
             db.execute("BEGIN IMMEDIATE")
             mid = db.execute(
@@ -1400,8 +1396,7 @@ def generate_events(turn, cloud, provider, *, images=()):
             turn["_decision_applied"] = True
             turn["_context_precompute"] = (effective_provider, model, context_epoch)
         if (
-            completed
-            and not choice
+            not choice
             and not (decision_card or {}).get("preference_conflict")
         ):
             turn["_organize"] = True

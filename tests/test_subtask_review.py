@@ -20,7 +20,7 @@ def task(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
-    monkeypatch.setattr(subtasks.semantic_router, "classify_subtask_completion", lambda _: None)
+    monkeypatch.setattr("backend.knowledge.organizer.submit", lambda _: None)
     monkeypatch.setattr("backend.knowledge.organizer.submit_subtask_wiki", lambda _: None)
     storage.init()
     with storage.database() as db:

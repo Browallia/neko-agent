@@ -33,11 +33,12 @@ def recent(db, mid):
             "title": redact_secrets(r["title"]) if r["title"] is not None else redact_secrets(r["content"])[:50],
         }
         for r in db.execute(
-            """SELECT id,json_extract(topic,'$.title') title,content
+            """SELECT id,CASE WHEN json_valid(topic) THEN json_extract(topic,'$.title') END title,content,tool_calls
         FROM messages WHERE id<? AND (archived OR EXISTS (SELECT 1 FROM subtasks WHERE message_id=messages.id)) AND NOT filed AND callback_subtask_id IS NULL
         AND topic_parent IS NULL ORDER BY id DESC LIMIT 8""",
             (mid,),
         )
+        if not private_turn(r)
     ]
 
 
@@ -334,6 +335,15 @@ def recent_space_topics(db, space, limit=8):
         )
         if not SECRET.search(r["title"] + "\n" + r["summary"] + "\n" + r["progress"])
     ]
+
+
+def topic_candidate(db, topic_id, space):
+    row = db.execute(
+        """SELECT id,space_slug,title,summary,status,substr(progress,1,60) progress,last_activity_at
+           FROM space_topics WHERE id=? AND space_slug=? AND status!='archived'""", (topic_id, space),
+    ).fetchone()
+    if row and not SECRET.search(row["title"] + "\n" + row["summary"] + "\n" + row["progress"]):
+        return dict(row)
 
 
 def activity_instant(value):

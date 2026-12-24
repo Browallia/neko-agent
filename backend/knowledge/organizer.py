@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from backend.agent import deepseek
 from backend.core import storage
-from backend.knowledge import semantic_router, topics, wiki_pipeline
+from backend.knowledge import semantic_router, topic_context, topics, wiki_pipeline
 from backend.knowledge.router import SECRET
 from backend.runtime import aux_llm
 from backend.safety.secret_detector import redact_secret_fields
@@ -37,10 +37,11 @@ class Summary(BaseModel):
     model_config = ConfigDict(strict=True)
     domain: str | None = None
     archived: bool = False
+    domain_confidence: Literal["high", "medium", "low"] = "low"
     topic: dict[str, str] | None = None
     parent: int | None = None
     topic_id: int | None = None
-    new_topic: dict | None = None
+    new_topic: dict[str, str] | None = None
     topic_updates: list[TopicUpdate] = []
     wiki_worthy: bool = False
     topic_hint: str = ""
@@ -87,45 +88,48 @@ def organize(mid):
 
 
 def _organize(mid):
-    # Step 1: Lightweight semantic space routing for unassigned turns (pushes SSE on match).
-    semantic_decision = semantic_router.classify_and_update_turn(mid)
-
     with storage.database() as db:
         row = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-        if not row or row["filed"] or row["callback_subtask_id"] or row["merged_into_id"]:
-            logger.debug("回合 #%s 整理跳过：不存在、已归档、回调或 Steer 源", mid)
+        if not row or row["filed"] or row["system_record"] or row["callback_subtask_id"] or row["merged_into_id"]:
+            logger.debug("回合 #%s 整理跳过：不存在、系统记录、已归档、回调或 Steer 源", mid)
             return
         if topics.private_turn(row):
             logger.debug("回合 #%s 整理跳过：隐私或无效工具记录", mid)
             return
-        if semantic_router._has_active_subtasks(db, mid):
+        if semantic_router.has_active_subtasks(db, mid):
             logger.debug("回合 #%s 整理延后：等待子任务终态", mid)
             return
-        if not row["reply"] and not db.execute(
-            "SELECT 1 FROM subtasks WHERE message_id=? OR anchor_message_id=?", (mid, mid)
-        ).fetchone():
+        turn = dict(row)
+        tasks = topic_context.terminal_subtasks(db, mid)
+        if not turn["reply"] and not turn["decision"] and not tasks:
             logger.debug("回合 #%s 整理跳过：无回复", mid)
             return
-        turn = storage.fetch_turn(db, mid)
         spaces = semantic_router.active_spaces(db)
         active_slugs = {space["slug"] for space in spaces}
+        editable = semantic_router.is_unassigned_row(turn, include_unarchived=True) and not turn["topic_locked"]
+        candidate_spaces = active_slugs if editable else active_slugs & {turn["domain"]}
+        context = topic_context.routing_context(db, turn)
+        if not (tasks or topic_context.has_context(turn, context)) and semantic_router.is_pure_chitchat(turn["content"]):
+            logger.debug("回合 #%s 整理跳过：无任务上下文的闲聊", mid)
+            return
         recent = topics.recent(db, mid)
-        candidate_spaces = []
-        if turn["domain"] in active_slugs:
-            candidate_spaces = [turn["domain"]]
-        elif semantic_router.is_unassigned_row(turn) and not turn["archived"]:
-            candidate_spaces = [space["slug"] for space in spaces]
-        space_topics = redact_secret_fields([
-            topic for slug in candidate_spaces for topic in topics.recent_space_topics(db, slug)
-        ])
-        merged_content = storage.merged_user_content(db, mid, turn["content"])
-    safe_turn = redact_secret_fields({key: turn[key] for key in ("reply", "quoted_text")} | {"content": merged_content})
+        space_topics = topic_context.candidate_topics(db, candidate_spaces, context)
+        merged_content = "\n\n".join([*(
+            r["content"] for r in db.execute("SELECT * FROM messages WHERE merged_into_id=? ORDER BY id", (mid,))
+            if topics.safe_turn(r)
+        ), turn["content"]])
+    safe_turn = redact_secret_fields({
+        "reply": turn["reply"] or "",
+        "quoted_text": turn["quoted_text"] if not turn["reply_to"] or context.get("quote") else None,
+        "content": merged_content,
+        "context": context, "subtasks": tasks, "space_hint": turn["domain"], "space_fixed": not editable,
+    })
     raw_summary = deepseek.summarize(
         safe_turn,
         safe_turn["reply"],
         spaces=redact_secret_fields(spaces),
         recent=redact_secret_fields(recent),
-        space_topics=space_topics,
+        space_topics=redact_secret_fields(space_topics),
     )
     if not raw_summary:
         logger.warning("回合 #%s 整理延后：辅助模型未返回摘要", mid)
@@ -134,65 +138,50 @@ def _organize(mid):
     if SECRET.search(result.model_dump_json()):
         logger.warning("回合 #%s 整理跳过：摘要命中敏感信息规则", mid)
         return
-    if result.domain is not None and result.domain not in active_slugs:
-        result = result.model_copy(update={"domain": None})
 
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
-        current = storage.fetch_turn(db, mid)
-        if not current or semantic_router._has_active_subtasks(db, mid) or any(
-            current[k] != turn[k]
-            for k in (
-                "content",
-                "reply",
-                "domain",
-                "archived",
-                "filed",
-                "topic",
-                "topic_parent",
-                "topic_id",
-                "topic_locked",
-                "domain_locked",
-            )
-        ):
+        current = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+        if not current or dict(current) != turn or semantic_router.has_active_subtasks(db, mid):
             logger.debug("回合 #%s 整理延后：状态已变更", mid)
             return
-        # Never overwrite user-locked domain, already-archived domain, or wait-for-subtask turn.
         domain = current["domain"]
         archived = bool(current["archived"])
-        if (
-            not current.get("domain_locked")
-            and not archived
-            and (semantic_decision is None or semantic_decision.confidence == "low")
-            and result.archived
-            and result.domain in active_slugs
-        ):
-            if semantic_router.apply_domain_update(db, mid, result.domain):
+        if (editable and result.archived and result.domain in active_slugs
+                and result.domain_confidence in ("high", "medium")):
+            if semantic_router.apply_domain_update(db, mid, result.domain, include_unarchived=True):
                 domain = storage.redirect(db, result.domain)
                 archived = True
         parent = result.parent if result.parent in {r["id"] for r in recent} else None
         topics.link(db, mid, {**(result.topic or {}), "parent": parent})
-        if domain:
+        if domain in active_slugs and (archived or not editable):
             candidates = {topic["id"] for topic in space_topics if topic["space_slug"] == domain}
-            topics.assign_or_create_topic(
-                db, mid, topic_id=result.topic_id if result.topic_id in candidates else None,
-                new_topic=result.new_topic,
-            )
+            live = db.execute("SELECT topic_id FROM messages WHERE id=?", (mid,)).fetchone()
+            if not live["topic_id"] and result.domain in (None, domain):
+                topics.assign_or_create_topic(
+                    db, mid, topic_id=result.topic_id if result.topic_id in candidates else None,
+                    new_topic=result.new_topic if result.topic_id is None else None,
+                )
             if result.topic_updates:
                 topics.apply_turn_updates(
                     db, mid, domain,
                     [update.model_dump() for update in result.topic_updates],
                     candidates,
                 )
-        topics.sync_merged_turns(db, mid)
+            for task in tasks:
+                topics.sync_subtask_topic_and_domain(db, task["id"], refresh_summary=False)
+        if archived or current["domain_locked"]:
+            topics.sync_merged_turns(db, mid)
+        if not db.execute("SELECT topic_id FROM messages WHERE id=?", (mid,)).fetchone()[0]:
+            logger.debug("回合 #%s 未挂主题：无有效空间/主题决策或已锁定", mid)
         db.notify("message", mid)
         if (
             not archived
             or not domain
             or not result.wiki_worthy
             or any(
-                call["name"] == "save_to_wiki" and call["ok"]
-                for call in turn["tool_calls"]
+                call["name"] == "save_to_wiki" and call.get("ok")
+                for call in json.loads(turn["tool_calls"] or "[]")
             )
         ):
             return

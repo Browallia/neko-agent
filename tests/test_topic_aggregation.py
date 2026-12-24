@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -59,7 +59,7 @@ def test_terminal_subtask_and_steer_close_both_classification_gaps(db_home, monk
 
     def complete(messages, **kwargs):
         calls.append(json.loads(messages[-1]["content"]))
-        return {"domain": "work", "confidence": "high", "new_topic": {"title": "缓存服务改造"}}
+        return {"domain": "work", "domain_confidence": "high", "archived": True, "new_topic": {"title": "缓存服务改造"}}
 
     monkeypatch.setattr(aux_llm, "complete", complete)
     monkeypatch.setattr(organizer, "submit", lambda item: organizer._organize(item["id"]))
@@ -70,6 +70,8 @@ def test_terminal_subtask_and_steer_close_both_classification_gaps(db_home, monk
     else:
         subtasks.finish(tid, 1, status, result="完成缓存服务改造" if status == "done" else None,
                         error=None if status == "done" else "执行中止", auto_fallback=False)
+    assert len(calls) == 1
+    assert calls[0]["subtasks"][0]["status"] == ("cancelled" if status == "api_cancel" else status)
     with storage.database() as db:
         host = db.execute("SELECT domain,topic_id FROM messages WHERE id=?", (mid,)).fetchone()
         assert host["domain"] == "work" and host["topic_id"]
@@ -78,3 +80,64 @@ def test_terminal_subtask_and_steer_close_both_classification_gaps(db_home, monk
         assert db.execute("SELECT domain FROM messages WHERE id=?", (locked,)).fetchone()[0] == "daily"
         if cb := db.execute("SELECT result_message_id FROM subtasks WHERE id=?", (tid,)).fetchone()[0]:
             assert db.execute("SELECT domain,topic_id FROM messages WHERE id=?", (cb,)).fetchone()[:] == host[:]
+
+
+@pytest.mark.parametrize(("signal", "text"), [
+    ("recent_turns", "继续吧"),
+    ("quote", "重试一下"),
+    ("decision_source", "选择：第二项"),
+    ("continuation", "【自动续跑 #1】\n继续检查"),
+    ("recent_turns", "调整设计稿里的健康看板"),
+])
+def test_realtime_inherits_context_and_can_correct_weak_space_hint(db_home, monkeypatch, signal, text):
+    now = datetime.now(UTC)
+    with storage.database() as db:
+        tid = topics.write_topic(db, "work", {"title": "应用视觉重构"}, now.isoformat())
+        stamp = now if signal == "recent_turns" else now - timedelta(days=2)
+        anchor = turn(db, "修改应用的设计稿", domain="work", archived=1, topic_id=tid, created_at=stamp.isoformat())
+        turn(db, "不要发送我的私人资料", tool_calls='[{"name":"update_profile"}]')
+        mid = turn(db, text, domain="life", reply_to=anchor if signal == "quote" else None)
+        if signal == "decision_source":
+            db.execute("UPDATE messages SET decision=? WHERE id=?", (
+                json.dumps({"status": "resolved", "resolution": {"reply_message_id": mid}}), anchor,
+            ))
+        if signal == "continuation":
+            sub = db.execute(
+                """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,created_at,status)
+                   VALUES(?,'设计测试','检查稿件','codex','default',?,'done')""", (anchor, stamp.isoformat()),
+            ).lastrowid
+            db.execute(
+                """INSERT INTO continuation_plans(source_message_id,root_message_id,wait_for_subtask_ids,
+                     trigger_mode,next_instruction,created_at,updated_at,message_id)
+                   VALUES(?,?,?,'all_done','继续检查',?,?,?)""", (anchor, anchor, json.dumps([sub]), stamp.isoformat(), now.isoformat(), mid),
+            )
+
+    calls = []
+
+    def complete(messages, **kwargs):
+        payload = json.loads(messages[-1]["content"])
+        calls.append(payload)
+        assert "不要发送我的私人资料" not in str(payload)
+        assert (payload["space_hint"], payload["space_fixed"]) == ("life", False)
+        ref = payload["context"][signal]
+        if isinstance(ref, list):
+            ref = ref[0]
+        assert (ref["id"], ref["domain"], ref["topic_id"]) == (anchor, "work", tid)
+        assert any(t["id"] == tid for t in payload["space_topics"])
+        return {"domain": "work", "archived": True, "domain_confidence": "high", "topic_id": tid}
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    organizer._organize(mid)
+    assert len(calls) == 1
+    with storage.database() as db:
+        assert db.execute("SELECT domain,topic_id,archived FROM messages WHERE id=?", (mid,)).fetchone()[:] == ("work", tid, 1)
+
+
+def test_online_save_does_not_assign_keyword_collision(db_home, monkeypatch):
+    from backend import app
+
+    monkeypatch.setattr(app, "offline", lambda _: False)
+    saved, _ = app.save("调整应用设计稿里的健康看板", "codex", [], None, None)
+    assert saved["domain"] is None
+    reminder, _ = app.save("提醒我明天取件", "codex", [], None, None)
+    assert reminder["domain"] == "daily"

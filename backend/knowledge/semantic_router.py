@@ -251,6 +251,8 @@ def apply_domain_update(
     if slug not in storage.labels(db, True):
         return False
     prev_domain = row["domain"]
+    if row["topic_locked"] and prev_domain != slug:
+        return False
     db.execute(
         "UPDATE messages SET domain=?, archived=1 WHERE id=? AND coalesce(domain_locked,0)=0",
         (slug, mid),
@@ -276,7 +278,7 @@ def apply_domain_update(
     return True
 
 
-def _has_active_subtasks(db, mid: int) -> bool:
+def has_active_subtasks(db, mid: int) -> bool:
     return bool(
         db.execute(
             """SELECT 1 FROM subtasks
@@ -297,9 +299,9 @@ def classify_and_update_turn(
     """Post-turn lightweight semantic classification for an unassigned main-chat turn."""
     with storage.database() as db:
         row = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-        if not row or not is_unassigned_row(row) or not (row["reply"] or "").strip():
+        if not row or not is_unassigned_row(row, include_unarchived=True) or not (row["reply"] or "").strip():
             return None
-        if _has_active_subtasks(db, mid):
+        if has_active_subtasks(db, mid):
             return None
         if topics.private_turn(row):
             return None
@@ -324,9 +326,9 @@ def classify_and_update_turn(
     if decision.domain and decision.confidence in ("high", "medium"):
         with storage.database() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not _has_active_subtasks(db, mid):
+            if not has_active_subtasks(db, mid):
                 apply_domain_update(
-                    db, mid, decision.domain, sync_record=True, notify=True
+                    db, mid, decision.domain, sync_record=True, notify=True, include_unarchived=True
                 )
     return decision
 
@@ -346,7 +348,7 @@ def classify_subtask_completion(
         anchor = db.execute(
             "SELECT * FROM messages WHERE id=?", (anchor_id,)
         ).fetchone()
-        if not anchor or _has_active_subtasks(db, anchor_id):
+        if not anchor or has_active_subtasks(db, anchor_id):
             return None
 
         result_mid = task["result_message_id"]
@@ -390,7 +392,7 @@ def classify_subtask_completion(
     if decision.domain and decision.confidence in ("high", "medium"):
         with storage.database() as db:
             db.execute("BEGIN IMMEDIATE")
-            if _has_active_subtasks(db, anchor_id):
+            if has_active_subtasks(db, anchor_id):
                 return decision
             updated = apply_domain_update(
                 db, anchor_id, decision.domain, sync_record=True, notify=True

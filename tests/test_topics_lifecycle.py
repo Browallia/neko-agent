@@ -423,15 +423,12 @@ def test_organizer_offers_first_classification_candidates_and_limits_writes(env_
     quote = "等待供应商提交修订后再复审"
     with storage.database() as db:
         omitted, _ = seed_topic(db, now - timedelta(days=10), "更早的供应商接口设计", space="work")
-        for number in range(8):
+        for number in range(12):
             seed_topic(db, now - timedelta(days=2), f"近期工作计划 {number}", space="work")
         target, _ = seed_topic(db, now - timedelta(days=1), "供应商接口设计", space="work")
         linked, _ = seed_topic(db, now - timedelta(days=1), "供应商接入评审", space="work")
         other, _ = seed_topic(db, now - timedelta(days=1), "个人订阅更新", space="daily")
         mid = add_turn(db, now, "同步供应商接入评审结果", domain=None, archived=0, reply=quote)
-    monkeypatch.setattr(organizer.semantic_router, "classify_and_update_turn", lambda _: (
-        organizer.semantic_router.SemanticDecision("work", "low")
-    ))
     original_apply = topics.apply_turn_updates
 
     def verify_candidates(db, mid, space, updates, candidates):
@@ -447,7 +444,7 @@ def test_organizer_offers_first_classification_candidates_and_limits_writes(env_
         assert {target, linked} <= offered["work"]
         assert other in offered["daily"] and omitted not in offered["work"]
         return {
-            "domain": "work", "archived": True, "topic_id": linked,
+            "domain": "work", "archived": True, "domain_confidence": "high", "topic_id": linked,
             "topic_updates": [
                 {"topic_id": tid, "progress": quote, "evidence": quote, "closure_signal": "waiting_external"}
                 for tid in (target, other, omitted)
