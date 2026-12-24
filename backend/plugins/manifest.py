@@ -34,6 +34,7 @@ WEBHOOK_RESERVED_HANDLERS = {
     "validate_config",
     "get_status_panel",
     "build_briefing_section",
+    "collect_digest",
     "render_view",
 }
 PROCESS_BINARY = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
@@ -1099,7 +1100,13 @@ def load_manifest(package: Path):
                 and isinstance(action.get("label"), str)
                 and type(action.get("requires_configured", True)) is bool
                 and action["id"]
-                not in {"on_load", "on_unload", "on_config_changed", "get_status_panel"}
+                not in {
+                    "on_load",
+                    "on_unload",
+                    "on_config_changed",
+                    "get_status_panel",
+                    "collect_digest",
+                }
                 for action in actions
             ),
             "无效的 UI 扩展位",

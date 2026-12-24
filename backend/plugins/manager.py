@@ -161,6 +161,7 @@ class PluginManager:
             unload=self.unload,
             load=self.load,
             clear_webhook_buckets=self.clear_webhook_buckets,
+            invalidate_current_digest_cache=self.invalidate_current_digest_cache,
             changed=self.changed,
         )
 
@@ -252,7 +253,7 @@ class PluginManager:
                 if package.enabled and package.broken:
                     await self.load(package)
             finally:
-                self.invalidate_current_digest_cache(plugin_id)
+                self.invalidate_current_digest_cache(plugin_id, reset_cooldown=True)
             self.rebuild_tools()
             self.rebuild_skills()
             self.changed(plugin_id)
@@ -449,9 +450,12 @@ class PluginManager:
             package_store.persist_enabled(
                 package, enabled, fingerprint, confirm=confirm
             )
-            if enabled and not package.instance:
-                await self.load(package)
-            elif not enabled:
+            if enabled:
+                if not package.instance:
+                    await self.load(package)
+                if package.instance:
+                    self.invalidate_current_digest_cache(plugin_id, reset_cooldown=True)
+            else:
                 try:
                     await self.unload(package)
                 finally:

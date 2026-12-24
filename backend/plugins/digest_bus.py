@@ -361,8 +361,8 @@ def _sanitize_facts(package, cfg, item, budget, seen):
             or _redact(fact.fact_id, package) != fact.fact_id
         ):
             continue
-        text = _text(fact.text, min(120, budget), package)
-        text = " ".join(re.sub(r"<[^>]*>|```", " ", text).split())
+        text = CONTROLS.sub(" ", _redact(str(fact.text or ""), package))
+        text = " ".join(re.sub(r"<[^<>]*>|```", " ", text).split())[: min(120, budget)]
         if not text:
             continue
         declared = cfg.get("sensitivity", "normal")
@@ -406,7 +406,7 @@ def _limit_cards(cards, *, max_items=MAX_ITEMS, total=MAX_SECTIONS):
     result = []
     for card in sorted(cards, key=_order):
         pid, sid = card["plugin_id"], card["section_id"]
-        if (pid, sid) in seen or counts[pid] >= max_items:
+        if (pid, sid) in seen or (max_items is not None and counts[pid] >= max_items):
             continue
         result.append(card)
         seen.add((pid, sid))
@@ -771,6 +771,14 @@ class DigestAggregator:
 
     def merge(self, db, scope, cards, *, is_current_period):
         pull = _limit_cards(cards)
+        # Apply current preferences without mutating historical snapshots.
+        display_by_plugin = {}
+        for i, card in enumerate(pull):
+            pid = card["plugin_id"]
+            if pkg := self.packages.get(pid):
+                if pid not in display_by_plugin:
+                    display_by_plugin[pid] = _display(host_preferences(pkg)["digest"])
+                pull[i] = {**card, "display": display_by_plugin[pid]}
         push = self._attention.sections(
             db,
             is_current_period=is_current_period,
@@ -778,7 +786,8 @@ class DigestAggregator:
             packages=self.packages,
             pull_sections=pull,
         )
-        return [_public(card) for card in _limit_cards(pull + push)]
+        # Pull already has a per-plugin quota; push has its own source-side limit.
+        return [_public(card) for card in _limit_cards(pull + push, max_items=None)]
 
     async def briefing_sections(
         self,

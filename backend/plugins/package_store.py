@@ -145,6 +145,7 @@ async def external(
     unload,
     load,
     clear_webhook_buckets,
+    invalidate_current_digest_cache,
     changed,
 ):
     previous = get(plugin_id) if update else None
@@ -208,6 +209,7 @@ async def external(
             if previous:
                 clear_webhook_buckets(package.id)
                 shutil.rmtree(backup, ignore_errors=True)
+                invalidate_current_digest_cache(package.id, reset_cooldown=True)
             changed(package.id)
             return public(package)
 
