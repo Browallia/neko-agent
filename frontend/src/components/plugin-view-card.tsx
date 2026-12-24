@@ -76,8 +76,7 @@ export function buildSandboxedSrcDoc(
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}">
-<style id="neko-card-theme">
-:root {}
+<style>
 :root[data-theme="dark"] { color-scheme: dark; }
 * { box-sizing: border-box; }
 html, body {
@@ -99,7 +98,7 @@ svg { max-width: 100%; height: auto; }
 </style>
 <script>
 (function() {
-  var style = document.getElementById("neko-card-theme").sheet.cssRules[0].style;
+  var style = document.documentElement.style;
   Object.entries(${initialTokens}).forEach(function(entry) { style.setProperty(entry[0], entry[1]); });
 })();
 </script>

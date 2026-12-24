@@ -1177,7 +1177,7 @@ export function PluginConfigPage({ plugin, api, busy, leave, toggle, initiallyOp
                 {permissions.map((permission) => <li key={permission}>{permissionLabel(permission)}<small>{permission}</small></li>)}
               </ul>}
             </section>}
-            <section className="plugin-group plugin-danger-zone">
+            <section className="plugin-group plugin-danger-zone" data-neko-protected="plugin-controls">
               <h3>卸载</h3>
               <p>卸载会清除插件凭证，并保留普通配置。</p>
               <button type="button" className="pill danger-btn" disabled={busy} onClick={uninstall}>卸载插件</button>

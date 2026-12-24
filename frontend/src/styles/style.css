@@ -1,5 +1,6 @@
 @import "./tokens.css";
 @import "./motion.css";
+@import "./guard.css";
 :root {
   --width: clamp(760px, 72vw, 960px);
   --pad: 32px;
@@ -947,6 +948,7 @@ html.is-keyboard-open .workspace > footer {
     0 0 0 3px var(--accent-ring),
     var(--shadow-composer);
 }
+textarea:focus-visible { outline: none; }
 textarea {
   display: block;
   width: 100%;
@@ -955,7 +957,6 @@ textarea {
   max-height: min(180px, calc(var(--app-height, 100dvh) * 0.25));
   padding: 6px;
   line-height: 1.6;
-  outline: none !important;
   font-size: 15px;
 }
 .composer-input {
@@ -2537,9 +2538,11 @@ dialog .drawer-card-hint {
   flex: 0 1 auto;
   max-width: 40%;
 }
+svg.lucide.mp-trigger-chevron {
+  width: 15px;
+  height: 15px;
+}
 .mp-trigger-chevron {
-  width: 15px !important;
-  height: 15px !important;
   color: var(--text-tertiary);
   transition: transform 0.2s var(--ease-out-soft);
   margin-left: 1px;
@@ -2647,9 +2650,9 @@ dialog .drawer-card-hint {
   border-radius: 50%;
   flex: none;
 }
-.mp-arrow {
-  width: 14px !important;
-  height: 14px !important;
+svg.lucide.mp-arrow {
+  width: 14px;
+  height: 14px;
   color: var(--text-tertiary);
   opacity: 0.7;
   margin-left: -2px;
@@ -2871,14 +2874,14 @@ dialog .drawer-card-hint {
 .mp-acc-head.active .mp-provider-name {
   color: var(--accent-primary);
 }
-.mp-acc-check {
+svg.lucide.mp-acc-check {
   color: var(--accent-primary);
-  width: 16px !important;
-  height: 16px !important;
+  width: 16px;
+  height: 16px;
 }
-.mp-acc-chevron {
-  width: 15px !important;
-  height: 15px !important;
+svg.lucide.mp-acc-chevron {
+  width: 15px;
+  height: 15px;
   color: var(--text-tertiary);
   transition: transform 0.18s var(--ease-out-soft);
 }
@@ -2958,9 +2961,11 @@ dialog .drawer-card-hint {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.ui-select svg.lucide.ui-select-chevron {
+  width: 15px;
+  height: 15px;
+}
 .ui-select-chevron {
-  width: 15px !important;
-  height: 15px !important;
   color: var(--text-tertiary);
   transition: transform 0.18s var(--ease-out-soft);
 }
@@ -3042,9 +3047,11 @@ dialog .drawer-card-hint {
   color: var(--text-tertiary);
 }
 .ui-select-option.selected .ui-select-opt-meta { color: var(--text-secondary); }
+.ui-select svg.lucide.ui-select-check {
+  width: 15px;
+  height: 15px;
+}
 .ui-select-check {
-  width: 15px !important;
-  height: 15px !important;
   color: var(--accent-primary);
   margin-top: 2px;
 }
@@ -4421,7 +4428,7 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
     display: block; padding: 2px 5px; border-radius: var(--radius-xs);
     background: var(--accent-soft); color: var(--accent-primary); font-size: 11px; font-weight: 600;
   }
-  .workspace > header .mp-trigger-chevron { display: block; width: 12px; }
+  .workspace > header .mp-trigger-chevron { display: block; }
   .workspace > header .moon { min-width: 32px; }
   .workspace > header .active-tasks-pill { padding-inline: 3px; }
   .workspace > header .approval-top-pill { min-height: 34px; gap: 3px; padding-inline: 3px; --hit-block: 6px; }

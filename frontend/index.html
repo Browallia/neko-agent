@@ -36,6 +36,7 @@
     <style>
       html { background-color: var(--bg-canvas, var(--initial-canvas, #fffefa)); }
       html[data-resolved-theme="dark"] { color-scheme: dark; }
+      body { margin: 0; }
     </style>
     <link rel="icon" href="./favicon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
@@ -43,7 +44,7 @@
     <link rel="apple-touch-icon" href="/icon-180.png" />
     <title>Neko · 主会话</title>
   </head>
-  <body style="margin: 0">
+  <body>
     <div id="root"></div>
     <script type="module" src="./src/main.tsx"></script>
   </body>

@@ -99,6 +99,12 @@ test("keyboard, theme persistence, live system changes and sandbox palette updat
     const style = getComputedStyle(document.querySelector(".chart"));
     return style.fontFamily === "Georgia, serif" && style.borderRadius === "18px" && style.color === "rgb(18, 52, 86)";
   });
+  const iframeRoot = iframe.locator("html");
+  assert.ok(await iframeRoot.evaluate(el => el.style.getPropertyValue("--neko-shadow-card")));
+  const tokenOverride = await page.addStyleTag({ content: ':root { --shadow-card: initial; }' });
+  await page.evaluate(() => { document.documentElement.dataset.themeRevision = "101"; });
+  await iframeContext.waitForFunction(() => !getComputedStyle(document.documentElement).getPropertyValue("--neko-shadow-card").trim());
+  await tokenOverride.evaluate(el => el.remove());
   assert.equal(await iframe.getByRole("button", { name: "已保留" }).count(), 1, "palette swaps must not reload iframe");
   assert.equal(await page.locator("iframe.pvc-sandbox-frame").getAttribute("srcdoc"), srcDoc);
   await page.keyboard.press("Escape");
@@ -138,4 +144,83 @@ test("appearance picker stays within the viewport in the narrow drawer and deskt
       await trigger.waitFor({ state: "hidden" });
     }
   }
+});
+
+test("theme-layer rules can restyle the chat but preserve protected controls and native disclosure", async t => {
+  const page = await open(t, 1280, 850);
+  const trigger = page.locator(".sidebar-theme");
+  const picker = page.locator(".theme-picker");
+  await trigger.waitFor();
+  const layers = await page.evaluate(() => {
+    const sheets = [...document.styleSheets].filter(sheet => sheet.ownerNode?.tagName === "STYLE");
+    return sheets.map(sheet => Array.from(sheet.cssRules, rule => ({
+      type: rule.constructor.name,
+      name: rule.name,
+      order: rule.nameList && [...rule.nameList],
+    })));
+  });
+  assert.ok(layers.length > 1, "first-paint CSS and Vite module CSS must both be present");
+  for (const [order, ...rules] of layers) {
+    assert.deepEqual(order.order, ["neko.tokens", "neko.base", "neko.theme", "neko.guard"]);
+    assert.ok(rules.every(rule => rule.type === "CSSLayerBlockRule" &&
+      ["neko.tokens", "neko.base", "neko.guard"].includes(rule.name)));
+  }
+
+  await page.evaluate(() => {
+    document.querySelector(".thread").insertAdjacentHTML("beforeend", `
+      <section class="ac-card" data-neko-protected="approval-card">
+        <div class="ac-preview-wrap"><pre class="ac-preview">操作预览</pre></div>
+        <div class="ac-actions"><button type="button">拒绝测试</button></div>
+      </section>
+      <dialog class="plugin-trust" data-neko-protected="plugin-trust-dialog">
+        <div class="plugin-trust-body">来源与权限</div><footer><button type="button">取消测试</button></footer>
+      </dialog>
+      <section data-neko-protected="baseline-banner"><button type="button">恢复默认测试</button></section>
+    `);
+  });
+  await page.addStyleTag({ content: `@layer neko.theme {
+    .md-code { background-color: rgb(1, 2, 3); animation: theme-motion 1s infinite; transition: opacity 1s; }
+    @keyframes theme-motion { to { opacity: .5; } }
+    [data-neko-protected], [data-neko-protected] button, .plugin-trust-body, .ac-preview {
+      display: none;
+      visibility: hidden;
+      opacity: 0;
+      pointer-events: none;
+      width: 0;
+      height: 0;
+      min-width: 0;
+      min-height: 0;
+      max-width: 0;
+      max-height: 0;
+      transform: scale(0);
+    }
+  }` });
+  assert.deepEqual(await page.locator(".md-code").evaluate(el => {
+    const style = getComputedStyle(el);
+    return [style.backgroundColor, style.animationName, style.transitionProperty];
+  }), ["rgb(1, 2, 3)", "none", "none"]);
+  const dialog = page.locator("dialog.plugin-trust");
+  assert.equal(await dialog.isVisible(), false);
+  assert.equal(await picker.isVisible(), false);
+  for (const locator of [trigger, page.locator(".ac-preview"), page.getByRole("button", { name: "拒绝测试" }),
+    page.getByRole("button", { name: "恢复默认测试" })]) {
+    const state = await locator.evaluate(el => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return { visibility: style.visibility, opacity: style.opacity, pointerEvents: style.pointerEvents,
+        hasArea: rect.width > 0 && rect.height > 0 };
+    });
+    assert.deepEqual(state, { visibility: "visible", opacity: "1", pointerEvents: "auto", hasArea: true });
+  }
+  await dialog.evaluate(el => el.showModal());
+  assert.ok(await dialog.isVisible());
+  assert.ok(await page.getByText("来源与权限").isVisible());
+  await page.getByRole("button", { name: "取消测试" }).click({ trial: true });
+  await dialog.evaluate(el => el.close());
+  // Native popover activation must still work after a theme tries to hide it.
+  await trigger.click();
+  assert.ok(await picker.isVisible());
+  await picker.getByRole("button", { name: "浅色" }).click({ trial: true });
+  await page.keyboard.press("Escape");
+  await picker.waitFor({ state: "hidden" });
 });

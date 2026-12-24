@@ -438,7 +438,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
       </div>
       <div className="wiki-page-actions">
         {(mobile || hideDirectory) && <button type="button" aria-label="搜索 Wiki 目录" title="搜索 Wiki（⌘/Ctrl+K）" onClick={focusSearch}><Search /></button>}
-        <button type="button" className="wiki-theme" aria-label="切换日夜主题" title="切换日夜主题" onClick={toggleTheme}><Sun /><Moon /></button>
+        <button type="button" className="wiki-theme" data-neko-protected="appearance-picker" aria-label="切换日夜主题" title="切换日夜主题" onClick={toggleTheme}><Sun /><Moon /></button>
         {!mobile && <button type="button" className="wiki-history" onClick={() => setSnapshots(true)}><History />快照历史</button>}
         {page && !editing && <>
           {!mobile && <button type="button" className="primary" onClick={() => openPage(page.id, true)}><Pencil />编辑</button>}

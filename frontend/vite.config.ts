@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { defineConfig } from "vite";
+import { nekoCssLayers } from "./build/css-layers";
 
 // Allow isolated builds while the running server is serving dist/.
 export default defineConfig({
   plugins: [
+    nekoCssLayers(),
     {
       name: "neko-release-metadata",
       apply: "build",

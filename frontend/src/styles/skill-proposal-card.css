@@ -108,17 +108,17 @@
   margin-top: 2px;
   gap: 6px;
 }
-.skill-adopt-btn {
+button.pill.skill-adopt-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  background: var(--accent-button) !important;
-  color: var(--on-accent) !important;
-  border-color: transparent !important;
+  background: var(--accent-button);
+  color: var(--on-accent);
+  border-color: transparent;
   font-weight: 500;
 }
-.skill-adopt-btn:hover:not(:disabled) {
-  background: var(--accent-hover) !important;
+button.pill.skill-adopt-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
 }
 .skill-adopt-btn svg {
   width: 13px;

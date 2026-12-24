@@ -1,0 +1,157 @@
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after, dialog::backdrop {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+    backdrop-filter: none !important;
+  }
+}
+
+/* The theme layer accepts normal declarations only. Keep the native
+   dialog, popover and hidden states in charge of when controls appear. */
+[data-neko-protected][hidden],
+[data-neko-protected] [hidden],
+dialog[data-neko-protected]:not([open]),
+[data-neko-protected][popover]:not(:popover-open) {
+  display: none !important;
+}
+
+[data-neko-protected],
+[data-neko-protected] * {
+  visibility: inherit;
+  pointer-events: inherit;
+  content-visibility: visible;
+  filter: none;
+  clip-path: none;
+  mask: none;
+  transform: none;
+  scale: none;
+}
+
+:is(button[data-neko-protected], [data-neko-protected] button):not(:disabled):active { scale: .97; }
+
+[data-neko-protected],
+[data-neko-protected] :where(button, a, input, select, .ac-preview, .ac-summary, .plugin-trust-body, .devices-qr) {
+  min-inline-size: 1px;
+  min-block-size: 1px;
+  opacity: 1 !important;
+}
+
+[data-neko-protected] button:disabled { opacity: .48 !important; }
+[data-neko-protected] .ac-btn:disabled { opacity: .55 !important; }
+.plugin-switch[data-neko-protected]:disabled { opacity: .65 !important; }
+
+/* A later max-size of zero loses to the minimum. Keep a usable target
+   on the marked entrances and action buttons within protected regions. */
+[data-neko-protected]:is(button, a),
+[data-neko-protected] :where(button, a) {
+  min-inline-size: var(--control-sm);
+  min-block-size: var(--control-md);
+}
+
+[data-neko-protected]:not([hidden], dialog, [popover]),
+[data-neko-protected][popover]:popover-open,
+dialog[data-neko-protected][open],
+[data-neko-protected] :where(button, a, input, select):not([hidden]) {
+  display: revert;
+}
+
+button[data-neko-protected]:not([hidden]),
+[data-neko-protected] :where(button, a):not([hidden]) {
+  display: inline-flex;
+}
+
+[data-neko-protected]:is(.ac-card, .plugin-danger-zone, .pairing-boot, [data-neko-protected="baseline-banner"]):not([hidden]),
+.theme-picker[data-neko-protected]:popover-open,
+[data-neko-protected] :is(.ac-summary, .ac-preview, .ac-preview-wrap, .ac-expand-btn, .devices-qr) {
+  display: block;
+}
+
+[data-neko-protected][role="alert"]:not([hidden]),
+[data-neko-protected] :is(.ac-head, .ac-badges, .ac-scope-row, .ac-actions, .ac-deny-box, .ac-deny-actions,
+  .approval-modal-head, .plugin-trust-ack, .devices-link, .devices-pair-status, .devices-client, .devices-remote, footer) {
+  display: flex;
+}
+
+.login.card[data-neko-protected]:not([hidden]),
+[data-neko-protected] :is(.theme-modes, .theme-palettes, .theme-card, .plugin-trust-body, .devices-address) {
+  display: grid;
+}
+
+dialog[data-neko-protected]:is(.approval-modal, .devices-dialog)[open] { display: flex; }
+
+/* Keep room for the controls inside top-layer surfaces that clip or scroll
+   their content. Preserve the normal size of short loading/error dialogs. */
+dialog[data-neko-protected][open],
+.theme-picker[data-neko-protected]:popover-open {
+  min-inline-size: min(240px, 100%);
+  block-size: auto;
+  max-block-size: var(--sheet-height);
+}
+
+.theme-picker[data-neko-protected]:popover-open {
+  min-block-size: min(160px, 45dvh);
+  max-block-size: calc(var(--app-height, 100dvh) - 86px - var(--safe-area-top) - env(safe-area-inset-bottom));
+  overflow: auto;
+}
+
+dialog.plugin-trust[data-neko-protected][open] {
+  max-block-size: min(85dvh, var(--app-height, 100dvh));
+}
+
+dialog.devices-dialog[data-neko-protected][open] {
+  block-size: max-content;
+  max-block-size: min(740px, calc(var(--app-height, 100dvh) - 24px));
+}
+
+[data-neko-protected] :is(.approval-modal-body, .devices-dialog-body) {
+  display: block;
+  block-size: auto;
+  max-block-size: none;
+  overflow: auto;
+}
+
+.login.card[data-neko-protected] {
+  min-inline-size: min(240px, 100%);
+  block-size: auto;
+  max-block-size: none;
+}
+
+.plugin-switch[data-neko-protected] { min-inline-size: 44px; }
+
+[data-neko-protected] .sheet-handle {
+  display: none;
+  min-block-size: 20px;
+  transform: translateX(-50%);
+}
+@media (max-width: 767px) {
+  [data-neko-protected] .sheet-handle { display: flex; }
+  dialog.devices-dialog[data-neko-protected][open] { block-size: auto; max-block-size: var(--sheet-height); }
+}
+@media (max-width: 640px) {
+  dialog.modal-sheet[data-neko-protected]:not(.devices-dialog) .dialog-close { display: none; }
+}
+
+[data-neko-protected].theme-picker button { min-block-size: 32px; }
+[data-neko-protected].theme-picker .theme-card { min-block-size: var(--touch); }
+.sidebar-footer > button[data-neko-protected] {
+  min-inline-size: var(--footer-target);
+  min-block-size: var(--footer-target);
+}
+
+@media (max-width: 1023px) {
+  [data-neko-protected].theme-picker button { min-block-size: var(--touch); }
+  .mobile .workspace [data-neko-protected][role="alert"] { visibility: hidden; }
+}
+@media (width < 840px) {
+  .wiki-toolbar button[data-neko-protected] { min-block-size: var(--touch); }
+}
+@media (max-width: 768px) {
+  .workspace > header .approval-top-pill[data-neko-protected] { min-block-size: 34px; }
+}
+@media (max-width: 767px) {
+  [data-neko-protected].plugin-trust footer button { min-block-size: 44px; }
+}
+@media (max-width: 560px) {
+  [data-neko-protected].ac-card .ac-btn { min-block-size: 34px; }
+}
