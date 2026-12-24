@@ -71,6 +71,11 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       assert.equal(await track.locator(".subtask-bar").count(), 3);
       assert.equal(await page.locator(".workspace > header, .thread, .task-track, .composer").evaluateAll(els =>
         els.every(el => el.scrollWidth <= el.clientWidth)), true, `${width}: overflow`);
+      const thread = await page.locator(".thread").boundingBox();
+      const composer = await page.locator(".composer").boundingBox();
+      assert.ok(thread.width <= 744 && Math.abs(thread.width - composer.width) <= 1);
+      assert.ok(Math.abs(thread.x - composer.x) <= 1);
+      assert.equal(await page.locator(".cc-trigger").textContent(), "");
       const actions = page.locator("#turn1 .turn-actions button");
       assert.equal(await actions.count(), 6);
       assert.ok(await actions.evaluateAll((els, phone) => els.every(el => phone ? el.offsetWidth >= 44 && el.offsetHeight >= 44 : el.offsetHeight === 24), phone));
@@ -97,6 +102,7 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       assert.equal(await page.locator(".composer .stop-reply-btn").count(), 0);
       const stop = page.locator("#turn3 .cat-thinking").getByRole("button", { name: "停止回复" });
       assert.equal(await stop.textContent(), "");
+      assert.deepEqual(await stop.evaluate(el => [el.offsetWidth, el.offsetHeight]), [26, 26]);
       await page.locator(".cat-thinking__toggle").focus();
       await page.keyboard.press("Tab");
       assert.ok(await stop.evaluate(el => el.matches(":focus-visible") && getComputedStyle(el).outlineWidth === "2px"));
@@ -118,6 +124,16 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       assert.equal(await nav.locator(".space-toggle").getAttribute("aria-expanded"), "false");
       await nav.locator(".space-toggle").click();
       assert.equal(await nav.locator("#nav-spaces").getAttribute("inert"), null);
+      const footer = nav.locator(".sidebar-footer");
+      assert.ok(await footer.evaluate(el => el.clientHeight <= 56 && el.scrollWidth <= el.clientWidth), `${width}: compact footer`);
+      assert.ok(await footer.locator(".sidebar-version-number").evaluate(el => el.scrollWidth <= el.clientWidth && el.clientHeight <= 20));
+      const theme = footer.locator(".sidebar-theme");
+      await theme.click();
+      const picker = footer.getByRole("group", { name: "切换外观主题" });
+      assert.equal(await picker.getByRole("button").count(), 3);
+      await picker.getByRole("button", { name: "深色" }).click();
+      await picker.waitFor({ state: "hidden" });
+      assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
       const rings = nav.locator(".qr-svg");
       assert.equal((await rings.boundingBox()).width, 28);
       assert.equal(await rings.locator("g").count(), 3);

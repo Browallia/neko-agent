@@ -87,6 +87,7 @@ export type BriefingSparkline = {
   label?: string;
   values: number[];
   unit?: string;
+  dates?: string[];
 };
 
 export type BriefingDetailView = {
@@ -109,6 +110,7 @@ export type BriefingPluginSection = {
   highlights?: string[];
   alerts?: BriefingAlert[];
   sparkline?: BriefingSparkline | null;
+  sleep_hours_7d?: number[];
   detail_view?: BriefingDetailView | null;
   ask_prompt?: string;
   data_as_of?: string;
@@ -132,7 +134,7 @@ export type MorningBriefing = {
   sections: (
     | { kind: "todos"; items: BriefingTodo[] }
     | { kind: "topics"; items: BriefingTopic[] }
-    | { kind: "echoes"; items: { id: number }[] }
+    | { kind: "echoes"; items: { id: number; decision_quote?: string; due_date?: string; space_slug?: string }[] }
     | { kind: "wiki"; items: BriefingWikiItem[]; curation?: BriefingWikiCuration }
     | { kind: "proposals"; count: number; items?: (Pick<DreamProposalItem, "id" | "kind" | "text"> & { title?: string })[] }
     | { kind: "plugin_sections"; items: BriefingPluginSection[] }

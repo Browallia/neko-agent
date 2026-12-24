@@ -12,6 +12,7 @@ type DailyBriefingResponse = {
     date: string;
     title?: string;
     headline?: string;
+    plugin_sections?: BriefingPluginSection[];
     stats?: {
       yesterday_turns?: number;
       open_todos?: number;
@@ -33,6 +34,7 @@ type WeeklyBriefingResponse = {
   briefing?: {
     title?: string;
     headline?: string;
+    plugin_sections?: BriefingPluginSection[];
     stats?: {
       turns?: number;
       done_todos?: number;
@@ -202,8 +204,8 @@ export function BriefingHistoryPanel({
     }
   }
 
-  const dailySections = dailyData?.plugin_sections || [];
-  const weeklySections = weeklyData?.plugin_sections || [];
+  const dailySections = dailyData?.plugin_sections ?? dailyData?.morning_briefing?.plugin_sections ?? [];
+  const weeklySections = weeklyData?.plugin_sections ?? weeklyData?.briefing?.plugin_sections ?? [];
   const showingRefresh = refreshing || (loading && Boolean(mode === "daily" ? dailyData : weeklyData));
 
   return (
@@ -325,6 +327,7 @@ export function BriefingHistoryPanel({
               {dailySections.length > 0 ? (
                 <BriefingPluginSections
                   items={dailySections}
+                  endDate={dailyData.date}
                   onAsk={onAskPrompt}
                   onOpenDetail={onOpenDetail}
                 />
@@ -403,6 +406,7 @@ export function BriefingHistoryPanel({
               {weeklySections.length > 0 ? (
                 <BriefingPluginSections
                   items={weeklySections}
+                  endDate={weeklyData.end_date}
                   onAsk={onAskPrompt}
                   onOpenDetail={onOpenDetail}
                 />

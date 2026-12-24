@@ -40,6 +40,7 @@ import {
   Trash2,
   Terminal,
   Send,
+  Settings,
   SlidersHorizontal,
   UserRound,
 } from "lucide-react";
@@ -779,7 +780,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   useEffect(() => {
     function escape(e: KeyboardEvent) {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !document.querySelector(".theme-picker:popover-open")) {
         setMobile(false);
       }
     }
@@ -1421,7 +1422,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }));
     if (typeof brief.date === "string" && brief.date) setBriefingDate(brief.date);
     setHasMorningSchedule(Boolean(brief.morning_enabled));
-    setMorningTime(brief.morning_enabled ? brief.morning_briefing.scheduled_at : null);
+    setMorningTime(brief.morning_enabled ? brief.morning_briefing?.scheduled_at ?? null : null);
     if (brief.dreaming) syncDreamStatus(brief.dreaming);
   }
 
@@ -2710,6 +2711,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     [allSubtaskRoutes, stats?.deepseek_models, stats?.providers, stats?.provider_notices],
   );
 
+  const [themeName, ThemeIcon] = themes[theme] ?? themes.system;
   const navBody = (
     <>
       <div className="logo">
@@ -2863,23 +2865,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       <div className="sidebar-rest" aria-hidden="true">
         <img src="./curled.png" alt="" /><img src="./lamp.png" alt="" />
       </div>
-      <div className="themes" role="group" aria-label="外观主题">
-        {(Object.keys(themes) as (keyof typeof themes)[]).map((k) => {
-          const [label, Icon] = themes[k];
-          return (
-            <button
-              key={k}
-              title={label}
-              aria-label={"外观主题：" + label}
-              aria-pressed={theme === k}
-              onClick={() => setTheme(k)}
-            >
-              <Icon />
-            </button>
-          );
-        })}
-      </div>
-      <PwaInstallButton install={pwaInstall} />
       <div className="sidebar-footer">
         <QuotaRingsWidget
           quotas={quotas}
@@ -2898,6 +2883,23 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         />
         <SidebarDevicesButton count={onlineDevices} onClick={() => setDevicesOpen(true)} />
         <SidebarVersionButton update={versionUpdate} onOpen={openVersion} />
+        <PwaInstallButton install={pwaInstall} />
+        <button type="button" className="sidebar-theme" aria-label={`外观主题：${themeName}`} title={`外观主题：${themeName}`}
+          popoverTarget="sidebar-theme-picker"><ThemeIcon aria-hidden="true" /></button>
+        <div popover="auto" id="sidebar-theme-picker" className="theme-picker" role="group" aria-label="切换外观主题">
+          {(Object.keys(themes) as (keyof typeof themes)[]).map(k => {
+            const [label, Icon] = themes[k];
+            return <button type="button" key={k} aria-pressed={theme === k} onClick={() => setTheme(k)}
+              popoverTarget="sidebar-theme-picker" popoverTargetAction="hide">
+              <Icon aria-hidden="true" />{label}{theme === k && <Check aria-hidden="true" />}
+            </button>;
+          })}
+        </div>
+        <button type="button" className="sidebar-settings" title="模型设置" aria-label="模型设置" aria-haspopup="dialog"
+          onClick={() => {
+            open("模型与额度");
+            requestAnimationFrame(() => document.getElementById("main-model")?.scrollIntoView());
+          }}><Settings aria-hidden="true" /></button>
       </div>
     </>
   );

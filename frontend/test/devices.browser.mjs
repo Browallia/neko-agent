@@ -167,8 +167,8 @@ test("sidebar footer adapts version and install controls to expanded, rail, and 
       const initial = sidebar.getByRole("button", { name: `v${version} · 检查更新` });
       await initial.waitFor();
       assert.equal(await sidebar.getByRole("button", { name: "退出登录" }).count(), 0);
-      assert.equal(await initial.locator(".sidebar-version-hint").isVisible(), layout === "expanded");
-      assert.equal(await initial.locator(".sidebar-version-arrow").isVisible(), layout !== "rail");
+      assert.equal(await initial.textContent(), `v${version}`);
+      assert.equal(await initial.getAttribute("title"), `v${version} · 检查更新`);
       assert.equal(await initial.locator(".sidebar-version-dot").count(), 0);
       if (mobile) {
         assert.equal(await install.isVisible(), false);
@@ -180,7 +180,8 @@ test("sidebar footer adapts version and install controls to expanded, rail, and 
         assert.ok((await devices.boundingBox()).height >= 40);
       } else {
         await install.waitFor();
-        assert.equal(await install.locator(".pwa-install-label").isVisible(), layout === "expanded");
+        assert.equal(await install.textContent(), "");
+        assert.ok((await install.boundingBox()).width <= 40);
         await install.click();
         const guide = page.getByRole("dialog", { name: "安装到桌面" });
         await guide.waitFor();
@@ -202,8 +203,7 @@ test("sidebar footer adapts version and install controls to expanded, rail, and 
       await openSidebar();
       const available = sidebar.getByRole("button", { name: `v${version} · 有新版本` });
       await available.locator(".sidebar-version-dot").waitFor();
-      assert.equal(await available.getByText("有新版本").isVisible(), layout === "expanded");
-      assert.equal(await available.locator(".sidebar-version-arrow").isVisible(), mobile);
+      assert.equal(await available.getAttribute("title"), `v${version} · 有新版本`);
       await available.click();
       await dialog.getByText("可更新到 v0.9.5").waitFor();
       assert.equal(checks, 1);
