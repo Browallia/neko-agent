@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, AlertCircle, Check, CheckCircle2, ChevronRight, Loader2, Reply } from "lucide-react";
+import { AlertCircle, Check, CheckCircle2, ChevronRight, Hash, Loader2, Reply } from "lucide-react";
 import type { Quote, ToolTrace, Turn } from "../lib/chat-types";
 
 import { topicStatusLabels, type SpaceTopic } from "../lib/dream-types";
@@ -15,11 +15,10 @@ export function TurnTopicEntry({ turn, disabled, open, load, assign }: {
   if (!turn.domain || turn.callback_subtask_id != null) return null;
   // Automatically assigned turns may not have been explicitly remembered yet.
   if (turn.topic_id && turn.topic_title) return <span className="turn-topic-entry">
-    <span aria-hidden="true">/</span>
     <button type="button" className="turn-topic-link" title={turn.topic_title}
       aria-label={`进入话题：${turn.topic_title}`}
       onClick={() => open(turn.topic_id!)}>
-      <span>{turn.topic_title}</span><ArrowUpRight aria-hidden="true" />
+      <Hash aria-hidden="true" /> 话题
     </button>
   </span>;
   if (!turn.archived) return null;
@@ -81,7 +80,9 @@ function TopicPicker({ space, disabled, load, assign }: {
     if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
   }}>
     <button type="button" ref={trigger} className="turn-topic-add" disabled={disabled || saving}
-      aria-expanded={open} onClick={() => setOpen(!open)}>+ 归入话题</button>
+      title="归入话题" aria-label="归入话题" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <Hash aria-hidden="true" /> 话题
+    </button>
     {open && <span className="turn-topic-picker" aria-label="选择进行中的话题">
       {error && <span role="alert">{error}</span>}
       {!!options?.length && <input type="search" aria-label="搜索话题" placeholder="搜索话题"

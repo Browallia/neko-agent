@@ -64,7 +64,7 @@ test("topic hashes preserve chat and space origins; progress does not invalidate
   for (const event of ["topics", "sync"]) assert.equal(isTopicRefreshEvent(event), true);
 });
 
-test("footer uses the in-band title, lazily loads the picker, and leaves pure chat alone", async (t) => {
+test("footer shows a compact topic action, lazily loads the picker, and leaves pure chat alone", async (t) => {
   const { box, root, click } = mount(t);
   const turn = { id: 72, domain: "pa", archived: 1, topic_id: 25, topic_title: "版本交接", topic_status: "active" } as Turn;
   const reopened: number[] = [], assigned: number[] = [], loaded: string[] = [];
@@ -75,12 +75,22 @@ test("footer uses the in-band title, lazily loads the picker, and leaves pure ch
   };
   const render = (value: Turn) => act(() => root.render(createElement(TurnTopicEntry, { ...props, turn: value })));
   render(turn);
-  assert.match(box.textContent || "", /版本交接/);
+  const link = box.querySelector("button.turn-topic-link")!;
+  assert.equal(box.textContent?.trim(), "话题");
+  assert.equal(link.getAttribute("title"), turn.topic_title);
+  assert.equal(link.getAttribute("aria-label"), `进入话题：${turn.topic_title}`);
+  assert.ok(link.querySelector('svg.lucide-hash[aria-hidden="true"]'));
   await click();
   assert.deepEqual(reopened, [25]);
   assert.deepEqual(loaded, []);
   render({ ...turn, topic_id: null, topic_title: null });
-  assert.match(box.textContent || "", /归入话题/);
+  const picker = box.querySelector("button.turn-topic-add")!;
+  assert.equal(box.textContent?.trim(), "话题");
+  assert.equal(picker.getAttribute("title"), "归入话题");
+  assert.equal(picker.getAttribute("aria-label"), "归入话题");
+  assert.equal(picker.getAttribute("aria-expanded"), "false");
+  assert.ok(picker.querySelector('svg.lucide-hash[aria-hidden="true"]'));
+  assert.deepEqual(loaded, []);
   await click();
   const option = box.querySelector<HTMLButtonElement>(".turn-topic-picker button");
   assert.ok(option);

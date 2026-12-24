@@ -101,6 +101,23 @@ test("desktop: footer and summary list open the two tracks; progress bursts neve
     const { section, list, requests, errors } = await setup(page);
     const entry = page.getByRole("button", { name: `进入话题：${headline}` });
     await entry.waitFor();
+    const wiki = page.locator("#turn72").getByRole("button", { name: "写入 Wiki", exact: true });
+    const style = (button) => button.evaluate((node) => {
+      const { color, backgroundColor, borderRadius, fontSize, height, gap } = getComputedStyle(node);
+      return { color, backgroundColor, borderRadius, fontSize, height, gap };
+    });
+    assert.equal(await entry.textContent().then((text) => text.trim()), "话题");
+    assert.equal(await entry.getAttribute("title"), headline);
+    assert.deepEqual(await style(entry), await style(wiki));
+    const hover = async (button) => {
+      await button.hover();
+      await button.evaluate((node) => Promise.all(node.getAnimations().map((animation) => animation.finished)));
+      return style(button);
+    };
+    const wikiRest = await style(wiki);
+    const wikiHover = await hover(wiki);
+    assert.notEqual(wikiHover.backgroundColor, wikiRest.backgroundColor);
+    assert.deepEqual(await hover(entry), wikiHover);
     assert.equal(requests.filter((request) => /\/api\/(topics\/|spaces\/pa\/topics)/.test(request.pathname)).length, 0);
     assert.equal(await page.locator("#turn71 .turn-topic-entry").count(), 0);
     await entry.click();
@@ -156,7 +173,7 @@ for (const [name, engine] of [["Chromium", chromium], ["WebKit", webkit]]) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
       const { requests, errors } = await setup(page);
       const turn = page.locator("#turn70");
-      const trigger = turn.getByRole("button", { name: "+ 归入话题", exact: true });
+      const trigger = turn.getByRole("button", { name: "归入话题", exact: true });
       const popup = turn.locator(".turn-topic-picker");
       const search = popup.getByRole("searchbox", { name: "搜索话题" });
       const option = popup.getByRole("button", { name: new RegExp(headline) });
@@ -206,6 +223,25 @@ for (const palette of ["tide", "hearth", "ink"]) {
           assert.equal(await page.locator("html").getAttribute("data-resolved-theme"), theme);
         };
         await noOverflow();
+        const assertActionRow = async (turn, name) => {
+          const actions = await Promise.all(["写入 Wiki", "转为待办", name].map((label) =>
+            turn.getByRole("button", { name: label, exact: true }).evaluate((node) => {
+              const { x, y, width, height } = node.getBoundingClientRect();
+              return { x, y, width, height, fontSize: getComputedStyle(node).fontSize };
+            })));
+          assert.ok(actions.every(({ y, width, height, fontSize }) =>
+            Math.abs(y - actions[0].y) < 1 && width >= 44 && height >= 44 && fontSize === "12px"));
+          assert.ok(actions[0].x < actions[1].x && actions[1].x < actions[2].x);
+        };
+        await assertActionRow(page.locator("#turn72"), `进入话题：${headline}`);
+        const unassigned = page.locator("#turn70");
+        await assertActionRow(unassigned, "归入话题");
+        await unassigned.getByRole("button", { name: "归入话题" }).tap();
+        const picker = unassigned.getByRole("searchbox", { name: "搜索话题" });
+        await picker.waitFor();
+        await noOverflow();
+        await page.keyboard.press("Escape");
+        await picker.waitFor({ state: "detached" });
         await entry.click();
         const tabs = section.getByRole("tablist");
         await tabs.waitFor();

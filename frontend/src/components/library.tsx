@@ -222,12 +222,14 @@ export function TurnToolbar({
   role = "assistant",
   showKnowledge = true,
   leftSlot,
+  topicSlot,
   rightSlot,
 }: Actions & {
   turn: Turn;
   role?: "user" | "assistant";
   showKnowledge?: boolean;
   leftSlot?: ReactNode;
+  topicSlot?: ReactNode;
   rightSlot?: ReactNode;
 }) {
   const [busy, setBusy] = useState(false);
@@ -262,7 +264,7 @@ export function TurnToolbar({
         {leftSlot}
         <div className="actions turn-actions">
           {canKnowledge && (
-            <>
+            <div className="turn-primary-actions">
               <button
                 className={savedWiki === undefined ? "" : "wiki-saved"}
                 aria-label="写入 Wiki" title="写入 Wiki"
@@ -300,9 +302,11 @@ export function TurnToolbar({
                 <ListTodo />
                 转为待办
               </button>
-              {rightSlot && <span className="toolbar-sep" aria-hidden="true" />}
-            </>
+              {topicSlot}
+            </div>
           )}
+          {!canKnowledge && topicSlot}
+          {canKnowledge && rightSlot && <span className="toolbar-sep" aria-hidden="true" />}
           {rightSlot}
           {savedWiki !== undefined && <button type="button" onClick={() => visit({ wikiPage: savedWiki })} className="wiki-saved" title="打开专页" aria-label="打开专页">已写入 Wiki ↗</button>}
           {note && (

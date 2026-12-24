@@ -2150,14 +2150,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             onChange={(domain) => change(t, { domain: domain as Scene | "" })}
           />
         )}
-        {showTurnSpace(t) && <TurnTopicEntry turn={t} disabled={blocked}
-          open={(id) => go(topicHash(id, { message: t.id }))}
-          load={async (slug, signal) => {
-            const response = await api(`spaces/${encodeURIComponent(slug)}/topics?view=summary&status=active&limit=100`, { signal });
-            const data: SpaceTopicsResponse = await response.json();
-            return data.topics;
-          }}
-          assign={(id) => mutate(`messages/${t.id}`, { topic_id: id })} />}
         {t.is_task ? (
           <button
             className={"todo-pill " + (t.task_status === "done" ? "done" : "")}
@@ -2174,6 +2166,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         ) : null}
       </div>
     );
+    const topicSlot = showTurnSpace(t) && <TurnTopicEntry turn={t} disabled={blocked}
+      open={(id) => go(topicHash(id, { message: t.id }))}
+      load={async (slug, signal) => {
+        const response = await api(`spaces/${encodeURIComponent(slug)}/topics?view=summary&status=active&limit=100`, { signal });
+        const data: SpaceTopicsResponse = await response.json();
+        return data.topics;
+      }}
+      assign={(id) => mutate(`messages/${t.id}`, { topic_id: id })} />;
     const rightSlot = (
       <>
         {!chat && t.content && quoteButton(t, "user")}
@@ -2227,6 +2227,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         request={request}
         showKnowledge={showKnowledge}
         leftSlot={leftSlot}
+        topicSlot={topicSlot}
         rightSlot={rightSlot}
       />
     );
