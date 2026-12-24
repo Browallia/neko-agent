@@ -6,7 +6,7 @@ import { chromium } from "playwright";
 
 const model = "route/Gemini-4";
 const tasks = ["done", "running", "queued"].map((status, i) => ({
-  id: i + 1, message_id: 2, status, title: ["检查日程", "查找交通方案", "整理行程"][i],
+  id: i + 1, depends_on: i ? [i] : [], message_id: 2, status, title: ["检查日程", "查找交通方案", "整理行程"][i],
   target_provider: "codex", target_model: model, step_count: i < 2 ? 3 : 0,
   progress: i === 1 ? "正在读取出发时刻" : null, attempt: 1, tokens: 0,
   runner_meta: i === 0 ? JSON.stringify({ duration_ms: 32000 }) : null,

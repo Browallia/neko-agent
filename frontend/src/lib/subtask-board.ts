@@ -1,3 +1,5 @@
+import { readDependencies } from "./subtask-dependencies.ts";
+
 export type BoardStatus = "queued" | "running" | "waiting_approval" | "done" | "failed" | "cancelled";
 export type BoardFilter = "all" | "active" | "done" | "error";
 
@@ -19,17 +21,6 @@ export type BoardGroup<T> = {
 
 function validId(id: unknown): id is number {
   return typeof id === "number" && Number.isSafeInteger(id) && id > 0;
-}
-
-function readDependencies(task: BoardTask): number[] {
-  let ids: unknown = task.depends_on;
-  // The list/event API exposes the stored JSON; execution uses the decoded array.
-  if (ids == null && task.depends_on_json) {
-    try { ids = JSON.parse(task.depends_on_json); } catch { return []; }
-  }
-  if (!Array.isArray(ids)) return [];
-  return [...new Set(ids.map(id => typeof id === "string" && /^\d+$/.test(id) ? Number(id) : id)
-    .filter((id): id is number => validId(id) && id !== task.id))].sort((a, b) => a - b);
 }
 
 export function groupBoardTasks<T extends BoardTask>(tasks: readonly T[]): BoardGroup<T>[] {

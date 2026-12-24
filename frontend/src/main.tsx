@@ -156,7 +156,7 @@ import {
   ContinuationBanner,
   isContinuationTurn,
   TaskCard,
-  TaskTrack,
+  ChatSubtaskCards,
   ReportChip,
   pending,
   runnerLabels,
@@ -3120,7 +3120,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           {toolsToShow.length > 0 && <ToolChips items={toolsToShow} openWiki={(id) => openWiki({ kind: "page", id })} />}
                           {isInlineOnlySubtask ? (
                             <>
-                              {taskCard(turnSubtasks[0])}
+                              <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} />
                               {turnSubtasks[0].status === "done" &&
                                 turnSubtasks[0].result && (
                                   <Markdown text={turnSubtasks[0].report_path ? t.reply : turnSubtasks[0].result} />
@@ -3215,7 +3215,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             </div>
                           )}
                           {!isInlineOnlySubtask && turnSubtasks.length > 0 && (
-                            <TaskTrack tasks={turnSubtasks}>{turnSubtasks.map((s) => taskCard(s))}</TaskTrack>
+                            <ChatSubtaskCards tasks={turnSubtasks} renderTask={taskCard} />
                           )}
                           {!isCallback && t.report_path && (
                             <ReportChip id={t.id} endpoint={`messages/${t.id}/report`}
