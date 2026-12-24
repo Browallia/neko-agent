@@ -412,9 +412,10 @@ dialog .approval-modal-head {
     padding: 10px 11px;
   }
   .ac-actions {
-    gap: 5px;
+    gap: 10px 5px;
   }
-  .ac-btn {
+  .ac-card .ac-btn {
+    min-height: 34px;
     padding: 6px 9px;
     font-size: 12px;
     flex: 1 1 auto;

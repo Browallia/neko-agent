@@ -606,12 +606,16 @@ main {
   height: 0;
   z-index: 2;
 }
-.chat-return button {
+.workspace .chat-return button {
   position: absolute;
-  inset-inline-end: max(8px, env(safe-area-inset-right));
-  inset-block-end: 8px;
-  width: 44px;
-  height: 44px;
+  inset-inline-end: calc(max(8px, env(safe-area-inset-right)) + 5px);
+  inset-block-end: 13px;
+  width: 34px;
+  height: 34px;
+  min-width: 0;
+  min-height: 34px;
+  --hit-block: 6px;
+  --hit-inline: 6px;
   padding: 0;
   border: 1px solid var(--border-default);
   border-radius: 50%;
@@ -3213,7 +3217,10 @@ dialog .drawer-card-hint {
   justify-content: space-between;
   gap: 8px;
 }
-.cc-close {
+.cc-head .cc-close {
+  min-width: 0;
+  --hit-block: 7px;
+  --hit-inline: 7px;
   width: 30px;
   height: 30px;
   min-height: 30px;
@@ -3547,17 +3554,12 @@ dialog .drawer-card-hint {
   .cc-trigger {
     width: 52px;
     min-width: 52px;
-    height: 44px;
-    min-height: 44px;
+    height: 34px;
+    min-height: 34px;
     padding: 0 2px;
   }
   .cc-settings input { font-size: 16px; }
   .cc-actions button { min-height: var(--touch); }
-  .cc-close {
-    width: 44px;
-    height: 44px;
-    min-height: 44px;
-  }
   .workspace > header {
     gap: 4px;
   }
@@ -3998,8 +4000,9 @@ dialog .drawer-card-hint {
   .dc-head { margin-bottom: 11px; }
   .dc-head-title { font-size: 14px; }
   .dc-option { padding: 11px; gap: 9px; }
-  .dc-footer-secondary { gap: 2px; }
-  .dc-action-btn { min-height: var(--touch); padding-inline: 4px; font-size: 12px; gap: 3px; }
+  .dc-footer { row-gap: 8px; }
+  .dc-footer-secondary { gap: 10px 2px; }
+  .dc-card .dc-action-btn { min-height: 34px; padding-inline: 4px; font-size: 12px; gap: 3px; }
   .dc-submit-btn { width: 100%; min-height: var(--touch); }
 }
 
@@ -4210,7 +4213,7 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
   .workspace > header .mp-trigger-chevron { display: block; width: 12px; }
   .workspace > header .moon { min-width: 32px; }
   .workspace > header .active-tasks-pill { padding-inline: 3px; }
-  .workspace > header .approval-top-pill { gap: 3px; padding-inline: 3px; }
+  .workspace > header .approval-top-pill { min-height: 34px; gap: 3px; padding-inline: 3px; --hit-block: 6px; }
   .workspace > header:has(.approval-top-pill) .mp-trigger { gap: 1px; }
   .thread .reply { display: block; position: relative; margin-top: 12px; }
   .reply > img { position: absolute; left: 0; top: 1px; width: 28px; height: 28px; }
@@ -4221,7 +4224,7 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
     width: var(--touch);
     height: var(--touch);
   }
-  .composer .tools .send { border: 5px solid transparent; background-clip: padding-box; }
+  .composer .tools > button { border: 5px solid transparent; background-clip: padding-box; }
   dialog.modal-sheet[open] { animation-name: tide-sheet; }
 }
 @media (max-width: 375px) {
@@ -4238,8 +4241,8 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
   color: var(--text-secondary);
 }
 @media (max-width: 768px) {
-  .workspace > header .cc-trigger { min-height: var(--touch); }
-  .workspace > header .mp-trigger { min-height: var(--touch); }
+  .workspace > header .mp-trigger { height: 34px; min-height: 34px; }
+  .workspace > header .cc-trigger { min-height: 34px; }
   .thread .turn-toolbar .turn-actions button { min-height: var(--touch); }
 }
 
@@ -4288,4 +4291,21 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
 }
 @media (width >= 768px) {
   .app-drawer:has(.library) .app-drawer-body { padding-inline: clamp(22px, 4vw, 52px); }
+}
+
+/* Opt in only where surrounding padding/row gaps can accommodate the hit slop.
+   Extend along the block axis by default so neighboring controls never steal taps. */
+@media (width < 840px), (any-pointer: coarse) {
+  :where(.execution-header-actions :is(.subtask-stop-btn, .subtask-retry-btn),
+    .exec-follow-btn, .exec-mode-pill, .exec-send-btn, .cc-trigger, .mp-trigger, .cc-close, .approval-top-pill,
+    .chat-return button, .dc-footer-secondary .dc-action-btn, .ac-actions .ac-btn, .briefing-plugin-action,
+    .briefing-nav-btn, .wiki-toolbar .wiki-mode button, .wiki-bottom button,
+    .wiki-graph-controls button, .wiki-graph-search > button, .dialog-close) {
+    position: relative;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: calc(-1 * var(--hit-block, 5px)) calc(-1 * var(--hit-inline, 0px));
+    }
+  }
 }

@@ -412,7 +412,7 @@ dialog.wiki-dialog > header { margin: 0; flex: none; gap: 10px; justify-content:
   .wiki-brand { width: auto; }
   .wiki-return { order: initial; padding: 0; }
   .wiki-return img { width: 26px; height: 26px; }
-  .wiki-toolbar .wiki-mode { padding: 0 3px; }
+  .wiki-toolbar .wiki-mode button { min-height: 34px; }
   .wiki-mode button { padding-inline: 9px; }
   .wiki-page-actions { gap: 0; }
   .wiki-crumb { display: none; }
@@ -431,13 +431,13 @@ dialog.wiki-dialog > header { margin: 0; flex: none; gap: 10px; justify-content:
   .wiki-directory-search kbd { display: none; }
   .wiki-inspector-action { top: 8px; }
   .wiki-workspace .wiki-link-preview { min-height: 24px; padding-inline: 3px; }
-  .wiki-bottom button { min-height: 44px; gap: 6px; padding-inline: 4px; font-size: 13px; }
+  .wiki-bottom button { min-height: 34px; gap: 6px; padding-inline: 4px; font-size: 13px; }
   .wiki-bottom .wiki-edit-action { color: var(--accent-primary); }
   .wiki-bottom {
     display: flex;
     justify-content: space-around;
     gap: 4px;
-    padding: 4px 6px max(4px, env(safe-area-inset-bottom));
+    padding: 6px 6px max(6px, env(safe-area-inset-bottom));
     border-top: 1px solid var(--border-subtle);
     background: var(--bg-surface);
   }
@@ -454,7 +454,7 @@ dialog.wiki-dialog > header { margin: 0; flex: none; gap: 10px; justify-content:
   .wiki-dialog.modal-sheet > header[data-sheet-header] { padding-top: 18px; touch-action: none; }
   .wiki-dialog .sheet-handle { display: flex; width: 48px; height: 18px; }
   .wiki-dialog .sheet-handle > span { width: 28px; height: 3px; border-radius: 99px; background: var(--text-tertiary); }
-  .wiki-dialog.modal-sheet .dialog-close { display: inline-flex; width: 44px; height: 44px; }
+  .wiki-dialog.modal-sheet .dialog-close { display: inline-flex; --hit-inline: 7px; }
   .wiki-dialog-body { padding-bottom: max(16px, env(safe-area-inset-bottom)); }
   .wiki-edit { height: auto; min-height: 100%; padding: 9px; gap: 8px; }
   .wiki-workspace input.wiki-edit-title { font-size: 21px; }

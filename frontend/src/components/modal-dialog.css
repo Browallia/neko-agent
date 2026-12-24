@@ -25,6 +25,7 @@ dialog.modal-dialog:is([data-sheet-motion="returning"], [data-sheet-motion="clos
 }
 
 dialog.modal-dialog .dialog-close {
+  --hit-block: 7px;
   display: inline-flex;
   flex: none;
   align-items: center;

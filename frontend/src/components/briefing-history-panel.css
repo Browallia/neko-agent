@@ -56,7 +56,10 @@
   flex-wrap: wrap;
 }
 
-.briefing-nav-btn {
+.briefing-date-nav .briefing-nav-btn {
+  min-width: 0;
+  min-height: 28px;
+  --hit-block: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -186,6 +189,6 @@
   .briefing-history-card > :not(.briefing-history-topbar, .briefing-date-nav) { grid-column: 1 / -1; }
 }
 @container (max-width: 500px) {
-  .briefing-history-card .briefing-nav-btn { width: var(--touch); height: var(--touch); }
+  .briefing-history-card .briefing-nav-btn { width: 34px; height: 34px; min-height: 34px; }
   .briefing-date-input-wrap input { font-size: 16px; }
 }

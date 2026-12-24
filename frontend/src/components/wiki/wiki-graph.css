@@ -148,8 +148,8 @@
   .wiki-graph-stage { flex-direction: column; }
   .wiki-graph-filters .wiki-mode button { min-height: 34px; }
   .wiki-graph-settings, .wiki-graph-settings summary, .wiki-hops, .wiki-graph-search { height: 42px; }
-  .wiki-graph-controls { padding: 0 5px; }
-  .wiki-graph-controls button, .wiki-graph-search > button { width: var(--touch); min-height: var(--touch); }
+  .wiki-global .wiki-graph-controls button { width: 34px; min-width: 0; min-height: 34px; }
+  .wiki-global .wiki-graph-search > button { width: 34px; min-width: 0; min-height: 34px; --hit-block: 4px; }
   .wiki-workspace .wiki-dialog.wiki-graph-sheet[open] {
     position: static;
     height: min(218px, 37%);

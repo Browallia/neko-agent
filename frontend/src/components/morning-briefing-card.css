@@ -787,5 +787,6 @@
 .briefing-plugin-action svg.lucide { width: 14px; height: 14px; }
 @media (max-width: 767px) {
   .briefing-plugin-card { padding: 15px; }
-  .briefing-plugin-actions button { min-height: 40px; }
+  .briefing-plugin-actions { row-gap: 10px; }
+  .briefing-plugin-actions .briefing-plugin-action { min-height: 34px; }
 }

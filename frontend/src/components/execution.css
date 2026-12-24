@@ -152,10 +152,6 @@
   .subtask-meta > svg { margin-left: auto; }
   .subtask-action-line { grid-area: progress; }
   .subtask-capsule > button:not(.subtask-bar) { min-height: var(--touch); }
-  .exec-send-btn, .execution-header-actions .subtask-stop-btn {
-    min-width: var(--touch);
-    min-height: var(--touch);
-  }
   .subtask-capsule > .subtask-report-chip { grid-column: 1 / -1; justify-self: end; }
 }
 
@@ -184,10 +180,15 @@ dialog.execution.execution-3band[open] {
   padding: 12px 16px;
   font-size: 14px;
 }
-.execution > header button:not(.sheet-handle, .dialog-close) {
-  padding: 5px;
-  border-radius: var(--radius-xs);
-  border: var(--hairline);
+.execution-header-actions :is(.subtask-stop-btn, .subtask-retry-btn) {
+  min-height: 32px;
+  --hit-block: 6px;
+}
+.execution-header-actions .subtask-stop-btn {
+  width: 32px;
+  min-width: 0;
+  padding: 0;
+  --hit-inline: 6px;
 }
 .execution-title-wrap {
   flex: 1;
@@ -310,7 +311,10 @@ dialog.execution.execution-3band[open] {
   justify-content: space-between;
   gap: 8px;
 }
+.execution .exec-live-section { row-gap: 6px; }
 .exec-follow-btn {
+  min-height: 32px;
+  --hit-block: 7px;
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -567,9 +571,9 @@ dialog.execution.execution-3band[open] {
   flex: none;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-surface);
-  padding: 10px 14px 12px;
+  padding: 10px 14px max(12px, env(safe-area-inset-bottom));
   display: grid;
-  gap: 7px;
+  gap: 9px;
 }
 .exec-mode-bar {
   display: flex;
@@ -577,6 +581,8 @@ dialog.execution.execution-3band[open] {
   gap: 6px;
 }
 .exec-mode-pill {
+  min-height: 32px;
+  --hit-block: 7px;
   font-size: 11.5px;
   padding: 3px 10px;
   border-radius: var(--radius-xs);
@@ -603,7 +609,7 @@ dialog.execution.execution-3band[open] {
 .exec-input-row {
   display: flex;
   align-items: flex-end;
-  gap: 8px;
+  gap: 10px;
 }
 .exec-input-row textarea {
   flex: 1;
@@ -629,10 +635,14 @@ dialog.execution.execution-3band[open] {
   outline: none;
   border-color: var(--accent-primary);
 }
-.exec-send-btn {
+.execution .exec-send-btn {
   flex: none;
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
+  min-width: 0;
+  min-height: 34px;
+  margin-bottom: 2px;
+  --hit-inline: 5px;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -644,6 +654,7 @@ dialog.execution.execution-3band[open] {
   font-size: 13px;
   font-weight: 500;
 }
+.exec-send-btn svg.lucide { width: 16px; height: 16px; }
 .exec-send-btn:hover:not(:disabled) {
   background: var(--accent-hover);
   color: var(--on-accent);

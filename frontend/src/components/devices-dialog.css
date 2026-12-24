@@ -169,8 +169,7 @@ dialog.devices-dialog:not(.app-drawer) section {
 
   dialog.devices-dialog .dialog-close {
     display: inline-flex;
-    width: 44px;
-    height: 44px;
+    --hit-inline: 7px;
   }
 
   .devices-dialog-body { padding-bottom: max(16px, env(safe-area-inset-bottom)); }

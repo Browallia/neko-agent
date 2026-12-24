@@ -559,9 +559,12 @@ for (const type of [chromium, webkit]) {
         assert.equal(await page.locator(".wiki-main").evaluate((el) => el.scrollWidth), width);
         assert.ok(await page.locator(".wiki-toolbar").evaluate((el) => el.scrollWidth <= el.clientWidth
           && [...el.querySelectorAll("button")].filter((button) => button.getClientRects().length)
-            .every((button) => button.getBoundingClientRect().height >= 44)));
+            .every((button) => button.getBoundingClientRect().height >= (button.closest(".wiki-mode") ? 34 : 44))));
         assert.equal(await page.locator(".wiki-wikilink").first().evaluate((el) => getComputedStyle(el).userSelect), "none");
-        assert.ok(await page.locator(".wiki-bottom button").first().evaluate((el) => el.getBoundingClientRect().height) >= 44);
+        assert.ok(await page.locator(".wiki-bottom button").first().evaluate((el) => {
+          const { x, y, width, height } = el.getBoundingClientRect();
+          return height === 34 && el.contains(document.elementFromPoint(x + width / 2, y - 4));
+        }));
         await page.getByRole("button", { name: "预览 底层规范" }).tap();
         await page.getByRole("dialog", { name: "底层规范" }).getByText("来源说明").waitFor();
         await page.getByRole("button", { name: "关闭", exact: true }).tap();

@@ -702,7 +702,6 @@ main > .plugins-view {
   .plugin-docs-drawer button { min-height: 44px; }
   .plugins-view button,
   .plugin-docs-drawer .plugin-doc-topics button { font-size: 16px; }
-  dialog.modal-dialog.plugin-docs-drawer .dialog-close { width: 44px; height: 44px; }
   .plugin-docs-drawer .sheet-handle { min-height: 20px; }
   .plugin-config-content .plugin-group { padding-inline: 14px; }
   .plugin-switch { min-width: 44px; }
