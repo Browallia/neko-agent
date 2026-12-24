@@ -155,3 +155,9 @@ dialog.devices-dialog[data-neko-protected][open] {
 @media (max-width: 560px) {
   [data-neko-protected].ac-card .ac-btn { min-block-size: 34px; }
 }
+
+@media (max-width: 767px) {
+  .theme-picker.theme-picker-plugins[data-neko-protected]:popover-open {
+    max-block-size: calc(var(--app-height, 100dvh) - var(--safe-area-top) - 12px);
+  }
+}

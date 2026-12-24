@@ -1,14 +1,18 @@
 /* Shared structure and motion. Brand hues are for marks, not text. */
 :root {
-  --font-sans:
+  --font-sans: var(--neko-base-font-sans);
+  --neko-base-font-sans:
     "PingFang SC", "Hiragino Sans GB", "HarmonyOS Sans SC", "MiSans", "Inter",
     -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-serif:
+  --font-serif: var(--neko-base-font-serif);
+  --neko-base-font-serif:
     "Songti SC", "Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC",
     "STSong", Georgia, serif;
-  --font-mono:
+  --font-mono: var(--neko-base-font-mono);
+  --neko-base-font-mono:
     "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
-  --font-sandbox: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+  --font-sandbox: var(--neko-base-font-sandbox);
+  --neko-base-font-sandbox: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
   --font-command: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --font-thinking-detail: ui-monospace, monospace;
   --flow: cubic-bezier(.2, .8, .2, 1);

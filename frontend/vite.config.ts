@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
 import { defineConfig } from "vite";
 import { nekoCssLayers } from "./build/css-layers";
 
 // Allow isolated builds while the running server is serving dist/.
 export default defineConfig({
+  server: { fs: { allow: [
+    fileURLToPath(new URL(".", import.meta.url)),
+    fileURLToPath(new URL("../backend/plugins/theme_palettes.json", import.meta.url)),
+  ] } },
   plugins: [
     nekoCssLayers(),
     {

@@ -76,7 +76,10 @@ export function applyAppearance(doc: Document, { theme, palette }: Appearance, s
   root.dataset.palette = palette;
   root.dataset.themeRevision = String(Number(root.dataset.themeRevision ?? 0) + 1);
   const canvas = doc.defaultView?.getComputedStyle(root).getPropertyValue("--bg-canvas").trim();
-  if (canvas) doc.querySelector('meta[name="theme-color"]')?.setAttribute("content", canvas);
+  if (canvas) {
+    if (root.style.getPropertyValue("--initial-canvas") !== canvas) root.style.setProperty("--initial-canvas", canvas);
+    doc.querySelector('meta[name="theme-color"]')?.setAttribute("content", canvas);
+  }
 }
 
 export function persistAppearance<K extends keyof Appearance>(key: K, value: Appearance[K]) {

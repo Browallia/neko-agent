@@ -301,6 +301,29 @@ def set_badge(package, count, label, tone, *, packages, navigation):
         )
 
 
+def theme_metadata(package, *, editing=False):
+    from .theme_validator import asset_types, compile_theme, normalize_theme
+
+    palettes = normalize_theme(package.manifest["theme"])
+    return {
+        "plugin_id": package.id,
+        "fingerprint": package.fingerprint,
+        "palettes": compile_theme(palettes, package.config.get("palettes", {})),
+        **({
+            "images": sorted(path for path, mime in asset_types(palettes).items() if mime.startswith("image/")),
+            "defaults": compile_theme(palettes, {}),
+            "overrides": package.config.get("palettes", {}),
+        } if editing else {}),
+    }
+
+
+def active_themes(packages):
+    from .models import is_package_active
+
+    return [theme_metadata(package) for package in packages
+            if package.is_static_theme and package.approved and is_package_active(package)]
+
+
 def public(
     package, *, navigation, host_preferences, package_skills_view, package_views_view
 ):
@@ -332,6 +355,7 @@ def public(
             logger.warning("插件 %s 状态面板读取失败", package.id)
     docs_meta = docs.metadata(package.manifest, package.files)
     return {
+        **({"theme": theme_metadata(package, editing=True)} if package.is_static_theme else {}),
         "workspace_nav": secrets.redact_data(navigation(package))
         if status == "active" and package.instance
         else [],

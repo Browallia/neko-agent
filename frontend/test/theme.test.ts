@@ -143,3 +143,49 @@ test("persist mode and palette independently; denied storage does not prevent ap
   applyAppearance(window.document, { theme: "system", palette: "ink" }, true);
   assert.notEqual(root.dataset.themeRevision, revision);
 });
+
+test("bootstrap applies cached plugin scalars before loading modules and ignores corrupt caches", () => {
+  const win = new Window({ url: "http://localhost/" });
+  const doc = win.document;
+  doc.head.innerHTML = '<meta name="theme-color"><style id="neko-theme-bootstrap">@layer neko.tokens, neko.base, neko.theme, neko.guard;</style>';
+  const key = "plugin:neko-theme-pine:pine";
+  const shadow = {
+    key, base: "hearth", name: "松风手账", fingerprint: "a".repeat(64), motion: "gentle",
+    tokens: { light: { "--bg-canvas": "#f7f3ef" }, dark: { "--bg-canvas": "#202019" } },
+  };
+  const run = (cache: string, location: { search: string; hash: string }, theme = "light") => {
+    win.localStorage.setItem("palette", key);
+    win.localStorage.setItem("theme", theme);
+    win.localStorage.setItem("neko.theme_cache.v1", cache);
+    doc.documentElement.removeAttribute("data-plugin-palette");
+    doc.documentElement.removeAttribute("data-baseline-ui");
+    doc.getElementById("neko-theme-bootstrap")!.textContent = "";
+    runInNewContext(bootstrap, { document: doc, localStorage: win.localStorage, matchMedia: () => ({ matches: true }),
+      location, TextEncoder, URLSearchParams });
+    return doc.documentElement;
+  };
+  const url = { search: "", hash: "" };
+  const root = run(JSON.stringify(shadow), url, "system");
+  assert.equal(root.dataset.palette, "hearth");
+  assert.equal(root.dataset.pluginPalette, key);
+  assert.equal(root.style.getPropertyValue("--initial-canvas"), "#202019");
+  assert.match(doc.getElementById("neko-theme-bootstrap")!.textContent!, /@layer neko.theme.*--bg-canvas:#202019/);
+  assert.equal(doc.querySelector("meta")!.getAttribute("content"), "#202019");
+
+  for (const tokens of [{ light: { "--touch": "0px" }, dark: {} },
+    { light: {}, dark: { "--bg-canvas": "#ffffff!important" } }, { light: { "--radius-md": "0px\n" }, dark: {} }]) {
+    assert.equal(run(JSON.stringify({ ...shadow, tokens }), url).dataset.palette, "tide");
+    assert.equal(win.localStorage.getItem("neko.theme_cache.v1"), null);
+  }
+  for (const bad of ["{", JSON.stringify({ ...shadow, name: "猫".repeat(3000) }), JSON.stringify({ ...shadow, key: "another" })]) {
+    assert.equal(run(bad, url).dataset.palette, "tide");
+    assert.equal(root.dataset.pluginPalette, undefined);
+  }
+  for (const safeUrl of [{ search: "?baseline-ui=1", hash: "" }, { search: "", hash: "#baseline-ui" }]) {
+    assert.equal(run(JSON.stringify(shadow), safeUrl).dataset.baselineUi, "1");
+    assert.equal(root.dataset.palette, "tide");
+    assert.equal(root.style.getPropertyValue("--initial-canvas"), "#fffefa");
+    assert.equal(doc.getElementById("neko-theme-bootstrap")!.textContent, "");
+  }
+  return win.close();
+});

@@ -125,7 +125,7 @@ export function useAppHistory(view: string, guard: RefObject<((hash: string) => 
   useLayoutEffect(() => {
     if (!routes) return;
     const hash = window.location.hash;
-    if (isPluginHash(hash) || wiki?.matches(hash) || parseTopicHash(hash)) return;
+    if (hash === "#baseline-ui" || isPluginHash(hash) || wiki?.matches(hash) || parseTopicHash(hash)) return;
     const route = workspaceRoute(hash, routes);
     if (route && route !== view) {
       write(route, hash, true);

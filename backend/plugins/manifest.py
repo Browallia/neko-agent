@@ -805,6 +805,10 @@ def load_manifest(package: Path):
     if not legacy:
         extra = (extra - {"i18n"}) | {"optional_capabilities"}
         require(not {"digest", "briefing"} <= manifest.keys(), "digest 与 briefing 不可混写")
+    runtime = manifest.get("runtime")
+    static_theme = isinstance(runtime, dict) and runtime.get("type") == "static_theme"
+    if static_theme:
+        extra = {"theme", "repository"}
     require(base <= manifest.keys() <= base | extra, "清单字段缺失或未知")
     require(
         isinstance(manifest["id"], str)
@@ -829,7 +833,17 @@ def load_manifest(package: Path):
     supports_digest = min_version >= version_key("1.4.0")
     if not legacy or "digest" in manifest:
         require(supports_digest, "Manifest 2.0 / digest 要求 min_pa_version 至少为 1.4.0")
-    runtime = manifest["runtime"]
+    if static_theme:
+        from .theme_validator import normalize_theme
+
+        require(not legacy and runtime == {"type": "static_theme"}, "静态主题须为 Manifest 2.0 且禁止声明入口")
+        require(manifest["capabilities"] == ["theme"] and manifest["permissions"] == [],
+                "静态主题仅允许 theme 能力及空权限")
+        if "repository" in manifest:
+            require(isinstance(manifest["repository"], str) and re.fullmatch(r"https://[^\s]+", manifest["repository"]),
+                    "无效的仓库 URL")
+        normalize_theme(manifest.get("theme"))
+        return manifest
     require(
         isinstance(runtime, dict) and runtime.get("type") == "python_inproc",
         "当前宿主仅支持 python_inproc",

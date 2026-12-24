@@ -108,18 +108,18 @@ def package_files(root):
     files = {}
     remaining = MAX_PACKAGE
     entries = 0
-    for directory, dirs, names in os.walk(root, onerror=_raise):
+    for directory, dirs, names, dir_fd in os.fwalk(root, onerror=_raise, follow_symlinks=False):
         dirs[:] = [name for name in dirs if name not in IGNORED]
         parent = Path(directory)
         require(
-            not any((parent / name).is_symlink() for name in dirs),
+            not any(stat.S_ISLNK(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode) for name in dirs),
             "插件目录禁止符号链接",
         )
         entries += len(dirs) + len(names)
         require(entries <= MAX_FILES, "插件包包含过多文件")
         for name in sorted(set(names) - IGNORED):
             path = parent / name
-            data = safe_file(path, remaining)
+            data = safe_file(name, remaining, dir_fd=dir_fd)
             remaining -= len(data)
             files[path.relative_to(root).as_posix()] = data
     return files
@@ -308,12 +308,20 @@ def stage(directory, kind, location, plugin_id):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
     manifest = load_manifest(destination)
-    entry = manifest["runtime"]["entry"].split(":")[0] + ".py"
-    require(entry in selected, "缺少有效的插件入口")
-    try:
-        compile(selected[entry], entry, "exec")
-    except (SyntaxError, ValueError) as exc:
-        raise SourceError("插件入口含有无效的 Python 语法") from exc
+    if manifest["runtime"]["type"] == "static_theme":
+        from .theme_validator import normalize_theme, validate_files
+
+        try:
+            validate_files(normalize_theme(manifest["theme"]), selected)
+        except ValueError as exc:
+            raise SourceError(str(exc)) from exc
+    else:
+        entry = manifest["runtime"]["entry"].split(":")[0] + ".py"
+        require(entry in selected, "缺少有效的插件入口")
+        try:
+            compile(selected[entry], entry, "exec")
+        except (SyntaxError, ValueError) as exc:
+            raise SourceError("插件入口含有无效的 Python 语法") from exc
     require(
         not index_version or manifest["version"] == index_version, "清单版本与索引不符"
     )

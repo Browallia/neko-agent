@@ -200,6 +200,25 @@ class PluginManager:
             plugin_id, path, fingerprint=fingerprint, get=self.get
         )
 
+    def themes(self):
+        return view_runtime.active_themes(self.packages.values())
+
+    async def read_theme_asset(self, plugin_id, path, fingerprint):
+        from .models import is_package_active
+        from .theme_validator import asset_types, normalize_theme
+
+        async with self.lock:
+            package = self.get(plugin_id)
+            if not package.is_static_theme or not package.approved or not is_package_active(package):
+                raise PluginError("主题未启用", 404)
+            if fingerprint is not None and fingerprint != package.fingerprint:
+                raise PluginError("主题版本已变更", 409)
+            types = asset_types(normalize_theme(package.manifest["theme"]))
+            if path not in types:
+                raise PluginError("主题资源不存在", 404)
+            # Serve the approved immutable snapshot, without reopening filesystem paths.
+            return package.files[path], types[path]
+
     def navigation(self, package):
         return view_runtime.navigation(package)
 
@@ -227,9 +246,12 @@ class PluginManager:
     async def configure(self, plugin_id, patch, clear):
         async with self.lock:
             package = self.get(plugin_id)
-            cfg, encoded, values = package_store.prepare_config(
-                package, patch, clear, self.validate_values
-            )
+            if package.is_static_theme:
+                cfg, encoded, values = package_store.prepare_theme_config(package, patch, clear)
+            else:
+                cfg, encoded, values = package_store.prepare_config(
+                    package, patch, clear, self.validate_values
+                )
             await asyncio.to_thread(self.save_config, package, cfg, encoded, values)
             try:
                 old_config, old_values = package.config, package.secrets
@@ -275,6 +297,10 @@ class PluginManager:
         events.publish("plugins", plugin_id)
 
     async def load(self, package):
+        if package.is_static_theme:
+            package.broken = False
+            package.failures = 0
+            return
         module, cls = package.manifest["runtime"]["entry"].split(":")
         module_name = f"_neko_plugin_{id(self)}_{package.id.replace('-', '_')}"
         instance = None
@@ -399,6 +425,8 @@ class PluginManager:
             logger.warning("插件 %s 卸载失败", package.id)
 
     async def unload(self, package):
+        if package.is_static_theme:
+            return
         package.generation = None
         instance, package.instance = package.instance, None
         retired = runtime_registry.detach(package.id)
@@ -453,7 +481,7 @@ class PluginManager:
         async with self.lock:
             package = self.get(plugin_id)
             package_store.persist_enabled(
-                package, enabled, fingerprint, confirm=confirm
+                package, enabled, fingerprint, confirm=confirm or package.is_static_theme
             )
             if enabled:
                 if not package.instance:
@@ -479,6 +507,8 @@ class PluginManager:
                     self.packages.pop(plugin_id)
                 self.clear_webhook_buckets(plugin_id)
                 if not await self.discover(plugin_id):
+                    if package and package.is_static_theme:
+                        self.changed(plugin_id)
                     raise PluginError("插件包不存在或校验失败", 404)
             finally:
                 self.invalidate_current_digest_cache(plugin_id, reset_cooldown=True)

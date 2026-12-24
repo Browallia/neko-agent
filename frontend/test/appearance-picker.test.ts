@@ -8,7 +8,7 @@ import ts from "typescript";
 
 const window = new Window({ url: "http://localhost/" });
 Object.assign(globalThis, {
-  window, document: window.document, matchMedia: window.matchMedia.bind(window), IS_REACT_ACT_ENVIRONMENT: true,
+  window, localStorage: window.localStorage, document: window.document, matchMedia: window.matchMedia.bind(window), IS_REACT_ACT_ENVIRONMENT: true,
 });
 const { createRoot } = await import("react-dom/client");
 const hooks = registerHooks({
@@ -26,11 +26,15 @@ const hooks = registerHooks({
   },
 });
 const { AppearancePicker } = await import("../src/components/appearance-picker.tsx");
-const { useAppearance } = await import("../src/hooks/use-appearance.ts");
+const { useAppearance, usePluginAppearance } = await import("../src/hooks/use-appearance.ts");
 hooks.deregister();
 
+const api = async () => new Response();
+const onFallback = () => {};
 function Picker() {
-  return createElement(AppearancePicker, useAppearance());
+  const controls = useAppearance();
+  usePluginAppearance(controls, [], api, false, onFallback);
+  return createElement(AppearancePicker, controls);
 }
 
 test("picker renders native Popover controls and changes the two preferences independently", async t => {

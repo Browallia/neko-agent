@@ -1,9 +1,10 @@
 import { AppearancePicker } from "./components/appearance-picker";
-import { useAppearance } from "./hooks/use-appearance";
+import { BaselineBanner } from "./components/baseline-banner";
+import { useAppearance, usePluginAppearance } from "./hooks/use-appearance";
 import { currentResolvedTheme } from "./lib/theme";
-import { resolveThemeAsset } from "./lib/theme-assets";
+import { resolveBuiltInThemeAsset, resolveThemeAsset, subscribeThemeAssets, themeAssetRevision } from "./lib/theme-assets";
 import { AttentionCards } from "./components/attention-cards";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -46,6 +47,7 @@ import {
   UserRound,
 } from "lucide-react";
 import "./styles/style.css";
+import "./styles/theme-plugins.css";
 import { PluginWorkbench } from "./plugin-views/registry";
 import { CHAT_TEXT_LIMIT, offerPluginCompose, ownWorkbenchHash, resolvePluginCompose, withPluginQuote,
   type ComposeChoice, type PluginDraft } from "./plugin-views/workbench-context";
@@ -395,6 +397,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [pairingNotice, setPairingNotice] = useState(pairingError);
   const [loginPending, setLoginPending] = useState(false);
   const appearance = useAppearance();
+  useSyncExternalStore(subscribeThemeAssets, themeAssetRevision);
+  const localThemeToken = useRef<string>("");
+  const [themePage, setThemePage] = useState("");
+  const [themeHub, setThemeHub] = useState<"installed" | "market">();
+  const stopTheme = useRef(() => {});
   const [view, setView] = useState<View>(() => parseWikiHash(window.location.hash) ? "Wiki" : initialView(window.location.hash));
   const [wikiRoute, setWikiRoute] = useState<WikiRoute>(() => parseWikiHash(window.location.hash) ?? { kind: "home" });
   const wikiNavigationGuard = useRef<((hash: string) => boolean) | null>(null);
@@ -510,6 +517,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const lockSession = useCallback(() => {
     setPreview(undefined);
     clearMediaCache();
+    stopTheme.current();
+    localThemeToken.current = "";
     authGeneration.current++;
     workbenchSession.current.abort();
     setPluginDraft({});
@@ -555,6 +564,21 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
     return response;
   }, [authenticatedFetch]);
+  const themeApi = useCallback(async (path: string, options?: RequestInit) => {
+    if (readAgentToken()) return api(path, options);
+    if (!localThemeToken.current) {
+      const response = await api("plugins/themes/local-token", { method: "POST", signal: options?.signal });
+      const { token } = await response.json();
+      options?.signal?.throwIfAborted();
+      localThemeToken.current = token;
+    }
+    const headers = new Headers(options?.headers);
+    headers.set("Authorization", "Bearer " + localThemeToken.current);
+    const response = await fetch("./api/" + path, { ...options, cache: "no-store", headers });
+    if (response.status === 401) localThemeToken.current = "";
+    if (!response.ok) throw Object.assign(new Error("无法加载主题资源"), { status: response.status });
+    return response;
+  }, [api]);
   const readMarkdownArtifact = useCallback(async (path: string, signal: AbortSignal): Promise<MarkdownArtifact> => {
     const query = new URLSearchParams({ path });
     const response = await api("artifacts/markdown?" + query, { signal });
@@ -755,6 +779,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }, [newBuild, draft, files, quote, pluginDraft]);
   const pluginDirectory = usePluginCatalog(ready, api, subscribeEvents);
   const { workspaceNav } = pluginDirectory;
+  const announceThemeFallback = useCallback((name: string) =>
+    setToast({ message: `已从「${name}」恢复默认潮汐青` }), []);
+  const pluginAppearance = usePluginAppearance(appearance, pluginDirectory.catalog?.items, themeApi, locked, announceThemeFallback);
+  stopTheme.current = pluginAppearance.stop;
   const workspaceSlot = workspaceNav?.find(slot => slot.route_hash === view);
   const workspacePlugin = pluginDirectory.catalog?.items.find(item => item.manifest.id === workspaceSlot?.plugin_id);
   const [quickEntryBusy, setQuickEntryBusy] = useState<string>("");
@@ -1742,6 +1770,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       open: () => openWiki({ kind: "home" }),
     });
 
+  function openThemeHub(pluginId?: string, tab: "installed" | "market" = "installed") {
+    const hash = pluginId ? `#plugins/${encodeURIComponent(pluginId)}` : "#plugins";
+    if (!canNavigate(hash)) return;
+    setThemeHub(tab);
+    writePluginHash(hash);
+    showView("插件");
+  }
+
   function workbenchLink(pluginId: string, hash?: string) {
     return workspaceNav?.find(slot => slot.plugin_id === pluginId && ownWorkbenchHash(slot.route_hash, hash)) ? hash : undefined;
   }
@@ -2527,7 +2563,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     </button>
   );
 
-  const title = topicRoute ? "话题详情" : category ? scenes[category].name : workspaceSlot?.label ?? view;
+  const title = topicRoute ? "话题详情" : category ? scenes[category].name
+    : plugins && pluginAppearance.choices.length ? (themePage ? `插件中心 / ${themePage}` : "插件中心")
+    : workspaceSlot?.label ?? view;
   const allSubtaskRoutes = stats?.subtask_routes ?? queue.routes;
 
   const providerEfforts = stats?.provider_efforts ?? queue.providerEfforts;
@@ -2749,7 +2787,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         />
         <SidebarDevicesButton count={onlineDevices} onClick={() => setDevicesOpen(true)} />
         <SidebarVersionButton update={versionUpdate} onOpen={openVersion} />
-        <AppearancePicker {...appearance} />
+        <AppearancePicker {...appearance} palette={appearance.baseline ? "tide" : appearance.palette}
+          choices={pluginAppearance.choices} current={pluginAppearance.current} select={key => {
+            appearance.select(key);
+            if (appearance.baseline) appearance.exitBaseline();
+          }} manage={() => openThemeHub()} market={() => openThemeHub(undefined, "market")} configure={openThemeHub} />
         <PwaInstallButton install={pwaInstall} />
         <button type="button" className="sidebar-settings" title="模型设置" aria-label="模型设置" aria-haspopup="dialog"
           onClick={() => {
@@ -2824,6 +2866,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         </>
       )}
       <div className="workspace" inert={mobile}>
+        {appearance.baseline && <BaselineBanner
+          name={pluginAppearance.selected?.name ?? (appearance.selection.startsWith("plugin:") ? appearance.selection.split(":")[1] : undefined)}
+          disable={pluginAppearance.canDisableSelected && !locked ? async () => {
+            await api(`plugins/${encodeURIComponent(pluginAppearance.selected!.pluginId)}/disable`, { method: "POST" });
+            pluginDirectory.refresh();
+          } : undefined}
+          restore={() => appearance.select("tide")} exit={appearance.exitBaseline} />}
         <header className={category ? `space-page-header ${tone(category)}` : ""}>
           {!locked && brand}
           {!locked && chat && <WorkspaceNav slots={workspaceNav} go={go} mobile />}
@@ -2880,6 +2929,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   {pendingCount}<span>项后台处理中</span>
                 </button>
               )}
+              {themePage && plugins && <span className="theme-static theme-header-status">纯静态主题 · 零权限</span>}
               {!chat && !topicRoute && (
                 <button className="pill" onClick={() => go("主会话")}>
                   回到主会话 <ArrowUpRight />
@@ -3005,7 +3055,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 }
               }}
             >
-              <img src={resolveThemeAsset("avatar")} width="80" alt="Neko" />
+              <img src={resolveBuiltInThemeAsset("avatar")} width="80" alt="Neko" />
               <h2>访问主会话</h2>
               <input
                 name="key"
@@ -3017,6 +3067,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <button className="primary" disabled={loginPending}>
                 {loginPending ? "连接中…" : "进入"}
               </button>
+              {appearance.selection.startsWith("plugin:") && <button type="button" className="pill"
+                onClick={() => appearance.select("tide")}>重置外观</button>}
             </form>
           ) : topicRoute ? (
             <TopicDetailView key={topicRoute.id} topic={detailResource.data} error={detailResource.error}
@@ -3042,8 +3094,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 openNavigation={() => setMobile(true)} />
             </Suspense>
           ) : plugins ? (
-            <PluginsView api={api} directory={pluginDirectory} navigationGuard={pluginNavigationGuard}
-              writeHash={writePluginHash} />
+            <PluginsView api={api} themeApi={themeApi} directory={pluginDirectory} navigationGuard={pluginNavigationGuard}
+              writeHash={writePluginHash} currentTheme={pluginAppearance.current} selectTheme={appearance.select}
+              themeStart={themeHub} onThemePage={setThemePage} />
           ) : chat ? (
             !active.length ? (
               <>
@@ -3233,7 +3286,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                   {streamedReply.display && (
                                     <Markdown text={streamedReply.display} />
                                   )}
-                                  <CatThinking liveStatus={liveStatus} since={t.created_at}
+                                  <CatThinking liveStatus={liveStatus} since={t.created_at} theme={pluginAppearance.current?.thinking}
                                     stop={() => void stopChat(t.id)} stopping={stoppingId === t.id}>
                                     {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
                                   </CatThinking>

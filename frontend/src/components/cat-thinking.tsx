@@ -1,3 +1,4 @@
+import type { ThinkingTheme } from "../lib/theme-runtime";
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { ChevronDown, Loader2, Square } from "lucide-react";
 import "./cat-thinking.css";
@@ -103,23 +104,24 @@ function TurnElapsed({ since }: { since: string }) {
   </span>;
 }
 
-export function CatThinking({ liveStatus, since, children, stop, stopping }: {
-  liveStatus?: string; since?: string; children?: ReactNode; stop?: () => void; stopping?: boolean;
+export function CatThinking({ liveStatus, since, children, stop, stopping, theme }: {
+  liveStatus?: string; since?: string; children?: ReactNode; stop?: () => void; stopping?: boolean; theme?: ThinkingTheme;
 }) {
-  const [{ scene, line }, setCurrent] = useState<{ scene: Scene; line: string }>({
+  const [{ scene, line, roll = 0 }, setCurrent] = useState<{ scene: Scene; line: string; roll?: number }>({
     scene: scenes[0], line: scenes[0].lines[2],
   });
   const [expanded, setExpanded] = useState(false);
   const detailId = useId();
   const hasStatus = Boolean(liveStatus?.trim() || children);
-  const captionText = liveStatus === "正在联网检索…" ? liveStatus : line;
+  const themedLine = theme?.lines[Math.floor(roll * theme.lines.length)];
+  const captionText = liveStatus === "正在联网检索…" ? liveStatus : themedLine ?? line;
 
   useEffect(() => {
     const media = window.matchMedia("(prefers-reduced-motion: reduce)");
     const tick = () => {
       const groupRoll = Math.random();
       const lineRoll = Math.random();
-      setCurrent(({ scene: previous }) => pickScene(groupRoll, lineRoll, previous));
+      setCurrent(({ scene: previous }) => ({ ...pickScene(groupRoll, lineRoll, previous), roll: lineRoll }));
     };
     let timer: number | undefined;
     function sync() {
@@ -136,9 +138,9 @@ export function CatThinking({ liveStatus, since, children, stop, stopping }: {
 
   const caption = (
     <span className="cat-thinking__caption" key={scene.name}>
-      <svg className="cat-thinking__icon" data-cat-scene={scene.name} viewBox="0 0 32 32" aria-hidden="true">
+      {theme?.preset !== "minimal" && <svg className="cat-thinking__icon" data-cat-scene={scene.name} viewBox="0 0 32 32" aria-hidden="true">
         {scene.drawing}
-      </svg>
+      </svg>}
       <span>{captionText}</span>
     </span>
   );

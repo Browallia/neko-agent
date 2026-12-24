@@ -1,8 +1,8 @@
-import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { BookOpen, ChevronDown, ChevronRight, Ellipsis, Folder, History, ListTree, Menu, Moon, PanelLeft, PanelRight, Pencil, Pin, Search, Sun, Trash2, Waypoints } from "lucide-react";
 import type { Space } from "../library";
 import type { AppEvent } from "../../hooks/use-events";
-import { resolveThemeAsset } from "../../lib/theme-assets.ts";
+import { resolveThemeAsset, subscribeThemeAssets, themeAssetRevision } from "../../lib/theme-assets.ts";
 import type { WikiGraphData, WikiGraphNode } from "../../lib/wiki/wiki-types";
 import { matchesWiki, wikiIndex } from "../../lib/wiki/wiki-index";
 import { parseWikiMarkdown } from "../../lib/wiki/wiki-markdown";
@@ -53,6 +53,7 @@ type Props = {
 
 export default function WikiWorkspace({ api, route, spaces, navigate, navigationGuard, subscribeEvents,
   changed, notify, returnToMain, openConversation, openNavigation, toggleTheme }: Props) {
+  useSyncExternalStore(subscribeThemeAssets, themeAssetRevision);
   const [mobile, setMobile] = useState(() => matchMedia(mobileQuery).matches);
   const [directoryPanel, setDirectoryPanel] = useState(false);
   const [dialogBusy, setDialogBusy] = useState(false);

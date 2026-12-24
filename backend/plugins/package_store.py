@@ -13,7 +13,7 @@ from types import MappingProxyType
 from jsonschema import Draft202012Validator, FormatChecker
 
 from backend.core import storage
-from backend.plugins import docs, installer, secrets
+from backend.plugins import docs, installer, secrets, theme_validator
 from backend.plugins.manifest import (
     EMPTY_SCHEMA,
     PLUGIN_ID,
@@ -126,6 +126,7 @@ async def registry(location, *, packages):
             else None,
             "sha256": entry["sha256"].lower(),
             "installed": plugin_id in packages,
+            **({"runtime_type": "static_theme"} if entry.get("runtime_type") == "static_theme" else {}),
         }
         for plugin_id, entry in entries.items()
     ]
@@ -230,15 +231,22 @@ def read_package(source, *, builtins, config_path, vault, validate_values):
     for path, (_, limit) in workbench_assets(manifest).items():
         if path not in files or len(files[path]) > limit:
             raise ValueError(f"工作台资源文件缺失或过大：{path}")
-    module = manifest["runtime"]["entry"].split(":")[0]
-    entry_name = f"{module}.py"
-    if entry_name not in files or f"{module}/__init__.py" in files:
-        raise ValueError("缺少有效的插件入口")
+    palettes = None
     manifest_bytes = json.dumps(manifest, sort_keys=True).encode()
-    digest = hashlib.sha256(manifest_bytes + b"\0" + files[entry_name])
-    extra_files = sorted(files.keys() - {entry_name, "plugin.json"})
-    if extra_files:
-        digest = hashlib.sha256(b"NEKO-PLUGIN-V2\0" + digest.digest())
+    if manifest["runtime"]["type"] == "static_theme":
+        palettes = theme_validator.normalize_theme(manifest["theme"])
+        theme_validator.validate_files(palettes, files)
+        digest = hashlib.sha256(b"NEKO-PLUGIN-STATIC-V1\0" + manifest_bytes)
+        extra_files = sorted(files.keys() - {"plugin.json"})
+    else:
+        module = manifest["runtime"]["entry"].split(":")[0]
+        entry_name = f"{module}.py"
+        if entry_name not in files or f"{module}/__init__.py" in files:
+            raise ValueError("缺少有效的插件入口")
+        digest = hashlib.sha256(manifest_bytes + b"\0" + files[entry_name])
+        extra_files = sorted(files.keys() - {entry_name, "plugin.json"})
+        if extra_files:
+            digest = hashlib.sha256(b"NEKO-PLUGIN-V2\0" + digest.digest())
     for name in extra_files:
         content = files[name]
         digest.update(b"\0" + name.encode() + b"\0" + hashlib.sha256(content).digest())
@@ -279,7 +287,16 @@ def read_package(source, *, builtins, config_path, vault, validate_values):
         for key, value in vault.read(plugin_id).items()
         if fields.get(key, {}).get("x-secret")
     }
-    validate_values(manifest.get("config_schema", EMPTY_SCHEMA), cfg | values)
+    if palettes is None:
+        validate_values(manifest.get("config_schema", EMPTY_SCHEMA), cfg | values)
+    elif isinstance(saved.get("palettes"), dict):
+        # An update may remove a palette or an asset referenced by saved overrides.
+        for key, override in saved["palettes"].items():
+            try:
+                theme_validator.compile_theme(palettes, {key: override})
+            except ValueError:
+                continue
+            cfg.setdefault("palettes", {})[key] = override
     return Package(
         manifest,
         source,
@@ -504,6 +521,18 @@ def prepare_directory(directory, builtins, copy_builtin):
                 copy_builtin(source.parent, dest, refresh=True)
         except (OSError, installer.SourceError, ValueError, PluginError) as exc:
             logger.warning("内置插件 %s 无法安装：%s", plugin_id, exc)
+
+
+def prepare_theme_config(package, patch, clear):
+    if clear or patch.keys() - {"palettes"}:
+        raise PluginError("配置包含未知字段")
+    cfg = package.config | patch
+    try:
+        palettes = theme_validator.normalize_theme(package.manifest["theme"])
+        theme_validator.compile_theme(palettes, cfg.get("palettes", {}))
+    except ValueError as exc:
+        raise PluginError(str(exc)) from None
+    return cfg, json.dumps(cfg, ensure_ascii=False, allow_nan=False), {}
 
 
 def prepare_config(package, patch, clear, validate_values):

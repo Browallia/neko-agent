@@ -841,7 +841,7 @@ article {
   max-width: 78%;
   background: var(--bg-user-bubble);
   padding: 10px 16px;
-  border-radius: 15px 15px 4px 15px;
+  border-radius: var(--radius-bubble, 15px) var(--radius-bubble, 15px) 4px var(--radius-bubble, 15px);
 }
 .reply {
   align-items: flex-start;

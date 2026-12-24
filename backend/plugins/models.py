@@ -120,7 +120,13 @@ class Package:
         ]
 
     @property
+    def is_static_theme(self):
+        return self.manifest["runtime"]["type"] == "static_theme"
+
+    @property
     def module_name(self):
+        if self.is_static_theme:
+            return ""
         module = self.manifest["runtime"]["entry"].split(":")[0]
         return f"{self.modules.namespace}.{module}" if self.modules else ""
 
@@ -133,14 +139,17 @@ class Package:
         }
 
 
-def is_package_ready(package: Package, *, require_config: bool = True) -> bool:
+def is_package_active(package: Package, *, require_config: bool = True) -> bool:
     return (
         package.enabled
-        and package.instance is not None
         and not package.broken
         and package.failures < FAILURE_LIMIT
         and (not require_config or not package.missing())
     )
+
+
+def is_package_ready(package: Package, *, require_config: bool = True) -> bool:
+    return package.instance is not None and is_package_active(package, require_config=require_config)
 
 
 def make_runtime_info(token, bind_host, bind_port, trusted_lan):

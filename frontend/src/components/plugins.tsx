@@ -1,5 +1,5 @@
 import type { DigestSensitivity } from "../lib/dream-types";
-import { Bell, ShieldCheck, TriangleAlert, BookOpen, Cloud, FolderGit2, CodeXml, LayoutDashboard, Puzzle, Search, Send, Sunrise } from "lucide-react";
+import { Bell, ShieldCheck, TriangleAlert, BookOpen, Cloud, FolderGit2, CodeXml, LayoutDashboard, Puzzle, Search, Send, Sunrise, Palette as PaletteIcon, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react";
 import { isPluginHash } from "../hooks/use-plugin-history";
 import type { PluginNavEvent, SubscribeEvents } from "../hooks/use-events";
@@ -10,6 +10,10 @@ import { PluginConfigPage, PluginHealth, PluginSwitch, PluginTabs, dirty, effect
   emptyPatch, permissionLabel } from "./plugin-config-page";
 import { clearPluginUiStorage, prunePluginUiStorage, type WorkbenchIsolation } from "../plugin-views/host-bridge.ts";
 import { ModalDialog, SheetHandle } from "./modal-dialog";
+import { paletteLabels, ThemeSwatches } from "./appearance-picker.tsx";
+import { ThemeConfigPage } from "./theme-config-page.tsx";
+import { currentResolvedTheme } from "../lib/theme.ts";
+import type { PluginTheme, ThemeChoice, ThemeOverrides } from "../lib/theme-runtime";
 import "./plugins.css";
 
 export type Scalar = string | boolean | number;
@@ -131,6 +135,7 @@ export type Plugin = {
     config_schema?: { properties?: Record<string, Field>; required?: string[] };
   };
   config: Record<string, Value>;
+  theme?: PluginTheme;
   host_preferences?: PluginHostPreferences;
   bundled_skills?: PluginBundledSkillItem[];
   views?: PluginViewMeta[];
@@ -151,7 +156,7 @@ export type Plugin = {
 type AvailablePlugin = Pick<Plugin["manifest"], "id" | "name" | "version" | "description">;
 type SourceKind = "github" | "registry" | "local" | "archive";
 type MarketSource = SourceKind | "official";
-type RegistryEntry = AvailablePlugin & { latest_version?: string; min_pa_version?: string | null };
+type RegistryEntry = AvailablePlugin & { latest_version?: string; min_pa_version?: string | null; runtime_type?: "static_theme" };
 type Catalog = { items: Plugin[]; available: AvailablePlugin[]; default_registry_url?: string };
 export type Api = (path: string, options?: RequestInit) => Promise<Response>;
 export type Patch = { config: Record<string, Value>; clear_secrets: string[] };
@@ -315,7 +320,7 @@ function PluginTrustDialog({ item, confirm, dismiss }: { item: Plugin; confirm()
   const tier = trustTier(item);
   const high = tier === "trusted_esm";
   const [acknowledged, setAcknowledged] = useState(false);
-  const Icon = high || !tier ? TriangleAlert : ShieldCheck;
+  const Icon = high || (!tier && !item.theme) ? TriangleAlert : ShieldCheck;
   return <ModalDialog className="plugin-trust" data-neko-protected="plugin-trust-dialog" sheet data-risk={high ? "high" : "standard"}
     aria-labelledby={heading} onDismiss={dismiss}>
     <header data-sheet-header>
@@ -328,7 +333,8 @@ function PluginTrustDialog({ item, confirm, dismiss }: { item: Plugin; confirm()
     <div className="plugin-trust-body">
       {high ? <p><strong>与主界面同源运行。</strong>桥接接口虽限制作用域，工作台脚本仍能访问主界面、浏览器存储及登录令牌。只为你信任的来源启用。</p>
         : tier && <p><strong>异源沙箱，不暴露登录令牌。</strong>工作台不能读主界面或宿主存储，CSP 阻止外部资源加载与直接网络 API；宿主桥只代理本插件能力。</p>}
-      <p>上述隔离仅适用于工作台前端。插件的后端代码仍在 Neko 宿主进程中运行。</p>
+      {item.theme ? <p><strong>纯静态外观主题（static_theme）</strong><br />零 Python 代码执行 · 零网络权限。</p>
+        : <p>上述隔离仅适用于工作台前端。插件的后端代码仍在 Neko 宿主进程中运行。</p>}
       <div><strong>声明权限</strong>
         {item.manifest.permissions?.length ? <ul>{item.manifest.permissions.map(permission =>
           <li key={permission}>{permissionLabel(permission)} <code>{permission}</code></li>)}</ul> : <p>无</p>}
@@ -350,11 +356,12 @@ function PluginTrustDialog({ item, confirm, dismiss }: { item: Plugin; confirm()
   </ModalDialog>;
 }
 
-function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installExternal }: {
+function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installExternal, themesOnly }: {
   api: Api;
   busy: boolean;
   defaultRegistry?: string;
   installedIds: Set<string>;
+  themesOnly?: boolean;
   installExternal: (kind: SourceKind, address: string, id: string | null) => Promise<void>;
 }) {
   const sourceId = useId();
@@ -367,7 +374,7 @@ function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installEx
   const mode = source === "official" && !defaultRegistry ? "registry" : source;
   const kind = mode === "official" ? "registry" : mode;
   const address = mode === "official" ? defaultRegistry ?? "" : location.trim();
-  const items = entries?.address === address ? entries.items : undefined;
+  const items = entries?.address === address ? entries.items.filter(item => !themesOnly || item.runtime_type === "static_theme") : undefined;
 
   const request = useRef<AbortController | null>(null);
   useLayoutEffect(() => () => request.current?.abort(), []);
@@ -458,12 +465,12 @@ function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installEx
         </button>
         {pending && <small role="status">正在处理…</small>}
         {error && <p className="plugin-feedback" role="alert">{error}</p>}
-        {items?.length === 0 && <small>索引中暂无插件</small>}
+        {items?.length === 0 && <small>{themesOnly ? "索引中暂无外观主题" : "索引中暂无插件"}</small>}
         {!!items?.length && (
           <ul className="plugin-grid" aria-label="索引插件">
             {items.map((item) => (
               <li key={item.id} className="plugin-market-item">
-                <strong>{item.name}</strong>
+                <strong>{item.name} {item.runtime_type === "static_theme" && <span className="theme-static">纯静态</span>}</strong>
                 {item.description && <p>{item.description}</p>}
                 <small>v{item.latest_version ?? item.version} · 最低宿主版本 {item.min_pa_version || "未声明"}</small>
                 {installedIds.has(item.id) ? <small>已安装</small> : (
@@ -498,26 +505,70 @@ type HubTab = "installed" | "market";
 
 function PluginMark({ manifest }: { manifest: Plugin["manifest"] }) {
   const has = (name: string) => manifest.capabilities?.includes(name);
-  const Icon = has("briefing") ? Sunrise : has("runtime_provider") ? CodeXml : has("channel") ? Send
+  const Icon = has("theme") ? PaletteIcon : has("briefing") ? Sunrise : has("runtime_provider") ? CodeXml : has("channel") ? Send
     : has("hooks") ? Bell : has("views") ? LayoutDashboard : has("service") ? Cloud : Puzzle;
   return <Icon size={20} aria-hidden="true" />;
 }
 
+function RecommendedThemes({ api, registry, busy, install, market, installed }: {
+  api: Api; registry: string; busy: boolean; installed: Set<string>;
+  install: (kind: SourceKind, address: string, id: string) => Promise<void>; market: () => void;
+}) {
+  const [entries, setEntries] = useState<RegistryEntry[]>([]);
+  useEffect(() => {
+    const controller = new AbortController();
+    void api("plugins/registry", { ...jsonPost({ location: registry }), signal: controller.signal })
+      .then(response => response.json() as Promise<RegistryEntry[]>)
+      .then(items => {
+        if (!controller.signal.aborted) setEntries(items.filter(item => item.runtime_type === "static_theme"));
+      }).catch(() => {});
+    return () => controller.abort();
+  }, [api, registry]);
+  const featured = entries.filter(item => !installed.has(item.id)).slice(0, 2);
+  return <section className="theme-recommendations" aria-label="推荐静态主题">
+    <div className="theme-recommendation-heading">
+      <h3>推荐静态主题（来自插件市场）</h3>
+      <button type="button" className="pill" onClick={market}>查看全部 →</button>
+    </div>
+    {featured.length > 0 && <ul>{featured.map(item => <li className="plugin-group" key={item.id}>
+      <div><strong>{item.name}</strong> <small>v{item.latest_version ?? item.version}</small> <span className="theme-static">纯静态</span></div>
+      {item.description && <p>{item.description}</p>}
+      <div className="theme-recommendation-heading">
+        <small>零代码执行</small>
+        <button type="button" className="pill" disabled={busy} aria-label={`安装 ${item.name}`}
+          onClick={() => void install("registry", registry, item.id).catch(() => {})}>安装</button>
+      </div>
+    </li>)}</ul>}
+  </section>;
+}
+
 function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
-  focusOnReturn }: {
+  focusOnReturn, themeStart, currentTheme, useTheme, restoreTheme }: {
   catalog: Catalog;
   busy: boolean;
   api: Api;
   open: (id: string, docs?: boolean) => void;
-  toggle: (item: Plugin) => void;
+  toggle: (item: Plugin, activate?: string) => void;
   install: (id: string) => void;
   installExternal: (kind: SourceKind, address: string, id: string | null) => Promise<void>;
   focusOnReturn: boolean;
+  themeStart?: "installed" | "market";
+  currentTheme?: ThemeChoice;
+  useTheme: (key: string) => void;
+  restoreTheme: () => void;
 }) {
-  const [tab, setTab] = useState<HubTab>("installed");
+  const [tab, setTab] = useState<HubTab>(themeStart === "market" ? "market" : "installed");
+  const [category, setCategory] = useState<"all" | "function" | "theme">(themeStart ? "theme" : "all");
+  useEffect(() => {
+    if (!themeStart) return;
+    setCategory("theme");
+    setTab(themeStart);
+  }, [themeStart]);
   const [query, setQuery] = useState("");
   const term = query.trim().toLowerCase();
-  const installed = catalog.items.filter(({ manifest }) =>
+  const themeCount = catalog.items.filter(item => item.theme).length;
+  const installed = catalog.items.filter(({ manifest, theme }) =>
+    (category === "all" || (category === "theme") === Boolean(theme)) &&
     [manifest.name, manifest.id, manifest.description].some(text => text?.toLowerCase().includes(term)));
   const prefix = useId();
   const hub = useRef<HTMLElement>(null);
@@ -539,7 +590,7 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
         { id: "installed", label: `已安装 (${catalog.items.length})` }, { id: "market", label: "插件市场" },
       ]} />
       {tab === "installed" && <div className="plugin-hub-controls">
-        {catalog.items.length > 0 && <small>{enabled} 个已启用 · {needsConfig} 个待配置</small>}
+        {catalog.items.length > 0 && <small>{enabled} 个已启用 · {themeCount ? `${themeCount} 个外观主题` : `${needsConfig} 个待配置`}</small>}
         <button type="button" className="pill" disabled={busy} onClick={() => changeTab("market")}>+ 安装插件</button>
       </div>}
     </header>
@@ -551,13 +602,51 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
           <button type="button" className="primary" disabled={busy} onClick={() => changeTab("market")}>浏览插件市场</button>
         </div> :
         <div className="plugin-installed">
-          <label className="plugin-search"><Search size={15} aria-hidden="true" />
-            <input aria-label="搜索已安装插件" type="search" placeholder="搜索已安装插件" value={query}
-              onChange={event => setQuery(event.target.value)} />
-          </label>
+          <div className="theme-plugin-filter">
+            <label className="plugin-search"><Search size={15} aria-hidden="true" />
+              <input aria-label="搜索已安装插件" type="search" placeholder={themeCount ? "搜索已安装插件或主题…" : "搜索已安装插件"} value={query}
+                onChange={event => setQuery(event.target.value)} />
+            </label>
+            {(themeCount > 0 || themeStart) && <div className="theme-categories" aria-label="插件分类">
+              {([["all", "全部", catalog.items.length], ["function", "功能插件", catalog.items.length - themeCount],
+                ["theme", "外观主题", themeCount]] as const).map(([key, name, count]) =>
+                <button key={key} type="button" className="pill" aria-pressed={category === key} onClick={() => setCategory(key)}>
+                  {key === "theme" && <PaletteIcon size={14} aria-hidden="true" />}{name} ({count})</button>)}
+            </div>}
+          </div>
+          {category === "theme" && <div className="theme-section-banner">
+            <strong><ShieldCheck size={17} />纯静态外观主题（static_theme）</strong>
+            <span>零 Python 代码执行 · 零网络权限 · 停用或恢复默认即刻回到内置潮汐青</span>
+          </div>}
           {!installed.length && <p role="status">没有匹配的插件</p>}
-          <ul className="plugin-grid">
-            {installed.map((item) => <li key={item.manifest.id} className="plugin-group plugin-tile">
+          <ul className={category === "theme" ? "theme-plugin-list" : "plugin-grid"}>
+            {installed.map((item) => {
+              const active = currentTheme?.pluginId === item.manifest.id;
+              const theme = active ? currentTheme : item.theme?.palettes[0];
+              if (theme) return <li key={item.manifest.id} className="plugin-group theme-plugin-tile" data-current={active || undefined}>
+                <div className="theme-tile-icon"><PaletteIcon size={21} aria-hidden="true" /></div>
+                <div className="theme-tile-copy">
+                  <div className="theme-tile-name"><h3>{item.manifest.name}</h3><small>v{item.manifest.version}</small>
+                    <span className="theme-static">static_theme · 纯静态</span>
+                    <ThemeSwatches colors={theme.swatches[currentResolvedTheme()]} />
+                    {theme.contrast_warnings.length > 0 && <span className="theme-warning"><TriangleAlert size={12} />低对比度提示</span>}
+                  </div>
+                  <p>{item.manifest.description}</p>
+                  <div className="theme-tile-details">
+                    {active && <span className="theme-use-status">当前正在使用</span>}
+                    {!active && theme.contrast_warnings.length > 0 && <span className="theme-warning">最低对比度 {Math.min(...theme.contrast_warnings.map(item => item.ratio)).toFixed(1)}:1</span>}
+                    <small>继承自：{paletteLabels[theme.extends][0]} {paletteLabels[theme.extends][1]} · {item.enabled ? "已就绪" : "已停用"}</small>
+                  </div>
+                </div>
+                <div className="theme-tile-actions">
+                  {active ? <button type="button" className="pill" onClick={restoreTheme}><RotateCcw size={14} />恢复默认</button>
+                    : <button type="button" className="primary" disabled={busy}
+                      onClick={() => item.enabled ? useTheme(`plugin:${item.manifest.id}:${theme.id}`) : toggle(item, theme.id)}>一键启用</button>}
+                  <button type="button" className="pill" onClick={() => open(item.manifest.id)}>配置</button>
+                  <PluginSwitch plugin={item} disabled={busy} toggle={() => toggle(item)} />
+                </div>
+              </li>;
+              return <li key={item.manifest.id} className="plugin-group plugin-tile">
               <div className="plugin-tile-heading">
                 <PluginMark manifest={item.manifest} />
                 <div><h3>{item.manifest.name}</h3><small>v{item.manifest.version}</small></div>
@@ -575,8 +664,15 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
                   <BookOpen size={15} aria-hidden="true" /> 教程
                 </button>}
               </div>
-            </li>)}
+            </li>;
+            })}
           </ul>
+          {category === "theme" && (catalog.default_registry_url
+            ? <RecommendedThemes api={api} registry={catalog.default_registry_url} busy={busy} install={installExternal}
+              market={() => changeTab("market")} installed={new Set(catalog.items.map(item => item.manifest.id))} />
+            : <button type="button" className="pill theme-market-link" onClick={() => changeTab("market")}>
+              浏览插件市场更多主题 →
+            </button>)}
         </div>) : <div className="plugin-market">
         {catalog.available.length > 0 && <section aria-labelledby={prefix + "-available"}>
           <h3 id={prefix + "-available"}>内置可安装</h3>
@@ -594,21 +690,28 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
         </section>}
         <ExternalInstaller api={api} busy={busy} defaultRegistry={catalog.default_registry_url}
           installedIds={new Set(catalog.items.map((item) => item.manifest.id))}
-          installExternal={installExternal} />
+          installExternal={installExternal} themesOnly={category === "theme"} />
       </div>}
     </div>
   </section>;
 }
 
-export function PluginsView({ api, directory, navigationGuard, writeHash }: {
+export function PluginsView({ api, themeApi = api, directory, navigationGuard, writeHash, currentTheme, selectTheme = () => {}, themeStart, onThemePage }: {
+  onThemePage?: (name: string) => void;
+  themeApi?: Api;
   api: Api;
   directory: ReturnType<typeof usePluginCatalog>;
   navigationGuard: RefObject<((hash: string) => boolean) | null>;
   writeHash: (hash: string, replace?: boolean) => void;
+  currentTheme?: ThemeChoice;
+  selectTheme?: (key: string) => void;
+  themeStart?: "installed" | "market";
 }) {
   const { catalog, setCatalog, loadError, refresh } = directory;
   const [selected, setSelected] = useState(() => pluginFromHash(window.location.hash));
   const [trustCandidate, setTrustCandidate] = useState<Plugin>();
+  const [activateAfterTrust, setActivateAfterTrust] = useState<string>();
+  const [themeDirty, setThemeDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const request = useRef<AbortController | null>(null);
   const [formVersion, setFormVersion] = useState(0);
@@ -621,8 +724,13 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
   const focusHub = useRef(false);
 
   const plugin = catalog?.items.find((item) => item.manifest.id === selected);
+  const themePage = plugin?.theme ? plugin.manifest.name : "";
+  useLayoutEffect(() => {
+    onThemePage?.(themePage);
+    return () => onThemePage?.("");
+  }, [onThemePage, themePage]);
   const patch = draft && draft.fingerprint === plugin?.fingerprint ? draft.patch : emptyPatch;
-  const hasDraft = dirty(patch);
+  const hasDraft = dirty(patch) || themeDirty;
   const config = effectiveConfig(plugin, patch);
 
   useLayoutEffect(() => {
@@ -643,6 +751,8 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
     focusHub.current = !id;
     setSelected(id);
     setTrustCandidate(undefined);
+    setActivateAfterTrust(undefined);
+    setThemeDirty(false);
     setDraft(undefined);
     setOpenDocs(docs);
     setBlockedAction(false);
@@ -722,7 +832,7 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
     }
   }
 
-  function update(id: string, suffix: string, options: RequestInit) {
+  function update(id: string, suffix: string, options: RequestInit, activate?: string) {
     return mutate(async (signal) => {
       const response = await api("plugins/" + encodeURIComponent(id) + suffix, { ...options, signal });
       if (signal.aborted) return;
@@ -754,6 +864,7 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
       });
       if (suffix === "/update") setStatus(result.fingerprint === plugin?.fingerprint
         ? "插件已是来源中的当前版本" : "插件已更新，请确认信任后启用");
+      if (activate && result.enabled) selectTheme(`plugin:${id}:${activate}`);
       if (suffix === "/enable") setStatus("插件已启用");
       if (suffix === "/config") {
         resetDraft();
@@ -794,13 +905,14 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
     setFormVersion((version) => version + 1);
   }
 
-  function toggle(item: Plugin) {
+  function toggle(item: Plugin, activate?: string) {
     if (!item.enabled && (item.requires_trust || trustTier(item) === "trusted_esm")) {
       setTrustCandidate(item);
+      setActivateAfterTrust(activate);
       return;
     }
     const options = item.enabled ? { method: "POST" } : jsonPost({ fingerprint: item.fingerprint });
-    void update(item.manifest.id, item.enabled ? "/disable" : "/enable", options).catch(() => {});
+    void update(item.manifest.id, item.enabled ? "/disable" : "/enable", options, activate).catch(() => {});
   }
 
   function uninstall(item: Plugin) {
@@ -843,10 +955,11 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
   return (
     <section className="plugins-view" aria-label="插件工作台">
       {trustCandidate && <PluginTrustDialog key={trustCandidate.manifest.id + trustCandidate.fingerprint}
-        item={trustCandidate} dismiss={() => setTrustCandidate(undefined)} confirm={() => {
+        item={trustCandidate} dismiss={() => { setTrustCandidate(undefined); setActivateAfterTrust(undefined); }} confirm={() => {
           const { manifest, fingerprint } = trustCandidate;
           setTrustCandidate(undefined);
-          void update(manifest.id, "/enable", jsonPost({ fingerprint })).catch(() => {});
+          setActivateAfterTrust(undefined);
+          void update(manifest.id, "/enable", jsonPost({ fingerprint }), activateAfterTrust).catch(() => {});
         }} />}
       {loadError && (
         <p className="plugin-feedback" role="alert">
@@ -855,7 +968,20 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
       )}
       {!plugin && feedback}
       {!catalog && !loadError && <p role="status">正在加载插件…</p>}
-      {catalog && (plugin ? <PluginConfigPage key={selected + ":" + plugin.fingerprint}
+      {catalog && (plugin?.theme ? <ThemeConfigPage key={selected + ":" + plugin.fingerprint}
+        plugin={plugin} api={themeApi} busy={busy} activePalette={currentTheme?.pluginId === selected ? currentTheme.id : undefined}
+        leave={() => { if (!request.current && confirmLeave()) returnToHub(); }}
+        toggle={() => toggle(plugin)} setDirty={setThemeDirty}
+        useTheme={id => selectTheme(`plugin:${selected}:${id}`)} restoreTheme={() => selectTheme("tide")}
+        save={(overrides: ThemeOverrides, activate) => update(selected, "/config", {
+          method: "PATCH", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ config: { palettes: overrides } }),
+        }, activate)}
+        update={() => { if (confirmLeave()) void update(selected, "/update", { method: "POST" }).catch(() => {}); }}
+        reload={() => { if (confirmLeave()) void update(selected, "/reload", { method: "POST" }).catch(() => {}); }}
+        uninstall={() => uninstall(plugin)} feedback={feedback}
+        source={plugin.update_source ? sourceLabels[plugin.update_source] : plugin.trust_level === "official" ? "内置" : "本地"} />
+        : plugin ? <PluginConfigPage key={selected + ":" + plugin.fingerprint}
         plugin={plugin} api={api} busy={busy} leave={() => {
           if (!request.current && confirmLeave()) returnToHub();
         }}
@@ -905,6 +1031,7 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
         uninstall={() => uninstall(plugin)} /> :
         <PluginHub catalog={catalog} busy={busy} api={api}
           open={open} toggle={toggle} focusOnReturn={focusHub.current} installExternal={installExternal}
+          themeStart={themeStart} currentTheme={currentTheme} useTheme={selectTheme} restoreTheme={() => selectTheme("tide")}
           install={(id) => void update(id, "/install", { method: "POST" }).catch(() => {})} />)}
     </section>
   );

@@ -19,8 +19,44 @@ const builtInAssets = {
   dream_active: dream,
 };
 
+const cssAssets: Record<string, string> = {
+  briefing_cat: dream,
+  dream_cat: dream,
+  scene_coast_light: new URL("../assets/tide/coast-day.webp", import.meta.url).href,
+  scene_coast_dark: new URL("../assets/tide/coast-night.webp", import.meta.url).href,
+  scene_dream_light: new URL("../assets/tide/dream-day.webp", import.meta.url).href,
+  scene_dream_dark: new URL("../assets/tide/dream-night.webp", import.meta.url).href,
+  scene_air_light: new URL("../assets/tide/air-day.webp", import.meta.url).href,
+  scene_air_dark: new URL("../assets/tide/air-night.webp", import.meta.url).href,
+};
+
 export type ThemeAssetSlot = keyof typeof builtInAssets;
 
 export function resolveThemeAsset(slot: ThemeAssetSlot): string {
-  return builtInAssets[slot];
+  return activeAssets[slot] ?? builtInAssets[slot];
+}
+
+let activeAssets: Record<string, string> = {};
+let assetRevision = 0;
+const listeners = new Set<() => void>();
+
+export function subscribeThemeAssets(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function themeAssetRevision() {
+  return assetRevision;
+}
+
+export function setThemeAssets(assets: Record<string, string>) {
+  const entries = Object.entries(assets);
+  if (entries.length === Object.keys(activeAssets).length && entries.every(([key, value]) => activeAssets[key] === value)) return;
+  activeAssets = assets;
+  assetRevision++;
+  for (const listener of listeners) listener();
+}
+
+export function resolveBuiltInThemeAsset(slot: string): string | undefined {
+  return builtInAssets[slot as ThemeAssetSlot] ?? cssAssets[slot];
 }

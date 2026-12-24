@@ -52,3 +52,42 @@ if callable(invalidate):
 - 声明 `api` 后，`bridge.api.fetch("orders?limit=10")` 请求本插件 `/api`。旧 `plugins/<自身 ID>/api/...` 写法仍可使用。需要流式响应时，可读取 `Response.body` 或调用 `bridge.api.stream(path, init, onChunk)`；调用方须消费或取消响应体，避免占用在途配额。不支持请求重定向。`bridge.events.subscribe` 仅提供本插件事件与连接状态，可用返回函数取消订阅。
 - `bridge.storage` 只存字符串，最多 32 键，键和值合计 64 KiB（UTF-8）。`bridge.theme.get/subscribe` 提供宿主主题、视口和 CSS Token，沙箱会自动更新根元素。`bridge.nav.setHash` 只能写当前工作台的哈希；需要打开宿主页面时请使用 `bridge.nav.openHostRoute` 的有限目标。
 - 从工作台的按钮等明确交互调用 `bridge.chat.compose({ text, quote: { label, summary, deep_link } })`。宿主保留已有草稿并让用户选择；没有自动发送方法，只有用户实际发送时才会在该条消息中附上可见引用。简报 `deep_link` 同样只能直达该插件已启用的工作台。
+
+## 声明式外观主题
+
+外观主题使用 Manifest 2.0，运行时为 `{"type":"static_theme"}`，能力为 `["theme"]`，权限为 `[]`。在插件中心安装并确认 SHA-256 指纹后，色板会出现在外观选择器。更新包内容会生成新指纹并重新要求确认。
+
+```json
+{
+  "schema_version": "2.0",
+  "id": "neko-theme-pine",
+  "name": "松风手账",
+  "version": "1.0.0",
+  "description": "暖米纸与松针绿",
+  "author": {"name": "Example"},
+  "license": "MIT",
+  "min_pa_version": "1.4.0",
+  "runtime": {"type": "static_theme"},
+  "capabilities": ["theme"],
+  "permissions": [],
+  "theme": {
+    "palettes": [{
+      "id": "pine",
+      "name": "松风手账",
+      "extends": "tide",
+      "tokens": {
+        "shared": {"--radius-md": "16px"},
+        "light": {"--accent-primary": "#276b5b"},
+        "dark": {"--accent-primary": "#a8d5bd"}
+      },
+      "thinking": {"preset": "cat", "lines": ["正在翻阅手账…"]}
+    }]
+  }
+}
+```
+
+每包可定义 1–4 个色板，继承 `tide`、`hearth` 或 `ink`。颜色使用六位十六进制值，圆角使用 0–99px，动效预设为 `default`、`gentle` 或 `still`。正文字体等 Token 支持 `system`、`serif`、`mono`，也可引用 `fonts` 中声明的包内 WOFF2 字体，如 `"Pine Sans", var(--neko-base-font-sans)`。思考预设为 `cat` 或 `minimal`，最多 24 条文案，每条最多 40 字。
+
+`assets` 把插画槽位映射到 `assets/` 内的 PNG、JPEG 或 WebP。每个声明资源最多 1 MiB，每包最多 32 个声明资源，总大小最多 8 MiB。主题配置中的替换资源从包内已声明的插画选择。关键文字与背景在浅色和深色中分别校验，低于 2.0:1 拒绝，低于 4.5:1 提示。
+
+主题停用时会回到潮汐青。打开 `?baseline-ui=1` 可跳过当前主题并在顶部停用它、恢复默认或退出安全模式。

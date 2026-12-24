@@ -119,6 +119,22 @@ async def list_plugins(response: Response):
     }
 
 
+@router.get("/api/plugins/themes")
+async def list_themes(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {"items": get_host().themes()}
+
+
+@router.get("/api/plugins/{plugin_id}/theme/assets/{asset_path:path}")
+async def plugin_theme_asset(plugin_id: str, asset_path: str, fingerprint: str | None = None):
+    data, media_type = await run(get_host().read_theme_asset, plugin_id, asset_path, fingerprint)
+    return Response(data, media_type=media_type, headers={
+        **DOC_HEADERS,
+        "Vary": "Authorization",
+        "Cache-Control": "no-store",
+    })
+
+
 @router.post("/api/plugins/registry")
 async def registry(body: RegistrySource, response: Response):
     response.headers["Cache-Control"] = "no-store"

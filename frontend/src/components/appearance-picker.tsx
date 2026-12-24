@@ -1,5 +1,6 @@
-import { Check, Monitor, Moon, Sun } from "lucide-react";
-import { PALETTES, THEME_MODES, type Appearance, type Palette, type ThemeMode } from "../lib/theme";
+import { Check, Monitor, Moon, Palette as PaletteIcon, RotateCcw, Sun, TriangleAlert } from "lucide-react";
+import type { ThemeChoice } from "../lib/theme-runtime";
+import { PALETTES, THEME_MODES, type Appearance, type Palette, type ThemeMode } from "../lib/theme.ts";
 
 const modes = {
   light: ["浅色", Sun],
@@ -7,28 +8,40 @@ const modes = {
   system: ["跟随系统", Monitor],
 } as const;
 
-const palettes = {
+export const paletteLabels = {
   tide: ["潮汐青", "Tide", "冷青灰 × 深海青"],
   hearth: ["琥珀暖纸", "Hearth", "暖米纸 × 焦糖陶土"],
   ink: ["墨白极简", "Ink", "黑白杂志风"],
 } as const;
 
-export function AppearancePicker({ theme, palette, setTheme, setPalette }: Appearance & {
+export function ThemeSwatches({ colors }: { colors: readonly string[] }) {
+  return <span className="theme-swatches" aria-hidden="true">{colors.map((color, index) =>
+    <i key={index} style={{ background: color }} />)}</span>;
+}
+
+export function AppearancePicker({ theme, palette, setTheme, setPalette, choices = [], current, select, manage, market, configure }: Appearance & {
   setTheme: (mode: ThemeMode) => void;
   setPalette: (palette: Palette) => void;
+  choices?: ThemeChoice[];
+  current?: ThemeChoice;
+  select?: (key: string) => void;
+  manage?: () => void;
+  market?: () => void;
+  configure?: (pluginId: string) => void;
 }) {
   const [label, Icon] = modes[theme];
-  const title = `外观主题：${label} · ${palettes[palette][0]}`;
+  const title = `外观主题：${label} · ${(current?.name ?? paletteLabels[palette][0])}`;
   return (
     <>
       <button type="button" className="sidebar-theme" data-neko-protected="appearance-picker" aria-label={title} title={title}
         popoverTarget="sidebar-theme-picker"><Icon aria-hidden="true" /></button>
-      <div popover="auto" id="sidebar-theme-picker" className="theme-picker" data-neko-protected="appearance-picker" role="group" aria-label="切换外观主题"
+      <div popover="auto" id="sidebar-theme-picker" className={choices.length ? "theme-picker theme-picker-plugins" : "theme-picker"} data-neko-protected="appearance-picker" role="group" aria-label="切换外观主题"
         onToggle={event => {
           if (event.newState === "open") {
             event.currentTarget.querySelector<HTMLButtonElement>('.theme-modes [aria-pressed="true"]')?.focus();
           }
         }}>
+        {choices.length > 0 && <div className="theme-picker-title"><PaletteIcon size={15} aria-hidden="true" /><span>切换外观主题</span><span>外观与主题</span></div>}
         <div className="theme-modes" role="group" aria-label="明暗模式">
           {THEME_MODES.map(mode => {
             const [name, ModeIcon] = modes[mode];
@@ -39,22 +52,63 @@ export function AppearancePicker({ theme, palette, setTheme, setPalette }: Appea
         </div>
         <div className="theme-palettes" role="group" aria-labelledby="theme-palette-label">
           <div className="theme-palette-heading">
-            <span id="theme-palette-label">配色主题</span>
-            <span aria-hidden="true">{palettes[palette][0]} · <span className="theme-summary-light">浅色</span>
+            <span id="theme-palette-label">{choices.length ? "内置色板" : "配色主题"}</span>
+            <span aria-hidden="true">{(current?.name ?? paletteLabels[palette][0])} · <span className="theme-summary-light">浅色</span>
               <span className="theme-summary-dark">深色</span></span>
           </div>
           {PALETTES.map(id => {
-            const [name, english, description] = palettes[id];
-            return <button type="button" className="theme-card" key={id} aria-pressed={palette === id} onClick={() => setPalette(id)}>
+            const [name, english, description] = paletteLabels[id];
+            return <button type="button" className="theme-card" key={id} aria-pressed={!current && palette === id} onClick={() => setPalette(id)}>
               <span className="theme-swatches" data-palette={id} aria-hidden="true"><i /><i /><i /></span>
               <span className="theme-card-copy">
-                <span className="theme-card-name">{name} <span lang="en">{english}</span></span>
+                <span className="theme-card-name">{name} <span lang="en">{english}</span>{choices.length > 0 && id === "tide" && <span className="theme-static">默认</span>}</span>
                 <span className="theme-card-description">{description}</span>
               </span>
-              {palette === id && <Check className="theme-card-check" aria-hidden="true" />}
+              {!current && palette === id && <Check className="theme-card-check" aria-hidden="true" />}
             </button>;
           })}
         </div>
+        {choices.length > 0 && <div className="theme-palettes" role="group" aria-labelledby="installed-theme-label">
+          <div className="theme-palette-heading">
+            <span id="installed-theme-label">已安装主题插件 ({new Set(choices.map(choice => choice.pluginId)).size})</span>
+            <button type="button" className="theme-manage-link" onClick={() => {
+              document.getElementById("sidebar-theme-picker")?.hidePopover();
+              manage?.();
+            }}>管理主题 →</button>
+          </div>
+          {choices.map(choice => <button type="button" key={choice.key} className="theme-card"
+            aria-pressed={current?.key === choice.key} onClick={() => {
+              if (choice.enabled) select?.(choice.key);
+              else {
+                document.getElementById("sidebar-theme-picker")?.hidePopover();
+                configure?.(choice.pluginId);
+              }
+            }}>
+            <span className="theme-picker-swatches">
+              <span className="theme-summary-light"><ThemeSwatches colors={choice.swatches.light} /></span>
+              <span className="theme-summary-dark"><ThemeSwatches colors={choice.swatches.dark} /></span>
+            </span>
+            <span className="theme-card-copy">
+              <span className="theme-card-name">{choice.name} {choice.english_name && <span lang="en">{choice.english_name}</span>}
+                <span className="theme-static" title="static_theme">纯静态</span>
+                {choice.contrast_warnings.length > 0 && <span className="theme-warning"><TriangleAlert size={11} />低对比度</span>}</span>
+              <span className="theme-card-description">基于{paletteLabels[choice.extends][0]}{choice.description && ` · ${choice.description}`}{!choice.enabled && " · 未启用"}</span>
+            </span>
+            {current?.key === choice.key && <Check className="theme-card-check" aria-hidden="true" />}
+          </button>)}
+        </div>}
+        {choices.length > 0 && <div className="theme-picker-actions">
+          {current && <button type="button" className="pill" onClick={() => setPalette("tide")}>
+            <RotateCcw size={14} aria-hidden="true" />恢复默认（潮汐青）
+          </button>}
+          {current ? <button type="button" className="primary" onClick={() => {
+            document.getElementById("sidebar-theme-picker")?.hidePopover();
+            configure?.(current.pluginId);
+          }}>配置主题</button> : <button type="button" className="pill" onClick={() => {
+            document.getElementById("sidebar-theme-picker")?.hidePopover();
+            market?.();
+          }}>浏览插件市场更多主题 →</button>}
+        </div>}
       </div>
     </>
   );

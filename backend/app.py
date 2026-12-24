@@ -337,6 +337,12 @@ def authorize(request: Request):
     if request.method == "POST" and request.scope.get("endpoint") is devices_api.pair:
         return
     cfg = current_auth_token(request.app)
+    theme_asset = request.scope.get("endpoint") is plugins_api.plugin_theme_asset
+    if theme_asset and local_bypass_allowed(request, cfg) and secrets.compare_digest(
+        request.headers.get("authorization", "").encode(),
+        f"Bearer {request.app.state.local_theme_asset_token}".encode(),
+    ):
+        return
     if cfg.value:
         if _valid_token(request, cfg.value):
             return
@@ -349,15 +355,19 @@ def authorize(request: Request):
         if device_id:
             request.state.device_id = device_id
             return
-        if not _has_authorization_credential(authorization) and local_bypass_allowed(request, cfg):
+        if not theme_asset and not _has_authorization_credential(authorization) and local_bypass_allowed(request, cfg):
             _check_local_origin(request, strict_same_netloc=_is_sensitive_write(request))
             return
+        if theme_asset and not _has_authorization_credential(authorization):
+            raise HTTPException(401, "主题资源需要 Bearer 令牌", headers={"WWW-Authenticate": "Bearer"})
         raise HTTPException(
             401,
             "请输入正确的访问令牌",
             headers={"X-Neko-Auth": "invalid_token"},
         )
 
+    if theme_asset:
+        raise HTTPException(401, "主题资源需要 Bearer 令牌", headers={"WWW-Authenticate": "Bearer"})
     if (
         not request.client
         or auth_token.has_proxy_headers(request)
@@ -421,6 +431,7 @@ app.state.build_id = build_id()
 app.state.authorize_update = authorize_update
 app.state.devices = devices.Devices()
 app.state.auth_token = None
+app.state.local_theme_asset_token = secrets.token_urlsafe(32)
 app.state.device_auth = lambda: (bool(current_auth_token(app).value), LAN)
 app.state.auth_source = lambda: current_auth_token(app).source
 app.state.update_discovery = updates_api.Discovery()
@@ -447,6 +458,13 @@ async def update_admission(request, call_next):
     if verified and (path != "/api/health" or local_bypass_allowed(request) or _valid_token(request)):
         response.headers["X-Neko-Build"] = app.state.build_id
     return response
+
+
+@app.post("/api/plugins/themes/local-token")
+async def local_theme_token(request: Request):
+    if not local_bypass_allowed(request):
+        raise HTTPException(403, "当前访问需要使用主机或配对设备令牌")
+    return JSONResponse({"token": request.app.state.local_theme_asset_token}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/health")
