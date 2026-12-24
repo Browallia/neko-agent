@@ -110,7 +110,6 @@ export type BriefingPluginSection = {
   highlights?: string[];
   alerts?: BriefingAlert[];
   sparkline?: BriefingSparkline | null;
-  sleep_hours_7d?: number[];
   detail_view?: BriefingDetailView | null;
   ask_prompt?: string;
   data_as_of?: string;

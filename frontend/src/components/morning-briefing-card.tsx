@@ -4,7 +4,7 @@ import type { BriefingPluginSection, MorningBriefing } from "../lib/chat-types";
 import { todoDisplayDetail, todoDisplaySummary } from "../lib/todo-display";
 import { proposalLabels, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
 import { TopicFollowups, TopicWait } from "./topic-followups";
-import { BriefingPluginSections, isHealthSection } from "./briefing-plugin-sections";
+import { BriefingPluginSections } from "./briefing-plugin-sections";
 import { ProposalActions } from "./proposal-actions";
 import "./morning-briefing-card.css";
 
@@ -473,7 +473,7 @@ export function MorningBriefingCard({
         updatesRef.current?.scrollIntoView({ block: "start" });
       }}>
         <HeartPulse aria-hidden="true" />
-        {plugins.some(isHealthSection) ? "健康与记忆" : plugins.length ? "插件与记忆" : "查看记忆"}
+        {plugins.length ? "插件与记忆" : "查看记忆"}
         <ChevronDown aria-hidden="true" />
       </button>}
       {overview.length || updates.length ? <div className="morning-columns">

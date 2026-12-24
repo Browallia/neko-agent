@@ -291,7 +291,7 @@ def _publish_morning_message(db, now, scheduled_day=None, *, plugin_sections=Non
     return message_id
 
 
-def _publish_weekly_message(db, now, *, week_key=None, plugin_sections=None):
+def _publish_weekly_message(db, now, *, week_key=None, plugin_sections):
     payload = dreaming.weekly_message(
         db, now, week_key=week_key, plugin_sections=plugin_sections
     )
@@ -377,10 +377,6 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                 if is_dream:
                     dreaming.abort_run()
                 return
-            if not is_dream:
-                from backend.core.attention import digest_sections
-
-                plugin_sections.extend(digest_sections(db))
             if is_dream:
                 dreaming.write_report(report, result)
                 dreaming.queue_summary(
@@ -400,7 +396,11 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                     "",
                     weekly_payload["headline"],
                 ]
-                for sec in plugin_sections:
+                published_sections = next((
+                    sec["items"] for sec in weekly_payload["sections"]
+                    if sec["kind"] == "plugin_sections"
+                ), [])
+                for sec in published_sections:
                     lines.append(f"- {sec['title']}：{sec.get('summary') or sec.get('subtitle') or '已更新'}")
                 result = "\n".join(lines)
                 if events.has_domain_listeners():
@@ -412,7 +412,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                                 "start_date": weekly_payload["start_date"],
                                 "end_date": weekly_payload["end_date"],
                                 "headline": weekly_payload["headline"],
-                                "plugin_sections_count": len(plugin_sections),
+                                "plugin_sections_count": len(published_sections),
                             },
                         )
                     ]
@@ -435,7 +435,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                         db,
                         now,
                         None if manual else day,
-                        plugin_sections=plugin_sections,
+                        plugin_sections=dreaming.merge_digest_sections(db, plugin_sections),
                     )
                 if events.has_domain_listeners():
                     domain_events = morning_events(db, day, result)
@@ -486,28 +486,34 @@ def run_now(sid: int, feed_only: bool = False):
     if not feed_only:
         return run(sid, manual=True)
     with database() as db:
+        _require_morning_schedule(db, sid)
+    now_local = datetime.now().astimezone()
+    day = now_local.date().isoformat()
+    yesterday = (now_local.date() - timedelta(days=1)).isoformat()
+    tz_name = getattr(now_local.tzinfo, "key", None) or now_local.tzname() or "UTC"
+    feed_plugins = dreaming._collect_plugin_sections_sync(
+        period_type="daily",
+        period_key=day,
+        start_date=yesterday,
+        end_date=yesterday,
+        timezone_name=tz_name,
+        base_date=day,
+    )
+    with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        job = db.execute("SELECT kind FROM schedules WHERE id=?", (sid,)).fetchone()
-        if not job:
-            raise HTTPException(404, "任务不存在")
-        if job["kind"] != "morning":
-            raise HTTPException(422, "仅晨间简报支持只发到主会话")
-        now_local = datetime.now().astimezone()
-        day = now_local.date().isoformat()
-        yesterday = (now_local.date() - timedelta(days=1)).isoformat()
-        tz_name = getattr(now_local.tzinfo, "key", None) or now_local.tzname() or "UTC"
-        feed_plugins = dreaming._collect_plugin_sections_sync(
-            period_type="daily",
-            period_key=day,
-            start_date=yesterday,
-            end_date=yesterday,
-            timezone_name=tz_name,
-            base_date=day,
-        )
+        _require_morning_schedule(db, sid)
         message_id = _publish_morning_message(
-            db, now_local, plugin_sections=feed_plugins
+            db, now_local, plugin_sections=dreaming.merge_digest_sections(db, feed_plugins),
         )
     return {"message_id": message_id}
+
+
+def _require_morning_schedule(db, sid):
+    job = db.execute("SELECT kind FROM schedules WHERE id=?", (sid,)).fetchone()
+    if not job:
+        raise HTTPException(404, "任务不存在")
+    if job["kind"] != "morning":
+        raise HTTPException(422, "仅晨间简报支持只发到主会话")
 
 
 def _incremental_topics(now):

@@ -96,7 +96,7 @@ test("Tide brief switches from live actions to the matching day and keeps the re
     { kind: "echoes", items: [{ id: 7 }] },
     { kind: "plugin_sections", items: [{ plugin_id: "health", section_id: "sleep", title: "健康与运动",
       metrics: [{ label: "昨夜睡眠", value: "7时42分" }, { label: "昨日步数", value: "8,426步" }, { label: "运动时长", value: "36分钟" }],
-      sparkline: { values: [6.6, 7.3, 6.9, 8.1, 7.4, 7.1, 7.7], unit: "小时" },
+      sparkline: { label: "近 7 天睡眠", values: [6.6, 7.3, 6.9, 8.1, 7.4, 7.1, 7.7], unit: "小时" },
       ask_prompt: "解读本周睡眠", detail_view: { view_id: "health" },
     }] },
   ] };
@@ -116,7 +116,7 @@ test("Tide brief switches from live actions to the matching day and keeps the re
   await briefCard.getByText("当天摘要").waitFor();
   const columns = () => briefCard.locator(".morning-columns").evaluate(el => getComputedStyle(el).gridTemplateColumns.split(" ").length);
   assert.equal(await columns(), 1);
-  await briefCard.getByRole("button", { name: "健康与记忆" }).click();
+  await briefCard.getByRole("button", { name: "插件与记忆" }).click();
   const trend = briefCard.getByRole("img", { name: /近 7 天睡眠/ });
   assert.equal(await trend.locator("circle").count(), 7);
   assert.equal(await briefCard.locator(".briefing-trend-axis").textContent(), "二三四五六日一");

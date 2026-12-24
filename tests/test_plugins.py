@@ -1521,6 +1521,11 @@ def test_external_install_update_and_trust_api(root, monkeypatch):
     source = external_source(root / "source")
     token = "test-bearer-value"
     monkeypatch.setattr(web, "TOKEN", token)
+    # Lifespan keeps the previously resolved app token across TestClients.
+    monkeypatch.setattr(
+        web.app.state, "auth_token", web.auth_token.TokenConfig(token, "explicit"),
+        raising=False,
+    )
     auth = {"Authorization": f"Bearer {token}"}
     api = f"/api/plugins/{EXTERNAL}"
 

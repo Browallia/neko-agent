@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { AlertTriangle, ArrowUpRight, HeartPulse, Sparkles } from "lucide-react";
+import { Activity, AlertTriangle, ArrowUpRight, FolderGit2, HeartPulse, Puzzle, Sparkles } from "lucide-react";
 import type { BriefingPluginSection, BriefingTone, BriefingSparkline } from "../lib/chat-types";
 
 function toneClass(tone?: BriefingTone): string {
@@ -20,22 +20,16 @@ function toneClass(tone?: BriefingTone): string {
 const weekdays = "日一二三四五六";
 const numberFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 
-export function isHealthSection(item: BriefingPluginSection) {
-  return /健康|运动|睡眠|health|sleep/i.test([item.plugin_id, item.title, item.section_id, item.sparkline?.label].join(" "))
-    || Array.isArray(item.sleep_hours_7d);
-}
+const icons = new Map([
+  ["activity", Activity],
+  ["folder-git-2", FolderGit2],
+  ["heart-pulse", HeartPulse],
+  ["puzzle", Puzzle],
+]);
 
 function trendFor(item: BriefingPluginSection): BriefingSparkline | undefined {
   if (item.display?.density === "compact" || item.display?.show_sparkline === false) return;
-  if (Array.isArray(item.sparkline?.values) && item.sparkline.values.length >= 2) {
-    if (!item.sparkline.label && item.sparkline.values.length === 7 && /睡眠|sleep/i.test(`${item.section_id} ${item.title}`)) {
-      return { ...item.sparkline, label: "近 7 天睡眠" };
-    }
-    return item.sparkline;
-  }
-  if (Array.isArray(item.sleep_hours_7d) && item.sleep_hours_7d.length === 7) {
-    return { label: "近 7 天睡眠", values: item.sleep_hours_7d, unit: "小时" };
-  }
+  if (Array.isArray(item.sparkline?.values)) return item.sparkline;
 }
 
 function Trend({ series, endDate }: { series: BriefingSparkline; endDate?: string }) {
@@ -46,13 +40,8 @@ function Trend({ series, endDate }: { series: BriefingSparkline; endDate?: strin
   const low = Math.min(...values), high = Math.max(...values);
   const average = values.reduce((sum, v) => sum + v, 0) / values.length;
   if (!Number.isFinite(average) || !Number.isFinite(high - low)) return null;
-  const sleep = /睡眠|sleep/i.test(series.label ?? "");
   const label = series.label || "变化趋势";
   function format(value: number) {
-    if (sleep && /^(?:h|hours?|小时|时)?$/i.test(unit) && value >= 0 && value <= 24) {
-      const minutes = Math.round(value * 60);
-      return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
-    }
     return `${numberFormat.format(value)}${unit ? " " + unit : ""}`;
   }
   // Calendar days are anchored to this edition, not the browser's current day.
@@ -95,12 +84,6 @@ function Trend({ series, endDate }: { series: BriefingSparkline; endDate?: strin
   </figure>;
 }
 
-function metricValue(value: string) {
-  // Keep the plugin's formatted values, including separators, deltas and units.
-  return String(value).split(/(?<=\d)\s*(小时|分钟|时|分|步|h|min|%)/g).map((part, i) =>
-    i % 2 ? <small key={i}>{part}</small> : part);
-}
-
 export function BriefingPluginSections({
   items,
   endDate,
@@ -120,25 +103,24 @@ export function BriefingPluginSections({
         const showMetrics = !compact && item.display?.show_metrics !== false;
         const showHighlights = !compact && item.display?.show_highlights !== false;
         const series = trendFor(item);
-        const health = isHealthSection(item);
+        const Icon = icons.get(item.icon ?? "") ?? Puzzle;
         const updated = item.data_as_of?.slice(0, 16).replace("T", " ");
         const sync = updated && updated.length === 16 && updated.startsWith(endDate ?? "-") ? updated.slice(11) : updated;
         const showAlerts = item.display?.show_alerts !== false;
         return (
           <article
             key={`${item.plugin_id}:${item.section_id}`}
-            data-health={health || undefined}
             className={`briefing-plugin-card status-${item.status || "ok"}${compact ? " is-compact" : ""}`}
           >
             <header className="briefing-plugin-head">
-              {health && <HeartPulse aria-hidden="true" />}
+              <Icon size={16} aria-hidden="true" />
               <div className="briefing-plugin-titles">
                 <span className="briefing-plugin-title">{item.title}</span>
                 {item.subtitle && (
                   <span className="briefing-plugin-subtitle">{item.subtitle}</span>
                 )}
               </div>
-              {health && item.plugin_name && item.plugin_name !== item.title && <small>{item.plugin_name}</small>}
+              {item.plugin_name && item.plugin_name !== item.title && <small>{item.plugin_name}</small>}
               {sync && <time title={updated} dateTime={item.data_as_of}>{sync} 更新</time>}
               {item.badge?.label && (
                 <span className={`briefing-plugin-badge ${toneClass(item.badge.tone)}`}>
@@ -155,7 +137,7 @@ export function BriefingPluginSections({
                     className={`briefing-plugin-metric ${toneClass(metric.tone)}`}
                   >
                     <span className="briefing-plugin-metric-label">{metric.label}</span>
-                    <strong className="briefing-plugin-metric-value">{health ? metricValue(metric.value) : metric.value}</strong>
+                    <strong className="briefing-plugin-metric-value">{metric.value}</strong>
                     {metric.delta && (
                       <small className="briefing-plugin-metric-delta">{metric.delta}</small>
                     )}
