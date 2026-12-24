@@ -264,8 +264,6 @@ def navigation(package):
         for slot in package.manifest.get("ui_slots", [])
         if slot["slot"] == "workspace.nav"
     )
-    # This host only has a same-origin workbench loader. Fail closed until
-    # sandbox_iframe has a runtime rather than silently executing it as ESM.
     return [
         dict(
             plugin_id=package.id,
@@ -282,7 +280,6 @@ def navigation(package):
             **package.badge,
         )
         for slot in slots
-        if slot["isolation"] == "trusted_esm"
     ]
 
 

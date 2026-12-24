@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { Activity, AlertTriangle, ArrowUpRight, FolderGit2, HeartPulse, Puzzle, Sparkles } from "lucide-react";
+import { Activity, AlertTriangle, ArrowUpRight, FolderGit2, HeartPulse, LayoutDashboard, Puzzle, Sparkles } from "lucide-react";
 import type { BriefingPluginSection, BriefingTone, BriefingSparkline } from "../lib/chat-types";
 
 function toneClass(tone?: BriefingTone): string {
@@ -89,11 +89,14 @@ export function BriefingPluginSections({
   endDate,
   onAsk,
   onOpenDetail,
+  canOpenWorkbench, onOpenWorkbench,
 }: {
   items: BriefingPluginSection[];
   endDate?: string;
   onAsk?: (prompt: string) => void;
   onOpenDetail?: (section: BriefingPluginSection) => void;
+  canOpenWorkbench?: (section: BriefingPluginSection) => boolean;
+  onOpenWorkbench?: (section: BriefingPluginSection) => void;
 }) {
   if (!items.length) return null;
   return (
@@ -106,6 +109,7 @@ export function BriefingPluginSections({
         const Icon = icons.get(item.icon ?? "") ?? Puzzle;
         const updated = item.data_as_of?.slice(0, 16).replace("T", " ");
         const sync = updated && updated.length === 16 && updated.startsWith(endDate ?? "-") ? updated.slice(11) : updated;
+        const workbench = !!(onOpenWorkbench && item.deep_link && canOpenWorkbench?.(item));
         const showAlerts = item.display?.show_alerts !== false;
         return (
           <article
@@ -171,9 +175,13 @@ export function BriefingPluginSections({
               </ul>
             )}
 
-            {((item.ask_prompt && onAsk) || (item.detail_view && onOpenDetail)) && (
+            {(workbench || (item.ask_prompt && onAsk) || (item.detail_view && onOpenDetail)) && (
               <footer className="briefing-plugin-footer">
                 <div className="briefing-plugin-actions">
+                  {workbench && <button type="button" className="briefing-plugin-action briefing-workbench"
+                    onClick={() => onOpenWorkbench?.(item)}>
+                    <LayoutDashboard aria-hidden="true" />进入工作台 <ArrowUpRight aria-hidden="true" />
+                  </button>}
                   {item.detail_view && onOpenDetail && (
                     <button
                       type="button"

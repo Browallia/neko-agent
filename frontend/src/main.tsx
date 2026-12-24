@@ -46,6 +46,9 @@ import {
 } from "lucide-react";
 import "./styles/style.css";
 import { PluginWorkbench } from "./plugin-views/registry";
+import { CHAT_TEXT_LIMIT, offerPluginCompose, ownWorkbenchHash, resolvePluginCompose, withPluginQuote,
+  type ComposeChoice, type PluginDraft } from "./plugin-views/workbench-context";
+import type { WorkbenchActions } from "./plugin-views/host-bridge";
 import { ChatComposer } from "./components/chat-composer";
 import { PluginNav, PluginsView, usePluginCatalog, WorkspaceNav } from "./components/plugins";
 import { initialView, useAppHistory } from "./hooks/use-plugin-history";
@@ -426,7 +429,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   targetRef.current = target;
   const scrolledTargetRef = useRef<number | undefined>(undefined);
   const fetchedMissingTargetRef = useRef<number | undefined>(undefined);
-  const [toast, setToast] = useState<{ message: string; undo?: () => void }>();
+  const [toast, setToast] = useState<{ message: string; undo?: () => void; tone?: string }>();
   const [changing, setChanging] = useState(false);
   const [fallback, setFallback] = useState(localStorage.fallback !== "false");
   const [runningJobId, setRunningJobId] = useState<number | null>(null);
@@ -491,6 +494,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [onlineDevices, setOnlineDevices] = useState<number | null>();
   const authGeneration = useRef(0);
+  const workbenchSession = useRef(new AbortController());
   const contextRequest = useRef(0);
   const contextWriteRequest = useRef(0);
   const contextSettingsRequest = useRef(0);
@@ -507,6 +511,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setPreview(undefined);
     clearMediaCache();
     authGeneration.current++;
+    workbenchSession.current.abort();
+    setPluginDraft({});
+    dismissDialog(detailViewModal.current);
+    setDetailViewCard(null);
     settledChatIds.current.clear();
     clearAgentToken();
     dismissDialog(drawer.current);
@@ -613,6 +621,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   briefingTurnIds.current = turns.filter((turn) => turn.morning_briefing).map((turn) => turn.id);
   const [quote, setQuote] = useState<Quote>();
   const [draft, setDraft] = useState("");
+  const [pluginDraft, setPluginDraft] = useState<PluginDraft>({});
   const [dreams, setDreams] = useState<DreamEntry[]>([]);
   const dreamsRequest = useRef(0);
   const proposalPending = useRef(false);
@@ -723,7 +732,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setVersionOpen(true);
   }
   function hasRefreshEdits() {
-    return refreshProtected(draft, files.length, Boolean(quote), Boolean(document.querySelector("dialog[open]")));
+    return refreshProtected(draft, files.length, Boolean(quote || pluginDraft.reference || pluginDraft.pending), Boolean(document.querySelector("dialog[open]")));
   }
   function refreshBuild() {
     requestBuildRefresh(hasRefreshEdits(), () => window.confirm("刷新会关闭当前面板并丢弃未发送或未保存的内容。继续刷新？"),
@@ -740,13 +749,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   useEffect(() => {
     if (!newBuild || newBuild === "reload" || !manualUpdate.current) return;
     manualUpdate.current = false;
-    if (!refreshProtected(draft, files.length, Boolean(quote), Boolean(document.querySelector("dialog[open]")))) {
+    if (!refreshProtected(draft, files.length, Boolean(quote || pluginDraft.reference || pluginDraft.pending), Boolean(document.querySelector("dialog[open]")))) {
       window.location.reload();
     }
-  }, [newBuild, draft, files, quote]);
+  }, [newBuild, draft, files, quote, pluginDraft]);
   const pluginDirectory = usePluginCatalog(ready, api, subscribeEvents);
   const { workspaceNav } = pluginDirectory;
   const workspaceSlot = workspaceNav?.find(slot => slot.route_hash === view);
+  const workspacePlugin = pluginDirectory.catalog?.items.find(item => item.manifest.id === workspaceSlot?.plugin_id);
   const [quickEntryBusy, setQuickEntryBusy] = useState<string>("");
   const [quickEntryError, setQuickEntryError] = useState("");
   const [detailViewCard, setDetailViewCard] = useState<PluginViewCardData | null>(null);
@@ -758,6 +768,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     async (pluginId, viewId, params, opts) => {
       const response = await api(`plugins/${pluginId}/views/${viewId}/render`, {
         method: "POST",
+        signal: opts?.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           params: params ?? {},
@@ -1325,6 +1336,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         setLiveChat(cursor);
         setTurns((current) => snapshotTurns(current, page));
       }
+      if (workbenchSession.current.signal.aborted) workbenchSession.current = new AbortController();
       setLocked(false);
       setError("");
       setIndexing(true);
@@ -1730,6 +1742,55 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       open: () => openWiki({ kind: "home" }),
     });
 
+  function workbenchLink(pluginId: string, hash?: string) {
+    return workspaceNav?.find(slot => slot.plugin_id === pluginId && ownWorkbenchHash(slot.route_hash, hash)) ? hash : undefined;
+  }
+
+  function openWorkbenchLink(pluginId: string, hash?: string) {
+    const link = workbenchLink(pluginId, hash);
+    if (link) go(link);
+  }
+
+  const workbenchActions: WorkbenchActions = {
+    compose(value) {
+      if (!go("主会话")) return;
+      const next = offerPluginCompose(draft, pluginDraft, value, files.length > 0 || !!quote);
+      setDraft(next.draft);
+      setPluginDraft(next.state);
+      requestAnimationFrame(() => input.current?.focus());
+    },
+    writeHash: writeWorkspaceHash,
+    openHostRoute(target) {
+      if (target.kind === "main_chat") go("主会话", target.message_id);
+      else if (target.kind === "wiki") openWiki(target.page_id ? { kind: "page", id: target.page_id } : { kind: "home" });
+      else if (workspaceSlot) {
+        const hash = `#plugins/${encodeURIComponent(workspaceSlot.plugin_id)}`;
+        if (canNavigate(hash)) {
+          writePluginHash(hash);
+          showView("插件");
+        }
+      }
+    },
+    async openView(viewId, params, signal) {
+      if (!workspacePlugin?.views?.some(meta => meta.id === viewId && meta.ready && meta.enabled)) throw Error("看板未启用");
+      const card = await renderPluginView(workspacePlugin.manifest.id, viewId, params, { surface: "briefing_drawer", signal });
+      signal.throwIfAborted();
+      setDetailViewError("");
+      setDetailViewLoading(false);
+      const rendered = { ...card, live_render: true, rendered: true };
+      setDetailViewCard(rendered);
+      signal.addEventListener("abort", () => setDetailViewCard(current => current === rendered ? null : current), { once: true });
+    },
+    toast: (message, tone) => setToast({ message, tone }),
+  };
+
+  function choosePluginCompose(choice: ComposeChoice) {
+    const next = resolvePluginCompose(draft, pluginDraft, choice);
+    setDraft(next.draft);
+    setPluginDraft(next.state);
+    input.current?.focus();
+  }
+
   function openWiki(route: WikiRoute, replace = false) {
     const hash = wikiHash(route);
     if (!canNavigate(hash)) return false;
@@ -2035,11 +2096,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }
 
   function send(override?: { text: string; decision_reply?: DecisionReplyPayload }) {
-    const text = (override ? override.text : draft).trim();
+    const text = override ? override.text.trim() : withPluginQuote(draft.trim(), pluginDraft.reference, dispatchPrefix);
     const attachments = override ? [] : files;
     const decisionReply = override?.decision_reply;
     const pluginDecision = decisionReply && turns.find(turn => turn.id === decisionReply.message_id)?.decision?.attention_source;
-    if ((!text && !attachments.length) || changing ||
+    if ((!text && !attachments.length) || (!override && Array.from(text).length > CHAT_TEXT_LIMIT) || changing ||
         (!pluginDecision && (!model || (exhausted && !canFallback)))) return;
     if (decisionReply) {
       if (pendingDecisionIds.current.has(decisionReply.message_id) ||
@@ -2053,6 +2114,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       setDraft("");
       setFiles([]);
       setQuote(undefined);
+      setPluginDraft({});
     }
     void runChat({
       text, attachments, reference, selected: exhausted ? local : provider, decisionReply,
@@ -2861,7 +2923,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         {!panel && !versionOpen && <VersionNotice build={newBuild} onRefresh={refreshBuild}
           update={versionUpdate} onOpen={openVersion} />}
         {toast && (
-          <div className="app-toast" role="status" aria-live="polite">
+          <div className="app-toast" role="status" aria-live="polite" data-tone={toast.tone}>
             {toast.message}
             {toast.undo && (
               <button disabled={blocked} onClick={toast.undo}>
@@ -2960,9 +3022,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               retry={() => setTopicDataRevision((revision) => revision + 1)}
               toggle={(id, done) => mutate("tasks/" + id, { done })}
               update={updateTopic} dismiss={dismissTopicAction} />
-          ) : workspaceSlot ? (
-            <PluginWorkbench slot={workspaceSlot} api={authenticatedFetch} subscribeEvents={subscribeEvents}
-              hash={workspaceHash} writeHash={writeWorkspaceHash} />
+          ) : workspaceSlot && workspacePlugin ? (
+            <PluginWorkbench slot={workspaceSlot} plugin={workspacePlugin} api={authenticatedFetch} subscribeEvents={subscribeEvents}
+              authSignal={workbenchSession.current.signal} hash={workspaceHash} actions={workbenchActions}
+              revision={pluginDirectory.workbenchRevisions.get(workspaceSlot.plugin_id) ?? 0} />
           ) : wiki ? (
             <Suspense fallback={<p role="status">正在打开 Wiki…</p>}>
               <WikiWorkspace api={api} route={wikiRoute} navigate={openWiki} spaces={spaces}
@@ -3047,6 +3110,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             input.current?.focus();
                           }}
                           openPluginDetail={(sec) => void openBriefingPluginDetail(sec)}
+                          canOpenWorkbench={sec => !!workbenchLink(sec.plugin_id, sec.deep_link)}
+                          openWorkbench={sec => openWorkbenchLink(sec.plugin_id, sec.deep_link)}
                         />
                       </article>
                     );
@@ -3542,6 +3607,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             <ChatComposer
               quote={quote} quotePreview={quote && <QuoteBlock value={quote} />}
               files={files} draft={draft}
+              pluginDraft={pluginDraft} onPluginChoice={choosePluginCompose}
+              onClearPluginQuote={() => setPluginDraft(current => ({ ...current, reference: undefined }))}
+              onReturnWorkbench={pluginDraft.reference && workbenchLink(pluginDraft.reference.pluginId, pluginDraft.reference.returnHash) ?
+                () => openWorkbenchLink(pluginDraft.reference!.pluginId, pluginDraft.reference!.returnHash) : undefined}
+              pluginTextTooLong={!!pluginDraft.reference && Array.from(withPluginQuote(draft.trim(), pluginDraft.reference, dispatchPrefix)).length > CHAT_TEXT_LIMIT}
               disabled={changing || !model || Boolean(exhausted && !canFallback)}
               input={input} failedChat={failedChat}
               onQuote={setQuote} onFiles={setFiles} onDraft={setDraft}
@@ -3555,7 +3625,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       <ModalDialog
         ref={detailViewModal}
         className="app-drawer"
-        open={Boolean(detailViewCard)}
+        open={!locked && Boolean(detailViewCard)}
         sheet
         aria-label={detailViewCard?.title || "插件看板详情"}
         onDismiss={() => {
@@ -4207,6 +4277,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         setDraft(prompt);
                         input.current?.focus();
                       }}
+                      canOpenWorkbench={sec => !!workbenchLink(sec.plugin_id, sec.deep_link)}
+                      onOpenWorkbench={sec => openWorkbenchLink(sec.plugin_id, sec.deep_link)}
                       onOpenDetail={(sec) => {
                         dismissDialog(drawer.current);
                         void openBriefingPluginDetail(sec);

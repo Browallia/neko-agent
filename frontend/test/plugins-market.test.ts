@@ -276,11 +276,6 @@ for (const approve of [true, false]) {
   test(`market installs selected cards and ${approve ? "enables on confirmation" : "keeps them disabled on cancellation"}`, async (t) => {
     let items: unknown[] = [];
     const requests: object[] = [];
-    const confirmations: string[] = [];
-    t.mock.method(window, "confirm", (message: string) => {
-      confirmations.push(message);
-      return approve;
-    });
     const container = await render(t, async (path, options) => {
       if (path === "plugins") return Response.json({ items, available: [], default_registry_url: source });
       const body = JSON.parse(String(options?.body));
@@ -300,15 +295,20 @@ for (const approve of [true, false]) {
     const install = card.querySelector("button");
     assert.ok(install);
     await act(async () => install.click());
-    assert.match(confirmations[0], /打包的工作台脚本会以宿主同源权限执行/);
-    assert.match(confirmations[0], new RegExp(`可读写此插件自己的本地数据（storage:own）[\\s\\S]*SHA-256 指纹：${fingerprint}`));
+    const dialog = container.querySelector<HTMLDialogElement>("dialog.plugin-trust");
+    assert.ok(dialog?.open);
+    assert.match(dialog.textContent ?? "", /后端代码仍在 Neko 宿主进程中运行/);
+    assert.match(dialog.textContent ?? "", new RegExp(`可读写此插件自己的本地数据[\\s\\S]*storage:own[\\s\\S]*SHA-256 指纹[\\s\\S]*${fingerprint}`));
+    const choice = [...dialog.querySelectorAll("footer button")].find(button => button.textContent === (approve ? "信任并启用" : "取消"));
+    assert.ok(choice);
+    await act(async () => choice.click());
     assert.deepEqual(requests, [
       { path: "plugins/registry", body: { location: source } },
       { path: "plugins/install", body: { kind: "registry", location: source, plugin_id: id } },
       ...(approve ? [{ path: `plugins/${id}/enable`, body: { fingerprint } }] : []),
     ]);
     assert.ok(!container.querySelector(".plugin-hub"));
-    assert.match(container.querySelector(".plugin-config-page")?.textContent ?? "", /插件已安装/);
+    assert.match(container.querySelector(".plugin-config-page")?.textContent ?? "", approve ? /插件已启用/ : /插件已安装/);
     assert.equal(container.querySelector('[role="switch"]')?.getAttribute("aria-checked"), String(approve));
   });
 }

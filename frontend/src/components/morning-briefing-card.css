@@ -790,3 +790,14 @@
   .briefing-plugin-actions { row-gap: 10px; }
   .briefing-plugin-actions .briefing-plugin-action { min-height: 34px; }
 }
+
+.briefing-plugin-actions .briefing-workbench {
+  padding: 4px 9px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+}
+@media (max-width: 767px) {
+  .briefing-plugin-actions:has(.briefing-workbench) .briefing-plugin-action { min-height: 44px; }
+  .briefing-plugin-actions:has(.briefing-workbench) :is(.briefing-workbench, .briefing-ask) { flex: 1 1 40%; justify-content: center; }
+}

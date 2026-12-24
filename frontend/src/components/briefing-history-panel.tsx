@@ -87,12 +87,15 @@ export function BriefingHistoryPanel({
   postJson,
   onAskPrompt,
   onOpenDetail,
+  canOpenWorkbench, onOpenWorkbench,
 }: {
   todayIso: string;
   initial?: { date: string; week?: string };
   fetchJson: (path: string, signal?: AbortSignal) => Promise<any>;
   postJson: (path: string, body: Record<string, unknown>) => Promise<any>;
   onAskPrompt?: (prompt: string) => void;
+  canOpenWorkbench?: (section: BriefingPluginSection) => boolean;
+  onOpenWorkbench?: (section: BriefingPluginSection) => void;
   onOpenDetail?: (section: BriefingPluginSection) => void;
 }) {
   const panel = useRef<HTMLElement>(null);
@@ -330,6 +333,7 @@ export function BriefingHistoryPanel({
                   endDate={dailyData.date}
                   onAsk={onAskPrompt}
                   onOpenDetail={onOpenDetail}
+                  canOpenWorkbench={canOpenWorkbench} onOpenWorkbench={onOpenWorkbench}
                 />
               ) : (
                 <p className="briefing-history-muted">
@@ -409,6 +413,7 @@ export function BriefingHistoryPanel({
                   endDate={weeklyData.end_date}
                   onAsk={onAskPrompt}
                   onOpenDetail={onOpenDetail}
+                  canOpenWorkbench={canOpenWorkbench} onOpenWorkbench={onOpenWorkbench}
                 />
               ) : (
                 <p className="briefing-history-muted">

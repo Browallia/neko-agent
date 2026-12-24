@@ -7,6 +7,7 @@ import type {
   PluginViewCardData,
   PluginViewSegment,
 } from "../lib/chat-types";
+import { randomBridgeToken } from "../plugin-views/host-bridge.ts";
 import "./plugin-view-card.css";
 
 export const SANDBOX_CSP =
@@ -809,8 +810,7 @@ export function SandboxedHtmlFrame({
   onRequestParams?: (params: Record<string, unknown>) => void;
   onAskChat?: (prompt: string) => void;
 }) {
-  const uid = useId();
-  const bridgeToken = useMemo(() => `neko-view-${uid}`, [uid]);
+  const [bridgeToken] = useState(randomBridgeToken);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState<number>(Math.max(120, Math.min(maxHeight, heightHint)));
 
@@ -835,7 +835,7 @@ export function SandboxedHtmlFrame({
 
   useEffect(() => {
     function onMessage(ev: MessageEvent) {
-      if (iframeRef.current && ev.source !== iframeRef.current.contentWindow) return;
+      if (!iframeRef.current || ev.source !== iframeRef.current.contentWindow || ev.origin !== "null") return;
       const data = ev.data;
       if (!data || typeof data !== "object" || data.token !== bridgeToken) return;
       if (data.type === "neko:resize" && typeof data.height === "number" && Number.isFinite(data.height)) {
@@ -881,6 +881,7 @@ export type ViewRenderFetcher = (
     viewport?: "mobile" | "desktop";
     surface?: "chat_card" | "briefing_card" | "briefing_drawer" | "plugin_preview";
     allow_disabled?: boolean;
+    signal?: AbortSignal;
   },
 ) => Promise<PluginViewCardData>;
 

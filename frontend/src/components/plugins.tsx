@@ -1,4 +1,4 @@
-import { Bell, BookOpen, Cloud, FolderGit2, CodeXml, LayoutDashboard, Puzzle, Search, Send, Sunrise } from "lucide-react";
+import { Bell, ShieldCheck, TriangleAlert, BookOpen, Cloud, FolderGit2, CodeXml, LayoutDashboard, Puzzle, Search, Send, Sunrise } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react";
 import { isPluginHash } from "../hooks/use-plugin-history";
 import type { PluginNavEvent, SubscribeEvents } from "../hooks/use-events";
@@ -7,6 +7,8 @@ import type { StatusPanel } from "./plugin-status-panel";
 import { matchesConfig, type DocsMeta, type Match } from "./plugin-docs-drawer";
 import { PluginConfigPage, PluginHealth, PluginSwitch, PluginTabs, dirty, effectiveConfig,
   emptyPatch, permissionLabel } from "./plugin-config-page";
+import { clearPluginUiStorage, prunePluginUiStorage, type WorkbenchIsolation } from "../plugin-views/host-bridge.ts";
+import { ModalDialog, SheetHandle } from "./modal-dialog";
 import "./plugins.css";
 
 export type Scalar = string | boolean | number;
@@ -95,6 +97,7 @@ export type PluginBundledSkillItem = {
 export type Plugin = {
   manifest: {
     id: string;
+    schema_version?: "1.0" | "2.0";
     name: string;
     version: string;
     description: string;
@@ -117,7 +120,7 @@ export type Plugin = {
       default_live_render?: boolean;
       default_params?: Record<string, unknown>;
     }[];
-    ui_slots?: { actions?: PluginAction[] }[];
+    ui_slots?: { slot?: string; id?: string; isolation?: WorkbenchIsolation; actions?: PluginAction[] }[];
     config_schema?: { properties?: Record<string, Field>; required?: string[] };
   };
   config: Record<string, Value>;
@@ -160,6 +163,7 @@ function applyBadge(catalog: Catalog, event: PluginNavEvent): Catalog {
 
 export function usePluginCatalog(enabled: boolean, api: Api, subscribeEvents: SubscribeEvents) {
   const [catalog, setCatalog] = useState<Catalog>();
+  const [workbenchRevisions, setWorkbenchRevisions] = useState(() => new Map<string, number>());
   const [loadError, setLoadError] = useState("");
   const scheduleRef = useRef<() => void>(() => {});
   const refresh = useCallback(() => scheduleRef.current(), []);
@@ -174,6 +178,7 @@ export function usePluginCatalog(enabled: boolean, api: Api, subscribeEvents: Su
     let request: AbortController | undefined;
     // Replay only badge changes that could have raced the current snapshot.
     let pending: Map<string, PluginNavEvent> | undefined;
+    const changed = new Set<string>();
     function schedule() {
       if (timer !== undefined) return;
       request?.abort();
@@ -187,7 +192,17 @@ export function usePluginCatalog(enabled: boolean, api: Api, subscribeEvents: Su
           const response = await api("plugins", { signal: controller.signal });
           const data: Catalog = await response.json();
           if (controller.signal.aborted) return;
+          prunePluginUiStorage(new Set(data.items.map(item => item.manifest.id)));
           setCatalog([...badges.values()].reduce(applyBadge, data));
+          if (changed.size) {
+            const affected = [...changed];
+            changed.clear();
+            setWorkbenchRevisions(previous => {
+              const next = new Map(previous);
+              for (const id of affected) next.set(id, (next.get(id) ?? 0) + 1);
+              return next;
+            });
+          }
           setLoadError("");
         } catch (err) {
           if (!controller.signal.aborted) {
@@ -204,7 +219,10 @@ export function usePluginCatalog(enabled: boolean, api: Api, subscribeEvents: Su
       if (event.type === "plugin_nav") {
         pending?.set(JSON.stringify([event.plugin_id, event.nav_id]), event);
         setCatalog(previous => previous && applyBadge(previous, event));
-      } else if (event.type === "plugins" || event.type === "skills" || event.type === "sync") schedule();
+      } else if (event.type === "plugins" || event.type === "skills" || event.type === "sync") {
+        if (event.type === "plugins" && typeof event.id === "string") changed.add(event.id);
+        schedule();
+      }
     });
     return () => {
       unsubscribe();
@@ -215,7 +233,7 @@ export function usePluginCatalog(enabled: boolean, api: Api, subscribeEvents: Su
   }, [api, enabled, subscribeEvents]);
 
   const workspaceNav = useMemo(() => enabled && catalog ? workspaceSlots(catalog.items) : undefined, [enabled, catalog]);
-  return { catalog, setCatalog, loadError, refresh, workspaceNav };
+  return { catalog, setCatalog, loadError, refresh, workspaceNav, workbenchRevisions };
 }
 
 export function WorkspaceNav({ slots, active, go, mobile = false }: {
@@ -279,11 +297,50 @@ function jsonPost(body: object): RequestInit {
   return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 }
 
-function confirmTrust(item: Plugin) {
-  const permissions = item.manifest.permissions.map((permission) => `• ${permissionLabel(permission)}（${permission}）`);
-  return window.confirm(
-    `「${item.manifest.name}」会在 Neko 宿主进程中执行。若插件包含工作台，打包的工作台脚本会以宿主同源权限执行。\n权限\n${permissions.join("\n") || "无"}\nSHA-256 指纹：${item.fingerprint}\n确认信任并启用？`,
-  );
+function trustTier(item: Plugin): WorkbenchIsolation | undefined {
+  const levels = item.manifest.ui_slots?.filter(slot => slot.slot === "workspace.nav").map(slot =>
+    slot.isolation ?? (item.manifest.schema_version === "2.0" ? "sandbox_iframe" : "trusted_esm"));
+  return levels?.includes("trusted_esm") ? "trusted_esm" : levels?.includes("sandbox_iframe") ? "sandbox_iframe" : undefined;
+}
+
+function PluginTrustDialog({ item, confirm, dismiss }: { item: Plugin; confirm(): void; dismiss(): void }) {
+  const heading = useId();
+  const tier = trustTier(item);
+  const high = tier === "trusted_esm";
+  const [acknowledged, setAcknowledged] = useState(false);
+  const Icon = high || !tier ? TriangleAlert : ShieldCheck;
+  return <ModalDialog className="plugin-trust" sheet data-risk={high ? "high" : "standard"}
+    aria-labelledby={heading} onDismiss={dismiss}>
+    <header data-sheet-header>
+      <SheetHandle />
+      <Icon size={22} aria-hidden="true" />
+      <div><h2 id={heading}>启用「{item.manifest.name}」</h2>
+        {tier && <span className="plugin-trust-tier">{high ? "高信任同源工作台" : "沙箱隔离工作台"} · <code>{tier}</code></span>}
+      </div>
+    </header>
+    <div className="plugin-trust-body">
+      {high ? <p><strong>与主界面同源运行。</strong>桥接接口虽限制作用域，工作台脚本仍能访问主界面、浏览器存储及登录令牌。只为你信任的来源启用。</p>
+        : tier && <p><strong>异源沙箱，不暴露登录令牌。</strong>工作台不能读主界面或宿主存储，CSP 阻止外部资源加载与直接网络 API；宿主桥只代理本插件能力。</p>}
+      <p>上述隔离仅适用于工作台前端。插件的后端代码仍在 Neko 宿主进程中运行。</p>
+      <div><strong>声明权限</strong>
+        {item.manifest.permissions?.length ? <ul>{item.manifest.permissions.map(permission =>
+          <li key={permission}>{permissionLabel(permission)} <code>{permission}</code></li>)}</ul> : <p>无</p>}
+      </div>
+      <div className="plugin-trust-fingerprint">
+        <span>来源：{item.update_source ? sourceLabels[item.update_source] : item.trust_level === "official" ? "内置" : "本地"}</span>
+        <span>SHA-256 指纹</span><code>{item.fingerprint}</code>
+      </div>
+      {high && <label className="plugin-trust-ack">
+        <input type="checkbox" checked={acknowledged} onChange={e => setAcknowledged(e.target.checked)} />
+        我了解同源工作台的风险，并信任此插件来源。
+      </label>}
+    </div>
+    <footer>
+      <button type="button" className="pill" onClick={dismiss}>{high ? "暂不启用" : "取消"}</button>
+      <button type="button" className="primary" disabled={high && !acknowledged} onClick={confirm}>
+        {high ? "确认高信任并启用" : "信任并启用"}</button>
+    </footer>
+  </ModalDialog>;
 }
 
 function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installExternal }: {
@@ -544,6 +601,7 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
 }) {
   const { catalog, setCatalog, loadError, refresh } = directory;
   const [selected, setSelected] = useState(() => pluginFromHash(window.location.hash));
+  const [trustCandidate, setTrustCandidate] = useState<Plugin>();
   const [busy, setBusy] = useState(false);
   const request = useRef<AbortController | null>(null);
   const [formVersion, setFormVersion] = useState(0);
@@ -577,6 +635,7 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
     setBusy(false);
     focusHub.current = !id;
     setSelected(id);
+    setTrustCandidate(undefined);
     setDraft(undefined);
     setOpenDocs(docs);
     setBlockedAction(false);
@@ -661,6 +720,7 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
       const response = await api("plugins/" + encodeURIComponent(id) + suffix, { ...options, signal });
       if (signal.aborted) return;
       if (options.method === "DELETE") {
+        clearPluginUiStorage(id);
         setCatalog((previous) => previous && {
           ...previous, items: previous.items.filter((item) => item.manifest.id !== id),
         });
@@ -687,6 +747,7 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
       });
       if (suffix === "/update") setStatus(result.fingerprint === plugin?.fingerprint
         ? "插件已是来源中的当前版本" : "插件已更新，请确认信任后启用");
+      if (suffix === "/enable") setStatus("插件已启用");
       if (suffix === "/config") {
         resetDraft();
         setStatus("配置已保存");
@@ -705,18 +766,7 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
   function installExternal(kind: SourceKind, location: string, pluginId: string | null) {
     return mutate(async (signal) => {
       const response = await api("plugins/install", { ...jsonPost({ kind, location, plugin_id: pluginId }), signal });
-      let item: Plugin = await response.json();
-      if (signal.aborted) return;
-      let enableError: string | undefined;
-      if (kind === "registry" && item.requires_trust && confirmTrust(item)) {
-        try {
-          const enabled = await api("plugins/" + encodeURIComponent(item.manifest.id) + "/enable",
-            { ...jsonPost({ fingerprint: item.fingerprint }), signal });
-          item = await enabled.json();
-        } catch (err) {
-          enableError = err instanceof Error ? err.message : "启用失败";
-        }
-      }
+      const item: Plugin = await response.json();
       if (signal.aborted) return;
       setCatalog((previous) => previous && {
         ...previous,
@@ -724,8 +774,8 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
         available: previous.available.filter((available) => available.id !== item.manifest.id),
       });
       open(item.manifest.id);
-      if (enableError) setError("插件已安装，启用失败：" + enableError);
-      else setStatus(item.enabled ? "插件已安装并启用" : "插件已安装，可在配置页启用");
+      if (kind === "registry" && (item.requires_trust || trustTier(item) === "trusted_esm")) setTrustCandidate(item);
+      setStatus(item.enabled ? "插件已安装并启用" : "插件已安装，可在配置页启用");
       refresh();
     }, false);
   }
@@ -738,7 +788,10 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
   }
 
   function toggle(item: Plugin) {
-    if (!item.enabled && item.requires_trust && !confirmTrust(item)) return;
+    if (!item.enabled && (item.requires_trust || trustTier(item) === "trusted_esm")) {
+      setTrustCandidate(item);
+      return;
+    }
     const options = item.enabled ? { method: "POST" } : jsonPost({ fingerprint: item.fingerprint });
     void update(item.manifest.id, item.enabled ? "/disable" : "/enable", options).catch(() => {});
   }
@@ -782,6 +835,12 @@ export function PluginsView({ api, directory, navigationGuard, writeHash }: {
 
   return (
     <section className="plugins-view" aria-label="插件工作台">
+      {trustCandidate && <PluginTrustDialog key={trustCandidate.manifest.id + trustCandidate.fingerprint}
+        item={trustCandidate} dismiss={() => setTrustCandidate(undefined)} confirm={() => {
+          const { manifest, fingerprint } = trustCandidate;
+          setTrustCandidate(undefined);
+          void update(manifest.id, "/enable", jsonPost({ fingerprint })).catch(() => {});
+        }} />}
       {loadError && (
         <p className="plugin-feedback" role="alert">
           {loadError} <button type="button" className="pill" onClick={refresh}>重试</button>

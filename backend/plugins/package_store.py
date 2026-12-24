@@ -16,11 +16,12 @@ from backend.core import storage
 from backend.plugins import docs, installer, secrets
 from backend.plugins.manifest import (
     EMPTY_SCHEMA,
-    MAX_WORKBENCH_UI_BYTES,
     PLUGIN_ID,
     load_manifest,
     markdown_path,
+    workbench_asset_limit,
     workbench_asset_path,
+    workspace_nav_spec,
 )
 from backend.plugins.models import (
     PLUGIN_HOST_PREFS_PREFIX,
@@ -226,6 +227,9 @@ def read_package(source, *, builtins, config_path, vault, validate_values):
     # Validate and fingerprint the same immutable package snapshot.
     if "plugin.json" not in files or json.loads(files["plugin.json"]) != manifest:
         raise ValueError("插件清单读取期间发生变更")
+    for path, (_, limit) in workbench_assets(manifest).items():
+        if path not in files or len(files[path]) > limit:
+            raise ValueError(f"工作台资源文件缺失或过大：{path}")
     module = manifest["runtime"]["entry"].split(":")[0]
     entry_name = f"{module}.py"
     if entry_name not in files or f"{module}/__init__.py" in files:
@@ -386,27 +390,36 @@ async def read_doc_asset(plugin_id, path, *, get):
     return data, media_type
 
 
-async def read_workbench_asset(plugin_id, path, *, get):
+def workbench_assets(manifest):
+    declared = {}
+    for raw_slot in manifest.get("ui_slots", []):
+        if raw_slot["slot"] != "workspace.nav":
+            continue
+        slot = workspace_nav_spec(manifest, raw_slot)
+        limit = workbench_asset_limit(slot["isolation"])
+        for key, suffix, mime in (
+            ("entry", ".js", "text/javascript; charset=utf-8"),
+            ("style", ".css", "text/css; charset=utf-8"),
+        ):
+            path = slot.get(key)
+            if workbench_asset_path(path, suffix):
+                # A file shared by both tiers must satisfy the stricter limit.
+                declared[path] = (mime, min(limit, declared.get(path, (None, limit))[1]))
+    return declared
+
+
+async def read_workbench_asset(plugin_id, path, *, fingerprint=None, get):
     package = get(plugin_id)
     if not is_package_ready(package) or not (package.official or package.approved):
         raise PluginError("插件工作台未启用", 404)
-    declared = {}
-    for slot in package.manifest.get("ui_slots", []):
-        if slot.get("slot") != "workspace.nav":
-            continue
-        if entry := slot.get("entry"):
-            declared[entry] = "text/javascript; charset=utf-8"
-        if style := slot.get("style"):
-            declared[style] = "text/css; charset=utf-8"
-    media_type = declared.get(path)
-    if (
-        not media_type
-        or not (workbench_asset_path(path, ".js") or workbench_asset_path(path, ".css"))
-        or path not in package.files
-    ):
+    if fingerprint is not None and fingerprint != package.fingerprint:
+        raise PluginError("工作台资源版本已变更，请重新打开", 409)
+    asset = workbench_assets(package.manifest).get(path)
+    if asset is None or path not in package.files:
         raise PluginError("工作台资源不存在", 404)
+    media_type, limit = asset
     data = package.files[path]
-    if len(data) > MAX_WORKBENCH_UI_BYTES:
+    if len(data) > limit:
         raise PluginError("工作台资源大小超限", 413)
     return data, media_type
 

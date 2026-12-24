@@ -17,7 +17,7 @@ const loader = registerHooks({
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
-    if (url.endsWith("/chat-attachment.css")) {
+    if (url.endsWith(".css")) {
       return { format: "module", source: "", shortCircuit: true };
     }
     if (url.endsWith("/chat-composer.tsx") || url.endsWith("/chat-attachment.tsx")) {

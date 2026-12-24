@@ -1,0 +1,50 @@
+.quote-preview.workbench-quote,
+.quote-preview.workbench-compose-conflict {
+  padding: 4px 6px 4px 9px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--domain-work-bg);
+}
+.workbench-quote-icon,
+.workbench-compose-conflict > svg { flex: none; width: 16px; height: 16px; color: var(--domain-work); }
+.workbench-quote-copy,
+.workbench-compose-conflict-copy { flex: 1; min-width: 0; display: grid; gap: 2px; font-size: 13px; }
+.workbench-quote-title { min-width: 0; display: flex; gap: 6px; align-items: center; }
+.workbench-quote-title strong,
+.workbench-quote-summary,
+.workbench-quote-source { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workbench-quote-source {
+  flex: 0 1 auto;
+  max-width: 45%;
+  padding-inline: 6px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--domain-work) 13%, transparent);
+  color: var(--domain-work);
+  font-size: 11px;
+  font-weight: 650;
+}
+.workbench-quote-summary, .workbench-compose-conflict-copy span { color: var(--text-secondary); }
+.workbench-quote button, .workbench-compose-choices button { flex: none; }
+.workbench-quote .workbench-quote-return { color: var(--accent-primary); gap: 3px; }
+.workbench-quote .workbench-quote-close, .workbench-compose-choices .workbench-quote-close { width: 34px; padding: 0; }
+.quote-preview.workbench-compose-conflict {
+  background: var(--status-warn-surface);
+  border-color: color-mix(in srgb, var(--status-warn) 30%, var(--border-default));
+}
+.workbench-compose-conflict > svg { color: var(--status-warn); }
+.workbench-compose-choices { display: flex; gap: 6px; align-items: center; }
+.workbench-quote-hint, .workbench-quote-limit {
+  display: inline-flex; align-items: center; gap: 4px;
+  color: var(--text-secondary); font-size: 11px;
+}
+.workbench-quote-hint svg { width: 13px; height: 13px; color: var(--accent-primary); }
+.workbench-quote-limit { color: var(--status-warn); margin: 0 9px 4px; }
+@media (max-width: 600px) {
+  .quote-preview.workbench-compose-conflict { flex-wrap: wrap; }
+  .workbench-compose-choices { width: 100%; }
+  .workbench-compose-choices button:not(.workbench-quote-close) { flex: 1; }
+  .workbench-quote button, .workbench-compose-choices button { min-height: 44px; }
+  .workbench-quote .workbench-quote-close, .workbench-compose-choices .workbench-quote-close { width: 44px; }
+  .workbench-quote-return span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .workbench-quote .workbench-quote-return { width: 44px; padding: 0; }
+}
