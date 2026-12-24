@@ -76,6 +76,8 @@ def change(mid: int, body: Change):
 
         if row["morning_briefing"] is not None:
             raise HTTPException(422, "晨间简报不能归档或归类")
+        if body.topic_id is not None and row["callback_subtask_id"] is not None:
+            raise HTTPException(422, "子任务回传消息不能手动修改所属话题")
 
         clearing_domain = body.domain == ""
         if clearing_domain:

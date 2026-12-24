@@ -107,3 +107,32 @@ def test_detail_timeline_anchors_and_chat_metadata(client):  # noqa: F811
     assert history[anchor]["topic_title"] == detail["title"]
     assert history[anchor]["topic_status"] == "paused"
     assert history[ungrouped]["topic_title"] is None and history[ungrouped]["topic_status"] is None
+
+
+def test_manual_topic_assignment_rejects_subtask_callbacks(client):  # noqa: F811
+    now = datetime.now(UTC)
+    with storage.database() as db:
+        tid, anchor = seed_topic(db, now, "回归验证")
+        task = add_subtask(db, now, anchor, anchor, None, "回归完成。")
+        callback = add_turn(db, now, "", reply="回归完成。", callback_subtask_id=task)
+        db.execute("UPDATE subtasks SET result_message_id=? WHERE id=?", (callback, task))
+        regular = add_turn(db, now, "补充验证记录")
+
+    for target in (tid, 0):
+        response = client.patch(f"/api/messages/{callback}", json={"topic_id": target, "filed": True})
+        assert response.status_code == 422
+        assert response.json()["detail"] == "子任务回传消息不能手动修改所属话题"
+    with storage.database() as db:
+        row = db.execute("SELECT topic_id, topic_locked, filed FROM messages WHERE id=?", (callback,)).fetchone()
+        assert tuple(row) == (None, 0, 0)
+    assert client.patch(f"/api/messages/{callback}", json={"filed": True}).status_code == 200
+
+    response = client.patch(f"/api/messages/{regular}", json={"topic_id": tid})
+    assert response.status_code == 200
+    assert response.json()["topic_id"] == tid and response.json()["topic_locked"]
+    detail = client.get(f"/api/topics/{tid}").json()
+    assert {turn["id"] for turn in detail["turns"]} == {anchor, regular}
+    assert detail["subtasks"][0]["result_message_id"] == callback
+    summary = client.get("/api/spaces/daily/topics?view=summary").json()
+    assert summary["topics"][0]["turn_count"] == 2
+    assert summary["ungrouped_turns"] == []

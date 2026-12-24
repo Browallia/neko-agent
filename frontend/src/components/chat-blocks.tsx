@@ -11,7 +11,8 @@ export function TurnTopicEntry({ turn, disabled, open, load, assign }: {
   load: (space: string, signal: AbortSignal) => Promise<SpaceTopic[]>;
   assign: (id: number) => Promise<boolean>;
 }) {
-  if (!turn.domain) return null;
+  // Callbacks are reached through the subtask card, not the topic timeline.
+  if (!turn.domain || turn.callback_subtask_id != null) return null;
   // Automatically assigned turns may not have been explicitly remembered yet.
   if (turn.topic_id && turn.topic_title) return <span className="turn-topic-entry">
     <span aria-hidden="true">/</span>
@@ -33,15 +34,37 @@ function TopicPicker({ space, disabled, load, assign }: {
 }) {
   const [open, setOpen] = useState(false);
   const [options, setOptions] = useState<SpaceTopic[] | null>(null);
+  const [query, setQuery] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const root = useRef<HTMLSpanElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const loadTopics = useRef(load);
   loadTopics.current = load;
   useEffect(() => {
     if (!open) return;
+    function onPointerDown(event: PointerEvent) {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      trigger.current?.focus();
+    }
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
     const request = new AbortController();
     setOptions(null);
+    setQuery("");
     setError("");
     loadTopics.current(space, request.signal).then((items) => {
       if (!request.signal.aborted) setOptions(items);
@@ -50,20 +73,20 @@ function TopicPicker({ space, disabled, load, assign }: {
     });
     return () => request.abort();
   }, [open, space]);
-  return <span className="turn-topic-entry" onBlur={(event) => {
-    if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
-  }} onKeyDown={(event) => {
-    if (open && event.key === "Escape") {
-      event.stopPropagation();
-      setOpen(false);
-      trigger.current?.focus();
-    }
+  const term = query.trim().toLowerCase();
+  const matches = term ? options?.filter((topic) => topic.title.toLowerCase().includes(term)) : options;
+  return <span className="turn-topic-entry" ref={root} onBlur={(event) => {
+    // Close for focus moving to another control (e.g. Tab), not a scrollbar
+    // click or a WebKit click on an option that does not take focus.
+    if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
   }}>
     <button type="button" ref={trigger} className="turn-topic-add" disabled={disabled || saving}
       aria-expanded={open} onClick={() => setOpen(!open)}>+ 归入话题</button>
     {open && <span className="turn-topic-picker" aria-label="选择进行中的话题">
       {error && <span role="alert">{error}</span>}
-      {!options ? (!error && <span role="status">正在读取话题…</span>) : options.length ? options.map((topic) => (
+      {!!options?.length && <input type="search" aria-label="搜索话题" placeholder="搜索话题"
+        value={query} onChange={(event) => setQuery(event.target.value)} />}
+      {!matches ? (!error && <span role="status">正在读取话题…</span>) : matches.length ? matches.map((topic) => (
         <button key={topic.id} type="button" disabled={saving} onClick={async () => {
           setSaving(true);
           setError("");
@@ -72,7 +95,7 @@ function TopicPicker({ space, disabled, load, assign }: {
             else setError("归类失败，请重试");
           } finally { setSaving(false); }
         }}>{topic.title} <small>{topicStatusLabels[topic.status]}</small></button>
-      )) : <span>暂无进行中的话题</span>}
+      )) : <span>{term ? "未找到匹配的话题" : "暂无进行中的话题"}</span>}
     </span>}
   </span>;
 }

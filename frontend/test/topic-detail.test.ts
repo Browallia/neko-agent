@@ -37,6 +37,12 @@ const { TurnTopicEntry } = await import("../src/components/chat-blocks.tsx");
 const { useTopicResource } = await import("../src/hooks/use-topic-resource.ts");
 loader.deregister();
 
+const topic = {
+  id: 25, space_slug: "pa", title: "版本交接", status: "active" as const, pinned: false, locked: false,
+  summary: "", progress: "", conclusion: "", last_activity_at: "2026-12-23",
+  subtask_count: 0, turn_count: 1, todo_count: 0, open_todo_count: 0,
+};
+
 function mount(t: TestContext) {
   const box = window.document.createElement("div");
   window.document.body.append(box);
@@ -64,11 +70,7 @@ test("footer uses the in-band title, lazily loads the picker, and leaves pure ch
   const reopened: number[] = [], assigned: number[] = [], loaded: string[] = [];
   const props = {
     open: (id: number) => { reopened.push(id); },
-    load: async (space: string) => { loaded.push(space); return [{
-      id: 25, space_slug: space, title: "版本交接", status: "active" as const, pinned: false, locked: false,
-      summary: "", progress: "", conclusion: "", last_activity_at: "2026-12-23",
-      subtask_count: 0, turn_count: 1, todo_count: 0, open_todo_count: 0,
-    }]; },
+    load: async (space: string) => { loaded.push(space); return [topic]; },
     assign: async (id: number) => { assigned.push(id); return true; },
   };
   const render = (value: Turn) => act(() => root.render(createElement(TurnTopicEntry, { ...props, turn: value })));
@@ -87,6 +89,72 @@ test("footer uses the in-band title, lazily loads the picker, and leaves pure ch
   assert.deepEqual(assigned, [25]);
   render({ ...turn, domain: null, archived: 0 });
   assert.equal(box.querySelector("button"), null);
+});
+
+test("subtask callbacks have neither a topic picker nor a direct topic link", (t) => {
+  const { box, root } = mount(t);
+  const turn = { id: 73, domain: "pa", archived: 1, content: "", reply: "已完成", callback_subtask_id: 8 } as Turn;
+  const props = { open: () => {}, load: async () => [topic], assign: async () => true };
+  for (const value of [turn, { ...turn, topic_id: 25, topic_title: topic.title }]) {
+    act(() => root.render(createElement(TurnTopicEntry, { ...props, turn: value })));
+    assert.equal(box.querySelector(".turn-topic-entry"), null);
+  }
+});
+
+test("picker ignores internal pointerdown and focus loss without a target, but closes outside or on Escape", async (t) => {
+  const { box, root, click } = mount(t);
+  const turn = { id: 72, domain: "pa", archived: 1, callback_subtask_id: null } as Turn;
+  const assigned: number[] = [];
+  act(() => root.render(createElement(TurnTopicEntry, {
+    turn, open: () => {}, load: async () => [topic], assign: async (id) => { assigned.push(id); return true; },
+  })));
+  const pointerDown = (node: typeof box | ReturnType<typeof box.querySelector>) => {
+    assert.ok(node);
+    act(() => { node.dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true })); });
+  };
+  const trigger = box.querySelector<HTMLButtonElement>(".turn-topic-add")!;
+  const popup = () => box.querySelector(".turn-topic-picker");
+  await click();
+  pointerDown(popup()); // padding/scrollbar interaction
+  act(() => { trigger.dispatchEvent(new window.FocusEvent("focusout", { bubbles: true, relatedTarget: null })); });
+  assert.ok(popup());
+  pointerDown(popup()!.querySelector("input"));
+  assert.ok(popup());
+  const option = popup()!.querySelector("button")!;
+  pointerDown(option);
+  assert.ok(popup());
+  await act(async () => option.click());
+  assert.deepEqual(assigned, [25]);
+  assert.equal(popup(), null);
+
+  await click();
+  pointerDown(box); // outside the picker root, without needing any focus change
+  assert.equal(popup(), null);
+  await click();
+  act(() => { box.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  assert.equal(popup(), null);
+  assert.equal(window.document.activeElement, trigger);
+});
+
+test("unmounting an open picker removes both capture listeners and aborts the load", async (t) => {
+  const { box, root, click } = mount(t);
+  const add = t.mock.method(window.document, "addEventListener");
+  const remove = t.mock.method(window.document, "removeEventListener");
+  const turn = { id: 72, domain: "pa", archived: 1 } as Turn;
+  let request: AbortSignal | undefined;
+  act(() => root.render(createElement(TurnTopicEntry, {
+    turn, open: () => {}, load: async (_, signal) => { request = signal; return [topic]; }, assign: async () => true,
+  })));
+  await click();
+  assert.ok(box.querySelector(".turn-topic-picker"));
+  act(() => root.render(null));
+  assert.equal(request?.aborted, true);
+  for (const type of ["pointerdown", "keydown"]) {
+    const listener = add.mock.calls.find(({ arguments: args }) => args[0] === type && args[2] === true);
+    assert.ok(listener, `${type} capture listener registered`);
+    assert.ok(remove.mock.calls.some(({ arguments: args }) => args[0] === type && args[1] === listener.arguments[1] && args[2] === true),
+      `${type} capture listener removed`);
+  }
 });
 
 test("resource opens immediately and coalesces topic invalidations without aborting the in-flight request", async (t) => {

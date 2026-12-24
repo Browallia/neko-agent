@@ -422,6 +422,19 @@ dialog.space-management-dialog[open] {
   color: var(--text-primary);
   box-shadow: var(--shadow-card);
 }
+.turn-topic-picker input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+}
+@media (pointer: coarse) {
+  .turn-topic-picker input { font-size: 16px; }
+}
 .turn-toolbar .turn-meta-left .turn-topic-picker button {
   display: flex;
   flex-wrap: wrap;
