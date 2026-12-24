@@ -11,6 +11,7 @@ import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 
+from backend.ops import release
 from backend.version import DB_SCHEMA_VERSION, VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,49 @@ RELEASE_PATHS = (
     "pyproject.toml", ".env.example", "CHANGELOG.md", "LICENSE", "README.md",
     "scripts/install.sh",
 )
+
+
+def changelog_heading(version):
+    return rf"^## \[{re.escape(version)}\](?:[ \t]+[^\n]*)?$"
+
+
+def extract_changelog_section(changelog: str, version: str) -> tuple[str, list[str], bool]:
+    heading = re.search(changelog_heading(version), changelog, re.MULTILINE)
+    if heading is None:
+        raise ValueError(f"CHANGELOG.md is missing a release heading for {version}")
+    section = re.split(r"^## ", changelog[heading.end():], maxsplit=1, flags=re.MULTILINE)[0].strip()
+    items = []
+    paragraph = []
+    first_paragraph = []
+    continuing = False
+    fence = ""
+    for line in section.splitlines():
+        if match := re.match(r"^\s*(`{3,}|~{3,})(.*)$", line):
+            marker, rest = match.groups()
+            if not fence:
+                fence = marker
+            elif marker.startswith(fence) and not rest.strip():
+                fence = ""
+            continuing = False
+            first_paragraph = first_paragraph or paragraph
+            paragraph = []
+        elif fence:
+            continue
+        elif match := release.BULLET.match(line):
+            items.append(line[match.end():])
+            continuing = True
+        elif continuing and line.startswith((" ", "\t")) and line.strip():
+            items[-1] += " " + line.strip()
+        else:
+            continuing = False
+            if not line.strip() or re.match(r"^ {0,3}#{1,6}\s", line):
+                first_paragraph = first_paragraph or paragraph
+                paragraph = []
+            else:
+                paragraph.append(line.strip())
+    fallback = " ".join(first_paragraph or paragraph)
+    highlights, truncated = release.sanitize_highlights(items or [fallback])
+    return section, highlights, truncated
 
 
 def check_versions(root, tag):
@@ -37,7 +81,7 @@ def check_versions(root, tag):
         if actual != VERSION:
             raise ValueError(f"{name} {actual!r} does not match backend/version.py {VERSION}")
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    if not re.search(rf"^## \[{re.escape(VERSION)}\](?:[ \t]+[^\n]*)?$", changelog, re.MULTILINE):
+    if not re.search(changelog_heading(VERSION), changelog, re.MULTILINE):
         raise ValueError(f"CHANGELOG.md is missing a release heading for {VERSION}")
     minimum = re.fullmatch(r">=([0-9]+\.[0-9]+)", project.get("requires-python", ""))
     if minimum is None:
@@ -67,6 +111,9 @@ def package_release(root, dist, output, tag, repo, *, auto_update_eligible=False
     if git(root, "status", "--porcelain", "--untracked-files=no"):
         raise ValueError("commit tracked changes before building a Release")
     git_sha = git(root, "rev-parse", "HEAD").decode().strip()
+    notes, highlights, truncated = extract_changelog_section(
+        git(root, "show", f"{git_sha}:CHANGELOG.md").decode(), VERSION,
+    )
     if dist.is_symlink() or not (dist / "index.html").is_file():
         raise ValueError("prebuilt frontend index.html is missing")
     public_prefix = "frontend/public/"
@@ -137,11 +184,13 @@ def package_release(root, dist, output, tag, repo, *, auto_update_eligible=False
         "tarball_url": url,
         "sha256": sha256,
         "artifact": {"url": url, "sha256": sha256, "size": tarball.stat().st_size},
-        "highlights": [],
+        "highlights": highlights,
+        "highlights_truncated": truncated,
         "release_notes_url": f"{base_url}/tag/{tag}",
     }
     (output / "SHA256SUMS.txt").write_text(f"{sha256}  {filename}\n", encoding="ascii")
     (output / "release-manifest.json").write_bytes(json_bytes(manifest))
+    (output / "RELEASE_NOTES.md").write_text(notes + "\n" if notes else "", encoding="utf-8")
     return manifest
 
 

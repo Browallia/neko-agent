@@ -3,8 +3,10 @@
 import asyncio
 import os
 import random
+import re
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -88,6 +90,21 @@ def discover_state(request):
     return request.app.state.update_discovery
 
 
+DISK_VERSION = re.compile(rf"""^VERSION[ \t]*=[ \t]*(["'])({release.VERSION_PATTERN})\1[ \t]*(?:\#.*)?$""", re.MULTILINE)
+
+
+def read_disk_version(root: Path) -> str | None:
+    try:
+        with (root / "backend/version.py").open(encoding="utf-8") as source:
+            text = source.read(16 << 10)
+        if match := DISK_VERSION.search(text):
+            release.version_key(match[2])
+            return match[2]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def version_info(request):
     mode = update_deploy.deployment(config.PROJECT_ROOT)
     state = discover_state(request)
@@ -95,12 +112,24 @@ def version_info(request):
     current = getattr(request.app.state, "server_launch", None) or {}
     tx = updater.status(config.ROOT / "runtime")
     allowed = can_manage(request)
+    disk_version = read_disk_version(config.PROJECT_ROOT)
     return {
         "current_version": VERSION,
         "build_id": request.app.state.build_id,
         "db_schema_version": DB_SCHEMA_VERSION,
         "deploy_mode": mode,
         "latest_version": manifest.get("version"),
+        "latest_release": {
+            "version": manifest["version"],
+            "published_at": manifest.get("published_at"),
+            "highlights": manifest.get("highlights", []),
+            "highlights_truncated": manifest.get("highlights_truncated", False),
+            "notes_url": manifest.get("release_notes_url"),
+            "breaking": bool(manifest.get("breaking")),
+            "requires_manual_upgrade": bool(manifest.get("requires_manual_upgrade")),
+        } if manifest else None,
+        "disk_version": disk_version,
+        "restart_required": bool(disk_version and not updater.version_not_newer(disk_version, VERSION)),
         "policy": {"mode": "notify" if release.discovery_enabled() else "off"},
         "update_available": bool(manifest) and not updater.version_not_newer(manifest["version"], VERSION),
         "can_check": allowed and release.discovery_enabled(),

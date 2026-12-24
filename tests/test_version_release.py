@@ -97,6 +97,18 @@ def release_assets(source_repo, tmp_path):
     return output, result
 
 
+@pytest.mark.parametrize(("body", "expected"), [
+    ("", []),
+    ("### 优化\n\n一段 **说明**。\n续行。\n\n其它段落不进入摘要。", ["一段 说明。 续行。"]),
+    ("- 修复 **布局**，支持 `API`\n  并更新 [指南](https://example.test) (#12)\n"
+     "* 清理 ~~旧版~~ 文案\n+ 兼容 _旧数据_\n1. 完善 __日志__\n```sh\n- 不应入选\n```",
+     ["修复 布局，支持 API 并更新 指南", "清理 旧版 文案", "兼容 旧数据", "完善 日志"]),
+])
+def test_extract_changelog_section(body, expected):
+    changelog = "## [Unreleased]\n- 未发布\n\n## [2.3.4] - 2026-01-01\n" + body + "\n\n## [2.3.3]\n- 旧功能"
+    assert build_release.extract_changelog_section(changelog, "2.3.4") == (body, expected, False)
+
+
 def test_release_contract(release_assets, source_repo):
     output, result = release_assets
     filename = f"neko-agent-{TAG}.tar.gz"
@@ -117,6 +129,13 @@ def test_release_contract(release_assets, source_repo):
         "size": tarball.stat().st_size,
     }
     assert result["tarball_url"] == f"https://github.com/example/neko/releases/download/{TAG}/{filename}"
+    notes, highlights, truncated = build_release.extract_changelog_section(
+        (source_repo / "CHANGELOG.md").read_text(), version.VERSION,
+    )
+    assert notes and highlights
+    assert result["highlights"] == highlights
+    assert result["highlights_truncated"] == truncated
+    assert (output / "RELEASE_NOTES.md").read_text() == notes + "\n"
     assert result["release_notes_url"] == f"https://github.com/example/neko/releases/tag/{TAG}"
     with tarfile.open(tarball) as archive:
         names = archive.getnames()

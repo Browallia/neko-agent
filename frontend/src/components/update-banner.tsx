@@ -1,9 +1,29 @@
 import type { VersionUpdate } from "../hooks/use-version-update";
-import { DialogClose, ModalDialog } from "./modal-dialog";
+import { DialogClose, ModalDialog, SheetHandle } from "./modal-dialog";
 import "./update-banner.css";
 
 function displayVersion(version: string) {
   return version.startsWith("v") ? version : "v" + version;
+}
+
+function safeNotesUrl(value?: string | null) {
+  if (typeof value !== "string" || !/^https:\/\/[^/]/.test(value) || value.length > 4096 || /[\s\\]/u.test(value)
+    || Array.from(value).some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) return null;
+  try {
+    const url = new URL(value);
+    if (url.hostname && !url.username && !url.password && !url.port && !url.hash) return url.href;
+  } catch { /* Invalid external link: keep the notes as plain text. */ }
+  return null;
+}
+
+function matchingRelease(info: VersionUpdate["info"], latest: VersionUpdate["latest"]) {
+  return latest && info?.latest_release?.version === latest ? info.latest_release : null;
+}
+
+function releaseHighlights(release: ReturnType<typeof matchingRelease>) {
+  return Array.isArray(release?.highlights)
+    ? release.highlights.slice(0, 4).filter(item => typeof item === "string" && item.trim())
+    : [];
 }
 
 export function UpdateBanner({ build, onRefresh }: { build: string; onRefresh: () => void }) {
@@ -30,6 +50,8 @@ export function VersionNotice({ build, onRefresh, update, onOpen }: {
   const canApply = update.info?.can_apply && update.latest && version === update.latest;
   const relevant = !transaction?.target_version || transaction.target_version === version;
   const stage = update.busy === "apply" ? "正在发起更新" : relevant ? update.stage : "";
+  const firstHighlight = !updating && version === update.latest
+    ? releaseHighlights(matchingRelease(update.info, update.latest))[0] : null;
   const error = update.applyError || (relevant && (transaction?.error || transaction?.rollback_error));
 
   return (
@@ -37,7 +59,9 @@ export function VersionNotice({ build, onRefresh, update, onOpen }: {
       <span role="status">{version
         ? (version === update.latest ? "发现新版本 " : "应用更新 ") + displayVersion(version)
         : "应用更新"}{stage && " · " + stage}</span>
+      {firstHighlight && <span className="release-preview">{firstHighlight}</span>}
       <div className="release-actions">
+        {canApply && <button type="button" className="pill" aria-haspopup="dialog" onClick={onOpen}>详情</button>}
         <button type="button" className="pill" disabled={updating} onClick={update.dismiss}>忽略</button>
         <button type="button" className="pill update-primary"
           disabled={Boolean(canApply && (update.busy || update.pending))}
@@ -79,43 +103,78 @@ export function VersionDialog({ open, onDismiss, build, onRefresh, update }: {
   update: VersionUpdate;
 }) {
   return (
-    <ModalDialog open={open} className="version-dialog" aria-label="应用版本" onDismiss={onDismiss}>
-      <header>
+    <ModalDialog open={open} sheet className="version-dialog" aria-label="应用版本" onDismiss={onDismiss}>
+      <header data-sheet-header>
+        <SheetHandle />
         <h2>应用版本</h2>
         <div className="spacer" />
         <DialogClose />
       </header>
       <div className="version-dialog-body">
         {open && build && <UpdateBanner build={build} onRefresh={onRefresh} />}
-        <VersionPanel update={update} />
+        <VersionPanel update={update} inDialog />
       </div>
     </ModalDialog>
   );
 }
 
-export function VersionPanel({ update }: { update: VersionUpdate }) {
+export function VersionPanel({ update, inDialog = false }: { update: VersionUpdate; inDialog?: boolean }) {
   const { info, latest, busy, pending, canCancel, checked, stage, error, action } = update;
   const canCheck = info?.can_check ?? Boolean(error);
+  const release = matchingRelease(info, latest);
+  const highlights = releaseHighlights(release);
+  const notesUrl = safeNotesUrl(release?.notes_url);
+  const date = typeof release?.published_at === "string" ? release.published_at.slice(0, 10) : null;
+  const manual = release?.breaking || release?.requires_manual_upgrade;
+  const diskVersion = info?.restart_required ? info.disk_version : null;
   const status = busy === "check" ? "正在检查更新"
     : busy === "apply" ? "正在发起更新"
-    : stage || (checked && !latest && !error ? "已是最新版本" : "");
+    : stage || (checked && !latest && !error && !diskVersion ? "已是最新版本" : "");
 
   return (
-    <section className="card version-panel">
-      <b>应用版本{info?.current_version && " " + displayVersion(info.current_version)}</b>
-      {latest && <p>可更新到 {displayVersion(latest)}</p>}
-      {status && <p role="status">{status}</p>}
-      {error && <p role="alert">{error}</p>}
-      {info?.pending_update.rollback_error && <p role="alert">{info.pending_update.rollback_error}</p>}
-      {latest && !info?.can_apply && (
-        info?.deploy_mode === "external" || !info?.can_check
-          ? <p>当前会话无法从网页安装，请联系部署管理员更新。</p>
-          : <p>网页更新不可用。对于 systemd 等托管的服务，请在托管器外的安装目录运行 <code>python -m backend.ops.updater apply</code>。需要手动迁移的版本请按发布说明操作。</p>
-      )}
+    <section className={inDialog ? "version-panel" : "card version-panel"}>
+      <div className="version-panel-content">
+        <div className="version-compare">
+          {!inDialog && <b>应用版本</b>}
+          {info?.current_version && <span>当前 {displayVersion(info.current_version)}</span>}
+          {latest && <span className="version-target" aria-label={`可更新到 ${displayVersion(latest)}`}>
+            <span aria-hidden="true">→</span> {displayVersion(latest)}
+          </span>}
+          {date && <time dateTime={date}>{date}</time>}
+        </div>
+        {highlights.length > 0 ? (
+          <div className="version-highlights">
+            <div className="version-highlights-head">
+              <b>更新内容</b>
+              {notesUrl && <a href={notesUrl} target="_blank" rel="noopener noreferrer">完整日志 ↗</a>}
+            </div>
+            <ul>{highlights.map((item, index) => <li key={index}><span>{item}</span></li>)}</ul>
+          </div>
+        ) : notesUrl && latest && (
+          <p className="version-notes-link"><a href={notesUrl} target="_blank" rel="noopener noreferrer">
+            查看 {displayVersion(latest)} 完整发布说明 ↗
+          </a></p>
+        )}
+        {manual && <p className="version-warning">此版本需要手动升级，请先阅读完整发布说明。</p>}
+        {diskVersion && info && <p className="version-drift">
+          本地代码已同步至 {displayVersion(diskVersion)}，当前运行 {displayVersion(info.current_version)}。
+          {diskVersion === latest && info?.can_apply
+            ? "平滑更新将校验前端产物与依赖，再重启生效。"
+            : <>准备好前端产物与依赖后，请按部署方式重启服务（<code>python -m backend.ops.server_ctl restart</code>）。</>}
+        </p>}
+        {status && <p role="status">{status}</p>}
+        {error && <p role="alert">{error}</p>}
+        {info?.pending_update.rollback_error && <p role="alert">{info.pending_update.rollback_error}</p>}
+        {latest && !info?.can_apply && !manual && (
+          info?.deploy_mode === "external" || !info?.can_check
+            ? <p>当前会话无法从网页安装，请联系部署管理员更新。</p>
+            : <p>网页更新不可用。若服务由外部托管，请在托管器外的安装目录运行 <code>python -m backend.ops.updater apply</code>。</p>
+        )}
+      </div>
       <div className="row">
         <button type="button" className="pill" disabled={Boolean(busy) || !canCheck || pending}
           onClick={() => void action("check")}>检查更新</button>
-        {latest && info?.can_apply && <button type="button" className="pill"
+        {latest && info?.can_apply && <button type="button" className="pill version-apply"
           disabled={Boolean(busy) || pending} onClick={() => void action("apply")}>一键平滑更新</button>}
         {canCancel && <button type="button" className="pill"
           disabled={Boolean(busy)} onClick={() => void action("cancel")}>取消更新</button>}

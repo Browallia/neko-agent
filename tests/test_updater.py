@@ -76,12 +76,17 @@ def test_unpack_caps_entire_gzip_stream(tmp_path, monkeypatch):
 
 def test_validates_official_origin_and_both_checksums(monkeypatch):
     manifest, _ = manifest_for()
-    assert release.validate_manifest(manifest, release.DEFAULT_MANIFEST) == manifest
+    official = release.validate_manifest(manifest, release.DEFAULT_MANIFEST)
+    assert official["release_notes_url"] == f"{release.RELEASES}/tag/v{TARGET}"
+    assert official["highlights"] == []
+    assert all(official[key] == value for key, value in manifest.items())
     url = "https://mirror.example" + manifest["artifact"]["url"].split("github.com")[1]
     mirror = {**manifest, "tarball_url": url, "artifact": {**manifest["artifact"], "url": url}}
     with pytest.raises(updater.UpdateError, match="URL"):
         release.validate_manifest(mirror, release.DEFAULT_MANIFEST)
-    assert release.validate_manifest(mirror, "https://mirror.example/manifest.json") == mirror
+    validated = release.validate_manifest(mirror, "https://mirror.example/manifest.json")
+    assert validated["release_notes_url"] is None
+    assert all(validated[key] == value for key, value in mirror.items())
 
     name = f"neko-agent-v{TARGET}.tar.gz"
     monkeypatch.setattr(release, "fetch", lambda *_: f"{'0' * 64}  {name}\n".encode())
@@ -92,6 +97,71 @@ def test_validates_official_origin_and_both_checksums(monkeypatch):
     ))
     with pytest.raises(updater.UpdateError, match="SHA-256"):
         release.artifact_bytes(manifest)
+
+
+@pytest.mark.parametrize("url", [
+    "javascript:alert(1)", "http://mirror.example/notes", "https://user@mirror.example/notes",
+    "https://mirror.example:8080/notes", "https://mirror.example/notes\x7f", "https://mirror.example/notes\\evil",
+    "https://mirror.example/long" + "x" * 4096, "https://mirror.example/\ud800", {},
+])
+def test_invalid_optional_notes_url_does_not_block_discovery(url):
+    manifest, _ = manifest_for()
+    clean = release.validate_manifest({**manifest, "release_notes_url": url}, "https://mirror.example/manifest.json")
+    assert clean["release_notes_url"] is None
+    assert clean["version"] == TARGET
+
+
+def test_version_api_exposes_validated_release_and_live_disk_drift(monkeypatch, tmp_path):
+    from backend.api.updates import Discovery
+
+    monkeypatch.setattr(web.config, "ROOT", tmp_path / "data")
+    monkeypatch.setattr(web.config, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(web, "TOKEN", "")
+    monkeypatch.setenv("NEKO_UPDATE_ENABLED", "1")
+    discovery = Discovery()
+    monkeypatch.setitem(web.app.state._state, "update_discovery", discovery)
+    client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 1234))
+    version_url = "/api/version"
+    initial = client.get(version_url).json()
+    assert initial["latest_release"] is initial["disk_version"] is None
+    assert not initial["restart_required"]
+
+    disk = tmp_path / "backend/version.py"
+    disk.parent.mkdir()
+    disk.write_text('VERSION = "01.0.0"\nraise RuntimeError("never execute this file")')
+    assert client.get(version_url).json()["disk_version"] is None
+    disk.write_text(f"VERSION = '{TARGET}'  # updated checkout\nraise RuntimeError('never execute this file')")
+    manifest, _ = manifest_for()
+    date = "2026-12-24T10:00:00Z"
+    url = "https://mirror.example/notes"
+    manifest.update(highlights=["<b>新功能</b>\x00\t**已上线** (#42)", "新功能 已上线", {}, "中" * 141,
+                                *[f"补充 {i}" for i in range(8)]], published_at=date,
+                    release_notes_url=url, breaking=True)
+    assert release.validate_manifest(manifest, release.DEFAULT_MANIFEST)["release_notes_url"] is None
+    monkeypatch.setenv("NEKO_UPDATE_MANIFEST_URL", "https://mirror.example/manifest.json")
+    monkeypatch.setattr(release, "fetch", lambda *_, **__: (json.dumps(manifest).encode(), '"etag"'))
+    checked = client.post("/api/system/update/check").json()
+    assert client.get(version_url).json() == checked
+    assert checked["current_version"] == VERSION
+    assert checked["latest_version"] == checked["disk_version"] == TARGET
+    assert checked["restart_required"] and checked["update_available"] and not checked["can_apply"]
+    assert checked["latest_release"] == {
+        "version": TARGET, "highlights": ["新功能 已上线", "中" * 139 + "…", "补充 0", "补充 1", "补充 2"],
+        "published_at": date, "notes_url": url, "highlights_truncated": True,
+        "breaking": True, "requires_manual_upgrade": False,
+    }
+    disk.write_text(f'VERSION = "{VERSION}"\n')
+    assert not client.get(version_url).json()["restart_required"]
+
+
+@pytest.mark.parametrize("key", ["release_notes", "summary"])
+def test_legacy_mirror_notes_use_plain_text_rules(key):
+    manifest, _ = manifest_for()
+    manifest[key] = "- [详情](https://example.test/path_(v2)) by @dev in https://example.test/pull/1\n- ![badge](https://example.test/badge)"
+    manifest["published_at"] = {"invalid": True}
+    clean = release.validate_manifest(manifest, "https://mirror.example/manifest.json")
+    assert clean["highlights"] == ["详情"]
+    assert clean["published_at"] is None
 
 
 def test_discovery_rejects_nonpublic_url_before_connect(monkeypatch):
@@ -403,6 +473,20 @@ def test_git_fast_forward_and_dirty_checkout_preservation(tmp_path):
     assert git(checkout, "rev-parse", "HEAD") == old
     assert (dist / "index.html").read_text() == "old frontend"
 
+    with pytest.raises(updater.UpdateError, match="already at"):
+        update_deploy.git_target(checkout, new, manifest, metadata)
+    assert update_deploy.git_target(checkout, new, manifest, metadata, allow_current_commit=True) == new
+    git(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-m", "diverged")
+    with pytest.raises(updater.UpdateError, match="已分叉"):
+        update_deploy.git_target(checkout, update_deploy.git_head(checkout), manifest, metadata)
+    git(checkout, "reset", "--hard", new)
+    git(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-m", "ahead")
+    with pytest.raises(updater.UpdateError, match="已领先"):
+        update_deploy.git_target(checkout, update_deploy.git_head(checkout), manifest, metadata)
+    git(remote, "reset", "--hard", old)
+    with pytest.raises(updater.UpdateError, match="上游分支不包含"):
+        update_deploy.git_target(checkout, new, manifest, metadata, allow_current_commit=True)
+
 
 @pytest.mark.parametrize("rollback", [False, True])
 def test_quiesce_uses_runtime_parent_for_both_health_probes(monkeypatch, tmp_path, rollback):
@@ -490,16 +574,22 @@ def wait_for(predicate, timeout=10):
     pytest.fail("isolated process did not reach expected state")
 
 
-@pytest.mark.parametrize(("mode", "fail"), [
-    ("standalone", False), ("standalone", True), ("supervised", True), ("hook", True),
+@pytest.mark.parametrize(("deployment", "mode", "failure"), [
+    ("slot", "standalone", None), ("slot", "standalone", "candidate"),
+    ("slot", "supervised", "candidate"), ("slot", "hook", "candidate"),
+    ("git", "standalone", None), ("git", "supervised", None),
+    ("git", "standalone", "candidate"), ("git", "standalone", "before_stop"),
+    ("git", "supervised", "candidate"),
 ])
-def test_real_slot_update_and_rollback(tmp_path, monkeypatch, mode, fail):
+def test_real_update_and_rollback(tmp_path, monkeypatch, deployment, mode, failure):
+    fail = failure == "candidate"
+    in_place = deployment == "git"
     monkeypatch.setattr(updater, "TIMEOUT", 4)
     monkeypatch.setattr(server_ctl, "IDLE_SETTLE", 0.1)
     home = tmp_path / "data"
     path = runtime.runtime_dir(home)
     monkeypatch.setattr(storage, "ROOT", home)
-    root = tmp_path / "releases" / f"v{VERSION}"
+    root = tmp_path / ("checkout" if in_place else f"releases/v{VERSION}")
     root.mkdir(parents=True)
     # Separate real server processes with different package versions.
     shutil.copytree(PROJECT_ROOT / "backend", root / "backend", ignore=shutil.ignore_patterns("__pycache__"))
@@ -511,10 +601,20 @@ def test_real_slot_update_and_rollback(tmp_path, monkeypatch, mode, fail):
     deps = b"dependencies used by this test"
     manifest, target_meta = manifest_for(deps=deps)
     old_build = f"{VERSION}+{'1' * 12}"
-    (root / "RELEASE_META.json").write_text(json.dumps({"version": VERSION, "build_id": old_build}))
-    current = tmp_path / "current"
-    current.symlink_to(root)
-    cache = sealed_cache(tmp_path / "venvs", deps)
+    if in_place:
+        current = root
+        (root / "frontend/dist").mkdir(parents=True)
+        (root / "frontend/src").mkdir()
+        (root / "frontend/src/.gitkeep").touch()
+        (root / "frontend/dist/index.html").write_text("old frontend")
+        (root / ".gitignore").write_text("*.tmp\n__pycache__/\nfrontend/dist/\n.venv/\n")
+        shutil.copy2(PROJECT_ROOT / "start.sh", root / "start.sh")
+        cache = sealed_cache(path / "venvs", deps)
+    else:
+        (root / "RELEASE_META.json").write_text(json.dumps({"version": VERSION, "build_id": old_build}))
+        current = tmp_path / "current"
+        current.symlink_to(root)
+        cache = sealed_cache(tmp_path / "venvs", deps)
     (root / ".venv").symlink_to(cache)
     with socket.socket() as available:
         available.bind(("127.0.0.1", 0))
@@ -539,6 +639,7 @@ async def lifespan(app):
         if DB_SCHEMA_VERSION == 2:
             db.execute("UPDATE documents SET text='migrated'")
     app.state.started = runtime.timestamp()
+    app.state.build = build_id()
     with runtime.registration(home, app.state.server_launch, app.state.started):
         yield
 
@@ -549,7 +650,7 @@ def health():
     if {fail!r} and DB_SCHEMA_VERSION == 2:
         return {{'status': 'migration failed'}}
     return {{'status': 'ok', 'pid': os.getpid(), 'started_at': app.state.started,
-            'version': VERSION, 'build_id': build_id(), 'active_chat': False, 'active_subtasks': 0}}
+            'version': VERSION, 'build_id': app.state.build, 'active_chat': False, 'active_subtasks': 0}}
 """
     (root / "backend/app.py").write_text(fixture_app.format(fail=False))
     version_source = (root / "backend/version.py").read_text()
@@ -567,6 +668,23 @@ def health():
             f'VERSION = "{VERSION}"', f'VERSION = "{TARGET}"',
         ).replace("DB_SCHEMA_VERSION = 1", "DB_SCHEMA_VERSION = 2").encode(),
     })
+    if in_place:
+        git(root, "init", "-b", "main")
+        git(root, "add", ".")
+        git(root, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "old version")
+        upstream = tmp_path / "upstream"
+        git(tmp_path, "clone", str(root), str(upstream))
+        git(root, "remote", "add", "origin", str(upstream))
+        git(root, "fetch", "origin")
+        git(root, "branch", "--set-upstream-to", "origin/main")
+        for name in ("backend/app.py", "backend/version.py"):
+            (upstream / name).write_bytes(package[name])
+        git(upstream, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-am", "release target")
+        git(upstream, "tag", f"v{TARGET}")
+        target_sha = git(upstream, "rev-parse", "HEAD")
+        manifest, target_meta = manifest_for(deps=deps, commit=target_sha)
+        package["RELEASE_META.json"] = json.dumps(target_meta).encode()
+
     monkeypatch.setattr(release, "discover", lambda: (manifest, ""))
     monkeypatch.setattr(release, "artifact_bytes", lambda _: archive_bytes(package))
     monkeypatch.setenv("PERSONAL_AGENT_HOME", str(home))
@@ -583,15 +701,21 @@ if record.exists():
     os.kill(json.loads(record.read_text())['pid'], signal.SIGTERM)
     while record.exists(): time.sleep(.02)
 slot = Path({str(current)!r})
-subprocess.Popen([str(slot / '.venv/bin/python'), '-m', 'backend.ops.server_runner', '--port', {str(port)!r}],
+subprocess.Popen([str(slot / '.venv/bin/python'), '-m', 'backend.ops.server_runner', '--host', '127.0.0.1', '--port', {str(port)!r}],
                  cwd=slot, start_new_session=True)
 """)
         monkeypatch.setenv("NEKO_RESTART_CMD", f"{sys.executable} {hook}")
 
-    command = [str(current / ".venv/bin/python"), "-m", "backend.ops.server_runner", "--port", str(port)]
+    command = [str(current / ".venv/bin/python"), "-m", "backend.ops.server_runner", "--host", "127.0.0.1", "--port", str(port)]
+    if in_place:
+        command = ["sh", str(root / "start.sh"), "--host", "127.0.0.1", "--port", str(port)]
     if mode == "supervised":
         command = ["sh", "-c", 'while :; do (cd "$1" && shift && "$@"); sleep .15; done',
                    "supervisor", str(current), *command]
+    if in_place and mode == "supervised" and fail:
+        # Relaunch the failed candidate once, then stop restarting so the test can
+        # inspect the restored live database before any new startup migrates it.
+        command[2] = 'for attempt in 1 2; do (cd "$1" && shift && "$@"); sleep .15; done'
     initial = subprocess.Popen(command, cwd=current, start_new_session=True)
     try:
         with httpx.Client(timeout=0.5, trust_env=False) as client:
@@ -600,9 +724,55 @@ subprocess.Popen([str(slot / '.venv/bin/python'), '-m', 'backend.ops.server_runn
                 return server_ctl.probe(client, server) if server else None
 
             old = wait_for(running)
+            assert old["version"] == VERSION
+            if in_place:
+                git(root, "pull", "--ff-only")  # Simulate a checkout brought ahead of the live process.
+                if failure == "before_stop":
+                    def fail_to_stop(*args, **kwargs):
+                        raise updater.UpdateError("injected failure before stop")
+                    monkeypatch.setattr(updater, "stop", fail_to_stop)
+                original_git = update_deploy.git
+
+                def git_without_move(repo, *args):
+                    assert args[0] not in {"merge", "reset"}, args
+                    return original_git(repo, *args)
+
+                monkeypatch.setattr(update_deploy, "git", git_without_move)
+
             tx = {"id": "test-update"}
             updater.perform(path, root, tx, "apply", TARGET)
             result = update_gate.transaction(path)
+            if in_place:
+                assert result.get("git_already_at_target") is True, result
+                assert result["old"] == result["new"] == git(root, "rev-parse", "HEAD") == target_sha
+                assert not result["boot_blocked"] and not update_gate.withheld(path)
+                dist = root / "frontend/dist"
+                if failure:
+                    assert (dist / "index.html").read_text() == "old frontend"
+                    with closing(sqlite3.connect(db)) as connection:
+                        assert connection.execute("SELECT text FROM documents").fetchone() == ("before update",)
+                    if failure == "before_stop":
+                        assert result["status"] == "rolled_back", result
+                        live = wait_for(running)
+                        assert live["pid"] == old["pid"] and live["version"] == VERSION
+                    else:
+                        assert result["status"] == "failed", result
+                        assert "无法自动回退源码" in result["rollback_error"]
+                        assert updater.active_server(path) is None
+                        assert Path(result["backup_path"]).is_file()
+                    return
+
+                assert result["status"] == "verified", result
+                assert (dist / "index.html").read_text() == "<html>candidate</html>"
+                assert (dist / ".neko-venv").resolve() == cache
+                assert (Path(result["staging"]) / "old-dist/index.html").read_text() == "old frontend"
+                live = wait_for(running)
+                assert live["pid"] != old["pid"]
+                assert live["version"] == TARGET and live["build_id"] == target_meta["build_id"]
+                with pytest.raises(updater.UpdateError, match="不支持自动回退源码"):
+                    updater.launch(path, root, "rollback", wait=True)
+                assert wait_for(running)["pid"] == live["pid"]
+                return
             assert result["status"] == ("rolled_back" if fail else "verified"), result
             live = wait_for(running)
             assert live["pid"] != old["pid"]

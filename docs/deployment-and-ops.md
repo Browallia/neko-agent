@@ -103,7 +103,7 @@ bash install.sh --service runit
 ### 不同部署方式的要求
 
 - **Release 安装**：需从固定入口 `current/start.sh` 启动，持久化数据目录位于 Release 槽位目录（`releases/`）之外。
-- **Git 源码安装**：需使用 `./start.sh` 启动，且当前分支已跟踪上游分支、工作区干净（无未提交修改或未跟踪文件）、本地提交可快进（fast-forward）到目标 Release 标签。
+- **Git 源码安装**：需使用 `./start.sh` 启动，且当前分支已跟踪上游分支、工作区干净（无未提交修改或未跟踪文件）、本地提交可快进（fast-forward）到目标 Release 标签。如果 Git 提交已是目标，但服务仍运行旧版，更新器会跳过 Git 合入，继续准备依赖和前端产物，然后平滑切换。
 - **容器镜像等外部托管安装**：支持版本发现与提醒，但不由内置更新器直接替换文件。
 
 ### `systemd` 等控制组托管器的网页只读限制
@@ -125,6 +125,7 @@ bash install.sh --service runit
 - 更新事务状态与日志存放在数据目录的 `runtime/` 下（重启状态在 `runtime/restart_status.json`、`runtime/restart.log`，更新日志在 `runtime/update.log`）。
 - 若更新过程意外中断，先用 `updater status` 查看当前事务状态，再执行 `updater rollback` 恢复切换。
 - 当回滚涉及已升级的数据库 schema 时，系统会先将当前数据库快照备份到 `$AGENT_HOME/backups/pre-rollback-*.sqlite3`，再恢复升级前的数据库快照，避免升级后产生的新数据丢失。
+- 如果更新前 Git 已在目标提交，更新器没有旧版源码可自动回退。新版验证失败后会恢复原前端产物和升级前的数据库快照，解除更新门禁，并提示管理员手动切回旧提交、准备前端产物和依赖后按部署方式重启。原地切换成功后执行 `updater rollback` 会在停止服务前拒绝操作。
 
 ### 存量会话主题补聚合
 
@@ -235,5 +236,5 @@ sudo apt update && sudo apt install -y python3-venv
 
 1. 同步更新 `backend/version.py`、`pyproject.toml`、`frontend/package.json` 和 `frontend/package-lock.json` 的版本号，并在 `CHANGELOG.md` 添加变更记录。
 2. 执行 `python -m scripts.build_release --check --tag vX.Y.Z` 校验版本号与构建清单。
-3. 推送对应的 annotated tag 后，GitHub Actions Release 工作流会自动运行前后端检查、打包预构建归档，并发布 `SHA256SUMS.txt`、`release-manifest.json` 与 `install.sh`。
+3. 推送对应的 annotated tag 后，GitHub Actions Release 工作流会自动运行前后端检查、打包预构建归档，从 `CHANGELOG.md` 提取当版正文用作 Release 说明，并发布 `SHA256SUMS.txt`、含更新要点的 `release-manifest.json` 与 `install.sh`。
 4. 如需提前演练，可在 GitHub Actions 页面手动触发工作流并下载构建制品验证。

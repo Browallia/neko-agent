@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -44,22 +45,47 @@ def git_head(root):
     return git(root, "rev-parse", "HEAD")
 
 
-def git_target(root, old, manifest, metadata):
+def git_upstream(root):
     branch = git(root, "symbolic-ref", "--short", "HEAD")
     remote = git(root, "config", "--get", f"branch.{branch}.remote")
     ref = git(root, "config", "--get", f"branch.{branch}.merge")
     if not ref.startswith("refs/heads/") or remote == ".":
         raise UpdateError("Git updates require an upstream branch")
+    return remote, ref
+
+
+def git_is_ancestor(root, ancestor, descendant):
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "merge-base", "--is-ancestor", ancestor, descendant],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        raise UpdateError("Git 提交比较超时") from None
+    if result.returncode not in (0, 1):
+        raise UpdateError("无法比较 Git 提交，请检查本地仓库和上游配置")
+    return result.returncode == 0
+
+
+def git_target(root, old, manifest, metadata, *, allow_current_commit=False):
+    remote, ref = git_upstream(root)
     git(root, "fetch", "--no-tags", "--", remote, ref)
+    upstream = git(root, "rev-parse", "FETCH_HEAD^{commit}")
     git(root, "fetch", "--no-tags", "--", remote, f'refs/tags/{manifest["tag"]}')
     target = git(root, "rev-parse", "FETCH_HEAD^{commit}")
     if target != metadata["git_sha"]:
         raise UpdateError("Git tag does not match the Release commit")
-    git(root, "merge-base", "--is-ancestor", old, target)
-    # The configured upstream must include the exact Release commit.
-    git(root, "merge-base", "--is-ancestor", target, "@{upstream}")
+    # Check the fetched branch, not a potentially stale remote-tracking ref.
+    if not git_is_ancestor(root, target, upstream):
+        raise UpdateError("上游分支不包含目标发布提交，请检查 Git 上游配置")
     if target == old:
-        raise UpdateError("Git is already at the Release commit")
+        if not allow_current_commit:
+            raise UpdateError("Git is already at the Release commit")
+    elif not git_is_ancestor(root, old, target):
+        if git_is_ancestor(root, target, old):
+            raise UpdateError("本地 Git 提交已领先于目标版本，请直接重启服务或按源码方式部署"
+                              "（python -m backend.ops.server_ctl restart）")
+        raise UpdateError("本地 Git 分支与上游目标版本已分叉，请先同步分支后再更新")
     return target
 
 
@@ -107,7 +133,7 @@ def preflight(project, python, manifest, home):
         ], cwd=scratch, env=env, timeout=60, operation="Release preflight")
 
 
-def stage(root, path, manifest, txid):
+def stage(root, path, manifest, txid, *, allow_current_commit=False):
     mode = deployment(root)
     if mode == "external":
         raise UpdateError("deployment is managed externally")
@@ -121,6 +147,7 @@ def stage(root, path, manifest, txid):
         raise UpdateError("Release requires a manual migration")
     # Git moves dist within the checkout filesystem, including on rollback.
     if mode == "git":
+        git_upstream(root)
         frontend = root / "frontend"
         if frontend.is_symlink() or (frontend / "dist").is_symlink():
             raise UpdateError("Git update requires a local frontend directory")
@@ -141,6 +168,10 @@ def stage(root, path, manifest, txid):
     try:
         release.unpack(release.artifact_bytes(manifest), staged)
         metadata = release.validate_slot(staged, manifest)
+        if mode == "git":
+            target = git_target(root, old, manifest, metadata, allow_current_commit=allow_current_commit)
+            if git(root, "ls-tree", "-r", "--name-only", target, "--", "frontend/dist"):
+                raise UpdateError("Git Release tracks generated frontend files")
         venvs = root.parent.parent / "venvs" if mode == "release_slot" else path / "venvs"
         if venvs.is_symlink():
             raise UpdateError("dependency cache must be a local directory")
@@ -156,10 +187,7 @@ def stage(root, path, manifest, txid):
             staged.rename(slot)
             changes.update(new=str(slot), python=str(slot / ".venv/bin/python"))
         else:
-            target = git_target(root, old, manifest, metadata)
             preflight(staged, python, manifest, path)
-            if git(root, "ls-tree", "-r", "--name-only", target, "--", "frontend/dist"):
-                raise UpdateError("Git Release tracks generated frontend files")
             with tempfile.TemporaryDirectory(dir=path) as scratch:
                 git(root, "worktree", "add", "--detach", scratch, target)
                 try:
@@ -167,7 +195,10 @@ def stage(root, path, manifest, txid):
                 finally:
                     git(root, "worktree", "remove", "--force", scratch)
             (staged / GIT_METADATA).write_text(json.dumps(metadata), encoding="utf-8")
-            changes.update(new=target, python=str(python), had_dist=(frontend / "dist").exists())
+            changes.update(
+                new=target, python=str(python), had_dist=(frontend / "dist").exists(),
+                git_already_at_target=target == old,
+            )
         ready = True
         return changes, metadata["build_id"]
     finally:
@@ -201,13 +232,14 @@ def switch(tx, *, forward):
     staged = stage_dir / "release/frontend/dist"
     saved = stage_dir / "old-dist"
     if forward:
-        git(root, "merge", "--ff-only", "--no-overwrite-ignore", tx["new"])
+        if not tx.get("git_already_at_target"):
+            git(root, "merge", "--ff-only", "--no-overwrite-ignore", tx["new"])
         if tx["had_dist"]:
             live.rename(saved)
         staged.rename(live)
         (root / GIT_VENV).symlink_to(Path(tx["python"]).parent.parent, target_is_directory=True)
     else:
-        if git_head(root) == tx["new"]:
+        if not tx.get("git_already_at_target") and git_head(root) == tx["new"]:
             git(root, "reset", "--keep", tx["old"])
         if saved.exists() or (not tx["had_dist"] and not staged.exists()):
             if live.exists() and not staged.exists():

@@ -158,7 +158,39 @@ def verify(client, path, reference, policy, launch, state, *, version, build=Non
     return pid
 
 
+def require_rollbackable(tx):
+    if tx.get("git_already_at_target"):
+        raise UpdateError("此次更新前本地 Git 已位于目标提交，不支持自动回退源码；"
+                          "请手动检出旧版本并按需恢复 backups/ 下的数据库快照")
+
+
+def recover_in_place(path, tx, current, old, policy, db):
+    # The running old version has no corresponding checkout to launch. Stop any
+    # candidate and restore data while holding server.lock, then allow normal boot.
+    state = restart_state(path, current or old)
+    message = ("本地 Git 在更新前已位于目标提交，已恢复原前端产物"
+               + ("和数据库快照" if tx["restore_snapshot"] else "")
+               + "，但无法自动回退源码；请手动切回旧提交后重启")
+    # Recovery does not actively relaunch the same candidate (including via a hook).
+    try:
+        stop(path, current, policy, state)
+    except ERRORS:
+        if runtime.same_instance(active_server(path), current):
+            raise
+        # It may have exited while we were contacting its control socket.
+        # The lock below still guarantees the database is offline.
+    with lock(path, "server.lock", timeout=TIMEOUT):
+        update_deploy.switch(tx, forward=False)
+        if tx["restore_snapshot"]:
+            storage.restore_database(tx["backup_path"], db)
+        save(path, tx, "failed", boot_blocked=False, withhold=False, rollback_error=message)
+    server_ctl.update(path, state, "failed", error=message)
+    cleanup_unapplied(tx)
+
+
 def restore(client, path, tx, *, manual=False):
+    if manual:
+        require_rollbackable(tx)
     old = tx["old_server"]
     policy = tx["policy"]
     current = active_server(path)
@@ -174,16 +206,22 @@ def restore(client, path, tx, *, manual=False):
     elif "restore_snapshot" not in tx:
         tx["restore_snapshot"] = bool(tx.get("candidate_started"))
     save(path, tx, "rolling_back", boot_blocked=True, withhold=True)
+    old_healthy = (
+        not tx.get("candidate_started") and runtime.same_instance(current, old)
+        and server_ctl.matches_health(
+            server_ctl.probe(client, old, path.parent), old, tx["old_version"], tx.get("old_build"),
+        )
+    )
+    if tx.get("git_already_at_target") and not old_healthy:
+        recover_in_place(path, tx, current, old, policy, db)
+        return
     # Validate and select the old code before asking an external manager to relaunch.
     update_deploy.switch(tx, forward=False)
-    if not tx.get("candidate_started") and runtime.same_instance(current, old):
-        if server_ctl.matches_health(
-            server_ctl.probe(client, old, path.parent), old, tx["old_version"], tx.get("old_build"),
-        ):
-            release_admission(path, tx, old)
-            save(path, tx, "rolled_back", boot_blocked=False, withhold=False, new_pid=old["pid"])
-            cleanup_unapplied(tx)
-            return
+    if old_healthy:
+        release_admission(path, tx, old)
+        save(path, tx, "rolled_back", boot_blocked=False, withhold=False, new_pid=old["pid"])
+        cleanup_unapplied(tx)
+        return
     state = restart_state(path, current or old)
     with stop_for_cutover(path, current, policy, state, launch=old):
         with lock(path, "server.lock", timeout=TIMEOUT):
@@ -221,7 +259,7 @@ def apply(client, path, root, tx, old, expected_version):
         raise UpdateError("configure the server restart policy before applying updates")
     save(path, tx, "downloading", target_version=target, old_version=old_version,
          old_build=old_health.get("build_id"), old_server=old, policy=policy)
-    changes, build = update_deploy.stage(root, path, manifest, tx["id"])
+    changes, build = update_deploy.stage(root, path, manifest, tx["id"], allow_current_commit=True)
     save(path, tx, "staged", target_build=build, **changes)
     quiesce(client, path, tx, old)
     update_deploy.validate_checkout(tx, forward=True)
@@ -384,6 +422,8 @@ def launch(path, root, command, *, expected=None, wait=False):
                 tx = previous.get("previous_verified")
                 if not tx:
                     raise UpdateError("no update is available to roll back")
+            if tx["status"] == "verified":
+                require_rollbackable(tx)
 
         interpreter = sys.executable
         env = {**os.environ, "PERSONAL_AGENT_HOME": str(path.parent), "PYTHONPATH": str(root)}

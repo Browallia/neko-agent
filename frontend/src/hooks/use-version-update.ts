@@ -1,9 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import type { SubscribeEvents } from "./use-events";
 
+type LatestRelease = {
+  version: string;
+  published_at?: string | null;
+  highlights: string[];
+  highlights_truncated?: boolean;
+  notes_url?: string | null;
+  breaking?: boolean;
+  requires_manual_upgrade?: boolean;
+};
+
 type VersionInfo = {
   current_version: string;
   latest_version: string | null;
+  latest_release?: LatestRelease | null;
+  disk_version?: string | null;
+  restart_required?: boolean;
   update_available: boolean;
   can_check: boolean;
   can_apply: boolean;

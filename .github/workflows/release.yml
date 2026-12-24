@@ -82,6 +82,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+          gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file release/RELEASE_NOTES.md \
             "release/neko-agent-$GITHUB_REF_NAME.tar.gz" release/SHA256SUMS.txt \
             release/release-manifest.json release/install.sh

@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import unicodedata
+from datetime import datetime
 from pathlib import PurePosixPath
 from urllib.parse import urljoin
 
@@ -25,6 +27,11 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_DOWNLOAD = 64 << 20
 MAX_EXPANDED = 256 << 20
 MAX_FILES = 8192
+MAX_HIGHLIGHTS = 5
+MAX_HIGHLIGHT_LENGTH = 140
+MAX_RAW_HIGHLIGHT_LENGTH = 4096
+BULLET = re.compile(r"^\s*(?:[-*+]\s+|\d+\.\s+)")
+LINK_TARGET = r"(?:[^()\n]|\([^()\n]*\))*"
 logger = logging.getLogger(__name__)
 
 
@@ -53,6 +60,70 @@ def fetch(url, limit, *, etag=None):
         except (OSError, http.client.HTTPException):
             if attempt == 2:
                 raise UpdateError("Release download failed") from None
+
+
+def sanitize_highlight(text):
+    text = "".join(
+        " " if char.isspace() else char for char in text
+        if char.isspace() or unicodedata.category(char) not in {"Cc", "Cf", "Cs"}
+    )
+    text = BULLET.sub("", text)
+    text = re.sub(rf"!?\[([^\[\]]*)\]\({LINK_TARGET}\)",
+                  lambda match: "" if match[0].startswith("!") else match[1], text)
+    text = re.sub(r"<\/?[A-Za-z][^<>]*>", "", text)
+    text = text.replace("`", "")
+    for marker in ("**", "__", "~~", "*"):
+        token = re.escape(marker)
+        text = re.sub(rf"{token}(?=\S)(.+?)(?<=\S){token}", r"\1", text)
+    text = re.sub(r"(?<!\w)_(?=\S)(.+?)(?<=\S)_(?!\w)", r"\1", text)
+    text = re.sub(r"\s+by\s+@[\w-]+\s+in\s+https?://\S+\s*$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"https?://[^\s<>，。；！？]+", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*\(#\d+\)\s*$", "", text)
+    return " ".join(text.split())
+
+
+def sanitize_highlights(items):
+    highlights = []
+    truncated = False
+    for raw in items:
+        if not isinstance(raw, str) or not (item := sanitize_highlight(raw[:MAX_RAW_HIGHLIGHT_LENGTH])):
+            continue
+        truncated |= len(raw) > MAX_RAW_HIGHLIGHT_LENGTH
+        if len(item) > MAX_HIGHLIGHT_LENGTH:
+            item = item[:MAX_HIGHLIGHT_LENGTH - 1].rstrip() + "…"
+            truncated = True
+        if item in highlights:
+            continue
+        if len(highlights) == MAX_HIGHLIGHTS:
+            return highlights, True
+        highlights.append(item)
+    return highlights, truncated
+
+
+def sanitize_release_notes_url(url, source, tag):
+    if source == DEFAULT_MANIFEST:
+        official = f"{RELEASES}/tag/{tag}"
+        if url is None:
+            return official
+        if url != official:
+            return None
+    try:
+        public_network.https_url(url)
+    except public_network.PublicNetworkError:
+        return None
+    if not url.startswith("https://") or any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in url):
+        return None
+    return url
+
+
+def published_at(value):
+    if isinstance(value, str) and len(value) <= 40 and re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T", value):
+        try:
+            if datetime.fromisoformat(value).tzinfo is not None:
+                return value
+        except ValueError:
+            pass
+    return None
 
 
 def validate_manifest(raw, source):
@@ -88,7 +159,18 @@ def validate_manifest(raw, source):
         raise UpdateError("invalid Release database schema version")
     if not isinstance(minimum, str) or not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}", minimum):
         raise UpdateError("invalid Release minimum Python version")
-    return raw
+    items = raw.get("highlights")
+    if not isinstance(items, list):
+        items = next((raw[key].splitlines() for key in ("release_notes", "summary")
+                      if isinstance(raw.get(key), str) and raw[key].strip()), [])
+    highlights, truncated = sanitize_highlights(items)
+    return {
+        **raw,
+        "published_at": published_at(raw.get("published_at")),
+        "highlights": highlights,
+        "highlights_truncated": truncated or raw.get("highlights_truncated") is True,
+        "release_notes_url": sanitize_release_notes_url(raw.get("release_notes_url"), source, tag),
+    }
 
 
 def discover(etag=""):

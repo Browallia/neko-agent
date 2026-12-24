@@ -24,6 +24,20 @@
   gap: 4px 12px;
 }
 
+.release-preview {
+  display: none;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+@media (min-width: 640px) {
+  .release-preview { display: block; }
+}
+
 .release-actions {
   display: flex;
   flex: none;
@@ -62,34 +76,125 @@
 }
 
 dialog.modal-dialog.version-dialog {
-  width: min(400px, calc(100% - 24px));
+  width: min(440px, calc(100% - 24px));
   height: fit-content;
+  max-height: min(620px, calc(var(--app-height, 100dvh) - 32px));
   margin: auto;
   border-radius: var(--radius-lg);
+  overflow: clip;
+}
+
+dialog.modal-dialog.version-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+@media (min-width: 768px) {
+  dialog.modal-dialog.version-dialog[open] {
+    animation-name: enter;
+    --drawer-exit: 0ms;
+  }
 }
 
 .version-dialog > header {
+  flex: none;
   margin: 0;
-  padding-inline: 16px;
+  padding-inline: 18px;
 }
 
-dialog.version-dialog :is(.update-banner, .version-panel) {
-  min-height: 0;
-  padding-block: 8px;
-  padding-inline: 12px;
+.version-dialog > header h2 { font-size: 16px; }
+
+dialog.version-dialog :is(.update-banner, .version-panel) { min-height: 0; }
+dialog.version-dialog .version-panel {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
 }
+
+dialog.version-dialog .version-panel-content {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+dialog.version-dialog .version-panel .row { flex: none; }
+dialog.version-dialog .update-banner { padding: 8px 12px; }
 
 .version-dialog-body {
-  padding: 0 16px 16px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 10px 18px 18px;
 }
 
-.version-dialog-body > .update-banner {
-  margin: 0 0 12px;
-}
+.version-dialog-body .version-panel-content > :last-child { margin-block-end: 0; }
 
-.version-panel .row {
+.version-dialog-body > .update-banner { margin: 0 0 12px; }
+
+.version-panel .version-compare {
+  display: flex;
+  align-items: center;
   flex-wrap: wrap;
+  gap: 6px 10px;
+  font: 13px var(--font-mono);
+  color: var(--text-secondary);
 }
+
+.version-panel .version-target {
+  padding: 3px 8px;
+  border-radius: var(--radius-pill);
+  color: var(--accent-primary);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+
+.version-compare time {
+  margin-inline-start: auto;
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.version-highlights {
+  margin-block-start: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-hover);
+  color: var(--text-body);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.version-highlights-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.version-panel :is(.version-highlights-head, .version-notes-link) a {
+  color: var(--accent-primary);
+  text-underline-offset: 3px;
+}
+
+.version-highlights ul { margin: 6px 0 0; padding-inline-start: 16px; }
+.version-highlights li + li { margin-block-start: 4px; }
+.version-highlights li::marker { color: var(--accent-primary); }
+.version-highlights li > span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.version-panel .version-warning { color: var(--status-warn); }
+.version-panel .version-drift { color: var(--text-secondary); }
+.version-panel [role="alert"] { color: var(--status-danger); }
+
+.version-panel .row { flex-wrap: wrap; margin-block-start: 12px; }
+.version-panel .version-apply { background: var(--accent-button); color: var(--on-accent); }
+.version-panel .version-apply:hover:not(:disabled) { background: var(--accent-hover); }
 
 .version-panel code,
 .version-panel [role="alert"] {
@@ -103,11 +208,16 @@ dialog.version-dialog :is(.update-banner, .version-panel) {
 @media (max-width: 767px) {
   dialog.modal-dialog.version-dialog {
     width: 100%;
+    max-height: min(82dvh, 640px, var(--app-height, 100dvh));
     margin: auto 0 0;
     border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   }
 
   .version-dialog-body {
-    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+    padding-bottom: calc(18px + env(safe-area-inset-bottom));
   }
+}
+
+@media (max-width: 419px) {
+  .version-panel .row > button { min-height: var(--touch); }
 }

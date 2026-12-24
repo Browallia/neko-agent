@@ -37,6 +37,8 @@ loader.deregister();
 
 const dismissedKey = "neko_dismissed_update_version";
 
+type Info = NonNullable<ReturnType<typeof useVersionUpdate>["info"]>;
+
 function mount(t: TestContext, settings: { latest?: string; canApply?: boolean } = {}) {
   const container = window.document.createElement("div");
   window.document.body.append(container);
@@ -47,9 +49,9 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean }
     listener = callback;
     return () => { listener = undefined; };
   };
-  const info = {
+  const info: Info = {
     current_version: "0.9.0",
-    latest_version: settings.latest,
+    latest_version: settings.latest ?? null,
     update_available: Boolean(settings.latest),
     can_check: true,
     can_apply: settings.canApply ?? true,
@@ -64,7 +66,7 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean }
   let read = async () => Response.json(info);
   let check = async () => Response.json(info);
   let apply: () => Promise<Response> = async () => {
-    info.pending_update = { status: "downloading", target_version: info.latest_version };
+    info.pending_update = { status: "downloading", target_version: info.latest_version ?? undefined };
     return Response.json(info.pending_update);
   };
   const api = async (path: string, options?: RequestInit) => {
@@ -140,7 +142,8 @@ test("ignore persists for the target version, while a sidebar check still offers
   await app.publish("sync");
   assert.equal(notice(), null);
   await app.click("v0.9.0 · 有新版本");
-  assert.match(app.container.querySelector("dialog[open]")!.textContent, /可更新到 v0.9.2.*一键平滑更新/);
+  assert.equal(app.container.querySelector("dialog[open] .version-target")?.getAttribute("aria-label"), "可更新到 v0.9.2");
+  assert.match(app.container.querySelector("dialog[open]")!.textContent, /一键平滑更新/);
   assert.deepEqual(app.requests, ["GET version", "GET version"]);
   await app.click("关闭", "dialog[open]");
   app.info.latest_version = "0.9.3";
@@ -324,4 +327,62 @@ test("build refresh takes precedence over the release banner, including inside t
   await app.click("v0.9.0 · 有新版本");
   assert.equal(app.container.querySelectorAll(".update-banner").length, 1);
   assert.ok(app.container.querySelector("dialog[open] .update-banner[aria-label='界面更新']"));
+});
+
+test("details opens a frameless sheet with matching release notes, safe link and drift guidance", async (t) => {
+  const app = mount(t, { latest: "0.9.2" });
+  app.info.restart_required = true;
+  app.info.disk_version = "0.9.2";
+  app.info.latest_release = {
+    version: "0.9.2", published_at: "2026-12-24T10:00:00Z",
+    highlights: ["精简更新弹窗", "<script>alert('plain text')</script>", "第三项", "第四项", "第五项"],
+    notes_url: "https://example.test/notes",
+  };
+  await app.render();
+  assert.equal(app.container.querySelector(".release-preview")?.textContent, "精简更新弹窗");
+  await app.click("详情", ".release-notice");
+  const dialog = app.container.querySelector("dialog[open]")!;
+  assert.ok(dialog.matches(".modal-sheet") && dialog.querySelector("[data-sheet-header] .sheet-handle"));
+  assert.ok(dialog.querySelector(".version-panel:not(.card)"));
+  assert.equal(dialog.querySelector(".version-compare time")?.textContent, "2026-12-24");
+  const items = [...dialog.querySelectorAll(".version-highlights li")].map(item => item.textContent);
+  assert.deepEqual(items, app.info.latest_release.highlights.slice(0, 4));
+  assert.equal(dialog.querySelector("script"), null);
+  const link = dialog.querySelector("a")!;
+  assert.equal(link.href, "https://example.test/notes");
+  assert.equal(link.target, "_blank");
+  assert.equal(link.rel, "noopener noreferrer");
+  assert.match(dialog.querySelector(".version-drift")!.textContent, /已同步至 v0.9.2.*校验前端产物与依赖/);
+  assert.deepEqual(app.requests, ["GET version"]);
+});
+
+test("legacy release without highlights shows just a link; unsafe or stale notes are omitted", async (t) => {
+  const app = mount(t, { latest: "0.9.2" });
+  const release = { version: "0.9.2", highlights: [], notes_url: "https://example.test/legacy" };
+  app.info.latest_release = release;
+  await app.render();
+  await app.click("详情", ".release-notice");
+  const dialog = app.container.querySelector("dialog[open]")!;
+  assert.match(dialog.querySelector(".version-notes-link a")!.textContent, /查看 v0.9.2 完整发布说明/);
+  assert.equal(dialog.querySelector(".version-highlights"), null);
+  for (const url of ["javascript:alert(1)", "https://name@example.test/", "https://example.test:8000/"]) {
+    release.notes_url = url;
+    await app.publish();
+    assert.equal(dialog.querySelector(".version-notes-link, .version-highlights, a"), null);
+  }
+  app.info.latest_release = { ...release, version: "0.9.1", notes_url: "https://example.test/", highlights: ["过期摘要"] };
+  await app.publish();
+  assert.equal(dialog.querySelector(".version-notes-link, .version-highlights, a"), null);
+});
+
+test("a newer disk version without a release shows source restart guidance", async (t) => {
+  const app = mount(t);
+  app.info.restart_required = true;
+  app.info.disk_version = "0.9.3";
+  await app.render();
+  await app.click("v0.9.0 · 检查更新");
+  const dialog = app.container.querySelector("dialog[open]")!;
+  assert.match(dialog.querySelector(".version-drift")!.textContent, /已同步至 v0.9.3，当前运行 v0.9.0/);
+  assert.equal(dialog.querySelector(".version-drift code")?.textContent, "python -m backend.ops.server_ctl restart");
+  assert.doesNotMatch(dialog.textContent, /已是最新版本|一键平滑更新/);
 });
