@@ -325,6 +325,12 @@ h4 {
 nav {
   margin-bottom: 12px;
 }
+/* Let long space lists scroll without pushing the two footer rows off screen. */
+aside > nav {
+  min-height: 132px;
+  overflow-y: auto;
+}
+aside > nav :focus-visible { outline-offset: -2px; }
 .space-heading,
 .space-controls,
 .space-create,
@@ -432,26 +438,28 @@ header .brand {
   height: 100%;
 }
 .sidebar-footer {
-  display: flex;
-  align-items: center;
+  --footer-target: 40px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  place-items: center;
   flex: none;
-  gap: 2px;
-  padding-top: 8px;
+  gap: 2px 6px;
+  padding-top: 6px;
   border-top: 1px solid var(--border-default);
   font-size: 12px;
 }
-.sidebar-footer > button {
-  flex: none;
-  justify-content: center;
+.sidebar-footer > button, .sidebar-footer .qr-trigger {
   gap: 4px;
-  min-width: 26px;
-  min-height: 32px;
-  padding: 0 4px;
+  min-width: var(--footer-target);
+  min-height: var(--footer-target);
+  max-width: 100%;
+  padding: 0;
 }
-.sidebar-footer .sidebar-version { flex: 1; min-width: 0; font-family: var(--font-sans); font-size: 11.5px; padding: 0 1px; }
-.sidebar-footer .qr-trigger { width: 34px; height: 34px; }
-.sidebar-footer .sidebar-devices { white-space: nowrap; padding-inline: 1px; }
+.sidebar-footer .qr-wrap { display: flex; }
+.sidebar-footer .sidebar-version { font-family: var(--font-sans); font-size: 11.5px; }
 .sidebar-footer .sidebar-theme { anchor-name: --theme-toggle; }
+/* Keep settings at the right edge when install is hidden or already complete. */
+.sidebar-footer .sidebar-settings { grid-column: -2; }
 .theme-picker {
   position: fixed;
   inset: auto auto calc(60px + env(safe-area-inset-bottom)) 12px;
@@ -2971,7 +2979,6 @@ dialog .drawer-card-hint {
   margin-top: 3px;
 }
 /* Bottom-Left Adaptive Concentric Quota Rings Widget */
-.qr-trigger { width: 40px; height: 40px; padding: 0; }
 .qr-svg-box, .qr-svg { width: 28px; height: 28px; display: block; }
 .qr-arc { transition: stroke-dashoffset var(--meter-time) var(--flow); }
 .qr-track-pulse { animation: qr-pulse 1.6s ease-in-out infinite; }
@@ -2984,7 +2991,6 @@ dialog .drawer-card-hint {
   z-index: 65;
   width: 304px;
   max-width: calc(100vw - 24px);
-  max-height: calc(100dvh - 90px);
   overflow: auto;
   background: var(--bg-elevated);
   border: 1px solid var(--border-default);
@@ -4151,17 +4157,16 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
 }
 .reply-byline time { margin: 0; font-size: 12px; }
 @media (min-width: 1024px) {
-  .rail .sidebar-footer { flex-direction: column; }
-  .rail .sidebar-footer > button { width: 40px; flex: none; padding: 0; font-size: 11px; }
+  .rail .sidebar-footer { grid-template-columns: 1fr; }
+  .rail .sidebar-footer > button { width: 40px; font-size: 11px; }
   .rail .space-toggle .tide-chevron { display: none; }
   .rail .sidebar-rest { padding: 0; }
 }
 @media (max-width: 1023px) {
   .chat-heading { display: none; }
-  .sidebar-footer { gap: 0; }
-  .sidebar-footer > button, .theme-picker button { min-height: var(--touch); }
-  .sidebar-footer .qr-trigger { height: var(--touch); }
-  .sidebar-footer :is(.sidebar-theme, .sidebar-settings) { width: 34px; min-width: 26px; }
+  .sidebar-footer { --footer-target: var(--touch); }
+  .sidebar-footer :is(.sidebar-theme, .sidebar-settings) { width: var(--touch); }
+  .theme-picker button { min-height: var(--touch); }
 }
 @media (max-width: 768px) {
   aside { width: min(210px, 54vw); padding-inline: max(8px, env(safe-area-inset-left)) 8px; }
@@ -4175,8 +4180,6 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
   .space-controls button { padding: 0; }
   .space-create { margin-inline: 0; }
   aside .plugin-nav-status { padding-inline: 3px; }
-  .sidebar-footer .sidebar-devices { padding: 0; gap: 2px; }
-  .sidebar-footer .sidebar-version { font-size: 11px; }
   .sidebar-rest img { max-height: 68px; }
   .workspace > header:has(.mp-root) { gap: 3px; padding-inline: 6px; }
   .workspace > header .mp-trigger { width: auto; justify-content: flex-start; padding: 0 2px; gap: 5px; }
@@ -4201,10 +4204,6 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
   dialog.modal-sheet[open] { animation-name: tide-sheet; }
 }
 @media (max-width: 375px) {
-  .sidebar-footer :is(.sidebar-theme, .sidebar-settings) { width: 27px; }
-  .sidebar-footer .sidebar-version { padding: 0; letter-spacing: -.4px; }
-  .sidebar-footer .sidebar-devices { font-size: 10px; }
-  .sidebar-footer .qr-trigger { width: 31px; }
   .space-heading .space-toggle { min-width: 88px; padding-inline: 2px; gap: 2px; }
   .space-heading .space-controls button { min-width: 32px; }
   .space-heading .space-toggle svg.lucide { width: 14px; }

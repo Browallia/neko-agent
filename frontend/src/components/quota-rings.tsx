@@ -190,6 +190,11 @@ export function QuotaRingsWidget({
       if (!rect) return;
       const vw = window.innerWidth;
       const vh = window.innerHeight;
+      // Open above the grid so the card never intercepts the adjacent device/version buttons.
+      if (!collapsed || vw < 1024) {
+        setCoords({ left: rect.left, bottom: Math.max(14, vh - rect.top + 6) });
+        return;
+      }
       const cardW = 304;
       const preferredLeft = rect.right + 12;
       const left =
@@ -231,7 +236,7 @@ export function QuotaRingsWidget({
           ref={cardRef}
           className="qr-hover-card"
           role="tooltip"
-          style={{ left: coords.left, bottom: coords.bottom }}
+          style={{ ...coords, maxHeight: `calc(100dvh - ${coords.bottom + 12}px)` }}
           onMouseEnter={openHover}
           onMouseLeave={scheduleClose}
         >

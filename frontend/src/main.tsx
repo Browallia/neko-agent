@@ -2883,7 +2883,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         />
         <SidebarDevicesButton count={onlineDevices} onClick={() => setDevicesOpen(true)} />
         <SidebarVersionButton update={versionUpdate} onOpen={openVersion} />
-        <PwaInstallButton install={pwaInstall} />
         <button type="button" className="sidebar-theme" aria-label={`外观主题：${themeName}`} title={`外观主题：${themeName}`}
           popoverTarget="sidebar-theme-picker"><ThemeIcon aria-hidden="true" /></button>
         <div popover="auto" id="sidebar-theme-picker" className="theme-picker" role="group" aria-label="切换外观主题">
@@ -2895,6 +2894,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             </button>;
           })}
         </div>
+        <PwaInstallButton install={pwaInstall} />
         <button type="button" className="sidebar-settings" title="模型设置" aria-label="模型设置" aria-haspopup="dialog"
           onClick={() => {
             open("模型与额度");

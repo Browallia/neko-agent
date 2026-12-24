@@ -125,8 +125,30 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       await nav.locator(".space-toggle").click();
       assert.equal(await nav.locator("#nav-spaces").getAttribute("inert"), null);
       const footer = nav.locator(".sidebar-footer");
-      assert.ok(await footer.evaluate(el => el.clientHeight <= 56 && el.scrollWidth <= el.clientWidth), `${width}: compact footer`);
+      assert.ok(await footer.evaluate(el => el.clientHeight <= 100 && el.scrollWidth <= el.clientWidth), `${width}: compact footer`);
+      const [quota, devices, version, appearance, install, settings] = await Promise.all(
+        [".qr-trigger", ".sidebar-devices", ".sidebar-version", ".sidebar-theme", ".pwa-install-button", ".sidebar-settings"]
+          .map(selector => footer.locator(selector).boundingBox()),
+      );
+      const target = phone ? 44 : 40;
+      const center = box => box.x + box.width / 2;
+      for (const row of [[quota, devices, version], phone ? [appearance, settings] : [appearance, install, settings]]) {
+        assert.ok(row.every(box => box.y === row[0].y && box.width >= target && box.height >= target), `${width}: ${JSON.stringify(row)}`);
+        assert.ok(row.slice(1).every((box, i) => box.x >= row[i].x + row[i].width + 4));
+      }
+      assert.ok(appearance.y >= quota.y + quota.height);
+      assert.ok(settings.y + settings.height <= (await nav.boundingBox()).height, `${width}: footer below fold`);
+      assert.ok(Math.abs(center(quota) - center(appearance)) <= 1);
+      assert.ok(Math.abs(center(version) - center(settings)) <= 1);
+      if (phone) assert.equal(install, null);
+      else assert.ok(Math.abs(center(devices) - center(install)) <= 1);
       assert.ok(await footer.locator(".sidebar-version-number").evaluate(el => el.scrollWidth <= el.clientWidth && el.clientHeight <= 20));
+      if (!phone) {
+        await footer.locator(".qr-trigger").hover();
+        const card = await page.locator(".qr-hover-card").boundingBox();
+        assert.ok(card.y >= 0 && card.y + card.height <= quota.y);
+        await page.keyboard.press("Escape");
+      }
       const theme = footer.locator(".sidebar-theme");
       await theme.click();
       const picker = footer.getByRole("group", { name: "切换外观主题" });
