@@ -665,6 +665,9 @@ class DecisionAnswer(BaseModel):
     question_id: str = Field("", max_length=32)
     mode: DecisionMode = "option"
     option_id: str | None = Field(None, max_length=32)
+    option_ids: list[Annotated[str, Field(min_length=1, max_length=32)]] = Field(
+        default_factory=list, max_length=decisions.MAX_MULTI_OPTIONS
+    )
     label: str = Field("", max_length=120)
     custom_text: str = Field("", max_length=1200)
 
@@ -1676,6 +1679,10 @@ def respond(
     validated_decision = None
     if decision_reply is not None:
         validated_decision = _validate_decision_reply(decision_reply)
+        if decisions.has_checklist_question(validated_decision):
+            text = decisions.format_checklist_reply(validated_decision) or text
+            if "\x00" in text or SECRET.search(text):
+                raise HTTPException(400, "确认内容含有无效字符或敏感信息")
         if validated_decision.get("attention_source"):
             mid = decision_reply.message_id
             turn = from_thread.run(
@@ -1894,6 +1901,9 @@ def queued_chat_reply(turn, execution, inputs):
         if choice:
             turn["_preference_choice"] = choice
             del turn["_batch_prompt"]
+        elif decisions.has_checklist_question(resolved["decision"]):
+            hint = decisions.format_context_hint(resolved["decision"])
+            turn["_batch_prompt"] += f"\n\n{hint}"
     try:
         if meta.provider == "local":
             notice = "当前没有可执行此消息的主聊模型。"

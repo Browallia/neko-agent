@@ -3,6 +3,43 @@
 from backend.agent import checks, preferences
 from backend.knowledge import echoes, wiki
 
+_DECISION_DETAIL_DISPLAY = {"type": "string", "enum": ["collapsed", "inline"]}
+_DECISION_QUESTION_FIELDS = {
+    "selection_mode": {
+        "type": "string",
+        "enum": ["single", "multiple"],
+        "description": "默认单选。需要用户勾选多项时填 multiple，支持 2–20 个选项。",
+    },
+    "min_select": {"type": "integer", "minimum": 0, "description": "多选最少勾选数，默认 1"},
+    "max_select": {
+        "type": ["integer", "null"],
+        "minimum": 0,
+        "description": "多选最多勾选数，缺省或 null 时可全选",
+    },
+    "submit_label": {"type": "string", "description": "多选提交按钮，最多 20 字，默认确认采纳"},
+    "detail_display": {**_DECISION_DETAIL_DISPLAY, "description": "多选详情默认折叠"},
+}
+_DECISION_OPTION_FIELDS = {
+    "id": {"type": "string", "description": "可选的稳定选项编号"},
+    "label": {"type": "string", "description": "简洁清晰的标题，多选建议控制在 12 字以内"},
+    "description": {"type": "string", "description": "选项的补充说明"},
+    "recommended": {"type": "boolean", "description": "推荐项，单选每题最多一项，多选可推荐多项"},
+    "action": {
+        "type": "string",
+        "enum": ["dismiss", "cancel"],
+        "description": "仅限单选，用于关闭确认卡，不发送聊天消息。",
+    },
+    "default_selected": {"type": "boolean", "description": "多选时是否默认勾选"},
+    "group": {"type": "string", "description": "多选分组标题，最多 24 字"},
+    "detail_display": {**_DECISION_DETAIL_DISPLAY, "description": "覆盖本题的多选详情展示方式"},
+    "detail_meta": {"type": "string", "description": "多选详情末尾的备注，最多 40 字"},
+}
+_DECISION_OPTIONS = {
+    "type": "array",
+    "description": "预设选项，单选 2–6 项，多选 2–20 项",
+    "items": {"type": "object", "properties": _DECISION_OPTION_FIELDS, "required": ["label"]},
+}
+
 TOOLS = [
     {
         "type": "function",
@@ -318,6 +355,7 @@ TOOLS = [
                 "需要用户确认、澄清或选择时也必须调用本工具。"
                 "可把完整正文放在 body，与 options 合一交付。最稳妥项置顶并标 recommended: true，正文不要重复罗列选项。"
                 "单个问题直接传 question + options；有 2-4 个并列确认项时传 questions 数组。"
+                "可同时采纳多项时用 selection_mode: multiple，详细解释放进 description，可勾选后附补充说明。"
                 "系统会自动附带「自定义回复」与「交给助手自主决策」入口，不要重复写入 options。"
             ),
             "parameters": {
@@ -343,56 +381,18 @@ TOOLS = [
                         "type": "string",
                         "description": "单题确认时的问题说明",
                     },
-                    "options": {
-                        "type": "array",
-                        "description": "单题确认时的预设选项（通常 2–3 项，支持 2–6 项）",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "label": {
-                                    "type": "string",
-                                    "description": "简洁清晰的选项标题",
-                                },
-                                "description": {
-                                    "type": "string",
-                                    "description": "可选：简短补充说明",
-                                },
-                                "recommended": {
-                                    "type": "boolean",
-                                    "description": "可选：是否为推荐项（每题最多 1 个 true）",
-                                },
-                                "action": {
-                                    "type": "string",
-                                    "enum": ["dismiss", "cancel"],
-                                    "description": "仅用于关闭确认卡的选项，不发送聊天消息。",
-                                },
-                            },
-                            "required": ["label"],
-                        },
-                    },
+                    **_DECISION_QUESTION_FIELDS,
+                    "options": _DECISION_OPTIONS,
                     "questions": {
                         "type": "array",
                         "description": "有 2-4 个并列确认项时使用，每项含 prompt 与 options",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "prompt": {
-                                    "type": "string",
-                                    "description": "该确认项的问题说明",
-                                },
-                                "options": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "label": {"type": "string"},
-                                            "description": {"type": "string"},
-                                            "recommended": {"type": "boolean"},
-                                            "action": {"type": "string", "enum": ["dismiss", "cancel"]},
-                                        },
-                                        "required": ["label"],
-                                    },
-                                },
+                                "id": {"type": "string"},
+                                "prompt": {"type": "string", "description": "该确认项的问题说明"},
+                                **_DECISION_QUESTION_FIELDS,
+                                "options": _DECISION_OPTIONS,
                             },
                             "required": ["prompt", "options"],
                         },

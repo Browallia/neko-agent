@@ -10,6 +10,7 @@ from backend.knowledge.router import SECRET
 
 MAX_QUESTIONS = 4
 MAX_OPTIONS = 6
+MAX_MULTI_OPTIONS = 20
 MIN_OPTIONS = 2
 MAX_TITLE_LEN = 80
 MAX_PROMPT_LEN = 200
@@ -75,7 +76,7 @@ def _clean_id(value: Any, fallback: str, used: set[str]) -> str:
     return unique
 
 
-def _normalize_options(raw_options: Any, *, allow_single_option: bool) -> list[dict[str, Any]]:
+def _normalize_options(raw_options: Any, *, allow_single_option: bool, multiple: bool) -> list[dict[str, Any]]:
     if not isinstance(raw_options, list):
         raise ValueError("每个问题必须提供 options 选项列表")
     options: list[dict[str, Any]] = []
@@ -84,7 +85,7 @@ def _normalize_options(raw_options: Any, *, allow_single_option: bool) -> list[d
     recommended_seen = False
 
     for idx, item in enumerate(raw_options):
-        if len(options) >= MAX_OPTIONS:
+        if len(options) >= (MAX_MULTI_OPTIONS if multiple else MAX_OPTIONS):
             break
         if isinstance(item, str):
             label = _clean_text(item, MAX_LABEL_LEN)
@@ -118,25 +119,56 @@ def _normalize_options(raw_options: Any, *, allow_single_option: bool) -> list[d
         seen_labels.add(norm_key)
 
         is_rec = False
-        if rec and not recommended_seen:
+        if rec and (multiple or not recommended_seen):
             is_rec = True
             recommended_seen = True
 
         opt_id = _clean_id(raw_id, f"o{idx + 1}", used_ids)
-        options.append(
-            {
-                "id": opt_id,
-                "label": label,
-                "description": desc,
-                "recommended": is_rec,
-                **({"action": action} if action else {}),
-            }
-        )
+        option = {
+            "id": opt_id,
+            "label": label,
+            "description": desc,
+            "recommended": is_rec,
+            **({"action": action} if action else {}),
+        }
+        if multiple and isinstance(item, dict):
+            if action:
+                raise ValueError("多选项不能用来关闭确认卡")
+            if item.get("default_selected") is True:
+                option["default_selected"] = True
+            for field, limit in (("group", 24), ("detail_meta", 40)):
+                if value := _clean_text(item.get(field), limit):
+                    option[field] = value
+            if item.get("detail_display") in ("collapsed", "inline"):
+                option["detail_display"] = item["detail_display"]
+        options.append(option)
 
     minimum = 1 if allow_single_option else MIN_OPTIONS
     if len(options) < minimum:
         raise ValueError(f"每个确认项至少需要 {minimum} 个有效选项")
     return options
+
+
+def _normalize_checklist(question, options):
+    count = len(options)
+    minimum = question.get("min_select", 1)
+    maximum = question.get("max_select")
+    ceiling = count if maximum is None else maximum
+    if (
+        type(minimum) is not int
+        or type(ceiling) is not int
+        or not 0 <= minimum <= ceiling <= count
+    ):
+        raise ValueError(f"最少和最多勾选数须为 0 到 {count} 之间的整数，且最少不得超过最多")
+    if sum(bool(option.get("default_selected")) for option in options) > ceiling:
+        raise ValueError("默认勾选项超过了最多可选数量")
+    return {
+        "selection_mode": "multiple",
+        "min_select": minimum,
+        "max_select": maximum,
+        "submit_label": _clean_text(question.get("submit_label"), 20) or "确认采纳",
+        "detail_display": "inline" if question.get("detail_display") == "inline" else "collapsed",
+    }
 
 
 def normalize_decision(
@@ -194,6 +226,7 @@ def normalize_decision(
         prompt = args.get("question") or args.get("prompt") or title
         source_questions = [
             {
+                **args,
                 "id": args.get("id") or "q1",
                 "prompt": prompt,
                 "options": args.get("options"),
@@ -213,13 +246,17 @@ def normalize_decision(
             prompt = title or "请选择你的偏好"
         if not prompt:
             raise ValueError("每个确认项必须包含问题说明")
-        options = _normalize_options(q.get("options"), allow_single_option=allow_single_option)
+        multiple = q.get("selection_mode") == "multiple"
+        options = _normalize_options(
+            q.get("options"), allow_single_option=allow_single_option, multiple=multiple
+        )
         q_id = _clean_id(q.get("id"), f"q{idx + 1}", used_q_ids)
         questions.append(
             {
                 "id": q_id,
                 "prompt": prompt,
                 "options": options,
+                **(_normalize_checklist(q, options) if multiple else {}),
             }
         )
 
@@ -265,6 +302,87 @@ def extract_from_text(text: str) -> tuple[str, dict[str, Any] | None]:
     if not cleaned and lead:
         cleaned = lead
     return cleaned, decision
+
+
+def _resolve_checklist(question, item, mode, *, allow_custom):
+    ids = item.get("option_ids", [])
+    if (
+        item.get("option_id") is not None
+        or not isinstance(ids, list)
+        or any(not isinstance(opt_id, str) for opt_id in ids)
+        or len(ids) != len(set(ids))
+    ):
+        raise ValueError("多选项编号无效或重复")
+    option_ids = set(ids)
+    selected = [option for option in question["options"] if option["id"] in option_ids]
+    if len(selected) != len(ids):
+        raise ValueError("所选选项不存在")
+    count = len(selected)
+    minimum = question.get("min_select", 1)
+    maximum = question.get("max_select")
+    if count < minimum:
+        raise ValueError(f"至少勾选 {minimum} 项")
+    if maximum is not None and count > maximum:
+        raise ValueError(f"最多勾选 {maximum} 项")
+    note = _clean_multiline(item.get("custom_text"), MAX_CUSTOM_LEN)
+    if "\x00" in note:
+        raise ValueError("补充说明包含无效字符")
+    if note and not allow_custom:
+        raise ValueError("该确认卡不支持补充说明")
+    if mode == "custom" and (count or not note):
+        raise ValueError("仅填写补充说明时，请输入说明并清空勾选")
+    return {
+        "question_id": question["id"],
+        "mode": "custom" if not count and note else "option",
+        "option_id": None,
+        "option_ids": [option["id"] for option in selected],
+        "labels": [option["label"] for option in selected],
+        "label": f"已选 {count} 项" if count or not note else "已补充说明",
+        "custom_text": note,
+    }
+
+
+def _checklist_summary(answer, label_limit=None):
+    label = answer["label"]
+    labels = answer["labels"]
+    if labels:
+        label += "：" + "、".join(labels[:label_limit])
+        if label_limit is not None and len(labels) > label_limit:
+            label += f"等 {len(labels)} 项"
+    return label
+
+
+def has_checklist_question(decision):
+    return any(q.get("selection_mode") == "multiple" for q in decision.get("questions") or [])
+
+
+def format_checklist_reply(decision):
+    """Build a bounded chat message from validated checklist answers."""
+    resolution = decision["resolution"]
+    if resolution["mode"] == "delegate":
+        return None
+    questions = decision["questions"]
+
+    def render(label_limit=None):
+        lines = []
+        for question, answer in zip(questions, resolution["answers"], strict=True):
+            note = answer.get("custom_text")
+            if "option_ids" in answer:
+                text = _checklist_summary(answer, label_limit)
+                if answer["mode"] == "custom":
+                    text = note
+                elif note:
+                    text += f"\n补充说明：{note}"
+            else:
+                text = note or answer["label"]
+            lines.append(f"- {question['prompt']}：{text}" if len(questions) > 1 else text)
+        return ("确认以下选择：\n" if len(questions) > 1 else "") + "\n".join(lines)
+
+    limit = 1400
+    text = render()
+    if len(text) > limit:
+        text = render(label_limit=3)
+    return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
 def validate_and_resolve(
@@ -318,6 +436,8 @@ def validate_and_resolve(
                 qid = questions[0]["id"]
             if qid not in q_by_id:
                 raise ValueError("包含无效的确认项编号")
+            if qid in ans_by_qid and q_by_id[qid].get("selection_mode") == "multiple":
+                raise ValueError("同一个多选确认项只能提交一次")
             ans_by_qid[qid] = item
 
         if len(ans_by_qid) != len(questions):
@@ -330,6 +450,20 @@ def validate_and_resolve(
             item_mode = str(item.get("mode") or mode).strip()
             if item_mode not in ("option", "custom", "delegate"):
                 raise ValueError("包含无效的选项模式")
+            multiple = q.get("selection_mode") == "multiple"
+            if multiple and item_mode != "delegate":
+                answer = _resolve_checklist(
+                    q, item, item_mode, allow_custom=decision.get("allow_custom", True)
+                )
+                modes_used.add(answer["mode"])
+                resolved_answers.append(answer)
+                summary_parts.append(
+                    _checklist_summary(answer, 2)
+                    + ("（含补充说明）" if answer["custom_text"] else "")
+                )
+                continue
+            if item.get("option_ids"):
+                raise ValueError("该确认项不支持提交多个选项")
             modes_used.add(item_mode)
 
             if item_mode == "option":
@@ -384,6 +518,8 @@ def validate_and_resolve(
             mode = "custom"
         elif modes_used == {"delegate"}:
             mode = "delegate"
+        elif any("option_ids" in answer for answer in resolved_answers):
+            mode = "option"
         summary = "；".join(summary_parts)
 
     updated = {
@@ -423,6 +559,28 @@ def format_context_hint(decision: dict[str, Any] | None) -> str:
     questions = decision.get("questions") or []
     if not questions:
         return ""
+    status = decision.get("status")
+    resolution = decision.get("resolution") or {}
+    if status == "resolved" and resolution.get("mode") in DECISION_CLOSE_MODES:
+        return "[交互选择卡已关闭，未选择执行任何选项]"
+    has_checklist = has_checklist_question(decision)
+    if has_checklist and status == "resolved":
+        parts = []
+        answers = {answer["question_id"]: answer for answer in resolution.get("answers") or []}
+        for question in questions:
+            answer = answers.get(question["id"])
+            if not answer:
+                continue
+            detail = answer.get("custom_text") or answer["label"]
+            if "option_ids" in answer:
+                count = len(answer["option_ids"])
+                detail = f"用户已勾选 {count}/{len(question['options'])} 项"
+                if answer["labels"]:
+                    detail += "：" + " / ".join(answer["labels"])
+                if answer["custom_text"]:
+                    detail += f"；补充说明：{answer['custom_text']}"
+            parts.append(f"{question['prompt']}｜{detail}")
+        return f"[多选勾选卡：{'；'.join(parts)}]"
     parts = []
     for q in questions:
         opts = " / ".join(
@@ -430,11 +588,8 @@ def format_context_hint(decision: dict[str, Any] | None) -> str:
             for o in (q.get("options") or [])
         )
         parts.append(f"{q.get('prompt', '')}（选项：{opts}）")
-    status = decision.get("status")
-    resolution = decision.get("resolution") or {}
-    if status == "resolved" and resolution.get("mode") in DECISION_CLOSE_MODES:
-        return "[交互选择卡已关闭，未选择执行任何选项]"
     tail = ""
     if status == "resolved" and resolution.get("summary"):
         tail = f"｜用户已确认：{resolution['summary']}"
-    return f"[交互选择卡：{'；'.join(parts)}{tail}]"
+    title = "多选勾选卡" if has_checklist else "交互选择卡"
+    return f"[{title}：{'；'.join(parts)}{tail}]"

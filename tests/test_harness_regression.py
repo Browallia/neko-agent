@@ -59,13 +59,19 @@ def _finish_claimed(tid: int, status: str, result: str | None, error: str | None
 # ===========================================================================
 
 
-def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env):
+@pytest.mark.parametrize("selection_mode", ["single", "multiple"])
+def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env, selection_mode):
     ctx_file = isolated_env / "mcp_context.json"
     events_file = isolated_env / "mcp_events.jsonl"
     ctx_file.write_text(json.dumps({"turn": {"id": 1}, "events_file": str(events_file)}), encoding="utf-8")
     body = "调研完成，第一阶段可以先验证兼容性。"
     question = "接下来你希望怎么推进？"
     options = [{"label": "先验证兼容性", "recommended": True}, {"label": "直接上线"}]
+    card_args = {"body": body, "question": question, "options": options}
+    if selection_mode == "multiple":
+        card_args.update(selection_mode="multiple", min_select=0, max_select=2, detail_display="inline")
+        options[0].update(default_selected=True, group="先做", detail_display="collapsed", detail_meta="见效快")
+        options[1]["recommended"] = True
 
     async def call_present_options():
         params = StdioServerParameters(**app_mcp.app_mcp_server(str(ctx_file)))
@@ -78,7 +84,7 @@ def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env):
             description = next(tool.description for tool in listed.tools if tool.name == "present_options")
             assert "接下来你希望" in description
             assert "严禁只手写纯文本 1. / 2." in description
-            result = await session.call_tool("present_options", {"body": body, "question": question, "options": options})
+            result = await session.call_tool("present_options", card_args)
             assert not result.isError
             assert result.structuredContent["ok"] is True
 
@@ -90,8 +96,19 @@ def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env):
     (card_question,) = event["decision"]["questions"]
     assert card_question["prompt"] == question
     assert [(o["label"], o["recommended"]) for o in card_question["options"]] == [
-        ("先验证兼容性", True), ("直接上线", False),
+        ("先验证兼容性", True), ("直接上线", selection_mode == "multiple"),
     ]
+    if selection_mode == "multiple":
+        assert card_question["selection_mode"] == "multiple"
+        assert (card_question["min_select"], card_question["max_select"]) == (0, 2)
+        assert card_question["detail_display"] == "inline"
+        first = card_question["options"][0]
+        assert (first["default_selected"], first["group"], first["detail_display"], first["detail_meta"]) == (
+            True, "先做", "collapsed", "见效快",
+        )
+    else:
+        assert "selection_mode" not in card_question
+
 
 
 def test_app_mcp_keeps_legacy_reply_user_handler(isolated_env):

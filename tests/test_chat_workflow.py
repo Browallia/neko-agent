@@ -418,6 +418,102 @@ def test_submit_decision_after_closing(agent_home, monkeypatch, close_mode, repl
     asyncio.run(verify())
 
 
+
+def test_checklist_submission_persists_canonical_text_and_history(agent_home, monkeypatch):
+    prompts = []
+
+    def generate(turn, cloud, provider):
+        prompts.append(web.model_text(turn))
+        turn["_decision_applied"] = True
+        yield {"delta": "收到选择"}
+
+    monkeypatch.setattr(web, "generate_events", generate)
+    card, _ = decisions.normalize_decision({
+        "questions": [
+            {
+                "id": "changes", "prompt": "采纳哪些改进？", "selection_mode": "multiple",
+                "min_select": 2, "max_select": 2,
+                "options": [{"id": f"item{i}", "label": f"改进建议 {i}"} for i in range(11)],
+            },
+            {"id": "timing", "prompt": "何时开始？", "options": ["今天", "明天"]},
+        ],
+    })
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(created_at,content,reply,decision,archived) VALUES(?,?,?,?,0)",
+            ("2026-12-18", "", "请选择。", json.dumps(card)),
+        ).lastrowid
+
+    async def verify():
+        async with _client() as client:
+            def payload(ids):
+                return {
+                    "text": "客户端伪造的文案",
+                    "decision_reply": {"message_id": mid, "mode": "option", "answers": [
+                        {"question_id": "changes", "option_ids": ids, "custom_text": "先出方案", "label": "伪造"},
+                        {"question_id": "timing", "option_id": "o2"},
+                    ]},
+                }
+
+            for ids in (["item1"], ["item1", "item1"], ["item1", "unknown"], ["item1", "item2", "item3"]):
+                assert (await client.post("/api/chat/send", json=payload(ids))).status_code == 400
+            invalid = payload(["item1", "item2"])
+            invalid["decision_reply"]["answers"][0]["option_id"] = "item0"
+            assert (await client.post("/api/chat/send", json=invalid)).status_code == 400
+            assert (await client.get(f"/api/messages/{mid}")).json()["decision"] == card
+
+            valid = payload(["item10", "item1"])
+            response = await client.post("/api/chat/send", json=valid, headers=SSE)
+            frames = _frames(response)
+            turn = frames[-1]["turn"]
+            assert turn["content"] == (
+                "确认以下选择：\n- 采纳哪些改进？：已选 2 项：改进建议 1、改进建议 10"
+                "\n补充说明：先出方案\n- 何时开始？：明天"
+            )
+            history = (await client.get("/api/messages?view=history")).json()["messages"]
+            saved = next(row["decision"] for row in history if row["id"] == mid)
+            assert saved["resolution"]["reply_message_id"] == turn["id"]
+            assert saved["resolution"]["answers"][0] == {
+                "question_id": "changes", "mode": "option", "option_id": None,
+                "option_ids": ["item1", "item10"], "labels": ["改进建议 1", "改进建议 10"],
+                "label": "已选 2 项", "custom_text": "先出方案",
+            }
+            hint = decisions.format_context_hint(saved)
+            assert "用户已勾选 2/11 项：改进建议 1 / 改进建议 10；补充说明：先出方案" in hint
+            assert "何时开始？｜明天" in hint
+            assert prompts == [turn["content"] + "\n\n" + hint]
+            assert (await client.post("/api/chat/send", json=valid)).status_code == 409
+
+    asyncio.run(verify())
+
+
+def test_checklist_zero_selection_and_bounded_reply():
+    def resolve(card, **answer):
+        return decisions.validate_and_resolve(
+            card, {"mode": "option", "answers": [answer]}, reply_message_id=1, resolved_at="now",
+        )
+
+    options = [{"id": f"item{i}", "label": "改进建议" * 18 + str(i)} for i in range(20)]
+    card, _ = decisions.normalize_decision({
+        "selection_mode": "multiple", "min_select": 0, "options": options,
+    })
+    assert decisions.format_checklist_reply(resolve(card, option_ids=[])) == "已选 0 项"
+    note_only = resolve(card, option_ids=[], mode="custom", custom_text="再收集反馈")
+    assert note_only["resolution"]["mode"] == "custom"
+    assert decisions.format_checklist_reply(note_only) == "再收集反馈"
+    full = resolve(card, option_ids=[o["id"] for o in options], custom_text="补" * 1200)
+    preview = decisions.format_checklist_reply(full)
+    assert len(preview) == 1400
+    assert "等 20 项" in preview
+    assert len(full["resolution"]["answers"][0]["labels"]) == 20
+    assert len(full["resolution"]["answers"][0]["custom_text"]) == 1200
+    with pytest.raises(ValueError, match="不支持补充说明"):
+        resolve({**card, "allow_custom": False}, option_ids=[], custom_text="补充")
+    with pytest.raises(ValueError, match="至少勾选"):
+        resolve({**card, "questions": [{**card["questions"][0], "min_select": 1}]},
+                option_ids=[], mode="custom", custom_text="补充")
+
+
 def test_image_only_reaches_model_and_persists(agent_home, monkeypatch):
     observed = []
 

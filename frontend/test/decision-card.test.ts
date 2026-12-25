@@ -25,10 +25,11 @@ const loader = registerHooks({
     if (specifier === "../lib/decision-ui") {
       return nextResolve(specifier + ".ts", context);
     }
+    if (specifier === "./decision-checklist") return nextResolve(specifier + ".tsx", context);
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
-    if (!url.endsWith("/attention-cards.tsx") && !url.endsWith("/decision-card.tsx") && !url.endsWith("/pending-decision.tsx")) {
+    if (!url.endsWith("/attention-cards.tsx") && !url.endsWith("/decision-card.tsx") && !url.endsWith("/decision-checklist.tsx") && !url.endsWith("/pending-decision.tsx")) {
       return nextLoad(url, context);
     }
     const source = readFileSync(new URL(url), "utf8");
@@ -392,4 +393,61 @@ test("the breaker card submits choices and custom replies to chat, but stop only
   });
   assert.deepEqual(stop, { path: "messages/42/decision/dismiss", body: { mode: "dismiss" } });
   assert.equal(container.querySelector(".dc-closed > span")?.textContent, "已关闭确认");
+});
+
+test("checklist detail controls are independent, enforce bounds, and submit with a note", t => {
+  const question: DecisionQuestion = {
+    ...scope, selection_mode: "multiple", min_select: 2, max_select: 2, submit_label: "应用选择",
+    options: [
+      { ...scope.options[0], default_selected: true, description: "同时执行", detail_meta: "节省时间" },
+      scope.options[1],
+      { id: "last", label: "最后再修", detail_meta: "单独执行", detail_display: "inline" },
+    ],
+  };
+  const { container, replies, button, click, render } = mountCard(t, [question]);
+  const items = [...container.querySelectorAll<HTMLButtonElement>(".dc-check-select")];
+  assert.equal(items.length, 3);
+  assert.equal(items[0].getAttribute("aria-checked"), "true");
+  assert.equal(button(".dc-submit-btn").disabled, true);
+  assert.equal(container.querySelectorAll(".dc-check-detail-toggle").length, 1);
+  const detail = container.querySelector<HTMLElement>(".dc-check-detail")!;
+  assert.equal(detail.hidden, true);
+  click(".dc-check-detail-toggle");
+  assert.equal(detail.hidden, false);
+  assert.equal(items[0].getAttribute("aria-checked"), "true");
+  act(() => items[1].querySelector<HTMLElement>(".dc-check-label")!.click());
+  assert.equal(items[0].getAttribute("aria-checked"), "true");
+  assert.equal(items[2].disabled, true);
+  assert.equal(button(".dc-submit-btn").disabled, false);
+  assert.match(button(".dc-submit-btn").textContent, /应用选择 \(2 项\)/);
+  click(".dc-check-remark button");
+  const textarea = container.querySelector("textarea")!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "先做验证");
+    textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  click(".dc-submit-btn");
+  const [text, reply] = replies[0];
+  assert.equal(text, "已选 2 项：一起修、先修第一项\n补充说明：先做验证");
+  assert.deepEqual(reply.answers[0].option_ids, ["both", "first"]);
+  assert.equal(reply.answers[0].custom_text, "先做验证");
+  render({ decision: { title: "行动方案", status: "resolved", questions: [question],
+    resolution: { mode: "option", answers: reply.answers } } });
+  assert.match(button(".dc-check-receipt").textContent, /已选 2 项 · 含补充说明/);
+  click(".dc-check-receipt");
+  assert.deepEqual([...container.querySelectorAll(".dc-check-receipt-list li > span:first-of-type")]
+    .map(node => node.textContent), ["一起修", "先修第一项"]);
+  assert.match(container.querySelector(".dc-resolved-note")!.textContent, /先做验证/);
+});
+
+test("a checklist and a single-choice question share the same submit action", t => {
+  const { replies, button, click } = mountCard(t, [scope, {
+    ...scope, id: "checklist", selection_mode: "multiple", min_select: 0,
+  }]);
+  assert.equal(button(".dc-submit-btn").disabled, true);
+  click(".dc-option-row:first-child .dc-option");
+  click(".dc-submit-btn");
+  assert.equal(replies[0][0], "确认以下选择：\n- 先修哪项？：一起修\n- 先修哪项？：已选 0 项");
+  assert.deepEqual(replies[0][1].answers.map(answer => [answer.option_id, answer.option_ids]),
+    [["both", undefined], [null, []]]);
 });
