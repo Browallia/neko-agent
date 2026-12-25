@@ -154,10 +154,18 @@ def test_daily_pause_deduplicates_preserves_dependencies_and_stop_releases_resul
         web.respond(SimpleNamespace(headers={}), "继续", "auto", None, None,
                     decision_reply=card_reply(card, "grant_once", revision=0))
     assert stale.value.status_code == 409
-    result = messages.dismiss_decision(card["id"], messages.DismissDecision(
+    assert stale.value.detail["code"] == "DECISION_CHANGED"
+    assert card["decision"]["state_version"] == len(tasks)
+    dismissal = messages.DismissDecision(
         revision=card["decision"]["budget_pause"]["revision"],
-    ))
+        item_uid=f"decision:{card['id']}:{card['decision']['card_id']}",
+        expected_version=card["decision"]["state_version"],
+        idempotency_key="stop-from-inbox",
+    )
+    result = messages.dismiss_decision(card["id"], dismissal)
     assert "已停下" in result["reply"] and "前置工作已完成" in result["reply"]
+    assert result["decision"]["state_version"] == dismissal.expected_version + 1
+    assert messages.dismiss_decision(card["id"], dismissal) == result
     assert all(subtasks.detail(tid)["status"] == "cancelled" for tid in [*tasks, deferred])
     assert completed in released
 

@@ -739,7 +739,7 @@ type ExecutionDrawerProps = {
   ) => Promise<void>;
 };
 
-function ExecutionDrawer({
+export function ExecutionDrawer({
   id, source, json, api, subscribe, act, blocked, close, onLocate, approvals = [], onResolveApproval, routes,
 }: ExecutionDrawerProps & { close: () => void }) {
   const liveBoxRef = useRef<HTMLPreElement>(null);

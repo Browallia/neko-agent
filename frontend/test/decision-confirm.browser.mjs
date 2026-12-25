@@ -134,7 +134,10 @@ test("inline decision confirmation fits both Tide themes and sends exactly one i
           await receipt.click();
           assert.equal(await page.locator(".dc-card.resolved [aria-checked='true']").textContent(), alternate);
           assert.equal(await page.locator(".dc-inline-confirm").count(), 0);
-          assert.deepEqual(sends.map(({ text, decision_reply }) => [text, decision_reply]), [[`选择：${alternate}`, {
+          assert.equal(sends[0].decision_reply.item_uid, "decision:42:legacy_42");
+          assert.equal(sends[0].decision_reply.expected_version, 1);
+          assert.match(sends[0].decision_reply.idempotency_key, /^[a-f0-9]{32}$/);
+          assert.deepEqual(sends.map(({ text, decision_reply: { item_uid, expected_version, idempotency_key, ...reply } }) => [text, reply]), [[`选择：${alternate}`, {
             message_id: 42, mode: "option", answers: [{ question_id: "next", mode: "option",
               option_id: "keep", label: alternate, custom_text: "" }],
           }]]);

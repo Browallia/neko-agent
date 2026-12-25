@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.agent.tool_schemas import TOOLS
 from backend.core.auth_token import has_proxy_headers
+from backend.core.decision_state import DecisionGuard, request_client
 from backend.runtime.app_mcp import APP_MCP_ADAPTER, APP_MCP_NAME
 from backend.safety.broker import DecisionScope, get_approval_broker
 from backend.safety.policy import SafetyContext, get_policy_engine
@@ -26,7 +27,7 @@ _APP_MCP_TOOLS = {
 }
 
 
-class ResolveApprovalBody(BaseModel):
+class ResolveApprovalBody(DecisionGuard):
     model_config = ConfigDict(extra="forbid")
 
     decision: DecisionScope
@@ -61,10 +62,11 @@ def list_approvals(
 
 
 @router.post("/api/approvals/{approval_id}/resolve")
-def resolve_approval(approval_id: str, body: ResolveApprovalBody):
+def resolve_approval(approval_id: str, body: ResolveApprovalBody, request: Request):
     broker = get_approval_broker()
     try:
-        record = broker.resolve(approval_id, body.decision, body.reason)
+        record = broker.resolve(approval_id, body.decision, body.reason, guard=body,
+                                client_id=request_client(request))
     except KeyError as exc:
         raise HTTPException(404, str(exc.args[0] if exc.args else "审批请求不存在")) from None
     except ValueError as exc:

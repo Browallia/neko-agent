@@ -1708,6 +1708,8 @@ def _write_callback(db, row, meta, status, reply, report_path=None, report_chars
     storage.sync_message_fts(db, mid, "", reply)
     media.move(db, media.pending_images(db, [row["id"]]), mid)
     db.notify("message", mid)
+    if decision:
+        db.notify_decision(mid)
     meta.setdefault("callback_deliveries", {})[str(mid)] = {"status": status, "meta": cb_meta}
     updated = db.execute(
         "UPDATE subtasks SET result_message_id=?, runner_meta=? WHERE id=? RETURNING *",

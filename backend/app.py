@@ -42,6 +42,7 @@ from backend.api import devices as devices_api
 from backend.api import events as events_api
 from backend.api import media as media_api
 from backend.api import messages as messages_api
+from backend.api import pending_decisions as pending_decisions_api
 from backend.api import plugins as plugins_api
 from backend.api import settings as settings_api
 from backend.api import skills as skills_api
@@ -72,6 +73,7 @@ from backend.core import (
     attention,
     auth_token,
     config,
+    decision_state,
     devices,
     embeddings,
     events,
@@ -523,6 +525,7 @@ app.include_router(devices_api.router)
 app.include_router(plugins_api.router)
 app.include_router(telemetry_api.router)
 app.include_router(messages_api.router)
+app.include_router(pending_decisions_api.router)
 app.include_router(topics_api.router)
 app.include_router(updates_api.router)
 app.include_router(skills_api.router)
@@ -673,7 +676,7 @@ class DecisionAnswer(BaseModel):
     custom_text: str = Field("", max_length=1200)
 
 
-class DecisionReply(BaseModel):
+class DecisionReply(decision_state.DecisionGuard):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     message_id: int = Field(gt=0, le=2**63 - 1)
     mode: DecisionMode
@@ -846,7 +849,7 @@ def offline(provider):
     )
 
 
-def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=None, decision_result=None):
+def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=None, decision_result=None, client_id=None):
     quoted_text = read_quote(reply_to, quoted_role) if reply_to else None
     routing_text = " ".join([text, *(name for name, _, _ in attachments)]) if attachments else text
     if not offline(provider):
@@ -876,7 +879,7 @@ def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=N
             storage.sync_message_fts(db, mid, text, "")
             storage.save_attachments(db, mid, attachments)
             if decision_reply is not None:
-                decision_result.append(_commit_decision_reply(db, decision_reply, mid))
+                decision_result.append(_commit_decision_reply(db, decision_reply, mid, client_id))
             return fetch_turn(db, mid), cloud
 
     domain = classify(routing_text)
@@ -927,7 +930,7 @@ def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=N
         ).lastrowid
         storage.save_attachments(db, mid, attachments)
         if decision_reply is not None:
-            decision_result.append(_commit_decision_reply(db, decision_reply, mid))
+            decision_result.append(_commit_decision_reply(db, decision_reply, mid, client_id))
         topics.link(db, mid)
         parent = db.execute(
             "SELECT domain FROM messages WHERE id=(SELECT topic_parent FROM messages WHERE id=?)",
@@ -1458,6 +1461,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                     attempts=turn.get("_continuation_delivery_attempts"),
                 )
             if decision_card and decision_card.get("status") == "pending" and decision_card.get("questions"):
+                db.notify_decision(reply_id())
                 title = decision_card["title"]
                 db.notify_domain("decision.required", {
                     "message_id": reply_id(),
@@ -1632,58 +1636,56 @@ def local_action(text, reply_to, quoted_role):
         return result["space_slug"], "已挂回音，将在 " + result["due_date"] + " 复盘。"
 
 
-def _validate_decision_reply(decision_reply: DecisionReply) -> dict:
-    with database() as db:
-        row = db.execute(
-            "SELECT decision FROM messages WHERE id=?", (decision_reply.message_id,)
-        ).fetchone()
-    if not row or not row["decision"]:
+def _decision_turn(db, mid):
+    turn = fetch_turn(db, mid)
+    if not turn or not isinstance(turn.get("decision"), dict) or not turn["decision"].get("questions"):
         raise HTTPException(404, "确认卡不存在")
-    try:
-        current = json.loads(row["decision"])
-    except json.JSONDecodeError as exc:
-        raise HTTPException(400, "确认卡数据异常") from exc
-    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    return turn
+
+
+def _validate_decision_reply(current, decision_reply, reply_message_id=None):
     try:
         return decisions.validate_and_resolve(
-            current,
-            decision_reply.model_dump(),
-            reply_message_id=None,
-            resolved_at=now,
+            current, decision_reply.model_dump(), reply_message_id=reply_message_id,
+            resolved_at=datetime.now().astimezone().isoformat(timespec="seconds"),
         )
-    except decisions.DecisionConflictError as exc:
-        raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
 
-def _commit_decision_reply(
-    db, decision_reply: DecisionReply, reply_message_id: int
-) -> tuple[dict, str]:
-    now = datetime.now().astimezone().isoformat(timespec="seconds")
-    row = db.execute(
-        "SELECT decision FROM messages WHERE id=?", (decision_reply.message_id,)
-    ).fetchone()
-    if not row or not row["decision"]:
-        raise HTTPException(404, "确认卡不存在")
-    current = json.loads(row["decision"])
-    try:
-        updated = decisions.validate_and_resolve(
-            current,
-            decision_reply.model_dump(),
-            reply_message_id=reply_message_id,
-            resolved_at=now,
-        )
-    except decisions.DecisionConflictError as exc:
-        raise HTTPException(409, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+class ReplayedDecision(Exception):
+    def __init__(self, turn):
+        self.turn = turn
+
+
+def _replayed_turn(db, source):
+    reply_id = source["decision"]["resolution"].get("reply_message_id")
+    turn = (fetch_turn(db, reply_id) if reply_id else None) or source
+    return {**turn, "resolved_decision_turn": source}
+
+
+def _commit_decision_reply(db, decision_reply, reply_message_id, client_id) -> tuple[dict, str]:
+    mid = decision_reply.message_id
+    source = _decision_turn(db, mid)
+    if decision_state.check_message(decision_reply, source):
+        raise ReplayedDecision(_replayed_turn(db, source))
+    original = db.execute("SELECT decision FROM messages WHERE id=?", (mid,)).fetchone()[0]
+    current = source["decision"]
+    updated = _validate_decision_reply(current, decision_reply, reply_message_id)
+    updated = decision_state.set_resolution(current, updated["resolution"], decision_reply, client_id)
     db.execute(
         "UPDATE messages SET decision=? WHERE id=?",
-        (json.dumps(updated, ensure_ascii=False), decision_reply.message_id),
+        (json.dumps(updated, ensure_ascii=False), mid),
     )
-    db.notify("message", decision_reply.message_id)
-    return fetch_turn(db, decision_reply.message_id), row["decision"]
+    db.notify("message", mid)
+    db.notify_decision(mid)
+    return fetch_turn(db, mid), original
+
+
+def _decision_chat_response(request, turn):
+    if "text/event-stream" in request.headers.get("accept", ""):
+        return from_thread.run_sync(immediate_chat, turn)
+    return {**turn, "turn": turn, "status": "started"}
 
 
 def respond(
@@ -1698,23 +1700,31 @@ def respond(
     if "\x00" in text or SECRET.search(text):
         raise HTTPException(400, "可能含有密钥或密码，请移除后再发送")
     validated_decision = None
+    client_id = decision_state.request_client(request)
     if decision_reply is not None:
-        validated_decision = _validate_decision_reply(decision_reply)
+        mid = decision_reply.message_id
+        with database() as db:
+            source = _decision_turn(db, mid)
+            if decision_state.check_message(decision_reply, source):
+                return _decision_chat_response(request, _replayed_turn(db, source))
+        validated_decision = _validate_decision_reply(source["decision"], decision_reply)
         if decisions.has_checklist_question(validated_decision):
             text = decisions.format_checklist_reply(validated_decision) or text
             if "\x00" in text or SECRET.search(text):
                 raise HTTPException(400, "确认内容含有无效字符或敏感信息")
-        if metadata := validated_decision.get("budget_pause"):
-            if decision_reply.revision != metadata["revision"]:
-                raise HTTPException(409, "确认卡已更新，请查看最新内容再选择")
-            mid = decision_reply.message_id
+        if validated_decision.get("budget_pause"):
             choice = validated_decision["resolution"]["answers"][0]["option_id"]
             with database() as db:
                 db.execute("BEGIN IMMEDIATE")
-                turn = budget_guard.resolve_budget_pause(db, mid, validated_decision, choice)
-            if "text/event-stream" in request.headers.get("accept", ""):
-                return from_thread.run_sync(immediate_chat, turn)
-            return {**turn, "turn": turn, "status": "started"}
+                source = _decision_turn(db, mid)
+                if decision_state.check_message(decision_reply, source):
+                    return _decision_chat_response(request, _replayed_turn(db, source))
+                current = source["decision"]
+                if decision_reply.revision != current["budget_pause"]["revision"]:
+                    raise decision_state.conflict(decision_state.message_state(mid, current), source, changed=True)
+                card = decision_state.set_resolution(current, validated_decision["resolution"], decision_reply, client_id)
+                turn = budget_guard.resolve_budget_pause(db, mid, card, choice)
+            return _decision_chat_response(request, {**turn, "resolved_decision_turn": turn})
         if validated_decision.get("attention_source"):
             mid = decision_reply.message_id
             turn = from_thread.run(
@@ -1723,7 +1733,11 @@ def respond(
                 validated_decision,
                 validated_decision["resolution"]["mode"],
                 text,
+                decision_reply,
+                client_id,
             )
+            if turn.pop("_decision_replay", False):
+                return _decision_chat_response(request, turn)
             events.publish("chat_user_message", turn["id"], {"turn": turn})
             events.publish("chat_done", turn["id"], {"turn": turn})
             if "text/event-stream" in request.headers.get("accept", ""):
@@ -1836,10 +1850,13 @@ def respond(
                     and request.app.state.chat_lock.locked())
             )
             resolution = []
-            turn, cloud = save(
-                text, provider, attachments, reply_to, quoted_role,
-                decision_reply=decision_reply, decision_result=resolution,
-            )
+            try:
+                turn, cloud = save(
+                    text, provider, attachments, reply_to, quoted_role,
+                    decision_reply=decision_reply, decision_result=resolution, client_id=client_id,
+                )
+            except ReplayedDecision as replay:
+                return _decision_chat_response(request, replay.turn)
             resolved = resolution[0] if resolution else None
             if turn.get("steer_status") == "queued":
                 meta = chat_meta(provider, cloud=cloud, decision=resolved)
@@ -1850,10 +1867,10 @@ def respond(
                     events.publish("chat_meta", turn["id"], {"decision_resolved": resolved[0]})
             else:
                 meta = None
-        if meta is not None:
-            return from_thread.run_sync(accept_chat, scheduler, turn, legacy, busy)
         if resolved:
             turn["resolved_decision_turn"] = resolved[0]
+        if meta is not None:
+            return from_thread.run_sync(accept_chat, scheduler, turn, legacy, busy)
 
     events.publish("chat_user_message", turn["id"], {"turn": turn})
     events.publish("chat_done", turn["id"], {"turn": turn})
@@ -1952,14 +1969,21 @@ def queued_chat_reply(turn, execution, inputs):
         if resolved and turn.get("_decision_applied"):
             yield {"decision_resolved": resolved}
     finally:
-        if resolved and not turn.get("_decision_applied"):
+        # Versioned submissions keep a durable receipt if model execution is interrupted.
+        if (resolved and not turn.get("_decision_applied")
+                and not resolved["decision"]["resolution"].get("idempotency_key")):
             with database() as db:
+                restored = json.loads(original)
+                restored["state_version"] = resolved["decision"]["state_version"] + 1
                 changed = db.execute(
-                    "UPDATE messages SET decision=? WHERE id=? AND decision=?",
-                    (original, resolved["id"], json.dumps(resolved["decision"], ensure_ascii=False)),
+                    """UPDATE messages SET decision=? WHERE id=?
+                       AND json_extract(decision, '$.state_version')=?
+                       AND json_extract(decision, '$.resolution.reply_message_id')=?""",
+                    (json.dumps(restored, ensure_ascii=False), resolved["id"], resolved["decision"]["state_version"], turn["id"]),
                 )
                 if changed.rowcount:
                     db.notify("message", resolved["id"])
+                    db.notify_decision(resolved["id"])
 
 
 get_chat_scheduler(app)

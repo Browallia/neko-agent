@@ -315,7 +315,7 @@ def dreaming_run():
 
 def _publish_pause(db, hit, kind, work_id):
     from backend.agent.decisions import normalize_decision
-    from backend.core import storage
+    from backend.core import decision_state, storage
     from backend.runtime import subtasks
 
     stamp = _now().isoformat(timespec="seconds")
@@ -362,19 +362,24 @@ def _publish_pause(db, hit, kind, work_id):
         "limit": hit.limit, "grant_delta": delta, "paused_subtask_ids": ids["subtask"],
         "paused_plan_ids": ids["plan"],
     }
-    encoded = json.dumps(card, ensure_ascii=False)
     mid = pause["message_id"]
     if mid is None:
         mid = db.execute(
             """INSERT INTO messages(domain,content,reply,decision,created_at,archived)
-               VALUES(NULL,'',?,?,?,0)""", (summary, encoded, stamp),
+               VALUES(NULL,'',?,?,?,0)""", (summary, json.dumps(card, ensure_ascii=False), stamp),
         ).lastrowid
         db.execute("UPDATE budget_pauses SET message_id=? WHERE id=?", (mid, pause["id"]))
-        db.notify("message", mid)
         db.notify_domain("decision.required", {"message_id": mid, "title": title, "summary": summary})
     else:
-        db.execute("UPDATE messages SET reply=?,decision=? WHERE id=?", (summary, encoded, mid))
-        db.notify("message", mid)
+        previous = db.execute("SELECT decision FROM messages WHERE id=?", (mid,)).fetchone()
+        if previous and previous["decision"]:
+            prior_card = json.loads(previous["decision"])
+            card["card_id"] = prior_card.get("card_id") or f"legacy_{mid}"
+            card["state_version"] = decision_state.decision_version(prior_card) + 1
+        db.execute("UPDATE messages SET reply=?,decision=? WHERE id=?",
+                   (summary, json.dumps(card, ensure_ascii=False), mid))
+    db.notify("message", mid)
+    db.notify_decision(mid)
     storage.sync_message_fts(db, mid)
     return mid
 
@@ -501,11 +506,13 @@ def resolve_budget_pause(db, mid, card, choice):
         if summary:
             receipt += "\n\n" + summary
         subtasks.release_deferred_callbacks(db, sorted(deps))
+    card["resolution"].setdefault("summary", receipt.split("\n\n", 1)[0])
     db.execute("DELETE FROM budget_paused_work WHERE pause_id=?", (pause["id"],))
     db.execute("UPDATE messages SET decision=?,reply=reply || ? WHERE id=?",
                (json.dumps(card, ensure_ascii=False), "\n\n" + receipt, mid))
     storage.sync_message_fts(db, mid)
     db.notify("message", mid)
+    db.notify_decision(mid)
     return storage.fetch_turn(db, mid)
 
 def reserve_api_call(scope, provider, model, messages, *, pipeline, execution, task=None, adapter=None,

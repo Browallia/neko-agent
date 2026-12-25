@@ -3,13 +3,13 @@ import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test, { type TestContext } from "node:test";
 import { Window } from "happy-dom";
-import { act, createElement, Fragment, useState } from "react";
+import { act, createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import type { DecisionData, DecisionQuestion, DecisionReplyPayload } from "../src/components/decision-card.tsx";
 import type { Turn } from "../src/lib/chat-types.ts";
 import { postChat } from "../src/lib/chat-input.ts";
-import { dismissDecision, latestPendingDecision, type DismissMode } from "../src/lib/decision-ui.ts";
+import { dismissDecision, type DismissMode } from "../src/lib/decision-ui.ts";
 
 const window = new Window();
 Object.assign(globalThis, {
@@ -22,14 +22,15 @@ const { createRoot } = await import("react-dom/client");
 
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === "../lib/decision-ui") {
+    if (specifier === "../lib/decision-ui" || specifier === "../lib/pending-inbox") {
       return nextResolve(specifier + ".ts", context);
     }
     if (specifier === "./decision-checklist") return nextResolve(specifier + ".tsx", context);
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
-    if (!url.endsWith("/attention-cards.tsx") && !url.endsWith("/decision-card.tsx") && !url.endsWith("/decision-checklist.tsx") && !url.endsWith("/pending-decision.tsx")) {
+    if (!url.endsWith("/attention-cards.tsx") && !url.endsWith("/decision-card.tsx") &&
+        !url.endsWith("/decision-checklist.tsx") && !url.endsWith("/pending-inbox-trigger.tsx")) {
       return nextLoad(url, context);
     }
     const source = readFileSync(new URL(url), "utf8");
@@ -43,7 +44,7 @@ const loader = registerHooks({
   },
 });
 const { DecisionCard } = await import("../src/components/decision-card.tsx");
-const { PendingDecision } = await import("../src/components/pending-decision.tsx");
+const { PendingInboxTrigger } = await import("../src/components/pending-inbox-trigger.tsx");
 const { AttentionCards } = await import("../src/components/attention-cards.tsx");
 loader.deregister();
 
@@ -203,125 +204,36 @@ test("a multi-question cancel row needs confirmation and never counts as an answ
   assert.equal(replies.length, 0);
 });
 
-const closeCases = [
-  { source: "Knock", closeMode: "cancel", replyMode: "option" },
-  { source: "取消确认", closeMode: "cancel", replyMode: "custom" },
-  { source: "暂不处理", closeMode: "dismiss", replyMode: "delegate" },
-] as const;
+test("the old composer shortcut is removed and the global trigger has three states", () => {
+  const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(main, /PendingDecision|Knock/);
+  const ordinary = { kind: "decision", item_uid: "decision:42", message_id: 42, state_version: 1,
+    created_at: "", decision: { status: "pending", title: "继续吗？", questions: [] } } as const;
+  const approval = { kind: "approval" } as Parameters<typeof PendingInboxTrigger>[0]["items"][number];
+  const render = (items: Parameters<typeof PendingInboxTrigger>[0]["items"]) =>
+    renderToStaticMarkup(createElement(PendingInboxTrigger, { items, onOpen() {} }));
 
-for (const { source, closeMode, replyMode } of closeCases) {
-  test(`closing through ${source} allows reopening and submitting ${replyMode}`, (t) => {
-    const container = window.document.createElement("div");
-    window.document.body.append(container);
-    const root = createRoot(container);
-    t.after(() => {
-      act(() => root.unmount());
-      container.remove();
-    });
-    const submitted: DecisionReplyPayload[] = [];
-    const question: DecisionQuestion = {
-      id: "q1",
-      prompt: "现在部署吗？",
-      options: [{ id: "deploy", label: "部署" }],
-    };
-    if (closeMode === "dismiss") {
-      question.options.push({ id: "skip", label: "暂不处理", action: "dismiss" });
-    }
+  assert.equal(render([]), "");
+  assert.match(render([ordinary]), /decision-inbox-trigger ordinary/);
+  assert.match(render([ordinary, approval]), /decision-inbox-trigger warning/);
+  assert.match(render([ordinary, approval]), /待拍板，2 项/);
+});
 
-    function Harness() {
-      const [decision, setDecision] = useState<DecisionData>({
-        title: "部署确认",
-        status: "pending",
-        questions: [question],
-      });
-      const pending = latestPendingDecision([{ id: 42, filed: 0, decision } as Turn]);
-
-      function dismiss(mode: DismissMode) {
-        setDecision({ ...decision, status: "resolved", resolution: { mode, answers: [] } });
-      }
-
-      return createElement(Fragment, null,
-        pending && createElement(PendingDecision, {
-          summary: question.prompt,
-          disabled: false,
-          onLocate: () => {},
-          onCancel: () => dismiss("cancel"),
-        }),
-        createElement(DecisionCard, {
-          turnId: 42,
-          decision,
-          onDismiss: dismiss,
-          onSubmit: (_: string, reply: DecisionReplyPayload) => {
-            submitted.push(reply);
-            setDecision({ ...decision, status: "resolved", resolution: reply });
-          },
-        }),
-      );
-    }
-
-    function click(label: string) {
-      const button = [...container.querySelectorAll("button")].find(
-        (node) => node.getAttribute("aria-label") === label || node.textContent?.trim() === label,
-      );
-      assert.ok(button, label);
-      assert.equal(button.disabled, false, label);
-      act(() => button.click());
-    }
-
-    act(() => root.render(createElement(Harness)));
-    assert.equal(container.querySelector(".pending-decision strong")?.textContent, "Knock");
-    click(source === "Knock" ? "关闭 Knock" : source);
-    if (closeMode === "dismiss") {
-      assert.ok(container.querySelector(".pending-decision"));
-      click(`确认关闭：${source}`);
-    }
-    assert.equal(container.querySelector(".pending-decision"), null);
-    assert.equal(container.querySelector(".dc-card"), null);
-    const closedLabel = closeMode === "cancel" ? "已取消确认" : "已关闭确认";
-    assert.equal(container.querySelector(".dc-closed > span")?.textContent, closedLabel);
-    click("展开查看");
-    assert.ok(container.querySelector("#decision-42.dc-card"));
-    assert.equal(container.querySelector(".pending-decision"), null);
-    click("收起");
-    assert.equal(container.querySelector(".dc-card"), null);
-    click("展开查看");
-
-    if (replyMode === "option") {
-      click("部署");
-      assert.equal(submitted.length, 0);
-      click("确认选择：部署");
-    } else if (replyMode === "custom") {
-      click("自定义回复");
-      const textarea = container.querySelector("textarea");
-      assert.ok(textarea);
-      act(() => {
-        const setValue = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set;
-        assert.ok(setValue);
-        setValue.call(textarea, "今晚再部署");
-        textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
-      });
-      click("发送回复");
-      assert.equal(submitted[0]?.answers[0]?.custom_text, "今晚再部署");
-    } else {
-      click("交给助手自主决策");
-    }
-    assert.equal(submitted.length, 1);
-    assert.equal(submitted[0].mode, replyMode);
-    assert.equal(container.querySelector(".dc-closed"), null);
-    const receipt = container.querySelector<HTMLButtonElement>("#decision-42.dc-receipt")!;
-    assert.equal(receipt.textContent, { option: "部署", custom: "今晚再部署", delegate: "交给助手自主决策" }[replyMode]);
-    assert.equal(receipt.getAttribute("aria-expanded"), "false");
-    assert.equal(container.querySelector(".dc-card"), null);
-    act(() => receipt.click());
-    assert.equal(receipt.getAttribute("aria-expanded"), "true");
-    assert.equal(container.querySelector(".dc-card.resolved button")?.hasAttribute("disabled"), true);
-    assert.equal(container.querySelector(".dc-inline-confirm"), null);
-    if (replyMode === "option") assert.match(container.querySelector('[aria-checked="true"]')!.textContent!, /部署/);
-    if (replyMode === "custom") assert.match(container.querySelector(".dc-resolved-note")!.textContent!, /今晚再部署/);
-    act(() => receipt.click());
-    assert.equal(container.querySelector(".dc-card"), null);
-  });
-}
+test("closed cards can show their original choices with all actions disabled", t => {
+  const container = window.document.createElement("div");
+  const root = createRoot(container);
+  t.after(() => act(() => root.unmount()));
+  const decision: DecisionData = {
+    title: "处理计划", status: "resolved", questions: [scope],
+    resolution: { mode: "cancel", answers: [] },
+  };
+  const onSubmit = () => assert.fail("closed card submitted an option");
+  act(() => root.render(createElement(DecisionCard, { turnId: 42, decision, onSubmit })));
+  assert.match(container.textContent!, /已取消确认/);
+  act(() => container.querySelector("button")!.click());
+  assert.equal(container.querySelector<HTMLButtonElement>(".dc-option")!.disabled, true);
+  assert.equal(container.querySelector(".dc-inline-confirm"), null);
+});
 
 test("the breaker card submits choices and custom replies to chat, but stop only dismisses", async (t) => {
   const container = window.document.createElement("div");

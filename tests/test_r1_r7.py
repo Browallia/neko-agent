@@ -477,6 +477,11 @@ def test_r7_failed_decision_retries_only_without_writes(
             "answers": [{"question_id": "q", "option_id": "yes"}],
         },
     }
+    if closed:
+        response = client.post("/api/chat/send", json=payload)
+        assert response.status_code == 409
+        assert response.json()["detail"]["latest"]["decision"] == card
+        return
     headers = {"Accept": "text/event-stream"} if stream else {}
 
     def disconnected(turn, prompt):
@@ -527,7 +532,7 @@ def test_r7_failed_decision_retries_only_without_writes(
         assert current["status"] == "resolved"
         assert client.post("/api/chat/send", json=payload).status_code == 409
         return
-    assert current == card
+    assert current == {**card, "state_version": 3}
 
     monkeypatch.setattr(web.agent, "run_deepseek_turn", complete_main_turn)
     retry = client.post("/api/chat/send", json=payload, headers=headers)

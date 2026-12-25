@@ -379,10 +379,12 @@ def _close_callback_decisions(db, ids, mid, *, circuit_break=False):
             resolution["reply_message_id"] = mid
         else:
             continue
+        decision["state_version"] = int(decision.get("state_version", 1)) + 1
         changed = db.execute("UPDATE messages SET decision=? WHERE id=? AND decision=?",
                              (json.dumps(decision, ensure_ascii=False), row["id"], row["decision"]))
         if changed.rowcount == 1:
             db.notify("message", row["id"])
+            db.notify_decision(row["id"])
             notify_callback_updated(db, row["callback_subtask_id"], row["id"])
 
 
@@ -536,6 +538,7 @@ def _trip_circuit_breaker(db, plan, rows, snapshot, progress, *, terminal_task_i
     media.move(db, media.pending_images(db, sorted(media_ids)), mid)
     _close_callback_decisions(db, sorted(chain_ids.union(deliveries)), mid, circuit_break=True)
     db.notify("chat_done", mid)
+    db.notify_decision(mid)
     db.notify_domain("decision.required", {"message_id": mid, "title": card["title"], "summary": error})
     return True
 

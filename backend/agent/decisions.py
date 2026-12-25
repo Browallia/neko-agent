@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+from uuid import uuid4
 
 from backend.knowledge.router import SECRET
 
@@ -268,6 +269,8 @@ def normalize_decision(
 
     decision = {
         "version": 1,
+        "card_id": f"dec_{uuid4().hex[:12]}",
+        "state_version": 1,
         "title": title,
         "allow_custom": True if allow_custom is None else bool(allow_custom),
         "allow_delegate": True if allow_delegate is None else bool(allow_delegate),
@@ -395,11 +398,8 @@ def validate_and_resolve(
     """Validate a user's decision submission and return the updated decision dict."""
     if not isinstance(decision, dict) or not decision.get("questions"):
         raise ValueError("目标消息不包含有效的确认卡")
-    if (
-        decision.get("status") == "resolved"
-        and (decision.get("resolution") or {}).get("mode") not in DECISION_CLOSE_MODES
-    ):
-        raise DecisionConflictError("该确认卡已提交，无需重复操作")
+    if decision.get("status") != "pending":
+        raise DecisionConflictError("该确认卡已处理")
 
     mode = str(reply_payload.get("mode") or "").strip()
     if mode not in ("option", "custom", "delegate"):

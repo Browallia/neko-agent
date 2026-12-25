@@ -313,7 +313,7 @@ def test_parallel_finish_cancels_siblings_closes_old_card_and_moves_deferred_ima
     reviews, hooks, published, domain = [], [], [], []
     monkeypatch.setattr(subtask_review, "submit", lambda tid, *_a, **_k: reviews.append(tid))
     monkeypatch.setattr(subtasks, "notify_terminal_plugin_hooks", lambda _db, row, *_a, **flags: hooks.append((row["id"], flags)))
-    monkeypatch.setattr(events, "publish", lambda kind, subject: published.append((kind, subject)))
+    monkeypatch.setattr(events, "publish", lambda kind, subject, *_: published.append((kind, subject)))
     monkeypatch.setattr(events, "emit_domain_event", lambda event, data: domain.append((event, data)))
 
     # A historical callback from another branch of this root remains pending.

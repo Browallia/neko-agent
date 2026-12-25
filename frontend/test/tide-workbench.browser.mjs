@@ -239,7 +239,11 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
         assert.equal(sent.length, previousPosts);
         const posted = page.waitForRequest("**/api/chat/send");
         await gate.getByRole("button", { name: "确认选择：批准" }).click();
-        assert.deepEqual((await posted).postDataJSON().decision_reply, {
+        const { item_uid, expected_version, idempotency_key, ...reply } = (await posted).postDataJSON().decision_reply;
+        assert.equal(item_uid, "decision:5:legacy_5");
+        assert.equal(expected_version, 1);
+        assert.match(idempotency_key, /^[a-f0-9]{32}$/);
+        assert.deepEqual(reply, {
           message_id: 5, mode: "option", answers: [{ question_id: "gate", mode: "option", option_id: "yes", label: "批准", custom_text: "" }],
         });
         await page.getByText("已记录你的决定。").waitFor();

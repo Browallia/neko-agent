@@ -95,6 +95,8 @@ for (const [layout, width, height, mobile] of [["mobile-390", 390, 844, true], [
         body: 'data: {"type":"sync","online_count":1}\n\n' });
       const responses = {
         "/api/messages": { ...stats, messages: turns }, "/api/messages/1": turns[0], "/api/chat/stats": stats,
+        "/api/pending-decisions": { items: [{ kind: "approval", item_uid: "approval:approval-demo",
+          state_version: 1, approval, message_id: 3 }], count: 1, proposal_count: 0 },
         "/api/context": stats.context_state, "/api/approvals": { items: [approval] },
         "/api/subtasks": { items: [task], routes: {} }, "/api/subtasks/373/execution": execution,
         "/api/briefing": { date: searchParams.get("date") ?? day, cards: [], morning_briefing: brief, plugin_sections: brief.sections[0].items },
@@ -170,8 +172,8 @@ for (const [layout, width, height, mobile] of [["mobile-390", 390, 844, true], [
     }
     await shot("02-chat-confirmation");
     await page.locator(".approval-top-pill").click();
-    const approvalButton = page.locator(".approval-modal .ac-actions .primary");
-    if (mobile) assert.equal((await box(approvalButton)).height, 34);
+    const approvalButton = page.locator(".decision-inbox .ac-actions .primary");
+    if (mobile) assert.ok((await box(approvalButton)).height >= 44);
     await approvalButton.waitFor();
     await shot("03-approval");
     await page.keyboard.press("Escape");
