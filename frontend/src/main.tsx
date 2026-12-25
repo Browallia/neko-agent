@@ -57,7 +57,10 @@ import { ChatComposer } from "./components/chat-composer";
 import { PluginNav, PluginsView, usePluginCatalog, WorkspaceNav, type PluginHubNavigation } from "./components/plugins";
 import { initialView, useAppHistory } from "./hooks/use-plugin-history";
 import { parseWikiHash, wikiHash, type WikiRoute } from "./lib/wiki/wiki-route";
-import { PendingDecision } from "./components/pending-decision";
+import { PendingInboxTrigger } from "./components/pending-inbox-trigger";
+import { PendingInboxDrawer } from "./components/pending-inbox-drawer";
+import { usePendingInbox } from "./hooks/use-pending-inbox";
+import { conflictReceipt, decisionIdentity, type DecisionGuard, type PendingItem } from "./lib/pending-inbox";
 import {
   agentAuthHeaders, clearAgentToken, DevicePairError, nekoClientId, readAgentToken, redeemDevicePairCode, saveAgentToken,
   submitLoginCredential,
@@ -69,7 +72,7 @@ import { installAppViewport } from "./lib/app-viewport";
 import { installMobileSidebarSwipe } from "./lib/mobile-sidebar-swipe";
 import { installChatScroll } from "./lib/chat-scroll";
 import { createPwaInstall } from "./lib/pwa-install";
-import { continuationTakeovers, decisionForTurn, dismissDecision, latestPendingDecision, type DismissMode } from "./lib/decision-ui";
+import { continuationTakeovers, decisionForTurn, dismissDecision, type DismissMode } from "./lib/decision-ui";
 import { ImageLightbox } from "./components/image-lightbox";
 import { ReplyMediaGallery } from "./components/reply-media-gallery";
 import { clearMediaCache, type PreviewImage } from "./lib/media-cache";
@@ -129,9 +132,9 @@ import { useTextSetting } from "./components/text-setting";
 import { Markdown } from "./components/markdown";
 import { OpenMarkdownArtifact } from "./components/artifact-links";
 import { MarkdownArtifactPreview, type MarkdownArtifact } from "./components/markdown-artifact-preview";
-import { ShieldAlert } from "lucide-react";
 import { ApprovalCard } from "./components/approval-card";
 import {
+  formatApprovalReceipt,
   upsertApproval,
   type ApprovalDecisionScope,
   type ApprovalItem,
@@ -165,6 +168,7 @@ import type { BoardFilter } from "./lib/subtask-board";
 import {
   CallbackBanner,
   CallbackDelivery,
+  ExecutionDrawer,
   ContinuationBanner,
   isContinuationTurn,
   TaskCard,
@@ -562,7 +566,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       const detail = (await response.json().catch(() => ({}))).detail;
       throw Object.assign(
         new Error(typeof detail === "string" ? detail : "请求失败，请检查服务并重试"),
-        { status: response.status },
+        { status: response.status, detail },
       );
     }
     return response;
@@ -593,7 +597,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [submittingDecisionId, setSubmittingDecisionId] = useState<number>();
   const [dismissingDecisionId, setDismissingDecisionId] = useState<number>();
   const dismissingDecision = useRef<number | undefined>(undefined);
-  const [decisionTarget, setDecisionTarget] = useState<number>();
   const [quotasLoading, setQuotasLoading] = useState(false);
   const [compactOpen, setCompactOpen] = useState(false);
   const [compacting, setCompacting] = useState(false);
@@ -677,7 +680,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const blocked = busy || changing;
   const active = useMemo(() => turns.filter((t) => !t.filed), [turns]);
   const takeovers = useMemo(() => continuationTakeovers(turns), [turns]);
-  const pendingDecision = latestPendingDecision(active, takeovers);
   const visible = active.slice(-limit);
   const [indexing, setIndexing] = useState(false);
   const [stoppingId, setStoppingId] = useState<number>();
@@ -688,7 +690,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const settledChatIds = useRef(new Set<number>());
   const liveStatus = liveChat.status;
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
-  const [approvalModalOpen, setApprovalModalOpen] = useState(false);
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxTask, setInboxTask] = useState<number>();
+  const decisionRequests = useRef(new Map<string, string>());
   const thinkingId = generatingId;
   const summaries = useMemo(
     () =>
@@ -745,6 +749,53 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     return () => window.clearInterval(timer);
   }, [ready, chat, compactOpen, refreshContext]);
   const subscribeEvents = useEvents(ready, api, observeBuild);
+  const inbox = usePendingInbox(ready, api, subscribeEvents);
+  useEffect(() => {
+    if (!locked) return;
+    setInboxOpen(false);
+    setInboxTask(undefined);
+    decisionRequests.current.clear();
+  }, [locked]);
+
+  function decisionGuard(item: { item_uid: string; state_version: number }, payload: unknown): DecisionGuard {
+    const key = JSON.stringify([item.item_uid, item.state_version, payload]);
+    const previous = decisionRequests.current.get(key);
+    const id = previous ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, "0")).join("");
+    if (!previous) {
+      if (decisionRequests.current.size >= 200) {
+        const first = decisionRequests.current.keys().next().value;
+        if (first) decisionRequests.current.delete(first);
+      }
+      decisionRequests.current.set(key, id);
+    }
+    return { item_uid: item.item_uid, expected_version: item.state_version, idempotency_key: id };
+  }
+
+  function acceptDecisionConflict(error: unknown, item?: PendingItem) {
+    const conflict = conflictReceipt(error);
+    if (!conflict) return false;
+    if (conflict.status !== "pending") inbox.apply(conflict);
+    if ("scope_type" in conflict.latest) {
+      const approval = conflict.latest;
+      setApprovals(previous => upsertApproval(previous, approval));
+      if (item?.kind === "approval" && conflict.status === "pending") {
+        inbox.apply({ ...conflict, inbox_item: { ...item, approval, state_version: conflict.state_version } });
+      }
+    } else {
+      const turn = conflict.latest;
+      setTurns(previous => mergeMessageUpdate(previous, turn, undefined, false));
+      if (item?.kind === "decision" && turn.decision && conflict.status === "pending" && item.item_uid === conflict.item_uid) {
+        inbox.apply({ ...conflict, inbox_item: { ...item, decision: turn.decision, state_version: conflict.state_version } });
+      }
+    }
+    inbox.refresh();
+    if (conflict.status === "pending" || !inboxOpen) setToast({
+      message: conflict.status === "pending" ? conflict.message : conflict.resolution_summary
+        ? `这项确认已处理 · ${conflict.resolution_summary}` : "这项确认已处理",
+    });
+    return true;
+  }
   useEffect(() => subscribeEvents(event => {
     if ((event.type === "devices" || event.type === "sync") && typeof event.online_count === "number") {
       setOnlineDevices(event.online_count);
@@ -922,10 +973,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     jumpToDreamReport.current = false;
     document.getElementById("recent-dreams")?.scrollIntoView({ block: "start" });
   }, [panel, dest, dreams.length]);
-  const pendingApprovals = useMemo(
-    () => approvals.filter((a) => a.status === "pending"),
-    [approvals],
-  );
   const refreshApprovals = useCallback(async () => {
     try {
       const data = await (await api("approvals?status=pending&limit=50")).json();
@@ -944,37 +991,35 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
   }, [api]);
 
-  const resolveApproval = useCallback(
-    async (
-      approvalId: string,
-      payload: { decision: ApprovalDecisionScope; reason: string },
-    ) => {
-      try {
-        const resp = await api(`approvals/${encodeURIComponent(approvalId)}/resolve`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        const data = await resp.json();
-        if (data?.approval) {
-          setApprovals((prev) => upsertApproval(prev, data.approval as ApprovalItem));
-        } else {
-          await refreshApprovals();
-        }
-      } catch (err) {
-        // Reconcile stale/expired/already-resolved cards on 409 or network errors.
-        void refreshApprovals();
-        throw err;
+  async function resolveApproval(
+    approvalId: string,
+    payload: { decision: ApprovalDecisionScope; reason: string },
+    item?: PendingItem,
+  ) {
+    const identity = item ?? {
+      item_uid: `approval:${approvalId}`,
+      state_version: approvals.find(approval => approval.id === approvalId)?.version ?? 1,
+    };
+    try {
+      const resp = await api(`approvals/${encodeURIComponent(approvalId)}/resolve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...payload, ...decisionGuard(identity, payload) }),
+      });
+      const { approval } = await resp.json() as { approval: ApprovalItem };
+      if (approval) {
+        setApprovals(previous => upsertApproval(previous, approval));
+        inbox.apply({ item_uid: identity.item_uid, state_version: approval.version ?? identity.state_version + 1,
+          status: approval.status, client_id: nekoClientId(), resolution_summary: formatApprovalReceipt(approval).label });
       }
-    },
-    [api, refreshApprovals],
-  );
-
-  useEffect(() => {
-    if (approvalModalOpen && pendingApprovals.length === 0) {
-      setApprovalModalOpen(false);
+      inbox.refresh();
+    } catch (error) {
+      if (!acceptDecisionConflict(error, item)) {
+        void refreshApprovals();
+        throw error;
+      }
     }
-  }, [approvalModalOpen, pendingApprovals.length]);
+  }
 
   useEffect(() => {
     if (!ready) return;
@@ -1744,23 +1789,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     return () => window.clearTimeout(timer);
   }, [target, view, active, limit, indexing, hasChatThread]);
 
-  useEffect(() => {
-    if (decisionTarget === undefined) return;
-    const idx = active.findIndex((turn) => turn.id === decisionTarget);
-    if (idx >= 0 && active.length - idx > limit) {
-      setLimit(Math.max(100, active.length - idx));
-      return;
-    }
-    const behavior: ScrollBehavior = matchMedia("(prefers-reduced-motion: reduce)").matches
-      ? "instant"
-      : "smooth";
-    const elementId = `decision-${decisionTarget}`;
-    if (!chatScroll.current?.scrollToTurn(elementId, behavior)) {
-      document.getElementById(elementId)?.scrollIntoView({ block: "center", behavior });
-    }
-    setDecisionTarget(undefined);
-  }, [decisionTarget, active, limit]);
-
   const { go, writePluginHash, workspaceHash, writeWorkspaceHash, write: writeViewHistory, allow: canNavigate } =
     useAppHistory(view, pluginNavigationGuard, (next, id) => {
       dismissDialog(drawer.current);
@@ -2120,12 +2148,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     dismissingDecision.current = id;
     setDismissingDecisionId(id);
     try {
-      const updated = await dismissDecision(api, id, mode);
-      setTurns((current) => current.map((turn) =>
-        turn.id === id ? { ...turn, decision: updated.decision } : turn,
-      ));
+      const decision = turns.find(turn => turn.id === id)?.decision;
+      const guard = decision ? decisionGuard(decisionIdentity(id, decision), mode) : undefined;
+      const updated = await dismissDecision(api, id, mode, guard);
+      applyInboxMessageReceipt(updated);
     } catch (error) {
-      setToast({ message: error instanceof Error ? error.message : "关闭确认卡失败" });
+      if (!acceptDecisionConflict(error)) {
+        setToast({ message: error instanceof Error ? error.message : "关闭确认卡失败" });
+      }
     } finally {
       dismissingDecision.current = undefined;
       setDismissingDecisionId(undefined);
@@ -2141,7 +2171,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   function send(override?: { text: string; decision_reply?: DecisionReplyPayload }) {
     const text = override ? override.text.trim() : withPluginQuote(draft.trim(), pluginDraft.reference, dispatchPrefix);
     const attachments = override ? [] : files;
-    const decisionReply = override?.decision_reply;
+    const draftReply = override?.decision_reply;
+    const decision = draftReply && turns.find(turn => turn.id === draftReply.message_id)?.decision;
+    const decisionReply = draftReply && decision
+      ? { ...draftReply, ...decisionGuard(decisionIdentity(draftReply.message_id, decision), draftReply) }
+      : draftReply;
     const pluginDecision = decisionReply && turns.find(turn => turn.id === decisionReply.message_id)?.decision?.attention_source;
     if ((!text && !attachments.length) || (!override && Array.from(text).length > CHAT_TEXT_LIMIT) || changing ||
         (!pluginDecision && (!model || (exhausted && !canFallback)))) return;
@@ -2170,17 +2204,51 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     try {
       const turn = await postChat(api, { text, selected, attachments, reference, decisionReply });
       if (generation !== authGeneration.current) return;
+      if (decisionReply && turn.resolved_decision_turn) applyInboxMessageReceipt(turn.resolved_decision_turn);
       setTurns((current) => upsertChatTurn(current, turn));
     } catch (error) {
       if (!decisionReply) {
         setFailedChat((current) => [...current, { text, selected, attachments, reference }]);
       }
-      setError(String(error));
+      if (!decisionReply || !acceptDecisionConflict(error)) setError(String(error));
     } finally {
       if (decisionReply) {
         pendingDecisionIds.current.delete(decisionReply.message_id);
         setSubmittingDecisionId(pendingDecisionIds.current.values().next().value);
       }
+    }
+  }
+
+  async function submitInboxDecision(item: PendingItem, text: string, reply: DecisionReplyPayload) {
+    try {
+      const turn = await postChat(api, {
+        text, selected: exhausted ? local : provider, attachments: [],
+        decisionReply: { ...reply, ...decisionGuard(item, reply) },
+      });
+      const source = turn.resolved_decision_turn;
+      if (source?.decision) applyInboxMessageReceipt(source);
+      setTurns(current => upsertChatTurn(current, turn));
+      inbox.refresh();
+    } catch (error) {
+      if (!acceptDecisionConflict(error, item)) throw error;
+    }
+  }
+
+  function applyInboxMessageReceipt(turn: Turn) {
+    if (!turn.decision) return;
+    inbox.apply({ ...decisionIdentity(turn.id, turn.decision), status: turn.decision.status,
+      resolution_summary: turn.decision.resolution?.summary, client_id: nekoClientId() });
+    setTurns(current => mergeMessageUpdate(current, turn, undefined, false));
+  }
+
+  async function dismissInboxDecision(item: PendingItem, mode: DismissMode) {
+    if (!item.message_id) return;
+    try {
+      const updated = await dismissDecision(api, item.message_id, mode, decisionGuard(item, mode));
+      applyInboxMessageReceipt(updated);
+      inbox.refresh();
+    } catch (error) {
+      if (!acceptDecisionConflict(error, item)) throw error;
     }
   }
 
@@ -2915,20 +2983,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {!locked && (
             <>
               <div className="spacer" />
-              {pendingApprovals.length > 0 && (
-                <button
-                  type="button"
-                  className="approval-top-pill"
-                  data-neko-protected="approval-card"
-                  title="查看待确认操作"
-                  aria-label={`${pendingApprovals.length} 项操作等待安全确认`}
-                  onClick={() => setApprovalModalOpen(true)}
-                >
-                  <span className="approval-pulse-dot" aria-hidden="true" />
-                  <ShieldAlert size={14} aria-hidden="true" />
-                  <span className="approval-top-label">待确认</span> ({pendingApprovals.length})
-                </button>
-              )}
+              <PendingInboxTrigger items={inbox.items} onOpen={() => setInboxOpen(true)} />
               {pendingCount > 0 && (
                 <button type="button"
                   className="pill active-tasks-pill"
@@ -3662,18 +3717,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   切到本机模型
                 </button>
               </div>
-            )}
-            {pendingDecision && (
-              <PendingDecision
-                summary={pendingDecision.decision?.questions[0]?.prompt || pendingDecision.decision?.title || "请确认"}
-                disabled={dismissingDecisionId !== undefined || pendingDecisionIds.current.has(pendingDecision.id)}
-                onLocate={() => {
-                  const index = active.indexOf(pendingDecision);
-                  setLimit(Math.max(limit, active.length - index));
-                  setDecisionTarget(pendingDecision.id);
-                }}
-                onCancel={() => void closeDecision(pendingDecision.id, "cancel")}
-              />
             )}
             <ChatComposer
               quote={quote} quotePreview={quote && <QuoteBlock value={quote} />}
@@ -4454,39 +4497,26 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           )}
         </section>
       </ModalDialog>
-      {approvalModalOpen && pendingApprovals.length > 0 && (
-        <ModalDialog
-          className="approval-modal"
-          data-neko-protected="approval-card"
-          sheet
-          aria-label="待确认高危操作队列"
-          onDismiss={() => setApprovalModalOpen(false)}
-        >
-          <header className="approval-modal-head" data-sheet-header>
-            <SheetHandle />
-            <strong>
-              <ShieldAlert size={16} aria-hidden="true" />
-              待确认高危操作（{pendingApprovals.length}）
-            </strong>
-            <DialogClose />
-          </header>
-          <div className="approval-modal-body">
-            {pendingApprovals.map((item) => (
-              <ApprovalCard
-                key={item.id}
-                item={item}
-                compact
-                onResolve={async (id, payload) => {
-                  await resolveApproval(id, payload);
-                  if (pendingApprovals.length <= 1) {
-                    setApprovalModalOpen(false);
-                  }
-                }}
-              />
-            ))}
-          </div>
-        </ModalDialog>
-      )}
+      {ready && inboxOpen && <PendingInboxDrawer
+        items={inbox.items} receipts={inbox.receipts} proposalCount={inbox.proposal_count}
+        clientId={nekoClientId()}
+        pluginNames={Object.fromEntries((pluginDirectory.catalog?.items ?? []).map(({ manifest }) => [manifest.id, manifest.name]))}
+        onClose={() => setInboxOpen(false)}
+        onSubmit={submitInboxDecision} onDismissDecision={dismissInboxDecision}
+        onApproval={(item, payload) => item.kind === "approval" ? resolveApproval(item.approval.id, payload, item) : Promise.resolve()}
+        onLocate={(item, task) => {
+          if (task && item.subtask_id) setInboxTask(item.subtask_id);
+          else if (item.message_id) go("主会话", item.message_id);
+        }}
+        onProposals={() => {
+          open("Dreaming 记忆");
+          setProposalJump(true);
+        }} />}
+      {ready && inboxTask && <ExecutionDrawer id={inboxTask} source={queue.tasks[inboxTask]}
+        json={json} api={api} subscribe={subscribeEvents} blocked={changing}
+        close={() => setInboxTask(undefined)} routes={allSubtaskRoutes}
+        approvals={approvals.filter(item => item.subtask_id === inboxTask)} onResolveApproval={resolveApproval}
+        act={(action, body) => mutate(`subtasks/${inboxTask}/${action}`, body ?? {}, "POST")} />}
       {!locked && preview && (
         <ImageLightbox images={preview.images} initialIndex={preview.index} api={api}
           close={() => setPreview(undefined)} />

@@ -1,0 +1,160 @@
+.approval-top-pill.decision-inbox-trigger { flex: none; font-variant-numeric: tabular-nums; }
+.decision-inbox-trigger.ordinary {
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  border-color: color-mix(in srgb, var(--accent-primary) 26%, transparent);
+}
+.decision-inbox-trigger.warning { background: var(--status-warn-surface); }
+.decision-inbox-trigger .approval-pulse-dot {
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+}
+
+dialog.decision-inbox[open] {
+  display: flex;
+  flex-direction: column;
+  inset: 57px 18px auto auto;
+  width: min(468px, calc(100vw - 24px));
+  max-height: min(78dvh, 740px);
+  height: auto;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border-default);
+  border-radius: 16px;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-panel, 0 16px 42px #14252630);
+  overflow: hidden;
+}
+dialog.decision-inbox::backdrop { background: transparent; backdrop-filter: none; }
+dialog.decision-inbox > .decision-inbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  position: relative;
+  border-bottom: 1px solid var(--border-default);
+  margin: 0;
+  padding: 14px 16px;
+  height: auto;
+  flex: none;
+}
+.decision-inbox-head h2 { margin: 0; font-size: 17px; display: flex; align-items: center; gap: 8px; }
+.decision-inbox-head h2 span, .decision-inbox-meta strong {
+  color: var(--accent-primary);
+  background: var(--accent-soft);
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  padding: 3px 8px;
+}
+.decision-inbox-swipe-hint { display: none; }
+.decision-inbox-head p { color: var(--text-secondary); margin: 4px 0 0; font-size: 12px; }
+.decision-inbox-body { overflow: auto; overscroll-behavior: contain; overflow-anchor: none; min-height: 0; padding: 12px 14px 0; }
+.decision-inbox-row { position: relative; }
+.decision-inbox-row-content { display: flow-root; padding-bottom: 12px; }
+.decision-inbox-row.settled { overflow: hidden; }
+.decision-inbox-row.settled article { opacity: .24; filter: grayscale(1); }
+.decision-inbox-row.collapsing { transition: height 200ms var(--flow), opacity 200ms; opacity: 0; }
+.decision-inbox-card {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+.decision-inbox-card.high-risk { border-color: color-mix(in srgb, var(--status-warn) 35%, var(--border-default)); }
+.decision-inbox-meta, .decision-inbox-links { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; }
+.decision-inbox-meta { color: var(--text-secondary); font-size: 12px; }
+.decision-inbox-meta .plugin { background: var(--domain-work-bg, var(--accent-soft)); }
+.decision-inbox-links { margin-inline-start: auto; }
+.decision-inbox button:not(.ac-btn, .dc-option, .primary, .dialog-close, .sheet-handle) { color: inherit; }
+.decision-inbox-links button, .decision-inbox-older > button, .decision-inbox-new {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  padding: 4px;
+  font-size: 12px;
+}
+.decision-inbox-older > button, .decision-inbox-new { padding: 10px 12px; }
+dialog.decision-inbox .dc-card, dialog.decision-inbox .ac-card {
+  margin: 0;
+  min-height: 0;
+  padding: 6px 0 0;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+}
+.decision-inbox .dc-head-title > svg { display: none; }
+.decision-inbox .dc-head-title, .decision-inbox .ac-summary { font-weight: 650; font-size: 14px; }
+.decision-inbox .dc-option { text-align: left; }
+.decision-inbox .ac-actions .primary { background: var(--status-warn); border-color: var(--status-warn); color: var(--bg-surface); }
+.decision-inbox-receipt {
+  position: absolute;
+  inset: 0 0 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  justify-content: center;
+  padding: 12px;
+  border: 1px dashed var(--border-default);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-surface) 90%, var(--text-secondary));
+  color: var(--text-secondary);
+}
+.decision-inbox-receipt-title { text-decoration: line-through; font-size: 14px; }
+.decision-inbox-receipt span, .decision-inbox-complete { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.decision-inbox-complete { justify-content: center; color: var(--accent-primary); margin: 20px 0 28px; }
+.decision-inbox-error { color: var(--status-danger); font-size: 13px; }
+.decision-inbox button.decision-inbox-night {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  min-height: 44px;
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--border-default);
+  border-radius: 0;
+  flex: none;
+  color: var(--domain-dream, var(--text-secondary));
+  background: color-mix(in srgb, #8272a3 11%, var(--bg-surface));
+  font-size: 12px;
+}
+.decision-inbox-night > * { display: flex; align-items: center; gap: 5px; }
+
+@media (min-width: 768px) {
+  dialog.decision-inbox[open] { animation: enter var(--page-enter) var(--float); }
+  dialog.decision-inbox[data-sheet-motion="closing"] { --drawer-exit: 0ms; }
+}
+@media (max-width: 767px) {
+  dialog.decision-inbox[open] {
+    inset: auto 0 0;
+    width: 100%;
+    max-width: none;
+    max-height: min(72dvh, var(--sheet-height));
+    box-shadow: 0 -10px 45px #14252630;
+    border-radius: 24px 24px 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  dialog.decision-inbox::backdrop {
+    background: color-mix(in srgb, var(--bg-mask) var(--sheet-mask-strength, 100%), transparent);
+  }
+  dialog.decision-inbox > .decision-inbox-head { padding-top: 24px; }
+  .decision-inbox-head p { display: none; }
+  .decision-inbox-swipe-hint { display: inline; color: var(--text-secondary); font-size: 12px; }
+  .decision-inbox .ac-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .decision-inbox .ac-actions .danger { grid-column: 2; grid-row: 1; }
+  .decision-inbox .ac-actions .ac-btn:not(.primary, .danger) { grid-column: 1 / -1; }
+  .decision-inbox .ac-actions .ac-btn { padding: 5px 8px; justify-content: center; }
+}
+@media (max-width: 640px) {
+  .decision-inbox-trigger .approval-top-label { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .decision-inbox-row.collapsing { transition: none; }
+  .decision-inbox-trigger .approval-pulse-dot { animation: none; }
+}

@@ -16,10 +16,10 @@ import uuid
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from backend.core import config, events
+from backend.core import config, decision_state, events
 from backend.core.storage import database, reply_anchor
 from backend.safety.policy import (
     PolicyDecision,
@@ -83,8 +83,9 @@ class _Waiter:
                 self.loop.call_soon_threadsafe(_finish)
 
 
-def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+def _row_to_dict(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     item = dict(row)
+    item.pop("idempotency_key", None)
     for key in ("impact_scope", "suggested_rule"):
         raw = item.get(key)
         if isinstance(raw, str) and raw:
@@ -92,9 +93,21 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
                 item[key] = json.loads(raw)
             except json.JSONDecodeError:
                 item[key] = None
-        else:
+        elif not isinstance(raw, dict):
             item[key] = None
     return item
+
+
+def pending_approval_item(row):
+    approval = _row_to_dict(row)
+    return {
+        **decision_state.approval_state(approval),
+        "kind": "approval",
+        "message_id": approval["message_id"],
+        "subtask_id": approval["subtask_id"],
+        "created_at": approval["created_at"],
+        "approval": approval,
+    }
 
 
 class ApprovalBroker:
@@ -368,6 +381,9 @@ class ApprovalBroker:
 
     def _broadcast_resolved(self, record: dict[str, Any], waiter: _Waiter | None) -> None:
         events.publish("approval_resolved", record["id"], {"approval": record})
+        events.publish("decision_updated", record["id"], {
+            **decision_state.approval_state(record), "message_id": record["message_id"], "inbox_item": None,
+        })
         if waiter is not None and waiter.emit_event is not None:
             with suppress(Exception):
                 waiter.emit_event({"approval_resolved": record})
@@ -377,45 +393,57 @@ class ApprovalBroker:
         approval_id: str,
         decision_scope: DecisionScope,
         reason: str = "",
+        *,
+        guard: decision_state.DecisionGuard | None = None,
+        client_id: str | None = None,
     ) -> dict[str, Any]:
         """Resolve a pending approval independently of the active chat."""
+        guard = guard or decision_state.DecisionGuard()
         clean_reason = redact_preview((reason or "").strip(), max_len=500)
+        new_status: Literal["approved", "denied"] = "denied" if decision_scope == "deny" else "approved"
+
         with database() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
             if not row:
                 raise KeyError("审批请求不存在")
             existing = _row_to_dict(row)
-            if existing["status"] != "pending":
-                raise RuntimeError("该审批请求已处理或已过期")
+            if decision_state.check(
+                guard, decision_state.approval_state(existing), existing, row["idempotency_key"],
+                compatible_replay=decision_scope == row["decision_scope"],
+            ):
+                return existing
+            resolved_at = _now_iso()
+            expires_at = datetime.fromisoformat(row["expires_at"])
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            expired = expires_at <= datetime.now(UTC)
+            if expired:
+                record = self._write_terminal(db, approval_id, "expired", "审批已超时", resolved_at)
+            else:
+                updated = db.execute(
+                    """UPDATE approvals
+                       SET status=?, decision_scope=?, decision_reason=?, resolved_at=?,
+                           version=version+1, idempotency_key=?, resolved_by_client=?
+                       WHERE id=? AND status='pending' AND version=?
+                       RETURNING *""",
+                    (new_status, decision_scope, clean_reason or None, resolved_at,
+                     guard.idempotency_key, client_id, approval_id, existing["version"]),
+                ).fetchone()
+                record = _row_to_dict(updated)
+                suggested = existing.get("suggested_rule") or {}
+                if decision_scope == "rule":
+                    self._policy.add_persistent_rule(existing.get("suggested_rule"))
 
-        if decision_scope == "rule":
-            suggested = existing.get("suggested_rule")
-            ok, msg = self._policy.is_rule_safe_to_persist(suggested)
-            if not ok:
-                raise ValueError(msg)
-            self._policy.add_persistent_rule(suggested)
-            self._policy.allow_for_session(
-                existing["session_key"],
-                suggested.get("match_key") or f"fp:{existing['tool_name']}:{existing['fingerprint']}",
-            )
-        elif decision_scope == "session":
-            suggested = existing.get("suggested_rule") or {}
+        if expired:
+            self._release_waiter(record, ApprovalGrant(
+                approved=False, status="expired", approval_id=approval_id, reason=record["decision_reason"],
+            ))
+            raise decision_state.conflict(decision_state.approval_state(record), record)
+
+        if decision_scope in ("rule", "session"):
             match_key = suggested.get("match_key") or f"fp:{existing['tool_name']}:{existing['fingerprint']}"
             self._policy.allow_for_session(existing["session_key"], match_key)
-
-        new_status: Literal["approved", "denied"] = "denied" if decision_scope == "deny" else "approved"
-        resolved_at = _now_iso()
-        with database() as db:
-            updated = db.execute(
-                """UPDATE approvals
-                   SET status=?, decision_scope=?, decision_reason=?, resolved_at=?
-                   WHERE id=? AND status='pending'
-                   RETURNING *""",
-                (new_status, decision_scope, clean_reason or None, resolved_at, approval_id),
-            ).fetchone()
-            if not updated:
-                raise RuntimeError("该审批请求已处理或已过期")
-            record = _row_to_dict(updated)
 
         token = (
             self.issue_token(approval_id, record["fingerprint"])
@@ -431,12 +459,26 @@ class ApprovalBroker:
             token=token,
         )
 
+        self._release_waiter(record, grant)
+        return record
+
+    def _release_waiter(self, record, grant):
         with self._lock:
-            waiter = self._waiters.pop(approval_id, None)
+            waiter = self._waiters.pop(record["id"], None)
         if waiter is not None:
             waiter.set_result(grant)
         self._broadcast_resolved(record, waiter)
-        return record
+
+    @staticmethod
+    def _write_terminal(db, approval_id, status, reason, resolved_at):
+        row = db.execute(
+            """UPDATE approvals
+               SET status=?, decision_reason=?, resolved_at=?, version=version+1
+               WHERE id=? AND status='pending'
+               RETURNING *""",
+            (status, reason, resolved_at, approval_id),
+        ).fetchone()
+        return _row_to_dict(row) if row else None
 
     def _finalize_terminal(
         self,
@@ -444,28 +486,13 @@ class ApprovalBroker:
         status: Literal["expired", "cancelled"],
         reason: str,
     ) -> dict[str, Any] | None:
-        resolved_at = _now_iso()
         with database() as db:
-            row = db.execute(
-                """UPDATE approvals
-                   SET status=?, decision_reason=?, resolved_at=?
-                   WHERE id=? AND status='pending'
-                   RETURNING *""",
-                (status, reason, resolved_at, approval_id),
-            ).fetchone()
-            record = _row_to_dict(row) if row else None
-        with self._lock:
-            waiter = self._waiters.pop(approval_id, None)
-        grant = ApprovalGrant(
-            approved=False,
-            status=status,
-            approval_id=approval_id,
-            reason=reason,
-        )
-        if waiter is not None:
-            waiter.set_result(grant)
-        if record is not None:
-            self._broadcast_resolved(record, waiter)
+            record = self._write_terminal(db, approval_id, status, reason, _now_iso())
+        if record is None:
+            return None
+        self._release_waiter(record, ApprovalGrant(
+            approved=False, status=status, approval_id=approval_id, reason=reason,
+        ))
         return record
 
     def cancel_for_subtask(self, subtask_id: int, reason: str = "子任务已取消") -> int:
@@ -502,7 +529,7 @@ class ApprovalBroker:
         with database() as db:
             rows = db.execute(
                 """UPDATE approvals
-                   SET status='expired', decision_reason='服务重启，原挂起操作已取消', resolved_at=?
+                   SET status='expired', decision_reason='服务重启，原挂起操作已取消', resolved_at=?, version=version+1
                    WHERE status='pending'
                    RETURNING id""",
                 (resolved_at,),
@@ -602,6 +629,8 @@ class ApprovalBroker:
             entered_subtask_wait = True
 
         events.publish("approval_required", approval_id, {"approval": record})
+        item = pending_approval_item(record)
+        events.publish("decision_updated", approval_id, {**item, "inbox_item": item})
         if eff_ctx.emit_event is not None:
             with suppress(Exception):
                 eff_ctx.emit_event({"approval_required": record})
@@ -743,6 +772,8 @@ class ApprovalBroker:
             token.add_callback(_on_cancel)
 
         events.publish("approval_required", approval_id, {"approval": record})
+        item = pending_approval_item(record)
+        events.publish("decision_updated", approval_id, {**item, "inbox_item": item})
         if eff_ctx.emit_event is not None:
             with suppress(Exception):
                 eff_ctx.emit_event({"approval_required": record})

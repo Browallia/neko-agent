@@ -89,6 +89,7 @@ DEFAULT_SETTINGS = {
 
 class Connection(sqlite3.Connection):
     notifications: set[tuple[str, int | None]]
+    decision_notifications: dict[int, dict]
     domain_notifications: list[tuple[str, dict]]
     media_paths: list[Path]
     uploaded_paths: list[str]
@@ -98,6 +99,23 @@ class Connection(sqlite3.Connection):
     def notify(self, kind: str, subject: int | None = None):
         self.notifications.add((kind, subject))
 
+    def notify_decision(self, mid: int):
+        from backend.core.decision_state import message_state
+
+        row = self.execute("SELECT decision, filed FROM messages WHERE id=?", (mid,)).fetchone()
+        try:
+            card = json.loads(row["decision"]) if row and row["decision"] else None
+        except (TypeError, ValueError):
+            return
+        if not isinstance(card, dict) or not card.get("status") or not card.get("questions"):
+            return
+        state = message_state(mid, card)
+        self.decision_notifications[mid] = {
+            **state,
+            "message_id": mid,
+            "inbox_item": pending_message_item(self, mid) if state["status"] == "pending" and not row["filed"] else None,
+        }
+
     def notify_domain(self, event, data):
         self.domain_notifications.append((event, data))
 
@@ -106,6 +124,7 @@ class Connection(sqlite3.Connection):
 def database():
     with closing(sqlite3.connect(ROOT / "agent.sqlite3", timeout=15, factory=Connection)) as db:
         db.notifications = set()
+        db.decision_notifications = {}
         db.domain_notifications = []
         db.media_paths = []
         db.uploaded_paths = []
@@ -149,6 +168,8 @@ def database():
                 db.rollback()
         for kind, subject in db.notifications:
             events.publish(kind, subject)
+        for mid, payload in db.decision_notifications.items():
+            events.publish("decision_updated", mid, payload)
         for event, data in db.domain_notifications:
             events.emit_domain_event(event, data)
 
@@ -790,6 +811,15 @@ def init():
             "CREATE INDEX IF NOT EXISTS continuation_plans_root ON continuation_plans(root_message_id)"
         )
 
+        approval_cols = {r["name"] for r in db.execute("PRAGMA table_info(approvals)")}
+        for name, definition in {
+            "version": "INTEGER NOT NULL DEFAULT 1",
+            "idempotency_key": "TEXT",
+            "resolved_by_client": "TEXT",
+        }.items():
+            if name not in approval_cols:
+                db.execute(f"ALTER TABLE approvals ADD COLUMN {name} {definition}")
+
         msg_cols = {r["name"] for r in db.execute("PRAGMA table_info(messages)")}
         for name, definition in {
             "guardian": "TEXT",
@@ -817,6 +847,8 @@ def init():
         }.items():
             if name not in msg_cols:
                 db.execute(f"ALTER TABLE messages ADD COLUMN {name} {definition}")
+        db.execute("""CREATE INDEX IF NOT EXISTS messages_pending_decision_idx
+                      ON messages(id DESC) WHERE decision IS NOT NULL AND filed=0""")
         db.execute("""CREATE INDEX IF NOT EXISTS idx_messages_steer_queue
                       ON messages(id) WHERE steer_status='queued'""")
         db.execute("""
@@ -1547,6 +1579,30 @@ def hydrate_turns(db, rows):
         if t["subtasks"] and not t.get("subtask_id"):
             t["subtask_id"] = t["subtasks"][0]["id"]
     return turns
+
+
+PENDING_DECISION_WHERE = """decision IS NOT NULL AND filed=0
+    AND CASE WHEN json_valid(decision) THEN
+        json_extract(decision, '$.status') = 'pending'
+        AND json_array_length(decision, '$.questions') > 0 END"""
+
+
+def pending_message_item(db, mid):
+    from backend.core.decision_state import message_state
+
+    row = db.execute(
+        "SELECT id, created_at, callback_subtask_id, decision FROM messages WHERE id=?",
+        (mid,),
+    ).fetchone()
+    card = json.loads(row["decision"])
+    return {
+        **message_state(mid, card),
+        "kind": "decision",
+        "message_id": mid,
+        "subtask_id": row["callback_subtask_id"],
+        "created_at": row["created_at"],
+        "decision": card,
+    }
 
 
 def fetch_turn(db, mid: int):

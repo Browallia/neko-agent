@@ -3761,59 +3761,7 @@ svg.lucide.mp-acc-chevron {
   color: var(--accent-primary);
 }
 
-.pending-decision {
-  display: flex;
-  min-width: 0;
-  margin-bottom: 8px;
-  border: 1px solid var(--border-default);
-  border-radius: 999px;
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-card);
-  font-size: 13px;
-}
-.pending-decision button {
-  min-height: 38px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-}
-.pending-decision button:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent-primary) 9%, transparent);
-}
-.pending-decision-link {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  padding: 0 10px 0 13px;
-  text-align: left;
-}
-.pending-decision-dot {
-  flex: 0 0 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent-primary);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-primary) 16%, transparent);
-}
-.pending-decision strong {
-  color: var(--accent-primary);
-  white-space: nowrap;
-}
-.pending-decision-summary {
-  overflow: hidden;
-  color: var(--text-secondary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.pending-decision .pending-decision-close {
-  display: grid;
-  flex: 0 0 40px;
-  place-items: center;
-  padding: 0;
-  color: var(--text-secondary);
-}
-.pending-decision-close svg.lucide, .dc-closed svg.lucide {
+.dc-closed svg.lucide {
   width: 16px;
   height: 16px;
 }

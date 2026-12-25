@@ -4,11 +4,11 @@ from typing import Literal
 from urllib.parse import quote
 
 from anyio import from_thread
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field, StrictInt
 
 from backend.agent import reply_sanitizer
-from backend.core import attention, config, storage
+from backend.core import attention, config, decision_state, storage
 from backend.core.storage import database, fetch_turn, propose_memory
 from backend.knowledge import topics, wiki
 from backend.knowledge.router import record
@@ -23,7 +23,7 @@ class Change(BaseModel):
     topic_id: StrictInt | None = Field(default=None, ge=0)
 
 
-class DismissDecision(BaseModel):
+class DismissDecision(decision_state.DecisionGuard):
     mode: Literal["dismiss", "cancel"] = "dismiss"
 
 
@@ -37,7 +37,8 @@ def get_message(mid: int):
 
 
 @router.post("/api/messages/{mid}/decision/dismiss")
-def dismiss_decision(mid: int, body: DismissDecision):
+def dismiss_decision(mid: int, body: DismissDecision, request: Request = None):
+    client_id = decision_state.request_client(request)
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         turn = fetch_turn(db, mid)
@@ -46,23 +47,24 @@ def dismiss_decision(mid: int, body: DismissDecision):
         decision = turn.get("decision")
         if not isinstance(decision, dict) or not decision.get("questions"):
             raise HTTPException(404, "消息没有确认卡")
-        if decision.get("status") == "resolved":
+        if decision_state.check_message(body, turn, mode=body.mode):
             return turn
         if decision.get("attention_source"):
             db.rollback()
-            return from_thread.run(attention.submit, mid, decision, body.mode)
-        decision["status"] = "resolved"
-        decision["resolution"] = {
+            return from_thread.run(attention.submit, mid, decision, body.mode, None, body, client_id)
+        decision = decision_state.set_resolution(decision, {
             "mode": body.mode,
             "answers": [],
+            "summary": "已取消确认" if body.mode == "cancel" else "已关闭确认",
             "resolved_at": datetime.now(UTC).isoformat(timespec="seconds"),
             "reply_message_id": None,
-        }
+        }, body, client_id)
         db.execute(
             "UPDATE messages SET decision=? WHERE id=?",
             (json.dumps(decision, ensure_ascii=False), mid),
         )
         db.notify("message", mid)
+        db.notify_decision(mid)
         return fetch_turn(db, mid)
 
 
@@ -170,6 +172,8 @@ def change(mid: int, body: Change):
                 if key:
                     propose_memory(db, key)
             db.notify("briefing")
+        if filed != row["filed"] and row["decision"]:
+            db.notify_decision(mid)
         db.notify("message", mid)
         return fetch_turn(db, mid)
 

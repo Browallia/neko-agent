@@ -19,6 +19,7 @@ import {
   decisionDismissMode,
   type DismissMode,
 } from "../lib/decision-ui";
+import type { DecisionGuard } from "../lib/pending-inbox";
 import type { BlockerKind } from "../lib/chat-types";
 
 export type DecisionOption = {
@@ -54,6 +55,9 @@ export type DecisionResolution = {
 export type DecisionData = {
   attention_source?: { plugin_id: string; deep_link?: string };
   version?: number;
+  card_id?: string;
+  state_version?: number;
+  preference_conflict?: string;
   title: string;
   allow_custom?: boolean;
   allow_delegate?: boolean;
@@ -69,7 +73,7 @@ export type DecisionData = {
   };
 };
 
-export type DecisionReplyPayload<Id extends number | string = number> = {
+export type DecisionReplyPayload<Id extends number | string = number> = Partial<DecisionGuard> & {
   message_id: Id;
   mode: "option" | "custom" | "delegate";
   answers: DecisionAnswer[];
@@ -107,6 +111,7 @@ export function DecisionCard<Id extends number | string>({
   disabled = false,
   submitting = false,
   readOnly = false,
+  inbox = false,
   onSubmit,
   onDismiss,
 }: {
@@ -115,6 +120,7 @@ export function DecisionCard<Id extends number | string>({
   disabled?: boolean;
   submitting?: boolean;
   readOnly?: boolean;
+  inbox?: boolean;
   onSubmit?: (text: string, reply: DecisionReplyPayload<Id>) => void;
   onDismiss?: (mode: DismissMode) => void;
 }) {
@@ -128,9 +134,9 @@ export function DecisionCard<Id extends number | string>({
   const closedLabel = summary === CONTINUATION_TAKEOVER_LABEL || summary === CIRCUIT_BREAK_TAKEOVER_LABEL
     ? summary
     : resolutionMode === "cancel" ? "已取消确认" : "已关闭确认";
-  const canInteract = !readOnly && !(closed && summary === CIRCUIT_BREAK_TAKEOVER_LABEL);
+  const canInteract = !readOnly && !closed;
   const locked = resolved || disabled || submitting || !canInteract || !onSubmit;
-  const dismissLocked = resolved || submitting || !canInteract || (!closed && !onDismiss);
+  const dismissLocked = resolved || disabled || submitting || !canInteract || (!closed && !onDismiss);
   const allowCustom = decision.allow_custom !== false;
   const allowDelegate = decision.allow_delegate !== false;
   const delegateLabel = decision.delegate_label || "交给助手自主决策";
@@ -290,6 +296,11 @@ export function DecisionCard<Id extends number | string>({
 
   function selectOption(q: DecisionQuestion, opt: DecisionOption, dismissMode?: DismissMode) {
     if (dismissMode ? dismissLocked : locked) return;
+    if (inbox && !isMulti) {
+      if (dismissMode) dismiss(dismissMode);
+      else submitSingleOption(q, opt);
+      return;
+    }
     setCustomOpen((prev) => ({ ...prev, [q.id]: false }));
     setDrafts((prev) => ({
       ...prev,
@@ -357,7 +368,7 @@ export function DecisionCard<Id extends number | string>({
   return <>
     {receipt}
     {(!resolved || resolvedExpanded) && <section
-      id={readOnly || resolved ? undefined : `decision-${turnId}`}
+      id={readOnly || resolved || inbox ? undefined : `decision-${turnId}`}
       className={
         "dc-card" +
         (!isMulti ? " dc-single" : "") +
@@ -371,7 +382,7 @@ export function DecisionCard<Id extends number | string>({
           <ListChecks aria-hidden="true" />
           <span>{(!isMulti && singleQ.prompt) || decision.title || "请确认"}</span>
         </div>
-        {statusPill}
+        {(!inbox || submitting || isMulti) && statusPill}
         {closed && (
           <button type="button" className="dc-action-btn" aria-expanded={true}
             onClick={() => setClosedExpanded(false)}>
