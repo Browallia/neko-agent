@@ -190,14 +190,17 @@ test("picker, theme hub, configuration and disabling refresh the active palette 
   const tile = page.locator(".theme-plugin-tile").filter({ hasText: "松风手账" });
   await tile.getByRole("button", { name: "配置", exact: true }).click();
   await page.getByText("即时预览", { exact: true }).waitFor();
+  assert.doesNotMatch(await page.locator(".theme-config-workspace").innerText(), /--accent-primary|thinking\.lines|WCAG/);
+  await page.getByText(/当前编辑：浅色模式颜色/).waitFor();
+  assert.match(await page.getByRole("textbox", { name: "思考时的提示语" }).getAttribute("placeholder"), /每行写一句/);
   const accent = page.getByRole("textbox", { name: "主强调色", exact: true });
   await accent.fill("#FDFCF6");
-  await page.getByText("对比度低于 2.0:1，无法保存").waitFor();
+  await page.getByText("文字太难看清，请加大文字与背景的颜色差别后再保存").waitFor();
   assert.ok(await page.getByRole("button", { name: "保存并应用主题" }).isDisabled());
   await accent.fill("#888888");
-  await page.getByText("低对比度提示", { exact: true }).waitFor();
+  await page.getByText("文字可能不够清晰，建议加大颜色差别", { exact: true }).waitFor();
   await accent.fill("#2c6254");
-  await page.getByRole("button", { name: "紧凑 8px" }).click();
+  await page.getByRole("button", { name: "紧凑" }).click();
   await screenshot(page, "04-theme-config-page-desktop");
   await page.getByRole("button", { name: "保存并应用主题" }).click();
   await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue("--accent-primary").trim() === "#2c6254");
@@ -211,18 +214,19 @@ test("picker, theme hub, configuration and disabling refresh the active palette 
 test("escape runs three protected actions at desktop and 390px", async t => {
   for (const mobile of [false, true]) {
     const { page, state } = await open(t, { saved: true, mobile, route: "?baseline-ui=1" });
-    const banner = page.getByRole("region", { name: "安全基线模式" });
-    const disable = banner.getByRole("button", { name: "禁用异常主题并返回正常模式" });
+    const banner = page.getByRole("region", { name: "外观恢复模式" });
+    const disable = banner.getByRole("button", { name: "停用此主题并退出恢复模式" });
     await page.waitForFunction(() => document.querySelector(".baseline-actions .primary")?.disabled === false);
     assert.equal(state.requested.length, 0);
     assert.equal(await page.locator("html").getAttribute("data-palette"), "tide");
     assert.equal(await banner.getAttribute("data-neko-protected"), "baseline-banner");
+    assert.doesNotMatch(await banner.innerText(), /baseline-ui/);
     await screenshot(page, mobile ? "07-baseline-banner-mobile" : "06-baseline-banner-desktop");
     if (mobile) assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= 390));
-    await banner.getByRole("button", { name: "仅恢复默认潮汐青" }).click();
+    await banner.getByRole("button", { name: "切回默认外观「潮汐青」" }).click();
     assert.match(page.url(), /baseline-ui/);
     assert.equal(await page.evaluate(() => localStorage.palette), "tide");
-    await banner.getByRole("button", { name: "退出安全模式" }).click();
+    await banner.getByRole("button", { name: "退出恢复模式", exact: true }).click();
     await banner.waitFor({ state: "hidden" });
     await page.evaluate(key => { localStorage.palette = key; }, KEY);
     await page.goto(url + "?baseline-ui=1");
@@ -346,8 +350,8 @@ test("saving font and radius replaces legacy overrides in both modes and survive
   await panel.getByRole("button", { name: "深色", exact: true }).click();
   await panel.getByRole("button", { name: /松风手账/ }).click();
   await panel.getByRole("button", { name: "配置主题" }).click();
-  const font = page.getByLabel("正文字体栈");
-  const radius = page.getByRole("button", { name: "紧凑 8px" });
+  const font = page.getByLabel("正文字体");
+  const radius = page.getByRole("button", { name: "紧凑" });
   assert.equal(await font.inputValue(), "mono"); // The preview starts in light while the app is dark.
   await font.selectOption("serif");
   await radius.click();
@@ -404,7 +408,7 @@ test("late assets and system mode changes don't trip the fuse after closing the 
 
 test("selecting a built-in palette exits query-string baseline mode", async t => {
   const { page } = await open(t, { saved: true, route: "?baseline-ui=1&keep=1" });
-  const banner = page.getByRole("region", { name: "安全基线模式" });
+  const banner = page.getByRole("region", { name: "外观恢复模式" });
   await banner.waitFor();
   const panel = await picker(page);
   await panel.getByRole("button", { name: /琥珀暖纸/ }).click();

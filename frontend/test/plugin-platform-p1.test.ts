@@ -143,7 +143,7 @@ test("SkillsManager renders plugin badge, read-only preview, toggle and clone bu
   await act(async () => {
     headBtn.click();
   });
-  assert.match(container.textContent || "", /只读插件内置 Skill/);
+  assert.match(container.textContent || "", /插件自带技能（只读）/);
   assert.match(container.textContent || "", /检查数据源/);
   assert.equal(container.querySelector("textarea"), null);
 
@@ -153,6 +153,29 @@ test("SkillsManager renders plugin badge, read-only preview, toggle and clone bu
     cloneBtn.click();
   });
   assert.deepEqual(cloned, ["neko-demo:daily-coach"]);
+});
+
+test("skill executor choices show readable labels and save the same executor keys", async (t) => {
+  const { container, render } = mount(t);
+  const skill = { slug: "local-coach", title: "每日分析助手", trigger: "分析报告",
+    executor: "custom-model", content: "检查数据源", updated_at: "2026-12-20T08:00:00Z" };
+  const saved: string[] = [];
+  render(createElement(SkillsManager, {
+    skills: [skill], onLoadDetail: async () => skill, onDelete: async () => {},
+    onSave: async (_slug, payload) => { saved.push(payload.executor); return { ...skill, ...payload }; },
+  }));
+  await act(async () => container.querySelector<HTMLButtonElement>(".skill-item-head")!.click());
+  const select = container.querySelector<HTMLSelectElement>(".skill-field select")!;
+  assert.equal(select.value, "");
+  assert.equal(Array.from(select.options).find(option => option.value === "auto")?.textContent, "智能自动");
+  assert.equal(container.querySelector<HTMLInputElement>('input[placeholder="填写你要使用的来源标识"]')?.value, "custom-model");
+  act(() => {
+    select.value = "auto";
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  assert.equal(container.querySelector('input[placeholder="填写你要使用的来源标识"]'), null);
+  await act(async () => container.querySelector("form")!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
+  assert.deepEqual(saved, ["auto"]);
 });
 
 test("MorningBriefingCard renders generic plugin_sections with metrics, badge, summary, alerts and weekly header", (t) => {
@@ -410,8 +433,8 @@ test("PluginConfigPage exposes briefing/skills/views display preferences and com
   assert.match(text, /展示与能力偏好/);
   assert.match(text, /参与每日简报（昨日总结）/);
   assert.match(text, /参与每周报告/);
-  assert.match(text, /内置 Skill 开关/);
-  assert.match(text, /插件看板偏好/);
+  assert.match(text, /插件自带技能/);
+  assert.doesNotMatch(text, /插件看板偏好|未声明看板视图/);
 
   // Click compact density radio
   const radios = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
@@ -423,7 +446,7 @@ test("PluginConfigPage exposes briefing/skills/views display preferences and com
 
   // Toggle bundled skill checkbox
   const skillCheckbox = container.querySelector<HTMLInputElement>(
-    'input[aria-label="开关内置 Skill 插件分析助手"]',
+    'input[aria-label="启用自带技能 插件分析助手"]',
   );
   assert.ok(skillCheckbox);
   await act(async () => {

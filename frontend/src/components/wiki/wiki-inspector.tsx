@@ -54,10 +54,10 @@ export function WikiInspector({ page, nodes, edges, toc, active, jump, openPage,
       </li>)}</ul>
     </Section>}
     <Section compact={compact} title={`双向链接  ${(page.links?.length ?? 0) + (page.backlinks?.length ?? 0)}`}>
-      {([["出链", page.links ?? []], ["反链", page.backlinks ?? []]] as const).map(([title, links]) =>
+      {([["引用了", page.links ?? []], ["被引用", page.backlinks ?? []]] as const).map(([title, links]) =>
         <div key={title} role="group" aria-label={`${title} · ${links.length}`}>
           {links.map((link, index) => <button type="button" className="wiki-related-link" key={`${link.id}-${index}`} onClick={() => openPage(link.id)}>
-            {title === "出链" ? <ArrowUpRight /> : <ArrowDownRight />}{link.title}
+            {title === "引用了" ? <ArrowUpRight /> : <ArrowDownRight />}{link.title}
             <small>{link.relation_label && `${link.relation_label} · `}{title}</small>
           </button>)}
           {!links.length && <small>暂无{title}</small>}

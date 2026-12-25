@@ -262,7 +262,7 @@ const providers: Record<string, string> = {
 const kinds: Record<JobKind, string> = {
   morning: "每日早报",
   weekly_briefing: "每周报告",
-  dreaming: "Dreaming 夜间整理",
+  dreaming: "夜间记忆整理",
 };
 const WEEKDAY_OPTIONS = [
   { value: "0", label: "每周一" },
@@ -357,7 +357,7 @@ function Welcome({
       <img className={art} src={resolveThemeAsset(slot)} alt="" />
       <h1>{title}</h1>
       <p>
-        和 Neko 随手说一句，即可自动归类、沉淀 Wiki，或交给后台执行器深度调研。
+        和 Neko 随手说一句，即可自动归类、沉淀 Wiki，或交给后台任务深入调研。
       </p>
       <div className="examples">
         {domains.map((key) => {
@@ -1255,7 +1255,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       ]);
       if (generation !== authGeneration.current) return false;
       if (updates.some((update) => update.status === "rejected")) {
-        setError("提案已处理，部分数据刷新失败。请重新打开 Dreaming 记忆查看。");
+        setError("提案已处理，部分数据刷新失败。请重新打开「记忆整理」查看。");
       }
       return true;
     } catch (e) {
@@ -2053,7 +2053,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         );
         void refreshLibrary().catch(() => {});
       } else if (path === "settings" || path === "instructions") {
-        if (path === "instructions") setToast({ message: "路由规则已保存" });
+        if (path === "instructions") setToast({ message: "模型分配偏好已保存" });
         if (panel === "模型与额度")
           setInstructions((await json("instructions")).content);
         await response.json();
@@ -2374,7 +2374,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         setDreamPhase("done");
         setDreamNotice({ kind: "done", text: summary });
         if (!panel) {
-          setToast({ message: "Dreaming 整理完成 · " + summary });
+          setToast({ message: "记忆整理完成 · " + summary });
         }
       } else {
         if (updated.message_id) {
@@ -2459,9 +2459,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     );
   }
 
+  const panelLabel = panel === "Dreaming 记忆" ? "记忆整理" : panel;
+
   function nav(name: View | Panel, icon: ReactNode, count?: number) {
     const domain = domains.find((d) => d === name);
-    const label = domain ? scenes[domain].name : name;
+    const label = domain ? scenes[domain].name : name === "Dreaming 记忆" ? "记忆整理" : name;
     return (
       <button
         key={name}
@@ -2519,7 +2521,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     {meta.tagline} ·{" "}
                     {fmt
                       ? fmt.raw === "default"
-                        ? "CLI 默认"
+                        ? "本机默认模型"
                         : `${fmt.channel ? fmt.channel + " · " : ""}${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`
                       : value || "未配置"}
                   </small>
@@ -2784,7 +2786,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           choices={pluginAppearance.choices} current={pluginAppearance.current} select={selectPalette} setPalette={selectPalette}
           manage={() => openThemeHub()} market={() => openThemeHub(undefined, "market")} configure={openThemeHub} />
         <PwaInstallButton install={pwaInstall} />
-        <button type="button" className="sidebar-settings" title="模型设置" aria-label="模型设置" aria-haspopup="dialog"
+        <button type="button" className="sidebar-settings" title="模型与额度" aria-label="模型与额度" aria-haspopup="dialog"
           onClick={() => {
             open("模型与额度");
             requestAnimationFrame(() => document.getElementById("main-model")?.scrollIntoView());
@@ -2920,7 +2922,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   {pendingCount}<span>项后台处理中</span>
                 </button>
               )}
-              {themePage && plugins && <span className="theme-static theme-header-status">纯静态主题 · 零权限</span>}
+              {themePage && plugins && <span className="theme-static theme-header-status">纯外观主题</span>}
               {!chat && !topicRoute && (
                 <button className="pill" onClick={() => go("主会话")}>
                   回到主会话 <ArrowUpRight />
@@ -2953,9 +2955,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <button
                 className={"moon" + (isDreaming ? " is-dreaming" : "")}
                 aria-label={
-                  isDreaming ? "正在做梦 · 查看 Dreaming 记忆" : "Dreaming 记忆"
+                  isDreaming ? "正在做梦 · 查看记忆整理" : "记忆整理"
                 }
-                title={isDreaming ? "正在做梦 💭" : "Dreaming 记忆"}
+                title={isDreaming ? "正在做梦 💭" : "记忆整理"}
                 onClick={() => open("Dreaming 记忆")}
               >
                 <MoonStar />
@@ -3053,8 +3055,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 type="password"
                 required
                 autoComplete="off"
-                placeholder="访问令牌或 8 位配对码"
+                aria-label="访问口令或 8 位配对码"
+                aria-describedby="login-pairing-hint"
+                placeholder="输入访问口令，或 8 位配对码"
               />
+              <small id="login-pairing-hint">在已登录设备左下角打开「设备与连接」，用手机扫二维码；访问口令可向管理员获取。</small>
               <button className="primary" disabled={loginPending}>
                 {loginPending ? "连接中…" : "进入"}
               </button>
@@ -3718,7 +3723,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         className={panel === "子任务" ? "app-drawer subtask-board-drawer" : "app-drawer"}
         open={Boolean(panel)}
         sheet
-        aria-label={panel}
+        aria-label={panelLabel}
         onDismiss={() => {
           setPanel(undefined);
           setTaskComposerOpen(false);
@@ -3727,7 +3732,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       >
         <header data-sheet-header>
           <SheetHandle />
-          <h2>{panel}</h2>
+          <h2>{panelLabel}</h2>
           <div className="spacer" />
           {panel === "子任务" && <button type="button" className="board-new-task" aria-expanded={taskComposerOpen}
             aria-controls="board-task-composer" onClick={() => setTaskComposerOpen(open => !open)}>
@@ -3773,7 +3778,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         {
                           value: "auto",
                           label: "智能自动",
-                          badge: "优先本机 CLI",
+                          badge: "优先本机配置",
                           badgeTone: "default",
                           description: "依据路由记忆与可用执行器自动选择",
                         },
@@ -3893,10 +3898,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           )}
           {panel === "模型与额度" && stats && (
             <>
-              <nav className="quota-nav" aria-label="模型设置快捷入口">
+              <nav className="quota-nav" aria-label="模型与额度快捷入口">
                 <button type="button" onClick={() => document.getElementById("usage")?.scrollIntoView()}>运行统计</button>
                 <button type="button" onClick={() => document.getElementById("main-model")?.scrollIntoView()}>主会话模型</button>
-                <button type="button" onClick={() => document.getElementById("routing")?.scrollIntoView()}>路由规则</button>
+                <button type="button" onClick={() => document.getElementById("routing")?.scrollIntoView()}>模型分配偏好</button>
               </nav>
               <div className="row section-head-row" id="limits">
                 <h3>账号与额度</h3>
@@ -3923,7 +3928,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 data={quotas}
                 usage={stats.usage}
               />
-              <RuntimeUsage api={api} refreshKey={usageRefreshKey} />
+              <RuntimeUsage api={api} refreshKey={usageRefreshKey} providers={stats.providers} />
               <div className="row model-nav" id="main-model">
                 <h3>主会话模型</h3>
                 <button type="button"
@@ -3940,7 +3945,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     document.getElementById("routing")?.scrollIntoView()
                   }
                 >
-                  路由规则
+                  模型分配偏好
                 </button>
               </div>
               <div className="card">{models()}</div>
@@ -3969,16 +3974,16 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <div className="card drawer-field-card">
                 <MainEffortControl {...mainEffort} />
               </div>
-              <h3 id="routing">路由规则 (instructions.md)</h3>
+              <h3 id="routing">模型分配偏好</h3>
               <div className="card">
-                <b>instructions.md</b>
+                <b>告诉 Neko 哪类任务用哪个模型</b>
                 <p>
-                  可在对话里指定偏好，例如「简单任务走 DeepSeek，复杂分析走
-                  AGY，写代码走 Codex」。自动派发会优先读取这里的规则。
+                  Neko 会参考这里的偏好自动分配任务。你也可以在对话里为某个任务指定模型。
                 </p>
                 <textarea
                   className="drawer-textarea"
-                  aria-label="路由规则"
+                  aria-label="模型分配偏好"
+                  placeholder="例如：日常问答用 DeepSeek，复杂分析用 AGY，写代码用 Codex。"
                   value={instructions}
                   onChange={(e) => setInstructions(e.target.value)}
                   rows={7}
@@ -3990,21 +3995,21 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     mutate("instructions", { content: instructions }, "PUT")
                   }
                 >
-                  保存路由规则
+                  保存模型分配偏好
                 </button>
               </div>
-              <h3>后台执行器</h3>
+              <h3>后台任务用的模型</h3>
               <div className="card drawer-field-card">
-                <b>默认子任务路由</b>
-                <p>路由规则未命中时使用，手动指定执行器可覆盖默认设置。</p>
+                <b>子任务默认使用</b>
+                <p>没有匹配到偏好时使用。为单个任务指定模型后，以该任务的选择为准。</p>
                 <CustomSelect
-                  ariaLabel="默认子任务路由"
+                  ariaLabel="子任务默认使用"
                   disabled={blocked}
                   value={stats.settings?.default_subtask_provider || "auto"}
                   options={[
                     {
                       value: "auto",
-                      label: "自动 · 按可用执行器选择",
+                      label: "自动 · 从可用模型中选",
                       badge: "默认",
                       badgeTone: "default",
                     },
@@ -4049,7 +4054,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 busy={changing}
                 save={(patch) => mutate("settings", patch, "PUT")}
               />}
-              <h3>上下文与隐私</h3>
+              <h3>对话内容与隐私</h3>
               <div className="card">
                 <p>
                   AGY、Codex 和 DeepSeek
@@ -4069,7 +4074,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       )
                     }
                   />
-                  云端对话附带个人画像 (profile.md)
+                  允许云端模型读取「关于我」
                 </label>
               </div>
               {remaining != null && (
@@ -4261,9 +4266,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             ? "正在做梦 💭 · 整理记忆中…"
                             : dreamJob
                               ? dreamJob.enabled
-                                ? "每日 " + dreamJob.at + " Dreaming 整理"
-                                : "Dreaming 夜间整理已暂停"
-                              : "尚未开启 Dreaming 夜间整理"}
+                                ? "每天 " + dreamJob.at + " 整理记忆"
+                                : "夜间记忆整理已暂停"
+                              : "尚未开启夜间记忆整理"}
                         </b>
                         {lastDreamRun && (
                           <p>最近整理 · {stamp(lastDreamRun)}</p>
@@ -4337,7 +4342,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       <UserRound
                         style={{ width: 15, height: 15, verticalAlign: -2 }}
                       />{" "}
-                      个人画像 (profile.md)
+                      关于我
                     </h3>
                     <div className="card">
                       {profile.editor}
@@ -4347,11 +4352,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       <SlidersHorizontal
                         style={{ width: 15, height: 15, verticalAlign: -2 }}
                       />{" "}
-                      交互行为规则 (behavior.md)
+                      回复风格与习惯
                     </h3>
                     <div className="card">
                       <p className="drawer-card-hint">
-                        常驻系统提示词，控制回复风格与提醒边界。
+                        告诉 Neko 你喜欢的回复方式和提醒偏好，之后的对话都会参考。
                       </p>
                       {behavior.editor}
                     </div>
@@ -4360,11 +4365,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       <Sparkles
                         style={{ width: 15, height: 15, verticalAlign: -2 }}
                       />{" "}
-                      Skills
+                      常用技能
                       {skillsList.length > 0 && ` · ${skillsList.length} 项`}
                     </h3>
                     <SkillsManager
                       skills={skillsList}
+                      providers={stats?.providers}
                       loading={skillsLoading}
                       onLoadDetail={loadSkillDetail}
                       onSave={saveSkill}

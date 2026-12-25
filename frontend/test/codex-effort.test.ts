@@ -90,7 +90,7 @@ test("EffortQuickTrigger opens the auto route menu and restores focus on Escape 
   const changes: string[] = [];
   render(createElement(EffortQuickTrigger, { ...autoEffort, onChange: (effort) => changes.push(effort) }));
   const trigger = container.querySelector("button")!;
-  assert.match(trigger.getAttribute("aria-label")!, /当前自动路由 Claude \/ .*Sonnet/);
+  assert.match(trigger.getAttribute("aria-label")!, /自动选用 Claude \/ .*Sonnet/);
   assert.equal(trigger.getAttribute("aria-expanded"), "false");
   act(() => trigger.click());
   const menu = document.getElementById(trigger.getAttribute("aria-controls")!)!;
@@ -144,14 +144,14 @@ test("MainEffortControl shows the active route, model-bound effort and unsupport
   const changes: string[] = [];
   const onChange = (effort: string) => changes.push(effort);
   render(createElement(MainEffortControl, { ...autoEffort, onChange }));
-  assert.match(container.textContent!, /当前自动路由 · Claude \/ .*Sonnet/);
-  assert.equal(button(container, "High").getAttribute("aria-pressed"), "true");
-  act(() => button(container, "Low").click());
+  assert.match(container.textContent!, /自动选用 · Claude \/ .*Sonnet/);
+  assert.equal(button(container, "深度").getAttribute("aria-pressed"), "true");
+  act(() => button(container, "轻度").click());
   assert.deepEqual(changes, ["low"]);
 
   for (const [provider, model] of [["agy", "gemini-2.5-pro-high"], ["claude", "claude-opus-4-6:high"]]) {
     render(createElement(MainEffortControl, { provider, model, onChange }));
-    assert.equal(container.textContent, "推理强度由模型档位决定（High）");
+    assert.equal(container.textContent, "推理强度由模型档位决定（深度）");
     assert.equal(container.querySelector("button"), null);
   }
   render(createElement(MainEffortControl, { provider: "local", onChange }));
@@ -172,15 +172,15 @@ test("ModelPicker exposes main effort above desktop and mobile model options", (
   };
   render(createElement(ModelPicker, props));
   act(() => container.querySelector<HTMLButtonElement>(".mp-trigger")!.click());
-  assert.equal(container.querySelector(".mp-mobile-effort")?.textContent, "High");
+  assert.equal(container.querySelector(".mp-mobile-effort")?.textContent, "深度");
   const desktop = document.querySelector(".mp-detail")!;
   const mobile = document.querySelector(".mp-accordion")!;
   assert.equal(desktop.firstElementChild?.className, "mp-effort-bar");
   assert.equal(mobile.querySelector(".mp-current")?.nextElementSibling?.className, "mp-effort-bar");
   for (const layout of [desktop, mobile]) {
     const effort = layout.querySelector(".mp-effort-bar")!;
-    assert.match(effort.textContent!, /当前自动路由 · Claude/);
-    act(() => button(effort, "Low").click());
+    assert.match(effort.textContent!, /自动选用 · Claude/);
+    act(() => button(effort, "轻度").click());
   }
   assert.deepEqual(changes, ["low", "low"]);
 
@@ -190,7 +190,7 @@ test("ModelPicker exposes main effort above desktop and mobile model options", (
     mainEffort: { provider: "agy", model: "gemini-2.5-pro-high", onChange: props.mainEffort.onChange },
   }));
   for (const layout of [desktop, mobile]) {
-    assert.equal(layout.querySelector(".mp-effort-bar")?.textContent, "推理强度由模型档位决定（High）");
+    assert.equal(layout.querySelector(".mp-effort-bar")?.textContent, "推理强度由模型档位决定（深度）");
   }
 });
 
@@ -226,7 +226,8 @@ test("DSH shows a health reason and only becomes selectable when ready", (t) => 
   assert.equal(ready.disabled, false);
   act(() => ready.click());
   assert.deepEqual(picks, []);
-  assert.match(document.querySelector(".mp-detail")?.textContent || "", /deepseek-chat/i);
+  assert.match(document.querySelector(".mp-detail")?.textContent || "", /DeepSeek Chat/);
+  assert.equal(document.querySelector(".mp-detail [title=deepseek-chat]")?.getAttribute("title"), "deepseek-chat");
 });
 
 test("subtask drawer posts the chosen effort for Claude and AGY and omits it for a model-bound effort", async (t) => {
@@ -281,12 +282,12 @@ test("subtask drawer posts the chosen effort for Claude and AGY and omits it for
   }
 
   choose("执行器", /^Claude/);
-  act(() => button(form, "High").click());
+  act(() => button(form, "深度").click());
   await submit("Claude");
   choose("执行器", /^AGY/);
-  act(() => button(form, "High").click());
+  act(() => button(form, "深度").click());
   await submit("AGY");
-  choose("子任务模型", /Gemini 2\.5 Pro.*High/);
+  choose("子任务模型", /Gemini 2\.5 Pro.*深度/);
   assert.equal(form.querySelector(".effort-pills"), null);
   await submit("模型档位");
   assert.deepEqual(posts, [

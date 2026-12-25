@@ -6,7 +6,7 @@ import { formatModelDisplay, PROVIDER_META, type ProviderKey } from "../lib/mode
 export type ProviderEfforts = Record<string, Record<string, string[]>>;
 
 const descriptions: Record<string, string> = {
-  "": "跟随模型或 CLI 默认配置",
+  "": "跟随模型默认",
   minimal: "最少推理开销",
   low: "日常问答，快速响应",
   medium: "兼顾速度和推理深度",
@@ -16,10 +16,13 @@ const descriptions: Record<string, string> = {
   ultra: "最高推理强度",
 };
 
+const effortLabels: Record<string, string> = {
+  "": "默认", none: "不启用", minimal: "极简", low: "轻度", medium: "均衡",
+  high: "深度", xhigh: "极深", max: "最高", ultra: "最高",
+};
+
 export function effortLabel(value: string) {
-  if (!value) return "默认";
-  if (value === "xhigh") return "XHigh";
-  return value[0].toUpperCase() + value.slice(1);
+  return Object.hasOwn(effortLabels, value) ? effortLabels[value] : value;
 }
 
 function effortTone(value: string) {
@@ -96,7 +99,7 @@ export function MainEffortControl({ provider, model, automatic, ...props }: Main
   return (
     <>
       {automatic && display && (
-        <small className="main-effort-hint">当前自动路由 · {meta.name} / {display.title}</small>
+        <small className="main-effort-hint">自动选用 · {meta.name} / {display.title}</small>
       )}
       {props.options?.length ? (
         <EffortSelector {...props} />
@@ -118,7 +121,7 @@ export function EffortQuickTrigger({ options, value = "", onChange, disabled, pr
   const [position, setPosition] = useState<{ top: number; left: number } | null>(null);
   const open = position !== null;
   const meta = PROVIDER_META[provider as ProviderKey];
-  const route = automatic && meta && model ? ` · 当前自动路由 ${meta.name} / ${formatModelDisplay(provider!, model).title}` : "";
+  const route = automatic && meta && model ? ` · 自动选用 ${meta.name} / ${formatModelDisplay(provider!, model).title}` : "";
   const label = `推理强度 · ${effortLabel(value)}${route}`;
 
   useEffect(() => {

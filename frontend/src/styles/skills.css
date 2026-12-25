@@ -170,7 +170,8 @@
   color: var(--text-secondary);
 }
 
-.skill-field input {
+.skill-field input,
+.skill-field select {
   padding: 7px 10px;
   border-radius: 9px;
   border: 1px solid var(--border-default);
@@ -182,7 +183,8 @@
   min-width: 0;
 }
 
-.skill-field input:focus {
+.skill-field input:focus,
+.skill-field select:focus {
   outline: none;
   border-color: var(--accent-primary);
   box-shadow: 0 0 0 3px var(--accent-ring);

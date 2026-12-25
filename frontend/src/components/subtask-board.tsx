@@ -24,22 +24,22 @@ function GroupTrack({ group, filter, expanded, onToggle, renderTask }: {
   const counts = Object.fromEntries(statuses.map(status => [status, 0])) as Record<BoardStatus, number>;
   for (const { task } of group.tasks) counts[task.status]++;
   const name = safeSnapshot(group.tasks[0].task.title).split(/\r?\n/, 1)[0].trim() || `编排 #${group.id}`;
-  const contextLabel = contextOpen ? `${context.length} 项非命中已展开`
-    : context.length === 1 ? `#${context[0].task.id} ${boardStatusLabels[context[0].task.status]} · 非命中`
-      : `${context.length} 项非命中`;
+  const contextLabel = contextOpen ? `${context.length}  项其他相关任务已展开`
+    : context.length === 1 ? `#${context[0].task.id} ${boardStatusLabels[context[0].task.status]} · 不符合当前筛选`
+      : `${context.length}  项其他相关任务`;
 
   const taskRows = rows.map(({ task, dependencies, matches }) => <Fragment key={task.id}>
     {renderTask(task, {
       matched: filter === "all" ? undefined : matches,
       relationship: dependencies.length ? `依赖 ${dependencies.map(dep => `#${dep}`).join("、")}`
-        : group.kind === "dispatch" ? undefined : "起始节点",
+        : group.kind === "dispatch" ? undefined : "第一步",
     })}
   </Fragment>);
   if (contextIndex >= 0) taskRows.splice(contextIndex, 0, <Fragment key="context">
     <button type="button" className="board-context" aria-expanded={contextOpen}
       onClick={() => setContextOpen(!contextOpen)}>
       <span aria-hidden="true">···</span><span>{contextLabel}</span>
-      <span>{contextOpen ? "收起上下文" : "展开上下文"}</span><ChevronDown aria-hidden="true" />
+      <span>{contextOpen ? "收起其他任务" : "查看完整流程"}</span><ChevronDown aria-hidden="true" />
     </button>
   </Fragment>);
 
@@ -90,7 +90,7 @@ export function SubtaskBoard({ tasks, filter, setFilter, expansion, setExpansion
     </div>
     <div className="board-counts" role="status">
       {filter === "all" ? <span>{multi} 组编排 · {visible.length - multi} 项独立任务</span>
-        : <><span><ListFilter aria-hidden="true" />命中 {counts[filter]} 项</span>{multi > 0 && <span>保留编排上下文</span>}</>}
+        : <><span><ListFilter aria-hidden="true" />筛选出 {counts[filter]} 项</span>{multi > 0 && <span>已保留前后相关任务，方便查看</span>}</>}
     </div>
     <div className="board-list">
       {!visible.length && <p>{tasks.length ? "没有符合筛选条件的任务" : "这里还没有后台任务"}</p>}

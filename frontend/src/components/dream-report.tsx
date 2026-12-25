@@ -17,7 +17,7 @@ function CrossDomainSignals({ report }: { report: DreamReport }) {
   const total = signals.reduce((count, group) => count + group.facts.length, 0);
   const privacy = skipped.length > 0 && <p className="dream-privacy-note">
     <LockKeyhole aria-hidden="true" />
-    <span>云端路由已跳过敏感事实：{skipped.map(source => source.plugin_name).join("、")}。</span>
+    <span>为保护隐私，云端整理已跳过这些来源：{skipped.map(source => source.plugin_name).join("、")}。</span>
   </p>;
   return <section className="dream-section dream-cross-domain" aria-label="跨领域关联与插件摘要">
     {notes.length > 0 && <>
@@ -28,19 +28,19 @@ function CrossDomainSignals({ report }: { report: DreamReport }) {
           {note.evidence.map(ref => ref.source === "topic" ?
             <li key={`topic:${ref.topic_id}`} title="整理时引用的主题">主题 · {topics.get(ref.topic_id) || `#${ref.topic_id}`}</li> :
             <li key={JSON.stringify([ref.plugin_id, ref.fact_id, ref.quote])} title={ref.quote}>
-              {groups.get(ref.plugin_id)?.plugin_name ?? ref.plugin_id} · <code>{ref.fact_id}</code>
+              {groups.get(ref.plugin_id)?.plugin_name ?? "插件来源"} · {ref.quote}
             </li>)}
         </ul>
       </article>)}
     </>}
     {signals.length > 0 && <details className="dream-plugin-signals">
-      <summary><ChevronDown aria-hidden="true" /><strong>插件原始信号</strong><small>{signals.length} 个来源 · {total} 条事实</small></summary>
+      <summary><ChevronDown aria-hidden="true" /><strong>来自插件的参考信息</strong><small>{signals.length} 个来源 · {total} 条记录</small></summary>
       <div className="dream-signal-groups">
         {signals.map(group => <div key={group.plugin_id} className="dream-signal-group">
           <h4>{group.plugin_name}</h4>
           <ul>{group.facts.map(fact => <li key={fact.fact_id} data-tone={fact.tone}>
             <span>{fact.text}</span>
-            <small><code>{fact.fact_id}</code> · {digestSensitivityLabels[fact.sensitivity]}</small>
+            <small>{digestSensitivityLabels[fact.sensitivity]}</small>
           </li>)}</ul>
         </div>)}
       </div>
@@ -78,11 +78,11 @@ export function DreamReportView({
       {space && <small>{spaceName || space}</small>}
       {report && dreamMetrics(report.stats).map((metric) => <small key={metric}><b>{metric.split(" ")[0]}</b> {metric.slice(metric.indexOf(" ") + 1)}</small>)}
       {!!report?.cross_domain_notes?.length && <small><b>{report.cross_domain_notes.length}</b> 条跨领域关联</small>}
-      {!!report?.plugin_signals?.length && <small><b>{report.plugin_signals.reduce((n, group) => n + group.facts.length, 0)}</b> 条插件事实</small>}
+      {!!report?.plugin_signals?.length && <small><b>{report.plugin_signals.reduce((n, group) => n + group.facts.length, 0)}</b> 条插件参考信息</small>}
     </span>
   </>;
   return (
-    <section className="dream-report" id="recent-dreams" aria-label="Dreaming 整理结果">
+    <section className="dream-report" id="recent-dreams" aria-label="记忆整理结果">
       <div className="dream-report-toolbar">
         <div className="dream-date-list" aria-label="报告日期">
           {entries.map((item) => <button key={item.day} className="pill" title={item.day}
@@ -90,7 +90,7 @@ export function DreamReportView({
             onClick={() => { if (entry.day !== item.day) select(item.day); }}>{shortDay(item.day)}</button>)}
         </div>
         {!space && <a download={entry.day + ".md"} href={"data:text/markdown;charset=utf-8," + encodeURIComponent(entry.memory)}>
-          <Download /> 导出 MD
+          <Download /> 导出文档
         </a>}
       </div>
       {!hasDetails ? <>

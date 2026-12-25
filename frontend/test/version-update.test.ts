@@ -183,7 +183,7 @@ test("read-only installations show the CLI command without posting an apply requ
   await app.render();
   await app.click("查看详情", ".release-notice");
   const dialog = app.container.querySelector("dialog[open]")!;
-  assert.equal(dialog.querySelector("code")?.textContent, "python -m backend.ops.updater apply");
+  assert.equal(dialog.querySelector("details:not([open]) code")?.textContent, "python -m backend.ops.updater apply");
   assert.deepEqual(app.requests, ["GET version"]);
 });
 
@@ -355,7 +355,7 @@ test("details opens a frameless sheet with matching release notes, safe link and
   assert.equal(link.href, "https://example.test/notes");
   assert.equal(link.target, "_blank");
   assert.equal(link.rel, "noopener noreferrer");
-  assert.match(dialog.querySelector(".version-drift")!.textContent, /已同步至 v0.9.2.*校验前端产物与依赖/);
+  assert.match(dialog.querySelector(".version-drift")!.textContent, /本机已下载 v0.9.2.*自动检查界面和所需组件/);
   assert.deepEqual(app.requests, ["GET version"]);
 });
 
@@ -395,7 +395,7 @@ for (const flag of ["breaking", "requires_manual_upgrade"] as const) {
     const dialog = app.container.querySelector("dialog[open]")!;
     assert.equal(dialog.querySelectorAll(".version-warning").length, 1);
     assert.match(dialog.querySelector(".version-warning")!.textContent, /需要手动升级/);
-    assert.doesNotMatch(dialog.textContent, /一键平滑更新|网页更新不可用|当前会话无法从网页安装/);
+    assert.doesNotMatch(dialog.textContent, /一键平滑更新|当前无法从网页更新/);
 
     // If older or inconsistent API data still allows apply, both entry points stay safe.
     app.info.can_apply = true;
@@ -415,7 +415,7 @@ test("a newer disk version without a release shows source restart guidance", asy
   await app.render();
   await app.click("v0.9.0 · 检查更新");
   const dialog = app.container.querySelector("dialog[open]")!;
-  assert.match(dialog.querySelector(".version-drift")!.textContent, /已同步至 v0.9.3，当前运行 v0.9.0/);
-  assert.equal(dialog.querySelector(".version-drift code")?.textContent, "python -m backend.ops.server_ctl restart");
+  assert.match(dialog.querySelector(".version-drift")!.textContent, /本机已下载 v0.9.3，当前运行 v0.9.0/);
+  assert.equal(dialog.querySelector("details:not([open]) code")?.textContent, "python -m backend.ops.server_ctl restart");
   assert.doesNotMatch(dialog.textContent, /已是最新版本|一键平滑更新/);
 });

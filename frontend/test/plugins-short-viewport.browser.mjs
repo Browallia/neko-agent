@@ -141,7 +141,7 @@ for (const browserType of [chromium, webkit]) {
         await assertInScrollport(page.getByText("检查连接"));
         await page.getByRole("button", { name: "插件中心", exact: true }).click();
         await page.getByRole("tab", { name: "插件市场" }).click();
-        const registry = page.getByRole("textbox", { name: "索引 URL 或宿主机文件" });
+        const registry = page.getByRole("textbox", { name: "插件来源地址或本机文件路径" });
         await registry.scrollIntoViewIfNeeded();
         await registry.click();
         await registry.pressSequentially("https://example.org/index.json");

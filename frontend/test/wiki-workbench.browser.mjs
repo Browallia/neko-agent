@@ -279,7 +279,7 @@ test("desktop Wiki visits, edits, searches, creates, deletes and rolls back thro
     await page.setViewportSize({ width: 1024, height: 768 });
     assert.equal(await page.locator(".wiki-inspector").isVisible(), false);
     await page.getByRole("button", { name: "关联与大纲" }).click();
-    await page.getByRole("dialog", { name: "关联与大纲" }).getByRole("group", { name: "出链 · 1" }).waitFor();
+    await page.getByRole("dialog", { name: "关联与大纲" }).getByRole("group", { name: "引用了 · 1" }).waitFor();
     await page.keyboard.press("Escape");
 
     await page.locator(".wiki-page-actions").getByRole("button", { name: "编辑" }).click();
@@ -450,7 +450,7 @@ test("Dreaming decision review opens its page in the full-screen Wiki", async ()
   try {
     const { page, heading } = await setup(browser, 1440, 900);
     await page.goto(url);
-    await page.locator("aside nav").getByRole("button", { name: "Dreaming 记忆", exact: true }).click();
+    await page.locator("aside nav").getByRole("button", { name: "记忆整理", exact: true }).click();
     const library = page.locator(".library");
     assert.deepEqual(await library.locator(".tabs button").allTextContents(), ["记忆", "决策复盘", "空间"]);
     await library.getByRole("button", { name: "决策复盘" }).click();
@@ -525,7 +525,7 @@ test("WebKit keeps topic actions and long follow-ups aligned across all three su
     const briefing = page.locator(".morning-briefing");
     await checkActive(briefing);
     await checkDone(briefing.locator(".topic-followup-actions").filter({ hasText: "已完成" }));
-    await briefing.getByRole("button", { name: "查看完整 Dreaming" }).click();
+    await briefing.getByRole("button", { name: "查看完整整理报告" }).click();
     const dream = page.locator(".dream-report");
     // Sample the final layout, not WebKit's fractional coordinates during sheet entrance.
     await dream.evaluate(el => Promise.all(el.closest("dialog").getAnimations().map(animation => animation.finished)));

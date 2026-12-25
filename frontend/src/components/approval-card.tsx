@@ -98,15 +98,15 @@ export function ApprovalCard({
     <section
       className={"ac-card" + (compact ? " compact" : "")}
       data-neko-protected="approval-card"
-      aria-label="高危操作安全确认"
+      aria-label="操作确认"
     >
       <div className="ac-head">
         <div className="ac-badges">
           <span className="ac-level-badge">
             <ShieldAlert aria-hidden="true" />
-            {item.risk_level} · 高危确认
+            {item.risk_level === "L3" ? "高风险确认" : "需要确认"}
           </span>
-          <span className="ac-cat-badge">{categoryLabel(item.category)}</span>
+          <span className="ac-cat-badge" title={[item.tool_name, item.adapter].filter(Boolean).join(" · ")}>操作：{categoryLabel(item.category)}</span>
           {item.scope_type === "subtask" && item.subtask_id && (
             <span className="ac-cat-badge">子任务 #{item.subtask_id}</span>
           )}
@@ -138,10 +138,8 @@ export function ApprovalCard({
 
       <div className="ac-scope-row">
         <span className={"ac-scope-chip" + (scope.reversible === false ? " warn" : "")}>
-          可回滚：{scope.reversible === false ? "否" : "是"}
+          可撤销：{scope.reversible === false ? "否" : "是"}
         </span>
-        <span className="ac-scope-chip">工具：{item.tool_name}</span>
-        {item.adapter && <span className="ac-scope-chip">执行器：{item.adapter}</span>}
         {paths.slice(0, 2).map((p) => (
           <span key={p} className="ac-scope-chip" title={p}>
             路径：{p}
@@ -150,8 +148,8 @@ export function ApprovalCard({
       </div>
 
       {item.suggested_rule?.label && (
-        <p className="ac-rule-hint">
-          可沉淀收敛规则：{item.suggested_rule.label}
+        <p className="ac-rule-hint" title={item.suggested_rule.label}>
+          以后遇到同类操作，可记住这次选择。
         </p>
       )}
 
@@ -182,7 +180,7 @@ export function ApprovalCard({
             onClick={() => void handleAction("rule")}
           >
             <BookmarkPlus aria-hidden="true" />
-            {submitting === "rule" ? "保存中…" : "记住规则"}
+            {submitting === "rule" ? "保存中…" : "以后同类操作不再询问"}
           </button>
         )}
         <button
@@ -209,7 +207,7 @@ export function ApprovalCard({
             className="ac-deny-input"
             maxLength={300}
             disabled={Boolean(submitting)}
-            placeholder="可选：告诉助手拒绝原因（如：先只做 dry-run 不要真删）"
+            placeholder="可选：告诉 Neko 为什么拒绝（如：先只预览，不要真的删除）"
             value={denyReason}
             onChange={(e) => setDenyReason(e.target.value)}
             onKeyDown={(e) => {

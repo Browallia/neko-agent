@@ -299,7 +299,7 @@ for (const [engine, mobile] of [[chromium, false], [chromium, true], [webkit, tr
         assert.equal(requests.filter(request => request.path.endsWith(media[0].id)).length, 1);
         revoked = true;
         publish({ type: "device_revoked" });
-        await page.getByPlaceholder("访问令牌或 8 位配对码").waitFor();
+        await page.getByPlaceholder("输入访问口令，或 8 位配对码").waitFor();
         await page.waitForFunction(() => window.activeImageUrls.size === 0);
       } finally {
         release();

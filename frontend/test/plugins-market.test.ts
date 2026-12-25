@@ -291,14 +291,17 @@ for (const approve of [true, false]) {
     await submit(container);
     const card = container.querySelector(".plugin-market-item");
     assert.ok(card);
-    assert.match(card.textContent, /示例插件.*示例简介.*v1\.0\.0.*最低宿主版本 0\.7\.0/);
+    assert.match(card.textContent, /示例插件.*示例简介.*v1\.0\.0.*需要 Neko 0\.7\.0 或更新版本/);
     const install = card.querySelector("button");
     assert.ok(install);
     await act(async () => install.click());
     const dialog = container.querySelector<HTMLDialogElement>("dialog.plugin-trust");
     assert.ok(dialog?.open);
-    assert.match(dialog.textContent ?? "", /后端代码仍在 Neko 宿主进程中运行/);
-    assert.match(dialog.textContent ?? "", new RegExp(`可读写此插件自己的本地数据[\\s\\S]*storage:own[\\s\\S]*SHA-256 指纹[\\s\\S]*${fingerprint}`));
+    assert.match(dialog.textContent ?? "", /后台程序会在 Neko 中运行/);
+    assert.match(dialog.querySelector(".plugin-trust-body ul")?.textContent ?? "", /可读写此插件自己的本地数据/);
+    const technical = dialog.querySelector("details:not([open])");
+    assert.ok(technical);
+    assert.deepEqual(Array.from(technical.querySelectorAll("code"), el => el.textContent), [fingerprint, "storage:own"]);
     const choice = [...dialog.querySelectorAll("footer button")].find(button => button.textContent === (approve ? "信任并启用" : "取消"));
     assert.ok(choice);
     await act(async () => choice.click());
@@ -324,7 +327,7 @@ test("an unavailable official index keeps installed plugins visible and permits 
   });
   await tab(container, "插件市场");
   await submit(container);
-  assert.match(container.querySelector('[role="alert"]')?.textContent ?? "", /暂时无法读取.*自定义索引或本地目录/);
+  assert.match(container.querySelector('[role="alert"]')?.textContent ?? "", /暂时无法读取.*其他插件来源.*本机文件夹/);
   assert.ok(!container.querySelector(".plugin-select"));
   const select = container.querySelector("select");
   assert.ok(select);
@@ -425,9 +428,9 @@ test("plugin details explain manifest capabilities and permission scopes in Chin
     "network:outbound:api.day.app": "可向 api.day.app 发起网络请求",
     "secrets:own": "可读取和管理此插件自己的密钥与令牌",
     "attention:publish": "可向主会话发布提醒和待确认事项",
-    "runtime:invoke": "可调用宿主的模型运行时执行任务",
+    "runtime:invoke": "可使用已配置的 AI 模型执行任务",
     "storage:own": "可读写此插件自己的本地数据",
-    "host:info": "可读取 Neko 宿主运行信息",
+    "host:info": "可查看 Neko 的运行信息",
     "http:webhook": "可通过专用回调地址接收外部请求",
     "webhooks:ingress": "可通过专用回调地址接收外部请求",
     "events:subscribe:subtask.*": "可订阅事件「所有子任务事件」",
@@ -458,9 +461,8 @@ test("plugin details explain manifest capabilities and permission scopes in Chin
   assert.ok(!container.querySelector(".plugin-status-panel"));
   assert.deepEqual(Array.from(details.querySelectorAll(".plugin-capabilities li"), (li) => li.textContent),
     ["插件接口", "主会话提醒", "消息通道", "事件响应", "助手工具", "界面扩展", "接收外部回调", "后台服务", "内置技能"]);
-  assert.deepEqual(Array.from(details.querySelectorAll(".plugin-permissions li"), (li) => [
-    li.querySelector("small")?.textContent, li.firstChild?.textContent,
-  ]), Object.entries(descriptions));
+  assert.deepEqual(Array.from(details.querySelectorAll(".plugin-permissions li"), li => li.textContent), Object.values(descriptions));
+  assert.deepEqual(Array.from(details.querySelectorAll("details:not([open]) li code"), el => el.textContent), Object.keys(descriptions));
 });
 
 test("setup guide renders safe links, copies values and calls declared actions", async (t) => {
@@ -1140,9 +1142,9 @@ test("a theme market entry can show function plugins even with an empty installe
   await submit(container);
   assert.equal(container.querySelectorAll(".plugin-market-item").length, 1);
   assert.match(container.querySelector(".plugin-market-item")?.textContent ?? "", /外观主题示例/);
-  await click(container, '[aria-label="市场索引插件筛选"] button:first-child');
+  await click(container, '[aria-label="插件市场筛选"] button:first-child');
   assert.equal(container.querySelectorAll(".plugin-market-item").length, 2);
-  assert.match(container.querySelector('[aria-label="索引插件"]')?.textContent ?? "", /示例插件/);
+  assert.match(container.querySelector('[aria-label="可安装插件"]')?.textContent ?? "", /示例插件/);
   await tab(container, "已安装 (0)");
   assert.match(container.textContent, /还没有安装插件/);
   await tab(container, "插件市场");

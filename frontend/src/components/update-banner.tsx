@@ -142,6 +142,10 @@ export function VersionPanel({ update, inDialog = false }: { update: VersionUpda
   const manual = needsManualUpgrade(release);
   const canApply = info?.can_apply && !manual;
   const diskVersion = info?.restart_required ? info.disk_version : null;
+  const canFinishFromWeb = diskVersion === latest && canApply;
+  const showManualRestart = diskVersion && !canFinishFromWeb;
+  const webInstallUnavailable = latest && !info?.can_apply && !manual;
+  const showManualApply = webInstallUnavailable && info?.can_check && info.deploy_mode !== "external";
   const status = busy === "check" ? "正在检查更新"
     : busy === "apply" ? "正在发起更新"
     : stage || (checked && !latest && !error && !diskVersion ? "已是最新版本" : "");
@@ -172,19 +176,20 @@ export function VersionPanel({ update, inDialog = false }: { update: VersionUpda
         )}
         {manual && <p className="version-warning">此版本需要手动升级，请先阅读完整发布说明。</p>}
         {diskVersion && info && <p className="version-drift">
-          本地代码已同步至 {displayVersion(diskVersion)}，当前运行 {displayVersion(info.current_version)}。
-          {diskVersion === latest && canApply
-            ? "平滑更新将校验前端产物与依赖，再重启生效。"
-            : <>准备好前端产物与依赖后，请按部署方式重启服务（<code>python -m backend.ops.server_ctl restart</code>）。</>}
+          本机已下载 {displayVersion(diskVersion)}，当前运行 {displayVersion(info.current_version)}。
+          {canFinishFromWeb
+            ? "更新前会自动检查界面和所需组件，重启后生效。"
+            : "请联系管理员完成更新并重启。"}
         </p>}
         {status && <p role="status">{status}</p>}
         {error && <p role="alert">{error}</p>}
         {info?.pending_update.rollback_error && <p role="alert">{info.pending_update.rollback_error}</p>}
-        {latest && !info?.can_apply && !manual && (
-          info?.deploy_mode === "external" || !info?.can_check
-            ? <p>当前会话无法从网页安装，请联系部署管理员更新。</p>
-            : <p>网页更新不可用。若服务由外部托管，请在托管器外的安装目录运行 <code>python -m backend.ops.updater apply</code>。</p>
-        )}
+        {webInstallUnavailable && <p>当前无法从网页更新，请联系管理员。</p>}
+        {(showManualRestart || showManualApply) && <details>
+          <summary>命令行手动更新</summary>
+          {showManualRestart && <p>准备好界面文件和依赖后，按部署方式重启。若由 Neko 自行管理，可运行 <code>python -m backend.ops.server_ctl restart</code>。</p>}
+          {showManualApply && <p>若服务由外部托管，请在托管器外的安装目录运行 <code>python -m backend.ops.updater apply</code>。</p>}
+        </details>}
       </div>
       <div className="row">
         <button type="button" className="pill" disabled={Boolean(busy) || !canCheck || pending}

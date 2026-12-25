@@ -213,7 +213,7 @@ export function ContinuationBanner({ turn }: { turn: Pick<Turn, "content" | "con
   const instruction = content.slice(prefix?.[0].length ?? 0).trim();
   const id = meta?.plan_id ?? prefix?.[1];
   const tasks = meta?.subtasks ?? [];
-  const status = meta?.halt_reason ? "已熔断"
+  const status = meta?.halt_reason ? "已自动暂停"
     : meta?.status === "failed" ? "未完成" : meta?.status === "cancelled" ? "已停止" : "";
   const linked = tasks.slice(0, 2).map(task => `#${task.id}（${callbackLabels[task.callback_status]}）`).join("、");
   const label = [
@@ -280,7 +280,7 @@ export function CallbackDelivery({ meta, reportPath, reportChars, executionLabel
       </div>
     </details>}
     <button type="button" className="callback-execution" onClick={() => setOpen(true)}>
-      {executionLabel ?? "查看执行轨迹"} <ArrowUpRight aria-hidden="true" />
+      {executionLabel ?? "查看执行步骤"} <ArrowUpRight aria-hidden="true" />
     </button>
     <ReportChip id={drawerProps.id} filename={reportPath} chars={reportChars}
       fallbackTitle="后台任务完整报告" json={drawerProps.json} />
@@ -1039,10 +1039,10 @@ function ExecutionDrawer({
               )}
               {(task.tokens > 0 || cacheRate) && (
                 <div className="exec-kpi-item">
-                  <span className="exec-kpi-label">Token / 缓存</span>
+                  <span className="exec-kpi-label">用量与缓存</span>
                   <strong className="exec-kpi-val">
-                    {formatTokensCompact(task.tokens) || "0 tok"}
-                    {cacheRate ? ` · 命中 ${cacheRate}` : ""}
+                    {formatTokensCompact(task.tokens) || "0 字词单位"}
+                    {cacheRate ? ` · 缓存复用 ${cacheRate}` : ""}
                   </strong>
                 </div>
               )}
@@ -1092,7 +1092,7 @@ function ExecutionDrawer({
                   </button>
                 </div>
                 <pre ref={liveBoxRef} className="exec-live-output">
-                  {task.live_output || "等待模型输出流式正文…"}
+                  {task.live_output || "正在等待回复…"}
                 </pre>
               </section>
             ) : task.result ? (
@@ -1142,7 +1142,7 @@ function ExecutionDrawer({
             {/* Block 3: Expandable Merged Trajectory List */}
             <section className="subtask-section">
               <div className="exec-section-head">
-                <small className="subtask-section-label">执行轨迹 · 按步骤合并（最新在前）</small>
+                <small className="subtask-section-label">执行步骤（最新在前）</small>
                 {stats && stats.step_counts.failed > 0 && (
                   <span className="exec-failed-badge">{stats.step_counts.failed} 项异常</span>
                 )}
@@ -1234,7 +1234,7 @@ function ExecutionDrawer({
             {threadMessages.length > 0 && (
               <section className="subtask-section exec-thread-section">
                 <small className="subtask-section-label">
-                  任务对话线程（抽屉直聊不刷屏主会话）
+                  任务内追问（不会发到主对话）
                 </small>
                 <div className="exec-thread-list">
                   {threadMessages.map((msg) => (
@@ -1248,13 +1248,13 @@ function ExecutionDrawer({
                         </span>
                         {msg.role === "user" && msg.turn_seq > 1 && (
                           <span className={"exec-msg-mode " + msg.mode}>
-                            {msg.mode === "steer" ? "立即纠偏" : "顺延追加"}
+                            {msg.mode === "steer" ? "立刻调整" : "稍后处理"}
                           </span>
                         )}
                         {msg.role === "user" && msg.status !== "done" && (
                           <span className={"exec-msg-status " + msg.status}>
                             {msg.status === "pending"
-                              ? "待注入"
+                              ? "等待送达"
                               : msg.status === "processing"
                                 ? "执行中"
                                 : "失败"}
@@ -1281,24 +1281,26 @@ function ExecutionDrawer({
       {/* Fixed Bottom Bar: Direct Drawer Chat Composer */}
       <footer className="execution-composer">
         {isActive && (
-          <div className="exec-mode-bar" role="radiogroup" aria-label="注入模式">
+          <div className="exec-mode-bar" role="radiogroup" aria-label="发送时机">
             <button
               type="button"
               role="radio"
               aria-checked={sendMode === "queue"}
               className={"exec-mode-pill" + (sendMode === "queue" ? " active" : "")}
+              title="不打断当前步骤，做完后再处理这条消息"
               onClick={() => setSendMode("queue")}
             >
-              顺延追加 (queue)
+              等当前步骤结束
             </button>
             <button
               type="button"
               role="radio"
               aria-checked={sendMode === "steer"}
               className={"exec-mode-pill steer" + (sendMode === "steer" ? " active" : "")}
+              title="会在当前任务中尽快处理，可能打断正在进行的步骤"
               onClick={() => setSendMode("steer")}
             >
-              立即纠偏 (steer)
+              立刻调整方向
             </button>
           </div>
         )}
@@ -1316,8 +1318,8 @@ function ExecutionDrawer({
             disabled={sending}
             placeholder={
               isActive
-                ? "向运行中的任务补充说明或纠偏…"
-                : "基于当前上下文继续追问或执行…"
+                ? "给正在运行的任务补充说明…"
+                : "接着这个任务提问，或请 Neko 继续做…"
             }
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -1332,7 +1334,7 @@ function ExecutionDrawer({
             className="exec-send-btn"
             disabled={sending || !draft.trim()}
             aria-label="发送给子任务"
-            title={isActive ? (sendMode === "steer" ? "立即纠偏" : "顺延追加") : "续聊"}
+            title={isActive ? (sendMode === "steer" ? "立刻调整" : "稍后处理") : "续聊"}
           >
             <ArrowUp aria-hidden="true" />
           </button>

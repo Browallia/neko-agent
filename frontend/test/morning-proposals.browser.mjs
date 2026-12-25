@@ -137,7 +137,7 @@ test("Tide brief switches from live actions to the matching day and keeps the re
   assert.equal(await selected.evaluate(el => getComputedStyle(el, "::after").content), "none");
   assert.equal(await page.getByLabel("选择简报日期").inputValue(), day);
   await page.keyboard.press("Escape");
-  await briefCard.getByText("查看完整 Dreaming").click();
+  await briefCard.getByText("查看完整整理报告").click();
   await page.locator(".dream-details").getByText("记忆内容").waitFor();
   await page.locator(".dream-hero").click();
   assert.ok(await page.locator(".dream-details").evaluate(el => el.inert && !el.offsetHeight));

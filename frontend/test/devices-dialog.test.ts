@@ -77,7 +77,7 @@ test("default 0.0.0.0 LAN mode issues a one-time code and renders QR immediately
   assert.equal(issued(), 1);
   assert.equal(container.querySelector<HTMLInputElement>('input[aria-label="设备连接链接"]')?.value,
     "http://192.168.1.25:8000/?pair=ABCD2345");
-  assert.equal(container.textContent?.includes("当前仅监听本机"), false);
+  assert.equal(container.textContent?.includes("当前仅允许本机访问"), false);
 });
 
 test("proxy access issues a one-time code and displays a QR without the loopback warning", async t => {
@@ -85,7 +85,7 @@ test("proxy access issues a one-time code and displays a QR without the loopback
   assert.equal(issued(), 1);
   assert.equal(container.querySelector<HTMLInputElement>('input[aria-label="设备连接链接"]')?.value,
     "https://example.com/neko/?pair=ABCD2345");
-  assert.equal(container.textContent?.includes("当前仅监听本机"), false);
+  assert.equal(container.textContent?.includes("当前仅允许本机访问"), false);
   assert.equal(container.querySelectorAll(".devices-address option").length, 1);
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
   assert.ok(container.querySelector('svg[aria-label="设备连接二维码"]'));
@@ -94,7 +94,7 @@ test("proxy access issues a one-time code and displays a QR without the loopback
 test("proxy in local-only mode asks for token auth without issuing a code", async t => {
   const { container, issued } = await mount(t, "https://example.com/neko/", devices("local_only"));
   assert.equal(issued(), 0);
-  assert.match(container.textContent ?? "", /反向代理地址扫码接入需启用令牌鉴权/);
+  assert.match(container.textContent ?? "", /当前网址暂不能扫码连接.*开启访问口令保护/);
   assert.equal(container.querySelector(".devices-qr"), null);
   assert.equal(container.querySelector('input[aria-label="设备连接链接"]'), null);
 });
@@ -102,7 +102,9 @@ test("proxy in local-only mode asks for token auth without issuing a code", asyn
 test("direct loopback access stays blocked when no backend endpoint exists", async t => {
   const { container, issued } = await mount(t, "http://127.0.0.1:8000/", devices("token"));
   assert.equal(issued(), 0);
-  assert.match(container.textContent ?? "", /当前仅监听本机.*未生成局域网二维码/);
+  assert.match(container.textContent ?? "", /当前仅允许本机访问.*手机还不能扫码连接/);
+  assert.equal(container.querySelector("details")?.hasAttribute("open"), false);
+  assert.match(container.querySelector("details")?.textContent ?? "", /HOST=0.0.0.0.*NEKO_PUBLIC_URL/);
   assert.equal(container.querySelector('input[aria-label="设备连接链接"]'), null);
 });
 
@@ -113,7 +115,7 @@ test("existing tunnel endpoint still pairs from localhost without a misleading w
   assert.equal(issued(), 1);
   assert.equal(container.querySelector<HTMLInputElement>('input[aria-label="设备连接链接"]')?.value,
     "https://tunnel.example.net/?pair=ABCD2345");
-  assert.equal(container.textContent?.includes("当前仅监听本机"), false);
+  assert.equal(container.textContent?.includes("当前仅允许本机访问"), false);
 });
 
 test("matching backend endpoint appears once and beats a previously saved address", async t => {
@@ -125,12 +127,12 @@ test("matching backend endpoint appears once and beats a previously saved addres
   assert.equal(options.length, 2);
   assert.equal(container.querySelector<HTMLSelectElement>(".devices-address select")?.value,
     "https://example.com/neko/");
-  assert.match(options[1].textContent ?? "", /自定义 · HTTPS · Configured/);
+  assert.match(options[1].textContent ?? "", /自定义地址 · Configured/);
 });
 
 test("LAN legacy mode never offers a proxy address without a token", async t => {
   const { container, issued } = await mount(t, "https://example.com/neko/", devices("lan"));
   assert.equal(issued(), 0);
-  assert.match(container.textContent ?? "", /反向代理地址扫码接入需启用令牌鉴权.*移除 AGENT_LAN/);
+  assert.match(container.textContent ?? "", /当前网址暂不能扫码连接.*开启访问口令保护/);
   assert.equal(container.querySelector('input[aria-label="设备连接链接"]'), null);
 });

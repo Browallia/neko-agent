@@ -11,7 +11,7 @@ export function useTextSetting(
   const [error, setError] = useState("");
   const pending = useRef(false);
   const dirty = saved !== undefined && text !== saved;
-  const label = path === "profile" ? "个人画像" : "交互行为规则";
+  const label = path === "profile" ? "关于我" : "回复风格与习惯";
 
   async function sync(save: boolean) {
     if (pending.current || save !== dirty) return;
@@ -65,7 +65,7 @@ export function useTextSetting(
             disabled={busy || !dirty}
             onClick={() => sync(true)}
           >
-            {path === "profile" ? "保存画像" : "保存规则"}
+            {path === "profile" ? "保存关于我" : "保存回复偏好"}
           </button>
           {busy && <span>{dirty ? "保存中…" : "加载中…"}</span>}
           {error && <span role="alert">{error}</span>}

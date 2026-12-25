@@ -296,13 +296,18 @@ test("Trust confirmation distinguishes a sandbox from same-origin opt-in on a 39
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, serviceWorkers: "block", reducedMotion: "reduce" });
   page.setDefaultTimeout(7500);
   const api = await mock(page);
-  for (const [item, tier, buttonLabel] of [[trustSandbox, "sandbox_iframe", "信任并启用"], [trustTrusted, "trusted_esm", "确认高信任并启用"]]) {
+  for (const [item, tier, buttonLabel] of [[trustSandbox, "sandbox_iframe", "信任并启用"], [trustTrusted, "trusted_esm", "确认风险并启用"]]) {
     await page.goto(base + `/#plugins/${item.manifest.id}`);
     const toggle = page.getByRole("switch", { name: `启用 ${item.manifest.name}` });
     assert.equal(await toggle.getAttribute("data-neko-protected"), "plugin-controls");
     await toggle.click();
     const dialog = page.getByRole("dialog", { name: `启用「${item.manifest.id}」` });
-    await dialog.getByText(tier, { exact: true }).waitFor();
+    const details = dialog.getByText("查看技术细节", { exact: true });
+    const rawTier = dialog.getByText(tier, { exact: true });
+    assert.equal(await rawTier.isVisible(), false);
+    await details.click();
+    await rawTier.waitFor();
+    await details.click();
     assert.equal(await dialog.getAttribute("data-neko-protected"), "plugin-trust-dialog");
     const confirm = dialog.getByRole("button", { name: buttonLabel, exact: true });
     const box = await confirm.boundingBox();
