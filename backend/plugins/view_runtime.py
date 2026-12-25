@@ -310,7 +310,7 @@ def theme_metadata(package, *, editing=False, detail=False):
         "plugin_id": package.id,
         "fingerprint": package.fingerprint,
         "has_custom_css": any(item.get("has_package_styles") for item in palettes.values()),
-        "palettes": compile_theme(palettes, overrides),
+        "palettes": compile_theme(palettes, overrides, package.theme_effects),
     }
     if editing:
         defaults = compile_theme(palettes, {})

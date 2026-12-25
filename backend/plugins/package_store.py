@@ -287,15 +287,18 @@ def read_package(source, *, builtins, config_path, vault, validate_values):
         for key, value in vault.read(plugin_id).items()
         if fields.get(key, {}).get("x-secret")
     }
+    effects = {}
     if palettes is None:
         validate_values(manifest.get("config_schema", EMPTY_SCHEMA), cfg | values)
     elif isinstance(saved.get("palettes"), dict):
         # An update may remove a palette or an asset referenced by saved overrides.
         for key, override in saved["palettes"].items():
             try:
-                theme_validator.compile_theme(palettes, {key: override})
+                compiled = theme_validator.compile_effects(palettes, {key: override})
+                theme_validator.compile_theme(palettes, {key: override}, compiled)
             except ValueError:
                 continue
+            effects.update(compiled)
             cfg.setdefault("palettes", {})[key] = override
     return Package(
         manifest,
@@ -308,6 +311,7 @@ def read_package(source, *, builtins, config_path, vault, validate_values):
         values,
         origin=origin,
         theme_palettes=palettes,
+        theme_effects=effects,
         theme_asset_types=types,
     )
 
@@ -530,10 +534,12 @@ def prepare_theme_config(package, patch, clear):
         raise PluginError("配置包含未知字段")
     cfg = package.config | patch
     try:
-        theme_validator.compile_theme(package.theme_palettes, cfg.get("palettes", {}))
+        overrides = cfg.get("palettes", {})
+        effects = theme_validator.compile_effects(package.theme_palettes, overrides)
+        theme_validator.compile_theme(package.theme_palettes, overrides, effects)
     except ValueError as exc:
         raise PluginError(str(exc)) from None
-    return cfg, json.dumps(cfg, ensure_ascii=False, allow_nan=False), {}
+    return cfg, json.dumps(cfg, ensure_ascii=False, allow_nan=False), {}, effects
 
 
 def prepare_config(package, patch, clear, validate_values):

@@ -2920,7 +2920,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   {pendingCount}<span>项后台处理中</span>
                 </button>
               )}
-              {themePage && plugins && <span className="theme-static theme-header-status">纯静态主题 · 零权限</span>}
+              {themePage && plugins && <span className="theme-static theme-header-status">仅改变外观</span>}
               {!chat && !topicRoute && (
                 <button className="pill" onClick={() => go("主会话")}>
                   回到主会话 <ArrowUpRight />

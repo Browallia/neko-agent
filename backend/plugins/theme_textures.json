@@ -1,0 +1,19 @@
+{
+  "areas": {
+    "bubbles": {"label": "对话气泡", "parts": {"bubble-user": "--bg-user-bubble", "bubble-assistant": "--bg-surface"}, "blur": true},
+    "sidebar": {"label": "侧边栏", "parts": {"sidebar": "--bg-sidebar"}, "blur": true},
+    "composer": {"label": "输入框", "parts": {"composer": "--bg-surface"}, "blur": true},
+    "canvas": {"label": "背景画布", "parts": {"shell": "--bg-canvas"}, "blur": false},
+    "cards": {"label": "卡片浮层", "parts": {"viz-card": "--bg-surface"}, "blur": true}
+  },
+  "background": "background-color: color-mix(in srgb, var({color}) {solid}%, transparent);",
+  "glass": "backdrop-filter: blur({blur}px);",
+  "paper": "background-image: linear-gradient(145deg, color-mix(in srgb, var(--accent-soft) 30%, transparent), transparent);",
+  "shadow": "0 3px {shadow}px color-mix(in srgb, var(--text-primary) 22%, transparent)",
+  "edges": {
+    "off": "",
+    "fine": "inset 0 0 0 1px var(--border-default)",
+    "tide": "inset 0 0 0 1px color-mix(in srgb, var(--accent-primary) 46%, transparent)",
+    "warm": "inset 0 0 0 2px color-mix(in srgb, var(--text-secondary) 32%, transparent)"
+  }
+}

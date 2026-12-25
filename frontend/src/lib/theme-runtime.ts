@@ -1,3 +1,4 @@
+import type { Textures } from "./theme-textures.ts";
 import { applyAppearance, resolveTheme, type Appearance, type Palette, type ResolvedTheme } from "./theme.ts";
 import { setThemeAssets } from "./theme-assets.ts";
 
@@ -29,6 +30,8 @@ export type ThemeOverrides = Record<string, {
   assets?: Record<string, string | null>;
   thinking?: Partial<ThinkingTheme>;
   disable_package_styles?: boolean;
+  textures?: Textures;
+  custom_css?: string;
 }>;
 export type PluginTheme = { plugin_id: string; fingerprint: string; palettes: ThemePalette[]; images: string[]; overrides?: ThemeOverrides; defaults?: ThemePalette[]; has_custom_css?: boolean; package_styles?: Record<string, string> };
 export type ThemeChoice = ThemePalette & { key: string; pluginId: string; fingerprint: string; enabled: boolean };
@@ -116,7 +119,7 @@ export function themeBlockKey(pluginId: string, fingerprint: string, css?: Packa
   return `${pluginId}:${fingerprint}:${css?.config_hash ?? ""}`;
 }
 
-export function assetDeclarations(css: PackageThemeCss | undefined, fonts: ThemeFont[],
+export function assetDeclarations(css: Pick<PackageThemeCss, "assets"> | undefined, fonts: ThemeFont[],
   urls: ReadonlyMap<string, string>, fontNames: ReadonlyMap<string, string>) {
   const tokens: Tokens = {};
   css?.assets.forEach((path, index) => {

@@ -13,10 +13,11 @@ from starlette.requests import ClientDisconnect
 
 from backend.core.auth_token import has_proxy_headers
 from backend.plugins import http as plugin_http
-from backend.plugins import installer, manager
+from backend.plugins import installer, manager, theme_validator
 from backend.plugins.manifest import WEBHOOK_DEFAULT_BODY_BYTES, WEBHOOK_DEFAULT_RATE
 from backend.plugins.sdk import WebhookRequest
 from backend.plugins.secrets import redact_data
+from backend.plugins.theme_customization import MAX_HAND_BYTES, HandStyleError
 from backend.runtime import aux_llm
 from backend.runtime.app_mcp import PLUGIN_BRIDGE_PATH
 from backend.runtime.provider_registry import registry as runtime_registry
@@ -33,6 +34,16 @@ class ConfigPatch(BaseModel):
 
     config: dict[str, Any] = Field(default_factory=dict)
     clear_secrets: list[str] = Field(default_factory=list)
+
+
+class ThemeStyleDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    palette_id: str = Field(max_length=32)
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    css: str = Field(default="", max_length=MAX_HAND_BYTES)
+    disable_package_styles: bool = False
+    textures: dict = Field(default_factory=dict, max_length=5)
 
 
 class HostPreferencesPatch(BaseModel):
@@ -133,6 +144,28 @@ async def plugin_theme_asset(plugin_id: str, asset_path: str, fingerprint: str |
         "Vary": "Authorization",
         "Cache-Control": "no-store",
     })
+
+
+@router.post("/api/plugins/{plugin_id}/theme/validate-css")
+def validate_theme_styles(plugin_id: str, body: ThemeStyleDraft, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        package = get_host().get(plugin_id)
+    except manager.PluginError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
+    if not package.is_static_theme or body.palette_id not in package.theme_palettes:
+        raise HTTPException(404, "找不到这套配色")
+    if package.fingerprint != body.fingerprint:
+        raise HTTPException(409, "主题已更新，请重新打开设置")
+    try:
+        result = theme_validator.compile_effects(package.theme_palettes, {body.palette_id: {
+            "custom_css": body.css, "disable_package_styles": body.disable_package_styles, "textures": body.textures,
+        }})[body.palette_id]
+    except HandStyleError as exc:
+        return {"ok": False, "diagnostic": {"line": exc.line, "message": str(exc)}}
+    except ValueError:
+        return {"ok": False, "diagnostic": {"message": "有无法应用的质感设置，请重新选择。"}}
+    return {"ok": True, **{key: result[key] for key in ("package_preview", "hand_preview", "assets")}}
 
 
 @router.post("/api/plugins/registry")

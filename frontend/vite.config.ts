@@ -9,6 +9,7 @@ export default defineConfig({
   server: { fs: { allow: [
     fileURLToPath(new URL(".", import.meta.url)),
     fileURLToPath(new URL("../backend/plugins/theme_palettes.json", import.meta.url)),
+    fileURLToPath(new URL("../backend/plugins/theme_textures.json", import.meta.url)),
   ] } },
   plugins: [
     nekoCssLayers(),

@@ -29,9 +29,9 @@ export function BaselineBanner({ name, disable, restore, exit }: {
         <ShieldAlert aria-hidden="true" />
         <div>
           <strong className="baseline-title-desktop">已启用安全基线模式（内置默认界面）</strong>
-          <strong className="baseline-title-mobile">安全基线模式已生效</strong> <code>?baseline-ui=1</code>
+          <strong className="baseline-title-mobile">安全基线模式已生效</strong>
           <p>{message || (name
-            ? `已跳过主题插件「${name}」的样式与资产，当前使用内置「潮汐青」默认外观。`
+            ? `已跳过主题插件「${name}」的外观效果与插画，当前使用内置「潮汐青」默认外观。`
             : "已跳过自定义主题，当前使用内置「潮汐青」默认外观。")}</p>
         </div>
       </div>

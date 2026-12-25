@@ -147,3 +147,12 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 - **语法**：支持受限颜色、渐变、边框、阴影、字体、`@media`、属性形式 `@supports` 和本地 `@keyframes`；私有 `--theme-*` 变量限颜色，宿主视觉变量只读。禁止 `url()`、`!important`、`@import`、自定义 `@layer`、任意后代/类名选择器、控制可见性和任意定位。校验失败时整个包拒绝加载，而不是尝试修补 CSS。减少动效模式仍由宿主接管。
 - **资源与配额**：`theme-asset()` 只接受 `assets/` 内的包图片，计入 1 MiB/资源和 32 个声明资源的现有上限；CSS 最多引用 16 个不同图片。宿主鉴权下载后提供 Blob URL；未声明文件不可通过主题资产接口读取。每色板合计最多 32 KiB、每包 CSS 合计最多 64 KiB；每色板最多 200 条规则、每条最多 8 个选择器、最多 1,000 条声明、单值最多 128 个有效 token；条件最多两层、最多 8 组动画且每组最多 10 帧。
 - **恢复**：`config.palettes[色板ID].disable_package_styles: true` 只停用包内样式，不更改 Token、插画或字体，也不改变包指纹。CSS 不进入 8 KiB 首屏快照，不注入插件 iframe；`?baseline-ui=1` 或 `#baseline-ui` 可跳过整套插件主题。
+
+### 用户质感与手写样式
+
+主题配置中的「进阶质感与微调」修改的是本机的色板覆写，不改动插件包、信任指纹或其他用户的配置。保存仍走 `PATCH /api/plugins/{id}/config`，在原有 `config.palettes[色板ID]` 内新增两个可选字段：
+
+- `textures`：以 `bubbles`、`sidebar`、`composer`、`canvas`、`cards` 为键。每项有整数 `blur`（0–16，画布必须为 0）、`light`（0–38）、`shadow`（0–20）、`edge`（`off` / `fine` / `tide` / `warm`）和布尔值 `paper`。省略某部位即沿用主题默认效果。
+- `custom_css`：最多 16 KiB。复用包样式的白名单，但不能引用资源（包括 `theme-asset()`）。除了文档上方的标准写法，手写区还接受裸部位名，例如 `对话气泡 { box-shadow: inset 0 0 0 1px #599c8a66; }`；对话气泡会匹配用户与助手两种气泡，仍受各自的保护规则约束。
+
+已鉴权的 `POST /api/plugins/{id}/theme/validate-css` 接受 `{palette_id, fingerprint, textures?, css?, disable_package_styles?}`。此接口不保存内容。成功时返回 `{ok: true, package_preview, hand_preview, assets}`，其中两个样式表只匹配独立预览舞台；失败时返回 `{ok: false, diagnostic}`，不会退回部分通过的手写规则。保存会重新校验，并按「包内效果 → 质感调整 → 手写样式」的源码顺序编译，仍遵循正常选择器优先级。每色板合并后继续受 32 KiB、200 条规则、1,000 条声明和 8 组动画上限约束。安全基线也会跳过用户保存的样式。

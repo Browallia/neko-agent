@@ -12,6 +12,7 @@ from .theme_css_sanitizer import (
     MAX_PACKAGE_CSS,
     sanitize_stylesheets,
 )
+from .theme_customization import compile_customization
 
 
 @cache
@@ -302,7 +303,7 @@ def normalize_theme(theme):
 def compile_palette(base, overrides=None, image_paths=()):
     """Compile the validated inputs into scalar declarations for the theme layer."""
     override = {} if overrides is None else overrides
-    _object(override, ("extends", "tokens", "assets", "thinking", "disable_package_styles"), "覆写")
+    _object(override, ("extends", "tokens", "assets", "thinking", "disable_package_styles", "textures", "custom_css"), "覆写")
     require(isinstance(override.get("disable_package_styles", False), bool),
             "disable_package_styles 须为布尔值")
     inherited = override.get("extends", base["extends"])
@@ -336,6 +337,7 @@ def compile_palette(base, overrides=None, image_paths=()):
         "thinking": thinking,
         "assets": {slot: path for slot, path in assets.items() if path is not None},
     }
+    palette.pop("_stylesheet", None)
     palette.pop("styles", None)
     palette.pop("preview_css", None)
     if override.get("disable_package_styles"):
@@ -403,6 +405,7 @@ def compile_package_styles(palettes, files, namespace):
         except ValueError as exc:
             raise ValueError(f"色板 {key}（{'、'.join(paths)}）：{exc}") from None
         all_css_assets.update(compiled.assets)
+        palette["_stylesheet"] = compiled
         palette["has_package_styles"] = True
         palette["preview_css"] = compiled.preview_css
         palette["custom_css"] = {
@@ -435,18 +438,29 @@ def validate_files(palettes, files, namespace=""):
     return types
 
 
-def compile_theme(palettes, overrides):
+def compile_effects(palettes, overrides):
     _object(overrides, palettes, "色板配置")
-    paths = {
-        path
-        for path, mime in asset_types(palettes).items()
-        if mime.startswith("image/")
-    }
-    require(
-        all(isinstance(value, dict) for value in overrides.values()),
-        "无效的主题色板配置",
-    )
-    return [
-        compile_palette(item, overrides.get(key, {}), paths)
-        for key, item in palettes.items()
-    ]
+    colors = builtin_palettes()["tide"]["light"].keys() - {"--brand-ollama", "--brand-local"}
+    effects = {}
+    for key, override in overrides.items():
+        require(isinstance(override, dict), "无效的主题色板配置")
+        if "custom_css" in override or "textures" in override:
+            effects[key] = compile_customization(palettes[key], override, colors)
+    return effects
+
+
+def compile_theme(palettes, overrides, effects=None):
+    _object(overrides, palettes, "色板配置")
+    paths = {path for path, mime in asset_types(palettes).items() if mime.startswith("image/")}
+    require(all(isinstance(value, dict) for value in overrides.values()), "无效的主题色板配置")
+    if effects is None:
+        effects = compile_effects(palettes, overrides)
+    result = []
+    for key, item in palettes.items():
+        palette = compile_palette(item, overrides.get(key, {}), paths)
+        if key in effects:
+            palette.pop("custom_css", None)
+            if effects[key]["css"]:
+                palette["custom_css"] = effects[key]["css"]
+        result.append(palette)
+    return result

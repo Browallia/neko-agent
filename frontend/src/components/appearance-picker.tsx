@@ -90,7 +90,7 @@ export function AppearancePicker({ theme, palette, setTheme, setPalette, choices
             </span>
             <span className="theme-card-copy">
               <span className="theme-card-name">{choice.name} {choice.english_name && <span lang="en">{choice.english_name}</span>}
-                <span className="theme-static" title="static_theme">纯静态</span>
+                <span className="theme-static">外观主题</span>
                 {choice.contrast_warnings.length > 0 && <span className="theme-warning"><TriangleAlert size={11} />低对比度</span>}</span>
               <span className="theme-card-description">基于{paletteLabels[choice.extends][0]}{choice.description && ` · ${choice.description}`}{!choice.enabled && " · 未启用"}</span>
             </span>

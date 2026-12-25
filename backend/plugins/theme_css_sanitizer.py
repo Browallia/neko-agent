@@ -32,6 +32,9 @@ from .theme_css_values import (
 MAX_PALETTE_CSS = 32 * 1024
 MAX_PACKAGE_CSS = 64 * 1024
 MAX_CSS_ASSETS = 16
+MAX_RULES = 200
+MAX_DECLARATIONS = 1000
+MAX_KEYFRAMES = 8
 IMAGE_EXTENSIONS = {".png", ".jpeg", ".jpg", ".webp"}
 ANCESTORS = {"shell", "sidebar", "chat-thread", "bubble-assistant", "header"}
 LEAVES = {
@@ -260,16 +263,21 @@ class Stylesheet:
     assets: tuple[str, ...]
     rule_count: int
     bytes: int
+    declaration_count: int
+    keyframe_count: int
 
 
 class Compiler:
-    def __init__(self, colors, families):
+    def __init__(self, colors, families, aliases, allow_assets):
+        self.aliases = aliases
+        self.allow_assets = allow_assets
         self.assets = {}
         self.rules = self.count = 0
         self.values = Values(colors, families, self.asset)
         self.opacity_frames = set()
 
     def asset(self, t):
+        check(self.allow_assets, t, "用户样式不支持资源引用")
         path = t.value
         check(
             safe_doc_path(path)
@@ -294,7 +302,7 @@ class Compiler:
 
     def add_rule(self, rule):
         self.rules += 1
-        check(self.rules <= 200, rule, "色板最多 200 条 CSS 规则")
+        check(self.rules <= MAX_RULES, rule, "色板最多 200 条 CSS 规则")
 
     def declarations(self, content, selectors=(), animation=None):
         result = []
@@ -303,7 +311,7 @@ class Compiler:
         ):
             check(d.type == "declaration", d, "无效的 CSS 声明或嵌套规则")
             self.count += 1
-            check(self.count <= 1000, d, "色板最多 1000 条 CSS 声明")
+            check(self.count <= MAX_DECLARATIONS, d, "色板最多 1000 条 CSS 声明")
             check(not d.important, d, "禁止 !important")
             name = d.name if d.name.startswith("--") else d.lower_name
             if animation is None:
@@ -444,11 +452,17 @@ class Compiler:
             )
             name = args[0].value
             check(
-                name not in self.values.names and len(self.values.names) < 8,
+                name not in self.values.names and len(self.values.names) < MAX_KEYFRAMES,
                 rule,
                 "@keyframes 名称不能重复，且色板最多 8 个动画",
             )
             self.values.names[name] = f"neko-theme-{prefix}-{name}"
+
+    def selectors(self, tokens, rule):
+        clean = atoms(tokens)
+        if len(clean) == 1 and clean[0].type == "ident" and clean[0].value in self.aliases:
+            return [Selector(part) for part in self.aliases[clean[0].value]]
+        return [parse_selector(tokens, rule)]
 
     def emit(self, rules, depth=0):
         css, preview = [], []
@@ -456,9 +470,11 @@ class Compiler:
             self.add_rule(rule)
             if rule.type == "qualified-rule":
                 selectors = [
-                    parse_selector(part, rule)
+                    selector
                     for part in groups(rule.prelude, ",", rule, 8)
+                    for selector in self.selectors(part, rule)
                 ]
+                check(len(selectors) <= 8, rule, "单条规则最多包含 8 个部位")
                 declarations = self.declarations(rule.content, selectors)
                 # Segment mixed selector lists so generated pseudo-element
                 # geometry never lands on a real element or ::selection.
@@ -520,12 +536,14 @@ class Compiler:
         return "\n".join(css), "\n".join(preview)
 
 
-def sanitize_stylesheets(sources, *, colors=(), families=None, namespace=""):
+def sanitize_stylesheets(
+    sources, *, colors=(), families=None, namespace="", aliases=None, allow_assets=True
+):
     """Compile independently closed UTF-8 files into one palette stylesheet."""
     size = sum(map(len, sources.values()))
     check(size <= MAX_PALETTE_CSS, location("", 0), "单色板 CSS 不得超过 32 KiB")
     rules = []
-    compiler = Compiler(colors, families or {})
+    compiler = Compiler(colors, families or {}, aliases or {}, allow_assets)
     for path, data in sources.items():
         try:
             text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
@@ -561,4 +579,6 @@ def sanitize_stylesheets(sources, *, colors=(), families=None, namespace=""):
         location("", 0),
         "禁止输出不安全的 CSS",
     )
-    return Stylesheet(css, preview, tuple(compiler.assets), compiler.rules, size)
+    return Stylesheet(
+        css, preview, tuple(compiler.assets), compiler.rules, size, compiler.count, len(compiler.values.names)
+    )

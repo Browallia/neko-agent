@@ -333,7 +333,7 @@ function PluginTrustDialog({ item, confirm, dismiss }: { item: Plugin; confirm()
     <div className="plugin-trust-body">
       {high ? <p><strong>与主界面同源运行。</strong>桥接接口虽限制作用域，工作台脚本仍能访问主界面、浏览器存储及登录令牌。只为你信任的来源启用。</p>
         : tier && <p><strong>异源沙箱，不暴露登录令牌。</strong>工作台不能读主界面或宿主存储，CSP 阻止外部资源加载与直接网络 API；宿主桥只代理本插件能力。</p>}
-      {item.theme ? <p><strong>纯静态外观主题（static_theme）</strong><br />零 Python 代码执行 · 零网络权限。</p>
+      {item.theme ? <p><strong>外观主题</strong><br />只改变外观，不添加功能，也不会主动联网。</p>
         : <p>上述隔离仅适用于工作台前端。插件的后端代码仍在 Neko 宿主进程中运行。</p>}
       <div><strong>声明权限</strong>
         {item.manifest.permissions?.length ? <ul>{item.manifest.permissions.map(permission =>
@@ -622,8 +622,8 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
             </div>}
           </div>
           {category === "theme" && <div className="theme-section-banner">
-            <strong><ShieldCheck size={17} />纯静态外观主题（static_theme）</strong>
-            <span>零 Python 代码执行 · 零网络权限 · 停用或恢复默认即刻回到内置潮汐青</span>
+            <strong><ShieldCheck size={17} />外观主题</strong>
+            <span>只改变外观，停用或恢复默认即可回到潮汐青</span>
           </div>}
           {!installed.length && <p role="status">没有匹配的插件</p>}
           <ul className={category === "theme" ? "theme-plugin-list" : "plugin-grid"}>
@@ -634,7 +634,7 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
                 <div className="theme-tile-icon"><PaletteIcon size={21} aria-hidden="true" /></div>
                 <div className="theme-tile-copy">
                   <div className="theme-tile-name"><h3>{item.manifest.name}</h3><small>v{item.manifest.version}</small>
-                    <span className="theme-static">static_theme · 纯静态</span>
+                    <span className="theme-static">外观主题</span>
                     <ThemeSwatches colors={theme.swatches[currentResolvedTheme()]} />
                     {theme.contrast_warnings.length > 0 && <span className="theme-warning"><TriangleAlert size={12} />低对比度提示</span>}
                   </div>
@@ -845,7 +845,10 @@ export function PluginsView({ api, themeApi = api, directory, navigationGuard, w
 
   function update(id: string, suffix: string, options: RequestInit, activate?: string) {
     return mutate(async (signal) => {
-      const response = await api("plugins/" + encodeURIComponent(id) + suffix, { ...options, signal });
+      const response = await api("plugins/" + encodeURIComponent(id) + suffix, { ...options, signal }).catch(error => {
+        if (plugin?.theme && suffix === "/config") throw Error("没有保存成功，请检查各套配色的设置后重试。");
+        throw error;
+      });
       if (signal.aborted) return;
       if (options.method === "DELETE") {
         clearPluginUiStorage(id);
@@ -980,7 +983,7 @@ export function PluginsView({ api, themeApi = api, directory, navigationGuard, w
       {!plugin && feedback}
       {!catalog && !loadError && <p role="status">正在加载插件…</p>}
       {catalog && (plugin?.theme ? <ThemeConfigPage key={selected + ":" + plugin.fingerprint}
-        plugin={plugin} api={themeApi} busy={busy} activePalette={currentTheme?.pluginId === selected ? currentTheme.id : undefined}
+        plugin={plugin} api={api} assetApi={themeApi} busy={busy} activePalette={currentTheme?.pluginId === selected ? currentTheme.id : undefined}
         leave={() => { if (!request.current && confirmLeave()) returnToHub(); }}
         toggle={() => toggle(plugin)} setDirty={setThemeDirty}
         useTheme={id => selectTheme(`plugin:${selected}:${id}`)} restoreTheme={() => selectTheme("tide")}

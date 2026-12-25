@@ -1,9 +1,12 @@
-import { ArrowLeft, Cat, RotateCcw, Sparkles } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { ArrowLeft, RotateCcw } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import builtIns from "../../../backend/plugins/theme_palettes.json" with { type: "json" };
 import { PALETTES, type ResolvedTheme } from "../lib/theme.ts";
-import { compileThemeCss, fetchThemeAsset, themeDeclarations, type ThemePalette, type ThemeOverrides, type Tokens } from "../lib/theme-runtime.ts";
+import { assetDeclarations, compileThemeCss, fetchThemeAsset, themeDeclarations, type ThemePalette, type ThemeOverrides, type Tokens } from "../lib/theme-runtime.ts";
 import { resolveBuiltInThemeAsset } from "../lib/theme-assets.ts";
+import { texturePreview, type Area } from "../lib/theme-textures.ts";
+import { ThemePreview } from "./theme-preview.tsx";
+import { TextureEditor, useStylePreview } from "./theme-texture-editor.tsx";
 import { paletteLabels } from "./appearance-picker.tsx";
 import { PluginSwitch, PluginTabs } from "./plugin-config-page.tsx";
 import type { Api, Plugin } from "./plugins";
@@ -23,7 +26,7 @@ const pairs = [
   ["--accent-primary", "--bg-canvas"], ["--on-accent", "--accent-button"],
 ] as const;
 const slots: [string, string][] = [
-  ["头像 avatar", "avatar"], ["侧栏休息猫", "sidebar_rest_light"], ["欢迎页插画", "welcome_morning"],
+  ["Neko 头像", "avatar"], ["侧栏休息猫", "sidebar_rest_light"], ["欢迎页插画", "welcome_morning"],
   ["白天欢迎页", "welcome_day"], ["夜间欢迎页", "welcome_night"], ["夜间休息猫", "sidebar_rest_dark"],
   ["默认空状态", "empty_default"], ["搜索空状态", "empty_search"], ["梦境待机", "dream_idle"], ["梦境进行中", "dream_active"],
   ["早报插画", "briefing_cat"], ["梦境插画", "dream_cat"],
@@ -51,9 +54,9 @@ function Group({ title, hint, children }: { title: string; hint: string; childre
   </section>;
 }
 
-function ColorField({ label, name, value, set }: { label: string; name: string; value: string; set: (value: string) => void }) {
+function ColorField({ label, value, set }: { label: string; value: string; set: (value: string) => void }) {
   return <label className="theme-field">
-    <span>{label} <small>({name})</small></span>
+    <span>{label}</span>
     <span className="theme-color-input">
       <input type="color" value={validHex.test(value) ? value : "#000000"} aria-label={label + "取色器"}
         onChange={event => set(event.target.value)} />
@@ -63,10 +66,10 @@ function ColorField({ label, name, value, set }: { label: string; name: string; 
   </label>;
 }
 
-function usePreviewMedia(api: Api, plugin: Plugin, palette: ThemePalette, assets: Record<string, string>) {
+function usePreviewMedia(api: Api, plugin: Plugin, palette: ThemePalette, assets: Record<string, string>, textures: string[]) {
   const [media, setMedia] = useState<{ key: string; urls: Record<string, string>; fonts: Map<string, string> }>();
   const previewId = useId().replace(/[^a-z0-9]/gi, "");
-  const imagePaths = JSON.stringify([...new Set(Object.values(assets))].sort());
+  const imagePaths = JSON.stringify([...new Set([...Object.values(assets), ...textures])].sort());
   const key = JSON.stringify([plugin.manifest.id, plugin.fingerprint, palette.id, imagePaths, palette.fonts, plugin.enabled]);
   useLayoutEffect(() => {
     if (!plugin.enabled) return;
@@ -106,10 +109,11 @@ function usePreviewMedia(api: Api, plugin: Plugin, palette: ThemePalette, assets
   return media?.key === key ? media : undefined;
 }
 
-export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggle, useTheme, restoreTheme, setDirty,
+export function ThemeConfigPage({ plugin, api, assetApi, activePalette, busy, leave, toggle, useTheme, restoreTheme, setDirty,
   save, update, uninstall, reload, feedback, source }: {
   plugin: Plugin;
   api: Api;
+  assetApi: Api;
   activePalette?: string;
   busy: boolean;
   leave: () => void;
@@ -131,6 +135,9 @@ export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggl
   const [mode, setMode] = useState<ResolvedTheme>("light");
   const [tab, setTab] = useState<"appearance" | "manage">("appearance");
   const [lineInput, setLineInput] = useState<string>();
+  const [expanded, setExpanded] = useState(false);
+  const [area, setArea] = useState<Area>("bubbles");
+  const previewRef = useRef<HTMLDivElement>(null);
   const prefix = useId();
   const current = data.palettes.find(item => item.id === paletteId) ?? data.palettes[0];
   // The package defaults are returned separately so deleting overrides restores inheritance.
@@ -144,10 +151,23 @@ export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggl
   const colorSets = { light: getColors("light"), dark: getColors("dark") };
   const assets = Object.fromEntries(Object.entries({ ...defaults.assets, ...delta.assets })
     .filter((entry): entry is [string, string] => entry[1] !== null));
-  const media = usePreviewMedia(api, plugin, current, assets);
+  const hasPackage = !!defaults.has_package_styles;
+  const validation = useStylePreview(api, plugin.manifest.id, plugin.fingerprint, current.id, hasPackage, delta);
+  const media = usePreviewMedia(assetApi, plugin, current, assets, validation.preview.assets);
   const hasChanges = draft !== undefined && JSON.stringify(saved) !== JSON.stringify(draft);
   useEffect(() => { setDirty(hasChanges); return () => setDirty(false); }, [hasChanges, setDirty]);
-  function change(override: Override) { setDraft({ ...changes, [current.id]: { ...delta, ...override } }); }
+  function change(override: Override) {
+    setDraft(previous => {
+      const next = { ...(previous ?? saved) };
+      const patch = { ...next[current.id], ...override };
+      if (patch.textures && !Object.keys(patch.textures).length) delete patch.textures;
+      if (!patch.custom_css) delete patch.custom_css;
+      if (!patch.disable_package_styles) delete patch.disable_package_styles;
+      if (Object.keys(patch).length) next[current.id] = patch;
+      else delete next[current.id];
+      return next;
+    });
+  }
   function token(name: string, value: string, group: ResolvedTheme | "shared" = mode) {
     const tokens = { ...delta.tokens, [group]: { ...delta.tokens?.[group], [name]: value } };
     if (group === "shared") {
@@ -169,11 +189,13 @@ export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggl
   const lines = delta.thinking?.lines ?? defaults.thinking.lines;
   const thinkingPreset = delta.thinking?.preset ?? defaults.thinking.preset;
   const invalidLines = lines.length > 24 || lines.some(line => [...line].length > 40 || /[\x00-\x1f\x7f-\x9f]/.test(line));
-  const warnings = invalidColor ? "请输入完整的十六进制颜色" : lowest < 2 ? "对比度低于 2.0:1，无法保存"
-    : lowest < 4.5 ? "低对比度提示" : "WCAG 对比度校验通过";
-  const canSave = !busy && !invalidColor && !invalidLines && lowest >= 2;
+  const warnings = invalidColor ? "请选一个颜色，或填写完整色号" : lowest < 2 ? "文字太难看清，换个颜色再保存"
+    : lowest < 4.5 ? "有些文字可能不够清楚" : "配色清晰，文字容易阅读";
+  const canSave = !busy && !validation.pending && !validation.error && !invalidColor && !invalidLines && lowest >= 2;
   const previewId = prefix.replace(/[^a-z0-9]/gi, "");
-  const preview = compileThemeCss(themeDeclarations(paletteValues, media?.fonts), "default", previewId);
+  const preview = compileThemeCss({ ...themeDeclarations(paletteValues, media?.fonts),
+    ...assetDeclarations(validation.preview, current.fonts, new Map(Object.entries(media?.urls ?? {})), media?.fonts ?? new Map()),
+  }, "default", previewId) + validation.preview.package_preview + texturePreview(delta.textures ?? {}, previewId) + validation.preview.hand_preview;
   const asset = (slot: string) => media?.urls[assets[slot]] ?? resolveBuiltInThemeAsset(slot);
   const selectedFont = paletteValues["--font-sans"] ?? "system";
   const selectedRadius = paletteValues["--radius-md"] ?? "12px";
@@ -188,9 +210,9 @@ export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggl
   return <section className="theme-config">
     <header className="theme-config-toolbar">
       <button type="button" className="pill" onClick={leave}><ArrowLeft size={16} />插件中心</button>
-      <div><h2>{plugin.manifest.name} <span className="theme-static">static_theme</span>
+      <div><h2>{plugin.manifest.name} <span className="theme-static">外观主题</span>
         {activePalette && <span className="theme-use-status">● 当前使用中</span>}</h2>
-        <small>v{plugin.manifest.version} · {source} · 基于{paletteLabels[base][0]}（{paletteLabels[base][1]}） · 零 Python 代码执行</small>
+        <small>v{plugin.manifest.version} · {source} · 基于{paletteLabels[base][0]}（{paletteLabels[base][1]}）</small>
       </div>
       <div className="theme-config-controls">
         <button type="button" className="pill" onClick={restoreTheme}><RotateCcw size={15} />恢复默认主题</button>
@@ -203,22 +225,22 @@ export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggl
     {feedback}
     <div role="tabpanel" id={prefix + tab + "-panel"} aria-labelledby={prefix + tab}>
     {tab === "manage" ? <div className="theme-form-group" data-neko-protected="plugin-controls">
-      <h3>纯静态主题 · 零权限</h3>
-      <p>SHA-256 指纹</p><code className="theme-fingerprint">{plugin.fingerprint}</code>
+      <h3>只改变外观</h3>
+      <p>主题校验信息</p><code className="theme-fingerprint">{plugin.fingerprint}</code>
       <div className="theme-config-controls">
         {plugin.update_source && <button type="button" className="pill" disabled={busy} onClick={update}>检查更新</button>}
-        <button type="button" className="pill" disabled={busy} onClick={reload}>重载</button>
+        <button type="button" className="pill" disabled={busy} onClick={reload}>重新加载</button>
         <button type="button" className="pill" disabled={busy} onClick={uninstall}>卸载插件</button>
       </div>
     </div> : <>
       {data.palettes.length > 1 && <label className="theme-field theme-palette-select">插件色板
-        <select value={current.id} onChange={event => { setPaletteId(event.target.value); setLineInput(undefined); }}>
+        <select value={current.id} onChange={event => { setPaletteId(event.target.value); setLineInput(undefined); setArea("bubbles"); }}>
           {data.palettes.map(palette => <option key={palette.id} value={palette.id}>{palette.name}</option>)}
         </select>
       </label>}
-      <div className="theme-config-workspace">
+      <div className="theme-config-workspace" data-textures-open={expanded || undefined}>
         <div className="theme-form-column">
-          <Group title="基准色板与配色覆盖" hint="未修改的 Token 自动继承基准色板">
+          <Group title="基础配色" hint="没改动的颜色会沿用主题默认值">
             <div className="theme-segment">
               {PALETTES.map(id => <button key={id} type="button" aria-pressed={id === base} onClick={() => change({ extends: id })}>
                 {paletteLabels[id][0]} <span className="theme-base-english">{paletteLabels[id][1]}{id === "tide" && "（默认）"}</span>
@@ -231,9 +253,9 @@ export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggl
                 <ColorField key={name} {...{ name, label }} value={paletteValues[name]} set={value => token(name, value)} />)}</div>
             </details>
           </Group>
-          <Group title="字体与圆角风格" hint="仅允许内置字体或包内本地 .woff2">
+          <Group title="字体与圆角" hint="在预览里看看效果">
             <div className="theme-two-columns">
-              <label className="theme-field">正文字体栈
+              <label className="theme-field">正文字体
                 <select value={selectedFont} onChange={event => token("--font-sans", event.target.value, "shared")}>
                   <option value="system">系统无衬线 + 衬线标题（默认）</option>
                   <option value="serif">系统衬线</option><option value="mono">系统等宽</option>
@@ -245,14 +267,14 @@ export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggl
                     && <option value={selectedFont}>插件包字体</option>}
                 </select>
               </label>
-              <div className="theme-field"><span>容器圆角预设</span>
-                <div className="theme-segment">{[["8px", "紧凑"], ["12px", "标准"], ["16px", "柔和"]].map(([value, label]) =>
+              <div className="theme-field"><span>边角圆润度</span>
+                <div className="theme-segment">{[["8px", "利落"], ["12px", "适中"], ["16px", "圆润"]].map(([value, label]) =>
                   <button type="button" key={value} aria-pressed={selectedRadius === value} onClick={() => token("--radius-md", value, "shared")}>
-                    {label} {value}</button>)}</div>
+                    {label}</button>)}</div>
               </div>
             </div>
           </Group>
-          <Group title="猫咪插画槽位" hint="仅限 PNG / JPEG / WebP（≤ 1 MiB，禁用 SVG）">
+          <Group title="猫咪插画" hint="给不同位置换一张图">
             <div className="theme-slot-grid">{slots.slice(0, 3).map(([label, slot]) => <label className="theme-slot" key={slot}>
               <img src={asset(slot)} alt="" />
               <span><strong>{label}</strong><select aria-label={label} value={assets[slot] ?? ""} onChange={event =>
@@ -261,7 +283,7 @@ export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggl
                 {data.images.map(path => <option key={path} value={path}>{path === defaults.assets[slot] ? "插件包内置" : path}</option>)}
               </select></span>
             </label>)}</div>
-            {data.images.length > 0 && <details className="theme-advanced"><summary>更多插画槽位</summary>
+            {data.images.length > 0 && <details className="theme-advanced"><summary>更多插画</summary>
               <div className="theme-slot-grid">{slots.slice(3).map(([label, slot]) => <label className="theme-field" key={slot}>
                 {label}<select value={assets[slot] ?? ""} onChange={event => change({ assets: { ...delta.assets, [slot]: event.target.value || null } })}>
                   <option value="">使用默认图</option>{data.images.map(path => <option key={path} value={path}>{path}</option>)}
@@ -269,7 +291,7 @@ export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggl
               </label>)}</div>
             </details>}
           </Group>
-          <Group title="思考状态文案（thinking.lines）" hint={`已填 ${lines.length} / 24 条 · 每条 ≤ 40 字纯文本`}>
+          <Group title="思考时的小字" hint="一行一句，最多 24 句">
             <textarea aria-label="思考状态文案" rows={3} aria-invalid={invalidLines} value={lineInput ?? lines.join("\n")}
               onChange={event => {
                 setLineInput(event.target.value);
@@ -283,29 +305,15 @@ export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggl
             </label>
           </Group>
         </div>
-        <section className="theme-preview" aria-label="即时预览">
-          <div className="theme-preview-bar"><strong><Sparkles size={16} />即时预览</strong>
-            <div className="theme-segment">{modes.map(id => <button type="button" key={id} aria-pressed={id === mode} onClick={() => setMode(id)}>
-              {id === "light" ? "浅色" : "深色"}</button>)}</div>
-          </div>
-          <style>{preview}</style>
-          <div className="theme-preview-stage" data-theme-preview={previewId}>
-            <div className="theme-preview-brand"><img src={asset("avatar")} alt="" /><strong>Neko</strong><span>{current.name}</span></div>
-            <p className="theme-preview-bubble">帮我整理一下今天下午的会议要点。</p>
-            <div className="theme-preview-reply"><img src={asset("avatar")} alt="" /><div>
-              <p className="theme-preview-thinking">{thinkingPreset === "cat" && <Cat size={14} aria-hidden="true" />}{lines[0] ?? "理清思路，马上给你答复…"}</p>
-              <p>好的，已按项目拆出 3 条核心结论与待跟进事项，稍后同步到「工作」空间。</p>
-            </div></div>
-            <div className="theme-preview-actions"><img src={asset(mode === "dark" ? "sidebar_rest_dark" : "sidebar_rest_light")} alt="" />
-              <small>侧栏休息猫预览</small><span>主要按钮</span></div>
-          </div>
-          <div className="theme-preview-contrast" data-warning={invalidColor || lowest < 4.5 || undefined} aria-live="polite">
-            <span>{warnings}</span>{!invalidColor && <span>正文 {contrast(paletteValues["--text-body"], paletteValues["--bg-canvas"]).toFixed(1)}:1 · 按钮 {contrast(paletteValues["--on-accent"], paletteValues["--accent-button"]).toFixed(1)}:1</span>}
-          </div>
-        </section>
+        <ThemePreview previewRef={previewRef} mode={mode} setMode={setMode} area={area} expanded={expanded}
+          textures={delta.textures ?? {}} previewId={previewId} styles={preview} asset={asset} name={current.name}
+          cat={thinkingPreset === "cat"} line={lines[0]} warning={invalidColor || lowest < 4.5} message={warnings} />
+        <TextureEditor key={current.id} expanded={expanded} setExpanded={setExpanded} area={area} setArea={setArea}
+          delta={delta} change={change} validation={validation} hasPackage={hasPackage} busy={busy}
+          showPreview={() => previewRef.current?.scrollIntoView({ block: "start" })} />
       </div>
       <footer className="theme-save-bar">
-        <span>{invalidLines ? "思考文案须为 24 条以内，每条最多 40 字" : hasChanges ? "● 有未保存更改" : ""}</span>
+        <span>{invalidLines ? "思考文案须为 24 条以内，每条最多 40 字" : validation.error ? "请先处理质感设置中的提醒" : validation.pending && hasChanges ? "正在检查效果…" : hasChanges ? "● 有未保存更改" : ""}</span>
         <button type="button" className="pill" disabled={busy} onClick={() => {
           const { [current.id]: _, ...rest } = changes;
           setDraft(rest);

@@ -610,3 +610,96 @@ def test_pr3_theme_fingerprint_is_unchanged(client, tmp_path):
     assert result["fingerprint"] == expected.hexdigest()
     assert not result["theme"]["has_custom_css"]
     assert "custom_css" not in result["theme"]["palettes"][0]
+
+
+VALIDATE_STYLE = API + "/theme/validate-css"
+GLASS = {"blur": 10, "light": 28, "shadow": 7, "edge": "tide", "paper": False}
+
+
+def test_personal_styles_preview_save_reload_and_reset(client, tmp_path, monkeypatch):
+    from backend.plugins import theme_customization
+
+    source = add_css(make_theme(tmp_path / "source" / THEME))
+    fingerprint = install(client, source).json()["fingerprint"]
+    enabled = enable(client, fingerprint).json()
+    base_css = enabled["theme"]["palettes"][0]["custom_css"]
+    hand = '对话气泡 { box-shadow: 0 2px 8px #203c3322; }\n:root[data-resolved-theme="dark"] [data-neko-part="composer"] { background-color: #121f1b; }'
+    args = dict(palette_id="pine", fingerprint=fingerprint, css=hand, textures={"bubbles": GLASS})
+    assert client.post(VALIDATE_STYLE, json=args).status_code == 401
+    assert client.post(VALIDATE_STYLE, headers=AUTH, json=args | {"fingerprint": "0" * 64}).status_code == 409
+    response = client.post(VALIDATE_STYLE, headers=AUTH, json=args)
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    preview = response.json()
+    assert preview["ok"] and preview["assets"] == ["assets/grain.webp"]
+    assert '[data-neko-theme-preview][data-resolved-theme="dark"]' in preview["hand_preview"]
+    assert all(f'data-neko-part="bubble-{part}"' in preview["hand_preview"] for part in ("user", "assistant"))
+    assert "var(--neko-theme-css-asset-0, none)" in preview["package_preview"]
+    assert not client.get(API, headers=AUTH).json()["theme"]["overrides"]  # dry-run has no side effects
+
+    def save(palettes):
+        return client.patch(API + "/config", headers=AUTH, json={"config": {"palettes": palettes}})
+
+    overrides = {"pine": {"textures": args["textures"], "custom_css": hand}}
+    saved = save(overrides)
+    assert saved.status_code == 200, saved.text
+    effective = saved.json()["theme"]["palettes"][0]["custom_css"]
+    css = effective["css"]
+    assert css.count("@layer neko.theme") == 1
+    assert css.index("var(--neko-theme-css-asset-0") < css.index("blur(10px)") < css.index("0 2px 8px")
+    assert "data-neko-theme-preview" in css and "data-neko-protected" in css
+    assert effective["config_hash"] != base_css["config_hash"]
+    assert saved.json()["fingerprint"] == fingerprint
+    with monkeypatch.context() as patch:
+        patch.setattr(theme_customization, "sanitize_stylesheets", lambda *a, **kw: pytest.fail("reparsed styles on read"))
+        active = client.get("/api/plugins/themes", headers=AUTH).json()["items"][0]
+        assert "overrides" not in active and active["palettes"][0]["custom_css"] == effective
+    reloaded = client.post(API + "/reload", headers=AUTH).json()
+    assert reloaded["theme"]["overrides"] == overrides
+    assert reloaded["theme"]["palettes"][0]["custom_css"] == effective
+    switched = save({"pine": overrides["pine"] | {"disable_package_styles": True}}).json()["theme"]["palettes"][0]
+    assert switched["custom_css"]["assets"] == [] and "blur(10px)" in switched["custom_css"]["css"]
+    assert save({}).json()["theme"]["palettes"][0]["custom_css"] == base_css
+
+
+@pytest.mark.parametrize("hand", [
+    "对话气泡 { color: red; }",  # includes a protected ancestor, even though one target is a leaf
+    "输入框 { background: theme-asset('assets/pine.png'); }",
+    "输入框 { backdrop-filter: blur(999px); }",
+    "背景画布 { backdrop-filter: blur(8px); }",
+    "选错位置 { background-color: red; }",
+    "对话气泡 { background: red",
+    "/* " + "字" * 5500 + " */",
+])
+def test_personal_styles_fail_closed_on_preview_and_write(client, tmp_path, hand):
+    fingerprint = install(client, make_theme(tmp_path / THEME)).json()["fingerprint"]
+    response = client.post(VALIDATE_STYLE, headers=AUTH, json={"palette_id": "pine", "fingerprint": fingerprint, "css": hand})
+    assert response.status_code == 200, response.text
+    diagnostic = response.json()
+    assert diagnostic["ok"] is False and set(diagnostic) == {"ok", "diagnostic"}
+    assert "CSS" not in diagnostic["diagnostic"]["message"]
+    invalid = client.patch(API + "/config", headers=AUTH, json={"config": {"palettes": {"pine": {"custom_css": hand}}}})
+    assert invalid.status_code == 400
+    assert client.get(API, headers=AUTH).json()["theme"]["overrides"] == {}
+
+
+def test_personal_styles_share_package_limits_and_validate_slider_values(client, tmp_path):
+    package_css = b'[data-neko-part="sidebar"] { box-shadow: none; }\n' * 200
+    fingerprint = install(client, add_css(make_theme(tmp_path / THEME), package_css)).json()["fingerprint"]
+    for textures in ({"bubbles": GLASS}, {"canvas": GLASS}, {"cards": GLASS | {"blur": True}}):
+        body = {"palette_id": "pine", "fingerprint": fingerprint, "textures": textures}
+        assert client.post(VALIDATE_STYLE, headers=AUTH, json=body).json()["ok"] is False
+    response = client.post(VALIDATE_STYLE, headers=AUTH, json=body | {
+        "textures": {"bubbles": GLASS}, "disable_package_styles": True,
+    })
+    assert response.json()["ok"] is True
+
+
+def test_combined_personal_styles_cannot_exceed_animation_limit(client, tmp_path):
+    package_css = "\n".join(
+        f"@keyframes fade{n} {{ from {{ color: red; }} to {{ color: blue; }} }}" for n in range(8)
+    ).encode()
+    fingerprint = install(client, add_css(make_theme(tmp_path / THEME), package_css)).json()["fingerprint"]
+    args = {"fingerprint": fingerprint, "palette_id": "pine", "css": "@keyframes fade { from { color: red; } }"}
+    assert client.post(VALIDATE_STYLE, headers=AUTH, json=args).json()["ok"] is False
+    assert client.post(VALIDATE_STYLE, headers=AUTH, json=args | {"disable_package_styles": True}).json()["ok"] is True

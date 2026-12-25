@@ -19,6 +19,11 @@ const palette = {
   swatches: { light: ["#fdfcf6", "#e5f0ea", "#276b5b"], dark: ["#212622", "#243328", "#add6b9"] },
 };
 const marker = ':not([data-neko-protected], [data-neko-protected] *)';
+const previewMarker = '[data-neko-theme-preview]';
+const personalRule = '[data-neko-part="composer"]' + marker;
+const personalHand = '输入框 {\n  box-shadow: inset 0 0 0 1px #599c8a66;\n}';
+const compiledHand = `${personalRule} { box-shadow: inset 0 0 0 1px #599c8a66; }`;
+const sheet = body => `@layer neko.theme {\n${body}\n}`;
 const cssAsset = "assets/paper-grain.png";
 const CSS_HASH = "b".repeat(16);
 const styledPalette = { ...palette, has_package_styles: true, custom_css: {
@@ -60,7 +65,14 @@ function applyOverrides(plugin, overrides) {
     return { ...base, extends: changes.extends ?? base.extends,
       tokens: Object.fromEntries(["light", "dark"].map(mode => [mode,
         { ...base.tokens[mode], ...changes.tokens?.shared, ...changes.tokens?.[mode] }])),
-      thinking: { ...base.thinking, ...changes.thinking } };
+      thinking: { ...base.thinking, ...changes.thinking },
+      ...(changes.textures?.bubbles || changes.custom_css === personalHand ? { custom_css: {
+        css: sheet([
+          changes.textures?.bubbles && `[data-neko-part="bubble-user"]${marker}:not([data-neko-theme-preview] *) { backdrop-filter: blur(${changes.textures.bubbles.blur}px); }`,
+          changes.custom_css === personalHand && compiledHand,
+        ].filter(Boolean).join("\n")), assets: [], rule_count: 2, bytes: 300, config_hash: "a".repeat(16),
+      } } : {}),
+    };
   });
 }
 
@@ -113,6 +125,20 @@ async function open(t, options = {}) {
       assert.equal(route.request().method(), "POST");
       state.localTokenRequests++;
       return route.fulfill({ json: { token: state.localToken } });
+    }
+    if (pathname.endsWith("/theme/validate-css")) {
+      // Model only fixture responses here; the real endpoint and compiler are exercised in pytest.
+      const draft = route.request().postDataJSON();
+      assert.equal(draft.fingerprint, FP);
+      assert.equal(draft.palette_id, "pine");
+      if (options.local) assert.equal(authorization, undefined); // Asset credentials never authorize writes.
+      if (draft.css.includes("不安全")) return route.fulfill({ json: {
+        ok: false, diagnostic: { line: 2, message: "这处写法不适用于此部位，或可能影响正常使用。" },
+      } });
+      return route.fulfill({ json: { ok: true, assets: options.css && !draft.disable_package_styles ? [cssAsset] : [],
+        package_preview: options.css && !draft.disable_package_styles ? sheet(`${previewMarker} ${personalRule} { background-color: rgb(153, 189, 181); }`) : "",
+        hand_preview: draft.css === personalHand ? sheet(`${previewMarker} ${compiledHand}`) : "",
+      } });
     }
     if (pathname.includes("/theme/assets/")) {
       state.requested.push(pathname);
@@ -210,12 +236,12 @@ test("picker, theme hub, configuration and disabling refresh the active palette 
   await page.getByText("即时预览", { exact: true }).waitFor();
   const accent = page.getByRole("textbox", { name: "主强调色", exact: true });
   await accent.fill("#FDFCF6");
-  await page.getByText("对比度低于 2.0:1，无法保存").waitFor();
+  await page.getByText("文字太难看清，换个颜色再保存").waitFor();
   assert.ok(await page.getByRole("button", { name: "保存并应用主题" }).isDisabled());
   await accent.fill("#888888");
-  await page.getByText("低对比度提示", { exact: true }).waitFor();
+  await page.getByText("有些文字可能不够清楚", { exact: true }).waitFor();
   await accent.fill("#2c6254");
-  await page.getByRole("button", { name: "紧凑 8px" }).click();
+  await page.getByRole("button", { name: "利落" }).click();
   await screenshot(page, "04-theme-config-page-desktop");
   await page.getByRole("button", { name: "保存并应用主题" }).click();
   await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue("--accent-primary").trim() === "#2c6254");
@@ -364,8 +390,8 @@ test("saving font and radius replaces legacy overrides in both modes and survive
   await panel.getByRole("button", { name: "深色", exact: true }).click();
   await panel.getByRole("button", { name: /松风手账/ }).click();
   await panel.getByRole("button", { name: "配置主题" }).click();
-  const font = page.getByLabel("正文字体栈");
-  const radius = page.getByRole("button", { name: "紧凑 8px" });
+  const font = page.getByLabel("正文字体");
+  const radius = page.getByRole("button", { name: "利落" });
   assert.equal(await font.inputValue(), "mono"); // The preview starts in light while the app is dark.
   await font.selectOption("serif");
   await radius.click();
@@ -584,4 +610,151 @@ test("late entrance obstruction blows only the effective CSS fuse and corrected 
   await recovered.getByRole("button", { name: /松风手账/ }).click();
   await page.waitForFunction(key => document.documentElement.dataset.pluginPalette === key, KEY);
   assert.doesNotMatch(await page.locator("#neko-plugin-theme").textContent(), /neko-theme-test-soft/);
+});
+
+async function openThemeConfig(page, mobile) {
+  const panel = await picker(page, mobile);
+  await panel.getByRole("button", { name: "管理主题 →" }).click();
+  await page.locator(".theme-plugin-tile").filter({ hasText: "松风手账" }).getByRole("button", { name: "配置", exact: true }).click();
+  return page.locator(".theme-config");
+}
+
+async function auditTexturePage(page, mobile) {
+  const audit = await page.locator(".theme-config").evaluate(node => {
+    const visibility = el => el.getClientRects().length > 0;
+    return {
+      wide: [document.documentElement, document.querySelector("main"), node,
+        ...node.querySelectorAll(".theme-config-workspace, .theme-mini-shell, .theme-preview, .texture-panel")]
+        .filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className || el.tagName),
+      small: [...node.querySelectorAll("button, input, select, summary, textarea")].filter(visibility).flatMap(el => {
+        const target = el.matches('[type="checkbox"]') ? el.closest("label") : el;
+        const rect = target.getBoundingClientRect();
+        return rect.height < 44 || rect.width < 44 ? [target.textContent.trim() || target.getAttribute("aria-label") || target.outerHTML] : [];
+      }),
+      text: node.innerText,
+    };
+  });
+  assert.deepEqual(audit.wide, []);
+  if (mobile) assert.deepEqual(audit.small, []);
+  assert.doesNotMatch(audit.text, /data-neko-part|\bCSS\b|!important|\btoken\b|static_theme|配额|WCAG|\?baseline-ui/i);
+}
+
+for (const mobile of [false, true]) test(`texture controls and hand-written drawer at ${mobile ? "390px" : "desktop"}`, async t => {
+  const { page, state } = await open(t, { mobile, motion: "no-preference" });
+  const config = await openThemeConfig(page, mobile);
+  const toggle = config.getByRole("button", { name: /进阶质感与微调/ });
+  const dev = config.getByRole("button", { name: /我是开发者，想手写自定义样式/ });
+  const hand = config.getByRole("textbox", { name: /当前编写部位/ });
+  const apply = config.getByRole("button", { name: "保存并应用主题" });
+  const target = config.locator("[data-preview-active]");
+  const miniBubble = config.locator(".theme-mini-user");
+  const miniComposer = config.locator(".theme-mini-composer");
+  const chips = config.getByRole("group", { name: "选择部位" });
+  const presets = config.getByRole("group", { name: "质感预设" });
+  const blur = config.getByRole("slider", { name: "毛玻璃模糊度" });
+  await toggle.waitFor();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await dev.count(), 0);
+  await auditTexturePage(page, mobile);
+  await screenshot(page, `pr4b-${mobile ? "mobile" : "desktop"}-collapsed`);
+  await toggle.click();
+  assert.equal(await dev.getAttribute("aria-expanded"), "false");
+  assert.equal(await hand.count(), 0);
+  for (const label of ["侧边栏", "输入框", "背景画布", "卡片浮层", "对话气泡"]) {
+    await chips.getByRole("button", { name: new RegExp(label) }).click();
+    assert.equal(await target.count(), 1);
+    assert.equal(await target.locator(".theme-mini-tag").textContent(), `正在调整：${label}`);
+    assert.equal(await target.evaluate(node => getComputedStyle(node).outlineStyle), "dashed");
+    if (label === "侧边栏") {
+      const metrics = await target.evaluate(node => {
+        const label = node.querySelector(".theme-mini-tag").getBoundingClientRect();
+        const title = node.parentElement.querySelector(".theme-mini-header").getBoundingClientRect();
+        const nav = node.querySelector(".theme-mini-sidebar");
+        return { labelBottom: label.bottom, titleTop: title.top, width: node.offsetWidth, overflow: nav.scrollWidth - nav.clientWidth };
+      });
+      assert.ok(metrics.labelBottom <= metrics.titleTop && metrics.width >= 66 && metrics.overflow <= 1, JSON.stringify(metrics));
+    }
+    if (label === "背景画布") assert.ok(await blur.isDisabled());
+  }
+  await presets.getByRole("button", { name: /毛玻璃磨砂/ }).click();
+  assert.equal(await miniBubble.evaluate(el => getComputedStyle(el).backdropFilter), "blur(10px)");
+  await blur.focus();
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await miniBubble.evaluate(el => getComputedStyle(el).backdropFilter), "blur(11px)");
+  const bg = await miniBubble.evaluate(el => getComputedStyle(el).backgroundColor);
+  await config.getByRole("slider", { name: "背景透亮度" }).press("End");
+  assert.notEqual(await miniBubble.evaluate(el => getComputedStyle(el).backgroundColor), bg);
+  const previousShadow = await miniBubble.evaluate(el => getComputedStyle(el).boxShadow);
+  await config.getByRole("slider", { name: "阴影深浅" }).press("End");
+  assert.notEqual(await miniBubble.evaluate(el => getComputedStyle(el).boxShadow), previousShadow);
+  const edge = config.getByRole("switch", { name: "气泡描边" });
+  await edge.click();
+  assert.equal(await edge.getAttribute("aria-checked"), "false");
+  assert.doesNotMatch(await miniBubble.evaluate(el => getComputedStyle(el).boxShadow), /inset/);
+  await config.getByRole("button", { name: "细青微光" }).click();
+  assert.match(await miniBubble.evaluate(el => getComputedStyle(el).boxShadow), /inset/);
+  await auditTexturePage(page, mobile);
+  if (mobile) await config.getByRole("button", { name: "查看预览" }).click();
+  await screenshot(page, `pr4b-${mobile ? "mobile" : "desktop"}-textures`);
+
+  await chips.getByRole("button", { name: /卡片浮层/ }).click();
+  for (const label of ["柔和纸感", "轻盈浮雕", "清爽默认", "柔和纸感"]) {
+    const button = presets.getByRole("button", { name: new RegExp(label) });
+    await button.click();
+    assert.equal(await button.getAttribute("aria-pressed"), "true");
+  }
+  await config.getByRole("button", { name: "还原此部位" }).click();
+  assert.equal(await miniBubble.evaluate(el => getComputedStyle(el).backdropFilter), "blur(11px)");
+  await dev.click();
+  await config.getByRole("group", { name: "填入部位开头" }).getByRole("button", { name: "输入框" }).click();
+  assert.match(await hand.inputValue(), /^输入框 \{/);
+  await config.getByRole("button", { name: /细细描边/ }).click();
+  assert.equal(await hand.inputValue(), personalHand);
+  await config.getByText("检查通过，已同步到预览。").waitFor();
+  const handShadow = await miniComposer.evaluate(el => getComputedStyle(el).boxShadow);
+  assert.match(handShadow, /inset/);
+  await hand.fill("输入框 {\n  不安全: 1;\n}");
+  await config.getByText(/^第 2 行：/).waitFor();
+  assert.ok(await apply.isDisabled());
+  assert.equal(await miniComposer.evaluate(el => getComputedStyle(el).boxShadow), handShadow);
+  await config.getByRole("button", { name: "撤回未通过的改动" }).click();
+  assert.equal(await hand.inputValue(), personalHand);
+  await config.getByText("检查通过，已同步到预览。").waitFor();
+  await config.getByRole("region", { name: "即时预览" }).getByRole("button", { name: "深色", exact: true }).click();
+  assert.equal(await config.locator(".theme-preview-stage").getAttribute("data-resolved-theme"), "dark");
+  const darkBg = await miniBubble.evaluate(el => getComputedStyle(el).backgroundColor);
+  await config.getByRole("region", { name: "即时预览" }).getByRole("button", { name: "浅色", exact: true }).click();
+  assert.notEqual(await miniBubble.evaluate(el => getComputedStyle(el).backgroundColor), darkBg);
+  await auditTexturePage(page, mobile);
+  await config.locator(".texture-drawer").evaluate(node => node.scrollIntoView({ block: "center" }));
+  await screenshot(page, `pr4b-${mobile ? "mobile" : "desktop"}-developer`);
+  await apply.click();
+  await config.getByText("配置已保存").waitFor();
+  assert.equal(state.received.config.palettes.pine.textures.bubbles.blur, 11);
+  assert.equal(state.received.config.palettes.pine.custom_css, personalHand);
+  await page.waitForFunction(() => document.querySelector("#neko-plugin-theme")?.textContent.includes("blur(11px)"));
+  await page.reload();
+  await toggle.waitFor();
+  await toggle.click();
+  assert.equal(await blur.inputValue(), "11");
+  assert.equal(await dev.getAttribute("aria-expanded"), "false");
+  await dev.click();
+  assert.equal(await hand.inputValue(), personalHand);
+  await config.getByRole("button", { name: "还原全部质感" }).click();
+  assert.equal(await blur.inputValue(), "0");
+  assert.equal(await hand.inputValue(), "");
+  await apply.click();
+  await config.getByText("配置已保存").waitFor();
+  assert.deepEqual(state.received.config.palettes, {});
+  await page.waitForFunction(() => !document.querySelector("#neko-plugin-theme")?.textContent.includes("blur(11px)"));
+});
+
+test("customization previews use normal local auth, safely load package assets, and can turn off package styles", async t => {
+  const { page } = await open(t, { local: true, css: true });
+  const config = await openThemeConfig(page, false);
+  const composer = config.locator(".theme-mini-composer");
+  await page.waitForFunction(() => getComputedStyle(document.querySelector(".theme-mini-composer")).backgroundColor === "rgb(153, 189, 181)");
+  await config.getByRole("button", { name: /进阶质感与微调/ }).click();
+  await config.getByRole("checkbox", { name: "保留主题自带效果" }).uncheck();
+  assert.notEqual(await composer.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(153, 189, 181)");
 });

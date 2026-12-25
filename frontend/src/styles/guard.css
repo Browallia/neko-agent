@@ -118,6 +118,9 @@ dialog.devices-dialog[data-neko-protected][open] {
 }
 
 .plugin-switch[data-neko-protected] { min-inline-size: 44px; }
+@media (max-width: 767px) {
+  .theme-config .plugin-switch[data-neko-protected] { min-block-size: 44px; }
+}
 
 [data-neko-protected] .sheet-handle {
   display: none;

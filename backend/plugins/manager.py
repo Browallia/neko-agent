@@ -251,7 +251,9 @@ class PluginManager:
         async with self.lock:
             package = self.get(plugin_id)
             if package.is_static_theme:
-                cfg, encoded, values = package_store.prepare_theme_config(package, patch, clear)
+                cfg, encoded, values, effects = await asyncio.to_thread(
+                    package_store.prepare_theme_config, package, patch, clear
+                )
             else:
                 cfg, encoded, values = package_store.prepare_config(
                     package, patch, clear, self.validate_values
@@ -260,6 +262,8 @@ class PluginManager:
             try:
                 old_config, old_values = package.config, package.secrets
                 package.config, package.secrets = cfg, values
+                if package.is_static_theme:
+                    package.theme_effects = effects
                 if package.instance:
                     secrets.register(plugin_id, (*old_values.values(), *values.values()))
                     package.instance.ctx.config = MappingProxyType(cfg)
