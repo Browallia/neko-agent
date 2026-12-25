@@ -51,7 +51,13 @@
 
 ### 插件中心与官方生态
 
-在「已安装」管理配置、启停和诊断，在「插件市场」浏览[官方插件仓库](https://github.com/Browallia/neko-plugins)的苹果健康、Bark 推送、自定义模型与代理等插件，也可使用自定义索引。宿主校验发布包的 SHA-256、检查声明的权限，并按插件隔离密钥。
+在「已安装」管理插件，在「插件市场」浏览[官方插件仓库](https://github.com/Browallia/neko-plugins)，也可使用自定义索引。官方插件包括：
+
+- [**自定义主题**](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-custom-theme)：不用写后台代码，就能 DIY 浅色与深色配色、字体和圆角；还能上传头像插画与聊天壁纸，一键调整界面质感。
+- [**苹果健康**](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-apple-health)：同步 Apple Health 的睡眠、心率和运动数据，获得日常恢复建议、健康早报和每周趋势回顾。
+- [**远程连接 / 跨网访问**](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-tunnel)：将本机 Neko 安全映射到外网 HTTPS，方便手机扫码直连、随时跨网使用。
+
+另有 Bark 推送、自定义模型与代理等官方插件。安装时会校验插件包、检查权限，并隔离保存密钥。
 
 - **展示与提醒**：插件可提供技能、指标看板、晨间简报／每周回顾区块，以及主会话提醒或待确认卡片。提醒不会作为普通对话排队调用模型。
 - **独立工作台与接口**：可注册导航和角标，加载随包提供的 UI；插件也可提供宿主路由或在声明 `runtime:invoke` 权限后调用宿主模型。自定义 HTML 看板在离线沙箱中渲染；独立工作台的脚本以宿主同源权限执行，**只安装和启用可信插件**。
