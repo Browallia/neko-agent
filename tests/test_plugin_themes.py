@@ -267,6 +267,7 @@ def test_theme_manifest_rejects_executable_capabilities(tmp_path, changes):
         ("--accent-primary", "#000000\n"),
         ("--touch", "0px"),
         ("--safe-area-top", "0px"),
+        ("--chart-series-deep", "#276b5b"),
         ("--radius-md", "9999px"),
         ("--text-primary", "#fffefa"),
     ],
@@ -417,6 +418,13 @@ def test_baseline_colors_match_stylesheet():
     import re
 
     css = (Path(__file__).parents[1] / "frontend/src/styles/tokens.css").read_text()
+    # Chart-only slots live in CSS, not in the static theme token contract.
+    chart_slots = {
+        "--chart-series-deep",
+        "--chart-series-mid",
+        "--chart-series-accent",
+        "--chart-series-warm",
+    }
     for palette, modes in theme_validator.builtin_palettes().items():
         blocks = [
             (selector, body)
@@ -426,6 +434,9 @@ def test_baseline_colors_match_stylesheet():
         assert len(blocks) == 2
         for mode, (selector, body) in zip(("light", "dark"), blocks, strict=True):
             assert ('data-resolved-theme="dark"' in selector) == (mode == "dark")
-            assert (
-                dict(re.findall(r"(--[\w-]+):\s*(#[\da-f]{6});", body)) == modes[mode]
-            )
+            colors = {
+                name: value
+                for name, value in re.findall(r"(--[\w-]+):\s*(#[\da-f]{6});", body)
+                if name not in chart_slots
+            }
+            assert colors == modes[mode]
