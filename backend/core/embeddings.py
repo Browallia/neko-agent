@@ -163,7 +163,7 @@ async def worker():
     while True:
         delay = 30
         try:
-            with events.activity("semantic_index") as admitted:
+            with events.activity("semantic_index", start_work=True) as admitted:
                 if admitted and await asyncio.to_thread(refresh_batch, model):
                     delay = 0.1
         except asyncio.CancelledError:

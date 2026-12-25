@@ -3610,7 +3610,7 @@ async def worker():
             claimed_any = False
             while _active_compute_count() < config.SUBTASK_CONCURRENCY:
                 try:
-                    with events.activity("subtask_dispatch") as admitted:
+                    with events.activity("subtask_dispatch", start_work=True) as admitted:
                         task = await asyncio.to_thread(claim, tuple(_running_tasks)) if admitted else None
                 except Exception:
                     logger.exception("领取子任务失败")

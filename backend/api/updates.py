@@ -11,12 +11,14 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 
 from backend.core import config, events
-from backend.ops import release, update_deploy, update_gate, updater
-from backend.version import DB_SCHEMA_VERSION, VERSION
+from backend.ops import release, server_ctl, update_deploy, update_gate, updater
+from backend.ops import server_runtime as runtime
+from backend.version import DB_SCHEMA_VERSION, VERSION, build_id
 
 router = APIRouter()
 CHECK_INTERVAL = 6 * 3600
 CHECK_COOLDOWN = 30
+CHECK_WATCH_INTERVAL = 5
 
 
 class Discovery:
@@ -45,10 +47,15 @@ class Discovery:
         path = config.ROOT / "runtime"
         previous = None
         while True:
-            delay = 5
+            delay = CHECK_WATCH_INTERVAL
             try:
                 tx = update_gate.transaction(path)
-                marker = (tx.get("id"), tx.get("updated_at"), tx.get("status"))
+                restart = server_ctl.restart_status(path)
+                if events.is_draining() or (restart and restart.get("status") not in runtime.TERMINAL):
+                    await asyncio.to_thread(server_ctl.reconcile_status, path)
+                    restart = server_ctl.restart_status(path)
+                    delay = 1
+                marker = (tx.get("id"), tx.get("updated_at"), restart.get("timestamp"), build_id(config.PROJECT_ROOT))
                 if previous is not None and marker != previous:
                     events.publish("update_status")
                 previous = marker
@@ -113,9 +120,27 @@ def version_info(request):
     tx = updater.status(config.ROOT / "runtime")
     allowed = can_manage(request)
     disk_version = read_disk_version(config.PROJECT_ROOT)
+    disk_build = build_id(config.PROJECT_ROOT)
+    try:
+        restart = server_ctl.restart_status(config.ROOT / "runtime")
+    except (OSError, ValueError):
+        restart = {}
+    if not runtime.same_instance(
+        {"pid": restart.get("old_pid"), "started_at": restart.get("old_started_at")},
+        {"pid": os.getpid(), "started_at": getattr(request.app.state, "started_at", None)},
+    ):
+        restart = {}
     return {
         "current_version": VERSION,
         "build_id": request.app.state.build_id,
+        "build_drift": disk_build != request.app.state.build_id,
+        "disk_build_id": disk_build,
+        "restart_status": {key: restart[key] for key in (
+            "id", "status", "active_subtasks", "busy_reasons", "deadline_at", "error",
+        ) if key in restart} if restart else None,
+        "can_restart": allowed and not readonly() and current.get("policy", (None,))[0] in {
+            "standalone", "hook", "supervised",
+        },
         "db_schema_version": DB_SCHEMA_VERSION,
         "deploy_mode": mode,
         "latest_version": manifest.get("version"),
@@ -186,3 +211,36 @@ def cancel(request: Request):
     result = action(updater.cancel, config.ROOT / "runtime")
     events.publish("update_status")
     return result
+
+
+@router.post("/api/system/restart", status_code=202)
+async def restart(request: Request):
+    require_manage(request, write=True)
+    if not version_info(request)["can_restart"]:
+        raise HTTPException(409, "当前服务需通过托管器重启")
+    path = config.ROOT / "runtime"
+    try:
+        server = runtime.read_json(path / "server.json")
+        if not runtime.same_instance(server, {"pid": os.getpid(), "started_at": request.app.state.started_at}):
+            raise server_ctl.RestartError("server registration changed")
+        result = await server_ctl.schedule(path, server, tuple(server["policy"]), {
+            "wait_idle": server_ctl.WAIT_IDLE, "delay": 0, "timeout": 30, "force": False, "force_kill": False,
+        })
+    except updater.ERRORS:
+        raise HTTPException(409, "暂时无法发起重启，请稍后再试") from None
+    return {"status": result["status"], "id": result["id"]}
+
+
+@router.post("/api/system/restart/cancel", status_code=202)
+async def cancel_restart(request: Request):
+    require_manage(request, write=True)
+    path = config.ROOT / "runtime"
+    try:
+        data = await request.json()
+        if not isinstance(data, dict) or not isinstance(data.get("id"), str):
+            raise ValueError("missing restart id")
+        return server_ctl.cancel_restart(path, {
+            "pid": os.getpid(), "started_at": request.app.state.started_at,
+        }, data["id"])
+    except updater.ERRORS:
+        raise HTTPException(409, "这次重启已结束或正在进行，无法取消") from None

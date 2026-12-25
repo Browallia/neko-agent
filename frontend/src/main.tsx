@@ -158,7 +158,7 @@ import { ModelPicker } from "./components/model-picker";
 import { QuotaRingsWidget } from "./components/quota-rings";
 import { CustomSelect } from "./components/ui-select";
 import {
-  SidebarVersionButton, UpdateBanner, VersionDialog, VersionNotice, VersionPanel,
+  SidebarVersionButton, VersionDialog, VersionNotice, VersionPanel,
 } from "./components/update-banner";
 import { useVersionUpdate } from "./hooks/use-version-update";
 import { buildDrift, refreshProtected, requestBuildRefresh } from "./lib/update-client";
@@ -3804,7 +3804,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           <DialogClose />
         </header>
         <section className="app-drawer-body" key={panel} ref={drawerBody}>
-          {panel && !versionOpen && newBuild && <UpdateBanner build={newBuild} onRefresh={refreshBuild} />}
+          {panel && !versionOpen && (newBuild || versionUpdate.restartNotice) &&
+            <VersionNotice build={newBuild} onRefresh={refreshBuild} update={versionUpdate} onOpen={openVersion} />}
           {warning}
           {panel === "子任务" && (
             <>

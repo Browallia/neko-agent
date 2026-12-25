@@ -4,6 +4,7 @@ import asyncio
 from contextlib import contextmanager
 from fnmatch import fnmatchcase
 from threading import Event, Lock
+from time import monotonic
 from typing import Any
 
 _subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
@@ -53,6 +54,8 @@ def reset_shutdown():
     with _lock:
         shutdown_event.clear()
     set_quiesced(False)
+    with _admission_lock:
+        _clear_drain()
 
 
 def subscribe():
@@ -154,6 +157,56 @@ def emit_domain_event(event_type: str, data: dict[str, Any]) -> bool:
 _admission_lock = Lock()
 _quiesced = False
 _activity: dict[str, int] = {}
+_drain_id: str | None = None
+_drain_expires_at = 0.0
+_drain_reason: str | None = None
+_drain_wake = None
+
+
+def _clear_drain():
+    global _drain_id, _drain_expires_at, _drain_reason, _drain_wake
+    if _drain_id is None:
+        return False
+    wake = _drain_wake
+    _drain_id, _drain_expires_at, _drain_reason, _drain_wake = None, 0.0, None, None
+    if wake is not None:
+        wake()
+    publish("update_status")
+    return True
+
+
+def _draining():
+    if _drain_id is not None and monotonic() >= _drain_expires_at:
+        _clear_drain()
+    return _drain_id is not None
+
+
+def set_draining(drain_id, enabled, *, ttl=120, reason=None, wake=None):
+    global _drain_id, _drain_expires_at, _drain_reason, _drain_wake
+    with _admission_lock:
+        _draining()
+        if not enabled:
+            return _drain_id == drain_id and _clear_drain()
+        if _drain_id not in (None, drain_id):
+            return False
+        changed = _drain_id is None
+        _drain_id, _drain_expires_at, _drain_reason, _drain_wake = drain_id, monotonic() + ttl, reason, wake
+        if changed:
+            publish("update_status")
+        return True
+
+
+def drain_info():
+    with _admission_lock:
+        if _draining():
+            return {"id": _drain_id, "reason": _drain_reason, "expires_at": _drain_expires_at}
+        return None
+
+
+def is_draining():
+    with _admission_lock:
+        return _draining()
+
 
 
 def set_quiesced(value):
@@ -168,9 +221,9 @@ def activity_reasons():
 
 
 @contextmanager
-def activity(reason):
+def activity(reason, *, start_work=False):
     with _admission_lock:
-        admitted = not _quiesced
+        admitted = not _quiesced and (not start_work or not _draining())
         if admitted:
             _activity[reason] = _activity.get(reason, 0) + 1
     try:
