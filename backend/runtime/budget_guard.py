@@ -193,14 +193,16 @@ class LimitHit:
     steps: int = 0
 
 
-def _usage(db, where, bindings):
+def _usage(db, where, bindings, *, daily=False):
+    # Keep paid Dreaming tokens in the daily spend cap. Its calls have their own quota.
+    runs = "CASE WHEN scope!='dreaming' AND tier!='local_free' THEN runs END" if daily else "runs"
+    metered_calls = "tier='metered_api' AND scope!='dreaming'" if daily else "tier='metered_api'"
     return db.execute(
         f"""SELECT coalesce(sum(CASE WHEN tier='metered_api' THEN tokens END),0) AS tokens,
                    coalesce(sum(CASE WHEN tier='metered_api' AND estimated=0 THEN tokens END),0) AS reported,
-                   coalesce(sum(runs),0) AS runs,
-                   coalesce(sum(CASE WHEN tier='metered_api' THEN calls END),0) AS api_calls,
-                   coalesce(sum(calls),0) AS calls,
-                   coalesce(max(CASE WHEN tier='cli_subscription' THEN steps END),0) AS cli_steps
+                   coalesce(sum({runs}),0) AS runs,
+                   coalesce(sum(CASE WHEN {metered_calls} THEN calls END),0) AS api_calls,
+                   coalesce(sum(calls),0) AS calls
             FROM budget_ledger WHERE {where}""",
         bindings,
     ).fetchone()
@@ -254,9 +256,7 @@ def check(db, tier, *, pipeline=None, dreaming=None, action="run", task=None, em
         hit = _limit_hit(db, tier, "pipeline", pipeline, keys, usage, limits, action=action, pipeline=pipeline)
         if hit and not emergency:
             return hit
-        steps = task_steps(db, task) if task is not None else 0
-        if action == "run":
-            steps = max(steps, usage["cli_steps"])
+        steps = task_steps(db, task) if task is not None and action != "run" else 0
         if steps:
             grants = _grants(db, "pipeline", keys)[2]
             threshold = (limits["task_steps"] + grants) * (3 if emergency else 2) // 2
@@ -270,7 +270,7 @@ def check(db, tier, *, pipeline=None, dreaming=None, action="run", task=None, em
             return hit
     day = local_day()
     return _limit_hit(db, tier, "daily", day, [day], _usage(
-        db, "day=? AND scope!='main'", (day,),
+        db, "day=? AND scope!='main'", (day,), daily=True,
     ), limits, action=action, pipeline=pipeline)
 
 

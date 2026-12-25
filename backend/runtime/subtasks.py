@@ -1008,6 +1008,8 @@ def send_message(
         row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         if not row:
             raise HTTPException(404, "子任务不存在")
+        if row["status"] == "paused_budget":
+            raise HTTPException(409, "任务已达到运行上限，请先在主聊天的确认卡中选择继续或停下。")
         if emit_deferred_callback(db, tid):
             row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         _ensure_initial_messages(db, row)
@@ -2367,7 +2369,7 @@ def finish(
                 event(db, updated)
                 queued = _queue_retry(db, updated, *route, trigger="automatic", live_output=live_output)
                 tier = budget_guard.classify_billing_tier(*route)
-                hit = budget_guard.check(db, tier, pipeline=budget_guard.pipeline_for_task(db, queued), task=row)
+                hit = budget_guard.check(db, tier, pipeline=budget_guard.pipeline_for_task(db, queued))
                 if hit:
                     budget_guard.pause_task(db, queued, hit)
                 return

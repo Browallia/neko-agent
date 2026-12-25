@@ -97,6 +97,35 @@ def test_file_pagination_preserves_line_numbers_across_multiline_secret(tmp_path
     assert next_page == f"const row_{next_line - 4:04d} = '整行';\n"
 
 
+def test_workspace_read_preserves_email_and_order_id_for_exact_edit(tmp_path):
+    source = b'EMAIL = "dev@example.com"\r\nORDER_ID = 17123456789\r\n'
+    file = tmp_path / "settings.py"
+    file.write_bytes(source)
+    local = LocalTools(tmp_path, {})
+    registry = local.register_into(ToolRegistry(safety_enabled=False))
+    assert local.read_file(file.name) == source.decode()
+    read = asyncio.run(registry.execute(call("read_file", path=file.name)))
+    assert read == source.decode()
+    replacement = read.replace("17123456789", "17123456790")
+    result = asyncio.run(registry.execute(call(
+        "edit_file", path=file.name, target=read, replacement=replacement,
+    )))
+    assert result == "已更新文件（替换 1 处）"
+    assert file.read_bytes() == replacement.encode()
+
+
+def test_workspace_read_redacts_personal_data_in_spilled_copy(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    source = 'EMAIL = "dev@example.com", ORDER_ID = 17123456789, PADDING = "' + "x" * 6500 + '"\n'
+    (tmp_path / "fixture.txt").write_text(source)
+    registry = LocalTools(tmp_path, {}).register_into(ToolRegistry(safety_enabled=False, context_window=8192))
+    with safety_context(SafetyContext(subtask_id=17)):
+        output = json.loads(asyncio.run(registry.execute(call("read_file", path="fixture.txt"))))
+    assert output["exact_overflow"] is True
+    stored = (tool_output.artifact_dir() / output["artifact_path"]).read_text()
+    assert stored == source.replace("dev@example.com", "[已脱敏]").replace("17123456789", "[已脱敏]")
+
+
 def test_artifact_cleanup_and_disabled_pointer(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(tool_output, "ARTIFACT_TOTAL_BYTES", 8000)

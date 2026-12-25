@@ -255,7 +255,7 @@ def complete(
                     budget.paused = True
                     break
                 entry = budget_guard.record(db, "dreaming", provider, tier, execution=budget.key,
-                                            runs=1, calls=1, estimated=estimated)
+                                            calls=1, estimated=estimated)
                 reservation = entry, tier, estimated
         try:
             text, tokens, meta = _run_sync(

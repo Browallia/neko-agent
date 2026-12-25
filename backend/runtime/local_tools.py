@@ -672,7 +672,10 @@ class LocalTools:
             raise ValueError("文件超过 2 MB，请先在工作目录生成较小的文件再读取")
         # Redact the whole file before selecting a page, including credentials
         # whose opening markers occur on a previous line.
-        cleaned = redact_output(raw.decode("utf8", "strict"), self.clean, parse_json=False)
+        cleaned = redact_output(
+            raw.decode("utf8", "strict"), self.clean, parse_json=False,
+            redact_personal_data=artifact is not None,
+        )
         lines = file_lines(cleaned)
         return ToolOutput("".join(lines[start_line - 1:end_line]), "exact", start_line, len(lines), path)
 

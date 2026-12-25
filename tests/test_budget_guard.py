@@ -13,7 +13,8 @@ from backend import app as web
 from backend.api import messages
 from backend.core import config, storage
 from backend.knowledge import routines
-from backend.runtime import aux_llm, budget_guard as budget, continuations, runners, subtasks
+from backend.runtime import aux_llm, continuations, runners, subtasks
+from backend.runtime import budget_guard as budget
 from backend.runtime.adapters.base import RuntimeEvent
 from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
 from backend.runtime.local_tools import ToolRegistry, ToolSpec
@@ -175,6 +176,73 @@ def test_dag_run_limit_pauses_one_pipeline_and_grant_resumes(source, monkeypatch
     assert subtasks._claim((), [])["id"] == second
 
 
+@pytest.mark.parametrize("dreaming_provider", ["ollama", "deepseek"])
+def test_dreaming_and_local_tasks_leave_daily_runs_for_background_work(source, monkeypatch, dreaming_provider):
+    limits(daily_runs=1, dreaming_calls=1)
+
+    async def invoke(*_, **__):
+        return "夜间整理", 42, {}
+
+    monkeypatch.setattr(aux_llm, "_invoke", invoke)
+    with budget.dreaming_run() as session:
+        assert aux_llm.complete([], route=(dreaming_provider, "test")) == "夜间整理"
+        assert aux_llm.complete([], route=(dreaming_provider, "test")) == ""
+        assert (session.hit.scope, session.hit.reason) == ("dreaming", "calls")
+    with storage.database() as db:
+        # Existing installations may already have Dreaming rows with runs=1.
+        current = db.execute("SELECT runs,calls FROM budget_ledger WHERE scope='dreaming'").fetchone()
+        budget.record(db, "dreaming", "codex", "cli_subscription", runs=1, calls=1)
+        local = enqueue(db, source, provider="ollama")
+        midday = enqueue(db, source)
+        excess = enqueue(db, source)
+        assert budget.check(db, "metered_api", pipeline="midday") is None
+    assert subtasks._claim((), [])["id"] == local
+    assert subtasks._claim((), [])["id"] == midday
+    assert tuple(current) == (0, 1)
+    assert subtasks._claim((), []) is None
+    pause = only_card()["decision"]["budget_pause"]
+    assert (pause["scope"], pause["reason"], pause["used"]) == ("daily", "runs", 1)
+    assert pause["paused_subtask_ids"] == [excess]
+
+
+def test_completed_cli_steps_do_not_block_downstream_task_or_continuation(source):
+    with storage.database() as db:
+        first = enqueue(db, source, status="done")
+        db.execute("UPDATE subtasks SET result='已记录成果' WHERE id=?", (first,))
+        budget.record(db, "subtask", "codex", "cli_subscription", pipeline=f"subtask:{first}",
+                      execution=f"subtask:{first}:1", runs=1, steps=80)
+        downstream = enqueue(db, source, deps=[first])
+    assert subtasks._claim((), [])["id"] == downstream
+    plan = continuations.schedule(source, continuations.Schedule(
+        wait_for_subtask_ids=[first], instruction="使用已有成果接着做",
+    ))
+    assert plan["status"] == "triggered"
+    _, turn = continuations.next_turn()
+    assert turn["_budget_pipeline"] == f"chain:{source}"
+
+
+def test_paused_subtask_rejects_drawer_followup_without_changing_decision(source):
+    limits(daily_runs=1)
+    with storage.database() as db:
+        budget.record(db, "subtask", "codex", "cli_subscription", runs=1)
+        tid = enqueue(db, source)
+    assert subtasks._claim((), []) is None
+    card = only_card()
+    before = subtasks.execution(tid)
+    with pytest.raises(HTTPException) as rejected:
+        subtasks.post_message(tid, subtasks.SubtaskMessageBody(content="继续一下"))
+    assert rejected.value.status_code == 409
+    assert "主聊天" in rejected.value.detail and "继续或停下" in rejected.value.detail
+    assert subtasks._claim((), []) is None
+    after = subtasks.execution(tid)
+    assert after["status"] == "paused_budget"
+    for key in ("attempt", "messages", "steps"):
+        assert after[key] == before[key]
+    assert only_card()["decision"]["budget_pause"] == card["decision"]["budget_pause"]
+    resolve(card, "grant_once")
+    assert subtasks._claim((), [])["id"] == tid
+
+
 def test_dreaming_skips_paid_fallback_after_local_failure(source, monkeypatch):
     monkeypatch.setattr(aux_llm, "routes", lambda: [("ollama", "test"), ("deepseek", "test")])
     attempted = []
@@ -262,7 +330,8 @@ def test_cli_emergency_pause_retains_session_and_resumes_on_user_grant(source, m
     async def runner(task, msgs, progress, cancel, on_session, activity, *, on_step, **kwargs):
         if task["attempt"] == 1:
             await on_session("preserved-native-session")
-            for n in range(3):
+            # A runner can finish delivering buffered steps after cancellation.
+            for n in range(5):
                 await on_step({"item_id": str(n), "kind": "command", "status": "done", "title": f"步骤 {n}"})
             assert cancel.is_set()
             raise asyncio.CancelledError
@@ -281,7 +350,7 @@ def test_cli_emergency_pause_retains_session_and_resumes_on_user_grant(source, m
     asyncio.run(subtasks.execute(subtasks._claim((), [])))
     assert completed == [tid]
     with storage.database() as db:
-        assert db.execute("SELECT sum(steps) FROM budget_ledger WHERE scope='subtask'").fetchone()[0] == 3
+        assert db.execute("SELECT sum(steps) FROM budget_ledger WHERE scope='subtask'").fetchone()[0] == 5
 
 
 def test_dreaming_cloud_token_ceiling_is_independent_of_run_limit(source, monkeypatch):

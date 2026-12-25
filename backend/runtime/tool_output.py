@@ -52,7 +52,7 @@ def output_limit(policy: OutputPolicy, context_window: int = 128_000) -> int:
     return min(12_000, max(3_000, int(context_window * 0.128)))
 
 
-def redact_output(value, sanitizer=None, *, parse_json=True):
+def redact_output(value, sanitizer=None, *, parse_json=True, redact_personal_data=True):
     from backend.plugins.secrets import redact
 
     def clean(item):
@@ -60,7 +60,9 @@ def redact_output(value, sanitizer=None, *, parse_json=True):
             item = redact_secrets(redact(item, preserve_lines=True), preserve_lines=True)
             if sanitizer is not None:
                 item = sanitizer(item)
-            return _PHONE.sub("[已脱敏]", _EMAIL.sub("[已脱敏]", item))
+            if redact_personal_data:
+                item = _PHONE.sub("[已脱敏]", _EMAIL.sub("[已脱敏]", item))
+            return item
         if isinstance(item, dict):
             return {clean(key): clean(child) for key, child in item.items()}
         if isinstance(item, (list, tuple)):
@@ -237,7 +239,10 @@ def format_tool_output(
     output = value if isinstance(value, ToolOutput) else ToolOutput(value)
     policy = output.policy if output.policy in POLICIES else policy
     try:
-        data = redact_output(output.data, sanitizer, parse_json=output.total_lines is None)
+        # File pages preserve ordinary text for edit_file. _read_file has
+        # already redacted credentials across the original page boundaries.
+        file_page = output.total_lines is not None
+        data = redact_output(output.data, sanitizer, parse_json=not file_page, redact_personal_data=not file_page)
         return _shape_redacted(data, output, policy, context_window, max_output_chars, sanitizer, artifact_scope)
     except (ValueError, TypeError, RecursionError):
         return {"ok": False, "error": "工具输出格式无效"}
@@ -252,7 +257,7 @@ def _shape_redacted(data, output, policy, context_window, max_output_chars, sani
         return data
     if output.total_lines is not None and isinstance(data, str):
         lines = file_lines(data)
-        path = json.dumps(redact_output(output.path, sanitizer), ensure_ascii=False)
+        path = json.dumps(redact_output(output.path, sanitizer, redact_personal_data=False), ensure_ascii=False)
         count = _line_prefix(lines, max(0, limit - len(path) - 130))
         if count:
             last = output.first_line + count - 1
@@ -285,6 +290,8 @@ def _shape_redacted(data, output, policy, context_window, max_output_chars, sani
     if len(possible_artifact.encode("utf-8")) > MAX_ARTIFACT_BYTES:
         possible_artifact = text
     existing = artifact_for_read(output.path, artifact_scope) if output.path else None
+    if artifact_scope and existing is None and output.total_lines is not None:
+        possible_artifact = redact_output(possible_artifact, parse_json=False)
     artifact = (existing.name if existing else _spill(possible_artifact, artifact_scope, structured)) if artifact_scope else None
     info = {
         "ok": data.get("ok", True) if isinstance(data, dict) else True,
