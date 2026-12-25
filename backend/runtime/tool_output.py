@@ -110,6 +110,13 @@ def _compact_text(value, limit):
     tail = _line_prefix(reversed(lines), int(available * 0.65))
     start = "".join(lines[:head])
     end = "".join(lines[-tail:]) if tail else ""
+    if not start and not end:
+        # Long single-line prose or minified text has no complete line to keep.
+        prefix = available // 2
+        suffix = available - prefix
+        return value[:prefix] + f"[…已省略 {len(value) - available} 字符…]" + (
+            value[-suffix:] if suffix else ""
+        )
     omitted = f"[…已省略 {len(lines) - head - tail} 行 / {len(value) - len(start) - len(end)} 字符…]"
     return start + omitted + ("\n" + end if end else "")
 
@@ -138,8 +145,9 @@ def _compact_json(value, limit, *, top=True):
         candidates = []
         for key, child in value.items():
             size = len(encode(child))
-            important = top and isinstance(key, str) and (
-                key.lower().endswith(("_id", "_code")) or key.lower() in ("id", "status", "code")
+            field = key.lower() if isinstance(key, str) else ""
+            important = field in ("path", "url", "filename", "report_path", "log_path", "artifact_path") or (
+                top and (field.endswith(("_id", "_code")) or field in ("id", "status", "code"))
             )
             if size <= 85 or (important and size <= 512):
                 result[key] = child

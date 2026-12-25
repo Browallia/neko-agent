@@ -458,7 +458,8 @@ register(
     query=string,
     space_slug=string,
     page_id=integer,
-    include_timeline={"type": "boolean", "default": True},
+    include_timeline={"type": "boolean", "description": "省略返回最近 5 条，true 返回全部，false 省略演进。"},
+    max_chars={"type": "integer", "minimum": 1, "default": 6000, "description": "精读正文字符上限。"},
 )
 register(
     "save_to_wiki", "将重要结论收入活专页，提供 content 或 message_id", wiki.Compile

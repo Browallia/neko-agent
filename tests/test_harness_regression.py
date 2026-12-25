@@ -60,11 +60,13 @@ def _finish_claimed(tid: int, status: str, result: str | None, error: str | None
 
 
 @pytest.mark.parametrize("selection_mode", ["single", "multiple"])
-def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env, selection_mode):
+@pytest.mark.parametrize("compact", [True, False])
+def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env, monkeypatch, selection_mode, compact):
+    monkeypatch.setenv("NEKO_MCP_COMPACT_RESULT", "1" if compact else "0")
     ctx_file = isolated_env / "mcp_context.json"
     events_file = isolated_env / "mcp_events.jsonl"
     ctx_file.write_text(json.dumps({"turn": {"id": 1}, "events_file": str(events_file)}), encoding="utf-8")
-    body = "调研完成，第一阶段可以先验证兼容性。"
+    body = "调研完成，第一阶段可以先验证兼容性。" * 650
     question = "接下来你希望怎么推进？"
     options = [{"label": "先验证兼容性", "recommended": True}, {"label": "直接上线"}]
     card_args = {"body": body, "question": question, "options": options}
@@ -86,7 +88,17 @@ def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env, 
             assert "严禁只手写纯文本 1. / 2." in description
             result = await session.call_tool("present_options", card_args)
             assert not result.isError
-            assert result.structuredContent["ok"] is True
+            receipt = result.structuredContent
+            assert receipt == {
+                "ok": True, "delivered": True, "has_options": True, "body_chars": len(body),
+                "instruction": "已交付给用户，直接结束本轮，勿重复输出正文或选项。",
+            }
+            (text,) = result.content
+            assert json.loads(text.text) == receipt
+            assert len(text.text.encode("utf-8")) < len(body.encode("utf-8")) / 50
+            assert (r"\u" not in text.text) is compact
+            if compact:
+                assert text.text == json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
 
     asyncio.run(call_present_options())
     (event,) = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines()]

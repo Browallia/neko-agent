@@ -405,23 +405,37 @@ def test_harness_prompt_enforces_router_worker_layering_and_purity(monkeypatch, 
     assert "必须调用 `present_options`，严禁只在纯文本里手写 `1. / 2.` 编号列表" in static
 
 
+@pytest.mark.parametrize("with_decision", [False, True])
 def test_main_chat_long_reply_archives_to_memory_reports_and_returns_structured_summary(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, with_decision
 ):
     root = _init_env(monkeypatch, tmp_path, token="main-report-token")
 
     long_clean = (_RESEARCH_ANSWER + "\n### 安装体验\n\n" + "安装入口随后可从菜单访问。" * 100).strip()
     leaked_long = _RESEARCH_DRAFT + long_clean
     assert len(long_clean) > reply_sanitizer.MAIN_CHAT_REPORT_LIMIT
+    args = {
+        "body": leaked_long, "question": "下一阶段怎么推进？",
+        "options": [{"label": "先验证", "recommended": True}, {"label": "稍后处理"}],
+    }
+    card = None
+    trace = []
+    if with_decision:
+        from backend.agent import decisions
+
+        card, _ = decisions.normalize_decision(args)
+        trace = [{"id": "card-call", "name": "present_options", "arguments": args, "ok": True}]
 
     def fake_run_turn(turn, prompt, provider, model, image=None):
+        if card:
+            yield {"decision": card}
         yield {"delta": leaked_long}
         yield {
             "finish": {
                 "reply": leaked_long,
-                "tool_calls": [],
+                "tool_calls": trace,
                 "subtasks": [],
-                "decision": None,
+                "decision": card,
             }
         }
 
@@ -463,6 +477,12 @@ def test_main_chat_long_reply_archives_to_memory_reports_and_returns_structured_
     assert "HTML 示例" in turn["reply"]
     frames = [json.loads(line[6:]) for line in res.text.splitlines() if line.startswith("data: ")]
     assert [frame["delta"] for frame in frames if "delta" in frame] == [turn["reply"]]
+    assert turn["decision"] == card
+    if card:
+        assert [frame["decision"] for frame in frames if frame.get("decision") is not None] == [card]
+        assert turn["tool_calls"][0]["arguments"] == {
+            "question": args["question"], "options": args["options"],
+        }
 
     # Authenticated report read API + path traversal / symlink protection
     url = f"/api/messages/{mid}/report"

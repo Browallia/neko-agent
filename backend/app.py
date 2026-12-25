@@ -1415,16 +1415,19 @@ def generate_events(turn, cloud, provider, *, images=()):
                 return
         report_path = None
         report_chars = None
-        if (
-            completed
-            and answer
-            and decision_card is None
-            and reply_sanitizer.should_archive_main_reply(answer)
-        ):
+        if completed and answer and reply_sanitizer.should_archive_main_reply(answer):
             try:
                 report_path = reply_sanitizer.save_main_report(reply_id(), answer)
                 report_chars = len(answer)
                 answer = reply_sanitizer.summarize_main_reply(answer)
+                # The report owns the full prose. Avoid storing it again in the
+                # tool history, where it also counts towards context rotation.
+                for call in tool_calls_trace:
+                    if call.get("name") == "present_options" and call.get("ok"):
+                        call["arguments"] = {
+                            key: value for key, value in (call.get("arguments") or {}).items()
+                            if key not in ("body", "lead", "message")
+                        }
             except OSError:
                 logger.warning("Could not archive main-chat long reply for message %s", reply_id())
                 report_path = None

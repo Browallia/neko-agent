@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -138,3 +139,42 @@ def test_snapshot_isolation_and_fallback(bridge, monkeypatch):
     args = {"prompt": "test", "target_provider": "example-worker"}
     assert not app_mcp.execute_mcp_call("dispatch_subtask", args, ctx)["ok"]
     assert not calls
+
+
+def test_mcp_transport_uses_compact_utf8_and_keeps_small_structured_values(monkeypatch):
+    monkeypatch.delenv("NEKO_MCP_COMPACT_RESULT", raising=False)
+    payload = {"ok": True, "result": {"内容": "一段中文结果" * 100, "id": 26}}
+    result = app_mcp._mcp_result("read_wiki", payload, policy="exact")
+    (text,) = result.content
+    assert result.structuredContent == payload
+    assert result.meta == {"neko.output_policy": "exact"}
+    assert text.text == json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    assert r"\u" not in text.text
+    assert len(text.text.encode()) < len(json.dumps(payload, indent=2).encode()) * 0.55
+
+    monkeypatch.setenv("NEKO_MCP_COMPACT_RESULT", "0")
+    assert app_mcp._mcp_result("read_wiki", payload) is payload
+    discovery = app_mcp._mcp_result("search_tools", {"ok": True})
+    assert discovery.content[0].text == '{"ok":true}'
+    assert discovery.structuredContent == {"ok": True}
+
+
+def test_manage_behavior_acknowledges_verified_change_without_echoing_memory(bridge):
+    _, _, ctx = bridge
+    first = "写技术总结时保留边界条件。"
+    storage.write_behavior(f"# 交互规则\n- {first}\n")
+    args = {"action": "add", "content": "列出验证命令。"}
+
+    result = app_mcp.execute_mcp_call("manage_behavior", args, ctx)
+    updated = storage.read_behavior()
+    assert updated == f"# 交互规则\n- {first}\n- {args['content']}\n"
+    assert result == {
+        "ok": True, "scope": "behavior", "verified": True, "changed": True,
+        "entry_count": 2, "total_chars": len(updated),
+    }
+    assert app_mcp.execute_mcp_call("manage_behavior", args, ctx) == {
+        "ok": True, "scope": "behavior", "verified": True, "changed": False,
+    }
+    assert app_mcp.execute_mcp_call("manage_behavior", {"action": "list"}, ctx) == {
+        "ok": True, "scope": "behavior", "entries": [first, args["content"]],
+    }

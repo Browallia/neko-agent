@@ -106,7 +106,8 @@ def edit_profile(args, *, source=None):
         raise ValueError("偏好回读不一致")
     result = {"scope": scope, "verified": True, "changed": True}
     if scope == "behavior":
-        result["current_memory"] = updated
+        result["entry_count"] = sum(line.startswith("- ") for line in lines)
+        result["total_chars"] = len(updated)
     return result
 
 
@@ -271,6 +272,16 @@ def write_record(name, args, turn):
         return result
 
 
+def present_options_receipt(body: str) -> dict:
+    return {
+        "ok": True,
+        "delivered": True,
+        "has_options": True,
+        "body_chars": len(body),
+        "instruction": "已交付给用户，直接结束本轮，勿重复输出正文或选项。",
+    }
+
+
 def knowledge_tool(name, args, turn):
     data = args.copy()
     if name == "manage_space":
@@ -292,10 +303,22 @@ def knowledge_tool(name, args, turn):
         return wiki.patch_space(slug, wiki.SpacePatch(**data))
     if name == "read_wiki":
         if data.get("page_id"):
+            max_chars = data.get("max_chars", 6000)
+            if type(max_chars) is not int or max_chars < 1:
+                raise ValueError("max_chars 必须为正整数")
             item = wiki.read_page(data["page_id"])
-            if data.get("include_timeline") is False:
+            for field in ("timeline", "sources", "entities", "links", "raw_refs"):
+                item.pop(f"{field}_json", None)
+            include_timeline = data.get("include_timeline")
+            if include_timeline is False:
                 item.pop("timeline", None)
-                item.pop("timeline_json", None)
+            elif include_timeline is not True:
+                item["timeline"] = item["timeline"][-5:]
+            body = item.get("conclusions") or ""
+            if len(body) > max_chars:
+                item["conclusions"] = body[:max_chars]
+                item["body_chars"] = len(body)
+                item["body_truncated"] = True
             return item
         return wiki.search_cards(data.get("space_slug"), data.get("query", ""))
     if name == "save_to_wiki":
@@ -1091,7 +1114,6 @@ def execute_tool(
                     "decision": decision,
                     "lead": lead,
                     "body": body or lead,
-                    "instruction": "选择卡已展示给用户；如已在 body 提供完整正文，可不再重复输出，切勿再用文本列表重复选项。",
                 },
                 "已生成确认选项",
                 None,

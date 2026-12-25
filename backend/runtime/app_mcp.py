@@ -58,6 +58,8 @@ def app_mcp_server(
     if safety_hook_url and safety_secret_file:
         env["PA_SAFETY_HOOK_URL"] = safety_hook_url
         env["PA_SAFETY_SECRET_FILE"] = safety_secret_file
+    if os.getenv("NEKO_MCP_COMPACT_RESULT") == "0":
+        env["NEKO_MCP_COMPACT_RESULT"] = "0"
     if web_tools:
         env["NEKO_APP_WEB_TOOLS"] = "1"
     return {
@@ -232,12 +234,21 @@ _PARAM_KEYS = (
 )
 
 
-def _compact_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+def _mcp_result(name: str, result: Any, *, policy: str = "compact") -> Any:
+    if not isinstance(result, dict):
+        return result
+    # Roll back the wire format without bypassing output redaction or policy.
+    if os.getenv("NEKO_MCP_COMPACT_RESULT") == "0" and name != "search_tools":
+        return result
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=encode(result))],
+        structuredContent=result,
+        _meta={"neko.output_policy": policy},
+    )
 
 
 def _json_size(value: Any) -> int:
-    return len(_compact_json(value).encode("utf-8"))
+    return len(encode(value).encode("utf-8"))
 
 
 def _compact_parameter(schema: Any, *, allow_items: bool = True) -> dict:
@@ -321,7 +332,7 @@ def execute_mcp_call(
 ) -> dict[str, Any]:
     """Execute one MCP tool call synchronously and record telemetry/UI events."""
     from backend.agent import decisions, reply_sanitizer, tool_schemas
-    from backend.agent.tools import execute_tool
+    from backend.agent.tools import execute_tool, present_options_receipt
     from backend.plugins import manager as plugins
     from backend.runtime.provider_registry import registry
 
@@ -478,6 +489,8 @@ def execute_mcp_call(
             **({"reply_media": result_obj["media"]} if name == "attach_reply_image" and ok else {}),
         },
     )
+    if name == "present_options" and ok:
+        return present_options_receipt(body_text)
     return result_obj
 
 
@@ -552,13 +565,16 @@ async def main() -> None:
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict):
-        active = active_context()
-        if active is None:
-            return {"ok": False, "error": "当前没有运行中的主会话轮次"}
         from backend.agent.tool_schemas import BUILTIN_TOOL_NAMES, tool_output_policy
 
+        active = active_context()
+        if active is None:
+            return _mcp_result(name, {"ok": False, "error": "当前没有运行中的主会话轮次"})
+        window = active.get("context_window", 128_000)
         if web is not None and name in web_names and name not in (active.get("blocked_tools") or ()):
-            return await web.call_web_tool(name, arguments, context_window=active.get("context_window", 128_000))
+            result = await web.call_web_tool(name, arguments, context_window=window)
+            return _mcp_result(name, result)
+
         result = await asyncio.to_thread(execute_mcp_call, name, arguments, active)
         target = arguments.get("name") if name == "invoke_app_tool" else name
         args = arguments.get("arguments") if name == "invoke_app_tool" else arguments
@@ -567,12 +583,8 @@ async def main() -> None:
         override = result.pop("_output_policy", None)
         if override in POLICIES and target not in BUILTIN_TOOL_NAMES:
             policy = override
-        result = format_tool_output(result, policy, context_window=active.get("context_window", 128_000))
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text=encode(result))],
-            structuredContent=result,
-            _meta={"neko.output_policy": policy},
-        )
+        result = format_tool_output(result, policy, context_window=window)
+        return _mcp_result(target, result, policy=policy)
 
     async with stdio_server() as (read, write):
         await server.run(read, write, server.create_initialization_options())

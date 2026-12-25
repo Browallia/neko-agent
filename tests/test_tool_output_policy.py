@@ -52,6 +52,19 @@ def test_compact_log_keeps_complete_head_and_tail():
     assert set(result.splitlines()[:10]) <= {"environment ready", "checking another test"}
 
 
+def test_compact_keeps_head_and_tail_of_long_single_line_and_report_path():
+    body = "开头" + "中文" * 8000 + "末尾"
+    path = "reports/" + "原始目录/" * 25 + "原始报告.md"
+    payload = {"ok": True, "id": 10, "result": {"text": body, "report_path": path}}
+    result = format_tool_output(payload)
+    assert len(encode(result)) <= 12_000
+    assert result["id"] == 10 and result["ok"]
+    assert result["result"]["report_path"] == path
+    preview = result["result"]["text"]
+    assert preview.startswith("开头") and preview.endswith("末尾")
+    assert "已省略" in preview
+
+
 def test_exact_artifact_is_redacted_before_writing_and_only_readable_in_scope(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     secret = "synthetic-cross-boundary-secret"

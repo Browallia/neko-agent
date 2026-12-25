@@ -297,3 +297,45 @@ def test_ingest_rollback_removes_new_raw_file_and_preserves_snapshot(env_home): 
     assert repo.snapshots() == before
     assert mirror.read_bytes() == old_markdown
     assert wiki.read_page(original["id"]) == original
+
+
+def test_wiki_tool_bounds_detail_and_preserves_full_ui_page(client):  # noqa: F811
+    body = "缓存服务设计。" * 1200
+    timeline = [{"delta": f"迭代 {index}"} for index in range(8)]
+    with storage.database() as db:
+        pid = db.execute(
+            """INSERT INTO wiki_pages
+               (space_slug,slug,title,conclusions,timeline_json,raw_refs_json,entities_json)
+               VALUES('work','cache-design','缓存设计',?,?,?,?)""",
+            (body, wiki.dump(timeline), '["123-abcd.md"]', '["缓存"]'),
+        ).lastrowid
+
+    ok, payload, _, _ = tools.execute_tool("read_wiki", {"page_id": pid}, {})
+    assert ok, payload
+    assert payload["wiki_page"] == {"id": pid, "title": "缓存设计"}
+    preview = payload["result"]
+    assert preview["conclusions"] == body[:6000]
+    assert preview["body_truncated"] is True and preview["body_chars"] == len(body)
+    assert preview["timeline"] == timeline[-5:]
+    assert not {"timeline_json", "sources_json", "entities_json", "links_json", "raw_refs_json"} & preview.keys()
+
+    detail = tools.knowledge_tool(
+        "read_wiki", {"page_id": pid, "max_chars": len(body), "include_timeline": True}, {},
+    )
+    assert detail["conclusions"] == body and detail["timeline"] == timeline
+    assert "body_truncated" not in detail
+    short = tools.knowledge_tool(
+        "read_wiki", {"page_id": pid, "max_chars": 20, "include_timeline": False}, {},
+    )
+    assert short["conclusions"] == body[:20] and "timeline" not in short
+    ok, error, _, _ = tools.execute_tool("read_wiki", {"page_id": pid, "max_chars": 0}, {})
+    assert not ok and "max_chars" in error["error"]
+
+    response = client.get(f"/api/wiki/{pid}")
+    assert response.status_code == 200
+    full = response.json()
+    assert full["conclusions"] == body and full["timeline"] == timeline
+    assert json.loads(full["timeline_json"]) == timeline
+    for field in ("sources", "entities", "links", "backlinks", "raw_refs"):
+        assert preview[field] == full[field]
+    assert len(wiki.dump(preview).encode()) < len(wiki.dump(full).encode())

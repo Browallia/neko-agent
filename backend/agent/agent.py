@@ -25,7 +25,7 @@ from backend.agent.tool_schemas import (
     TOOLS,
     tool_output_policy,
 )
-from backend.agent.tools import TOOL_LABELS, execute_tool
+from backend.agent.tools import TOOL_LABELS, execute_tool, present_options_receipt
 from backend.core import config, retrieval, storage, telemetry
 from backend.core.storage import (
     context_messages,
@@ -708,11 +708,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 }
             }
             tool_msg_payload = (
-                {
-                    "ok": True,
-                    "presented": True,
-                    "instruction": result_obj.get("instruction", ""),
-                }
+                present_options_receipt(round_lead)
                 if fn_name == "present_options" and ok
                 else result_obj
             )
