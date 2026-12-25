@@ -20,9 +20,9 @@
 
 <br />
 
-<img src="assets/screenshots/tide-chat.webp" alt="Neko 桌面端主会话：左侧展示自动归类空间，主会话内嵌多模型后台流水线与交互确认卡" width="100%" />
+<img src="assets/screenshots/hero-showcase.webp" alt="Neko v1.5.0 双端视图：左侧为桌面端主会话，右侧为 iPhone 上的深色全屏 PWA" width="100%" />
 
-<sub>桌面端主会话：左侧展示自动归类空间，会话流内嵌多模型后台流水线与交互确认卡 · 截图取自 v1.5.0 本地构建，使用虚构演示数据。</sub>
+<sub>桌面端主会话与 iPhone PWA 双端视图 · 截图取自 v1.5.0 本地构建，使用虚构演示数据。</sub>
 
 </div>
 
@@ -65,7 +65,7 @@ Neko 并非无状态的被动问答客户端，而是能从日常对话与协作
 - **数据本地优先**：历史消息、压缩摘要与附件索引存放在 `$AGENT_HOME` 下的本机 SQLite，画像、规则与专页均为明文 Markdown，随时可读可改。主动调用外部云端模型或第三方插件时，发送的上下文仍受对应服务的数据政策约束。
 
 <p align="center">
-  <img src="assets/screenshots/tide-wiki-graph.webp" alt="独立全屏 Wiki 工作台与全局知识图谱，支持节点详情预览、双向链接与快照历史" width="100%" />
+  <img src="assets/screenshots/tide-wiki-graph.webp" alt="独立全屏 Wiki 工作台中的高密度全局知识图谱，展示跨主题节点与连线" width="100%" />
 </p>
 
 ### 多模型协作
@@ -73,15 +73,11 @@ Neko 并非无状态的被动问答客户端，而是能从日常对话与协作
 - **主流模型生态无感接入**：自动发现本机已登录的 Codex、Claude Code CLI，原生兼容可接入 Gemini 的 AGY CLI；支持 DeepSeek（含可选 DSH）、OpenAI 兼容接口与本机 Ollama，并可通过 `runtime_provider` 插件扩展自定义模型或网关。
 - **按任务分工协作**：同一工作流或后台流水线中可自由组合不同模型，分别承担实现、分析与独立只读评审；本机 Ollama 向量模型还可用于本地语义检索。
 
-### 桌面与移动端闭环
+### 跨设备与远程访问
 
 - **本机免密与外网强鉴权**：默认监听 `0.0.0.0:8000`，首次启动自动在 `$AGENT_HOME/token` 生成 `0600` 权限的 32 字节强主令牌——本机回环浏览器直接免密打开，局域网与外部访问强制令牌鉴权。
 - **扫码配对与 PWA**：前台终端启动自动打印一次性二维码，也可通过网页「设备与连接」或 `.venv/bin/python -m backend.ops.server_ctl pair` 生成二维码与 8 位一次性配对码，供移动端扫码接入并安装为桌面 PWA。
 - **跨网协作**：搭配官方「远程连接（跨网访问）」插件或配置 `NEKO_PUBLIC_URL` 的自有 HTTPS 反向代理，离开桌面后仍可在手机端阅读晨报、查看后台流水线进展并响应交互确认卡。
-
-<p align="center">
-  <img src="assets/screenshots/tide-mobile-dark.webp" alt="移动端深色视图：查看晨报汇总并在会话中响应交互确认卡" width="320" />
-</p>
 
 ---
 
