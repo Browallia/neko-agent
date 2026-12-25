@@ -183,6 +183,9 @@ dialog.devices-dialog[data-neko-protected][open] {
   color: var(--text-body);
 }
 
+dialog.decision-inbox[data-neko-protected] .decision-inbox-night { min-block-size: 44px; }
+dialog.decision-inbox[data-neko-protected] .decision-inbox-row.settled .decision-inbox-card { filter: grayscale(1); }
+
 @media (max-width: 767px) {
   dialog.decision-inbox[data-neko-protected][open] {
     max-block-size: min(72dvh, var(--sheet-height));

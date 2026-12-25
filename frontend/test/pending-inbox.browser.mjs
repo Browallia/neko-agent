@@ -148,7 +148,11 @@ test("desktop and 390px inbox preserve remote receipts, send guard fields, and l
   const mobilePanel = await drawer(mobile).boundingBox();
   assert.equal(mobilePanel.width, 390);
   assert.ok(Math.abs(mobilePanel.y + mobilePanel.height - 844) <= 1);
-  assert.match(await drawer(mobile).locator(".decision-inbox-night").innerText(), /2 条夜间整理建议/);
+  for (const page of [desktop, mobile]) {
+    const night = drawer(page).locator(".decision-inbox-night");
+    assert.match(await night.innerText(), /2 条夜间整理建议/);
+    assert.ok((await night.boundingBox()).height >= 44);
+  }
   const localButtons = drawer(mobile).locator(".ac-actions .ac-btn, .dc-option");
   for (const button of await localButtons.all()) assert.ok((await button.boundingBox()).height >= 44);
 
@@ -159,21 +163,47 @@ test("desktop and 390px inbox preserve remote receipts, send guard fields, and l
     await mobile.screenshot({ path: join(shots, "mobile-inbox.png"), animations: "disabled" });
   }
 
-  const second = drawer(mobile).locator(".decision-inbox-row").filter({ hasText: "删除第二份测试归档" });
-  const before = (await second.boundingBox()).y;
+  const secondRow = page => drawer(page).locator(".decision-inbox-row").filter({ hasText: "删除第二份测试归档" });
+  const second = secondRow(mobile);
+  const approveSecond = page => secondRow(page).getByRole("button", { name: "批准一次" });
+  const mobileBefore = (await approveSecond(mobile).boundingBox()).y;
+  const desktopBefore = (await approveSecond(desktop).boundingBox()).y;
   await drawer(desktop).getByRole("button", { name: "批准一次" }).first().click();
+  await approveSecond(desktop).hover();
   const receipt = drawer(mobile).getByText(/已在另一设备确认/);
   await receipt.waitFor();
-  assert.ok(Math.abs((await second.boundingBox()).y - before) < 1);
+  assert.ok(Math.abs((await approveSecond(mobile).boundingBox()).y - mobileBefore) < 1);
+  const settledCard = drawer(mobile).locator(".decision-inbox-row.settled .decision-inbox-card");
+  assert.equal(await settledCard.evaluate(el => getComputedStyle(el).filter), "grayscale(1)");
   const overlay = await receipt.boundingBox();
   await mobile.touchscreen.tap(overlay.x + 15, overlay.y + overlay.height / 2);
   assert.equal(posts.length, 1);
-  await mobile.waitForTimeout(900);
+
+  const touch = await mobile.context().newCDPSession(mobile);
+  const target = await approveSecond(mobile).boundingBox();
+  await touch.send("Input.dispatchTouchEvent", { type: "touchStart",
+    touchPoints: [{ x: target.x + target.width / 2, y: target.y + target.height / 2 }] });
+  await mobile.waitForTimeout(1700);
   assert.ok(await receipt.isVisible());
-  assert.ok(Math.abs((await second.boundingBox()).y - before) < 1);
+  assert.ok(Math.abs((await approveSecond(mobile).boundingBox()).y - mobileBefore) < 1);
+  assert.ok(Math.abs((await approveSecond(desktop).boundingBox()).y - desktopBefore) < 1);
   if (shots) await mobile.screenshot({ path: join(shots, "mobile-remote-receipt.png"), animations: "disabled" });
+  const locks = Promise.all([desktop, mobile].map(async page => {
+    const lockedBody = drawer(page).locator(".decision-inbox-body[inert]");
+    await lockedBody.waitFor();
+    assert.equal(await approveSecond(page).evaluate(button => {
+      const { x, y, width, height } = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    }), false);
+    await lockedBody.waitFor({ state: "detached" });
+  }));
+  await touch.send("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
+  await desktop.mouse.move(10, 10);
+  await locks;
   await receipt.waitFor({ state: "hidden" });
-  assert.ok((await second.boundingBox()).y < before);
+  assert.ok((await approveSecond(mobile).boundingBox()).y < mobileBefore);
+  assert.ok((await approveSecond(desktop).boundingBox()).y < desktopBefore);
+  assert.equal(posts.length, 1);
 
   await desktop.keyboard.press("Escape");
   await drawer(desktop).waitFor({ state: "hidden" });

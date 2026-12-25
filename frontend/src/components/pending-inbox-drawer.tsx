@@ -27,18 +27,19 @@ type Props = {
   onApproval: (item: PendingItem, payload: ApprovalPayload) => Promise<void>;
 };
 
-function InboxRow({ item, live, receipt, clientId, onRemove, children }: {
+function InboxRow({ item, live, receipt, clientId, held, hoverBlocked, onCollapse, onRemove, children }: {
   item: PendingItem;
   live: boolean;
   receipt?: DecisionUpdate;
   clientId: string;
+  held: boolean;
+  hoverBlocked: boolean;
+  onCollapse: (uid: string, active: boolean) => void;
   onRemove: (uid: string) => void;
   children: ReactNode;
 }) {
-  const ref = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const height = useRef(0);
-  const [held, setHeld] = useState(false);
   const [elapsed, setElapsed] = useState(false);
   const [collapsing, setCollapsing] = useState(false);
 
@@ -62,38 +63,25 @@ function InboxRow({ item, live, receipt, clientId, onRemove, children }: {
     return () => window.clearTimeout(timer);
   }, [live]);
 
-  useEffect(() => {
-    const remote = receipt?.client_id !== clientId;
-    const hovered = Boolean(remote && ref.current?.matches(":hover") && matchMedia("(hover: hover)").matches);
-    if (!live && !collapsing && canCollapseReceipt(elapsed, held, hovered)) setCollapsing(true);
-  }, [live, elapsed, held, collapsing, receipt?.client_id, clientId]);
+  useLayoutEffect(() => {
+    if (!live && !collapsing && canCollapseReceipt(elapsed, held, hoverBlocked)) setCollapsing(true);
+  }, [live, elapsed, held, hoverBlocked, collapsing]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!collapsing || live) return;
+    onCollapse(item.item_uid, true);
     const timer = window.setTimeout(() => onRemove(item.item_uid), COLLAPSE_MS);
-    return () => window.clearTimeout(timer);
-  }, [collapsing, live, item.item_uid, onRemove]);
-
-  useEffect(() => {
-    if (!held) return;
-    const release = () => setHeld(false);
-    window.addEventListener("pointerup", release);
-    window.addEventListener("pointercancel", release);
-    window.addEventListener("blur", release);
     return () => {
-      window.removeEventListener("pointerup", release);
-      window.removeEventListener("pointercancel", release);
-      window.removeEventListener("blur", release);
+      window.clearTimeout(timer);
+      onCollapse(item.item_uid, false);
     };
-  }, [held]);
+  }, [collapsing, live, item.item_uid, onCollapse, onRemove]);
 
   const title = item.kind === "approval" ? item.approval.action_summary
     : item.decision.questions[0]?.prompt || item.decision.title;
   return (
-    <div ref={ref} className={`decision-inbox-row${!live ? " settled" : ""}${collapsing && !live ? " collapsing" : ""}`}
-      style={!live ? { height: collapsing ? 0 : height.current || undefined } : undefined}
-      onPointerDownCapture={() => { if (!collapsing) setHeld(true); }}
-      onPointerLeave={() => { if (!live && elapsed && !held) setCollapsing(true); }}>
+    <div data-inbox-row={item.item_uid} className={`decision-inbox-row${!live ? " settled" : ""}${collapsing && !live ? " collapsing" : ""}`}
+      style={!live ? { height: collapsing ? 0 : height.current || undefined } : undefined}>
       <div ref={content} className="decision-inbox-row-content" inert={!live}>
         {children}
       </div>
@@ -144,6 +132,16 @@ export function PendingInboxDrawer(props: Props) {
   const scroller = useRef<HTMLDivElement>(null);
   const [rows, setRows] = useState(() => sortInbox(items));
   const [olderOpen, setOlderOpen] = useState(false);
+  const [hoveredUid, setHoveredUid] = useState<string>();
+  const [held, setHeld] = useState(false);
+  const pressedPointers = useRef(new Set<number>());
+  const [collapsingRows, setCollapsingRows] = useState(() => new Set<string>());
+  const trackCollapse = useRef((uid: string, active: boolean) => setCollapsingRows(previous => {
+    const next = new Set(previous);
+    if (active) next.add(uid);
+    else next.delete(uid);
+    return next;
+  })).current;
   const live = new Map(items.map(item => [item.item_uid, item]));
   const known = new Set(rows.map(row => row.item_uid));
   const incoming = items.filter(item => !known.has(item.item_uid));
@@ -161,13 +159,41 @@ export function PendingInboxDrawer(props: Props) {
     return () => window.clearTimeout(timer);
   }, [rows.length, items.length]);
 
+  useEffect(() => {
+    const pointers = pressedPointers.current;
+    function release(event: PointerEvent) {
+      if (pointers.delete(event.pointerId) && !pointers.size) setHeld(false);
+    }
+    function clearInteraction() {
+      pointers.clear();
+      setHeld(false);
+      setHoveredUid(undefined);
+    }
+    window.addEventListener("pointerup", release, true);
+    window.addEventListener("pointercancel", release, true);
+    window.addEventListener("blur", clearInteraction);
+    return () => {
+      window.removeEventListener("pointerup", release, true);
+      window.removeEventListener("pointercancel", release, true);
+      window.removeEventListener("blur", clearInteraction);
+    };
+  }, []);
+
+  const older = rows.filter(row => isOlder(row) && (olderOpen || live.has(row.item_uid)));
+  const recent = rows.filter(row => !isOlder(row));
+  const visibleRows = olderOpen ? [...recent, ...older] : recent;
+  const hoveredIndex = visibleRows.findIndex(row => row.item_uid === hoveredUid && live.has(row.item_uid));
+
   function locate(item: PendingItem, task?: boolean) {
     dismissDialog(dialog.current);
     props.onLocate(item, task);
   }
 
-  function renderRow(row: PendingItem) {
+  function renderRow(row: PendingItem, index: number) {
     const current = live.get(row.item_uid);
+    const receipt = receipts[row.item_uid];
+    const hoverBlocked = hoveredIndex > index ||
+      (hoveredUid === row.item_uid && receipt?.client_id !== clientId);
     const item = current ?? row;
     const approval = item.kind === "approval" ? item.approval : undefined;
     const card = item.kind === "decision" ? item.decision : undefined;
@@ -175,8 +201,8 @@ export function PendingInboxDrawer(props: Props) {
     const label = plugin ? (props.pluginNames[plugin.plugin_id] ? `${props.pluginNames[plugin.plugin_id]} · 插件` : "插件提醒")
       : card?.preference_conflict ? "偏好冲突" : card?.circuit_break ? "继续处理前确认" : "需要你选择";
     return (
-      <InboxRow key={row.item_uid} item={item} live={Boolean(current)} receipt={receipts[row.item_uid]}
-        clientId={clientId} onRemove={remove}>
+      <InboxRow key={row.item_uid} item={item} live={Boolean(current)} receipt={receipt}
+        clientId={clientId} held={held} hoverBlocked={hoverBlocked} onCollapse={trackCollapse} onRemove={remove}>
         <article className={`decision-inbox-card${approval ? " high-risk" : ""}`}>
           <div className="decision-inbox-meta">
             {card && <strong className={card.attention_source ? "plugin" : ""}>{label}</strong>}
@@ -197,8 +223,6 @@ export function PendingInboxDrawer(props: Props) {
     );
   }
 
-  const older = rows.filter(row => isOlder(row) && (olderOpen || live.has(row.item_uid)));
-  const recent = rows.filter(row => !isOlder(row));
   return (
     <ModalDialog ref={dialog} className="decision-inbox" data-neko-protected="approval-card"
       sheet aria-label="待我拍板" onDismiss={onClose}>
@@ -211,14 +235,23 @@ export function PendingInboxDrawer(props: Props) {
         <span className="decision-inbox-swipe-hint">下滑可关闭</span>
         <DialogClose />
       </header>
-      <div className="decision-inbox-body" ref={scroller}>
+      <div className="decision-inbox-body" ref={scroller} inert={collapsingRows.size > 0}
+        onPointerDownCapture={event => {
+          pressedPointers.current.add(event.pointerId);
+          setHeld(true);
+        }}
+        onPointerOver={event => {
+          if (event.pointerType !== "mouse" && event.pointerType !== "pen") return;
+          setHoveredUid((event.target as Element).closest<HTMLElement>("[data-inbox-row]")?.dataset.inboxRow);
+        }}
+        onPointerLeave={() => setHoveredUid(undefined)}>
         {recent.map(renderRow)}
         {!!older.length && <div className="decision-inbox-older">
           <button type="button" aria-expanded={olderOpen} onClick={() => setOlderOpen(open => !open)}>
             较早未处理 · {older.length} 项 <ChevronDown size={15} />
           </button>
           {olderOpen && <>
-            {older.map(renderRow)}
+            {older.map((row, index) => renderRow(row, recent.length + index))}
             <button type="button" onClick={() => setOlderOpen(false)}>全部收起</button>
           </>}
         </div>}

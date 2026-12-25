@@ -12,11 +12,14 @@ export function usePendingInbox(
   const [snapshot, setSnapshot] = useState(EMPTY);
   const [receipts, setReceipts] = useState<Record<string, DecisionUpdate>>({});
   const updates = useRef(new Map<string, DecisionUpdate>());
+  const markDirtyRef = useRef<() => void>(() => {});
   const refreshRef = useRef<() => void>(() => {});
   const refresh = useCallback(() => refreshRef.current(), []);
   const apply = useCallback((update: DecisionUpdate) => {
     const old = updates.current.get(update.item_uid);
-    if (old && old.state_version > update.state_version) return;
+    if (old && (old.state_version > update.state_version ||
+      (old.state_version === update.state_version && old.status !== "pending" && update.status === "pending"))) return;
+    markDirtyRef.current();
     updates.current.delete(update.item_uid);
     updates.current.set(update.item_uid, update);
     if (updates.current.size > 1000) {
@@ -55,17 +58,28 @@ export function usePendingInbox(
       running = true;
       dirty = false;
       try {
-        const items: PendingItem[] = [];
+        const items = new Map<string, PendingItem>();
         let proposalCount = 0;
         for (let offset = 0; !abort.signal.aborted; offset += 100) {
-          const page = await (await api(`pending-decisions?offset=${offset}`, { signal: abort.signal })).json();
-          items.push(...page.items);
+          const page: PendingSnapshot & { count: number } = await (
+            await api(`pending-decisions?offset=${offset}`, { signal: abort.signal })
+          ).json();
+          for (const item of page.items) {
+            const seen = items.get(item.item_uid);
+            if (!seen || seen.state_version <= item.state_version) items.set(item.item_uid, item);
+          }
           proposalCount = page.proposal_count;
           if (offset + page.items.length >= page.count || page.items.length < 100) break;
         }
         if (!abort.signal.aborted && !dirty) {
-          setSnapshot({ items: sortInbox(items), proposal_count: proposalCount });
-
+          for (const [uid, item] of items) {
+            const update = updates.current.get(uid);
+            if (!update || update.state_version < item.state_version) continue;
+            // A past-due approval may still be pending on the server if its clock lags.
+            if (update.status !== "pending") items.delete(uid);
+            else if (update.inbox_item && update.state_version > item.state_version) items.set(uid, update.inbox_item);
+          }
+          setSnapshot({ items: sortInbox([...items.values()]), proposal_count: proposalCount });
         }
       } catch {
         // Keep the last snapshot until reconnection or foreground reconciliation.
@@ -79,11 +93,10 @@ export function usePendingInbox(
       if (!running && scheduled === undefined) scheduled = window.setTimeout(load, 40);
     }
     refreshRef.current = schedule;
+    markDirtyRef.current = () => { if (running) dirty = true; };
     const unsubscribe = subscribe(event => {
       if (event.type === "decision_updated" && event.item_uid && event.state_version && event.status) {
         apply(event as DecisionUpdate);
-        // A concurrent snapshot must not overwrite a newer event.
-        if (running) dirty = true;
       } else if (event.type === "briefing" || event.type === "dreaming" || event.type === "sync") {
         schedule();
       }
@@ -98,6 +111,7 @@ export function usePendingInbox(
       abort.abort();
       window.clearTimeout(scheduled);
       refreshRef.current = () => {};
+      markDirtyRef.current = () => {};
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("online", onVisible);
       unsubscribe();

@@ -84,7 +84,7 @@ import { PwaInstallButton } from "./components/pwa-install-button";
 import { SpaceIcon, SpaceIconPicker } from "./components/space-icon-picker";
 import { useEvents, type AppEvent } from "./hooks/use-events";
 import type { ChatSubmission, MessageAttachment, Quote, Turn , BriefingPluginSection, PluginViewCardData} from "./lib/chat-types";
-import { applyChatEvent, chatCursorAfter, showsReply, snapshotCursor, snapshotTurns, upsertChatTurn, type ChatCursor, type ChatPage } from "./lib/chat-timeline";
+import { applyChatEvent, chatCursorAfter, mergeHistoryTurns, showsReply, snapshotCursor, snapshotTurns, upsertChatTurn, type ChatCursor, type ChatPage } from "./lib/chat-timeline";
 import { appendAttachments, postChat } from "./lib/chat-input";
 import { RuntimeUsage } from "./components/runtime-usage";
 import { useConnections } from "./components/connections";
@@ -1424,10 +1424,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         pages.push(page.messages);
       }
       const earlier = pages.reverse().flat();
-      if (earlier.length) setTurns((current) => {
-        const ids = new Set(current.map((turn) => turn.id));
-        return earlier.filter((turn) => !ids.has(turn.id)).concat(current);
-      });
+      if (earlier.length) setTurns((current) => mergeHistoryTurns(current, earlier));
     } catch (e) {
       setError(String(e));
     } finally {

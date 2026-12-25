@@ -53,7 +53,7 @@ dialog.decision-inbox > .decision-inbox-head {
 .decision-inbox-row { position: relative; }
 .decision-inbox-row-content { display: flow-root; padding-bottom: 12px; }
 .decision-inbox-row.settled { overflow: hidden; }
-.decision-inbox-row.settled article { opacity: .24; filter: grayscale(1); }
+.decision-inbox-row.settled article { opacity: .24; }
 .decision-inbox-row.collapsing { transition: height 200ms var(--flow), opacity 200ms; opacity: 0; }
 .decision-inbox-card {
   min-width: 0;
