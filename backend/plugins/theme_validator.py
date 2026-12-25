@@ -316,21 +316,16 @@ def compile_palette(base, overrides=None, image_paths=()):
         "assets": {slot: path for slot, path in assets.items() if path is not None},
     }
     palette["contrast_warnings"] = _contrast(palette)
-    palette["swatches"] = {
-        mode: base["swatches"].get(
-            mode,
-            [
-                builtin_palettes()[inherited][mode][key]
-                for key in ("--bg-canvas", "--bg-user-bubble", "--accent-primary")
-            ],
-        )
-        if inherited == base["extends"] and not custom
-        else [
-            (builtin_palettes()[inherited][mode] | tokens[mode])[key]
+    inherited_tokens = builtin_palettes()[inherited]
+    palette["swatches"] = {}
+    for mode in MODES:
+        colors = inherited_tokens[mode] | tokens[mode]
+        palette["swatches"][mode] = [
+            colors[key]
             for key in ("--bg-canvas", "--bg-user-bubble", "--accent-primary")
         ]
-        for mode in MODES
-    }
+    if inherited == base["extends"] and not custom:
+        palette["swatches"].update(base["swatches"])
     return palette
 
 

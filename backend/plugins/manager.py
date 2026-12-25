@@ -209,14 +209,18 @@ class PluginManager:
 
         async with self.lock:
             package = self.get(plugin_id)
-            if not package.is_static_theme or not package.approved or not is_package_active(package):
+            if (
+                not package.is_static_theme
+                or not (package.official or package.approved)
+                or not is_package_active(package)
+            ):
                 raise PluginError("主题未启用", 404)
             if fingerprint is not None and fingerprint != package.fingerprint:
                 raise PluginError("主题版本已变更", 409)
             types = asset_types(normalize_theme(package.manifest["theme"]))
             if path not in types:
                 raise PluginError("主题资源不存在", 404)
-            # Serve the approved immutable snapshot, without reopening filesystem paths.
+            # Serve the trusted immutable snapshot, without reopening filesystem paths.
             return package.files[path], types[path]
 
     def navigation(self, package):

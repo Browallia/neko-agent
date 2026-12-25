@@ -356,12 +356,13 @@ function PluginTrustDialog({ item, confirm, dismiss }: { item: Plugin; confirm()
   </ModalDialog>;
 }
 
-function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installExternal, themesOnly }: {
+function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installExternal, themesOnly, setThemesOnly }: {
   api: Api;
   busy: boolean;
   defaultRegistry?: string;
   installedIds: Set<string>;
-  themesOnly?: boolean;
+  themesOnly: boolean;
+  setThemesOnly: (value: boolean) => void;
   installExternal: (kind: SourceKind, address: string, id: string | null) => Promise<void>;
 }) {
   const sourceId = useId();
@@ -460,6 +461,10 @@ function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installEx
             <input value={pluginId} maxLength={48} onChange={(event) => setPluginId(event.target.value)} />
           </label>
         )}
+        {kind === "registry" && <div role="group" className="theme-categories" aria-label="市场索引插件筛选">
+          <button type="button" className="pill" aria-pressed={!themesOnly} onClick={() => setThemesOnly(false)}>全部插件</button>
+          <button type="button" className="pill" aria-pressed={themesOnly} onClick={() => setThemesOnly(true)}>仅外观主题</button>
+        </div>}
         <button className="primary" type="submit" disabled={!address}>
           {kind !== "registry" ? "安装" : items ? "刷新插件列表" : mode === "official" ? "浏览官方插件" : "读取索引"}
         </button>
@@ -502,6 +507,13 @@ function pluginHash(id: string) {
 }
 
 type HubTab = "installed" | "market";
+export type PluginHubNavigation = { themeTab?: HubTab };
+type HubFilters = { tab: HubTab; category: "all" | "function" | "theme"; themesOnly: boolean };
+
+function hubFilters(navigation?: PluginHubNavigation): HubFilters {
+  const themeTab = navigation?.themeTab;
+  return { tab: themeTab ?? "installed", category: themeTab ? "theme" : "all", themesOnly: Boolean(themeTab) };
+}
 
 function PluginMark({ manifest }: { manifest: Plugin["manifest"] }) {
   const has = (name: string) => manifest.capabilities?.includes(name);
@@ -543,7 +555,7 @@ function RecommendedThemes({ api, registry, busy, install, market, installed }: 
 }
 
 function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
-  focusOnReturn, themeStart, currentTheme, useTheme, restoreTheme }: {
+  focusOnReturn, filters, setFilters, currentTheme, useTheme, restoreTheme }: {
   catalog: Catalog;
   busy: boolean;
   api: Api;
@@ -552,18 +564,13 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
   install: (id: string) => void;
   installExternal: (kind: SourceKind, address: string, id: string | null) => Promise<void>;
   focusOnReturn: boolean;
-  themeStart?: "installed" | "market";
+  filters: HubFilters;
+  setFilters: (filters: HubFilters) => void;
   currentTheme?: ThemeChoice;
   useTheme: (key: string) => void;
   restoreTheme: () => void;
 }) {
-  const [tab, setTab] = useState<HubTab>(themeStart === "market" ? "market" : "installed");
-  const [category, setCategory] = useState<"all" | "function" | "theme">(themeStart ? "theme" : "all");
-  useEffect(() => {
-    if (!themeStart) return;
-    setCategory("theme");
-    setTab(themeStart);
-  }, [themeStart]);
+  const { tab, category, themesOnly } = filters;
   const [query, setQuery] = useState("");
   const term = query.trim().toLowerCase();
   const themeCount = catalog.items.filter(item => item.theme).length;
@@ -574,8 +581,8 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
   const hub = useRef<HTMLElement>(null);
   const enabled = catalog.items.filter((item) => item.enabled).length;
   const needsConfig = catalog.items.filter((item) => item.status === "needs_config").length;
-  function changeTab(next: HubTab) {
-    if (!busy) setTab(next);
+  function changeTab(next: HubTab, themeFilter = themesOnly) {
+    if (!busy) setFilters({ ...filters, tab: next, themesOnly: themeFilter });
   }
 
   useEffect(() => {
@@ -607,10 +614,10 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
               <input aria-label="搜索已安装插件" type="search" placeholder={themeCount ? "搜索已安装插件或主题…" : "搜索已安装插件"} value={query}
                 onChange={event => setQuery(event.target.value)} />
             </label>
-            {(themeCount > 0 || themeStart) && <div className="theme-categories" aria-label="插件分类">
+            {(themeCount > 0 || category !== "all") && <div className="theme-categories" aria-label="插件分类">
               {([["all", "全部", catalog.items.length], ["function", "功能插件", catalog.items.length - themeCount],
                 ["theme", "外观主题", themeCount]] as const).map(([key, name, count]) =>
-                <button key={key} type="button" className="pill" aria-pressed={category === key} onClick={() => setCategory(key)}>
+                <button key={key} type="button" className="pill" aria-pressed={category === key} onClick={() => setFilters({ ...filters, category: key })}>
                   {key === "theme" && <PaletteIcon size={14} aria-hidden="true" />}{name} ({count})</button>)}
             </div>}
           </div>
@@ -669,8 +676,8 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
           </ul>
           {category === "theme" && (catalog.default_registry_url
             ? <RecommendedThemes api={api} registry={catalog.default_registry_url} busy={busy} install={installExternal}
-              market={() => changeTab("market")} installed={new Set(catalog.items.map(item => item.manifest.id))} />
-            : <button type="button" className="pill theme-market-link" onClick={() => changeTab("market")}>
+              market={() => changeTab("market", true)} installed={new Set(catalog.items.map(item => item.manifest.id))} />
+            : <button type="button" className="pill theme-market-link" onClick={() => changeTab("market", true)}>
               浏览插件市场更多主题 →
             </button>)}
         </div>) : <div className="plugin-market">
@@ -690,13 +697,14 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
         </section>}
         <ExternalInstaller api={api} busy={busy} defaultRegistry={catalog.default_registry_url}
           installedIds={new Set(catalog.items.map((item) => item.manifest.id))}
-          installExternal={installExternal} themesOnly={category === "theme"} />
+          installExternal={installExternal} themesOnly={themesOnly}
+          setThemesOnly={value => setFilters({ ...filters, themesOnly: value })} />
       </div>}
     </div>
   </section>;
 }
 
-export function PluginsView({ api, themeApi = api, directory, navigationGuard, writeHash, currentTheme, selectTheme = () => {}, themeStart, onThemePage }: {
+export function PluginsView({ api, themeApi = api, directory, navigationGuard, writeHash, currentTheme, selectTheme = () => {}, hubNavigation, onThemePage }: {
   onThemePage?: (name: string) => void;
   themeApi?: Api;
   api: Api;
@@ -705,9 +713,12 @@ export function PluginsView({ api, themeApi = api, directory, navigationGuard, w
   writeHash: (hash: string, replace?: boolean) => void;
   currentTheme?: ThemeChoice;
   selectTheme?: (key: string) => void;
-  themeStart?: "installed" | "market";
+  hubNavigation?: PluginHubNavigation;
 }) {
   const { catalog, setCatalog, loadError, refresh } = directory;
+  const [filters, setFilters] = useState(() => hubFilters(hubNavigation));
+  // Apply each navigation once, even if the catalog or a detail page currently hides the hub.
+  useLayoutEffect(() => setFilters(hubFilters(hubNavigation)), [hubNavigation]);
   const [selected, setSelected] = useState(() => pluginFromHash(window.location.hash));
   const [trustCandidate, setTrustCandidate] = useState<Plugin>();
   const [activateAfterTrust, setActivateAfterTrust] = useState<string>();
@@ -1031,7 +1042,7 @@ export function PluginsView({ api, themeApi = api, directory, navigationGuard, w
         uninstall={() => uninstall(plugin)} /> :
         <PluginHub catalog={catalog} busy={busy} api={api}
           open={open} toggle={toggle} focusOnReturn={focusHub.current} installExternal={installExternal}
-          themeStart={themeStart} currentTheme={currentTheme} useTheme={selectTheme} restoreTheme={() => selectTheme("tide")}
+          filters={filters} setFilters={setFilters} currentTheme={currentTheme} useTheme={selectTheme} restoreTheme={() => selectTheme("tide")}
           install={(id) => void update(id, "/install", { method: "POST" }).catch(() => {})} />)}
     </section>
   );

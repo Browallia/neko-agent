@@ -18,6 +18,8 @@ const palette = {
     dark: { "--bg-canvas": "#212622", "--accent-primary": "#add6b9" } },
   swatches: { light: ["#fdfcf6", "#e5f0ea", "#276b5b"], dark: ["#212622", "#243328", "#add6b9"] },
 };
+const marketFunction = { id: "neko-notifier", name: "通知助手", description: "发送提醒",
+  latest_version: "1.0.0", runtime_type: "python_inproc" };
 const warningPalette = { ...palette, id: "neon", name: "霓虹午夜", english_name: "Neon", extends: "ink",
   description: "深炭霓虹紫", assets: { avatar: "assets/neon.png" },
   contrast_warnings: [{ mode: "light", foreground: "--text-body", background: "--bg-canvas", ratio: 3.8 }],
@@ -39,6 +41,17 @@ function item(id, theme, enabled = true, requiresTrust = false) {
       overrides: {}, palettes: [theme] } };
 }
 
+function applyOverrides(plugin, overrides) {
+  plugin.theme.overrides = overrides;
+  plugin.theme.palettes = plugin.theme.defaults.map(base => {
+    const changes = overrides[base.id] ?? {};
+    return { ...base, extends: changes.extends ?? base.extends,
+      tokens: Object.fromEntries(["light", "dark"].map(mode => [mode,
+        { ...base.tokens[mode], ...changes.tokens?.shared, ...changes.tokens?.[mode] }])),
+      thinking: { ...base.thinking, ...changes.thinking } };
+  });
+}
+
 async function open(t, options = {}) {
   const page = await (options.engine ?? browser).newPage({ viewport: options.mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
     reducedMotion: "reduce", colorScheme: "light", hasTouch: Boolean(options.mobile) });
@@ -50,12 +63,16 @@ async function open(t, options = {}) {
     plugins: [item(ID, palette), item("neko-theme-neon", warningPalette, false, true)],
     requested: [],
     delay: 0,
+    assetGate: undefined,
+    localToken: "theme-loopback-1",
+    localTokenRequests: 0,
+    assetTokens: [],
     reject: false,
     received: null,
   };
-  await page.addInitScript(({ saved, key, fp, tokens }) => {
+  await page.addInitScript(({ saved, key, fp, tokens, local }) => {
     if (window !== window.top) return;
-    localStorage.agentToken ||= "neko_dev_browser-test";
+    if (!local) localStorage.agentToken ||= "neko_dev_browser-test";
     if (saved && !sessionStorage.hasThemeFixture) {
       sessionStorage.hasThemeFixture = "1";
       localStorage.palette = key;
@@ -65,7 +82,7 @@ async function open(t, options = {}) {
     window.themeUrls = { made: [], revoked: [] };
     URL.createObjectURL = blob => { const url = create(blob); window.themeUrls.made.push(url); return url; };
     URL.revokeObjectURL = url => { window.themeUrls.revoked.push(url); revoke(url); };
-  }, { key: KEY, fp: FP, saved: options.saved, tokens: palette.tokens });
+  }, { key: KEY, fp: FP, saved: options.saved, tokens: palette.tokens, local: options.local });
   if (options.noJs) await page.route("**/src/main.tsx", route => route.abort());
   const sandbox = { mode: "sandbox_html", status: "ok", rendered: true, live_render: true, plugin_id: "other-plugin",
     plugin_name: "示例", view_id: "sandbox", title: "色板预览沙箱", height_hint: 160, max_height: 250,
@@ -73,10 +90,23 @@ async function open(t, options = {}) {
   await page.route("**/api/**", async route => {
     const { pathname, searchParams } = new URL(route.request().url());
     if (pathname === "/api/events") return route.fulfill({ contentType: "text/event-stream", body: 'data: {"type":"sync"}\n\n' });
+    const authorization = route.request().headers().authorization;
+    if (pathname === "/api/plugins/themes/local-token" && options.local) {
+      assert.equal(authorization, undefined);
+      assert.equal(route.request().method(), "POST");
+      state.localTokenRequests++;
+      return route.fulfill({ json: { token: state.localToken } });
+    }
     if (pathname.includes("/theme/assets/")) {
       state.requested.push(pathname);
-      assert.equal(route.request().headers().authorization, "Bearer neko_dev_browser-test");
+      if (options.local) {
+        state.assetTokens.push(authorization);
+        if (authorization !== `Bearer ${state.localToken}`) {
+          return route.fulfill({ status: 401, json: {}, headers: { "X-Neko-Auth": "invalid_token" } });
+        }
+      } else assert.equal(authorization, "Bearer neko_dev_browser-test");
       assert.equal(searchParams.get("fingerprint"), FP);
+      await state.assetGate;
       if (state.delay) await new Promise(resolve => setTimeout(resolve, state.delay));
       if (state.reject) return route.fulfill({ status: 401, json: {}, headers: { "X-Neko-Auth": "invalid_token" } }).catch(() => {});
       return route.fulfill({ body: ARTWORK, contentType: "image/png" }).catch(() => {});
@@ -91,11 +121,7 @@ async function open(t, options = {}) {
     if (pathname.endsWith("/config")) {
       state.received = route.request().postDataJSON();
       const plugin = state.plugins.find(item => pathname.includes(item.manifest.id));
-      const changes = state.received.config.palettes.pine ?? {};
-      plugin.theme.overrides = state.received.config.palettes;
-      plugin.theme.palettes = [{ ...palette, extends: changes.extends ?? palette.extends,
-        tokens: { light: { ...palette.tokens.light, ...changes.tokens?.light }, dark: { ...palette.tokens.dark, ...changes.tokens?.dark } },
-        thinking: { ...palette.thinking, ...changes.thinking } }];
+      applyOverrides(plugin, state.received.config.palettes);
       return route.fulfill({ json: plugin });
     }
     const responses = {
@@ -105,6 +131,7 @@ async function open(t, options = {}) {
       "/api/spaces": [], "/api/tasks": [], "/api/quotas": {}, "/api/briefing": { cards: [] },
       "/api/plugins": { items: state.plugins, available: [], default_registry_url: "https://registry.example.invalid/themes.json" },
       "/api/plugins/registry": [
+        marketFunction,
         { id: "neko-theme-sakura", name: "樱纸手记", description: "樱粉点缀与暖白和纸底色", latest_version: "1.0.2", runtime_type: "static_theme" },
         { id: "neko-theme-slate", name: "青岩研报", description: "面向研究与长阅读的高对比度蓝灰配色", latest_version: "1.1.0", runtime_type: "static_theme" },
       ],
@@ -174,7 +201,7 @@ test("picker, theme hub, configuration and disabling refresh the active palette 
   await screenshot(page, "04-theme-config-page-desktop");
   await page.getByRole("button", { name: "保存并应用主题" }).click();
   await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue("--accent-primary").trim() === "#2c6254");
-  assert.equal(state.received.config.palettes.pine.tokens.light["--radius-md"], "8px");
+  assert.equal(state.received.config.palettes.pine.tokens.shared["--radius-md"], "8px");
   await page.getByRole("switch").click();
   await page.waitForFunction(() => localStorage.palette === "tide" && !document.documentElement.dataset.pluginPalette);
   assert.equal(await page.locator("html").getAttribute("data-palette"), "tide");
@@ -263,4 +290,147 @@ test("a collapsing protected control blows the theme fuse and falls back to Tide
   assert.equal(await page.locator("html").getAttribute("data-plugin-palette"), null);
   assert.equal(await page.locator("html").getAttribute("data-palette"), "tide");
   assert.match(await page.evaluate(() => localStorage["neko.theme_blocked.v1"]), /neko-theme-pine/);
+});
+
+test("appearance market filters can be cleared and sidebar re-entry returns to all plugins", async t => {
+  const { page, state } = await open(t, { deferGoto: true });
+  const installedFunction = item("neko-installed-tool", { ...palette, name: "已安装的功能插件" });
+  delete installedFunction.theme;
+  installedFunction.manifest.capabilities = ["service"];
+  state.plugins.push(installedFunction);
+  await page.goto(url);
+  const panel = await picker(page);
+  const marketTab = page.getByRole("tab", { name: "插件市场" });
+  const installedTab = page.getByRole("tab", { name: "已安装 (3)" });
+  const allPlugins = page.getByRole("button", { name: "全部插件", exact: true });
+  const themesOnly = page.getByRole("button", { name: "仅外观主题" });
+  const functionInstall = page.getByRole("button", { name: "安装 通知助手" });
+  const sidebarPlugins = page.getByRole("button", { name: /^插件中心，/ });
+  const themesLink = panel.getByRole("button", { name: "浏览插件市场更多主题 →" });
+
+  await themesLink.click();
+  assert.equal(await marketTab.getAttribute("aria-selected"), "true");
+  assert.equal(await themesOnly.getAttribute("aria-pressed"), "true");
+  await page.getByRole("button", { name: "浏览官方插件" }).click();
+  await page.getByRole("button", { name: "安装 樱纸手记" }).waitFor();
+  assert.equal(await functionInstall.count(), 0);
+  await allPlugins.click();
+  await functionInstall.waitFor();
+  await themesOnly.click();
+  assert.equal(await functionInstall.count(), 0);
+
+  await sidebarPlugins.click();
+  assert.equal(await installedTab.getAttribute("aria-selected"), "true");
+  await page.getByRole("heading", { name: "已安装的功能插件" }).waitFor();
+  await marketTab.click();
+  assert.equal(await allPlugins.getAttribute("aria-pressed"), "true");
+
+  await picker(page);
+  await themesLink.click();
+  assert.equal(await themesOnly.getAttribute("aria-pressed"), "true");
+  await page.getByRole("button", { name: "主会话", exact: true }).click();
+  await sidebarPlugins.click();
+  await marketTab.click();
+  await page.getByRole("button", { name: "浏览官方插件" }).click();
+  await functionInstall.waitFor();
+});
+
+test("saving font and radius replaces legacy overrides in both modes and survives reload", async t => {
+  const { page, state } = await open(t, { deferGoto: true });
+  applyOverrides(state.plugins[0], { pine: { tokens: {
+    light: { "--font-sans": "mono", "--radius-md": "16px", "--accent-primary": "#2c6254" },
+    dark: { "--font-sans": "system", "--radius-md": "12px" },
+  } } });
+  await page.goto(url);
+  const panel = await picker(page);
+  await panel.getByRole("button", { name: "深色", exact: true }).click();
+  await panel.getByRole("button", { name: /松风手账/ }).click();
+  await panel.getByRole("button", { name: "配置主题" }).click();
+  const font = page.getByLabel("正文字体栈");
+  const radius = page.getByRole("button", { name: "紧凑 8px" });
+  assert.equal(await font.inputValue(), "mono"); // The preview starts in light while the app is dark.
+  await font.selectOption("serif");
+  await radius.click();
+  await page.getByRole("region", { name: "即时预览" }).getByRole("button", { name: "深色", exact: true }).click();
+  assert.equal(await font.inputValue(), "serif");
+  assert.equal(await radius.getAttribute("aria-pressed"), "true");
+  await page.getByRole("button", { name: "保存并应用主题" }).click();
+  async function expectApplied() {
+    await page.waitForFunction(key => {
+      const root = document.documentElement;
+      const css = getComputedStyle(root);
+      return root.dataset.pluginPalette === key && root.dataset.resolvedTheme === "dark" &&
+        css.getPropertyValue("--radius-md").trim() === "8px" &&
+        css.getPropertyValue("--font-sans").trim() === css.getPropertyValue("--neko-base-font-serif").trim();
+    }, KEY);
+  }
+  await expectApplied();
+  assert.deepEqual(state.received.config.palettes.pine.tokens, {
+    light: { "--accent-primary": "#2c6254" }, shared: { "--font-sans": "serif", "--radius-md": "8px" },
+  });
+  await page.reload();
+  await expectApplied();
+  assert.equal(await font.inputValue(), "serif");
+  assert.equal(await radius.getAttribute("aria-pressed"), "true");
+});
+
+test("late assets and system mode changes don't trip the fuse after closing the narrow sidebar", async t => {
+  for (const mobile of [true, false]) {
+    const asset = Promise.withResolvers();
+    t.after(asset.resolve);
+    const { page, state } = await open(t, { mobile });
+    state.assetGate = asset.promise;
+    const panel = await picker(page, mobile);
+    await panel.getByRole("button", { name: "跟随系统" }).click();
+    await panel.getByRole("button", { name: /松风手账/ }).click();
+    await page.waitForFunction(key => document.documentElement.dataset.pluginPalette === key, KEY);
+    if (mobile) await panel.getByRole("button", { name: "管理主题 →" }).click();
+    else {
+      await page.keyboard.press("Escape");
+      await page.setViewportSize({ width: 390, height: 844 });
+    }
+    await page.waitForFunction(() => getComputedStyle(document.querySelector(".shell > aside")).visibility === "hidden");
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.waitForFunction(() => document.documentElement.dataset.resolvedTheme === "dark");
+    asset.resolve();
+    await page.waitForFunction(() => document.querySelector(".brand > img")?.getAttribute("src")?.startsWith("blob:"));
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.waitForFunction(() => document.documentElement.dataset.resolvedTheme === "light");
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator("html").getAttribute("data-plugin-palette"), KEY);
+    assert.deepEqual(await page.evaluate(() => [localStorage.palette, localStorage.getItem("neko.theme_blocked.v1")]), [KEY, null]);
+  }
+});
+
+test("selecting a built-in palette exits query-string baseline mode", async t => {
+  const { page } = await open(t, { saved: true, route: "?baseline-ui=1&keep=1" });
+  const banner = page.getByRole("region", { name: "安全基线模式" });
+  await banner.waitFor();
+  const panel = await picker(page);
+  await panel.getByRole("button", { name: /琥珀暖纸/ }).click();
+  await banner.waitFor({ state: "hidden" });
+  assert.equal(new URL(page.url()).search, "?keep=1");
+  assert.equal(await page.locator("html").getAttribute("data-palette"), "hearth");
+  assert.equal(await page.locator("html").getAttribute("data-baseline-ui"), null);
+  assert.equal(await page.evaluate(() => localStorage.palette), "hearth");
+});
+
+test("loopback asset requests refresh a rotated token and retry without locking the UI", async t => {
+  const { page, state } = await open(t, { deferGoto: true, local: true });
+  const next = item("neko-theme-neon", { ...warningPalette,
+    assets: { avatar: "assets/neon.png", sidebar_rest_light: "assets/sidebar.png" },
+  });
+  state.plugins[1] = next;
+  await page.goto(url);
+  const panel = await picker(page);
+  await panel.getByRole("button", { name: /松风手账/ }).click();
+  await page.waitForFunction(() => window.themeUrls.made.length === 1);
+  assert.equal(state.localTokenRequests, 1);
+  state.localToken = "theme-loopback-2";
+  await panel.getByRole("button", { name: /霓虹午夜/ }).click();
+  await page.waitForFunction(() => window.themeUrls.made.length === 3);
+  assert.equal(state.localTokenRequests, 2);
+  assert.deepEqual(state.assetTokens.sort(), ["Bearer theme-loopback-1", "Bearer theme-loopback-1",
+    "Bearer theme-loopback-1", "Bearer theme-loopback-2", "Bearer theme-loopback-2"]);
+  assert.equal(await page.locator("html").getAttribute("data-plugin-palette"), "plugin:neko-theme-neon:neon");
 });

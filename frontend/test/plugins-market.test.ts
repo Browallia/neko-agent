@@ -1122,3 +1122,30 @@ test("repeated cancelled browser traversal preserves history and back and forwar
   assert.equal(window.location.hash, "");
   assert.ok(container.querySelector('[data-active-view="主会话"]'));
 });
+
+test("a theme market entry can show function plugins even with an empty installed catalog", async (t) => {
+  const subscribeEvents = () => () => {};
+  const api = async (path: string) => Response.json(path === "plugins"
+    ? { items: [], available: [], default_registry_url: source }
+    : [entry, { ...entry, id: "neko-theme", name: "外观主题示例", runtime_type: "static_theme" }]);
+  const hubNavigation = { themeTab: "market" } as const;
+  function TestView() {
+    const directory = usePluginCatalog(true, api, subscribeEvents);
+    const navigationGuard = useRef<NavigationGuard["current"]>(null);
+    return createElement(PluginsView, { api, directory, navigationGuard, hubNavigation, writeHash() {} });
+  }
+  const { container, root } = mount(t);
+  await act(async () => root.render(createElement(TestView)));
+  await tick(t);
+  await submit(container);
+  assert.equal(container.querySelectorAll(".plugin-market-item").length, 1);
+  assert.match(container.querySelector(".plugin-market-item")?.textContent ?? "", /外观主题示例/);
+  await click(container, '[aria-label="市场索引插件筛选"] button:first-child');
+  assert.equal(container.querySelectorAll(".plugin-market-item").length, 2);
+  assert.match(container.querySelector('[aria-label="索引插件"]')?.textContent ?? "", /示例插件/);
+  await tab(container, "已安装 (0)");
+  assert.match(container.textContent, /还没有安装插件/);
+  await tab(container, "插件市场");
+  await submit(container);
+  assert.equal(container.querySelectorAll(".plugin-market-item").length, 2);
+});

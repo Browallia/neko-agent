@@ -118,7 +118,10 @@ export async function fetchThemeAsset(api: AssetApi, theme: Pick<ThemeChoice, "p
 }
 
 function isExpectedProtectedRegion(element: Element) {
-  return !element.closest('[inert], [hidden], [popover]:not(:popover-open), dialog:not([open]), details:not([open])');
+  if (element.closest('[inert], [hidden], [popover]:not(:popover-open), dialog:not([open]), details:not([open])')) return false;
+  // The host hides a closed narrow-screen sidebar via CSS, including during resize.
+  return !(element.closest('.shell:not(.mobile) > aside[data-neko-part="sidebar"]') &&
+    element.ownerDocument.defaultView?.matchMedia("(max-width: 1023px)").matches);
 }
 
 function regionVisible(element: Element) {
@@ -142,15 +145,17 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
   const urls = new Map<string, string>();
   const faces = new Set<FontFace>();
   const fontNames = new Map<string, string>();
-  let input: { appearance: Appearance; choice: ThemeChoice; systemDark: boolean; visible: Element[] } | undefined;
+  let input: { appearance: Appearance; choice: ThemeChoice; systemDark: boolean } | undefined;
   let sequence = 0;
   let frame = 0;
+  const visibleBeforeRefresh = new Set<Element>();
 
   function stop() {
     request?.abort();
     request = undefined;
     if (frame) doc.defaultView?.cancelAnimationFrame(frame);
     frame = 0;
+    visibleBeforeRefresh.clear();
     input = undefined;
     for (const url of urls.values()) URL.revokeObjectURL(url);
     for (const face of faces) doc.fonts.delete(face);
@@ -185,15 +190,21 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
       const token = assetTokens[slot];
       if (token && (!/_(?:light|dark)$/.test(slot) || slot.endsWith("_" + mode))) declarations[token] = `url("${url}")`;
     }
+    // Sample the live UI just before applying styles. Keep earlier samples only
+    // until this frame's check so fast assets can't mask an initial collapse.
+    for (const element of doc.querySelectorAll("[data-neko-protected]")) {
+      if (isExpectedProtectedRegion(element) && regionVisible(element)) visibleBeforeRefresh.add(element);
+    }
     if (bootstrap) bootstrap.textContent = layerOrder;
     style.textContent = layerOrder + compileThemeCss(declarations, choice.motion);
     root.dataset.pluginPalette = choice.key;
     applyAppearance(doc, { ...appearance, palette: choice.extends }, systemDark);
     setThemeAssets(assets);
-    if (frame) doc.defaultView?.cancelAnimationFrame(frame);
-    frame = doc.defaultView?.requestAnimationFrame(() => {
+    if (!frame) frame = doc.defaultView?.requestAnimationFrame(() => {
       frame = 0;
-      if (input && !protectedRegionHealthy(input.visible)) fail(choice, true);
+      const healthy = protectedRegionHealthy(visibleBeforeRefresh);
+      visibleBeforeRefresh.clear();
+      if (input?.choice === choice && !healthy) fail(choice, true);
     }) ?? 0;
   }
 
@@ -205,9 +216,7 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
         refresh(appearance, systemDark, undefined, preserveBootstrap);
         return;
       }
-      const visible = input?.visible ?? [...doc.querySelectorAll("[data-neko-protected]")].filter(element =>
-        isExpectedProtectedRegion(element) && regionVisible(element));
-      input = { appearance, choice, systemDark, visible };
+      input = { appearance, choice, systemDark };
       refresh(appearance, systemDark, choice);
       if (request) return;
       const controller = request = new AbortController();

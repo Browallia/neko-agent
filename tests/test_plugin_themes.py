@@ -124,7 +124,10 @@ def test_lifecycle_trust_config_restart_and_update(client, tmp_path):
     overrides = {
         "pine": {
             "extends": "hearth",
-            "tokens": {"light": {"--accent-primary": "#888888"}},
+            "tokens": {
+                "shared": {"--font-sans": "serif", "--radius-md": "8px"},
+                "light": {"--accent-primary": "#888888"},
+            },
             "assets": {"avatar": None},
             "thinking": {"lines": ["正在预览…"]},
         }
@@ -136,11 +139,13 @@ def test_lifecycle_trust_config_restart_and_update(client, tmp_path):
     assert palette["extends"] == "hearth" and palette["assets"] == {}
     assert palette["thinking"]["lines"] == ["正在预览…"]
     assert palette["contrast_warnings"][0]["ratio"] < 4.5
+    for mode in ("light", "dark"):
+        assert palette["tokens"][mode]["--font-sans"] == "serif"
+        assert palette["tokens"][mode]["--radius-md"] == "8px"
     assert configured.json()["fingerprint"] == first
-    assert (
-        client.post(API + "/reload", headers=AUTH).json()["config"]["palettes"]
-        == overrides
-    )
+    reloaded = client.post(API + "/reload", headers=AUTH).json()
+    assert reloaded["config"]["palettes"] == overrides
+    assert reloaded["theme"]["palettes"] == [palette]
     assert client.get("/api/plugins/themes", headers=AUTH).json()["items"][0][
         "palettes"
     ] == [palette]
@@ -184,6 +189,52 @@ def test_lifecycle_trust_config_restart_and_update(client, tmp_path):
     assert client.delete(API, headers=AUTH).status_code == 204
     assert THEME not in manager.host().packages
     assert manager.schemas() == original_tools
+
+
+@pytest.mark.parametrize("explicit_light", [False, True])
+def test_default_swatches_include_theme_tokens(tmp_path, explicit_light):
+    source = make_theme(tmp_path / THEME)
+    manifest = load_manifest(source)
+    base = manifest["theme"]["palettes"][0]
+    base["tokens"]["shared"] = {"--bg-user-bubble": "#8f9a91"}
+    base["tokens"]["dark"] = {"--accent-primary": "#add6b9"}
+    explicit = ["#111111", "#222222", "#333333"]
+    if explicit_light:
+        base["swatches"] = {"light": explicit}
+    palettes = theme_validator.normalize_theme(manifest["theme"])
+    palette = theme_validator.compile_theme(palettes, {})[0]
+    inherited = theme_validator.builtin_palettes()[palette["extends"]]
+    assert palette["swatches"] == {
+        "light": explicit if explicit_light else [
+            inherited["light"]["--bg-canvas"], "#8f9a91", "#276b5b"
+        ],
+        "dark": [inherited["dark"]["--bg-canvas"], "#8f9a91", "#add6b9"],
+    }
+
+
+def test_official_theme_and_assets_available_on_first_start_after_upgrade(client):
+    host = manager.host()
+    source = make_theme(host.builtins / THEME)
+    installed = client.post(API + "/install", headers=AUTH)
+    assert installed.status_code == 201, installed.text
+    old = installed.json()["fingerprint"]
+    assert enable(client, old).status_code == 200
+
+    manifest = load_manifest(source)
+    write_manifest(source, manifest | {"version": "1.1.0"})
+    source.joinpath("assets/pine.png").write_bytes(PNG + b"upgraded")
+    # Run the normal startup scan (including builtin replacement and discovery) once.
+    client.portal.call(host.start)
+    upgraded = host.get(THEME)
+    assert upgraded.official and not upgraded.approved and is_package_active(upgraded)
+    assert upgraded.fingerprint != old
+    themes = client.get("/api/plugins/themes", headers=AUTH).json()["items"]
+    assert [(theme["plugin_id"], theme["fingerprint"]) for theme in themes] == [
+        (THEME, upgraded.fingerprint)
+    ]
+    asset = client.get(ASSET, params={"fingerprint": upgraded.fingerprint}, headers=AUTH)
+    assert asset.status_code == 200 and asset.content == PNG + b"upgraded"
+    assert client.get(ASSET, params={"fingerprint": old}, headers=AUTH).status_code == 409
 
 
 @pytest.mark.parametrize(

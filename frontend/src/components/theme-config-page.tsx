@@ -149,7 +149,18 @@ export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggl
   useEffect(() => { setDirty(hasChanges); return () => setDirty(false); }, [hasChanges, setDirty]);
   function change(override: Override) { setDraft({ ...changes, [current.id]: { ...delta, ...override } }); }
   function token(name: string, value: string, group: ResolvedTheme | "shared" = mode) {
-    change({ tokens: { ...delta.tokens, [group]: { ...delta.tokens?.[group], [name]: value } } });
+    const tokens = { ...delta.tokens, [group]: { ...delta.tokens?.[group], [name]: value } };
+    if (group === "shared") {
+      // Older saves wrote these controls to a preview mode, which takes precedence over shared.
+      for (const mode of modes) {
+        const values = tokens[mode];
+        if (!values || !Object.hasOwn(values, name)) continue;
+        const { [name]: _, ...rest } = values;
+        if (Object.keys(rest).length) tokens[mode] = rest;
+        else delete tokens[mode];
+      }
+    }
+    change({ tokens });
   }
   const paletteValues = colorSets[mode];
   const invalidColor = modes.some(mode => colorFields.some(([name]) => !validHex.test(colorSets[mode][name])));
@@ -223,7 +234,7 @@ export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggl
           <Group title="字体与圆角风格" hint="仅允许内置字体或包内本地 .woff2">
             <div className="theme-two-columns">
               <label className="theme-field">正文字体栈
-                <select value={selectedFont} onChange={event => token("--font-sans", event.target.value)}>
+                <select value={selectedFont} onChange={event => token("--font-sans", event.target.value, "shared")}>
                   <option value="system">系统无衬线 + 衬线标题（默认）</option>
                   <option value="serif">系统衬线</option><option value="mono">系统等宽</option>
                   {fontChoices.map(family => {
@@ -236,7 +247,7 @@ export function ThemeConfigPage({ plugin, api, activePalette, busy, leave, toggl
               </label>
               <div className="theme-field"><span>容器圆角预设</span>
                 <div className="theme-segment">{[["8px", "紧凑"], ["12px", "标准"], ["16px", "柔和"]].map(([value, label]) =>
-                  <button type="button" key={value} aria-pressed={selectedRadius === value} onClick={() => token("--radius-md", value)}>
+                  <button type="button" key={value} aria-pressed={selectedRadius === value} onClick={() => token("--radius-md", value, "shared")}>
                     {label} {value}</button>)}</div>
               </div>
             </div>

@@ -320,8 +320,13 @@ def theme_metadata(package, *, editing=False):
 def active_themes(packages):
     from .models import is_package_active
 
-    return [theme_metadata(package) for package in packages
-            if package.is_static_theme and package.approved and is_package_active(package)]
+    return [
+        theme_metadata(package)
+        for package in packages
+        if package.is_static_theme
+        and (package.official or package.approved)
+        and is_package_active(package)
+    ]
 
 
 def public(

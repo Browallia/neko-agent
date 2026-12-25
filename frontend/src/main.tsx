@@ -2,6 +2,7 @@ import { AppearancePicker } from "./components/appearance-picker";
 import { BaselineBanner } from "./components/baseline-banner";
 import { useAppearance, usePluginAppearance } from "./hooks/use-appearance";
 import { currentResolvedTheme } from "./lib/theme";
+import { createLocalThemeAssetClient } from "./lib/local-theme-assets";
 import { resolveBuiltInThemeAsset, resolveThemeAsset, subscribeThemeAssets, themeAssetRevision } from "./lib/theme-assets";
 import { AttentionCards } from "./components/attention-cards";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -53,7 +54,7 @@ import { CHAT_TEXT_LIMIT, offerPluginCompose, ownWorkbenchHash, resolvePluginCom
   type ComposeChoice, type PluginDraft } from "./plugin-views/workbench-context";
 import type { WorkbenchActions } from "./plugin-views/host-bridge";
 import { ChatComposer } from "./components/chat-composer";
-import { PluginNav, PluginsView, usePluginCatalog, WorkspaceNav } from "./components/plugins";
+import { PluginNav, PluginsView, usePluginCatalog, WorkspaceNav, type PluginHubNavigation } from "./components/plugins";
 import { initialView, useAppHistory } from "./hooks/use-plugin-history";
 import { parseWikiHash, wikiHash, type WikiRoute } from "./lib/wiki/wiki-route";
 import { PendingDecision } from "./components/pending-decision";
@@ -398,9 +399,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [loginPending, setLoginPending] = useState(false);
   const appearance = useAppearance();
   useSyncExternalStore(subscribeThemeAssets, themeAssetRevision);
-  const localThemeToken = useRef<string>("");
+  const localThemeAssets = useMemo(createLocalThemeAssetClient, []);
   const [themePage, setThemePage] = useState("");
-  const [themeHub, setThemeHub] = useState<"installed" | "market">();
+  const [hubNavigation, setHubNavigation] = useState<PluginHubNavigation>();
   const stopTheme = useRef(() => {});
   const [view, setView] = useState<View>(() => parseWikiHash(window.location.hash) ? "Wiki" : initialView(window.location.hash));
   const [wikiRoute, setWikiRoute] = useState<WikiRoute>(() => parseWikiHash(window.location.hash) ?? { kind: "home" });
@@ -518,7 +519,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setPreview(undefined);
     clearMediaCache();
     stopTheme.current();
-    localThemeToken.current = "";
+    localThemeAssets.reset();
     authGeneration.current++;
     workbenchSession.current.abort();
     setPluginDraft({});
@@ -534,7 +535,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setCompactOpen(false);
     setOnlineDevices(undefined);
     setLocked(true);
-  }, []);
+  }, [localThemeAssets]);
   const loadedBuild = useRef(document.querySelector<HTMLMetaElement>('meta[name="neko-build-id"]')?.content || "");
   const manualUpdate = useRef(false);
   const [newBuild, setNewBuild] = useState("");
@@ -564,21 +565,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
     return response;
   }, [authenticatedFetch]);
-  const themeApi = useCallback(async (path: string, options?: RequestInit) => {
-    if (readAgentToken()) return api(path, options);
-    if (!localThemeToken.current) {
-      const response = await api("plugins/themes/local-token", { method: "POST", signal: options?.signal });
-      const { token } = await response.json();
-      options?.signal?.throwIfAborted();
-      localThemeToken.current = token;
-    }
-    const headers = new Headers(options?.headers);
-    headers.set("Authorization", "Bearer " + localThemeToken.current);
-    const response = await fetch("./api/" + path, { ...options, cache: "no-store", headers });
-    if (response.status === 401) localThemeToken.current = "";
-    if (!response.ok) throw Object.assign(new Error("无法加载主题资源"), { status: response.status });
-    return response;
-  }, [api]);
+  const themeApi = useCallback((path: string, options?: RequestInit) =>
+    readAgentToken() ? api(path, options) : localThemeAssets.fetch(api, path, options), [api, localThemeAssets]);
   const readMarkdownArtifact = useCallback(async (path: string, signal: AbortSignal): Promise<MarkdownArtifact> => {
     const query = new URLSearchParams({ path });
     const response = await api("artifacts/markdown?" + query, { signal });
@@ -1773,9 +1761,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   function openThemeHub(pluginId?: string, tab: "installed" | "market" = "installed") {
     const hash = pluginId ? `#plugins/${encodeURIComponent(pluginId)}` : "#plugins";
     if (!canNavigate(hash)) return;
-    setThemeHub(tab);
     writePluginHash(hash);
-    showView("插件");
+    showView("插件", undefined, tab);
   }
 
   function workbenchLink(pluginId: string, hash?: string) {
@@ -1838,8 +1825,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     return true;
   }
 
-  function showView(next: View, id?: number) {
+  function selectPalette(key: string) {
+    appearance.select(key);
+    if (appearance.baseline) appearance.exitBaseline();
+  }
+
+  function showView(next: View, id?: number, themeTab?: PluginHubNavigation["themeTab"]) {
     setMobile(false);
+    setHubNavigation(next === "插件" ? { themeTab } : undefined);
     const restoredSearch = topicRoute && listSource.current?.space === next ? listSource.current.search : "";
     setSearch(restoredSearch);
     setTopicSearch(restoredSearch.trim());
@@ -2788,10 +2781,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         <SidebarDevicesButton count={onlineDevices} onClick={() => setDevicesOpen(true)} />
         <SidebarVersionButton update={versionUpdate} onOpen={openVersion} />
         <AppearancePicker {...appearance} palette={appearance.baseline ? "tide" : appearance.palette}
-          choices={pluginAppearance.choices} current={pluginAppearance.current} select={key => {
-            appearance.select(key);
-            if (appearance.baseline) appearance.exitBaseline();
-          }} manage={() => openThemeHub()} market={() => openThemeHub(undefined, "market")} configure={openThemeHub} />
+          choices={pluginAppearance.choices} current={pluginAppearance.current} select={selectPalette} setPalette={selectPalette}
+          manage={() => openThemeHub()} market={() => openThemeHub(undefined, "market")} configure={openThemeHub} />
         <PwaInstallButton install={pwaInstall} />
         <button type="button" className="sidebar-settings" title="模型设置" aria-label="模型设置" aria-haspopup="dialog"
           onClick={() => {
@@ -3096,7 +3087,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           ) : plugins ? (
             <PluginsView api={api} themeApi={themeApi} directory={pluginDirectory} navigationGuard={pluginNavigationGuard}
               writeHash={writePluginHash} currentTheme={pluginAppearance.current} selectTheme={appearance.select}
-              themeStart={themeHub} onThemePage={setThemePage} />
+              hubNavigation={hubNavigation} onThemePage={setThemePage} />
           ) : chat ? (
             !active.length ? (
               <>
