@@ -365,9 +365,14 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
   const compilePreview = (mode: ResolvedTheme, id: string) => compileThemeCss({
     ...themeDeclarations(colorSets[mode], media?.fonts), ...wallpaperStyle(mode),
     ...assetDeclarations(validation.preview, current.fonts, new Map(Object.entries(media?.urls ?? {})), media?.fonts ?? new Map()),
-  }, "default", id) + texturePreview(delta.textures ?? {}, id);
-  const preview = compilePreview(mode, previewId) + (wallpaperRefs.length ? compilePreview(otherMode, previewId + "compare") : "")
-    + validation.preview.package_preview + validation.preview.hand_preview;
+  }, "default", id);
+  const compareId = previewId + "compare";
+  const textures = delta.textures ?? {};
+  const preview = compilePreview(mode, previewId) + (wallpaperRefs.length ? compilePreview(otherMode, compareId) : "")
+    // Match compile_customization: package → textures → handwritten styles.
+    + validation.preview.package_preview
+    + texturePreview(textures, previewId) + (wallpaperRefs.length ? texturePreview(textures, compareId) : "")
+    + validation.preview.hand_preview;
   const asset = (slot: string) => previewImage(assets[slot]) ?? resolveBuiltInThemeAsset(slot);
   const selectedFont = paletteValues["--font-sans"] ?? "system";
   const selectedRadius = paletteValues["--radius-md"] ?? "12px";
@@ -473,7 +478,7 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
           </Group>
         </fieldset>
         <ThemePreview previewRef={previewRef} mode={mode} setMode={setMode} area={area} expanded={expanded}
-          textures={delta.textures ?? {}} previewId={previewId} styles={preview} asset={asset} name={current.name}
+          textures={textures} previewId={previewId} styles={preview} asset={asset} name={current.name}
           cat={thinkingPreset === "cat"} line={lines[0]} wallpaper={!!wallpaperStyle(mode)} scope={wallpaper.scope}
           compare={!baseline && wallpaperRefs.length ? { mode: otherMode, wallpaper: !!wallpaperStyle(otherMode), veil: wallpaperView(wallpaper, otherMode)?.veil } : undefined}
           warning={invalidColor || lowest < 4.5 || wallpaperLowest < 4.5 || textureLowest < 4.5} message={warnings} />

@@ -3,10 +3,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test, { type TestContext } from "node:test";
 import { Window } from "happy-dom";
+import { parse } from "postcss";
 import { act, createElement, useState, type ComponentProps } from "react";
 import ts from "typescript";
 import type { Api, Plugin } from "../src/components/plugins.tsx";
 import type { ThemeOverrides, ThemePalette, ThemeUpload } from "../src/lib/theme-runtime.ts";
+import { presets } from "../src/lib/theme-textures.ts";
 import { defaultWallpaper } from "../src/lib/theme-wallpaper.ts";
 
 const window = new Window({ url: "http://localhost/" });
@@ -243,6 +245,41 @@ test("empty package exposes all illustration slots without placeholder selects",
 });
 
 const item = { ref: "user/usr_12345678901234567890abcd.png", id: "usr_12345678901234567890abcd.png", name: "猫咪.png", size_bytes: 6 };
+
+for (const compare of [false, true]) {
+  test(`mini preview injects package → texture → handwritten CSS ${compare ? "with" : "without"} wallpaper comparison`, async t => {
+    const validate = validationClock(t);
+    const part = '[data-neko-part="bubble-assistant"]';
+    const selector = `[data-neko-theme-preview] ${part}:not([data-neko-protected], [data-neko-protected] *)`;
+    const style = (radius: number) => `@layer neko.theme {\n${selector} { border-radius: ${radius}px; }\n}`;
+    const wallpaper = defaultWallpaper();
+    if (compare) wallpaper.light.image = item.ref;
+    const page = mount(t, {
+      hasPackage: true, uploads: compare ? [item] : [],
+      overrides: { tide: { wallpaper, textures: { bubbles: presets[1].value },
+        custom_css: `${part} { border-radius: 20px; }` } },
+      api: async () => success({ package_preview: style(8), hand_preview: style(20) }),
+      assetApi: async () => new Response(new Blob(["bitmap"], { type: "image/png" })),
+    });
+    await validate();
+    const stages = [...page.container.querySelectorAll(".theme-preview-stage")];
+    assert.equal(stages.length, compare ? 2 : 1);
+    const css = parse(page.style()!);
+    for (const stage of stages) {
+      const scope = `[data-theme-preview="${stage.getAttribute("data-theme-preview")}"][data-resolved-theme="${stage.getAttribute("data-resolved-theme")}"]`;
+      const radii: string[] = [];
+      css.walkRules(rule => {
+        if (rule.selector !== selector && !(rule.selector.includes(scope) && rule.selector.includes(part))) return;
+        rule.walkDecls("border-radius", declaration => {
+          assert.ok(rule.parent?.type === "atrule" && rule.parent.name === "layer" && rule.parent.params === "neko.theme");
+          radii.push(declaration.value);
+        });
+      });
+      // Same layered order as saved CSS in test_personal_styles_preview_save_reload_and_reset.
+      assert.deepEqual(radii, ["8px", "16px", "20px"]);
+    }
+  });
+}
 
 function chooseImage(page: ReturnType<typeof mount>, label: string) {
   act(() => {
