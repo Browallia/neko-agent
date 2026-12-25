@@ -1051,6 +1051,69 @@ def test_core_tools_and_unknown_tool_recovery_across_cli_and_ollama(agent_home, 
     assert round_num["i"] == 2
 
 
+@pytest.mark.parametrize("mode", ["direct", "mcp", "interrupted"])
+def test_wiki_page_metadata_reaches_live_results_and_chat_history(agent_home, monkeypatch, tmp_path, mode):
+    from backend.agent import agent
+    from backend.runtime.app_mcp import execute_mcp_call
+
+    request = "请写入并查阅 Wiki"
+    title = "缓存核验手记"
+    monkeypatch.setattr(agent.checks, "configured", lambda: [])
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(domain,content,reply,created_at,archived) VALUES('daily',?,'',datetime('now'),0)",
+            (request,),
+        ).lastrowid
+        turn = storage.fetch_turn(db, mid)
+
+    save_args = {"title": title, "content": "冷启动前核对缓存容量。"}
+    events_path = tmp_path / "wiki-tool-events.jsonl"
+    rounds = 0
+
+    def fake_round(provider, model, messages, schemas, effort="", **kwargs):
+        nonlocal rounds
+        rounds += 1
+        calls = []
+        if mode == "mcp" and rounds == 1:
+            ctx = {"turn": turn, "events_file": str(events_path)}
+            saved = execute_mcp_call("save_to_wiki", save_args, ctx)
+            execute_mcp_call("read_wiki", {"page_id": saved["result"]["id"]}, ctx)
+            execute_mcp_call("read_wiki", {"query": title}, ctx)
+            for line in events_path.read_text().splitlines():
+                yield {"mcp_tool_event": json.loads(line)}
+        elif rounds == 1:
+            calls = [("save_to_wiki", save_args)]
+        elif rounds == 2:
+            if mode == "interrupted":
+                raise RuntimeIdleTimeout("model disconnected")
+            saved = json.loads(messages[-1]["content"])
+            calls = [("read_wiki", {"page_id": saved["result"]["id"]}), ("read_wiki", {"query": title})]
+        yield {"round_end": {
+            "content": "" if calls else "已核验 Wiki。",
+            "tool_calls": [
+                {"id": f"{rounds}-{index}", "function": {"name": name, "arguments": json.dumps(args)}}
+                for index, (name, args) in enumerate(calls)
+            ],
+        }}
+
+    monkeypatch.setattr(agent.runtime_chat, "stream_round", fake_round)
+    turn["_model"] = "test"
+    events = list(web.generate_events(turn, cloud=True, provider="deepseek"))
+    results = [event["tool_result"] for event in events if "tool_result" in event]
+    with storage.database() as db:
+        history = storage.fetch_turn(db, mid)["tool_calls"]
+        page_id = db.execute("SELECT id FROM wiki_pages WHERE title=?", (title,)).fetchone()[0]
+
+    expected = [{"id": page_id, "title": title}]
+    if mode != "interrupted":
+        expected += [expected[0], None]
+    assert [event.get("wiki_page") for event in results] == expected
+    assert [trace.get("wiki_page") for trace in history] == expected
+    assert all(event["ok"] for event in results)
+    assert history[0]["name"] == "save_to_wiki"
+    assert "wiki_page_id" not in history[0]["arguments"]
+
+
 def test_direct_native_cli_reply_streams_without_check_cli_receipt(agent_home, monkeypatch):
     from backend.agent import agent, cli_chat
     from backend.runtime.adapters import RuntimeEvent

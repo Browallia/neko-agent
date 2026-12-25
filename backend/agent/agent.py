@@ -413,6 +413,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                     ok = bool(item.get("ok"))
                     summary = str(item.get("summary") or "")
                     subtask_row = item.get("subtask")
+                    wiki_page = item.get("wiki_page")
+                    wiki_ref = {"wiki_page": wiki_page} if wiki_page else {}
                     if fn_name != "reply_user":
                         yield {"tool_call": {"id": tc_id, "name": fn_name, "arguments": parsed_args}}
                         trace_entry = {
@@ -422,6 +424,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                             "ok": ok,
                             "summary": summary,
                             "subtask_id": subtask_row["id"] if isinstance(subtask_row, dict) else None,
+                            **wiki_ref,
                         }
                         tool_trace.append(trace_entry)
                         telemetry.tool(time.monotonic(), ok)
@@ -432,6 +435,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                                 "ok": ok,
                                 "summary": summary,
                                 "subtask": subtask_row,
+                                **wiki_ref,
                             }
                         }
                     if isinstance(subtask_row, dict):
@@ -668,6 +672,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             if subtask_row is not None:
                 created_subtasks.append(subtask_row)
                 known_tasks.add(subtask_row["id"])
+            wiki_page = result_obj.get("wiki_page") if ok and fn_name in ("read_wiki", "save_to_wiki") else None
+            wiki_ref = {"wiki_page": wiki_page} if wiki_page else {}
             trace_entry = {
                 "id": tc_id,
                 "name": fn_name,
@@ -675,6 +681,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 "ok": ok,
                 "summary": summary,
                 "subtask_id": subtask_row["id"] if subtask_row else None,
+                **wiki_ref,
             }
             tool_trace.append(trace_entry)
             yield {
@@ -684,6 +691,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                     "ok": ok,
                     "summary": summary,
                     "subtask": subtask_row,
+                    **wiki_ref,
                 }
             }
             tool_msg_payload = (

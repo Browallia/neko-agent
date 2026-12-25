@@ -460,6 +460,7 @@ def execute_mcp_call(
         if (name == "present_options" and ok)
         else ""
     )
+    wiki_page = result_obj.get("wiki_page") if ok and name in ("read_wiki", "save_to_wiki") else None
     _append_event(
         events_file,
         {
@@ -472,6 +473,7 @@ def execute_mcp_call(
             "subtask": subtask_row,
             "decision": decision_card,
             "body": body_text,
+            **({"wiki_page": wiki_page} if wiki_page else {}),
             **({"reply_media": result_obj["media"]} if name == "attach_reply_image" and ok else {}),
         },
     )

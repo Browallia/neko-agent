@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { AlertCircle, Check, CheckCircle2, ChevronRight, Hash, Loader2, Reply } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { AlertCircle, ArrowUpRight, BookOpen, Check, CheckCircle2, ChevronRight, Hash, Loader2, Reply } from "lucide-react";
 import type { Quote, ToolTrace, Turn } from "../lib/chat-types";
 
 import { topicStatusLabels, type SpaceTopic } from "../lib/dream-types";
@@ -235,6 +235,7 @@ function humanToolLine(tc: ToolTrace): string {
 
 export function ToolChips({ items, openWiki }: { items: ToolTrace[]; openWiki: (id: number) => void }) {
   const [expanded, setExpanded] = useState(false);
+  const detailId = useId();
   if (!items.length) return null;
   const active = items.find((tc) => tc.pending);
   const hasErr = items.some((tc) => tc.ok === false);
@@ -244,25 +245,35 @@ export function ToolChips({ items, openWiki }: { items: ToolTrace[]; openWiki: (
       ? humanToolLine(items[0])
       : `${humanToolLine(items[items.length - 1])}（共 ${items.length} 步）`;
 
-  const wikiIds = [...new Set(items.flatMap((item) => {
-    const id = item.name === "read_wiki" ? item.arguments?.page_id : item.arguments?.wiki_page_id;
-    return ["read_wiki", "save_to_wiki"].includes(item.name) && !item.pending && item.ok !== false
-      && typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? [id] : [];
-  }))];
+  const wikiPages = new Map<number, string>();
+  for (const item of items) {
+    if (item.pending || item.ok === false || (item.name !== "read_wiki" && item.name !== "save_to_wiki")) continue;
+    const id = item.wiki_page?.id ?? (item.name === "read_wiki" ? item.arguments?.page_id : item.arguments?.wiki_page_id);
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) continue;
+    const title = item.wiki_page?.title?.trim();
+    wikiPages.set(id, title || wikiPages.get(id) || `Wiki 笔记 · ${id}`);
+  }
+
+  const hasSteps = items.length > 1;
+  const canExpand = hasSteps || wikiPages.size > 0;
+  const Bar = canExpand ? "button" : "div";
 
   return (
     <div
       className={
         "tool-trace " +
         (active ? "pending" : hasErr ? "err" : "ok") +
-        (expanded ? " expanded" : "")
+        (expanded && canExpand ? " expanded" : "")
       }
     >
-      <button
-        type="button"
+      <Bar
         className="tool-trace-bar"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
+        {...(canExpand && {
+          type: "button",
+          "aria-expanded": expanded,
+          "aria-controls": detailId,
+          onClick: () => setExpanded((v) => !v),
+        })}
       >
         <span className="tool-trace-icon" aria-hidden="true">
           {active ? (
@@ -274,15 +285,27 @@ export function ToolChips({ items, openWiki }: { items: ToolTrace[]; openWiki: (
           )}
         </span>
         <span className="tool-trace-text">{headline}</span>
-        {items.length > 1 && (
+        {canExpand && (
           <ChevronRight className="tool-trace-chevron" aria-hidden="true" />
         )}
-      </button>
-      {!!wikiIds.length && <div className="tool-trace-list">
-        {wikiIds.map((id) => <button type="button" key={id} onClick={() => openWiki(id)}>打开专页 #{id} ↗</button>)}
-      </div>}
-      {items.length > 1 && (
-        <div className="tide-fold" inert={!expanded}><div><ToolSteps items={items} /></div></div>
+      </Bar>
+      {canExpand && (
+        <div className="tide-fold" id={detailId} inert={!expanded} aria-hidden={!expanded}>
+          <div>
+            {wikiPages.size > 0 && (
+              <div className="tool-trace-wiki-pages">
+                {[...wikiPages].map(([id, title]) => (
+                  <button type="button" key={id} onClick={() => openWiki(id)}>
+                    <BookOpen aria-hidden="true" />
+                    <span>{title}</span>
+                    <ArrowUpRight aria-hidden="true" />
+                  </button>
+                ))}
+              </div>
+            )}
+            {hasSteps && <ToolSteps items={items} />}
+          </div>
+        </div>
       )}
     </div>
   );

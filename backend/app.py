@@ -1288,6 +1288,8 @@ def generate_events(turn, cloud, provider, *, images=()):
                             "summary": result["summary"],
                             "subtask_id": (result.get("subtask") or {}).get("id"),
                         }
+                        if wiki_page := result.get("wiki_page"):
+                            trace["wiki_page"] = wiki_page
                         tool_calls_trace.append(trace)
                         if result["ok"] and is_write(trace):
                             # Retrying after a confirmed write could repeat the side effect.

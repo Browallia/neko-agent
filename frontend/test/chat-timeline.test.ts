@@ -53,3 +53,19 @@ test("a fetching refresh preserves realtime streaming media and completed snapsh
   const completed = { ...incoming, steer_status: "done" } as Turn;
   assert.deepEqual(mergeTurn(previous, completed).reply_media, [item("a"), item("c")]);
 });
+
+test("live Wiki save results add the created page to a pending tool trace", () => {
+  const cursor = { id: 1, seq: 0, status: "" };
+  const call = { id: "save", name: "save_to_wiki", arguments: { content: "笔记正文" } };
+  const started = applyChatEvent([turn(1, "running")], cursor, {
+    type: "chat_meta", id: 1, tool_call: call,
+  });
+  const wikiPage = { id: 71, title: "缓存核验手记" };
+  const done = applyChatEvent(started, cursor, {
+    type: "chat_meta", id: 1,
+    tool_result: { id: call.id, name: call.name, ok: true, summary: "已写入 Wiki", wiki_page: wikiPage },
+  });
+  assert.equal(started[0].tool_calls?.[0].pending, true);
+  assert.equal(done[0].tool_calls?.[0].pending, false);
+  assert.deepEqual(done[0].tool_calls?.[0].wiki_page, wikiPage);
+});

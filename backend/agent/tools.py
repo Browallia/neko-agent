@@ -621,12 +621,10 @@ def execute_tool(
                     "read_wiki": "已查阅 Wiki",
                     "save_to_wiki": "已写入 Wiki",
                 }[name]
-            return (
-                True,
-                {"ok": True, "result": result},
-                echo_summary,
-                None,
-            )
+            payload = {"ok": True, "result": result}
+            if name == "save_to_wiki" or (name == "read_wiki" and args.get("page_id")):
+                payload["wiki_page"] = {"id": result["id"], "title": result["title"]}
+            return True, payload, echo_summary, None
         if name == "schedule_continuation":
             plan = continuations.schedule(turn["id"], continuations.Schedule.model_validate(args))
             if plan["status"] == "failed":

@@ -124,6 +124,7 @@ export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEven
         tool_calls = tool_calls?.map(call => call.id === tool_result.id ? {
           ...call, pending: false, ok: tool_result.ok, summary: tool_result.summary,
           subtask_id: tool_result.subtask_id ?? subtask?.id ?? call.subtask_id,
+          ...(tool_result.wiki_page && { wiki_page: tool_result.wiki_page }),
         } : call);
       }
       return {

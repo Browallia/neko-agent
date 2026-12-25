@@ -1834,6 +1834,7 @@ details a {
   align-items: center;
   gap: 6px;
   max-width: 100%;
+  min-height: var(--control-md);
   padding: 3px 10px 3px 8px;
   border-radius: var(--radius-xs);
   color: var(--text-secondary);
@@ -1885,6 +1886,50 @@ details a {
   gap: 4px;
   font-size: 12px;
   color: var(--text-secondary);
+}
+.tool-trace-wiki-pages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 8px;
+}
+.tool-trace-wiki-pages button {
+  justify-content: flex-start;
+  gap: 5px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 15%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent-primary) 7%, var(--bg-canvas));
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: start;
+}
+.tool-trace-wiki-pages button:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+.tool-trace-wiki-pages button span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tool-trace-wiki-pages svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  color: var(--accent-primary);
+}
+.tool-trace-wiki-pages + .tool-trace-list {
+  margin-top: 0;
+  padding: 2px 8px 4px;
+  border: 0;
+  background: transparent;
+}
+@media (pointer: coarse) {
+  button.tool-trace-bar[aria-controls],
+  .tool-trace-wiki-pages button {
+    min-height: var(--touch);
+  }
 }
 .tool-trace-row {
   display: flex;

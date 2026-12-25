@@ -16,6 +16,7 @@ export type ToolTrace = {
   ok?: boolean;
   summary?: string;
   subtask_id?: number | null;
+  wiki_page?: { id: number; title?: string };
   pending?: boolean;
 };
 export type ChatSubmission = {
