@@ -59,10 +59,11 @@ export function dismissDecision(
   api: (path: string, options?: RequestInit) => Promise<Response>,
   messageId: number,
   mode: DismissMode,
+  revision?: number,
 ): Promise<Turn> {
   return api(`messages/${messageId}/decision/dismiss`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mode }),
+    body: JSON.stringify({ mode, revision }),
   }).then((response) => response.json());
 }

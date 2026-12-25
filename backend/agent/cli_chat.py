@@ -692,6 +692,7 @@ def stream(
     steer_hook=None,
     allow_tools: bool = True,
     native_prompt: NativePrompt | None = None,
+    metered_request=None,
 ) -> Iterator[dict[str, Any]]:
     """Stream one CLI-backed main-session round with native MCP, session persistence, and cancel safety."""
     adapter = get_adapter(provider)
@@ -899,6 +900,7 @@ def stream(
             desc = runtime_registry.get_descriptor(provider)
             turn_req = RuntimeTurn(
                 provider_id=provider, provider_protocol=desc.protocol if desc else "",
+                metered_request=metered_request,
                 messages=[],
                 model=model or "default",
                 workdir=workdir,

@@ -1201,7 +1201,7 @@ def test_mcp_call_avoids_parameter_name_collisions_and_mounts_concurrently(agent
                 }
             }
         )
-        assert '"server": "prod"' in res
+        assert json.loads(res)["echo"]["server"] == "prod"
         assert called_with == {
             "tool": "inspect",
             "arguments": {"server": "prod", "tool": "status", "cancel_event": "manual"},

@@ -126,4 +126,12 @@ class ToolBridge:
         if not isinstance(result, dict):
             raise PluginError("插件工具返回无效", 502)
         note_result(package, bool(result.get("ok")), result.get("skipped", ""))
-        return secrets.redact_data(result)
+        from backend.runtime.tool_output import POLICIES
+
+        result = secrets.redact_data(result)
+        policy = result.pop("_output_policy", None)
+        if policy not in POLICIES:
+            policy = tool.get("output_policy")
+        if policy is not None:
+            result["_output_policy"] = policy
+        return result

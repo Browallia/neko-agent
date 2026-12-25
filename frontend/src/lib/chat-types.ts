@@ -200,7 +200,7 @@ export type ContinuationMeta = {
   trigger_mode: "all_done" | "all_succeeded";
   hop_count: number;
   max_hops: number;
-  status: "pending" | "triggered" | "failed" | "cancelled";
+  status: "pending" | "triggered" | "paused_budget" | "failed" | "cancelled";
   completed_at?: string | null;
   no_progress_streak?: number;
   halt_reason?:

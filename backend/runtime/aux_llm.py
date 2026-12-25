@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from backend.agent import preferences
 from backend.core import config, storage
-from backend.runtime import adapters, codex_catalog, runners
+from backend.runtime import adapters, budget_guard, codex_catalog, runners
 from backend.runtime.adapters import RuntimeAdapter, RuntimeFailure, RuntimeTurn
 from backend.runtime.adapters.openai_compat import OllamaAdapter, OpenAICompatAdapter
 
@@ -74,6 +74,10 @@ def _loopback(url: str) -> bool:
 
 def _local_adapter(adapter, model):
     """Only classify known, direct HTTP transports; a local CLI may call the cloud."""
+    from backend.runtime.provider_registry import ManagedAdapter
+
+    if isinstance(adapter, ManagedAdapter):
+        adapter = adapter.inner
     if type(adapter) is OllamaAdapter:
         normalized_model = model.strip().casefold()
         if not normalized_model or normalized_model.endswith((":cloud", "-cloud")):
@@ -228,7 +232,31 @@ def complete(
     else:
         candidates = [(prov, mod, None) for prov, mod in ([route] if route else routes())]
 
+    budget = budget_guard.dreaming_budget.get()
     for provider, mod, injected in candidates[:max_attempts]:
+        reservation = None
+        text, tokens = "", None
+        if budget is not None:
+            tier = budget_guard.classify_billing_tier(provider, mod, adapter=injected)
+            if budget.paused:
+                break
+            if (require_local or budget.local_unavailable and not budget.allow_cloud_fallback) and tier != "local_free":
+                continue
+            estimated = budget_guard.estimate(*(str(m.get("content", "")) for m in messages))
+            with storage.database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                hit = budget_guard.check(db, tier, dreaming=budget.key, action="call")
+                if hit is not None:
+                    budget.hit = hit
+                    if hit.reason == "tokens" and tier == "metered_api":
+                        # A later local route can still run within the call limit.
+                        budget.cloud_limit_hit = True
+                        continue
+                    budget.paused = True
+                    break
+                entry = budget_guard.record(db, "dreaming", provider, tier, execution=budget.key,
+                                            runs=1, calls=1, estimated=estimated)
+                reservation = entry, tier, estimated
         try:
             text, tokens, meta = _run_sync(
                 _invoke(
@@ -239,7 +267,7 @@ def complete(
                     deadline=timeout,
                     adapter=injected,
                     effort=effort,
-                    require_local=require_local,
+                    require_local=require_local or (budget is not None and tier == "local_free"),
                 )
             )
             if not text or meta.get("exit_code", 0) != 0:
@@ -253,5 +281,10 @@ def complete(
                 )
             return _object(text) if structured else text
         except Exception as exc:
+            if budget is not None and tier == "local_free":
+                budget.local_unavailable = True
             logger.warning("辅助调用失败 (%s, %s)", provider, type(exc).__name__)
+        finally:
+            if reservation is not None:
+                budget_guard.settle_call(reservation, tokens, text)
     return {} if structured else ""

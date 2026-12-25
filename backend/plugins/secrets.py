@@ -34,12 +34,15 @@ def forget_plugin(plugin_id):
                 del _values[key]
 
 
-def redact(text: str, extra=()) -> str:
+def redact(text: str, extra=(), *, preserve_lines=False) -> str:
     with _lock:
         values = {value for group in _values.values() for value in group}
     values.update(extra)
     for value in sorted(values, key=len, reverse=True):
-        text = text.replace(value, "[已脱敏]")
+        replacement = "[已脱敏]"
+        if preserve_lines:
+            replacement += "".join(re.findall(r"\r?\n", value))
+        text = text.replace(value, replacement)
     return text
 
 

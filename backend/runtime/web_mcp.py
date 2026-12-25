@@ -34,8 +34,9 @@ async def list_web_tools() -> list[types.Tool]:
     ]
 
 
-async def call_web_tool(name: str, arguments: dict):
+async def call_web_tool(name: str, arguments: dict, *, context_window=128_000):
     registry = await asyncio.to_thread(_registry)
+    registry.context_window = context_window
     result = await registry.execute(
         {"function": {"name": name, "arguments": arguments}}
     )

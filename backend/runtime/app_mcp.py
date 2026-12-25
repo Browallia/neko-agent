@@ -22,6 +22,7 @@ from mcp.server.stdio import stdio_server
 
 from backend.core import config, retrieval
 from backend.knowledge.router import SECRET
+from backend.runtime.tool_output import POLICIES, encode, format_tool_output
 
 APP_MCP_NAME = "neko_app"
 APP_MCP_ADAPTER = "app_mcp"
@@ -552,13 +553,24 @@ async def main() -> None:
         active = active_context()
         if active is None:
             return {"ok": False, "error": "当前没有运行中的主会话轮次"}
+        from backend.agent.tool_schemas import BUILTIN_TOOL_NAMES, tool_output_policy
+
         if web is not None and name in web_names and name not in (active.get("blocked_tools") or ()):
-            return await web.call_web_tool(name, arguments)
+            return await web.call_web_tool(name, arguments, context_window=active.get("context_window", 128_000))
         result = await asyncio.to_thread(execute_mcp_call, name, arguments, active)
-        if name == "search_tools":
-            # Preserve structuredContent without the SDK's pretty-printed, ASCII-escaped text copy.
-            return [types.TextContent(type="text", text=_compact_json(result))], result
-        return result
+        target = arguments.get("name") if name == "invoke_app_tool" else name
+        args = arguments.get("arguments") if name == "invoke_app_tool" else arguments
+        target = target if isinstance(target, str) else name
+        policy = tool_output_policy(target, args if isinstance(args, dict) else {})
+        override = result.pop("_output_policy", None)
+        if override in POLICIES and target not in BUILTIN_TOOL_NAMES:
+            policy = override
+        result = format_tool_output(result, policy, context_window=active.get("context_window", 128_000))
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=encode(result))],
+            structuredContent=result,
+            _meta={"neko.output_policy": policy},
+        )
 
     async with stdio_server() as (read, write):
         await server.run(read, write, server.create_initialization_options())

@@ -96,7 +96,7 @@ def check_cli(program, probe):
                 line
                 for line in output.splitlines()
                 if not SECRET.search(line) and not SENSITIVE.search(line)
-            ).strip()[:3000]
+            ).strip()
             if "PRIVATE KEY" not in output
             else ""
         )

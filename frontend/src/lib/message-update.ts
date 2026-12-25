@@ -9,6 +9,9 @@ export function mergeTurn(previous: Turn | undefined, incoming: Turn, streamingI
       (previous.steer_status === "merged" || previous.steer_status === "done")) return previous;
   if (incoming.callback_subtask_id &&
       (incoming.callback_revision ?? 0) < (previous.callback_revision ?? 0)) return previous;
+  if (incoming.decision?.budget_pause && previous.decision?.budget_pause &&
+      (incoming.decision.budget_pause.revision < previous.decision.budget_pause.revision ||
+       (previous.decision.status === "resolved" && incoming.decision.status === "pending"))) return previous;
   return incoming.id === streamingId
     ? {
         ...incoming, reply: previous.reply, decision: previous.decision,
@@ -39,7 +42,7 @@ export function mergeMessageUpdate(turns: Turn[], updated: Turn, streamingId?: n
     } : section);
     return { ...turn, morning_briefing: { ...briefing, sections } };
   });
-  if ((updated.morning_briefing || (insertLiveRecord && (updated.callback_subtask_id || updated.attention_cards?.length)))
+  if ((updated.morning_briefing || (insertLiveRecord && (updated.callback_subtask_id || updated.attention_cards?.length || updated.decision?.budget_pause)))
     && !turns.some((turn) => turn.id === updated.id)) {
     next.push(updated);
     next.sort((a, b) => a.id - b.id);

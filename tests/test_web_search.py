@@ -11,7 +11,7 @@ from backend.core.web_search_config import WebSearchConfig
 from backend.runtime.adapters.base import RuntimeEvent, RuntimeFailure, RuntimeTurn
 from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
 from backend.runtime.web_routing import backend_for, prepare_turn, stream_with_web
-from backend.runtime.web_tools import MAX_TEXT, WebToolError, WebTools
+from backend.runtime.web_tools import WebToolError, WebTools
 
 
 def test_search_settings_precedence_and_secrets(monkeypatch, tmp_path):
@@ -234,7 +234,7 @@ def test_fetch_pins_addresses_extracts_text_and_truncates(monkeypatch):
             headers={"Content-Type": "text/html; charset=utf-8"},
             text="<title>Article</title><body><nav>menu</nav><main><script>script</script>"
             "<style>style</style><p>Hello world!</p><p>"
-            + "a" * MAX_TEXT
+            + "a" * 12_000
             + "</p></main></body>",
         )
 
@@ -243,7 +243,7 @@ def test_fetch_pins_addresses_extracts_text_and_truncates(monkeypatch):
     page = asyncio.run(tools.fetch("https://example.org/"))
     assert page["url"] == "https://example.org/entry"
     assert page["title"] == "Article"
-    assert page["truncated"] and len(page["text"]) == MAX_TEXT
+    assert not page["truncated"] and len(page["text"]) == 12_000 + len("Hello world!\n")
     assert page["text"].startswith("Hello world!\n")
     assert not any(word in page["text"] for word in ("script", "style", "menu"))
     assert calls == ["example.org", "example.org"]

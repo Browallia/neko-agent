@@ -21,8 +21,10 @@ from backend.runtime import (
     adapters,
     agy_catalog,
     app_mcp,
+    budget_guard,
     closeout,
     codex_catalog,
+    codex_deepseek,
     dsh_catalog,
     mcp_tools,
 )
@@ -44,6 +46,7 @@ from backend.runtime.local_tools import (
 )
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.step_summary import summarize_step
+from backend.runtime.tool_output import ToolOutput, encode, output_limit
 from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_text import PROTOCOL, parse_web_calls
 from backend.runtime.web_tools import WEB_TOOLS, WebTools
@@ -335,7 +338,10 @@ async def _stream_agy_builtin(adapter, turn, settings, cancel_event):
         return
     original = turn.user_text
     transcript = []
-    registry = ToolRegistry(workdir=turn.workdir)
+    from backend.agent.compaction import context_window
+
+    window = context_window("agy", turn.model)
+    registry = ToolRegistry(workdir=turn.workdir, context_window=window)
     protocols = []
     if turn.web_backend == "builtin":
         WebTools(settings).mount(registry)
@@ -383,7 +389,9 @@ async def _stream_agy_builtin(adapter, turn, settings, cancel_event):
             yield adapters.RuntimeEvent("step", summarize_step(
                 "web", item, status=status, duration_ms=int((time.monotonic() - started) * 1000),
             ))
-            transcript.append({"name": name, "arguments": args, "result": result})
+            transcript.append({"name": name, "result": result})
+            while len(encode(transcript)) > output_limit("exact", window):
+                transcript.pop(0)
 
 
 async def run_agy(
@@ -630,9 +638,18 @@ async def run_codex(
     adapter = adapter or adapters.get_adapter(pid)
     if adapter is None:
         return RunnerResult(text=None, error="执行器已停用")
+    async def metered_request(messages):
+        return await asyncio.to_thread(
+            budget_guard.reserve_api_call, "subtask", pid, model, messages,
+            pipeline=task["pipeline_key"], execution=f"subtask:{task['id']}:{task['attempt']}",
+            task=task, checkpoint=[],
+        )
+
     turn = RuntimeTurn(
         messages=[{"role": "user", "content": prompt}],
         provider_id=pid,
+        metered_request=metered_request if pid == "codex" and model in codex_deepseek.MODELS
+        and task.get("pipeline_key") else None,
         provider_protocol=_provider_meta(pid).get("protocol", ""),
         model=model,
         workdir=workdir,
@@ -1022,14 +1039,19 @@ async def run_api_model(
         )
     if use_plugin_tools:
         registry = registry or ToolRegistry(workdir=workdir)
-    web_registry = ToolRegistry(workdir=workdir)
+    from backend.agent.compaction import context_window
+
+    window = context_window(provider, task["target_model"])
+    if registry is not None:
+        registry.context_window = window
+    web_registry = ToolRegistry(workdir=workdir, context_window=window)
     if use_web_tools:
         WebTools(search_settings).mount(web_registry)
     messages = [
         {**msg, "content": registry.sanitize(msg["content"])}
         if registry and calls_tools and isinstance(msg.get("content"), str)
         else dict(msg)
-        for msg in context_messages
+        for msg in (task.get("_budget_checkpoint") or context_messages)
     ]
     rounds = max(0, int(compat.max_rounds)) if compat and calls_tools else (4 if calls_tools else 0)
     turn = RuntimeTurn(
@@ -1103,10 +1125,36 @@ async def run_api_model(
                 cancel_event, control.steer_event if control else None
             )
             steered = False
+
+            async def stream_metered(prepared, cancel):
+                reservation = None
+                if task.get("pipeline_key") and not auxiliary:
+                    reservation = await asyncio.to_thread(
+                        budget_guard.reserve_api_call,
+                        "subtask", provider, turn.model, prepared.messages, pipeline=task["pipeline_key"],
+                        execution=f"subtask:{task['id']}:{task['attempt']}", task=task, adapter=adapter,
+                        checkpoint=messages,
+                    )
+                round_tokens = None
+                round_text = []
+                try:
+                    async with aclosing(adapter.stream(prepared, cancel)) as source:
+                        async for event in source:
+                            if event.kind == "usage":
+                                round_tokens = (round_tokens or 0) + event.value
+                            if event.kind == "delta":
+                                round_text.append(event.value)
+                            yield event
+                finally:
+                    if reservation is not None:
+                        await asyncio.to_thread(budget_guard.settle_call, reservation, round_tokens,
+                                                "".join(round_text))
+
             try:
                 stream = (
                     adapter.stream(request, round_cancel) if auxiliary
-                    else stream_with_web(adapter, request, search_settings, round_cancel, prepare=prepare_api)
+                    else stream_with_web(adapter, request, search_settings, round_cancel,
+                                         prepare=prepare_api, run=stream_metered)
                 )
                 async with aclosing(stream) as events:
                     async for event in events:
@@ -1293,8 +1341,9 @@ def mount_plugin_tools(registry):
         return {"ok": True, "tools": found, "hint": "使用 invoke_app_tool 调用插件工具。"}
 
     async def invoke(name, arguments=None):
-        return (await asyncio.to_thread(execute_tool, name, arguments or {}, {},
-                                        plugin_only=True))[1]
+        result = (await asyncio.to_thread(execute_tool, name, arguments or {}, {},
+                                          plugin_only=True))[1]
+        return ToolOutput(result, result.pop("_output_policy", None))
 
     registry.register(ToolSpec("search_tools", "搜索可用的应用插件工具。", search["parameters"], discover))
     registry.register(ToolSpec(

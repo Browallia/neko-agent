@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 import httpx
 
 from backend.core import config
+from backend.runtime import budget_guard
 
 MODELS = ("deepseek-chat", "deepseek-reasoner")
 
@@ -145,7 +146,7 @@ async def upstream(data, key):
         return response.json()
 
 
-async def respond(reader, model, token, key, allow_tools):
+async def respond(reader, model, token, key, allow_tools, *, metered_request=None):
     # Single request per connection. Only Codex's length-delimited JSON is accepted.
     async with asyncio.timeout(10):
         head = await reader.readuntil(b"\r\n\r\n")
@@ -175,7 +176,17 @@ async def respond(reader, model, token, key, allow_tools):
         data.pop("tools", None)
     if key in json.dumps(data, ensure_ascii=False):
         raise ValueError()
-    result = await upstream(data, key)
+    reservation = await metered_request(data["messages"]) if metered_request else None
+    result = {}
+    try:
+        result = await upstream(data, key)
+    finally:
+        if reservation:
+            usage = result.get("usage") or {}
+            choices = result.get("choices") or []
+            output = choices[0].get("message") if choices else None
+            await asyncio.to_thread(budget_guard.settle_call, reservation, usage.get("total_tokens"),
+                                    json.dumps(output, ensure_ascii=False) if output else "")
     if not allow_tools and result["choices"][0]["message"].get("tool_calls"):
         raise ValueError()
     if key in json.dumps(result, ensure_ascii=False):
@@ -193,20 +204,25 @@ async def respond(reader, model, token, key, allow_tools):
 
 
 @asynccontextmanager
-async def bridge(model, cmd, env, *, allow_tools):
+async def bridge(model, cmd, env, *, allow_tools, metered_request=None):
     key = config.DEEPSEEK_API_KEY
     if model not in MODELS or not key:
         raise ValueError("DeepSeek 模型或密钥不可用")
     config.validate_deepseek_endpoint()
     token = secrets.token_hex(32)
     pending = set()
+    budget_error = None
 
     async def handle(reader, writer):
+        nonlocal budget_error
         task = asyncio.current_task()
         pending.add(task)
         try:
             try:
-                reply = await respond(reader, model, token, key, allow_tools)
+                reply = await respond(reader, model, token, key, allow_tools, metered_request=metered_request)
+            except budget_guard.BudgetExceeded as exc:
+                budget_error = exc
+                reply = b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n"
             except Exception:
                 # Never forward upstream response bodies, headers or exception details.
                 reply = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nDeepSeek request failed"
@@ -245,6 +261,13 @@ async def bridge(model, cmd, env, *, allow_tools):
                 cmd.extend(["-c", name + "=" + json.dumps(value)])
             try:
                 yield clean
+            except (OSError, ValueError):
+                if budget_error is not None:
+                    raise budget_error from None
+                raise
+            else:
+                if budget_error is not None:
+                    raise budget_error
             finally:
                 server.close()
                 for task in pending:

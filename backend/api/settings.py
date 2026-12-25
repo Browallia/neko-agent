@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from backend.agent import compaction, preferences
 from backend.core import config, storage, web_search_config
 from backend.core.storage import get_settings, set_settings
-from backend.runtime import adapters, codex_catalog, subtasks
+from backend.runtime import adapters, budget_guard, codex_catalog, subtasks
 from backend.runtime.provider_registry import registry as runtime_registry
 
 router = APIRouter()
@@ -46,6 +46,7 @@ def public_settings(settings, provider, override, *, routes=None, auto_provider=
     public['providers'] = runtime_registry.public_providers()
     public['provider_models'] = _provider_models(settings)
     public = {k: v for k, v in public.items() if not k.startswith(('provider_thread:', 'provider_model:'))}
+    public.update({f"budget_{key}": str(value) for key, value in budget_guard.configured_limits(settings).items()})
     public.pop("codex_effort_model", None)
     public.pop("main_context_trace_floor", None)
     public.pop("main_context_epoch", None)
@@ -144,6 +145,16 @@ class SettingsPatch(BaseModel):
     context_idle_rotate_hours: int | None = Field(None, ge=0, le=8760)
     main_effort: str | None = Field(None, max_length=32)
     codex_effort: str | None = Field(None, max_length=32)
+    budget_enabled: bool | None = None
+    budget_preset: Literal["strict", "balanced", "relaxed", "custom"] | None = None
+    budget_pipeline_tokens: int | None = Field(None, ge=1, le=100_000_000)
+    budget_pipeline_runs: int | None = Field(None, ge=1, le=10_000)
+    budget_task_steps: int | None = Field(None, ge=1, le=10_000)
+    budget_daily_tokens: int | None = Field(None, ge=1, le=100_000_000)
+    budget_daily_runs: int | None = Field(None, ge=1, le=10_000)
+    budget_dreaming_tokens: int | None = Field(None, ge=1, le=100_000_000)
+    budget_dreaming_calls: int | None = Field(None, ge=1, le=10_000)
+    budget_dreaming_cloud_fallback: bool | None = None
     web_search_mode: web_search_config.SearchMode | None = None
     web_search_provider: web_search_config.SearchProvider | None = None
     web_search_searxng_base_url: str | None = Field(None, max_length=2048)
@@ -197,6 +208,15 @@ def _update_settings(body):
     )
 
     patch = {}
+    for key in budget_guard.DEFAULT_SETTINGS:
+        value = getattr(body, key)
+        if value is not None:
+            patch[key] = str(value).lower() if isinstance(value, bool) else value
+    if body.budget_preset == "custom":
+        patch = {
+            **{f"budget_{key}": value for key, value in budget_guard.configured_limits(prev_settings).items()},
+            **patch,
+        }
     if body.main_provider is not None and not runtime_registry.main_selectable(body.main_provider):
         raise HTTPException(422, '未知执行器')
     if body.default_subtask_provider is not None and (body.default_subtask_provider not in runtime_registry.known_provider_ids() - {'local'} or

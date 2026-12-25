@@ -17,11 +17,13 @@ from backend.agent import (
     runtime_chat,
 )
 from backend.agent.tool_schemas import (
+    BUILTIN_TOOL_NAMES,
     CORE_TOOLS,
     LOCAL_TOOLS,
     PREFERENCE_TOOLS,
     TOOL_HINTS,
     TOOLS,
+    tool_output_policy,
 )
 from backend.agent.tools import TOOL_LABELS, execute_tool
 from backend.core import config, retrieval, storage, telemetry
@@ -40,6 +42,7 @@ from backend.runtime import aux_llm, codex_catalog, mcp_tools, subtasks
 from backend.runtime.adapters.process import run_async_stream
 from backend.runtime.local_tools import ToolRegistry
 from backend.runtime.provider_registry import registry as runtime_registry
+from backend.runtime.tool_output import ToolOutput, encode, format_tool_output
 from backend.runtime.web_tools import WEB_TOOLS, WebTools
 
 logger = logging.getLogger(__name__)
@@ -311,12 +314,19 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         if plugins.schemas():
             selected_tools.add("search_tools")
     web_settings = WebSearchConfig.parse(settings)
-    web_registry = ToolRegistry(subtasks.safe_detail)
+    window = compaction.context_window(provider, model)
+    web_registry = ToolRegistry(context_window=window)
     if web_settings.mode in ("auto", "builtin"):
         WebTools(web_settings).mount(web_registry)
-    external_tools = ToolRegistry(subtasks.safe_detail)
+    external_tools = ToolRegistry(context_window=window)
     external_loaded = False
 
+    if turn.get("_budget_checkpoint"):
+        messages = turn["_budget_checkpoint"]
+        selected_tools.update(
+            call["function"]["name"] for message in messages for call in message.get("tool_calls", [])
+            if isinstance(call, dict) and isinstance(call.get("function"), dict) and call["function"].get("name")
+        )
     turn_start = len(messages) - 1
     round_limit = MAX_TOOL_ROUNDS
     for round_idx in range(MAX_TOOL_ROUNDS + 4):
@@ -379,6 +389,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             }
             mcp_ctx = {
                 "turn": turn_serial,
+                "context_window": window,
                 "core_tools": sorted(selected_tools),
                 "blocked_tools": sorted(blocked | ({"present_options"} if choice else set())),
             }
@@ -390,6 +401,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             images=images if not cli_session_state.get("session_id") else (),
             web_settings=web_settings,
             mcp_turn_ctx=mcp_ctx,
+            **({"budget_pipeline": turn["_budget_pipeline"], "budget_execution": turn["_budget_execution"]}
+               if turn.get("_budget_pipeline") else {}),
             **({"native_prompt": runtime_chat.cli_chat.NativePrompt(
                 envelope, directives="".join(native_directives), epoch=epoch,
                 mid=turn["id"], turn_start=turn_start, **cold_background,
@@ -695,11 +708,17 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 if fn_name == "present_options" and ok
                 else result_obj
             )
+            policy = tool_output_policy(fn_name, parsed_args)
+            if isinstance(tool_msg_payload, dict) and fn_name not in BUILTIN_TOOL_NAMES:
+                policy = tool_msg_payload.pop("_output_policy", policy)
+            shaped = format_tool_output(
+                ToolOutput(tool_msg_payload, policy), context_window=window,
+            ) if not (fn_name in WEB_TOOLS or external_tools.get(fn_name)) else tool_msg_payload
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": tc_id,
-                    "content": json.dumps(tool_msg_payload, ensure_ascii=False),
+                    "content": result if external_tools.get(fn_name) else encode(shaped),
                 }
             )
         if cards and not choice:
