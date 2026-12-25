@@ -1,7 +1,10 @@
 // The shell uses a drawer rather than a desktop rail at this breakpoint.
 const drawerViewport = "(max-width: 1023px)";
-const interactive = "input, textarea, select, button, a[href], summary, label, [contenteditable]:not([contenteditable='false']), " +
-  "[draggable='true'], [role='slider'], [role='button'], [role='link'], [role='textbox'], [role='combobox']";
+const swipeConflicts = "input, textarea, select, [contenteditable]:not([contenteditable='false']), " +
+  "[draggable='true'], [role='slider'], [role='switch'], [role='textbox'], [role='combobox'], " +
+  "[role='spinbutton'], [role='checkbox'], [role='radio']";
+const openConflicts = `${swipeConflicts}, button, a[href], summary, label, [role='button'], [role='link']`;
+const scrollBoundary = "main, aside, .shell, body, html";
 
 type SwipeAction = "open" | "close";
 
@@ -21,10 +24,17 @@ export function installMobileSidebarSwipe({ main, sidebar, mask, open, allowOpen
   const doc = main.ownerDocument;
   const win = doc.defaultView!;
   const viewport = win.matchMedia(drawerViewport);
+  const supportsPopover = win.CSS.supports("selector(:popover-open)");
+  const conflicts = open ? swipeConflicts : openConflicts;
   let start: { id: number; x: number; y: number } | undefined;
   const reset = () => { start = undefined; };
+  const hasOverlay = () => Boolean(doc.querySelector("dialog[open]")) ||
+    (supportsPopover && Boolean(doc.querySelector("[popover]:popover-open"))) ||
+    Array.from(doc.querySelectorAll('[role="dialog"], [aria-modal="true"]')).some(element =>
+      element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) ??
+      (element.getClientRects().length > 0 && win.getComputedStyle(element).visibility === "visible"));
   const blocked = () => !viewport.matches || (!open && !allowOpen) ||
-    Boolean(doc.querySelector("dialog[open]")) || doc.getSelection()?.isCollapsed === false;
+    doc.getSelection()?.isCollapsed === false || hasOverlay();
 
   function onStart(event: TouchEvent) {
     // Capture on the document so even a second finger outside the drawer cancels the swipe.
@@ -37,9 +47,11 @@ export function installMobileSidebarSwipe({ main, sidebar, mask, open, allowOpen
     if (open ? !path.includes(sidebar) && !path.includes(mask) : !path.includes(main)) return;
     for (const target of path) {
       if (!(target instanceof win.Element)) continue;
-      // The mask doubles as a tap-to-dismiss button and is intentionally swipeable.
-      if (target !== mask && target.matches(interactive)) return;
-      if (target.scrollWidth > target.clientWidth + 2 &&
+      // Drawer navigation and the tap-to-dismiss mask can also start a close swipe.
+      if (target.matches(conflicts)) return;
+      // Only nested scrollers compete with the gesture, not overflow of the shell itself.
+      if (target.matches(scrollBoundary)) break;
+      if (target.scrollWidth > target.clientWidth &&
         /^(auto|scroll)$/.test(win.getComputedStyle(target).overflowX)) return;
     }
     start = { id: touch.identifier, x: touch.clientX, y: touch.clientY };

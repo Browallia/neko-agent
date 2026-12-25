@@ -60,23 +60,51 @@ test("native touch swipes on the built app at 390×844 respect the drawer and na
   const openButton = page.getByRole("button", { name: "打开侧边栏" });
   const sidebar = page.locator(".shell > aside");
   const mask = page.getByRole("button", { name: "关闭导航" });
-  const logo = sidebar.locator(".logo strong");
+  const wikiNav = sidebar.locator('button.nav[aria-label="Wiki"]');
   const paragraph = page.getByText("正文区域，用于验证移动端手势。", { exact: true });
   await paragraph.waitFor();
   const [, y] = await center(paragraph);
   const isOpen = () => page.locator(".shell").evaluate(shell => shell.classList.contains("mobile"));
   const waitOpen = () => page.waitForFunction(() => document.querySelector(".shell.mobile"));
   const waitClosed = () => sidebar.waitFor({ state: "hidden" });
+  const waitDrawerAnimation = () => sidebar.evaluate(async el => {
+    await Promise.all(el.getAnimations().map(a => a.finished));
+  });
 
   await swipe(cdp, 12, y, 120);
   assert.equal(await isOpen(), false, "left edge must be ignored");
+
+  // A visible non-modal ARIA dialog without a backdrop must still block an otherwise valid swipe.
+  await page.evaluate(() => {
+    const overlay = document.createElement("div");
+    overlay.id = "swipe-test-dialog";
+    overlay.setAttribute("role", "dialog");
+    overlay.textContent = "浮层";
+    overlay.style.cssText = "position:fixed;top:0;right:0;z-index:100";
+    document.body.append(overlay);
+  });
+  const ariaDialog = page.locator("#swipe-test-dialog");
+  await ariaDialog.waitFor();
+  await swipe(cdp, 70, y, 122, 3);
+  assert.equal(await isOpen(), false, "a visible role=dialog must block a main-area swipe");
+  await ariaDialog.evaluate(el => { el.hidden = true; });
+
   await swipe(cdp, 70, y, 122, 3);
   await waitOpen();
-  await sidebar.getByRole("button", { name: "收起侧边栏" }).waitFor();
-  await sidebar.evaluate(async el => { await Promise.all(el.getAnimations().map(a => a.finished)); });
-  const [sideX, sideY] = await center(logo);
+  await waitDrawerAnimation();
+  const [sideX, sideY] = await center(wikiNav);
+  await sidebar.locator(".sidebar-theme").tap();
+  const themePicker = page.locator("#sidebar-theme-picker:popover-open");
+  await themePicker.waitFor();
+  assert.ok(await wikiNav.evaluate((el, [x, y]) => el.contains(document.elementFromPoint(x, y)), [sideX, sideY]),
+    "the theme picker must not cover the navigation swipe start point");
+  await swipe(cdp, sideX, sideY, -70);
+  assert.equal(await isOpen(), true, "an open theme popover must block the close swipe");
+  await themePicker.evaluate(el => el.hidePopover());
+  const chatUrl = page.url();
   await swipe(cdp, sideX, sideY, -70);
   await waitClosed();
+  assert.equal(page.url(), chatUrl, "a close swipe on the Wiki button must not navigate");
 
   await swipe(cdp, 70, y, 122);
   await waitOpen();
@@ -105,6 +133,14 @@ test("native touch swipes on the built app at 390×844 respect the drawer and na
   await swipe(cdp, 80, dialogY, 130);
   assert.equal(await dialog.isVisible(), true);
   assert.equal(await isOpen(), false, "an open app drawer must block the sidebar gesture");
+
+  await page.goto(url);
+  await openButton.tap();
+  await waitOpen();
+  await wikiNav.tap();
+  await page.locator(".wiki-main").waitFor();
+  await waitClosed();
+
   await page.goto(url + "?fixture=wiki#wiki/graph");
   const graph = page.locator(".wiki-graph-canvas");
   await graph.waitFor();

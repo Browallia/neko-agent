@@ -7,11 +7,14 @@ function fixture({ open = false, allowOpen = true, width = 390 } = {}) {
   const win = new Window();
   win.happyDOM.setViewport({ width, height: 844 });
   const doc = win.document;
-  doc.body.innerHTML = `<aside><p>Nav</p></aside><button class="mask"></button><main>
+  doc.body.innerHTML = `<div class="shell"><aside><p>Nav</p>
+    <button class="nav"><span>Navigate</span></button><a href="#nav">Nav link</a>
+    <input type="range"><button role="switch">Toggle</button>
+  </aside><button class="mask"></button><main>
     <p>Chat text</p><div class="wide" style="overflow-x:auto"><pre><code>wide line</code></pre></div>
     <input><textarea></textarea><select></select><input type="range">
     <div contenteditable="true"><span>Editable</span></div><button><span>Action</span></button>
-  </main><dialog>Overlay</dialog>`;
+  </main></div><dialog>Overlay</dialog><div popover>Popover</div>`;
   const changes: boolean[] = [];
   const dispose = installMobileSidebarSwipe({
     main: doc.querySelector("main")!, sidebar: doc.querySelector("aside")!, mask: doc.querySelector(".mask")!,
@@ -32,12 +35,12 @@ function fixture({ open = false, allowOpen = true, width = 390 } = {}) {
     assert.equal(send(selector, "touchmove", [[x + dx, 102]]), false);
     return send(selector, "touchend", [], [[x + dx, 102]]);
   }
-  function sizeWide(scrollWidth: number) {
-    Object.defineProperties(doc.querySelector(".wide")!, {
+  function size(selector: string, scrollWidth: number) {
+    Object.defineProperties(doc.querySelector(selector)!, {
       scrollWidth: { value: scrollWidth, configurable: true }, clientWidth: { value: 280 },
     });
   }
-  return { doc, changes, send, swipe, dispose, sizeWide };
+  return { doc, changes, send, swipe, dispose, size };
 }
 
 test("swipe action requires proper direction, minimum distance and horizontal dominance", () => {
@@ -68,6 +71,24 @@ test("closes from the sidebar or its clickable mask, but leaves a tap native", (
   assert.deepEqual(f.changes, [false, false]);
 });
 
+test("drawer nav buttons and links can start close swipes, but taps and conflicting controls are left alone", () => {
+  const f = fixture({ open: true });
+  const button = f.doc.querySelector<HTMLButtonElement>("button.nav")!;
+  let clicks = 0;
+  button.addEventListener("click", () => clicks++);
+  assert.equal(f.swipe("button.nav span", 180, 0), false);
+  // happy-dom does not synthesize clicks from touch events; Chromium tests that path.
+  button.click();
+  assert.equal(clicks, 1);
+  for (const target of ["aside input", "aside [role=switch]"]) {
+    assert.equal(f.swipe(target, 180, -90), false, target);
+  }
+  assert.deepEqual(f.changes, []);
+  assert.equal(f.swipe("button.nav span", 180, -90), true);
+  assert.equal(f.swipe("aside a", 180, -90), true);
+  assert.deepEqual(f.changes, [false, false]);
+});
+
 test("a vertical start is not reinterpreted as a swipe even if the finger later moves sideways", () => {
   const f = fixture();
   f.send("main p", "touchstart", [[60, 100]]);
@@ -78,16 +99,30 @@ test("a vertical start is not reinterpreted as a swipe even if the finger later 
 
 test("checks actual horizontal overflow on ancestors, not just element tags", () => {
   const f = fixture();
-  f.sizeWide(900);
+  f.size(".wide", 900);
   assert.equal(f.swipe("code"), false);
   f.doc.querySelector<HTMLElement>(".wide")!.style.overflowX = "scroll";
   assert.equal(f.swipe("code"), false);
-  f.sizeWide(282);
+  f.size(".wide", 281);
+  assert.equal(f.swipe("code"), false);
+  f.size(".wide", 280);
   assert.equal(f.swipe("code"), true);
-  f.sizeWide(900);
+  f.size(".wide", 900);
   f.doc.querySelector<HTMLElement>(".wide")!.style.overflowX = "hidden";
   assert.equal(f.swipe("code"), true);
   assert.deepEqual(f.changes, [true, true]);
+});
+
+test("slight overflow on main, aside or their shell ancestors does not swallow drawer gestures", () => {
+  for (const open of [false, true]) {
+    const f = fixture({ open });
+    for (const selector of ["html", "body", ".shell", "main", "aside"]) {
+      f.doc.querySelector<HTMLElement>(selector)!.style.overflowX = "auto";
+      f.size(selector, 282);
+    }
+    assert.equal(open ? f.swipe("aside .nav", 180, -90) : f.swipe(), true);
+    assert.deepEqual(f.changes, [!open]);
+  }
 });
 
 test("leaves form controls, nested editable text and action buttons alone", () => {
@@ -116,6 +151,46 @@ test("a dialog or text selection blocks both a new swipe and a pending one", () 
   selection.selectAllChildren(f.doc.querySelector("main p")!);
   assert.equal(f.send("main p", "touchend", [], [[150, 100]]), false);
   assert.deepEqual(f.changes, []);
+});
+
+test("an open popover blocks both opening and closing, including a pending swipe", t => {
+  for (const open of [false, true]) {
+    const f = fixture({ open });
+    const querySelector = f.doc.querySelector.bind(f.doc);
+    const popover = querySelector("[popover]")!;
+    let shown = false;
+    // happy-dom lacks native popover state; Chromium exercises the real selector.
+    t.mock.method(f.doc, "querySelector", (selector: string) =>
+      selector === "[popover]:popover-open" ? (shown ? popover : null) : querySelector(selector));
+    const target = open ? "aside .nav" : "main p";
+    const end = open ? 70 : 250;
+    f.send(target, "touchstart", [[160, 100]]);
+    shown = true;
+    assert.equal(f.send(target, "touchend", [], [[end, 100]]), false);
+    assert.equal(f.swipe(target, 160, end - 160), false);
+    assert.deepEqual(f.changes, []);
+    shown = false;
+    assert.equal(f.swipe(target, 160, end - 160), true);
+    assert.deepEqual(f.changes, [!open]);
+  }
+});
+
+test("visible role=dialog and aria-modal overlays block gestures; hidden overlays do not", () => {
+  for (const open of [false, true]) {
+    for (const attr of ['role="dialog"', 'aria-modal="true"']) {
+      const f = fixture({ open });
+      f.doc.body.insertAdjacentHTML("beforeend", `<div class="overlay-wrapper"><div ${attr}>Overlay</div></div>`);
+      const swipe = () => open ? f.swipe("aside .nav", 180, -90) : f.swipe();
+      assert.equal(swipe(), false, attr);
+      const wrapper = f.doc.querySelector<HTMLElement>(".overlay-wrapper")!;
+      wrapper.style.visibility = "hidden";
+      assert.equal(swipe(), true, attr);
+      wrapper.style.display = "none";
+      wrapper.style.visibility = "";
+      assert.equal(swipe(), true, attr);
+      assert.deepEqual(f.changes, [!open, !open]);
+    }
+  }
 });
 
 test("desktop and independent views (Wiki/plugin) cannot swipe open; a manually opened mobile drawer can still close", () => {
