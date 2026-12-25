@@ -234,12 +234,12 @@ export function ThemeConfigPage({ plugin, api, assetApi, activePalette, busy, le
       </div>
     </div> : <>
       {data.palettes.length > 1 && <label className="theme-field theme-palette-select">插件色板
-        <select value={current.id} onChange={event => { setPaletteId(event.target.value); setLineInput(undefined); setArea("bubbles"); }}>
+        <select value={current.id} disabled={busy} onChange={event => { setPaletteId(event.target.value); setLineInput(undefined); setArea("bubbles"); }}>
           {data.palettes.map(palette => <option key={palette.id} value={palette.id}>{palette.name}</option>)}
         </select>
       </label>}
       <div className="theme-config-workspace" data-textures-open={expanded || undefined}>
-        <div className="theme-form-column">
+        <fieldset className="theme-form-column" disabled={busy}>
           <Group title="基础配色" hint="没改动的颜色会沿用主题默认值">
             <div className="theme-segment">
               {PALETTES.map(id => <button key={id} type="button" aria-pressed={id === base} onClick={() => change({ extends: id })}>
@@ -247,10 +247,10 @@ export function ThemeConfigPage({ plugin, api, assetApi, activePalette, busy, le
               </button>)}
             </div>
             <div className="theme-color-grid theme-main-colors">{colorFields.slice(0, 3).map(([name, label]) =>
-              <ColorField key={name} {...{ name, label }} value={paletteValues[name]} set={value => token(name, value)} />)}</div>
+              <ColorField key={name} label={label} value={paletteValues[name]} set={value => token(name, value)} />)}</div>
             <details className="theme-advanced"><summary>更多配色</summary>
               <div className="theme-color-grid">{colorFields.slice(3).map(([name, label]) =>
-                <ColorField key={name} {...{ name, label }} value={paletteValues[name]} set={value => token(name, value)} />)}</div>
+                <ColorField key={name} label={label} value={paletteValues[name]} set={value => token(name, value)} />)}</div>
             </details>
           </Group>
           <Group title="字体与圆角" hint="在预览里看看效果">
@@ -304,7 +304,7 @@ export function ThemeConfigPage({ plugin, api, assetApi, activePalette, busy, le
               </select>
             </label>
           </Group>
-        </div>
+        </fieldset>
         <ThemePreview previewRef={previewRef} mode={mode} setMode={setMode} area={area} expanded={expanded}
           textures={delta.textures ?? {}} previewId={previewId} styles={preview} asset={asset} name={current.name}
           cat={thinkingPreset === "cat"} line={lines[0]} warning={invalidColor || lowest < 4.5} message={warnings} />

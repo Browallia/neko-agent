@@ -298,7 +298,7 @@
 }
 
 /* Miniature workspace and texture controls. All editable parts sit inside the preview boundary. */
-.theme-form-column { grid-area: basic; }
+.theme-form-column { grid-area: basic; margin: 0; padding: 0; border: 0; }
 .theme-preview-column { grid-area: preview; min-width: 0; position: sticky; top: 8px; }
 .theme-preview-focus {
   display: flex;

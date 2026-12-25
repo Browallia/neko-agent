@@ -20,6 +20,7 @@ export function useStylePreview(api: Api, pluginId: string, fingerprint: string,
   useEffect(() => {
     if (!required) {
       setLast(undefined);
+      setResult(undefined);
       return;
     }
     const controller = new AbortController();
@@ -29,7 +30,7 @@ export function useStylePreview(api: Api, pluginId: string, fingerprint: string,
         const response = await api(`plugins/${encodeURIComponent(pluginId)}/theme/validate-css`, {
           method: "POST", headers: { "Content-Type": "application/json" }, body, signal,
         });
-        if (!response.ok) throw Error();
+        if (!response.ok) throw Object.assign(new Error(), { status: response.status });
         const data = await response.json();
         if (signal.aborted) return;
         if (data.ok === false) {
@@ -41,8 +42,12 @@ export function useStylePreview(api: Api, pluginId: string, fingerprint: string,
             || !Array.isArray(data.assets) || !data.assets.every((path: unknown) => typeof path === "string")) throw Error();
         setLast({ identity, preview: data, hand: custom_css });
         setResult({ key });
-      } catch {
-        if (!signal.aborted) setResult({ key, error: unavailable, retryable: true });
+      } catch (error) {
+        if (signal.aborted) return;
+        const status = error instanceof Error && "status" in error ? error.status : undefined;
+        if (status === 409) setResult({ key, error: "主题已更新，请重新打开设置。" });
+        else if (status === 404) setResult({ key, error: "找不到这套主题配色，请重新打开设置。" });
+        else setResult({ key, error: unavailable, retryable: true });
       }
     }, 400);
     return () => { clearTimeout(timer); controller.abort(); };
@@ -105,10 +110,15 @@ export function TextureEditor({ expanded, setExpanded, area, setArea, delta, cha
     setArea(key);
     if (fill) {
       const heading = areas[key].label;
-      const existing = hand.indexOf(`${heading} {`);
+      const block = `${heading} {`;
+      const existing = hand.indexOf(block);
       const text = existing < 0 ? append(starter(heading)) : hand;
       if (text !== hand) change({ custom_css: text });
-      const cursor = (existing < 0 ? text.lastIndexOf(`${heading} {`) : existing) + heading.length + 2;
+      const bodyStart = (existing < 0 ? text.lastIndexOf(block) : existing) + block.length;
+      const indent = text.slice(bodyStart).match(/^[ \t]*(?:\r?\n[ \t]*)?/)?.[0].length ?? 0;
+      const cursor = bodyStart + indent;
+      // Focus during the tap; place the cursor after React updates the textarea value.
+      editor.current?.focus();
       requestAnimationFrame(() => { editor.current?.setSelectionRange(cursor, cursor); });
     }
   }
