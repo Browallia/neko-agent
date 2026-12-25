@@ -107,7 +107,7 @@ for (const hasPackage of [false, true]) {
     const second = deferred<Response>();
     const inputs: string[] = [];
     const approved = () => success(hasPackage ? { package_preview: compiled } : { hand_preview: compiled });
-    const preset = "对话气泡 {\n  box-shadow: inset 0 0 0 1px #599c8a66;\n}";
+    const preset = "对话气泡 {\n  border: 1px solid #599c8a33;\n}";
     const page = mount(t, { hasPackage, overrides: hasPackage ? {} : { tide: { custom_css: preset } },
       api: async (_path, options) => {
         inputs.push(String(options?.body));

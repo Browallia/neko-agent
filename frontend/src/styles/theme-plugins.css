@@ -327,11 +327,8 @@
 .theme-mini-shell {
   display: grid;
   grid-template-columns: clamp(66px, 23%, 92px) minmax(0, 1fr);
-  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   background-color: var(--bg-canvas);
-  background-image: radial-gradient(ellipse at 86% 8%, var(--accent-soft), transparent 65%);
-  box-shadow: var(--shadow-card);
 }
 .theme-mini-sidebar, .theme-mini-chat { min-width: 0; }
 .theme-mini-sidebar {
@@ -340,7 +337,7 @@
   flex-direction: column;
   gap: 4px;
   padding: 7px 5px 5px;
-  border-inline-end: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-subtle);
   border-radius: var(--radius-md) 0 0 var(--radius-md);
   background: var(--bg-sidebar);
   font-size: 11px;
@@ -356,7 +353,8 @@
 .theme-mini-bubbles { display: grid; gap: 8px; }
 .theme-mini-user { justify-self: end; padding: 6px 8px; background: var(--bg-user-bubble); border-radius: var(--radius-bubble, var(--radius-md)); }
 .theme-mini-reply { display: flex; gap: 4px; align-items: flex-start; }
-.theme-mini-assistant, .theme-mini-card, .theme-mini-composer {
+.theme-mini-assistant { min-width: 0; }
+.theme-mini-card, .theme-mini-composer {
   min-width: 0;
   padding: 6px 8px;
   border: 1px solid var(--border-subtle);
@@ -443,10 +441,14 @@
 .texture-settings { min-width: 0; display: grid; gap: 9px; padding: 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-sidebar); }
 .texture-swatch { display: grid; place-items: center; height: 34px; margin-bottom: 3px; border-radius: var(--radius-xs); background: var(--bg-hover); }
 .texture-swatch i { width: calc(100% - 10px); height: 23px; border: 1px solid var(--border-subtle); border-radius: var(--radius-xs); background: var(--bg-surface); }
-.texture-swatch-glass { background: linear-gradient(120deg, var(--accent-primary), var(--accent-soft), var(--bg-sidebar)); }
-.texture-swatch-glass i { background: color-mix(in srgb, var(--bg-surface) 58%, transparent); backdrop-filter: blur(4px); }
-.texture-swatch-paper i { background: linear-gradient(150deg, var(--bg-sidebar), var(--bg-surface)); box-shadow: inset 0 0 0 1px var(--border-subtle); }
-.texture-swatch-relief i { box-shadow: 0 4px 8px var(--border-default), inset 0 1px var(--bg-canvas); }
+.texture-swatch-clean i { border-color: transparent; background: transparent; }
+.texture-swatch-glass { background: linear-gradient(120deg, var(--accent-soft), var(--bg-sidebar)); }
+.texture-swatch-glass i { background: color-mix(in srgb, var(--bg-surface) 74%, transparent); backdrop-filter: blur(4px); }
+.texture-swatch-paper i { background: linear-gradient(155deg, #fdf9f1, #f8f2e7); border-color: rgb(156 132 104 / 25%); }
+.texture-swatch-relief i { box-shadow: 0 1px 2px rgb(24 34 32 / 5%), 0 4px 8px -2px rgb(24 34 32 / 8%), inset 0 1px rgb(255 255 255 / 95%); }
+[data-resolved-theme="dark"] .texture-swatch-paper i { background: linear-gradient(155deg, #302922, #24201c); border-color: rgb(214 190 162 / 15%); }
+[data-resolved-theme="dark"] .texture-swatch-relief i { box-shadow: 0 1px 2px rgb(0 0 0 / 24%), 0 4px 8px -2px rgb(0 0 0 / 38%), inset 0 1px rgb(255 255 255 / 10%); }
+.texture-area-note { margin: 10px 0 0; color: var(--text-secondary); font-size: 12px; }
 .texture-slider { min-width: 0; padding: 7px 9px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg-surface); }
 .texture-slider label, .texture-slider > div, .texture-edge > button { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
 .texture-slider label { font-weight: 650; font-size: 12px; }

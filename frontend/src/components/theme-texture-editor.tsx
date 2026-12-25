@@ -69,20 +69,20 @@ export function useStylePreview(api: Api, pluginId: string, fingerprint: string,
 
 export const areaIcons = { bubbles: MessageSquare, sidebar: PanelLeft, composer: TextCursorInput, canvas: Image, cards: Copy };
 const hints = { bubbles: "Neko 和你的消息框", sidebar: "左侧会话与导航", composer: "底部打字与发送框", canvas: "聊天页整体底色", cards: "对话里的信息小卡片" };
-const edgeChoices = [["fine", "极细浅边"], ["tide", "细青微光"], ["warm", "温润粗边"]] as const;
+const edgeChoices = [["fine", "极细浅边"], ["tide", "清透微光"], ["warm", "暖色细边"]] as const;
 
 export function areaFinish(area: Area, textures: Textures) {
   return !textures[area] ? "沿用默认" : currentPreset(area, textures[area])?.label ?? "已微调";
 }
 
-function Slider({ label, ends, max, value, set, disabled }: {
-  label: string; ends: [string, string]; max: number; value: number; set: (value: number) => void; disabled?: boolean;
+function Slider({ label, ends, max, value, set }: {
+  label: string; ends: [string, string]; max: number; value: number; set: (value: number) => void;
 }) {
   const id = useId();
-  const text = disabled ? "画布不加模糊" : !value ? ends[0] : value < max * .4 ? "轻微" : value < max * .75 ? "柔和" : ends[1];
+  const text = !value ? ends[0] : value < max * .4 ? "轻微" : value < max * .75 ? "柔和" : ends[1];
   return <div className="texture-slider">
     <label htmlFor={id}>{label}<span aria-hidden="true">{text}</span></label>
-    <input id={id} type="range" min={0} max={max} value={value} aria-valuetext={text} disabled={disabled}
+    <input id={id} type="range" min={0} max={max} value={value} aria-valuetext={text}
       onChange={event => set(event.target.valueAsNumber)} />
     <div aria-hidden="true"><span>{ends[0]}</span><span>{ends[1]}</span></div>
   </div>;
@@ -93,11 +93,11 @@ export function TextureEditor({ expanded, setExpanded, area, setArea, delta, cha
   delta: ThemeOverrides[string]; change: (override: ThemeOverrides[string]) => void;
   validation: ReturnType<typeof useStylePreview>; hasPackage: boolean; busy: boolean; showPreview: () => void;
 }) {
-  const [developer, setDeveloper] = useState(false);
+  const [writing, setWriting] = useState(false);
   const editor = useRef<HTMLTextAreaElement>(null);
   const textures = delta.textures ?? {};
   const hand = delta.custom_css ?? "";
-  const label = areas[area].label;
+  const { label, role } = areas[area];
   const value = textures[area] ?? clean;
   const preset = currentPreset(area, value);
   const custom = Object.keys(textures).length > 0 || Boolean(hand || delta.disable_package_styles);
@@ -123,10 +123,10 @@ export function TextureEditor({ expanded, setExpanded, area, setArea, delta, cha
     }
   }
   const snippets = [
-    ...(areas[area].blur ? [["毛玻璃效果", "backdrop-filter: blur(10px);"]] : []),
+    ...(areas[area].blur ? [["毛玻璃效果", "backdrop-filter: blur(14px);"]] : []),
     ["柔和渐变", "background-image: linear-gradient(145deg, #a8d2c355, transparent);"],
-    ["细细描边", "box-shadow: inset 0 0 0 1px #599c8a66;"],
-    ["轻盈柔光", "box-shadow: 0 3px 12px #162e2b33;"],
+    ...(role === "canvas" ? [] : [["细细描边", role === "panel" ? "border-right: 1px solid #599c8a33;" :
+      area === "bubbles" ? "border: 1px solid #599c8a33;" : "border-color: #599c8a33;"]]),
   ];
 
   return <section className="texture-panel" data-open={expanded || undefined}>
@@ -151,27 +151,27 @@ export function TextureEditor({ expanded, setExpanded, area, setArea, delta, cha
           </button>;
         })}</div>
         <div className="texture-settings">
-          <div className="texture-step"><h3><b>2</b> 一键套风格，或拖滑块细调</h3><strong>{label}</strong></div>
+          <div className="texture-step"><h3><b>2</b> {role === "canvas" ? "给背景换个风格" : "一键套风格，或拖滑块细调"}</h3><strong>{label}</strong></div>
           <div className="texture-presets" role="group" aria-label="质感预设">{presets.map(item =>
             <button type="button" key={item.id} aria-pressed={preset?.id === item.id} onClick={() => setTexture(item.value)}>
               <span aria-hidden="true" className={`texture-swatch texture-swatch-${item.id}`}><i /></span>
               <strong>{item.label}</strong><small>{item.hint}</small>
             </button>)}</div>
-          <div className="texture-sliders">
-            <Slider label="毛玻璃模糊度" max={16} value={value.blur} ends={["清晰", "浓雾"]} disabled={!areas[area].blur}
+          {role === "canvas" ? <p className="texture-area-note">背景只调底色和氛围，不加边框或阴影。</p> : <div className="texture-sliders">
+            <Slider label="毛玻璃模糊度" max={16} value={value.blur} ends={["清晰", "浓雾"]}
               set={blur => setTexture({ ...value, blur })} />
             <Slider label="背景透亮度" max={38} value={value.light} ends={["实心不透", "轻盈通透"]}
               set={light => setTexture({ ...value, light })} />
-            <Slider label="阴影深浅" max={20} value={value.shadow} ends={["平贴画面", "立体柔光"]}
-              set={shadow => setTexture({ ...value, shadow })} />
+            {role === "surface" && <Slider label="阴影深浅" max={20} value={value.shadow} ends={["平贴画面", "立体柔光"]}
+              set={shadow => setTexture({ ...value, shadow })} />}
             <div className="texture-slider texture-edge">
               <button type="button" role="switch" aria-checked={value.edge !== "off"} onClick={() => setTexture({ ...value, edge: value.edge === "off" ? "tide" : "off" })}>
-                <strong>{area === "bubbles" ? "气泡描边" : "部位描边"}</strong><i aria-hidden="true" />
+                <strong>{area === "bubbles" ? "气泡描边" : role === "panel" ? "右侧分隔线" : "细边框"}</strong><i aria-hidden="true" />
               </button>
               <div role="group" aria-label="描边风格">{edgeChoices.map(([edge, text]) =>
                 <button type="button" key={edge} aria-pressed={value.edge === edge} onClick={() => setTexture({ ...value, edge })}>{text}</button>)}</div>
             </div>
-          </div>
+          </div>}
           <div className="texture-resets">
             <button type="button" title="只还原这个部位的滑块和预设" className="pill" disabled={!textures[area]} onClick={() => setTexture()}><RotateCcw size={14} />还原此部位</button>
             <button type="button" className="pill" disabled={!custom} onClick={() => change({ textures: {}, custom_css: "", disable_package_styles: false })}>还原全部质感</button>
@@ -180,11 +180,11 @@ export function TextureEditor({ expanded, setExpanded, area, setArea, delta, cha
         {hasPackage && <label className="texture-package"><input type="checkbox" checked={!delta.disable_package_styles}
           onChange={event => change({ disable_package_styles: !event.target.checked })} />保留主题自带效果</label>}
         <div className="texture-drawer">
-          <button type="button" className="texture-drawer-toggle" aria-expanded={developer} aria-controls={drawer} onClick={() => setDeveloper(!developer)}>
-            <PenLine size={15} /><strong>我是开发者，想手写自定义样式</strong><ChevronRight size={15} className="texture-chevron" />
+          <button type="button" className="texture-drawer-toggle" aria-expanded={writing} aria-controls={drawer} onClick={() => setWriting(!writing)}>
+            <PenLine size={15} /><strong>自己写样式</strong><ChevronRight size={15} className="texture-chevron" />
           </button>
-          <div id={drawer} hidden={!developer} className="texture-drawer-body">
-            {developer && <>
+          <div id={drawer} hidden={!writing} className="texture-drawer-body">
+            {writing && <>
               <p>点选部位填好开头，也可以直接加入常用效果。手写效果通过检查后会显示在预览里，也可能盖过同一部位的滑块效果。</p>
               <div className="texture-chips" role="group" aria-label="填入部位开头">{areaKeys.map(key =>
                 <button type="button" className="pill" key={key} aria-pressed={area === key} onClick={() => pick(key, true)}>{areas[key].label}</button>)}</div>
@@ -205,7 +205,7 @@ export function TextureEditor({ expanded, setExpanded, area, setArea, delta, cha
             </>}
           </div>
         </div>
-        {(developer || validation.error || validation.pending) && <p id={notice} role="status" className="texture-notice" data-warning={!!validation.error || undefined}>
+        {(writing || validation.error || validation.pending) && <p id={notice} role="status" className="texture-notice" data-warning={!!validation.error || undefined}>
           {validation.error ?? (validation.pending ? "正在检查效果…" : hand.trim() ? "检查通过，已同步到预览。" : "登录和确认等重要操作不受这些改动影响。")}
           {validation.retry && <button type="button" className="pill" onClick={validation.retry}>重试</button>}
         </p>}

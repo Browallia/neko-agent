@@ -370,3 +370,57 @@ def test_shell_cannot_clip_or_reposition_native_entrances(decl):
     assert compile_css(f"{A} {{ border-radius: 8px; }}")
     with pytest.raises(CssError):
         compile_css(f"{A} {{ {decl}; }}")
+
+
+@pytest.mark.parametrize("name", ["clean", "glass", "paper", "relief"])
+def test_generated_textures_pass_the_unchanged_policy(name):
+    from backend.plugins.theme_customization import texture_source, texture_spec
+    from backend.plugins.theme_validator import builtin_palettes
+
+    spec = texture_spec()
+    delta = {
+        area: spec["presets"][name] | ({} if data["blur"] else {"blur": 0})
+        for area, data in spec["areas"].items()
+    }
+    colors = builtin_palettes()["tide"]["light"].keys() - {
+        "--brand-ollama",
+        "--brand-local",
+    }
+    result = compile_css(texture_source(delta), colors=colors, neutral_mode=True)
+    if name == "clean":
+        assert result.rule_count == 0
+        return
+    assert result.rule_count == 14  # 12 appearance rules and the mobile override.
+    assert "var(--text-primary)" not in result.css
+    assert "@media (max-width: 767px)" in result.css
+    assert (
+        '[data-neko-theme-preview]:where([data-resolved-theme="dark"])'
+        in result.preview_css
+    )
+    for rule in result.css.splitlines()[1:-1]:
+        selector, _, declarations = rule.partition(" { ")
+        if 'data-neko-part="shell"' in selector:
+            assert "border" not in declarations and "box-shadow" not in declarations
+            assert "backdrop-filter" not in declarations
+        elif 'data-neko-part="sidebar"' in selector:
+            assert "border-right: 1px solid" in declarations
+            assert "box-shadow" not in declarations and "border:" not in declarations
+        elif "box-shadow:" in declarations:
+            shadow = declarations.split("box-shadow: ")[1].split(";")[0]
+            outside, inside = shadow.rsplit(", ", 1)
+            assert inside.startswith("inset 0 1px 0")
+            if 'data-resolved-theme="dark"' in selector:
+                assert all(
+                    layer.split("rgb(")[1].startswith("0 0 0 /")
+                    for layer in outside.split(", ")
+                )
+            else:
+                assert "rgb(0 0 0" not in outside
+            if any(
+                f'data-neko-part="{part}"' in selector
+                for part in ("composer", "viz-card")
+            ):
+                assert "border-color:" in declarations and "border:" not in declarations
+            if 'data-neko-part="bubble-assistant"' in selector:
+                assert "padding: 14px 18px 13px;" in declarations
+                assert "border-radius: 16px;" in declarations

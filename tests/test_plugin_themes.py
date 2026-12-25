@@ -703,3 +703,57 @@ def test_combined_personal_styles_cannot_exceed_animation_limit(client, tmp_path
     args = {"fingerprint": fingerprint, "palette_id": "pine", "css": "@keyframes fade { from { color: red; } }"}
     assert client.post(VALIDATE_STYLE, headers=AUTH, json=args).json()["ok"] is False
     assert client.post(VALIDATE_STYLE, headers=AUTH, json=args | {"disable_package_styles": True}).json()["ok"] is True
+
+
+@pytest.mark.parametrize("name", ["clean", "glass", "paper", "relief", "legacy"])
+def test_texture_deltas_save_and_reload_without_translation(client, tmp_path, name):
+    from backend.plugins.theme_customization import texture_spec
+
+    spec = texture_spec()
+    source = make_theme(tmp_path / THEME)
+    fingerprint = install(client, source).json()["fingerprint"]
+    enable(client, fingerprint)
+    value = GLASS if name == "legacy" else spec["presets"][name]
+    textures = {
+        area: value | ({} if data["blur"] else {"blur": 0})
+        for area, data in spec["areas"].items()
+    }
+    overrides = {"pine": {"textures": textures}}
+    response = client.patch(
+        API + "/config", headers=AUTH, json={"config": {"palettes": overrides}}
+    )
+    assert response.status_code == 200, response.text
+    reloaded = client.post(API + "/reload", headers=AUTH).json()["theme"]
+    assert reloaded["overrides"] == overrides
+    css = reloaded["palettes"][0].get("custom_css")
+    assert css == response.json()["theme"]["palettes"][0].get("custom_css")
+    if name == "clean":
+        assert css is None
+    else:
+        assert css["rule_count"] == 14
+        assert css["bytes"] <= 5000
+        assert {
+            "glass": "blur(14px)",
+            "legacy": "blur(10px)",
+            "paper": "rgb(253 249 241 / 92%)",
+            "relief": "0 10px 26px -5px rgb(0 0 0 / 38%)",
+        }[name] in css["css"]
+
+
+def test_expanding_legacy_sliders_does_not_use_up_saved_stylesheet_budget(
+    client, tmp_path
+):
+    # Previously 198 package rules + 2 flat bubble rules were valid. The new
+    # mode-specific rules and mobile inset must not invalidate that palette.
+    package = b'[data-neko-part="sidebar"] { background-color: red; }\n' * 198
+    source = add_css(make_theme(tmp_path / THEME), package)
+    fingerprint = install(client, source).json()["fingerprint"]
+    enable(client, fingerprint)
+    overrides = {"pine": {"textures": {"bubbles": GLASS}}}
+    saved = client.patch(
+        API + "/config", headers=AUTH, json={"config": {"palettes": overrides}}
+    )
+    assert saved.status_code == 200, saved.text
+    reloaded = client.post(API + "/reload", headers=AUTH).json()["theme"]
+    assert reloaded["overrides"] == overrides
+    assert reloaded["palettes"][0]["custom_css"]["rule_count"] == 204

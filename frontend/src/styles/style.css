@@ -848,11 +848,10 @@ article {
   margin-top: 18px;
   color: var(--text-body);
 }
-.reply > div {
-  min-width: 0;
-  padding-top: 3px;
-}
-.reply > img {
+.reply-avatar {
+  position: absolute;
+  left: -42px;
+  top: 0;
   width: 32px;
   height: 32px;
   border-radius: 50%;
@@ -1820,8 +1819,11 @@ details a {
 
 /* ─── Tool Call Micro-Capsule & Subtask Callbacks ─── */
 .reply-body {
+  position: relative;
   flex: 1;
   min-width: 0;
+  margin-left: 42px; /* 32px avatar + 10px gap on wide screens. */
+  padding-top: 3px;
 }
 .tool-trace {
   margin-bottom: 6px;
@@ -4374,9 +4376,12 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
 .sidebar-rest img { width: min(76px, 100%); object-position: bottom; }
 [data-resolved-theme="dark"] .sidebar-rest img:first-child,
 :root:not([data-resolved-theme="dark"]) .sidebar-rest img:last-child { display: none; }
-.brand img, .reply > img, .sidebar-rest img {
+.brand img, .reply-avatar, .sidebar-rest img {
   object-fit: contain;
-  filter: drop-shadow(0 2px 4px color-mix(in srgb, var(--text-primary) 10%, transparent));
+  filter: drop-shadow(0 2px 4px rgb(24 34 32 / 8%));
+}
+[data-resolved-theme="dark"] :is(.brand img, .reply-avatar, .sidebar-rest img) {
+  filter: drop-shadow(0 2px 4px rgb(0 0 0 / 28%));
 }
 .chat-heading { white-space: nowrap; padding-right: 16px; border-right: 1px solid var(--border-default); }
 .chat:has(> .thread) { padding-inline: var(--pad); }
@@ -4434,8 +4439,10 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
   .workspace > header .approval-top-pill { min-height: 34px; gap: 3px; padding-inline: 3px; --hit-block: 6px; }
   .workspace > header:has(.approval-top-pill) .mp-trigger { gap: 1px; }
   .thread .reply { display: block; position: relative; margin-top: 12px; }
-  .reply > img { position: absolute; left: 0; top: 1px; width: 28px; height: 28px; }
-  .reply-byline { padding-left: 36px; margin-bottom: 8px; }
+  .reply-body { margin-left: 0; }
+  /* The byline anchors the avatar, so it follows the bubble's inset. */
+  .reply-avatar { left: 0; top: -2px; width: 28px; height: 28px; }
+  .reply-byline { position: relative; padding-left: 36px; margin-bottom: 8px; }
   .thread article + article { margin-top: 15px; }
   .mine { padding: 9px 12px; max-width: calc(100% - 52px); }
   .composer .tools > button, .composer .tools .send {

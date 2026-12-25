@@ -3256,9 +3256,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         </div>
                       )}
                       {showsReply(t) && <div className="reply">
-                        <img src={resolveThemeAsset("avatar")} alt="助手" />
                         <div className="reply-body" data-neko-part="bubble-assistant">
                           <div className="reply-byline">
+                            <img className="reply-avatar" src={resolveThemeAsset("avatar")} alt="助手" />
                             <strong>Neko</strong><time dateTime={t.created_at} title={timestamp}>{timestamp.slice(-5)}</time>
                           </div>
                           {isCallback && (

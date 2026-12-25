@@ -119,10 +119,12 @@ class Selector:
     def decorative(self):
         return self.pseudo in {"before", "after"}
 
-    def emit(self, preview):
-        prefix = PREVIEW if preview else ":root" if self.mode else ""
-        if self.mode:
-            prefix += f'[data-resolved-theme="{self.mode}"]'
+    def emit(self, preview, neutral_mode=False):
+        mode = f'[data-resolved-theme="{self.mode}"]' if self.mode else ""
+        if neutral_mode and mode:
+            prefix = f"{PREVIEW}:where({mode})" if preview else f":where(:root{mode})"
+        else:
+            prefix = (PREVIEW if preview else ":root" if mode else "") + mode
         if prefix:
             prefix += " "
         # Protect both the selected endpoint and (for leaves) its entire subtree;
@@ -268,7 +270,8 @@ class Stylesheet:
 
 
 class Compiler:
-    def __init__(self, colors, families, aliases, allow_assets):
+    def __init__(self, colors, families, aliases, allow_assets, neutral_mode):
+        self.neutral_mode = neutral_mode
         self.aliases = aliases
         self.allow_assets = allow_assets
         self.assets = {}
@@ -486,10 +489,12 @@ class Compiler:
                     if decorative:
                         value += " position: absolute; z-index: -1; pointer-events: none; max-inline-size: 48px; max-block-size: 48px; overflow: clip;"
                     css.append(
-                        ", ".join(s.emit(False) for s in targets) + f" {{ {value} }}"
+                        ", ".join(s.emit(False, self.neutral_mode) for s in targets)
+                        + f" {{ {value} }}"
                     )
                     preview.append(
-                        ", ".join(s.emit(True) for s in targets) + f" {{ {value} }}"
+                        ", ".join(s.emit(True, self.neutral_mode) for s in targets)
+                        + f" {{ {value} }}"
                     )
                 continue
             check(
@@ -537,13 +542,24 @@ class Compiler:
 
 
 def sanitize_stylesheets(
-    sources, *, colors=(), families=None, namespace="", aliases=None, allow_assets=True
+    sources,
+    *,
+    colors=(),
+    families=None,
+    namespace="",
+    aliases=None,
+    allow_assets=True,
+    neutral_mode=False,
 ):
-    """Compile independently closed UTF-8 files into one palette stylesheet."""
+    """Compile independently closed UTF-8 files into one palette stylesheet.
+
+    Generated effects keep mode scoping without a specificity bonus, so the
+    user's final hand-written rules can still override them in source order.
+    """
     size = sum(map(len, sources.values()))
     check(size <= MAX_PALETTE_CSS, location("", 0), "单色板 CSS 不得超过 32 KiB")
     rules = []
-    compiler = Compiler(colors, families or {}, aliases or {}, allow_assets)
+    compiler = Compiler(colors, families or {}, aliases or {}, allow_assets, neutral_mode)
     for path, data in sources.items():
         try:
             text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")

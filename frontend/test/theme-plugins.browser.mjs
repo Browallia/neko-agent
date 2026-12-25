@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import test, { after, before } from "node:test";
 import { mkdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -20,9 +22,9 @@ const palette = {
 };
 const marker = ':not([data-neko-protected], [data-neko-protected] *)';
 const previewMarker = '[data-neko-theme-preview]';
-const personalRule = '[data-neko-part="composer"]' + marker;
-const personalHand = '输入框 {\n  box-shadow: inset 0 0 0 1px #599c8a66;\n}';
-const compiledHand = `${personalRule} { box-shadow: inset 0 0 0 1px #599c8a66; }`;
+const personalRule = '[data-neko-part="composer"]' + marker + ':not(:has([data-neko-protected]))';
+const personalHand = '输入框 {\n  border-color: #599c8a33;\n}';
+const compiledHand = `${personalRule} { border-color: #599c8a33; }`;
 const sheet = body => `@layer neko.theme {\n${body}\n}`;
 const cssAsset = "assets/paper-grain.png";
 const CSS_HASH = "b".repeat(16);
@@ -58,10 +60,35 @@ function item(id, theme, enabled = true, requiresTrust = false) {
       overrides: {}, palettes: [theme] } };
 }
 
-function applyOverrides(plugin, overrides) {
+async function compileTexture(textures) {
+  // Frontend-only runs can use the same recipe; with a backend venv, exercise
+  // the actual server compiler while keeping app API fixtures deterministic.
+  if (process.env.NEKO_THEME_PYTHON) {
+    return JSON.parse(execFileSync(process.env.NEKO_THEME_PYTHON, ["-c", `
+import json, sys
+from backend.plugins.theme_customization import compile_customization
+from backend.plugins.theme_validator import builtin_palettes
+colors = builtin_palettes()["tide"]["light"].keys() - {"--brand-ollama", "--brand-local"}
+print(json.dumps(compile_customization({"id": "pine", "fonts": []}, {"textures": json.load(sys.stdin)}, colors)["css"]))
+`], { cwd: new URL("../..", import.meta.url), input: JSON.stringify(textures), encoding: "utf8" }));
+  }
+  const { texturePreview } = await server.ssrLoadModule("/src/lib/theme-textures.ts");
+  const preview = texturePreview(textures, "test");
+  if (!preview) return null;
+  const css = preview.replaceAll('[data-neko-theme-preview]:where([data-theme-preview="test"]', ':where(:root')
+    .replaceAll(marker, marker + ':not([data-neko-theme-preview], [data-neko-theme-preview] *)');
+  return { css, rule_count: 14, bytes: Buffer.byteLength(css), assets: [],
+    config_hash: createHash("sha256").update(css).digest("hex").slice(0, 16) };
+}
+
+async function applyOverrides(plugin, overrides, compileRealTextures) {
   plugin.theme.overrides = overrides;
-  plugin.theme.palettes = plugin.theme.defaults.map(base => {
+  plugin.theme.palettes = await Promise.all(plugin.theme.defaults.map(async base => {
     const changes = overrides[base.id] ?? {};
+    if (compileRealTextures) {
+      const texture = await compileTexture(changes.textures ?? {});
+      return { ...base, ...(texture ? { custom_css: texture } : {}) };
+    }
     return { ...base, extends: changes.extends ?? base.extends,
       tokens: Object.fromEntries(["light", "dark"].map(mode => [mode,
         { ...base.tokens[mode], ...changes.tokens?.shared, ...changes.tokens?.[mode] }])),
@@ -73,18 +100,18 @@ function applyOverrides(plugin, overrides) {
         ].filter(Boolean).join("\n")), assets: [], rule_count: 2, bytes: 300, config_hash: "a".repeat(16),
       } } : {}),
     };
-  });
+  }));
 }
 
 async function open(t, options = {}) {
   const page = await (options.engine ?? browser).newPage({ viewport: options.mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
-    reducedMotion: options.motion ?? "reduce", colorScheme: "light", hasTouch: Boolean(options.mobile) });
+    reducedMotion: options.motion ?? "reduce", colorScheme: "light", hasTouch: Boolean(options.mobile), deviceScaleFactor: options.compileTextures ? 2 : 1 });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
   page.setDefaultTimeout(8500);
   const state = {
-    plugins: [item(ID, options.css ? styledPalette : palette), item("neko-theme-neon", warningPalette, false, true)],
+    plugins: [item(ID, options.compileTextures ? { ...palette, tokens: { light: {}, dark: {} } } : options.css ? styledPalette : palette), item("neko-theme-neon", warningPalette, false, true)],
     requested: [],
     delay: 0,
     assetGate: undefined,
@@ -94,8 +121,9 @@ async function open(t, options = {}) {
     reject: false,
     received: null,
   };
-  await page.addInitScript(({ saved, key, fp, tokens, local, forgedCss }) => {
+  await page.addInitScript(({ saved, key, fp, tokens, local, forgedCss, system }) => {
     if (window !== window.top) return;
+    if (system) localStorage.theme ||= "system";
     if (!local) localStorage.agentToken ||= "neko_dev_browser-test";
     if (saved && !sessionStorage.hasThemeFixture) {
       sessionStorage.hasThemeFixture = "1";
@@ -106,7 +134,7 @@ async function open(t, options = {}) {
     window.themeUrls = { made: [], revoked: [] };
     URL.createObjectURL = blob => { const url = create(blob); window.themeUrls.made.push(url); return url; };
     URL.revokeObjectURL = url => { window.themeUrls.revoked.push(url); revoke(url); };
-  }, { key: KEY, fp: FP, saved: options.saved, tokens: palette.tokens, local: options.local, forgedCss: options.forgedCss });
+  }, { key: KEY, fp: FP, saved: options.saved, tokens: palette.tokens, local: options.local, forgedCss: options.forgedCss, system: options.compileTextures });
   if (options.csp) await page.route(url + "/", async route => {
     const response = await route.fetch();
     await route.fulfill({ response, headers: { ...response.headers(),
@@ -164,12 +192,14 @@ async function open(t, options = {}) {
     if (pathname.endsWith("/config")) {
       state.received = route.request().postDataJSON();
       const plugin = state.plugins.find(item => pathname.includes(item.manifest.id));
-      applyOverrides(plugin, state.received.config.palettes);
+      await applyOverrides(plugin, state.received.config.palettes, options.compileTextures);
       return route.fulfill({ json: plugin });
     }
     const responses = {
       "/api/chat/stats": { models: {} }, "/api/messages": { models: {}, messages: [{
-        id: 1, content: "看看主题", reply: "主题预览", created_at: new Date().toISOString(), archived: 0, filed: 0, ui_cards: [sandbox],
+        id: 1, content: "看看主题", reply: options.compileTextures ? "整理了几项发现：\n\n- 侧栏只留一条线。\n- 助手消息里有更舒适的留白。" : "主题预览",
+        ...(options.compileTextures ? { subtasks: [{ id: 8, depends_on: [], message_id: 1, status: "done", title: "核对日程", delivery_mode: "callback", target_provider: "codex", target_model: "gpt-5", step_count: 3, attempt: 1 }] } : {}),
+        created_at: new Date().toISOString(), archived: 0, filed: 0, ui_cards: [sandbox],
       }] },
       "/api/spaces": [], "/api/tasks": [], "/api/quotas": {}, "/api/briefing": { cards: [] },
       "/api/plugins": { items: state.plugins, available: [], default_registry_url: "https://registry.example.invalid/themes.json" },
@@ -198,7 +228,7 @@ async function screenshot(page, name) {
   const folder = process.env.NEKO_THEME_SHOTS;
   if (!folder) return;
   await mkdir(folder, { recursive: true });
-  await page.screenshot({ path: `${folder}/${name}.png` });
+  await page.screenshot({ path: `${folder}/${name}.png`, animations: "disabled" });
 }
 
 test("first paint uses the cached scalar palette without the application bundle", async t => {
@@ -647,7 +677,7 @@ for (const mobile of [false, true]) test(`texture controls and hand-written draw
   const { page, state } = await open(t, { mobile, motion: "no-preference" });
   const config = await openThemeConfig(page, mobile);
   const toggle = config.getByRole("button", { name: /进阶质感与微调/ });
-  const dev = config.getByRole("button", { name: /我是开发者，想手写自定义样式/ });
+  const dev = config.getByRole("button", { name: "自己写样式" });
   const hand = config.getByRole("textbox", { name: /当前编写部位/ });
   const apply = config.getByRole("button", { name: "保存并应用主题" });
   const target = config.locator("[data-preview-active]");
@@ -678,13 +708,13 @@ for (const mobile of [false, true]) test(`texture controls and hand-written draw
       });
       assert.ok(metrics.labelBottom <= metrics.titleTop && metrics.width >= 66 && metrics.overflow <= 1, JSON.stringify(metrics));
     }
-    if (label === "背景画布") assert.ok(await blur.isDisabled());
+    if (label === "背景画布") assert.equal(await blur.count(), 0);
   }
   await presets.getByRole("button", { name: /毛玻璃磨砂/ }).click();
-  assert.equal(await miniBubble.evaluate(el => getComputedStyle(el).backdropFilter), "blur(10px)");
+  assert.equal(await miniBubble.evaluate(el => getComputedStyle(el).backdropFilter), "blur(14px)");
   await blur.focus();
   await page.keyboard.press("ArrowRight");
-  assert.equal(await miniBubble.evaluate(el => getComputedStyle(el).backdropFilter), "blur(11px)");
+  assert.equal(await miniBubble.evaluate(el => getComputedStyle(el).backdropFilter), "blur(15px)");
   const bg = await miniBubble.evaluate(el => getComputedStyle(el).backgroundColor);
   await config.getByRole("slider", { name: "背景透亮度" }).press("End");
   assert.notEqual(await miniBubble.evaluate(el => getComputedStyle(el).backgroundColor), bg);
@@ -695,7 +725,7 @@ for (const mobile of [false, true]) test(`texture controls and hand-written draw
   await edge.click();
   assert.equal(await edge.getAttribute("aria-checked"), "false");
   assert.doesNotMatch(await miniBubble.evaluate(el => getComputedStyle(el).boxShadow), /inset/);
-  await config.getByRole("button", { name: "细青微光" }).click();
+  await config.getByRole("button", { name: "清透微光" }).click();
   assert.match(await miniBubble.evaluate(el => getComputedStyle(el).boxShadow), /inset/);
   await auditTexturePage(page, mobile);
   if (mobile) await config.getByRole("button", { name: "查看预览" }).click();
@@ -708,19 +738,21 @@ for (const mobile of [false, true]) test(`texture controls and hand-written draw
     assert.equal(await button.getAttribute("aria-pressed"), "true");
   }
   await config.getByRole("button", { name: "还原此部位" }).click();
-  assert.equal(await miniBubble.evaluate(el => getComputedStyle(el).backdropFilter), "blur(11px)");
+  assert.equal(await miniBubble.evaluate(el => getComputedStyle(el).backdropFilter), "blur(15px)");
+  await chips.getByRole("button", { name: /输入框/ }).click();
+  await presets.getByRole("button", { name: /毛玻璃磨砂/ }).click();
   await dev.click();
   await config.getByRole("group", { name: "填入部位开头" }).getByRole("button", { name: "输入框" }).click();
   assert.match(await hand.inputValue(), /^输入框 \{/);
   await config.getByRole("button", { name: /细细描边/ }).click();
   assert.equal(await hand.inputValue(), personalHand);
   await config.getByText("检查通过，已同步到预览。").waitFor();
-  const handShadow = await miniComposer.evaluate(el => getComputedStyle(el).boxShadow);
-  assert.match(handShadow, /inset/);
+  const handBorder = await miniComposer.evaluate(el => getComputedStyle(el).borderTopColor);
+  assert.equal(handBorder, "rgba(89, 156, 138, 0.2)");
   await hand.fill("输入框 {\n  不安全: 1;\n}");
   await config.getByText(/^第 2 行：/).waitFor();
   assert.ok(await apply.isDisabled());
-  assert.equal(await miniComposer.evaluate(el => getComputedStyle(el).boxShadow), handShadow);
+  assert.equal(await miniComposer.evaluate(el => getComputedStyle(el).borderTopColor), handBorder);
   await config.getByRole("button", { name: "撤回未通过的改动" }).click();
   assert.equal(await hand.inputValue(), personalHand);
   await config.getByText("检查通过，已同步到预览。").waitFor();
@@ -734,13 +766,13 @@ for (const mobile of [false, true]) test(`texture controls and hand-written draw
   await screenshot(page, `pr4b-${mobile ? "mobile" : "desktop"}-developer`);
   await apply.click();
   await config.getByText("配置已保存").waitFor();
-  assert.equal(state.received.config.palettes.pine.textures.bubbles.blur, 11);
+  assert.equal(state.received.config.palettes.pine.textures.bubbles.blur, 15);
   assert.equal(state.received.config.palettes.pine.custom_css, personalHand);
-  await page.waitForFunction(() => document.querySelector("#neko-plugin-theme")?.textContent.includes("blur(11px)"));
+  await page.waitForFunction(() => document.querySelector("#neko-plugin-theme")?.textContent.includes("blur(15px)"));
   await page.reload();
   await toggle.waitFor();
   await toggle.click();
-  assert.equal(await blur.inputValue(), "11");
+  assert.equal(await blur.inputValue(), "15");
   assert.equal(await dev.getAttribute("aria-expanded"), "false");
   await dev.click();
   assert.equal(await hand.inputValue(), personalHand);
@@ -750,7 +782,7 @@ for (const mobile of [false, true]) test(`texture controls and hand-written draw
   await apply.click();
   await config.getByText("配置已保存").waitFor();
   assert.deepEqual(state.received.config.palettes, {});
-  await page.waitForFunction(() => !document.querySelector("#neko-plugin-theme")?.textContent.includes("blur(11px)"));
+  await page.waitForFunction(() => !document.querySelector("#neko-plugin-theme")?.textContent.includes("blur(15px)"));
 });
 
 test("customization previews use normal local auth, safely load package assets, and can turn off package styles", async t => {
@@ -761,4 +793,110 @@ test("customization previews use normal local auth, safely load package assets, 
   await config.getByRole("button", { name: /进阶质感与微调/ }).click();
   await config.getByRole("checkbox", { name: "保留主题自带效果" }).uncheck();
   assert.notEqual(await composer.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(153, 189, 181)");
+});
+
+const finishes = ["清爽默认", "毛玻璃磨砂", "柔和纸感", "轻盈浮雕"];
+const partNames = ["对话气泡", "侧边栏", "输入框", "背景画布", "卡片浮层"];
+
+async function chatTextureMetrics(page) {
+  return page.evaluate(() => {
+    const node = part => document.querySelector(`[data-neko-part="${part}"]`);
+    const rect = element => element.getBoundingClientRect().toJSON();
+    const css = part => {
+      const style = getComputedStyle(node(part));
+      return { border: [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth],
+        shadow: style.boxShadow, radius: style.borderTopLeftRadius, padding: style.padding, image: style.backgroundImage,
+        background: style.backgroundColor, blur: style.backdropFilter };
+    };
+    const reply = node("bubble-assistant");
+    return { parts: Object.fromEntries(["shell", "sidebar", "bubble-user", "bubble-assistant", "composer", "viz-card"].map(part => [part, css(part)])),
+      width: document.documentElement.clientWidth, scroll: document.documentElement.scrollWidth,
+      threadExtra: document.querySelector(".thread").scrollWidth - document.querySelector(".thread").clientWidth,
+      reply: rect(reply), avatar: rect(reply.querySelector(".reply-avatar")), byline: rect(reply.querySelector(".reply-byline strong")),
+      inside: [...reply.querySelectorAll(".md ul, .subtask-capsule, .pvc-card, .turn-toolbar")].map(el => [el.className || el.tagName, rect(el)]),
+    };
+  });
+}
+
+for (const mobile of [false, true]) test(`all four finishes on the chat at ${mobile ? "390px" : "desktop"}, light and dark`, async t => {
+  const { page } = await open(t, { mobile, motion: "no-preference", compileTextures: true });
+  for (const index of [1, 2, 0, 3]) {
+    const finish = finishes[index];
+    const config = await openThemeConfig(page, mobile);
+    await config.getByRole("button", { name: /进阶质感与微调/ }).click();
+    const choices = config.getByRole("group", { name: "选择部位" });
+    const preset = config.getByRole("group", { name: "质感预设" }).getByRole("button", { name: new RegExp(finish) });
+    for (const area of partNames) {
+      await choices.getByRole("button", { name: new RegExp(area) }).click();
+      await preset.click();
+      assert.equal(await preset.getAttribute("aria-pressed"), "true");
+    }
+    await auditTexturePage(page, mobile);
+    const preview = config.locator(".theme-mini-assistant");
+    const previewShadows = {};
+    for (const mode of ["light", "dark"]) {
+      await config.getByRole("region", { name: "即时预览" }).getByRole("button", { name: mode === "light" ? "浅色" : "深色", exact: true }).click();
+      previewShadows[mode] = await preview.evaluate(el => getComputedStyle(el).boxShadow);
+    }
+    await config.getByRole("button", { name: "保存并应用主题" }).click();
+    await config.getByText("配置已保存").waitFor();
+    await page.goto(url);
+    await page.locator(".reply-body .turn-toolbar").waitFor();
+    await page.waitForFunction(key => document.documentElement.dataset.pluginPalette === key, KEY);
+
+    for (const mode of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme: mode });
+      await page.waitForFunction(mode => document.documentElement.dataset.resolvedTheme === mode, mode);
+      const { parts, width, scroll, threadExtra, reply, avatar, byline, inside } = await chatTextureMetrics(page);
+      const surface = parts["bubble-assistant"];
+      assert.equal(width, mobile ? 390 : 1280);
+      assert.equal(scroll, width);
+      assert.ok(threadExtra <= 0);
+      assert.deepEqual(parts.shell.border, ["0px", "0px", "0px", "0px"]);
+      assert.equal(parts.shell.shadow, "none");
+      assert.deepEqual(parts.sidebar.border, ["0px", "1px", "0px", "0px"]);
+      assert.equal(parts.sidebar.shadow, "none");
+      assert.equal(surface.shadow, previewShadows[mode]);
+      assert.equal(surface.radius, index === 0 ? "0px" : "16px");
+      assert.equal(surface.padding, index === 0 ? "3px 0px 0px" : mobile ? "14px 12px 12px" : "14px 18px 13px");
+      assert.equal(surface.blur, index === 1 ? "blur(14px)" : "none");
+      assert.equal(parts["bubble-user"].blur, surface.blur);
+      assert.equal(parts.composer.blur, surface.blur);
+      assert.equal(parts["viz-card"].blur, index === 1 ? "blur(12px)" : "none");
+      if (index > 0) {
+        assert.match(surface.shadow, mode === "dark" ? /^rgba\(0, 0, 0,/ : /^rgba\((22, 44, 40|68, 50, 32|24, 34, 32),/);
+        assert.match(surface.shadow, /0px 1px 0px 0px inset/);
+        assert.deepEqual(parts.composer.border, Array(4).fill("1px"));
+        assert.deepEqual(parts["viz-card"].border, Array(4).fill("1px"));
+      }
+      if (index === 1) assert.match(parts.shell.image, /radial-gradient/);
+      if (index === 2) assert.match(surface.image, /linear-gradient/);
+      if (mobile) {
+        assert.ok(Math.abs(avatar.x - reply.x - (index === 0 ? 0 : 13)) < .1);
+        assert.ok(Math.abs(avatar.y - reply.y - (index === 0 ? 1 : 13)) < .1);
+        assert.ok(byline.x >= avatar.right + 7.9);
+      } else assert.ok(avatar.right <= reply.left - 9);
+      for (const [name, child] of inside) {
+        const gutter = index === 0 ? 0 : mobile ? 12 : 18;
+        assert.ok(child.x >= reply.x + gutter && child.right <= reply.right - gutter, `${finish}: ${name}`);
+      }
+      assert.equal(inside.length, 4, JSON.stringify(inside));
+      await screenshot(page, `redesign-${mobile ? "mobile" : "desktop"}-${mode}-${index}`);
+    }
+    if (index === 1) {
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      const { parts } = await chatTextureMetrics(page);
+      assert.equal(parts["bubble-assistant"].blur, "none");
+      assert.equal(parts["bubble-assistant"].radius, "16px");
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+    }
+  }
+  await page.goto(url + "?baseline-ui=1");
+  await page.getByRole("region", { name: "外观恢复模式" }).waitFor();
+  await page.locator(".reply-body .turn-toolbar").waitFor();
+  assert.equal(await page.locator("#neko-plugin-theme").count(), 0);
+  assert.equal((await chatTextureMetrics(page)).parts["bubble-assistant"].radius, "0px");
+  assert.equal(await page.evaluate(() => localStorage.palette), KEY);
+  await page.getByRole("button", { name: "退出恢复模式", exact: true }).click();
+  await page.waitForFunction(() => getComputedStyle(document.querySelector(".reply-body")).borderRadius === "16px");
 });

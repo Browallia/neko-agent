@@ -1,19 +1,95 @@
 {
   "areas": {
-    "bubbles": {"label": "对话气泡", "parts": {"bubble-user": "--bg-user-bubble", "bubble-assistant": "--bg-surface"}, "blur": true},
-    "sidebar": {"label": "侧边栏", "parts": {"sidebar": "--bg-sidebar"}, "blur": true},
-    "composer": {"label": "输入框", "parts": {"composer": "--bg-surface"}, "blur": true},
-    "canvas": {"label": "背景画布", "parts": {"shell": "--bg-canvas"}, "blur": false},
-    "cards": {"label": "卡片浮层", "parts": {"viz-card": "--bg-surface"}, "blur": true}
+    "bubbles": {"label": "对话气泡", "parts": {"bubble-user": "--bg-user-bubble", "bubble-assistant": "--bg-surface"}, "blur": true, "role": "surface"},
+    "sidebar": {"label": "侧边栏", "parts": {"sidebar": "--bg-sidebar"}, "blur": true, "role": "panel"},
+    "composer": {"label": "输入框", "parts": {"composer": "--bg-surface"}, "blur": true, "role": "surface"},
+    "canvas": {"label": "背景画布", "parts": {"shell": "--bg-canvas"}, "blur": false, "role": "canvas"},
+    "cards": {"label": "卡片浮层", "parts": {"viz-card": "--bg-surface"}, "blur": true, "role": "surface"}
   },
-  "background": "background-color: color-mix(in srgb, var({color}) {solid}%, transparent);",
-  "glass": "backdrop-filter: blur({blur}px);",
-  "paper": "background-image: linear-gradient(145deg, color-mix(in srgb, var(--accent-soft) 30%, transparent), transparent);",
-  "shadow": "0 3px {shadow}px color-mix(in srgb, var(--text-primary) 22%, transparent)",
-  "edges": {
-    "off": "",
-    "fine": "inset 0 0 0 1px var(--border-default)",
-    "tide": "inset 0 0 0 1px color-mix(in srgb, var(--accent-primary) 46%, transparent)",
-    "warm": "inset 0 0 0 2px color-mix(in srgb, var(--text-secondary) 32%, transparent)"
+  "presets": {
+    "clean": {"blur": 0, "light": 0, "shadow": 0, "edge": "off", "paper": false},
+    "glass": {"blur": 14, "light": 26, "shadow": 6, "edge": "tide", "paper": false},
+    "paper": {"blur": 0, "light": 0, "shadow": 2, "edge": "warm", "paper": true},
+    "relief": {"blur": 0, "light": 0, "shadow": 12, "edge": "fine", "paper": false}
+  },
+  "assistant": {"radius": "16px", "padding": "14px 18px 13px", "mobilePadding": "14px 12px 12px", "mobileQuery": "(max-width: 767px)"},
+  "modes": {
+    "light": {
+      "shell": {
+        "background": {"relief": "color-mix(in srgb, var(--bg-canvas) 65%, var(--bg-sidebar))"},
+        "image": {"glass": "radial-gradient(ellipse at 14% 12%, color-mix(in srgb, var(--accent-primary) 13%, transparent), transparent 52%), radial-gradient(ellipse at 86% 18%, color-mix(in srgb, var(--available) 14%, transparent), transparent 48%), radial-gradient(ellipse at 72% 88%, color-mix(in srgb, var(--reserve) 11%, transparent), transparent 54%), linear-gradient(155deg, color-mix(in srgb, var(--accent-soft) 45%, var(--bg-canvas)), var(--bg-canvas))", "paper": "linear-gradient(180deg, rgb(251 246 237 / 78%), rgb(246 240 228 / 68%))"}
+      },
+      "sidebar": {
+        "image": {"paper": "linear-gradient(180deg, rgb(244 238 226 / 75%), rgb(239 232 218 / 65%))"},
+        "edges": {"fine": "var(--border-subtle)", "tide": "color-mix(in srgb, var(--accent-primary) 16%, var(--border-subtle))", "warm": "rgb(156 132 104 / 24%)"},
+        "solidOffset": -2
+      },
+      "bubble-user": {
+        "image": {"paper": "linear-gradient(155deg, rgb(250 245 234 / 45%), rgb(232 225 210 / 18%))"},
+        "edges": {"fine": "color-mix(in srgb, var(--accent-primary) 12%, var(--border-subtle))", "tide": "color-mix(in srgb, var(--accent-primary) 18%, var(--border-subtle))", "warm": "rgb(152 132 106 / 24%)"},
+        "shadows": {"glass": [["0 3px 12px -2px", "22 44 40", 6]], "paper": [["0 1px 2px", "68 50 32", 5]], "relief": [["0 1px 2px", "24 34 32", 5], ["0 6px 16px -4px", "24 34 32", 8]]},
+        "highlights": {"glass": "inset 0 1px 0 rgb(255 255 255 / 72%)", "paper": "inset 0 1px 0 rgb(255 253 248 / 72%)", "relief": "inset 0 1px 0 rgb(255 255 255 / 80%)"},
+        "solidOffset": 2
+      },
+      "bubble-assistant": {
+        "image": {"paper": "linear-gradient(155deg, rgb(253 249 241 / 92%), rgb(248 242 231 / 72%))"},
+        "edges": {"fine": "color-mix(in srgb, var(--border-default) 72%, transparent)", "tide": "color-mix(in srgb, var(--accent-primary) 16%, var(--border-subtle))", "warm": "rgb(156 132 104 / 25%)"},
+        "shadows": {"glass": [["0 4px 16px -3px", "22 44 40", 6]], "paper": [["0 1px 2px", "68 50 32", 5], ["0 2px 6px -1px", "68 50 32", 4]], "relief": [["0 1px 2px", "24 34 32", 5], ["0 8px 22px -5px", "24 34 32", 8]]},
+        "highlights": {"glass": "inset 0 1px 0 rgb(255 255 255 / 78%)", "paper": "inset 0 1px 0 rgb(255 253 248 / 88%)", "relief": "inset 0 1px 0 rgb(255 255 255 / 95%)"}
+      },
+      "composer": {
+        "image": {"paper": "linear-gradient(155deg, rgb(253 249 242 / 94%), rgb(248 242 232 / 76%))"},
+        "edges": {"fine": "color-mix(in srgb, var(--border-default) 78%, transparent)", "tide": "color-mix(in srgb, var(--accent-primary) 18%, var(--border-subtle))", "warm": "rgb(156 132 104 / 28%)"},
+        "shadows": {"glass": [["0 4px 18px -3px", "22 44 40", 7]], "paper": [["0 1px 3px", "68 50 32", 5], ["0 3px 10px -2px", "68 50 32", 5]], "relief": [["0 2px 4px", "24 34 32", 5], ["0 10px 26px -6px", "24 34 32", 9]]},
+        "highlights": {"glass": "inset 0 1px 0 rgb(255 255 255 / 80%)", "paper": "inset 0 1px 0 rgb(255 253 248 / 90%)", "relief": "inset 0 1px 0 rgb(255 255 255 / 95%)"},
+        "solidOffset": 2
+      },
+      "viz-card": {
+        "image": {"paper": "linear-gradient(155deg, rgb(252 248 240 / 88%), rgb(246 239 227 / 68%))"},
+        "edges": {"fine": "color-mix(in srgb, var(--border-default) 68%, transparent)", "tide": "color-mix(in srgb, var(--accent-primary) 15%, var(--border-subtle))", "warm": "rgb(156 132 104 / 24%)"},
+        "shadows": {"glass": [["0 2px 10px -2px", "22 44 40", 5]], "paper": [["0 1px 2px", "68 50 32", 4]], "relief": [["0 1px 2px", "24 34 32", 4], ["0 4px 12px -3px", "24 34 32", 6]]},
+        "highlights": {"glass": "inset 0 1px 0 rgb(255 255 255 / 70%)", "paper": "inset 0 1px 0 rgb(255 253 248 / 80%)", "relief": "inset 0 1px 0 rgb(255 255 255 / 92%)"},
+        "solidOffset": -2,
+        "blurOffset": -2
+      }
+    },
+    "dark": {
+      "shell": {
+        "background": {"relief": "color-mix(in srgb, var(--bg-canvas) 82%, var(--bg-sidebar))"},
+        "image": {"glass": "radial-gradient(ellipse at 16% 12%, color-mix(in srgb, var(--accent-primary) 12%, transparent), transparent 50%), radial-gradient(ellipse at 85% 22%, color-mix(in srgb, var(--available) 11%, transparent), transparent 46%), radial-gradient(ellipse at 68% 88%, color-mix(in srgb, var(--dream-accent) 10%, transparent), transparent 52%)", "paper": "linear-gradient(180deg, rgb(42 35 30 / 48%), rgb(26 22 19 / 32%))"}
+      },
+      "sidebar": {
+        "image": {"paper": "linear-gradient(180deg, rgb(36 30 26 / 52%), rgb(22 19 17 / 36%))"},
+        "edges": {"fine": "rgb(255 255 255 / 6%)", "tide": "rgb(255 255 255 / 8%)", "warm": "rgb(214 190 162 / 12%)"},
+        "solidOffset": -2
+      },
+      "bubble-user": {
+        "image": {"paper": "linear-gradient(155deg, rgb(235 212 184 / 7%), rgb(195 170 140 / 2%))"},
+        "edges": {"fine": "rgb(255 255 255 / 8%)", "tide": "color-mix(in srgb, var(--accent-primary) 20%, rgb(255 255 255 / 8%))", "warm": "rgb(214 190 162 / 16%)"},
+        "shadows": {"glass": [["0 4px 16px -2px", "0 0 0", 26]], "paper": [["0 1px 3px", "0 0 0", 22]], "relief": [["0 2px 4px", "0 0 0", 24], ["0 8px 20px -4px", "0 0 0", 34]]},
+        "highlights": {"glass": "inset 0 1px 0 rgb(255 255 255 / 11%)", "paper": "inset 0 1px 0 rgb(245 228 205 / 7%)", "relief": "inset 0 1px 0 rgb(255 255 255 / 10%)"}
+      },
+      "bubble-assistant": {
+        "image": {"paper": "linear-gradient(155deg, rgb(235 212 184 / 6%), rgb(195 170 140 / 2%))"},
+        "edges": {"fine": "rgb(255 255 255 / 8%)", "tide": "color-mix(in srgb, var(--accent-primary) 16%, rgb(255 255 255 / 9%))", "warm": "rgb(214 190 162 / 15%)"},
+        "shadows": {"glass": [["0 6px 20px -4px", "0 0 0", 28]], "paper": [["0 1px 3px", "0 0 0", 24]], "relief": [["0 2px 4px", "0 0 0", 24], ["0 10px 26px -5px", "0 0 0", 38]]},
+        "highlights": {"glass": "inset 0 1px 0 rgb(255 255 255 / 10%)", "paper": "inset 0 1px 0 rgb(245 228 205 / 6%)", "relief": "inset 0 1px 0 rgb(255 255 255 / 10%)"},
+        "solidOffset": -4
+      },
+      "composer": {
+        "image": {"paper": "linear-gradient(155deg, rgb(235 212 184 / 6%), rgb(195 170 140 / 2%))"},
+        "edges": {"fine": "rgb(255 255 255 / 9%)", "tide": "color-mix(in srgb, var(--accent-primary) 18%, rgb(255 255 255 / 10%))", "warm": "rgb(214 190 162 / 18%)"},
+        "shadows": {"glass": [["0 6px 22px -4px", "0 0 0", 32]], "paper": [["0 2px 8px", "0 0 0", 26]], "relief": [["0 2px 6px", "0 0 0", 26], ["0 12px 28px -6px", "0 0 0", 42]]},
+        "highlights": {"glass": "inset 0 1px 0 rgb(255 255 255 / 11%)", "paper": "inset 0 1px 0 rgb(245 228 205 / 7%)", "relief": "inset 0 1px 0 rgb(255 255 255 / 11%)"}
+      },
+      "viz-card": {
+        "image": {"paper": "linear-gradient(155deg, rgb(235 212 184 / 5%), rgb(195 170 140 / 1.5%))"},
+        "edges": {"fine": "rgb(255 255 255 / 7%)", "tide": "rgb(255 255 255 / 9%)", "warm": "rgb(214 190 162 / 14%)"},
+        "shadows": {"glass": [["0 3px 12px -2px", "0 0 0", 22]], "paper": [["0 1px 2px", "0 0 0", 20]], "relief": [["0 1px 3px", "0 0 0", 20], ["0 5px 14px -3px", "0 0 0", 28]]},
+        "highlights": {"glass": "inset 0 1px 0 rgb(255 255 255 / 8%)", "paper": "inset 0 1px 0 rgb(245 228 205 / 5%)", "relief": "inset 0 1px 0 rgb(255 255 255 / 8%)"},
+        "solidOffset": -6,
+        "blurOffset": -2
+      }
+    }
   }
 }
