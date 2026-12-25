@@ -414,6 +414,10 @@ class PluginManager:
                     invalidate_digest_cache=partial(
                         self._invalidate_plugin_digest_cache, generation
                     ),
+                    emit_domain_event=partial(
+                        self._publish_plugin_domain_event,
+                        generation,
+                    ),
                 )
             )
             validate_entry(package, instance, self.channel)
@@ -566,6 +570,7 @@ class PluginManager:
                     await self.unload(package)
                     self.packages.pop(plugin_id)
                 self.clear_webhook_buckets(plugin_id)
+                self._event_bus.clear_publish_buckets(plugin_id)
                 if not await self.discover(plugin_id):
                     if package and package.is_static_theme:
                         self.changed(plugin_id)
@@ -588,6 +593,7 @@ class PluginManager:
             )
             self.packages.pop(plugin_id)
             self.clear_webhook_buckets(plugin_id)
+            self._event_bus.clear_publish_buckets(plugin_id)
             package_store.record_uninstall(plugin_id)
             self.invalidate_current_digest_cache(plugin_id, uninstall=True)
             self.changed(plugin_id)
@@ -844,6 +850,48 @@ class PluginManager:
             except RuntimeError:
                 if not self.loop.is_closed():
                     raise
+
+    def _publish_plugin_domain_event(
+        self, generation: PluginGeneration, event_name: str, data
+    ) -> bool:
+        from concurrent.futures import Future
+
+        from backend.plugins.event_bus import _CAUSAL_CHAIN
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is self.loop:
+            return self._event_bus.publish_domain_event(
+                generation, event_name, data, packages=self.packages
+            )
+        if not self.loop.is_running():
+            return False
+        chain = _CAUSAL_CHAIN.get()
+        result: Future[bool] = Future()
+
+        def _run():
+            if result.cancelled():
+                return
+            try:
+                value = self._event_bus.publish_domain_event(
+                    generation,
+                    event_name,
+                    data,
+                    packages=self.packages,
+                    chain=chain,
+                )
+            except BaseException as exc:
+                result.set_exception(exc)
+            else:
+                result.set_result(value)
+
+        try:
+            self.loop.call_soon_threadsafe(_run)
+        except RuntimeError:
+            return False
+        return bool(result.result(timeout=5.0))
 
     def invalidate_current_digest_cache(self, plugin_id, **kwargs):
         self.digest_bus.invalidate_current_digest_cache(plugin_id, **kwargs)

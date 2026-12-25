@@ -251,6 +251,7 @@ class PluginGeneration:
         changed,
         badge,
         invalidate_digest_cache,
+        emit_domain_event=None,
     ):
         from backend.core.attention import AttentionInbox
         from backend.runtime.codex_profiles import HostCodexProfileFactory
@@ -273,6 +274,7 @@ class PluginGeneration:
             if "secrets:own" in permissions
             else None
         )
+        has_publish = any(p.startswith("events:publish:") for p in permissions)
         return PluginContext(
             package.id,
             MappingProxyType(package.config),
@@ -298,6 +300,7 @@ class PluginGeneration:
             services=package.services,
             http=package.http_client,
             _invalidate_digest_cache=invalidate_digest_cache,
+            _emit_domain_event=emit_domain_event if has_publish else None,
             notify_state_changed=changed,
             spawn_allowed=package.services.allowed if package.services else frozenset(),
         )

@@ -477,6 +477,9 @@ class PluginContext:
     _invalidate_digest_cache: Callable[[], None] | None = field(
         default=None, repr=False, compare=False, kw_only=True
     )
+    _emit_domain_event: Callable[[str, Mapping[str, Any]], bool] | None = field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
 
     def invalidate_digest_cache(self) -> None:
         """Invalidate this plugin's current daily and weekly cards after committing data.
@@ -491,6 +494,16 @@ class PluginContext:
         from backend.core.events import publish_plugin_event
 
         publish_plugin_event(self.plugin_id, event, payload, droppable=droppable)
+
+    def emit_domain_event(self, event: str, data: Mapping[str, Any]) -> bool:
+        """Emit a permissioned domain event to healthy subscribed plugins.
+
+        Returns True only when at least one active, non-tripped subscriber accepted
+        the event into its queue. Retired generations and unauthorized events return False.
+        """
+        if self._emit_domain_event is None:
+            return False
+        return bool(self._emit_domain_event(event, data))
 
     def set_nav_badge(
         self,
