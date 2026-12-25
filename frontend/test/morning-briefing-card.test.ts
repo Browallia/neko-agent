@@ -103,7 +103,7 @@ test("filtered sections show the placeholder and the footer holds the only time 
   assert.equal(container.querySelector(".morning-empty")?.textContent, "今日暂无待办或跟进事项");
   const schedule = container.querySelectorAll<HTMLButtonElement>(".morning-footer button");
   assert.deepEqual(Array.from(schedule, (button) => button.textContent), [
-    "查看完整整理报告", "每日 08:30 推送 · 调整时间",
+    "查看完整 Dreaming", "每日 08:30 推送 · 调整时间",
   ]);
   assert.equal(container.querySelectorAll("button").length, 2);
   act(() => schedule[1].click());
@@ -128,6 +128,7 @@ test("populated briefing sections link to their destinations", (t) => {
     openProposals: () => calls.push("proposals"),
   }));
   assert.equal(container.querySelector(".morning-empty"), null);
+  assert.match(container.querySelector(".morning-echoes h3")?.textContent ?? "", /回看 Echo.*1 条到期/);
   const buttons = [...container.querySelectorAll<HTMLButtonElement>(".morning-topic, .morning-reminder")];
   assert.deepEqual(buttons.map((button) => button.textContent?.trim()), ["去复盘", "工作 发布", "2 条提案待确认"]);
   act(() => buttons.forEach((button) => button.click()));
@@ -155,7 +156,7 @@ test("morning proposals show two previews, expand, and share Dreaming resolution
   const rows = () => [...container.querySelectorAll(".morning-proposal")];
   show();
   assert.equal(rows().length, 2);
-  assert.match(rows()[0].textContent!, /技能建议.*核对发布.*准备发布时核对变更/);
+  assert.match(rows()[0].textContent!, /Skill 建议.*核对发布.*准备发布时核对变更/);
   assert.match(rows()[1].textContent!, /归类规则.*将发布记录归入工作空间/);
   const expand = container.querySelector<HTMLButtonElement>(".morning-wiki-toggle")!;
   assert.equal(expand.textContent?.trim(), "展开其余 1 条");
@@ -473,10 +474,10 @@ test("wiki section renders pages, opens page detail, deletes with two-step confi
   }));
 
   // Header + pill + curation summary
-  assert.match(container.querySelector(".morning-wiki-header h3")!.textContent!, /昨夜记忆整理\s*更新 2 篇知识笔记/);
+  assert.match(container.querySelector(".morning-wiki-header h3")!.textContent!, /昨夜 Dreaming\s*更新 2 篇 Wiki/);
   assert.match(
     container.querySelector(".morning-wiki-curation-text")!.textContent!,
-    /昨夜记忆整理 合并 2 篇 · 清理 3 篇/,
+    /昨夜 Dreaming 合并 2 篇 · 清理 3 篇/,
   );
 
   // Clicking a wiki item opens page detail
@@ -495,7 +496,7 @@ test("wiki section renders pages, opens page detail, deletes with two-step confi
   await act(async () => { confirmDel!.click(); });
   assert.deepEqual(deletedPages, [11]);
   assert.equal(container.querySelectorAll(".morning-wiki-item").length, 1);
-  assert.match(container.querySelector(".morning-wiki-header h3")!.textContent!, /昨夜记忆整理\s*更新 1 篇知识笔记/);
+  assert.match(container.querySelector(".morning-wiki-header h3")!.textContent!, /昨夜 Dreaming\s*更新 1 篇 Wiki/);
 
   // Two-step rollback confirmation invokes rollbackWiki with rollback_sha
   const rollbackBtn = container.querySelector<HTMLButtonElement>(".morning-wiki-rollback-btn");

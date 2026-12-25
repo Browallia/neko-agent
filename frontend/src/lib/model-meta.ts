@@ -182,10 +182,10 @@ function describeModel(provider: string, raw: string): ModelDisplay {
     .replace(/^GPT (?=[0-9])/, "GPT-")
     .replace(/^(Claude \w+ \d+) (\d+)(?= |$)/, "$1.$2");
   const tierMap: Record<string, [string, ModelDisplay["tierTone"], string]> = {
-    xhigh: ["极深", "xhigh", "适合深入分析"],
-    high: ["深度", "high", "适合复杂分析"],
-    medium: ["均衡", "medium", "兼顾速度与分析深度"],
-    low: ["轻度", "low", "适合快速问答"],
+    xhigh: ["XHigh", "xhigh", "适合深入分析"],
+    high: ["High", "high", "适合复杂分析"],
+    medium: ["Medium", "medium", "兼顾速度与分析深度"],
+    low: ["Low", "low", "适合快速问答"],
   };
   const parsedTier = tierRaw ? tierMap[tierRaw] : undefined;
   return {

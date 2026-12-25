@@ -160,6 +160,6 @@ test("sparse context uses placeholders without losing real zeroes or settings", 
   render({ state: { ...state(10), uncompacted_turns: 0, uncompacted_chars: 0 } });
   assert.equal(document.querySelector(".cc-breakdown dd:last-child")?.textContent, "0 轮 · 0 字符");
   render({ state: {} as ContextState });
-  assert.match(document.querySelector(".cc-meter-hint")!.textContent!, /— \/ — 字词单位/);
+  assert.match(document.querySelector(".cc-meter-hint")!.textContent!, /— \/ — tokens/);
   assert.equal(document.querySelectorAll(".cc-settings input").length, 2);
 });

@@ -263,7 +263,7 @@ export function SkillsManager({
       <div className="card skills-card">
         <p className="skills-loading-inline">
           <Loader2 className="spin" aria-hidden="true" />
-          正在读取技能…
+          正在读取 Skills…
         </p>
       </div>
     );
@@ -272,9 +272,9 @@ export function SkillsManager({
   if (!skills.length) {
     return (
       <div className="card skills-card skills-empty">
-        <p className="skills-empty-title">还没有已保存的技能</p>
+        <p className="skills-empty-title">还没有已保存的 Skill</p>
         <p className="skills-empty-desc">
-          Neko 会在整理记忆时，根据你常做的事推荐技能。你采纳的技能和插件自带的技能都会显示在这里。
+          Dreaming 会根据你常做的事推荐 Skill。你采纳的 Skill 和插件内置的 Skill 都会显示在这里。
         </p>
       </div>
     );
@@ -337,11 +337,11 @@ export function SkillsManager({
                 {isPlugin && onTogglePluginSkill && (
                   <label
                     className="skill-plugin-toggle"
-                    title={isEnabled ? "停用此插件技能" : "启用此插件技能"}
+                    title={isEnabled ? "停用此插件 Skill" : "启用此插件 Skill"}
                   >
                     <input
                       type="checkbox"
-                      aria-label={`启用插件技能 ${item.title}`}
+                      aria-label={`启用插件 Skill ${item.title}`}
                       checked={isEnabled}
                       disabled={Boolean(togglingSlug)}
                       onChange={(e) =>
@@ -358,18 +358,18 @@ export function SkillsManager({
                   {isLoading ? (
                     <p className="skills-loading-inline">
                       <Loader2 className="spin" aria-hidden="true" />
-                      正在加载技能内容…
+                      正在加载 Skill 内容…
                     </p>
                   ) : detail && isPlugin ? (
                     <div className="skill-editor skill-readonly-view">
                       <div className="skill-editor-meta">
-                        <span title={detail.slug}>插件自带技能（只读）</span>
+                        <span title={detail.slug}>插件内置 Skill（只读）</span>
                         <span>更新于 {formatUpdated(detail.updated_at)}</span>
                       </div>
 
                       {detail.overridden_by_user && (
                         <p className="skill-readonly-note">
-                          你已创建同名技能，主对话会优先使用你的版本。
+                          你已创建同名 Skill，主对话会优先使用你的版本。
                         </p>
                       )}
 

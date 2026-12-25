@@ -105,10 +105,10 @@ export function MorningBriefingCard({
         setConfirmDeleteId((cur) => (cur === id ? null : cur));
         setRemovedWikiIds((cur) => new Set(cur).add(id));
       } else {
-        setWikiError("知识笔记未能删除，请重试");
+        setWikiError("Wiki 页面未能删除，请重试");
       }
     } catch {
-      setWikiError("知识笔记未能删除，请重试");
+      setWikiError("Wiki 页面未能删除，请重试");
     } finally {
       deletingRef.current.delete(id);
       setDeletingIds(new Set(deletingRef.current));
@@ -221,18 +221,18 @@ export function MorningBriefingCard({
           <section className="morning-section morning-wiki-section" key={section.kind}>
             <div className="morning-wiki-header">
               <h3>
-                <span>{isWeekly ? "本周记忆整理" : "昨夜记忆整理"}
-                  <small>更新 {wikiItems.length} 篇知识笔记{proposalCount > 0 && `，发现 ${proposalCount} 条新提案`}</small>
+                <span>{isWeekly ? "本周 Dreaming" : "昨夜 Dreaming"}
+                  <small>更新 {wikiItems.length} 篇 Wiki{proposalCount > 0 && `，发现 ${proposalCount} 条新提案`}</small>
                 </span>
               </h3>
-              <button type="button" className="morning-report-link" aria-label="查看完整整理报告" onClick={openDreaming}>
+              <button type="button" className="morning-report-link" aria-label="查看完整 Dreaming" onClick={openDreaming}>
                 完整报告 <ArrowUpRight aria-hidden="true" />
               </button>
             </div>
             {hasCuration && (
               <div className="morning-wiki-curation" role="status">
                 <span className="morning-wiki-curation-text">
-                  昨夜记忆整理 {curationParts.join(" · ")}
+                  昨夜 Dreaming {curationParts.join(" · ")}
                 </span>
                 {sha && rollbackWiki && (
                   <div className="morning-wiki-curation-actions">
@@ -332,7 +332,7 @@ export function MorningBriefingCard({
                                 type="button"
                                 className="morning-wiki-delete-btn"
                                 aria-label={`删除 ${item.title}`}
-                                title="删除这篇知识笔记"
+                                title="删除此 Wiki 页面"
                                 onClick={() => setConfirmDeleteId(item.id)}
                               >
                                 <Trash2 aria-hidden="true" />
@@ -369,7 +369,7 @@ export function MorningBriefingCard({
         if (!section.items.length) return null;
         return (
           <section key={section.kind} className="morning-section morning-echoes">
-            <h3><History aria-hidden="true" />到期复盘提醒 <small>{section.items.length} 条到期</small>
+            <h3><History aria-hidden="true" />回看 Echo <small>{section.items.length} 条到期</small>
               <button type="button" className="morning-reminder" onClick={() => openEcho(section.items[0].id)}>
                 去复盘 <ChevronRight aria-hidden="true" />
               </button>
@@ -484,7 +484,7 @@ export function MorningBriefingCard({
         {!!updates.length && <div ref={updatesRef} tabIndex={-1}>{updates}</div>}
       </div> : <p className="morning-empty">{isWeekly ? "本周暂无汇总事项" : "今日暂无待办或跟进事项"}</p>}
       <footer className="morning-footer">
-        {!hasWiki && <button type="button" onClick={openDreaming}>查看完整整理报告</button>}
+        {!hasWiki && <button type="button" onClick={openDreaming}>查看完整 Dreaming</button>}
         {openHistory && <button type="button" onClick={openHistory}><History aria-hidden="true" />简报回看</button>}
         <button type="button" onClick={editSchedule}>
           {scheduledAt ? `每日 ${scheduledAt} 推送 · ` : ""}调整时间

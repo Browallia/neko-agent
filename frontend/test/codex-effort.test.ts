@@ -45,7 +45,7 @@ const loader = registerHooks({
   },
 });
 
-const { EffortQuickTrigger, MainEffortControl } = await import("../src/components/codex-effort.tsx");
+const { EffortQuickTrigger, MainEffortControl, effortLabel } = await import("../src/components/codex-effort.tsx");
 const { BrandImage, modelLogo } = await import("../src/components/model-brand.tsx");
 const { ModelPicker } = await import("../src/components/model-picker.tsx");
 const { DshConnection, Badge } = await import("../src/components/connections.tsx");
@@ -53,6 +53,13 @@ const { DshConnection, Badge } = await import("../src/components/connections.tsx
 test.after(async () => {
   loader.deregister();
   await act(async () => window.happyDOM.close());
+});
+
+test("effort labels keep the standard tier names", () => {
+  assert.deepEqual(
+    ["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].map(effortLabel),
+    ["默认", "None", "Minimal", "Low", "Medium", "High", "XHigh", "Max", "Ultra"],
+  );
 });
 
 function mount(t: TestContext) {
@@ -145,13 +152,13 @@ test("MainEffortControl shows the active route, model-bound effort and unsupport
   const onChange = (effort: string) => changes.push(effort);
   render(createElement(MainEffortControl, { ...autoEffort, onChange }));
   assert.match(container.textContent!, /自动选用 · Claude \/ .*Sonnet/);
-  assert.equal(button(container, "深度").getAttribute("aria-pressed"), "true");
-  act(() => button(container, "轻度").click());
+  assert.equal(button(container, "High").getAttribute("aria-pressed"), "true");
+  act(() => button(container, "Low").click());
   assert.deepEqual(changes, ["low"]);
 
   for (const [provider, model] of [["agy", "gemini-2.5-pro-high"], ["claude", "claude-opus-4-6:high"]]) {
     render(createElement(MainEffortControl, { provider, model, onChange }));
-    assert.equal(container.textContent, "推理强度由模型档位决定（深度）");
+    assert.equal(container.textContent, "推理强度由模型档位决定（High）");
     assert.equal(container.querySelector("button"), null);
   }
   render(createElement(MainEffortControl, { provider: "local", onChange }));
@@ -172,7 +179,7 @@ test("ModelPicker exposes main effort above desktop and mobile model options", (
   };
   render(createElement(ModelPicker, props));
   act(() => container.querySelector<HTMLButtonElement>(".mp-trigger")!.click());
-  assert.equal(container.querySelector(".mp-mobile-effort")?.textContent, "深度");
+  assert.equal(container.querySelector(".mp-mobile-effort")?.textContent, "High");
   const desktop = document.querySelector(".mp-detail")!;
   const mobile = document.querySelector(".mp-accordion")!;
   assert.equal(desktop.firstElementChild?.className, "mp-effort-bar");
@@ -180,7 +187,7 @@ test("ModelPicker exposes main effort above desktop and mobile model options", (
   for (const layout of [desktop, mobile]) {
     const effort = layout.querySelector(".mp-effort-bar")!;
     assert.match(effort.textContent!, /自动选用 · Claude/);
-    act(() => button(effort, "轻度").click());
+    act(() => button(effort, "Low").click());
   }
   assert.deepEqual(changes, ["low", "low"]);
 
@@ -190,7 +197,7 @@ test("ModelPicker exposes main effort above desktop and mobile model options", (
     mainEffort: { provider: "agy", model: "gemini-2.5-pro-high", onChange: props.mainEffort.onChange },
   }));
   for (const layout of [desktop, mobile]) {
-    assert.equal(layout.querySelector(".mp-effort-bar")?.textContent, "推理强度由模型档位决定（深度）");
+    assert.equal(layout.querySelector(".mp-effort-bar")?.textContent, "推理强度由模型档位决定（High）");
   }
 });
 
@@ -282,12 +289,12 @@ test("subtask drawer posts the chosen effort for Claude and AGY and omits it for
   }
 
   choose("执行器", /^Claude/);
-  act(() => button(form, "深度").click());
+  act(() => button(form, "High").click());
   await submit("Claude");
   choose("执行器", /^AGY/);
-  act(() => button(form, "深度").click());
+  act(() => button(form, "High").click());
   await submit("AGY");
-  choose("子任务模型", /Gemini 2\.5 Pro.*深度/);
+  choose("子任务模型", /Gemini 2\.5 Pro.*High/);
   assert.equal(form.querySelector(".effort-pills"), null);
   await submit("模型档位");
   assert.deepEqual(posts, [

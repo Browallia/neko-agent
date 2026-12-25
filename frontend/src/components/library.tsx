@@ -103,8 +103,8 @@ export function BriefingDetails({
     if (isSkillProposal(c)) {
       onNotify?.(
         action === "accept"
-          ? `已采纳技能「${c.title || c.slug || "未命名"}」`
-          : "已忽略这条技能建议",
+          ? `已采纳 Skill「${c.title || c.slug || "未命名"}」`
+          : "已忽略该 Skill 建议",
       );
     } else if (c.proposal_kind === "space") {
       onNotify?.(
@@ -139,7 +139,7 @@ export function BriefingDetails({
                 <>
                   <button type="button" className="dream-briefing-open" onClick={() => visit({ tab: "记忆", dreamDay: c.day })}>
                     <span className="dream-briefing-heading">
-                      <MoonStar aria-hidden="true" /> <b>记忆整理</b>
+                      <MoonStar aria-hidden="true" /> <b>Dreaming 整理</b>
                       {c.day && <time dateTime={c.day}>{shortDay(c.day)}</time>}
                     </span>
                     <span className="dream-briefing-headline">{c.headline || c.text}</span>

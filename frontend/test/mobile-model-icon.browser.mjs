@@ -45,7 +45,7 @@ test("the header keeps the brand, effort and chevron on mobile even for channel 
         return route.fulfill({ json: { items: [] } });
       });
       await page.goto(`http://${host}:${app.httpServer.address().port}/`, { waitUntil: "domcontentloaded" });
-      const trigger = page.getByRole("button", { name: /切换主会话模型，当前 .*Gemini 4 Neon，推理强度 均衡/ });
+      const trigger = page.getByRole("button", { name: /切换主会话模型，当前 .*Gemini 4 Neon，推理强度 Medium/ });
       await trigger.waitFor({ timeout: 8000 });
       assert.equal(await trigger.getAttribute("data-channel"), withChannel ? channel : null);
 

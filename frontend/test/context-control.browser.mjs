@@ -93,7 +93,7 @@ test("context bar and management panel match the context API on desktop and mobi
       await panel.waitFor();
       assert.equal(await panel.getByText(/原生线程|模式说明/).count(), 0);
       assert.equal(await panel.getByText("38%").count(), 1);
-      assert.equal(await panel.getByText("实测 3,800 / 10,000 字词单位").count(), 1);
+      assert.equal(await panel.getByText("实测 3,800 / 10,000 tokens").count(), 1);
       const rect = await panel.boundingBox();
       const anchor = await trigger.boundingBox();
       assert.ok(rect.width <= 320 && rect.x + rect.width <= width);
@@ -105,7 +105,7 @@ test("context bar and management panel match the context API on desktop and mobi
           return width === 30 && height === 30 && el.contains(document.elementFromPoint(x + width / 2, y - 6));
         }));
       }
-      assert.equal(await panel.getByLabel("自动整理容量上限").isVisible(), false);
+      assert.equal(await panel.getByLabel("Token 上限").isVisible(), false);
       await panel.getByText("高级设置", { exact: true }).click();
       await panel.getByLabel("无对话多久后整理（小时）").fill("0");
       await panel.getByRole("button", { name: "保存设置" }).click();
@@ -127,9 +127,9 @@ test("context bar and management panel match the context API on desktop and mobi
       assert.match(await trigger.getAttribute("class"), /cc-level-critical/);
       assert.equal(await panel.getByText("摘要已备好，下次对话时沿用").count(), 1);
       await panel.getByText("高级设置", { exact: true }).click();
-      await panel.getByLabel("自动整理容量上限").fill("100");
+      await panel.getByLabel("Token 上限").fill("100");
       assert.equal(await panel.getByRole("button", { name: "保存设置" }).isDisabled(), true);
-      await panel.getByLabel("自动整理容量上限").fill("4100");
+      await panel.getByLabel("Token 上限").fill("4100");
       await panel.getByRole("button", { name: "保存设置" }).click();
       await panel.getByRole("alert").getByText("阈值暂不可用").waitFor();
       state = waterline(150);

@@ -78,7 +78,7 @@ test("Dreaming privacy and evidence controls at desktop and 390px in Tide light 
         await summary.press("Enter");
         assert.equal(await page.getByText("发布队列 4 项待审核，已持续 2 天。").isVisible(), true);
         assert.equal(await page.getByText("为保护隐私，云端整理已跳过这些来源：账目核对。").isVisible(), true);
-        const participation = page.getByRole("switch", { name: "参与夜间记忆整理" });
+        const participation = page.getByRole("switch", { name: "参与 Dreaming 夜间复盘" });
         const cloud = page.getByRole("switch", { name: "允许云端模型处理敏感记录" });
         assert.equal(await cloud.isDisabled(), true);
         await participation.locator("..").click(); // exercises the 44px+ label hit area
@@ -86,7 +86,7 @@ test("Dreaming privacy and evidence controls at desktop and 390px in Tide light 
         await cloud.focus();
         await cloud.press("Space");
         assert.equal(await cloud.isChecked(), true);
-        assert.ok(await page.getByText("夜间整理使用：云端").isVisible());
+        assert.ok(await page.getByText("Dreaming 使用：云端").isVisible());
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
         assert.deepEqual(errors, []);
         if (process.env.NEKO_DREAMING_SCREENSHOTS) {

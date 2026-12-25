@@ -460,7 +460,7 @@ test("plugin details explain manifest capabilities and permission scopes in Chin
   assert.match(details.textContent, /SHA-256 指纹/);
   assert.ok(!container.querySelector(".plugin-status-panel"));
   assert.deepEqual(Array.from(details.querySelectorAll(".plugin-capabilities li"), (li) => li.textContent),
-    ["插件接口", "主会话提醒", "消息通道", "事件响应", "助手工具", "界面扩展", "接收外部回调", "后台服务", "内置技能"]);
+    ["插件接口", "主会话提醒", "消息通道", "事件响应", "助手工具", "界面扩展", "接收外部回调", "后台服务", "内置 Skill"]);
   assert.deepEqual(Array.from(details.querySelectorAll(".plugin-permissions li"), li => li.textContent), Object.values(descriptions));
   assert.deepEqual(Array.from(details.querySelectorAll("details:not([open]) li code"), el => el.textContent), Object.keys(descriptions));
 });

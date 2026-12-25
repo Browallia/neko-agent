@@ -100,7 +100,7 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       const trigger = page.locator(".mp-trigger");
       assert.equal(await trigger.locator(".mp-trigger-title").isVisible(), !phone);
       assert.equal(await trigger.locator(".mp-mobile-effort").isVisible(), phone);
-      assert.equal(await trigger.locator(".mp-mobile-effort").textContent(), "深度");
+      assert.equal(await trigger.locator(".mp-mobile-effort").textContent(), "High");
       const logo = await trigger.locator("img").getAttribute("src");
       assert.match(logo, /gemini/i);
       assert.equal(await track.locator(".subtask-model-tag img").first().getAttribute("src"), logo);
@@ -213,8 +213,10 @@ test("Tide workbench keeps real controls accessible at desktop and phone widths"
       await page.locator(".quota-nav").getByText("运行统计").click();
       await page.getByText("近 30 天运行统计").waitFor();
       await page.locator(".usage-provider").waitFor();
+      assert.deepEqual(await page.locator(".usage-provider dt").allTextContents(),
+        ["运行", "未正常完成", "平均首字", "输入", "输出", "缓存命中", "工具成功"]);
       assert.deepEqual(await page.locator(".usage-provider dd").allTextContents(),
-        ["21 次", "1 次", "0.84 秒", "310", "119", "80.0%", "4/5"]);
+        ["21 次", "1 次", "840 ms", "310 tokens", "119 tokens", "80.0%", "4/5"]);
       await Promise.all([
         page.waitForResponse(res => res.url().endsWith("/api/runtime/usage")),
         page.locator("#limits .refresh-pill").click(),

@@ -580,7 +580,7 @@ test("PluginConfigPage renders per-view switches and live preview calling /views
   assert.deepEqual(prefPatches[0], { views: { items: { v_kpi: { live_render: false } } } });
 
   // Toggle quick_entry for v_html
-  const quickCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="记忆整理快捷入口 自定义图"]');
+  const quickCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="Dreaming 快捷入口 自定义图"]');
   assert.ok(quickCheckbox);
   await act(async () => {
     quickCheckbox.click();
@@ -613,11 +613,11 @@ test("digest-only plugin preferences reflect manifest defaults and PATCH canonic
   await act(async () => { render(createElement(PluginConfigPage, { ...props, plugin })); });
   assert.deepEqual(apiCalls, ["plugins/dreaming-route"]);
   assert.match(container.textContent, /数据隐私级别：\s*敏感 · 默认关闭/);
-  assert.match(container.textContent, /夜间整理使用：云端/);
-  assert.match(container.textContent, /没设置夜间整理模型时，会跳过敏感记录/);
+  assert.match(container.textContent, /Dreaming 使用：云端/);
+  assert.match(container.textContent, /没设置 Dreaming 模型时，会跳过敏感记录/);
   assert.match(container.textContent, /若使用云端模型，报告会注明跳过了哪些来源/);
   assert.match(container.textContent, /参与每日简报/);
-  const participation = () => container.querySelector<HTMLInputElement>('input[aria-label="参与夜间记忆整理"]')!;
+  const participation = () => container.querySelector<HTMLInputElement>('input[aria-label="参与 Dreaming 夜间复盘"]')!;
   const cloud = () => container.querySelector<HTMLInputElement>('input[aria-label="允许云端模型处理敏感记录"]')!;
   assert.equal(participation().checked, false);
   assert.equal(cloud().disabled, true);
@@ -634,7 +634,7 @@ test("digest-only plugin preferences reflect manifest defaults and PATCH canonic
   saved.host_preferences.digest.allow_cloud_dreaming = true;
   render(createElement(PluginConfigPage, { ...props, plugin: saved }));
   assert.equal(cloud().checked, true);
-  assert.match(container.textContent, /没设置夜间整理模型时，会跳过敏感记录/);
+  assert.match(container.textContent, /没设置 Dreaming 模型时，会跳过敏感记录/);
   assert.match(container.textContent, /敏感记录也可能发给云端模型/);
 });
 

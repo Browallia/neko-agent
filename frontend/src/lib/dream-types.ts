@@ -75,7 +75,7 @@ export type DreamProposalItem = {
 export type ProposalResolution = { id: string; action: "accept" | "dismiss" | "ignore" };
 export type ResolveProposal = (id: string, action: ProposalResolution["action"]) => Promise<boolean>;
 export const proposalLabels: Partial<Record<string, string>> = {
-  skill: "技能建议", space: "空间建议", memory: "记忆合并", route: "归类规则", preference: "偏好建议",
+  skill: "Skill 建议", space: "空间建议", memory: "记忆合并", route: "归类规则", preference: "偏好建议",
 };
 export type DigestSensitivity = "normal" | "personal" | "sensitive";
 export const digestSensitivityLabels: Record<DigestSensitivity, string> = {

@@ -55,11 +55,11 @@ export function RuntimeUsage({
           <dl>
             <dt>运行</dt><dd>{row.runs} 次</dd>
             <dt>未正常完成</dt><dd>{row.failed} 次</dd>
-            {row.ttft_ms != null && <><dt>平均开始回复用时</dt><dd>{(row.ttft_ms / 1000).toLocaleString("zh-CN", { maximumFractionDigits: 3 })} 秒</dd></>}
-            {row.input_tokens != null && <><dt title="模型统计内容长短的单位，不等同于字数">输入字词量</dt><dd>{row.input_tokens.toLocaleString()}</dd></>}
-            {row.output_tokens != null && <><dt title="模型统计内容长短的单位，不等同于字数">回复字词量</dt><dd>{row.output_tokens.toLocaleString()}</dd></>}
+            {row.ttft_ms != null && <><dt>平均首字</dt><dd>{row.ttft_ms} ms</dd></>}
+            {row.input_tokens != null && <><dt>输入</dt><dd>{row.input_tokens.toLocaleString()} tokens</dd></>}
+            {row.output_tokens != null && <><dt>输出</dt><dd>{row.output_tokens.toLocaleString()} tokens</dd></>}
             {!!row.cache_observed_input_tokens && row.cached_input_tokens != null && <>
-              <dt>已复用的输入比例</dt><dd>{(100 * row.cached_input_tokens / row.cache_observed_input_tokens).toFixed(1)}%</dd>
+              <dt>缓存命中</dt><dd>{(100 * row.cached_input_tokens / row.cache_observed_input_tokens).toFixed(1)}%</dd>
             </>}
             {row.tool_calls > 0 && <><dt>工具成功</dt><dd>{row.tool_calls - row.tool_errors}/{row.tool_calls}</dd></>}
           </dl>

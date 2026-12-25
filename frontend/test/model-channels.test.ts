@@ -31,7 +31,7 @@ test("display strips source IDs without changing the routing value", () => {
   assert.equal(fmt.raw, id);
   assert.equal(fmt.title, "GPT-4.1");
   assert.equal(fmt.tier, undefined);
-  assert.equal(formatModelDisplay("codex", "api-abcdef--gpt-4.1-high").tier, "深度");
+  assert.equal(formatModelDisplay("codex", "api-abcdef--gpt-4.1-high").tier, "High");
   assert.equal(fmt.channelTone, "api");
   assert.equal(formatModelDisplay("codex", "api-abcdef--gpt-4.1").title, fmt.title);
 });

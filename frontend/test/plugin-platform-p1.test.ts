@@ -143,7 +143,7 @@ test("SkillsManager renders plugin badge, read-only preview, toggle and clone bu
   await act(async () => {
     headBtn.click();
   });
-  assert.match(container.textContent || "", /插件自带技能（只读）/);
+  assert.match(container.textContent || "", /插件内置 Skill（只读）/);
   assert.match(container.textContent || "", /检查数据源/);
   assert.equal(container.querySelector("textarea"), null);
 
@@ -433,7 +433,7 @@ test("PluginConfigPage exposes briefing/skills/views display preferences and com
   assert.match(text, /展示与能力偏好/);
   assert.match(text, /参与每日简报（昨日总结）/);
   assert.match(text, /参与每周报告/);
-  assert.match(text, /插件自带技能/);
+  assert.match(text, /内置 Skill/);
   assert.doesNotMatch(text, /插件看板偏好|未声明看板视图/);
 
   // Click compact density radio
@@ -446,7 +446,7 @@ test("PluginConfigPage exposes briefing/skills/views display preferences and com
 
   // Toggle bundled skill checkbox
   const skillCheckbox = container.querySelector<HTMLInputElement>(
-    'input[aria-label="启用自带技能 插件分析助手"]',
+    'input[aria-label="启用内置 Skill 插件分析助手"]',
   );
   assert.ok(skillCheckbox);
   await act(async () => {

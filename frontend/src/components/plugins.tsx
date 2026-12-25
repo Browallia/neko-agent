@@ -1036,7 +1036,7 @@ export function PluginsView({ api, themeApi = api, directory, navigationGuard, w
               ),
             }),
           });
-          setStatus(enabled ? "已启用插件自带技能" : "已停用插件自带技能");
+          setStatus(enabled ? "已启用插件内置 Skill" : "已停用插件内置 Skill");
         })}
         primary={actionButtons("primary")} secondary={actionButtons("secondary")}
         feedback={feedback} blockedAction={blockedAction && hasDraft}

@@ -65,9 +65,9 @@ export type SubtaskStats = {
 
 export function formatTokensCompact(tokens?: number | null): string {
   if (!tokens || tokens <= 0) return "";
-  if (tokens >= 100000) return `${Math.round(tokens / 1000)} 千字词单位`;
-  if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)} 千字词单位`;
-  return `${tokens} 字词单位`;
+  if (tokens >= 100000) return `${Math.round(tokens / 1000)}k tok`;
+  if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}k tok`;
+  return `${tokens} tok`;
 }
 
 export function formatElapsedMs(ms?: number | null): string {

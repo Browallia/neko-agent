@@ -1039,10 +1039,10 @@ function ExecutionDrawer({
               )}
               {(task.tokens > 0 || cacheRate) && (
                 <div className="exec-kpi-item">
-                  <span className="exec-kpi-label">用量与缓存</span>
+                  <span className="exec-kpi-label">Token / 缓存</span>
                   <strong className="exec-kpi-val">
-                    {formatTokensCompact(task.tokens) || "0 字词单位"}
-                    {cacheRate ? ` · 缓存复用 ${cacheRate}` : ""}
+                    {formatTokensCompact(task.tokens) || "0 tok"}
+                    {cacheRate ? ` · 命中 ${cacheRate}` : ""}
                   </strong>
                 </div>
               )}

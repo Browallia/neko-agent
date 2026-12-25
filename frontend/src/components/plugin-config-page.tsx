@@ -65,9 +65,9 @@ const capabilityLabels: EnumLabels = {
   ui_slots: "界面扩展",
   webhooks: "接收外部回调",
   service: "后台服务",
-  skills: "内置技能",
+  skills: "内置 Skill",
   briefing: "每日/每周简报",
-  digest: "摘要与记忆整理",
+  digest: "摘要与 Dreaming",
   views: "交互式看板",
 };
 
@@ -559,13 +559,13 @@ function PluginDreamingPrivacy({ plugin, scope, api, busy, savePreferences }: {
     if (!busy && savePreferences) void savePreferences({ digest }).catch(() => {});
   }
   return <div className="plugin-pref-block plugin-dreaming-privacy">
-    <h4><ShieldCheck aria-hidden="true" />记忆整理与隐私</h4>
+    <h4><ShieldCheck aria-hidden="true" />Dreaming 隐私</h4>
     <label className="plugin-pref-row plugin-dream-switch">
       <span>
-        <strong>参与夜间记忆整理</strong>
+        <strong>参与 Dreaming 夜间复盘</strong>
         <small>每次整理最多参考 5 条、共 320 字的插件记录，不会直接放入聊天中。只影响之后的整理。</small>
       </span>
-      <input type="checkbox" role="switch" aria-label="参与夜间记忆整理" checked={enabled}
+      <input type="checkbox" role="switch" aria-label="参与 Dreaming 夜间复盘" checked={enabled}
         disabled={busy || !savePreferences} onChange={e => update({ dreaming_enabled: e.target.checked })} />
     </label>
     <p className="plugin-field-description">
@@ -577,12 +577,12 @@ function PluginDreamingPrivacy({ plugin, scope, api, busy, savePreferences }: {
     </p>
     <div className="plugin-dream-route">
       <div className="plugin-dream-route-head"><span><LockKeyhole aria-hidden="true" />夜间隐私保护</span>
-        <small>夜间整理使用：{route ? routeLabels[route] : "读取中"}</small>
+        <small>Dreaming 使用：{route ? routeLabels[route] : "读取中"}</small>
       </div>
       <label className="plugin-pref-row plugin-dream-switch">
         <span>
           <strong>允许云端模型处理敏感记录</strong>
-          <small>没设置夜间整理模型时，会跳过敏感记录。{allowCloud ? "启用后，敏感记录也可能发给云端模型。" :
+          <small>没设置 Dreaming 模型时，会跳过敏感记录。{allowCloud ? "启用后，敏感记录也可能发给云端模型。" :
             "关闭后，仅本机模型可处理敏感记录。若使用云端模型，报告会注明跳过了哪些来源。"}</small>
         </span>
         <input type="checkbox" role="switch" aria-label="允许云端模型处理敏感记录" checked={allowCloud}
@@ -748,7 +748,7 @@ function PluginDisplayPreferences({
     <section className="plugin-group plugin-display-prefs" aria-label="展示与能力偏好">
       <h3>展示与能力偏好</h3>
       <p className="plugin-field-description">
-        选择此插件是否参与简报和夜间记忆整理，以及如何使用它的技能和看板。
+        选择此插件是否参与简报和 Dreaming 夜间复盘，以及如何使用它的内置 Skill 和看板。
       </p>
 
       {hasBriefing && (
@@ -861,9 +861,9 @@ function PluginDisplayPreferences({
 
       {hasSkills && (
         <div className="plugin-pref-block">
-          <h4>插件自带技能</h4>
+          <h4>内置 Skill</h4>
           <p className="plugin-field-description">
-            开关状态与「记忆整理 → 常用技能」一致。关闭后，主对话不会再自动使用这项技能。
+            开关状态与「Dreaming 记忆 → Skills」一致。关闭后，主对话不会再自动使用这项 Skill。
           </p>
           <ul className="plugin-skill-pref-list">
             {bundledSkills.map((sk) => (
@@ -882,7 +882,7 @@ function PluginDisplayPreferences({
                 </span>
                 <input
                   type="checkbox"
-                  aria-label={`启用自带技能 ${sk.title}`}
+                  aria-label={`启用内置 Skill ${sk.title}`}
                   checked={sk.enabled}
                   disabled={busy || !toggleBundledSkill}
                   onChange={(e) => {
@@ -903,8 +903,8 @@ function PluginDisplayPreferences({
         <div className="plugin-pref-switches">
           <label className="plugin-pref-row">
             <span>
-              <strong>在记忆整理中显示看板入口</strong>
-              <small>开启后，可选哪些看板显示在「记忆整理」顶部。</small>
+              <strong>在 Dreaming 记忆中显示看板入口</strong>
+              <small>开启后，可选哪些看板显示在「Dreaming 记忆」顶部。</small>
             </span>
             <input
               type="checkbox"
@@ -954,7 +954,7 @@ function PluginDisplayPreferences({
                   <label>
                     <input
                       type="checkbox"
-                      aria-label={`记忆整理快捷入口 ${v.title}`}
+                      aria-label={`Dreaming 快捷入口 ${v.title}`}
                       checked={v.quick_entry_pref}
                       disabled={
                         busy ||
@@ -964,7 +964,7 @@ function PluginDisplayPreferences({
                       }
                       onChange={(e) => updateViewItem(v.id, { quick_entry: e.target.checked })}
                     />
-                    <span>记忆整理快捷入口</span>
+                    <span>Dreaming 快捷入口</span>
                   </label>
                 </div>
               </li>

@@ -16,13 +16,10 @@ const descriptions: Record<string, string> = {
   ultra: "最高推理强度",
 };
 
-const effortLabels: Record<string, string> = {
-  "": "默认", none: "不启用", minimal: "极简", low: "轻度", medium: "均衡",
-  high: "深度", xhigh: "极深", max: "最高", ultra: "最高",
-};
-
 export function effortLabel(value: string) {
-  return Object.hasOwn(effortLabels, value) ? effortLabels[value] : value;
+  if (!value) return "默认";
+  if (value === "xhigh") return "XHigh";
+  return value[0].toUpperCase() + value.slice(1);
 }
 
 function effortTone(value: string) {

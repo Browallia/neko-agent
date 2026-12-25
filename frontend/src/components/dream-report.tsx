@@ -82,7 +82,7 @@ export function DreamReportView({
     </span>
   </>;
   return (
-    <section className="dream-report" id="recent-dreams" aria-label="记忆整理结果">
+    <section className="dream-report" id="recent-dreams" aria-label="Dreaming 整理结果">
       <div className="dream-report-toolbar">
         <div className="dream-date-list" aria-label="报告日期">
           {entries.map((item) => <button key={item.day} className="pill" title={item.day}

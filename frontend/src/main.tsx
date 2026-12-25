@@ -262,7 +262,7 @@ const providers: Record<string, string> = {
 const kinds: Record<JobKind, string> = {
   morning: "每日早报",
   weekly_briefing: "每周报告",
-  dreaming: "夜间记忆整理",
+  dreaming: "Dreaming 夜间整理",
 };
 const WEEKDAY_OPTIONS = [
   { value: "0", label: "每周一" },
@@ -1255,7 +1255,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       ]);
       if (generation !== authGeneration.current) return false;
       if (updates.some((update) => update.status === "rejected")) {
-        setError("提案已处理，部分数据刷新失败。请重新打开「记忆整理」查看。");
+        setError("提案已处理，部分数据刷新失败。请重新打开「Dreaming 记忆」查看。");
       }
       return true;
     } catch (e) {
@@ -2374,7 +2374,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         setDreamPhase("done");
         setDreamNotice({ kind: "done", text: summary });
         if (!panel) {
-          setToast({ message: "记忆整理完成 · " + summary });
+          setToast({ message: "Dreaming 整理完成 · " + summary });
         }
       } else {
         if (updated.message_id) {
@@ -2459,11 +2459,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     );
   }
 
-  const panelLabel = panel === "Dreaming 记忆" ? "记忆整理" : panel;
-
   function nav(name: View | Panel, icon: ReactNode, count?: number) {
     const domain = domains.find((d) => d === name);
-    const label = domain ? scenes[domain].name : name === "Dreaming 记忆" ? "记忆整理" : name;
+    const label = domain ? scenes[domain].name : name;
     return (
       <button
         key={name}
@@ -2955,9 +2953,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <button
                 className={"moon" + (isDreaming ? " is-dreaming" : "")}
                 aria-label={
-                  isDreaming ? "正在做梦 · 查看记忆整理" : "记忆整理"
+                  isDreaming ? "正在做梦 · 查看 Dreaming 记忆" : "Dreaming 记忆"
                 }
-                title={isDreaming ? "正在做梦 💭" : "记忆整理"}
+                title={isDreaming ? "正在做梦 💭" : "Dreaming 记忆"}
                 onClick={() => open("Dreaming 记忆")}
               >
                 <MoonStar />
@@ -3723,7 +3721,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         className={panel === "子任务" ? "app-drawer subtask-board-drawer" : "app-drawer"}
         open={Boolean(panel)}
         sheet
-        aria-label={panelLabel}
+        aria-label={panel}
         onDismiss={() => {
           setPanel(undefined);
           setTaskComposerOpen(false);
@@ -3732,7 +3730,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       >
         <header data-sheet-header>
           <SheetHandle />
-          <h2>{panelLabel}</h2>
+          <h2>{panel}</h2>
           <div className="spacer" />
           {panel === "子任务" && <button type="button" className="board-new-task" aria-expanded={taskComposerOpen}
             aria-controls="board-task-composer" onClick={() => setTaskComposerOpen(open => !open)}>
@@ -4266,9 +4264,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             ? "正在做梦 💭 · 整理记忆中…"
                             : dreamJob
                               ? dreamJob.enabled
-                                ? "每天 " + dreamJob.at + " 整理记忆"
-                                : "夜间记忆整理已暂停"
-                              : "尚未开启夜间记忆整理"}
+                                ? "每日 " + dreamJob.at + " Dreaming 整理"
+                                : "Dreaming 夜间整理已暂停"
+                              : "尚未开启 Dreaming 夜间整理"}
                         </b>
                         {lastDreamRun && (
                           <p>最近整理 · {stamp(lastDreamRun)}</p>
@@ -4365,7 +4363,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       <Sparkles
                         style={{ width: 15, height: 15, verticalAlign: -2 }}
                       />{" "}
-                      常用技能
+                      Skills
                       {skillsList.length > 0 && ` · ${skillsList.length} 项`}
                     </h3>
                     <SkillsManager

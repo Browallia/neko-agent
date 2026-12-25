@@ -306,7 +306,7 @@ export function ContextCompactControl({
               {limit > 0 && <span className="cc-reserve" style={{ width: `${reserve / limit * 100}%` }} />}
             </div>
             <small className="cc-meter-hint">
-              {state ? `${state.token_source === "measured" ? "实测" : "估算"} ${count(state.context_tokens)} / ${count(state.rotate_limit_tokens)} 字词单位` : "正在读取对话记忆容量…"}
+              {state ? `${state.token_source === "measured" ? "实测" : "估算"} ${count(state.context_tokens)} / ${count(state.rotate_limit_tokens)} tokens` : "正在读取对话记忆容量…"}
             </small>
           </div>
 
@@ -344,7 +344,7 @@ export function ContextCompactControl({
           <details>
             <summary className="cc-section-title">高级设置</summary>
             <div className="cc-settings">
-              <label>自动整理容量上限<input type="number" min="4096" step="1" value={maxTokens} onChange={(e) => { submittedSettings.current = null; setMaxTokens(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
+              <label>Token 上限<input type="number" min="4096" step="1" value={maxTokens} onChange={(e) => { submittedSettings.current = null; setMaxTokens(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
               <label>无对话多久后整理（小时）<input type="number" min="0" max="8760" step="1" value={idleHours} onChange={(e) => { submittedSettings.current = null; setIdleHours(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
               <small>填 0 表示不按闲置时间自动整理。整理容量也受模型能记住的内容量限制。</small>
             </div>
