@@ -35,11 +35,14 @@ VIEW_DECLARATIVE_BLOCKS = frozenset(
         "kpi_grid",
         "bar_line_chart",
         "stacked_bar",
+        "stacked_bars",
         "heatmap_calendar",
         "alert_list",
         "data_table",
     }
 )
+
+STACKED_BARS_TONE_SLOTS = ("deep", "mid", "accent", "warm", "info", "warn")
 
 
 @dataclass(frozen=True)
@@ -857,6 +860,7 @@ __all__ = [
     "RuntimeProvider",
     "RuntimeTurn",
     "ServiceSupervisorPort",
+    "STACKED_BARS_TONE_SLOTS",
     "TurnControl",
     "VIEW_DECLARATIVE_BLOCKS",
     "ViewPayload",

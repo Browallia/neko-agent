@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict
+from dataclasses import fields
 from typing import Any
 
 from backend.plugins import secrets
 from backend.plugins.manifest import MAX_VIEW_HTML_BYTES, VIEW_MODES
 from backend.plugins.sdk import VIEW_DECLARATIVE_BLOCKS, ViewPayload
+from backend.plugins.stacked_bars import sanitize_stacked_bars
 
 # Forbidden HTML tags that could override host CSP, base URL, or embed frames/objects.
 _FORBIDDEN_TAG_RE = re.compile(
@@ -45,9 +46,15 @@ def _num(value: Any) -> float | None:
     return None
 
 
-def _sanitize_block(raw: Any) -> dict[str, Any] | None:
+def _sanitize_block(raw: Any, extra_secrets: tuple[str, ...]) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
+    if raw.get("type") == "stacked_bars":
+        chart = sanitize_stacked_bars(
+            raw, redact=lambda value: secrets.redact(value, extra_secrets)
+        )
+        return {"type": "stacked_bars", **chart} if chart is not None else None
+    raw = secrets.redact_data(raw, extra=extra_secrets)
     kind = raw.get("type")
     if not isinstance(kind, str) or kind not in VIEW_DECLARATIVE_BLOCKS:
         return None
@@ -323,12 +330,19 @@ def sanitize_view_payload(
 ) -> dict[str, Any]:
     """Validate and normalize a ViewPayload (or dict) into a safe JSON dict."""
     if isinstance(raw, ViewPayload):
-        data = asdict(raw)
+        data = {field.name: getattr(raw, field.name) for field in fields(raw)}
     elif isinstance(raw, dict):
         data = dict(raw)
     else:
         raise ViewValidationError("插件视图返回值必须为 ViewPayload 或字典")
 
+    # Project blocks before recursively redacting their contents: new chart
+    # fields are bounded and redacted individually, unknown fields never read.
+    raw_blocks = None
+    if isinstance(raw_spec := data.get("spec"), dict):
+        spec_fields = dict(raw_spec)
+        raw_blocks = spec_fields.pop("blocks", None)
+        data["spec"] = spec_fields
     data = secrets.redact_data(data, extra=extra_secrets)
 
     view_id = _clip_str(data.get("view_id") or (view_spec or {}).get("id"), 48)
@@ -356,11 +370,10 @@ def sanitize_view_payload(
     if mode == "declarative":
         raw_spec = data.get("spec")
         if isinstance(raw_spec, dict):
-            raw_blocks = raw_spec.get("blocks")
-            if isinstance(raw_blocks, list):
+            if isinstance(raw_blocks, (list, tuple)):
                 blocks = [
-                    b for b in (_sanitize_block(item) for item in raw_blocks[:_MAX_BLOCKS])
-                    if b is not None
+                    block for item in raw_blocks[:_MAX_BLOCKS]
+                    if (block := _sanitize_block(item, extra_secrets)) is not None
                 ]
             else:
                 blocks = []

@@ -11,7 +11,7 @@
 
 .morning-briefing h2,
 .morning-briefing h3,
-.morning-briefing p {
+.morning-briefing p:not(:where(.stacked-bars *)) {
   margin: 0;
 }
 
@@ -28,7 +28,7 @@
 .morning-briefing h2 { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font: 550 13px/1.5 var(--font-sans); }
 .morning-briefing h2 > span { min-width: 0; overflow-wrap: anywhere; }
 .morning-briefing svg.lucide { width: 16px; height: 16px; flex: none; }
-.thread .morning-briefing time { display: inline; margin: 0; color: var(--text-secondary); font: inherit; white-space: nowrap; }
+.thread .morning-briefing time:not(:where(.stacked-bars *)) { display: inline; margin: 0; color: var(--text-secondary); font: inherit; white-space: nowrap; }
 .morning-night, [data-resolved-theme="dark"] .morning-day { display: none; }
 [data-resolved-theme="dark"] .morning-night { display: inline; }
 .morning-greeting, .morning-briefing.is-weekly h2 { font: 680 clamp(23px, 4cqi, 31px)/1.35 var(--font-serif); color: var(--text-primary); }
@@ -74,7 +74,7 @@
   list-style: none;
 }
 
-.morning-briefing button {
+.morning-briefing button:not(:where(.stacked-bars *)) {
   padding: 0;
   border: 0;
   border-radius: 3px;
@@ -576,7 +576,7 @@
   min-height: 28px;
 }
 
-.morning-briefing button:hover {
+.morning-briefing button:not(:where(.stacked-bars *)):hover {
   text-decoration: underline;
   text-underline-offset: 2px;
 }

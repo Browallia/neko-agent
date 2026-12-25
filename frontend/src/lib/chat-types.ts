@@ -83,12 +83,45 @@ export type BriefingAlert = {
   text: string;
 };
 
-export type BriefingSparkline = {
+export type BriefingLineSparkline = {
+  kind?: "line";
   label?: string;
   values: number[];
   unit?: string;
   dates?: string[];
 };
+
+export type StackedBarsTone = "deep" | "mid" | "accent" | "warm" | "info" | "warn";
+
+export type StackedBarsItem = {
+  date?: string;
+  label?: string;
+  sublabel?: string;
+  total: number;
+  total_display?: string;
+  segments: Record<string, number>;
+  badge?: BriefingBadge;
+  detail?: {
+    summary?: string;
+    meta?: (string | { label: string; value: string })[];
+    breakdown?: { key: string; value_display?: string; share_display?: string; note?: string }[];
+  };
+};
+
+export type StackedBarsData = {
+  label?: string;
+  unit?: string;
+  series: { key: string; label: string; tone_slot?: StackedBarsTone; optional?: boolean }[];
+  items: StackedBarsItem[];
+  target?: { value: number; label?: string };
+  average?: { value: number; label?: string };
+  show_average?: boolean;
+  interactive?: boolean;
+  summary_line?: string;
+  toggle_optional_series?: { key: string; label: string; default_visible: boolean };
+};
+
+export type BriefingSparkline = BriefingLineSparkline | (StackedBarsData & { kind: "stacked_bars" });
 
 export type BriefingDetailView = {
   view_id: string;
@@ -217,6 +250,7 @@ export type PluginViewSegment = {
 };
 
 export type PluginViewBlock =
+  | (StackedBarsData & { type: "stacked_bars"; title?: string; subtitle?: string })
   | {
       type: "kpi_grid";
       title?: string;
