@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { createServer } from "vite";
@@ -16,9 +17,10 @@ const parallel = [
   task(2, 2, "一个很长的任务标题用于检查窄屏不被内容撑宽", "running", { depends_on: [1], progress: "正在核对进度" }),
 ];
 const mixed = [
-  task(9, 3, "发布报告", "done", { report_path: "report.md", report_chars: 123456 }),
-  task(8, 3, "设计方案"),
-  task(7, 3, "实现功能", "queued", { depends_on_json: "[8]" }),
+  task(9, 3, "发布向量检索性能对比报告", "done", { report_path: "report.md", report_chars: 12400,
+    step_count: 43, runner_meta: '{"duration_ms":272000}' }),
+  task(8, 3, "设计方案", "done", { report_path: "report.md", report_chars: 15100 }),
+  task(7, 3, "实现功能", "done", { depends_on_json: "[8]", report_path: "report.md" }),
   task(6, 3, "清理文档", "failed"),
   task(5, 3, "编译源码"),
   task(4, 3, "执行测试", "waiting_approval", { depends_on: [5] }),
@@ -42,6 +44,7 @@ async function checkCards(page, url, width, theme, palette) {
     const data = {
       "/api/messages": { ...stats, messages }, "/api/chat/stats": stats,
       "/api/subtasks": { items: [singleton, ...parallel, ...mixed], cursor: 0, routes: {} },
+      "/api/subtasks/9/report": { title: "向量检索性能对比", content: "报告正文", chars: 12400 },
       "/api/subtasks/events": [], "/api/subtasks/2/execution": { ...parallel[1], steps: [], messages: [] },
       "/api/tasks": [], "/api/spaces": [], "/api/briefing": { cards: [] },
     };
@@ -69,10 +72,10 @@ async function checkCards(page, url, width, theme, palette) {
   const mixedCards = stacks.nth(2);
   assert.deepEqual(await mixedCards.locator(":scope > *").evaluateAll(elements =>
     elements.map(el => Array.from(el.querySelectorAll(".subtask-title"), title => title.textContent))),
-  [["编译源码", "执行测试"], ["清理文档"], ["设计方案", "实现功能"], ["发布报告"]]);
+  [["编译源码", "执行测试"], ["清理文档"], ["设计方案", "实现功能"], [mixed[0].title]]);
   const headings = mixedCards.locator(".track-heading");
   assert.match(await headings.nth(0).textContent(), /依赖链1 \/ 2 已完成/);
-  assert.match(await headings.nth(1).textContent(), /依赖链1 \/ 2 已完成/);
+  assert.match(await headings.nth(1).textContent(), /依赖链2 \/ 2 已完成/);
   assert.deepEqual(await mixedCards.locator(".task-track .subtask-capsule").evaluateAll(cards => cards.map(card =>
     ["::before", "::after"].map(pseudo => getComputedStyle(card, pseudo).borderLeftStyle === "solid"))),
   [[false, true], [true, false], [false, true], [true, false]]);
@@ -82,6 +85,66 @@ async function checkCards(page, url, width, theme, palette) {
   assert.deepEqual(overflow, [], `${width}px ${palette} ${theme}: horizontal overflow`);
   assert.ok(await mixedCards.evaluate(stack => Array.from(stack.children).slice(1).every((group, i) =>
     group.getBoundingClientRect().top - stack.children[i].getBoundingClientRect().bottom >= 8)));
+
+  const reportCard = mixedCards.locator(":scope > .subtask-capsule").filter({ has: page.locator(".subtask-report-footer") });
+  const singleReport = reportCard.locator(".subtask-report-footer");
+  const chainReports = mixedCards.locator(".task-track .subtask-report-footer");
+  assert.equal(await singleReport.locator("small").textContent(), "· 约 1.2 万字 · 4 分钟阅读");
+  assert.equal(await chainReports.first().locator("small").textContent(), "· 约 1.5 万字 · 5 分钟阅读");
+  assert.equal(await chainReports.last().locator("small").count(), 0);
+  const [chainReportsFirst, chainReportsLast] = await chainReports.all();
+  for (const report of [singleReport, chainReportsFirst, chainReportsLast]) {
+    await report.scrollIntoViewIfNeeded();
+    const geometry = await report.evaluate(el => {
+      const card = el.parentElement;
+      const footer = el.getBoundingClientRect();
+      const arrow = el.querySelector(".subtask-report-arrow").getBoundingClientRect();
+      const chevron = card.querySelector(".subtask-chevron").getBoundingClientRect();
+      const bounds = card.getBoundingClientRect();
+      const cardStyle = getComputedStyle(card);
+      return {
+        left: footer.left - bounds.left - parseFloat(cardStyle.borderLeftWidth),
+        right: bounds.right - footer.right - parseFloat(cardStyle.borderRightWidth),
+        height: footer.height,
+        arrowOffset: arrow.right - chevron.right,
+        border: getComputedStyle(el).borderTopWidth,
+        overflow: [el, ...el.querySelectorAll("small")].some(node =>
+          node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight),
+        onLeft: document.elementFromPoint(footer.left + 3, footer.top + footer.height / 2)?.closest("button") === el,
+      };
+    });
+    assert.equal(geometry.border, "1px");
+    assert.equal(geometry.right, 0);
+    assert.equal(geometry.overflow, false);
+    if (width === 390 || report === singleReport) {
+      assert.equal(geometry.left, 0);
+      assert.ok(geometry.onLeft);
+    }
+    if (width === 390) assert.equal(geometry.height, 44);
+    if (width === 1280 && report !== singleReport) {
+      assert.ok(geometry.left > 19.5);
+      assert.equal(geometry.arrowOffset, 0);
+    }
+  }
+  if (width === 390) {
+    const compactMeta = reportCard.locator(".subtask-meta-compact");
+    assert.equal(await compactMeta.textContent(), "Codex · 43 步 · 4 分 32 秒");
+    assert.ok(await compactMeta.evaluate(el => el.scrollWidth === el.clientWidth));
+    assert.equal(await reportCard.locator(".subtask-model-tag").isVisible(), false);
+    assert.equal(await reportCard.locator(".subtask-stats-line").isVisible(), false);
+  }
+  if (process.env.REPORT_CARD_SCREENSHOTS && palette === "tide") {
+    await page.evaluate(() => document.fonts.ready);
+    await mixedCards.screenshot({ path: join(process.env.REPORT_CARD_SCREENSHOTS, `${width}-${theme}.png`) });
+  }
+  await singleReport.focus();
+  assert.equal(await singleReport.evaluate(el => getComputedStyle(el).outlineStyle), "solid");
+  await singleReport.press("Enter");
+  const reportDialog = page.locator("dialog.subtask-report-viewer[open]");
+  await reportDialog.getByText("报告正文").waitFor();
+  assert.equal(await page.locator("dialog.execution[open]").count(), 0);
+  await page.keyboard.press("Escape");
+  await reportDialog.waitFor({ state: "hidden" });
 
   const heading = headings.nth(0);
   const foldId = await heading.getAttribute("aria-controls");

@@ -29,6 +29,7 @@ import {
 import { Fragment, type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  ArrowRight,
   ArrowUpRight,
   Check,
   CheckCircle2,
@@ -157,7 +158,7 @@ type Report = {
   chars: number;
 };
 
-export function ReportChip({ id, filename, chars, json, endpoint, fallbackTitle, compact }: {
+export function ReportChip({ id, filename, chars, json, endpoint, fallbackTitle, compact, footer }: {
   id: number;
   filename?: string | null;
   chars?: number | null;
@@ -165,18 +166,25 @@ export function ReportChip({ id, filename, chars, json, endpoint, fallbackTitle,
   endpoint?: string;
   fallbackTitle?: string;
   compact?: boolean;
+  footer?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   if (!filename) return null;
   const reportEndpoint = buildReportEndpoint(id, filename, endpoint);
-  const size = chars != null && chars >= 1000
+  const size = footer && chars != null && chars >= 10000
+    ? `约 ${(chars / 10000).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} 万字`
+    : !footer && chars != null && chars >= 1000
     ? `约 ${(chars / 1000).toLocaleString("zh-CN", { maximumFractionDigits: 1 })}k 字`
     : chars != null ? `${chars.toLocaleString("zh-CN")} 字` : "";
+  const charsPerMinute = 3000;
+  const minutes = footer && chars != null && chars > 0 ? Math.max(1, Math.round(chars / charsPerMinute)) : null;
+  const className = footer ? "subtask-report-footer" : compact ? "board-report-action" : "subtask-report-chip";
   return <>
-    <button type="button" className={compact ? "board-report-action" : "subtask-report-chip"} aria-haspopup="dialog" title={filename} onClick={() => setOpen(true)}>
+    <button type="button" className={className} aria-haspopup="dialog" title={filename} onClick={() => setOpen(true)}>
       <FileText aria-hidden="true" />
       <span>阅读完整报告</span>
-      {!compact && size && <small>· {size}</small>}
+      {!compact && size && <small>· {size}{minutes && ` · ${minutes} 分钟阅读`}</small>}
+      {footer && <ArrowRight className="subtask-report-arrow" aria-hidden="true" />}
     </button>
     {open && createPortal(
       <ReportViewer endpoint={reportEndpoint} fallbackTitle={fallbackTitle} json={json} close={() => setOpen(false)} />,
@@ -614,6 +622,7 @@ export function TaskCard({
   const duration = formatDuration(task, liveMs);
   const runnerName = formatRunnerName(task.target_provider, task.target_model);
   const statsText = buildCardStatsText(task);
+  const runnerLabel = runnerLabels[task.target_provider] || task.target_provider;
 
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
   const actionLine =
@@ -639,7 +648,7 @@ export function TaskCard({
         <RotateCcw />重试
       </button>
     )}
-    {task.report_path && <ReportChip id={task.id} filename={task.report_path} chars={task.report_chars} json={json} compact={Boolean(board)} />}
+    {board && task.report_path && <ReportChip id={task.id} filename={task.report_path} chars={task.report_chars} json={json} compact />}
   </>;
   const hasActionLine = status !== "done" && status !== "queued" || task.progress || pendingApprovals.length > 0;
   const actionText = board
@@ -658,9 +667,15 @@ export function TaskCard({
         </span>
         <span className="subtask-title">{board && <span className="board-task-id">#{task.id} </span>}{safeSnapshot(task.title)}</span>
         <span className="subtask-meta">
-          <span className="subtask-model-tag" title={board ? runnerName : undefined}><ModelBrand provider={task.target_provider} model={task.target_model} />{board ? runnerLabels[task.target_provider] || task.target_provider : runnerName}</span>
+          <span className="subtask-model-tag" title={board ? runnerName : undefined}><ModelBrand provider={task.target_provider} model={task.target_model} />{board ? runnerLabel : runnerName}</span>
           {!board && statsText && <span className="subtask-stats-line" title={statsText}>{statsText}</span>}
           {duration && <span className={"subtask-duration" + (isActive ? " live" : "")}>{duration}</span>}
+          {!board && <span className="subtask-meta-compact">
+            <ModelBrand provider={task.target_provider} />
+            {runnerLabel}
+            {task.step_count != null && task.step_count > 0 && ` · ${task.step_count} 步`}
+            {duration && ` · ${duration}`}
+          </span>}
           <span className="subtask-state">{statusLabel}</span>
           <ChevronRight className="subtask-chevron" aria-hidden="true" />
         </span>
@@ -683,6 +698,8 @@ export function TaskCard({
         </div>
       )}
 
+      {!board && task.report_path &&
+        <ReportChip id={task.id} filename={task.report_path} chars={task.report_chars} json={json} footer />}
       {expanded && createPortal(
         <ExecutionDrawer id={task.id} source={task} json={json} api={api} subscribe={subscribe} act={act} blocked={blocked}
           close={() => setExpanded(false)} onLocate={onLocate}
