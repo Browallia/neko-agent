@@ -70,7 +70,7 @@ Neko 并非无状态的被动问答客户端，而是能从日常对话与协作
 
 ### 多模型协作
 
-- **主流模型接入**：本机已登录的 Codex / Claude Code CLI 启动时自动发现并加入模型选择器；原生支持 DeepSeek（含可选 DSH）、OpenAI 兼容接口与本机 Ollama，也可通过插件动态扩展 Gemini 或自定义网关。
+- **主流模型生态无感接入**：自动发现本机已登录的 Codex、Claude Code CLI，原生兼容可接入 Gemini 的 AGY CLI；支持 DeepSeek（含可选 DSH）、OpenAI 兼容接口与本机 Ollama，并可通过 `runtime_provider` 插件扩展自定义模型或网关。
 - **按任务分工协作**：同一工作流或后台流水线中可自由组合不同模型，分别承担实现、分析与独立只读评审；本机 Ollama 向量模型还可用于本地语义检索。
 
 ### 桌面与移动端闭环
@@ -95,7 +95,7 @@ Neko 并非无状态的被动问答客户端，而是能从日常对话与协作
 | **苹果健康** | 同步 Apple Health 睡眠、心率与运动数据，生成健康早报与周趋势回顾 | [neko-plugin-apple-health](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-apple-health) |
 | **远程连接（跨网访问）** | 将本机 Neko 映射为外网 HTTPS，便于移动端跨网扫码直连 | [neko-plugin-tunnel](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-tunnel) |
 | **Bark 推送** | 将重要提醒、待办与任务完成通知推送至已配对的 iOS Bark 客户端 | [neko-plugins](https://github.com/Browallia/neko-plugins) |
-| **自定义模型与代理** | 通过 `runtime_provider` 动态注册 Gemini 与第三方兼容模型执行器 | [neko-plugins](https://github.com/Browallia/neko-plugins) |
+| **接入自定义 AI 模型** | 通过 `runtime_provider` 接入 OpenAI / Anthropic 兼容服务、本地模型网关或独立 Codex 配置 | [neko-plugin-custom-providers](https://github.com/Browallia/neko-plugins/tree/main/plugins/neko-plugin-custom-providers) |
 
 插件开发接口与运行时模型接入规范见 [插件 SDK 文档](docs/plugin-sdk.md) 和 [运行时模型插件指南](docs/runtime-providers.md)。
 
@@ -163,7 +163,7 @@ cp .env.example .env
 - **本机 CLI**：已登录 `codex` 或 `claude` CLI 时，Neko 启动时自动检测并加入模型选择器。
 - **DeepSeek / OpenAI 兼容接口**：启动后在「模型与额度」中图形化验证并绑定密钥（保存于项目外的 `$AGENT_HOME/secrets.json`），或在 `.env` 中配置 `FAST_PROVIDER=deepseek` 与 `DEEPSEEK_API_KEY`。
 - **本机 Ollama**：启动本地 Ollama 并配置 `OLLAMA_FAST_MODEL`；额外设置 `OLLAMA_EMBED_MODEL=bge-m3` 可开启本地语义检索。
-- **更多模型**：通过插件市场安装官方「自定义模型与代理」插件扩展第三方执行器。
+- **更多模型**：可通过 OpenAI 兼容网关或基于 `runtime_provider` 机制的插件接入；官方「接入自定义 AI 模型」插件可配置兼容服务与自定义执行器。
 
 <details>
 <summary>可选：启用独立的 DeepSeek DSH 执行器</summary>
