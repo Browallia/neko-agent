@@ -66,6 +66,7 @@ import {
 import { DevicesDialog, SidebarDevicesButton } from "./components/devices-dialog";
 import { todoReminderLabel } from "./lib/todo-reminders";
 import { installAppViewport } from "./lib/app-viewport";
+import { installMobileSidebarSwipe } from "./lib/mobile-sidebar-swipe";
 import { installChatScroll } from "./lib/chat-scroll";
 import { createPwaInstall } from "./lib/pwa-install";
 import { continuationTakeovers, decisionForTurn, dismissDecision, latestPendingDecision, type DismissMode } from "./lib/decision-ui";
@@ -464,6 +465,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const plugins = view === "插件";
   const workbench = view.startsWith("#");
   const wiki = view === "Wiki";
+  const sidebarSwipeCanOpen = !wiki && (!workbench || Boolean(topicRoute));
   const [spaces, setSpaces] = useState<Space[]>([]);
   const [spaceName, setSpaceName] = useState<string>();
   const [newSpaceIcon, setNewSpaceIcon] = useState("");
@@ -643,6 +645,16 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [error, setError] = useState("");
   const input = useRef<HTMLTextAreaElement>(null);
   const feed = useRef<HTMLElement>(null);
+  const sidebar = useRef<HTMLElement>(null);
+  const sidebarMask = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const main = feed.current;
+    const nav = sidebar.current;
+    const mask = sidebarMask.current;
+    if (locked || !main || !nav || !mask) return;
+    return installMobileSidebarSwipe({ main, sidebar: nav, mask, open: mobile,
+      allowOpen: sidebarSwipeCanOpen, setOpen: setMobile });
+  }, [locked, mobile, view, sidebarSwipeCanOpen]);
   const thread = useRef<HTMLElement>(null);
   const chatScroll = useRef<ReturnType<typeof installChatScroll>>(null);
   const [showReturnButton, setShowReturnButton] = useState(false);
@@ -2858,8 +2870,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       <OpenMarkdownArtifact.Provider value={openMarkdownArtifact}>
       {!locked && (
         <>
-          <aside data-neko-part="sidebar">{navBody}</aside>
-          <button className="mask" aria-label="关闭导航" title="关闭导航"
+          <aside ref={sidebar} data-neko-part="sidebar">{navBody}</aside>
+          <button ref={sidebarMask} className="mask" aria-label="关闭导航" title="关闭导航"
             inert={!mobile} onClick={() => setMobile(false)} />
         </>
       )}
