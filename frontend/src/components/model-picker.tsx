@@ -215,6 +215,7 @@ export function ModelPicker({
     return (
       <button
         key={modelId}
+        title={modelId === "default" ? undefined : modelId}
         type="button"
         aria-pressed={isSelected}
         disabled={disabled}
@@ -242,9 +243,6 @@ export function ModelPicker({
           </div>
           {fmt.description !== fmt.raw && (
             <div className="mp-model-desc">{fmt.description}</div>
-          )}
-          {fmt.raw !== "default" && fmt.channelTone !== "api" && (
-            <div className="mp-model-raw">{fmt.raw}</div>
           )}
         </div>
         <span className="mp-check-slot">{isSelected && <Check />}</span>
@@ -363,12 +361,12 @@ export function ModelPicker({
                 <div className="mp-single-card">
                   <p>
                     {focusedProvider === "auto"
-                      ? `自动跟随路由规则 (instructions.md) 与服务端配置。当前解析为：${autoModel || "未配置"}`
+                      ? `按你的偏好自动选择模型。当前使用：${autoModel ? formatModelDisplay(autoProvider || "auto", autoModel).title : "尚未选择"}`
                       : focusedProvider === "local"
                         ? "完全离线运行，不消耗任何订阅或云端余额，适合快速分类记事与待办管理。"
                         : focusedConfigured
                           ? `本机私有模型运行（${modelsByProvider.ollama}），数据不离开本机。`
-                          : "当前来源未配置，请在「账号与额度」中完成 CLI 登录或绑定 API Key。"}
+                          : "此来源还不能使用。请到「模型与额度」登录账号或填写服务密钥。"}
                   </p>
                   {focusedConfigured && (
                     <button

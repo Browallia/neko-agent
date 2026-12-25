@@ -955,9 +955,6 @@ export function PluginViewCard({
             {current.plugin_name && (
               <span className="pvc-badge">{current.plugin_name}</span>
             )}
-            <span className="pvc-badge">
-              {current.mode === "sandbox_html" ? "沙箱看板" : "原生看板"}
-            </span>
           </div>
           {current.subtitle && <p className="pvc-subtitle">{current.subtitle}</p>}
         </div>
@@ -1000,7 +997,7 @@ export function PluginViewCard({
             <p className="pvc-fallback">{current.fallback_markdown}</p>
           ) : (
             <p className="pvc-deferred-hint">
-              已按视图偏好开启「点击展开」模式，点击下方按钮按当前最新数据实时渲染看板。
+              展开后会加载最新数据。
             </p>
           )}
           <button
@@ -1010,13 +1007,13 @@ export function PluginViewCard({
             onClick={() => void triggerRender()}
           >
             {loading ? <Loader2 className="spin" /> : <Play />}
-            {loading ? "渲染中…" : "点击渲染看板"}
+            {loading ? "正在加载…" : "展开查看"}
           </button>
         </div>
       ) : loading && !hasContent ? (
         <div className="pvc-empty">
           <Loader2 className="spin" aria-hidden="true" />
-          <span>正在实时渲染看板…</span>
+          <span>正在加载看板…</span>
         </div>
       ) : current.status === "error" ? (
         <div className="pvc-error" role="alert">

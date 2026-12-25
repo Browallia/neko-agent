@@ -124,7 +124,7 @@ for (const [layout, width, height, mobile] of [["mobile-390", 390, 844, true], [
     assert.equal(fbox.height, 32);
     const send = sheet.getByRole("button", { name: "发送给子任务" });
     const sendBox = await size(send, 34);
-    const steer = sheet.getByRole("radio", { name: /立即纠偏/ });
+    const steer = sheet.getByRole("radio", { name: /立刻调整方向/ });
     const steerBox = await box(steer);
     assert.equal(steerBox.height, 32);
     assert.ok(await stop.evaluate(el => getComputedStyle(el).borderTopWidth === "0px"));

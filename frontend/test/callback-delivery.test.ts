@@ -184,8 +184,8 @@ test("a continuation banner distinguishes a circuit break from an ordinary failu
   const root = createRoot(container);
   t.after(() => act(() => root.unmount()));
   for (const [status, halt_reason, label] of [
-    ["failed", "repeated_env_sandbox", "已熔断"],
-    ["cancelled", "chain_circuit_broken", "已熔断"],
+    ["failed", "repeated_env_sandbox", "已自动暂停"],
+    ["cancelled", "chain_circuit_broken", "已自动暂停"],
     ["failed", null, "未完成"],
     ["cancelled", undefined, "已停止"],
   ] as const) {

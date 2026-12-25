@@ -25,7 +25,7 @@ export const PROVIDER_META: Record<ProviderKey, ProviderMeta> = {
   auto: {
     key: "auto",
     name: "智能自动",
-    tagline: "按路由规则自动选择模型",
+    tagline: "按你的偏好自动选择模型",
     color: "var(--accent-primary)",
     soft: "var(--accent-soft)",
     track: "var(--accent-ring)",
@@ -33,7 +33,7 @@ export const PROVIDER_META: Record<ProviderKey, ProviderMeta> = {
   agy: {
     key: "agy",
     name: "AGY",
-    tagline: "本机 CLI · 深度推理与工具调用",
+    tagline: "本机运行 · 适合复杂分析",
     color: "var(--brand-agy)",
     soft: "var(--brand-agy-soft)",
     track: "var(--brand-agy-track)",
@@ -42,7 +42,7 @@ export const PROVIDER_META: Record<ProviderKey, ProviderMeta> = {
   codex: {
     key: "codex",
     name: "Codex",
-    tagline: "本机 CLI · 代码与工程分析",
+    tagline: "本机运行 · 适合写代码和分析项目",
     color: "var(--brand-codex)",
     soft: "var(--brand-codex-soft)",
     track: "var(--brand-codex-track)",
@@ -51,7 +51,7 @@ export const PROVIDER_META: Record<ProviderKey, ProviderMeta> = {
   claude: {
     key: "claude",
     name: "Claude",
-    tagline: "本机 CLI · 对话与工具调用",
+    tagline: "本机运行 · 适合对话和处理任务",
     color: "var(--brand-claude)",
     soft: "var(--brand-claude-soft)",
     track: "var(--brand-claude-track)",
@@ -60,7 +60,7 @@ export const PROVIDER_META: Record<ProviderKey, ProviderMeta> = {
   dsh: {
     key: "dsh",
     name: "DeepSeek DSH",
-    tagline: "本机 CLI · DeepSeek Harness",
+    tagline: "在本机使用 DeepSeek 处理任务",
     color: "var(--brand-deepseek)",
     soft: "var(--brand-deepseek-soft)",
     track: "var(--brand-deepseek-track)",
@@ -69,7 +69,7 @@ export const PROVIDER_META: Record<ProviderKey, ProviderMeta> = {
   deepseek: {
     key: "deepseek",
     name: "DeepSeek",
-    tagline: "云端 API · 流畅对话与工具调用",
+    tagline: "云端服务 · 适合对话和处理任务",
     color: "var(--brand-deepseek)",
     soft: "var(--brand-deepseek-soft)",
     track: "var(--brand-deepseek-track)",
@@ -146,10 +146,10 @@ function describeModel(provider: string, raw: string): ModelDisplay {
     const pName =
       PROVIDER_META[provider as ProviderKey]?.name || provider.toUpperCase();
     return {
-      title: "CLI 默认模型",
+      title: "本机默认模型",
       tier: "默认",
       tierTone: "default",
-      description: `跟随本机 ${pName} CLI 默认配置`,
+      description: `使用本机为 ${pName} 设置的默认模型`,
       raw: "default",
     };
   }
@@ -159,7 +159,7 @@ function describeModel(provider: string, raw: string): ModelDisplay {
       title: reasoner ? "DeepSeek Reasoner" : "DeepSeek Chat",
       tier: reasoner ? "推理" : "标准",
       tierTone: reasoner ? "high" : "medium",
-      description: "通过 Codex CLI 运行 · 使用 DeepSeek API 余额",
+      description: "通过本机 Codex 运行 · 使用 DeepSeek 的服务余额",
       raw,
     };
   }
@@ -182,10 +182,10 @@ function describeModel(provider: string, raw: string): ModelDisplay {
     .replace(/^GPT (?=[0-9])/, "GPT-")
     .replace(/^(Claude \w+ \d+) (\d+)(?= |$)/, "$1.$2");
   const tierMap: Record<string, [string, ModelDisplay["tierTone"], string]> = {
-    xhigh: ["XHigh", "xhigh", "深度推理档位"],
-    high: ["High", "high", "高推理档位"],
-    medium: ["Medium", "medium", "均衡推理档位"],
-    low: ["Low", "low", "快速响应档位"],
+    xhigh: ["极深", "xhigh", "适合深入分析"],
+    high: ["深度", "high", "适合复杂分析"],
+    medium: ["均衡", "medium", "兼顾速度与分析深度"],
+    low: ["轻度", "low", "适合快速问答"],
   };
   const parsedTier = tierRaw ? tierMap[tierRaw] : undefined;
   return {

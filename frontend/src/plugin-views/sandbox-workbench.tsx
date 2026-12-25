@@ -77,7 +77,7 @@ export function SandboxWorkbench({ slot, bridge, signal, readAssets }: {
 
   return <>
     {status === "loading" && <p role="status">正在加载{label}…</p>}
-    {status === "failed" && <div role="alert"><p>无法加载沙箱工作台</p>
+    {status === "failed" && <div role="alert"><p>页面加载失败，请重试</p>
       <button type="button" onClick={() => setAttempt(n => n + 1)}>重试</button></div>}
     <div className="sandbox-workbench" ref={container} />
   </>;

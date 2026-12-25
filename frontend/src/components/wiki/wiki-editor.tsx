@@ -108,7 +108,7 @@ export default function WikiEditor({ page, index, saving, onDirty, save, cancel,
         <button className="primary" type="submit" disabled={saving || !draft.title.trim()}>{saving ? "保存中…" : "保存"}</button>
       </div>
     </div>
-    <p className="wiki-edit-hint">手工修订会保护正文，自动沉淀将追加到演进日志。保存时 H1/H2 会降为 H3/H4。</p>
+    <p className="wiki-edit-hint">手动修改后，系统不会覆盖你的正文，自动整理的内容会另记在演进日志里。标题会自动适配页面层级。</p>
     <details className="wiki-edit-properties">
       <summary>页面属性与摘要</summary>
       <div>
@@ -128,9 +128,9 @@ export default function WikiEditor({ page, index, saving, onDirty, save, cancel,
       <div className="wiki-cm" hidden={mode === "preview"} ref={host} />
       {mode !== "edit" && <div className="wiki-edit-preview">{preview(draft)}</div>}
     </div>
-    {mode !== "preview" && <div className="wiki-edit-tools" aria-label="Markdown 快捷工具">
-      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("[[", "", true)}>[[ 双链</button>
-      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("\n### ")}>H3</button>
+    {mode !== "preview" && <div className="wiki-edit-tools" aria-label="编辑快捷工具">
+      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("[[", "", true)}>关联页面</button>
+      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("\n### ")}>小标题</button>
       <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("**", "**")}>粗体</button>
       <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("\n- ")}>列表</button>
       <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("\n> [!note]\n> ")}>提示块</button>

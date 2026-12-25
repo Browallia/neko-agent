@@ -107,7 +107,7 @@ test("device launcher works expanded, on the 40px rail, and in the mobile drawer
       const dialog = page.getByRole("dialog", { name: "设备与连接" });
       await dialog.getByRole("img", { name: "设备连接二维码" }).waitFor();
       assert.equal(await dialog.getAttribute("data-neko-protected"), "device-pairing");
-      assert.equal(await dialog.getByText(/当前仅监听本机/).count(), 0);
+      assert.equal(await dialog.getByText(/当前仅允许本机访问/).count(), 0);
       const link = dialog.getByRole("textbox", { name: "设备连接链接" });
       assert.equal(await link.inputValue(), "https://example.net/neko/?pair=ABCD2345");
       if (layout === "expanded") {

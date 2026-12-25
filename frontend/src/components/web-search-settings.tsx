@@ -46,15 +46,16 @@ export function WebSearchSettings({
       <label>
         <span>联网模式</span>
         <select value={mode} onChange={(event) => setMode(event.target.value)}>
-          <option value="auto">自动 · 原生优先</option>
-          <option value="native">仅原生</option>
-          <option value="builtin">仅内置</option>
+          <option value="auto">优先用模型自带搜索</option>
+          <option value="native">仅用模型自带搜索</option>
+          <option value="builtin">仅让 Neko 代为搜索</option>
           <option value="off">关闭</option>
         </select>
       </label>
+      <p>模型自带搜索由模型服务提供；Neko 也可以通过下方选定的服务代为搜索网页。</p>
       {editable && <>
         <label>
-          <span>内置搜索</span>
+          <span>Neko 使用的搜索服务</span>
           <select value={provider} onChange={(event) => {
             setProvider(event.target.value);
             setKey("");
@@ -66,16 +67,20 @@ export function WebSearchSettings({
           </select>
         </label>
         {provider === "searxng" && <label>
-          <span>SearXNG 地址</span>
+          <span>自建 SearXNG 搜索服务的地址</span>
           <input type="url" value={url} onChange={(event) => setUrl(event.target.value)}
             placeholder="https://search.example.org" maxLength={2048} required />
         </label>}
-        {usesKey && <label>
-          <span>API Key</span>
-          <input type="password" autoComplete="new-password" value={key}
-            maxLength={512} onChange={(event) => setKey(event.target.value)}
-            placeholder={hasKey ? "已配置，留空保留" : "输入 API Key"} />
-        </label>}
+        {usesKey && <>
+          <label>
+            <span>搜索服务密钥</span>
+            <input type="password" autoComplete="new-password" value={key}
+              maxLength={512} onChange={(event) => setKey(event.target.value)}
+              placeholder={hasKey ? "已配置，留空保留" : "粘贴搜索服务提供的密钥"} />
+          </label>
+          <a href={provider === "tavily" ? "https://app.tavily.com/" : "https://brave.com/search/api/"}
+            target="_blank" rel="noopener noreferrer">前往 {provider === "tavily" ? "Tavily" : "Brave"} 官网获取密钥 ↗</a>
+        </>}
       </>}
       <div className="web-search-actions">
         <button type="submit" className="primary" disabled={busy}>保存联网设置</button>

@@ -67,22 +67,22 @@ const capabilityLabels: EnumLabels = {
   service: "后台服务",
   skills: "内置技能",
   briefing: "每日/每周简报",
-  digest: "摘要与 Dreaming 事实",
+  digest: "摘要与记忆整理",
   views: "交互式看板",
 };
 
 const permissionLabels: EnumLabels = {
   "network:outbound": "可向外部服务发起网络请求",
   "network:outbound:*": "可向任意域名发起网络请求",
-  "network:loopback": "可访问本机回环地址（127.0.0.1 / localhost）",
+  "network:loopback": "可连接与 Neko 在同一台设备上运行的服务",
   "network:private": "可向局域网或私有 VPN 发起 HTTPS 请求",
   "secrets:own": "可读取和管理此插件自己的密钥与令牌",
   "attention:publish": "可向主会话发布提醒和待确认事项",
-  "runtime:invoke": "可调用宿主的模型运行时执行任务",
+  "runtime:invoke": "可使用已配置的 AI 模型执行任务",
   "runtime:provider": "可注册模型执行器",
   "runtime:codex_profile": "可使用隔离的 Codex 配置",
   "storage:own": "可读写此插件自己的本地数据",
-  "host:info": "可读取 Neko 宿主运行信息",
+  "host:info": "可查看 Neko 的运行信息",
   "http:webhook": "可通过专用回调地址接收外部请求",
   "webhooks:ingress": "可通过专用回调地址接收外部请求",
 };
@@ -559,33 +559,33 @@ function PluginDreamingPrivacy({ plugin, scope, api, busy, savePreferences }: {
     if (!busy && savePreferences) void savePreferences({ digest }).catch(() => {});
   }
   return <div className="plugin-pref-block plugin-dreaming-privacy">
-    <h4><ShieldCheck aria-hidden="true" />摘要与 Dreaming 隐私控制</h4>
+    <h4><ShieldCheck aria-hidden="true" />记忆整理与隐私</h4>
     <label className="plugin-pref-row plugin-dream-switch">
       <span>
-        <strong>参与 Dreaming 夜间复盘</strong>
-        <small>每次最多采纳 5 条、320 字插件事实，不加入主会话上下文。设置只影响后续复盘。</small>
+        <strong>参与夜间记忆整理</strong>
+        <small>每次整理最多参考 5 条、共 320 字的插件记录，不会直接放入聊天中。只影响之后的整理。</small>
       </span>
-      <input type="checkbox" role="switch" aria-label="参与 Dreaming 夜间复盘" checked={enabled}
+      <input type="checkbox" role="switch" aria-label="参与夜间记忆整理" checked={enabled}
         disabled={busy || !savePreferences} onChange={e => update({ dreaming_enabled: e.target.checked })} />
     </label>
     <p className="plugin-field-description">
-      清单敏感度 <span className="plugin-digest-sensitivity" data-sensitivity={scope.sensitivity}>
-        {scope.sensitivity} · {digestSensitivityLabels[scope.sensitivity]}{scope.sensitivity === "sensitive" && " · 默认关闭"}
+      数据隐私级别： <span className="plugin-digest-sensitivity" data-sensitivity={scope.sensitivity}>
+        {digestSensitivityLabels[scope.sensitivity]}{scope.sensitivity === "sensitive" && " · 默认关闭"}
       </span>
-      <span className="plugin-privacy-description">{scope.sensitivity === "normal" ? "常规事实可由本地或云端模型处理。" :
-        scope.sensitivity === "personal" ? "发送前移除路径、邮箱、链接查询参数与片段，以及凭证。" : "敏感事实默认不发往云端；以下开关可单独授权。"}</span>
+      <span className="plugin-privacy-description">{scope.sensitivity === "normal" ? "常规记录可由本机或云端模型处理。" :
+        scope.sensitivity === "personal" ? "发送给云端前会移除文件路径、邮箱、网址中的附加信息和密钥等凭证。" : "敏感记录默认不发给云端模型。你可以在下方单独授权。"}</span>
     </p>
     <div className="plugin-dream-route">
-      <div className="plugin-dream-route-head"><span><LockKeyhole aria-hidden="true" />夜间模型门禁</span>
-        <small>首选路由：{route ? routeLabels[route] : "读取中"}</small>
+      <div className="plugin-dream-route-head"><span><LockKeyhole aria-hidden="true" />夜间隐私保护</span>
+        <small>夜间整理使用：{route ? routeLabels[route] : "读取中"}</small>
       </div>
       <label className="plugin-pref-row plugin-dream-switch">
         <span>
-          <strong>允许云端处理敏感事实</strong>
-          <small>首选路由未配置时，敏感事实不参与复盘。{allowCloud ? "允许云端 · 敏感事实也可能发往云端模型。" :
-            "仅本地模型 · 首选路由为云端时，报告标注跳过的敏感来源。"}</small>
+          <strong>允许云端模型处理敏感记录</strong>
+          <small>没设置夜间整理模型时，会跳过敏感记录。{allowCloud ? "启用后，敏感记录也可能发给云端模型。" :
+            "关闭后，仅本机模型可处理敏感记录。若使用云端模型，报告会注明跳过了哪些来源。"}</small>
         </span>
-        <input type="checkbox" role="switch" aria-label="允许云端处理敏感事实" checked={allowCloud}
+        <input type="checkbox" role="switch" aria-label="允许云端模型处理敏感记录" checked={allowCloud}
           disabled={busy || !savePreferences || (!enabled && !allowCloud)} onChange={e => update({ allow_cloud_dreaming: e.target.checked })} />
       </label>
     </div>
@@ -618,7 +618,7 @@ function PluginDisplayPreferences({
   const bundledSkills = plugin.bundled_skills ?? [];
   const hasSkills = capabilities.includes("skills") && bundledSkills.length > 0;
   const declaredViews = normalizeDeclaredViews(plugin);
-  const hasViews = capabilities.includes("views") || declaredViews.length > 0;
+  const hasViews = declaredViews.length > 0;
 
   const [previewViewId, setPreviewViewId] = useState<string>(declaredViews[0]?.id ?? "");
   const [previewCard, setPreviewCard] = useState<PluginViewCardData | null>(null);
@@ -748,7 +748,7 @@ function PluginDisplayPreferences({
     <section className="plugin-group plugin-display-prefs" aria-label="展示与能力偏好">
       <h3>展示与能力偏好</h3>
       <p className="plugin-field-description">
-        按插件设置简报、夜间复盘、内置 Skill 与看板偏好。
+        选择此插件是否参与简报和夜间记忆整理，以及如何使用它的技能和看板。
       </p>
 
       {hasBriefing && (
@@ -861,9 +861,9 @@ function PluginDisplayPreferences({
 
       {hasSkills && (
         <div className="plugin-pref-block">
-          <h4>内置 Skill 开关</h4>
+          <h4>插件自带技能</h4>
           <p className="plugin-field-description">
-            与「Dreaming 记忆 → Skills」列表状态实时同步；停用后不再注入主对话系统提示词。
+            开关状态与「记忆整理 → 常用技能」一致。关闭后，主对话不会再自动使用这项技能。
           </p>
           <ul className="plugin-skill-pref-list">
             {bundledSkills.map((sk) => (
@@ -882,7 +882,7 @@ function PluginDisplayPreferences({
                 </span>
                 <input
                   type="checkbox"
-                  aria-label={`开关内置 Skill ${sk.title}`}
+                  aria-label={`启用自带技能 ${sk.title}`}
                   checked={sk.enabled}
                   disabled={busy || !toggleBundledSkill}
                   onChange={(e) => {
@@ -898,126 +898,115 @@ function PluginDisplayPreferences({
       )}
 
       {/* Phase 2 views configuration + live preview */}
-      {(hasViews || !digestScopes?.dreaming) && <div className="plugin-pref-block plugin-views-pref-slot" data-has-views={hasViews}>
+      {hasViews && <div className="plugin-pref-block plugin-views-pref-slot" data-has-views={hasViews}>
         <h4>插件看板偏好</h4>
-        {hasViews ? (
-          <div className="plugin-pref-switches">
-            <label className="plugin-pref-row">
-              <span>
-                <strong>启用该插件的 Dreaming 快捷入口</strong>
-                <small>开启后，可将该插件的视图添加到 Dreaming 记忆抽屉顶部</small>
-              </span>
-              <input
-                type="checkbox"
-                checked={viewsPrefs.quick_entry_enabled}
-                disabled={busy || !savePreferences}
-                onChange={(e) => updateViews({ quick_entry_enabled: e.target.checked })}
-              />
-            </label>
+        <div className="plugin-pref-switches">
+          <label className="plugin-pref-row">
+            <span>
+              <strong>在记忆整理中显示看板入口</strong>
+              <small>开启后，可选哪些看板显示在「记忆整理」顶部。</small>
+            </span>
+            <input
+              type="checkbox"
+              checked={viewsPrefs.quick_entry_enabled}
+              disabled={busy || !savePreferences}
+              onChange={(e) => updateViews({ quick_entry_enabled: e.target.checked })}
+            />
+          </label>
 
-            <ul className="plugin-view-pref-list" aria-label="插件视图列表">
-              {declaredViews.map((v) => (
-                <li key={v.id} className="plugin-view-pref-item" data-view-id={v.id}>
-                  <div className="plugin-view-pref-head">
-                    <div className="plugin-view-pref-info">
-                      <strong>
-                        {v.title}
-                        <small className="plugin-skill-tag">
-                          {v.mode === "sandbox_html" ? "沙箱 HTML" : "原生积木"}
-                        </small>
-                      </strong>
-                      {v.description && <small>{v.description}</small>}
-                    </div>
-                    <button
-                      type="button"
-                      className={`pill plugin-view-preview-pick${activePreviewId === v.id ? " is-active" : ""}`}
-                      onClick={() => setPreviewViewId(v.id)}
-                    >
-                      {activePreviewId === v.id ? "正在预览" : "实时预览"}
-                    </button>
+          <ul className="plugin-view-pref-list" aria-label="插件视图列表">
+            {declaredViews.map((v) => (
+              <li key={v.id} className="plugin-view-pref-item" data-view-id={v.id}>
+                <div className="plugin-view-pref-head">
+                  <div className="plugin-view-pref-info">
+                    <strong>{v.title}</strong>
+                    {v.description && <small>{v.description}</small>}
                   </div>
-                  <div className="plugin-view-pref-controls">
-                    <label>
-                      <input
-                        type="checkbox"
-                        aria-label={`展示视图 ${v.title}`}
-                        checked={v.enabled}
-                        disabled={busy || !savePreferences}
-                        onChange={(e) => updateViewItem(v.id, { enabled: e.target.checked })}
-                      />
-                      <span>是否展示</span>
-                    </label>
-                    <label>
-                      <input
-                        type="checkbox"
-                        aria-label={`实时渲染 ${v.title}`}
-                        checked={v.live_render}
-                        disabled={busy || !savePreferences || !v.enabled}
-                        onChange={(e) => updateViewItem(v.id, { live_render: e.target.checked })}
-                      />
-                      <span>{v.live_render ? "实时渲染" : "点击展开"}</span>
-                    </label>
-                    <label>
-                      <input
-                        type="checkbox"
-                        aria-label={`Dreaming 快捷入口 ${v.title}`}
-                        checked={v.quick_entry_pref}
-                        disabled={
-                          busy ||
-                          !savePreferences ||
-                          !v.enabled ||
-                          !viewsPrefs.quick_entry_enabled
-                        }
-                        onChange={(e) => updateViewItem(v.id, { quick_entry: e.target.checked })}
-                      />
-                      <span>Dreaming 快捷入口</span>
-                    </label>
-                  </div>
-                </li>
-              ))}
-            </ul>
-
-            {activePreviewMeta && (
-              <div className="plugin-view-preview-box" aria-label="视图实时预览">
-                <div className="plugin-view-preview-bar">
-                  <strong>实时预览 · {activePreviewMeta.title}</strong>
-                  <span className="plugin-field-description">
-                    {activePreviewMeta.live_render ? "实时渲染模式" : "点击展开模式"}
-                  </span>
+                  <button
+                    type="button"
+                    className={`pill plugin-view-preview-pick${activePreviewId === v.id ? " is-active" : ""}`}
+                    onClick={() => setPreviewViewId(v.id)}
+                  >
+                    {activePreviewId === v.id ? "正在预览" : "实时预览"}
+                  </button>
                 </div>
-                {!activePreviewMeta.enabled ? (
-                  <p className="plugin-field-description plugin-views-slot-hint">
-                    该视图已关闭展示，勾选「是否展示」后即可实时预览。
-                  </p>
-                ) : !activePreviewMeta.ready ? (
-                  <p className="plugin-field-description plugin-views-slot-hint">
-                    请先启用插件并完成必填配置，保存后将基于插件真实数据实时预览此视图。
-                  </p>
-                ) : previewLoading && !previewCard ? (
-                  <p className="plugin-field-description plugin-views-slot-hint">
-                    正在基于插件实时数据渲染预览…
-                  </p>
-                ) : previewError ? (
-                  <p className="plugin-config-notice" data-tone="error" role="alert">
-                    {previewError}
-                  </p>
-                ) : previewCard ? (
-                  <PluginViewCard
-                    card={previewCard}
-                    renderView={renderViewViaApi}
-                    surface="plugin_preview"
-                    compact
-                    allowDisabled
-                  />
-                ) : null}
+                <div className="plugin-view-pref-controls">
+                  <label>
+                    <input
+                      type="checkbox"
+                      aria-label={`展示视图 ${v.title}`}
+                      checked={v.enabled}
+                      disabled={busy || !savePreferences}
+                      onChange={(e) => updateViewItem(v.id, { enabled: e.target.checked })}
+                    />
+                    <span>是否展示</span>
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      aria-label={`默认直接显示 ${v.title}`}
+                      checked={v.live_render}
+                      disabled={busy || !savePreferences || !v.enabled}
+                      onChange={(e) => updateViewItem(v.id, { live_render: e.target.checked })}
+                    />
+                    <span>{v.live_render ? "默认直接显示" : "点击后再加载"}</span>
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      aria-label={`记忆整理快捷入口 ${v.title}`}
+                      checked={v.quick_entry_pref}
+                      disabled={
+                        busy ||
+                        !savePreferences ||
+                        !v.enabled ||
+                        !viewsPrefs.quick_entry_enabled
+                      }
+                      onChange={(e) => updateViewItem(v.id, { quick_entry: e.target.checked })}
+                    />
+                    <span>记忆整理快捷入口</span>
+                  </label>
+                </div>
+              </li>
+            ))}
+          </ul>
+
+          {activePreviewMeta && (
+            <div className="plugin-view-preview-box" aria-label="视图实时预览">
+              <div className="plugin-view-preview-bar">
+                <strong>实时预览 · {activePreviewMeta.title}</strong>
+                <span className="plugin-field-description">
+                  {activePreviewMeta.live_render ? "默认直接显示" : "点击后再加载"}
+                </span>
               </div>
-            )}
-          </div>
-        ) : (
-          <p className="plugin-field-description plugin-views-slot-hint">
-            当前插件未声明看板视图（views）。声明后，可在此配置视图展示、渲染方式、Dreaming 快捷入口并实时预览。
-          </p>
-        )}
+              {!activePreviewMeta.enabled ? (
+                <p className="plugin-field-description plugin-views-slot-hint">
+                  该视图已关闭展示，勾选「是否展示」后即可实时预览。
+                </p>
+              ) : !activePreviewMeta.ready ? (
+                <p className="plugin-field-description plugin-views-slot-hint">
+                  请先启用插件并完成必填配置，保存后将基于插件真实数据实时预览此视图。
+                </p>
+              ) : previewLoading && !previewCard ? (
+                <p className="plugin-field-description plugin-views-slot-hint">
+                  正在加载最新数据以供预览…
+                </p>
+              ) : previewError ? (
+                <p className="plugin-config-notice" data-tone="error" role="alert">
+                  {previewError}
+                </p>
+              ) : previewCard ? (
+                <PluginViewCard
+                  card={previewCard}
+                  renderView={renderViewViaApi}
+                  surface="plugin_preview"
+                  compact
+                  allowDisabled
+                />
+              ) : null}
+            </div>
+          )}
+        </div>
       </div>}
     </section>
   );
@@ -1159,11 +1148,18 @@ export function PluginConfigPage({ plugin, api, busy, leave, toggle, initiallyOp
             <section className="plugin-group">
               <h3>插件信息</h3>
               <dl>
-                <dt>插件 ID</dt><dd><code>{plugin.manifest.id}</code></dd>
                 <dt>版本</dt><dd>v{plugin.manifest.version}</dd>
                 <dt>来源</dt><dd>{source}</dd>
-                <dt>SHA-256 指纹</dt><dd><code title={plugin.fingerprint}>{plugin.fingerprint}</code></dd>
               </dl>
+              <details>
+                <summary>技术信息</summary>
+                <dl>
+                  <dt>插件 ID</dt><dd><code>{plugin.manifest.id}</code></dd>
+                  <dt>SHA-256 指纹</dt><dd><code title={plugin.fingerprint}>{plugin.fingerprint}</code></dd>
+                </dl>
+                {permissions.length > 0 && <ul>{permissions.map(permission =>
+                  <li key={permission}><code>{permission}</code></li>)}</ul>}
+              </details>
               {plugin.update_source && <button type="button" className="pill" disabled={busy} onClick={update}>检查并更新</button>}
             </section>
             {(capabilities.length > 0 || permissions.length > 0) && <section className="plugin-group">
@@ -1174,7 +1170,7 @@ export function PluginConfigPage({ plugin, api, busy, leave, toggle, initiallyOp
                 </li>)}
               </ul>}
               {permissions.length > 0 && <ul className="plugin-permissions" aria-label="插件声明的权限">
-                {permissions.map((permission) => <li key={permission}>{permissionLabel(permission)}<small>{permission}</small></li>)}
+                {permissions.map((permission) => <li key={permission}>{permissionLabel(permission)}</li>)}
               </ul>}
             </section>}
             <section className="plugin-group plugin-danger-zone" data-neko-protected="plugin-controls">

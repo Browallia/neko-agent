@@ -300,9 +300,9 @@ export function PluginNav({ catalog, loadError, active, onClick }: {
 
 const sourceLabels: Record<SourceKind, string> = {
   github: "GitHub 仓库",
-  registry: "自定义插件索引",
+  registry: "自选插件来源",
   local: "本地目录",
-  archive: "本地 tar.gz 归档",
+  archive: "本地安装包 (.tar.gz)",
 };
 
 function jsonPost(body: object): RequestInit {
@@ -327,31 +327,37 @@ function PluginTrustDialog({ item, confirm, dismiss }: { item: Plugin; confirm()
       <SheetHandle />
       <Icon size={22} aria-hidden="true" />
       <div><h2 id={heading}>启用「{item.manifest.name}」</h2>
-        {tier && <span className="plugin-trust-tier">{high ? "高信任同源工作台" : "沙箱隔离工作台"} · <code>{tier}</code></span>}
+        {tier && <span className="plugin-trust-tier">{high ? "可访问主界面与登录状态" : "插件页面隔离运行"}</span>}
       </div>
     </header>
     <div className="plugin-trust-body">
-      {high ? <p><strong>与主界面同源运行。</strong>桥接接口虽限制作用域，工作台脚本仍能访问主界面、浏览器存储及登录令牌。只为你信任的来源启用。</p>
-        : tier && <p><strong>异源沙箱，不暴露登录令牌。</strong>工作台不能读主界面或宿主存储，CSP 阻止外部资源加载与直接网络 API；宿主桥只代理本插件能力。</p>}
-      {item.theme ? <p><strong>外观主题</strong><br />只改变外观，不添加功能，也不会主动联网。</p>
-        : <p>上述隔离仅适用于工作台前端。插件的后端代码仍在 Neko 宿主进程中运行。</p>}
-      <div><strong>声明权限</strong>
+      {high ? <p>插件页面可读取主界面和浏览器保存的登录信息。<strong>只在信任插件作者和来源时启用。</strong></p>
+        : tier && <p>插件页面独立运行，无法直接读取主界面或登录信息，也不能直接联网，但仍可使用 Neko 提供的本插件功能。</p>}
+      {item.theme ? <p>仅改变界面外观，不运行后台程序，也不能联网。</p>
+        : <p>插件的后台程序会在 Neko 中运行，不受页面隔离限制。</p>}
+      <div><strong>插件申请的权限</strong>
         {item.manifest.permissions?.length ? <ul>{item.manifest.permissions.map(permission =>
-          <li key={permission}>{permissionLabel(permission)} <code>{permission}</code></li>)}</ul> : <p>无</p>}
+          <li key={permission}>{permissionLabel(permission)}</li>)}</ul> : <p>无</p>}
       </div>
       <div className="plugin-trust-fingerprint">
         <span>来源：{item.update_source ? sourceLabels[item.update_source] : item.trust_level === "official" ? "内置" : "本地"}</span>
-        <span>SHA-256 指纹</span><code>{item.fingerprint}</code>
+        <details>
+          <summary>查看技术细节</summary>
+          {tier && <p>页面运行方式：<code>{tier}</code></p>}
+          <span>SHA-256 指纹</span><code>{item.fingerprint}</code>
+          {!!item.manifest.permissions?.length && <ul>{item.manifest.permissions.map(permission =>
+            <li key={permission}><code>{permission}</code></li>)}</ul>}
+        </details>
       </div>
       {high && <label className="plugin-trust-ack">
         <input type="checkbox" checked={acknowledged} onChange={e => setAcknowledged(e.target.checked)} />
-        我了解同源工作台的风险，并信任此插件来源。
+        我了解插件可以读取登录信息，并信任此插件来源。
       </label>}
     </div>
     <footer>
       <button type="button" className="pill" onClick={dismiss}>{high ? "暂不启用" : "取消"}</button>
       <button type="button" className="primary" disabled={high && !acknowledged} onClick={confirm}>
-        {high ? "确认高信任并启用" : "信任并启用"}</button>
+        {high ? "确认风险并启用" : "信任并启用"}</button>
     </footer>
   </ModalDialog>;
 }
@@ -393,7 +399,7 @@ function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installEx
       if (signal.aborted) return;
       const detail = err instanceof Error ? err.message : "插件请求失败";
       setError(reading && mode === "official"
-        ? `暂时无法读取官方插件市场（${detail}）。可在来源中切换到自定义索引或本地目录。`
+        ? `暂时无法读取官方插件市场（${detail}）。可改用其他插件来源，或从本机文件夹安装。`
         : detail);
     } finally {
       if (!signal.aborted) {
@@ -417,10 +423,10 @@ function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installEx
   }
 
   const inputLabels = {
-    github: "仓库 URL",
-    registry: "索引 URL 或宿主机文件",
-    local: "宿主机目录",
-    archive: "宿主机归档文件",
+    github: "GitHub 项目地址",
+    registry: "插件来源地址或本机文件路径",
+    local: "本机文件夹路径",
+    archive: "本机安装包路径",
   };
   const placeholders = {
     github: "https://github.com/owner/repo",
@@ -457,27 +463,27 @@ function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installEx
           </label>
         )}
         {kind !== "registry" && (
-          <label className="plugin-field">插件 ID（多插件来源必填）
-            <input value={pluginId} maxLength={48} onChange={(event) => setPluginId(event.target.value)} />
+          <label className="plugin-field">指定插件（来源包含多个插件时必填）
+            <input value={pluginId} placeholder="填来源中列出的插件标识" maxLength={48} onChange={(event) => setPluginId(event.target.value)} />
           </label>
         )}
-        {kind === "registry" && <div role="group" className="theme-categories" aria-label="市场索引插件筛选">
+        {kind === "registry" && <div role="group" className="theme-categories" aria-label="插件市场筛选">
           <button type="button" className="pill" aria-pressed={!themesOnly} onClick={() => setThemesOnly(false)}>全部插件</button>
           <button type="button" className="pill" aria-pressed={themesOnly} onClick={() => setThemesOnly(true)}>仅外观主题</button>
         </div>}
         <button className="primary" type="submit" disabled={!address}>
-          {kind !== "registry" ? "安装" : items ? "刷新插件列表" : mode === "official" ? "浏览官方插件" : "读取索引"}
+          {kind !== "registry" ? "安装" : items ? "刷新插件列表" : mode === "official" ? "浏览官方插件" : "查看插件列表"}
         </button>
         {pending && <small role="status">正在处理…</small>}
         {error && <p className="plugin-feedback" role="alert">{error}</p>}
-        {items?.length === 0 && <small>{themesOnly ? "索引中暂无外观主题" : "索引中暂无插件"}</small>}
+        {items?.length === 0 && <small>{themesOnly ? "此来源暂无外观主题" : "此来源暂无插件"}</small>}
         {!!items?.length && (
-          <ul className="plugin-grid" aria-label="索引插件">
+          <ul className="plugin-grid" aria-label="可安装插件">
             {items.map((item) => (
               <li key={item.id} className="plugin-market-item">
-                <strong>{item.name} {item.runtime_type === "static_theme" && <span className="theme-static">纯静态</span>}</strong>
+                <strong>{item.name} {item.runtime_type === "static_theme" && <span className="theme-static">外观主题</span>}</strong>
                 {item.description && <p>{item.description}</p>}
-                <small>v{item.latest_version ?? item.version} · 最低宿主版本 {item.min_pa_version || "未声明"}</small>
+                <small>v{item.latest_version ?? item.version}{item.min_pa_version && ` · 需要 Neko ${item.min_pa_version} 或更新版本`}</small>
                 {installedIds.has(item.id) ? <small>已安装</small> : (
                   <button type="button" className="pill" aria-label={`安装 ${item.name}`}
                     onClick={() => void perform(() => installExternal(kind, address, item.id))}>
@@ -537,16 +543,16 @@ function RecommendedThemes({ api, registry, busy, install, market, installed }: 
     return () => controller.abort();
   }, [api, registry]);
   const featured = entries.filter(item => !installed.has(item.id)).slice(0, 2);
-  return <section className="theme-recommendations" aria-label="推荐静态主题">
+  return <section className="theme-recommendations" aria-label="推荐外观主题">
     <div className="theme-recommendation-heading">
-      <h3>推荐静态主题（来自插件市场）</h3>
+      <h3>推荐外观主题（来自插件市场）</h3>
       <button type="button" className="pill" onClick={market}>查看全部 →</button>
     </div>
     {featured.length > 0 && <ul>{featured.map(item => <li className="plugin-group" key={item.id}>
-      <div><strong>{item.name}</strong> <small>v{item.latest_version ?? item.version}</small> <span className="theme-static">纯静态</span></div>
+      <div><strong>{item.name}</strong> <small>v{item.latest_version ?? item.version}</small></div>
       {item.description && <p>{item.description}</p>}
       <div className="theme-recommendation-heading">
-        <small>零代码执行</small>
+        <small>仅改变界面外观</small>
         <button type="button" className="pill" disabled={busy} aria-label={`安装 ${item.name}`}
           onClick={() => void install("registry", registry, item.id).catch(() => {})}>安装</button>
       </div>
@@ -623,7 +629,7 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
           </div>
           {category === "theme" && <div className="theme-section-banner">
             <strong><ShieldCheck size={17} />外观主题</strong>
-            <span>只改变外观，停用或恢复默认即可回到潮汐青</span>
+            <span>仅改变界面外观，不运行后台程序或联网。停用正在使用的主题，即可切回默认外观。</span>
           </div>}
           {!installed.length && <p role="status">没有匹配的插件</p>}
           <ul className={category === "theme" ? "theme-plugin-list" : "plugin-grid"}>
@@ -634,15 +640,13 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
                 <div className="theme-tile-icon"><PaletteIcon size={21} aria-hidden="true" /></div>
                 <div className="theme-tile-copy">
                   <div className="theme-tile-name"><h3>{item.manifest.name}</h3><small>v{item.manifest.version}</small>
-                    <span className="theme-static">外观主题</span>
                     <ThemeSwatches colors={theme.swatches[currentResolvedTheme()]} />
-                    {theme.contrast_warnings.length > 0 && <span className="theme-warning"><TriangleAlert size={12} />低对比度提示</span>}
+                    {theme.contrast_warnings.length > 0 && <span className="theme-warning"><TriangleAlert size={12} />文字可能偏淡</span>}
                   </div>
                   <p>{item.manifest.description}</p>
                   <div className="theme-tile-details">
                     {active && <span className="theme-use-status">当前正在使用</span>}
-                    {!active && theme.contrast_warnings.length > 0 && <span className="theme-warning">最低对比度 {Math.min(...theme.contrast_warnings.map(item => item.ratio)).toFixed(1)}:1</span>}
-                    <small>继承自：{paletteLabels[theme.extends][0]} {paletteLabels[theme.extends][1]} · {item.enabled ? "已就绪" : "已停用"}</small>
+                    <small>基础风格：{paletteLabels[theme.extends][0]} {paletteLabels[theme.extends][1]} · {item.enabled ? "已就绪" : "已停用"}</small>
                   </div>
                 </div>
                 <div className="theme-tile-actions">
@@ -1032,7 +1036,7 @@ export function PluginsView({ api, themeApi = api, directory, navigationGuard, w
               ),
             }),
           });
-          setStatus(enabled ? "已启用插件内置 Skill" : "已停用插件内置 Skill");
+          setStatus(enabled ? "已启用插件自带技能" : "已停用插件自带技能");
         })}
         primary={actionButtons("primary")} secondary={actionButtons("secondary")}
         feedback={feedback} blockedAction={blockedAction && hasDraft}

@@ -24,9 +24,9 @@ export function SkillProposalCard({
   return (
     <article className="skill-briefing-card">
       <div className="skill-briefing-head">
-        <span className="skill-briefing-kicker"><Sparkles aria-hidden="true" /> Skill 建议</span>
+        <span className="skill-briefing-kicker"><Sparkles aria-hidden="true" /> 技能建议</span>
         {skill?.executor && <span className="skill-briefing-executor">
-          执行器 · {formatSkillExecutor(skill.executor)}
+          由谁执行 · {formatSkillExecutor(skill.executor)}
         </span>}
       </div>
       {(skill?.title || skill?.slug) && <div className="skill-briefing-title">{skill.title || skill.slug}</div>}

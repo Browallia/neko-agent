@@ -53,7 +53,7 @@ export default function WikiGlobalGraph({ data, space, focus, lastPage, mobile, 
   if (selected) for (const edge of graph.edges) {
     const neighbor = edge.source === selected.id ? edge.target : edge.target === selected.id ? edge.source : null;
     if (neighbor !== null && !related.has(neighbor)) {
-      const direction = edge.source === selected.id ? "出链" : "反链";
+      const direction = edge.source === selected.id ? "引用了" : "被引用";
       related.set(neighbor, edge.relation_label || (edge.kind === "semantic" ? "共现" : direction));
     }
   }

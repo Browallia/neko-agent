@@ -171,7 +171,7 @@ test("Skill proposal expands in the report and briefing and supports legacy text
   const legacy = container.querySelectorAll(".skill-briefing-card")[1];
   assert.equal(legacy.querySelector(".skill-briefing-fallback")?.textContent, "旧版提案原文");
   assert.equal(Boolean(legacy.querySelector(".skill-briefing-steps")), false);
-  assert.equal(card().querySelector(".skill-briefing-executor")?.textContent?.trim(), "执行器 · Claude");
+  assert.equal(card().querySelector(".skill-briefing-executor")?.textContent?.trim(), "由谁执行 · Claude");
   assert.match(card().textContent!, /仅改错字时跳过/);
   assert.match(card().textContent!, /两次发布均完成核对/);
   const stepList = () => card().querySelector(".skill-briefing-steps ol")!;

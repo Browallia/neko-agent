@@ -108,7 +108,7 @@ for (const [layout, width, height, mobile] of [["mobile", 390, 844, true], ["des
       assert.equal(await heading(failure).getAttribute("aria-expanded"), "true");
       assert.deepEqual(await visibleIds(pipeline), [380, 381, 382]);
       assert.match(await row(pipeline, 381).innerText(), /依赖 #380/);
-      assert.match(await row(pipeline, 380).innerText(), /起始节点/);
+      assert.match(await row(pipeline, 380).innerText(), /第一步/);
       assert.equal(await board.locator(".board-list > .board-row").count(), 4);
       await noOverflow();
       await shot("all");
@@ -123,8 +123,8 @@ for (const [layout, width, height, mobile] of [["mobile", 390, 844, true], ["des
       assert.equal(await heading(pipeline).getAttribute("aria-expanded"), "true", "filters initially reveal matches");
       assert.deepEqual(await visibleIds(board), [381, 382, 373]);
       assert.equal(await row(pipeline, 381).getAttribute("data-match"), "yes");
-      const context = pipeline.getByRole("button", { name: /上下文/ });
-      assert.match(await context.innerText(), /#380 已完成 · 非命中/);
+      const context = pipeline.getByRole("button", { name: /查看完整流程|收起其他任务/ });
+      assert.match(await context.innerText(), /#380 已完成 · 不符合当前筛选/);
       await context.focus();
       await page.keyboard.press("Enter");
       assert.equal(await context.getAttribute("aria-expanded"), "true");
@@ -138,7 +138,7 @@ for (const [layout, width, height, mobile] of [["mobile", 390, 844, true], ["des
       await shot("active");
       await board.getByRole("button", { name: "失败/取消 3", exact: true }).click();
       assert.deepEqual(await visibleIds(board), [376, 372, 370]);
-      await board.getByRole("button", { name: /#375 已完成 · 非命中/ }).click();
+      await board.getByRole("button", { name: /#375 已完成 · 不符合当前筛选/ }).click();
       assert.deepEqual(await visibleIds(board), [375, 376, 372, 370]);
       await noOverflow();
       await shot("error");

@@ -111,9 +111,9 @@ function formatEndpointLabel(provider: string, model: string) {
 }
 
 function formatModeLabel(mode: string) {
-  if (mode === "auto") return "自动压缩";
+  if (mode === "auto") return "自动整理";
   if (mode === "handoff") return "切模型交接";
-  return "手动压缩";
+  return "手动整理";
 }
 
 export function ContextCompactControl({
@@ -239,7 +239,7 @@ export function ContextCompactControl({
   const segments = litContextSegments(state);
   const usage = contextUsagePercent(state);
   const status = level === "critical" ? "临界" : level === "high" ? "偏高" : "正常";
-  const label = state ? `主会话上下文${status}，已使用轮换阈值的 ${usage}%` : "主会话上下文水位加载中";
+  const label = state ? `对话记忆${status}，已用 ${usage}%` : "正在读取对话记忆容量";
   const comp = state?.compaction;
   const limit = Number.isFinite(state?.rotate_limit_tokens) ? state!.rotate_limit_tokens : 0;
   const used = Number.isFinite(state?.context_tokens) ? state!.context_tokens : 0;
@@ -280,7 +280,7 @@ export function ContextCompactControl({
           ref={popRef}
           className="cc-popover"
           role="dialog"
-          aria-label="主会话上下文管理"
+          aria-label="对话记忆管理"
           style={{
             top: coords.top,
             left: coords.left,
@@ -290,35 +290,35 @@ export function ContextCompactControl({
           <div className="cc-head">
             <div className="cc-head-title">
               <SlidersHorizontal />
-              <span>主会话上下文</span>
+              <span>对话记忆</span>
             </div>
             <div className="cc-meter-row">
-              <span title="当前水位"><b className={`cc-level-${level}`}>{status}</b></span>
+              <span title="当前用量"><b className={`cc-level-${level}`}>{status}</b></span>
               <strong>{state ? `${usage}%` : "—"}</strong>
             </div>
-            <button type="button" className="cc-close" aria-label="关闭上下文管理" title="关闭上下文管理"
+            <button type="button" className="cc-close" aria-label="关闭对话记忆管理" title="关闭对话记忆管理"
               onClick={() => { onOpenChange(false); triggerRef.current?.focus(); }}><X /></button>
           </div>
 
           <div className="cc-meter">
-            <div className="cc-meter-track" role="progressbar" aria-label="上下文水位" aria-valuenow={usage} aria-valuemin={0} aria-valuemax={100}>
+            <div className="cc-meter-track" role="progressbar" aria-label="对话记忆容量" aria-valuenow={usage} aria-valuemin={0} aria-valuemax={100}>
               <div className={`cc-meter-fill cc-level-${level}`} style={{ transform: `scaleX(${usage / 100})` }} />
               {limit > 0 && <span className="cc-reserve" style={{ width: `${reserve / limit * 100}%` }} />}
             </div>
             <small className="cc-meter-hint">
-              {state ? `${state.token_source === "measured" ? "实测" : "估算"} ${count(state.context_tokens)} / ${count(state.rotate_limit_tokens)} tokens（轮换阈值）` : "正在读取上下文水位…"}
+              {state ? `${state.token_source === "measured" ? "实测" : "估算"} ${count(state.context_tokens)} / ${count(state.rotate_limit_tokens)} 字词单位` : "正在读取对话记忆容量…"}
             </small>
           </div>
 
           {state && limit > 0 && <dl className="cc-breakdown">
             <dt>{state.token_source === "measured" ? "实测" : "估算"}已用</dt><dd>{used.toLocaleString()}</dd>
-            <dt>预备前可用</dt><dd>{available.toLocaleString()}</dd>
-            <dt>轮换缓冲</dt><dd>{reserve.toLocaleString()}</dd>
-            <dt>未压缩对话</dt><dd>{count(state.uncompacted_turns)} 轮 · {count(state.uncompacted_chars)} 字符</dd>
+            <dt>还可继续聊</dt><dd>{available.toLocaleString()}</dd>
+            <dt>自动整理预留</dt><dd>{reserve.toLocaleString()}</dd>
+            <dt>尚未整理的对话</dt><dd>{count(state.uncompacted_turns)} 轮 · {count(state.uncompacted_chars)} 字符</dd>
           </dl>}
           <div className="cc-rotation-status">
-            <span>轮换状态</span>
-            <strong>{state?.rotation_state === "precomputing" ? "正在预备摘要" : state?.rotation_state === "ready_to_rotate" ? "摘要已就绪，等待下一轮" : "待命"}</strong>
+            <span>整理状态</span>
+            <strong>{state?.rotation_state === "precomputing" ? "正在整理摘要" : state?.rotation_state === "ready_to_rotate" ? "摘要已备好，下次对话时沿用" : "正常"}</strong>
           </div>
 
           <div className="cc-summary-box">
@@ -336,17 +336,19 @@ export function ContextCompactControl({
               </div>
             ) : (
               <div className="cc-summary-empty">
-                暂无摘要。压缩后会提炼关键对话，轮换时继续沿用。
+                暂无摘要。整理会提炼对话要点，之后聊天时会沿用这些要点。
               </div>
             )}
           </div>
 
-          <div className="cc-settings">
-            <div className="cc-section-title">轮换设置</div>
-            <label>Token 上限<input type="number" min="4096" step="1" value={maxTokens} onChange={(e) => { submittedSettings.current = null; setMaxTokens(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
-            <label>空闲轮换（小时）<input type="number" min="0" max="8760" step="1" value={idleHours} onChange={(e) => { submittedSettings.current = null; setIdleHours(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
-            <small>0 表示关闭空闲轮换；实际轮换阈值还受模型窗口限制。</small>
-          </div>
+          <details>
+            <summary className="cc-section-title">高级设置</summary>
+            <div className="cc-settings">
+              <label>自动整理容量上限<input type="number" min="4096" step="1" value={maxTokens} onChange={(e) => { submittedSettings.current = null; setMaxTokens(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
+              <label>无对话多久后整理（小时）<input type="number" min="0" max="8760" step="1" value={idleHours} onChange={(e) => { submittedSettings.current = null; setIdleHours(e.target.value); setDirty(true); }} disabled={saving || disabled} /></label>
+              <small>填 0 表示不按闲置时间自动整理。整理容量也受模型能记住的内容量限制。</small>
+            </div>
+          </details>
 
           <div className="cc-actions">
             <button type="button" className="cc-save" disabled={!settings || !validSettings || !changedSettings || saving || disabled} onClick={() => void saveSettings()}>{saving ? "保存中…" : "保存设置"}</button>
@@ -364,11 +366,11 @@ export function ContextCompactControl({
               ) : (
                 <>
                   <Sparkles />
-                  手动压缩上下文
+                  现在整理对话
                 </>
               )}
             </button>
-            <small className="cc-slash-hint">保留最近 {state?.keep_recent_turns ?? 4} 轮原文 · 也可发送 /compact</small>
+            <small className="cc-slash-hint">保留最近 {state?.keep_recent_turns ?? 4} 轮原文</small>
           </div>
           {actionError && <div className="cc-error" role="alert">{actionError}</div>}
         </div>,
@@ -457,7 +459,7 @@ export function HandoffBanner({
             {compaction
               ? `会话摘要（覆盖 ${compaction.source_count} 轮）+ `
               : ""}
-            最近 {keepRecent} 轮关键对话 + 记忆规则将自动注入新模型
+            最近 {keepRecent} 轮关键对话 + 记忆规则将自动带入新模型
           </span>
         </div>
       </div>

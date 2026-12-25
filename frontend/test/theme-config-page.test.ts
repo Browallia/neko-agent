@@ -179,9 +179,9 @@ test("saving locks the basic form and palette selector until the request settles
   const fieldset = page.get<HTMLFieldSetElement>("fieldset.theme-form-column");
   const paletteSelector = page.get<HTMLSelectElement>(".theme-palette-select select");
   const save = page.button("保存并应用主题");
-  const rounded = page.button("圆润");
-  for (const control of [rounded, page.get('[aria-label="主强调色"]'), page.get('[aria-label="Neko 头像"]'),
-    page.get('[aria-label="思考状态文案"]'), page.get(".theme-two-columns select")]) {
+  const rounded = page.button("柔和");
+  for (const control of [rounded, page.get('[aria-label="主强调色"]'), page.get('[aria-label="助手头像"]'),
+    page.get('[aria-label="思考时的提示语"]'), page.get(".theme-two-columns select")]) {
     assert.equal(control.closest("fieldset"), fieldset);
   }
   assert.equal(fieldset.disabled, false);

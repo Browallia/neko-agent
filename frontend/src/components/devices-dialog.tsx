@@ -33,10 +33,10 @@ type PairCode = { code: string; expires_at: number };
 
 const ADDRESS_KEY = "nekoPairAddress";
 const endpointScope = {
-  lan: "局域网",
-  vpn: "私有网络",
-  remote: "跨网 · HTTPS",
-  configured: "自定义 · HTTPS",
+  lan: "同一 Wi-Fi 或局域网",
+  vpn: "同一私有网络",
+  remote: "远程访问",
+  configured: "自定义地址",
   browser: "当前访问",
 };
 
@@ -248,18 +248,22 @@ export function DevicesDialog({ api, subscribe, onDismiss, openPlugins }: {
           <>
             <section className="devices-connect" aria-labelledby="devices-connect-title">
               <h3 id="devices-connect-title">扫码连接新设备</h3>
-              {!endpoint && data.auth_mode === "local_only" && browserEndpoint && <p className="devices-note">
-                通过当前反向代理地址扫码接入需启用令牌鉴权（配置 AGENT_TOKEN）。
-              </p>}
-              {!endpoint && data.auth_mode === "lan" && browserEndpoint && <p className="devices-note">
-                通过反向代理地址扫码接入需启用令牌鉴权（移除 AGENT_LAN 或配置 AGENT_TOKEN）。
-              </p>}
-              {!endpoint && data.listen_restricted && !browserEndpoint && <p className="devices-note">
-                当前仅监听本机（{data.bind_host}），未生成局域网二维码。同局域网扫码直连请使用默认监听（移除 HOST=127.0.0.1 或设为 HOST=0.0.0.0），也可以配置 NEKO_PUBLIC_URL 或开启跨网隧道插件。
-              </p>}
-              {!endpoint && !data.listen_restricted && !browserEndpoint && <p className="devices-note">
-                当前没有可用的连接地址。请检查监听地址、NEKO_PUBLIC_URL 或跨网隧道插件配置。
-              </p>}
+              {!endpoint && <>
+                <p className="devices-note">{browserEndpoint && data.auth_mode !== "token"
+                  ? "当前网址暂不能扫码连接。请先让管理员开启访问口令保护。"
+                  : data.listen_restricted
+                    ? "当前仅允许本机访问，手机还不能扫码连接。可请管理员允许同一 Wi-Fi 下的设备访问，或通过远程连接插件从外网访问。"
+                    : "暂时没有可供其他设备连接的网址。请联系管理员检查连接设置，或使用远程连接插件。"}</p>
+                <details className="devices-note">
+                  <summary>查看管理员配置方法</summary>
+                  {browserEndpoint && data.auth_mode !== "token" ? <p>
+                    {data.auth_mode === "lan" && <>移除 <code>AGENT_LAN</code>，或</>}配置 <code>AGENT_TOKEN</code> 以启用口令验证。
+                  </p> : <p>
+                    {data.listen_restricted && <>当前监听地址：<code>{data.bind_host}</code>。如需允许局域网直连，可移除 <code>HOST=127.0.0.1</code> 或改为 <code>HOST=0.0.0.0</code>。</>}
+                    如需远程访问，请检查 <code>NEKO_PUBLIC_URL</code> 或远程连接插件的设置。
+                  </p>}
+                </details>
+              </>}
               {endpoint && (
                 <>
                   <label className="devices-address">
@@ -295,7 +299,12 @@ export function DevicesDialog({ api, subscribe, onDismiss, openPlugins }: {
                       <small>{pending ? "正在生成配对码…" : seconds ? `一次性配对码 · 剩余 ${secondsLabel}` : "配对码不可用"}</small>
                       <button type="button" className="pill" disabled={pending} onClick={() => refresh.current()}>换一个</button>
                     </div>
-                  ) : <p className="devices-note">当前为局域网免密模式。移除 AGENT_LAN 即可启用自动令牌与手机扫码配对。</p>}
+                  ) : <>
+                    <p className="devices-note">同一局域网内的设备可直接连接，无需口令。</p>
+                    <details className="devices-note"><summary>查看管理员配置方法</summary>
+                      <p>移除 <code>AGENT_LAN</code> 可恢复自动生成的访问口令与扫码配对。</p>
+                    </details>
+                  </>}
                   {message && <small role="status">{message}</small>}
                   {error && <small role="alert">{error}</small>}
                 </>

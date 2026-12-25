@@ -53,7 +53,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   credential: "敏感凭证",
   out_of_workspace: "越界写入",
   system_modify: "系统配置修改",
-  outbound: "外部发送 / 写副作用",
+  outbound: "对外发送或修改外部数据",
   space_delete: "删除空间",
   schedule_change: "定时任务变更",
   policy_change: "安全策略保护",

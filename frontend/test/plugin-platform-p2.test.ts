@@ -417,7 +417,7 @@ test("PluginViewCard live_render=false renders placeholder and expands on click 
   assert.ok(container.querySelector('[data-deferred="true"]'));
   assert.equal(container.querySelector('[data-block-type="kpi_grid"]'), null);
   assert.match(container.textContent || "", /轻量化摘要文本/);
-  assert.match(container.textContent || "", /点击渲染看板/);
+  assert.match(container.textContent || "", /展开查看/);
 
   const expandBtn = container.querySelector<HTMLButtonElement>(".pvc-deferred button");
   assert.ok(expandBtn);
@@ -572,7 +572,7 @@ test("PluginConfigPage renders per-view switches and live preview calling /views
   assert.match(container.textContent || "", /42/);
 
   // Toggle live_render for v_kpi
-  const liveCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="实时渲染 指标概览"]');
+  const liveCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="默认直接显示 指标概览"]');
   assert.ok(liveCheckbox);
   await act(async () => {
     liveCheckbox.click();
@@ -580,7 +580,7 @@ test("PluginConfigPage renders per-view switches and live preview calling /views
   assert.deepEqual(prefPatches[0], { views: { items: { v_kpi: { live_render: false } } } });
 
   // Toggle quick_entry for v_html
-  const quickCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="Dreaming 快捷入口 自定义图"]');
+  const quickCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="记忆整理快捷入口 自定义图"]');
   assert.ok(quickCheckbox);
   await act(async () => {
     quickCheckbox.click();
@@ -612,13 +612,13 @@ test("digest-only plugin preferences reflect manifest defaults and PATCH canonic
   };
   await act(async () => { render(createElement(PluginConfigPage, { ...props, plugin })); });
   assert.deepEqual(apiCalls, ["plugins/dreaming-route"]);
-  assert.match(container.textContent, /sensitive · 敏感 · 默认关闭/);
-  assert.match(container.textContent, /首选路由：云端/);
-  assert.match(container.textContent, /首选路由未配置时，敏感事实不参与复盘/);
-  assert.match(container.textContent, /首选路由为云端时，报告标注跳过的敏感来源/);
+  assert.match(container.textContent, /数据隐私级别：\s*敏感 · 默认关闭/);
+  assert.match(container.textContent, /夜间整理使用：云端/);
+  assert.match(container.textContent, /没设置夜间整理模型时，会跳过敏感记录/);
+  assert.match(container.textContent, /若使用云端模型，报告会注明跳过了哪些来源/);
   assert.match(container.textContent, /参与每日简报/);
-  const participation = () => container.querySelector<HTMLInputElement>('input[aria-label="参与 Dreaming 夜间复盘"]')!;
-  const cloud = () => container.querySelector<HTMLInputElement>('input[aria-label="允许云端处理敏感事实"]')!;
+  const participation = () => container.querySelector<HTMLInputElement>('input[aria-label="参与夜间记忆整理"]')!;
+  const cloud = () => container.querySelector<HTMLInputElement>('input[aria-label="允许云端模型处理敏感记录"]')!;
   assert.equal(participation().checked, false);
   assert.equal(cloud().disabled, true);
   await act(async () => { participation().click(); });
@@ -634,8 +634,8 @@ test("digest-only plugin preferences reflect manifest defaults and PATCH canonic
   saved.host_preferences.digest.allow_cloud_dreaming = true;
   render(createElement(PluginConfigPage, { ...props, plugin: saved }));
   assert.equal(cloud().checked, true);
-  assert.match(container.textContent, /首选路由未配置时，敏感事实不参与复盘/);
-  assert.match(container.textContent, /敏感事实也可能发往云端模型/);
+  assert.match(container.textContent, /没设置夜间整理模型时，会跳过敏感记录/);
+  assert.match(container.textContent, /敏感记录也可能发给云端模型/);
 });
 
 test("Dreaming renders verified source labels, collapsed raw facts and cloud skips only in all spaces", (t) => {
@@ -661,10 +661,12 @@ test("Dreaming renders verified source labels, collapsed raw facts and cloud ski
   assert.ok(disclosure);
   assert.equal(disclosure.hasAttribute("open"), false);
   assert.match(disclosure.textContent ?? "", /队列积压 4 项/);
+  assert.match(container.querySelector(".dream-evidence")?.textContent ?? "", /积压 4 项/);
+  assert.equal(container.querySelector(".dream-evidence code, .dream-plugin-signals code"), null);
   const privacy = disclosure.nextElementSibling;
   assert.ok(privacy?.matches(".dream-privacy-note"));
   assert.equal(privacy.closest("details"), null);
-  assert.equal(privacy.textContent, "云端路由已跳过敏感事实：敏感来源。");
+  assert.equal(privacy.textContent, "为保护隐私，云端整理已跳过这些来源：敏感来源。");
   assert.ok(container.querySelector("a[download]"));
   render(createElement(DreamReportView, { ...props, space: "work" }));
   assert.equal(container.querySelector(".dream-cross-domain"), null);
@@ -674,5 +676,5 @@ test("Dreaming renders verified source labels, collapsed raw facts and cloud ski
   const skippedOnly = { ...report, plugin_signals: undefined, cross_domain_notes: undefined };
   render(createElement(DreamReportView, { ...props, space: "", entries: [{ day: report.day, memory: "", report: skippedOnly }] }));
   assert.equal(container.querySelector(".dream-plugin-signals"), null);
-  assert.equal(container.querySelector(".dream-privacy-note")?.textContent, "云端路由已跳过敏感事实：敏感来源。");
+  assert.equal(container.querySelector(".dream-privacy-note")?.textContent, "为保护隐私，云端整理已跳过这些来源：敏感来源。");
 });
