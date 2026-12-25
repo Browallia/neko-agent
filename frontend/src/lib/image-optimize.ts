@@ -46,8 +46,8 @@ export async function prepareThemeImageUpload(file: File, purpose: "slot" | "wal
   const limit = (purpose === "slot" ? 1 : 4) * MB;
   const maxEdge = purpose === "slot" ? 2048 : 4096;
   let size = bitmapSize(new DataView(jpg ? await file.slice(0, 256 * 1024).arrayBuffer() : header.buffer), png, jpg);
-  if (file.size <= limit && (!size || Math.max(...size) <= maxEdge)) return { file, optimized: false };
   if (jpg && !size) size = jpegSize(new DataView(await file.arrayBuffer()));
+  if (file.size <= limit && (!size || Math.max(...size) <= maxEdge)) return { file, optimized: false };
   if (!size || size.some(edge => edge <= 0 || edge > 12000) || size[0] * size[1] > 64_000_000) {
     throw Error("图片尺寸过大或无法读取，请先缩小后再试");
   }

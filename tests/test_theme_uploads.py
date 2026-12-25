@@ -5,7 +5,9 @@ import os
 import struct
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,10 +16,12 @@ from test_plugin_themes import client as client
 
 from backend import app as web
 from backend.core.auth_token import TokenConfig
+from backend.plugins import manager
 from backend.plugins import theme_uploads as uploads
 from backend.plugins.models import PluginError
 
 BASE = API + "/theme/uploads"
+PROGRESSIVE = (Path(__file__).parent / "fixtures/theme-uploads/progressive.jpg").read_bytes()
 AVATAR = (Path(__file__).parents[1] / "frontend/src/assets/avatar.png").read_bytes()
 WEBP = (Path(__file__).parents[1] / "frontend/src/assets/tide/coast-day.webp").read_bytes()
 
@@ -239,3 +243,127 @@ def test_private_quota_and_orphan_cleanup(tmp_path, monkeypatch):
     os.utime(temporary, (expired, expired))
     uploads.clean(tmp_path)
     assert not temporary.exists() and (blobs / item["id"]).exists()
+
+
+def test_progressive_jpeg_with_marker_like_exif_round_trips(client, source):
+    assert b"\xff\xc2" in PROGRESSIVE and PROGRESSIVE.count(b"\xff\xda") > 1
+    # Metadata contains apparent end/frame markers; they are not part of the stream.
+    exif = b"Exif\0\0\xff\xd9\xff\xc0\0\x0b\x08\0\x01\0\x01\x01\x01\x11\0"
+    data = PROGRESSIVE[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif + PROGRESSIVE[2:]
+    response = post(client, data, name="progressive.jpg")
+    assert response.status_code == 201, response.text
+    item = response.json()["item"]
+    assert (item["mime"], item["width"], item["height"]) == ("image/jpeg", 16, 12)
+    assert client.get(f"{BASE}/{item['id']}", headers=AUTH).content == data
+
+
+def riff_chunk(kind, data):
+    return kind + struct.pack("<I", len(data)) + data + b"\0" * (len(data) % 2)
+
+
+def webp_container(*chunks):
+    payload = b"WEBP" + b"".join(chunks)
+    return b"RIFF" + struct.pack("<I", len(payload)) + payload
+
+
+def webp_frame():
+    pos = 12
+    while pos + 8 <= len(WEBP):
+        size = struct.unpack_from("<I", WEBP, pos + 4)[0]
+        end = pos + 8 + size + size % 2
+        if WEBP[pos:pos + 4] in (b"VP8 ", b"VP8L"):
+            return WEBP[pos:end]
+        pos = end
+    raise AssertionError("expected one static WebP frame")
+
+
+@pytest.mark.parametrize("data", [
+    pytest.param(PROGRESSIVE[:-1], id="truncated-jpeg"),
+    pytest.param(PROGRESSIVE + b"trailing", id="trailing-jpeg"),
+    pytest.param(webp_container(webp_frame(), riff_chunk(b"ANIM", bytes(6))), id="webp-anim-chunk"),
+    pytest.param(webp_container(webp_frame(), riff_chunk(b"ANMF", bytes(16))), id="webp-anmf-chunk"),
+    pytest.param(webp_container(riff_chunk(b"VP8X", bytes(10)), webp_frame()), id="webp-canvas-frame-mismatch"),
+])
+def test_upload_rejects_malformed_jpeg_and_webp(client, source, data):
+    assert post(client, data).status_code == 400
+    assert client.get(BASE, headers=AUTH).json()["items"] == []
+
+
+def test_concurrent_same_image_upload_writes_one_item(client, source, tmp_path, monkeypatch):
+    barrier = Barrier(2, timeout=5)
+    validate = uploads.validate
+
+    def validate_together(*args):
+        item = validate(*args)
+        barrier.wait()
+        return item
+
+    monkeypatch.setattr(uploads, "validate", validate_together)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(post, client, AVATAR, name=f"cat-{i}.png") for i in range(2)]
+        responses = [future.result(timeout=10) for future in futures]
+    assert sorted(response.status_code for response in responses) == [200, 201]
+    first, second = [response.json() for response in responses]
+    assert first["deduplicated"] != second["deduplicated"]
+    assert first["item"] == second["item"]
+    assert client.get(BASE, headers=AUTH).json()["items"] == [first["item"]]
+    store = tmp_path / "data/plugin_data" / THEME / "theme_uploads"
+    assert list((store / "blobs").iterdir()) == [store / "blobs" / first["item"]["id"]]
+
+
+def test_force_delete_serializes_with_read_and_configure(client, source, monkeypatch):
+    item = post(client, AVATAR).json()["item"]
+    endpoint = f"{BASE}/{item['id']}"
+    override = {"assets": {"avatar": item["ref"]}, "wallpaper": wallpaper(item["ref"]), "extends": "hearth"}
+    assert config(client, override).status_code == 200
+    deleting, release, reading, configuring = (Event() for _ in range(4))
+    delete = uploads.delete
+    host = manager.host()
+    read = host.read_theme_upload
+    configure = host.configure
+
+    def pause_before_removing_blob(*args):
+        deleting.set()
+        assert release.wait(timeout=5)
+        return delete(*args)
+
+    async def track_read(*args):
+        reading.set()
+        return await read(*args)
+
+    async def track_configure(*args):
+        configuring.set()
+        return await configure(*args)
+
+    monkeypatch.setattr(uploads, "delete", pause_before_removing_blob)
+    monkeypatch.setattr(host, "read_theme_upload", track_read)
+    monkeypatch.setattr(host, "configure", track_configure)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        removal = pool.submit(client.delete, endpoint, params={"force": "1"}, headers=AUTH)
+        try:
+            assert deleting.wait(timeout=5)
+            reader = pool.submit(client.get, endpoint, headers=AUTH)
+            editor = pool.submit(config, client, override)
+            assert reading.wait(timeout=5) and configuring.wait(timeout=5)
+        finally:
+            release.set()
+        assert removal.result(timeout=5).status_code == 200
+        assert reader.result(timeout=5).status_code == 404
+        assert editor.result(timeout=5).status_code == 400
+    detail = client.get(API, headers=AUTH).json()["theme"]
+    assert item["ref"] not in json.dumps(detail)
+    assert detail["overrides"]["pine"]["extends"] == "hearth"
+
+
+def test_reupload_repairs_same_size_corrupted_blob(client, source, tmp_path):
+    item = post(client, AVATAR).json()["item"]
+    endpoint = f"{BASE}/{item['id']}"
+    blob = tmp_path / "data/plugin_data" / THEME / "theme_uploads/blobs" / item["id"]
+    blob.write_bytes(AVATAR[:-1] + bytes([AVATAR[-1] ^ 1]))
+    assert client.get(endpoint, headers=AUTH).status_code == 404
+    repaired = post(client, AVATAR)
+    assert repaired.status_code == 201
+    assert repaired.json()["item"]["id"] == item["id"]
+    assert repaired.json()["deduplicated"] is False
+    assert client.get(endpoint, headers=AUTH).content == AVATAR
+    assert client.get(BASE, headers=AUTH).json()["items"] == [repaired.json()["item"]]

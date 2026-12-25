@@ -9,17 +9,19 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
 
-// Run via npm run test:theme-uploads. Frontend-only runs need neither a Python
-// environment nor a built frontend. The real suite always uses an isolated host.
+// The browser scripts build dist before this suite. All hosts use freshly
+// isolated data and an ephemeral loopback port.
 const repo = fileURLToPath(new URL("../..", import.meta.url));
 const python = process.env.NEKO_TEST_PYTHON ?? join(repo, ".venv/bin/python");
+const MASTER = "theme-upload-browser-test-owner";
+const owner = { Authorization: `Bearer ${MASTER}` };
 const ID = "neko-theme-upload-e2e";
 const key = `plugin:${ID}:coast`;
 const avatar = await readFile(new URL("../src/assets/avatar.png", import.meta.url));
 const wallpaper = await readFile(new URL("../src/assets/tide/coast-day.webp", import.meta.url));
 const darkWallpaper = await readFile(new URL("../src/assets/tide/coast-night.webp", import.meta.url));
 
-async function host(t) {
+async function host(t, token = "") {
   const root = await mkdtemp(join(tmpdir(), "neko-theme-upload-browser-"));
   const home = join(root, "home");
   const source = join(root, ID);
@@ -29,7 +31,7 @@ async function host(t) {
     min_pa_version: "1.4.0", runtime: { type: "static_theme" }, capabilities: ["theme"], permissions: [],
     theme: { palettes: [{ id: "coast", name: "海岸手账", extends: "tide" }] },
   }));
-  const env = { ...process.env, PERSONAL_AGENT_HOME: home, PERSONAL_AGENT_TOKEN: "", AGENT_TOKEN: "", AGENT_LAN: "", NEKO_LOCAL_NO_AUTH: "" };
+  const env = { ...process.env, PERSONAL_AGENT_HOME: home, PERSONAL_AGENT_TOKEN: "", AGENT_TOKEN: token, AGENT_LAN: "", NEKO_LOCAL_NO_AUTH: "" };
   const server = spawn(python, ["-m", "uvicorn", "backend.app:app", "--host", "127.0.0.1", "--port", "0", "--no-access-log"],
     { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"] });
   let log = "";
@@ -55,11 +57,12 @@ async function host(t) {
       if (match) { clearTimeout(timeout); resolve(match[1]); }
     });
   });
-  const initialized = await fetch(url + "/api/plugins/install", { method: "POST", headers: { "Content-Type": "application/json" },
+  const headers = { "Content-Type": "application/json", ...(token ? owner : {}) };
+  const initialized = await fetch(url + "/api/plugins/install", { method: "POST", headers,
     body: JSON.stringify({ kind: "local", location: source }) });
   assert.equal(initialized.status, 201, await initialized.clone().text());
   const { fingerprint } = await initialized.json();
-  const enabled = await fetch(`${url}/api/plugins/${ID}/enable`, { method: "POST", headers: { "Content-Type": "application/json" },
+  const enabled = await fetch(`${url}/api/plugins/${ID}/enable`, { method: "POST", headers,
     body: JSON.stringify({ fingerprint }) });
   assert.equal(enabled.status, 200, await enabled.clone().text());
   await promisify(execFile)(python, ["-c", `from datetime import datetime
@@ -94,7 +97,7 @@ async function shot(page, name) {
   await page.screenshot({ path: join(process.env.NEKO_THEME_SHOTS, name + ".png") });
 }
 
-for (const mobile of [false, true]) test(`real host: local theme uploads at ${mobile ? "390px" : "1440px"}`, { timeout: 90000, skip: !process.env.NEKO_REAL_THEME_UPLOADS }, async t => {
+for (const mobile of [false, true]) test(`real host: local theme uploads at ${mobile ? "390px" : "1440px"}`, { timeout: 90000 }, async t => {
   const url = await host(t);
   const browser = await chromium.launch();
   t.after(() => browser.close());
@@ -134,7 +137,11 @@ for (const mobile of [false, true]) test(`real host: local theme uploads at ${mo
   await wallpaperField.getByRole("button", { name: "更换壁纸" }).waitFor();
   await config.getByRole("button", { name: /素雅轻纱/ }).click();
   await config.getByRole("button", { name: "完整居中" }).click();
-  if (mobile) await config.getByRole("button", { name: "整个窗口" }).click();
+  const veil = config.getByRole("slider", { name: "背景遮罩浓度" });
+  if (mobile) {
+    await config.getByRole("button", { name: "整个窗口" }).click();
+    await veil.press("Home");
+  }
   await page.waitForFunction(() => document.querySelector('.theme-preview-stage[data-mini-wallpaper] .neko-wallpaper'));
   const mini = config.locator(".theme-preview-column > .theme-preview").first();
   assert.equal(await mini.locator(".neko-wallpaper").evaluate(el => getComputedStyle(el, "::before").backgroundSize), "contain");
@@ -148,17 +155,27 @@ for (const mobile of [false, true]) test(`real host: local theme uploads at ${mo
 
   await config.getByRole("button", { name: "浅深分开" }).click();
   await mini.getByRole("button", { name: "深色", exact: true }).click();
-  const jpeg = await page.evaluate(async encoded => {
+  if (mobile) await veil.press("Home");
+  const jpeg = await page.evaluate(async ({ encoded, mobile }) => {
     const image = new Image();
     image.src = "data:image/webp;base64," + encoded;
     await image.decode();
     const canvas = document.createElement("canvas");
-    canvas.width = image.naturalWidth;
-    canvas.height = image.naturalHeight;
-    canvas.getContext("2d").drawImage(image, 0, 0);
+    canvas.width = mobile ? 4608 : image.naturalWidth;
+    canvas.height = Math.round(canvas.width * image.naturalHeight / image.naturalWidth);
+    canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
     return canvas.toDataURL("image/jpeg", .9).split(",")[1];
-  }, darkWallpaper.toString("base64"));
-  await wallpaperField.locator('input[type="file"]').setInputFiles({ name: "夜色海岸.jpg", mimeType: "image/jpeg", buffer: Buffer.from(jpeg, "base64") });
+  }, { encoded: darkWallpaper.toString("base64"), mobile });
+  let jpegBytes = Buffer.from(jpeg, "base64");
+  if (mobile) {
+    // Delay the real SOF past the fast header scan, but keep the source below 4 MiB.
+    const app = Buffer.alloc(65537);
+    app.set([0xff, 0xef, 0xff, 0xff]);
+    jpegBytes = Buffer.concat([jpegBytes.subarray(0, 2), app, app, app, app, app, jpegBytes.subarray(2)]);
+    assert.ok(jpegBytes.length > 256 * 1024 && jpegBytes.length < 4 * 1024 ** 2);
+  }
+  await wallpaperField.locator('input[type="file"]').setInputFiles({ name: "夜色海岸.jpg", mimeType: "image/jpeg", buffer: jpegBytes });
+  if (mobile) await config.getByRole("status").filter({ hasText: "图片较大，已缩小后上传" }).waitFor();
   await wallpaperField.locator("figcaption").getByText(/夜色海岸/).waitFor();
   await wallpaperField.getByRole("button", { name: "铺满画面" }).click();
   await config.getByRole("button", { name: "保存并应用主题" }).click();
@@ -178,7 +195,7 @@ for (const mobile of [false, true]) test(`real host: local theme uploads at ${mo
     positioning: getComputedStyle(el.closest(".shell")).position, opacity: getComputedStyle(el, "::after").opacity }));
   assert.match(layer.picture, /blob:/);
   assert.equal(layer.blur, "blur(4px)");
-  assert.equal(layer.opacity, "0.8");
+  assert.equal(layer.opacity, mobile ? "0.35" : "0.8");
   assert.equal(layer.pointer, "none");
   assert.equal(layer.positioning, mobile ? "fixed" : "relative");
   assert.match(await page.locator(".reply > img").first().getAttribute("src"), /^blob:/);
@@ -189,9 +206,33 @@ for (const mobile of [false, true]) test(`real host: local theme uploads at ${mo
     assert.ok(surface.radius > 0);
     assert.equal(surface.glass, "none");
   }
+  if (mobile) {
+    const geometry = await page.locator(".reply").first().evaluate(el => {
+      const box = selector => el.querySelector(selector).getBoundingClientRect();
+      const avatar = box(":scope > img"), bubble = box(".reply-body"), byline = box(".reply-byline");
+      const name = document.createRange();
+      name.selectNodeContents(el.querySelector(".reply-byline > strong"));
+      return { left: avatar.left - bubble.left, top: avatar.top - bubble.top,
+        bylineTop: byline.top - avatar.top, roomBelow: byline.bottom >= avatar.bottom,
+        gap: name.getBoundingClientRect().left - avatar.right, width: document.documentElement.scrollWidth };
+    });
+    assert.deepEqual(geometry, { left: 15, top: 11, bylineTop: 0, roomBelow: true, gap: 8, width: 390 });
+  }
   await page.emulateMedia({ colorScheme: "dark" });
   await page.waitForFunction(initial => getComputedStyle(document.querySelector(".workspace > .neko-wallpaper, .shell > .neko-wallpaper"), "::before").backgroundImage !== initial, layer.picture);
   await shot(page, mobile ? "390-chat" : "1440-chat");
+  if (mobile) {
+    await page.getByRole("button", { name: "打开侧边栏" }).click();
+    await page.locator("aside").getByRole("button", { name: "历史", exact: true }).click();
+    await page.locator(".workspace > header").getByRole("heading", { name: "历史", exact: true }).waitFor();
+    for (const mode of ["dark", "light"]) {
+      await page.emulateMedia({ colorScheme: mode });
+      await page.waitForFunction(mode => document.documentElement.dataset.resolvedTheme === mode, mode);
+      assert.equal(await live.evaluate(el => getComputedStyle(el, "::after").opacity), "0.35");
+      assert.match(await page.locator(".workspace > main").evaluate(el => getComputedStyle(el).backgroundColor), /0\.94\)$/);
+    }
+    await page.getByRole("button", { name: /回到主会话/ }).click();
+  }
   const cache = await page.evaluate(() => localStorage["neko.theme_cache.v1"]);
   assert.ok(Buffer.byteLength(cache) <= 8192);
   assert.doesNotMatch(cache, /wallpaper|blob:|user\/usr_/);
@@ -209,6 +250,7 @@ for (const mobile of [false, true]) test(`real host: local theme uploads at ${mo
   assert.equal(requests.length, previousRequests);
   await page.goto(url + "/?baseline-ui=1#plugins/" + ID);
   await config.getByText(/暂停加载自定义图片/).waitFor();
+  assert.equal(await config.locator(".theme-wallpaper-compare").count(), 0);
   assert.equal(requests.length, previousRequests);
 
   await page.goto(configUrl);
@@ -226,5 +268,86 @@ for (const mobile of [false, true]) test(`real host: local theme uploads at ${mo
   assert.equal(await live.count(), 0);
   assert.equal(await page.locator(".reply > img").first().evaluate(el => el.src.startsWith("blob:")), false);
   assert.ok(requests.length > 0 && requests.every(request => request.auth?.startsWith("Bearer ")));
+  assert.deepEqual(errors, []);
+});
+
+for (const paired of [false, true]) test(`real host: ${paired ? "paired device" : "explicit owner token"} uploads and releases previews on lock`, { timeout: 90000 }, async t => {
+  const url = await host(t, MASTER);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  page.setDefaultTimeout(12000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("dialog", dialog => dialog.accept());
+  await page.addInitScript(token => {
+    if (token) localStorage.agentToken = token;
+    window.themeObjectUrls = new Set();
+    const create = URL.createObjectURL.bind(URL), revoke = URL.revokeObjectURL.bind(URL);
+    URL.createObjectURL = blob => { const url = create(blob); window.themeObjectUrls.add(url); return url; };
+    URL.revokeObjectURL = url => { window.themeObjectUrls.delete(url); revoke(url); };
+    const fetcher = window.fetch.bind(window);
+    window.themeWrites = [];
+    window.fetch = (input, init) => {
+      if (String(input).includes("/theme/uploads") && ["POST", "DELETE"].includes(init?.method)) {
+        window.themeWrites.push({ method: init.method, redirect: init.redirect, auth: new Headers(init.headers).get("Authorization") });
+      }
+      return fetcher(input, init);
+    };
+  }, paired ? null : MASTER);
+  let query = "", pairResponse;
+  if (paired) {
+    const response = await fetch(url + "/api/devices/pair-code", { method: "POST", headers: owner });
+    assert.equal(response.status, 200, await response.clone().text());
+    query = "?pair=" + (await response.json()).code;
+    pairResponse = page.waitForResponse(response => response.url().endsWith("/api/devices/pair") && response.ok());
+  }
+  const localMints = [];
+  page.on("request", request => {
+    if (request.url().endsWith("/plugins/themes/local-token")) localMints.push(request.url());
+  });
+  await page.goto(url + `/${query}#plugins/${ID}`);
+  const pairedDevice = paired ? await (await pairResponse).json() : null;
+  const token = pairedDevice?.token ?? MASTER;
+  assert.equal(await page.evaluate(() => localStorage.agentToken), token);
+  const config = page.locator(".theme-config");
+  const card = config.locator(".theme-upload-slot").filter({ hasText: "助手头像" });
+  const file = { name: "测试头像.png", mimeType: "image/png", buffer: avatar };
+  const upload = async () => {
+    const made = page.waitForResponse(response => response.url().includes("/theme/uploads") && response.request().method() === "POST");
+    await card.locator('input[type="file"]').setInputFiles(file);
+    assert.equal((await made).status(), 201);
+    await card.locator("img[src^='blob:']").waitFor();
+  };
+  const remove = config.getByRole("button", { name: "删除 测试头像.png" });
+  await upload();
+  const removed = page.waitForResponse(response => response.url().includes("/theme/uploads") && response.request().method() === "DELETE");
+  await remove.click();
+  assert.equal((await removed).status(), 200);
+  await remove.waitFor({ state: "detached" });
+  await upload();
+  await config.getByRole("button", { name: "保存并应用主题" }).click();
+  await page.getByRole("status").filter({ hasText: "配置已保存" }).waitFor();
+  // The settings thumbnail and the active theme each own a separate URL.
+  await page.waitForFunction(() => window.themeObjectUrls.size >= 2);
+  assert.deepEqual(await page.evaluate(() => window.themeWrites), ["POST", "DELETE", "POST"].map(method => ({
+    method, redirect: "error", auth: `Bearer ${token}`,
+  })));
+  await page.evaluate(token => { sessionStorage.agentToken = token; }, token);
+  if (pairedDevice) {
+    const response = await fetch(`${url}/api/devices/${pairedDevice.id}`, { method: "DELETE", headers: owner });
+    assert.equal(response.status, 204);
+  } else {
+    await page.evaluate(() => { localStorage.agentToken = "theme-upload-invalid-test-token"; });
+    const denied = page.waitForResponse(response => response.url().includes("/theme/uploads") && response.status() === 401);
+    await remove.click();
+    assert.equal((await denied).headers()["x-neko-auth"], "invalid_token");
+  }
+  await page.locator('[data-neko-protected="login-gate"]').waitFor();
+  assert.deepEqual(await page.evaluate(() => ({
+    urls: window.themeObjectUrls.size, token: localStorage.getItem("agentToken"), legacy: sessionStorage.getItem("agentToken"),
+    theme: document.documentElement.hasAttribute("data-plugin-palette"),
+  })), { urls: 0, token: null, legacy: null, theme: false });
+  assert.deepEqual(localMints, []);
   assert.deepEqual(errors, []);
 });

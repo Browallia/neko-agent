@@ -7,8 +7,10 @@ import { act, createElement, useState, type ComponentProps } from "react";
 import ts from "typescript";
 import type { Api, Plugin } from "../src/components/plugins.tsx";
 import type { ThemeOverrides, ThemePalette, ThemeUpload } from "../src/lib/theme-runtime.ts";
+import { defaultWallpaper } from "../src/lib/theme-wallpaper.ts";
 
 const window = new Window({ url: "http://localhost/" });
+Object.assign(window, { confirm: () => false });
 Object.assign(globalThis, {
   window, document: window.document, localStorage: window.localStorage, IS_REACT_ACT_ENVIRONMENT: true,
   requestAnimationFrame: window.requestAnimationFrame.bind(window),
@@ -51,8 +53,8 @@ const success = (effects = {}) => Response.json({ ok: true, hand_preview: "", pa
 const deferred = <T,>() => Promise.withResolvers<T>();
 
 function mount(t: TestContext, { overrides = {}, hasPackage = false, api = async () => success(),
-  save = async () => {}, assetApi = api, uploadsApi = api, uploads = [] }: { overrides?: ThemeOverrides; hasPackage?: boolean; api?: Api;
-    assetApi?: Api; uploadsApi?: Api; uploads?: ThemeUpload[];
+  save = async () => {}, assetApi = api, uploadsApi = api, uploads = [], setDirty = () => {} }: { overrides?: ThemeOverrides; hasPackage?: boolean; api?: Api;
+    assetApi?: Api; uploadsApi?: Api; uploads?: ThemeUpload[]; setDirty?: (dirty: boolean) => void;
     save?: ComponentProps<typeof ThemeConfigPage>["save"] } = {}) {
   const container = document.createElement("div");
   document.body.append(container);
@@ -69,7 +71,7 @@ function mount(t: TestContext, { overrides = {}, hasPackage = false, api = async
         try { await save(changes, activate); setSaved(changes); }
         finally { setBusy(false); }
       },
-      leave() {}, toggle() {}, useTheme() {}, restoreTheme() {}, setDirty() {}, update() {}, uninstall() {}, reload() {},
+      leave() {}, toggle() {}, useTheme() {}, restoreTheme() {}, setDirty, update() {}, uninstall() {}, reload() {},
       feedback: null, source: "本地",
     });
   }
@@ -240,8 +242,18 @@ test("empty package exposes all illustration slots without placeholder selects",
   assert.match(page.get(".theme-upload-details summary").textContent!, /15 项/);
 });
 
+const item = { ref: "user/usr_12345678901234567890abcd.png", id: "usr_12345678901234567890abcd.png", name: "猫咪.png", size_bytes: 6 };
+
+function chooseImage(page: ReturnType<typeof mount>, label: string) {
+  act(() => {
+    const select = page.get<HTMLSelectElement>(`select[aria-label="${label}"]`);
+    select.value = item.ref;
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+}
+
 test("image references are saved as config deltas and the shared preview blob is released on removal", async t => {
-  const item = { ref: "user/usr_12345678901234567890abcd.png", id: "usr_12345678901234567890abcd.png", name: "猫咪.png", size_bytes: 6 };
+  t.mock.method(window, "confirm", () => true);
   const saved: ThemeOverrides[] = [];
   const make = t.mock.method(URL, "createObjectURL", () => "blob:theme/owned");
   const revoke = t.mock.method(URL, "revokeObjectURL", (_url: string) => {});
@@ -249,13 +261,8 @@ test("image references are saved as config deltas and the shared preview blob is
   const page = mount(t, { uploads: [item], overrides: { tide: { assets: { avatar: item.ref } } }, assetApi: api, save: async value => { saved.push(value); },
     uploadsApi: async () => Response.json({ items: [], overrides: {} }) });
   await act(async () => {});
-  const choose = (selector: string) => act(() => {
-    const select = page.get<HTMLSelectElement>(selector);
-    select.value = item.ref;
-    select.dispatchEvent(new window.Event("change", { bubbles: true }));
-  });
-  choose('select[aria-label="助手头像"]');
-  choose('select[aria-label="从已有图片选壁纸"]');
+  chooseImage(page, "助手头像");
+  chooseImage(page, "从已有图片选壁纸");
   assert.equal(api.mock.callCount(), 1);
   assert.equal(make.mock.callCount(), 1);
   assert.match(page.style()!, /--neko-wp-image: url\("blob:theme\/owned"\)/);
@@ -267,4 +274,96 @@ test("image references are saved as config deltas and the shared preview blob is
   await act(async () => page.get('button[aria-label="删除 猫咪.png"]').click());
   assert.deepEqual(revoke.mock.calls.map(call => call.arguments), [["blob:theme/owned"]]);
   assert.doesNotMatch(page.style()!, /--neko-wp-image/);
+});
+
+test("a transient thumbnail failure retries on library reopen, including an already selected image", async t => {
+  let attempts = 0;
+  const api = t.mock.fn(async () => ++attempts <= 2 ? new Response(null, { status: 503 }) :
+    new Response(new Blob(["bitmap"], { type: "image/png" })));
+  const page = mount(t, { uploads: [item], overrides: { tide: { assets: { avatar: item.ref } } }, assetApi: api });
+  await act(async () => {});
+  assert.equal(api.mock.callCount(), 1);
+  assert.equal(page.container.querySelector(".theme-library-thumb img"), null);
+  const library = page.get<HTMLDetailsElement>(".theme-upload-library");
+  async function toggle(open: boolean) {
+    await act(async () => {
+      library.open = open;
+      library.dispatchEvent(new window.Event("toggle"));
+    });
+  }
+  await toggle(false);
+  assert.equal(api.mock.callCount(), 2);
+  await toggle(true);
+  assert.equal(api.mock.callCount(), 3);
+  assert.match(page.get<HTMLImageElement>(".theme-library-thumb img").src, /^blob:/);
+});
+
+for (const label of ["助手头像", "从已有图片选壁纸"]) {
+  test(`deleting a draft-only ${label} restores a clean draft`, async t => {
+    const confirm = t.mock.method(window, "confirm", () => true);
+    let dirty = false;
+    const page = mount(t, { uploads: [item], setDirty: value => { dirty = value; },
+      assetApi: async () => new Response(null, { status: 503 }), uploadsApi: async () => Response.json({ items: [], overrides: {} }) });
+    chooseImage(page, label);
+    assert.equal(dirty, true);
+    await act(async () => page.get('button[aria-label="删除 猫咪.png"]').click());
+    assert.match(String(confirm.mock.calls[0].arguments[0]), /恢复默认/);
+    assert.equal(dirty, false);
+    assert.ok(page.button("使用主题"));
+  });
+}
+
+test("unused image deletion can be cancelled before making a request", async t => {
+  const confirm = t.mock.method(window, "confirm", () => false);
+  const uploadsApi = t.mock.fn(async () => Response.json({}));
+  const page = mount(t, { uploads: [item], uploadsApi, assetApi: async () => new Response(null, { status: 503 }) });
+  await act(async () => page.get('button[aria-label="删除 猫咪.png"]').click());
+  assert.deepEqual(confirm.mock.calls.map(call => call.arguments), [["删除「猫咪.png」？"]]);
+  assert.equal(uploadsApi.mock.callCount(), 0);
+  assert.ok(page.get('button[aria-label="删除 猫咪.png"]'));
+});
+
+test("removing a draft image preserves an existing illustration choice and other wallpaper edits", async t => {
+  t.mock.method(window, "confirm", () => true);
+  const saved: ThemeOverrides[] = [];
+  let dirty = false;
+  const page = mount(t, { overrides: { tide: { assets: { avatar: null } } }, uploads: [item],
+    setDirty: value => { dirty = value; }, save: async overrides => { saved.push(overrides); },
+    assetApi: async () => new Response(null, { status: 503 }), uploadsApi: async () => Response.json({ items: [], overrides: {} }) });
+  chooseImage(page, "助手头像");
+  chooseImage(page, "从已有图片选壁纸");
+  page.click(page.button("完整居中"));
+  await act(async () => page.get('button[aria-label="删除 猫咪.png"]').click());
+  assert.equal(dirty, true);
+  await act(async () => page.button("保存并应用主题").click());
+  assert.deepEqual(saved[0].tide.assets, { avatar: null });
+  assert.equal(saved[0].tide.wallpaper?.light.fit, "contain");
+  assert.equal(saved[0].tide.wallpaper?.light.image, null);
+});
+
+test("selecting a failed image also retries while the library remains open", async t => {
+  let attempts = 0;
+  const api = t.mock.fn(async () => ++attempts === 1 ? new Response(null, { status: 503 }) :
+    new Response(new Blob(["bitmap"], { type: "image/png" })));
+  const page = mount(t, { uploads: [item], assetApi: api });
+  await act(async () => {});
+  assert.equal(api.mock.callCount(), 1);
+  await act(async () => chooseImage(page, "助手头像"));
+  assert.equal(api.mock.callCount(), 2);
+  assert.match(page.get<HTMLImageElement>(".theme-slot-thumb[data-avatar] img").src, /^blob:/);
+});
+
+test("deleting a saved shared wallpaper confirms once before removing both references", async t => {
+  const confirm = t.mock.method(window, "confirm", () => true);
+  const defaults = defaultWallpaper();
+  const wallpaper = { ...defaults, light: { ...defaults.light, image: item.ref }, dark: { ...defaults.dark, image: item.ref } };
+  const uploadsApi = t.mock.fn(async (path: string) => path.endsWith("?force=1") ? Response.json({ items: [] }) :
+    Response.json({ references: [{ places: ["wallpaper_light", "wallpaper_dark"] }] }, { status: 409 }));
+  const page = mount(t, { overrides: { tide: { wallpaper } }, uploads: [item], uploadsApi,
+    assetApi: async () => new Response(null, { status: 503 }) });
+  await act(async () => page.get('button[aria-label="删除 猫咪.png"]').click());
+  assert.equal(confirm.mock.callCount(), 1);
+  assert.match(String(confirm.mock.calls[0].arguments[0]), /浅色壁纸、深色壁纸/);
+  assert.equal(uploadsApi.mock.callCount(), 2);
+  assert.match(uploadsApi.mock.calls[1].arguments[0], /\?force=1$/);
 });

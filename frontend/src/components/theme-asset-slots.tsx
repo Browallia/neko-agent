@@ -20,7 +20,7 @@ export function imageSize(bytes: number) {
   return bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-export function useThemeUploadPreviews(api: AssetApi, pluginId: string, fingerprint: string, paths: string[], retention: ThemeUpload[], enabled: boolean) {
+export function useThemeUploadPreviews(api: AssetApi, pluginId: string, fingerprint: string, paths: string[], retention: ThemeUpload[], enabled: boolean, libraryOpen: boolean) {
   const [epoch, restart] = useState(0);
   const [, redraw] = useState(0);
   const cache = useRef(new Map<string, { controller: AbortController; url?: string }>());
@@ -47,7 +47,7 @@ export function useThemeUploadPreviews(api: AssetApi, pluginId: string, fingerpr
   useLayoutEffect(() => {
     const entries = cache.current;
     const keep = new Set<string>(JSON.parse(retained));
-    const paths: string[] = JSON.parse(needed);
+    const paths = libraryOpen ? keep : new Set<string>(JSON.parse(needed));
     let removed = false;
     for (const [ref, entry] of entries) if (!enabled || !keep.has(ref)) {
       entry.controller.abort();
@@ -65,9 +65,12 @@ export function useThemeUploadPreviews(api: AssetApi, pluginId: string, fingerpr
         if (controller.signal.aborted) return;
         entry.url = URL.createObjectURL(blob);
         redraw(n => n + 1);
-      }).catch(() => {});
+      }).catch(() => {
+        // Retry on the next selection or library reopen, not in a tight loop.
+        if (!controller.signal.aborted && entries.get(ref) === entry) entries.delete(ref);
+      });
     }
-  }, [api, pluginId, fingerprint, needed, retained, enabled, epoch]);
+  }, [api, pluginId, fingerprint, needed, retained, enabled, epoch, libraryOpen]);
   return (ref?: string | null) => enabled && ref ? cache.current.get(ref)?.url : undefined;
 }
 

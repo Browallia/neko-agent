@@ -211,6 +211,20 @@ dialog.devices-dialog[data-neko-protected][open] {
 :root[data-neko-wallpaper] :where(.shell[data-neko-wallpaper-view]) :is(.workspace > header, .composer) {
   background-color: color-mix(in srgb, var(--bg-surface) max(82%, var(--neko-wp-surface, 88%)), transparent);
 }
+/* Keep bare headings and empty states readable at the minimum wallpaper veil. */
+:root[data-neko-wallpaper] .shell[data-neko-wallpaper-view="window"] > .workspace > main:not(.chat) {
+  background-color: color-mix(in srgb, var(--bg-canvas) 94%, transparent);
+}
+@media (max-width: 767px) {
+  :root[data-neko-wallpaper] :where(.shell[data-neko-wallpaper-view]) .reply > img {
+    left: 15px;
+    top: 11px;
+  }
+  :root[data-neko-wallpaper] :where(.shell[data-neko-wallpaper-view]) .reply-byline {
+    min-height: 28px;
+    align-items: center;
+  }
+}
 @media (min-width: 1024px) {
   :root[data-neko-wallpaper] .shell[data-neko-wallpaper-view="window"] > aside {
     background-color: color-mix(in srgb, var(--bg-sidebar) 90%, transparent);

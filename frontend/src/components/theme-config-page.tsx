@@ -18,6 +18,54 @@ import type { Api, Plugin } from "./plugins";
 type Override = ThemeOverrides[string];
 
 const modes = ["light", "dark"] as const;
+
+function withoutEmptyImageOverrides(override: Override): Override {
+  const next = { ...override };
+  if (next.assets && !Object.keys(next.assets).length) delete next.assets;
+  const wallpaper = next.wallpaper;
+  const defaults = defaultWallpaper();
+  if (wallpaper && wallpaper.mode === defaults.mode && wallpaper.scope === defaults.scope &&
+      wallpaper.surface_opacity === defaults.surface_opacity && modes.every(mode => {
+        const view = wallpaper[mode], initial = defaults[mode];
+        return !view.image && view.veil === initial.veil && view.blur === initial.blur &&
+          view.fit === initial.fit && view.position === initial.position;
+      })) delete next.wallpaper;
+  return next;
+}
+
+function comparableOverrides(overrides: ThemeOverrides) {
+  return JSON.stringify(Object.fromEntries(Object.entries(overrides).flatMap(([id, override]) => {
+    const next = withoutEmptyImageOverrides(override);
+    return Object.keys(next).length ? [[id, next]] : [];
+  })));
+}
+
+function removeDraftImage(draft: ThemeOverrides, saved: ThemeOverrides, ref: string): ThemeOverrides {
+  return Object.fromEntries(Object.entries(draft).flatMap(([id, override]) => {
+    const next = { ...override };
+    if (next.assets) {
+      next.assets = { ...next.assets };
+      for (const [slot, image] of Object.entries(next.assets)) if (image === ref) {
+        const previous = saved[id]?.assets?.[slot];
+        if (previous === undefined || previous === ref) delete next.assets[slot];
+        else next.assets[slot] = previous;
+      }
+    }
+    if (next.wallpaper) {
+      const value = next.wallpaper;
+      const restore = (mode: ResolvedTheme) => {
+        const view = value[mode];
+        if (view.image !== ref) return view;
+        const previous = wallpaperView(saved[id]?.wallpaper, value.mode === "shared" ? "light" : mode)?.image;
+        return { ...view, image: previous === ref ? null : previous ?? null };
+      };
+      next.wallpaper = { ...value, light: restore("light"), dark: restore("dark") };
+    }
+    const cleaned = withoutEmptyImageOverrides(next);
+    return Object.keys(cleaned).length ? [[id, cleaned]] : [];
+  }));
+}
+
 const colorFields = [
   ["--accent-primary", "主强调色"], ["--bg-canvas", "页面底色"], ["--bg-user-bubble", "我的消息气泡"],
   ["--text-primary", "标题文字"], ["--text-body", "正文文字"], ["--bg-surface", "卡片底色"],
@@ -174,9 +222,9 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
   const imageRefs = [...Object.values(assets), ...wallpaperRefs];
   const media = usePreviewMedia(assetApi, plugin, current, imageRefs.filter(ref => !isUploadRef(ref)), validation.preview.assets, plugin.enabled && !baseline && tab === "appearance");
   const userPreview = useThemeUploadPreviews(assetApi, plugin.manifest.id, plugin.fingerprint,
-    [...imageRefs.filter(isUploadRef), ...(libraryOpen ? uploads.map(item => item.ref) : [])], uploads, !baseline && tab === "appearance");
+    imageRefs.filter(isUploadRef), uploads, !baseline && tab === "appearance", libraryOpen);
   const previewImage = (ref?: string | null) => ref ? userPreview(ref) ?? media?.urls[ref] : undefined;
-  const hasChanges = draft !== undefined && JSON.stringify(saved) !== JSON.stringify(draft);
+  const hasChanges = draft !== undefined && comparableOverrides(saved) !== comparableOverrides(draft);
   useEffect(() => { setDirty(hasChanges || imageBusy); return () => setDirty(false); }, [hasChanges, imageBusy, setDirty]);
   function change(override: Override | ((previous: Override) => Override)) {
     setDraft(previous => {
@@ -239,39 +287,37 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
   }
   function places(ref: string, override: Override) {
     const labels = Object.entries(override.assets ?? {}).flatMap(([slot, image]) => image === ref ? [imagePlace(slot)] : []);
-    if (override.wallpaper?.mode === "shared" && override.wallpaper.light.image === ref) labels.push("背景壁纸");
-    else for (const mode of modes) if (override.wallpaper?.[mode].image === ref) labels.push(imagePlace(`wallpaper_${mode}`));
+    for (const mode of modes) if (override.wallpaper?.[mode].image === ref) labels.push(imagePlace(`wallpaper_${mode}`));
     return labels;
   }
   async function remove(item: ThemeUpload) {
     await imageAction(async signal => {
       const draftPlaces = Object.values(changes).flatMap(override => places(item.ref, override));
       const savedPlaces = Object.values(saved).flatMap(override => places(item.ref, override));
-      const unsavedOnly = draftPlaces.filter(label => !savedPlaces.includes(label));
       const confirm = (labels: string[]) => window.confirm(labels.length
-        ? `这张图片正用于${[...new Set(labels)].join("、")}。删除后这些位置会恢复默认，确定删除吗？`
+        ? `这张图片正用于${[...new Set(labels)].join("、")}。删除后这些位置会改用原来的图片或恢复默认，确定删除吗？`
         : `删除「${item.name}」？`);
-      if (unsavedOnly.length && !confirm(draftPlaces)) return;
+      const knownPlaces = [...draftPlaces, ...savedPlaces];
+      if (!confirm(knownPlaces)) return;
       const path = `${uploadPath}/${encodeURIComponent(item.id)}`;
       let response = await uploadsApi(path, { method: "DELETE", signal });
       if (response.status === 409) {
         const result = await response.json();
         signal.throwIfAborted();
-        const labels = (result.references ?? []).flatMap((reference: { places: string[] }) => reference.places.map(imagePlace));
-        if (!unsavedOnly.length && !confirm([...draftPlaces, ...labels])) return;
+        const labels: string[] = (result.references ?? []).flatMap((reference: { places: string[] }) => reference.places.map(imagePlace));
+        if ((!labels.length || labels.some(label => !knownPlaces.includes(label))) &&
+            !confirm([...knownPlaces, ...labels])) return;
         response = await uploadsApi(path + "?force=1", { method: "DELETE", signal });
       }
       signal.throwIfAborted();
       if (!response.ok && response.status !== 404) throw Error("图片暂时无法删除，请重试");
       setAdded(previous => previous.filter(other => other.id !== item.id));
       setRemoved(previous => [...previous, item.id]);
-      setDraft(previous => previous && Object.fromEntries(Object.entries(previous).map(([id, override]) => [id, {
-        ...override,
-        ...(override.assets && { assets: Object.fromEntries(Object.entries(override.assets).filter(([, ref]) => ref !== item.ref)) }),
-        ...(override.wallpaper && { wallpaper: { ...override.wallpaper, ...Object.fromEntries(modes.map(mode => [mode, {
-          ...override.wallpaper![mode], image: override.wallpaper![mode].image === item.ref ? null : override.wallpaper![mode].image,
-        }])) } }),
-      }])));
+      setDraft(previous => {
+        if (!previous || comparableOverrides(previous) === comparableOverrides(saved)) return undefined;
+        const next = removeDraftImage(previous, saved, item.ref);
+        return comparableOverrides(next) === comparableOverrides(removeDraftImage(saved, saved, item.ref)) ? undefined : next;
+      });
       setImageStatus({ text: "图片已删除" });
       refresh();
     });
@@ -419,7 +465,7 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
         <ThemePreview previewRef={previewRef} mode={mode} setMode={setMode} area={area} expanded={expanded}
           textures={delta.textures ?? {}} previewId={previewId} styles={preview} asset={asset} name={current.name}
           cat={thinkingPreset === "cat"} line={lines[0]} wallpaper={!!wallpaperStyle(mode)} scope={wallpaper.scope}
-          compare={wallpaperRefs.length ? { mode: otherMode, wallpaper: !!wallpaperStyle(otherMode), veil: wallpaperView(wallpaper, otherMode)?.veil } : undefined}
+          compare={!baseline && wallpaperRefs.length ? { mode: otherMode, wallpaper: !!wallpaperStyle(otherMode), veil: wallpaperView(wallpaper, otherMode)?.veil } : undefined}
           warning={invalidColor || lowest < 4.5 || wallpaperLowest < 4.5} message={warnings} />
         <TextureEditor key={current.id} expanded={expanded} setExpanded={setExpanded} area={area} setArea={setArea}
           delta={delta} change={change} validation={validation} hasPackage={hasPackage} busy={busy}

@@ -568,7 +568,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const themeApi = useCallback((path: string, options?: RequestInit) =>
     readAgentToken() ? api(path, options) : localThemeAssets.fetch(api, path, options), [api, localThemeAssets]);
   const themeUploadsApi = useCallback((path: string, options?: RequestInit) =>
-    readAgentToken() ? authenticatedFetch(path, options) : localThemeAssets.fetch(api, path, options, true), [api, authenticatedFetch, localThemeAssets]);
+    readAgentToken() ? authenticatedFetch(path, { ...options, redirect: "error" }) : localThemeAssets.fetch(api, path, options, true), [api, authenticatedFetch, localThemeAssets]);
   const readMarkdownArtifact = useCallback(async (path: string, signal: AbortSignal): Promise<MarkdownArtifact> => {
     const query = new URLSearchParams({ path });
     const response = await api("artifacts/markdown?" + query, { signal });
