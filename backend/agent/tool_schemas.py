@@ -135,13 +135,13 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "list_subtasks",
-            "description": "列出最近的后台子任务及其状态（queued/running/done/failed/cancelled）与结果摘要。",
+            "description": "列出最近的后台子任务及其状态（queued/running/paused_budget/done/failed/cancelled）与结果摘要。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "status": {
                         "type": "string",
-                        "enum": ["queued", "running", "done", "failed", "cancelled"],
+                        "enum": ["queued", "running", "paused_budget", "done", "failed", "cancelled"],
                         "description": "可选状态过滤",
                     },
                     "limit": {
@@ -623,3 +623,21 @@ TOOL_HINTS = {
     "check_cli": ("核验", "登录状态", "授权", "检查 cli"),
     "update_profile": ("画像", "记住", "个人"),
 }
+
+
+BUILTIN_TOOL_NAMES = frozenset(schema["function"]["name"] for schema in TOOLS)
+
+# Kept outside the function schemas sent to models.
+TOOL_OUTPUT_POLICIES = {
+    **dict.fromkeys(("read_file", "manage_profile", "update_profile", "manage_behavior",
+                     "read_skill", "check_cli", "get_subtask_result"), "exact"),
+    **dict.fromkeys(("write_file", "edit_file", "dispatch_subtask", "schedule_continuation",
+                     "present_options", "attach_reply_image", "manage_todo",
+                     "cancel_continuation", "reply_user"), "passthrough"),
+}
+
+
+def tool_output_policy(name, args):
+    if name == "read_wiki" and args.get("page_id"):
+        return "exact"
+    return TOOL_OUTPUT_POLICIES.get(name, "compact")

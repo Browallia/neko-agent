@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 from backend.core import events, storage, todos
 from backend.core.storage import database, propose_memory
 from backend.knowledge import dreaming, organizer, topic_backfill, topics
-from backend.runtime import aux_llm
+from backend.runtime import aux_llm, budget_guard, tool_output
 
 logger = logging.getLogger(__name__)
 api = APIRouter(prefix="/api")
@@ -214,9 +214,15 @@ def morning_events(db, day, digest_text):
 
 
 def _dream(now, at, manual):
+    with budget_guard.dreaming_run() as budget:
+        return _dream_with_budget(now, at, manual, budget)
+
+
+def _dream_with_budget(now, at, manual, budget):
     result = topics.backfill_topics(now, status_window=dreaming.TOPIC_ACTIVITY_WINDOW)
     reclassified = result["reclassified"]
-    topics.reconcile_open_topics(now=now)
+    if not (budget and budget.paused):
+        topics.reconcile_open_topics(now=now)
     with database() as db:
         briefing_day = (
             now.date().isoformat() if manual else dreaming.briefing_day_for(now, at, db)
@@ -231,18 +237,21 @@ def _dream(now, at, manual):
         _, _, skills = dreaming.discover_skills(briefing_day, now=now) or ("", [], [])
     except Exception:
         logger.exception("Dreaming Skill 发现跳过")
-    verified = dreaming.verify_lint()
+    verified = [] if budget and budget.paused else dreaming.verify_lint()
     try:
-        with database() as db:
-            dreaming.curate_wiki(db, today=now, scope="recent")
+        if not (budget and budget.paused):
+            with database() as db:
+                dreaming.curate_wiki(db, today=now, scope="recent")
     except Exception:
         logger.exception("Dreaming Wiki 夜间整理跳过")
-    with database() as db:
-        db.execute("BEGIN IMMEDIATE")
+    if not (budget and budget.paused):
         try:
-            dreaming.extract_wiki_relations(db)
+            with database() as db:
+                dreaming.extract_wiki_relations(db)
         except Exception:
             logger.exception("Dreaming Wiki 语义关系抽取跳过")
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         topics.close_finished_topics(db, now.isoformat(timespec="seconds"))
         review_data = dreaming.collect_review_delta(db, now.date())
     tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
@@ -257,6 +266,12 @@ def _dream(now, at, manual):
             conflicts_text=conflicts,
             plugin_facts=plugin_facts,
         )
+    if budget and (budget.paused or budget.cloud_limit_hit):
+        report["brief_note"] = " ".join(filter(None, (report.get("brief_note"), budget_guard.PAUSE_NOTICE)))
+    elif budget and budget.local_unavailable and not budget.allow_cloud_fallback:
+        report["brief_note"] = " ".join(filter(None, (
+            report.get("brief_note"), "本机模型暂时不可用，已用现有资料生成简报。",
+        )))
     summary = report["headline"]
     if reclassified:
         summary += f" · 整理并归类了 {len(reclassified)} 条未归类对话"
@@ -611,6 +626,7 @@ def clean_completed_todos(today: Date):
 
 async def todo_scheduler():
     last_cleanup = None
+    last_artifact_cleanup = None
     while True:
         now = datetime.now()
         with events.activity("todo_scheduler") as admitted:
@@ -625,4 +641,11 @@ async def todo_scheduler():
                         last_cleanup = now.date()
                     except Exception:
                         logger.exception("已完成待办清理失败")
+                hour = now.replace(minute=0, second=0, microsecond=0)
+                if hour != last_artifact_cleanup:
+                    try:
+                        await asyncio.to_thread(tool_output.purge_artifacts)
+                        last_artifact_cleanup = hour
+                    except OSError:
+                        logger.warning("工具结果清理失败")
         await asyncio.sleep(todos.POLL_SECONDS)

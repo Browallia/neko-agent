@@ -13,6 +13,7 @@ import re
 import shutil
 import signal
 import stat
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -20,9 +21,21 @@ from pathlib import Path
 from typing import Any
 
 from backend.core import config
+from backend.runtime.tool_output import (
+    ARTIFACT_TTL,
+    MAX_ARTIFACT_BYTES,
+    OutputPolicy,
+    ToolOutput,
+    artifact_dir,
+    artifact_for_read,
+    encode,
+    file_lines,
+    format_tool_output,
+    redact_output,
+)
 from backend.safety.secret_detector import SECRET, redact_secrets
 
-LIMIT = 8192
+COMMAND_OUTPUT_BYTES = 256 * 1024
 ENV_LIMIT = 65536
 DEFAULT_COMMAND_TIMEOUT = 30.0
 MIN_COMMAND_TIMEOUT = 0.1
@@ -131,6 +144,8 @@ class ToolSpec:
     pass_args_dict: bool = False
     source: str = "local"
     risk_hint: str | None = None
+    output_policy: OutputPolicy = "compact"
+    max_output_chars: int | None = None
 
     def to_openai_schema(self) -> dict[str, Any]:
         return {
@@ -156,11 +171,13 @@ class ToolRegistry:
         *,
         workdir: str | Path | None = None,
         safety_enabled: bool = True,
+        context_window: int = 128_000,
     ):
         self._tools: dict[str, ToolSpec] = {}
         self._sanitizers: list[Callable[[str], str]] = []
         self._workdir = str(Path(workdir).expanduser().resolve()) if workdir else None
         self._safety_enabled = safety_enabled
+        self.context_window = context_window
         if sanitizer is not None:
             self._sanitizers.append(sanitizer)
 
@@ -204,6 +221,8 @@ class ToolRegistry:
     ) -> str:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("subtask cancelled")
+        spec = None
+        scope = ""
         try:
             fn = call["function"]
             name = fn["name"]
@@ -219,15 +238,18 @@ class ToolRegistry:
             spec = self._tools.get(name)
             if spec is None:
                 raise KeyError(f"未知工具：{name}")
+            from backend.safety.policy import get_safety_context
+
+            ctx = get_safety_context()
+            if self.get("read_file") and ctx.subtask_id:
+                scope = f"subtask:{ctx.subtask_id}"
             if self._safety_enabled:
                 from backend.safety.broker import get_approval_broker
                 from backend.safety.policy import (
                     SafetyContext,
                     get_policy_engine,
-                    get_safety_context,
                 )
 
-                ctx = get_safety_context()
                 eff_cwd = self._workdir or ctx.workdir
                 eff_adapter = "mcp" if spec.source == "mcp" else (ctx.adapter or "local")
                 policy = get_policy_engine()
@@ -314,13 +336,24 @@ class ToolRegistry:
                     result = await asyncio.to_thread(spec.handler, **call_kwargs)
                     if inspect.isawaitable(result):
                         result = await result
-            if not isinstance(result, str):
-                result = json.dumps(result, ensure_ascii=False)
         except asyncio.CancelledError:
             raise
         except (KeyError, ValueError, TypeError, OSError, RuntimeError) as exc:
             result = f"工具错误：{exc}"
-        return self.sanitize(result)
+        try:
+            return encode(format_tool_output(
+                result, spec.output_policy if spec else "compact",
+                max_output_chars=spec.max_output_chars if spec else None,
+                context_window=self.context_window, sanitizer=self._sanitize_tool_result,
+                artifact_scope=scope,
+            ))
+        except (ValueError, TypeError, RecursionError):
+            return "工具错误：输出格式无效"
+
+    def _sanitize_tool_result(self, text: str) -> str:
+        for fn in self._sanitizers:
+            text = fn(text)
+        return text
 
 
 def _values(value: Any):
@@ -393,12 +426,6 @@ def _file_has_env_secrets(path: Path) -> bool:
     return has_secret
 
 
-def _clip(data: bytes | bytearray) -> str:
-    return data[:LIMIT].decode("utf8", "replace") + (
-        "\n…（已截断）" if len(data) > LIMIT else ""
-    )
-
-
 async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is not None:
         return
@@ -453,6 +480,7 @@ class LocalTools:
             | {
                 config.ROOT / "policy.toml",
                 config.ROOT / "audit",
+                artifact_dir(),
                 home / ".myagent/policy.toml",
                 home / ".myagent/audit",
                 home / ".personal-agent/policy.toml",
@@ -531,7 +559,7 @@ class LocalTools:
 
     def clean(self, text: str) -> str:
         for key in self.keys:
-            text = text.replace(key, "[已隐藏]")
+            text = text.replace(key, "[已隐藏]" + "".join(re.findall(r"\r?\n", key)))
         return text
 
     def _is_sensitive(self, candidate: Path, resolved: Path) -> bool:
@@ -608,6 +636,9 @@ class LocalTools:
     def read_file(
         self, path: str, start_line: int = 1, end_line: int | None = None
     ) -> str:
+        return encode(format_tool_output(self._read_file(path, start_line, end_line), sanitizer=self.clean))
+
+    def _read_file(self, path: str, start_line: int = 1, end_line: int | None = None) -> ToolOutput:
         if start_line is None:
             start_line = 1
         if isinstance(start_line, bool) or not isinstance(start_line, int):
@@ -618,23 +649,35 @@ class LocalTools:
             raise ValueError("end_line 必须为整数")
         if start_line < 1 or (end_line is not None and end_line < start_line):
             raise ValueError("行号无效")
-        target = self.path(path, writing=False)
-        if not target.is_file():
-            raise ValueError("需要普通文件")
-        data = bytearray()
-        with self._open_workspace_file(target) as stream:
-            line = 1
-            while end_line is None or line <= end_line:
-                chunk = stream.readline(LIMIT + 1)
-                if not chunk:
-                    break
-                if line >= start_line:
-                    data.extend(chunk)
-                    if len(data) > LIMIT:
-                        break
-                if chunk.endswith(b"\n"):
-                    line += 1
-        return _clip(data)
+        from backend.safety.policy import get_safety_context
+
+        subtask_id = get_safety_context().subtask_id
+        artifact = artifact_for_read(path, f"subtask:{subtask_id}") if subtask_id else None
+        if artifact:
+            fd = os.open(artifact, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("需要普通文件")
+                if time.time() - info.st_mtime >= ARTIFACT_TTL:
+                    raise ValueError("工具结果已过期，请重新查询")
+                raw = stream.read(MAX_ARTIFACT_BYTES + 1)
+        else:
+            target = self.path(path, writing=False)
+            if not target.is_file():
+                raise ValueError("需要普通文件")
+            with self._open_workspace_file(target) as stream:
+                raw = stream.read(MAX_ARTIFACT_BYTES + 1)
+        if len(raw) > MAX_ARTIFACT_BYTES:
+            raise ValueError("文件超过 2 MB，请先在工作目录生成较小的文件再读取")
+        # Redact the whole file before selecting a page, including credentials
+        # whose opening markers occur on a previous line.
+        cleaned = redact_output(
+            raw.decode("utf8", "strict"), self.clean, parse_json=False,
+            redact_personal_data=artifact is not None,
+        )
+        lines = file_lines(cleaned)
+        return ToolOutput("".join(lines[start_line - 1:end_line]), "exact", start_line, len(lines), path)
 
     def write_file(self, path: str, content: str) -> str:
         if not isinstance(content, str):
@@ -772,11 +815,18 @@ class LocalTools:
         )
         data = bytearray()
 
+        overflow = False
+
         async def _drain() -> int:
+            nonlocal overflow
             assert proc.stdout is not None
             while chunk := await proc.stdout.read(65536):
-                if len(data) <= LIMIT:
-                    data.extend(chunk[: LIMIT + 1 - len(data)])
+                if not overflow:
+                    if len(data) + len(chunk) > COMMAND_OUTPUT_BYTES:
+                        data.clear()
+                        overflow = True
+                    else:
+                        data.extend(chunk)
             return await proc.wait()
 
         drain_task = asyncio.create_task(_drain())
@@ -822,7 +872,9 @@ class LocalTools:
             if proc.returncode is None:
                 await _kill_process_group(proc)
 
-        return status + "\n" + _clip(data)
+        if overflow:
+            return status + "\n输出超过 256 KB。请缩小命令输出范围后重试。"
+        return status + "\n" + data.decode("utf8", "replace")
 
     def specs(self) -> list[ToolSpec]:
         bindings = {
@@ -832,7 +884,7 @@ class LocalTools:
                 True,
             ),
             "read_file": (
-                self.read_file,
+                self._read_file,
                 lambda args: f"正在读取文件：{args.get('path', '')}",
                 False,
             ),
@@ -858,6 +910,7 @@ class LocalTools:
                     handler=handler,
                     progress=progress,
                     accepts_cancel=accepts_cancel,
+                    output_policy={"read_file": "exact", "run_command": "compact"}.get(name, "passthrough"),
                 )
             )
         return result

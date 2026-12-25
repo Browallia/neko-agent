@@ -13,6 +13,7 @@ from backend.core.config import ROOT
 from backend.core.context_budget import complete_lines
 from backend.knowledge import topics
 from backend.knowledge.router import LABELS
+from backend.runtime import budget_guard
 from backend.safety.secret_detector import redact_secrets
 from backend.version import DB_SCHEMA_VERSION
 
@@ -84,6 +85,7 @@ DEFAULT_SETTINGS = {
         for provider in NATIVE_PROVIDERS for field in NATIVE_SESSION_FIELDS
     },
     **web_search_config.DEFAULTS,
+    **budget_guard.DEFAULT_SETTINGS,
 }
 
 
@@ -232,7 +234,7 @@ def _migrate_subtasks_drop_unique(db):
     if not row or not row["sql"]:
         return
     sql_upper = row["sql"].upper()
-    if "UNIQUE" not in sql_upper and "WAITING_APPROVAL" in sql_upper:
+    if "UNIQUE" not in sql_upper and "PAUSED_BUDGET" in sql_upper:
         return
     # Existing databases created before multi-subtask tool calling had UNIQUE on message_id.
     db.execute("COMMIT")
@@ -254,7 +256,7 @@ def _migrate_subtasks_drop_unique(db):
                   task_kind TEXT NOT NULL DEFAULT '',
                   task_mode TEXT NOT NULL DEFAULT 'execute',
                   status TEXT NOT NULL DEFAULT 'queued'
-                    CHECK(status IN ('queued','running','waiting_approval','done','failed','cancelled')),
+                    CHECK(status IN ('queued','running','waiting_approval','paused_budget','done','failed','cancelled')),
                   result TEXT,
                   error TEXT,
                   created_at TEXT NOT NULL,
@@ -276,7 +278,8 @@ def _migrate_subtasks_drop_unique(db):
                   retry_context TEXT,
                   depends_on_json TEXT,
                   on_dep_fail TEXT NOT NULL DEFAULT 'fail',
-                  dependency_mode TEXT NOT NULL DEFAULT 'queue'
+                  dependency_mode TEXT NOT NULL DEFAULT 'queue',
+                  pipeline_key TEXT
                 )
             """)
             new_cols = {
@@ -301,6 +304,29 @@ def _migrate_subtasks_drop_unique(db):
         db.execute("PRAGMA foreign_keys=ON")
     db.execute("BEGIN IMMEDIATE")
 
+
+def _migrate_continuation_budget_state(db):
+    definition = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='continuation_plans'"
+    ).fetchone()[0]
+    if "'paused_budget'" in definition:
+        return
+    indexes = db.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name='continuation_plans' AND type='index' AND sql IS NOT NULL"
+    ).fetchall()
+    definition = "CREATE TABLE continuation_plans_new(" + definition.partition("(")[2]
+    definition = re.sub(
+        r"(?i)(CHECK\s*\(\s*status\s+IN\s*\()",
+        r"\1'paused_budget',",
+        definition,
+        count=1,
+    )
+    db.execute(definition)
+    db.execute("INSERT INTO continuation_plans_new SELECT * FROM continuation_plans")
+    db.execute("DROP TABLE continuation_plans")
+    db.execute("ALTER TABLE continuation_plans_new RENAME TO continuation_plans")
+    for index in indexes:
+        db.execute(index["sql"])
 
 
 def _migrate_messages_nullable_domain(db):
@@ -507,7 +533,7 @@ def init():
           task_kind TEXT NOT NULL DEFAULT '',
           task_mode TEXT NOT NULL DEFAULT 'execute',
           status TEXT NOT NULL DEFAULT 'queued'
-            CHECK(status IN ('queued','running','waiting_approval','done','failed','cancelled')),
+            CHECK(status IN ('queued','running','waiting_approval','paused_budget','done','failed','cancelled')),
           result TEXT,
           error TEXT,
           created_at TEXT NOT NULL,
@@ -528,7 +554,8 @@ def init():
           retry_context TEXT,
           depends_on_json TEXT,
           on_dep_fail TEXT NOT NULL DEFAULT 'fail',
-          dependency_mode TEXT NOT NULL DEFAULT 'queue'
+          dependency_mode TEXT NOT NULL DEFAULT 'queue',
+          pipeline_key TEXT
         );
         CREATE TABLE IF NOT EXISTS continuation_plans(
           id INTEGER PRIMARY KEY,
@@ -539,7 +566,7 @@ def init():
           trigger_mode TEXT NOT NULL CHECK(trigger_mode IN ('all_done','all_succeeded')),
           next_instruction TEXT NOT NULL,
           status TEXT NOT NULL DEFAULT 'pending'
-            CHECK(status IN ('pending','triggered','cancelled','failed')),
+            CHECK(status IN ('pending','triggered','paused_budget','cancelled','failed')),
           max_hops INTEGER NOT NULL DEFAULT 5,
           hop_count INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
@@ -552,6 +579,7 @@ def init():
           no_progress_streak INTEGER NOT NULL DEFAULT 0,
           progress_snapshot TEXT,
           halt_reason TEXT,
+          budget_checkpoint TEXT,
           UNIQUE(source_message_id,wait_for_subtask_ids,trigger_mode,next_instruction)
         );
         CREATE INDEX IF NOT EXISTS continuation_plans_status
@@ -756,6 +784,8 @@ def init():
         db.execute("""CREATE INDEX IF NOT EXISTS tasks_unreminded_due ON tasks(due_at)
                       WHERE status='todo' AND reminded_at IS NULL AND due_at IS NOT NULL""")
 
+        _migrate_continuation_budget_state(db)
+        budget_guard.ensure_schema(db)
         plan_cols = {r["name"] for r in db.execute("PRAGMA table_info(continuation_plans)")}
         if "root_message_id" not in plan_cols:
             db.execute(
@@ -783,6 +813,7 @@ def init():
             "no_progress_streak": "INTEGER NOT NULL DEFAULT 0",
             "progress_snapshot": "TEXT",
             "halt_reason": "TEXT",
+            "budget_checkpoint": "TEXT",
         }.items():
             if name not in plan_cols:
                 db.execute(f"ALTER TABLE continuation_plans ADD COLUMN {name} {definition}")

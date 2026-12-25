@@ -14,7 +14,7 @@ export type SubtaskStep = {
   attempt: number;
   created_at: string;
   updated_at?: string | null;
-  status: "queued" | "running" | "waiting_approval" | "done" | "failed" | "cancelled" | null;
+  status: "queued" | "running" | "waiting_approval" | "paused_budget" | "done" | "failed" | "cancelled" | null;
   step_status?: "running" | "done" | "failed" | null;
   detail: string | null;
   item_id?: string | null;

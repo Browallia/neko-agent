@@ -127,6 +127,7 @@ class RuntimeTurn:
 
     provider_id: str = ""
     provider_protocol: str = ""
+    metered_request: Callable | None = field(default=None, repr=False)
 
     @property
     def encoded_images(self) -> list[tuple[str, str]]:

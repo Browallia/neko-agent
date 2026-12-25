@@ -110,6 +110,7 @@ from backend.plugins.manifest import NAME, PLUGIN_ID
 from backend.runtime import (
     adapters,
     agy_catalog,
+    budget_guard,
     codex_catalog,
     continuations,
     providers,
@@ -676,6 +677,7 @@ class DecisionReply(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     message_id: int = Field(gt=0, le=2**63 - 1)
     mode: DecisionMode
+    revision: int | None = Field(None, ge=0)
     answers: list[DecisionAnswer] = Field(default_factory=list, max_length=8)
 
 
@@ -1214,6 +1216,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         decision_card: dict | None = None
         completed = False
         runtime_trace = telemetry.Trace()
+        prompt = ""
         outcome = "interrupted"
         model = ""
         context_epoch = None
@@ -1312,6 +1315,18 @@ def generate_events(turn, cloud, provider, *, images=()):
                         answer = ev["finish"]["reply"]
                         if answer:
                             runtime_trace.delta()
+        except budget_guard.BudgetExceeded as exc:
+            with database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                plan = db.execute("SELECT * FROM continuation_plans WHERE id=?",
+                                  (turn["_budget_plan"],)).fetchone()
+                if plan is not None and plan["completed_at"] is None:
+                    from backend.runtime.tool_output import redact_output
+
+                    db.execute("UPDATE continuation_plans SET budget_checkpoint=? WHERE id=?",
+                               (json.dumps(redact_output(exc.checkpoint), ensure_ascii=False), plan["id"]))
+                    budget_guard.pause_plan(db, plan, exc.hit)
+            return
         except MODEL_ERRORS as exc:
             outcome = type(exc).__name__
             logger.warning("%s Agent 回复失败 (%s)", provider, type(exc).__name__)
@@ -1350,6 +1365,14 @@ def generate_events(turn, cloud, provider, *, images=()):
                     runtime_trace.save(
                         db, effective_provider, model, outcome, turn_id=reply_id(), session_epoch=context_epoch,
                     )
+                    if turn.get("_budget_pipeline"):
+                        budget_guard.record_continuation_cli(db, turn, effective_provider, model, runtime_trace.usage)
+                    elif model:
+                        budget_guard.record(
+                            db, "main", effective_provider, budget_guard.classify_billing_tier(effective_provider, model),
+                            reported=telemetry.tokens_from_usage(runtime_trace.usage),
+                            estimated=budget_guard.estimate(prompt, answer or "".join(live_chunks)),
+                        )
             except sqlite3.Error:
                 logger.warning("Could not persist chat trace")
         from backend.runtime.adapters.process import get_current_cancel_token
@@ -1672,8 +1695,6 @@ def respond(
     attachments=(),
     decision_reply: DecisionReply | None = None,
 ):
-    if provider == "auto":
-        provider = selection()[0]
     if "\x00" in text or SECRET.search(text):
         raise HTTPException(400, "可能含有密钥或密码，请移除后再发送")
     validated_decision = None
@@ -1683,6 +1704,17 @@ def respond(
             text = decisions.format_checklist_reply(validated_decision) or text
             if "\x00" in text or SECRET.search(text):
                 raise HTTPException(400, "确认内容含有无效字符或敏感信息")
+        if metadata := validated_decision.get("budget_pause"):
+            if decision_reply.revision != metadata["revision"]:
+                raise HTTPException(409, "确认卡已更新，请查看最新内容再选择")
+            mid = decision_reply.message_id
+            choice = validated_decision["resolution"]["answers"][0]["option_id"]
+            with database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                turn = budget_guard.resolve_budget_pause(db, mid, validated_decision, choice)
+            if "text/event-stream" in request.headers.get("accept", ""):
+                return from_thread.run_sync(immediate_chat, turn)
+            return {**turn, "turn": turn, "status": "started"}
         if validated_decision.get("attention_source"):
             mid = decision_reply.message_id
             turn = from_thread.run(
@@ -1697,6 +1729,8 @@ def respond(
             if "text/event-stream" in request.headers.get("accept", ""):
                 return from_thread.run_sync(immediate_chat, turn)
             return {**turn, "turn": turn, "status": "started"}
+    if provider == "auto":
+        provider = selection()[0]
     if not runtime_registry.main_selectable(provider):
         raise HTTPException(400, '未知或不可用的主聊执行器')
     if provider == "dsh" and not (health := dsh_config.health()).available:

@@ -57,6 +57,7 @@ export const statusLabels = {
   queued: "排队中",
   running: "处理中",
   waiting_approval: "待确认",
+  paused_budget: "达到上限，已暂停",
   done: "已完成",
   failed: "未完成",
   cancelled: "已停止",
@@ -909,6 +910,7 @@ function ExecutionDrawer({
       : stats?.elapsed_ms ?? task.metrics?.duration_ms ?? null,
   );
   const cacheRate = formatCacheHitRate(stats?.input_tokens, stats?.cached_input_tokens);
+  const isBudgetPaused = task.status === "paused_budget";
 
   const toggleStep = (key: string, currentExpanded: boolean) => {
     setExpandedSteps((prev) => ({ ...prev, [key]: !currentExpanded }));
@@ -916,7 +918,7 @@ function ExecutionDrawer({
 
   async function submitDrawerMessage() {
     const payload = buildDrawerMessagePayload(draft, sendMode, isActive);
-    if (!payload || sending) return;
+    if (!payload || sending || isBudgetPaused) return;
     setSendError("");
     setSending(true);
     const nextSeq = (threadMessages.at(-1)?.turn_seq || 0) + 1;
@@ -1296,7 +1298,11 @@ function ExecutionDrawer({
       </div>
 
       {/* Fixed Bottom Bar: Direct Drawer Chat Composer */}
-      <footer className="execution-composer">
+      {isBudgetPaused ? (
+        <footer className="execution-composer">
+          <p role="status">任务已达到运行上限，请先在主聊天的确认卡中选择继续或停下。</p>
+        </footer>
+      ) : <footer className="execution-composer">
         {isActive && (
           <div className="exec-mode-bar" role="radiogroup" aria-label="发送时机">
             <button
@@ -1356,7 +1362,7 @@ function ExecutionDrawer({
             <ArrowUp aria-hidden="true" />
           </button>
         </form>
-      </footer>
+      </footer>}
     </ModalDialog>
   );
 }

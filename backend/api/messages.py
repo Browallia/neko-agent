@@ -12,6 +12,7 @@ from backend.core import attention, config, storage
 from backend.core.storage import database, fetch_turn, propose_memory
 from backend.knowledge import topics, wiki
 from backend.knowledge.router import record
+from backend.runtime import budget_guard
 from backend.runtime.step_summary import redact_sensitive
 
 router = APIRouter()
@@ -25,6 +26,7 @@ class Change(BaseModel):
 
 class DismissDecision(BaseModel):
     mode: Literal["dismiss", "cancel"] = "dismiss"
+    revision: int | None = Field(None, ge=0)
 
 
 @router.get("/api/messages/{mid}")
@@ -46,6 +48,15 @@ def dismiss_decision(mid: int, body: DismissDecision):
         decision = turn.get("decision")
         if not isinstance(decision, dict) or not decision.get("questions"):
             raise HTTPException(404, "消息没有确认卡")
+        if metadata := decision.get("budget_pause"):
+            if metadata["revision"] != body.revision:
+                raise HTTPException(409, "确认卡已更新，请查看最新内容再选择")
+            decision["status"] = "resolved"
+            decision["resolution"] = {
+                "mode": body.mode, "answers": [],
+                "resolved_at": datetime.now(UTC).isoformat(timespec="seconds"), "reply_message_id": None,
+            }
+            return budget_guard.resolve_budget_pause(db, mid, decision, "stop")
         if decision.get("status") == "resolved":
             return turn
         if decision.get("attention_source"):

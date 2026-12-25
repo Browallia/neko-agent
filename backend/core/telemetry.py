@@ -155,3 +155,8 @@ def summary(db):
         sum(tool_errors) AS tool_errors
         FROM runtime_traces WHERE created_at >= datetime('now','-30 days')
         GROUP BY provider ORDER BY provider""")]
+
+
+def tokens_from_usage(usage):
+    values = [usage[key] for key in ("input_tokens", "output_tokens") if key in usage]
+    return sum(values) if values else None

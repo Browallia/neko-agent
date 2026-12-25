@@ -19,7 +19,7 @@ export type TopicTurn = {
   has_attachment: boolean; is_noise: boolean; subtask_ids?: number[]; has_report?: boolean;
 };
 export type TopicSubtask = {
-  id: number; title: string; status: "queued" | "running" | "waiting_approval" | "done" | "failed" | "cancelled";
+  id: number; title: string; status: "queued" | "running" | "waiting_approval" | "paused_budget" | "done" | "failed" | "cancelled";
   conclusion: string; message_id: number; anchor_message_id: number | null; result_message_id: number | null;
 };
 export type DreamTodoItem = TopicTodo & {

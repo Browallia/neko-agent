@@ -451,7 +451,8 @@ class CodexAppServerAdapter:
         midloop = turn.midloop_steer if not control and not use_bridge else None
 
         async with (
-            codex_deepseek.bridge(model, argv, base_env, allow_tools=allow_native_tools)
+            codex_deepseek.bridge(model, argv, base_env, allow_tools=allow_native_tools,
+                                  metered_request=turn.metered_request)
             if use_bridge
             else nullcontext(base_env)
         ) as child_env:

@@ -1,6 +1,6 @@
 import { readDependencies } from "./subtask-dependencies.ts";
 
-export type BoardStatus = "queued" | "running" | "waiting_approval" | "done" | "failed" | "cancelled";
+export type BoardStatus = "queued" | "running" | "waiting_approval" | "paused_budget" | "done" | "failed" | "cancelled";
 export type BoardFilter = "all" | "active" | "done" | "error";
 
 type BoardTask = {
@@ -94,7 +94,7 @@ export function groupBoardTasks<T extends BoardTask>(tasks: readonly T[]): Board
 }
 
 export function matchesBoardFilter(status: BoardStatus, filter: BoardFilter) {
-  if (filter === "active") return status === "queued" || status === "running" || status === "waiting_approval";
+  if (filter === "active") return status === "queued" || status === "running" || status === "waiting_approval" || status === "paused_budget";
   if (filter === "done") return status === "done";
   if (filter === "error") return status === "failed" || status === "cancelled";
   return true;

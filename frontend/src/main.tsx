@@ -159,6 +159,7 @@ import {
 } from "./components/update-banner";
 import { useVersionUpdate } from "./hooks/use-version-update";
 import { buildDrift, refreshProtected, requestBuildRefresh } from "./lib/update-client";
+import { BudgetSettings, type BudgetPreferences } from "./components/budget-settings";
 import { WebSearchSettings, type WebSearchPreferences } from "./components/web-search-settings";
 import { SubtaskBoard } from "./components/subtask-board";
 import type { BoardFilter } from "./lib/subtask-board";
@@ -219,7 +220,7 @@ type DreamStatus = {
   summary?: string;
   error?: string;
 };
-type Settings = WebSearchPreferences & {
+type Settings = WebSearchPreferences & BudgetPreferences & {
   context_rotate_max_tokens: string;
   context_idle_rotate_hours: string;
   main_effort?: string;
@@ -2120,9 +2121,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     dismissingDecision.current = id;
     setDismissingDecisionId(id);
     try {
-      const updated = await dismissDecision(api, id, mode);
+      const revision = turns.find(turn => turn.id === id)?.decision?.budget_pause?.revision;
+      const updated = await dismissDecision(api, id, mode, revision);
       setTurns((current) => current.map((turn) =>
-        turn.id === id ? { ...turn, decision: updated.decision } : turn,
+        turn.id === id ? { ...turn, reply: updated.reply, decision: updated.decision } : turn,
       ));
     } catch (error) {
       setToast({ message: error instanceof Error ? error.message : "关闭确认卡失败" });
@@ -2142,9 +2144,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     const text = override ? override.text.trim() : withPluginQuote(draft.trim(), pluginDraft.reference, dispatchPrefix);
     const attachments = override ? [] : files;
     const decisionReply = override?.decision_reply;
-    const pluginDecision = decisionReply && turns.find(turn => turn.id === decisionReply.message_id)?.decision?.attention_source;
+    const decision = decisionReply && turns.find(turn => turn.id === decisionReply.message_id)?.decision;
+    const immediateDecision = decision && (decision.attention_source || decision.budget_pause);
     if ((!text && !attachments.length) || (!override && Array.from(text).length > CHAT_TEXT_LIMIT) || changing ||
-        (!pluginDecision && (!model || (exhausted && !canFallback)))) return;
+        (!immediateDecision && (!model || (exhausted && !canFallback)))) return;
     if (decisionReply) {
       if (pendingDecisionIds.current.has(decisionReply.message_id) ||
           dismissingDecision.current === decisionReply.message_id) return;
@@ -3356,7 +3359,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               decision={turnDecision}
                               disabled={
                                 changing || isStreaming ||
-                                (!turnDecision.attention_source && (!model || (exhausted && !canFallback)))
+                                (!(turnDecision.attention_source || turnDecision.budget_pause) && (!model || (exhausted && !canFallback)))
                               }
                               submitting={submittingDecisionId === t.id || dismissingDecisionId === t.id}
                               onSubmit={(text, decision_reply) =>
@@ -4066,6 +4069,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   )}
                 </div>
               </div>
+              {stats.settings && <BudgetSettings
+                settings={stats.settings}
+                busy={changing}
+                save={(patch) => mutate("settings", patch, "PUT")}
+              />}
               <h3>联网搜索</h3>
               {stats.settings && <WebSearchSettings
                 settings={stats.settings}

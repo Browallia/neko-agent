@@ -7,7 +7,7 @@ import "./subtask-board.css";
 
 const filters = { all: "全部", active: "进行中", done: "已完成", error: "失败/取消" } as const;
 const modes = { pipeline: "流水线", dependency: "编排", dispatch: "同轮派发" } as const;
-const statuses: BoardStatus[] = ["running", "queued", "waiting_approval", "done", "failed", "cancelled"];
+const statuses: BoardStatus[] = ["running", "queued", "waiting_approval", "paused_budget", "done", "failed", "cancelled"];
 
 type RenderTask = (task: Subtask, row: BoardRow) => ReactNode;
 

@@ -63,6 +63,7 @@ export type DecisionResolution = {
 };
 
 export type DecisionData = {
+  budget_pause?: { revision: number };
   attention_source?: { plugin_id: string; deep_link?: string };
   version?: number;
   title: string;
@@ -82,6 +83,7 @@ export type DecisionData = {
 
 export type DecisionReplyPayload<Id extends number | string = number> = {
   message_id: Id;
+  revision?: number;
   mode: "option" | "custom" | "delegate";
   answers: DecisionAnswer[];
 };
@@ -220,6 +222,7 @@ export function DecisionCard<Id extends number | string>({
     setCustomOpen({});
     const payload: DecisionReplyPayload<Id> = {
       message_id: turnId,
+      ...(decision.budget_pause ? { revision: decision.budget_pause.revision } : {}),
       mode: "option",
       answers: [
         {

@@ -705,8 +705,7 @@ def execute_tool(
                     """SELECT id, title, target_provider, target_model, target_effort, status,
                               created_at, started_at, finished_at, progress, error,
                               report_path, workdir, task_mode, runner_meta,
-                              substr(coalesce(result,''), 1, 950) AS result,
-                              substr(coalesce(result,''), 1, 300) AS result_preview
+                              result, coalesce(result,'') AS result_preview
                        FROM subtasks
                        WHERE (? IS NULL OR status=?)
                        ORDER BY id DESC LIMIT ?""",
@@ -774,6 +773,10 @@ def execute_tool(
                     key: ("、".join(map(str, value)) if isinstance(value, list) else str(value))[:limits[key]]
                     for key, value in closeout_data.items() if key in limits and value
                 }
+            result_text = subtasks.safe_detail(row.get("result"), row.get("workdir"))
+            if report_path and not include_steps and len(result_text or "") > 240:
+                # The report pointer already gives the caller the complete result.
+                result_text = "完整结果已保存到报告。"
             if include_steps and isinstance(closeout_data, dict):
                 raw_arts = closeout_data.get("artifacts")
                 art_items = (
@@ -800,12 +803,7 @@ def execute_tool(
                         "target_model": row["target_model"],
                         "target_effort": row["target_effort"],
                         "progress": row.get("progress"),
-                        "result": subtasks.safe_detail(
-                            (row.get("result") or "")[:(
-                                240 if report_path and closeout_data and not include_steps
-                                else 1500 if report_path or not include_steps else 6000
-                            )], row.get("workdir")
-                        ),
+                        "result": result_text,
                         "report_path": row.get("report_path"),
                         "report_chars": row.get("report_chars"),
                         "files_touched": files_touched[:20] if include_steps else [],
@@ -910,8 +908,8 @@ def execute_tool(
                     rows = [dict(r) for r in db.execute(sql, params).fetchall()]
             safe_rows = []
             for r in rows:
-                c = (r.get("content") or "")[:300]
-                rep = (r.get("reply") or "")[:300]
+                c = r.get("content") or ""
+                rep = r.get("reply") or ""
                 if SECRET.search(c) or SECRET.search(rep):
                     continue
                 safe_rows.append(

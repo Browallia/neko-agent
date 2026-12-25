@@ -1,6 +1,7 @@
 """Durable scheduling and delivery state for main-chat continuations."""
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -13,7 +14,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from backend.agent import decisions
 from backend.core import media, storage
 from backend.knowledge.router import SECRET
-from backend.runtime import closeout
+from backend.runtime import budget_guard, closeout
 
 TERMINAL = {"done", "failed", "cancelled"}
 DEFAULT_MAX_HOPS = 5
@@ -25,7 +26,7 @@ STOPPED_ERROR = "用户已停止当前回复。"
 MISSING_TURN_ERROR = "续跑关联消息已不存在。"
 CHAIN_BROKEN_ERROR = "当前续跑链已触发零进展熔断，请先通过确认卡由用户拍板后再继续"
 TaskId = Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
-_ACTIVE = "(status='pending' OR (status='triggered' AND completed_at IS NULL))"
+_ACTIVE = "(status IN ('pending','paused_budget') OR (status='triggered' AND completed_at IS NULL))"
 _BLOCKER_PRIORITY = ("human_gate", "env_sandbox", "code")
 _SANDBOX_MODES = {"read-only", "workspace-write", "danger-full-access"}
 _OUTCOMES = ("done", "partial", "blocked", "failed", "waiting_auth")
@@ -60,6 +61,7 @@ def _public(row):
     plan = dict(row)
     plan.pop("dependency_context")
     plan.pop("progress_snapshot")
+    plan.pop("budget_checkpoint")
     plan["wait_for_subtask_ids"] = _decode_dependencies(plan["wait_for_subtask_ids"]) or []
     return plan
 
@@ -155,6 +157,7 @@ def schedule(source_message_id: int, body: Schedule):
                 stamp,
             ),
         ).fetchone()
+        budget_guard.join_continuation(db, root, rows)
         _evaluate(db, plan["id"])
         return _public(
             db.execute(
@@ -560,6 +563,22 @@ def _fail_pending(db, plan, error, *, progress=(0, None)):
     return "failed" if changed.rowcount == 1 else None
 
 
+def _budget_route():
+    from backend.agent import preferences
+    from backend.api.settings import _selection
+    from backend.runtime import adapters
+
+    provider, override = _selection(preferences.parse(preferences.read(), preserve_main=True))
+    provider = adapters.resolve_auto_provider() if provider == "auto" else provider
+
+    from backend.core import config
+
+    settings = storage.get_settings()
+    default = (os.getenv("OLLAMA_FAST_MODEL") or os.getenv("OLLAMA_STRONG_MODEL")
+               if provider == "ollama" else config.DEEPSEEK_MODEL if provider == "deepseek" else "")
+    return provider, override or settings.get(f"provider_model:{provider}") or settings.get(f"{provider}_model") or default or "default"
+
+
 def _evaluate(db, plan_id, *, terminal_task_id=None):
     from backend.runtime.subtasks import (
         delivery_status,
@@ -605,12 +624,19 @@ def _evaluate(db, plan_id, *, terminal_task_id=None):
         )
     if plan["hop_count"] >= plan["max_hops"]:
         return _fail_pending(db, plan, f"已达到 {plan['max_hops']} 跳上限。", progress=progress)
+    context = dependency_digest(dependency_delivery_rows(db, ids), include_error=True)
+    provider, model = _budget_route()
+    pipeline = budget_guard.join_continuation(db, plan["root_message_id"], rows)
+    hit = budget_guard.check(db, budget_guard.classify_billing_tier(provider, model), pipeline=pipeline)
+    if hit:
+        budget_guard.pause_plan(db, plan, hit, context=context, progress=progress)
+        return "pending"
     stamp = _now()
     changed = db.execute(
         """UPDATE continuation_plans SET status='triggered',hop_count=hop_count+1,
              triggered_at=?,updated_at=?,dependency_context=?,no_progress_streak=?,progress_snapshot=?
              WHERE id=? AND status='pending'""",
-        (stamp, stamp, dependency_digest(dependency_delivery_rows(db, ids), include_error=True), *progress, plan_id),
+        (stamp, stamp, context, *progress, plan_id),
     )
     return "triggered" if changed.rowcount == 1 else None
 
@@ -691,6 +717,22 @@ def next_turn():
                 ORDER BY message_id IS NULL, message_id, id"""
         ).fetchall():
             mid = plan["message_id"]
+            turn = None
+            if mid is not None:
+                turn = storage.fetch_turn(db, mid)
+                if turn is None:
+                    _settle_missing_turn(db, plan, mid)
+                    continue
+                if turn["reply"] or turn["decision"]:
+                    settle_delivery(db, plan["id"], mid)
+                    continue
+            provider, model = _budget_route()
+            pipeline = budget_guard.canonical_pipeline(db, f"chain:{plan['root_message_id']}")
+            tier = budget_guard.classify_billing_tier(provider, model)
+            hit = budget_guard.check(db, tier, pipeline=pipeline)
+            if hit:
+                budget_guard.pause_plan(db, plan, hit)
+                continue
             if mid is None:
                 content = f"【自动续跑 #{plan['id']}】\n{plan['next_instruction']}"
                 mid = _insert_message(db, plan, content, "")
@@ -698,13 +740,14 @@ def next_turn():
                     "UPDATE continuation_plans SET message_id=?,updated_at=? WHERE id=?",
                     (mid, _now(), plan["id"]),
                 )
-            turn = storage.fetch_turn(db, mid)
-            if turn is None:
-                _settle_missing_turn(db, plan, mid)
-                continue
-            if turn["reply"] or turn["decision"]:
-                settle_delivery(db, plan["id"], mid)
-                continue
+                turn = storage.fetch_turn(db, mid)
+            execution = f"continuation:{plan['id']}"
+            budget_guard.record(db, "continuation", provider, tier, pipeline=pipeline, execution=execution, runs=1)
+            turn["_budget_pipeline"] = pipeline
+            turn["_budget_execution"] = execution
+            turn["_budget_plan"] = plan["id"]
+            if plan["budget_checkpoint"]:
+                turn["_budget_checkpoint"] = json.loads(plan["budget_checkpoint"])
             attempts = subtasks.continuation_delivery_attempts(db, plan_task_ids(plan))
             images = media.continuation_images(db, attempts)
             turn["_continuation_context"] = (
@@ -725,7 +768,7 @@ def _settle(db, plan_id, error=None, *, stopped=False):
     else:
         status = "failed" if error else "triggered"
     db.execute(
-        """UPDATE continuation_plans SET status=?,error=?,completed_at=?,updated_at=?
+        """UPDATE continuation_plans SET status=?,error=?,completed_at=?,updated_at=?,budget_checkpoint=NULL
            WHERE id=? AND status='triggered' AND completed_at IS NULL""",
         (status, error, stamp, stamp, plan_id),
     )
