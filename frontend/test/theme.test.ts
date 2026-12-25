@@ -54,9 +54,9 @@ function luminance(rgb: number[]) {
 for (const palette of PALETTES) for (const mode of ["light", "dark"]) {
   test(`${palette}/${mode}: full palette and workbench contrast`, t => {
     const values = tokens(palette, mode);
-    // The 50 design tokens plus the derived foreground for dark code surfaces.
+    // Count palette tokens, including the four chart-specific color slots.
     assert.deepEqual([...values.keys()], [...tokens("tide", "light").keys()]);
-    assert.equal(values.size, 51);
+    assert.equal(values.size, 55);
     assert.equal(values.get("on-code-dark"), tokens(palette, "dark").get("text-body"));
     let min = Infinity;
     let pairs = 0;

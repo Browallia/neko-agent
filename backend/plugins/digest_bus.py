@@ -35,6 +35,7 @@ from backend.plugins.sdk import (
     DigestRequest,
     PluginBase,
 )
+from backend.plugins.stacked_bars import sanitize_stacked_bars
 from backend.safety.secret_detector import redact_secret_fields
 
 logger = logging.getLogger(__name__)
@@ -275,7 +276,12 @@ def _sanitize_item(package, cfg, item: DigestItem):
         if isinstance(a, dict) and isinstance(a.get("text"), str) and a["text"].strip()
     ]
     sparkline = None
-    if isinstance(spark := item.sparkline, dict):
+    spark = item.sparkline
+    if isinstance(spark, dict) and spark.get("kind") == "stacked_bars":
+        chart = sanitize_stacked_bars(spark, redact=lambda value: _redact(value, package))
+        if chart is not None:
+            sparkline = {"kind": "stacked_bars", **chart}
+    elif isinstance(spark, dict):
         raw_values = spark.get("values")
         values = [
             float(v)

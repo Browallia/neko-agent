@@ -1,6 +1,7 @@
 import { useId } from "react";
 import { Activity, AlertTriangle, ArrowUpRight, FolderGit2, HeartPulse, LayoutDashboard, Puzzle, Sparkles } from "lucide-react";
-import type { BriefingPluginSection, BriefingTone, BriefingSparkline } from "../lib/chat-types";
+import type { BriefingPluginSection, BriefingTone, BriefingSparkline, BriefingLineSparkline } from "../lib/chat-types";
+import { StackedBarsChart } from "./stacked-bars-chart.tsx";
 
 function toneClass(tone?: BriefingTone): string {
   switch (tone) {
@@ -29,10 +30,11 @@ const icons = new Map([
 
 function trendFor(item: BriefingPluginSection): BriefingSparkline | undefined {
   if (item.display?.density === "compact" || item.display?.show_sparkline === false) return;
-  if (Array.isArray(item.sparkline?.values)) return item.sparkline;
+  const series = item.sparkline;
+  if (series?.kind === "stacked_bars" || Array.isArray(series?.values)) return series;
 }
 
-function Trend({ series, endDate }: { series: BriefingSparkline; endDate?: string }) {
+function LineTrend({ series, endDate }: { series: BriefingLineSparkline; endDate?: string }) {
   const gradient = useId();
   const { values, unit = "", dates } = series;
   // Match the host's 31-point bound. Never silently shift dates over invalid samples.
@@ -151,7 +153,9 @@ export function BriefingPluginSections({
             )}
 
             {item.summary && <p className="briefing-plugin-summary">{item.summary}</p>}
-            {series && <Trend series={series} endDate={endDate ?? item.data_as_of} />}
+            {series?.kind === "stacked_bars"
+              ? <StackedBarsChart chart={series} variant="briefing" />
+              : series && <LineTrend series={series} endDate={endDate ?? item.data_as_of} />}
 
             {showHighlights && !!item.highlights?.length && (
               <ul className="briefing-plugin-highlights">

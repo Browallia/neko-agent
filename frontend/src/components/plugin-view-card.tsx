@@ -8,6 +8,7 @@ import type {
   PluginViewSegment,
 } from "../lib/chat-types";
 import { randomBridgeToken } from "../plugin-views/host-bridge.ts";
+import { StackedBarsChart } from "./stacked-bars-chart.tsx";
 import "./plugin-view-card.css";
 
 export const SANDBOX_CSP =
@@ -650,6 +651,14 @@ function DeclarativeBlockRenderer({ block }: { block: PluginViewBlock }) {
         <section className="pvc-block" data-block-type="bar_line_chart">
           {head}
           <BarLineChartBlock block={block} />
+        </section>
+      );
+
+    case "stacked_bars":
+      return (
+        <section className="pvc-block" data-block-type="stacked_bars">
+          {head}
+          <StackedBarsChart chart={block} variant="dashboard" />
         </section>
       );
 

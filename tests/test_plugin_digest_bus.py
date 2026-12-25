@@ -12,7 +12,7 @@ import neko_plugin_sdk as sdk
 from backend.api.plugins import HostPreferencesPatch, receive_webhook
 from backend.core import config, events, storage
 from backend.knowledge import dreaming
-from backend.plugins import briefing_bus, digest_bus, manager, preferences
+from backend.plugins import briefing_bus, digest_bus, manager, preferences, views
 from backend.plugins.manifest import (
     digest_scope_config,
     load_manifest,
@@ -404,6 +404,190 @@ def test_sparkline_dates_are_validated_and_cached(
         assert cached["sparkline"] == expected
 
     asyncio.run(scenario())
+
+
+def _stacked_chart(**overrides):
+    return {
+        "label": "Time allocation",
+        "series": [
+            {"key": "planned", "label": "Planned", "tone_slot": "deep"},
+            {"key": "other", "label": "Other", "tone_slot": "warm", "optional": True},
+        ],
+        "items": [
+            {
+                "date": "2024-02-29",
+                "label": "Reporting day",
+                "total": 5.2,
+                "segments": {"planned": 5.2, "other": 0.5},
+                "detail": {
+                    "summary": "Daily allocation",
+                    "meta": [
+                        "Sent at 09:00",
+                        {"label": "Reviewed by", "value": "Team A"},
+                    ],
+                    "breakdown": [
+                        {"key": "other", "share_display": "9%", "note": "Of all time"}
+                    ],
+                },
+            }
+        ],
+        "target": {"value": 7.5, "label": "Target"},
+        "unit": "h",
+        "show_average": True,
+        "average": {"value": 7, "label": "Week mean"},
+        "toggle_optional_series": {
+            "key": "other",
+            "label": "Include other",
+            "default_visible": True,
+        },
+        **overrides,
+    }
+
+
+def test_stacked_digest_cached_and_uses_same_contract_as_view(root):
+    expected = _stacked_chart()
+    chart = _stacked_chart()
+    chart["segments"] = chart.pop("series")  # input aliases normalize to a single shape
+    chart["segments"][0]["color_token"] = chart["segments"][0].pop("tone_slot")
+    chart["segments"][1]["tone"] = chart["segments"][1].pop("tone_slot")
+    chart["items"][0]["segments"] = [5.2, 0.5]
+    chart["reference_line"] = chart.pop("target")
+    chart["label"] += " " + "private-credential-123456789"
+    expected["label"] += " [已脱敏]"
+    chart["items"][0]["detail"]["summary"] = "外" * 260
+    expected["items"][0]["detail"]["summary"] = "外" * 240
+    chart["style"] = {"background": "unrecognized"}
+    # Unknown fields are not recursively walked by either surface.
+    chart["ignored"] = chart
+
+    class Native(sdk.PluginBase):
+        async def collect_digest(self, request):
+            return sdk.DigestItem(
+                "chart", "Trend", sparkline={"kind": "stacked_bars", **chart}
+            )
+
+    async def scenario():
+        pkg = _package(Native(None))
+        pkg.secrets["token"] = "private-credential-123456789"
+        bus = digest_bus.DigestAggregator({PID: pkg})
+        [card] = await bus.briefing_sections(REQUEST, now=NOW)
+        assert card["sparkline"] == {"kind": "stacked_bars", **expected}
+        [cached] = bus.cached(REQUEST.scope, REQUEST.period_key, current=True)
+        assert cached["sparkline"] == card["sparkline"]
+
+        payload = views.sanitize_view_payload(
+            sdk.ViewPayload(
+                "board", "Board", spec={"blocks": [{"type": "stacked_bars", **chart}]}
+            ),
+            plugin_id=PID,
+            extra_secrets=tuple(pkg.secrets.values()),
+        )
+        assert payload["spec"]["blocks"] == [{"type": "stacked_bars", **expected}]
+        json.dumps(payload, allow_nan=False)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"items": [{"label": "Item", "total": 1, "segments": [1, 0]}] * 32},
+        {"series": [{"key": str(i), "label": str(i)} for i in range(7)]},
+        {
+            "series": [
+                {"key": "duplicate", "label": "A"},
+                {"key": "duplicate", "label": "B"},
+            ]
+        },
+        {"series": [{"key": "planned", "label": "A", "tone_slot": "url(/fixture)"}]},
+        {"items": [{"label": "Item", "total": 1, "segments": [1]}]},
+        {"items": [{"label": "Item", "total": 1, "segments": {"unknown": 1}}]},
+        {"items": [{"label": "Item", "total": 1, "segments": [1, -1]}]},
+        {"items": [{"label": "Item", "total": 1, "segments": [float("inf"), 0]}]},
+        {"items": [{"label": "Item", "total": True, "segments": [1, 0]}]},
+        {"items": [{"label": "Item", "total": 10**400, "segments": [1, 0]}]},
+        {"items": [{"label": "Item", "total": 1, "segments": [10**12 + 1, 0]}]},
+        {"items": [{"date": "2026-02-29", "total": 1, "segments": [1, 0]}]},
+        {
+            "items": [
+                {
+                    "label": "Item",
+                    "total": 1,
+                    "segments": [1, 0],
+                    "detail": {"meta": ["x"] * 9},
+                }
+            ]
+        },
+        {
+            "items": [
+                {
+                    "label": "Item",
+                    "total": 1,
+                    "segments": [1, 0],
+                    "detail": {"breakdown": [{"key": "unknown"}]},
+                }
+            ]
+        },
+        {"target": {"value": float("nan")}},
+        {"average": {"value": -1}},
+        {"summary_line": "x" * 4097},
+        {"toggle_optional_series": {"key": "planned", "label": "Not optional"}},
+        {"interactive": "false"},
+    ],
+)
+def test_invalid_stacked_chart_is_dropped_atomically_on_both_surfaces(overrides):
+    chart = _stacked_chart(**overrides)
+    pkg = _package(None)
+    stacked = sdk.BriefingSection(
+        "test",
+        "Test",
+        sparkline={
+            "kind": "stacked_bars",
+            **chart,
+            "values": [1, 2],
+        },
+    )
+    assert digest_bus._sanitize_briefing_section(pkg, {}, stacked)["sparkline"] is None
+    payload = views.sanitize_view_payload(
+        {
+            "view_id": "board",
+            "spec": {
+                "blocks": [
+                    {"type": "stacked_bars", **chart},
+                    {"type": "kpi_grid", "items": [{"label": "Kept", "value": 1}]},
+                ]
+            },
+        },
+        plugin_id=PID,
+    )
+    assert [block["type"] for block in payload["spec"]["blocks"]] == ["kpi_grid"]
+
+
+def test_stacked_limits_accept_31_columns_and_legacy_line_is_unchanged():
+    pkg = _package(None)
+    items = [
+        {"label": f"Group {idx}", "total": 1, "segments": {"planned": 1}}
+        for idx in range(31)
+    ]
+    chart = _stacked_chart(items=items)
+    stacked = sdk.BriefingSection(
+        "test", "Test", sparkline={"kind": "stacked_bars", **chart}
+    )
+    clean = digest_bus._sanitize_briefing_section(pkg, {}, stacked)["sparkline"]
+    assert len(clean["items"]) == 31
+    assert clean["items"][-1] == {
+        "label": "Group 30",
+        "total": 1,
+        "segments": {"planned": 1, "other": 0},
+    }
+    for extra in ({}, {"kind": "line"}):
+        raw = {"label": "Test", "unit": "h", "values": [2, 6], **extra}
+        line = replace(stacked, sparkline=raw)
+        assert digest_bus._sanitize_briefing_section(pkg, {}, line)["sparkline"] == {
+            "label": "Test",
+            "unit": "h",
+            "values": [2, 6],
+        }
 
 
 def _seed_attention(db, plugin_id, *, count=10, enabled=True):

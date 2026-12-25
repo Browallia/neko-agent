@@ -88,6 +88,10 @@
   --track: #e5ebe8;
   --available: #7194b7;
   --reserve: #c38a55;
+  --chart-series-deep: #1f635c;
+  --chart-series-mid: #64afa2;
+  --chart-series-accent: #7a6399;
+  --chart-series-warm: #d99b5e;
   --border-subtle: #e7e7df;
   --border-default: #dedfd7;
   --domain-life: #90491c;
@@ -142,6 +146,10 @@
   --track: #35434b;
   --available: #87a6d1;
   --reserve: #edb376;
+  --chart-series-deep: #3d9a8d;
+  --chart-series-mid: #86d3c5;
+  --chart-series-accent: #b89ce0;
+  --chart-series-warm: #ebb478;
   --border-subtle: #303841;
   --border-default: #343e48;
   --domain-life: #f4af77;
@@ -196,6 +204,10 @@
   --track: #eae0d4;
   --available: #6e869c;
   --reserve: #b8793e;
+  --chart-series-deep: color-mix(in srgb, var(--accent-primary) 70%, var(--bg-surface));
+  --chart-series-mid: color-mix(in srgb, var(--meter) 40%, var(--bg-surface));
+  --chart-series-accent: var(--dream-accent);
+  --chart-series-warm: var(--reserve);
   --border-subtle: #e8dfd4;
   --border-default: #ddd2c4;
   --domain-life: #96461b;
@@ -250,6 +262,10 @@
   --track: #3a322c;
   --available: #8aa5c4;
   --reserve: #e8ae72;
+  --chart-series-deep: color-mix(in srgb, var(--accent-primary) 70%, var(--bg-surface));
+  --chart-series-mid: color-mix(in srgb, var(--meter) 40%, var(--bg-surface));
+  --chart-series-accent: var(--dream-accent);
+  --chart-series-warm: var(--reserve);
   --border-subtle: #322b26;
   --border-default: #3f3630;
   --domain-life: #f0a974;
@@ -304,6 +320,10 @@
   --track: #e0e0e0;
   --available: #6e6e6e;
   --reserve: #8c8c8c;
+  --chart-series-deep: color-mix(in srgb, var(--accent-primary) 70%, var(--bg-surface));
+  --chart-series-mid: color-mix(in srgb, var(--meter) 40%, var(--bg-surface));
+  --chart-series-accent: var(--dream-accent);
+  --chart-series-warm: var(--reserve);
   --border-subtle: #e4e4e4;
   --border-default: #d4d4d4;
   --domain-life: #4a4a4a;
@@ -358,6 +378,10 @@
   --track: #303030;
   --available: #9c9c9c;
   --reserve: #b8b8b8;
+  --chart-series-deep: color-mix(in srgb, var(--accent-primary) 70%, var(--bg-surface));
+  --chart-series-mid: color-mix(in srgb, var(--meter) 40%, var(--bg-surface));
+  --chart-series-accent: var(--dream-accent);
+  --chart-series-warm: var(--reserve);
   --border-subtle: #262626;
   --border-default: #363636;
   --domain-life: #cccccc;
@@ -387,6 +411,8 @@
 }
 
 :root {
+  --chart-series-info: var(--available);
+  --chart-series-warn: var(--status-danger);
   /* Opaque even on tinted chips / cards, with AA contrast against the status ink. */
   --status-ok-surface: color-mix(in srgb, var(--status-ok) 10%, var(--bg-surface));
   --status-warn-surface: color-mix(in srgb, var(--status-warn) 10%, var(--bg-surface));

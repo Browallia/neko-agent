@@ -41,6 +41,37 @@ if callable(invalidate):
 
 如果插件提供 `sparkline.dates`，使用与 `values` 一一对应的 `YYYY-MM-DD` 日期列表，最多 31 项。宿主会忽略无效或无法对齐的日期。
 
+## 通用堆叠柱状图 `stacked_bars`
+
+同一结构可用于 `DigestItem.sparkline`（也支持旧 `BriefingSection.sparkline`）和声明式 `ViewPayload.spec.blocks`。早报用 `kind: "stacked_bars"`，看板用 `type: "stacked_bars"`。这与旧的横向构成条 `type: "stacked_bar"` 是两个不同的块；原折线 `{label, values, unit?, dates?}` 或 `kind: "line"` 不变。为旧宿主提供回退时，可检测 `"stacked_bars" in getattr(neko_plugin_sdk, "VIEW_DECLARATIVE_BLOCKS", ())`，否则继续发送原折线或既有看板块。
+
+```python
+chart = {
+    "label": "工时构成", "unit": "h",
+    "series": [
+        {"key": "build", "label": "开发", "tone_slot": "deep"},
+        {"key": "review", "label": "评审", "tone_slot": "accent"},
+    ],
+    "items": [
+        {"date": "2026-12-23", "total": 5.2, "segments": {"build": 4.0, "review": 1.2},
+         "detail": {"summary": "完成首轮验收", "meta": [{"label": "开始", "value": "09:30"}]}},
+        {"date": "2026-12-24", "total": 7.6, "segments": [5.6, 2.0]},
+    ],
+    "target": {"value": 7.5, "label": "计划"},
+    "show_average": True,
+}
+briefing_trend = {"kind": "stacked_bars", **chart}
+view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
+```
+
+- **图例**：`series`（也可写为 `segments`）含 1–6 段，顺序从柱底到柱顶。`key` 唯一，匹配 `[A-Za-z0-9][A-Za-z0-9_-]{0,39}`；`label` 必填，最多 48 字符。`tone_slot`（别名 `tone` / `color_token`）只允许 `deep`、`mid`、`accent`、`warm`、`info`、`warn`；未指定时宿主按顺序配色，不接受自定义 CSS。
+- **数据**：`items` 含 1–31 列，按提供顺序展示；时间序列建议按日期升序。每列提供真实的 `YYYY-MM-DD`（从该日期计算星期，不从早报日期倒推）或分类 `label`。`label`、`sublabel` 各最多 48 字符；`total_display` 可覆盖展示值，最多 32 字符。`segments` 可按 `key` 提供非空对象（缺省段补 `0`、不允许未知键），或提供与图例等长的数值数组。各数值（包括 `total` 和参考线）须为 `0` 到 `10^12` 的有限数，不接受布尔值。柱高由各段求和；`total` 是插件发布的指标，可与堆叠和不同，用于展示、均值及目标差。
+- **参考线**：`target`（别名 `reference_line`）和 `average` 均可提供 `{value, label?}`，标注最多 40 字符。未提供 `average` 且 `show_average: true` 时按所有 `total` 计算，不受分页或可选段显示影响；覆盖连续七个自然日时显示「7 日均值」。`unit` 最多 16 字符，`label` 最多 80 字符，`summary_line` 最多 160 字符。
+- **详情**：默认可点击展开；`interactive: false` 关闭详情。`detail.summary` 最多 240 字符；`detail.meta` 最多 8 项，可为短文本（120 字符）或 `{label, value}`（32、80 字符）。宿主显示总值、相对目标的差值和各段数值；默认占比按可见分段和计算。`detail.breakdown` 可按已有 `key` 各提供一次 `{value_display?, share_display?, note?}`（32、32、80 字符）。可为当列提供 `badge: {label, tone?}`（40 字符；`ok`、`warn`、`danger`、`neutral`、`info`）。容器放不下时自动分页，详情仍可切到相邻列。
+- **可选分段**：在图例中标记 `optional: true`，再提供 `toggle_optional_series: {key, label, default_visible?}`（标签最多 48 字符，默认可见）。切换只改变该段的可见性和默认占比，不改 `total`、纵轴范围或参考线。看板另可使用 `title`（80 字符）和 `subtitle`（160 字符）作为块标题。
+
+图表仅投影已知字段，文本先脱敏再裁剪（单个原始文本不得超过 4096 字符），不解析 HTML。无效图表整体丢弃，早报其余内容与看板其他块保留；不会通过截断列或过滤个别数值来改变数据对应关系。
+
 ## 工作台与 HostBridge v1
 
 `workspace.nav` 的 `isolation` 可声明 `sandbox_iframe` 或 `trusted_esm`。Manifest 2.0 默认使用沙箱；1.0 继续默认使用原有同源加载器。工作台入口是 `ui/` 中已声明的单文件 ESM（沙箱每项资产上限为 1 MiB，同源为 512 KiB），可另带一份 CSS。沙箱插件须自带 UI 运行时，不可从外部加载依赖，也不能读取宿主 DOM、令牌或存储。沙箱内的 CSP 阻止直连 API、外链子资源与 Worker；iframe 自身导航由宿主销毁桥接，但这不是浏览器级的网络零出站保证。隔离只适用于工作台前端，并不隔离 `python_inproc` 插件后端；`trusted_esm` 则始终与宿主共享浏览器上下文，桥接限制不是同源脚本的安全隔离。

@@ -209,6 +209,13 @@ class ViewsTestPlugin(PluginBase):
                             ],
                         },
                         {
+                            "type": "stacked_bars",
+                            "title": "工时构成",
+                            "series": [{"key": "build", "label": "开发", "tone_slot": "deep"}],
+                            "items": [{"date": "2026-12-19", "total": 5, "segments": [5],
+                                       "detail": {"meta": [{"label": "备注", "value": "very-secret-token-xyz-789"}]}}],
+                        },
+                        {
                             "type": "heatmap_calendar",
                             "title": "日历",
                             "cells": [{"date": "2026-12-19", "value": 5, "level": 3}],
@@ -401,7 +408,12 @@ def test_render_api_auth_security_redaction_and_timeout_isolation(env_root):
         assert res.status_code == 200, res.text
         body = res.json()
         assert body["view"]["mode"] == "declarative"
-        assert len(body["view"]["spec"]["blocks"]) == 6
+        assert len(body["view"]["spec"]["blocks"]) == 7
+        [chart] = [block for block in body["view"]["spec"]["blocks"] if block["type"] == "stacked_bars"]
+        assert chart["items"] == [{
+            "date": "2026-12-19", "total": 5.0, "segments": {"build": 5.0},
+            "detail": {"meta": [{"label": "备注", "value": "[已脱敏]"}]},
+        }]
         assert "dark" in body["view"]["subtitle"]
         assert body["turn"]["ui_cards"][0]["view_id"] == "overview_board"
 
@@ -409,6 +421,7 @@ def test_render_api_auth_security_redaction_and_timeout_isolation(env_root):
         fetched = client.get(f"/api/messages/{mid}", headers=HOST_AUTH).json()
         assert len(fetched["ui_cards"]) == 1
         assert fetched["ui_cards"][0]["title"] == "概览看板"
+        assert chart in fetched["ui_cards"][0]["spec"]["blocks"]
 
         meta_res = client.post(
             "/api/plugins/neko-metrics/views/custom_canvas/render",
