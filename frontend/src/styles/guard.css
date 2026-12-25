@@ -177,8 +177,42 @@ dialog.devices-dialog[data-neko-protected][open] {
 
 /* These entrances can sit over a package-defined ancestor background. Give
    them a contrast-checked host surface rather than relying on transparency. */
-:root[data-neko-package-styles] :is(button[data-neko-protected="appearance-picker"],
+:root:is([data-neko-package-styles], [data-neko-wallpaper]) :is(button[data-neko-protected="appearance-picker"],
   [data-neko-protected="device-pairing"][role="alert"]) {
   background-color: var(--bg-surface);
   color: var(--text-body);
+}
+
+/* Readable even when a package styles these parts or reduced motion disables glass. */
+:root[data-neko-wallpaper] :where(.shell[data-neko-wallpaper-view]) :is(.reply-body, .welcome) {
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background-color: color-mix(in srgb, var(--bg-surface) var(--neko-wp-surface, 88%), transparent);
+  border: 1px solid color-mix(in srgb, var(--border-subtle) 80%, transparent);
+  backdrop-filter: blur(8px);
+}
+:root[data-neko-wallpaper] :where(.shell[data-neko-wallpaper-view]) .welcome {
+  width: min(100%, 744px);
+  margin-inline: auto;
+  padding-block: 26px;
+}
+:root[data-neko-wallpaper] :where(.shell[data-neko-wallpaper-view]) .thread article > time {
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background-color: color-mix(in srgb, var(--bg-canvas) 86%, transparent);
+  color: var(--text-secondary);
+}
+:root[data-neko-wallpaper] :where(.shell[data-neko-wallpaper-view]) .mine {
+  background-color: color-mix(in srgb, var(--bg-user-bubble) var(--neko-wp-surface, 88%), transparent);
+}
+:root[data-neko-wallpaper] :where(.shell[data-neko-wallpaper-view]) :is(.workspace > header, .composer) {
+  background-color: color-mix(in srgb, var(--bg-surface) max(82%, var(--neko-wp-surface, 88%)), transparent);
+}
+@media (min-width: 1024px) {
+  :root[data-neko-wallpaper] .shell[data-neko-wallpaper-view="window"] > aside {
+    background-color: color-mix(in srgb, var(--bg-sidebar) 90%, transparent);
+  }
 }

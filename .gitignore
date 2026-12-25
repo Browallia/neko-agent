@@ -118,6 +118,7 @@ tests/*
 !tests/test_reply_purity_and_closeout.py
 !tests/test_harness_regression.py
 !tests/test_plugins.py
+!tests/test_theme_uploads.py
 !tests/fixtures/
 !tests/test_subtask_followup_fixes.py
 !tests/test_markdown_artifacts.py

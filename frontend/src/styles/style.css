@@ -4533,3 +4533,28 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
 .app-toast[data-tone="danger"] { border-color: var(--status-danger); }
 .app-toast[data-tone="ok"] { border-color: var(--status-ok); }
 .app-toast[data-tone="info"] { border-color: var(--domain-work); }
+
+/* Host-owned backdrop: clip only the picture, never the workspace or its controls. */
+.neko-wallpaper {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+.neko-wallpaper::before, .neko-wallpaper::after { content: ""; position: absolute; }
+.neko-wallpaper::before {
+  inset: var(--neko-wp-bleed, 0px);
+  background: var(--bg-canvas) var(--neko-wp-image, none) var(--neko-wp-position, center) /
+    var(--neko-wp-size, cover) var(--neko-wp-repeat, no-repeat);
+  filter: blur(var(--neko-wp-blur, 0px));
+}
+.neko-wallpaper::after { inset: 0; background: var(--bg-canvas); opacity: var(--neko-wp-veil, 78%); }
+:root:not([data-neko-wallpaper]) .shell > .neko-wallpaper,
+:root:not([data-neko-wallpaper]) .workspace > .neko-wallpaper { display: none; }
+:root[data-neko-wallpaper] .shell[data-neko-wallpaper-view] { isolation: isolate; }
+@media (min-width: 1024px) and (pointer: fine) {
+  :root[data-neko-wallpaper] .shell[data-neko-wallpaper-view] { position: relative; }
+}
+:root[data-neko-wallpaper] [data-neko-wallpaper-view="chat"] > .workspace { position: relative; isolation: isolate; }

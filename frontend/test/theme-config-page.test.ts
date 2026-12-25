@@ -6,7 +6,7 @@ import { Window } from "happy-dom";
 import { act, createElement, useState, type ComponentProps } from "react";
 import ts from "typescript";
 import type { Api, Plugin } from "../src/components/plugins.tsx";
-import type { ThemeOverrides, ThemePalette } from "../src/lib/theme-runtime.ts";
+import type { ThemeOverrides, ThemePalette, ThemeUpload } from "../src/lib/theme-runtime.ts";
 
 const window = new Window({ url: "http://localhost/" });
 Object.assign(globalThis, {
@@ -28,7 +28,7 @@ const loader = registerHooks({
     if (url.endsWith(".css")) return { format: "module", source: "", shortCircuit: true };
     if (!url.endsWith(".tsx")) return nextLoad(url, context);
     return { format: "module", shortCircuit: true, source: ts.transpileModule(readFileSync(new URL(url), "utf8"), {
-      compilerOptions: { module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX },
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ESNext, jsx: ts.JsxEmit.ReactJSX },
     }).outputText };
   },
 });
@@ -51,7 +51,8 @@ const success = (effects = {}) => Response.json({ ok: true, hand_preview: "", pa
 const deferred = <T,>() => Promise.withResolvers<T>();
 
 function mount(t: TestContext, { overrides = {}, hasPackage = false, api = async () => success(),
-  save = async () => {} }: { overrides?: ThemeOverrides; hasPackage?: boolean; api?: Api;
+  save = async () => {}, assetApi = api, uploadsApi = api, uploads = [] }: { overrides?: ThemeOverrides; hasPackage?: boolean; api?: Api;
+    assetApi?: Api; uploadsApi?: Api; uploads?: ThemeUpload[];
     save?: ComponentProps<typeof ThemeConfigPage>["save"] } = {}) {
   const container = document.createElement("div");
   document.body.append(container);
@@ -62,8 +63,8 @@ function mount(t: TestContext, { overrides = {}, hasPackage = false, api = async
     const [saved, setSaved] = useState(overrides);
     return createElement(ThemeConfigPage, {
       plugin: { ...plugin, theme: { plugin_id: plugin.manifest.id, fingerprint: plugin.fingerprint,
-        palettes, defaults: palettes, images: [], overrides: saved } },
-      api, assetApi: api, busy, save: async (changes, activate) => {
+        palettes, defaults: palettes, images: [], uploads, overrides: saved } },
+      api, assetApi, uploadsApi, baseline: false, refresh() {}, busy, save: async (changes, activate) => {
         setBusy(true);
         try { await save(changes, activate); setSaved(changes); }
         finally { setBusy(false); }
@@ -180,7 +181,7 @@ test("saving locks the basic form and palette selector until the request settles
   const paletteSelector = page.get<HTMLSelectElement>(".theme-palette-select select");
   const save = page.button("保存并应用主题");
   const rounded = page.button("柔和");
-  for (const control of [rounded, page.get('[aria-label="主强调色"]'), page.get('[aria-label="助手头像"]'),
+  for (const control of [rounded, page.get('[aria-label="主强调色"]'), page.get('.theme-upload-slot .theme-upload-button'),
     page.get('[aria-label="思考时的提示语"]'), page.get(".theme-two-columns select")]) {
     assert.equal(control.closest("fieldset"), fieldset);
   }
@@ -230,4 +231,40 @@ test("part chips focus the editor at the indented line, both for new and existin
     assert.equal(editor.selectionStart, prefix.length);
     assert.equal(editor.selectionEnd, prefix.length);
   }
+});
+
+test("empty package exposes all illustration slots without placeholder selects", t => {
+  const page = mount(t);
+  assert.equal(page.container.querySelectorAll(".theme-upload-slot").length, 18);
+  assert.equal(page.container.querySelectorAll(".theme-upload-slot select").length, 0);
+  assert.match(page.get(".theme-upload-details summary").textContent!, /15 项/);
+});
+
+test("image references are saved as config deltas and the shared preview blob is released on removal", async t => {
+  const item = { ref: "user/usr_12345678901234567890abcd.png", id: "usr_12345678901234567890abcd.png", name: "猫咪.png", size_bytes: 6 };
+  const saved: ThemeOverrides[] = [];
+  const make = t.mock.method(URL, "createObjectURL", () => "blob:theme/owned");
+  const revoke = t.mock.method(URL, "revokeObjectURL", (_url: string) => {});
+  const api = t.mock.fn(async () => new Response(new Blob(["bitmap"], { type: "image/png" })));
+  const page = mount(t, { uploads: [item], overrides: { tide: { assets: { avatar: item.ref } } }, assetApi: api, save: async value => { saved.push(value); },
+    uploadsApi: async () => Response.json({ items: [], overrides: {} }) });
+  await act(async () => {});
+  const choose = (selector: string) => act(() => {
+    const select = page.get<HTMLSelectElement>(selector);
+    select.value = item.ref;
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  choose('select[aria-label="助手头像"]');
+  choose('select[aria-label="从已有图片选壁纸"]');
+  assert.equal(api.mock.callCount(), 1);
+  assert.equal(make.mock.callCount(), 1);
+  assert.match(page.style()!, /--neko-wp-image: url\("blob:theme\/owned"\)/);
+  await act(async () => page.button("保存并应用主题").click());
+  assert.equal(saved[0].tide.assets?.avatar, item.ref);
+  assert.equal(saved[0].tide.wallpaper?.light.image, item.ref);
+  assert.equal(saved[0].tide.wallpaper?.dark.image, item.ref);
+  assert.doesNotMatch(JSON.stringify(saved), /blob:/);
+  await act(async () => page.get('button[aria-label="删除 猫咪.png"]').click());
+  assert.deepEqual(revoke.mock.calls.map(call => call.arguments), [["blob:theme/owned"]]);
+  assert.doesNotMatch(page.style()!, /--neko-wp-image/);
 });

@@ -1,6 +1,6 @@
 import type { DigestSensitivity } from "../lib/dream-types";
 import { Bell, ShieldCheck, TriangleAlert, BookOpen, Cloud, FolderGit2, CodeXml, LayoutDashboard, Puzzle, Search, Send, Sunrise, Palette as PaletteIcon, RotateCcw } from "lucide-react";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react";
 import { isPluginHash } from "../hooks/use-plugin-history";
 import type { PluginNavEvent, SubscribeEvents } from "../hooks/use-events";
 import { workspaceSlots, type WorkspaceNavSlot } from "../plugin-views/registry";
@@ -11,10 +11,11 @@ import { PluginConfigPage, PluginHealth, PluginSwitch, PluginTabs, dirty, effect
 import { clearPluginUiStorage, prunePluginUiStorage, type WorkbenchIsolation } from "../plugin-views/host-bridge.ts";
 import { ModalDialog, SheetHandle } from "./modal-dialog";
 import { paletteLabels, ThemeSwatches } from "./appearance-picker.tsx";
-import { ThemeConfigPage } from "./theme-config-page.tsx";
 import { currentResolvedTheme } from "../lib/theme.ts";
 import type { PluginTheme, ThemeChoice, ThemeOverrides } from "../lib/theme-runtime";
 import "./plugins.css";
+
+const ThemeConfigPage = lazy(() => import("./theme-config-page.tsx").then(module => ({ default: module.ThemeConfigPage })));
 
 export type Scalar = string | boolean | number;
 export type Value = Scalar | Scalar[];
@@ -708,9 +709,11 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
   </section>;
 }
 
-export function PluginsView({ api, themeApi = api, directory, navigationGuard, writeHash, currentTheme, selectTheme = () => {}, hubNavigation, onThemePage }: {
+export function PluginsView({ api, themeApi = api, themeUploadsApi = api, baseline = false, directory, navigationGuard, writeHash, currentTheme, selectTheme = () => {}, hubNavigation, onThemePage }: {
   onThemePage?: (name: string) => void;
   themeApi?: Api;
+  themeUploadsApi?: Api;
+  baseline?: boolean;
   api: Api;
   directory: ReturnType<typeof usePluginCatalog>;
   navigationGuard: RefObject<((hash: string) => boolean) | null>;
@@ -934,7 +937,9 @@ export function PluginsView({ api, themeApi = api, directory, navigationGuard, w
   }
 
   function uninstall(item: Plugin) {
-    if (!confirmLeave() || !window.confirm(`卸载「${item.manifest.name}」并清除其凭证？普通配置将保留。`)) return;
+    const usage = item.theme?.upload_usage;
+    const cleanup = usage?.count ? `同时移除你为这个主题上传的 ${usage.count} 张图片（共 ${(usage.used_bytes / 1024 ** 2).toFixed(1)} MB）。` : "";
+    if (!confirmLeave() || !window.confirm(`卸载「${item.manifest.name}」？${cleanup}普通配置将保留。`)) return;
     void update(item.manifest.id, "", { method: "DELETE" }).catch(() => {});
   }
 
@@ -986,8 +991,8 @@ export function PluginsView({ api, themeApi = api, directory, navigationGuard, w
       )}
       {!plugin && feedback}
       {!catalog && !loadError && <p role="status">正在加载插件…</p>}
-      {catalog && (plugin?.theme ? <ThemeConfigPage key={selected + ":" + plugin.fingerprint}
-        plugin={plugin} api={api} assetApi={themeApi} busy={busy} activePalette={currentTheme?.pluginId === selected ? currentTheme.id : undefined}
+      {catalog && (plugin?.theme ? <Suspense fallback={<p role="status">正在打开主题设置…</p>}><ThemeConfigPage key={selected + ":" + plugin.fingerprint}
+        plugin={plugin} api={api} assetApi={themeApi} uploadsApi={themeUploadsApi} baseline={baseline} refresh={refresh} busy={busy} activePalette={currentTheme?.pluginId === selected ? currentTheme.id : undefined}
         leave={() => { if (!request.current && confirmLeave()) returnToHub(); }}
         toggle={() => toggle(plugin)} setDirty={setThemeDirty}
         useTheme={id => selectTheme(`plugin:${selected}:${id}`)} restoreTheme={() => selectTheme("tide")}
@@ -998,7 +1003,7 @@ export function PluginsView({ api, themeApi = api, directory, navigationGuard, w
         update={() => { if (confirmLeave()) void update(selected, "/update", { method: "POST" }).catch(() => {}); }}
         reload={() => { if (confirmLeave()) void update(selected, "/reload", { method: "POST" }).catch(() => {}); }}
         uninstall={() => uninstall(plugin)} feedback={feedback}
-        source={plugin.update_source ? sourceLabels[plugin.update_source] : plugin.trust_level === "official" ? "内置" : "本地"} />
+        source={plugin.update_source ? sourceLabels[plugin.update_source] : plugin.trust_level === "official" ? "内置" : "本地"} /></Suspense>
         : plugin ? <PluginConfigPage key={selected + ":" + plugin.fingerprint}
         plugin={plugin} api={api} busy={busy} leave={() => {
           if (!request.current && confirmLeave()) returnToHub();

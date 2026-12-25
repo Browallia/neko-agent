@@ -567,6 +567,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }, [authenticatedFetch]);
   const themeApi = useCallback((path: string, options?: RequestInit) =>
     readAgentToken() ? api(path, options) : localThemeAssets.fetch(api, path, options), [api, localThemeAssets]);
+  const themeUploadsApi = useCallback((path: string, options?: RequestInit) =>
+    readAgentToken() ? authenticatedFetch(path, options) : localThemeAssets.fetch(api, path, options, true), [api, authenticatedFetch, localThemeAssets]);
   const readMarkdownArtifact = useCallback(async (path: string, signal: AbortSignal): Promise<MarkdownArtifact> => {
     const query = new URLSearchParams({ path });
     const response = await api("artifacts/markdown?" + query, { signal });
@@ -2841,13 +2843,18 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     return null;
   }, [active, briefingDate, hasMorningSchedule, morningTime]);
 
+  const wallpaper = pluginAppearance.current?.wallpaper;
+  const wallpaperScope = !plugins && wallpaper && (wallpaper.light.image || (wallpaper.mode === "split" && wallpaper.dark.image))
+    ? wallpaper.scope : undefined;
   return (
     <div
       className={
         "shell " + ((wiki && !locked ? !mobile : collapsed) ? "rail " : "") + (mobile ? "mobile" : "")
       }
+      data-neko-wallpaper-view={wallpaperScope === "window" || chat ? wallpaperScope : undefined}
       data-neko-part="shell"
     >
+      {wallpaperScope === "window" && <div className="neko-wallpaper" aria-hidden="true" />}
       <OpenMarkdownArtifact.Provider value={openMarkdownArtifact}>
       {!locked && (
         <>
@@ -2857,6 +2864,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         </>
       )}
       <div className="workspace" inert={mobile}>
+        {wallpaperScope === "chat" && chat && <div className="neko-wallpaper" aria-hidden="true" />}
         {appearance.baseline && <BaselineBanner
           name={pluginAppearance.selected?.name ?? (appearance.selection.startsWith("plugin:") ? appearance.selection.split(":")[1] : undefined)}
           disable={pluginAppearance.canDisableSelected && !locked ? async () => {
@@ -3088,7 +3096,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 openNavigation={() => setMobile(true)} />
             </Suspense>
           ) : plugins ? (
-            <PluginsView api={api} themeApi={themeApi} directory={pluginDirectory} navigationGuard={pluginNavigationGuard}
+            <PluginsView api={api} themeApi={themeApi} themeUploadsApi={themeUploadsApi} baseline={appearance.baseline} directory={pluginDirectory} navigationGuard={pluginNavigationGuard}
               writeHash={writePluginHash} currentTheme={pluginAppearance.current} selectTheme={appearance.select}
               hubNavigation={hubNavigation} onThemePage={setThemePage} />
           ) : chat ? (

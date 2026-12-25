@@ -115,9 +115,14 @@ export function usePluginAppearance(controls: AppearanceControls, plugins: Plugi
       select("tide");
       onFallback(selected?.name ?? selection.split(":")[1]);
     }
-    if (theme !== "system") return;
-    system.addEventListener("change", apply);
-    return () => system.removeEventListener("change", apply);
+    window.addEventListener("pagehide", runtime.stop);
+    window.addEventListener("pageshow", apply);
+    if (theme === "system") system.addEventListener("change", apply);
+    return () => {
+      window.removeEventListener("pagehide", runtime.stop);
+      window.removeEventListener("pageshow", apply);
+      system.removeEventListener("change", apply);
+    };
   }, [baseline, choice, locked, palette, !!plugins, runtime, select, selection, selected?.name, theme, onFallback]);
 
   return { choices, current: baseline || locked ? undefined : choice, selected, canDisableSelected, stop: runtime.stop };

@@ -22,6 +22,7 @@ from backend.plugins import (
     package_store,
     preferences,
     secrets,
+    theme_uploads,
     view_runtime,
 )
 from backend.plugins.event_bus import EventBus
@@ -112,6 +113,7 @@ class PluginManager:
         self._event_bus.webhook_buckets = value
 
     async def start(self):
+        await asyncio.to_thread(theme_uploads.clean, self.root)
         package_store.prepare_directory(
             self.directory, self.builtins, self.copy_builtin
         )
@@ -221,6 +223,56 @@ class PluginManager:
                 raise PluginError("主题资源不存在", 404)
             # Serve the trusted immutable snapshot, without reopening filesystem paths.
             return package.files[path], types[path]
+
+    def _upload_theme(self, plugin_id):
+        package = self.get(plugin_id)
+        if not package.is_static_theme:
+            raise PluginError("找不到主题", 404)
+        return package
+
+    async def list_theme_uploads(self, plugin_id):
+        async with self.lock:
+            return theme_uploads.listing(self._upload_theme(plugin_id).theme_uploads)
+
+    async def upload_theme_asset(self, plugin_id, data, purpose, filename):
+        item = await asyncio.to_thread(theme_uploads.validate, data, purpose, filename)
+        async with self.lock:
+            package = self._upload_theme(plugin_id)
+            items, item, duplicate = await asyncio.to_thread(theme_uploads.put, self.root, plugin_id, item, data)
+            package.theme_uploads = items
+            if not duplicate:
+                self.changed(plugin_id)
+            return {"item": theme_uploads.public(item), "deduplicated": duplicate, "usage": theme_uploads.usage(items)}
+
+    async def read_theme_upload(self, plugin_id, asset_id):
+        async with self.lock:
+            package = self._upload_theme(plugin_id)
+            if not theme_uploads.ASSET_ID.fullmatch(asset_id) or asset_id not in package.theme_uploads:
+                raise PluginError("找不到这张图片", 404)
+            return await asyncio.to_thread(theme_uploads.read, self.root, plugin_id, package.theme_uploads[asset_id])
+
+    async def delete_theme_upload(self, plugin_id, asset_id, force):
+        async with self.lock:
+            package = self._upload_theme(plugin_id)
+            if not theme_uploads.ASSET_ID.fullmatch(asset_id) or asset_id not in package.theme_uploads:
+                raise PluginError("找不到这张图片", 404)
+            references, overrides = [], {}
+            for key, override in package.config.get("palettes", {}).items():
+                places = []
+                overrides[key] = theme_uploads.prune(override, lambda ref, _: ref != f"user/{asset_id}", places)
+                if places:
+                    references.append({"palette_id": key, "palette_name": package.theme_palettes[key]["name"], "places": places})
+            if references and not force:
+                return {"detail": "这张图片还在使用，删除后这些位置会恢复默认。", "references": references}
+            if references:
+                cfg, encoded, values, effects = await asyncio.to_thread(
+                    package_store.prepare_theme_config, package, {"palettes": overrides}, [],
+                )
+                await asyncio.to_thread(self.save_config, package, cfg, encoded, values)
+                package.config, package.theme_effects = cfg, effects
+            package.theme_uploads = await asyncio.to_thread(theme_uploads.delete, self.root, plugin_id, asset_id)
+            self.changed(plugin_id)
+            return {**theme_uploads.listing(package.theme_uploads), "overrides": package.config.get("palettes", {})}
 
     def navigation(self, package):
         return view_runtime.navigation(package)
@@ -523,9 +575,11 @@ class PluginManager:
             self.changed(plugin_id)
             return self.public(self.get(plugin_id))
 
-    async def uninstall(self, plugin_id):
+    async def uninstall(self, plugin_id, *, purge_uploads=True):
         async with self.lock:
             package = self.get(plugin_id)
+            if package.is_static_theme and purge_uploads:
+                await asyncio.to_thread(theme_uploads.purge, self.root, plugin_id)
             await self.unload(package)
             package_store.remove_package_files(
                 package,

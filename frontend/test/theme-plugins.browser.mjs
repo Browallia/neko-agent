@@ -757,6 +757,7 @@ test("customization previews use normal local auth, safely load package assets, 
   const { page } = await open(t, { local: true, css: true });
   const config = await openThemeConfig(page, false);
   const composer = config.locator(".theme-mini-composer");
+  await composer.waitFor();
   await page.waitForFunction(() => getComputedStyle(document.querySelector(".theme-mini-composer")).backgroundColor === "rgb(153, 189, 181)");
   await config.getByRole("button", { name: /进阶质感与微调/ }).click();
   await config.getByRole("checkbox", { name: "保留主题自带效果" }).uncheck();

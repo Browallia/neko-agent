@@ -7,6 +7,7 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test test/*.test.ts",
+    "test:theme-uploads": "npm run build && NEKO_REAL_THEME_UPLOADS=1 node --test test/theme-uploads.browser.mjs",
     "test:browser": "node --test --test-concurrency=1 test/*.browser.mjs"
   },
   "dependencies": {

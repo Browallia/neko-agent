@@ -71,3 +71,17 @@ test("reset prevents a late token response from replacing a new session credenti
   await client.fetch(async () => assert.fail("expected cached credential"), assetPath);
   assert.deepEqual(sent, ["Bearer new", "Bearer new"]);
 });
+
+test("local management uses a distinct in-memory credential and returns conflict details", async () => {
+  const sent: (string | null)[] = [];
+  const client = createLocalThemeAssetClient(async (_url, options) => {
+    sent.push(new Headers(options?.headers).get("Authorization"));
+    return options?.method === "DELETE" ? Response.json({ references: ["avatar"] }, { status: 409 }) : new Response();
+  });
+  const api = async () => Response.json({ token: "picture-read", upload_token: "picture-management" });
+  await client.fetch(api, assetPath);
+  const response = await client.fetch(api, "plugins/paper/theme/uploads/usr_test.png", { method: "DELETE" }, true);
+  assert.equal(response.status, 409);
+  assert.deepEqual(await response.json(), { references: ["avatar"] });
+  assert.deepEqual(sent, ["Bearer picture-read", "Bearer picture-management"]);
+});

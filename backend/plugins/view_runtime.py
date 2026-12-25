@@ -302,6 +302,7 @@ def set_badge(package, count, label, tone, *, packages, navigation):
 
 
 def theme_metadata(package, *, editing=False, detail=False):
+    from . import theme_uploads
     from .theme_validator import compile_theme
 
     palettes = package.theme_palettes
@@ -310,14 +311,15 @@ def theme_metadata(package, *, editing=False, detail=False):
         "plugin_id": package.id,
         "fingerprint": package.fingerprint,
         "has_custom_css": any(item.get("has_package_styles") for item in palettes.values()),
-        "palettes": compile_theme(palettes, overrides, package.theme_effects),
+        "palettes": compile_theme(palettes, overrides, package.theme_effects, package.theme_uploads),
     }
     if editing:
+        uploads = theme_uploads.listing(package.theme_uploads)
         defaults = compile_theme(palettes, {})
         for default in defaults:
             default.pop("custom_css", None)
         result.update(
-            defaults=defaults,
+            defaults=defaults, uploads=uploads["items"], upload_usage=uploads["usage"],
             images=sorted(path for path, mime in package.theme_asset_types.items()
                           if mime.startswith("image/")),
             overrides=overrides,

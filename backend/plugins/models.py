@@ -88,6 +88,7 @@ class Package:
     audit_warnings: tuple[str, ...] = ()
     audit_complete: bool = False
     theme_palettes: dict | None = field(default=None, repr=False)
+    theme_uploads: dict = field(default_factory=dict, repr=False)
     theme_effects: dict = field(default_factory=dict, repr=False)
     theme_asset_types: dict | None = field(default=None, repr=False)
 
