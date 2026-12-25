@@ -13,7 +13,7 @@ from types import MappingProxyType
 from jsonschema import Draft202012Validator, FormatChecker
 
 from backend.core import storage
-from backend.plugins import docs, installer, secrets, theme_validator
+from backend.plugins import docs, installer, secrets, theme_uploads, theme_validator
 from backend.plugins.manifest import (
     EMPTY_SCHEMA,
     PLUGIN_ID,
@@ -270,7 +270,10 @@ def read_package(source, *, builtins, config_path, vault, validate_values):
     config_path = config_path(plugin_id)
     if config_path.is_symlink():
         raise ValueError("配置文件禁止符号链接")
-    saved = json.loads(config_path.read_text()) if config_path.exists() else {}
+    if palettes is not None:
+        saved = theme_uploads.read_config(config_path.parents[2], plugin_id)
+    else:
+        saved = json.loads(config_path.read_text()) if config_path.exists() else {}
     if not isinstance(saved, dict):
         raise ValueError("无效的插件配置")
     fields = manifest.get("config_schema", EMPTY_SCHEMA).get("properties", {})
@@ -288,14 +291,16 @@ def read_package(source, *, builtins, config_path, vault, validate_values):
         if fields.get(key, {}).get("x-secret")
     }
     effects = {}
+    uploads = theme_uploads.load(config_path.parents[2], plugin_id) if palettes is not None else {}
     if palettes is None:
         validate_values(manifest.get("config_schema", EMPTY_SCHEMA), cfg | values)
     elif isinstance(saved.get("palettes"), dict):
         # An update may remove a palette or an asset referenced by saved overrides.
         for key, override in saved["palettes"].items():
             try:
+                override = prune_theme_override(override, types, uploads)
                 compiled = theme_validator.compile_effects(palettes, {key: override})
-                theme_validator.compile_theme(palettes, {key: override}, compiled)
+                theme_validator.compile_theme(palettes, {key: override}, compiled, uploads)
             except ValueError:
                 continue
             effects.update(compiled)
@@ -312,6 +317,7 @@ def read_package(source, *, builtins, config_path, vault, validate_values):
         origin=origin,
         theme_palettes=palettes,
         theme_effects=effects,
+        theme_uploads=uploads,
         theme_asset_types=types,
     )
 
@@ -463,6 +469,9 @@ def save_config(package, cfg, encoded, values, *, vault, config_path):
             vault.write_fields(package.id, values)
         return
     path = config_path(package.id)
+    if package.is_static_theme:
+        theme_uploads.write_config(path.parents[2], package.id, encoded)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise PluginError("配置文件禁止符号链接")
@@ -529,6 +538,14 @@ def prepare_directory(directory, builtins, copy_builtin):
             logger.warning("内置插件 %s 无法安装：%s", plugin_id, exc)
 
 
+def prune_theme_override(override, types, uploads):
+    def keep(ref, limit):
+        item = uploads.get(theme_uploads.user_id(ref))
+        return (item is not None and item["size_bytes"] <= limit
+                or types.get(ref, "").startswith("image/"))
+    return theme_uploads.prune(override, keep)
+
+
 def prepare_theme_config(package, patch, clear):
     if clear or patch.keys() - {"palettes"}:
         raise PluginError("配置包含未知字段")
@@ -536,7 +553,7 @@ def prepare_theme_config(package, patch, clear):
     try:
         overrides = cfg.get("palettes", {})
         effects = theme_validator.compile_effects(package.theme_palettes, overrides)
-        theme_validator.compile_theme(package.theme_palettes, overrides, effects)
+        theme_validator.compile_theme(package.theme_palettes, overrides, effects, package.theme_uploads)
     except ValueError as exc:
         raise PluginError(str(exc)) from None
     return cfg, json.dumps(cfg, ensure_ascii=False, allow_nan=False), {}, effects

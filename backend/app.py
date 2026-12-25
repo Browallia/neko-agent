@@ -322,6 +322,10 @@ def _check_local_origin(request: Request, *, strict_same_netloc: bool = True) ->
 
 
 def authorize(request: Request):
+    _authorize(request)
+
+
+def _authorize(request: Request, *, theme_upload_preflight=False):
     if request.method == "GET" and request.url.path == "/api/health":
         return
     if request.url.path in {"/internal/safety/pre-tool", plugins_api.INTERNAL_PLUGIN_PATH}:
@@ -337,16 +341,22 @@ def authorize(request: Request):
     if request.method == "POST" and request.scope.get("endpoint") is devices_api.pair:
         return
     cfg = current_auth_token(request.app)
-    theme_asset = request.scope.get("endpoint") is plugins_api.plugin_theme_asset
-    if theme_asset and local_bypass_allowed(request, cfg) and secrets.compare_digest(
-        request.headers.get("authorization", "").encode(),
-        f"Bearer {request.app.state.local_theme_asset_token}".encode(),
-    ):
-        return
+    endpoint = request.scope.get("endpoint")
+    theme_asset = endpoint in {plugins_api.plugin_theme_asset, plugins_api.plugin_theme_upload_read}
+    theme_manage = theme_upload_preflight or endpoint in {
+        plugins_api.plugin_theme_upload_create, plugins_api.plugin_theme_upload_list, plugins_api.plugin_theme_upload_delete,
+    }
+    theme_bearer = theme_asset or theme_manage
+    authorization = request.headers.get("authorization", "")
+    if theme_bearer and local_bypass_allowed(request, cfg):
+        local_token = (request.app.state.local_theme_upload_token if theme_manage
+                       else request.app.state.local_theme_asset_token)
+        if secrets.compare_digest(authorization.encode(), f"Bearer {local_token}".encode()):
+            _check_local_origin(request)
+            return
     if cfg.value:
         if _valid_token(request, cfg.value):
             return
-        authorization = request.headers.get("authorization", "")
         devices_service = getattr(request.app.state, "devices", None)
         device_id = (
             devices_service.authenticate(authorization[7:])
@@ -355,10 +365,10 @@ def authorize(request: Request):
         if device_id:
             request.state.device_id = device_id
             return
-        if not theme_asset and not _has_authorization_credential(authorization) and local_bypass_allowed(request, cfg):
+        if not theme_bearer and not _has_authorization_credential(authorization) and local_bypass_allowed(request, cfg):
             _check_local_origin(request, strict_same_netloc=_is_sensitive_write(request))
             return
-        if theme_asset and not _has_authorization_credential(authorization):
+        if theme_bearer and not _has_authorization_credential(authorization):
             raise HTTPException(401, "主题资源需要 Bearer 令牌", headers={"WWW-Authenticate": "Bearer"})
         raise HTTPException(
             401,
@@ -366,7 +376,7 @@ def authorize(request: Request):
             headers={"X-Neko-Auth": "invalid_token"},
         )
 
-    if theme_asset:
+    if theme_bearer:
         raise HTTPException(401, "主题资源需要 Bearer 令牌", headers={"WWW-Authenticate": "Bearer"})
     if (
         not request.client
@@ -432,6 +442,7 @@ app.state.authorize_update = authorize_update
 app.state.devices = devices.Devices()
 app.state.auth_token = None
 app.state.local_theme_asset_token = secrets.token_urlsafe(32)
+app.state.local_theme_upload_token = secrets.token_urlsafe(32)
 app.state.device_auth = lambda: (bool(current_auth_token(app).value), LAN)
 app.state.auth_source = lambda: current_auth_token(app).source
 app.state.update_discovery = updates_api.Discovery()
@@ -464,7 +475,10 @@ async def update_admission(request, call_next):
 async def local_theme_token(request: Request):
     if not local_bypass_allowed(request):
         raise HTTPException(403, "当前访问需要使用主机或配对设备令牌")
-    return JSONResponse({"token": request.app.state.local_theme_asset_token}, headers={"Cache-Control": "no-store"})
+    _check_local_origin(request)
+    return JSONResponse({"token": request.app.state.local_theme_asset_token,
+                         "upload_token": request.app.state.local_theme_upload_token},
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/health")
@@ -555,17 +569,23 @@ def compact_context_now():
 # Bound multipart parsing (including temporary files) before FastAPI reads the body.
 @app.middleware("http")
 async def upload_limit(request: Request, call_next):
-    if request.url.path.rstrip("/") in {"/api/chat", "/api/chat/upload"}:
+    path = request.url.path.rstrip("/")
+    parts = path.split("/")
+    theme_upload = (request.method == "POST" and len(parts) == 6 and parts[1:3] == ["api", "plugins"]
+                    and parts[4:] == ["theme", "uploads"])
+    if theme_upload or path in {"/api/chat", "/api/chat/upload"}:
         try:
-            authorize(request)
+            _authorize(request, theme_upload_preflight=theme_upload)
         except HTTPException as exc:
             return JSONResponse(
                 {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
             )
-        length = request.headers.get("content-length", "")
-        if not length.isdecimal() or "transfer-encoding" in request.headers:
+        lengths = request.headers.getlist("content-length")
+        length = lengths[0] if len(lengths) == 1 else ""
+        if not length.isascii() or not length.isdecimal() or "transfer-encoding" in request.headers:
             return JSONResponse({"detail": "上传需要 Content-Length"}, status_code=411)
-        if len(length) > 9 or int(length) > MAX_ATTACHMENTS * MAX_ATTACHMENT_BYTES + 1024 * 1024:
+        limit = plugins_api.theme_uploads.BODY_BYTES if theme_upload else MAX_ATTACHMENTS * MAX_ATTACHMENT_BYTES + 1024 * 1024
+        if len(length) > 9 or int(length) > limit:
             return JSONResponse({"detail": "上传请求过大"}, status_code=413)
     return await call_next(request)
 

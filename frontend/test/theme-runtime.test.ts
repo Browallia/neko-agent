@@ -213,3 +213,49 @@ test("asset path defense and HTTP/MIME/size checks never accept an off-contract 
   const tooLarge = new Blob([new Uint8Array(1024 * 1024 + 1)], { type: "image/png" });
   await assert.rejects(fetchThemeAsset(async () => new Response(tooLarge), identity, "assets/a.png", signal));
 });
+
+test("split wallpaper follows mode, an absent upload degrades locally, and stopping releases the shared slot URL", async t => {
+  const win = new Window();
+  t.after(() => win.close());
+  const ref = "user/usr_aaaaaaaaaaaaaaaaaaaaaaaa.png";
+  const missing = "user/usr_bbbbbbbbbbbbbbbbbbbbbbbb.png";
+  const { defaultWallpaper } = await import("../src/lib/theme-wallpaper.ts");
+  const choice = theme("neko-wallpaper", ref);
+  const defaults = defaultWallpaper();
+  choice.wallpaper = { ...defaults, mode: "split", light: { ...defaults.light, image: ref }, dark: { ...defaults.dark, image: missing } };
+  const make = t.mock.method(URL, "createObjectURL", () => "blob:theme/wallpaper");
+  const revoke = t.mock.method(URL, "revokeObjectURL", (_url: string) => {});
+  const api = t.mock.fn(async (path: string) => path.includes("bbbb") ? new Response(null, { status: 404 }) : new Response(image));
+  const runtime = createThemeRuntime(win.document, api, () => assert.fail("missing personal asset must not retire the whole theme"));
+  runtime.apply(appearance, false, choice);
+  await flush();
+  assert.equal(api.mock.callCount(), 2);
+  assert.equal(make.mock.callCount(), 1);
+  const root = win.document.documentElement;
+  assert.equal(root.dataset.nekoWallpaper, "1");
+  assert.equal(resolveThemeAsset("avatar"), "blob:theme/wallpaper");
+  runtime.apply({ ...appearance, theme: "dark" }, false, choice);
+  assert.equal(root.dataset.nekoWallpaper, undefined);
+  assert.equal(root.dataset.pluginPalette, choice.key);
+  assert.doesNotMatch(win.document.getElementById("neko-plugin-theme")!.textContent!, /--neko-wp-image/);
+  const saved = new Map<string, string>();
+  persistThemeCache({ setItem: (key, value) => { saved.set(key, value); }, removeItem: key => { saved.delete(key); } }, choice);
+  const raw = saved.get(THEME_CACHE)!;
+  assert.ok(Buffer.byteLength(raw) <= MAX_CACHE_BYTES);
+  assert.doesNotMatch(raw, /"wallpaper"|user\/usr_|blob:|--neko-wp-/);
+  runtime.stop();
+  assert.deepEqual(revoke.mock.calls.map(call => call.arguments), [["blob:theme/wallpaper"]]);
+});
+
+test("a wallpaper fetch permits a large verified bitmap without raising the illustration limit", async () => {
+  const blob = new Blob([new Uint8Array(1024 ** 2 + 1)], { type: "image/webp" });
+  const ref = "user/usr_aaaaaaaaaaaaaaaaaaaaaaaa.webp";
+  const choice = theme("neko-wallpaper", ref);
+  const api = async (path: string) => {
+    assert.equal(path, "plugins/neko-wallpaper/theme/uploads/usr_aaaaaaaaaaaaaaaaaaaaaaaa.webp");
+    return new Response(blob);
+  };
+  const signal = new AbortController().signal;
+  await assert.rejects(fetchThemeAsset(api, choice, ref, signal));
+  assert.equal((await fetchThemeAsset(api, choice, ref, signal, true)).size, blob.size);
+});

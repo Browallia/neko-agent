@@ -9,11 +9,13 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
 from backend.core.auth_token import has_proxy_headers
 from backend.plugins import http as plugin_http
-from backend.plugins import installer, manager, theme_validator
+from backend.plugins import installer, manager, theme_uploads, theme_validator
 from backend.plugins.manifest import WEBHOOK_DEFAULT_BODY_BYTES, WEBHOOK_DEFAULT_RATE
 from backend.plugins.sdk import WebhookRequest
 from backend.plugins.secrets import redact_data
@@ -144,6 +146,56 @@ async def plugin_theme_asset(plugin_id: str, asset_path: str, fingerprint: str |
         "Vary": "Authorization",
         "Cache-Control": "no-store",
     })
+
+
+THEME_UPLOAD_PATH = "/api/plugins/{plugin_id}/theme/uploads"
+
+
+def upload_headers():
+    return {**DOC_HEADERS, "Vary": "Authorization"}
+
+
+@router.post(THEME_UPLOAD_PATH)
+async def plugin_theme_upload_create(plugin_id: str, request: Request):
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "multipart/form-data":
+        raise HTTPException(400, "请选择要上传的图片")
+    body = await read_webhook_body(request, theme_uploads.BODY_BYTES, label="图片上传")
+
+    async def stream():
+        yield body
+        yield b""
+
+    try:
+        form = await MultiPartParser(request.headers, stream(), max_files=1, max_fields=1, max_part_size=64).parse()
+    except (MultiPartException, ValueError):
+        raise HTTPException(400, "请选择一张有效图片") from None
+    try:
+        file = form.get("file")
+        purpose = form.get("purpose", "slot")
+        if not isinstance(file, UploadFile) or purpose not in ("slot", "wallpaper"):
+            raise HTTPException(400, "请选择图片及其用途")
+        limit = theme_uploads.SLOT_BYTES if purpose == "slot" else theme_uploads.WALLPAPER_BYTES
+        result = await run(get_host().upload_theme_asset, plugin_id, await file.read(limit + 1), purpose, file.filename)
+        return JSONResponse(result, status_code=200 if result["deduplicated"] else 201, headers=upload_headers())
+    finally:
+        await form.close()
+
+
+@router.get(THEME_UPLOAD_PATH)
+async def plugin_theme_upload_list(plugin_id: str):
+    return JSONResponse(await run(get_host().list_theme_uploads, plugin_id), headers=upload_headers())
+
+
+@router.get(THEME_UPLOAD_PATH + "/{asset_id}")
+async def plugin_theme_upload_read(plugin_id: str, asset_id: str):
+    data, media_type = await run(get_host().read_theme_upload, plugin_id, asset_id)
+    return Response(data, media_type=media_type, headers=upload_headers())
+
+
+@router.delete(THEME_UPLOAD_PATH + "/{asset_id}")
+async def plugin_theme_upload_delete(plugin_id: str, asset_id: str, force: bool = False):
+    result = await run(get_host().delete_theme_upload, plugin_id, asset_id, force)
+    return JSONResponse(result, status_code=409 if "references" in result else 200, headers=upload_headers())
 
 
 @router.post("/api/plugins/{plugin_id}/theme/validate-css")
@@ -284,8 +336,8 @@ async def reload_plugin(plugin_id: str):
 
 
 @router.delete("/api/plugins/{plugin_id}", status_code=204)
-async def uninstall(plugin_id: str):
-    await run(get_host().uninstall, plugin_id)
+async def uninstall(plugin_id: str, purge_uploads: bool = True):
+    await run(get_host().uninstall, plugin_id, purge_uploads=purge_uploads)
 
 
 @router.post("/api/plugins/{plugin_id}/actions/{action}")
@@ -363,25 +415,25 @@ def require_webhook_auth(authenticated: bool) -> None:
         )
 
 
-async def read_webhook_body(request: Request, limit: int) -> bytes:
+async def read_webhook_body(request: Request, limit: int, *, label="Webhook") -> bytes:
     length = request.headers.get("content-length", "").lstrip("0")
     if (
         length.isascii()
         and length.isdecimal()
         and (len(length) > len(str(limit)) or int(length) > limit)
     ):
-        raise HTTPException(413, "Webhook 请求体过大")
+        raise HTTPException(413, f"{label}请求体过大")
     body = bytearray()
     try:
         async with asyncio.timeout(WEBHOOK_BODY_TIMEOUT):
             async for chunk in request.stream():
                 if len(body) + len(chunk) > limit:
-                    raise HTTPException(413, "Webhook 请求体过大")
+                    raise HTTPException(413, f"{label}请求体过大")
                 body.extend(chunk)
     except TimeoutError:
-        raise HTTPException(408, "Webhook 请求体读取超时") from None
+        raise HTTPException(408, f"{label}请求体读取超时") from None
     except ClientDisconnect:
-        raise HTTPException(400, "Webhook 请求未完整接收") from None
+        raise HTTPException(400, f"{label}请求未完整接收") from None
     return bytes(body)
 
 

@@ -2,9 +2,13 @@ import { ArrowLeft, RotateCcw } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import builtIns from "../../../backend/plugins/theme_palettes.json" with { type: "json" };
 import { PALETTES, type ResolvedTheme } from "../lib/theme.ts";
-import { assetDeclarations, compileThemeCss, fetchThemeAsset, themeDeclarations, type ThemePalette, type ThemeOverrides, type Tokens } from "../lib/theme-runtime.ts";
+import { assetDeclarations, compileThemeCss, fetchThemeAsset, isUploadRef, themeDeclarations, type ThemePalette, type ThemeOverrides, type ThemeUpload, type Tokens } from "../lib/theme-runtime.ts";
 import { resolveBuiltInThemeAsset } from "../lib/theme-assets.ts";
-import { texturePreview, type Area } from "../lib/theme-textures.ts";
+import { assistantTextureOpacity, texturePreview, type Area } from "../lib/theme-textures.ts";
+import { prepareThemeImageUpload } from "../lib/image-optimize.ts";
+import { defaultWallpaper, wallpaperDeclarations, wallpaperReadingBackgrounds, wallpaperView } from "../lib/theme-wallpaper.ts";
+import { ThemeAssetSlots, imagePlace, useThemeUploadPreviews } from "./theme-asset-slots.tsx";
+import { ThemeWallpaperEditor } from "./theme-wallpaper-editor.tsx";
 import { ThemePreview } from "./theme-preview.tsx";
 import { TextureEditor, useStylePreview } from "./theme-texture-editor.tsx";
 import { paletteLabels } from "./appearance-picker.tsx";
@@ -14,6 +18,54 @@ import type { Api, Plugin } from "./plugins";
 type Override = ThemeOverrides[string];
 
 const modes = ["light", "dark"] as const;
+
+function withoutEmptyImageOverrides(override: Override): Override {
+  const next = { ...override };
+  if (next.assets && !Object.keys(next.assets).length) delete next.assets;
+  const wallpaper = next.wallpaper;
+  const defaults = defaultWallpaper();
+  if (wallpaper && wallpaper.mode === defaults.mode && wallpaper.scope === defaults.scope &&
+      wallpaper.surface_opacity === defaults.surface_opacity && modes.every(mode => {
+        const view = wallpaper[mode], initial = defaults[mode];
+        return !view.image && view.veil === initial.veil && view.blur === initial.blur &&
+          view.fit === initial.fit && view.position === initial.position;
+      })) delete next.wallpaper;
+  return next;
+}
+
+function comparableOverrides(overrides: ThemeOverrides) {
+  return JSON.stringify(Object.fromEntries(Object.entries(overrides).flatMap(([id, override]) => {
+    const next = withoutEmptyImageOverrides(override);
+    return Object.keys(next).length ? [[id, next]] : [];
+  })));
+}
+
+function removeDraftImage(draft: ThemeOverrides, saved: ThemeOverrides, ref: string): ThemeOverrides {
+  return Object.fromEntries(Object.entries(draft).flatMap(([id, override]) => {
+    const next = { ...override };
+    if (next.assets) {
+      next.assets = { ...next.assets };
+      for (const [slot, image] of Object.entries(next.assets)) if (image === ref) {
+        const previous = saved[id]?.assets?.[slot];
+        if (previous === undefined || previous === ref) delete next.assets[slot];
+        else next.assets[slot] = previous;
+      }
+    }
+    if (next.wallpaper) {
+      const value = next.wallpaper;
+      const restore = (mode: ResolvedTheme) => {
+        const view = value[mode];
+        if (view.image !== ref) return view;
+        const previous = wallpaperView(saved[id]?.wallpaper, value.mode === "shared" ? "light" : mode)?.image;
+        return { ...view, image: previous === ref ? null : previous ?? null };
+      };
+      next.wallpaper = { ...value, light: restore("light"), dark: restore("dark") };
+    }
+    const cleaned = withoutEmptyImageOverrides(next);
+    return Object.keys(cleaned).length ? [[id, cleaned]] : [];
+  }));
+}
+
 const colorFields = [
   ["--accent-primary", "主强调色"], ["--bg-canvas", "页面底色"], ["--bg-user-bubble", "我的消息气泡"],
   ["--text-primary", "标题文字"], ["--text-body", "正文文字"], ["--bg-surface", "卡片底色"],
@@ -25,15 +77,6 @@ const pairs = [
   ["--text-secondary", "--bg-canvas"], ["--text-tertiary", "--bg-surface"],
   ["--accent-primary", "--bg-canvas"], ["--on-accent", "--accent-button"],
 ] as const;
-const slots: [string, string][] = [
-  ["助手头像", "avatar"], ["侧栏休息猫", "sidebar_rest_light"], ["欢迎页插画", "welcome_morning"],
-  ["白天欢迎页", "welcome_day"], ["夜间欢迎页", "welcome_night"], ["夜间休息猫", "sidebar_rest_dark"],
-  ["默认空状态", "empty_default"], ["搜索空状态", "empty_search"], ["梦境待机", "dream_idle"], ["梦境进行中", "dream_active"],
-  ["早报插画", "briefing_cat"], ["梦境插画", "dream_cat"],
-  ["海岸（浅色）", "scene_coast_light"], ["海岸（深色）", "scene_coast_dark"],
-  ["梦海（浅色）", "scene_dream_light"], ["梦海（深色）", "scene_dream_dark"],
-  ["天空（浅色）", "scene_air_light"], ["天空（深色）", "scene_air_dark"],
-];
 const validHex = /^#[0-9a-f]{6}$/i;
 
 function contrast(foreground: string, background: string) {
@@ -66,13 +109,13 @@ function ColorField({ label, value, set }: { label: string; value: string; set: 
   </label>;
 }
 
-function usePreviewMedia(api: Api, plugin: Plugin, palette: ThemePalette, assets: Record<string, string>, textures: string[]) {
+function usePreviewMedia(api: Api, plugin: Plugin, palette: ThemePalette, images: string[], textures: string[], enabled: boolean) {
   const [media, setMedia] = useState<{ key: string; urls: Record<string, string>; fonts: Map<string, string> }>();
   const previewId = useId().replace(/[^a-z0-9]/gi, "");
-  const imagePaths = JSON.stringify([...new Set([...Object.values(assets), ...textures])].sort());
-  const key = JSON.stringify([plugin.manifest.id, plugin.fingerprint, palette.id, imagePaths, palette.fonts, plugin.enabled]);
+  const imagePaths = JSON.stringify([...new Set([...images, ...textures])].sort());
+  const key = JSON.stringify([plugin.manifest.id, plugin.fingerprint, palette.id, imagePaths, palette.fonts, enabled]);
   useLayoutEffect(() => {
-    if (!plugin.enabled) return;
+    if (!enabled) return;
     const controller = new AbortController();
     const { signal } = controller;
     const identity = { pluginId: plugin.manifest.id, fingerprint: plugin.fingerprint };
@@ -109,11 +152,14 @@ function usePreviewMedia(api: Api, plugin: Plugin, palette: ThemePalette, assets
   return media?.key === key ? media : undefined;
 }
 
-export function ThemeConfigPage({ plugin, api, assetApi, activePalette, busy, leave, toggle, useTheme, restoreTheme, setDirty,
+export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, refresh, activePalette, busy, leave, toggle, useTheme, restoreTheme, setDirty,
   save, update, uninstall, reload, feedback, source }: {
   plugin: Plugin;
   api: Api;
   assetApi: Api;
+  uploadsApi: Api;
+  baseline: boolean;
+  refresh: () => void;
   activePalette?: string;
   busy: boolean;
   leave: () => void;
@@ -130,6 +176,24 @@ export function ThemeConfigPage({ plugin, api, assetApi, activePalette, busy, le
 }) {
   const data = plugin.theme!;
   const saved = data.overrides ?? {};
+  const [libraryOpen, setLibraryOpen] = useState(true);
+  const [added, setAdded] = useState<ThemeUpload[]>([]);
+  const [removed, setRemoved] = useState<string[]>([]);
+  const [imageBusy, setImageBusy] = useState(false);
+  const [imageStatus, setImageStatus] = useState<{ text: string; error?: boolean }>();
+  const imageRequest = useRef<AbortController>(null);
+  useLayoutEffect(() => () => { imageRequest.current?.abort(); imageRequest.current = null; }, [baseline]);
+  useEffect(() => {
+    if (baseline) setImageBusy(false);
+  }, [baseline]);
+  useEffect(() => {
+    if (!data.uploads) return;
+    const ids = new Set(data.uploads.map(item => item.id));
+    setAdded(previous => previous.some(item => ids.has(item.id)) ? previous.filter(item => !ids.has(item.id)) : previous);
+    setRemoved(previous => previous.some(id => !ids.has(id)) ? previous.filter(id => ids.has(id)) : previous);
+  }, [data.uploads]);
+  const uploads = [...added, ...(data.uploads ?? []).filter(item => !added.some(local => local.id === item.id))]
+    .filter(item => !removed.includes(item.id));
   const [draft, setDraft] = useState<ThemeOverrides | undefined>();
   const [paletteId, setPaletteId] = useState(activePalette || data.palettes[0].id);
   const [mode, setMode] = useState<ResolvedTheme>("light");
@@ -153,19 +217,109 @@ export function ThemeConfigPage({ plugin, api, assetApi, activePalette, busy, le
     .filter((entry): entry is [string, string] => entry[1] !== null));
   const hasPackage = !!defaults.has_package_styles;
   const validation = useStylePreview(api, plugin.manifest.id, plugin.fingerprint, current.id, hasPackage, delta);
-  const media = usePreviewMedia(assetApi, plugin, current, assets, validation.preview.assets);
-  const hasChanges = draft !== undefined && JSON.stringify(saved) !== JSON.stringify(draft);
-  useEffect(() => { setDirty(hasChanges); return () => setDirty(false); }, [hasChanges, setDirty]);
-  function change(override: Override) {
+  const wallpaper = delta.wallpaper ?? defaultWallpaper();
+  const wallpaperRefs = modes.flatMap(mode => wallpaperView(wallpaper, mode)?.image ?? []);
+  const imageRefs = [...Object.values(assets), ...wallpaperRefs];
+  const media = usePreviewMedia(assetApi, plugin, current, imageRefs.filter(ref => !isUploadRef(ref)), validation.preview.assets, plugin.enabled && !baseline && tab === "appearance");
+  const userPreview = useThemeUploadPreviews(assetApi, plugin.manifest.id, plugin.fingerprint,
+    imageRefs.filter(isUploadRef), uploads, !baseline && tab === "appearance", libraryOpen);
+  const previewImage = (ref?: string | null) => ref ? userPreview(ref) ?? media?.urls[ref] : undefined;
+  const hasChanges = draft !== undefined && comparableOverrides(saved) !== comparableOverrides(draft);
+  useEffect(() => { setDirty(hasChanges || imageBusy); return () => setDirty(false); }, [hasChanges, imageBusy, setDirty]);
+  function change(override: Override | ((previous: Override) => Override)) {
     setDraft(previous => {
       const next = { ...(previous ?? saved) };
-      const patch = { ...next[current.id], ...override };
+      const prior = next[current.id] ?? {};
+      const patch = { ...prior, ...(typeof override === "function" ? override(prior) : override) };
       if (patch.textures && !Object.keys(patch.textures).length) delete patch.textures;
       if (!patch.custom_css) delete patch.custom_css;
       if (!patch.disable_package_styles) delete patch.disable_package_styles;
       if (Object.keys(patch).length) next[current.id] = patch;
       else delete next[current.id];
       return next;
+    });
+  }
+  function choose(slot: string, ref: string | null) {
+    change(prior => ({ assets: { ...prior.assets, [slot]: ref } }));
+  }
+  const uploadPath = `plugins/${encodeURIComponent(plugin.manifest.id)}/theme/uploads`;
+  async function imageAction(run: (signal: AbortSignal) => Promise<void>) {
+    if (baseline || imageRequest.current || busy) return;
+    const controller = imageRequest.current = new AbortController();
+    const { signal } = controller;
+    setImageBusy(true);
+    setImageStatus(undefined);
+    try { await run(signal); }
+    catch (error) {
+      if (!signal.aborted) setImageStatus({ text: error instanceof Error ? error.message : "操作没有完成，请重试", error: true });
+    } finally {
+      if (!signal.aborted) {
+        imageRequest.current = null;
+        setImageBusy(false);
+      }
+    }
+  }
+  async function upload(file: File, slot?: string) {
+    await imageAction(async signal => {
+      const purpose = slot ? "slot" : "wallpaper";
+      const prepared = await prepareThemeImageUpload(file, purpose);
+      signal.throwIfAborted();
+      const body = new FormData();
+      body.append("file", prepared.file);
+      body.append("purpose", purpose);
+      const response = await uploadsApi(uploadPath, { method: "POST", body, signal });
+      const result = await response.json().catch(() => ({}));
+      signal.throwIfAborted();
+      if (!response.ok || !result.item) throw Error([400, 413, 422].includes(response.status) && typeof result.detail === "string" ? result.detail : "图片没有上传成功，请重试");
+      const item: ThemeUpload = result.item;
+      setAdded(previous => [item, ...previous.filter(other => other.id !== item.id)]);
+      setRemoved(previous => previous.filter(id => id !== item.id));
+      if (slot) choose(slot, item.ref);
+      else change(prior => {
+        const value = prior.wallpaper ?? defaultWallpaper();
+        const withImage = (key: ResolvedTheme) => ({ ...value[key], image: item.ref });
+        return { wallpaper: value.mode === "shared" ? { ...value, light: withImage("light"), dark: withImage("dark") }
+          : { ...value, [mode]: withImage(mode) } };
+      });
+      setImageStatus({ text: prepared.optimized ? "图片较大，已缩小后上传。保存后生效。" : "图片已上传，保存后生效。" });
+      refresh();
+    });
+  }
+  function places(ref: string, override: Override) {
+    const labels = Object.entries(override.assets ?? {}).flatMap(([slot, image]) => image === ref ? [imagePlace(slot)] : []);
+    for (const mode of modes) if (override.wallpaper?.[mode].image === ref) labels.push(imagePlace(`wallpaper_${mode}`));
+    return labels;
+  }
+  async function remove(item: ThemeUpload) {
+    await imageAction(async signal => {
+      const draftPlaces = Object.values(changes).flatMap(override => places(item.ref, override));
+      const savedPlaces = Object.values(saved).flatMap(override => places(item.ref, override));
+      const confirm = (labels: string[]) => window.confirm(labels.length
+        ? `这张图片正用于${[...new Set(labels)].join("、")}。删除后这些位置会改用原来的图片或恢复默认，确定删除吗？`
+        : `删除「${item.name}」？`);
+      const knownPlaces = [...draftPlaces, ...savedPlaces];
+      if (!confirm(knownPlaces)) return;
+      const path = `${uploadPath}/${encodeURIComponent(item.id)}`;
+      let response = await uploadsApi(path, { method: "DELETE", signal });
+      if (response.status === 409) {
+        const result = await response.json();
+        signal.throwIfAborted();
+        const labels: string[] = (result.references ?? []).flatMap((reference: { places: string[] }) => reference.places.map(imagePlace));
+        if ((!labels.length || labels.some(label => !knownPlaces.includes(label))) &&
+            !confirm([...knownPlaces, ...labels])) return;
+        response = await uploadsApi(path + "?force=1", { method: "DELETE", signal });
+      }
+      signal.throwIfAborted();
+      if (!response.ok && response.status !== 404) throw Error("图片暂时无法删除，请重试");
+      setAdded(previous => previous.filter(other => other.id !== item.id));
+      setRemoved(previous => [...previous, item.id]);
+      setDraft(previous => {
+        if (!previous || comparableOverrides(previous) === comparableOverrides(saved)) return undefined;
+        const next = removeDraftImage(previous, saved, item.ref);
+        return comparableOverrides(next) === comparableOverrides(removeDraftImage(saved, saved, item.ref)) ? undefined : next;
+      });
+      setImageStatus({ text: "图片已删除" });
+      refresh();
     });
   }
   function token(name: string, value: string, group: ResolvedTheme | "shared" = mode) {
@@ -189,20 +343,39 @@ export function ThemeConfigPage({ plugin, api, assetApi, activePalette, busy, le
   const lines = delta.thinking?.lines ?? defaults.thinking.lines;
   const thinkingPreset = delta.thinking?.preset ?? defaults.thinking.preset;
   const invalidLines = lines.length > 24 || lines.some(line => [...line].length > 40 || /[\x00-\x1f\x7f-\x9f]/.test(line));
+  function readingContrast(mode: ResolvedTheme, opacity?: number) {
+    const colors = colorSets[mode];
+    return wallpaperReadingBackgrounds(colors["--bg-canvas"], colors["--bg-surface"], wallpaper, mode, opacity)
+      .map(background => contrast(colors["--text-body"], background));
+  }
+  // The welcome surface still uses the wallpaper slider; an active bubble
+  // texture has its own opacity. Check each against a worst-case image pixel.
+  const wallpaperLowest = Math.min(...modes.flatMap(mode => readingContrast(mode)));
+  const textureLowest = Math.min(...modes.flatMap(mode => {
+    const opacity = assistantTextureOpacity(delta.textures?.bubbles, mode);
+    return opacity === undefined ? [] : readingContrast(mode, opacity);
+  }));
   const warnings = invalidColor ? "请输入 6 位颜色代码（如 #1A7F7A）" : lowest < 2 ? "文字太难看清，请加大文字与背景的颜色差别后再保存"
-    : lowest < 4.5 ? "文字可能不够清晰，建议加大颜色差别" : "文字清晰易读";
-  const canSave = !busy && !validation.pending && !validation.error && !invalidColor && !invalidLines && lowest >= 2;
+    : lowest < 4.5 ? "文字可能不够清晰，建议加大颜色差别" : textureLowest < 4.5 ? "壁纸较醒目，建议调高遮罩或降低气泡透亮度"
+      : wallpaperLowest < 4.5 ? "壁纸较醒目，建议调高遮罩或文字底板" : "✓ 文字清晰易读";
+  const canSave = !busy && !imageBusy && !validation.pending && !validation.error && !invalidColor && !invalidLines && lowest >= 2;
   const previewId = prefix.replace(/[^a-z0-9]/gi, "");
-  const preview = compileThemeCss({ ...themeDeclarations(paletteValues, media?.fonts),
+  const otherMode = mode === "light" ? "dark" : "light";
+  const wallpaperStyle = (mode: ResolvedTheme) => wallpaperDeclarations(wallpaper, mode, previewImage(wallpaperView(wallpaper, mode)?.image));
+  const compilePreview = (mode: ResolvedTheme, id: string) => compileThemeCss({
+    ...themeDeclarations(colorSets[mode], media?.fonts), ...wallpaperStyle(mode),
     ...assetDeclarations(validation.preview, current.fonts, new Map(Object.entries(media?.urls ?? {})), media?.fonts ?? new Map()),
-  }, "default", previewId) + validation.preview.package_preview + texturePreview(delta.textures ?? {}, previewId) + validation.preview.hand_preview;
-  const asset = (slot: string) => media?.urls[assets[slot]] ?? resolveBuiltInThemeAsset(slot);
+  }, "default", id) + texturePreview(delta.textures ?? {}, id);
+  const preview = compilePreview(mode, previewId) + (wallpaperRefs.length ? compilePreview(otherMode, previewId + "compare") : "")
+    + validation.preview.package_preview + validation.preview.hand_preview;
+  const asset = (slot: string) => previewImage(assets[slot]) ?? resolveBuiltInThemeAsset(slot);
   const selectedFont = paletteValues["--font-sans"] ?? "system";
   const selectedRadius = paletteValues["--radius-md"] ?? "12px";
   const fontChoices = useMemo(() => [...new Set(current.fonts.map(face => face.family))], [current.fonts]);
 
   async function apply() {
     await save(changes, plugin.enabled ? current.id : undefined);
+    setImageStatus(undefined);
     setDraft(undefined);
     setLineInput(undefined);
   }
@@ -216,7 +389,7 @@ export function ThemeConfigPage({ plugin, api, assetApi, activePalette, busy, le
       </div>
       <div className="theme-config-controls">
         <button type="button" className="pill" onClick={restoreTheme}><RotateCcw size={15} />切回内置默认主题</button>
-        <PluginSwitch plugin={plugin} toggle={toggle} disabled={busy} />
+        <PluginSwitch plugin={plugin} toggle={toggle} disabled={busy || imageBusy} />
       </div>
     </header>
     <PluginTabs label="主题插件设置" prefix={prefix} active={tab} setActive={setTab} tabs={[
@@ -226,22 +399,31 @@ export function ThemeConfigPage({ plugin, api, assetApi, activePalette, busy, le
     <div role="tabpanel" id={prefix + tab + "-panel"} aria-labelledby={prefix + tab}>
     {tab === "manage" ? <div className="theme-form-group" data-neko-protected="plugin-controls">
       <h3>仅改变界面外观</h3>
-      <details><summary>技术信息</summary>
-        <p>SHA-256 指纹</p><code className="theme-fingerprint">{plugin.fingerprint}</code>
-      </details>
       <div className="theme-config-controls">
-        {plugin.update_source && <button type="button" className="pill" disabled={busy} onClick={update}>检查更新</button>}
-        <button type="button" className="pill" disabled={busy} onClick={reload}>重新加载</button>
-        <button type="button" className="pill" disabled={busy} onClick={uninstall}>卸载插件</button>
+        {plugin.update_source && <button type="button" className="pill" disabled={busy || imageBusy} onClick={update}>检查更新</button>}
+        <button type="button" className="pill" disabled={busy || imageBusy} onClick={reload}>重新加载</button>
+        <button type="button" className="pill" disabled={busy || imageBusy} onClick={uninstall}>卸载插件</button>
       </div>
     </div> : <>
       {data.palettes.length > 1 && <label className="theme-field theme-palette-select">插件色板
-        <select value={current.id} disabled={busy} onChange={event => { setPaletteId(event.target.value); setLineInput(undefined); setArea("bubbles"); }}>
+        <select value={current.id} disabled={busy || imageBusy} onChange={event => { setPaletteId(event.target.value); setLineInput(undefined); setArea("bubbles"); }}>
           {data.palettes.map(palette => <option key={palette.id} value={palette.id}>{palette.name}</option>)}
         </select>
       </label>}
       <div className="theme-config-workspace" data-textures-open={expanded || undefined}>
-        <fieldset className="theme-form-column" disabled={busy}>
+        <fieldset className="theme-form-column" disabled={busy || imageBusy}>
+          <Group title="头像与插画" hint="支持 PNG、JPEG 或 WebP，单张不超过 1 MB">
+            {baseline ? <p>当前使用默认外观，已暂停加载自定义图片。</p> : <ThemeAssetSlots assets={assets} asset={asset}
+              uploads={uploads} images={data.images} choose={choose} upload={(slot, file) => void upload(file, slot)} remove={item => void remove(item)}
+              preview={previewImage} usage={ref => {
+                const labels = Object.values(changes).flatMap(override => places(ref, override));
+                return labels.length ? `用于：${[...new Set(labels)].join("、")}` : "未使用";
+              }} open={libraryOpen} setOpen={setLibraryOpen} maxCount={data.upload_usage?.max_count ?? 32} disabled={imageBusy} />}
+          </Group>
+          {!baseline && <Group title="自定义背景壁纸" hint="为聊天添加背景图 · 单张不超过 4 MB">
+            <ThemeWallpaperEditor value={wallpaper} mode={mode} set={wallpaper => change({ wallpaper })} upload={file => void upload(file)}
+              preview={previewImage} uploads={uploads} images={data.images} disabled={imageBusy} />
+          </Group>}
           <Group title="基础风格与配色" hint={`当前编辑：${mode === "light" ? "浅色" : "深色"}模式颜色 · 未调整的颜色会沿用所选基础风格`}>
             <div className="theme-segment">
               {PALETTES.map(id => <button key={id} type="button" aria-pressed={id === base} onClick={() => change({ extends: id })}>
@@ -276,23 +458,6 @@ export function ThemeConfigPage({ plugin, api, assetApi, activePalette, busy, le
               </div>
             </div>
           </Group>
-          <Group title="头像与插画" hint="支持 PNG、JPEG 或 WebP 图片（单张不超过 1 MB）">
-            <div className="theme-slot-grid">{slots.slice(0, 3).map(([label, slot]) => <label className="theme-slot" key={slot}>
-              <img src={asset(slot)} alt="" />
-              <span><strong>{label}</strong><select aria-label={label} value={assets[slot] ?? ""} onChange={event =>
-                change({ assets: { ...delta.assets, [slot]: event.target.value || null } })}>
-                <option value="">使用默认图</option>
-                {data.images.map(path => <option key={path} value={path}>{path === defaults.assets[slot] ? "插件包内置" : path}</option>)}
-              </select></span>
-            </label>)}</div>
-            {data.images.length > 0 && <details className="theme-advanced"><summary>更多插画</summary>
-              <div className="theme-slot-grid">{slots.slice(3).map(([label, slot]) => <label className="theme-field" key={slot}>
-                {label}<select value={assets[slot] ?? ""} onChange={event => change({ assets: { ...delta.assets, [slot]: event.target.value || null } })}>
-                  <option value="">使用默认图</option>{data.images.map(path => <option key={path} value={path}>{path}</option>)}
-                </select>
-              </label>)}</div>
-            </details>}
-          </Group>
           <Group title="思考时的提示语" hint={`每行写一句，最多 24 句，每句不超过 40 字（已填 ${lines.length} 句）`}>
             <textarea aria-label="思考时的提示语" placeholder={"每行写一句，例如：\n正在翻找相关记录…\n理一下思路，马上回复你…"} rows={3} aria-invalid={invalidLines} value={lineInput ?? lines.join("\n")}
               onChange={event => {
@@ -309,14 +474,16 @@ export function ThemeConfigPage({ plugin, api, assetApi, activePalette, busy, le
         </fieldset>
         <ThemePreview previewRef={previewRef} mode={mode} setMode={setMode} area={area} expanded={expanded}
           textures={delta.textures ?? {}} previewId={previewId} styles={preview} asset={asset} name={current.name}
-          cat={thinkingPreset === "cat"} line={lines[0]} warning={invalidColor || lowest < 4.5} message={warnings} />
+          cat={thinkingPreset === "cat"} line={lines[0]} wallpaper={!!wallpaperStyle(mode)} scope={wallpaper.scope}
+          compare={!baseline && wallpaperRefs.length ? { mode: otherMode, wallpaper: !!wallpaperStyle(otherMode), veil: wallpaperView(wallpaper, otherMode)?.veil } : undefined}
+          warning={invalidColor || lowest < 4.5 || wallpaperLowest < 4.5 || textureLowest < 4.5} message={warnings} />
         <TextureEditor key={current.id} expanded={expanded} setExpanded={setExpanded} area={area} setArea={setArea}
           delta={delta} change={change} validation={validation} hasPackage={hasPackage} busy={busy}
           showPreview={() => previewRef.current?.scrollIntoView({ block: "start" })} />
       </div>
       <footer className="theme-save-bar">
-        <span>{invalidLines ? "思考文案须为 24 条以内，每条最多 40 字" : validation.error ? "请先处理质感设置中的提醒" : validation.pending && hasChanges ? "正在检查效果…" : hasChanges ? "● 有未保存更改" : ""}</span>
-        <button type="button" className="pill" disabled={busy} onClick={() => {
+        <span role={imageStatus?.error ? "alert" : "status"}>{invalidLines ? "思考文案须为 24 条以内，每条最多 40 字" : validation.error ? "请先处理质感设置中的提醒" : validation.pending && hasChanges ? "正在检查效果…" : imageBusy ? "正在处理图片…" : imageStatus?.text ?? (hasChanges ? "● 有未保存更改" : "")}</span>
+        <button type="button" className="pill" disabled={busy || imageBusy} onClick={() => {
           const { [current.id]: _, ...rest } = changes;
           setDraft(rest);
           setLineInput(undefined);

@@ -622,6 +622,26 @@ test("normal host entry motion does not trip the probe; delayed protected dialog
   assert.equal(await page.locator("#neko-plugin-theme").count(), 0);
 });
 
+test("the protected entrance is checked after the mobile sidebar finishes sliding in", async t => {
+  const { page } = await open(t, { mobile: true, css: true, saved: true, motion: "no-preference" });
+  await page.waitForFunction(() => document.querySelector("#neko-plugin-theme")?.textContent.includes("neko-theme-test-soft"));
+  await page.getByRole("button", { name: "打开侧边栏" }).evaluate(async opener => {
+    opener.click();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    const sidebar = document.querySelector(".shell.mobile > aside");
+    const slide = sidebar.getAnimations().find(animation => animation.transitionProperty === "transform");
+    if (!slide) throw Error("Host sidebar transition did not start");
+    const blocker = document.createElement("div");
+    Object.assign(blocker.style, { position: "fixed", inset: "0", zIndex: "10000" });
+    document.body.append(blocker);
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    if (!document.querySelector("#neko-plugin-theme")) throw Error("Fuse tripped before the host sidebar finished moving");
+    await slide.finished;
+  });
+  await page.waitForFunction(() => !document.querySelector("#neko-plugin-theme"));
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage["neko.theme_blocked.v1"])), [`${ID}:${FP}:${CSS_HASH}`]);
+});
+
 test("late entrance obstruction blows only the effective CSS fuse and corrected config can reapply", async t => {
   const { page, state } = await open(t, { css: true });
   const panel = await picker(page);
@@ -789,6 +809,7 @@ test("customization previews use normal local auth, safely load package assets, 
   const { page } = await open(t, { local: true, css: true });
   const config = await openThemeConfig(page, false);
   const composer = config.locator(".theme-mini-composer");
+  await composer.waitFor();
   await page.waitForFunction(() => getComputedStyle(document.querySelector(".theme-mini-composer")).backgroundColor === "rgb(153, 189, 181)");
   await config.getByRole("button", { name: /进阶质感与微调/ }).click();
   await config.getByRole("checkbox", { name: "保留主题自带效果" }).uncheck();
@@ -873,7 +894,7 @@ for (const mobile of [false, true]) test(`all four finishes on the chat at ${mob
       if (index === 2) assert.match(surface.image, /linear-gradient/);
       if (mobile) {
         assert.ok(Math.abs(avatar.x - reply.x - (index === 0 ? 0 : 13)) < .1);
-        assert.ok(Math.abs(avatar.y - reply.y - (index === 0 ? 1 : 13)) < .1);
+        assert.ok(Math.abs(avatar.y - reply.y - (index === 0 ? 3 : 15)) < .1);
         assert.ok(byline.x >= avatar.right + 7.9);
       } else assert.ok(avatar.right <= reply.left - 9);
       for (const [name, child] of inside) {

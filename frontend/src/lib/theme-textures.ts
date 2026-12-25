@@ -54,14 +54,29 @@ function shadowAlpha(alpha: number, shadow: number, anchor: number) {
   return alpha + Math.round((Math.min(55, 2 * alpha) - alpha) * (shadow - anchor) / (20 - anchor));
 }
 
+function textureFinish({ paper, blur, edge, light }: Texture): Finish {
+  return paper ? "paper" : blur || edge === "tide" || (light && edge === "off") ? "glass" : "relief";
+}
+
+function textureOpacity({ light }: Texture, recipe: Recipe, finish: Finish) {
+  const offset = finish === "glass" ? recipe.solidOffset ?? 0 : 0;
+  return light ? Math.min(100, Math.max(62, 100 - light + offset)) : 100;
+}
+
+export function assistantTextureOpacity(raw: Texture | undefined, mode: "light" | "dark") {
+  if (!raw) return;
+  const value = fitTexture("bubbles", raw);
+  if (currentPreset("bubbles", value)?.id === "clean") return;
+  return textureOpacity(value, modes[mode]["bubble-assistant"], textureFinish(value));
+}
+
 // Mirror theme_customization.py. The shared recipes are the source of truth for
 // both render paths; only known names and bounded values enter the live preview.
 function textureDeclarations(area: Area, part: string, color: string, value: Texture, recipe: Recipe) {
-  const { blur, light, shadow, edge, paper } = value;
+  const { blur, light, shadow, edge } = value;
   const { role } = areas[area];
-  const finish = paper ? "paper" : blur || edge === "tide" || (light && edge === "off") ? "glass" : "relief";
-  const offset = finish === "glass" ? recipe.solidOffset ?? 0 : 0;
-  const solid = Math.min(100, Math.max(62, 100 - light + offset));
+  const finish = textureFinish(value);
+  const solid = textureOpacity(value, recipe, finish);
   const background = light && role !== "canvas" ? `color-mix(in srgb, var(${color}) ${solid}%, transparent)` :
     recipe.background?.[finish] ?? `var(${color})`;
   const declarations = [`background-color: ${background};`, `background-image: ${recipe.image?.[finish] ?? "none"};`];

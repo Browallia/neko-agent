@@ -6,6 +6,7 @@ import re
 from functools import cache
 from pathlib import Path, PurePosixPath
 
+from . import theme_uploads
 from .manifest import require, safe_doc_path
 from .theme_css_sanitizer import (
     MAX_CSS_ASSETS,
@@ -165,10 +166,15 @@ def _tokens(tokens, faces):
     return result
 
 
-def _assets(assets, allowed=None):
+def _assets(assets, allowed=None, uploads=None):
     _object(assets, IMAGE_SLOTS, "插画槽位")
     for path in assets.values():
         if allowed is not None and path is None:
+            continue
+        key = theme_uploads.user_id(path)
+        if key and uploads is not None:
+            require(key in uploads and uploads[key]["size_bytes"] <= MAX_FILE_BYTES,
+                    "请选择已上传且不超过 1 MB 的图片")
             continue
         require(
             _path(path, IMAGE_TYPES) and (allowed is None or path in allowed),
@@ -300,10 +306,32 @@ def normalize_theme(theme):
     return palettes
 
 
-def compile_palette(base, overrides=None, image_paths=()):
+def _wallpaper(value, paths, uploads):
+    _object(value, ("mode", "scope", "surface_opacity", *MODES), "壁纸")
+    require(value.get("mode") in ("shared", "split") and value.get("scope") in ("chat", "window"),
+            "请选择壁纸的浅深设置与生效范围")
+
+    def bounded(item, key, low, high):
+        require(type(item.get(key)) is int and low <= item[key] <= high, "壁纸设置超出可调范围")
+
+    bounded(value, "surface_opacity", 70, 98)
+    for mode in MODES:
+        view = value.get(mode)
+        _object(view, ("image", "veil", "blur", "fit", "position"), "壁纸画面")
+        image = view.get("image")
+        require(image is None or (isinstance(image, str) and
+                (theme_uploads.user_id(image) in uploads or image in paths)), "找不到这张壁纸")
+        bounded(view, "veil", 35, 92)
+        bounded(view, "blur", 0, 20)
+        require(view.get("fit") in ("cover", "contain", "tile") and
+                view.get("position") in ("center", "top", "bottom", "left", "right"), "请选择壁纸的适配方式")
+    return value
+
+
+def compile_palette(base, overrides=None, image_paths=(), uploads=None):
     """Compile the validated inputs into scalar declarations for the theme layer."""
     override = {} if overrides is None else overrides
-    _object(override, ("extends", "tokens", "assets", "thinking", "disable_package_styles", "textures", "custom_css"), "覆写")
+    _object(override, ("extends", "tokens", "assets", "thinking", "disable_package_styles", "textures", "custom_css", "wallpaper"), "覆写")
     require(isinstance(override.get("disable_package_styles", False), bool),
             "disable_package_styles 须为布尔值")
     inherited = override.get("extends", base["extends"])
@@ -320,7 +348,7 @@ def compile_palette(base, overrides=None, image_paths=()):
         | custom.get(mode, {})
         for mode in MODES
     }
-    assets = base["assets"] | _assets(override.get("assets", {}), image_paths)
+    assets = base["assets"] | _assets(override.get("assets", {}), image_paths, uploads)
     thinking = (
         _thinking(base["thinking"] | override["thinking"])
         if isinstance(override.get("thinking"), dict)
@@ -337,6 +365,8 @@ def compile_palette(base, overrides=None, image_paths=()):
         "thinking": thinking,
         "assets": {slot: path for slot, path in assets.items() if path is not None},
     }
+    if override.get("wallpaper") is not None:
+        palette["wallpaper"] = _wallpaper(override["wallpaper"], image_paths, uploads or {})
     palette.pop("_stylesheet", None)
     palette.pop("styles", None)
     palette.pop("preview_css", None)
@@ -449,7 +479,7 @@ def compile_effects(palettes, overrides):
     return effects
 
 
-def compile_theme(palettes, overrides, effects=None):
+def compile_theme(palettes, overrides, effects=None, uploads=None):
     _object(overrides, palettes, "色板配置")
     paths = {path for path, mime in asset_types(palettes).items() if mime.startswith("image/")}
     require(all(isinstance(value, dict) for value in overrides.values()), "无效的主题色板配置")
@@ -457,7 +487,7 @@ def compile_theme(palettes, overrides, effects=None):
         effects = compile_effects(palettes, overrides)
     result = []
     for key, item in palettes.items():
-        palette = compile_palette(item, overrides.get(key, {}), paths)
+        palette = compile_palette(item, overrides.get(key, {}), paths, uploads)
         if key in effects:
             palette.pop("custom_css", None)
             if effects[key]["css"]:

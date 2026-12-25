@@ -1,3 +1,4 @@
+import { wallpaperDeclarations, wallpaperView, type Wallpaper } from "./theme-wallpaper.ts";
 import type { Textures } from "./theme-textures.ts";
 import { applyAppearance, resolveTheme, type Appearance, type Palette, type ResolvedTheme } from "./theme.ts";
 import { setThemeAssets } from "./theme-assets.ts";
@@ -15,6 +16,7 @@ export type ThemePalette = {
   tokens: Record<ResolvedTheme, Tokens>;
   swatches: Record<ResolvedTheme, [string, string, string]>;
   assets: Record<string, string>;
+  wallpaper?: Wallpaper | null;
   fonts: ThemeFont[];
   motion: "default" | "gentle" | "still";
   thinking: ThinkingTheme;
@@ -28,12 +30,16 @@ export type ThemeOverrides = Record<string, {
   extends?: Palette;
   tokens?: Partial<Record<ResolvedTheme | "shared", Tokens>>;
   assets?: Record<string, string | null>;
+  wallpaper?: Wallpaper | null;
   thinking?: Partial<ThinkingTheme>;
   disable_package_styles?: boolean;
   textures?: Textures;
   custom_css?: string;
 }>;
-export type PluginTheme = { plugin_id: string; fingerprint: string; palettes: ThemePalette[]; images: string[]; overrides?: ThemeOverrides; defaults?: ThemePalette[]; has_custom_css?: boolean; package_styles?: Record<string, string> };
+export type ThemeUpload = { id: string; ref: string; name: string; size_bytes: number };
+export type UploadUsage = { count: number; max_count: number; used_bytes: number; max_bytes: number };
+export const isUploadRef = (path: string) => /^user\/usr_[a-f0-9]{24}\.(?:png|jpg|webp)$/.test(path);
+export type PluginTheme = { plugin_id: string; fingerprint: string; palettes: ThemePalette[]; images: string[]; uploads?: ThemeUpload[]; upload_usage?: UploadUsage; overrides?: ThemeOverrides; defaults?: ThemePalette[]; has_custom_css?: boolean; package_styles?: Record<string, string> };
 export type ThemeChoice = ThemePalette & { key: string; pluginId: string; fingerprint: string; enabled: boolean };
 export type AssetApi = (path: string, init?: RequestInit) => Promise<Response>;
 
@@ -148,21 +154,23 @@ export function persistThemeCache(storage: Pick<Storage, "setItem" | "removeItem
 
 const types: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", woff2: "font/woff2" };
 
-export async function fetchThemeAsset(api: AssetApi, theme: Pick<ThemeChoice, "pluginId" | "fingerprint">, path: string, signal: AbortSignal) {
+export async function fetchThemeAsset(api: AssetApi, theme: Pick<ThemeChoice, "pluginId" | "fingerprint">, path: string, signal: AbortSignal, wallpaper = false) {
   const suffix = path.split(".").pop()?.toLowerCase() ?? "";
   const parts = path.split("/");
+  const uploaded = isUploadRef(path);
   if (!/^[a-z0-9][a-z0-9-]{2,47}$/.test(theme.pluginId) || !Object.hasOwn(types, suffix) ||
-    path.length > 512 || parts.length < 2 || parts[0] !== "assets" ||
+    path.length > 512 || parts.length < 2 || (!uploaded && parts[0] !== "assets") ||
     /[\\:?#\x00-\x1f\x7f-\x9f]|%[0-9a-f]{2}/i.test(path) || parts.some(part => !part || part.startsWith("."))) {
     throw Error("主题资源路径无效");
   }
   signal.throwIfAborted();
   const relative = parts.map(encodeURIComponent).join("/");
-  const response = await api(`plugins/${encodeURIComponent(theme.pluginId)}/theme/assets/${relative}?fingerprint=${encodeURIComponent(theme.fingerprint)}`,
+  const target = uploaded ? `uploads/${parts[1]}` : `assets/${relative}?fingerprint=${encodeURIComponent(theme.fingerprint)}`;
+  const response = await api(`plugins/${encodeURIComponent(theme.pluginId)}/theme/${target}`,
     { signal, redirect: "error" });
   if (!response.ok) throw Object.assign(new Error("无法加载主题资源"), { status: response.status });
   const blob = await response.blob();
-  if (!blob.size || blob.size > 1024 * 1024 || blob.type !== types[suffix]) {
+  if (!blob.size || blob.size > (uploaded && wallpaper ? 4 : 1) * 1024 * 1024 || blob.type !== types[suffix]) {
     throw Error("主题资源格式无效");
   }
   return blob;
@@ -200,13 +208,19 @@ function regionVisible(element: Element, requireViewport: boolean) {
   return true;
 }
 
-// Only host entry animations may defer a probe; package keyframes are
+// Only host entry motion may defer a probe; package keyframes are
 // namespaced and cannot move or fade anything that contains a protected region.
 const hostEntryAnimations = new Set(["enter", "tide-drawer", "tide-sheet", "tide-page"]);
 function hostIsEntering(element: Element) {
   for (let parent: Element | null = element; parent; parent = parent.parentElement) {
-    if (parent.getAnimations?.().some(animation => animation.playState === "running" &&
-      hostEntryAnimations.has((animation as CSSAnimation).animationName))) return true;
+    const sidebar = parent.matches('.shell.mobile > aside[data-neko-part="sidebar"]');
+    if (parent.getAnimations?.().some(animation => {
+      if (animation.playState !== "running") return false;
+      if (hostEntryAnimations.has((animation as CSSAnimation).animationName)) return true;
+      // The mobile sidebar becomes expected before its slide reaches the viewport.
+      // The sanitizer never allows themes to transition transform on this surface.
+      return sidebar && (animation as CSSTransition).transitionProperty === "transform";
+    })) return true;
     if (parent.matches(openSurface)) break;
   }
   return false;
@@ -300,6 +314,7 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
       doc.getElementById("neko-plugin-theme")?.remove();
       delete doc.documentElement.dataset.pluginPalette;
       delete doc.documentElement.dataset.nekoPackageStyles;
+      delete doc.documentElement.dataset.nekoWallpaper;
     }
     input = undefined;
     for (const url of urls.values()) URL.revokeObjectURL(url);
@@ -321,6 +336,7 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
       if (bootstrap) bootstrap.textContent = layerOrder;
       delete root.dataset.pluginPalette;
       delete root.dataset.nekoPackageStyles;
+      delete root.dataset.nekoWallpaper;
       applyAppearance(doc, appearance, systemDark);
       return;
     }
@@ -337,7 +353,11 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
     }
     const assets = Object.fromEntries(Object.entries(choice.assets).flatMap(([slot, path]) =>
       urls.has(path) ? [[slot, urls.get(path)!]] : []));
-    const declarations = { ...themeDeclarations(choice.tokens[mode], fontNames),
+    const wallpaperImage = wallpaperView(choice.wallpaper, mode)?.image;
+    const wallpaper = wallpaperDeclarations(choice.wallpaper, mode, wallpaperImage ? urls.get(wallpaperImage) : undefined);
+    if (wallpaper) root.dataset.nekoWallpaper = "1";
+    else delete root.dataset.nekoWallpaper;
+    const declarations: Tokens = { ...themeDeclarations(choice.tokens[mode], fontNames), ...wallpaper,
       ...assetDeclarations(css, choice.fonts, urls, fontNames) };
     for (const [slot, url] of Object.entries(assets)) {
       const token = assetTokens[slot];
@@ -374,15 +394,20 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
       const controller = request = new AbortController();
       const { signal } = controller;
       const generation = ++sequence;
-      const images = [...new Set([...Object.values(choice.assets), ...(choice.custom_css?.assets ?? [])])];
+      const slotImages = [...Object.values(choice.assets), ...(choice.custom_css?.assets ?? [])];
+      const wallpapers = (["light", "dark"] as const).flatMap(mode => {
+        const image = wallpaperView(choice.wallpaper, mode)?.image;
+        return image ? [image] : [];
+      });
+      const images = [...new Set([...slotImages, ...wallpapers])];
       const files = new Map([...new Set([...images, ...choice.fonts.map(font => font.src)])]
-        .map(path => [path, fetchThemeAsset(api, choice, path, signal)]));
+        .map(path => [path, fetchThemeAsset(api, choice, path, signal, !slotImages.includes(path))]));
       const update = () => {
         if (input && !signal.aborted) refresh(input.appearance, input.systemDark, input.choice);
       };
-      const unavailable = (error: unknown) => {
+      const unavailable = (path: string, error: unknown) => {
         const status = (error as { status?: number } | null)?.status;
-        if (!signal.aborted && (status === 404 || status === 409)) {
+        if (!signal.aborted && !isUploadRef(path) && !wallpapers.includes(path) && (status === 404 || status === 409)) {
           stop();
           fail(choice, false);
         }
@@ -392,7 +417,7 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
           if (signal.aborted) return;
           urls.set(path, URL.createObjectURL(blob));
           update();
-        }).catch(unavailable);
+        }).catch(error => unavailable(path, error));
       }
       for (const font of choice.fonts) {
         void files.get(font.src)!.then(async blob => {
@@ -410,7 +435,7 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
           faces.add(face);
           fontNames.set(font.family, family);
           update();
-        }).catch(unavailable);
+        }).catch(error => unavailable(font.src, error));
       }
     },
   };

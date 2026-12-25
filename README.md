@@ -215,8 +215,11 @@ Neko 默认监听 `0.0.0.0:8000` 并自动生成主令牌（本机回环免密�
 (cd frontend && npm ci && npm run build && npm test)
 
 # 浏览器测试（首次执行需安装浏览器及系统依赖）
-(cd frontend && npx playwright install chromium webkit && node --test --test-concurrency=1 test/*.browser.mjs)
+(cd frontend && npx playwright install chromium webkit && npm run test:browser)
 ```
+
+`test:browser` 会自动构建前端，并用仓库的 `.venv/bin/python` 启动隔离的本机后端来验证主题图片上传。
+请先安装后端依赖；也可用 `NEKO_TEST_PYTHON` 指定已安装依赖的 Python。只验证上传流程可运行 `npm run test:theme-uploads`。
 
 ---
 

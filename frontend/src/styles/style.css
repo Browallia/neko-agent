@@ -4440,9 +4440,10 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
   .workspace > header:has(.approval-top-pill) .mp-trigger { gap: 1px; }
   .thread .reply { display: block; position: relative; margin-top: 12px; }
   .reply-body { margin-left: 0; }
-  /* The byline anchors the avatar, so it follows the bubble's inset. */
-  .reply-avatar { left: 0; top: -2px; width: 28px; height: 28px; }
-  .reply-byline { position: relative; padding-left: 36px; margin-bottom: 8px; }
+  /* Keep the avatar in the byline flow so it shares the bubble inset and
+     remains vertically centered with the name at any surface padding. */
+  .reply-avatar { position: static; flex: none; width: 28px; height: 28px; }
+  .reply-byline { align-items: center; gap: 8px; margin-bottom: 8px; }
   .thread article + article { margin-top: 15px; }
   .mine { padding: 9px 12px; max-width: calc(100% - 52px); }
   .composer .tools > button, .composer .tools .send {
@@ -4540,3 +4541,67 @@ nav > h4 { border-top: 1px solid var(--border-default); margin-top: 18px; paddin
 .app-toast[data-tone="danger"] { border-color: var(--status-danger); }
 .app-toast[data-tone="ok"] { border-color: var(--status-ok); }
 .app-toast[data-tone="info"] { border-color: var(--domain-work); }
+
+/* Host-owned backdrop: clip only the picture, never the workspace or its controls. */
+.neko-wallpaper {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+.neko-wallpaper::before, .neko-wallpaper::after { content: ""; position: absolute; }
+.neko-wallpaper::before {
+  inset: var(--neko-wp-bleed, 0px);
+  background: var(--bg-canvas) var(--neko-wp-image, none) var(--neko-wp-position, center) /
+    var(--neko-wp-size, cover) var(--neko-wp-repeat, no-repeat);
+  filter: blur(var(--neko-wp-blur, 0px));
+}
+.neko-wallpaper::after { inset: 0; background: var(--bg-canvas); opacity: var(--neko-wp-veil, 78%); }
+:root:not([data-neko-wallpaper]) .shell > .neko-wallpaper,
+:root:not([data-neko-wallpaper]) .workspace > .neko-wallpaper { display: none; }
+:root[data-neko-wallpaper] .shell[data-neko-wallpaper-view] { isolation: isolate; }
+@media (min-width: 1024px) and (pointer: fine) {
+  :root[data-neko-wallpaper] .shell[data-neko-wallpaper-view] { position: relative; }
+}
+:root[data-neko-wallpaper] [data-neko-wallpaper-view="chat"] > .workspace { position: relative; isolation: isolate; }
+
+/* Wallpaper reading surfaces are base defaults, not protected controls.
+   A theme can replace individual surfaces; reduced motion still wins in guard. */
+:root[data-neko-wallpaper] :where(.shell[data-neko-wallpaper-view]) :is(.reply-body, .welcome) {
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background-color: color-mix(in srgb, var(--bg-surface) var(--neko-wp-surface, 88%), transparent);
+  border: 1px solid color-mix(in srgb, var(--border-subtle) 80%, transparent);
+  backdrop-filter: blur(8px);
+}
+:root[data-neko-wallpaper] :where(.shell[data-neko-wallpaper-view]) .welcome {
+  width: min(100%, 744px);
+  margin-inline: auto;
+  padding-block: 26px;
+}
+:root[data-neko-wallpaper] :where(.shell[data-neko-wallpaper-view]) .thread article > time {
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background-color: color-mix(in srgb, var(--bg-canvas) 86%, transparent);
+  color: var(--text-secondary);
+}
+:root[data-neko-wallpaper] :where(.shell[data-neko-wallpaper-view]) .mine {
+  background-color: color-mix(in srgb, var(--bg-user-bubble) var(--neko-wp-surface, 88%), transparent);
+}
+:root[data-neko-wallpaper] :where(.shell[data-neko-wallpaper-view]) :is(.workspace > header, .composer) {
+  background-color: color-mix(in srgb, var(--bg-surface) max(82%, var(--neko-wp-surface, 88%)), transparent);
+}
+/* Keep bare headings and empty states readable at the minimum wallpaper veil. */
+:root[data-neko-wallpaper] .shell[data-neko-wallpaper-view="window"] > .workspace > main:not(.chat) {
+  background-color: color-mix(in srgb, var(--bg-canvas) 94%, transparent);
+}
+@media (min-width: 1024px) {
+  :root[data-neko-wallpaper] .shell[data-neko-wallpaper-view="window"] > aside {
+    background-color: color-mix(in srgb, var(--bg-sidebar) 90%, transparent);
+  }
+}
