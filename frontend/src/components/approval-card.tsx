@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
   BookmarkPlus,
   Check,
@@ -39,6 +39,8 @@ export function ApprovalCard({
   const [denyReason, setDenyReason] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState("");
+  const ruleHintId = useId();
+  const ruleLabel = item.suggested_rule?.label;
 
   const isPending = item.status === "pending";
 
@@ -147,9 +149,9 @@ export function ApprovalCard({
         ))}
       </div>
 
-      {item.suggested_rule?.label && (
-        <p className="ac-rule-hint" title={item.suggested_rule.label}>
-          以后遇到同类操作，可记住这次选择。
+      {ruleLabel && (
+        <p className="ac-rule-hint" id={ruleHintId}>
+          记住后将直接放行：{ruleLabel}
         </p>
       )}
 
@@ -177,6 +179,7 @@ export function ApprovalCard({
             type="button"
             className="ac-btn"
             disabled={Boolean(submitting)}
+            aria-describedby={ruleLabel ? ruleHintId : undefined}
             onClick={() => void handleAction("rule")}
           >
             <BookmarkPlus aria-hidden="true" />

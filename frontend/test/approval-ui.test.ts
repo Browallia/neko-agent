@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { Window } from "happy-dom";
+import { act, createElement } from "react";
+import ts from "typescript";
 import {
   buildResolvePayload,
   categoryLabel,
@@ -102,6 +105,73 @@ test("upsertApproval merges updates in place and buildResolvePayload trims reaso
     decision: "deny",
     reason: "先别删",
   });
+});
+
+test("ApprovalCard shows the permanent rule scope before approval and while saving", async (t) => {
+  const win = new Window({ settings: { disableCSSFileLoading: true } });
+  Object.assign(globalThis, { window: win, document: win.document, IS_REACT_ACT_ENVIRONMENT: true });
+  const { createRoot } = await import("react-dom/client");
+  const loader = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      return nextResolve(specifier === "../lib/approval-types" ? `${specifier}.ts` : specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url.endsWith(".css")) return { format: "module", source: "", shortCircuit: true };
+      if (!url.endsWith(".tsx")) return nextLoad(url, context);
+      return {
+        format: "module",
+        source: ts.transpileModule(readFileSync(new URL(url), "utf8"), {
+          compilerOptions: { module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX },
+        }).outputText,
+        shortCircuit: true,
+      };
+    },
+  });
+  const { ApprovalCard } = await import("../src/components/approval-card.tsx").finally(() => loader.deregister());
+  const style = document.createElement("style");
+  style.textContent = readFileSync(new URL("../src/components/approval-card.css", import.meta.url), "utf8");
+  document.head.append(style);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await act(async () => root.unmount());
+    await win.happyDOM.close();
+  });
+
+  const label = "允许写入目录 /workspace/shared";
+  const item = makeItem({
+    category: "out_of_workspace",
+    action_summary: "写入 /workspace/shared/notes.txt",
+    command_preview: null,
+    impact_scope: { paths: ["/workspace/shared/notes.txt"] },
+    suggested_rule: { kind: "path_prefix", pattern: "/workspace/shared", label },
+    expires_at: new Date(Date.now() + 60_000).toISOString(),
+  });
+  const saving = Promise.withResolvers<void>();
+  const onResolve = t.mock.fn((_id: string, _payload: ReturnType<typeof buildResolvePayload>) => saving.promise);
+  await act(async () => root.render(createElement(ApprovalCard, { item, onResolve })));
+
+  const hint = container.querySelector<HTMLParagraphElement>(".ac-rule-hint");
+  assert.ok(hint);
+  assert.ok(hint.innerText.includes(label), "the scope must be visible without hovering");
+  assert.notEqual(window.getComputedStyle(hint).display, "none");
+  assert.doesNotMatch(window.getComputedStyle(hint).visibility, /^(hidden|collapse)$/);
+  const button = [...container.querySelectorAll("button")].find(
+    (node) => node.textContent === "以后同类操作不再询问",
+  );
+  assert.ok(button);
+  assert.equal(document.getElementById(button.getAttribute("aria-describedby") ?? ""), hint);
+  assert.equal(onResolve.mock.callCount(), 0);
+
+  await act(async () => button.click());
+  assert.equal(onResolve.mock.callCount(), 1);
+  assert.deepEqual(onResolve.mock.calls[0].arguments, [item.id, { decision: "rule", reason: "" }]);
+  assert.equal(button.textContent, "保存中…");
+  assert.equal(button.disabled, true);
+  assert.ok(hint.isConnected && hint.innerText.includes(label));
+  await act(async () => saving.resolve());
+  assert.equal(button.disabled, false);
 });
 
 test("only the app toast receives fixed positioning, with approval receipts in the message", async () => {
