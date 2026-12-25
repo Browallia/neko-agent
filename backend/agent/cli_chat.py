@@ -32,14 +32,8 @@ from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
-_MCP_PROTOCOL = (
-    "应用内操作（待办、Wiki、派发/查询子任务、复盘、画像/规则、选项卡片）均已通过 `neko_app` MCP 工具原生提供，请直接调用；"
-    "低频工具可先 `search_tools` 再 `invoke_app_tool`。\n"
-    "凡是给用户 2–3 个可选择的下一步方案、确认项或分叉路径（如「接下来你希望…」「要我先做 A 还是 B」），"
-    "必须调用 `present_options`，严禁只在纯文本里手写 `1. / 2.` 编号列表。"
-    "用 `body` 正文和 `options` 合一交付，最稳妥项置顶并标 `recommended: true`，正文不要重复罗列选项。"
-    "纯闲聊或无下一步选择时直接回复，首字即面向用户的正式中文回复。"
-)
+_MCP_PROTOCOL = "应用内操作调用 `neko_app` MCP 工具；未列出的工具先用 `search_tools` 查找，再用 `invoke_app_tool` 调用。"
+
 
 _TOOL_PROTOCOL = """你正在驱动「Neko」主会话。本机只读命令可用原生工具；改码、构建、测试或深度排查必须派发后台子任务。
 Neko 应用内操作通过下方 JSON 工具协议完成：

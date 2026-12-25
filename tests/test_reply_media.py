@@ -207,9 +207,9 @@ def test_attach_tool_mcp_event_and_steer_migration(house, monkeypatch):
     source = (root / "outputs") / "preview.png"
     source.parent.mkdir()
     source.write_bytes(PNG)
-    assert "attach_reply_image" not in tool_schemas.CORE_TOOLS
+    assert "attach_reply_image" in tool_schemas.CORE_TOOLS
     assert "示意图" in tool_schemas.TOOL_HINTS["attach_reply_image"]
-    assert "attach_reply_image" not in {tool.name for tool in app_mcp.list_mcp_tools({})}
+    assert "attach_reply_image" in {tool.name for tool in app_mcp.list_mcp_tools({})}
     assert "attach_reply_image" in {tool.name for tool in app_mcp.list_mcp_tools({"core_tools": ["attach_reply_image"]})}
     log = root / "events.jsonl"
     context = root / "context.json"

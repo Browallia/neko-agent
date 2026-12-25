@@ -178,3 +178,19 @@ def test_manage_behavior_acknowledges_verified_change_without_echoing_memory(bri
     assert app_mcp.execute_mcp_call("manage_behavior", {"action": "list"}, ctx) == {
         "ok": True, "scope": "behavior", "entries": [first, args["content"]],
     }
+
+
+def test_mcp_advertises_only_the_configured_front_page_and_discovers_cold_tools():
+    from backend.agent import tool_schemas
+
+    names = {tool.name for tool in app_mcp.list_mcp_tools({})}
+    assert len(names) == 14
+    assert {"attach_reply_image", "read_skill", "search_tools", "invoke_app_tool"} <= names
+    assert names.isdisjoint(tool_schemas.MCP_DISCOVERY_TOOLS)
+    assert {tool.name for tool in app_mcp.list_mcp_tools({"core_tools": []})} == {"invoke_app_tool"}
+
+    for name in tool_schemas.MCP_DISCOVERY_TOOLS | {"cancel_subtask"}:
+        found = app_mcp._search_secondary_tools(name, set(), plugin_schemas=[])
+        assert found[0]["name"] == name
+        blocked = app_mcp._search_secondary_tools(name, {name}, plugin_schemas=[])
+        assert name not in {tool["name"] for tool in blocked}

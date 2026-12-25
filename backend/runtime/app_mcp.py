@@ -299,19 +299,25 @@ def _search_secondary_tools(
     query: str, blocked: set[str], *, plugin_only=False, plugin_schemas=None,
 ) -> list[dict[str, Any]]:
     from backend.agent import tool_schemas
-    terms = [t for t in query.lower().split() if t]
-    plugin_terms = set(retrieval.tokenize(query[:250]))
+    query = query[:250].casefold()
+    terms = query.split()
+    plugin_terms = set(retrieval.tokenize(query))
     matches: list[tuple[int, dict[str, Any]]] = []
     plugin_schemas = _plugin_schemas() if plugin_schemas is None else plugin_schemas
     builtin_schemas = [] if plugin_only else tool_schemas.TOOLS
-    for schema in builtin_schemas + plugin_schemas:
+    builtin_count = len(builtin_schemas)
+    for index, schema in enumerate(builtin_schemas + plugin_schemas):
         fn = schema["function"]
         name = fn["name"]
         if name in blocked or name == "search_tools":
             continue
         hay = f"{name} {fn.get('description', '')}".lower()
         score = sum(1 for t in terms if t in hay) if terms else 1
-        if schema in plugin_schemas and plugin_terms:
+        if name == query:
+            score += len(terms) + 1
+        if index < builtin_count:
+            score = max(score, sum(cue in query for cue in tool_schemas.TOOL_HINTS.get(name, ())))
+        elif plugin_terms:
             score = max(score, len(plugin_terms.intersection(retrieval.tokenize(hay))))
         if score:
             matches.append((score, fn))
@@ -499,8 +505,8 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
     if ctx.get("plugin_only"):
         exposed = {"search_tools"}
     else:
-        exposed = set(ctx.get("core_tools") or tool_schemas.CORE_TOOLS)
-        exposed.update(("cancel_continuation", "list_continuations"))
+        listed = ctx.get("core_tools")
+        exposed = tool_schemas.CORE_TOOLS if listed is None else set(listed)
     blocked = set(ctx.get("blocked_tools") or [])
     tools: list[types.Tool] = []
     for schema in tool_schemas.TOOLS:

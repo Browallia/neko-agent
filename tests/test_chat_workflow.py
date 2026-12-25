@@ -1044,13 +1044,16 @@ def test_core_tools_and_unknown_tool_recovery_across_cli_and_ollama(agent_home, 
 
     for expected in (
         "manage_behavior",
-        "manage_profile",
-        "manage_echo",
+        "attach_reply_image",
+        "read_skill",
         "dispatch_subtask",
         "present_options",
     ):
         assert expected in tool_schemas.CORE_TOOLS
-    for hint_only in ("assign_space", "manage_routing_rule", "cancel_subtask", "retry_subtask"):
+    for hint_only in (
+        "assign_space", "manage_routing_rule", "cancel_subtask", "retry_subtask",
+        "list_todos", "manage_profile", "manage_echo", "save_to_wiki",
+    ):
         assert hint_only not in tool_schemas.CORE_TOOLS
         assert hint_only in tool_schemas.TOOL_HINTS
 
@@ -1197,6 +1200,59 @@ def test_wiki_page_metadata_reaches_live_results_and_chat_history(agent_home, mo
     assert all(event["ok"] for event in results)
     assert history[0]["name"] == "save_to_wiki"
     assert "wiki_page_id" not in history[0]["arguments"]
+
+
+@pytest.mark.parametrize(("provider", "request_text", "tool", "args"), [
+    ("deepseek", "查查我的待办清单", "list_todos", {}),
+    ("deepseek", "看看以前的复盘", "manage_echo", {"action": "list"}),
+    ("deepseek", "把结论保存到 Wiki", "save_to_wiki", {"title": "兼容测试", "content": "测试写入"}),
+    ("codex", "查查我的待办清单", "list_todos", {}),
+    ("codex", "看看以前的复盘", "manage_echo", {"action": "list"}),
+    ("codex", "把结论保存到 Wiki", "save_to_wiki", {"title": "兼容测试", "content": "测试写入"}),
+])
+def test_cold_tools_route_through_api_hints_or_native_mcp(
+    agent_home, monkeypatch, provider, request_text, tool, args,
+):
+    from backend.agent import agent
+    from backend.runtime import app_mcp
+
+    monkeypatch.setattr(agent.checks, "configured", lambda: [])
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(domain,content,reply,created_at,archived) VALUES('daily',?,'',datetime('now'),0)",
+            (request_text,),
+        ).lastrowid
+        turn = storage.fetch_turn(db, mid)
+
+    def stream_round(provider, model, messages, tools, effort="", *, mcp_turn_ctx=None, **kwargs):
+        if provider == "codex":
+            advertised = {item.name for item in app_mcp.list_mcp_tools(mcp_turn_ctx)}
+            assert tool not in advertised
+            found = app_mcp.execute_mcp_call("search_tools", {"query": request_text}, mcp_turn_ctx)
+            assert tool in {item["name"] for item in found["tools"]}
+            result = app_mcp.execute_mcp_call(
+                "invoke_app_tool", {"name": tool, "arguments": args}, mcp_turn_ctx,
+            )
+            assert result["ok"], result
+        elif messages[-1]["role"] != "tool":
+            assert tool in {item["function"]["name"] for item in tools}
+            yield {"round_end": {"content": "", "tool_calls": [{
+                "id": "route", "function": {"name": tool, "arguments": json.dumps(args)},
+            }]}}
+            return
+        else:
+            result = json.loads(messages[-1]["content"])
+            assert result["ok"], result
+        yield {"round_end": {"content": "已处理。", "tool_calls": []}}
+
+    monkeypatch.setattr(agent.runtime_chat, "stream_round", stream_round)
+    result = list(agent.run_turn(turn, request_text, provider, "test"))
+    assert result[-1]["finish"]["reply"] == "已处理。"
+    if tool == "save_to_wiki":
+        with storage.database() as db:
+            assert db.execute(
+                "SELECT 1 FROM wiki_pages WHERE title=?", (args["title"],),
+            ).fetchone()
 
 
 def test_direct_native_cli_reply_streams_without_check_cli_receipt(agent_home, monkeypatch):

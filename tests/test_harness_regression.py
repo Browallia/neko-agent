@@ -84,8 +84,9 @@ def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env, 
             assert {"present_options", "invoke_app_tool", "dispatch_subtask"} <= names
             assert {"reply_user", "assign_space"}.isdisjoint(names)
             description = next(tool.description for tool in listed.tools if tool.name == "present_options")
-            assert "接下来你希望" in description
-            assert "严禁只手写纯文本 1. / 2." in description
+            assert "question + options" in description and "questions" in description
+            assert "selection_mode: multiple" in description
+            assert "接下来你希望" not in description
             result = await session.call_tool("present_options", card_args)
             assert not result.isError
             receipt = result.structuredContent
@@ -299,13 +300,16 @@ def test_cli_chat_mcp_mode_delivers_card_and_uses_tool_body(isolated_env, monkey
 
 
 def test_main_chat_requires_present_options_for_next_step_choices():
-    for rules in (harness.CORE_RULES, cli_chat._MCP_PROTOCOL):
-        assert "2–3 个可选择的下一步方案、确认项或分叉路径" in rules
-        assert "必须调用 `present_options`，严禁只在纯文本里手写 `1. / 2.` 编号列表" in rules
-        assert "正文不要重复罗列选项" in rules
-        assert "纯闲聊或无下一步选择时直接回复" in rules
-        assert "`recommended: true`" in rules
-        assert "reply_user" not in rules
+    rules = harness.CORE_RULES
+    assert "2–3 个可选择的下一步方案、确认项或分叉路径" in rules
+    assert "必须调用 `present_options`，严禁只在纯文本里手写 `1. / 2.` 编号列表" in rules
+    assert "正文不要重复罗列选项" in rules
+    assert "纯闲聊或无下一步选择时直接回复" in rules
+    assert "`recommended: true`" in rules
+    assert "reply_user" not in rules
+    assert cli_chat._MCP_PROTOCOL.count("\n") == 0
+    assert all(name in cli_chat._MCP_PROTOCOL for name in ("neko_app", "search_tools", "invoke_app_tool"))
+    assert "present_options" not in cli_chat._MCP_PROTOCOL
 
 
 def test_p0_1_main_chat_nonblocking_code_build_test_rule_and_id37_sanitizer(isolated_env):

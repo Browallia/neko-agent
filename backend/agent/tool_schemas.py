@@ -58,73 +58,61 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "dispatch_subtask",
-            "description": (
-                "派发一个异步后台子任务给后台执行器（本地 CLI agy/codex/claude/dsh 或 API 模型 deepseek/ollama）。"
-                "仅用于复杂多步工作或用户明确要求派发。简单核验用 check_cli。"
-            ),
+            "description": "异步派发后台子任务。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "title": {
                         "type": "string",
-                        "description": "简洁明确的子任务标题（不超过 50 字）",
+                        "description": "子任务标题，最多 50 字",
                     },
                     "prompt": {
                         "type": "string",
-                        "description": (
-                            "发给子 Agent 的完整、自包含任务指令（传目标、约束、关键文件路径指针与期望输出；"
-                            "反锚定原则：诊断/设计任务不要把主聊浅查猜想写成既定方案，把设计空间留给 Worker）。"
-                        ),
+                        "description": "给执行器的自包含指令。",
                     },
                     "task_mode": {
                         "type": "string",
                         "enum": ["execute", "design", "review", "research"],
                         "description": (
-                            "任务执行模式，默认 execute。"
-                            "design=只读根因诊断与架构方案设计（物理 read-only 沙箱）；"
-                            "review=只读代码/方案评审（物理 read-only 沙箱）；"
-                            "research=深度调研与信息归纳；execute=改码/构建/测试等工程实现。"
+                            "默认 execute（实现）；design（只读设计）、review（只读评审）、research（调研）。"
                         ),
                     },
                     "task_kind": {
                         "type": "string",
                         "enum": ["simple", "complex", "code"],
-                        "description": "按实际工作内容选择。简单文字或查询为 simple，复杂研究分析为 complex，编程开发为 code。",
+                        "description": "simple=简单查询或文字工作，complex=复杂分析，code=开发。",
                     },
                     "target_provider": {
                         "type": "string",
-                        "description": "按本次指定或适用记忆明确填写执行器，无偏好再用 auto",
+                        "description": "执行器名称或 auto",
                     },
                     "target_model": {
                         "type": "string",
-                        "description": "可选：指定具体模型名，不指定则使用该执行器默认模型",
+                        "description": "模型名，省略使用执行器默认模型",
                     },
                     "target_effort": {
                         "type": "string",
-                        "description": (
-                            "可选：覆盖子任务推理强度（如 low/medium/high/xhigh，自动按目标模型支持能力阶梯降级，不支持时静默忽略）。"
-                            "省略时系统将按 task_mode/task_kind 自动匹配默认档位（simple→low/medium，execute/code/review→high，design/complex→xhigh/high）。"
-                        ),
+                        "description": "推理强度（如 low/medium/high/xhigh），按模型能力适配；省略时按任务自动匹配。",
                     },
                     "workdir": {
                         "type": "string",
-                        "description": "可选：仅对本地 CLI 执行器（agy/codex/claude/dsh）生效的工作目录路径",
+                        "description": "工作目录，仅本地 CLI 生效",
                     },
                     "depends_on": {
                         "type": "array",
                         "items": {"type": "integer"},
-                        "description": "可选：前置子任务 ID，全部进入终态后按 on_dep_fail 调度，并注入前置结项摘要",
+                        "description": "前置任务 ID，均进入终态后注入结项摘要并调度。",
                     },
                     "dependency_mode": {
                         "type": "string",
                         "enum": ["queue", "pipeline"],
                         "default": "queue",
-                        "description": "queue（默认）：前置各自汇报。pipeline：同一交付物由下游汇报（如改码→复审），不接管 review/design 前置。",
+                        "description": "queue 各自汇报；pipeline 由下游汇报，review/design 前置仍独立。",
                     },
                     "on_dep_fail": {
                         "type": "string",
                         "enum": ["fail", "skip", "continue"],
-                        "description": "可选：前置依赖失败时的策略（fail=中止失败，skip=取消跳过，continue=继续执行），默认 fail",
+                        "description": "依赖失败策略，默认 fail：中止失败；skip：取消；continue：继续。",
                     },
                 },
                 "required": ["prompt"],
@@ -350,42 +338,37 @@ TOOLS = [
         "function": {
             "name": "present_options",
             "description": (
-                "向用户展示交互式确认选项卡（Decision / Option Card）。凡是给用户 2–3 个可选择的下一步方案、"
-                "确认项或分叉路径（如「接下来你希望…」「要我先做 A 还是 B」），必须调用本工具，严禁只手写纯文本 1. / 2. 编号列表。"
-                "需要用户确认、澄清或选择时也必须调用本工具。"
-                "可把完整正文放在 body，与 options 合一交付。最稳妥项置顶并标 recommended: true，正文不要重复罗列选项。"
-                "单个问题直接传 question + options；有 2-4 个并列确认项时传 questions 数组。"
-                "可同时采纳多项时用 selection_mode: multiple，详细解释放进 description，可勾选后附补充说明。"
-                "系统会自动附带「自定义回复」与「交给助手自主决策」入口，不要重复写入 options。"
+                "展示确认卡。单题用 question + options，多题用 questions；可并选时用 selection_mode: multiple。"
+                "自定义回复和自主决策入口由系统提供。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "preference_conflict": {
                         "type": "string",
-                        "description": "本次要求与相关记忆冲突时单独填写，简述原偏好和本次要求，不含私密细节。系统提供仅这次、更新长期偏好、沿用原偏好及自由答。",
+                        "description": "与记忆冲突时单独提交差异简述，勿含私密细节。",
                     },
                     "title": {
                         "type": "string",
-                        "description": "可选：卡片标题（不超过 24 字），例如「请确认规则细节」",
+                        "description": "卡片标题，最多 24 字",
                     },
                     "body": {
                         "type": "string",
-                        "description": "可选：完整正文回复（支持 Markdown 结论/调研总结，与下方推荐选项合一呈现，切勿重复列选项）",
+                        "description": "完整回复正文，支持 Markdown。",
                     },
                     "lead": {
                         "type": "string",
-                        "description": "可选：展示在卡片上方的 1-2 句简短说明（未传 body 时使用）",
+                        "description": "未传 body 时的简短说明。",
                     },
                     "question": {
                         "type": "string",
-                        "description": "单题确认时的问题说明",
+                        "description": "单题问题",
                     },
                     **_DECISION_QUESTION_FIELDS,
                     "options": _DECISION_OPTIONS,
                     "questions": {
                         "type": "array",
-                        "description": "有 2-4 个并列确认项时使用，每项含 prompt 与 options",
+                        "description": "2–4 个并列确认项",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -593,8 +576,8 @@ CORE_TOOLS = {
     "search_tools",
     "search_memory",
     "read_wiki",
-    "save_to_wiki",
-    "list_todos",
+    "read_skill",
+    "attach_reply_image",
     "manage_todo",
     "schedule_continuation",
     "dispatch_subtask",
@@ -603,21 +586,29 @@ CORE_TOOLS = {
     "send_subtask_message",
     "present_options",
     "manage_behavior",
-    "manage_profile",
-    "manage_echo",
+}
+
+# Keep these tools discoverable in native MCP while routing explicit API intents.
+MCP_DISCOVERY_TOOLS = {
+    "list_todos", "manage_echo", "manage_profile", "save_to_wiki",
+    "cancel_continuation", "list_continuations",
 }
 
 TOOL_HINTS = {
+    "list_todos": ("待办", "任务清单", "to-do", "todo"),
+    "manage_echo": ("复盘", "回看", "echo"),
+    "manage_profile": ("画像", "个人资料", "私人事实", "个人信息", "记住", "profile"),
+    "save_to_wiki": ("wiki", "知识库", "活专页"),
     "attach_reply_image": ("发图", "把图发", "发送图片", "展示图片", "预览图", "示意图", "设计图", "截图", "图表", "画一张", "给我看"),
     "manage_todo": ("待办", "提醒", "别忘", "to-do", "todo"),
-    "cancel_continuation": ("续跑", "延续计划", "auto-continue"),
-    "list_continuations": ("续跑", "延续计划", "auto-continue"),
+    "cancel_continuation": ("续跑", "延续计划", "auto-continue", "continuation"),
+    "list_continuations": ("续跑", "延续计划", "auto-continue", "continuation"),
     "manage_schedule": ("定时", "早报", "夜间", "dreaming", "每天"),
     "manage_space": ("空间", "新建空间", "归档空间", "重命名空间", "合并空间"),
     "assign_space": ("归类到", "归入", "移到空间", "改空间"),
     "manage_routing_rule": ("默认执行器", "路由", "默认模型", "全局路由"),
     "log_record": ("记账", "支出", "花了", "交易", "买入", "卖出", "健康记录"),
-    "cancel_subtask": ("取消任务", "停止任务", "停掉", "终止子任务", "取消子任务"),
+    "cancel_subtask": ("取消任务", "停止任务", "停掉", "终止子任务", "停止子任务", "取消子任务", "cancel subtask"),
     "retry_subtask": ("重试任务", "重跑", "重新跑", "重试子任务", "指定其他模型"),
     "toggle_todo": ("勾选", "完成待办", "划掉待办"),
     "read_skill": ("skill", "技能"),

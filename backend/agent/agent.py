@@ -20,6 +20,7 @@ from backend.agent.tool_schemas import (
     BUILTIN_TOOL_NAMES,
     CORE_TOOLS,
     LOCAL_TOOLS,
+    MCP_DISCOVERY_TOOLS,
     PREFERENCE_TOOLS,
     TOOL_HINTS,
     TOOLS,
@@ -300,17 +301,19 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     created_subtasks: list[dict] = []
     decision_card: dict | None = None
     cli_session_state: dict[str, str] = {}
-    selected_tools = CORE_TOOLS | {
-        name for name, cues in TOOL_HINTS.items() if any(cue in request for cue in cues)
+    request_lower = request.casefold()
+    hinted_tools = {
+        name for name, cues in TOOL_HINTS.items() if any(cue in request_lower for cue in cues)
     }
-    if provider == "deepseek" and steer_hook and not any(cue in request for cue in TOOL_HINTS["manage_todo"]):
+    selected_tools = CORE_TOOLS | hinted_tools
+    if provider == "deepseek" and steer_hook and not any(cue in request_lower for cue in TOOL_HINTS["manage_todo"]):
         selected_tools.discard("manage_todo")
     if approved:
         selected_tools.add("check_cli")
     if choice:
         selected_tools |= PREFERENCE_TOOLS
     if local_model:
-        selected_tools = LOCAL_TOOLS | (selected_tools & {"attach_reply_image"})
+        selected_tools = LOCAL_TOOLS | (hinted_tools & {"attach_reply_image"})
         if plugins.schemas():
             selected_tools.add("search_tools")
     web_settings = WebSearchConfig.parse(settings)
@@ -387,10 +390,13 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 "_checks": [list(c) for c in approved],
                 "_known_tasks": sorted(known_tasks),
             }
+            mcp_tools_selected = selected_tools - MCP_DISCOVERY_TOOLS
+            if choice:
+                mcp_tools_selected |= selected_tools & PREFERENCE_TOOLS
             mcp_ctx = {
                 "turn": turn_serial,
                 "context_window": window,
-                "core_tools": sorted(selected_tools),
+                "core_tools": sorted(mcp_tools_selected),
                 "blocked_tools": sorted(blocked | ({"present_options"} if choice else set())),
             }
         round_streamed = False
@@ -753,8 +759,9 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 full_answer = ""
                 if execution:
                     execution.steered_texts.extend(message.text for message in claimed)
+                new_text_lower = new_text.casefold()
                 selected_tools |= {
-                    name for name, cues in TOOL_HINTS.items() if any(cue in new_text for cue in cues)
+                    name for name, cues in TOOL_HINTS.items() if any(cue in new_text_lower for cue in cues)
                 }
                 direct = followup = guard_answer = False
                 round_limit = MAX_TOOL_ROUNDS + 4
