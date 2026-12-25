@@ -1,12 +1,12 @@
 import { ChevronDown, ListFilter, Workflow } from "lucide-react";
 import { Fragment, useId, useMemo, useState, type ReactNode } from "react";
-import { boardGroupView, groupBoardTasks, matchesBoardFilter, type BoardFilter, type BoardGroup, type BoardStatus } from "../lib/subtask-board";
+import { boardGroupProgress, boardGroupView, groupBoardTasks, matchesBoardFilter, type BoardFilter, type BoardGroup, type BoardStatus } from "../lib/subtask-board";
 import { safeSnapshot } from "../lib/subtask-ui";
 import { boardStatusLabels, type BoardRow, type Subtask } from "./subtasks";
 import "./subtask-board.css";
 
 const filters = { all: "全部", active: "进行中", done: "已完成", error: "失败/取消" } as const;
-const modes = { pipeline: "流水线", dependency: "编排", dispatch: "同轮派发" } as const;
+const modes = { pipeline: "连续流程", dependency: "关联任务" } as const;
 const statuses: BoardStatus[] = ["running", "queued", "waiting_approval", "done", "failed", "cancelled"];
 
 type RenderTask = (task: Subtask, row: BoardRow) => ReactNode;
@@ -21,20 +21,22 @@ function GroupTrack({ group, filter, expanded, onToggle, renderTask }: {
   const id = useId();
   const [contextOpen, setContextOpen] = useState(false);
   const { context, contextIndex, rows } = boardGroupView(group, filter, contextOpen);
-  const counts = Object.fromEntries(statuses.map(status => [status, 0])) as Record<BoardStatus, number>;
-  for (const { task } of group.tasks) counts[task.status]++;
-  const name = safeSnapshot(group.tasks[0].task.title).split(/\r?\n/, 1)[0].trim() || `编排 #${group.id}`;
+  const { counts, completedFraction } = boardGroupProgress(group);
+  const name = safeSnapshot(group.titleTask.title).split(/\r?\n/, 1)[0].trim() || `关联任务 #${group.id}`;
   const contextLabel = contextOpen ? `${context.length}  项其他相关任务已展开`
     : context.length === 1 ? `#${context[0].task.id} ${boardStatusLabels[context[0].task.status]} · 不符合当前筛选`
       : `${context.length}  项其他相关任务`;
 
-  const taskRows = rows.map(({ task, dependencies, matches }) => <Fragment key={task.id}>
-    {renderTask(task, {
-      matched: filter === "all" ? undefined : matches,
-      relationship: dependencies.length ? `依赖 ${dependencies.map(dep => `#${dep}`).join("、")}`
-        : group.kind === "dispatch" ? undefined : "第一步",
-    })}
-  </Fragment>);
+  const taskRows = rows.map(({ task, dependencies, isRoot, matches }) => {
+    const start = isRoot ? group.rootCount > 1 ? "并行起点" : "第一步" : "";
+    const reference = dependencies.length ? `依赖 ${dependencies.map(dep => `#${dep}`).join("、")}` : "";
+    return <Fragment key={task.id}>
+      {renderTask(task, {
+        matched: filter === "all" ? undefined : matches,
+        relationship: [start, reference].filter(Boolean).join(" · "),
+      })}
+    </Fragment>;
+  });
   if (contextIndex >= 0) taskRows.splice(contextIndex, 0, <Fragment key="context">
     <button type="button" className="board-context" aria-expanded={contextOpen}
       onClick={() => setContextOpen(!contextOpen)}>
@@ -56,7 +58,7 @@ function GroupTrack({ group, filter, expanded, onToggle, renderTask }: {
           </Fragment>)}
         </span>
       </span>
-      <span className="track-meter" aria-hidden="true"><i style={{ transform: `scaleX(${counts.done / group.tasks.length})` }} /></span>
+      <span className="track-meter" aria-hidden="true"><i style={{ transform: `scaleX(${completedFraction})` }} /></span>
       <ChevronDown aria-hidden="true" />
     </button>
     <div id={id} hidden={!expanded}>
@@ -89,7 +91,7 @@ export function SubtaskBoard({ tasks, filter, setFilter, expansion, setExpansion
         aria-pressed={filter === key} onClick={() => setFilter(key)}>{filters[key]} {counts[key]}</button>)}
     </div>
     <div className="board-counts" role="status">
-      {filter === "all" ? <span>{multi} 组编排 · {visible.length - multi} 项独立任务</span>
+      {filter === "all" ? <span>{multi} 组关联流程 · {visible.length - multi} 项独立任务</span>
         : <><span><ListFilter aria-hidden="true" />筛选出 {counts[filter]} 项</span>{multi > 0 && <span>已保留前后相关任务，方便查看</span>}</>}
     </div>
     <div className="board-list">
