@@ -77,7 +77,10 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "ROOT", root)
     monkeypatch.setattr(storage, "MEM", root / "memory")
     monkeypatch.setattr(manager, "BUILTINS", tmp_path / "builtins")
-    monkeypatch.setattr(web, "TOKEN", AUTH["Authorization"].split()[1])
+    token = AUTH["Authorization"].split()[1]
+    monkeypatch.setattr(web, "TOKEN", token)
+    monkeypatch.setattr(web, "_SYNCED_TOKEN", token)
+    monkeypatch.setitem(web.app.state._state, "auth_token", TokenConfig(token, "explicit"))
     storage.init()
     with storage.database() as db:
         db.execute("UPDATE schedules SET enabled=0")
@@ -367,7 +370,7 @@ def test_loopback_asset_token_cannot_authenticate_other_routes(
         enable(client, install(client, source).json()["fingerprint"]).status_code == 200
     )
     monkeypatch.setattr(web, "_SYNCED_TOKEN", web.TOKEN)
-    monkeypatch.setattr(web.app.state, "auth_token", TokenConfig(web.TOKEN, "auto"))
+    monkeypatch.setitem(web.app.state._state, "auth_token", TokenConfig(web.TOKEN, "auto"))
     with TestClient(
         web.app, base_url="http://localhost", client=("127.0.0.1", 50000)
     ) as local:
@@ -440,3 +443,170 @@ def test_baseline_colors_match_stylesheet():
                 if name not in chart_slots
             }
             assert colors == modes[mode]
+
+
+TEXTURE = API + "/theme/assets/assets/grain.webp"
+PACKAGE_CSS = b'''[data-neko-part="shell"] {
+  background-image: theme-asset("assets/grain.webp");
+}
+[data-neko-part="md-root"] > p {
+  font-family: "Pine", var(--neko-base-font-sans);
+}'''
+WEBP = b"RIFF\x00\x00\x00\x00WEBPexample"
+
+
+def add_css(source, css=PACKAGE_CSS, *, path="styles/appearance.css", version="1.5.0"):
+    manifest = json.loads(source.joinpath("plugin.json").read_bytes())
+    manifest["min_pa_version"] = version
+    manifest["theme"]["palettes"][0]["styles"] = path
+    write_manifest(source, manifest)
+    source.joinpath("styles").mkdir(exist_ok=True)
+    source.joinpath("styles/appearance.css").write_bytes(css)
+    source.joinpath("assets/grain.webp").write_bytes(WEBP)
+    return source
+
+
+def test_package_css_cached_metadata_css_only_assets_and_upgrade(client, tmp_path, monkeypatch):
+    source = add_css(make_theme(tmp_path / "source" / THEME))
+    installed = install(client, source)
+    assert installed.status_code == 201, installed.text
+    first = installed.json()["fingerprint"]
+    assert enable(client, first).status_code == 200
+    package = manager.host().get(THEME)
+    assert package.instance is None and package.modules is None and is_package_active(package)
+
+    # No AST reparse on either catalog, detail, config or assets.
+    with monkeypatch.context() as patch:
+        patch.setattr(theme_validator, "sanitize_stylesheets", lambda *a, **kw: pytest.fail("reparsed CSS"))
+        theme = client.get("/api/plugins", headers=AUTH).json()["items"][0]["theme"]
+        active = client.get("/api/plugins/themes", headers=AUTH).json()["items"][0]
+        assert theme["has_custom_css"] and active["has_custom_css"]
+        css = theme["palettes"][0]["custom_css"]
+        assert css == active["palettes"][0]["custom_css"]
+        assert css["assets"] == ["assets/grain.webp"] and css["bytes"] == len(PACKAGE_CSS)
+        assert css["rule_count"] == 2 and len(css["config_hash"]) == 16
+        assert "var(--neko-theme-css-asset-0, none)" in css["css"]
+        assert "var(--neko-theme-font-0, var(--neko-base-font-sans))" in css["css"]
+        assert theme["defaults"][0]["has_package_styles"]
+        assert "custom_css" not in theme["defaults"][0] and "package_styles" not in theme
+        assert "preview_css" not in theme["palettes"][0]
+        details = client.get(API, headers=AUTH).json()["theme"]
+        assert details["package_styles"] == {"styles/appearance.css": PACKAGE_CSS.decode()}
+        assert "[data-neko-theme-preview]" in details["palettes"][0]["preview_css"]
+        assert details["palettes"][0]["package_style_paths"] == ["styles/appearance.css"]
+        assert client.get(TEXTURE).status_code == 401
+        asset = client.get(TEXTURE, params={"fingerprint": first}, headers=AUTH)
+        assert asset.status_code == 200 and asset.content == WEBP
+        assert asset.headers["content-type"] == "image/webp" and asset.headers["vary"] == "Authorization"
+        assert client.get(API + "/theme/assets/assets/private.png", headers=AUTH).status_code == 404
+        assert client.get(API + "/theme/assets/styles/appearance.css", headers=AUTH).status_code == 404
+        for delta in ({"custom_css": 'theme-asset("assets/private.png")'}, {"disable_package_styles": 1}):
+            invalid = client.patch(API + "/config", headers=AUTH, json={"config": {"palettes": {"pine": delta}}})
+            assert invalid.status_code == 400
+        config = {"palettes": {"pine": {"disable_package_styles": True}}}
+        disabled = client.patch(API + "/config", headers=AUTH, json={"config": config})
+        assert disabled.status_code == 200, disabled.text
+        assert disabled.json()["theme"]["has_custom_css"]
+        assert "custom_css" not in disabled.json()["theme"]["palettes"][0]
+        assert disabled.json()["theme"]["palettes"][0]["tokens"] == theme["palettes"][0]["tokens"]
+        assert disabled.json()["fingerprint"] == first
+
+    reloaded = client.post(API + "/reload", headers=AUTH).json()
+    assert reloaded["config"] == config
+    assert "custom_css" not in reloaded["theme"]["palettes"][0]
+    reenable = client.patch(API + "/config", headers=AUTH, json={"config": {"palettes": {}}})
+    assert reenable.json()["theme"]["palettes"][0]["custom_css"] == css
+    source.joinpath("styles/appearance.css").write_bytes(PACKAGE_CSS + b'\n[data-neko-part="shell"] { border-radius: 8px; }')
+    updated = client.post(API + "/update", headers=AUTH).json()
+    assert updated["fingerprint"] != first and updated["requires_trust"]
+    assert client.get(TEXTURE, headers=AUTH).status_code == 404
+    assert enable(client, updated["fingerprint"]).status_code == 200
+    assert client.get(TEXTURE, headers=AUTH, params={"fingerprint": first}).status_code == 409
+
+
+def test_css_only_image_local_token(client, tmp_path, monkeypatch):
+    source = add_css(make_theme(tmp_path / "source" / THEME))
+    fingerprint = install(client, source).json()["fingerprint"]
+    assert enable(client, fingerprint).status_code == 200
+    monkeypatch.setattr(web, "_SYNCED_TOKEN", web.TOKEN)
+    monkeypatch.setitem(web.app.state._state, "auth_token", TokenConfig(web.TOKEN, "auto"))
+    with TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 50000)) as local:
+        assert local.get(TEXTURE).status_code == 401
+        token = local.post("/api/plugins/themes/local-token").json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        assert local.get(TEXTURE, params={"fingerprint": fingerprint}, headers=headers).content == WEBP
+        assert local.get(API + "/theme/assets/assets/private.png", headers=headers).status_code == 404
+
+
+@pytest.mark.parametrize("path", ["styles/../a.css", "assets/a.css", "styles/a.js", "styles/x%2f.css", [], ["styles/a.css"] * 2, ["styles/a.css"] * 3, None, 1])
+def test_css_manifest_invalid_paths(client, tmp_path, path):
+    source = add_css(make_theme(tmp_path / "source" / THEME), path=path)
+    assert install(client, source).status_code == 400
+
+
+@pytest.mark.parametrize("failure", ["min-version", "missing-css", "invalid-css", "missing-texture", "magic", "texture-size"])
+def test_css_install_fails_closed(client, tmp_path, failure):
+    source = add_css(make_theme(tmp_path / "source" / THEME),
+                     version="1.4.0" if failure == "min-version" else "1.5.0")
+    if failure == "missing-css":
+        source.joinpath("styles/appearance.css").unlink()
+    elif failure == "invalid-css":
+        source.joinpath("styles/appearance.css").write_bytes(PACKAGE_CSS + b"\n@layer neko.guard {}")
+    elif failure == "missing-texture":
+        source.joinpath("assets/grain.webp").unlink()
+    elif failure == "magic":
+        source.joinpath("assets/grain.webp").write_bytes(PNG)
+    elif failure == "texture-size":
+        source.joinpath("assets/grain.webp").write_bytes(WEBP + b" " * (1024 * 1024))
+    failed = install(client, source)
+    assert failed.status_code == 400, failed.text
+    assert THEME not in manager.host().packages
+
+
+def test_package_css_resource_quota_boundaries(tmp_path):
+    source = add_css(make_theme(tmp_path / "source" / THEME))
+    manifest = load_manifest(source)
+    palette = manifest["theme"]["palettes"][0]
+    palette["styles"] = ["styles/appearance.css", "styles/other.css"]
+    palette["assets"] = {slot: f"assets/slot-{n}.png" for n, slot in enumerate(theme_validator.IMAGE_SLOTS[:15])}
+    files = {path: PNG for path in palette["assets"].values()}
+    files["assets/serif.woff2"] = b"wOF2sample"
+    files["styles/appearance.css"] = b"".join(
+        f'[data-neko-part="shell"] {{ background: theme-asset("assets/css-{n}.png"); }}'.encode()
+        for n in range(16)
+    )
+    for n in range(16):
+        files[f"assets/css-{n}.png"] = PNG
+    files["styles/other.css"] = b""
+
+    def validate():
+        return theme_validator.validate_files(theme_validator.normalize_theme(manifest["theme"]), files)
+
+    assert len(validate()) == 32
+    slot = theme_validator.IMAGE_SLOTS[15]
+    palette["assets"][slot] = "assets/additional.png"
+    files["assets/additional.png"] = PNG
+    with pytest.raises(ValueError, match="32 个资源"):
+        validate()
+    del palette["assets"][slot]
+    limit = 64 * 1024 - len(files["styles/appearance.css"])
+    files["unused.css"] = b" " * limit
+    assert len(validate()) == 32
+    files["unused.css"] += b" "
+    with pytest.raises(ValueError, match="64 KiB"):
+        validate()
+
+
+def test_pr3_theme_fingerprint_is_unchanged(client, tmp_path):
+    source = make_theme(tmp_path / THEME)
+    # Unreferenced CSS remains inert; the old scalar-only package size contract is unchanged.
+    source.joinpath("unused.css").write_bytes(b"x" * (64 * 1024 + 1))
+    files = installer.package_files(source)
+    manifest = load_manifest(source)
+    expected = hashlib.sha256(b"NEKO-PLUGIN-STATIC-V1\0" + json.dumps(manifest, sort_keys=True).encode())
+    for path in sorted(files.keys() - {"plugin.json"}):
+        expected.update(b"\0" + path.encode() + b"\0" + hashlib.sha256(files[path]).digest())
+    result = install(client, source).json()
+    assert result["fingerprint"] == expected.hexdigest()
+    assert not result["theme"]["has_custom_css"]
+    assert "custom_css" not in result["theme"]["palettes"][0]

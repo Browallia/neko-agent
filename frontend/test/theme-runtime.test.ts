@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Window } from "happy-dom";
 import { resolveThemeAsset } from "../src/lib/theme-assets.ts";
-import { createThemeRuntime, persistThemeCache, scalarToken, themeDeclarations, THEME_CACHE,
+import { createThemeRuntime, fetchThemeAsset, persistThemeCache, safeCompiledCss, scalarToken,
+  themeBlockKey, themeDeclarations, THEME_CACHE, MAX_CACHE_BYTES,
   type ThemeChoice } from "../src/lib/theme-runtime.ts";
 
 const image = new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" });
@@ -118,13 +119,97 @@ test("local font faces use a Blob URL and both resources are retired together", 
   choice.assets = {};
   choice.fonts = [{ family: "Theme Serif", src: "assets/serif.woff2", style: "normal", weight: "400" }];
   choice.tokens.light["--font-sans"] = '"Theme Serif", var(--neko-base-font-sans)';
+  choice.custom_css = {
+    css: '@layer neko.theme {\n[data-neko-part="md-root"] { font-family: var(--neko-theme-font-0, var(--neko-base-font-sans)); }\n}',
+    assets: [], rule_count: 1, bytes: 101, config_hash: "b".repeat(16),
+  };
   runtime.apply(appearance, false, choice);
   await flush();
   assert.equal(fonts.size, 1);
   const face = [...fonts][0] as InstanceType<typeof Font>;
   assert.equal(face.source, 'url("blob:theme/font")');
-  assert.ok(win.document.getElementById("neko-plugin-theme")?.textContent?.includes(face.family));
+  assert.ok(win.document.getElementById("neko-plugin-theme")?.textContent?.includes(`--neko-theme-font-0: "${face.family}"`));
   runtime.stop();
   assert.equal(fonts.size, 0);
   assert.deepEqual(revoke.mock.calls[0].arguments, ["blob:theme/font"]);
+});
+
+
+const packageCss = {
+  css: '@layer neko.theme {\n[data-neko-part="shell"] { background-image: var(--neko-theme-css-asset-0, none); }\n}',
+  assets: ["assets/grain.png"], rule_count: 1, bytes: 140, config_hash: "b".repeat(16),
+};
+
+test("compiled CSS binds one request per authenticated path and stop removes style and blobs", async t => {
+  const win = new Window();
+  t.after(() => win.close());
+  const create = t.mock.method(URL, "createObjectURL", () => "blob:theme/grain");
+  const revoke = t.mock.method(URL, "revokeObjectURL", () => {});
+  const answer = Promise.withResolvers<Response>();
+  const api = t.mock.fn((_path: string, _init?: RequestInit) => answer.promise);
+  const runtime = createThemeRuntime(win.document, api, () => assert.fail("unexpected fallback"));
+  const choice = { ...theme("neko-with-css", "assets/grain.png"), custom_css: packageCss };
+  runtime.apply(appearance, false, choice);
+  const style = win.document.getElementById("neko-plugin-theme")!;
+  assert.ok(style.textContent?.endsWith(packageCss.css));
+  assert.doesNotMatch(style.textContent!, /blob:/);
+  assert.equal(api.mock.callCount(), 1);
+  assert.match(api.mock.calls[0].arguments[0], /theme\/assets\/assets\/grain.png\?fingerprint=/);
+  assert.equal(api.mock.calls[0].arguments[1]?.redirect, "error");
+  answer.resolve(new Response(image));
+  await flush();
+  assert.match(style.textContent!, /--neko-theme-css-asset-0: url\("blob:theme\/grain"\)/);
+  assert.ok(style.textContent?.endsWith(packageCss.css));
+  runtime.stop();
+  assert.equal(win.document.getElementById("neko-plugin-theme"), null);
+  assert.equal(win.document.documentElement.dataset.nekoPackageStyles, undefined);
+  assert.equal(api.mock.calls[0].arguments[1]?.signal?.aborted, true);
+  assert.equal(create.mock.callCount(), 1);
+  assert.deepEqual(revoke.mock.calls[0].arguments, ["blob:theme/grain"]);
+});
+
+test("only the compiler's single layer is consumed, and block keys separate effective CSS", async t => {
+  assert.ok(safeCompiledCss(packageCss.css));
+  for (const text of ["url(x)", "!</style>", "!important", "\\75rl(x)", "@import 'x'", "@layer neko.guard {}", "} body { color: red;"]) {
+    assert.equal(safeCompiledCss(`@layer neko.theme {\n${text}\n}`), false);
+  }
+  const win = new Window();
+  t.after(() => win.close());
+  const fail = t.mock.fn((_choice: ThemeChoice, _collapsed: boolean) => {});
+  const api = t.mock.fn(async () => new Response(image));
+  const runtime = createThemeRuntime(win.document, api, fail);
+  const choice = { ...theme("neko-invalid", "assets/a.png"), custom_css: { ...packageCss, css: "</style>" } };
+  runtime.apply(appearance, false, choice);
+  assert.deepEqual(fail.mock.calls[0].arguments, [choice, true]);
+  assert.equal(api.mock.callCount(), 0);
+  assert.equal(win.document.getElementById("neko-plugin-theme"), null);
+  runtime.stop();
+  assert.notEqual(themeBlockKey(choice.pluginId, choice.fingerprint, packageCss), themeBlockKey(choice.pluginId, choice.fingerprint));
+  assert.notEqual(themeBlockKey(choice.pluginId, choice.fingerprint, packageCss),
+    themeBlockKey(choice.pluginId, choice.fingerprint, { ...packageCss, config_hash: "c".repeat(16) }));
+});
+
+test("stylesheet bytes do not count toward the scalar snapshot and an oversized scalar snapshot is cleared", () => {
+  const choice = { ...theme("neko-cache", "assets/a.png"), custom_css: { ...packageCss, css: "x".repeat(32768) } };
+  const saved = new Map<string, string>();
+  const storage = { setItem: (key: string, value: string) => { saved.set(key, value); }, removeItem: (key: string) => { saved.delete(key); } };
+  persistThemeCache(storage, choice);
+  const raw = saved.get(THEME_CACHE)!;
+  assert.ok(Buffer.byteLength(raw) <= MAX_CACHE_BYTES);
+  assert.doesNotMatch(raw, /custom_css|asset|config_hash/);
+  persistThemeCache(storage, { ...choice, name: "主题".repeat(2000) });
+  assert.ok(!saved.has(THEME_CACHE));
+});
+
+test("asset path defense and HTTP/MIME/size checks never accept an off-contract response", async t => {
+  const identity = theme("neko-cache", "assets/a.png");
+  const signal = new AbortController().signal;
+  const request = t.mock.fn(async () => new Response(image));
+  for (const path of ["assets/../a.png", "assets/a.svg", "assets/%2e%2e/a.png", "https://example.invalid/a.png"]) {
+    await assert.rejects(fetchThemeAsset(request, identity, path, signal));
+  }
+  assert.equal(request.mock.callCount(), 0);
+  await assert.rejects(fetchThemeAsset(async () => new Response(image, { status: 401 }), identity, "assets/a.png", signal), { status: 401 });
+  const tooLarge = new Blob([new Uint8Array(1024 * 1024 + 1)], { type: "image/png" });
+  await assert.rejects(fetchThemeAsset(async () => new Response(tooLarge), identity, "assets/a.png", signal));
 });

@@ -161,3 +161,21 @@ dialog.devices-dialog[data-neko-protected][open] {
     max-block-size: calc(var(--app-height, 100dvh) - var(--safe-area-top) - 12px);
   }
 }
+
+/* Defense in depth. Package CSS cannot address any protected subtree or
+   create a pseudo-element on an ancestor. Keep native control decorations
+   from intercepting hit-testing even if the DOM is moved in the future. */
+[data-neko-protected]::before,
+[data-neko-protected]::after,
+[data-neko-protected] *::before,
+[data-neko-protected] *::after {
+  pointer-events: none;
+}
+
+/* These entrances can sit over a package-defined ancestor background. Give
+   them a contrast-checked host surface rather than relying on transparency. */
+:root[data-neko-package-styles] :is(button[data-neko-protected="appearance-picker"],
+  [data-neko-protected="device-pairing"][role="alert"]) {
+  background-color: var(--bg-surface);
+  color: var(--text-body);
+}

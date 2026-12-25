@@ -10,3 +10,4 @@ beautifulsoup4>=4.12,<5
 jsonschema>=4.23,<5
 PyYAML>=6,<7
 segno>=1.6,<2
+tinycss2>=1.4,<2

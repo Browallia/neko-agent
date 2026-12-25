@@ -3,7 +3,7 @@ import {
   DARK_SCHEME_QUERY, PALETTES, persistAppearance, readAppearance,
   type ThemeMode, type Palette,
 } from "../lib/theme";
-import { baselineMode, createThemeRuntime, persistThemeCache, THEME_CACHE, type AssetApi, type ThemeChoice } from "../lib/theme-runtime.ts";
+import { baselineMode, createThemeRuntime, persistThemeCache, themeBlockKey, THEME_CACHE, type AssetApi, type ThemeChoice } from "../lib/theme-runtime.ts";
 import type { Plugin } from "../components/plugins";
 
 function readStorage(key: string) {
@@ -71,7 +71,8 @@ export function usePluginAppearance(controls: AppearanceControls, plugins: Plugi
   const choices = useMemo<ThemeChoice[]>(() => (plugins ?? []).flatMap(item => item.theme?.palettes.map(palette => ({
     ...palette,
     key: `plugin:${item.manifest.id}:${palette.id}`, pluginId: item.manifest.id, fingerprint: item.fingerprint,
-    enabled: item.enabled && item.status === "active" && !item.requires_trust && !blocked.has(item.manifest.id + ":" + item.fingerprint),
+    enabled: item.enabled && item.status === "active" && !item.requires_trust && !blocked.has(themeBlockKey(item.manifest.id, item.fingerprint, palette.custom_css)) &&
+      !(!palette.custom_css && blocked.has(`${item.manifest.id}:${item.fingerprint}`)),
   })) ?? []), [plugins, blocked]);
   const selected = choices.find(choice => choice.key === selection);
   const canDisableSelected = Boolean(selected && plugins?.some(item =>
@@ -86,7 +87,7 @@ export function usePluginAppearance(controls: AppearanceControls, plugins: Plugi
     runtime.stop();
     runtime.apply({ theme, palette: "tide" }, matchMedia(DARK_SCHEME_QUERY).matches);
     if (collapsed) {
-      const blockedKeys = new Set(blocked).add(candidate.pluginId + ":" + candidate.fingerprint);
+      const blockedKeys = new Set(blocked).add(themeBlockKey(candidate.pluginId, candidate.fingerprint, candidate.custom_css));
       setBlocked(blockedKeys);
       try { localStorage.setItem("neko.theme_blocked.v1", JSON.stringify([...blockedKeys].slice(-32))); }
       catch { /* the current session still falls back */ }
@@ -107,7 +108,7 @@ export function usePluginAppearance(controls: AppearanceControls, plugins: Plugi
       pluginSelected && !plugins && !baseline && !locked && root.dataset.pluginPalette === selection,
     );
     apply();
-    if (choice && !baseline && !locked) {
+    if (choice && !baseline && !locked && root.dataset.pluginPalette === choice.key) {
       try { persistThemeCache(localStorage, choice); } catch { /* storage may be blocked */ }
     }
     if (plugins && pluginSelected && !choice && !baseline && !locked) {

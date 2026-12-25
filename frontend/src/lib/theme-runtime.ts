@@ -4,6 +4,7 @@ import { setThemeAssets } from "./theme-assets.ts";
 export type Tokens = Record<string, string>;
 export type ThinkingTheme = { preset: "cat" | "minimal"; lines: string[] };
 export type ThemeFont = { family: string; src: string; weight: string; style: "normal" | "italic" };
+export type PackageThemeCss = { css: string; assets: string[]; rule_count: number; bytes: number; config_hash: string };
 export type ThemePalette = {
   id: string;
   name: string;
@@ -16,6 +17,10 @@ export type ThemePalette = {
   fonts: ThemeFont[];
   motion: "default" | "gentle" | "still";
   thinking: ThinkingTheme;
+  has_package_styles?: boolean;
+  custom_css?: PackageThemeCss;
+  preview_css?: string;
+  package_style_paths?: string[];
   contrast_warnings: { mode: ResolvedTheme; foreground: string; background: string; ratio: number }[];
 };
 export type ThemeOverrides = Record<string, {
@@ -23,8 +28,9 @@ export type ThemeOverrides = Record<string, {
   tokens?: Partial<Record<ResolvedTheme | "shared", Tokens>>;
   assets?: Record<string, string | null>;
   thinking?: Partial<ThinkingTheme>;
+  disable_package_styles?: boolean;
 }>;
-export type PluginTheme = { plugin_id: string; fingerprint: string; palettes: ThemePalette[]; images: string[]; overrides?: ThemeOverrides; defaults?: ThemePalette[] };
+export type PluginTheme = { plugin_id: string; fingerprint: string; palettes: ThemePalette[]; images: string[]; overrides?: ThemeOverrides; defaults?: ThemePalette[]; has_custom_css?: boolean; package_styles?: Record<string, string> };
 export type ThemeChoice = ThemePalette & { key: string; pluginId: string; fingerprint: string; enabled: boolean };
 export type AssetApi = (path: string, init?: RequestInit) => Promise<Response>;
 
@@ -91,6 +97,39 @@ export function compileThemeCss(tokens: Tokens, motion: ThemePalette["motion"] =
     .map(([name, value]) => `${name}: ${value};`).join(" ")} } }`;
 }
 
+// Defense in depth only: the server's AST compiler owns the CSS policy.
+export function safeCompiledCss(css: unknown): css is string {
+  const wrapper = "@layer neko.theme {\n";
+  if (typeof css !== "string" || !css.startsWith(wrapper) || !css.endsWith("\n}")) return false;
+  const body = css.slice(wrapper.length, -1);
+  if (/[<\\!\x00-\x08\x0b-\x1f\x7f-\x9f]|-->|\burl\s*\(|\/\*|@(?!(?:media|supports|keyframes) )/i.test(body)) return false;
+  // The canonical grammar emits braces only for blocks, never in literals.
+  let depth = 0;
+  for (const brace of body.matchAll(/[{}]/g)) {
+    if (brace[0] === "{") depth++;
+    else if (--depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+export function themeBlockKey(pluginId: string, fingerprint: string, css?: PackageThemeCss) {
+  return `${pluginId}:${fingerprint}:${css?.config_hash ?? ""}`;
+}
+
+export function assetDeclarations(css: PackageThemeCss | undefined, fonts: ThemeFont[],
+  urls: ReadonlyMap<string, string>, fontNames: ReadonlyMap<string, string>) {
+  const tokens: Tokens = {};
+  css?.assets.forEach((path, index) => {
+    const url = urls.get(path);
+    if (url) tokens[`--neko-theme-css-asset-${index}`] = `url("${url}")`;
+  });
+  fonts.forEach((font, index) => {
+    const name = fontNames.get(font.family);
+    if (name) tokens[`--neko-theme-font-${index}`] = `"${name}", var(--neko-base-font-sans)`;
+  });
+  return tokens;
+}
+
 export function baselineMode(location: Pick<Location, "search" | "hash">) {
   return new URLSearchParams(location.search).get("baseline-ui") === "1" || location.hash === "#baseline-ui";
 }
@@ -107,37 +146,74 @@ export function persistThemeCache(storage: Pick<Storage, "setItem" | "removeItem
 const types: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", woff2: "font/woff2" };
 
 export async function fetchThemeAsset(api: AssetApi, theme: Pick<ThemeChoice, "pluginId" | "fingerprint">, path: string, signal: AbortSignal) {
-  const relative = path.split("/").map(encodeURIComponent).join("/");
+  const suffix = path.split(".").pop()?.toLowerCase() ?? "";
+  const parts = path.split("/");
+  if (!/^[a-z0-9][a-z0-9-]{2,47}$/.test(theme.pluginId) || !Object.hasOwn(types, suffix) ||
+    path.length > 512 || parts.length < 2 || parts[0] !== "assets" ||
+    /[\\:?#\x00-\x1f\x7f-\x9f]|%[0-9a-f]{2}/i.test(path) || parts.some(part => !part || part.startsWith("."))) {
+    throw Error("主题资源路径无效");
+  }
+  signal.throwIfAborted();
+  const relative = parts.map(encodeURIComponent).join("/");
   const response = await api(`plugins/${encodeURIComponent(theme.pluginId)}/theme/assets/${relative}?fingerprint=${encodeURIComponent(theme.fingerprint)}`,
     { signal, redirect: "error" });
+  if (!response.ok) throw Object.assign(new Error("无法加载主题资源"), { status: response.status });
   const blob = await response.blob();
-  if (!blob.size || blob.size > 1024 * 1024 || blob.type !== types[path.split(".").pop()?.toLowerCase() ?? ""]) {
+  if (!blob.size || blob.size > 1024 * 1024 || blob.type !== types[suffix]) {
     throw Error("主题资源格式无效");
   }
   return blob;
 }
 
+const protectedRegion = "[data-neko-protected]";
+const popover = "[popover]:popover-open";
+const openSurface = `dialog[open], ${popover}`;
+const criticalEntry = 'button[data-neko-protected="appearance-picker"], [data-neko-protected="baseline-banner"]';
+
 function isExpectedProtectedRegion(element: Element) {
   if (element.closest('[inert], [hidden], [popover]:not(:popover-open), dialog:not([open]), details:not([open])')) return false;
-  // The host hides a closed narrow-screen sidebar via CSS, including during resize.
-  return !(element.closest('.shell:not(.mobile) > aside[data-neko-part="sidebar"]') &&
-    element.ownerDocument.defaultView?.matchMedia("(max-width: 1023px)").matches);
+  if (!element.ownerDocument.defaultView?.matchMedia("(max-width: 1023px)").matches) return true;
+  // The host intentionally hides these surfaces on narrow screens.
+  return !element.closest('.shell:not(.mobile) > aside[data-neko-part="sidebar"]') &&
+    !element.matches('.mobile .workspace [data-neko-protected][role="alert"]');
 }
 
-function regionVisible(element: Element) {
-  const view = element.ownerDocument.defaultView;
+function regionVisible(element: Element, requireViewport: boolean) {
+  const doc = element.ownerDocument;
+  const view = doc.defaultView;
   const box = element.getBoundingClientRect();
   if (!view || box.width <= 0 || box.height <= 0) return false;
+  const viewport = box.right > 0 && box.bottom > 0 && box.left < view.innerWidth && box.top < view.innerHeight;
+  if (requireViewport && !viewport) return false;
   for (let ancestor: Element | null = element; ancestor; ancestor = ancestor.parentElement) {
     const style = view.getComputedStyle(ancestor);
-    if (style.display === "none" || style.visibility !== "visible" || Number(style.opacity) < .2) return false;
-    if (ancestor.matches('dialog[open], [popover]:popover-open')) break;
+    if (style.display === "none" || style.visibility !== "visible" || style.pointerEvents === "none" || Number(style.opacity) < .2) return false;
+    if (ancestor.matches(openSurface)) break;
+  }
+  if (element.matches(criticalEntry) && !doc.querySelector(openSurface)) {
+    const target = doc.elementsFromPoint(box.x + box.width / 2, box.y + box.height / 2)[0];
+    return Boolean(target && element.contains(target));
   }
   return true;
 }
 
-export function protectedRegionHealthy(previouslyVisible: Iterable<Element>) {
-  return [...previouslyVisible].every(element => !element.isConnected || !isExpectedProtectedRegion(element) || regionVisible(element));
+// Only host entry animations may defer a probe; package keyframes are
+// namespaced and cannot move or fade anything that contains a protected region.
+const hostEntryAnimations = new Set(["enter", "tide-drawer", "tide-sheet", "tide-page"]);
+function hostIsEntering(element: Element) {
+  for (let parent: Element | null = element; parent; parent = parent.parentElement) {
+    if (parent.getAnimations?.().some(animation => animation.playState === "running" &&
+      hostEntryAnimations.has((animation as CSSAnimation).animationName))) return true;
+    if (parent.matches(openSurface)) break;
+  }
+  return false;
+}
+
+export function protectedRegionHealthy(previouslyVisible: Iterable<Element>, newlyVisible: Iterable<Element> = []) {
+  const healthy = (element: Element, viewport: boolean) =>
+    !element.isConnected || !isExpectedProtectedRegion(element) || regionVisible(element, viewport);
+  return [...previouslyVisible].every(element => healthy(element, true)) &&
+    [...newlyVisible].every(element => healthy(element, element.matches(criticalEntry + ", " + openSurface)));
 }
 
 export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: ThemeChoice, collapsed: boolean) => void) {
@@ -149,6 +225,64 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
   let sequence = 0;
   let frame = 0;
   const visibleBeforeRefresh = new Set<Element>();
+  const pending = new Set<Element>();
+  let disconnect: (() => void) | undefined;
+
+  function probe() {
+    if (frame) return;
+    frame = doc.defaultView?.requestAnimationFrame(() => {
+      frame = 0;
+      const ready = (targets: Set<Element>) => {
+        const result = [];
+        for (const element of targets) {
+          if (element.isConnected && isExpectedProtectedRegion(element) && hostIsEntering(element)) continue;
+          targets.delete(element);
+          result.push(element);
+        }
+        return result;
+      };
+      if (input && !protectedRegionHealthy(ready(visibleBeforeRefresh), ready(pending))) {
+        const { choice } = input;
+        stop();
+        fail(choice, true);
+      } else if (input && (visibleBeforeRefresh.size || pending.size)) probe();
+    }) ?? 0;
+  }
+
+  function watch() {
+    const collect = (element: Element) => {
+      if (element.matches(protectedRegion)) pending.add(element);
+      for (const node of element.querySelectorAll(protectedRegion)) pending.add(node);
+    };
+    const toggle = (event: Event) => {
+      const node = event.target as Element;
+      if (!node.matches?.("[popover]")) return;
+      // The toggle event runs after the browser has moved the element into or
+      // out of the top layer; popovers don't mutate an `open` attribute.
+      collect(node);
+      probe();
+    };
+    const Observer = doc.defaultView?.MutationObserver;
+    if (!Observer) return;
+    const observer = new Observer(records => {
+      let checkEntrances = false;
+      for (const record of records) {
+        if (record.type === "attributes") {
+          collect(record.target as Element);
+          checkEntrances = true;
+        } else for (const node of record.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          collect(node as Element);
+          checkEntrances = true;
+        }
+      }
+      if (checkEntrances) for (const node of doc.querySelectorAll(criticalEntry)) pending.add(node);
+      if (pending.size) probe();
+    });
+    observer.observe(doc.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["open", "hidden", "inert", "data-neko-protected"] });
+    doc.addEventListener("toggle", toggle, true);
+    disconnect = () => { observer.disconnect(); doc.removeEventListener("toggle", toggle, true); };
+  }
 
   function stop() {
     request?.abort();
@@ -156,6 +290,14 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
     if (frame) doc.defaultView?.cancelAnimationFrame(frame);
     frame = 0;
     visibleBeforeRefresh.clear();
+    pending.clear();
+    disconnect?.();
+    disconnect = undefined;
+    if (input) {
+      doc.getElementById("neko-plugin-theme")?.remove();
+      delete doc.documentElement.dataset.pluginPalette;
+      delete doc.documentElement.dataset.nekoPackageStyles;
+    }
     input = undefined;
     for (const url of urls.values()) URL.revokeObjectURL(url);
     for (const face of faces) doc.fonts.delete(face);
@@ -175,7 +317,14 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
       style?.remove();
       if (bootstrap) bootstrap.textContent = layerOrder;
       delete root.dataset.pluginPalette;
+      delete root.dataset.nekoPackageStyles;
       applyAppearance(doc, appearance, systemDark);
+      return;
+    }
+    const css = choice.custom_css;
+    if (css && !safeCompiledCss(css.css)) {
+      stop();
+      fail(choice, true);
       return;
     }
     if (!style) {
@@ -185,27 +334,26 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
     }
     const assets = Object.fromEntries(Object.entries(choice.assets).flatMap(([slot, path]) =>
       urls.has(path) ? [[slot, urls.get(path)!]] : []));
-    const declarations = themeDeclarations(choice.tokens[mode], fontNames);
+    const declarations = { ...themeDeclarations(choice.tokens[mode], fontNames),
+      ...assetDeclarations(css, choice.fonts, urls, fontNames) };
     for (const [slot, url] of Object.entries(assets)) {
       const token = assetTokens[slot];
       if (token && (!/_(?:light|dark)$/.test(slot) || slot.endsWith("_" + mode))) declarations[token] = `url("${url}")`;
     }
-    // Sample the live UI just before applying styles. Keep earlier samples only
-    // until this frame's check so fast assets can't mask an initial collapse.
-    for (const element of doc.querySelectorAll("[data-neko-protected]")) {
-      if (isExpectedProtectedRegion(element) && regionVisible(element)) visibleBeforeRefresh.add(element);
+    // Keep all pre-apply visible samples until the next frame. Off-screen chat
+    // history is normal; do not require it to move into the viewport.
+    for (const element of doc.querySelectorAll(protectedRegion)) {
+      if (isExpectedProtectedRegion(element) && regionVisible(element, true)) visibleBeforeRefresh.add(element);
+      if (element.matches(criticalEntry + ", " + openSurface)) pending.add(element);
     }
     if (bootstrap) bootstrap.textContent = layerOrder;
-    style.textContent = layerOrder + compileThemeCss(declarations, choice.motion);
+    style.textContent = layerOrder + compileThemeCss(declarations, choice.motion) + (css?.css ?? "");
     root.dataset.pluginPalette = choice.key;
+    if (css) root.dataset.nekoPackageStyles = "1";
+    else delete root.dataset.nekoPackageStyles;
     applyAppearance(doc, { ...appearance, palette: choice.extends }, systemDark);
     setThemeAssets(assets);
-    if (!frame) frame = doc.defaultView?.requestAnimationFrame(() => {
-      frame = 0;
-      const healthy = protectedRegionHealthy(visibleBeforeRefresh);
-      visibleBeforeRefresh.clear();
-      if (input?.choice === choice && !healthy) fail(choice, true);
-    }) ?? 0;
+    probe();
   }
 
   return {
@@ -218,11 +366,12 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
       }
       input = { appearance, choice, systemDark };
       refresh(appearance, systemDark, choice);
-      if (request) return;
+      if (!input || request) return;
+      watch();
       const controller = request = new AbortController();
       const { signal } = controller;
       const generation = ++sequence;
-      const images = [...new Set(Object.values(choice.assets))];
+      const images = [...new Set([...Object.values(choice.assets), ...(choice.custom_css?.assets ?? [])])];
       const files = new Map([...new Set([...images, ...choice.fonts.map(font => font.src)])]
         .map(path => [path, fetchThemeAsset(api, choice, path, signal)]));
       const update = () => {
@@ -230,7 +379,10 @@ export function createThemeRuntime(doc: Document, api: AssetApi, fail: (choice: 
       };
       const unavailable = (error: unknown) => {
         const status = (error as { status?: number } | null)?.status;
-        if (!signal.aborted && (status === 404 || status === 409)) fail(choice, false);
+        if (!signal.aborted && (status === 404 || status === 409)) {
+          stop();
+          fail(choice, false);
+        }
       };
       for (const path of images) {
         void files.get(path)!.then(blob => {

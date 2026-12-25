@@ -122,3 +122,28 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 `assets` 把插画槽位映射到 `assets/` 内的 PNG、JPEG 或 WebP。每个声明资源最多 1 MiB，每包最多 32 个声明资源，总大小最多 8 MiB。主题配置中的替换资源从包内已声明的插画选择。关键文字与背景在浅色和深色中分别校验，低于 2.0:1 拒绝，低于 4.5:1 提示。
 
 主题停用时会回到潮汐青。打开 `?baseline-ui=1` 可跳过当前主题并在顶部停用它、恢复默认或退出安全模式。
+
+### 包内受限样式（宿主 1.5.0+）
+
+在色板上声明 `"styles": "styles/paper.css"`，也可以按级联顺序声明最多两个路径（如 `["styles/common.css", "styles/paper.css"]`）。设置 `"min_pa_version": "1.5.0"`。旧的纯 Token 主题无需改动清单或重新确认指纹。CSS 文件改变则属于包内容更新，需要重新确认；样式不授予网络权限，也不改变 `static_theme` 的零 Python 执行方式。
+
+```css
+[data-neko-part="header"] {
+  background-color: rgb(255 254 250 / 88%);
+  background-image: theme-asset("assets/paper-grain.webp");
+  backdrop-filter: blur(8px);
+}
+:root[data-resolved-theme="dark"] [data-neko-part="header"] {
+  background-color: rgb(25 31 36 / 88%);
+}
+[data-neko-part="md-root"] > p {
+  color: var(--text-body);
+  line-height: 1.6;
+}
+```
+
+- **部位**：`shell`、`sidebar`、`header`、`chat-thread`、`bubble-assistant` 只接受选中自身的非继承式装饰；只有 `header`、`bubble-assistant` 可增加少量内边距。为避免裁切或移动保护区，`shell`、`sidebar` 的圆角最多 8px，`shell`、`chat-thread` 不支持背景滤镜。
+- **叶子**：`welcome`、`bubble-user`、`composer`、`thinking`、`md-root`、`md-code`、`md-table`、`viz-card` 支持局部排版和间距；仅允许一层受限的语义子标签，例如 `md-root > p` 或 `composer textarea`。支持 `:hover`、`:focus-within`、`:focus-visible`、`:active`。装饰伪元素限叶子、空内容、负层级和有界尺寸，不接收指针事件。
+- **语法**：支持受限颜色、渐变、边框、阴影、字体、`@media`、属性形式 `@supports` 和本地 `@keyframes`；私有 `--theme-*` 变量限颜色，宿主视觉变量只读。禁止 `url()`、`!important`、`@import`、自定义 `@layer`、任意后代/类名选择器、控制可见性和任意定位。校验失败时整个包拒绝加载，而不是尝试修补 CSS。减少动效模式仍由宿主接管。
+- **资源与配额**：`theme-asset()` 只接受 `assets/` 内的包图片，计入 1 MiB/资源和 32 个声明资源的现有上限；CSS 最多引用 16 个不同图片。宿主鉴权下载后提供 Blob URL；未声明文件不可通过主题资产接口读取。每色板合计最多 32 KiB、每包 CSS 合计最多 64 KiB；每色板最多 200 条规则、每条最多 8 个选择器、最多 1,000 条声明、单值最多 128 个有效 token；条件最多两层、最多 8 组动画且每组最多 10 帧。
+- **恢复**：`config.palettes[色板ID].disable_package_styles: true` 只停用包内样式，不更改 Token、插画或字体，也不改变包指纹。CSS 不进入 8 KiB 首屏快照，不注入插件 iframe；`?baseline-ui=1` 或 `#baseline-ui` 可跳过整套插件主题。

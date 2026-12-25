@@ -2864,7 +2864,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             pluginDirectory.refresh();
           } : undefined}
           restore={() => appearance.select("tide")} exit={appearance.exitBaseline} />}
-        <header className={category ? `space-page-header ${tone(category)}` : ""}>
+        <header data-neko-part="header" className={category ? `space-page-header ${tone(category)}` : ""}>
           {!locked && brand}
           {!locked && chat && <WorkspaceNav slots={workspaceNav} go={go} mobile />}
           {!locked && chat ? (

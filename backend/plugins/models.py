@@ -87,6 +87,8 @@ class Package:
     http_client: PluginHttpClient | None = field(default=None, repr=False)
     audit_warnings: tuple[str, ...] = ()
     audit_complete: bool = False
+    theme_palettes: dict | None = field(default=None, repr=False)
+    theme_asset_types: dict | None = field(default=None, repr=False)
 
     @property
     def id(self):

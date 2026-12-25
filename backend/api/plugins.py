@@ -166,7 +166,7 @@ async def detail(plugin_id: str, response: Response):
     response.headers["Cache-Control"] = "no-store"
     service = get_host()
     try:
-        return service.public(service.get(plugin_id))
+        return service.public(service.get(plugin_id), detail=True)
     except manager.PluginError as exc:
         raise HTTPException(exc.status, str(exc)) from None
 

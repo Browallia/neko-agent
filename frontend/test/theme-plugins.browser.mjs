@@ -18,6 +18,18 @@ const palette = {
     dark: { "--bg-canvas": "#212622", "--accent-primary": "#add6b9" } },
   swatches: { light: ["#fdfcf6", "#e5f0ea", "#276b5b"], dark: ["#212622", "#243328", "#add6b9"] },
 };
+const marker = ':not([data-neko-protected], [data-neko-protected] *)';
+const cssAsset = "assets/paper-grain.png";
+const CSS_HASH = "b".repeat(16);
+const styledPalette = { ...palette, has_package_styles: true, custom_css: {
+  css: `@layer neko.theme {
+[data-neko-part="header"]${marker} { background-image: var(--neko-theme-css-asset-0, none); backdrop-filter: blur(8px); }
+[data-neko-part="composer"]${marker}:not(:has([data-neko-protected])) { animation: neko-theme-test-soft 2s ease; transition: background-color 2s ease; }
+:root[data-resolved-theme="dark"] [data-neko-part="header"]${marker} { background-color: #567890; }
+@keyframes neko-theme-test-soft { 0% { color: red; } 100% { color: blue; } }
+}`,
+  assets: [cssAsset], rule_count: 6, bytes: 478, config_hash: CSS_HASH,
+} };
 const marketFunction = { id: "neko-notifier", name: "通知助手", description: "发送提醒",
   latest_version: "1.0.0", runtime_type: "python_inproc" };
 const warningPalette = { ...palette, id: "neon", name: "霓虹午夜", english_name: "Neon", extends: "ink",
@@ -54,13 +66,13 @@ function applyOverrides(plugin, overrides) {
 
 async function open(t, options = {}) {
   const page = await (options.engine ?? browser).newPage({ viewport: options.mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
-    reducedMotion: "reduce", colorScheme: "light", hasTouch: Boolean(options.mobile) });
+    reducedMotion: options.motion ?? "reduce", colorScheme: "light", hasTouch: Boolean(options.mobile) });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
   page.setDefaultTimeout(8500);
   const state = {
-    plugins: [item(ID, palette), item("neko-theme-neon", warningPalette, false, true)],
+    plugins: [item(ID, options.css ? styledPalette : palette), item("neko-theme-neon", warningPalette, false, true)],
     requested: [],
     delay: 0,
     assetGate: undefined,
@@ -70,19 +82,24 @@ async function open(t, options = {}) {
     reject: false,
     received: null,
   };
-  await page.addInitScript(({ saved, key, fp, tokens, local }) => {
+  await page.addInitScript(({ saved, key, fp, tokens, local, forgedCss }) => {
     if (window !== window.top) return;
     if (!local) localStorage.agentToken ||= "neko_dev_browser-test";
     if (saved && !sessionStorage.hasThemeFixture) {
       sessionStorage.hasThemeFixture = "1";
       localStorage.palette = key;
-      localStorage["neko.theme_cache.v1"] = JSON.stringify({ key, base: "tide", name: "松风手账", motion: "default", fingerprint: fp, tokens });
+      localStorage["neko.theme_cache.v1"] = JSON.stringify({ key, base: "tide", name: "松风手账", motion: "default", fingerprint: fp, tokens, custom_css: forgedCss });
     }
     const create = URL.createObjectURL.bind(URL), revoke = URL.revokeObjectURL.bind(URL);
     window.themeUrls = { made: [], revoked: [] };
     URL.createObjectURL = blob => { const url = create(blob); window.themeUrls.made.push(url); return url; };
     URL.revokeObjectURL = url => { window.themeUrls.revoked.push(url); revoke(url); };
-  }, { key: KEY, fp: FP, saved: options.saved, tokens: palette.tokens, local: options.local });
+  }, { key: KEY, fp: FP, saved: options.saved, tokens: palette.tokens, local: options.local, forgedCss: options.forgedCss });
+  if (options.csp) await page.route(url + "/", async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, headers: { ...response.headers(),
+      "Content-Security-Policy": "img-src 'self' blob: data:; font-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self';" } });
+  });
   if (options.noJs) await page.route("**/src/main.tsx", route => route.abort());
   const sandbox = { mode: "sandbox_html", status: "ok", rendered: true, live_render: true, plugin_id: "other-plugin",
     plugin_name: "示例", view_id: "sandbox", title: "色板预览沙箱", height_hint: 160, max_height: 250,
@@ -159,8 +176,9 @@ async function screenshot(page, name) {
 }
 
 test("first paint uses the cached scalar palette without the application bundle", async t => {
-  const { page, state } = await open(t, { noJs: true, saved: true });
+  const { page, state } = await open(t, { noJs: true, saved: true, forgedCss: styledPalette.custom_css });
   assert.equal(await page.locator("html").getAttribute("data-plugin-palette"), KEY);
+  assert.doesNotMatch(await page.locator("#neko-theme-bootstrap").textContent(), /neko-theme-test-soft/);
   assert.equal(await page.locator("html").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(253, 252, 246)");
   assert.equal(await page.locator('meta[name="theme-color"]').getAttribute("content"), "#fdfcf6");
   assert.equal(state.requested.length, 0);
@@ -433,4 +451,137 @@ test("loopback asset requests refresh a rotated token and retry without locking 
   assert.deepEqual(state.assetTokens.sort(), ["Bearer theme-loopback-1", "Bearer theme-loopback-1",
     "Bearer theme-loopback-1", "Bearer theme-loopback-2", "Bearer theme-loopback-2"]);
   assert.equal(await page.locator("html").getAttribute("data-plugin-palette"), "plugin:neko-theme-neon:neon");
+});
+
+
+test("package CSS mounts progressively, honors reduced motion and never enters the scalar snapshot", async t => {
+  const { page, state } = await open(t, { deferGoto: true, css: true, local: true, csp: true });
+  const asset = Promise.withResolvers();
+  t.after(asset.resolve);
+  state.assetGate = asset.promise;
+  await page.goto(url);
+  const panel = await picker(page);
+  await panel.getByRole("button", { name: /松风手账/ }).click();
+  const style = page.locator("#neko-plugin-theme");
+  await style.waitFor({ state: "attached" });
+  assert.match(await style.textContent(), /neko-theme-test-soft/);
+  const header = page.locator('[data-neko-part="header"]');
+  assert.equal(await header.evaluate(node => getComputedStyle(node).backgroundImage), "none");
+  assert.equal(await header.evaluate(node => getComputedStyle(node).backdropFilter), "none");
+  assert.deepEqual(await page.locator('[data-neko-part="composer"]').evaluate(node => {
+    const style = getComputedStyle(node);
+    return [style.animationName, style.transitionProperty];
+  }), ["none", "none"]);
+  const snapshot = await page.evaluate(() => localStorage["neko.theme_cache.v1"]);
+  assert.ok(Buffer.byteLength(snapshot) <= 8192);
+  assert.doesNotMatch(snapshot, /custom_css|config_hash|paper-grain/);
+  asset.resolve();
+  await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-neko-part="header"]')).backgroundImage.includes("blob:"));
+  assert.equal(state.localTokenRequests, 1);
+  assert.deepEqual(state.assetTokens, ["Bearer theme-loopback-1", "Bearer theme-loopback-1"]);
+  assert.ok(state.requested.some(path => path.endsWith(cssAsset)));
+  const sandbox = page.frameLocator("iframe.pvc-sandbox-frame");
+  await sandbox.getByRole("button", { name: "插件状态" }).evaluate(button => button.click());
+  assert.equal(await sandbox.getByRole("button", { name: "已保留" }).count(), 1);
+  const outbound = [];
+  await page.route("https://example.invalid/**", route => { outbound.push(route.request().url()); return route.abort(); });
+  const blocked = await page.evaluate(async () => {
+    const result = new Promise(resolve => window.addEventListener("securitypolicyviolation",
+      event => resolve(event.effectiveDirective), { once: true }));
+    const example = document.createElement("img");
+    example.src = "https://example.invalid/blocked.png";
+    document.body.append(example);
+    return result;
+  });
+  assert.equal(blocked, "img-src");
+  assert.deepEqual(outbound, []);
+  await panel.getByRole("button", { name: "深色", exact: true }).click();
+  assert.equal(await header.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(86, 120, 144)");
+  await page.evaluate(() => { location.hash = "#baseline-ui"; });
+  await page.getByRole("region", { name: "安全基线模式" }).waitFor();
+  assert.equal(await style.count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.themeUrls.revoked), await page.evaluate(() => window.themeUrls.made));
+  const before = state.requested.length;
+  await page.goto(url + "?baseline-ui=1");
+  await page.getByRole("region", { name: "安全基线模式" }).waitFor();
+  assert.equal(await style.count(), 0);
+  assert.equal(state.requested.length, before);
+});
+
+test("CSS-only pending and mounted textures are retired on switch and device lock", async t => {
+  const { page, state } = await open(t, { css: true });
+  const panel = await picker(page);
+  const asset = Promise.withResolvers();
+  t.after(asset.resolve);
+  state.assetGate = asset.promise;
+  await panel.getByRole("button", { name: /松风手账/ }).click();
+  await page.waitForFunction(key => document.documentElement.dataset.pluginPalette === key, KEY);
+  await panel.getByRole("button", { name: /琥珀暖纸/ }).click();
+  await page.waitForFunction(() => document.documentElement.dataset.palette === "hearth");
+  asset.resolve();
+  assert.equal(await page.locator("#neko-plugin-theme").count(), 0);
+  await panel.getByRole("button", { name: /松风手账/ }).click();
+  await page.waitForFunction(() => window.themeUrls.made.length >= 2);
+  await panel.getByRole("button", { name: "管理主题 →" }).click();
+  state.reject = true;
+  await page.locator(".theme-plugin-tile").filter({ hasText: "松风手账" }).getByRole("button", { name: "配置", exact: true }).click();
+  await page.getByRole("heading", { name: "访问主会话" }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.themeUrls.revoked), await page.evaluate(() => window.themeUrls.made));
+  assert.equal(await page.locator("#neko-plugin-theme").count(), 0);
+});
+
+test("normal host entry motion does not trip the probe; delayed protected dialogs are checked", async t => {
+  const { page } = await open(t, { css: true, motion: "no-preference" });
+  const panel = await picker(page);
+  await panel.getByRole("button", { name: /松风手账/ }).click();
+  await page.waitForFunction(key => document.documentElement.dataset.pluginPalette === key, KEY);
+  const topology = await page.evaluate(() => [...document.querySelectorAll("[data-neko-part]")]
+    .filter(node => node.querySelector("[data-neko-protected]") &&
+      !["shell", "sidebar", "header", "chat-thread", "bubble-assistant"].includes(node.dataset.nekoPart))
+    .map(node => node.dataset.nekoPart));
+  assert.deepEqual(topology, []);
+  await page.keyboard.press("Escape");
+  await page.evaluate(async () => {
+    const native = document.createElement("dialog");
+    native.id = "native-approval-probe";
+    native.className = "modal-sheet";
+    native.dataset.nekoProtected = "approval-card";
+    native.textContent = "确认操作";
+    document.querySelector(".workspace").append(native);
+    native.showModal();
+    await Promise.all(native.getAnimations().map(animation => animation.finished));
+  });
+  assert.equal(await page.locator("html").getAttribute("data-plugin-palette"), KEY);
+  await page.evaluate(() => {
+    const native = document.querySelector("#native-approval-probe");
+    native.close();
+    native.style.pointerEvents = "none";
+    native.showModal();
+  });
+  await page.getByText("已从「松风手账」恢复默认潮汐青").waitFor();
+  assert.equal(await page.locator("#neko-plugin-theme").count(), 0);
+});
+
+test("late entrance obstruction blows only the effective CSS fuse and corrected config can reapply", async t => {
+  const { page, state } = await open(t, { css: true });
+  const panel = await picker(page);
+  await panel.getByRole("button", { name: /松风手账/ }).click();
+  await page.waitForFunction(key => document.documentElement.dataset.pluginPalette === key, KEY);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => {
+    const bounds = document.querySelector(".sidebar-theme").getBoundingClientRect();
+    const sample = document.createElement("div");
+    Object.assign(sample.style, { position: "fixed", top: `${bounds.y}px`, left: `${bounds.x}px`,
+      width: `${bounds.width}px`, height: `${bounds.height}px`, backgroundColor: "white", zIndex: "10000" });
+    document.body.append(sample);
+  });
+  await page.getByText("已从「松风手账」恢复默认潮汐青").waitFor();
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage["neko.theme_blocked.v1"])), [`${ID}:${FP}:${CSS_HASH}`]);
+  const { custom_css: _, ...scalarOnly } = styledPalette;
+  state.plugins[0].theme.palettes = [scalarOnly];
+  await page.reload();
+  const recovered = await picker(page);
+  await recovered.getByRole("button", { name: /松风手账/ }).click();
+  await page.waitForFunction(key => document.documentElement.dataset.pluginPalette === key, KEY);
+  assert.doesNotMatch(await page.locator("#neko-plugin-theme").textContent(), /neko-theme-test-soft/);
 });

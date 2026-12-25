@@ -231,11 +231,11 @@ def read_package(source, *, builtins, config_path, vault, validate_values):
     for path, (_, limit) in workbench_assets(manifest).items():
         if path not in files or len(files[path]) > limit:
             raise ValueError(f"工作台资源文件缺失或过大：{path}")
-    palettes = None
+    palettes = types = None
     manifest_bytes = json.dumps(manifest, sort_keys=True).encode()
     if manifest["runtime"]["type"] == "static_theme":
         palettes = theme_validator.normalize_theme(manifest["theme"])
-        theme_validator.validate_files(palettes, files)
+        types = theme_validator.validate_files(palettes, files, plugin_id)
         digest = hashlib.sha256(b"NEKO-PLUGIN-STATIC-V1\0" + manifest_bytes)
         extra_files = sorted(files.keys() - {"plugin.json"})
     else:
@@ -307,6 +307,8 @@ def read_package(source, *, builtins, config_path, vault, validate_values):
         cfg,
         values,
         origin=origin,
+        theme_palettes=palettes,
+        theme_asset_types=types,
     )
 
 
@@ -528,8 +530,7 @@ def prepare_theme_config(package, patch, clear):
         raise PluginError("配置包含未知字段")
     cfg = package.config | patch
     try:
-        palettes = theme_validator.normalize_theme(package.manifest["theme"])
-        theme_validator.compile_theme(palettes, cfg.get("palettes", {}))
+        theme_validator.compile_theme(package.theme_palettes, cfg.get("palettes", {}))
     except ValueError as exc:
         raise PluginError(str(exc)) from None
     return cfg, json.dumps(cfg, ensure_ascii=False, allow_nan=False), {}

@@ -10,9 +10,10 @@ export function createLocalThemeAssetClient(fetcher: typeof fetch = fetch) {
     if (!pending) {
       // Token acquisition belongs to this session, not to any one asset request.
       const signal = session.signal;
-      pending = api("plugins/themes/local-token", { method: "POST", signal })
+      pending = api("plugins/themes/local-token", { method: "POST", signal, redirect: "error" })
         .then(response => response.json()).then(({ token }) => {
           signal.throwIfAborted();
+          if (typeof token !== "string" || !token || /[^!-~]/.test(token)) throw Error("无效的主题资源令牌");
           return credential = { token };
         }).finally(() => {
           if (!signal.aborted) pending = undefined;
@@ -35,7 +36,7 @@ export function createLocalThemeAssetClient(fetcher: typeof fetch = fetch) {
         signal.throwIfAborted();
         const headers = new Headers(options.headers);
         headers.set("Authorization", "Bearer " + sent.token);
-        const response = await fetcher("./api/" + path, { ...options, cache: "no-store", headers, signal });
+        const response = await fetcher("./api/" + path, { ...options, cache: "no-store", redirect: "error", headers, signal });
         // Concurrent 401s for an old credential must not invalidate its replacement.
         if (response.status === 401 && credential === sent) credential = undefined;
         return response;

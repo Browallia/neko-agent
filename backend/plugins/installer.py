@@ -312,7 +312,7 @@ def stage(directory, kind, location, plugin_id):
         from .theme_validator import normalize_theme, validate_files
 
         try:
-            validate_files(normalize_theme(manifest["theme"]), selected)
+            validate_files(normalize_theme(manifest["theme"]), selected, actual_id)
         except ValueError as exc:
             raise SourceError(str(exc)) from exc
     else:

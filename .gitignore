@@ -153,3 +153,5 @@ tests/*
 
 !tests/test_plugin_digest_bus.py
 !tests/test_dreaming_plugin_digest.py
+
+!tests/test_theme_css_sanitizer.py

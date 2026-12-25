@@ -205,7 +205,6 @@ class PluginManager:
 
     async def read_theme_asset(self, plugin_id, path, fingerprint):
         from .models import is_package_active
-        from .theme_validator import asset_types, normalize_theme
 
         async with self.lock:
             package = self.get(plugin_id)
@@ -217,7 +216,7 @@ class PluginManager:
                 raise PluginError("主题未启用", 404)
             if fingerprint is not None and fingerprint != package.fingerprint:
                 raise PluginError("主题版本已变更", 409)
-            types = asset_types(normalize_theme(package.manifest["theme"]))
+            types = package.theme_asset_types
             if path not in types:
                 raise PluginError("主题资源不存在", 404)
             # Serve the trusted immutable snapshot, without reopening filesystem paths.
@@ -236,13 +235,14 @@ class PluginManager:
             navigation=self.navigation,
         )
 
-    def public(self, package):
+    def public(self, package, *, detail=False):
         return view_runtime.public(
             package,
             navigation=self.navigation,
             host_preferences=self.host_preferences,
             package_skills_view=self.package_skills_view,
             package_views_view=self.package_views_view,
+            detail=detail,
         )
 
     validate_values = staticmethod(package_store.validate_values)

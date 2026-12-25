@@ -842,7 +842,12 @@ def load_manifest(package: Path):
         if "repository" in manifest:
             require(isinstance(manifest["repository"], str) and re.fullmatch(r"https://[^\s]+", manifest["repository"]),
                     "无效的仓库 URL")
-        normalize_theme(manifest.get("theme"))
+        palettes = normalize_theme(manifest.get("theme"))
+        require(
+            not any("styles" in palette for palette in palettes.values())
+            or min_version >= version_key("1.5.0"),
+            "包内 CSS 要求 min_pa_version 至少为 1.5.0",
+        )
         return manifest
     require(
         isinstance(runtime, dict) and runtime.get("type") == "python_inproc",

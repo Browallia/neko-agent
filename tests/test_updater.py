@@ -560,7 +560,15 @@ def test_static_cache_and_build_headers(tmp_path):
     for path in ("/", "/index.html", "/sw.js"):
         response = client.get(path)
         assert response.headers["Cache-Control"] == "no-cache, must-revalidate"
-        assert client.get(path, headers={"If-None-Match": response.headers["etag"]}).status_code == 304
+        cached = client.get(path, headers={"If-None-Match": response.headers["etag"]})
+        assert cached.status_code == 304
+        if path.endswith(".js"):
+            assert "Content-Security-Policy" not in response.headers
+        else:
+            csp = response.headers["Content-Security-Policy"]
+            assert cached.headers["Content-Security-Policy"] == csp
+            assert "img-src 'self' blob: data:" in csp and "font-src 'self' blob: data:" in csp
+            assert "style-src 'self' 'unsafe-inline'" in csp and "script-src" not in csp
     assert "immutable" in client.get("/assets/main-Abc123_-.js").headers["Cache-Control"]
     assert client.get("/.neko-release-meta.json").status_code == 404
 

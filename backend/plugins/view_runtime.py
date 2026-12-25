@@ -301,20 +301,39 @@ def set_badge(package, count, label, tone, *, packages, navigation):
         )
 
 
-def theme_metadata(package, *, editing=False):
-    from .theme_validator import asset_types, compile_theme, normalize_theme
+def theme_metadata(package, *, editing=False, detail=False):
+    from .theme_validator import compile_theme
 
-    palettes = normalize_theme(package.manifest["theme"])
-    return {
+    palettes = package.theme_palettes
+    overrides = package.config.get("palettes", {})
+    result = {
         "plugin_id": package.id,
         "fingerprint": package.fingerprint,
-        "palettes": compile_theme(palettes, package.config.get("palettes", {})),
-        **({
-            "images": sorted(path for path, mime in asset_types(palettes).items() if mime.startswith("image/")),
-            "defaults": compile_theme(palettes, {}),
-            "overrides": package.config.get("palettes", {}),
-        } if editing else {}),
+        "has_custom_css": any(item.get("has_package_styles") for item in palettes.values()),
+        "palettes": compile_theme(palettes, overrides),
     }
+    if editing:
+        defaults = compile_theme(palettes, {})
+        for default in defaults:
+            default.pop("custom_css", None)
+        result.update(
+            defaults=defaults,
+            images=sorted(path for path, mime in package.theme_asset_types.items()
+                          if mime.startswith("image/")),
+            overrides=overrides,
+        )
+    if detail:
+        # Raw files are authenticated detail-only data. They must never be used
+        # as a style source, and each physical file is serialized just once.
+        paths = dict.fromkeys(path for item in palettes.values() for path in item.get("styles", ()))
+        if paths:
+            result["package_styles"] = {path: package.files[path].decode("utf-8") for path in paths}
+            for item in result["palettes"]:
+                base = palettes[item["id"]]
+                if base.get("has_package_styles"):
+                    item["package_style_paths"] = base["styles"]
+                    item["preview_css"] = base["preview_css"]
+    return result
 
 
 def active_themes(packages):
@@ -330,7 +349,7 @@ def active_themes(packages):
 
 
 def public(
-    package, *, navigation, host_preferences, package_skills_view, package_views_view
+    package, *, navigation, host_preferences, package_skills_view, package_views_view, detail=False
 ):
     fields = package.schema.get("properties", {})
     cfg = dict(package.config)
@@ -360,7 +379,7 @@ def public(
             logger.warning("插件 %s 状态面板读取失败", package.id)
     docs_meta = docs.metadata(package.manifest, package.files)
     return {
-        **({"theme": theme_metadata(package, editing=True)} if package.is_static_theme else {}),
+        **({"theme": theme_metadata(package, editing=True, detail=detail)} if package.is_static_theme else {}),
         "workspace_nav": secrets.redact_data(navigation(package))
         if status == "active" and package.instance
         else [],

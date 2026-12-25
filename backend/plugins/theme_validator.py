@@ -1,11 +1,17 @@
 """Validate and normalize the declarative appearance of a static plugin."""
 
+import hashlib
 import json
 import re
 from functools import cache
 from pathlib import Path, PurePosixPath
 
 from .manifest import require, safe_doc_path
+from .theme_css_sanitizer import (
+    MAX_CSS_ASSETS,
+    MAX_PACKAGE_CSS,
+    sanitize_stylesheets,
+)
 
 
 @cache
@@ -233,6 +239,7 @@ def normalize_theme(theme):
                 "assets",
                 "fonts",
                 "thinking",
+                "styles",
             ),
             "色板",
         )
@@ -275,6 +282,18 @@ def normalize_theme(theme):
             "assets": _assets(item.get("assets", {})),
             "thinking": _thinking(item.get("thinking", {})),
         }
+        if "styles" in item:
+            paths = item["styles"]
+            if isinstance(paths, str):
+                paths = [paths]
+            require(
+                isinstance(paths, list) and 1 <= len(paths) <= 2
+                and all(safe_doc_path(path) and path.startswith("styles/")
+                        and path.endswith(".css") for path in paths)
+                and len(set(paths)) == len(paths),
+                "主题样式须为 1–2 个 styles/ 下的 .css 文件",
+            )
+            palette["styles"] = paths
         compile_palette(palette)
         palettes[key] = palette
     return palettes
@@ -283,7 +302,9 @@ def normalize_theme(theme):
 def compile_palette(base, overrides=None, image_paths=()):
     """Compile the validated inputs into scalar declarations for the theme layer."""
     override = {} if overrides is None else overrides
-    _object(override, ("extends", "tokens", "assets", "thinking"), "覆写")
+    _object(override, ("extends", "tokens", "assets", "thinking", "disable_package_styles"), "覆写")
+    require(isinstance(override.get("disable_package_styles", False), bool),
+            "disable_package_styles 须为布尔值")
     inherited = override.get("extends", base["extends"])
     require(
         isinstance(inherited, str) and inherited in builtin_palettes(),
@@ -315,6 +336,10 @@ def compile_palette(base, overrides=None, image_paths=()):
         "thinking": thinking,
         "assets": {slot: path for slot, path in assets.items() if path is not None},
     }
+    palette.pop("styles", None)
+    palette.pop("preview_css", None)
+    if override.get("disable_package_styles"):
+        palette.pop("custom_css", None)
     palette["contrast_warnings"] = _contrast(palette)
     inherited_tokens = builtin_palettes()[inherited]
     palette["swatches"] = {}
@@ -336,7 +361,7 @@ def asset_types(palettes):
         for path, media_type in (
             [
                 (path, IMAGE_TYPES[PurePosixPath(path).suffix.lower()])
-                for path in palette["assets"].values()
+                for path in (*palette["assets"].values(), *palette.get("custom_css", {}).get("assets", ()))
             ]
             + [(face["src"], "font/woff2") for face in palette["fonts"]]
         )
@@ -353,12 +378,47 @@ def _magic(data, media_type):
     return data.startswith(b"wOF2")
 
 
-def validate_files(palettes, files):
+def compile_package_styles(palettes, files, namespace):
+    require(sum(map(len, files.values())) <= MAX_PACKAGE_BYTES, "主题包总大小不得超过 8 MiB")
+    if not any("styles" in palette for palette in palettes.values()):
+        return
+    require(sum(len(data) for path, data in files.items() if path.lower().endswith(".css"))
+            <= MAX_PACKAGE_CSS, "主题包 CSS 总大小不得超过 64 KiB")
+    all_css_assets = set()
+    colors = builtin_palettes()["tide"]["light"].keys() - {"--brand-ollama", "--brand-local"}
+    for key, palette in palettes.items():
+        paths = palette.get("styles")
+        if not paths:
+            continue
+        sources = {}
+        for path in paths:
+            require(path in files, f"主题样式文件缺失：{path}")
+            sources[path] = files[path]
+        families = {}
+        for index, face in enumerate(palette["fonts"]):
+            families.setdefault(face["family"], index)
+        try:
+            compiled = sanitize_stylesheets(sources, colors=colors, families=families,
+                                            namespace=f"{namespace}:{key}")
+        except ValueError as exc:
+            raise ValueError(f"色板 {key}（{'、'.join(paths)}）：{exc}") from None
+        all_css_assets.update(compiled.assets)
+        palette["has_package_styles"] = True
+        palette["preview_css"] = compiled.preview_css
+        palette["custom_css"] = {
+            "css": compiled.css,
+            "assets": list(compiled.assets),
+            "rule_count": compiled.rule_count,
+            "bytes": compiled.bytes,
+            "config_hash": hashlib.sha256(compiled.css.encode()).hexdigest()[:16],
+        }
+    require(len(all_css_assets) <= MAX_CSS_ASSETS, "主题包 CSS 最多引用 16 个不同图片")
+
+
+def validate_files(palettes, files, namespace=""):
+    compile_package_styles(palettes, files, namespace)
     types = asset_types(palettes)
-    require(
-        len(types) <= 32 and sum(map(len, files.values())) <= MAX_PACKAGE_BYTES,
-        "主题包最多 32 个资源，且总大小不得超过 8 MiB",
-    )
+    require(len(types) <= 32, "主题包最多 32 个资源")
     require(
         not any(
             PurePosixPath(name).suffix.lower() in {".py", ".pyw", ".pyc", ".pyo"}
