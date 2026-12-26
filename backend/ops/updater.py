@@ -81,9 +81,13 @@ def quiesce(client, path, tx, old, *, rollback=False):
     def check_cancel():
         return not rollback and cancelled(path, tx)
 
-    if not server_ctl.wait_idle(client, old, WAIT_IDLE, cancelled=check_cancel, root=path.parent):
-        raise UpdateError("server did not become idle before the deadline")
-    server_ctl.request(old, {"action": "quiesce", "id": tx["id"], "enabled": True})
+    lease = server_ctl.DrainLease(old, tx["id"], WAIT_IDLE)
+    try:
+        if not server_ctl.wait_idle(client, old, WAIT_IDLE, cancelled=check_cancel, root=path.parent, lease=lease):
+            raise UpdateError("server did not become idle before the deadline")
+        server_ctl.request(old, {"action": "quiesce", "id": tx["id"], "enabled": True})
+    finally:
+        lease.release()
     if not server_ctl.wait_idle(client, old, TIMEOUT, cancelled=check_cancel, root=path.parent):
         raise UpdateError("active requests did not finish draining")
 

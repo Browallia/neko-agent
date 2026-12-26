@@ -13,7 +13,8 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
+from datetime import UTC, datetime
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
@@ -25,11 +26,111 @@ from backend.ops.terminal_qr import render_terminal_qr
 from backend.safety.secret_detector import redact_secrets
 
 POLL = 0.2
+CONTROL_LOCK_TIMEOUT = 2
 IDLE_SETTLE = 1.0
+WAIT_IDLE = 900
+DRAIN_TTL = 120
+DRAIN_HEARTBEAT = 30
+CANCELLABLE = {"scheduled", "draining"}
+UPDATE_DRAINING = {"draining", "rollback_draining"}
+UNSUCCESSFUL = {"failed", "deferred_busy", "rolled_back", "cancelled"}
 
 
 class RestartError(Exception):
     pass
+
+
+class RestartCancelled(RestartError):
+    pass
+
+
+def restart_status(path):
+    try:
+        return runtime.read_json(path / "restart_status.json")
+    except FileNotFoundError:
+        return {}
+
+
+def cancel_marker(path, state):
+    return path / f'cancel-restart-{state["id"]}'
+
+
+def check_cancelled(path, state):
+    if cancel_marker(path, state).exists():
+        raise RestartCancelled("restart cancelled")
+
+
+def leave_cancellable_phase(path, state, status, **changes):
+    # Serialize cancellation with committing to stop or ending the wait.
+    deadline = time.monotonic() + CONTROL_LOCK_TIMEOUT
+    while True:
+        try:
+            fd = runtime.lock_file(path / "restart-control.lock")
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+    try:
+        if state.get("status") in CANCELLABLE:
+            check_cancelled(path, state)
+        update(path, state, status, **changes)
+    finally:
+        os.close(fd)
+
+
+def drain_wake(app):
+    if app is None or (scheduler := getattr(app.state, "chat_scheduler", None)) is None:
+        return None
+    loop = asyncio.get_running_loop()
+    return lambda: loop.call_soon_threadsafe(scheduler.kick)
+
+
+def set_control_drain(path, payload, app):
+    drain_id = payload.get("id")
+    if not isinstance(drain_id, str) or not drain_id:
+        raise RestartError("missing drain identity")
+    enabled = payload["enabled"]
+    if type(enabled) is not bool:
+        raise RestartError("invalid drain state")
+    if not enabled:
+        events.set_draining(drain_id, False)
+        return
+    state = restart_status(path)
+    tx = update_gate.transaction(path)
+    if state.get("id") == drain_id and state["status"] in CANCELLABLE:
+        check_cancelled(path, state)
+        reason = "restart"
+    elif tx.get("id") == drain_id and tx["status"] in UPDATE_DRAINING:
+        reason = "update"
+    else:
+        raise RestartError("no matching drain in progress")
+    ttl = payload.get("ttl", DRAIN_TTL)
+    if type(ttl) is not int or not 0 < ttl <= DRAIN_TTL:
+        raise RestartError("invalid drain lease")
+    if not events.set_draining(drain_id, True, ttl=ttl, reason=reason, wake=drain_wake(app)):
+        raise RestartError("another drain is in progress")
+
+
+def cancel_restart(path, server, restart_id, reason=None):
+    fd = runtime.lock_file(path / "restart-control.lock")
+    try:
+        state = restart_status(path)
+        if (
+            state.get("id") != restart_id or state.get("status") not in CANCELLABLE
+            or not runtime.same_instance(server, {
+                "pid": state.get("old_pid"), "started_at": state.get("old_started_at"),
+            })
+        ):
+            raise RestartError("no cancellable restart in progress")
+        marker = cancel_marker(path, state)
+        if not marker.exists():
+            runtime.write_json(marker, {"reason": reason})
+        events.set_draining(restart_id, False)
+    finally:
+        os.close(fd)
+    events.publish("update_status")
+    return {"status": "cancelling", "id": restart_id}
 
 
 def update(path, state, status, **changes):
@@ -51,6 +152,9 @@ def request(server, payload):
 
 def validated_options(raw):
     options = {}
+    triggered_by = raw.get("triggered_by_subtask_id")
+    if type(triggered_by) is int and 0 < triggered_by < 2**63:
+        options["triggered_by_subtask_id"] = triggered_by
     for key, maximum in (("wait_idle", 86400), ("delay", 86400), ("timeout", 3600)):
         value = raw[key]
         if type(value) is not int or not (int(key == "timeout") <= value <= maximum):
@@ -96,17 +200,31 @@ async def handle_control(path, policy, reader, writer, app=None):
         if payload.get("action") == "restart":
             options = validated_options(payload)
             response = await schedule(path, server, policy, options)
+        elif payload.get("action") == "drain":
+            set_control_drain(path, payload, app)
+            response = {"status": "ok"}
+        elif payload.get("action") == "cancel_restart":
+            reason = payload.get("reason")
+            if reason is not None and (not isinstance(reason, str) or len(reason) > 200):
+                raise RestartError("invalid cancellation reason")
+            response = cancel_restart(path, server, payload.get("id"), reason)
         elif payload.get("action") == "quiesce":
             transaction = update_gate.transaction(path)
             if transaction.get("id") != payload.get("id") or transaction["status"] not in {
                 "draining", "rollback_draining", "cutover", "rolling_back", "failed",
             }:
                 raise RestartError("no matching update in progress")
-            events.set_quiesced(payload["enabled"] is True)
+            enabled = payload["enabled"] is True
+            events.set_quiesced(enabled)
+            if not enabled and (wake := drain_wake(app)) is not None:
+                wake()
             response = {"status": "ok"}
         elif payload.get("action") == "stop":
             state = runtime.read_json(path / "restart_status.json")
-            stop = state["status"] == "stopping" and state["id"] == payload.get("id")
+            stop = (
+                state["status"] == "stopping" and state["id"] == payload.get("id")
+                and not cancel_marker(path, state).exists()
+            )
             if not stop:
                 raise RestartError("no matching stop in progress")
             response = {"status": "stopping"}
@@ -171,6 +289,11 @@ async def schedule(path, server, policy, options):
     state = {
         "id": uuid.uuid4().hex, "old_pid": server["pid"], "old_started_at": server["started_at"],
         "new_pid": None, "mode": server["managed_by"], "error": None,
+        "wait_idle": options["wait_idle"],
+        "deadline_at": datetime.fromtimestamp(
+            time.time() + options["wait_idle"] + options["delay"], UTC,
+        ).isoformat(),
+        "triggered_by_subtask_id": options.get("triggered_by_subtask_id"),
     }
     try:
         update(path, state, "scheduled")
@@ -191,6 +314,7 @@ async def schedule(path, server, policy, options):
         raise RestartError(error) from exc
     finally:
         os.close(fd)
+    events.publish("update_status")
     return {"status": "scheduled", "id": state["id"], "status_file": str(path / "restart_status.json")}
 
 
@@ -218,15 +342,47 @@ def is_idle(health):
     )
 
 
-def wait_idle(client, server, seconds, *, cancelled=lambda: False, root=None):
+class DrainLease:
+    def __init__(self, server, drain_id, seconds):
+        self.server = server
+        self.drain_id = drain_id
+        self.deadline = time.monotonic() + seconds
+        self.renew_at = float("-inf")
+        self.supported = True
+
+    def renew(self):
+        now = time.monotonic()
+        if not self.supported or now < self.renew_at:
+            return
+        ttl = min(DRAIN_TTL, max(2 * DRAIN_HEARTBEAT, int(self.deadline - now) + DRAIN_HEARTBEAT))
+        try:
+            request(self.server, {"action": "drain", "id": self.drain_id, "enabled": True, "ttl": ttl})
+        except RestartError as exc:
+            # A newly installed controller can still restart a server running the previous release.
+            if self.renew_at != float("-inf") or str(exc) != "unknown control action":
+                raise
+            self.supported = False
+        self.renew_at = now + DRAIN_HEARTBEAT
+
+    def release(self):
+        if self.supported:
+            with suppress(OSError, ValueError, RestartError):
+                request(self.server, {"action": "drain", "id": self.drain_id, "enabled": False})
+
+
+def wait_idle(client, server, seconds, *, cancelled=lambda: False, root=None, lease=None, observe=None):
     deadline = time.monotonic() + seconds
     idle_since = None
     while True:
         if cancelled():
             raise RestartError("update cancelled")
+        if lease is not None:
+            lease.renew()
         health = probe(client, server, root)
         if not runtime.same_instance(health, server):
             raise RestartError("old server failed its identity or health check")
+        if observe is not None:
+            observe(health)
         now = time.monotonic()
         if is_idle(health):
             idle_since = now if idle_since is None else idle_since
@@ -408,7 +564,7 @@ def stop_standalone(path, old, state, options):
             def exited():
                 return process_identity(old["pid"]) != identity
 
-        update(path, state, "stopping")
+        leave_cancellable_phase(path, state, "stopping")
         request(old, {"action": "stop", "id": state["id"]})
         if not wait_stopped(old, exited, timeout):
             if not options["force_kill"] or exited():
@@ -419,19 +575,55 @@ def stop_standalone(path, old, state, options):
 
 
 def run_restart(client, path, old, state, options, policy, *, expected_version=None):
-    timeout = options["timeout"]
     try:
         rollback = runtime.rollback_command()
     except ValueError as exc:
         raise RestartError(str(exc)) from exc
-    time.sleep(options["delay"])
+    lease = None if options["force"] else DrainLease(old, state["id"], options["delay"] + options["wait_idle"])
+    try:
+        return restart_with_lease(client, path, old, state, options, policy, rollback, expected_version, lease)
+    except RestartCancelled:
+        marker = cancel_marker(path, state)
+        update(path, state, "cancelled", cancel_reason=runtime.read_json(marker).get("reason"))
+    finally:
+        if lease is not None:
+            lease.release()
+
+
+def restart_with_lease(client, path, old, state, options, policy, rollback, expected_version, lease):
+    timeout = options["timeout"]
+
+    def check_cancel():
+        if state.get("status") in CANCELLABLE:
+            check_cancelled(path, state)
+        return False
+
+    delay_until = time.monotonic() + options["delay"]
+    while True:
+        check_cancel()
+        if lease is not None:
+            lease.renew()
+        remaining = delay_until - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(POLL, remaining))
+
     old_health = probe(client, old, path.parent)
     if not runtime.same_instance(old_health, old):
         raise RestartError("old server failed its identity or health check")
-    if not options["force"]:
-        update(path, state, "draining")
-        if not wait_idle(client, old, options["wait_idle"], root=path.parent):
-            update(path, state, "deferred_busy", error="application did not become idle")
+    if lease is not None:
+        update(path, state, "draining", deadline_at=datetime.fromtimestamp(
+            time.time() + options["wait_idle"], UTC,
+        ).isoformat())
+
+        def observe(health):
+            busy = {key: health.get(key) for key in ("active_subtasks", "busy_reasons")}
+            if any(state.get(key) != value for key, value in busy.items()):
+                update(path, state, "draining", **busy)
+
+        if not wait_idle(client, old, options["wait_idle"], root=path.parent,
+                         cancelled=check_cancel, lease=lease, observe=observe):
+            leave_cancellable_phase(path, state, "deferred_busy", error="application did not become idle")
             return
     if policy[0] == "standalone":
         stop_standalone(path, old, state, options)
@@ -439,7 +631,7 @@ def run_restart(client, path, old, state, options, policy, *, expected_version=N
     def restart(reference, version):
         if policy[0] == "standalone":
             return start_replacement(client, path, old, state, timeout, expected_version=version)
-        update(
+        leave_cancellable_phase(
             path, state, "stopping", verify_by=time.time() + 2 * timeout,
             expected_version=version, rollback_verification=rolled_back,
         )
@@ -453,6 +645,8 @@ def run_restart(client, path, old, state, options, policy, *, expected_version=N
     rolled_back = False
     try:
         pid = restart(old, expected_version)
+    except RestartCancelled:
+        raise
     except (OSError, ValueError, KeyError, RestartError) as exc:
         if rollback is None:
             raise
@@ -490,7 +684,9 @@ def worker(path, options):
         error = str(exc) if isinstance(exc, RestartError) else f"restart failed ({type(exc).__name__})"
         update(path, state, "failed", error=error)
         return 1
-    return int(state["status"] in {"failed", "deferred_busy", "rolled_back"})
+    finally:
+        cancel_marker(path, state).unlink(missing_ok=True)
+    return int(state["status"] in UNSUCCESSFUL)
 
 
 def reconcile_status(path):
@@ -499,8 +695,16 @@ def reconcile_status(path):
     except BlockingIOError:
         return
     try:
-        state = runtime.read_json(path / "restart_status.json")
-        if state["status"] in runtime.TERMINAL:
+        drain = events.drain_info()
+        if drain is not None:
+            events.set_draining(drain["id"], False)
+        state = restart_status(path)
+        if not state or state["status"] in runtime.TERMINAL:
+            return
+        if state["status"] in CANCELLABLE and cancel_marker(path, state).exists():
+            marker = cancel_marker(path, state)
+            update(path, state, "cancelled", cancel_reason=runtime.read_json(marker).get("reason"))
+            marker.unlink(missing_ok=True)
             return
         if "verify_by" not in state:
             update(path, state, "failed", error="restart helper exited before completing the restart")
@@ -531,13 +735,15 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     restart = commands.add_parser("restart")
     restart.add_argument("--detach", action="store_true")
-    restart.add_argument("--wait-idle", type=int, default=60)
+    restart.add_argument("--wait-idle", type=int, default=WAIT_IDLE)
     restart.add_argument("--delay", type=int, default=0)
     restart.add_argument("--timeout", type=int, default=30)
     restart.add_argument("--expected-version")
     restart.add_argument("--force", action="store_true", help="skip waiting for idle")
     restart.add_argument("--force-kill", action="store_true", help="allow SIGKILL after a stop timeout")
     commands.add_parser("status")
+    cancel = commands.add_parser("cancel")
+    cancel.add_argument("--reason")
     pair_cmd = commands.add_parser("pair")
     pair_cmd.add_argument("--json", action="store_true", dest="as_json", help="output pairing details as JSON")
     pair_cmd.add_argument("--url", help="override base URL for the pairing link")
@@ -558,6 +764,11 @@ def main():
         if args.command == "status":
             reconcile_status(path)
             result = runtime.read_json(status_file)
+        elif args.command == "cancel":
+            server = runtime.read_json(path / "server.json")
+            result = request(server, {
+                "action": "cancel_restart", "id": restart_status(path).get("id"), "reason": args.reason,
+            })
         elif args.command == "pair":
             if args.url:
                 format_pair_url(args.url, "AAAAAAAA")
@@ -602,7 +813,10 @@ def main():
                         print("No reachable external address detected. Pass --url <base-url> to render a QR code.")
             return 0
         else:
-            options = validated_options(vars(args))
+            subtask_id = os.getenv("NEKO_SUBTASK_ID", "")
+            options = validated_options({
+                **vars(args), "triggered_by_subtask_id": int(subtask_id) if re.fullmatch(r"[0-9]{1,19}", subtask_id) else None,
+            })
             server = runtime.read_json(path / "server.json")
             if not runtime.has_identity(server):
                 raise RestartError("server registration is missing a valid process identity")
@@ -619,7 +833,7 @@ def main():
                     reconcile_status(path)
                     time.sleep(POLL)
         print(json.dumps(result))
-        return int(result["status"] in {"failed", "deferred_busy", "rolled_back"})
+        return int(result["status"] in UNSUCCESSFUL)
     except RestartError as exc:
         print(json.dumps({"status": "failed", "error": str(exc)}), file=sys.stderr)
     except FileNotFoundError:

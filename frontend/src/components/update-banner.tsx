@@ -55,6 +55,7 @@ export function VersionNotice({ build, onRefresh, update, onOpen }: {
   onOpen: () => void;
 }) {
   if (build) return <UpdateBanner build={build} onRefresh={onRefresh} />;
+  if (update.restartNotice) return <RestartBanner update={update} />;
   if (!update.announce) return null;
 
   const transaction = update.info?.pending_update;
@@ -84,6 +85,24 @@ export function VersionNotice({ build, onRefresh, update, onOpen }: {
         </button>
       </div>
       {error && <span className="release-error" role="alert">{error}</span>}
+    </section>
+  );
+}
+
+function RestartBanner({ update }: { update: VersionUpdate }) {
+  if (!update.restartNotice) return null;
+  return (
+    <section className="update-banner release-notice restart-notice" aria-label="服务重启">
+      <span role="status">{update.restartNotice}</span>
+      <div className="release-actions">
+        {update.canDismissRestart && <button type="button" className="pill"
+          onClick={update.dismissRestart}>忽略</button>}
+        {update.canCancelRestart && <button type="button" className="pill"
+          disabled={Boolean(update.busy)} onClick={() => void update.action("cancelRestart")}>取消重启</button>}
+        {update.restartLabel && <button type="button" className="pill update-primary"
+          disabled={Boolean(update.busy)} onClick={() => void update.action("restart")}>{update.restartLabel}</button>}
+      </div>
+      {update.restartError && <span className="release-error" role="alert">{update.restartError}</span>}
     </section>
   );
 }
@@ -125,7 +144,9 @@ export function VersionDialog({ open, onDismiss, build, onRefresh, update }: {
         <DialogClose />
       </header>
       <div className="version-dialog-body">
-        {open && build && <UpdateBanner build={build} onRefresh={onRefresh} />}
+        {open && (build
+          ? <UpdateBanner build={build} onRefresh={onRefresh} />
+          : <RestartBanner update={update} />)}
         <VersionPanel update={update} inDialog />
       </div>
     </ModalDialog>

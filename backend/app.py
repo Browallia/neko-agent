@@ -500,6 +500,7 @@ async def health(request: Request):
             build_id=request.app.state.build_id,
             db_schema_version=DB_SCHEMA_VERSION,
             busy_reasons=busy,
+            draining_for_restart=events.is_draining(),
             pid=os.getpid(),
             started_at=request.app.state.started_at,
             version=server_runtime.VERSION,
@@ -1512,7 +1513,7 @@ async def continuation_worker(app):
         try:
             # MCP tools can schedule from another process sharing this SQLite database.
             if (
-                not events.is_quiesced() and not has_queued_user_messages()
+                not events.is_quiesced() and not events.is_draining() and not has_queued_user_messages()
                 and await asyncio.to_thread(continuations.has_ready)
             ):
                 lock = chat_lock(app)
@@ -1522,7 +1523,7 @@ async def continuation_worker(app):
                     scheduler = get_chat_scheduler(app)
                     with scheduler.admission:
                         ready = (
-                            None if events.is_quiesced() or has_queued_user_messages()
+                            None if events.is_quiesced() or events.is_draining() or has_queued_user_messages()
                             else continuations.next_turn()
                         )
                     if ready:
@@ -1847,7 +1848,8 @@ def respond(
         )
         with scheduler.admission:
             busy = (
-                getattr(request.app.state, "chat_execution", None) is not None
+                events.is_draining()
+                or getattr(request.app.state, "chat_execution", None) is not None
                 or has_queued_user_messages()
                 or (getattr(request.app.state, "chat_lock", None) is not None
                     and request.app.state.chat_lock.locked())
@@ -1933,6 +1935,12 @@ def immediate_chat(turn):
 
 
 def accept_chat(scheduler, turn, legacy, busy):
+    if not busy and events.is_draining():
+        with scheduler.admission:
+            meta = scheduler.queued_meta.get(turn["id"])
+            if meta is not None:
+                meta.legacy = None
+                busy = True
     scheduler.kick()
     if legacy is not None:
         if busy:

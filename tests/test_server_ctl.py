@@ -19,6 +19,7 @@ from backend.core import events
 from backend.ops import server_ctl, server_runner
 from backend.ops import server_runtime as runtime
 from backend.runtime import app_mcp
+from backend.version import VERSION
 
 REPO = Path(__file__).resolve().parents[1]
 RUNNER = [sys.executable, "-m", "backend.ops.server_runner"]
@@ -30,11 +31,20 @@ import os
 import sys
 from pathlib import Path
 
-from backend.ops.server_runner import main
-from backend.runtime import runners
+from backend import app as web
+from backend.ops import server_runtime as runtime
+from backend.ops.server_runner import Server, main
+from backend.runtime import continuations, runners
 from backend.runtime.adapters.process import cli_env, managed_process, subtask_env
+from backend.safety.broker import get_approval_broker
+from backend.safety.policy import get_policy_engine
 
 async def run(task, *args, **kwargs):
+    if task["prompt"] != "Schedule a test restart":
+        return runners.RunnerResult(text="Queued task ran.")
+    continuations.schedule(task["message_id"], continuations.Schedule(
+        wait_for_subtask_ids=[task["id"]], instruction="Resume after the restart.",
+    ))
     # Simulate a native CLI shell in the real managed process group.
     env = cli_env({**subtask_env(task["id"]), "PYTHONPATH": os.environ["PYTHONPATH"]})
     async with managed_process(
@@ -42,12 +52,30 @@ async def run(task, *args, **kwargs):
         os.getcwd(), env,
     ) as process:
         assert (await process.stdout.readline()).startswith(b'{"status": "scheduled"')
+        decision = get_policy_engine().evaluate("run_command", {"command": "rm -rf ./test-directory"})
+        grant = await get_approval_broker().request_and_wait("run_command", decision, ttl_override=12)
+        assert grant.approved
         async with asyncio.timeout(6):
             while not Path("subtask-may-finish").exists():
                 await asyncio.sleep(0.04)
     return runners.RunnerResult(text="Restart scheduled by test subtask.")
 
+original_startup = Server.startup
+
+async def startup(self, sockets=None):
+    await original_startup(self, sockets)
+    if self.started:
+        path = runtime.agent_home() / "runtime/server.json"
+        registration = runtime.read_json(path)
+        registration["argv"] = sys.orig_argv
+        runtime.write_json(path, registration)
+
+def reply(turn):
+    yield {"delta": "Continuation resumed."}
+
+Server.startup = startup
 runners.run_subtask = run
+web.continuation_reply = reply
 main()
 """
 
@@ -118,7 +146,7 @@ def test_health_is_read_only_and_redacted(monkeypatch):
                 if full:
                     assert health.json().keys() == {
                         "status", "pid", "version", "started_at", "active_chat", "active_subtasks",
-                        "build_id", "db_schema_version", "busy_reasons",
+                        "build_id", "db_schema_version", "busy_reasons", "draining_for_restart",
                     }
                     assert health.json()["pid"] == os.getpid()
                 else:
@@ -377,6 +405,136 @@ main()
     assert state["new_pid"] is None
     assert backend.ctl("status").returncode == 1
     assert backend.health()["started_at"] == old["started_at"]
+    assert not backend.health()["draining_for_restart"]
+    notice = backend.http.get("/api/version", headers=backend.auth).json()["restart_status"]
+    assert notice["status"] == "deferred_busy"
+    assert notice["active_subtasks"] == 1
+
+
+
+def test_expired_drain_wakes_chat_and_allows_admission(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(events, "monotonic", lambda: now)
+
+    async def check():
+        nonlocal now
+        sub = events.subscribe()
+        wake = asyncio.Event()
+        try:
+            assert events.set_draining("restart", True, ttl=12, wake=wake.set)
+            assert (await sub[1].get())["type"] == "update_status"
+            with events.activity("subtask_dispatch", start_work=True) as admitted:
+                assert not admitted
+            with events.activity("active_request") as admitted:
+                assert admitted
+            now += 12
+            with events.activity("subtask_dispatch", start_work=True) as admitted:
+                assert admitted
+            assert wake.is_set() and events.drain_info() is None
+            assert (await sub[1].get())["type"] == "update_status"
+        finally:
+            events.set_draining("restart", False)
+            events.unsubscribe(sub)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("end", ["cancel", "crash"])
+def test_restart_api_cancels_or_recovers_from_helper_crash(backend, end):
+    backend.start([sys.executable, "-c", """
+from backend import app as web
+from backend.ops.server_runner import main
+from backend.runtime import runners, subtasks
+
+async def run(*args, **kwargs):
+    return runners.RunnerResult(text="Queue resumed.")
+
+def reply(*args, **kwargs):
+    yield {"delta": "Chat resumed."}
+
+runners.run_subtask = run
+web.queued_chat_reply = reply
+subtasks.active_count = lambda: 1
+main()
+"""])
+    start = backend.http.post("/api/system/restart", headers=backend.auth)
+    assert start.status_code == 202, start.text
+    state = backend.phase("draining")
+    assert state["wait_idle"] == 900
+    assert start.json()["id"] == state["id"]
+    task = backend.http.post("/api/subtasks", headers=backend.auth,
+                            json={"prompt": "Wait until admission opens", "target_provider": "ollama"})
+    assert task.status_code == 201
+    url = f"/api/subtasks/{task.json()['id']}"
+    assert backend.http.get(url, headers=backend.auth).json()["status"] == "queued"
+    chat = backend.http.post("/api/chat/send", headers=backend.auth,
+                             json={"text": "Wait for the restart", "provider": "ollama"})
+    assert chat.status_code == 200, chat.text
+    assert chat.json()["status"] == chat.json()["turn"]["steer_status"] == "queued"
+    chat_id = chat.json()["turn"]["id"]
+    assert not backend.health()["active_chat"]
+    if end == "cancel":
+        stale = backend.http.post("/api/system/restart/cancel", headers=backend.auth, json={"id": "old"})
+        assert stale.status_code == 409
+        result = backend.http.post("/api/system/restart/cancel", headers=backend.auth, json={"id": state["id"]})
+        assert result.status_code == 202, result.text
+        expected = "cancelled"
+    else:
+        os.kill(state["helper_pid"], signal.SIGKILL)
+        expected = "failed"
+
+    until(lambda: not backend.health()["draining_for_restart"], timeout=7)
+    backend.phase(expected)
+    status = backend.http.get("/api/version", headers=backend.auth).json()["restart_status"]
+    assert status["status"] == expected
+    until(lambda: backend.http.get(url, headers=backend.auth).json()["status"] == "done")
+
+    def chat_completed():
+        messages = backend.http.get("/api/messages", headers=backend.auth).json()["messages"]
+        return any(turn["id"] == chat_id and turn["steer_status"] == "done" for turn in messages)
+
+    until(chat_completed)
+
+
+def test_restart_build_drift_and_status_are_broadcast(monkeypatch, tmp_path):
+    from backend.api import updates
+
+    async def check():
+        path = runtime.runtime_dir(tmp_path)
+        monkeypatch.setattr(web.config, "ROOT", tmp_path)
+        monkeypatch.setattr(web.config, "PROJECT_ROOT", tmp_path)
+        monkeypatch.setattr(updates, "CHECK_WATCH_INTERVAL", 0.03)
+        dist = tmp_path / "frontend/dist"
+        dist.mkdir(parents=True)
+        monkeypatch.setitem(web.app.state._state, "build_id", f"{VERSION}+source")
+        started_at = web.app.state.started_at
+        sub = events.subscribe()
+        watcher = asyncio.create_task(updates.Discovery().watch_transaction())
+        try:
+            await asyncio.sleep(0)
+            (dist / "index.html").write_text("New build")
+            assert (await asyncio.wait_for(sub[1].get(), 2))["type"] == "update_status"
+            server = httpx.ASGITransport(app=web.app)
+            async with httpx.AsyncClient(transport=server, base_url="http://localhost") as client:
+                async def version():
+                    response = await client.get("/api/version")
+                    assert response.status_code == 200
+                    return response.json()
+
+                assert (await version())["build_drift"]
+                server_ctl.update(path, {"id": "restart", "old_pid": os.getpid(),
+                                         "old_started_at": started_at}, "deferred_busy")
+                assert (await asyncio.wait_for(sub[1].get(), 2))["type"] == "update_status"
+                assert (await version())["restart_status"]["status"] == "deferred_busy"
+                monkeypatch.setitem(web.app.state._state, "started_at", "replacement")
+                assert (await version())["restart_status"] is None
+        finally:
+            watcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher
+            events.unsubscribe(sub)
+
+    asyncio.run(check())
 
 
 def test_force_kill_replaces_a_server_that_ignores_sigterm(backend):
@@ -428,20 +586,54 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
     assert os.getsid(draining["helper_pid"]) == draining["helper_pid"]
     assert os.getpgid(draining["helper_pid"]) != os.getpgid(old["pid"])
     assert backend.health()["active_subtasks"] == 1
+    assert backend.health()["draining_for_restart"]
+    assert draining["triggered_by_subtask_id"] == task_id
     duplicate = backend.ctl("restart", "--detach")
     assert duplicate.returncode == 1
     assert "another restart is in progress" in duplicate.stderr
+
+    def post_task(prompt):
+        response = backend.http.post("/api/subtasks", headers=backend.auth,
+                                     json={"prompt": prompt, "target_provider": "ollama"})
+        assert response.status_code == 201, response.text
+        return response.json()["id"]
+
+    queued = post_task("Run after restart")
+    discarded = post_task("Cancel during restart")
+    assert backend.http.post(f"/api/subtasks/{discarded}/cancel", headers=backend.auth).status_code == 200
+
+    def approvals():
+        response = backend.http.get("/api/approvals", headers=backend.auth, params={"status": "pending"})
+        assert response.status_code == 200
+        return response.json()["items"]
+
+    approval = until(approvals)[0]
+    detail = backend.http.get(f"/api/subtasks/{task_id}", headers=backend.auth)
+    assert detail.status_code == 200 and detail.json()["status"] == "waiting_approval"
+    time.sleep(0.55)  # A worker poll would normally fill the slot freed by approval.
+    assert backend.http.get(f"/api/subtasks/{queued}", headers=backend.auth).json()["status"] == "queued"
+    resolved = backend.http.post(f"/api/approvals/{approval['id']}/resolve", headers=backend.auth,
+                                 json={"decision": "once"})
+    assert resolved.status_code == 200, resolved.text
     (backend.cwd / "subtask-may-finish").touch()
     status = backend.phase("verified", "failed")
     assert status["status"] == "verified", status
     assert status["mode"] == "standalone"
     assert status["new_pid"] != old["pid"]
     assert backend.http.get("/api/context", headers=backend.auth).status_code == 200
+    assert backend.http.get("/api/version", headers=backend.auth).json()["restart_status"] is None
     task = backend.http.get(f"/api/subtasks/{task_id}", headers=backend.auth).json()
     assert (task["status"], task["attempt"]) == ("done", 1)
     messages = backend.http.get("/api/messages", headers=backend.auth).json()["messages"]
     message = next(turn for turn in messages if turn["id"] == task["message_id"])
     assert "Restart scheduled by test subtask." in message["reply"]
+    until(lambda: backend.http.get(f"/api/subtasks/{queued}", headers=backend.auth).json()["status"] == "done")
+
+    def continued():
+        messages = backend.http.get("/api/messages", headers=backend.auth).json()["messages"]
+        return any((turn.get("continuation_meta") or {}).get("completed_at") for turn in messages)
+
+    until(continued)
     record = runtime.read_json(backend.runtime / "server.json")
     assert record["cwd"] == str(backend.cwd)
     assert TOKEN not in json.dumps(record)

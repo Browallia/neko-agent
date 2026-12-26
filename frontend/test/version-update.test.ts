@@ -69,12 +69,22 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean }
     info.pending_update = { status: "downloading", target_version: info.latest_version ?? undefined };
     return Response.json(info.pending_update);
   };
+  let restartBody: unknown;
   const api = async (path: string, options?: RequestInit) => {
     requests.push((options?.method || "GET") + " " + path);
     assert.ok(options?.signal);
     signals.push(options.signal);
     if (path === "system/update/apply") return apply();
     if (path === "system/update/check") return check();
+    if (path === "system/restart") {
+      info.restart_status = { id: "next-restart", status: "scheduled" };
+      return Response.json(info.restart_status);
+    }
+    if (path === "system/restart/cancel") {
+      restartBody = JSON.parse(String(options?.body));
+      info.restart_status = { id: info.restart_status!.id, status: "cancelled" };
+      return Response.json(info.restart_status);
+    }
     return read();
   };
   let refreshes = 0;
@@ -101,7 +111,8 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean }
     setApply: (handler: typeof apply) => { apply = handler; },
     setRead: (handler: typeof read) => { read = handler; },
     setCheck: (handler: typeof check) => { check = handler; },
-    publish: (type: "sync" | "update_status" = "update_status") => act(async () => listener?.({ type })),
+    restartBody: () => restartBody,
+    publish: (type: "sync" | "update_status" | "server_restarting" = "update_status") => act(async () => listener?.({ type })),
     render: (build = "", settingsOpen = false, enabled = true) => act(async () => {
       root.render(createElement(App, { build, settingsOpen, enabled }));
     }),
@@ -418,4 +429,65 @@ test("a newer disk version without a release shows source restart guidance", asy
   assert.match(dialog.querySelector(".version-drift")!.textContent, /本机已下载 v0.9.3，当前运行 v0.9.0/);
   assert.equal(dialog.querySelector("details:not([open]) code")?.textContent, "python -m backend.ops.server_ctl restart");
   assert.doesNotMatch(dialog.textContent, /已是最新版本|一键平滑更新/);
+});
+
+
+test("restart broadcasts show waiting and reconnecting, then clear on the new instance", async (t) => {
+  const app = mount(t);
+  const notice = () => app.container.querySelector(".restart-notice");
+  await app.render();
+  assert.equal(notice(), null);
+  app.info.can_restart = true;
+  app.info.restart_status = { id: "restart", status: "draining", active_subtasks: 2 };
+  await app.publish();
+  assert.match(notice()!.textContent, /等待当前工作完成后重启（还有 2 项任务进行中）/);
+  assert.match(notice()!.textContent, /取消重启/);
+  await app.publish("server_restarting");
+  assert.match(notice()!.textContent, /正在重启，连接恢复后会自动继续/);
+  assert.equal(notice()!.querySelector("button"), null);
+  app.info.restart_status = null;
+  await app.publish("sync");
+  assert.equal(notice(), null);
+  await app.render("0.9.0+fresh");
+  assert.match(app.container.querySelector(".update-banner")!.textContent, /界面已更新/);
+});
+
+test("dismissal follows restart attempt and build, with retry and cancellation", async (t) => {
+  const app = mount(t);
+  const notice = () => app.container.querySelector(".restart-notice");
+  app.info.can_restart = true;
+  app.info.restart_status = { id: "first", status: "deferred_busy" };
+  await app.render();
+  assert.match(notice()!.textContent, /等了太久，服务暂未重启/);
+  await app.click("忽略", ".restart-notice");
+  await app.publish();
+  assert.equal(notice(), null);
+  app.info.restart_status = { id: "second", status: "failed" };
+  await app.publish();
+  assert.match(notice()!.textContent, /服务重启未成功/);
+  await app.click("重试重启", ".restart-notice");
+  assert.ok(app.requests.includes("POST system/restart"));
+  await app.click("取消重启", ".restart-notice");
+  assert.deepEqual(app.restartBody(), { id: "next-restart" });
+  assert.equal(notice(), null);
+  app.info.build_drift = true;
+  app.info.disk_build_id = "fresh";
+  await app.publish();
+  assert.match(notice()!.textContent, /界面已有新改动，重启后生效/);
+  await app.click("忽略", ".restart-notice");
+  app.info.disk_build_id = "newer";
+  await app.publish();
+  assert.match(notice()!.textContent, /平滑重启/);
+});
+
+test("non-admin clients see restart progress without write buttons", async (t) => {
+  const app = mount(t);
+  const notice = () => app.container.querySelector(".restart-notice");
+  app.info.can_restart = false;
+  app.info.restart_status = { id: "restart", status: "scheduled" };
+  await app.render();
+  assert.equal(notice()!.querySelector("button"), null);
+  app.info.restart_status.status = "deferred_busy";
+  await app.publish();
+  assert.deepEqual([...notice()!.querySelectorAll("button")].map(button => button.textContent), ["忽略"]);
 });

@@ -17,6 +17,10 @@ type VersionInfo = {
   latest_release?: LatestRelease | null;
   disk_version?: string | null;
   restart_required?: boolean;
+  build_drift?: boolean;
+  disk_build_id?: string;
+  can_restart?: boolean;
+  restart_status?: { id: string; status: string; active_subtasks?: number } | null;
   update_available: boolean;
   can_check: boolean;
   can_apply: boolean;
@@ -30,7 +34,7 @@ type VersionInfo = {
   };
 };
 
-type Action = "check" | "apply" | "cancel";
+type Action = "check" | "apply" | "cancel" | "restart" | "cancelRestart";
 type Api = (path: string, options?: RequestInit) => Promise<Response>;
 
 const stages: Record<string, string> = {
@@ -69,6 +73,8 @@ export function useVersionUpdate(
   const [dismissed, setDismissed] = useState(() => {
     try { return window.localStorage.getItem(dismissedKey); } catch { return null; }
   });
+  const [dismissedRestart, setDismissedRestart] = useState("");
+  const [reconnecting, setReconnecting] = useState(false);
   const run = useRef<(kind: Action) => Promise<void>>(async () => {});
 
   useEffect(() => {
@@ -80,6 +86,8 @@ export function useVersionUpdate(
       setShowOutcome(false);
       setActionError(undefined);
       setLoadError("");
+      setDismissedRestart("");
+      setReconnecting(false);
       onManualUpdate(false);
       return;
     }
@@ -87,6 +95,7 @@ export function useVersionUpdate(
     let read: AbortController | undefined;
     let acting = false;
     let refreshAfterAction = false;
+    let previousRestartId: string | undefined;
     let previousTransaction: VersionInfo["pending_update"] | undefined;
 
     function accept(data: VersionInfo) {
@@ -100,6 +109,7 @@ export function useVersionUpdate(
         setActionError(error => error?.kind === "apply" ? undefined : error);
       }
       previousTransaction = transaction;
+      previousRestartId = data.restart_status?.id;
       setInfo(data);
       setLoadError("");
       if (!cancellable.has(status)) setCancelling(false);
@@ -130,12 +140,22 @@ export function useVersionUpdate(
       setBusy(kind);
       setActionError(undefined);
       if (kind === "check") setChecked(false);
+      if (kind === "restart") setDismissedRestart("");
       if (kind === "apply") {
         setShowOutcome(true);
         onManualUpdate(true);
       }
       try {
-        const response = await api("system/update/" + kind, { method: "POST", signal: lifecycle.signal });
+        const path = kind === "restart" ? "system/restart"
+          : kind === "cancelRestart" ? "system/restart/cancel" : "system/update/" + kind;
+        const response = await api(path, {
+          method: "POST",
+          signal: lifecycle.signal,
+          ...(kind === "cancelRestart" && {
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: previousRestartId }),
+          }),
+        });
         const data = await response.json();
         if (lifecycle.signal.aborted) return;
         if (kind === "check") {
@@ -145,14 +165,16 @@ export function useVersionUpdate(
           setInfo(current => current && {
             ...current, pending_update: { status: data.status, target_version: data.target_version },
           });
-        } else {
+        } else if (kind === "cancel") {
           setCancelling(true);
           onManualUpdate(false);
         }
       } catch (error) {
         if (lifecycle.signal.aborted) return;
         if (kind === "apply") onManualUpdate(false);
-        setActionError({ kind, message: (error as Error).message });
+        const message = kind === "restart" ? "暂时无法发起重启，请稍后再试。"
+          : kind === "cancelRestart" ? "暂时无法取消重启，请稍后再试。" : (error as Error).message;
+        setActionError({ kind, message });
       } finally {
         acting = false;
         if (!lifecycle.signal.aborted) {
@@ -164,6 +186,8 @@ export function useVersionUpdate(
     };
 
     const unsubscribe = subscribe(({ type }) => {
+      if (type === "server_restarting") setReconnecting(true);
+      if (type === "sync" || type === "offline") setReconnecting(false);
       if (type === "sync" || type === "update_status") void load();
     });
     void load();
@@ -180,12 +204,38 @@ export function useVersionUpdate(
   const noticeVersion = showTransaction && busy !== "apply" && !applyError
     ? transaction?.target_version || latest : latest;
 
+  const restart = info?.restart_status;
+  const waiting = restart?.status === "scheduled" || restart?.status === "draining";
+  const switching = (reconnecting && !updating) || restart?.status === "stopping" || restart?.status === "starting"
+    || restart?.status === "verifying" || restart?.status === "rolling_back";
+  const restartFailed = restart?.status === "failed" || restart?.status === "rolled_back";
+  const timedOut = restart?.status === "deferred_busy";
+  const restartKey = JSON.stringify([restart?.id, restart?.status, info?.disk_build_id]);
+  const restartNotice = busy === "restart" ? "正在安排重启…"
+    : switching ? "正在重启，连接恢复后会自动继续。"
+    : waiting ? "正在等待当前工作完成后重启"
+      + (restart.active_subtasks ? `（还有 ${restart.active_subtasks} 项任务进行中）` : "")
+      + "。新任务会在重启后自动开始。"
+    : restartKey === dismissedRestart ? ""
+    : timedOut ? "等了太久，服务暂未重启。你可以稍后再试。"
+    : restartFailed ? "服务重启未成功，可以再试一次。"
+    : info?.build_drift && !updating ? "界面已有新改动，重启后生效。" : "";
+  const restartError = actionError?.kind === "restart" || actionError?.kind === "cancelRestart"
+    ? actionError.message : undefined;
+
   return {
     info, latest, busy, checked,
+    restartNotice,
+    restartError,
+    canCancelRestart: Boolean(info?.can_restart && waiting && !switching),
+    restartLabel: info?.can_restart && !waiting && !switching && !updating
+      ? timedOut ? "重新平滑重启" : restartFailed ? "重试重启" : "平滑重启" : "",
+    canDismissRestart: !waiting && !switching && busy !== "restart",
+    dismissRestart: () => setDismissedRestart(restartKey),
     pending,
     canCancel: Boolean(info?.can_apply && cancellable.has(status)),
     stage: stages[status],
-    error: actionError?.message || loadError || info?.last_error || info?.pending_update.error,
+    error: (restartError ? undefined : actionError?.message) || loadError || info?.last_error || info?.pending_update.error,
     applyError,
     action: (kind: Action) => run.current(kind),
     noticeVersion,

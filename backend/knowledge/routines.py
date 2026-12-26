@@ -337,7 +337,7 @@ def run(sid, manual=False, now=None):
         is_dream = probe["kind"] == "dreaming"
         is_weekly = probe["kind"] == "weekly_briefing"
 
-    with events.activity("dreaming" if is_dream else "briefing") as admitted:
+    with events.activity("dreaming" if is_dream else "briefing", start_work=not manual) as admitted:
         if not admitted:
             if manual:
                 raise HTTPException(503, "服务正在更新")
@@ -551,7 +551,7 @@ def _incremental_topics(now):
             return
     if not aux_llm.routes():
         return
-    with events.activity("topic_backfill") as admitted:
+    with events.activity("topic_backfill", start_work=True) as admitted:
         if not admitted:
             return
         with topic_backfill.exclusive() as available:
@@ -629,7 +629,7 @@ async def todo_scheduler():
     last_artifact_cleanup = None
     while True:
         now = datetime.now()
-        with events.activity("todo_scheduler") as admitted:
+        with events.activity("todo_scheduler", start_work=True) as admitted:
             if admitted:
                 try:
                     await asyncio.to_thread(todos.dispatch_due, now)

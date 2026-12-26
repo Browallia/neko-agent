@@ -498,10 +498,12 @@ def test_quiesce_uses_runtime_parent_for_both_health_probes(monkeypatch, tmp_pat
     client = object()
     calls = []
 
-    def wait_idle(actual_client, old, timeout, *, cancelled, root):
+    def wait_idle(actual_client, old, timeout, *, cancelled, root, lease=None):
         assert actual_client is client
         assert old is server
         assert not cancelled()
+        if lease is not None:
+            lease.renew()
         calls.append((timeout, root))
         return True
 
@@ -513,7 +515,11 @@ def test_quiesce_uses_runtime_parent_for_both_health_probes(monkeypatch, tmp_pat
     monkeypatch.setattr(server_ctl, "request", request)
     updater.quiesce(client, path, {"id": "test"}, server, rollback=rollback)
     assert calls == [
-        (updater.WAIT_IDLE, root), {"action": "quiesce", "id": "test", "enabled": True}, (updater.TIMEOUT, root),
+        {"action": "drain", "id": "test", "enabled": True, "ttl": server_ctl.DRAIN_TTL},
+        (updater.WAIT_IDLE, root),
+        {"action": "quiesce", "id": "test", "enabled": True},
+        {"action": "drain", "id": "test", "enabled": False},
+        (updater.TIMEOUT, root),
     ]
 
 
@@ -532,8 +538,8 @@ def test_version_api_requires_explicit_update_authority(monkeypatch, tmp_path):
     monkeypatch.setattr(web, "LAN", web.trusted_lan("192.168.1.1/24"))
     remote = TestClient(web.app, base_url="http://192.168.1.1", client=("192.168.1.2", 1234))
     assert remote.get("/api/version").status_code == 200
-    for action in ("check", "apply", "cancel"):
-        assert remote.post(f"/api/system/update/{action}").status_code == 403
+    for action in ("update/check", "update/apply", "update/cancel", "restart", "restart/cancel"):
+        assert remote.post(f"/api/system/{action}").status_code == 403
     local = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 1234))
     with events.activity("briefing"):
         health = local.get("/api/health")
@@ -541,6 +547,7 @@ def test_version_api_requires_explicit_update_authority(monkeypatch, tmp_path):
     assert "briefing" in health.json()["busy_reasons"]
     monkeypatch.setenv("NEKO_UPDATE_READONLY", "1")
     assert local.post("/api/system/update/cancel").status_code == 403
+    assert local.post("/api/system/restart").status_code == 403
     assert not (tmp_path / "runtime").exists()
 
 
