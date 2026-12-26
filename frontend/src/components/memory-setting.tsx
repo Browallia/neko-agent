@@ -16,9 +16,9 @@ const placeholders = {
 const sourceNames: Record<string, string> = { user_chat: "来自对话", user_edit: "手动编辑", dreaming: "夜间整理", legacy: "早期记录" };
 const actorNames: Record<string, string> = { assistant: "对话更新", user: "你手动修改", dreaming: "夜间整理", rollback: "恢复旧版本", baseline: "原有版本" };
 
-export function MemorySetting({ kind, api, disabled, notify, openConversation, changed, sessionSignal, refreshRevision = 0 }: {
+export function MemorySetting({ kind, api, disabled, notify, openConversation, changed, onEntryUndo = changed, sessionSignal, refreshRevision = 0 }: {
   kind: MemoryKind; api: MemoryApi; disabled?: boolean; notify: (notice: MemoryNotice) => void;
-  openConversation: (id: number) => void; changed: () => void; sessionSignal?: AbortSignal; refreshRevision?: number;
+  openConversation: (id: number) => void; changed: () => void; onEntryUndo?: () => void; sessionSignal?: AbortSignal; refreshRevision?: number;
 }) {
   const label = memoryLabels[kind];
   const path = `memory/${kind}`;
@@ -139,7 +139,8 @@ export function MemorySetting({ kind, api, disabled, notify, openConversation, c
       const receipt = await memoryRequest<MemoryReceipt>(api, "memory/entry", signal, forgotten ? "DELETE" : "PATCH",
         forgotten ? { kind, text: entry.text } : { kind, old_text: entry.text, new_text: nextText });
       setEntryMode(undefined);
-      notify(memoryEntryNotice({ api, kind, view: current, entry: currentEntry, receipt, signal: sessionSignal ?? signal, notify, changed, forgotten }));
+      notify(memoryEntryNotice({ api, kind, view: current, entry: currentEntry, receipt, signal: sessionSignal ?? signal,
+        notify, changed: onEntryUndo, forgotten }));
       changed();
       try { apply(await memoryRequest<MemoryView>(api, path, signal)); }
       catch {

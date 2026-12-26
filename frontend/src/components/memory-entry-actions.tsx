@@ -12,7 +12,18 @@ export function MemoryEntryEditor({ original, busy, onSave, onCancel }: {
     if (canSave) onSave(next);
   }}>
     <textarea className="memory-editor" aria-label="修改这条偏好" autoFocus rows={3} maxLength={8192} value={draft}
-      disabled={busy} onChange={(event) => setDraft(event.target.value)} />
+      disabled={busy} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!busy) onCancel();
+        } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (canSave && !event.repeat) onSave(next);
+        }
+      }} />
     <small className="memory-meta">可用双星号加粗，用反引号标出关键词。</small>
     <div className="memory-actions memory-edit-actions">
       <button type="button" className="memory-action" disabled={busy} onClick={onCancel}>取消</button>

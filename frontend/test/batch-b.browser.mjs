@@ -206,10 +206,26 @@ test("desktop light: original message, old references, safe forget and preferenc
   await page.getByText(/后来又有改动，未撤销/).waitFor();
   assert.equal(docs.profile, "之后刚刚新增的记录");
 
+  await capsule.locator("summary").click();
   await page.locator("aside nav").getByRole("button", { name: "Dreaming 记忆", exact: true }).click();
   const settings = page.getByRole("region", { name: "回复风格与习惯" });
+  const drawer = page.getByRole("dialog", { name: "Dreaming 记忆" });
+  const row = settings.locator(".memory-row-toggle");
+  const expectTraffic = async (from, expected) => {
+    await settings.getByText("正在处理…", { exact: true }).waitFor({ state: "hidden" });
+    // Let any follow-up revision effect run before inspecting the requests.
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual(requests.slice(from).filter(({ path }) => /^(memory\/(profile|behavior|entry|behavior\/rollback)|behavior)$/.test(path))
+      .map(({ method, path }) => `${method} ${path}`), expected);
+  };
+  const check = "GET memory/behavior";
+  const rollback = "POST memory/behavior/rollback";
+  await row.waitFor();
+  await drawer.getByRole("region", { name: "关于我" }).locator(".memory-row-toggle").waitFor();
+  let start = requests.length;
   await settings.getByRole("button", { name: "撤回", exact: true }).click();
-  await settings.getByText(habit, { exact: true }).waitFor();
+  await row.getByText(habit, { exact: true }).waitFor();
+  await expectTraffic(start, [check, rollback]);
   await settings.getByRole("button", { name: "历史", exact: true }).click();
   const history = page.getByRole("dialog", { name: "回复风格与习惯 · 历史版本" });
   await history.getByRole("button", { name: /对话更新/ }).click();
@@ -218,22 +234,49 @@ test("desktop light: original message, old references, safe forget and preferenc
   await shot(page, "batch-b-memory-history-1440-light");
   await history.getByRole("button", { name: /原有版本/ }).click();
   await history.getByRole("button", { name: "恢复到此版本" }).click();
+  start = requests.length;
   await history.getByRole("button", { name: "确认恢复" }).click();
-  await settings.getByText(oldHabit, { exact: true }).waitFor();
-  await settings.locator(".memory-row-toggle").click();
+  await row.getByText(oldHabit, { exact: true }).waitFor();
+  await expectTraffic(start, [check, rollback]);
+
+  await row.click();
+  assert.equal(await row.getAttribute("aria-expanded"), "true");
+  assert.equal(await row.locator(".memory-sr-only").innerText(), oldHabit);
+  await settings.getByRole("button", { name: "修改", exact: true }).press("Enter");
+  const editor = settings.getByRole("textbox");
+  start = requests.length;
+  await editor.fill("取消的草稿");
+  await editor.press("Escape");
+  await editor.waitFor({ state: "detached" });
+  assert.equal(await drawer.isVisible(), true);
+  await expectTraffic(start, []);
+  await settings.getByRole("button", { name: "修改", exact: true }).press("Enter");
+  assert.equal(await editor.inputValue(), oldHabit);
+  const edited = "****更新后的偏好****：仍然先给结论";
+  await editor.fill(edited);
+  await editor.press("Control+Enter");
+  await row.getByText("更新后的偏好", { exact: true }).waitFor();
+  await expectTraffic(start, [check, "PATCH memory/entry", check]);
+  await row.click();
+  assert.equal(await row.innerText(), "更新后的偏好");
+
   await settings.getByRole("button", { name: "忘掉", exact: true }).click();
+  start = requests.length;
   await settings.getByRole("button", { name: "确认忘掉", exact: true }).click();
-  const drawer = page.getByRole("dialog", { name: "Dreaming 记忆" });
+  await row.waitFor({ state: "detached" });
+  await expectTraffic(start, [check, "DELETE memory/entry", check]);
   await drawer.getByRole("button", { name: "撤销", exact: true }).click();
   await drawer.getByText("已找回这条偏好").waitFor();
-  await settings.getByText(oldHabit, { exact: true }).first().waitFor();
+  await row.getByText("更新后的偏好", { exact: true }).waitFor();
   await settings.getByRole("button", { name: "纯文本" }).click();
   await settings.getByRole("textbox").fill("- 回复先给一行结论");
   assert.equal(await settings.getByRole("button", { name: "撤回", exact: true }).isDisabled(), true);
+  start = requests.length;
   await settings.getByRole("button", { name: "保存回复风格与习惯" }).click();
   await settings.getByRole("button", { name: "保存回复风格与习惯" }).waitFor();
   await settings.getByRole("button", { name: /^条目/ }).click();
   await settings.getByText("回复先给一行结论", { exact: true }).waitFor();
+  await expectTraffic(start, [check, "PUT behavior", check]);
   assert.deepEqual(errors, []);
 });
 
@@ -346,6 +389,23 @@ for (const [theme, width] of [["light", 1440], ["light", 390], ["dark", 390]]) {
     const positions = await settings.locator(".memory-setting-tools button").evaluateAll(buttons => buttons.map(el => el.getBoundingClientRect().top));
     assert.ok(Math.max(...positions) - Math.min(...positions) <= 3, JSON.stringify(positions));
     await memoryShot(settings.locator(".."), `memory-settings-${width}-${theme}`);
+    await settings.getByRole("button", { name: "修改", exact: true }).press("Enter");
+    const settingsEditor = settings.getByRole("textbox");
+    const focus = await settingsEditor.evaluate(el => {
+      const css = getComputedStyle(el);
+      const luminance = color => color.match(/\d+/g).slice(0, 3).map(value => {
+        const c = Number(value) / 255;
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      }).reduce((sum, value, i) => sum + value * [0.2126, 0.7152, 0.0722][i], 0);
+      const outline = luminance(css.outlineColor);
+      const background = luminance(getComputedStyle(el.closest(".memory-setting-detail")).backgroundColor);
+      return { visible: el.matches(":focus-visible"), style: css.outlineStyle, width: css.outlineWidth,
+        contrast: (Math.max(outline, background) + 0.05) / (Math.min(outline, background) + 0.05) };
+    });
+    assert.ok(focus.visible && focus.style === "solid" && focus.width === "2px" && focus.contrast >= 3, JSON.stringify(focus));
+    await settingsEditor.press("Escape");
+    await settingsEditor.waitFor({ state: "detached" });
+    assert.equal(await page.getByRole("dialog", { name: "Dreaming 记忆" }).isVisible(), true);
     assert.deepEqual(errors, []);
   });
 }

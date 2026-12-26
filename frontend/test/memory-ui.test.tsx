@@ -1,9 +1,11 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryEntryEditor } from "../src/components/memory-entry-actions";
 import { MemoryInlineText } from "../src/components/memory-inline-text";
 import { MemoryRefsCapsule } from "../src/components/memory-refs";
 import { MemorySetting } from "../src/components/memory-setting";
+import { secureWebLink, isWikiPageLink } from "../src/lib/markdown-links";
 import type { MemoryEntry, MemoryKind, MemoryView } from "../src/lib/memory-trust";
 
 const original = '**夜间习惯**：过了 `00:00` 先检查未做完的事。';
@@ -47,6 +49,11 @@ async function typeInto(element: HTMLTextAreaElement | HTMLInputElement, value: 
     element.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
+async function keydown(element: HTMLElement, key: string, options: KeyboardEventInit = {}) {
+  await act(async () => {
+    element.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options }));
+  });
+}
 function fixture(initial: MemoryView) {
   let current = initial;
   const requests: { path: string; method?: string; body?: object }[] = [];
@@ -83,6 +90,72 @@ describe("MemoryInlineText", () => {
     act(() => root.render(<MemoryInlineText text={text} links={false} />));
     expect(container.querySelector("a")).toBeNull();
   });
+  it("keeps only safe destinations and renders special HTML characters as text", () => {
+    const text = '[安全](HTTPS://example.org/path) [笔记](#wiki/page/2) [凭证](https://user:pass@example.org) '
+      + '[无主机](https://) [非数字](#wiki/page/foo) [超范围](#wiki/page/9007199254740992) '
+      + '[脚本](javascript:example) [数据](data:text/plain,example) &lt; &amp; <script>文本</script>';
+    act(() => root.render(<MemoryInlineText text={text} />));
+    const anchors = [...container.querySelectorAll("a")];
+    expect(anchors.map(a => a.textContent)).toEqual(["安全", "笔记"]);
+    expect(anchors[0].getAttribute("target")).toBe("_blank");
+    expect(anchors[0].getAttribute("rel")).toBe("noopener noreferrer");
+    expect(anchors[1].hasAttribute("target")).toBe(false);
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.textContent).toContain("< & <script>文本</script>");
+  });
+  it.each([
+    ["****夜间习惯****：说明", "夜间习惯"],
+    ["**外层 __内层__ 后半**：说明", "外层 内层 后半"],
+  ])("preserves an entire nested heading in %s", (text, title) => {
+    act(() => root.render(<MemoryInlineText text={text} heading />));
+    expect(container.textContent).toBe(title);
+    expect(container.querySelector("strong strong")).not.toBeNull();
+  });
+});
+
+it("validates the authority, credentials, controls and wiki page ID", () => {
+  expect(secureWebLink("https://example.org/path")).toBe(true);
+  for (const url of ["https://", "https:///example.org", "http://example.org", "https://user@example.org",
+    "https://:pass@example.org", "https://ex\nample.org", "https://example.org/\u007f", "https://example.org/space here",
+    "https://example.org\\path"]) expect(secureWebLink(url), url).toBe(false);
+  expect(isWikiPageLink("#wiki/page/9007199254740991")).toBe(true);
+  for (const url of ["#wiki/page/foo", "#wiki/page/0", "#wiki/page/2?x", "#wiki/page/9007199254740992"])
+    expect(isWikiPageLink(url), url).toBe(false);
+});
+
+describe("MemoryEntryEditor", () => {
+  it("consumes Escape without submitting or bubbling to the enclosing drawer", async () => {
+    const onSave = vi.fn(), onCancel = vi.fn(), onParentKey = vi.fn();
+    act(() => root.render(<div onKeyDown={onParentKey}>
+      <MemoryEntryEditor original={original} busy={false} onSave={onSave} onCancel={onCancel} />
+    </div>));
+    const editor = container.querySelector("textarea")!;
+    await typeInto(editor, "草稿");
+    await keydown(editor, "Escape", { isComposing: true });
+    expect(onCancel).not.toHaveBeenCalled();
+    onParentKey.mockClear();
+    await keydown(editor, "Escape");
+    expect(onCancel).toHaveBeenCalledOnce();
+    expect(onParentKey).not.toHaveBeenCalled();
+    expect(onSave).not.toHaveBeenCalled();
+  });
+  it.each([{ metaKey: true }, { ctrlKey: true }])("saves only valid edits with %j", async modifiers => {
+    const onSave = vi.fn();
+    act(() => root.render(<MemoryEntryEditor original={original} busy={false} onSave={onSave} onCancel={noop} />));
+    const editor = container.querySelector("textarea")!;
+    for (const invalid of [original, " \n", "不合法\0的偏好"]) {
+      await typeInto(editor, invalid);
+      expect(button("保存").disabled).toBe(true);
+      await keydown(editor, "Enter", modifiers);
+    }
+    const raw = "**原文** < > & \" ' \\ `代码`";
+    await typeInto(editor, raw);
+    await keydown(editor, "Enter");
+    await keydown(editor, "Enter", { ...modifiers, repeat: true });
+    expect(onSave).not.toHaveBeenCalled();
+    await keydown(editor, "Enter", modifiers);
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(raw);
+  });
 });
 
 describe("MemoryRefsCapsule", () => {
@@ -114,6 +187,11 @@ describe("MemoryRefsCapsule", () => {
     await render([original]);
     expect(toggle().getAttribute("aria-expanded")).toBe("true");
     expect(button("看原话")).toBeDefined();
+  });
+  it("keeps a single 61-character preference collapsed", async () => {
+    await render(["长".repeat(61)]);
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".memory-capsule-detail")).toBeNull();
   });
 });
 
@@ -154,19 +232,41 @@ describe("MemorySetting", () => {
     await act(async () => { notice.undo(); });
     expect(requests.find(item => item.path.endsWith("/rollback"))?.body).toEqual({ snapshot_id: 20 });
   });
+  it("does not roll back a forgotten preference after its version drifts", async () => {
+    const { requests, notify, replace } = await render();
+    await click(toggle());
+    await click(button("忘掉"));
+    await click(button("确认忘掉"));
+    // The bytes still match but another write has advanced the snapshot.
+    const drifted = view([other], "behavior", 22);
+    replace(drifted);
+    await act(async () => { notify.mock.calls[0][0].undo(); });
+    expect(requests.some(item => item.path.endsWith("/rollback"))).toBe(false);
+    expect(notify.mock.lastCall?.[0].message).toContain("后来又有改动，未撤销");
+  });
+  it("only shows the expanded body once when there is no bold title", async () => {
+    await render(view([other]));
+    await click(toggle());
+    expect(toggle().querySelector(".memory-sr-only")?.textContent).toBe(other);
+    expect(container.querySelector(".memory-setting-detail > p")?.textContent).toBe(other);
+  });
   it("saves a settings entry with raw Markdown and keeps the other line intact", async () => {
     const { requests } = await render();
     await click(toggle());
     await click(button("修改"));
     const editor = container.querySelector("textarea")!;
     expect(editor.value).toBe(original);
-    await typeInto(editor, "**早上**先检查 `待办`");
-    await click(button("保存"));
+    const raw = "**早上** < > & \" ' \\ `待办` &lt;";
+    await typeInto(editor, raw);
+    await keydown(editor, "Enter", { ctrlKey: true });
     expect(requests.find(item => item.method === "PATCH")?.body).toEqual({
-      kind: "behavior", old_text: original, new_text: "**早上**先检查 `待办`",
+      kind: "behavior", old_text: original, new_text: raw,
     });
     expect(toggle().querySelector("strong")?.textContent).toBe("早上");
     expect(toggle(1).textContent).toContain(other);
+    await click(toggle());
+    await click(button("修改"));
+    expect(container.querySelector("textarea")?.value).toBe(raw);
   });
   it("keeps the saved excerpt when the original conversation is gone", async () => {
     const initial = view([original]);

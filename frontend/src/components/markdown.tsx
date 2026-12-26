@@ -2,7 +2,7 @@ import { createElement, Fragment, memo, useRef, useState, type ReactNode } from 
 import MarkdownIt, { type Token } from "markdown-it";
 import { Check, Copy } from "lucide-react";
 import { localMarkdownPath, markdownLinkPath } from "../lib/markdown-artifacts";
-import { isWebLink, isWikiPageLink } from "../lib/markdown-links";
+import { isWebLink, isWikiPageLink, secureWebLink } from "../lib/markdown-links";
 import { ArtifactText, MarkdownArtifactLink } from "./artifact-links";
 
 function CodeBlock({ lang, code, threshold }: { lang: string; code: string; threshold?: number }) {
@@ -62,16 +62,6 @@ type TutorialMarkdown = {
 const tutorialParser = new MarkdownIt({ html: false, linkify: true });
 tutorialParser.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
 tutorialParser.validateLink = (href) => !/^(?:javascript|vbscript|data|file):/i.test(href);
-
-function secureWebLink(href: string) {
-  if (!href.startsWith("https://") || /[\\\s\u0000-\u001f\u007f-\u009f]/.test(href)) return false;
-  try {
-    const url = new URL(href);
-    return !url.username && !url.password;
-  } catch {
-    return false;
-  }
-}
 
 // Chat replies sometimes indent a fence beyond CommonMark's three spaces.
 // Handle only those openers here, leaving normal list/quote parsing intact.

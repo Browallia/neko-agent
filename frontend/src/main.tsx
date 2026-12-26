@@ -620,7 +620,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [memoryRevision, setMemoryRevision] = useState(0);
   const [memoryRefreshRevision, setMemoryRefreshRevision] = useState(0);
   const memoryChanged = () => setMemoryRevision((revision) => revision + 1);
-  const memoryPreferencesChanged = () => {
+  // Local setting writes update their own view; undo runs outside that write flow.
+  const refreshMemoryPreferences = () => {
     memoryChanged();
     setMemoryRefreshRevision((revision) => revision + 1);
   };
@@ -1392,8 +1393,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       if (generation !== authGeneration.current) return false;
       setTurns((current) => removeProposalFromBriefings(current, id));
       if (action === "accept") {
-        memoryChanged();
-        setMemoryRefreshRevision((revision) => revision + 1);
+        refreshMemoryPreferences();
       }
       const updates = await Promise.allSettled([
         refreshDreams(),
@@ -4771,7 +4771,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     </h3>
                     <div className="card">
                       <MemorySetting kind="profile" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
-                        api={api} notify={notifyMemoryPreference} changed={memoryPreferencesChanged} openConversation={(id) => go("主会话", id)} />
+                        api={api} notify={notifyMemoryPreference} changed={memoryChanged} onEntryUndo={refreshMemoryPreferences} openConversation={(id) => go("主会话", id)} />
                     </div>
 
                     <h3>
@@ -4785,7 +4785,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         告诉 Neko 你喜欢的回复方式和提醒偏好，之后的对话都会参考。
                       </p>
                       <MemorySetting kind="behavior" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
-                        api={api} notify={notifyMemoryPreference} changed={memoryPreferencesChanged} openConversation={(id) => go("主会话", id)} />
+                        api={api} notify={notifyMemoryPreference} changed={memoryChanged} onEntryUndo={refreshMemoryPreferences} openConversation={(id) => go("主会话", id)} />
                     </div>
 
                     <h3>

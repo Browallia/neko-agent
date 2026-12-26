@@ -12,9 +12,10 @@
 .memory-capsule > summary::-webkit-details-marker { display: none; }
 .memory-capsule > summary:hover, button.memory-action:hover, .memory-switch button:hover,
 .memory-row-toggle:hover { background: var(--bg-hover); }
-.memory-capsule > summary:focus-visible, button.memory-action:focus-visible,
-.memory-switch button:focus-visible, .memory-row-toggle:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
-.memory-row-toggle:focus-visible { outline-offset: -2px; }
+.memory-capsule :is(summary, button, textarea, a):focus-visible,
+.memory-setting :is(button, textarea, input, a):focus-visible,
+.memory-history :is(button, a):focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+:is(.memory-capsule, .memory-setting) .memory-row-toggle:focus-visible { outline-offset: -2px; }
 .memory-capsule > summary svg, .memory-action svg, .memory-row-head > svg { width: 14px; height: 14px; flex: none; }
 .memory-capsule[open] > summary svg:last-child, .memory-row-toggle[aria-expanded="true"] .memory-row-head > svg { transform: rotate(180deg); }
 .memory-capsule-body {
