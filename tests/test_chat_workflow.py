@@ -1407,7 +1407,9 @@ def test_mcp_call_avoids_parameter_name_collisions_and_mounts_concurrently(agent
                 }
             }
         )
-        assert json.loads(res)["echo"]["server"] == "prod"
+        result = json.loads(res)
+        assert result["_untrusted_external_data"] is True
+        assert result["data"]["echo"]["server"] == "prod"
         assert called_with == {
             "tool": "inspect",
             "arguments": {"server": "prod", "tool": "status", "cancel_event": "manual"},

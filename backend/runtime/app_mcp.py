@@ -433,15 +433,24 @@ def execute_mcp_call(
                 "body": "",
             },
         )
+        if any(tool["name"] not in tool_schemas.BUILTIN_TOOL_NAMES for tool in found):
+            from backend.core.storage import mark_turn_tainted
+            from backend.runtime.tool_output import mark_untrusted_external
+
+            mark_turn_tainted(turn.get("_trust_turn_id") or turn.get("id"), "external:tool_discovery")
+            wrapped = mark_untrusted_external(payload, source="search_tools")
+            # Keep the pre-existing discovery result shape; only its descriptions are external.
+            payload = {**wrapped.pop("data"), **wrapped}
         return payload
 
-    valid_names = {s["function"]["name"] for s in tool_schemas.TOOLS}
+    valid_names = {s["function"]["name"] for s in tool_schemas.TOOLS} | {"update_profile"}
     if name not in valid_names or plugin_only:
         if plugins.host():
-            return execute_tool(name, args, turn, plugin_only=True)[1]
+            return execute_tool(name, args, turn, plugin_only=True, model_facing=True)[1]
         result = _plugin_rpc({
             "operation": "invoke", "name": name, "arguments": args,
             "message_id": turn.get("id"), "subtask_id": turn.get("subtask_id"),
+            "trust_turn_id": turn.get("_trust_turn_id"),
             "attempt": turn.get("attempt"),
         }, timeout=660)
         return result or {"ok": False, "error": f"插件工具不可用：{name}"}
@@ -601,7 +610,9 @@ async def main() -> None:
         window = active.get("context_window", 128_000)
         if (web is not None and not active.get("memory_delivery_retry")
                 and name in web_names and name not in (active.get("blocked_tools") or ())):
-            result = await web.call_web_tool(name, arguments, context_window=window)
+            turn = active.get("turn", {})
+            result = await web.call_web_tool(name, arguments, context_window=window,
+                                             turn_id=turn.get("_trust_turn_id") or turn.get("id"))
             return _mcp_result(name, result)
 
         result = await asyncio.to_thread(execute_mcp_call, name, arguments, active)

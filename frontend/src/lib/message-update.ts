@@ -47,8 +47,8 @@ export function mergeMessageUpdate(turns: Turn[], updated: Turn, streamingId?: n
     } : section);
     return { ...turn, morning_briefing: { ...briefing, sections } };
   });
-  if ((updated.morning_briefing || (insertLiveRecord && (updated.callback_subtask_id || updated.attention_cards?.length || updated.decision)))
-    && !turns.some((turn) => turn.id === updated.id)) {
+  const liveRecord = updated.callback_subtask_id || updated.attention_cards?.length || updated.decision || updated.delivery_event;
+  if ((updated.morning_briefing || (insertLiveRecord && liveRecord)) && !turns.some((turn) => turn.id === updated.id)) {
     next.push(updated);
     next.sort((a, b) => a.id - b.id);
   }

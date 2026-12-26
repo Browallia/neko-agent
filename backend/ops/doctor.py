@@ -184,7 +184,7 @@ def _permissions(root):
 
 
 def _selection():
-    return settings.selection(readonly=True)
+    return settings.selection()
 
 
 def _codex():

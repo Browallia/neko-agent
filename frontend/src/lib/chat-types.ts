@@ -1,3 +1,4 @@
+import type { MemoryRef } from "./memory-trust";
 import type { MentionRef } from "./batch-a";
 import type { LooseEnd } from "./batch-d";
 import type { DreamProposalItem, TopicFollowupFields, TopicStatus } from "./dream-types";
@@ -161,6 +162,15 @@ export type BriefingPluginSection = {
   };
 };
 
+export type WatchNotice = {
+  id?: number;
+  source_kind: string;
+  title: string;
+  summary?: string;
+  url?: string;
+  occurrence_count?: number;
+};
+
 export type MorningBriefing = {
   date: string;
   period_type?: "daily" | "weekly";
@@ -176,6 +186,7 @@ export type MorningBriefing = {
     | { kind: "wiki"; items: BriefingWikiItem[]; curation?: BriefingWikiCuration }
     | { kind: "proposals"; count: number; items?: (Pick<DreamProposalItem, "id" | "kind" | "text"> & { title?: string })[] }
     | { kind: "plugin_sections"; items: BriefingPluginSection[] }
+    | { kind: "watch_digest"; items: WatchNotice[]; overflow_count: number }
   )[];
 };
 
@@ -333,12 +344,14 @@ export type AttentionCard = { title: string; summary: string; receipts: string[]
 
 export type Turn = {
   mentions?: MentionRef[];
+  memory_refs?: MemoryRef[] | null;
   resolved_decision_turn?: Turn;
   attention_cards?: AttentionCard[];
   steer_status?: "queued" | "running" | "merged" | "done" | null;
   merged_into_id?: number | null;
   continuation_meta?: ContinuationMeta | null;
   morning_briefing?: MorningBriefing | null;
+  delivery_event?: WatchNotice | null;
   ui_cards?: PluginViewCardData[];
   reply_media?: ReplyMedia[];
   guardian?: { message: string; title: string; wiki_page_id?: number };

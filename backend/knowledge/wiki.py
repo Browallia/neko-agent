@@ -462,11 +462,154 @@ def wiki_graph(space: str | None = None):
         return wiki_engine.build_wiki_graph(db, space=space or None)
 
 
+def _historical_page(db, page_id, as_of):
+    import subprocess
+
+    from backend.knowledge import wiki_engine
+
+    current = db.execute("SELECT * FROM wiki_pages WHERE id=?", (page_id,)).fetchone()
+    repo = wiki_engine.WikiGitRepo()
+    missing = {"found": False, "historical": True, "requested_as_of": as_of}
+    try:
+        commit = repo.resolve_commit_as_of(as_of)
+        if not repo.available:
+            return {**missing, "reason": "git_unavailable"}
+        if not commit:
+            kind, _ = wiki_engine._as_of_query(as_of)
+            if kind == "sha":
+                return {**missing, "reason": "snapshot_not_found"}
+            return {**missing, "reason": "no_snapshot_before", "earliest_snapshot_date": repo.earliest_snapshot_date()}
+        old = repo.read_page_at_commit(commit["sha"], page_id=page_id,
+                                       space_slug=current["space_slug"] if current else None,
+                                       slug=current["slug"] if current else None)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (OSError, subprocess.TimeoutExpired):
+        return {**missing, "reason": "git_unavailable"}
+    if old is None:
+        return {**missing, "reason": "page_not_in_snapshot", "resolved_sha": commit["sha"]}
+    old.update(found=True, historical=True, requested_as_of=as_of, resolved_sha=commit["sha"],
+               snapshot_sha=commit["sha"][:12], snapshot_date=commit["date"], snapshot_message=commit["message"])
+    if current:
+        old["diff_from_current"] = {
+            "body_char_delta": len(old["conclusions"]) - len(current["conclusions"] or ""),
+            "timeline_delta": len(old["timeline"]) - len(json.loads(current["timeline_json"] or "[]")),
+            "current_updated_at": current["updated_at"],
+        }
+    return old
+
+
 @api.get("/wiki/{page_id}")
-def read_page(page_id: int):
+def read_page(page_id: int, as_of: str | None = None):
     with database() as db:
+        return page(db, page_id) if as_of is None else _historical_page(db, page_id, as_of)
+
+
+@api.get("/wiki/{page_id}/history")
+def read_page_history(page_id: int, limit: int = 20):
+    from backend.knowledge.wiki_engine import WikiGitRepo
+
+    with database() as db:
+        current = db.execute("SELECT space_slug,slug FROM wiki_pages WHERE id=?", (page_id,)).fetchone()
+    if not current:
+        raise HTTPException(404, "Wiki 页面不存在")
+    return {"page_id": page_id, "snapshots": WikiGitRepo().page_history(*current, limit=limit)}
+
+
+@api.post("/wiki/{page_id}/restore")
+def restore_page(page_id: int, body: RollbackBody):
+    from backend.knowledge import wiki_engine
+
+    if not wiki_engine._SHA_RE.fullmatch(body.sha.lower()):
+        raise HTTPException(400, "无效的快照版本编号")
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        page(db, page_id)  # Only restore an existing page, never claim a deleted ID.
+        old = _historical_page(db, page_id, body.sha)
+        if not old.get("found"):
+            raise HTTPException(404, "该历史快照中没有此页")
+        if not wiki_engine.WikiGitRepo().snapshot(f"恢复专页 #{page_id} 前"):
+            raise HTTPException(409, "无法保存恢复前的 Wiki 快照")
+        # Keep the current identity and location so other pages' links remain valid.
+        patch = {key: old[key] for key in (
+            "title", "summary", "conclusions", "discipline_rule", "conflict_note", "source", "pinned",
+            "schema_version", "page_type", "as_of", "review_after", "edit_lock",
+        )}
+        for key in ("raw_refs", "entities", "sources"):
+            patch[key + "_json"] = dump(old[key])
+        stamp = now()
+        patch.update(updated_at=stamp, content_hash=digest(old["conclusions"]),
+                     timeline_json=dump([*old["timeline"], {"at": stamp, "kind": "edit", "delta": "恢复专页历史版本"}]))
+        update(db, "wiki_pages", "id", page_id, patch)
+        db.execute("DELETE FROM wiki_links WHERE source_id=?", (page_id,))
+        ids = {r[0] for r in db.execute("SELECT id FROM wiki_pages")}
+        for link in old["relations"]:
+            if (isinstance(link, dict) and type(link.get("id")) is int and link["id"] in ids
+                    and link["id"] != page_id and (relation := wiki_engine.normalize_relation(link.get("relation")))):
+                db.execute("INSERT OR IGNORE INTO wiki_links(source_id,target_id,kind,relation,relation_label) VALUES(?,?,?,?,?)",
+                           (page_id, link["id"], "relation", relation, wiki_engine.relation_label(relation)))
+        export(db, f"恢复专页 #{page_id} 至 {old['snapshot_sha']}", after_commit=True)
         return page(db, page_id)
 
+
+
+def read_for_tool(page_id, *, level="full", as_of=None, max_chars=6000, include_timeline=None):
+    from backend.knowledge.wiki_engine import extract_markdown_outline
+    from backend.safety.secret_detector import redact_secrets
+
+    if level not in ("outline", "full", "trace"):
+        raise ValueError("level 必须为 outline、full 或 trace")
+    if type(page_id) is not int or page_id <= 0:
+        raise ValueError("page_id 必须为正整数")
+    if type(max_chars) is not int or max_chars < 1:
+        raise ValueError("max_chars 必须为正整数")
+    with database() as db:
+        item = page(db, page_id) if as_of is None else _historical_page(db, page_id, as_of)
+        if item.get("found") is False:
+            return item
+        for field in ("timeline", "sources", "entities", "links", "raw_refs"):
+            item.pop(f"{field}_json", None)
+        body = item.get("conclusions") or ""
+        timeline_count = len(item["timeline"])
+        hint = {"page_id": page_id, "max_chars": max(1, len(body)), "include_timeline": True}
+        if level != "full":
+            hint["level"] = "full"
+        if as_of is not None:
+            hint["as_of"] = item["resolved_sha"]
+        if level == "outline":
+            keys = ("id", "title", "space_slug", "slug", "as_of", "updated_at", "summary", "discipline_rule",
+                    "conflict_note", "entities", "historical", "requested_as_of", "resolved_sha", "snapshot_sha",
+                    "snapshot_date", "snapshot_message", "diff_from_current", "found")
+            return {**{k: item[k] for k in keys if k in item}, "level": level,
+                    "outline": extract_markdown_outline(body), "body_chars": len(body), "body_truncated": bool(body),
+                    "timeline_count": timeline_count, "timeline_omitted": True, "timeline_truncated": bool(timeline_count),
+                    **{k + "_count": len(item.get(k, ())) for k in ("sources", "links", "backlinks")},
+                    "complete": False, "read_full_hint": hint}
+        if include_timeline is False:
+            item.pop("timeline", None)
+        elif include_timeline is not True:
+            item["timeline"] = item["timeline"][-(10 if level == "trace" else 5):]
+        if level == "trace":
+            item["level"] = level
+            item.pop("conclusions", None)
+            for source in item["sources"]:
+                source.pop("user_excerpt", None)
+                mid = source.get("message_id")
+                if type(mid) is int and mid > 0:
+                    original = next(storage.iter_trusted_user_utterances(db, message_id=mid), None)
+                    if original:
+                        source.update(created_at=original["created_at"], user_excerpt=redact_secrets(original["content"])[:240])
+        else:
+            item["conclusions"] = body[:max_chars]
+        item["body_chars"] = len(body)
+        item["body_truncated"] = bool(body) if level == "trace" else len(body) > max_chars
+        item["timeline_count"] = timeline_count
+        item["timeline_omitted"] = include_timeline is False
+        item["timeline_truncated"] = len(item.get("timeline", ())) < timeline_count
+        item["complete"] = level == "full" and not (item["body_truncated"] or item["timeline_truncated"])
+        if not item["complete"]:
+            item["read_full_hint"] = hint
+        return item
 
 def path(p):
     return storage.MEM / "wiki" / p["space_slug"] / (p["slug"] + ".md")

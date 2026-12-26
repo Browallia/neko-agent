@@ -84,6 +84,10 @@ export function WikiBody({ content, index, openPage, previewNode, create }: {
   </div>;
 }
 
+export function WikiHistoricalBody({ content }: { content: ReturnType<typeof parseWikiMarkdown> }) {
+  return <div className="wiki-prose"><WikiMarkdownTokens tokens={content.tokens} link={(_target, label) => <span>{label}</span>} /></div>;
+}
+
 export function WikiReader({ page, spaceName, children }: {
   page: WikiPage; spaceName: string; children: React.ReactNode;
 }) {

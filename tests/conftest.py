@@ -46,3 +46,16 @@ def batch_a_client(batch_a_home):
         )
 
     return client
+
+
+@pytest.fixture
+def memory_trust_home(monkeypatch, tmp_path):
+    from backend.core import storage
+
+    home = tmp_path / "agent"
+    monkeypatch.setenv("PERSONAL_AGENT_HOME", str(home))
+    monkeypatch.setattr(config, "ROOT", home)
+    monkeypatch.setattr(storage, "ROOT", home)
+    monkeypatch.setattr(storage, "MEM", home / "memory")
+    storage.init()
+    return home

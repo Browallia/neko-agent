@@ -1,4 +1,4 @@
-"""Schedule and inspect a restart of a backend started by server_runner."""
+"""Control a backend started by server_runner, or submit a local event."""
 
 import argparse
 import asyncio
@@ -751,6 +751,81 @@ async def resume_external(path):
         await asyncio.to_thread(reconcile_status, path)
 
 
+
+def trigger_payload(args, stdin):
+    from backend.api.triggers import MAX_BODY_CHARS, MAX_STDIN, Trigger
+
+    values = {key: getattr(args, key) for key in ('title', 'body', 'source', 'severity', 'action', 'delivery',
+                                                 'space', 'topic', 'dedup_key') if getattr(args, key) is not None}
+    if args.as_json and stdin.isatty():
+        raise RestartError('--json requires a JSON object on stdin')
+    if not stdin.isatty():
+        blob = stdin.buffer.read(MAX_STDIN + 1)
+        if args.as_json:
+            if len(blob) > MAX_STDIN:
+                raise RestartError('trigger JSON stdin exceeds 16 KiB')
+            try:
+                obj = json.loads(blob)
+                if not isinstance(obj, dict):
+                    raise ValueError
+            except ValueError:
+                raise RestartError('trigger stdin must contain a JSON object') from None
+            values = {**obj, **values}
+        elif blob:
+            text = blob[:MAX_STDIN].decode('utf-8', errors='replace')
+            merged = '\n'.join(filter(None, (values.get('body'), text)))
+            if len(blob) > MAX_STDIN or len(merged) > MAX_BODY_CHARS:
+                tail = '\n...[已截断]'
+                merged = merged[:MAX_BODY_CHARS - len(tail)] + tail
+            values['body'] = merged
+    try:
+        return Trigger.model_validate(values).model_dump()
+    except ValueError:
+        raise RestartError('invalid trigger input (title, body or options)') from None
+
+
+def send_trigger(path, payload):
+    from backend.api.triggers import MAX_REQUEST, PATH
+
+    with runtime.private_config(path / 'server.json') as source:
+        if source is None:
+            raise RestartError('server runtime registration is missing')
+        server = json.load(source)
+    if not runtime.has_identity(server):
+        raise RestartError('server registration is missing a valid process identity')
+    host, port = server.get('host'), server.get('port')
+    if not isinstance(host, str):
+        raise RestartError('invalid trigger listener host')
+    host = {'0.0.0.0': '127.0.0.1', '::': '::1', '[::]': '::1', 'localhost': '127.0.0.1'}.get(host, host)
+    if (host not in ('127.0.0.1', '::1') or not auth_token.is_loopback_host(host)
+        or type(port) is not int or not 1 <= port <= 65535):
+        raise RestartError('trigger requires a registered loopback or wildcard listener')
+    token = auth_token.read_probe_token(path.parent)
+    if not token:
+        raise RestartError('trigger requires the master token')
+    content = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()
+    if len(content) > MAX_REQUEST:
+        raise RestartError('trigger request exceeds 32 KiB')
+    address = f'http://{f"[{host}]" if ":" in host else host}:{port}'
+    auth = {'Authorization': f'Bearer {token}'}
+    try:
+        with httpx.Client(timeout=10, trust_env=False, follow_redirects=False) as client:
+            response = client.get(address + '/api/health', headers=auth)
+            if response.status_code != 200 or not runtime.same_instance(response.json(), server):
+                raise RestartError('local server did not pass its identity check')
+            response = client.post(address + PATH, headers={**auth, 'Content-Type': 'application/json'}, content=content)
+            if response.status_code != 200:
+                raise RestartError(f'local trigger rejected (HTTP {response.status_code})')
+            result = response.json()
+            if not isinstance(result, dict) or result.get('status') != 'accepted':
+                raise RestartError('invalid local trigger receipt')
+            # Never print arbitrary response fields from the listener.
+            return {key: result.get(key) for key in ('status', 'gate_decision_id', 'disposition',
+                                                      'reason', 'message_id', 'subtask_id')}
+    except (httpx.HTTPError, ValueError):
+        raise RestartError('could not reach the registered local trigger endpoint') from None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -776,6 +851,17 @@ def main():
     pair_cmd.add_argument(
         "--code-only", action="store_true", help="issue a one-time pairing code even without an external URL",
     )
+    trigger = commands.add_parser('trigger', help='submit a loopback-only local event; never executes commands')
+    trigger.add_argument('--title')
+    trigger.add_argument('--body')
+    trigger.add_argument('--source')
+    trigger.add_argument('--severity', choices=('info', 'normal', 'warning', 'urgent'))
+    trigger.add_argument('--action', choices=('notify', 'analyze'))
+    trigger.add_argument('--delivery', choices=('auto', 'push_now', 'feed_only', 'morning_only'))
+    trigger.add_argument('--space')
+    trigger.add_argument('--topic', type=int)
+    trigger.add_argument('--dedup-key')
+    trigger.add_argument('--json', action='store_true', dest='as_json', help='read a JSON object from stdin')
     if sys.argv[1:2] == ["_helper"]:
         fd, options = sys.argv[2:]
         try:
@@ -792,6 +878,9 @@ def main():
             return doctor.cli(args, root)
         path = runtime.runtime_dir(root)
         status_file = path / "restart_status.json"
+        if args.command == 'trigger':
+            print(json.dumps(send_trigger(path, trigger_payload(args, sys.stdin)), ensure_ascii=False))
+            return 0
         if args.command == "status":
             reconcile_status(path)
             result = runtime.read_json(status_file)

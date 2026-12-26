@@ -48,7 +48,6 @@ export function parseWikiMarkdown(source: string, prefix = "wiki-h") {
     }
     if (token.type !== "heading_open") continue;
     const level = Number(token.tag[1]);
-    if (level > 5) continue;
     const text = (tokens[i + 1]?.children ?? []).map((child) => child.content).join("");
     const slug = text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "").slice(0, 65);
     const id = `${prefix}-${toc.length + 1}${slug ? "-" + slug : ""}`;

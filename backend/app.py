@@ -45,6 +45,7 @@ from backend.api import drops as drops_api
 from backend.api import events as events_api
 from backend.api import loose_ends as loose_ends_api
 from backend.api import media as media_api
+from backend.api import memory as memory_api
 from backend.api import mentions as mentions_api
 from backend.api import messages as messages_api
 from backend.api import pending_decisions as pending_decisions_api
@@ -55,6 +56,7 @@ from backend.api import skills as skills_api
 from backend.api import tasks as tasks_api
 from backend.api import telemetry as telemetry_api
 from backend.api import topics as topics_api
+from backend.api import triggers as triggers_api
 from backend.api import updates as updates_api
 from backend.api import voice as voice_api
 from backend.api.chat import (
@@ -81,6 +83,7 @@ from backend.core import (
     auth_token,
     config,
     decision_state,
+    delivery_gate,
     devices,
     embeddings,
     events,
@@ -108,9 +111,11 @@ from backend.knowledge import (
     dreaming,
     drops,
     echoes,
+    memory_refs,
     mentions,
     routines,
     topics,
+    watches,
     wiki,
 )
 from backend.knowledge.guardian import evaluate_guardian
@@ -219,6 +224,7 @@ async def lifespan(app):
         )
     agy_catalog.warmup()
     init()
+    delivery_gate.recover()
     app.state.devices = devices.Devices()
     app.state.devices.load()
     recover_chat_state()
@@ -231,6 +237,7 @@ async def lifespan(app):
         trusted_lan=LAN is not None,
         bind_host=bind_host,
         bind_port=bind_port,
+        web_online=app.state.devices.web_online,
         runtime_executor=getattr(app.state, "runtime_executor", None),
     )
     try:
@@ -240,6 +247,7 @@ async def lifespan(app):
         logger.warning("插件宿主启动失败")
         await plugin_host.close()
     subtasks.recover()
+    watches.recover()
     continuations.recover()
     logging.getLogger("uvicorn.error").info(
         "Hub approved checks: %s", sorted(agent.checks.configured())
@@ -250,6 +258,7 @@ async def lifespan(app):
         drops.resume_pending()
         return [
             asyncio.create_task(routines.scheduler()),
+            asyncio.create_task(watches.watch_scheduler()),
             asyncio.create_task(routines.todo_scheduler()),
             asyncio.create_task(subtasks.worker()),
             asyncio.create_task(embeddings.worker()),
@@ -356,7 +365,8 @@ def _authorize(request: Request, *, theme_upload_preflight=False):
         and NAME.fullmatch(request.path_params.get("endpoint", ""))
     ):
         return
-    if request.method == "POST" and request.scope.get("endpoint") is devices_api.pair:
+    if request.method == "POST" and request.scope.get("endpoint") in {devices_api.pair, triggers_api.local_trigger}:
+        # Pairing and the local trigger enforce their own narrower credentials.
         return
     cfg = current_auth_token(request.app)
     endpoint = request.scope.get("endpoint")
@@ -554,7 +564,9 @@ app.include_router(topics_api.router)
 app.include_router(updates_api.router)
 app.include_router(skills_api.router)
 app.include_router(settings_api.router)
+app.include_router(memory_api.router)
 app.include_router(tasks_api.router)
+app.include_router(triggers_api.router)
 app.include_router(providers.api)
 app.include_router(routines.api)
 app.include_router(wiki.api)
@@ -575,7 +587,7 @@ async def validation_error(request: Request, exc: RequestValidationError):
         return JSONResponse(
             {"detail": "设备请求参数无效"}, status_code=422, headers=devices_api.NO_STORE
         )
-    if request.url.path == "/api/settings":
+    if request.url.path == "/api/settings" or request.url.path.startswith("/api/memory/"):
         return JSONResponse(
             {"detail": "设置参数无效，请检查输入"},
             status_code=422,
@@ -1585,7 +1597,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
-                "UPDATE messages SET reply=?, tool_calls=?, report_path=?, report_chars=? WHERE id=?",
+                "UPDATE messages SET reply=?, tool_calls=?, report_path=?, report_chars=?, memory_refs=? WHERE id=?",
                 (
                     answer,
                     json.dumps(tool_calls_trace, ensure_ascii=False)
@@ -1593,6 +1605,9 @@ def generate_events(turn, cloud, provider, *, images=()):
                     else None,
                     report_path,
                     report_chars,
+                    memory_refs.serialize(db, turn.get("_memory_ref_context"),
+                                          "\n".join((request, *(execution.steered_requests if execution else ()))),
+                                          answer, tool_calls_trace, choice=choice),
                     reply_id(),
                 ),
             )

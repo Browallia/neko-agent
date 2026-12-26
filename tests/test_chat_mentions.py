@@ -275,14 +275,15 @@ def test_database_migration_preserves_old_turns(batch_a_home):
         db.execute("UPDATE messages SET capture_source='drop' WHERE id=?", (mid,))
         db.execute("UPDATE messages SET steer_status='queued' WHERE id=?", (queued,))
         db.execute("ALTER TABLE messages DROP COLUMN mentions_json")
+        db.execute("ALTER TABLE messages DROP COLUMN delivery_event")
         db.execute("PRAGMA user_version=1")
     storage.init()
     assert storage.schema_version() == DB_SCHEMA_VERSION == 2
     with storage.database() as db:
         raw = db.execute(
-            "SELECT mentions_json FROM messages WHERE id=?", (mid,)
-        ).fetchone()[0]
-        assert raw is None
+            "SELECT mentions_json, delivery_event FROM messages WHERE id=?", (mid,)
+        ).fetchone()
+        assert tuple(raw) == (None, None)
         turn = storage.fetch_turn(db, mid)
         assert turn["content"] == "老消息" and turn["capture_source"] == "drop"
         assert "mentions" not in turn

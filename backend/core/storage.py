@@ -8,7 +8,15 @@ from contextlib import closing, contextmanager
 from datetime import date
 from pathlib import Path
 
-from backend.core import events, media, retrieval, telemetry, web_search_config
+from backend.core import (
+    delivery_gate,
+    events,
+    media,
+    retrieval,
+    telemetry,
+    watch_delivery_schema,
+    web_search_config,
+)
 from backend.core.config import ROOT, STT_DEFAULTS
 from backend.core.context_budget import complete_lines
 from backend.knowledge import topics
@@ -91,6 +99,7 @@ DEFAULT_SETTINGS = {
     **web_search_config.DEFAULTS,
     **STT_DEFAULTS,
     **budget_guard.DEFAULT_SETTINGS,
+    **delivery_gate.DEFAULT_SETTINGS,
 }
 
 
@@ -104,6 +113,7 @@ class Connection(sqlite3.Connection):
     wiki_exports: list[tuple[str, str]]
     wiki_removed_pages: list[tuple[str, str]]
     delete_after_commit: list[Path]
+    preference_paths: dict[Path, str | None]
 
     def notify(self, kind: str, subject: int | None = None):
         self.notifications.add((kind, subject))
@@ -141,6 +151,7 @@ def database():
         db.wiki_exports = []
         db.wiki_removed_pages = []
         db.delete_after_commit = []
+        db.preference_paths = {}
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         try:
@@ -158,6 +169,14 @@ def database():
                     path.unlink(missing_ok=True)
                 except OSError:
                     logger.exception("Wiki 原件回滚失败: %s", path.name)
+            for path, original in db.preference_paths.items():
+                try:
+                    if original is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        write(path, original)
+                except OSError:
+                    logger.exception("Preference file rollback failed: %s", path.name)
             try:
                 db.rollback()
             finally:
@@ -419,6 +438,8 @@ def _migrate_messages_nullable_domain(db):
                   scheduled_briefing_day TEXT,
                   ui_cards TEXT,
                   mentions_json TEXT,
+                  memory_refs TEXT,
+                  delivery_event TEXT,
                   steer_status TEXT,
                   merged_into_id INTEGER REFERENCES messages_new(id) ON DELETE SET NULL,
                   capture_source TEXT NOT NULL DEFAULT ''
@@ -537,8 +558,8 @@ def init():
         CREATE TABLE IF NOT EXISTS health(
           day TEXT PRIMARY KEY, steps INTEGER, sleep_hours REAL, heart_rate INTEGER, content TEXT);
         CREATE TABLE IF NOT EXISTS schedules(
-          id INTEGER PRIMARY KEY, kind TEXT NOT NULL, at TEXT NOT NULL,
-          enabled INTEGER DEFAULT 1, last_run TEXT, result TEXT, UNIQUE(kind,at));
+          id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, at TEXT NOT NULL,
+          enabled INTEGER DEFAULT 1, last_run TEXT, result TEXT, last_scheduled_day TEXT, weekday INTEGER);
 
         INSERT INTO schedules(kind,at) SELECT 'dreaming','03:00' FROM first_install;
         DROP TABLE first_install;
@@ -887,6 +908,7 @@ def init():
 
         _migrate_continuation_budget_state(db)
         budget_guard.ensure_schema(db)
+        watch_delivery_schema.ensure_schema(db)
         plan_cols = {r["name"] for r in db.execute("PRAGMA table_info(continuation_plans)")}
         if "root_message_id" not in plan_cols:
             db.execute(
@@ -952,9 +974,11 @@ def init():
             "report_chars": "INTEGER",
             "system_record": "INTEGER NOT NULL DEFAULT 0",
             "morning_briefing": "TEXT",
+            "delivery_event": "TEXT",
             "scheduled_briefing_day": "TEXT",
             "ui_cards": "TEXT",
             "mentions_json": "TEXT",
+            "memory_refs": "TEXT",
             "steer_status": "TEXT",
             "merged_into_id": "INTEGER REFERENCES messages(id) ON DELETE SET NULL",
         }.items():
@@ -1029,6 +1053,7 @@ def init():
             "target_effort": "TEXT NOT NULL DEFAULT ''",
             "task_kind": "TEXT NOT NULL DEFAULT ''",
             "task_mode": "TEXT NOT NULL DEFAULT 'execute'",
+            "local_analysis": "INTEGER NOT NULL DEFAULT 0",
             "quota_fallback_from": "TEXT",
             "delivery_mode": "TEXT NOT NULL DEFAULT 'inline'",
             "workdir": "TEXT",
@@ -1146,6 +1171,19 @@ def init():
         embeddings.ensure_schema(db)
         telemetry.ensure_schema(db)
         memory_review.ensure_schema(db)
+        if "source_message_id" not in {r[1] for r in db.execute("PRAGMA table_info(friction_signals)")}:
+            db.execute("ALTER TABLE friction_signals ADD COLUMN source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL")
+        db.execute("""CREATE TABLE IF NOT EXISTS turn_taint(
+            message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            source TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(message_id,source))""")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_turn_taint_age ON turn_taint(created_at)")
+        db.execute("DELETE FROM turn_taint WHERE created_at < datetime('now','-7 days')")
+        db.execute("""CREATE TABLE IF NOT EXISTS native_session_trust(
+            provider TEXT NOT NULL, session_id TEXT NOT NULL,
+            message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+            tainted INTEGER NOT NULL, PRIMARY KEY(provider,session_id))""")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_native_session_trust_mid ON native_session_trust(message_id)")
         attention.ensure_schema(db)
         if "builtin_digest" not in {r[1] for r in db.execute("PRAGMA table_info(plugins)")}:
             db.execute("ALTER TABLE plugins ADD COLUMN builtin_digest TEXT NOT NULL DEFAULT ''")
@@ -1244,10 +1282,11 @@ def redirect(db, slug):
     return row[0] if row else slug
 
 
-def friction(db, kind, original, target, text):
+def friction(db, kind, original, target, text, *, source_message_id=None):
     db.execute(
-        "INSERT INTO friction_signals(kind,original,target,snippet,created_at) VALUES(?,?,?,?,datetime('now','localtime'))",
-        (kind, original, target, text[:120]),
+        """INSERT INTO friction_signals(kind,original,target,snippet,source_message_id,created_at)
+           VALUES(?,?,?,?,?,datetime('now','localtime'))""",
+        (kind, original, target, text[:120], source_message_id),
     )
 
 
@@ -1284,8 +1323,8 @@ def read_profile():
     return path.read_text(encoding="utf8")
 
 
-def write_profile(text, *, source=None, confirmed_entry=None):
-    _write_memory_text("profile", text, source, confirmed_entry)
+def write_profile(text, **kwargs):
+    return write_preference("profile", text, **kwargs)
 
 
 def get_settings(db=None):
@@ -1507,6 +1546,12 @@ def hydrate_turns(db, rows):
     briefing_wikis = []
     briefing_proposals = []
     for turn in turns:
+        if raw_event := turn.get("delivery_event"):
+            try:
+                event = json.loads(raw_event)
+            except (TypeError, ValueError):
+                event = None
+            turn["delivery_event"] = event if isinstance(event, dict) else None
         raw_briefing = turn.get("morning_briefing")
         if raw_briefing is None:
             continue
@@ -1582,6 +1627,10 @@ def hydrate_turns(db, rows):
                             briefing_proposals.append(section)
                         else:
                             section.pop("items", None)
+                    case "watch_digest":
+                        if not isinstance(items, list):
+                            continue
+                        section["items"] = [item for item in items if isinstance(item, dict)][:8]
                     case "plugin_sections":
                         if not isinstance(items, list):
                             continue
@@ -1706,6 +1755,12 @@ def hydrate_turns(db, rows):
             t["ui_cards"] = [c for c in raw_cards if isinstance(c, dict)][:2]
         else:
             t["ui_cards"] = []
+        raw_refs = t.get("memory_refs")
+        try:
+            refs = json.loads(raw_refs) if isinstance(raw_refs, str) else raw_refs
+        except (ValueError, TypeError):
+            refs = None
+        t["memory_refs"] = [r for r in refs if isinstance(r, dict)][:8] if isinstance(refs, list) else []
         t["subtasks"] = sub_by_msg.get(t["id"], [])
         t["subtask_refs"] = refs_by_msg.get(t["id"], [])
         if t["subtasks"] and not t.get("subtask_id"):
@@ -1838,6 +1893,7 @@ def context_messages(
     handoff_note: str | None = None,
     profile_budget: int = 8192,
     cold_background: dict[str, str] | None = None,
+    ref_inputs: dict | None = None,
 ):
     """One SQLite row holds both sides of a turn. Scene labels are not threads."""
     # Legacy domain and include_todos arguments no longer select archived notes.
@@ -1892,6 +1948,8 @@ def context_messages(
     if include_profile:
         if selected_profile := _relevant_profile(text, profile_budget):
             profile = "用户个人画像（仅作参考）：\n" + selected_profile
+    if ref_inputs is not None:
+        ref_inputs["profile"] = profile
     handoff_note = (handoff_note or "").strip()
     if cold_background is not None:
         cold_background.update(
@@ -2168,18 +2226,91 @@ def read_behavior():
     return path.read_text(encoding="utf8") if path.exists() else "# 交互行为规则\n"
 
 
-def write_behavior(text, *, source=None, confirmed_entry=None):
-    _write_memory_text("behavior", text, source, confirmed_entry)
+def write_behavior(text, **kwargs):
+    return write_preference("behavior", text, **kwargs)
 
 
-def _write_memory_text(kind, text, source, confirmed_entry):
-    MEM.mkdir(parents=True, exist_ok=True)
-    write(MEM / (kind + ".md"), text)
-    if source is not None:
-        from backend.knowledge import memory_review
+@contextmanager
+def preference_transaction():
+    from backend.agent import preferences
 
+    # SQLite also serializes writers in independent app_mcp processes.
+    with preferences.LOCK, database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        yield db
+
+
+def write_preference(kind, text, *, db=None, **kwargs):
+    from backend.knowledge import memory_review
+
+    if db is not None:
+        return memory_review.write(db, kind, text, **kwargs)
+    with preference_transaction() as db:
+        return memory_review.write(db, kind, text, **kwargs)
+
+
+TRUSTED_USER_SQL = """coalesce(system_record,0)=0 AND callback_subtask_id IS NULL
+    AND morning_briefing IS NULL AND trim(coalesce(content,''))!=''"""
+
+
+def iter_trusted_user_utterances(db, *, message_id=None, after_id=None):
+    """Rows contain the persisted user side only, never hydrated model context."""
+    where, params = TRUSTED_USER_SQL, []
+    if message_id is not None:
+        where += " AND id=?"
+        params.append(message_id)
+    if after_id is not None:
+        where += " AND id>?"
+        params.append(after_id)
+    yield from db.execute(f"SELECT id,content,created_at FROM messages WHERE {where} ORDER BY id", params)
+
+
+_USER_ANCHORED = "preference:user_anchored"
+_PRIOR_SESSION_TAINT = "session:prior_taint"
+
+
+def bind_native_session_turn(provider, session_id, message_id, *, resuming):
+    """Make session taint sticky and publish it before a resumed CLI can call MCP."""
+    if not session_id or type(message_id) is not int or message_id <= 0:
+        return
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        # New sessions start clean unless this turn already consumed external data;
+        # a pre-upgrade session of unknown provenance is not assumed clean.
+        direct = db.execute("""SELECT 1 FROM turn_taint WHERE message_id=? AND source NOT IN (?,?)
+            LIMIT 1""", (message_id, _USER_ANCHORED, _PRIOR_SESSION_TAINT)).fetchone()
+        row = db.execute("""INSERT INTO native_session_trust(provider,session_id,message_id,tainted)
+            SELECT ?,?,id,? FROM messages WHERE id=?
+            ON CONFLICT(provider,session_id) DO UPDATE SET message_id=excluded.message_id,
+                tainted=native_session_trust.tainted OR ?
+            RETURNING tainted""", (provider, session_id, resuming or bool(direct), message_id, bool(direct))).fetchone()
+        if resuming and row and row[0]:
+            mark_turn_tainted(message_id, _PRIOR_SESSION_TAINT, db=db)
+
+
+def mark_turn_tainted(message_id, source, *, db=None):
+    if type(message_id) is not int or message_id <= 0:
+        return
+    if db is None:
         with database() as db:
-            memory_review.observe(db, kind, text, date.today(), source=source, confirmed_entry=confirmed_entry)
+            return mark_turn_tainted(message_id, source, db=db)
+    db.execute("DELETE FROM turn_taint WHERE created_at < datetime('now','-7 days')")
+    db.execute("""INSERT INTO turn_taint(message_id,source) SELECT id,? FROM messages WHERE id=?
+        ON CONFLICT(message_id,source) DO UPDATE SET created_at=CURRENT_TIMESTAMP""", (source[:100], message_id))
+    if source not in (_USER_ANCHORED, _PRIOR_SESSION_TAINT):
+        # Web/app MCP and bridge tools can record taint after the session event,
+        # even if the CLI turn is cancelled and never saves its session metadata.
+        db.execute("UPDATE native_session_trust SET tainted=1 WHERE message_id=? AND tainted=0", (message_id,))
+
+
+def turn_taint_sources(db, *message_ids):
+    ids = tuple(dict.fromkeys(i for i in message_ids if type(i) is int and i > 0))
+    if not ids:
+        return ()
+    return tuple(r[0] for r in db.execute(
+        f"SELECT DISTINCT source FROM turn_taint WHERE message_id IN ({','.join('?' for _ in ids)}) "
+        "AND created_at >= datetime('now','-7 days') AND source != ? ORDER BY source", (*ids, _USER_ANCHORED)
+    ))
 
 
 def reminders_muted():

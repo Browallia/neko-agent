@@ -9,9 +9,16 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
-from backend.core import events, storage, todos
+from backend.core import delivery_gate, events, storage, todos
 from backend.core.storage import database, propose_memory
-from backend.knowledge import dreaming, loose_ends, organizer, topic_backfill, topics
+from backend.knowledge import (
+    dreaming,
+    loose_ends,
+    organizer,
+    topic_backfill,
+    topics,
+    watches,
+)
 from backend.runtime import aux_llm, budget_guard, tool_output
 
 logger = logging.getLogger(__name__)
@@ -59,12 +66,20 @@ ScheduleTime = Annotated[str, Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"
 
 
 class Schedule(BaseModel):
-    kind: Literal["morning", "dreaming", "weekly_briefing"]
-    at: ScheduleTime
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["morning", "dreaming", "weekly_briefing", "custom_watch"]
+    at: ScheduleTime | None = None
+    watch: watches.WatchSpec | None = None
     weekday: int | None = Field(default=None, ge=0, le=6, strict=True)
 
     @model_validator(mode="after")
     def normalize_weekday(self):
+        if (self.kind == "custom_watch") != (self.watch is not None):
+            raise ValueError("仅自定义盯梢必须提供 watch 配置")
+        if self.at is None:
+            if self.watch is None or self.watch.schedule_mode != "interval":
+                raise ValueError("请提供定时任务的 at")
+            self.at = "00:00"  # Parent compatibility; interval timing lives in watch_specs.
         if self.kind == "weekly_briefing":
             if self.weekday is None:
                 self.weekday = 0
@@ -77,25 +92,30 @@ class SchedulePatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     at: ScheduleTime | None = None
     enabled: StrictBool | None = None
+    watch: watches.WatchSpec | None = None
     weekday: int | None = Field(default=None, ge=0, le=6, strict=True)
 
     @model_validator(mode="after")
     def require_changes(self):
         changes = self.model_dump(exclude_none=True)
         if not changes or changes.keys() != self.model_fields_set:
-            raise ValueError("请提供有效的 at、enabled 或 weekday")
+            raise ValueError("请提供有效的 at、enabled、weekday 或 watch")
         return self
 
 
 @api.get("/schedules")
 def schedules():
     with database() as db:
-        return db.execute("SELECT * FROM schedules ORDER BY at,id").fetchall()
+        return [watches.show(db, row) if row["kind"] == "custom_watch" else row
+                for row in db.execute("SELECT * FROM schedules ORDER BY at,id")]
 
 
 @api.post("/schedules")
 def create(body: Schedule):
     with database() as db:
+        if body.watch is not None:
+            db.execute("BEGIN IMMEDIATE")
+            return watches.create(db, body.at, body.watch)
         try:
             row = db.execute(
                 "INSERT INTO schedules(kind,at,weekday) VALUES (?,?,?) RETURNING *",
@@ -111,11 +131,16 @@ def create(body: Schedule):
 @api.patch("/schedules/{sid}")
 def update_schedule(sid: int, body: SchedulePatch):
     with database() as db:
-        existing = db.execute("SELECT kind FROM schedules WHERE id=?", (sid,)).fetchone()
+        db.execute("BEGIN IMMEDIATE")
+        existing = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
         if not existing:
             raise HTTPException(404, "任务不存在")
         if body.weekday is not None and existing["kind"] != "weekly_briefing":
             raise HTTPException(422, "仅周报任务支持修改 weekday")
+        if existing["kind"] == "custom_watch":
+            return watches.update(db, existing, at=body.at, enabled=body.enabled, spec=body.watch)
+        if body.watch is not None:
+            raise HTTPException(422, "系统定时任务不支持 watch 配置")
         try:
             row = db.execute(
                 """UPDATE schedules
@@ -140,7 +165,8 @@ def delete_schedule(sid: int):
         ).fetchone()
         if not row:
             raise HTTPException(404, "任务不存在")
-        if row["kind"] in ("morning", "weekly_briefing"):
+        if row["kind"] in ("morning", "weekly_briefing", "custom_watch"):
+            # Also refresh open schedule panels on other clients after deleting a watch.
             db.notify("briefing")
         return {"deleted": sid}
 
@@ -284,7 +310,7 @@ def _dream_with_budget(now, at, manual, budget):
 
 
 def _due(job, now):
-    if not job["enabled"]:
+    if not job["enabled"] or job["kind"] == "custom_watch":
         return False
     if job["kind"] == "weekly_briefing":
         target_weekday = job["weekday"] if job["weekday"] is not None else 0
@@ -297,7 +323,8 @@ def _due(job, now):
 
 
 def _publish_morning_message(db, now, scheduled_day=None, *, plugin_sections=None):
-    card = dreaming.morning_message(db, now, plugin_sections=plugin_sections)
+    section, live, stale = delivery_gate.watch_digest(db, scheduled_day or now.date().isoformat(), now=now)
+    card = dreaming.morning_message(db, now, plugin_sections=plugin_sections, watch_digest=section)
     message_id = db.execute(
         """INSERT INTO messages(content,reply,created_at,archived,system_record,
                                 morning_briefing,scheduled_briefing_day)
@@ -308,9 +335,11 @@ def _publish_morning_message(db, now, scheduled_day=None, *, plugin_sections=Non
             scheduled_day,
         ),
     ).lastrowid
-    for section in card["sections"]:
-        if section["kind"] == "loose_ends":
-            loose_ends.record_shown(db, section["items"], now.date().isoformat())
+    for card_section in card["sections"]:
+        if card_section["kind"] == "loose_ends":
+            loose_ends.record_shown(db, card_section["items"], now.date().isoformat())
+    if scheduled_day is not None:
+        delivery_gate.consume_digest(db, scheduled_day, message_id, now, live, stale)
     db.notify("message", message_id)
     return message_id
 
@@ -340,6 +369,8 @@ def run(sid, manual=False, now=None):
             raise HTTPException(404, "任务不存在")
         if not manual and not _due(probe, now):
             return
+        if probe["kind"] == "custom_watch":
+            raise HTTPException(422, "盯梢使用独立运行入口")
         is_dream = probe["kind"] == "dreaming"
         is_weekly = probe["kind"] == "weekly_briefing"
 
@@ -510,7 +541,26 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
         raise
 
 
+@api.get("/schedules/{sid}/runs")
+def watch_runs(sid: int):
+    with database() as db:
+        if not db.execute("SELECT 1 FROM watch_specs WHERE schedule_id=?", (sid,)).fetchone():
+            raise HTTPException(404, "盯梢不存在")
+        return db.execute("SELECT * FROM watch_runs WHERE schedule_id=? ORDER BY id DESC LIMIT 50", (sid,)).fetchall()
+
+
 @api.post("/schedules/{sid}/run")
+async def run_schedule(sid: int, feed_only: bool = False):
+    with database() as db:
+        job = db.execute("SELECT kind FROM schedules WHERE id=?", (sid,)).fetchone()
+    if job and job["kind"] == "custom_watch" and not feed_only:
+        result = await watches.run(sid, manual=True)
+        if result is None:
+            raise HTTPException(409, "盯梢配置已变更，本次检查中断")
+        return result
+    return await asyncio.to_thread(run_now, sid, feed_only)
+
+
 def run_now(sid: int, feed_only: bool = False):
     if not feed_only:
         return run(sid, manual=True)
@@ -587,7 +637,9 @@ def _incremental_topics(now):
 
 
 def tick(now):
-    for job in schedules():
+    with database() as db:
+        jobs = db.execute("SELECT * FROM schedules WHERE kind!='custom_watch' ORDER BY at,id").fetchall()
+    for job in jobs:
         if _due(job, now):
             try:
                 run(job["id"], now=now)
@@ -627,7 +679,11 @@ async def scheduler():
 
 def clean_completed_todos(today: Date):
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         todos.purge_completed(db, today)
+        now = datetime.now().astimezone()
+        delivery_gate.prune(db, now)
+        watches.prune(db, now)
 
 
 async def todo_scheduler():

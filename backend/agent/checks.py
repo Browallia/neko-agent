@@ -1,5 +1,6 @@
 """Host-approved CLI probes. Never derive executables or argv from conversation text."""
 
+import asyncio
 import json
 import os
 import re
@@ -10,6 +11,7 @@ from pathlib import Path
 from backend.agent.cli_chat import run_sync
 from backend.core import config
 from backend.knowledge.router import SECRET
+from backend.runtime.adapters.process import managed_process
 from backend.runtime.local_tools import LocalTools
 
 PROBES = {
@@ -82,6 +84,33 @@ def check_cli(program, probe):
         command = shlex.join([path, *PROBES[probe]])
         raw = run_sync(local.run_command(command, timeout_sec=10))
         status, _, output = local.clean(raw).partition("\n")
+    return _receipt(probe, status, output)
+
+
+async def watch_probe(program, probe):
+    """Execute only the host allowlisted binary and fixed argv, never a shell."""
+    path = configured().get((program, probe))
+    if not path:
+        raise ValueError("当前权限或本机检查清单不允许此操作")
+    env = {"HOME": str(Path.home()), "PATH": os.defpath, "LANG": "C.UTF-8", "NO_COLOR": "1"}
+    with tempfile.TemporaryDirectory(prefix="hub-watch-") as cwd:
+        local = LocalTools(cwd, env)
+        sandbox = await asyncio.to_thread(local._command_sandbox)
+        async with asyncio.timeout(10), managed_process(
+            [*sandbox, "--chdir", cwd, "--", path, *PROBES[probe]], cwd, env,
+            stderr=asyncio.subprocess.STDOUT, limit=65536,
+        ) as proc:
+            proc.stdin.close()
+            data = bytearray()
+            while chunk := await proc.stdout.read(16384):
+                data.extend(chunk)
+                if len(data) > 65536:
+                    raise ValueError("探针输出超过上限")
+            code = await proc.wait()
+        return _receipt(probe, f"退出码 {code}", local.clean(data.decode("utf8", errors="replace")))
+
+
+def _receipt(probe, status, output):
     login = probe == "auth_status"
     waiting = probe in ("status", "auth_status") and bool(WAITING.search(output))
     if login:

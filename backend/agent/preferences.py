@@ -33,7 +33,7 @@ def valid_model_id(model):
     return isinstance(model, str) and ".." not in model and bool(MODEL_ID.fullmatch(model))
 
 
-def parse(text, *, preserve_main=False):
+def parse(text, *, preserve_main=False, preserve_unknown=False):
     rules = {}
     for part in re.split(r"[,，。；;\n、]", text):
         match = RULE.fullmatch(part.strip())
@@ -54,7 +54,7 @@ def parse(text, *, preserve_main=False):
         )
         first = target.partition(" ")[0]
         if runtime_registry.was_removed(first) or (
-            preserve_main and key == "main" and PROVIDER_ID_RE.fullmatch(first)
+            (preserve_unknown or preserve_main and key == "main") and PROVIDER_ID_RE.fullmatch(first)
             and not (provider or first == "gpt" or first.startswith(("gpt-", "gemini-")))
         ):
             # A configured custom route must not turn into auto after disable or restart.
@@ -73,42 +73,41 @@ def parse(text, *, preserve_main=False):
     return rules
 
 
-def read(*, create=True):
+def read():
     path = storage.MEM / "instructions.md"
-    with LOCK:
-        if not path.exists():
-            if not create:
-                return HEADER
-            storage.write(path, HEADER)
+    # Atomic file replacement makes reads safe even under an existing DB transaction.
+    try:
         return path.read_text(encoding="utf8")
+    except FileNotFoundError:
+        return HEADER
 
 
-def save(text):
+def save(text, *, db=None, **kwargs):
     if SECRET.search(text) or "\0" in text or len(text) > 16000:
         raise ValueError("请移除敏感信息或缩短路由规则")
-    with LOCK:
-        storage.write(storage.MEM / "instructions.md", text)
-        if read() != text:
-            raise ValueError("路由规则回读不一致")
+    if db is not None:
+        return storage.write_preference("instructions", text, db=db, **kwargs)
+    with ROUTE_LOCK:
+        return storage.write_preference("instructions", text, **kwargs)
 
 
-def remember(rules):
+def remember(rules, *, db=None):
+    if db is None:
+        with ROUTE_LOCK, storage.preference_transaction() as db:
+            return remember(rules, db=db)
     validate_rules(rules)
-    with LOCK:
-        content = read().rstrip()
-        for key, (provider, model) in rules.items():
-            label = {
-                "main": "主 Agent",
-                "code": "写代码",
-                "simple": "简单任务",
-                "complex": "复杂分析",
-            }[key]
-            line = f"- {label}：{provider} {model}".rstrip()
-            if parse(line).get(key) != (provider, model):
-                raise ValueError("无法解析路由")
-            content = re.sub(rf"(?m)^- {label}：.*\n?", "", content).rstrip()
-            content += "\n" + line
-        save(content + "\n")
+    content = read().rstrip()
+    for key, (provider, model) in rules.items():
+        label = LABELS[key]
+        line = f"- {label}：{provider} {model}".rstrip()
+        if parse(line).get(key) != (provider, model):
+            raise ValueError("无法解析路由")
+        content = re.sub(rf"(?m)^- {label}：.*\n?", "", content).rstrip()
+        content += "\n" + line
+    return save(content + "\n", db=db)
+
+
+LABELS = {"main": "主 Agent", "code": "写代码", "simple": "简单任务", "complex": "复杂分析"}
 
 
 def validate_rules(rules):
@@ -133,42 +132,30 @@ def validate_rules(rules):
             raise HTTPException(400, f"执行器或模型不可用：{provider} {model}")
 
 
-def manage(args):
-    from backend.api.settings import save_instructions
+def manage(args, *, source=None, guard=None):
+    from backend.api.settings import edit_instructions
 
-    with ROUTE_LOCK:
-        text = read()
-        rules = parse(text)
-        action = args["action"]
-        if action == "list":
-            return rules
-        key = args["key"]
-        if key not in KEYS or action not in ("remove", "add", "replace", "upsert"):
-            raise ValueError("未知路由或操作")
+    action = args["action"]
+    if action == "list":
+        return parse(read())
+    key = args["key"]
+    if key not in KEYS or action not in ("remove", "add", "replace", "upsert"):
+        raise ValueError("未知路由或操作")
+
+    def transform(db, text):
+        active_source = guard(db) if guard else source
+        rules = parse(text, preserve_unknown=True)
         if action != "upsert" and (key in rules) == (action == "add"):
             raise ValueError("路由已存在或目标路由不存在，请核对范围后用 upsert")
         # Remove even hand-written assignments, preserving neighboring rules.
-        content = "".join(
-            part
-            for part in re.split(r"([,，。；;\n、])", text)
-            if key not in parse(part)
-        )
+        content = "".join(part for part in re.split(r"([,，。；;\n、])", text)
+                          if key not in parse(part, preserve_unknown=True))
         if action != "remove":
             target = (args["provider"], args.get("model") or "")
             validate_rules({key: target})
-            label = {
-                "main": "主 Agent",
-                "code": "写代码",
-                "simple": "简单任务",
-                "complex": "复杂分析",
-            }[key]
-            content = (
-                content.rstrip()
-                + f"\n- {label}：{target[0]} {target[1]}".rstrip()
-                + "\n"
-            )
+            content = content.rstrip() + f"\n- {LABELS[key]}：{target[0]} {target[1]}".rstrip() + "\n"
             if parse(content).get(key) != target:
                 raise ValueError("无法解析路由")
-        updated = parse(content)
-        save_instructions(content, updated)
-        return updated
+        return content, parse(content, preserve_main=True), {"source": active_source, "actor": "assistant"}
+
+    return edit_instructions(transform)[0]

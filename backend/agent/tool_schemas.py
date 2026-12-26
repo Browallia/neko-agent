@@ -304,7 +304,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "manage_schedule",
-            "description": "管理每日早报（morning）和夜间记忆整理（dreaming）定时任务。",
+            "description": "管理早报、夜间整理、周报或自定义盯梢；盯梢只支持声明式网页/JSON 与宿主批准探针，不能执行命令。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -315,12 +315,45 @@ TOOLS = [
                     },
                     "kind": {
                         "type": "string",
-                        "enum": ["morning", "dreaming"],
+                        "enum": ["morning", "dreaming", "weekly_briefing", "custom_watch"],
                         "description": "create 时必填",
                     },
                     "at": {
                         "type": "string",
-                        "description": "create 时必填，24小时制 HH:MM，例如 08:30",
+                        "description": "24 小时制 HH:MM；仅 interval 盯梢可省略。",
+                    },
+                    "weekday": {"type": "integer", "minimum": 0, "maximum": 6},
+                    "watch": {
+                        "type": "object", "additionalProperties": False,
+                        "description": "create custom_watch 时必填。网页内容无变化时不唤醒模型。",
+                        "required": ["name", "instruction", "gate_type"],
+                        "properties": {
+                            "name": {"type": "string", "maxLength": 60},
+                            "instruction": {"type": "string", "maxLength": 1000},
+                            "schedule_mode": {"enum": ["daily", "weekly", "interval"]},
+                            "interval_minutes": {"type": "integer", "minimum": 15, "maximum": 1440},
+                            "weekdays": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 6}},
+                            "active_window_start": {"type": "string"},
+                            "active_window_end": {"type": "string"},
+                            "gate_type": {"enum": ["web_hash", "web_selector", "json_field", "approved_probe", "llm_only"]},
+                            "gate_config": {
+                                "type": "object", "additionalProperties": False,
+                                "properties": {
+                                    "url": {"type": "string", "description": "公开 HTTP(S) URL"},
+                                    "selector": {"type": "string", "description": "web_selector 的简单 CSS 选择器"},
+                                    "json_path": {"type": "string", "description": "json_field 的 JSON Pointer 或 $.a.b 路径"},
+                                    "match_op": {"enum": ["eq", "ne", "gt", "gte", "lt", "lte"]},
+                                    "match_value": {"type": ["string", "number", "boolean", "null"]},
+                                    "program": {"type": "string", "description": "批准清单里的程序名，不是路径或命令"},
+                                    "probe": {"enum": ["version", "help", "status", "auth_status"]},
+                                },
+                            },
+                            "notify_policy": {"enum": ["auto", "push_now", "feed_only", "morning_only", "silent_log"]},
+                            "notify_on_init": {"type": "boolean"},
+                            "target_space": {"type": "string"},
+                            "target_topic_id": {"type": "integer"},
+                            "max_llm_runs_per_day": {"type": "integer", "minimum": 1, "maximum": 24},
+                        },
                     },
                     "schedule_id": {
                         "type": "integer",
@@ -443,6 +476,9 @@ register(
     query=string,
     space_slug=string,
     page_id=integer,
+    level={"type": "string", "enum": ["outline", "full", "trace"],
+           "description": "传 page_id 时：outline 标题大纲，full 正文（默认），trace 原话与原件来源。"},
+    as_of={"type": "string", "description": "历史版本：YYYY-MM-DD、ISO 时间或 Wiki 快照编号。"},
     include_timeline={"type": "boolean", "description": "省略返回最近 5 条，true 返回全部，false 省略演进。"},
     max_chars={"type": "integer", "minimum": 1, "default": 6000, "description": "精读正文字符上限。"},
 )
@@ -606,7 +642,7 @@ TOOL_HINTS = {
     "manage_todo": ("待办", "提醒", "别忘", "to-do", "todo"),
     "cancel_continuation": ("续跑", "延续计划", "auto-continue", "continuation"),
     "list_continuations": ("续跑", "延续计划", "auto-continue", "continuation"),
-    "manage_schedule": ("定时", "早报", "夜间", "dreaming", "每天"),
+    "manage_schedule": ("定时", "早报", "夜间", "dreaming", "每天", "盯梢", "监控变化"),
     "manage_space": ("空间", "新建空间", "归档空间", "重命名空间", "合并空间"),
     "assign_space": ("归类到", "归入", "移到空间", "改空间"),
     "manage_routing_rule": ("默认执行器", "路由", "默认模型", "全局路由"),
@@ -634,5 +670,5 @@ TOOL_OUTPUT_POLICIES = {
 
 def tool_output_policy(name, args):
     if name == "read_wiki" and args.get("page_id"):
-        return "exact"
+        return "compact" if args.get("level") == "outline" else "exact"
     return TOOL_OUTPUT_POLICIES.get(name, "compact")

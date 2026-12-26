@@ -8,8 +8,9 @@ import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
-from backend.core.storage import web_search_settings
+from backend.core.storage import mark_turn_tainted, web_search_settings
 from backend.runtime.local_tools import ToolRegistry
+from backend.runtime.tool_output import encode, mark_untrusted_external
 from backend.runtime.web_cli import MCP_NAME
 from backend.runtime.web_tools import WebTools
 
@@ -34,17 +35,22 @@ async def list_web_tools() -> list[types.Tool]:
     ]
 
 
-async def call_web_tool(name: str, arguments: dict, *, context_window=128_000):
+async def call_web_tool(name: str, arguments: dict, *, context_window=128_000, turn_id=None):
+    if turn_id is None:
+        raw = os.getenv("NEKO_TURN_MESSAGE_ID", "")
+        turn_id = int(raw) if raw.isascii() and raw.isdecimal() and len(raw) <= 18 else None
+    if turn_id is not None:
+        await asyncio.to_thread(mark_turn_tainted, turn_id, f"web:{name}")
     registry = await asyncio.to_thread(_registry)
     registry.context_window = context_window
     result = await registry.execute(
         {"function": {"name": name, "arguments": arguments}}
     )
     try:
-        return json.loads(result)
+        return mark_untrusted_external(json.loads(result), source=name)
     except json.JSONDecodeError:
         return types.CallToolResult(
-            isError=True, content=[types.TextContent(type="text", text=result)]
+            isError=True, content=[types.TextContent(type="text", text=encode(mark_untrusted_external(result, source=name)))]
         )
 
 

@@ -3,6 +3,7 @@ import { ArrowDownRight, ArrowUpRight, ChevronRight, FileSearch, History, Link2,
 import { Markdown } from "../markdown";
 import { MarkdownArtifactLink } from "../artifact-links";
 import { WikiLocalGraph } from "./wiki-local-graph-svg";
+import { WikiOutline } from "./wiki-outline";
 import type { WikiGraphEdge, WikiGraphNode, WikiIssue, WikiLocalNode, WikiPage } from "../../lib/wiki/wiki-types";
 import type { TocItem } from "../../lib/wiki/wiki-markdown";
 
@@ -18,10 +19,10 @@ function Section({ compact, title, children }: { compact: boolean; title: string
   </section>;
 }
 
-export function WikiInspector({ page, nodes, edges, toc, active, jump, openPage, openGraph, openConversation, issues, compact = false }: {
+export function WikiInspector({ page, nodes, edges, toc, active, jump, openPage, openGraph, openConversation, issues, openHistory, compact = false }: {
   page: WikiPage; nodes: ReadonlyMap<number, WikiGraphNode>; edges: WikiGraphEdge[]; toc: TocItem[];
   active: string; jump: (id: string) => void; openPage: (id: number) => void; openGraph: () => void;
-  openConversation: (id: number) => void; issues: WikiIssue[]; compact?: boolean;
+  openConversation: (id: number) => void; openHistory?: () => void; issues: WikiIssue[]; compact?: boolean;
 }) {
   const neighborhood = useMemo(() => {
     if (nodes.has(page.id)) return { nodes, edges };
@@ -40,19 +41,12 @@ export function WikiInspector({ page, nodes, edges, toc, active, jump, openPage,
     .sort((a, b) => b.date - a.date || b.index - a.index);
   const additions = history.filter(({ item }) => item.kind === "auto_append").length;
   const broken = issues.filter((issue) => issue.wiki_page_id === page.id && issue.code === "broken_link");
-  const startLevel = toc.reduce((level, item) => Math.min(level, item.level), 5);
   const original = (id?: number) => id && <button type="button" onClick={() => openConversation(id)}>原对话 #{id} ↗</button>;
   return <div className="wiki-inspector-content">
     <Section compact={compact} title="局部图谱">
       <WikiLocalGraph key={page.id} id={page.id} {...neighborhood} openPage={openPage} openGraph={openGraph} />
     </Section>
-    {!!toc.length && <Section compact={compact} title="大纲">
-      <ul className="wiki-toc">{toc.map((item) => <li key={item.id}>
-        <button type="button" aria-current={active === item.id ? "location" : undefined}
-          style={{ paddingInlineStart: 15 + Math.max(0, item.level - startLevel) * 11 }}
-          onClick={() => jump(item.id)}>{item.text}</button>
-      </li>)}</ul>
-    </Section>}
+    {!!toc.length && <Section compact={compact} title="大纲"><WikiOutline toc={toc} active={active} jump={jump} /></Section>}
     <Section compact={compact} title={`双向链接  ${(page.links?.length ?? 0) + (page.backlinks?.length ?? 0)}`}>
       {([["引用了", page.links ?? []], ["被引用", page.backlinks ?? []]] as const).map(([title, links]) =>
         <div key={title} role="group" aria-label={`${title} · ${links.length}`}>
@@ -64,7 +58,8 @@ export function WikiInspector({ page, nodes, edges, toc, active, jump, openPage,
         </div>)}
       {broken.map((issue) => <p className="wiki-warn" key={issue.text}>{issue.text}</p>)}
     </Section>
-    {!!history.length && <Section compact={compact} title={`演进日志${additions ? ` · 自动追加 ${additions}` : ""}`}>
+    {(!!history.length || openHistory) && <Section compact={compact} title={`演进日志${additions ? ` · 自动追加 ${additions}` : ""}`}>
+      {openHistory && <button type="button" className="memory-action" onClick={openHistory}><History aria-hidden="true" />此页历史</button>}
       <ol className="wiki-timeline">{history.map(({ item, index }) => <li key={index}>
         <time title={item.at} dateTime={item.at}>{item.at?.slice(5, 10).replace("-", ".")}</time>
         <p><Markdown text={item.delta ?? item.text ?? ""} inline /></p>

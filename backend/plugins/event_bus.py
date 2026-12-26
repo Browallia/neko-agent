@@ -12,8 +12,9 @@ from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from functools import partial
 
-from backend.core import storage
+from backend.core import delivery_gate, storage
 from backend.plugins import manifest as plugin_manifest
 from backend.plugins import secrets
 from backend.plugins.models import (
@@ -46,6 +47,27 @@ _CAUSAL_CHAIN: ContextVar[tuple[str, ...]] = ContextVar("plugin_event_chain", de
 class _DomainEnvelope:
     data: dict
     chain: tuple[str, ...]
+
+
+@dataclass(slots=True)
+class _NotificationHook:
+    event: str
+    data: dict
+    active: bool = True
+
+
+_hook_event: ContextVar[_NotificationHook | None] = ContextVar(
+    "notification_hook_event", default=None
+)
+
+
+def _channel_candidate(message, *, channel_id=""):
+    hook = _hook_event.get()
+    if hook is not None and hook.active:
+        return delivery_gate.from_channel(
+            message, event=hook.event, data=hook.data, channel_id=channel_id
+        )
+    return delivery_gate.from_channel(message, channel_id=channel_id)
 
 
 def _normalize_payload(
@@ -260,7 +282,14 @@ class EventBus:
                 continue
             async with asyncio.timeout(package.timeout):
                 handler = getattr(package.instance, hook["handler"])
-                outcome = await handler(event, dict(data))
+                context = _NotificationHook(event, data)
+                token = _hook_event.set(context)
+                try:
+                    outcome = await handler(event, dict(data))
+                finally:
+                    # Child tasks inherit the context but cannot retain host privileges.
+                    context.active = False
+                    _hook_event.reset(token)
             if isinstance(outcome, DeliveryResult):
                 note_result(package, outcome.ok, outcome.skipped_reason)
             elif outcome is not None:
@@ -294,25 +323,47 @@ class EventBus:
                 (state, *key, stamp),
             )
 
-    async def deliver(self, package, channel, message, *, clock, reserve, settle):
-        if not message.dedup_key:
-            return await channel.send(message)
+    async def deliver(
+        self,
+        package,
+        channel,
+        message,
+        *,
+        clock,
+        reserve,
+        settle,
+        prepared=None,
+        web_online=False,
+    ):
         key = (package.id, channel.channel_id, message.dedup_key)
         stamp = clock()
-        reservation = asyncio.create_task(asyncio.to_thread(reserve, key, stamp))
-        try:
-            reserved = await asyncio.shield(reservation)
-        except asyncio.CancelledError:
-            if await reservation:
-                await asyncio.to_thread(settle, key, stamp, "failed")
-            raise
-        if not reserved:
-            return DeliveryResult(
-                True, channel.channel_id, skipped_reason="deduplicated"
-            )
+        if message.dedup_key:
+            reservation = asyncio.create_task(asyncio.to_thread(reserve, key, stamp))
+            try:
+                reserved = await asyncio.shield(reservation)
+            except asyncio.CancelledError:
+                if await reservation:
+                    await asyncio.to_thread(settle, key, stamp, "failed")
+                raise
+            if not reserved:
+                return DeliveryResult(
+                    True, channel.channel_id, skipped_reason="deduplicated"
+                )
         state = "failed"
+        decision = None
         try:
-            result = await channel.send(message)
+            if prepared is None:
+                candidate = _channel_candidate(message, channel_id=channel.channel_id)
+                decision = await self.admit(candidate, web_online)
+            admitted = prepared or decision
+            if admitted.disposition != "push_now":
+                state = "skipped"
+                return DeliveryResult(
+                    True, channel.channel_id, skipped_reason=f"gate:{admitted.reason}"
+                )
+            result = await channel.send(
+                delivery_gate.channel_message(message, admitted)
+            )
             state = (
                 "skipped"
                 if result.skipped_reason
@@ -322,7 +373,27 @@ class EventBus:
             )
             return result
         finally:
-            await asyncio.to_thread(settle, key, stamp, state)
+            try:
+                if decision and decision.disposition == "push_now":
+                    await asyncio.to_thread(
+                        delivery_gate.settle, decision, state == "sent"
+                    )
+            finally:
+                if message.dedup_key:
+                    await asyncio.to_thread(settle, key, stamp, state)
+
+    @staticmethod
+    async def admit(candidate, web_online):
+        reservation = asyncio.create_task(
+            asyncio.to_thread(delivery_gate.admit, candidate, web_online=web_online)
+        )
+        try:
+            return await asyncio.shield(reservation)
+        except asyncio.CancelledError:
+            decision = await reservation
+            if decision.disposition == "push_now":
+                await asyncio.to_thread(delivery_gate.settle, decision, False)
+            raise
 
     async def notify_user(
         self,
@@ -332,6 +403,8 @@ class EventBus:
         packages,
         resolve_channel,
         notify_channel,
+        prepared=None,
+        web_online=False,
     ):
         selected = []
         for package in packages.values():
@@ -353,17 +426,66 @@ class EventBus:
                 ):
                     continue
                 channel = resolve_channel(package.instance, channel_id)
-                selected.append(
-                    notify_channel(package, package.instance, channel, message)
+                selected.append((package, package.instance, channel))
+        if not selected:
+            return []
+        decision = prepared or await self.admit(_channel_candidate(message), web_online)
+        if decision.disposition != "push_now":
+            return [
+                DeliveryResult(
+                    True, channel.channel_id, skipped_reason=f"gate:{decision.reason}"
                 )
-        return await asyncio.gather(*selected)
+                for _, _, channel in selected
+            ]
+        results = []
+
+        async def send(package, instance, channel):
+            result = await notify_channel(
+                package, instance, channel, message, prepared=decision
+            )
+            results.append(result)
+            return result
+
+        try:
+            # A plugin can be disabled while another channel has already
+            # delivered. Wait for all channels before settling the shared slot.
+            outcomes = await asyncio.gather(
+                *(send(*entry) for entry in selected), return_exceptions=True
+            )
+            return [
+                DeliveryResult(False, entry[2].channel_id, error="通知通道未完成")
+                if isinstance(result, BaseException)
+                else result
+                for entry, result in zip(selected, outcomes, strict=True)
+            ]
+        finally:
+            if prepared is None:
+                await asyncio.to_thread(
+                    delivery_gate.settle,
+                    decision,
+                    any(r.ok and not r.skipped_reason for r in results),
+                )
 
     async def notify_channel(
-        self, package, instance, channel, message, *, perform, deliver, note_result
+        self,
+        package,
+        instance,
+        channel,
+        message,
+        *,
+        perform,
+        deliver,
+        note_result,
+        prepared=None,
     ):
         try:
             result = await perform(
-                package, instance, deliver, package, channel, message
+                package,
+                instance,
+                partial(deliver, prepared=prepared),
+                package,
+                channel,
+                message,
             )
         except PluginError as exc:
             return DeliveryResult(False, channel.channel_id, error=str(exc))

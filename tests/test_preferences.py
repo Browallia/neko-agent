@@ -13,9 +13,9 @@ TAGGED_MODEL = "registry/team/model:v2"
 
 @pytest.fixture
 def routes(monkeypatch, tmp_path):
-    memory = tmp_path / "memory"
-    memory.mkdir()
-    monkeypatch.setattr(storage, "MEM", memory)
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    storage.init()
     available = {"codex": ["default", MODEL, TAGGED_MODEL]}
     monkeypatch.setattr(subtasks, "routes", lambda: available)
     return available

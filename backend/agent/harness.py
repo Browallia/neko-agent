@@ -74,6 +74,7 @@ class PromptEnvelope:
     directory: str = ""
     wiki_hits: tuple[tuple[str, str], ...] = ()
     wiki_index: str = ""
+    behavior: str = ""
 
     @property
     def full_system_prompt(self) -> str:
@@ -102,9 +103,9 @@ def _runner_catalog_block() -> str:
     return block[:340]
 
 
-def build_static_prefix(db: sqlite3.Connection | None = None) -> str:
+def build_static_prefix(db: sqlite3.Connection | None = None, *, behavior=None) -> str:
     """Build deterministic, cache-friendly system prompt prefix (no per-minute timestamps)."""
-    behavior = storage.read_behavior().strip()
+    behavior = storage.read_behavior().strip() if behavior is None else behavior.strip()
     routing = str(preferences.parse(preferences.read()))
     sections = [
         PERSONA_BLOCK,
@@ -290,7 +291,8 @@ def assemble_prompt(
     preference_choice: dict[str, Any] | None = None,
 ) -> PromptEnvelope:
     """Assemble cache-friendly static prefix + volatile per-turn dynamic suffix."""
-    static_prefix = build_static_prefix(db)
+    behavior = storage.read_behavior()
+    static_prefix = build_static_prefix(db, behavior=behavior)
     prefix_hash = hashlib.sha256(static_prefix.encode("utf-8")).hexdigest()[:16]
 
     now = datetime.now().astimezone()
@@ -361,5 +363,6 @@ def assemble_prompt(
         directory="\n".join(directory),
         wiki_hits=wiki_hits,
         wiki_index=wiki_index,
+        behavior=behavior,
         prefix_hash=prefix_hash,
     )

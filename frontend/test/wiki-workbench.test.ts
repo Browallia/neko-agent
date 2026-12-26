@@ -22,6 +22,7 @@ const extensions = new Map([
   ["../../lib/wiki/wiki-index", ".ts"], ["../../lib/wiki/wiki-markdown", ".ts"],
   ["../../lib/wiki/wiki-route", ".ts"], ["../../lib/wiki/wiki-local-graph", ".ts"],
   ["./wiki-create-dialog", ".tsx"], ["./wiki-inspector", ".tsx"], ["./wiki-reader", ".tsx"],
+  ["./wiki-outline", ".tsx"], ["./wiki-page-history", ".tsx"], ["../../lib/wiki/wiki-diff", ".ts"], ["../../lib/memory-trust", ".ts"],
   ["./wiki-sidebar", ".tsx"], ["./wiki-local-graph-svg", ".tsx"], ["./wiki-snapshots-dialog", ".tsx"],
   ["../space-icon-picker", ".tsx"], ["./modal-dialog", ".tsx"], ["../lib/space-icons", ".ts"],
   ["../markdown", ".tsx"], ["../artifact-links", ".tsx"],
@@ -151,6 +152,11 @@ test("headings H2–H5 keep stable anchors and Wiki aliases render as text with 
   assert.equal(target.querySelector(".wiki-callout.is-tip")?.textContent, "技巧建议");
   assert.equal(target.querySelector("script, img, [onerror], a[href^='javascript:']"), null);
   assert.equal(target.querySelector("code")?.textContent, "[[API]]");
+});
+
+test("outline includes level-six headings and skips fenced snippets", () => {
+  const parsed = parseWikiMarkdown("## 导读\n\n```md\n## 不是章节\n```\n\n###### 小结");
+  assert.deepEqual(parsed.toc.map(({ level, text }) => [level, text]), [[2, "导读"], [6, "小结"]]);
 });
 
 test("Wiki Markdown accepts valid page and web links and preserves nested callouts after an empty paragraph", () => {
