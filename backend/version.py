@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 VERSION = "1.5.0"
-DB_SCHEMA_VERSION = 1
+DB_SCHEMA_VERSION = 2
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 

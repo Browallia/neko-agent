@@ -10,3 +10,39 @@ def isolate_local_runtimes(monkeypatch, tmp_path):
         monkeypatch.setenv(name, "")
     monkeypatch.setattr(config, "USE_DEEPSEEK", False)
     monkeypatch.setenv("PERSONAL_AGENT_CODEX_HOME", str(tmp_path / "codex-home"))
+
+
+@pytest.fixture
+def batch_a_home(monkeypatch, tmp_path):
+    from backend import app as web
+    from backend.core import devices, storage
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    monkeypatch.setattr(web, "MEM", storage.MEM)
+    monkeypatch.setattr(web, "LAN", None)
+    monkeypatch.setattr(web, "TOKEN", "batch-test-master")
+    for attr in ("chat_scheduler", "chat_execution", "chat_lock", "doctor"):
+        monkeypatch.setitem(web.app.state._state, attr, None)
+    storage.init()
+    registry = devices.Devices()
+    registry.load()
+    monkeypatch.setitem(web.app.state._state, "devices", registry)
+    return tmp_path
+
+
+@pytest.fixture
+def batch_a_client(batch_a_home):
+    import httpx
+
+    from backend import app as web
+
+    def client(token="batch-test-master", *, peer="127.0.0.1", host="localhost"):
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=web.app, client=(peer, 40500)),
+            base_url=f"http://{host}",
+            headers={"Authorization": f"Bearer {token}"} if token else {},
+        )
+
+    return client

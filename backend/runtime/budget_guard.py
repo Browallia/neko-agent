@@ -11,9 +11,9 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 PRESETS = {
-    "strict": (100_000, 6, 60, 500_000, 25, 60_000, 10),
-    "balanced": (300_000, 12, 80, 1_500_000, 60, 150_000, 20),
-    "relaxed": (800_000, 25, 100, 5_000_000, 150, 300_000, 40),
+    "strict": (100_000, 10, 150, 500_000, 40, 60_000, 10),
+    "balanced": (300_000, 30, 500, 1_500_000, 120, 150_000, 20),
+    "relaxed": (800_000, 60, 1_000, 5_000_000, 300, 300_000, 40),
 }
 LIMIT_KEYS = (
     "pipeline_tokens", "pipeline_runs", "task_steps", "daily_tokens", "daily_runs",

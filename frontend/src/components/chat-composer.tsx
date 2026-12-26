@@ -1,12 +1,22 @@
 import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
-import { ArrowUp, ArrowUpRight, CircleAlert, Paperclip, Puzzle, ShieldCheck, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, AtSign, CircleAlert, Mic, Paperclip, Puzzle, ShieldCheck, X } from "lucide-react";
 import { clipboardImages } from "../lib/chat-input";
 import { DraftAttachment } from "./chat-attachment";
 import type { ChatSubmission, Quote } from "../lib/chat-types";
 import type { ComposeChoice, PluginDraft } from "../plugin-views/workbench-context";
+import { useMentionPicker } from "./mention-popover";
+import { MentionLabels } from "./reference-labels";
+import { useVoiceInput } from "../hooks/use-voice-input";
+import { VoiceRecorderBar } from "./voice-recorder-bar";
+import type { AppApi, MentionRef } from "../lib/batch-a";
 import "./workbench-chat.css";
 
 type Props = {
+  api: AppApi;
+  mentions: MentionRef[];
+  onMentions: (items: MentionRef[]) => void;
+  voiceConfigured: boolean;
+  onVoiceConnection: () => void;
   quote?: Quote;
   quotePreview: ReactNode;
   files: File[];
@@ -34,7 +44,7 @@ function fitInput(input: HTMLTextAreaElement, measure: HTMLTextAreaElement) {
 }
 
 export function ChatComposer({
-  quote, quotePreview, files, draft, disabled, input, failedChat,
+  api, mentions, onMentions, voiceConfigured, onVoiceConnection, quote, quotePreview, files, draft, disabled, input, failedChat,
   onQuote, onFiles, onDraft, chooseAttachments, removeFailed, send,
   followupDraft, pluginDraft, pluginTextTooLong, onPluginChoice, onClearPluginQuote, onReturnWorkbench,
 }: Props) {
@@ -42,6 +52,39 @@ export function ChatComposer({
   const hasPayload = !!draft.trim() || files.length > 0 || !!reference;
   const picker = useRef<HTMLInputElement>(null);
   const measure = useRef<HTMLTextAreaElement>(null);
+
+  const mention = useMentionPicker(api, draft, mentions, input, onDraft, onMentions);
+  const voiceSelection = useRef<{ draft: string; start: number; end: number }>(null);
+  const undoVoice = useRef<{ before: string; after: string }>(null);
+  const voice = useVoiceInput(api, voiceConfigured, text => {
+    const selection = voiceSelection.current;
+    const start = selection?.draft === draft ? selection.start : draft.length;
+    const end = selection?.draft === draft ? selection.end : draft.length;
+    const left = draft.slice(0, start);
+    const right = draft.slice(end);
+    const join = left && !/\s$/.test(left) && start === draft.length ? " " : "";
+    const free = 1800 - left.length - right.length - join.length;
+    if (free <= 0) {
+      undoVoice.current = null;
+      return { inserted: false, message: "输入框已满，刚才的内容没有填入。" };
+    }
+    const snippet = text.slice(0, free).replace(/[\uD800-\uDBFF]$/, "");
+    if (!snippet) return { inserted: false, message: "输入框已满，刚才的内容没有填入。" };
+    const next = left + join + snippet + right;
+    undoVoice.current = { before: draft, after: next };
+    onDraft(next);
+    requestAnimationFrame(() => {
+      if (input.current?.value === next) input.current.setSelectionRange(start + join.length + snippet.length, start + join.length + snippet.length);
+    });
+    return snippet.length < text.length ? { message: "字数已达上限，只填入了前半段。" } : undefined;
+  });
+  const voiceBusy = ["starting", "recording", "transcribing"].includes(voice.state.phase);
+  function submit() {
+    if (disabled || voiceBusy || !hasPayload || pluginTextTooLong) return;
+    voice.cancel();
+    mention.close();
+    send();
+  }
 
   // Measure wrapping off-flow so typing never collapses the focused input.
   useLayoutEffect(() => {
@@ -59,7 +102,18 @@ export function ChatComposer({
   }, [input]);
 
   return (
-    <div className="composer" data-neko-part="composer">
+    <div className="composer" data-neko-part="composer" data-voice-active={voiceBusy || undefined}>
+      {!voiceBusy && mention.popover}
+      <VoiceRecorderBar state={voice.state} onCancel={voice.cancel} onStop={voice.stop} onConnection={onVoiceConnection}
+        onUndo={undoVoice.current?.after === draft ? () => {
+          onDraft(undoVoice.current!.before);
+          undoVoice.current = null;
+          voice.cancel();
+        } : undefined} />
+      <MentionLabels items={mentions} onRemove={item => {
+        onMentions(mentions.filter(ref => ref.kind !== item.kind || ref.id !== item.id));
+        input.current?.focus({ preventScroll: true });
+      }} />
       {followupDraft && <div className="quote-preview workbench-compose-conflict">
         <CircleAlert aria-hidden="true" />
         <div role="status" className="workbench-compose-conflict-copy">
@@ -120,10 +174,11 @@ export function ChatComposer({
           {failedChat.map((value, index) => (
             <li key={index}>
               <span>发送未确认 · {value.text || value.attachments.map((file) => file.name).join("、")}</span>
-              <button type="button" disabled={!!draft || files.length > 0 || !!quote || !!reference || !!pending} onClick={() => {
+              <button type="button" disabled={!!draft || files.length > 0 || !!quote || !!reference || !!pending || mentions.length > 0 || voiceBusy} onClick={() => {
                 onDraft(value.text);
                 onFiles(value.attachments);
                 onQuote(value.reference);
+                onMentions(value.mentions ?? []);
                 removeFailed(index);
               }}>恢复到输入框</button>
             </li>
@@ -148,8 +203,15 @@ export function ChatComposer({
           aria-label="消息"
           maxLength={1800}
           value={draft}
-          placeholder="说点什么，或随手记一笔…"
-          onChange={(e) => onDraft(e.target.value)}
+          placeholder={voiceBusy ? "识别结果将填入这里…" : "说点什么，或随手记一笔…"}
+          aria-controls={mention.open && !voiceBusy ? mention.id : undefined}
+          onChange={(e) => { onDraft(e.target.value); if (!voiceBusy) mention.sync(e.currentTarget); }}
+          onSelect={(e) => { if (!voiceBusy) mention.sync(e.currentTarget); }}
+          onBlur={(e) => {
+            if (!e.relatedTarget?.closest(`[id="${mention.id}"], .batch-mention-trigger`)) mention.close();
+          }}
+          onCompositionStart={() => { mention.composing.current = true; mention.close(); }}
+          onCompositionEnd={(e) => { mention.composing.current = false; if (!voiceBusy) mention.sync(e.currentTarget); }}
           onPaste={(e) => {
             const images = clipboardImages(e.clipboardData);
             if (!images.length) return;
@@ -157,13 +219,12 @@ export function ChatComposer({
             chooseAttachments(images);
           }}
           onKeyDown={(e) => {
-            if (
-              e.key === "Enter" &&
-              !e.shiftKey &&
-              !e.nativeEvent.isComposing
-            ) {
+            if (mention.composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === "Escape" && voiceBusy) { e.preventDefault(); voice.cancel(); return; }
+            if (!voiceBusy && !e.shiftKey && !e.ctrlKey && !e.metaKey && mention.key(e.key)) { e.preventDefault(); return; }
+            if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
-              if (!pluginTextTooLong) send();
+              submit();
             }
           }}
         />
@@ -195,10 +256,23 @@ export function ChatComposer({
         >
           <Paperclip size={20} />
         </button>
+        <button type="button" className="batch-mention-trigger" aria-label="随手引用" title="随手引用"
+          aria-expanded={mention.open && !voiceBusy} disabled={voiceBusy} onMouseDown={e => e.preventDefault()} onClick={mention.toggle}>
+          <AtSign aria-hidden="true" />
+        </button>
+        {voice.available && <button type="button" className="batch-mic" aria-label={voiceBusy ? "语音速记进行中" : "语音速记"}
+          title="语音速记" aria-pressed={voiceBusy} disabled={voiceBusy && voice.state.phase !== "recording"} onClick={() => {
+            if (voiceBusy) { voice.stop(); return; }
+            mention.close();
+            voiceSelection.current = { draft, start: input.current?.selectionStart ?? draft.length, end: input.current?.selectionEnd ?? draft.length };
+            undoVoice.current = null;
+            input.current?.blur();
+            void voice.start();
+          }}><Mic aria-hidden="true" /></button>}
         {reference && <span className="workbench-quote-hint"><ShieldCheck aria-hidden="true" />仅回填草稿 · 永不自动发送</span>}
         <div className="spacer" />
         <button type="button" className="send" aria-label="发送" title="发送"
-          disabled={disabled || !hasPayload || pluginTextTooLong} onClick={() => send()}>
+          disabled={disabled || voiceBusy || !hasPayload || pluginTextTooLong} onClick={submit}>
           <ArrowUp aria-hidden="true" />
         </button>
       </div>

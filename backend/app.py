@@ -40,19 +40,23 @@ from backend.agent import (
 from backend.api import approvals as approvals_api
 from backend.api import artifacts as artifacts_api
 from backend.api import devices as devices_api
+from backend.api import doctor as doctor_api
 from backend.api import drops as drops_api
 from backend.api import events as events_api
 from backend.api import loose_ends as loose_ends_api
 from backend.api import media as media_api
+from backend.api import mentions as mentions_api
 from backend.api import messages as messages_api
 from backend.api import pending_decisions as pending_decisions_api
 from backend.api import plugins as plugins_api
+from backend.api import search as search_api
 from backend.api import settings as settings_api
 from backend.api import skills as skills_api
 from backend.api import tasks as tasks_api
 from backend.api import telemetry as telemetry_api
 from backend.api import topics as topics_api
 from backend.api import updates as updates_api
+from backend.api import voice as voice_api
 from backend.api.chat import (
     MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENTS,
@@ -104,11 +108,14 @@ from backend.knowledge import (
     dreaming,
     drops,
     echoes,
+    mentions,
     routines,
     topics,
     wiki,
 )
 from backend.knowledge.guardian import evaluate_guardian
+from backend.knowledge.mentions import MentionInputs
+from backend.knowledge.mentions import parse_form as parse_mention_form
 from backend.knowledge.router import SECRET, classify, record
 from backend.ops import server_runtime, update_gate
 from backend.plugins import manager as plugin_manager
@@ -215,7 +222,7 @@ async def lifespan(app):
     app.state.devices = devices.Devices()
     app.state.devices.load()
     recover_chat_state()
-    scheduler = app.state.chat_scheduler = ChatScheduler(app, queued_chat_reply, recovered_chat_meta, model_text)
+    scheduler = app.state.chat_scheduler = make_chat_scheduler(app)
     preferences.read()
     get_approval_broker().recover()
     plugin_host = plugin_manager.PluginManager(
@@ -333,6 +340,9 @@ def authorize(request: Request):
     _authorize(request)
 
 
+READ_ONLY_AUTH = {"/api/search/quick", "/api/mentions/suggest", "/api/system/doctor", voice_api.PATH}
+
+
 def _authorize(request: Request, *, theme_upload_preflight=False):
     if request.method == "GET" and request.url.path == "/api/health":
         return
@@ -366,10 +376,12 @@ def _authorize(request: Request, *, theme_upload_preflight=False):
         if _valid_token(request, cfg.value):
             return
         devices_service = getattr(request.app.state, "devices", None)
-        device_id = (
-            devices_service.authenticate(authorization[7:])
-            if devices_service is not None and authorization.startswith("Bearer ") else None
-        )
+        device_id = None
+        if devices_service is not None and authorization.startswith("Bearer "):
+            if request.url.path.rstrip("/") in READ_ONLY_AUTH:
+                device_id = devices_service.authenticate(authorization[7:], touch=False)
+            else:
+                device_id = devices_service.authenticate(authorization[7:])
         if device_id:
             request.state.device_id = device_id
             return
@@ -526,8 +538,12 @@ async def health(request: Request):
 app.include_router(approvals_api.router)
 app.include_router(artifacts_api.router)
 app.include_router(media_api.router)
+app.include_router(mentions_api.router)
+app.include_router(search_api.router)
+app.include_router(voice_api.router)
 app.include_router(events_api.router)
 app.include_router(devices_api.router)
+app.include_router(doctor_api.router)
 app.include_router(drops_api.router)
 app.include_router(loose_ends_api.router)
 app.include_router(plugins_api.router)
@@ -565,6 +581,10 @@ async def validation_error(request: Request, exc: RequestValidationError):
             status_code=422,
             headers={"Cache-Control": "no-store"},
         )
+    if request.url.path == "/api/chat/send" and any(
+        err["loc"][:2] == ("body", "mentions") for err in exc.errors()
+    ):
+        return JSONResponse({"detail": "引用格式无效，每条消息最多引用 5 项资料"}, status_code=422)
     return await request_validation_exception_handler(request, exc)
 
 
@@ -585,7 +605,9 @@ async def upload_limit(request: Request, call_next):
     parts = path.split("/")
     theme_upload = (request.method == "POST" and len(parts) == 6 and parts[1:3] == ["api", "plugins"]
                     and parts[4:] == ["theme", "uploads"])
-    if theme_upload or path in {"/api/chat", "/api/chat/upload"} or (request.method == "POST" and path == "/api/drops"):
+    voice_upload = request.method == "POST" and path == voice_api.PATH
+    drop_upload = request.method == "POST" and path == "/api/drops"
+    if theme_upload or voice_upload or drop_upload or path in {"/api/chat", "/api/chat/upload"}:
         try:
             _authorize(request, theme_upload_preflight=theme_upload)
         except HTTPException as exc:
@@ -597,6 +619,8 @@ async def upload_limit(request: Request, call_next):
         if not length.isascii() or not length.isdecimal() or "transfer-encoding" in request.headers:
             return JSONResponse({"detail": "上传需要 Content-Length"}, status_code=411)
         limit = plugins_api.theme_uploads.BODY_BYTES if theme_upload else MAX_ATTACHMENTS * MAX_ATTACHMENT_BYTES + 1024 * 1024
+        if voice_upload:
+            limit = voice_api.BODY_BYTES
         if len(length) > 9 or int(length) > limit:
             return JSONResponse({"detail": "上传请求过大"}, status_code=413)
     return await call_next(request)
@@ -699,6 +723,7 @@ class Chat(BaseModel):
     quoted_role: QuotedRole = "user"
     text: str = Field(min_length=1, max_length=1800)
     decision_reply: DecisionReply | None = None
+    mentions: MentionInputs = Field(default_factory=list)
 
 
 @app.get("/api/messages")
@@ -860,7 +885,8 @@ def offline(provider):
     )
 
 
-def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=None, decision_result=None, client_id=None):
+def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=None,
+         decision_result=None, client_id=None, mentions_json=None):
     quoted_text = read_quote(reply_to, quoted_role) if reply_to else None
     routing_text = " ".join([text, *(name for name, _, _ in attachments)]) if attachments else text
     if not offline(provider):
@@ -876,7 +902,7 @@ def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=N
             db.execute("BEGIN IMMEDIATE")
             mid = db.execute(
                 """INSERT INTO messages(domain,content,reply,created_at,archived,
-                reply_to,quoted_role,quoted_text,guardian,steer_status) VALUES (?,?,'',?,0,?,?,?,?,'queued')""",
+                reply_to,quoted_role,quoted_text,guardian,mentions_json,steer_status) VALUES (?,?,'',?,0,?,?,?,?,?,'queued')""",
                 (
                     domain,
                     text,
@@ -885,6 +911,7 @@ def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=N
                     quoted_role if reply_to else None,
                     quoted_text,
                     wiki.dump(guard) if guard else None,
+                    mentions_json,
                 ),
             ).lastrowid
             storage.sync_message_fts(db, mid, text, "")
@@ -927,7 +954,7 @@ def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=N
         now = datetime.now().astimezone().isoformat(timespec="seconds")
         mid = db.execute(
             """INSERT INTO messages(domain,content,reply,created_at,archived,
-               reply_to,quoted_role,quoted_text) VALUES (?,?,?,?,?,?,?,?)""",
+               reply_to,quoted_role,quoted_text,mentions_json) VALUES (?,?,?,?,?,?,?,?,?)""",
             (
                 domain,
                 text,
@@ -937,6 +964,7 @@ def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=N
                 reply_to,
                 quoted_role if reply_to else None,
                 quoted_text,
+                mentions_json,
             ),
         ).lastrowid
         storage.save_attachments(db, mid, attachments)
@@ -974,6 +1002,17 @@ def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=N
 def model_text(turn):
     if "_batch_prompt" in turn:
         return turn["_batch_prompt"]
+    text = _base_model_text(turn)
+    if "_prepared_references" in turn:
+        return text + turn["_prepared_references"]
+    if refs := turn.get("mentions"):
+        with storage.readonly_database() as db:
+            db.execute("BEGIN")
+            text += mentions.Budget().render(db, refs)
+    return text
+
+
+def _base_model_text(turn):
     if "_continuation_context" in turn:
         ids = turn.get("_continuation_delivery_attempts", {})
         delivery = (
@@ -1649,6 +1688,7 @@ def send(body: Chat, request: Request):
         body.reply_to,
         body.quoted_role,
         decision_reply=body.decision_reply,
+        mention_inputs=body.mentions,
     )
 
 
@@ -1678,7 +1718,9 @@ def upload(
     provider: Annotated[Provider, Form()] = "auto",
     reply_to: int | None = Form(None, gt=0, le=2**63 - 1),
     quoted_role: Annotated[QuotedRole, Form()] = "user",
+    mentions: str = Form("[]", max_length=2048),
 ):
+    mention_inputs = parse_mention_form(mentions)
     uploads = (file or []) + (files or [])
     if not uploads:
         raise HTTPException(422, "请选择要上传的附件")
@@ -1694,7 +1736,7 @@ def upload(
         if not data or len(data) > MAX_ATTACHMENT_BYTES:
             raise HTTPException(413, "请选择非空且不超过 10 MiB 的文件")
         attachments.append((name, attachment_mime(data), data))
-    return respond(request, text.strip(), provider, reply_to, quoted_role, attachments)
+    return respond(request, text.strip(), provider, reply_to, quoted_role, attachments, mention_inputs=mention_inputs)
 
 
 def local_action(text, reply_to, quoted_role):
@@ -1808,6 +1850,8 @@ def respond(
     quoted_role,
     attachments=(),
     decision_reply: DecisionReply | None = None,
+    *,
+    mention_inputs=(),
 ):
     if "\x00" in text or SECRET.search(text):
         raise HTTPException(400, "可能含有密钥或密码，请移除后再发送")
@@ -1824,6 +1868,8 @@ def respond(
             text = decisions.format_checklist_reply(validated_decision) or text
             if "\x00" in text or SECRET.search(text):
                 raise HTTPException(400, "确认内容含有无效字符或敏感信息")
+        if mention_inputs and (validated_decision.get("budget_pause") or validated_decision.get("attention_source")):
+            raise HTTPException(422, "这张确认卡不接受资料引用，请移除引用后提交")
         if validated_decision.get("budget_pause"):
             choice = validated_decision["resolution"]["answers"][0]["option_id"]
             with database() as db:
@@ -1889,6 +1935,13 @@ def respond(
         and decision_reply is None
         and bool(compaction.COMPACT_COMMAND.match(text))
     )
+    if is_compact_cmd and mention_inputs:
+        raise HTTPException(422, "压缩命令不接受资料引用，请移除引用后再发送")
+    mentions_json = None
+    if mention_inputs:
+        with storage.readonly_database() as db:
+            db.execute("BEGIN")
+            mentions_json = mentions.snapshot(db, mention_inputs)
     will_use_cloud_agent = not offline(provider)
     # Explicit /dispatch always fast-tracks; regex DEEP fallback is used when cloud tool-calling agent is off.
     dispatch = (
@@ -1913,7 +1966,7 @@ def respond(
         domain, reply = action
         with database() as db:
             mid = db.execute(
-                "INSERT INTO messages(domain,content,reply,created_at,archived,reply_to,quoted_role,quoted_text) VALUES(?,?,?,?,0,?,?,?)",
+                "INSERT INTO messages(domain,content,reply,created_at,archived,reply_to,quoted_role,quoted_text,mentions_json) VALUES(?,?,?,?,0,?,?,?,?)",
                 (
                     domain,
                     text,
@@ -1922,6 +1975,7 @@ def respond(
                     reply_to,
                     quoted_role if reply_to else None,
                     read_quote(reply_to, quoted_role) if reply_to else None,
+                    mentions_json,
                 ),
             ).lastrowid
             storage.sync_message_fts(db, mid, text, reply)
@@ -1943,10 +1997,17 @@ def respond(
         cloud, provider = False, "local"
     elif dispatch:
         quoted = read_quote(reply_to, quoted_role) if reply_to else None
-        task = subtasks.enqueue(dispatch, text, reply_to, quoted_role, quoted)
+        if mentions_json:
+            with storage.readonly_database() as db:
+                db.execute("BEGIN")
+                references = mentions.Budget().render(db, mentions.stored_refs(mentions_json))
+            task = subtasks.enqueue(dispatch, text, reply_to, quoted_role, quoted,
+                                    mentions_json=mentions_json, reference_context=references)
+        else:
+            task = subtasks.enqueue(dispatch, text, reply_to, quoted_role, quoted)
         with database() as db:
             turn = fetch_turn(db, task["message_id"])
-        turn["subtask"] = task
+        turn["subtask"] = {**task, "prompt": dispatch.prompt} if mentions_json else task
         cloud = False
     else:
         scheduler = get_chat_scheduler(request.app)
@@ -1967,6 +2028,7 @@ def respond(
                 turn, cloud = save(
                     text, provider, attachments, reply_to, quoted_role,
                     decision_reply=decision_reply, decision_result=resolution, client_id=client_id,
+                    mentions_json=mentions_json,
                 )
             except ReplayedDecision as replay:
                 return _decision_chat_response(request, replay.turn)
@@ -2025,10 +2087,14 @@ def recovered_chat_meta(db, mid):
     return chat_meta(decision=decision)
 
 
+def make_chat_scheduler(app):
+    return ChatScheduler(app, queued_chat_reply, recovered_chat_meta, _base_model_text, render_mentions=True)
+
+
 def get_chat_scheduler(app):
     scheduler = getattr(app.state, "chat_scheduler", None)
     if scheduler is None:
-        scheduler = app.state.chat_scheduler = ChatScheduler(app, queued_chat_reply, recovered_chat_meta, model_text)
+        scheduler = app.state.chat_scheduler = make_chat_scheduler(app)
     return scheduler
 
 
@@ -2072,6 +2138,7 @@ def queued_chat_reply(turn, execution, inputs):
         if choice:
             turn["_preference_choice"] = choice
             del turn["_batch_prompt"]
+            turn["_prepared_references"] = execution.initial_references
         elif decisions.has_checklist_question(resolved["decision"]):
             hint = decisions.format_context_hint(resolved["decision"])
             turn["_batch_prompt"] += f"\n\n{hint}"

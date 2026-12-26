@@ -59,6 +59,22 @@
 
 状态说明：看到 `scheduled` 表示重启申请已受理，`verified` 表示新实例已通过健康探针校验。默认的 HTTP 优雅关机等待上限为 15 秒，可通过 `GRACEFUL_SHUTDOWN_TIMEOUT` 调整。
 
+### 只读体检
+
+```sh
+.venv/bin/python -m backend.ops.server_ctl doctor
+.venv/bin/python -m backend.ops.server_ctl doctor --offline --json
+.venv/bin/python -m backend.ops.server_ctl doctor --copy-prompt
+```
+
+没有运行中的服务时会回退到离线体检；发现红灯时返回退出码 `1`。体检不会创建凭证、修改资料库或启动常驻服务。`POST /api/system/doctor` 支持 `{ "force": false }`，配对设备只收到人话状态，主机权限才可查看经过脱敏的排查信息。
+
+### 可选语音转写代理（仅 API）
+
+默认关闭。用主机权限通过 `PUT /api/settings` 设置 `stt_base_url`（例如 `https://api.openai.com/v1` 或 `http://127.0.0.1:8080/v1`），可同时设置 `stt_model`（默认 `whisper-1`）。需要凭证时，将 `STT_API_KEY` 加入 `$AGENT_HOME/secrets.json`，保留该文件的其他字段并限制为当前用户可读写（`0600`）。清空 `stt_base_url` 即关闭，设置响应只公开 `stt_configured`。
+
+`POST /api/voice/transcribe` 接收单个 `audio` 多部件字段，录音最大 8 MiB、整个请求最大 9 MiB。代理把录音发往配置的服务，不保存录音或转写文字，不自动发送聊天消息。若配置的是云服务，其录音处理与保留政策以提供方为准。
+
 ---
 
 ## 托管模式与重启策略

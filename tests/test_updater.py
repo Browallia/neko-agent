@@ -740,7 +740,8 @@ def test_real_update_and_rollback(tmp_path, monkeypatch, deployment, mode, failu
         connection.execute("INSERT INTO documents VALUES ('before update')")
         connection.commit()
     deps = b"dependencies used by this test"
-    manifest, target_meta = manifest_for(deps=deps)
+    target_schema = DB_SCHEMA_VERSION + 1
+    manifest, target_meta = manifest_for(deps=deps, schema=target_schema)
     old_build = f"{VERSION}+{'1' * 12}"
     if in_place:
         current = root
@@ -777,12 +778,12 @@ async def lifespan(app):
     home = runtime.agent_home()
     with closing(sqlite3.connect(home / 'agent.sqlite3')) as db, db:
         db.execute(f'PRAGMA user_version={{DB_SCHEMA_VERSION}}')
-        if DB_SCHEMA_VERSION == 2:
+        if DB_SCHEMA_VERSION == {target_schema}:
             db.execute("UPDATE documents SET text='migrated'")
     app.state.started = runtime.timestamp()
     app.state.build = build_id()
     with runtime.registration(home, app.state.server_launch, app.state.started):
-        if {crash!r} and DB_SCHEMA_VERSION == 2:
+        if {crash!r} and DB_SCHEMA_VERSION == {target_schema}:
             os.kill(os.getpid(), signal.SIGKILL)
         yield
 
@@ -790,12 +791,12 @@ app = FastAPI(lifespan=lifespan, version=VERSION)
 
 @app.get('/api/health')
 def health():
-    if {fail!r} and DB_SCHEMA_VERSION == 2:
+    if {fail!r} and DB_SCHEMA_VERSION == {target_schema}:
         return {{'status': 'migration failed'}}
     return {{'status': 'ok', 'pid': os.getpid(), 'started_at': app.state.started,
             'version': VERSION, 'build_id': app.state.build, 'active_chat': False, 'active_subtasks': 0}}
 """
-    (root / "backend/app.py").write_text(fixture_app.format(fail=False, crash=False))
+    (root / "backend/app.py").write_text(fixture_app.format(fail=False, crash=False, target_schema=target_schema))
     version_source = (root / "backend/version.py").read_text()
     package = {
         str(file.relative_to(root)): file.read_bytes()
@@ -806,10 +807,10 @@ def health():
         "frontend/dist/index.html": b"<html>candidate</html>",
         "RELEASE_META.json": json.dumps(target_meta).encode(),
         "requirements.txt": deps,
-        "backend/app.py": fixture_app.format(fail=fail, crash=failure == "crash").encode(),
+        "backend/app.py": fixture_app.format(fail=fail, crash=failure == "crash", target_schema=target_schema).encode(),
         "backend/version.py": version_source.replace(
             f'VERSION = "{VERSION}"', f'VERSION = "{TARGET}"',
-        ).replace("DB_SCHEMA_VERSION = 1", "DB_SCHEMA_VERSION = 2").encode(),
+        ).replace(f"DB_SCHEMA_VERSION = {DB_SCHEMA_VERSION}", f"DB_SCHEMA_VERSION = {target_schema}").encode(),
     })
     if in_place:
         git(root, "init", "-b", "main")
@@ -825,7 +826,7 @@ def health():
         git(upstream, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-am", "release target")
         git(upstream, "tag", f"v{TARGET}")
         target_sha = git(upstream, "rev-parse", "HEAD")
-        manifest, target_meta = manifest_for(deps=deps, commit=target_sha)
+        manifest, target_meta = manifest_for(deps=deps, commit=target_sha, schema=target_schema)
         package["RELEASE_META.json"] = json.dumps(target_meta).encode()
 
     monkeypatch.setattr(release, "discover", lambda: (manifest, ""))

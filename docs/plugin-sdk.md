@@ -156,3 +156,11 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 - `custom_css`：最多 16 KiB。复用包样式的白名单，但不能引用资源（包括 `theme-asset()`）。除了文档上方的标准写法，手写区还接受裸部位名，例如 `对话气泡 { box-shadow: inset 0 0 0 1px #599c8a66; }`；对话气泡会匹配用户与助手两种气泡，仍受各自的保护规则约束。
 
 已鉴权的 `POST /api/plugins/{id}/theme/validate-css` 接受 `{palette_id, fingerprint, textures?, css?, disable_package_styles?}`。此接口不保存内容。成功时返回 `{ok: true, package_preview, hand_preview, assets}`，其中两个样式表只匹配独立预览舞台；失败时返回 `{ok: false, diagnostic}`，不会退回部分通过的手写规则。保存会重新校验，并按「包内效果 → 质感调整 → 手写样式」的源码顺序编译，仍遵循正常选择器优先级。每色板合并后继续受 32 KiB、200 条规则、1,000 条声明和 8 组动画上限约束。安全基线也会跳过用户保存的样式。
+
+## 跨插件领域事件发布（1.5.0+）
+
+插件可在 `plugin.json` 中声明最小权限 `events:publish:<namespace>.<event>`（要求 `min_pa_version >= "1.5.0"`），并通过 `ctx.emit_domain_event(event_name, data)` 向已订阅该事件的健康插件分发领域事件：
+
+- **命名空间隔离**：发布前缀必须与当前插件 ID 派生命名空间一致（例如 `neko-plugin-forge-collab` 仅可发布 `forge_collab.*`），禁止发布宿主保留命名空间（`approval.*`、`subtask.*`、`decision.*`、`todo.*`、`echo.*`、`dreaming.*`、`briefing.*`、`host.*`、`system.*`、`plugin.*`、`security.*`、`auth.*`、`runtime.*`、`channel.*`）或其他插件的事件。
+- **有界投递与脱敏**：`data` 须为有界、仅字符串键的 JSON 安全映射（嵌套深度 ≤ 6、单层项数 ≤ 256、总节点数 ≤ 1024、序列化体积 ≤ 64 KiB，拒绝循环引用、DAG 体积爆炸与非有限浮点），经全局凭据脱敏后在宿主事件循环线程中投递（支持从工作线程安全调用）；按发布插件限流（60 次/分钟），自动阻断自触发、双插件乒乓循环与超过 4 跳的因果链。
+- **返回值语义**：仅当至少一个启用中、未熔断且队列未满的订阅插件成功受理该事件时返回 `True`；无可用订阅者、已退役代际（generation）、越权或限流时返回 `False`，调用方可据此降级为提醒卡。

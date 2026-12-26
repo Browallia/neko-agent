@@ -9,7 +9,8 @@
     "test": "node --experimental-strip-types --test test/*.test.ts",
     "test:theme-uploads": "npm run build && node --test test/theme-uploads.browser.mjs",
     "test:browser": "npm run build && node --test --test-concurrency=1 test/*.browser.mjs",
-    "test:batch-d": "vitest run --environment happy-dom test/batch-d.test.tsx"
+    "test:batch-a": "vitest run test/batch-a/",
+    "test:batch-d": "vitest run test/batch-d.test.tsx"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",

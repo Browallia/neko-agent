@@ -141,8 +141,8 @@ function usePairCode(enabled: boolean, api: Api, subscribe: SubscribeEvents) {
   return { pair, now, pending, message, error, refresh };
 }
 
-export function DevicesDialog({ api, subscribe, onDismiss, openPlugins }: {
-  api: Api; subscribe: SubscribeEvents; onDismiss: () => void; openPlugins: () => void;
+export function DevicesDialog({ api, subscribe, onDismiss, openPlugins, openDoctor }: {
+  api: Api; subscribe: SubscribeEvents; onDismiss: () => void; openPlugins: () => void; openDoctor: () => void;
 }) {
   const [data, setData] = useState<DeviceList>();
   const [loadError, setLoadError] = useState("");
@@ -351,6 +351,7 @@ export function DevicesDialog({ api, subscribe, onDismiss, openPlugins }: {
             </div>
           </>
         )}
+        <button type="button" className="pill batch-doctor-entry" aria-haspopup="dialog" onClick={openDoctor}>系统一键体检</button>
       </div>
     </ModalDialog>
   );

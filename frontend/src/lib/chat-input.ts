@@ -26,14 +26,16 @@ export function appendAttachments(current: File[], chosen: File[]) {
 
 export async function postChat(
   api: (path: string, options: RequestInit) => Promise<Response>,
-  { text, selected, attachments, reference, decisionReply }: ChatSubmission,
+  { text, selected, attachments, reference, decisionReply, mentions }: ChatSubmission,
 ): Promise<Turn> {
+  const pointers = mentions?.length ? mentions.map(({ kind, id }) => ({ kind, id })) : undefined;
   const form = new FormData();
   if (attachments.length) {
     const field = attachments.length === 1 ? "file" : "files";
     for (const file of attachments) form.append(field, file);
     form.append("text", text);
     form.append("provider", selected);
+    if (pointers) form.append("mentions", JSON.stringify(pointers));
     if (reference) {
       form.append("reply_to", String(reference.reply_to));
       form.append("quoted_role", reference.quoted_role);
@@ -48,6 +50,7 @@ export async function postChat(
       reply_to: reference?.reply_to,
       quoted_role: reference?.quoted_role,
       decision_reply: decisionReply,
+      mentions: pointers,
     }),
   });
   const { turn } = await response.json() as { turn: Turn };

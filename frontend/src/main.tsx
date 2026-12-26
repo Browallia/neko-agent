@@ -46,6 +46,7 @@ import {
   Send,
   Settings,
   SlidersHorizontal,
+  Stethoscope,
   UserRound,
 } from "lucide-react";
 import "./styles/style.css";
@@ -59,6 +60,13 @@ import { DropDoorSheet, DropReceiptCard, type DropSheetMode } from "./components
 import { useDrops } from "./hooks/use-drops";
 import { coalesceWindow, type ActOnLooseEnd, type ChatCoalescing, type CoalesceWindow, type DropReceipt, type LooseEndResult } from "./lib/batch-d";
 import { ChatComposer } from "./components/chat-composer";
+import { QuickSearchDialog } from "./components/quick-search-dialog";
+import { SearchDetailDialog, type SearchDetail } from "./components/search-detail-dialog";
+import { DoctorPanel, type DoctorArea } from "./components/doctor-panel";
+import { MentionLabels } from "./components/reference-labels";
+import { VoiceSettings } from "./components/voice-settings";
+import { isMention, MENTION_LIMIT, mentionKey, type MentionRef, type QuickItem, type QuickScope } from "./lib/batch-a";
+import "./styles/batch-a.css";
 import { PluginNav, PluginsView, usePluginCatalog, WorkspaceNav, type PluginHubNavigation } from "./components/plugins";
 import { initialView, useAppHistory } from "./hooks/use-plugin-history";
 import { parseWikiHash, wikiHash, type WikiRoute } from "./lib/wiki/wiki-route";
@@ -170,7 +178,7 @@ import { buildDrift, refreshProtected, requestBuildRefresh } from "./lib/update-
 import { BudgetSettings, type BudgetPreferences } from "./components/budget-settings";
 import { WebSearchSettings, type WebSearchPreferences } from "./components/web-search-settings";
 import { SubtaskBoard } from "./components/subtask-board";
-import type { BoardFilter } from "./lib/subtask-board";
+import { groupBoardTasks, type BoardFilter } from "./lib/subtask-board";
 import {
   CallbackBanner,
   CallbackDelivery,
@@ -242,6 +250,7 @@ type Settings = WebSearchPreferences & BudgetPreferences & {
   default_subtask_provider: string;
   include_profile_in_cloud: string;
   deepseek_model: string;
+  stt_configured?: boolean;
 };
 type Stats = {
   codex_channels?: CodexChannels;
@@ -420,6 +429,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const wikiNavigationGuard = useRef<((hash: string) => boolean) | null>(null);
   const pluginNavigationGuard = useRef<((hash: string) => boolean) | null>(null);
   const [panel, setPanel] = useState<Panel>();
+  const [quickScope, setQuickScope] = useState<QuickScope>();
+  const [searchDetail, setSearchDetail] = useState<SearchDetail>();
+  const [doctorOpen, setDoctorOpen] = useState(false);
+  const [taskFocus, setTaskFocus] = useState<number>();
+  const scrolledTaskFocus = useRef<number | undefined>(undefined);
+  const [mentions, setMentions] = useState<MentionRef[]>([]);
   const [collapsed, setCollapsed] = useState(localStorage.rail === "true");
   const [mobile, setMobile] = useState(false);
   const [spacesOpen, setSpacesOpen] = useState(false);
@@ -513,6 +528,17 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [locked, setLocked] = useState(false);
   const [versionOpen, setVersionOpen] = useState(false);
   const [devicesOpen, setDevicesOpen] = useState(false);
+  useEffect(() => {
+    if (locked) return;
+    function shortcut(e: KeyboardEvent) {
+      if (e.defaultPrevented || e.isComposing || e.repeat || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "k") return;
+      if (document.querySelector("dialog:modal")) return;
+      e.preventDefault();
+      setQuickScope(view === "Wiki" ? "wiki" : "all");
+    }
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [locked, view]);
   const [onlineDevices, setOnlineDevices] = useState<number | null>();
   const authGeneration = useRef(0);
   const workbenchSession = useRef(new AbortController());
@@ -545,6 +571,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setMobile(false);
     setVersionOpen(false);
     setDevicesOpen(false);
+    setQuickScope(undefined);
+    setDoctorOpen(false);
+    setSearchDetail(undefined);
+    setMentions([]);
     setCompactOpen(false);
     setOnlineDevices(undefined);
     setLocked(true);
@@ -618,7 +648,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   useEffect(() => {
     function escape(e: KeyboardEvent) {
-      if (e.key === "Escape" && !document.querySelector(".theme-picker:popover-open")) {
+      if (e.key === "Escape" && !document.querySelector(".theme-picker:popover-open, dialog.batch-quick:modal")) {
         setMobile(false);
       }
     }
@@ -1132,12 +1162,44 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
     return ids;
   }, [queue.tasks, turns]);
+  const taskListed = tasks.some(task => task.id === taskFocus);
+  useEffect(() => {
+    if (panel !== "子任务" || !taskFocus || taskListed) return;
+    const request = new AbortController();
+    void (async () => {
+      try {
+        const result: Subtask = await (await api(`subtasks/${taskFocus}`, { signal: request.signal })).json();
+        if (!request.signal.aborted) queue.merge([result]);
+      } catch {
+        if (!request.signal.aborted) setToast({ message: "找不到这项后台任务，它可能已被移除。" });
+      }
+    })();
+    return () => request.abort();
+  }, [panel, taskFocus, taskListed, api, queue.merge]);
+
+  useLayoutEffect(() => {
+    if (panel !== "子任务" || !taskFocus) { scrolledTaskFocus.current = undefined; return; }
+    if (taskFilter !== "all" || scrolledTaskFocus.current === taskFocus) return;
+    const row = drawerBody.current?.querySelector<HTMLElement>(`[data-task-located="${taskFocus}"]`);
+    if (!row) {
+      const group = groupBoardTasks(tasks).find(group => group.tasks.some(({ task }) => task.id === taskFocus));
+      if (group && !boardExpansion[`all:${group.id}`]) setBoardExpansion(current => ({ ...current, [`all:${group.id}`]: true }));
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      scrolledTaskFocus.current = taskFocus;
+      row.scrollIntoView({ block: "nearest" });
+      row.querySelector("button")?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [panel, taskFocus, taskFilter, tasks, boardExpansion]);
   function taskCard(task: Subtask, board?: BoardRow) {
     return (
       <TaskCard
         key={task.id}
         task={task}
         board={board}
+        located={!!board && task.id === taskFocus}
         blocked={changing}
         json={json}
         api={api}
@@ -1797,9 +1859,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       const generation = authGeneration.current;
       void json("messages/" + targetId)
         .then((fetched: Turn) => {
-          if (generation !== authGeneration.current) return;
+          if (generation !== authGeneration.current || targetRef.current !== targetId) return;
           if (fetched.filed) {
-            setToast({ message: "该记录已归档，未在主会话显示" });
+            setSearchDetail({ kind: "message", id: String(targetId), label: "已归档原话" });
             setTarget(undefined);
             return;
           }
@@ -1910,6 +1972,69 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     input.current?.focus();
   }
 
+  function openQuickSearch() {
+    setQuickScope(view === "Wiki" ? "wiki" : "all");
+  }
+
+  function openSearchItem(item: QuickItem | MentionRef) {
+    if (item.kind === "skill") { setSearchDetail({ ...item, kind: "skill" }); return; }
+    const id = Number(item.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return;
+    if (item.kind === "topic") go(topicHash(id, item.space_slug ? { space: item.space_slug } : {}));
+    else if (item.kind === "wiki") openWiki({ kind: "page", id });
+    else if (item.kind === "subtask") {
+      open("子任务");
+      setTaskFilter("all");
+      setTaskFocus(id);
+    } else if ("filed" in item && item.filed) setSearchDetail({ ...item, kind: "message" });
+    else go("主会话", id);
+  }
+
+  function focusComposer() {
+    requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+  }
+
+  function quoteIntoChat(id: number, text: string) {
+    if (!go("主会话")) return;
+    setSearchDetail(undefined);
+    setQuote({ reply_to: id, quoted_role: "user", quoted_text: text || "这条对话" });
+    focusComposer();
+  }
+
+  function quoteSearchItem(item: QuickItem) {
+    if (item.kind === "message") { quoteIntoChat(Number(item.id), item.label); return; }
+    if (!isMention(item)) return;
+    const duplicate = mentions.some(ref => mentionKey(ref) === mentionKey(item));
+    if (!duplicate && mentions.length >= MENTION_LIMIT) {
+      setToast({ message: "最多引用 5 项，请先移除一项。" });
+      return;
+    }
+    if (!go("主会话")) return;
+    if (!duplicate) {
+      const { kind, id, label, space_slug } = item;
+      setMentions(current => [...current, { kind, id, label, space_slug }]);
+    }
+    focusComposer();
+  }
+
+  function followDoctorAction(area: DoctorArea) {
+    setDoctorOpen(false);
+    if (area === "network") {
+      dismissDialog(drawer.current);
+      setDevicesOpen(true);
+      return;
+    }
+    setDevicesOpen(false);
+    if (area === "models") {
+      open("模型与额度");
+      requestAnimationFrame(() => document.getElementById("limits")?.scrollIntoView());
+    } else if (area === "memory") open("Dreaming 记忆");
+    else if (area === "plugins") {
+      dismissDialog(drawer.current);
+      go("插件");
+    }
+  }
+
   function openWiki(route: WikiRoute, replace = false) {
     const hash = wikiHash(route);
     if (!canNavigate(hash)) return false;
@@ -2008,6 +2133,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }
 
   function open(next: Panel) {
+    setTaskFocus(undefined);
     jumpToDreamReport.current = false;
     setScheduleJump(false);
     setProposalJump(false);
@@ -2353,29 +2479,32 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       setSubmittingDecisionId(decisionReply.message_id);
     }
     const reference = override ? undefined : quote;
+    const selectedMentions = override || !mentions.length ? undefined : mentions;
     if (!override) {
       chatScroll.current?.scrollToBottom("instant");
       setDraft("");
       setFiles([]);
       setQuote(undefined);
+      setMentions([]);
       setPluginDraft({});
     }
     void runChat({
-      text, attachments, reference, selected: exhausted ? local : provider, decisionReply,
+      text, attachments, reference, mentions: selectedMentions, selected: exhausted ? local : provider, decisionReply,
     });
   }
 
-  async function runChat({ text, selected, attachments, reference, decisionReply }: ChatSubmission) {
+  async function runChat({ text, selected, attachments, reference, decisionReply, mentions }: ChatSubmission) {
     setError("");
     const generation = authGeneration.current;
     try {
-      const turn = await postChat(api, { text, selected, attachments, reference, decisionReply });
+      const turn = await postChat(api, { text, selected, attachments, reference, decisionReply, mentions });
       if (generation !== authGeneration.current) return;
       if (decisionReply && turn.resolved_decision_turn) applyInboxMessageReceipt(turn.resolved_decision_turn);
       setTurns((current) => upsertChatTurn(current, turn));
     } catch (error) {
+      if (generation !== authGeneration.current) return;
       if (!decisionReply) {
-        setFailedChat((current) => [...current, { text, selected, attachments, reference }]);
+        setFailedChat((current) => [...current, { text, selected, attachments, reference, mentions }]);
       }
       if (!decisionReply || !acceptDecisionConflict(error)) setError(String(error));
     } finally {
@@ -2874,6 +3003,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         </button>
       </div>
       <nav>
+        <button type="button" className="nav batch-search-launch" aria-label="全站快搜" title="全站快搜" aria-haspopup="dialog"
+          aria-keyshortcuts="Control+K Meta+K" onClick={openQuickSearch}>
+          <Search aria-hidden="true" /><span>全站快搜</span><kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}</kbd>
+        </button>
         {nav("主会话", <MessageCircleHeart aria-hidden="true" />)}
         <WorkspaceNav slots={workspaceNav} active={panel ? undefined : view} go={go} />
         {nav("Wiki", <BookOpen aria-hidden="true" />, spaces.reduce((count, space) => count + space.page_count, 0))}
@@ -3158,6 +3291,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {!locked && (
             <>
               <div className="spacer" />
+              <button type="button" className="batch-header-search" aria-label="全站快搜" title="全站快搜" aria-haspopup="dialog"
+                onClick={openQuickSearch}><Search aria-hidden="true" /></button>
               <PendingInboxTrigger items={inbox.items} onOpen={() => setInboxOpen(true)} />
               {pendingCount > 0 && (
                 <button type="button"
@@ -3493,6 +3628,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             {quoteButton(t, "user")}
                           </div>
                           <div className="mine" data-neko-part="bubble-user">
+                            <MentionLabels items={t.mentions} onOpen={openSearchItem} />
                             <QuoteBlock value={t} />
                             <Markdown text={t.content} inline />
                             <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
@@ -3742,6 +3878,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           {t.attention_cards && <AttentionCards cards={t.attention_cards} />}
                           {(t.content || t.attachment) && (
                             <div className="text">
+                              <MentionLabels items={t.mentions} onOpen={openSearchItem} />
                               <QuoteBlock value={t} />
                               <Markdown text={t.content} inline />
                               <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
@@ -3773,6 +3910,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           {t.attention_cards && <AttentionCards cards={t.attention_cards} />}
                           {(t.content || t.attachment) && (
                             <div className="text">
+                              <MentionLabels items={t.mentions} onOpen={openSearchItem} />
                               <QuoteBlock value={t} />
                               <Markdown text={t.content} inline />
                               <MessageAttachments turn={t} api={api} open={openAttachment} preview={openImagePreview} />
@@ -3893,6 +4031,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               close={() => { setReceiptId(undefined); setReceiptPhoto(undefined); }} />}
             <ChatCoalescingBar wait={chatWait} replying={busy && coalesceWindow(stats?.settings?.chat_coalesce_window_ms) !== 0} flush={flushChatWait} />
             <ChatComposer
+              api={api} mentions={mentions} onMentions={setMentions}
+              voiceConfigured={stats?.settings?.stt_configured === true} onVoiceConnection={() => setDevicesOpen(true)}
               quote={quote} quotePreview={quote && <QuoteBlock value={quote} />}
               files={files} draft={draft}
               followupDraft={followupDraft ? {
@@ -3955,9 +4095,20 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         </section>
       </ModalDialog>
       {devicesOpen && !locked && <DevicesDialog api={api} subscribe={subscribeEvents}
-        onDismiss={() => setDevicesOpen(false)} openPlugins={() => {
+        onDismiss={() => setDevicesOpen(false)} openDoctor={() => setDoctorOpen(true)} openPlugins={() => {
           if (go("插件")) setDevicesOpen(false);
         }} />}
+      {!locked && quickScope && <QuickSearchDialog api={api} initialScope={quickScope} onDismiss={() => setQuickScope(undefined)}
+        onOpen={openSearchItem} onQuote={quoteSearchItem} />}
+      {!locked && searchDetail && <SearchDetailDialog key={`${searchDetail.kind}:${searchDetail.id}`} item={searchDetail} api={api}
+        spaceName={slug => scenes[slug]?.name || "已归类"} onDismiss={() => setSearchDetail(undefined)}
+        onQuote={turn => quoteIntoChat(turn.id, turn.content)} onRestore={async turn => {
+          if (!await mutate(`messages/${turn.id}`, { filed: false })) return false;
+          setSearchDetail(undefined);
+          go("主会话", turn.id);
+          return true;
+        }} />}
+      {!locked && doctorOpen && <DoctorPanel api={api} onDismiss={() => setDoctorOpen(false)} onAction={followDoctorAction} />}
       <VersionDialog open={versionOpen} onDismiss={() => setVersionOpen(false)}
         build={newBuild} onRefresh={refreshBuild} update={versionUpdate} />
       <ModalDialog
@@ -3968,6 +4119,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         aria-label={panel}
         onDismiss={() => {
           setPanel(undefined);
+          setTaskFocus(undefined);
           setTaskComposerOpen(false);
           setQuickEntryError("");
         }}
@@ -3979,6 +4131,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {panel === "子任务" && <button type="button" className="board-new-task" aria-expanded={taskComposerOpen}
             aria-controls="board-task-composer" onClick={() => setTaskComposerOpen(open => !open)}>
             {taskComposerOpen ? "收起新建" : "新建任务"}
+          </button>}
+          {panel === "模型与额度" && <button type="button" className="pill batch-doctor-entry" aria-haspopup="dialog" onClick={() => setDoctorOpen(true)}>
+            <Stethoscope aria-hidden="true" />系统一键体检
           </button>}
           <DialogClose />
         </header>
@@ -4194,6 +4349,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 </button>
               </div>
               <div className="card">{models()}</div>
+              <VoiceSettings api={api} configured={stats.settings?.stt_configured === true} onChange={stt_configured => {
+                setStats(current => current?.settings ? { ...current, settings: { ...current.settings, stt_configured } } : current);
+              }} />
               {resolveProviderMeta(provider, stats?.providers)?.multiModel &&
                 stats.models[provider] && (
                   <div className="card drawer-field-card">

@@ -14,7 +14,7 @@ from fastapi.responses import StreamingResponse
 
 from backend.core import attention, config, events, media, storage
 from backend.core.storage import database, fetch_turn
-from backend.knowledge import organizer
+from backend.knowledge import mentions, organizer
 from backend.runtime.adapters.base import MidLoopSteerHook, SteerMessage
 from backend.runtime.adapters.process import StreamCancelToken, set_current_cancel_token
 from backend.runtime.provider_registry import registry as runtime_registry
@@ -161,6 +161,9 @@ class ChatExecution:
     steered_texts: list[str] = field(default_factory=list)
     steered_requests: list[str] = field(default_factory=list)
     association_lock: RLock = field(default_factory=RLock)
+    mention_budget: mentions.Budget = field(default_factory=mentions.Budget)
+    initial_references: str = ""
+    pending_steer: tuple[list[int], list[str], mentions.Budget] | None = None
 
     def __post_init__(self):
         self.live_buffer = ChatLiveBuffer(self.reply_message_id)
@@ -238,11 +241,13 @@ def _should_coalesce(row, meta):
 
 
 class ChatScheduler:
-    def __init__(self, app, reply_events, default_meta, model_text: Callable[[dict], str] | None):
+    def __init__(self, app, reply_events, default_meta, model_text: Callable[[dict], str] | None,
+                 *, render_mentions=False):
         self.app = app
         self.reply_events = reply_events
         self.default_meta = default_meta
         self.model_text = model_text if model_text is not None else (lambda turn: turn["content"])
+        self.render_mentions = render_mentions
         self.admission = RLock()
         self.queued_meta = {}
         self.task = None
@@ -429,10 +434,18 @@ class ChatScheduler:
                 break
         return selected
 
-    def _inputs(self, db, ids):
+    def _references(self, db, turns, budget):
+        if not self.render_mentions:
+            return ""
+        return budget.render(db, (ref for turn in turns for ref in turn.get("mentions", ())))
+
+    def _inputs(self, db, ids, *, budget=None, execution=None):
         inputs = []
-        for mid in ids:
-            turn = fetch_turn(db, mid)
+        turns = [fetch_turn(db, mid) for mid in ids]
+        refs = self._references(db, turns, budget or mentions.Budget())
+        if execution is not None:
+            execution.initial_references = refs
+        for index, (mid, turn) in enumerate(zip(ids, turns, strict=True)):
             text = self.model_text(turn)
             images = []
             for item in db.execute(
@@ -442,6 +455,8 @@ class ChatScheduler:
                     images.append((item["mime"], bytes(item["data"])))
                 elif item["file_path"]:
                     text += f"\n［附件：{item['name']}，路径：{item['file_path']}］"
+            if index == len(ids) - 1:
+                text += refs
             inputs.append(SteerMessage(mid, text.strip(), images, turn["content"]))
         return inputs
 
@@ -457,7 +472,11 @@ class ChatScheduler:
                 (execution.reply_message_id, execution.reply_message_id),
             ).fetchone():
                 return []
-            return self._inputs(db, [mid for mid, _ in self._prefix(db, execution)])
+            ids = [mid for mid, _ in self._prefix(db, execution)]
+            budget = execution.mention_budget.copy()
+            inputs = self._inputs(db, ids, budget=budget)
+            execution.pending_steer = (ids, [message.text for message in inputs], budget)
+            return inputs
 
     def _commit(self, execution, ids):
         previous = execution.reply_message_id
@@ -469,7 +488,13 @@ class ChatScheduler:
                 steered = [fetch_turn(db, mid) for mid in ids]
                 _claim(db, ids, previous)
                 # A formatter error must not leave the durable anchor ahead of the execution.
-                steered_texts = [self.model_text(message) for message in steered]
+                prepared = execution.pending_steer
+                if prepared is not None and prepared[0] == ids:
+                    _, steered_texts, budget = prepared
+                else:
+                    budget = execution.mention_budget.copy()
+                    steered_texts = [self.model_text(message) for message in steered]
+                    steered_texts[-1] += self._references(db, steered, budget)
                 rows = db.execute(
                     "SELECT * FROM reply_media WHERE message_id=? ORDER BY ord", (previous,),
                 ).fetchall()
@@ -485,6 +510,8 @@ class ChatScheduler:
                 )]
             for mid in ids:
                 self.queued_meta.pop(mid, None)
+            execution.mention_budget = budget
+            execution.pending_steer = None
             execution.steered_requests.extend(message["content"] for message in steered)
             execution.steered_texts.extend(steered_texts)
             execution.safety.message_id = target
@@ -544,7 +571,7 @@ class ChatScheduler:
 
                 def replies():
                     with database() as db:
-                        inputs = self._inputs(db, ids)
+                        inputs = self._inputs(db, ids, budget=execution.mention_budget, execution=execution)
                     yield from self.reply_events(turn, execution, inputs)
 
                 start_chat(
