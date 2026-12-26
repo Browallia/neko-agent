@@ -7,11 +7,14 @@ import type { WikiGraphData, WikiGraphNode } from "../../lib/wiki/wiki-types";
 import { matchesWiki, wikiIndex } from "../../lib/wiki/wiki-index";
 import { parseWikiMarkdown } from "../../lib/wiki/wiki-markdown";
 import { allowWikiNavigation, wikiHash, type WikiRoute } from "../../lib/wiki/wiki-route";
-import { readDraft, wikiRequest, type WikiApi, type WikiCatalogPage, type WikiDraft, type WikiIssue, type WikiPage } from "../../lib/wiki/wiki-types";
+import { readDraft, wikiRequest, type WikiApi, type WikiCatalogPage, type WikiDraft, type WikiIssue, type WikiPage, type WikiHistoricalResult } from "../../lib/wiki/wiki-types";
 import { WikiCreateDialog } from "./wiki-create-dialog";
 import { WikiDialog } from "./wiki-dialog";
 import { WikiInspector } from "./wiki-inspector";
-import { WikiBody, WikiNodeSummary, WikiReader } from "./wiki-reader";
+import { WikiBody, WikiHistoricalBody, WikiNodeSummary, WikiReader } from "./wiki-reader";
+import { WikiOutline } from "./wiki-outline";
+import { WikiPageHistory, WikiVersionComparison, wikiMissingVersionText } from "./wiki-page-history";
+import { trustDate } from "../../lib/memory-trust";
 import { WikiSidebar } from "./wiki-sidebar";
 import { WikiSnapshotsDialog } from "./wiki-snapshots-dialog";
 import "./wiki-workspace.css";
@@ -62,6 +65,11 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
   const [infoPanel, setInfoPanel] = useState(false);
   const [snapshots, setSnapshots] = useState(false);
+  const [pageHistory, setPageHistory] = useState(false);
+  const [outline, setOutline] = useState(false);
+  const [comparison, setComparison] = useState(false);
+  const [pastDetail, setPastDetail] = useState<{ key: string; result?: WikiHistoricalResult; error?: string }>();
+  const [pastRetry, setPastRetry] = useState(0);
   const [deleting, setDeleting] = useState(false);
   const [creating, setCreating] = useState<{ title: string; space: string }>();
   const [preview, setPreview] = useState<WikiGraphNode>();
@@ -83,6 +91,11 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   const [lastPage, setLastPage] = useState(readLastPage);
   const dirty = useRef(false);
   const pending = useRef(false);
+  const lifetime = useRef(new AbortController());
+  useEffect(() => {
+    if (lifetime.current.signal.aborted) lifetime.current = new AbortController();
+    return () => lifetime.current.abort();
+  }, []);
   function dialogPending(value: boolean) {
     pending.current = value;
     setDialogBusy(value);
@@ -94,7 +107,8 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   const search = useRef<HTMLInputElement>(null);
   const searchRequested = useRef(false);
   const index = useMemo(() => wikiIndex(graph?.nodes ?? []), [graph]);
-  const editing = route.kind === "page" && Boolean(route.edit);
+  const asOf = route.kind === "page" ? route.asOf : undefined;
+  const editing = route.kind === "page" && !asOf && Boolean(route.edit);
   const graphMode = route.kind === "graph";
   const hideDirectory = graphMode ? !graphDirectory : directoryCollapsed;
   const more = useRef<HTMLDetailsElement>(null);
@@ -124,10 +138,14 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   const pageId = route.kind === "page" ? route.id : route.kind === "home" && !mobile ? defaultPage?.id : undefined;
   const page = detail && detail.id === pageId ? detail.page : undefined;
   const pageError = detail && detail.id === pageId ? detail.error : undefined;
-  const spaceName = page && (spaces.find((space) => space.slug === page.space_slug)?.name ?? page.space_slug);
+  const pastKey = asOf && `${pageId}/${asOf}/${pastRetry}`;
+  const historical = pastKey && pastDetail?.key === pastKey ? pastDetail : undefined;
+  const pastPage = historical?.result?.found ? historical.result : undefined;
+  const displayPage = asOf ? pastPage : page;
+  const spaceName = displayPage && (spaces.find((space) => space.slug === displayPage.space_slug)?.name ?? displayPage.space_slug);
   const latest = detail?.id === pageId ? detail?.latest : undefined;
   const editorChanged = editing && page && latest && JSON.stringify(readDraft(page)) !== JSON.stringify(readDraft(latest));
-  const content = useMemo(() => parseWikiMarkdown(page?.conclusions ?? ""), [page?.conclusions]);
+  const content = useMemo(() => parseWikiMarkdown(displayPage?.conclusions ?? ""), [displayPage?.conclusions]);
   const searchTerm = query.trim();
   const searchParams = new URLSearchParams({ q: searchTerm, ...(scope && { space: scope }) }).toString();
   const searchKey = `${version}/${searchParams}`;
@@ -214,6 +232,22 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   }, [api, pageId, version, editing]);
 
   useEffect(() => {
+    if (!asOf || !pastKey || pageId === undefined) return;
+    const controller = new AbortController();
+    const query = new URLSearchParams({ as_of: asOf });
+    void api(`wiki/${pageId}?${query}`, { signal: controller.signal })
+      .then((response) => response.json())
+      .then((result: WikiHistoricalResult) => {
+        if (controller.signal.aborted) return;
+        if (result.found ? result.id !== pageId : result.found !== false) throw new Error();
+        setPastDetail({ key: pastKey, result });
+      }).catch(() => {
+        if (!controller.signal.aborted) setPastDetail({ key: pastKey, error: "暂时无法读取这个历史版本。" });
+      });
+    return () => controller.abort();
+  }, [api, asOf, pageId, pastKey]);
+
+  useEffect(() => {
     if (!searchTerm) return;
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
@@ -244,22 +278,25 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   useLayoutEffect(() => {
     dirty.current = false;
     setInfoPanel(false);
+    setPageHistory(false);
+    setOutline(false);
+    setComparison(false);
     setCreating(undefined);
     setPreview(undefined);
     setOperationError("");
     reader.current?.scrollTo(0, 0);
-  }, [pageId, editing, graphMode]);
+  }, [pageId, editing, graphMode, asOf]);
 
   // Keep reading positions within this workspace, never in the editor or across accounts.
   useLayoutEffect(() => {
     const element = reader.current;
     const id = page?.id;
-    if (editing || id === undefined || !element) return;
+    if (asOf || editing || id === undefined || !element) return;
     element.scrollTop = readingOffsets.current.get(id) ?? 0;
     const remember = () => readingOffsets.current.set(id, element.scrollTop);
     element.addEventListener("scroll", remember, { passive: true });
     return () => element.removeEventListener("scroll", remember);
-  }, [editing, page?.id]);
+  }, [asOf, editing, page?.id]);
 
   useEffect(() => {
     if (route.kind === "page" && page?.id === route.id) {
@@ -270,13 +307,15 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
 
   useEffect(() => {
     const element = reader.current;
-    if (!element || editing || !content.toc.length) return;
-    const headings = content.toc.map((item) => document.getElementById(item.id)).filter((heading) => heading !== null);
+    if (!element || editing || comparison || !content.toc.length) return;
+    const headings = content.toc.map((item) => element.querySelector<HTMLElement>(`#${CSS.escape(item.id)}`)).filter((heading) => heading !== null);
     function locate() {
       const top = element!.getBoundingClientRect().top + 70;
-      let active = headings[0];
-      for (const heading of headings) {
-        if (heading.getBoundingClientRect().top > top) break;
+      const visible = headings.filter((heading) => heading.getClientRects().length);
+      const atEnd = element!.scrollTop > 0 && element!.scrollTop + element!.clientHeight >= element!.scrollHeight - 2;
+      let active = visible[0];
+      for (const heading of visible) {
+        if (!atEnd && heading.getBoundingClientRect().top > top) break;
         active = heading;
       }
       setActiveHeading(active?.id ?? "");
@@ -286,7 +325,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     element.addEventListener("scroll", locate, { passive: true });
     locate();
     return () => { observer.disconnect(); element.removeEventListener("scroll", locate); };
-  }, [content, editing, page?.id]);
+  }, [content, editing, displayPage, comparison]);
 
   useEffect(() => {
     if (!searchRequested.current || !search.current) return;
@@ -327,10 +366,60 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
   }
   function jump(id: string) {
     setInfoPanel(false);
-    requestAnimationFrame(() => document.getElementById(id)?.scrollIntoView({
-      behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
-      block: "start",
-    }));
+    setOutline(false);
+    requestAnimationFrame(() => {
+      const heading = reader.current?.querySelector<HTMLElement>(`#${CSS.escape(id)}`);
+      if (!heading) return;
+      for (let ancestor = heading.parentElement; ancestor && ancestor !== reader.current; ancestor = ancestor.parentElement) {
+        if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
+      }
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+      heading.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "start" });
+      setActiveHeading(id);
+    });
+  }
+  function showPageHistory() {
+    setInfoPanel(false);
+    setPageHistory(true);
+  }
+  function showVersion(value: string) {
+    if (pageId === undefined) return;
+    retainHomePage();
+    if (navigate({ kind: "page", id: pageId, asOf: value })) setPageHistory(false);
+  }
+  async function restorePage() {
+    if (!pastPage || !page || pageError || pending.current) return;
+    if (!window.confirm(`将「${page.title}」恢复到选中的历史版本？只会替换这一页，其他专页不受影响。`)) return;
+    pending.current = true;
+    setSaving(true);
+    setOperationError("");
+    const signal = lifetime.current.signal;
+    try {
+      const current: WikiPage = await (await api(`wiki/${page.id}`, { signal })).json();
+      if (signal.aborted) return;
+      if (current.updated_at !== page.updated_at || JSON.stringify(readDraft(current)) !== JSON.stringify(readDraft(page))) {
+        setDetail({ id: page.id, page: current });
+        refreshData(current);
+        setOperationError("最新版刚有改动，本次没有恢复。请对比后再试。");
+        return;
+      }
+      const restored: WikiPage = await (await api(`wiki/${page.id}/restore`, {
+        method: "POST", signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sha: pastPage.resolved_sha }),
+      })).json();
+      if (signal.aborted) return;
+      pending.current = false;
+      detailRequest.current?.abort();
+      setDetail({ id: page.id, page: restored });
+      setPastDetail(undefined);
+      navigate({ kind: "page", id: page.id }, true);
+      refresh(restored);
+      notify("已恢复这一页，其他专页未改动");
+    } catch {
+      if (!signal.aborted) setOperationError("没能恢复这一页，请返回最新版核对后重试。");
+    } finally {
+      if (!signal.aborted) { pending.current = false; setSaving(false); }
+    }
   }
   function create(target = "") {
     if (pending.current || (dirty.current && !window.confirm("创建成功后将离开编辑页并放弃未保存的 Wiki 修订。继续创建？"))) return;
@@ -393,10 +482,10 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     status={libraryError || lintError || (searchTerm && !searchResult ? "正在检索…" : searchResult?.error || (!visiblePages.length
       ? catalog ? "没有找到专页。" : "正在读取专页…" : ""))}
     create={() => create()} snapshots={() => { setDirectoryPanel(false); setSnapshots(true); }} openPage={openPage} />;
-  const inspector = page && <WikiInspector page={page} nodes={index.byId} edges={(graph ?? emptyGraph).edges}
+  const inspector = !asOf && page && <WikiInspector page={page} nodes={index.byId} edges={(graph ?? emptyGraph).edges}
     toc={content.toc} active={activeHeading} jump={jump} openPage={openPage}
     openGraph={() => openGraph(page.id)} openConversation={openSourceConversation}
-    issues={issues} />;
+    issues={issues} openHistory={showPageHistory} />;
   const bodyProps = { index, openPage, previewNode: setPreview, create };
 
   return <div className="wiki-workspace">
@@ -417,7 +506,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
       </div>
       <div className="wiki-crumb">
         {graphMode ? <><Waypoints /><strong>知识图谱</strong></> : <><Folder />{spaceName}<ChevronRight />
-          <span className="wiki-toolbar-title" title={page?.title}>{page?.title ?? "Wiki"}</span></>}
+          <span className="wiki-toolbar-title" title={displayPage?.title}>{displayPage?.title ?? page?.title ?? "Wiki"}</span></>}
       </div>
       <div className="wiki-mode" data-graph={graphMode} role="group" aria-label="Wiki 模式">
         <button type="button" aria-pressed={!graphMode} onClick={() => {
@@ -429,7 +518,8 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
         {(mobile || hideDirectory) && <button type="button" aria-label="搜索 Wiki 目录" title="搜索 Wiki（⌘/Ctrl+K）" onClick={focusSearch}><Search /></button>}
         <button type="button" className="wiki-theme" data-neko-protected="appearance-picker" aria-label="切换日夜主题" title="切换日夜主题" onClick={toggleTheme}><Sun /><Moon /></button>
         {!mobile && <button type="button" className="wiki-history" onClick={() => setSnapshots(true)}><History />快照历史</button>}
-        {page && !editing && <>
+        {!mobile && (page || asOf) && !editing && <button type="button" className="wiki-this-page-history" aria-label="此页历史" title="此页历史" disabled={saving} onClick={showPageHistory}><History /><span>此页历史</span></button>}
+        {page && !editing && !asOf && <>
           {!mobile && <button type="button" className="primary" onClick={() => openPage(page.id, true)}><Pencil />编辑</button>}
           <details ref={more} className="wiki-more" key={page.id}
             onBlur={(event) => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}
@@ -451,7 +541,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
         </>}
       </div>
     </div>
-    <div className={`wiki-columns${hideDirectory ? " is-directory-collapsed" : ""}${page && !editing && !inspectorCollapsed ? " has-inspector" : ""}`}>
+    <div className={`wiki-columns${hideDirectory ? " is-directory-collapsed" : ""}${page && !asOf && !editing && !inspectorCollapsed ? " has-inspector" : ""}`}>
       {!mobile && !hideDirectory && <aside className="wiki-sidebar" aria-label="Wiki 目录">{sidebar}</aside>}
       {graphMode ? <div className="wiki-global-slot">
         {graphError && <p role="alert">{graphError} <button type="button" onClick={() => refreshData()}>重试</button></p>}
@@ -464,7 +554,31 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
           {operationError && !deleting && <p className="wiki-error" role="alert">{operationError}</p>}
           {editing && page && pageError && <p className="wiki-error" role="alert">无法同步专页：{pageError}。草稿仍保留。</p>}
           {editorChanged && <p className="wiki-error" role="status">后台已更新专页。草稿仍保留，保存时会检查本次修改的字段。</p>}
-          {page ? editing ? <Suspense fallback={<p role="status">正在加载编辑器…</p>}>
+          {asOf ? <>
+            <div className="wiki-version-strip">
+              <div><History size={17} aria-hidden="true" /><p><strong>{pastPage ? "正在查看历史版本" : "回看历史版本"}</strong>
+                {pastPage && <small>{trustDate(pastPage.snapshot_date)} · 只读</small>}</p></div>
+              <div className="wiki-version-actions">
+                {!mobile && !!pastPage && !comparison && <button type="button" onClick={() => setOutline(true)}>大纲</button>}
+                {page && !pageError && pastPage && <>
+                  <button type="button" disabled={saving} aria-pressed={comparison} onClick={() => {
+                    setComparison(!comparison); reader.current?.scrollTo(0, 0);
+                  }}>{comparison ? "查看历史正文" : "与最新版对比"}</button>
+                  <button type="button" disabled={saving} onClick={() => void restorePage()}>{saving ? "正在恢复…" : "仅恢复此页"}</button>
+                </>}
+                <button type="button" className="primary" disabled={saving} onClick={() => pageId && navigate({ kind: "page", id: pageId })}>返回最新版</button>
+              </div>
+            </div>
+            {pastPage ? comparison && page && !pageError ? <WikiVersionComparison past={pastPage} current={page} />
+              : <WikiReader key={asOf} page={pastPage} spaceName={spaceName ?? pastPage.space_slug}>
+                <WikiHistoricalBody content={content} />
+              </WikiReader> : <div className="wiki-placeholder">
+              <p role={historical ? "alert" : "status"}>{historical?.error ?? (historical?.result && !historical.result.found
+                ? wikiMissingVersionText(historical.result) : "正在读取历史版本…")}</p>
+              {historical && <button type="button" onClick={showPageHistory}>选择其他日期</button>}
+              {historical?.error && <button type="button" onClick={() => setPastRetry((n) => n + 1)}>重试</button>}
+            </div>}
+          </> : page ? editing ? <Suspense fallback={<p role="status">正在加载编辑器…</p>}>
             <WikiEditor key={page.id} page={page} index={index} saving={saving || dialogBusy || Boolean(creating)}
               onDirty={(value) => { dirty.current = value; }}
               cancel={() => navigate({ kind: "page", id: page.id }, true)}
@@ -490,7 +604,7 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
               {page.conclusions && <WikiBody content={content} {...bodyProps} />}
               {mobile && <div className="wiki-inline-inspector"><WikiInspector page={page} nodes={index.byId}
                 edges={(graph ?? emptyGraph).edges} toc={content.toc} active={activeHeading} jump={jump} openPage={openPage}
-                openGraph={() => openGraph(page.id)} openConversation={openSourceConversation} issues={issues} compact /></div>}
+                openGraph={() => openGraph(page.id)} openConversation={openSourceConversation} issues={issues} openHistory={showPageHistory} compact /></div>}
             </WikiReader>
           </> : <div className="wiki-placeholder">
             <BookOpen size={28} />
@@ -498,14 +612,21 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
             {pageError && <button type="button" onClick={() => navigate({ kind: "home" })}>返回目录</button>}
           </div>}
         </div>}
-      {page && !editing && !inspectorCollapsed && <aside className="wiki-inspector" aria-label="关联与大纲">{inspector}</aside>}
+      {page && !asOf && !editing && !inspectorCollapsed && <aside className="wiki-inspector" aria-label="关联与大纲">{inspector}</aside>}
     </div>
-    {mobile && page && !editing && <div className="wiki-bottom">
+    {mobile && (page || asOf) && !editing && <div className="wiki-bottom">
       <button type="button" onClick={() => setDirectoryPanel(true)}><ListTree size={15} />目录</button>
-      <button type="button" aria-label="大纲与关联" onClick={() => setInfoPanel(true)}><Waypoints size={15} />关联</button>
-      <button type="button" className="wiki-edit-action" onClick={() => openPage(page.id, true)}><Pencil size={14} aria-hidden="true" />编辑</button>
-      <button type="button" onClick={() => setSnapshots(true)}><History size={15} />快照</button>
+      {asOf ? <button type="button" disabled={!pastPage || comparison} onClick={() => setOutline(true)}><ListTree size={15} />大纲</button> : <>
+        <button type="button" aria-label="大纲与关联" onClick={() => setInfoPanel(true)}><ListTree size={15} />大纲</button>
+        {page && <button type="button" className="wiki-edit-action" onClick={() => openPage(page.id, true)}><Pencil size={14} aria-hidden="true" />编辑</button>}
+      </>}
+      <button type="button" disabled={saving} onClick={showPageHistory}><History size={15} />此页历史</button>
     </div>}
+    {pageHistory && pageId !== undefined && <WikiPageHistory key={pageId} api={api} pageId={pageId}
+      title={displayPage?.title ?? page?.title} current={pastPage?.resolved_sha} onSelect={showVersion} onDismiss={() => setPageHistory(false)} />}
+    {outline && <WikiDialog title="专页大纲" onDismiss={() => setOutline(false)}>
+      <WikiOutline toc={content.toc} active={activeHeading} jump={jump} />
+    </WikiDialog>}
     {mobile && directoryPanel && route.kind !== "home" && <WikiDialog title="Wiki 目录" variant="wiki-directory-sheet" onDismiss={() => setDirectoryPanel(false)}>{sidebar}</WikiDialog>}
     {page && infoPanel && <WikiDialog title="关联与大纲" variant="wiki-inspector-sheet" onDismiss={() => setInfoPanel(false)}>{inspector}</WikiDialog>}
     {preview && <WikiDialog title={preview.title} variant="wiki-node-sheet" onDismiss={() => setPreview(undefined)}>

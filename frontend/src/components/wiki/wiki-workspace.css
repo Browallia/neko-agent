@@ -510,3 +510,42 @@ dialog.wiki-dialog > header { margin: 0; flex: none; gap: 10px; justify-content:
   .wiki-directory-sheet .wiki-dialog-body { flex: 1; }
   .wiki-inspector-content h3 button, .wiki-tree button, .wiki-tree li button { min-height: 37px; }
 }
+
+.wiki-this-page-history { white-space: nowrap; }
+.wiki-version-strip {
+  width: min(760px, calc(100% - 40px)); margin: 15px auto 0; padding: 9px 12px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--accent-primary) 7%, var(--bg-surface)); color: var(--text-primary);
+}
+.wiki-version-strip > div:first-child, .wiki-version-actions { display: flex; align-items: center; gap: 8px; }
+.wiki-version-strip svg { flex: none; color: var(--accent-primary); }
+.wiki-version-strip p { margin: 0; }
+.wiki-version-strip small { display: block; color: var(--text-secondary); }
+.wiki-version-actions { flex-wrap: wrap; }
+.wiki-version-actions button { min-height: 32px; padding-inline: 8px; font-size: 13px; }
+.wiki-history-page-name { margin: 0 0 4px; color: var(--text-primary); font-weight: 650; }
+.wiki-history-hint { margin: 0 0 10px; color: var(--text-secondary); font-size: 13px; }
+.wiki-history-date { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 16px; }
+.wiki-history-date label { display: grid; gap: 4px; font-size: 13px; min-width: 0; }
+.wiki-history-date input { min-width: 0; }
+.wiki-page-history-list { list-style: none; padding: 0; margin: 0; }
+.wiki-page-history-list li { border-top: 1px solid var(--border-subtle); }
+.wiki-page-history-list button { width: 100%; min-height: 46px; justify-content: flex-start; text-align: start; }
+.wiki-page-history-list button:hover, .wiki-page-history-list button[aria-current] { background: var(--bg-hover); }
+.wiki-page-history-list small { margin-inline-start: auto; color: var(--text-secondary); }
+.wiki-version-comparison > section { margin-block: 20px; }
+.wiki-version-comparison h2 { margin-bottom: 8px; font-size: 16px; }
+.wiki-version-comparison h1 { font-size: 25px; }
+.wiki-change { margin-block: 7px; }
+.wiki-change p { margin: 3px 0; }
+.wiki-prose .md-h:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 3px; }
+@media (min-width: 840px) and (max-width: 1100px) {
+  .wiki-this-page-history span { display: none; }
+}
+@media (width < 840px) {
+  .wiki-version-strip { flex-direction: column; align-items: stretch; width: calc(100% - 24px); }
+  .wiki-version-actions { gap: 4px; }
+  .wiki-version-actions button { min-height: 36px; }
+  .wiki-page-history-list button { min-height: 46px; }
+}

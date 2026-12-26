@@ -1,3 +1,4 @@
+import type { MemoryRef } from "./memory-trust";
 import type { MentionRef } from "./batch-a";
 import type { DreamProposalItem, TopicFollowupFields, TopicStatus } from "./dream-types";
 import type { DecisionData, DecisionReplyPayload } from "../components/decision-card";
@@ -331,6 +332,7 @@ export type AttentionCard = { title: string; summary: string; receipts: string[]
 
 export type Turn = {
   mentions?: MentionRef[];
+  memory_refs?: MemoryRef[] | null;
   resolved_decision_turn?: Turn;
   attention_cards?: AttentionCard[];
   steer_status?: "queued" | "running" | "merged" | "done" | null;

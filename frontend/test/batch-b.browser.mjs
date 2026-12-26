@@ -1,0 +1,272 @@
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import test, { after, before } from "node:test";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
+import { preview } from "vite";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+let server, base, browser;
+before(async () => {
+  server = await preview({ root, preview: { host: "127.0.0.1", port: 0 } });
+  base = `http://127.0.0.1:${server.httpServer.address().port}/`;
+  browser = await chromium.launch({ executablePath: process.env.NEKO_CHROMIUM_PATH });
+});
+after(async () => { await browser?.close(); await server?.close(); });
+
+const today = "2026-12-26T05:00:00Z";
+const yesterday = "2026-12-25T05:00:00Z";
+const sha = "aeca961caeee970c4b62111b719d6422b5a995f0";
+const profile = "出行时优先选高铁，尽量留足换乘时间";
+const habit = "回复先给结论，再列三条必要信息";
+const oldHabit = "回复先写一段背景";
+const sourceText = "以后回复请先给结论，出行尽量坐高铁。";
+const current = {
+  id: 18, slug: "travel", space_slug: "life", title: "周末出行手册", updated_at: today, summary: "换乘时留足两小时。", entities: [],
+  conclusions: "## 出发前\n先确认车次。\n\n" + "计划。\n\n".repeat(35) + "### 返程安排\n提前两小时离开。",
+  links: [], backlinks: [], timeline: [{ at: today, kind: "edit", delta: "更新返程安排" }], sources: [],
+};
+const past = {
+  ...current, found: true, historical: true, snapshot_date: yesterday, resolved_sha: sha,
+  summary: "换乘时留足一小时。", updated_at: yesterday, conclusions: current.conclusions.replace("提前两小时离开。", "提前一小时离开。"),
+};
+const turn = { id: 1, content: sourceText, reply: "记下了。", archived: 1, filed: 0, created_at: yesterday };
+const referenced = { ...turn, id: 2, created_at: today, content: "帮我梳理周末旅行安排。", reply: "建议先订高铁，再按手册预留返程时间。", memory_refs: [
+  { kind: "behavior", text: habit, source_message_id: 1 }, { kind: "behavior", text: oldHabit },
+  { kind: "profile", text: profile, source_message_id: 1 }, { kind: "wiki", title: current.title, page_id: 18, as_of: sha },
+] };
+
+async function setup(t, theme, width) {
+  const mobile = width === 390;
+  const page = await browser.newPage({ viewport: { width, height: mobile ? 844 : 900 },
+    isMobile: mobile, hasTouch: mobile, reducedMotion: "reduce", serviceWorkers: "block" });
+  t.after(() => page.close());
+  page.setDefaultTimeout(6500);
+  const requests = [], errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.addInitScript(theme => {
+    localStorage.setItem("agentToken", "browser-test");
+    localStorage.setItem("theme", theme);
+    const original = window.fetch;
+    window.fetch = (input, init) => {
+      if (new URL(input, location.href).pathname !== "/api/events") return original(input, init);
+      const stream = new ReadableStream({ start(controller) {
+        init.signal.addEventListener("abort", () => controller.close(), { once: true });
+      } });
+      return Promise.resolve(new Response(stream, { headers: { "Content-Type": "text/event-stream" } }));
+    };
+  }, theme);
+  const instructions = "任务使用备用模型";
+  const docs = { profile, behavior: habit, instructions };
+  const snapshots = { profile: 11, behavior: 21, instructions: 31 };
+  const versions = { profile: {}, behavior: { 20: oldHabit, 21: habit }, instructions: { 30: "任务使用已停用的旧模型" } };
+  let wiki = current;
+  const stats = { model: "default", models: { codex: "default" }, settings: { main_provider: "codex" }, usage: {} };
+  const view = (kind) => ({
+    kind, content: docs[kind] ? `- ${docs[kind]}\n` : "", latest_snapshot_id: snapshots[kind], can_undo: true,
+    entries: docs[kind] ? [{ text: docs[kind], line_no: 1, source_type: "user_chat", source_message_id: 1,
+      source_excerpt: sourceText, message_available: true, updated_at: today }] : [],
+  });
+  const remember = (kind, text) => {
+    const previous = snapshots[kind];
+    versions[kind][previous] = docs[kind];
+    docs[kind] = text;
+    snapshots[kind]++;
+    return { ok: true, snapshot_id: snapshots[kind], undo_snapshot_id: previous };
+  };
+  await page.route("**/api/**", async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname.slice(5), method = request.method();
+    const body = request.postData() ? request.postDataJSON() : undefined;
+    requests.push({ path, method, body, query: url.search });
+    const ok = json => route.fulfill({ json });
+    const kind = /^memory\/(profile|behavior|instructions)(?:\/(snapshots|rollback))?$/.exec(path);
+    if (kind) {
+      const [, type, action] = kind;
+      if (action === "snapshots") {
+        const oldest = type === "instructions" ? versions.instructions[30] : oldHabit;
+        return ok({ snapshots: [
+          { id: snapshots[type], actor: "assistant", created_at: today, source_message_id: 1, added_lines: [`- ${docs[type]}`], removed_lines: [`- ${oldest}`] },
+          { id: type === "instructions" ? 30 : 20, actor: "baseline", created_at: yesterday, added_lines: [`- ${oldest}`], removed_lines: [] },
+        ] });
+      }
+      if (action === "rollback") {
+        if (type === "instructions" && !body.skip_invalid_routes) return route.fulfill({ status: 409, json: {
+          detail: { message: "历史版本包含不可用路由", invalid_routes: [{ text: "任务使用已停用的旧模型" }] },
+        } });
+        const receipt = remember(type, type === "instructions" ? "" : versions[type][body.snapshot_id ?? snapshots[type] - 1] ?? "");
+        return ok({ ...view(type), ...receipt });
+      }
+      return ok(view(type));
+    }
+    if (path === "behavior" && method === "PUT") {
+      remember("behavior", body.behavior.trim().replace(/^- /, ""));
+      return ok({ behavior: view("behavior").content });
+    }
+    if (path === "memory/entry") {
+      if (docs[body.kind] !== (body.text ?? body.old_text)) return route.fulfill({ status: 409, json: { detail: "记忆已变更" } });
+      return ok(remember(body.kind, method === "PATCH" ? body.new_text : ""));
+    }
+    if (path === "wiki/18/history") return ok({ page_id: 18, snapshots: [{ sha: sha.slice(0, 8), date: yesterday, message: "不显示内部说明" }] });
+    if (path === "wiki/18") {
+      const asOf = url.searchParams.get("as_of");
+      if (asOf === "2020-01-01") return ok({ found: false, historical: true, reason: "no_snapshot_before", earliest_snapshot_date: yesterday });
+      return ok(asOf ? past : wiki);
+    }
+    if (path === "wiki/18/restore") {
+      assert.deepEqual(body, { sha });
+      wiki = { ...current, conclusions: past.conclusions, summary: past.summary };
+      return ok(wiki);
+    }
+    const fixtures = {
+      "messages": { ...stats, messages: [turn, referenced] }, "chat/stats": stats, "messages/1": turn, "messages/2": referenced,
+      "spaces": [{ slug: "life", name: "生活", page_count: 1, archived: 0 }], "wiki": [wiki], "wiki/graph": { nodes: [], edges: [], spaces: [] }, "wiki/lint": { issues: [] },
+      "briefing": { cards: [] }, "plugins": { items: [], available: [] }, "tasks": [], "echoes": [], "skills": [], "schedules": [],
+      "subtasks": { items: [], cursor: 0, routes: {} },
+    };
+    return Object.hasOwn(fixtures, path) ? ok(fixtures[path]) : route.fulfill({ status: 404, json: {} });
+  });
+  await page.goto(base);
+  await page.locator("#turn2").waitFor();
+  assert.equal(await page.locator("html").getAttribute("data-resolved-theme"), theme);
+  return { page, requests, errors, docs };
+}
+
+async function checkLayout(page, selector) {
+  const diagnostics = await page.locator(selector).evaluateAll(nodes => ({
+    width: document.documentElement.scrollWidth, viewport: innerWidth,
+    elements: nodes.filter(el => el.getClientRects().length).map(el => ({ width: el.clientWidth, scrollWidth: el.scrollWidth, name: el.className })),
+  }));
+  assert.ok(diagnostics.elements.length > 0);
+  assert.ok(diagnostics.width <= diagnostics.viewport + 1, JSON.stringify(diagnostics));
+  assert.deepEqual(diagnostics.elements.filter(el => el.scrollWidth > el.width + 1), [], JSON.stringify(diagnostics));
+}
+async function shot(page, name) {
+  if (!process.env.NEKO_UI_SHOTS) return;
+  await mkdir(process.env.NEKO_UI_SHOTS, { recursive: true });
+  await page.screenshot({ path: join(process.env.NEKO_UI_SHOTS, `${name}.png`), animations: "disabled" });
+}
+
+test("desktop light: original message, old references, safe forget and preference history", async t => {
+  const { page, requests, errors, docs } = await setup(t, "light", 1440);
+  assert.equal(await page.locator("#turn1 .memory-capsule").count(), 0);
+  assert.equal(requests.filter(({ path }) => path.startsWith("memory/")).length, 0);
+  const capsule = page.locator("#turn2 .memory-capsule");
+  await capsule.locator("summary").press("Enter");
+  await capsule.getByText(/这条偏好后来已变更/).waitFor();
+  await checkLayout(page, ".memory-capsule, .memory-capsule-body");
+  await shot(page, "batch-b-capsule-1440-light");
+  const behavior = capsule.locator("li").filter({ hasText: habit });
+  await behavior.getByRole("button", { name: "看原话" }).click();
+  await page.locator("#turn1.flash").waitFor();
+  await behavior.getByRole("button", { name: "修改" }).click();
+  await behavior.getByRole("textbox").fill("回复先给结论，再列两条必要信息");
+  await behavior.getByRole("button", { name: "保存", exact: true }).click();
+  await page.getByText("已更新这条偏好").waitFor();
+  await behavior.getByText(/这条偏好后来已变更/).waitFor();
+  assert.equal(await behavior.getByRole("button", { name: "修改" }).count(), 0);
+
+  const route = capsule.locator("li").filter({ hasText: profile });
+  await route.getByRole("button", { name: "忘掉", exact: true }).click();
+  await route.getByRole("button", { name: "确认忘掉" }).click();
+  await page.getByText("已忘掉这条偏好").waitFor();
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await page.getByText("已找回这条偏好").waitFor();
+  assert.equal(docs.profile, profile);
+  assert.ok(requests.some(({ path, body }) => path === "memory/profile/rollback" && body.snapshot_id === 11));
+  await route.getByRole("button", { name: "忘掉", exact: true }).click();
+  await route.getByRole("button", { name: "确认忘掉" }).click();
+  await page.getByText("已忘掉这条偏好").waitFor();
+  docs.profile = "之后刚刚新增的记录";
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await page.getByText(/后来又有改动，未撤销/).waitFor();
+  assert.equal(docs.profile, "之后刚刚新增的记录");
+
+  await page.locator("aside nav").getByRole("button", { name: "Dreaming 记忆", exact: true }).click();
+  const settings = page.getByRole("region", { name: "回复风格与习惯" });
+  await settings.getByRole("button", { name: "撤回上次改动" }).click();
+  await settings.getByText(habit, { exact: true }).waitFor();
+  await settings.getByRole("button", { name: "历史版本" }).click();
+  const history = page.getByRole("dialog", { name: "回复风格与习惯 · 历史版本" });
+  await history.getByRole("button", { name: /对话更新/ }).click();
+  await history.getByText(`- ${oldHabit}`, { exact: true }).waitFor();
+  await checkLayout(page, ".memory-history, .memory-history-body");
+  await shot(page, "batch-b-memory-history-1440-light");
+  await history.getByRole("button", { name: /原有版本/ }).click();
+  await history.getByRole("button", { name: "恢复到此版本" }).click();
+  await history.getByRole("button", { name: "确认恢复" }).click();
+  await settings.getByText(oldHabit, { exact: true }).waitFor();
+  await settings.getByRole("button", { name: "纯文本" }).click();
+  await settings.getByRole("textbox").fill("- 回复先给一行结论");
+  assert.equal(await settings.getByRole("button", { name: "撤回上次改动" }).isDisabled(), true);
+  await settings.getByRole("button", { name: "保存回复风格与习惯" }).click();
+  await settings.getByRole("button", { name: "保存回复风格与习惯" }).waitFor();
+  await settings.getByRole("button", { name: "条目" }).click();
+  await settings.getByText("回复先给一行结论", { exact: true }).waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test("390px dark: historical citation, outline, date fallback, comparison and single-page restore", async t => {
+  const { page, requests, errors } = await setup(t, "dark", 390);
+  const capsule = page.locator("#turn2 .memory-capsule");
+  await capsule.locator("summary").tap();
+  await capsule.getByRole("button", { name: "修改" }).first().waitFor();
+  await checkLayout(page, ".memory-capsule, .memory-capsule-body");
+  await shot(page, "batch-b-capsule-390-dark");
+  await capsule.getByRole("button", { name: "查看当时的笔记" }).tap();
+  await page.waitForURL(`**/#wiki/page/18?version=${sha}`);
+  await page.getByText("提前一小时离开。", { exact: true }).waitFor();
+  assert.equal(await page.locator(".wiki-bottom").getByRole("button", { name: "编辑", exact: true }).count(), 0);
+  await checkLayout(page, ".wiki-toolbar, .wiki-version-strip, .wiki-version-actions, .wiki-bottom");
+  await shot(page, "batch-b-wiki-history-390-dark");
+  await page.locator(".wiki-bottom").getByRole("button", { name: "大纲" }).tap();
+  await page.getByRole("dialog", { name: "专页大纲" }).getByRole("button", { name: "返程安排" }).tap();
+  await page.waitForFunction(() => document.activeElement?.textContent === "返程安排");
+  await page.getByRole("button", { name: "与最新版对比" }).tap();
+  await page.getByRole("heading", { name: "与最新版对比" }).waitFor();
+  await page.locator(".trust-removed").getByText("提前一小时离开。", { exact: true }).waitFor();
+  await page.locator(".trust-added").getByText("提前两小时离开。", { exact: true }).waitFor();
+  await checkLayout(page, ".wiki-version-comparison, .wiki-change");
+  await shot(page, "batch-b-wiki-compare-390-dark");
+  assert.ok(requests.every(({ path, method }) => !path.startsWith("wiki") || method === "GET"));
+
+  await page.locator(".wiki-bottom").getByRole("button", { name: "此页历史" }).tap();
+  const history = page.getByRole("dialog", { name: "此页历史" });
+  await history.getByLabel("回看日期").fill("2020-01-01");
+  await history.getByRole("button", { name: "查看这一天" }).tap();
+  await page.getByText(/所选日期还没有历史记录/).waitFor();
+  await page.getByRole("button", { name: "选择其他日期" }).tap();
+  await history.locator(".wiki-page-history-list button").tap();
+  await page.getByText("提前一小时离开。", { exact: true }).waitFor();
+  page.once("dialog", dialog => dialog.dismiss());
+  await page.getByRole("button", { name: "仅恢复此页" }).tap();
+  assert.equal(requests.filter(({ path }) => path === "wiki/18/restore").length, 0);
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "仅恢复此页" }).tap();
+  await page.waitForURL("**/#wiki/page/18");
+  await page.getByText("已恢复这一页，其他专页未改动").waitFor();
+  assert.deepEqual(requests.filter(({ path, method }) => path.startsWith("wiki") && method !== "GET").map(({ path }) => path), ["wiki/18/restore"]);
+
+  await page.getByRole("button", { name: "返回主会话" }).tap();
+  await page.locator("header .brand").tap();
+  await page.locator(".sidebar-settings").tap();
+  const routing = page.getByRole("region", { name: "模型分配偏好" });
+  await routing.getByRole("button", { name: "历史版本" }).tap();
+  const routingHistory = page.getByRole("dialog", { name: "模型分配偏好 · 历史版本" });
+  await routingHistory.getByRole("button", { name: /原有版本/ }).tap();
+  await routingHistory.getByText("- 任务使用已停用的旧模型", { exact: true }).waitFor();
+  await checkLayout(page, ".memory-history, .memory-history-body");
+  const sheet = await routingHistory.boundingBox();
+  assert.ok(Math.abs(sheet.y + sheet.height - 844) <= 2, JSON.stringify(sheet));
+  await shot(page, "batch-b-memory-history-390-dark");
+  await routingHistory.getByRole("button", { name: "关闭", exact: true }).tap();
+  await routing.getByRole("button", { name: "撤回上次改动" }).tap();
+  await routing.getByText("任务使用已停用的旧模型").waitFor();
+  await routing.getByRole("button", { name: "跳过不可用项并恢复" }).tap();
+  await routing.getByText("暂无可单独查看的条目。", { exact: false }).waitFor();
+  await checkLayout(page, ".memory-setting, .memory-setting-tools");
+  assert.deepEqual(requests.filter(({ path }) => path === "memory/instructions/rollback").map(({ body }) => body), [{}, { skip_invalid_routes: true }]);
+  assert.deepEqual(errors, []);
+});

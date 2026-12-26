@@ -101,6 +101,14 @@ export type WikiPage = WikiCatalogPage & {
 };
 export type WikiIssue = { code: string; wiki_page_id: number; text: string };
 export type WikiSnapshot = { sha: string; date: string; message: string };
+export type WikiPastPage = WikiPage & {
+  found: true; historical: true; resolved_sha: string; snapshot_date: string;
+};
+export type WikiMissingVersion = {
+  found: false; reason: "git_unavailable" | "snapshot_not_found" | "no_snapshot_before" | "page_not_in_snapshot";
+  earliest_snapshot_date?: string | null;
+};
+export type WikiHistoricalResult = WikiPastPage | WikiMissingVersion;
 export type WikiApi = (path: string, options?: RequestInit) => Promise<Response>;
 export type WikiDraft = {
   title: string;

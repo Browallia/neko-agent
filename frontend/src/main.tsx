@@ -136,7 +136,9 @@ import {
   HandoffBanner,
   type ContextState,
 } from "./components/context-compact";
-import { useTextSetting } from "./components/text-setting";
+import { MemorySetting } from "./components/memory-setting";
+import { MemoryRefsCapsule } from "./components/memory-refs";
+import type { MemoryNotice } from "./lib/memory-trust";
 import { Markdown } from "./components/markdown";
 import { OpenMarkdownArtifact } from "./components/artifact-links";
 import { MarkdownArtifactPreview, type MarkdownArtifact } from "./components/markdown-artifact-preview";
@@ -458,7 +460,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   targetRef.current = target;
   const scrolledTargetRef = useRef<number | undefined>(undefined);
   const fetchedMissingTargetRef = useRef<number | undefined>(undefined);
-  const [toast, setToast] = useState<{ message: string; undo?: () => void; tone?: string }>();
+  const [toast, setToast] = useState<MemoryNotice & { tone?: string }>();
   const [changing, setChanging] = useState(false);
   const [fallback, setFallback] = useState(localStorage.fallback !== "false");
   const [runningJobId, setRunningJobId] = useState<number | null>(null);
@@ -550,6 +552,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const openImagePreview = useCallback((images: PreviewImage[], index: number) => setPreview({ images, index }), []);
   const lockSession = useCallback(() => {
     setPreview(undefined);
+    setToast(undefined);
     clearMediaCache();
     stopTheme.current();
     localThemeAssets.reset();
@@ -613,8 +616,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }, [api]);
 
   // Drawer extra state
-  const profile = useTextSetting("profile", api, setToast);
-  const behavior = useTextSetting("behavior", api, setToast);
+  const [memoryRevision, setMemoryRevision] = useState(0);
+  const [memoryRefreshRevision, setMemoryRefreshRevision] = useState(0);
+  const memoryChanged = () => setMemoryRevision((revision) => revision + 1);
   const [skillsList, setSkillsList] = useState<SkillSummary[]>([]);
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [todos, setTodos] = useState<TodoItem[]>([]);
@@ -635,7 +639,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   useEffect(() => {
     if (toast) {
-      const timer = setTimeout(() => setToast(undefined), toast.undo ? 4000 : 2600);
+      const timer = setTimeout(() => setToast(undefined), toast.duration ?? (toast.undo ? 4000 : 2600));
       return () => clearTimeout(timer);
     }
   }, [toast]);
@@ -658,7 +662,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   const [stats, setStats] = useState<Stats>();
   const provider = stats?.settings?.main_provider || "auto";
-  const [instructions, setInstructions] = useState("");
   const [quotas, setQuotas] = useState<Quotas>();
   const [jobs, setJobs] = useState<Job[]>([]);
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
@@ -1369,11 +1372,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       const result = await response.json();
       if (generation !== authGeneration.current) return false;
       setTurns((current) => removeProposalFromBriefings(current, id));
+      if (action === "accept") {
+        memoryChanged();
+        setMemoryRefreshRevision((revision) => revision + 1);
+      }
       const updates = await Promise.allSettled([
         refreshDreams(),
         result.space ? load() : refreshLibrary(),
         refreshSkills(),
-        ...(action === "accept" ? [profile.load(), behavior.load()] : []),
       ]);
       if (generation !== authGeneration.current) return false;
       if (updates.some((update) => update.status === "rejected")) {
@@ -2054,7 +2060,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       return;
     }
     if (next === "模型与额度") {
-      setInstructions((await json("instructions")).content);
       setStats(await json("messages"));
     } else {
       await refreshSchedules();
@@ -2086,10 +2091,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setPanel(next);
     if (next === "模型与额度") {
       setUsageRefreshKey((k) => k + 1);
-    }
-    if (next === "Dreaming 记忆") {
-      void profile.load();
-      void behavior.load();
     }
     setDest({ tab: "记忆" });
     setError("");
@@ -2218,10 +2219,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           ),
         );
         void refreshLibrary().catch(() => {});
-      } else if (path === "settings" || path === "instructions") {
-        if (path === "instructions") setToast({ message: "模型分配偏好已保存" });
-        if (panel === "模型与额度")
-          setInstructions((await json("instructions")).content);
+      } else if (path === "settings") {
         await response.json();
         setStats(await json("messages"));
       } else if (panel) {
@@ -3521,6 +3519,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             </>
                           )}
                           <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
+                          {!isStreaming && !!t.memory_refs?.length && <MemoryRefsCapsule refs={t.memory_refs} api={api}
+                            signal={workbenchSession.current.signal} revision={memoryRevision} changed={memoryChanged} notify={setToast}
+                            openConversation={(id) => go("主会话", id)}
+                            openWiki={(id, asOf) => openWiki({ kind: "page", id, asOf })} />}
                           {isCallback && t.callback_subtask_id && (
                             <CallbackDelivery id={t.callback_subtask_id} meta={t.callback_meta}
                               reportPath={t.subtask_report_path} reportChars={t.subtask_report_chars}
@@ -4202,23 +4204,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 <p>
                   Neko 会参考这里的偏好自动分配任务。你也可以在对话里为某个任务指定模型。
                 </p>
-                <textarea
-                  className="drawer-textarea"
-                  aria-label="模型分配偏好"
-                  placeholder="例如：日常问答用 DeepSeek，复杂分析用 AGY，写代码用 Codex。"
-                  value={instructions}
-                  onChange={(e) => setInstructions(e.target.value)}
-                  rows={7}
-                />
-                <button type="button"
-                  className="pill"
-                  disabled={blocked}
-                  onClick={() =>
-                    mutate("instructions", { content: instructions }, "PUT")
-                  }
-                >
-                  保存模型分配偏好
-                </button>
+                <MemorySetting kind="instructions" api={api} disabled={blocked} notify={setToast}
+                  openConversation={(id) => go("主会话", id)} changed={() => {
+                    memoryChanged();
+                    const signal = workbenchSession.current.signal;
+                    void json("chat/stats").then((next) => { if (!signal.aborted) setStats(next); }).catch(() => {});
+                  }} />
               </div>
               <h3>后台任务用的模型</h3>
               <div className="card drawer-field-card">
@@ -4572,7 +4563,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       关于我
                     </h3>
                     <div className="card">
-                      {profile.editor}
+                      <MemorySetting kind="profile" refreshRevision={memoryRefreshRevision} api={api} notify={setToast}
+                        changed={memoryChanged} openConversation={(id) => go("主会话", id)} />
                     </div>
 
                     <h3>
@@ -4585,7 +4577,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       <p className="drawer-card-hint">
                         告诉 Neko 你喜欢的回复方式和提醒偏好，之后的对话都会参考。
                       </p>
-                      {behavior.editor}
+                      <MemorySetting kind="behavior" refreshRevision={memoryRefreshRevision} api={api} notify={setToast}
+                        changed={memoryChanged} openConversation={(id) => go("主会话", id)} />
                     </div>
 
                     <h3>
