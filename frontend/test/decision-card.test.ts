@@ -163,6 +163,37 @@ test("single options only select, move the inline confirmation, and submit the c
   assert.equal(button(`${second} .dc-option`).disabled, true);
 });
 
+for (const mode of ["option", "dismiss", "cancel"] as const) {
+  test(`inbox single choice (${mode}) only acts after inline confirmation`, t => {
+    const question = mode === "option" ? scope : {
+      ...scope, options: [...scope.options, { id: "close", label: "关闭确认", action: mode }],
+    };
+    const { container, replies, closures, render, button, click } = mountCard(t, [question]);
+    const option = mode === "option" ? ".dc-option.recommended" : ".dc-option-row:last-child .dc-option";
+    const confirm = ".dc-inline-confirm";
+    render({ inbox: true });
+    assert.equal(container.querySelector(confirm), null);
+
+    click(option);
+    assert.equal(button(option).getAttribute("aria-checked"), "true");
+    assert.equal(button(confirm).getAttribute("aria-label"), mode === "option" ? "确认选择：一起修" : "确认关闭：关闭确认");
+    assert.deepEqual(replies, []);
+    assert.deepEqual(closures, []);
+
+    act(() => button(confirm).dispatchEvent(new window.MouseEvent("click", { bubbles: true, detail: 2 })));
+    assert.deepEqual(replies, []);
+    assert.deepEqual(closures, []);
+
+    click(confirm);
+    assert.deepEqual(closures, mode === "option" ? [] : [mode]);
+    assert.deepEqual(replies, mode === "option" ? [["选择：一起修", {
+      message_id: 42, mode: "option", answers: [{
+        question_id: "scope", mode: "option", option_id: "both", label: "一起修", custom_text: "",
+      }],
+    }]] : []);
+  });
+}
+
 test("multi-question options and custom drafts wait for the final submit button", t => {
   const { container, replies, button, click } = mountCard(t, [scope, { ...scope, id: "time", prompt: "何时开始？" }]);
   const first = ".dc-question:first-child";

@@ -68,7 +68,7 @@ dialog.decision-inbox > .decision-inbox-head {
 .decision-inbox-meta { color: var(--text-secondary); font-size: 12px; }
 .decision-inbox-meta .plugin { background: var(--domain-work-bg, var(--accent-soft)); }
 .decision-inbox-links { margin-inline-start: auto; }
-.decision-inbox button:not(.ac-btn, .dc-option, .primary, .dialog-close, .sheet-handle) { color: inherit; }
+.decision-inbox button:not(.ac-btn, .dc-option, .dc-inline-confirm, .primary, .dialog-close, .sheet-handle) { color: inherit; }
 .decision-inbox-links button, .decision-inbox-older > button, .decision-inbox-new {
   display: inline-flex;
   align-items: center;
@@ -90,6 +90,11 @@ dialog.decision-inbox .dc-card, dialog.decision-inbox .ac-card {
 .decision-inbox .dc-head-title > svg { display: none; }
 .decision-inbox .dc-head-title, .decision-inbox .ac-summary { font-weight: 650; font-size: 14px; }
 .decision-inbox .dc-option { text-align: left; }
+/* The dialog guard resets transforms and minimum sizes inside the drawer. */
+.decision-inbox .dc-inline-confirm {
+  inline-size: var(--dc-confirm-width);
+  block-size: 34px;
+}
 .decision-inbox .ac-actions .primary { background: var(--status-warn); border-color: var(--status-warn); color: var(--bg-surface); }
 .decision-inbox-receipt {
   position: absolute;
@@ -126,6 +131,12 @@ dialog.decision-inbox .dc-card, dialog.decision-inbox .ac-card {
 }
 .decision-inbox-night > * { display: flex; align-items: center; gap: 5px; }
 
+@media (min-width: 640px) {
+  .decision-inbox .dc-inline-confirm {
+    inset-block: 0;
+    margin-block: auto;
+  }
+}
 @media (min-width: 768px) {
   dialog.decision-inbox[open] { animation: enter var(--page-enter) var(--float); }
   dialog.decision-inbox[data-sheet-motion="closing"] { --drawer-exit: 0ms; }
@@ -146,6 +157,7 @@ dialog.decision-inbox .dc-card, dialog.decision-inbox .ac-card {
   dialog.decision-inbox > .decision-inbox-head { padding-top: 24px; }
   .decision-inbox-head p { display: none; }
   .decision-inbox-swipe-hint { display: inline; color: var(--text-secondary); font-size: 12px; }
+  .decision-inbox .dc-inline-confirm { block-size: var(--touch); }
   .decision-inbox .ac-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .decision-inbox .ac-actions .danger { grid-column: 2; grid-row: 1; }
   .decision-inbox .ac-actions .ac-btn:not(.primary, .danger) { grid-column: 1 / -1; }
