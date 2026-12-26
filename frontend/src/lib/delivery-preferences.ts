@@ -48,7 +48,10 @@ export function deliveryPatch(settings: DeliveryPreferences, changes: DeliveryPr
     if (!wholeBetween(values.delivery_daily_limit, 1, 100)) throw new Error("每日推送上限须为 1 到 100 条的整数。");
     patch.delivery_daily_limit = Number(values.delivery_daily_limit);
   }
-  if (seen("delivery_dedup_hours")) patch.delivery_dedup_hours = Number(values.delivery_dedup_hours);
+  if (seen("delivery_dedup_hours")) {
+    if (!wholeBetween(values.delivery_dedup_hours, 0, 168)) throw new Error("合并相同提醒的时段须为 0 到 168 小时的整数。");
+    patch.delivery_dedup_hours = Number(values.delivery_dedup_hours);
+  }
   if (seen("delivery_urgent_reserve")) {
     if (!wholeBetween(values.delivery_urgent_reserve, 0, 20)) throw new Error("紧急提醒的额外名额须为 0 到 20 的整数。");
     patch.delivery_urgent_reserve = Number(values.delivery_urgent_reserve);

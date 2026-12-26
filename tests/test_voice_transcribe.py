@@ -53,11 +53,16 @@ def test_default_disabled_and_endpoint_write_requires_master(batch_a_client):
                 json={
                     "stt_base_url": "http://[::1]:9000/v1/",
                     "stt_model": "new-model",
+                    "delivery_daily_preset": "strict",
                 },
             )
             assert (
                 enabled.status_code == 200 and enabled.json()["stt_configured"] is True
             )
+            assert enabled.json()["delivery_daily_limit"] == "5"
+            persisted = storage.get_settings()
+            assert persisted["stt_model"] == "new-model"
+            assert persisted["delivery_daily_preset"] == "strict"
             assert (
                 "stt_model" not in enabled.json()
                 and "stt_base_url" not in enabled.json()

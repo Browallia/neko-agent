@@ -86,6 +86,19 @@ def test_upgrade_keeps_system_unique_and_legacy_data(monkeypatch, tmp_path):
         ).fetchone()
 
 
+def test_deleting_watch_notifies_clients_after_commit(db_root, monkeypatch):
+    sid = create()
+    seen = []
+
+    def publish(kind, subject):
+        if kind == "briefing":
+            seen.append(any(job["id"] == sid for job in routines.schedules()))
+
+    monkeypatch.setattr(storage.events, "publish", publish)
+    assert routines.delete_schedule(sid) == {"deleted": sid}
+    assert seen == [False]
+
+
 def test_baseline_304_noise_hash_veto_and_delivery(db_root, monkeypatch):
     calls = []
     count = 0

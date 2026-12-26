@@ -2053,6 +2053,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     return updated;
   }
 
+  async function removeWatch(id: number) {
+    const generation = authGeneration.current;
+    await api(`schedules/${id}`, { method: "DELETE" });
+    if (generation !== authGeneration.current) throw new Error("登录已失效");
+    setJobs(current => current.filter(job => job.id !== id));
+    void refreshSchedules().catch(() => {});
+  }
+
   const watchHistory = useCallback(async (id: number, signal: AbortSignal): Promise<WatchRun[]> =>
     json(`schedules/${id}/runs`, signal), [json]);
 
@@ -4386,6 +4394,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <div hidden={scheduleView !== "watches"}>
                 <WatchSchedulePanel jobs={jobs.filter(job => job.kind === "custom_watch")} loading={!schedulesLoaded}
                   loadFailed={schedulesFailed} disabled={changing} refresh={() => {
+                    setError("");
+                    setSchedulesFailed(false);
                     setSchedulesLoaded(false);
                     void refreshSchedules().catch(() => {});
                   }}
@@ -4395,7 +4405,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   }}
                   run={async id => (await changeWatch(`schedules/${id}/run`, "POST")).result}
                   toggle={async (id, enabled) => { await changeWatch(`schedules/${id}`, "PATCH", { enabled }); }}
-                  history={watchHistory} />
+                  remove={removeWatch} history={watchHistory} />
               </div>
               <div hidden={scheduleView !== "routines"}>
                 <p>按 Neko 所在设备的时间运行，错过时当天补跑。</p>

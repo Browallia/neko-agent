@@ -22,7 +22,8 @@ export function DeliveryGateSettings({ settings, morningEnabled, busy, save }: {
   const enabled = values.delivery_gate_enabled === "true";
   const quiet = values.delivery_quiet_enabled === "true";
   const overnight = values.delivery_quiet_start > values.delivery_quiet_end;
-  const dirty = (Object.keys(changes) as (keyof DeliveryPreferences)[]).some(key => values[key] !== saved[key]);
+  const dirty = (Object.keys(changes) as (keyof DeliveryPreferences)[]).some(key =>
+    (key !== "delivery_daily_limit" || values.delivery_daily_preset === "custom") && values[key] !== saved[key]);
   const locked = busy || saving;
 
   async function submit(event: FormEvent<HTMLFormElement>) {

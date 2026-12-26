@@ -77,3 +77,12 @@ test("delivery settings send only changed keys and convert strings to API boolea
   assert.throws(() => deliveryPatch(settings, { delivery_quiet_start: "08:00" }), /不能相同/);
   assert.doesNotThrow(() => deliveryPatch(settings, { delivery_quiet_start: "08:00", delivery_quiet_enabled: "false" }));
 });
+
+test("the deduplication window is a whole number from 0 to 168 hours", () => {
+  for (const value of ["0", "168"]) {
+    assert.deepEqual(deliveryPatch({}, { delivery_dedup_hours: value }), { delivery_dedup_hours: Number(value) });
+  }
+  for (const value of ["", "-1", "24.5", "169", "invalid"]) {
+    assert.throws(() => deliveryPatch({}, { delivery_dedup_hours: value }), /0 到 168/);
+  }
+});

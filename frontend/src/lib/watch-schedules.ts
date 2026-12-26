@@ -190,11 +190,14 @@ const watchErrors: Record<string, string> = {
   "定时检查时间必须落在活跃时段内": "定时检查的时间要在允许检查的时段内。",
 };
 
-export function watchRequestError(error: unknown, action: "save" | "run" | "toggle") {
+export function watchRequestError(error: unknown, action: "save" | "run" | "toggle" | "delete") {
   const { status, message } = (error ?? {}) as { status?: number; message?: string };
   if (message && Object.hasOwn(watchErrors, message)) return watchErrors[message];
-  if (status === 422) return "这些设置不能保存，请检查链接和更多选项后重试。";
+  if (status === 422 && action !== "delete") return "这些设置不能保存，请检查链接和更多选项后重试。";
   if (status === 404) return "找不到这项盯梢，请刷新状态。";
   if (status === 503) return "Neko 正忙，请稍后再试。";
-  return { save: "没能保存盯梢，请重试。", run: "没能完成这次检查，请刷新状态后重试。", toggle: "没能更改盯梢状态，请重试。" }[action];
+  return {
+    save: "没能保存盯梢，请重试。", run: "没能完成这次检查，请刷新状态后重试。",
+    toggle: "没能更改盯梢状态，请重试。", delete: "没能删除盯梢，请重试。",
+  }[action];
 }

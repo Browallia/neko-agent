@@ -18,9 +18,9 @@ export function WatchEventCard({ event }: { event: WatchNotice }) {
 }
 
 function DigestList({ items, ask }: { items: WatchNotice[]; ask?: (prompt: string) => void }) {
-  return <ul className="watch-digest-list">{items.map(item => {
+  return <ul className="watch-digest-list">{items.map((item, index) => {
     const url = safeWebLink(item.url);
-    return <li key={item.id}>
+    return <li key={item.id ?? `${item.source_kind}-${index}`}>
       <small>{noticeSource(item.source_kind)}{(item.occurrence_count ?? 0) > 1 && ` · 合并 ${item.occurrence_count} 次`}</small>
       <div><strong>{item.title}</strong></div>
       {item.summary && <p>{item.summary}</p>}

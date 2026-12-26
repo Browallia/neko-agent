@@ -5,39 +5,75 @@ import { chromium } from "playwright";
 import { createServer } from "vite";
 
 let server, browser, url;
+const eventClients = new Set();
+function publish(event) {
+  assert.ok(eventClients.size, "the page has an open event stream");
+  for (const res of eventClients) res.write(`data: ${JSON.stringify(event)}\n\n`);
+}
+
 before(async () => {
   server = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)),
     server: { host: "127.0.0.1", port: 0, hmr: false, watch: null } });
+  server.middlewares.stack.unshift({
+    route: "/api/events",
+    handle(_req, res) {
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+      eventClients.add(res);
+      res.on("close", () => eventClients.delete(res));
+      res.write('data: {"type":"sync"}\n\n');
+    },
+  });
   await server.listen();
   url = `http://127.0.0.1:${server.httpServer.address().port}`;
   browser = await chromium.launch();
 });
 after(async () => { await browser?.close(); await server?.close(); });
 
-async function open(t, { width, height, colorScheme }) {
+async function open(t, { width, height, colorScheme, existingWatch = false }) {
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1,
     colorScheme, reducedMotion: "reduce", hasTouch: width === 390 });
   page.setDefaultTimeout(8000);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
+  page.on("console", message => {
+    if (message.type() === "error" && message.text().includes('unique "key" prop')) errors.push(message.text());
+  });
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
   await page.addInitScript(() => { localStorage.agentToken = "browser-test"; localStorage.theme = "system"; });
   const now = new Date().toISOString();
   const messages = [{ id: 1, content: "", reply: "", created_at: now, morning_briefing: { date: now.slice(0, 10), sections: [{
-    kind: "watch_digest", overflow_count: 0, items: [{ id: 6, source_kind: "custom_watch", title: "咖啡豆补货", summary: "浅烘焙重新到货", occurrence_count: 2 }],
+    kind: "watch_digest", overflow_count: 0, items: [{ source_kind: "custom_watch", title: "咖啡豆补货", summary: "浅烘焙重新到货", occurrence_count: 2 }],
   }] } }, { id: 2, content: "", reply: "新书到馆", created_at: now,
     delivery_event: { source_kind: "custom_watch", title: "新书到馆", summary: "新增两本书" } }];
   const routines = [{ id: 1, kind: "morning", at: "09:00", enabled: 1, last_run: null, result: "" }];
   const settings = { delivery_gate_enabled: "true", delivery_quiet_enabled: "true", delivery_quiet_start: "23:00", delivery_quiet_end: "08:00",
     delivery_daily_preset: "balanced", delivery_daily_limit: "10", delivery_dedup_hours: "24", delivery_urgent_reserve: "3",
     delivery_suppress_when_web_active: "true" };
-  const calls = { create: [], patch: [], run: 0, history: 0, settings: [] };
-  let job;
+  const calls = { create: [], patch: [], delete: [], run: 0, history: 0, settings: [], messages: [] };
+  const liveMessages = new Map();
+  function sendNotice(id, source_kind, title, summary) {
+    // New notices are only available from the detail endpoint, never the initial message list.
+    liveMessages.set(`/api/messages/${id}`, { id, content: "", reply: title, created_at: now, archived: 0,
+      system_record: 1, delivery_event: { source_kind, title, summary } });
+    publish({ type: "message", id });
+  }
+  let job = existingWatch ? { id: 7, kind: "custom_watch", at: "00:00", enabled: 1, last_run: null, result: "",
+    watch: { name: "图书馆新书到馆", instruction: "有新书上架时告诉我。", schedule_mode: "interval", interval_minutes: 120,
+      gate_type: "web_hash", gate_config: { url: "https://example.com/books" }, notify_policy: "feed_only" },
+  } : undefined;
+  function removeExternally() {
+    job = undefined;
+    publish({ type: "briefing" });
+  }
   await page.route("**/api/**", async route => {
     const request = route.request();
     const { pathname } = new URL(request.url());
     const method = request.method();
-    if (pathname === "/api/events") return route.fulfill({ status: 200, contentType: "text/event-stream", body: 'data: {"type":"sync"}\n\n' });
+    if (pathname === "/api/events") return route.continue();
+    if (liveMessages.has(pathname)) {
+      calls.messages.push(pathname);
+      return route.fulfill({ json: liveMessages.get(pathname) });
+    }
     if (pathname === "/api/schedules") {
       if (method === "GET") return route.fulfill({ json: [...routines, ...(job ? [job] : [])] });
       const data = request.postDataJSON();
@@ -51,9 +87,17 @@ async function open(t, { width, height, colorScheme }) {
       job = { ...job, ...data, enabled: data.enabled == null ? job.enabled : Number(data.enabled) };
       return route.fulfill({ json: job });
     }
+    if (pathname === "/api/schedules/7" && method === "DELETE") {
+      calls.delete.push(pathname);
+      if (calls.delete.length === 1) return route.fulfill({ status: 500, json: { detail: "internal" } });
+      removeExternally();
+      return route.fulfill({ json: { deleted: 7 } });
+    }
     if (pathname === "/api/schedules/7/run" && method === "POST") {
       if (++calls.run === 1) return route.fulfill({ status: 409, json: { detail: "盯梢正在错误退避" } });
-      job = { ...job, last_run: now, result: "baseline_init" };
+      const changed = calls.run > 2;
+      job = { ...job, last_run: now, result: changed ? "changed_feed" : "baseline_init" };
+      if (changed) sendNotice(33, "custom_watch", "立即检查：新书上架", "手动检查发现一本新书");
       const { watch, ...row } = job;
       return route.fulfill({ json: { ...row, run_id: 12 } });
     }
@@ -76,9 +120,9 @@ async function open(t, { width, height, colorScheme }) {
     };
     return pathname in responses ? route.fulfill({ json: responses[pathname] }) : route.fulfill({ status: 404, json: {} });
   });
-  await page.goto(url);
+  await Promise.all([page.waitForResponse("**/api/events"), page.goto(url)]);
   await page.locator(`html[data-resolved-theme="${colorScheme}"]`).waitFor();
-  return { page, calls };
+  return { page, calls, sendNotice, removeExternally };
 }
 
 async function openPanel(page, name) {
@@ -100,6 +144,53 @@ async function checkFit(page, dialog, locator) {
 async function shot(page, name) {
   if (process.env.NEKO_WATCH_SHOTS) await page.screenshot({ path: `${process.env.NEKO_WATCH_SHOTS}/${name}.png` });
 }
+
+test("scheduled watch and local trigger notices appear from SSE without a page refresh", async t => {
+  const { page, calls, sendNotice } = await open(t, { width: 1440, height: 1000, colorScheme: "light" });
+  await page.locator(".watch-event").getByText("新书到馆").waitFor();
+  sendNotice(31, "custom_watch", "实时补货提醒", "仓库新增库存");
+  sendNotice(32, "local_trigger", "实时本机提醒", "备份已完成");
+  const watchNotice = page.locator(".watch-event").filter({ hasText: "实时补货提醒" });
+  const localNotice = page.locator(".watch-event").filter({ hasText: "实时本机提醒" });
+  await watchNotice.getByText("定时盯梢", { exact: true }).waitFor();
+  await localNotice.getByText("本机事件", { exact: true }).waitFor();
+  assert.match(await watchNotice.textContent(), /仓库新增库存/);
+  assert.match(await localNotice.textContent(), /备份已完成/);
+  assert.deepEqual(calls.messages.sort(), ["/api/messages/31", "/api/messages/32"]);
+});
+
+test("an external deletion unlocks the watch panel, and retry clears the old load error", async t => {
+  const { page, removeExternally } = await open(t, { width: 1440, height: 1000, colorScheme: "light", existingWatch: true });
+  const dialog = await openPanel(page, "定时任务");
+  const editor = dialog.locator(".watch-editor");
+  const start = dialog.getByRole("button", { name: "新建盯梢" });
+  await dialog.getByRole("button", { name: "编辑", exact: true }).click();
+  await editor.waitFor();
+  removeExternally();
+  await editor.waitFor({ state: "detached" });
+  await start.click();
+  await editor.getByRole("button", { name: "取消" }).click();
+
+  const refresh = dialog.getByRole("button", { name: "刷新状态" });
+  const alert = dialog.getByText("没能读取最新状态，请刷新重试。");
+  await page.route("**/api/schedules", route => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  await refresh.click();
+  await alert.waitFor();
+  let finish;
+  const delayed = new Promise(resolve => { finish = resolve; });
+  await page.route("**/api/schedules", async route => {
+    await delayed;
+    await route.fallback();
+  }, { times: 1 });
+  try {
+    await refresh.click();
+    await dialog.getByText("正在读取盯梢…").waitFor();
+    assert.equal(await alert.isVisible(), false);
+  } finally {
+    finish();
+  }
+  await dialog.getByText(/还没有定时盯梢/).waitFor();
+});
 
 for (const [width, height, colorScheme] of [[1440, 1000, "light"], [390, 844, "dark"]]) {
   test(`watch and notification flows on ${width}px ${colorScheme}`, async t => {
@@ -153,21 +244,32 @@ for (const [width, height, colorScheme] of [[1440, 1000, "light"], [390, 844, "d
     await row.getByRole("button", { name: "恢复", exact: true }).click();
     await row.getByText("已开启", { exact: true }).waitFor();
     assert.deepEqual(calls.patch[2], { enabled: true });
+    await row.getByRole("button", { name: "立即查一次" }).click();
+    await row.getByRole("status").getByText(/已留在聊天里/).waitFor();
     await dialog.getByRole("button", { name: "早报与定时整理" }).click();
     await dialog.getByLabel("每日早报执行时间", { exact: true }).waitFor();
     assert.ok(!await row.isVisible());
     await dialog.getByRole("button", { name: width === 390 ? "关闭抽屉" : "关闭", exact: true }).click();
 
+    await page.locator(".watch-event").getByText("手动检查发现一本新书").waitFor();
+    assert.deepEqual(calls.messages, ["/api/messages/33"]);
     dialog = await openPanel(page, "模型与额度");
     await dialog.getByRole("button", { name: "推送防刷屏", exact: true }).click();
     const form = dialog.locator(".delivery-settings");
     assert.ok(await form.getByRole("switch", { name: "开启推送防刷屏" }).isChecked());
+    const save = form.getByRole("button", { name: "保存推送设置" });
+    await form.getByRole("radio", { name: /宽松/ }).check();
+    await form.getByRole("radio", { name: "自定义上限" }).check();
+    assert.equal(await form.getByLabel("每天最多推送（条）").inputValue(), "20");
+    await form.getByRole("radio", { name: /省心/ }).check();
+    assert.equal(await save.isDisabled(), true);
+    assert.equal(await form.getByRole("button", { name: "撤销改动" }).count(), 0);
+
     await form.getByLabel("开始", { exact: true }).fill("22:30");
     assert.equal(await form.getByLabel("次日结束").inputValue(), "08:00");
     await form.getByRole("radio", { name: "自定义上限" }).check();
     const limit = form.getByLabel("每天最多推送（条）");
     await limit.fill("101");
-    const save = form.getByRole("button", { name: "保存推送设置" });
     await save.click();
     await form.getByRole("alert").getByText(/1 到 100/).waitFor();
     assert.equal(calls.settings.length, 0);
@@ -195,7 +297,22 @@ for (const [width, height, colorScheme] of [[1440, 1000, "light"], [390, 844, "d
     await dialog.getByRole("button", { name: width === 390 ? "关闭抽屉" : "关闭", exact: true }).click();
     dialog = await openPanel(page, "定时任务");
     await dialog.locator(".watch-item").waitFor();
-    await checkFit(page, dialog, dialog.locator(".watch-item"));
+    await checkFit(page, dialog, row);
+    const remove = row.getByRole("button", { name: /删除盯梢/ });
+    page.once("dialog", async confirm => {
+      assert.match(confirm.message(), /图书馆新书到馆/);
+      await confirm.dismiss();
+    });
+    await remove.click();
+    assert.equal(calls.delete.length, 0);
+    page.once("dialog", confirm => confirm.accept());
+    await remove.click();
+    await row.getByRole("alert").getByText("没能删除盯梢，请重试。").waitFor();
+    page.once("dialog", confirm => confirm.accept());
+    await remove.click();
+    await row.waitFor({ state: "detached" });
+    await dialog.getByRole("status").getByText("盯梢已删除。").waitFor();
+    assert.deepEqual(calls.delete, ["/api/schedules/7", "/api/schedules/7"]);
     await dialog.getByRole("button", { name: width === 390 ? "关闭抽屉" : "关闭", exact: true }).click();
     await page.getByRole("button", { name: /调整时间/ }).click();
     await page.waitForFunction(() => document.activeElement?.labels?.[0]?.textContent === "每日早报执行时间");

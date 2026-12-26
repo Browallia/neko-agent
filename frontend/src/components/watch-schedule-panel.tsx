@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { Bell, ChevronDown, Eye, Loader2, MessageCircle, Plus, RefreshCw, SlidersHorizontal, Sunrise } from "lucide-react";
+import { Bell, ChevronDown, Eye, Loader2, MessageCircle, Plus, RefreshCw, SlidersHorizontal, Sunrise, Trash2 } from "lucide-react";
 import {
   safeWebLink, WATCH_POLICIES, WEEKDAYS, watchDraft, watchFrequency, watchOutcome, watchPayload, watchRequestError,
   type WatchDraft, type WatchJob, type WatchRun,
@@ -15,6 +15,7 @@ type Props = {
   save: (payload: ReturnType<typeof watchPayload>, id?: number) => Promise<void>;
   run: (id: number) => Promise<string>;
   toggle: (id: number, enabled: boolean) => Promise<void>;
+  remove: (id: number) => Promise<void>;
   history: (id: number, signal: AbortSignal) => Promise<WatchRun[]>;
 };
 
@@ -199,13 +200,17 @@ function WatchHistory({ id, history }: Pick<Props, "history"> & { id: number }) 
   </details>;
 }
 
-export function WatchSchedulePanel({ jobs, loading, loadFailed, disabled, refresh, save, run, toggle, history }: Props) {
+export function WatchSchedulePanel({ jobs, loading, loadFailed, disabled, refresh, save, run, toggle, remove, history }: Props) {
   const [editor, setEditor] = useState<number | "new">();
   const [notice, setNotice] = useState<{ id?: number; error?: string; text?: string }>({});
-  const [pending, setPending] = useState<{ id?: number; action: "save" | "run" | "toggle" }>();
+  const [pending, setPending] = useState<{ id?: number; action: "save" | "run" | "toggle" | "delete" }>();
   const inFlight = useRef(false);
   const editorId = useId();
   const busy = Boolean(pending) || disabled;
+  useEffect(() => {
+    if (typeof editor === "number" && !jobs.some(job => job.id === editor)) setEditor(undefined);
+  }, [editor, jobs]);
+
   function endEdit() {
     setEditor(undefined);
     requestAnimationFrame(() => document.getElementById(`${editorId}-${editor}`)?.focus());
@@ -225,16 +230,22 @@ export function WatchSchedulePanel({ jobs, loading, loadFailed, disabled, refres
       setPending(undefined);
     }
   }
-  async function actOn(job: WatchJob, action: "run" | "toggle") {
+  async function actOn(job: WatchJob, action: "run" | "toggle" | "delete") {
     if (inFlight.current) return;
+    if (action === "delete" && !window.confirm(`删除盯梢「${job.watch.name}」？之后将不再检查。`)) return;
     inFlight.current = true;
     setPending({ id: job.id, action });
     setNotice({});
     try {
       if (action === "run") setNotice({ id: job.id, text: `刚刚检查：${watchOutcome(await run(job.id)).text}` });
-      else {
+      else if (action === "toggle") {
         await toggle(job.id, !job.enabled);
         setNotice({ id: job.id, text: job.enabled ? "盯梢已暂停。" : "盯梢已恢复。" });
+      } else {
+        await remove(job.id);
+        setEditor(undefined);
+        setNotice({ text: "盯梢已删除。" });
+        requestAnimationFrame(() => document.getElementById(`${editorId}-new`)?.focus());
       }
     } catch (error) {
       setNotice({ id: job.id, error: watchRequestError(error, action) });
@@ -269,6 +280,7 @@ export function WatchSchedulePanel({ jobs, loading, loadFailed, disabled, refres
         const next = formatTime(next_run_at);
         const link = safeWebLink(gate_config.url);
         const running = pending?.id === job.id && pending.action === "run";
+        const removing = pending?.id === job.id && pending.action === "delete";
         const outcome = watchOutcome(job.result);
         const coolingDown = !!cooldown_until && Date.parse(cooldown_until) > Date.now();
         return <article key={job.id} className="card watch-item">
@@ -287,6 +299,9 @@ export function WatchSchedulePanel({ jobs, loading, loadFailed, disabled, refres
             <button id={`${editorId}-${job.id}`} type="button" disabled={busy || editor != null}
               onClick={() => setEditor(job.id)}>编辑</button>
             <button type="button" disabled={busy || editor != null} onClick={() => void actOn(job, "toggle")}>{job.enabled ? "暂停" : "恢复"}</button>
+            <button type="button" className="danger-btn" aria-label={`删除盯梢：${name}`} disabled={busy || editor != null}
+              aria-busy={removing || undefined} onClick={() => void actOn(job, "delete")}>
+              <Trash2 aria-hidden="true" />{removing ? "删除中…" : "删除"}</button>
           </div>
           {notice.id === job.id && (notice.error ? <p className="watch-error" role="alert">{notice.error}</p>
             : notice.text && <p role="status">{notice.text}</p>)}

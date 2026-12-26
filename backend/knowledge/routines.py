@@ -158,7 +158,8 @@ def delete_schedule(sid: int):
         ).fetchone()
         if not row:
             raise HTTPException(404, "任务不存在")
-        if row["kind"] in ("morning", "weekly_briefing"):
+        if row["kind"] in ("morning", "weekly_briefing", "custom_watch"):
+            # Also refresh open schedule panels on other clients after deleting a watch.
             db.notify("briefing")
         return {"deleted": sid}
 
