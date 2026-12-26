@@ -147,7 +147,7 @@ def test_explicit_memory_uses_specific_readback_not_generic_success(home, result
         if result == "conflict":
             card, _ = decisions.normalize_decision({"preference_conflict": "这次和原规则冲突"})
         if len(attempts) == 2 and result == "written_on_retry":
-            assert "系统核验" in prompt
+            assert "[Host verification]" in prompt
             assert tools.execute_tool("manage_behavior", {"action": "add", "content": entry}, turn)[0]
         yield {"delta": "好的，以后会注意。", "live": True}
         yield {"finish": {"reply": "好的，以后会注意。", "tool_calls": trace, "decision": card}}
@@ -367,7 +367,7 @@ def test_memory_retry_resumes_same_native_thread_with_web_disabled(home, monkeyp
         ctx = json.loads(Path(turn.app_mcp_context).read_text())
         if not ctx["memory_delivery_retry"]:
             return
-        assert "待核对条目" in turn.user_text and "我喜欢喝美式" in turn.user_text
+        assert 'Missing entries (scope, content): [["profile", "我喜欢喝美式"]]' in turn.user_text
         before_retry.update(storage.get_settings())
         assert "web_search" in ctx["blocked_tools"]
         result = app_mcp.execute_mcp_call("manage_profile", {"action": "add", "content": "饮品偏好：喜欢喝美式"}, ctx)

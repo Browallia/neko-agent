@@ -161,7 +161,7 @@ def test_rotation_boundary_rebuilds_from_eligible_rows(agent_home, monkeypatch):
     assert (storage.MEM / "session_summary.md").exists()
 
 
-def test_summary_input_has_bounded_turns(monkeypatch):
+def test_summary_input_has_bounded_turns(agent_home, monkeypatch):
     captured = []
 
     def complete(messages, **kwargs):
@@ -171,10 +171,10 @@ def test_summary_input_has_bounded_turns(monkeypatch):
     monkeypatch.setattr(deepseek.aux_llm, "complete", complete)
     turns = "开" * 3000 + "中" * 30000 + "终" * 3000
     assert deepseek.summarize_context("旧摘要", turns, "偏好") == "摘要"
-    body = captured[0].split("【待压缩对话记录】\n", 1)[1]
-    assert 12000 <= len(body) <= 16000
+    body = captured[0].split("Earlier turns:\n", 1)[1]
+    assert len(body) == 12000
     assert body.startswith("开") and body.endswith("终")
-    assert "省略中间较早记录" in body
+    assert "[Earlier turns omitted]" in body
 
 
 @pytest.mark.parametrize("directives,ledger", [("遵循本轮指令", "账" * 1400), ("", "")])
@@ -252,14 +252,14 @@ def test_archived_notes_stay_in_database_not_prompts(agent_home):
         assert db.execute("SELECT content FROM messages WHERE id=?", (first,)).fetchone()[0] == "用户消息 0"
 
 
-def test_whole_summary_lines_survive_llm_and_bootstrap(monkeypatch):
+def test_whole_summary_lines_survive_llm_and_bootstrap(agent_home, monkeypatch):
     kept = "### 关键事实与已确认信息\n" + "- 已确认完整事实。\n" * 175 + "- 最后一项。"
     long = kept + "\n- 不应出现" + "长" * 500
     assert 1500 < len(kept) < compaction.MAX_SUMMARY_CHARS < len(long)
 
     def complete(messages):
-        assert "behavior.md" in messages[0]["content"] and "全局路由规则" in messages[0]["content"]
-        assert messages[1]["content"].startswith("【已有会话摘要】\n" + kept + "\n\n")
+        assert "behavior.md" in messages[0]["content"] and "global routing rules" in messages[0]["content"]
+        assert messages[1]["content"].startswith("Previous summary:\n" + kept + "\n\n")
         return long
 
     monkeypatch.setattr(deepseek.aux_llm, "complete", complete)
