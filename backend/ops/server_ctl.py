@@ -19,7 +19,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
-from backend.core import auth_token, events, network_addresses
+from backend.core import auth_token, events
 from backend.ops import server_runtime as runtime
 from backend.ops import update_gate
 from backend.ops.terminal_qr import render_terminal_qr
@@ -229,6 +229,8 @@ async def handle_control(path, policy, reader, writer, app=None):
                 raise RestartError("no matching stop in progress")
             response = {"status": "stopping"}
         elif payload.get("action") == "pair":
+            from backend.core import network_addresses
+
             target_app = app
             if target_app is None:
                 from backend.app import app as default_app
@@ -754,6 +756,11 @@ def main():
     restart.add_argument("--force", action="store_true", help="skip waiting for idle")
     restart.add_argument("--force-kill", action="store_true", help="allow SIGKILL after a stop timeout")
     commands.add_parser("status")
+    doctor_cmd = commands.add_parser("doctor", help="run read-only system diagnostics")
+    output = doctor_cmd.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", dest="as_json")
+    output.add_argument("--copy-prompt", action="store_true")
+    doctor_cmd.add_argument("--offline", action="store_true")
     cancel = commands.add_parser("cancel")
     cancel.add_argument("--reason")
     pair_cmd = commands.add_parser("pair")
@@ -771,7 +778,12 @@ def main():
 
     args = parser.parse_args()
     try:
-        path = runtime.runtime_dir(runtime.load_environment())
+        root = runtime.load_environment()
+        if args.command == "doctor":
+            from backend.ops import doctor
+
+            return doctor.cli(args, root)
+        path = runtime.runtime_dir(root)
         status_file = path / "restart_status.json"
         if args.command == "status":
             reconcile_status(path)

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test, { type TestContext } from "node:test";
 import { applyChatEvent, chatCursorAfter, showsReply, snapshotCursor, snapshotTurns, upsertChatTurn } from "../src/lib/chat-timeline.ts";
@@ -12,15 +12,18 @@ import { appendAttachments, postChat } from "../src/lib/chat-input.ts";
 
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === "../lib/chat-input" || specifier === "../lib/media-cache") return nextResolve(specifier + ".ts", context);
-    if (specifier === "./chat-attachment") return nextResolve(specifier + ".tsx", context);
+    if (specifier.startsWith(".") && !/\.[a-z]+$/.test(specifier)) {
+      for (const extension of [".ts", ".tsx"]) {
+        if (existsSync(new URL(specifier + extension, context.parentURL))) return nextResolve(specifier + extension, context);
+      }
+    }
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
     if (url.endsWith(".css")) {
       return { format: "module", source: "", shortCircuit: true };
     }
-    if (url.endsWith("/chat-composer.tsx") || url.endsWith("/chat-attachment.tsx")) {
+    if (url.endsWith(".tsx")) {
       return {
         format: "module",
         source: ts.transpileModule(readFileSync(new URL(url), "utf8"), {
@@ -36,6 +39,7 @@ const { ChatComposer } = await import("../src/components/chat-composer.tsx");
 const { MessageAttachments } = await import("../src/components/chat-attachment.tsx");
 loader.deregister();
 
+const composerBatchProps = { api: async () => Response.json({ items: [] }), mentions: [], onMentions() {}, voiceConfigured: false, onVoiceConnection() {} };
 const window = new Window();
 Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -61,6 +65,7 @@ test("composer appends multiselect and repeated paste, limits count and removes 
   function Composer() {
     const [files, setFiles] = useState<File[]>([]);
     return createElement(ChatComposer, {
+      ...composerBatchProps,
       files, draft: "", disabled: false, input, quotePreview: null, failedChat: [],
       onFiles: setFiles, onQuote() {}, onDraft() {}, removeFailed() {}, send() {},
       chooseAttachments(chosen) {
@@ -109,6 +114,7 @@ test("recovering a failed message restores every attachment", (t) => {
   const removeFailed = t.mock.fn();
   const submission = { text: "", selected: "auto", attachments };
   act(() => root.render(createElement(ChatComposer, {
+    ...composerBatchProps,
     files: [], draft: "", disabled: false, input: { current: null }, quotePreview: null,
     failedChat: [submission],
     onFiles, onQuote() {}, onDraft() {}, chooseAttachments() {}, removeFailed, send() {},
@@ -180,6 +186,7 @@ test("busy composer clears immediately and renders the acknowledged queued messa
     const [draft, setDraft] = useState("追加消息");
     const [turns, setTurns] = useState([initial]);
     return createElement("div", {}, renderTurns(turns), createElement(ChatComposer, {
+      ...composerBatchProps,
       files: [], draft, disabled: false, input: { current: null }, quotePreview: null, failedChat: [],
       onFiles() {}, onQuote() {}, onDraft: setDraft, chooseAttachments() {}, removeFailed() {},
       send() {
@@ -296,6 +303,7 @@ test("composer only sends, including drafts and attachments, and never renders s
   const send = t.mock.fn();
   function render(draft = "", files: File[] = [], disabled = false) {
     act(() => root.render(createElement(ChatComposer, {
+      ...composerBatchProps,
       files, draft, disabled, input: { current: null }, quotePreview: null, failedChat: [],
       onFiles() {}, onQuote() {}, onDraft() {}, removeFailed() {}, chooseAttachments() {}, send,
     })));

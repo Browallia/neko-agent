@@ -1,7 +1,7 @@
 import os
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.agent import compaction, preferences
@@ -56,6 +56,11 @@ def public_settings(settings, provider, override, *, routes=None, auto_provider=
     for name in ("tavily", "brave"):
         key = f"web_search_{name}_api_key"
         public[f"{key}_configured"] = bool(public.pop(key, "").strip())
+    public.pop("stt_model", None)
+    endpoint = public.pop("stt_base_url", "")
+    public.pop("stt_api_key", None)
+    public.pop("STT_API_KEY", None)
+    public["stt_configured"] = bool(endpoint.strip())
     return public
 
 
@@ -64,8 +69,9 @@ def read_settings():
     return public_settings(get_settings(), *selection())
 
 
-def selection():
-    return _selection(preferences.parse(preferences.read(), preserve_main=True))
+def selection(*, readonly=False):
+    text = preferences.read(create=False) if readonly else preferences.read()
+    return _selection(preferences.parse(text, preserve_main=True))
 
 
 def _selection(rules):
@@ -160,6 +166,8 @@ class SettingsPatch(BaseModel):
     web_search_searxng_base_url: str | None = Field(None, max_length=2048)
     web_search_tavily_api_key: str | None = Field(None, max_length=512, repr=False)
     web_search_brave_api_key: str | None = Field(None, max_length=512, repr=False)
+    stt_base_url: str | None = Field(None, max_length=2048, repr=False)
+    stt_model: str | None = Field(None, max_length=128)
     model_config = ConfigDict(extra="forbid")
     default_subtask_provider: str | None = Field(None, pattern=r"^[a-z][a-z0-9_-]{1,39}$")
     include_profile_in_cloud: bool | None = None
@@ -192,7 +200,11 @@ def resolved_model(provider: str, override: str, settings: dict, *, routes=None)
 
 
 @router.put("/api/settings")
-def update_settings(body: SettingsPatch):
+def update_settings(body: SettingsPatch, request: Request = None):
+    if (body.stt_base_url is not None or body.stt_model is not None) and (
+        request is not None and not request.app.state.authorize_update(request)
+    ):
+        raise HTTPException(403, "请在主机上修改语音服务设置")
     with preferences.ROUTE_LOCK:
         return _update_settings(body)
 
@@ -208,6 +220,16 @@ def _update_settings(body):
     )
 
     patch = {}
+    if body.stt_base_url is not None:
+        try:
+            patch["stt_base_url"] = config.validate_stt_endpoint(body.stt_base_url) if body.stt_base_url.strip() else ""
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    if body.stt_model is not None:
+        model = body.stt_model.strip()
+        if model and (not model.isprintable() or config.contains_secret(model)):
+            raise HTTPException(400, "语音服务模型名称无效")
+        patch["stt_model"] = model or config.STT_DEFAULTS["stt_model"]
     for key in budget_guard.DEFAULT_SETTINGS:
         value = getattr(body, key)
         if value is not None:

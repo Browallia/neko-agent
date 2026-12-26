@@ -174,14 +174,14 @@ def env(turn: RuntimeTurn) -> dict[str, str]:
     return child
 
 
-def _check(argv: list[str]) -> str:
+def _check(argv: list[str], *, timeout=4) -> str:
     try:
         result = subprocess.run(
             argv,
             capture_output=True,
             text=True,
             errors="replace",
-            timeout=4,
+            timeout=timeout,
             env=cli_env({"DSH_HOME": str(home_path())}),
             cwd=config.ROOT,
         )
@@ -254,8 +254,9 @@ async def probe_health(*, refresh: bool = False) -> RuntimeHealth:
     return await asyncio.to_thread(health, refresh=refresh)
 
 
-def _probe(exe: str, key: str, endpoint: str, provider: str) -> RuntimeHealth:
-    version = _check(["node", "--version"])
+def _probe(exe: str, key: str, endpoint: str, provider: str, *, check=None) -> RuntimeHealth:
+    check = _check if check is None else check
+    version = check(["node", "--version"])
     match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", version)
     node = tuple(map(int, match.groups())) if match else (0, 0, 0)
     if not ((24, 22, 3) <= node < (25, 0, 0) or node >= (26, 13, 1)):
@@ -264,7 +265,7 @@ def _probe(exe: str, key: str, endpoint: str, provider: str) -> RuntimeHealth:
             "unavailable",
             f"需要 Node.js {NODE_RANGE}（当前 {version if match else '未检测到兼容版本'}）",
         )
-    reported = _check([exe, "--version"])
+    reported = check([exe, "--version"])
     dsh_version = re.search(r"\b\d+\.\d+\.\d+(?:-[\w.-]+)?", reported)
     if not dsh_version:
         return RuntimeHealth(

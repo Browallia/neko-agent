@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { BookOpen, ChevronDown, ChevronRight, Ellipsis, Folder, History, ListTree, Menu, Moon, PanelLeft, PanelRight, Pencil, Pin, Search, Sun, Trash2, Waypoints } from "lucide-react";
 import type { Space } from "../library";
 import type { AppEvent } from "../../hooks/use-events";
@@ -288,18 +288,6 @@ export default function WikiWorkspace({ api, route, spaces, navigate, navigation
     return () => { observer.disconnect(); element.removeEventListener("scroll", locate); };
   }, [content, editing, page?.id]);
 
-  const searchShortcut = useEffectEvent((event: KeyboardEvent) => {
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k"
-      && !creating && !snapshots && !deleting && !preview) {
-      event.preventDefault();
-      focusSearch();
-    }
-  });
-  useEffect(() => {
-    const shortcut = (event: KeyboardEvent) => searchShortcut(event);
-    window.addEventListener("keydown", shortcut);
-    return () => window.removeEventListener("keydown", shortcut);
-  }, []);
   useEffect(() => {
     if (!searchRequested.current || !search.current) return;
     searchRequested.current = false;

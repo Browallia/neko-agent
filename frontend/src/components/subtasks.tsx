@@ -580,6 +580,7 @@ export type BoardRow = {
 export function TaskCard({
   task,
   board,
+  located,
   blocked,
   act,
   onLocate,
@@ -592,6 +593,7 @@ export function TaskCard({
 }: {
   task: Subtask;
   board?: BoardRow;
+  located?: boolean;
   blocked: boolean;
   act: (action: "retry" | "cancel", body?: { target_model: string; target_provider: string }) => void;
   routes: Record<string, string[]>;
@@ -649,6 +651,7 @@ export function TaskCard({
 
   return (
     <div className={`subtask-capsule ${status}${board ? " board-row" : ""}`}
+      data-task-located={located ? task.id : undefined}
       data-match={board?.matched === undefined ? undefined : board.matched ? "yes" : "no"}>
       <button type="button" className="subtask-bar" aria-haspopup="dialog"
         title={`${safeSnapshot(task.title)} · ${runnerName} · ${actionLine}`}

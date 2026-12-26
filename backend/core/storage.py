@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 
 from backend.core import events, media, retrieval, telemetry, web_search_config
-from backend.core.config import ROOT
+from backend.core.config import ROOT, STT_DEFAULTS
 from backend.core.context_budget import complete_lines
 from backend.knowledge import topics
 from backend.knowledge.router import LABELS
@@ -86,6 +86,7 @@ DEFAULT_SETTINGS = {
         for provider in NATIVE_PROVIDERS for field in NATIVE_SESSION_FIELDS
     },
     **web_search_config.DEFAULTS,
+    **STT_DEFAULTS,
     **budget_guard.DEFAULT_SETTINGS,
 }
 
@@ -175,6 +176,16 @@ def database():
             events.publish("decision_updated", mid, payload)
         for event, data in db.domain_notifications:
             events.emit_domain_event(event, data)
+
+@contextmanager
+def readonly_database(root=None, *, timeout=0.05, immutable=False):
+    """Open an existing database without creating one or acquiring a writer lock."""
+    path = (root or ROOT) / "agent.sqlite3"
+    uri = path.absolute().as_uri() + "?mode=ro" + ("&immutable=1" if immutable else "")
+    with closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db:
+        db.row_factory = sqlite3.Row
+        yield db
+
 
 _SAFE_UPLOAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -390,6 +401,7 @@ def _migrate_messages_nullable_domain(db):
                   morning_briefing TEXT,
                   scheduled_briefing_day TEXT,
                   ui_cards TEXT,
+                  mentions_json TEXT,
                   steer_status TEXT,
                   merged_into_id INTEGER REFERENCES messages_new(id) ON DELETE SET NULL
                 )
@@ -874,6 +886,7 @@ def init():
             "morning_briefing": "TEXT",
             "scheduled_briefing_day": "TEXT",
             "ui_cards": "TEXT",
+            "mentions_json": "TEXT",
             "steer_status": "TEXT",
             "merged_into_id": "INTEGER REFERENCES messages(id) ON DELETE SET NULL",
         }.items():
@@ -1367,11 +1380,14 @@ def _hydrate_continuations(db, turns, placeholders, ids):
 
 def hydrate_turns(db, rows):
     from backend.core import attention
+    from backend.knowledge.mentions import stored_refs
 
     turns = [dict(r) for r in rows]
     if not turns:
         return turns
     for turn in turns:
+        if refs := stored_refs(turn.pop("mentions_json", None)):
+            turn["mentions"] = refs
         if turn.get("topic_title"):
             turn["topic_title"] = topics.strip_markdown_plain(turn["topic_title"], 80)
     ids = [t["id"] for t in turns]
@@ -1390,6 +1406,7 @@ def hydrate_turns(db, rows):
     sub_by_msg: dict[int, list[dict]] = {}
     refs_by_msg: dict[int, list[dict]] = {}
     sub_items: list[dict] = []
+    mentioned_requests = {t["id"]: t["content"] for t in turns if t.get("mentions")}
     for s in db.execute(
         f"""SELECT * FROM subtasks
             WHERE message_id IN ({placeholders}) OR anchor_message_id IN ({placeholders})
@@ -1397,6 +1414,9 @@ def hydrate_turns(db, rows):
         tuple(ids) * 2,
     ):
         item = dict(s)
+        if item["message_id"] in mentioned_requests:
+            # The task execution snapshot contains hydrated references, not the main chat payload.
+            item["prompt"] = mentioned_requests[item["message_id"]]
         sub_items.append(item)
         anchor = item["anchor_message_id"] or item["message_id"]
         sub_by_msg.setdefault(anchor, []).append(item)
@@ -1753,7 +1773,7 @@ def context_messages(
     ).fetchone()
 
     history_sql = f"""SELECT id, content, reply, quoted_role, quoted_text,
-                             callback_subtask_id, decision,
+                             callback_subtask_id, decision, mentions_json,
                              (SELECT report_path FROM subtasks WHERE id=callback_subtask_id) AS report_path
                       FROM messages
                       WHERE id > ? AND id < ? AND merged_into_id IS NOT ?
@@ -1838,6 +1858,7 @@ def context_messages(
             )
 
     from backend.agent.decisions import format_context_hint
+    from backend.knowledge.mentions import history_line
 
     messages = [{"role": "system", "content": system}]
     # Native bootstrap budgets whole turns instead of pre-slicing each message.
@@ -1894,6 +1915,8 @@ def context_messages(
         if quoted:
             q_author = "助手" if row["quoted_role"] == "assistant" else "用户"
             user = f"（引用{q_author}：{quoted[:200]}）\n{user}"
+        if pointer := history_line(row["mentions_json"]):
+            user = f"{pointer}\n{user}"
         if messages[-1]["role"] == "user":
             messages[-1]["content"] = (messages[-1]["content"] + "\n\n" + user)[:turn_limit]
         else:

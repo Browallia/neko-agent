@@ -73,10 +73,12 @@ def parse(text, *, preserve_main=False):
     return rules
 
 
-def read():
+def read(*, create=True):
     path = storage.MEM / "instructions.md"
     with LOCK:
         if not path.exists():
+            if not create:
+                return HEADER
             storage.write(path, HEADER)
         return path.read_text(encoding="utf8")
 
