@@ -614,9 +614,10 @@ def test_final_native_prompt_tracks_steered_mid_without_enabling_tools(home, mon
         prompt = kwargs["native_prompt"]
         if tools is not None:
             assert prompt.mid == old
+            assert any(tool["function"]["name"] == "search_memory" for tool in tools)
             yield {"steered": True}
             yield {"round_end": {"tool_calls": [
-                {"id": "a", "function": {"name": "list_todos", "arguments": "{}"}},
+                {"id": "a", "function": {"name": "search_memory", "arguments": "{}"}},
             ]}}
             return
         assert kwargs["mcp_turn_ctx"] is None
