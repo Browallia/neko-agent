@@ -12,7 +12,7 @@ from time import time
 
 from fastapi.responses import StreamingResponse
 
-from backend.core import attention, config, events, media, storage
+from backend.core import attention, config, events, i18n, media, storage
 from backend.core.storage import database, fetch_turn
 from backend.knowledge import mentions, organizer
 from backend.runtime.adapters.base import MidLoopSteerHook, SteerMessage
@@ -25,7 +25,6 @@ logger = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL_SEC = 12.0
 MAX_ATTACHMENTS = 5
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
-CANCELLED_SEND = "已取消发送。"
 
 
 def attachment_mime(data: bytes) -> str:
@@ -141,6 +140,7 @@ class QueuedMeta:
     decision: tuple[dict, str] | None = None
     legacy: object = None
     legacy_request: bool = False
+    accept_language: str = ""
 
     @property
     def key(self):
@@ -178,8 +178,10 @@ def recover_chat_state():
         attention.settle_pending_followups(db)
         rows = db.execute(
             """UPDATE messages SET steer_status='done',
-               reply=CASE WHEN reply='' AND decision IS NULL THEN '服务重启，回复已中断。' ELSE reply END
-               WHERE steer_status='running' RETURNING id"""
+               context_kind=CASE WHEN reply='' AND decision IS NULL THEN 'interrupted' ELSE context_kind END,
+               reply=CASE WHEN reply='' AND decision IS NULL THEN ? ELSE reply END
+               WHERE steer_status='running' RETURNING id""",
+            (i18n.ui_text(db, "chat.interrupted"),),
         ).fetchall()
         for row in rows:
             storage.sync_message_fts(db, row["id"])
@@ -369,8 +371,9 @@ class ChatScheduler:
             with database() as db:
                 db.execute("BEGIN IMMEDIATE")
                 changed = db.execute(
-                    "UPDATE messages SET steer_status='done', reply=? WHERE id=? AND steer_status='queued'",
-                    (CANCELLED_SEND, mid),
+                    """UPDATE messages SET steer_status='done', reply=?, context_kind='cancelled'
+                       WHERE id=? AND steer_status='queued'""",
+                    (i18n.ui_text(db, "chat.cancelled"), mid),
                 ).rowcount
                 if not changed:
                     return False
@@ -549,6 +552,7 @@ class ChatScheduler:
                         return
                     ids = [mid for mid, _ in prefix]
                     meta = prefix[0][1]
+                    meta.accept_language = prefix[-1][1].accept_language
                     _claim(db, ids)
                     turn = fetch_turn(db, ids[-1])
                     boundary = db.execute(
@@ -572,7 +576,8 @@ class ChatScheduler:
                 def replies():
                     with database() as db:
                         inputs = self._inputs(db, ids, budget=execution.mention_budget, execution=execution)
-                    yield from self.reply_events(turn, execution, inputs)
+                    with i18n.request_language(meta.accept_language):
+                        yield from self.reply_events(turn, execution, inputs)
 
                 start_chat(
                     self.app, lock, turn, replies, execution=execution, merged_ids=ids[:-1],
@@ -652,10 +657,11 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
             final_turn = complete(error or turn.get("_continuation_error"), stopped=stopped)
         else:
             with database() as db:
-                fallback = "已停止回复。" if stopped else error
+                fallback = i18n.ui_text(db, "chat.stopped") if stopped else error
                 if fallback:
                     changed = db.execute(
-                        "UPDATE messages SET reply=? WHERE id=? AND reply='' AND decision IS NULL",
+                        """UPDATE messages SET reply=?,context_kind='interrupted'
+                           WHERE id=? AND reply='' AND decision IS NULL""",
                         (fallback, mid),
                     )
                     if changed.rowcount:

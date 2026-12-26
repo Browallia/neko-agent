@@ -214,7 +214,7 @@ def test_thread_handoff_keeps_latest_user_constraint_with_oversized_reply(home):
     history = [{"role": "user", "content": "先独立复审，不要重启。"},
                {"role": "assistant", "content": "长文内容。" * 1800 + "最后决定仍待确认。"}]
     boot, _, _ = cli_chat._native_bootstrap(cli_chat.NativePrompt(env), history, env.ledger, handoff=True)
-    assert "不要重启" in boot and "最后决定仍待确认" in boot and "线程交接" in boot
+    assert "不要重启" in boot and "最后决定仍待确认" in boot and "Thread handoff" in boot
     assert len(boot) <= cli_chat._BOOTSTRAP_CHARS
 
 

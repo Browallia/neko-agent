@@ -66,7 +66,7 @@ def test_preflight_time_privacy_tracked_sources_and_later_context(env_home, monk
     _add("我准备写总结", filed=1)
     _add("我准备写总结", capture_source="drop")  # A legacy capture may be unfiled now.
     _add("我准备写总结", system_record=1)
-    _add("我准备写总结", steer_status="done", reply="已取消发送。")
+    _add("我准备写总结", steer_status="done", context_kind="cancelled", reply="Cancelled.")
     _add("我准备写总结", merged_into_id=a)
     _add("我准备写总结", decision='{"status":"pending"}')
     _add("我准备写总结", tool_calls='[{"name":"update_profile"}]')

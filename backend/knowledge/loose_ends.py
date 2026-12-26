@@ -6,7 +6,7 @@ from datetime import timedelta
 
 from fastapi import HTTPException
 
-from backend.core import storage, todos
+from backend.core import i18n, storage, todos
 from backend.knowledge import topics
 from backend.runtime import aux_llm
 from backend.safety.secret_detector import SECRET, redact_secret_fields
@@ -25,11 +25,11 @@ _NEGATED = re.compile(r"(?:不|没)(?:再|有)?(?:打算|准备|计划|需要|�
 
 # All callers use m/t, including the commit-time recheck. A turn can't be an
 # untracked commitment while another workflow is already tracking it.
-_ELIGIBLE = """
+_ELIGIBLE = f"""
     m.system_record=0 AND m.morning_briefing IS NULL AND m.callback_subtask_id IS NULL
     AND m.merged_into_id IS NULL AND m.filed=0 AND m.capture_source!='drop'
     AND coalesce(m.steer_status,'done') NOT IN ('queued','running','merged')
-    AND m.reply!='已取消发送。' AND m.content!=''
+    AND m.context_kind NOT IN {storage.EXCLUDED_CONTEXT_KINDS} AND m.content!=''
     AND coalesce(t.status,'') NOT IN ('done','archived')
     AND (t.closed_by_message_id IS NULL OR t.closed_by_message_id<=m.id)
     AND NOT EXISTS (SELECT 1 FROM tasks WHERE source_msg_id=m.id)
@@ -41,9 +41,9 @@ _ELIGIBLE = """
 """
 # Explicitly quoting the original with a completion is stronger than the
 # nearby, possibly unrelated completion sentences we pass to the reviewer.
-_DIRECT_FOLLOWUPS = """SELECT content,reply,tool_calls,quoted_text FROM messages
+_DIRECT_FOLLOWUPS = f"""SELECT content,reply,tool_calls,quoted_text FROM messages
     WHERE reply_to=? AND id>? AND filed=0 AND system_record=0
-      AND coalesce(steer_status,'done')='done' AND reply!='已取消发送。'
+      AND coalesce(steer_status,'done')='done' AND context_kind NOT IN {storage.EXCLUDED_CONTEXT_KINDS}
     ORDER BY id DESC LIMIT 1"""
 _SETTLED = """
     EXISTS (SELECT 1 FROM tasks WHERE source_msg_id=m.id)
@@ -141,10 +141,11 @@ def _explicit_closure(db, mid):
 
 def _later_turns(db, row):
     results = db.execute(
-        """SELECT content,reply,tool_calls,quoted_text FROM messages WHERE id>? AND system_record=0
+        f"""SELECT content,reply,tool_calls,quoted_text FROM messages WHERE id>? AND system_record=0
              AND filed=0 AND capture_source!='drop' AND callback_subtask_id IS NULL
              AND morning_briefing IS NULL AND merged_into_id IS NULL
-             AND coalesce(steer_status,'done') NOT IN ('queued','running','merged') AND reply!='已取消发送。'
+             AND coalesce(steer_status,'done') NOT IN ('queued','running','merged')
+             AND context_kind NOT IN {storage.EXCLUDED_CONTEXT_KINDS}
              AND ((? IS NOT NULL AND topic_id=?) OR
                   (? IS NULL AND domain IS ? AND julianday(created_at,'utc') BETWEEN julianday(?,'utc') AND julianday(?,'utc')+1))
            ORDER BY id DESC LIMIT 12""",
@@ -189,6 +190,7 @@ def scan(now, report):
         candidates = _candidates(db, now, blocked_ids)
         if not candidates:
             return 0
+        lang = report.get("language") or i18n.output_language(db)
         payload = {
             "candidates": [
                 {
@@ -207,6 +209,7 @@ def scan(now, report):
             "后续对话已完成、放弃、替代的不要选；助手建议、问句和不确定的不要选。至多三条，宁缺毋滥。"
             '只输出 JSON {"items":[{"source_message_id":1,"title":"24字以内",'
             '"quote":"逐字摘自用户 content 的80字以内原话","reason":"20字以内"}]}。没有就返回空 items。'
+            + '\n' + i18n.output_instruction(lang)
         )}, {"role": "user", "content": json.dumps(redact_secret_fields(payload), ensure_ascii=False)}],
         structured=True, timeout=30,
     )
@@ -337,7 +340,7 @@ def transition(item_id, action, now):
         result = {"item": _public(row)}
         if action == "continue":
             result.update(quote={"reply_to": row["source_message_id"], "quoted_role": "user", "quoted_text": row["quote"]},
-                          draft=f"继续聊聊之前提到的这件事：{row['title']}")
+                          draft=i18n.ui_text(db, "loose_end.resume", title=row["title"]))
     return result
 
 
@@ -349,8 +352,8 @@ def _add_todo(db, item, stamp):
         return task["source_msg_id"]
     space = storage.redirect(db, item["space_slug"] or "daily")
     mid = db.execute(
-        """INSERT INTO messages(domain,content,reply,created_at,archived,filed)
-           VALUES(?,?,'已加入待办。',?,1,1)""", (space, quote, stamp),
+        """INSERT INTO messages(domain,content,reply,created_at,archived,filed,context_kind)
+           VALUES(?,?,?,?,1,1,'filing_receipt')""", (space, quote, i18n.ui_text(db, "todo.added"), stamp),
     ).lastrowid
     db.execute("INSERT INTO tasks(source_msg_id,status,summary) VALUES(?,'todo',?)", (mid, item["title"]))
     storage.sync_message_fts(db, mid)

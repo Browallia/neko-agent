@@ -1,5 +1,6 @@
 import re
 
+from backend.core import i18n
 from backend.safety.secret_detector import SECRET as SECRET
 
 LABELS = {"life": "生活", "daily": "日常", "work": "工作", "stock": "股票"}
@@ -7,16 +8,19 @@ LABELS = {"life": "生活", "daily": "日常", "work": "工作", "stock": "股�
 STOCK = re.compile(
     r"股票|股价|证券|大涨|涨停|跌停|股市|[港美A个持]股|基金|投资|自选|买入|卖出|建仓|持仓|加仓|减仓|清仓|仓位|"
     r"追高|追涨|回调|满仓|止损|止盈|行情|大盘|财报|估值|沪深|茅台|宁德时代|英伟达|"
-    r"(?:关注|分析|观察)\s*[A-Z]{2,5}\b",
+    r"(?:关注|分析|观察)\s*[A-Z]{2,5}\b|\b(?:stocks?|trading|portfolio|investing|dividends?)\b",
     re.IGNORECASE,
 )
 WORK = re.compile(
-    "工作|项目|客户|会议|团队|开会|例会|周会|需求|同事|老板|汇报|周报|日报|代码|上线|发布|排期|评审|产品|方案|合同|面试|公司|邮件|加班|开发|测试|交付|部署|PPT|bug|harness|agent|调研",
+    "工作|项目|客户|会议|团队|开会|例会|周会|需求|同事|老板|汇报|周报|日报|代码|上线|发布|排期|评审|产品|方案|合同|面试|公司|邮件|加班|开发|测试|交付|部署|PPT|bug|harness|agent|调研"
+    r"|\b(?:work|projects?|clients?|meetings?|deployments?|code review)\b",
     re.IGNORECASE,
 )
-TASK = re.compile("提醒|待办|记得|别忘|计划|安排|打卡|每天|每周|闹钟")
+TODO = re.compile(r"待办|\b(?:to-?dos?|tasks?)\b", re.IGNORECASE)
+REMINDER = re.compile(r"提醒我|待办|别忘了|\b(?:remind me|to-?do|don['’]t forget)\b", re.IGNORECASE)
+TASK = re.compile(REMINDER.pattern + r"|提醒|记得|别忘|计划|安排|打卡|每天|每周|闹钟|\breminders?\b", re.IGNORECASE)
 HEALTH = re.compile(
-    "健康|步数|睡眠|睡了|体重|血压|体检|医院|跑步|运动|健身|疼|肩|生病|感冒"
+    r"健康|步数|睡眠|睡了|体重|血压|体检|医院|跑步|运动|健身|疼|肩|生病|感冒|\b(?:health|sleep|workout|blood pressure)\b", re.IGNORECASE
 )
 PERSON = re.compile("爸爸|妈妈|家人|生日|纪念日|父母|孩子")
 LIFE = re.compile(
@@ -85,7 +89,7 @@ def classify(text, spaces=None, preferred=None):
 def builtin(text):
     if STOCK.search(text):
         return "stock"
-    if re.search("提醒我|待办|别忘了", text):
+    if REMINDER.search(text):
         return "daily"
     if WORK.search(text):
         return "work"
@@ -97,13 +101,9 @@ def builtin(text):
 
 
 def record(db, mid, domain, text, *, allow_task: bool = True):
-    """Return the rule receipt. Pass no connection to compare an earlier receipt."""
+    """File an offline record and render its receipt independently of classification."""
     if not domain:
         return ""
-
-    def insert(sql, values):
-        if db is not None:
-            db.execute(sql, values)
 
     if domain == "life":
         match = MONEY.search(text)
@@ -117,36 +117,36 @@ def record(db, mid, domain, text, *, allow_task: bool = True):
             if PERSON.search(text)
             else "note"
         )
-        insert("INSERT OR REPLACE INTO life_logs VALUES (?,?,?)", (mid, category, amount))
+        db.execute("INSERT OR REPLACE INTO life_logs VALUES (?,?,?)", (mid, category, amount))
         if amount:
-            return f"已记下这笔支出，共 {amount} 元。"
-        return "已收进生活记录。"
+            return i18n.ui_text(db, "record.expense", amount=amount)
+        return i18n.ui_text(db, "record.life")
     if domain == "stock":
         symbol = re.search(
             r"(?<!\d)\d{5,6}(?!\d)|(?<![A-Za-z])[A-Z]{2,5}(?![A-Za-z])", text
         )
-        insert(
+        db.execute(
             "INSERT OR REPLACE INTO trade_journal VALUES (?,?)",
             (mid, symbol[0] if symbol else None),
         )
-        return "已存入股票笔记，方便之后复盘。"
+        return i18n.ui_text(db, "record.stock")
     if domain == "work":
-        insert("INSERT OR IGNORE INTO work_notes VALUES (?)", (mid,))
-        return "已收进工作笔记。"
+        db.execute("INSERT OR IGNORE INTO work_notes VALUES (?)", (mid,))
+        return i18n.ui_text(db, "record.work")
     if domain not in LABELS:
-        insert("INSERT OR IGNORE INTO daily_notes VALUES (?)", (mid,))
-        return "已收进空间笔记。"
+        db.execute("INSERT OR IGNORE INTO daily_notes VALUES (?)", (mid,))
+        return i18n.ui_text(db, "record.space")
     if allow_task and (TASK.search(text) or re.search("明天|后天|下周|今晚", text)):
         from backend.core import todos as _todos
 
         summary = _todos.summarize_todo(text)
-        insert(
+        db.execute(
             "INSERT OR IGNORE INTO tasks(source_msg_id, status, summary) VALUES (?, 'todo', ?)",
             (mid, summary or None),
         )
-        return "已加入日常待办。当前只记录，不会定时通知。"
-    if db is None or not db.execute(
+        return i18n.ui_text(db, "record.todo")
+    if not db.execute(
         "SELECT 1 FROM tasks WHERE source_msg_id=?", (mid,)
     ).fetchone():
-        insert("INSERT OR IGNORE INTO daily_notes VALUES (?)", (mid,))
-    return "已记在日常里。"
+        db.execute("INSERT OR IGNORE INTO daily_notes VALUES (?)", (mid,))
+    return i18n.ui_text(db, "record.daily")

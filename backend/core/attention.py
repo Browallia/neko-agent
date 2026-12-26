@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from fastapi import HTTPException
 
 from backend.agent import decisions
-from backend.core import decision_state, storage
+from backend.core import decision_state, i18n, storage
 from backend.plugins.secrets import redact_data
 from backend.safety.secret_detector import redact_secret_fields
 
@@ -407,8 +407,8 @@ async def submit(mid, card, mode, text, guard, client_id):
             if text is not None:
                 ack = db.execute(
                     """INSERT INTO messages(content,reply,created_at,archived,reply_to)
-                       VALUES(?, '已记录你的决定。', ?,0,?)""",
-                    (clean(text), now(), mid),
+                       VALUES(?, ?, ?,0,?)""",
+                    (clean(text), i18n.ui_text(db, "chat.decision"), now(), mid),
                 ).lastrowid
                 storage.sync_message_fts(db, ack)
                 resolution["reply_message_id"] = ack

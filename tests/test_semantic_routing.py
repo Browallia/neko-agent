@@ -168,11 +168,11 @@ def test_prompt_lists_active_spaces_and_assign_space_respects_user_lock(env_home
             text_for_model="帮我查下长桥cli怎么接",
         )
     full = env.full_system_prompt
-    assert "`stock`（股票）" in full
+    assert "`stock` (股票)" in full
     assert "港美股行情、券商接口与交易复盘" in full
     assert "assign_space" in full
     assert "web_search" in full
-    assert "禁止临时用 Shell、Python 或 curl 编写网页爬虫" in full
+    assert "Never improvise a scraper in shell, Python, or curl" in full
 
     # Main agent tool assigns stock space cleanly.
     ok, payload, _, _ = tools.execute_tool("assign_space", {"domain": "stock"}, {"id": mid, "domain": None})

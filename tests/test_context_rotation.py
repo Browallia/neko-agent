@@ -210,7 +210,7 @@ def test_stateless_turn_limit_covers_every_dropped_turn(home):
         messages = storage.context_messages(db, "system", "新问题", None, next_id, recent_limit=limit)
         visible = "\n".join(str(message["content"]) for message in messages)
         assert len([m for m in messages if m["role"] == "assistant"]) == compaction.KEEP_RECENT_TURNS
-        assert "会话上下文摘要" in visible
+        assert "Conversation summary" in visible
         assert compaction.turn_waterline(db, "deepseek", "default")["auto_compact_turns"] == limit
 
 

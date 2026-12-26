@@ -334,6 +334,11 @@ def _format_duration_brief(duration_ms: int | None) -> str:
     return f"{mins}m{rem}s"
 
 
+THINKING_LABELS = ("深度思考", "Deep thinking")
+COMMAND_PREFIXES = ("正在执行命令：", "正在执行命令:", "Running command:")
+_PROGRESS_PLACEHOLDERS = {"执行中", "检索中", "联网中", "调用中", "推理摘要"}
+
+
 def summarize_step(
     kind: str,
     item: dict[str, Any],
@@ -533,7 +538,7 @@ def summarize_step(
             title = first
             summary = _format_duration_brief(dur) if dur is not None else "推理摘要"
         else:
-            title = "深度思考"
+            title = THINKING_LABELS[0]
             summary = ""  # Empty summary marks coalescable no-summary thinking
 
     elif norm_kind == "plan":
@@ -554,7 +559,7 @@ def summarize_step(
         summary = _compact_one_line(redact_sensitive(str(item.get("summary") or ""), workdir), limit=80)
 
     detail = title
-    if summary and summary not in title and summary not in ("执行中", "检索中", "联网中", "调用中", "推理摘要"):
+    if summary and summary not in title and summary not in _PROGRESS_PLACEHOLDERS:
         detail = f"{title} · {summary}"
     detail = _compact_one_line(detail, limit=240)
 

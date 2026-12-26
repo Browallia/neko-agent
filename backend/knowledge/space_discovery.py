@@ -18,7 +18,7 @@ from pydantic import (
     model_validator,
 )
 
-from backend.core import storage
+from backend.core import i18n, storage
 from backend.knowledge import topics
 from backend.knowledge.router import (
     SECRET,
@@ -268,7 +268,7 @@ def slug_for(name):
     return "topic-" + hashlib.sha256(normalize(name).encode()).hexdigest()[:12]
 
 
-def model_drafts(samples, spaces):
+def model_drafts(samples, spaces, lang=i18n.DEFAULT_LANGUAGE):
     prompt = [
         {
             "role": "system",
@@ -278,11 +278,12 @@ def model_drafts(samples, spaces):
                 "排除现有空间及同义词、一次性请求、通用动作和敏感信息。"
                 "名称 name 用于手机端小胶囊，必须极简并能完整展示。中文优先 2–4 个字，"
                 f"英文或专有名词优先用常见简称或缩写，总长度最多 {MAX_NAME_LENGTH} 个字符。"
-                "例如 Personal Agent 写 PA，Artificial Intelligence 写 AI，股票相关的 Investment / Stock 写 股票。"
+                "例如 Personal Agent 写 PA，Artificial Intelligence 写 AI。"
                 "将输入中出现的完整全称保存在 keywords 中，以便检索和归类。"
                 "关键词必须是输入中原样出现的主题短语，用于匹配未来消息。"
                 '至多四项，返回 {"suggestions":[{"name":"简短主题","reason":"归类理由",'
                 '"keywords":["主题词"]}]}，无建议返回 {"suggestions":[]}。'
+                + "\n" + i18n.output_instruction(lang)
             ),
         },
         {
@@ -307,12 +308,12 @@ def model_drafts(samples, spaces):
     return drafts[:4] if isinstance(drafts, list) else []
 
 
-def recurring_drafts(samples, minimum):
+def recurring_drafts(samples, minimum, lang=i18n.DEFAULT_LANGUAGE):
     occurrences = defaultdict(set)
     for mid, (_, text) in samples.items():
         for word in terms(text):
             occurrences[word].add(mid)
-    reason = "近期会话或子任务反复提到该主题"
+    reason = "Recurring topic in recent chats or tasks" if lang == "en" else "近期会话或子任务反复提到该主题"
     for name, *aliases in ALIASES:
         keywords = [word for word in (name, *aliases) if match(samples, [word])]
         if len(keywords) > 1 and len(match(samples, keywords)) >= minimum:
@@ -350,6 +351,7 @@ def suggest(*, minimum=2, now=None):
     with storage.database() as db:
         spaces = storage.spaces(db, False)
         samples = recent_samples(db, spaces, now=now)
+        lang = i18n.output_language(db)
         reserved = {row[0] for row in db.execute("SELECT source FROM space_redirects")}
     if len(samples) < minimum:
         return []
@@ -399,7 +401,7 @@ def suggest(*, minimum=2, now=None):
             if len(result) == 4:
                 break
 
-    collect(model_drafts(samples, spaces))
+    collect(model_drafts(samples, spaces, lang))
     if not result:
-        collect(recurring_drafts(samples, minimum))
+        collect(recurring_drafts(samples, minimum, lang))
     return result

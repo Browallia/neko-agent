@@ -1,0 +1,254 @@
+"""Language preferences and short, host-generated messages. Never translate user data."""
+
+from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Literal, get_args
+
+Language = Literal["auto", "zh-CN", "en"]
+ResolvedLanguage = Literal["zh-CN", "en"]
+DEFAULT_LANGUAGE: ResolvedLanguage = "zh-CN"
+DEFAULT_SETTINGS = dict.fromkeys(("ui_locale", "reply_language"), DEFAULT_LANGUAGE)
+LANGUAGES = get_args(Language)
+_request_language = ContextVar("request_language", default=DEFAULT_LANGUAGE)
+
+
+def resolve_ui_locale(setting: str, accept_language: str = "") -> ResolvedLanguage:
+    if setting == "en":
+        return "en"
+    if setting != "auto":
+        return DEFAULT_LANGUAGE
+
+    best_weight = 0.0
+    locale = DEFAULT_LANGUAGE
+    for entry in accept_language.split(","):
+        tag, sep, parameters = entry.partition(";")
+        primary = tag.strip().lower().replace("_", "-").split("-", 1)[0]
+        if primary not in ("zh", "en"):
+            continue
+        name, _, value = parameters.partition("=")
+        if sep and name.strip().lower() != "q":
+            continue
+        try:
+            weight = float(value) if sep else 1.0
+        except ValueError:
+            continue
+        if best_weight < weight <= 1:
+            locale = "zh-CN" if primary == "zh" else "en"
+            best_weight = weight
+    return locale
+
+
+def resolve_reply_language(
+    settings: Mapping[str, str], accept_language: str = ""
+) -> ResolvedLanguage:
+    """Concrete language for fixed replies, or the fallback for ambiguous auto turns."""
+    reply = settings.get("reply_language")
+    if reply == "auto":
+        return resolve_ui_locale(
+            settings.get("ui_locale", DEFAULT_LANGUAGE), accept_language
+        )
+    return "en" if reply == "en" else DEFAULT_LANGUAGE
+
+
+def output_language(db, accept_language: str = "") -> ResolvedLanguage:
+    """Jobs omit the header so that evidence and the triggering client never pick the language."""
+    return resolve_reply_language(
+        dict(
+            db.execute(
+                "SELECT key,value FROM settings WHERE key IN ('ui_locale','reply_language')"
+            )
+        ),
+        accept_language,
+    )
+
+
+def language_name(language: str) -> str:
+    return "English" if language == "en" else "Simplified Chinese"
+
+
+def output_instruction(language: str) -> str:
+    return (
+        f"Write user-facing text in {language_name(language)}. Preserve JSON keys, enum values, "
+        "identifiers and verbatim quotes regardless of source language."
+    )
+
+
+def reply_instruction(
+    settings: Mapping[str, str], accept_language: str = "", *, user_turn=True
+) -> str:
+    name = language_name(resolve_reply_language(settings, accept_language))
+    if user_turn and settings.get("reply_language") == "auto":
+        rule = (
+            "Reply in the language of the latest user-authored message, ignoring quotes, "
+            f"tools and injected context. If unclear, use {name}."
+        )
+    else:
+        rule = f"Reply in natural {name}."
+    return f"Reply language: {rule} Honor explicit requests for another language."
+
+
+MESSAGES = {
+    "todo.added": ("已加入待办。", "Added to your to-do list."),
+    "note.saved": ("已写入记录。", "Note saved."),
+    "write.unconfirmed": (
+        "未能确认写入成功。",
+        "I couldn't verify that this was saved.",
+    ),
+    "write.no_tool": (
+        "\n\n> ⚠️ **系统核验提示**：本轮未检测到成功的写入工具调用，上述保存或更新操作尚未实际生效。",
+        "\n\n> **Verification:** No write tool succeeded. The change has not been saved.",
+    ),
+    "write.partial": (
+        "\n\n> ⚠️ **系统核验提示**：部分写入操作未能确认成功，请核实状态。",
+        "\n\n> **Verification:** Some changes could not be verified.",
+    ),
+    "chat.decision": ("已记录你的决定。", "Decision recorded."),
+    "check.login": ("已确认登录", "Login confirmed"),
+    "check.unverified": ("尚未核实登录状态。", "Login status not verified."),
+    "check.no_result": ("尚未取得核验结果。", "No verification result yet."),
+    "check.waiting": ("等待授权或登录", "Waiting for authorization or login"),
+    "check.failed": ("无法确认", "Unconfirmed"),
+    "chat.stopped": ("已停止回复。", "Reply stopped."),
+    "chat.cancelled": ("已取消发送。", "Message cancelled."),
+    "chat.interrupted": (
+        "服务重启，回复已中断。",
+        "Reply interrupted by a service restart.",
+    ),
+    "chat.attachment": ("附件已保存。", "Attachment saved."),
+    "chat.received": ("收到。", "Got it."),
+    "chat.empty": ("还没有相关记录。", "No matching records yet."),
+    "chat.greeting": (
+        "你好！今天想记点什么，或者需要我派发后台子任务帮你调研吗？",
+        "Hello! Want to save a note or start a background research task?",
+    ),
+    "callback.done": ("后台已完成", "Task completed"),
+    "callback.partial": ("后台任务部分完成", "Task partially completed"),
+    "callback.pending_wrapup": (
+        "后台任务部分完成（待收尾）",
+        "Task partially completed (pending wrap-up)",
+    ),
+    "callback.blocked": ("后台任务受阻", "Task blocked"),
+    "callback.failed": ("后台任务未完成", "Task failed"),
+    "callback.waiting_auth": ("等待授权", "Awaiting authorization"),
+    "subtask.queued": (
+        "已安排后台处理，完成后结果会自动发到这里。",
+        "Queued for background processing. Results will appear here.",
+    ),
+    "subtask.retry": ("已重新开始这项后台任务。", "Background task restarted."),
+    "subtask.requeued": (
+        "服务重启，已自动重新排队处理。",
+        "Task requeued after a service restart.",
+    ),
+    "record.expense": (
+        "已记下这笔支出，共 {amount} 元。",
+        "Recorded an expense of CNY {amount}.",
+    ),
+    "record.life": ("已收进生活记录。", "Saved to Life."),
+    "record.stock": (
+        "已存入股票笔记，方便之后复盘。",
+        "Saved to Investing for review.",
+    ),
+    "record.work": ("已收进工作笔记。", "Saved to Work."),
+    "record.space": ("已收进空间笔记。", "Saved to the space."),
+    "record.todo": (
+        "已加入日常待办。当前只记录，不会定时通知。",
+        "Added to your daily to-dos. No reminder is scheduled.",
+    ),
+    "record.daily": ("已记在日常里。", "Saved to Daily."),
+    "loose_end.resume": (
+        "继续聊聊之前提到的这件事：{title}",
+        "Let's revisit this: {title}",
+    ),
+    "schedule.missing": ("任务不存在", "Schedule not found"),
+    "morning.title": ("今日早报", "Morning briefing"),
+    "morning.digest": ("每日早报", "Daily briefing"),
+    "morning.todos": ("待办", "To-dos"),
+    "morning.no_todos": ("暂无待办", "No open to-dos"),
+    "morning.notes": (
+        "{turns} 轮对话，{notes} 条去重记录",
+        "Turns: {turns} · Unique notes: {notes}",
+    ),
+    "morning.today": ("今日简报", "Today at a glance"),
+    "morning.empty": ("今天暂无待跟进事项", "Nothing to follow up on today"),
+    "morning.todo_count": ("{n} 项待办", "Open to-dos: {n}"),
+    "morning.topics": ("{n} 个近期主题", "Recent topics: {n}"),
+    "morning.echoes": ("{n} 条复盘到期", "Reviews due: {n}"),
+    "weekly.title": ("每周报告", "Weekly report"),
+    "weekly.empty": ("本周暂无新记录", "No new records this week"),
+    "weekly.turns": ("{n} 轮对话", "Turns: {n}"),
+    "weekly.done": ("完成 {n} 项待办", "To-dos completed: {n}"),
+    "weekly.topics": ("{n} 个活跃主题", "Active topics: {n}"),
+    "weekly.wiki": ("更新 {n} 篇 Wiki", "Wiki pages updated: {n}"),
+    "dream.empty": ("记忆已整理 · 暂无近期主题", "Memory reviewed · No recent topics"),
+    "dream.follow_up": ("{n} 项待办待跟进", "To-dos to follow up on: {n}"),
+    "dream.filed": ("整理并归类了 {n} 条未归类对话", "Turns classified: {n}"),
+    "dream.title": ("Dreaming 整理", "Dreaming review"),
+    "dream.todos": ("待办与提醒", "To-dos and reminders"),
+    "dream.archived": ("已归档", "Archived"),
+    "dream.topics": ("核心主题进展", "Key topic updates"),
+    "dream.insights": ("沉淀的决策与偏好", "Decisions and preferences"),
+    "dream.pending": ("待确认提案", "Pending proposals"),
+    "dream.history": ("提案记录", "Proposal history"),
+    "dream.lint": ("待核对事项", "Items to verify"),
+    "dream.accepted": ("已接受", "Accepted"),
+    "dream.rejected": ("已忽略", "Dismissed"),
+    "dream.unavailable": ("状态未知", "Status unknown"),
+    "dream.conflicts": ("记忆冲突待核对：", "Memory conflicts to check: "),
+    "dream.overview": ("整理概览", "Overview"),
+    "dream.summary": (
+        "近 48 小时进行中主题 {topics} 个，待办 {todos} 项",
+        "Last 48 hours: {topics} active topics, {todos} open to-dos",
+    ),
+    "skill.missing": ("Skill 不存在", "Skill not found"),
+}
+
+
+def t(key: str, language: str = DEFAULT_LANGUAGE, **params) -> str:
+    zh, en = MESSAGES[key]
+    return (en if language == "en" else zh).format(**params)
+
+
+@contextmanager
+def request_language(header: str):
+    token = _request_language.set(resolve_ui_locale("auto", header))
+    try:
+        yield
+    finally:
+        _request_language.reset(token)
+
+
+def ui_locale(db) -> ResolvedLanguage:
+    row = db.execute("SELECT value FROM settings WHERE key='ui_locale'").fetchone()
+    return resolve_ui_locale(
+        row[0] if row else DEFAULT_LANGUAGE, _request_language.get()
+    )
+
+
+def ui_text(db, key: str, **params) -> str:
+    return t(key, ui_locale(db), **params)
+
+
+def legacy_callback_state(prefix: str) -> tuple[str, bool]:
+    """Only for historical deliveries with no structured callback_deliveries snapshot."""
+    for key in (
+        "waiting_auth",
+        "partial",
+        "pending_wrapup",
+        "blocked",
+        "failed",
+        "done",
+    ):
+        if prefix in MESSAGES["callback." + key]:
+            return ("partial", True) if key == "pending_wrapup" else (key, False)
+    if prefix.startswith("等待授权"):
+        return "waiting_auth", False
+    for fragment, status in (
+        ("部分完成", "partial"),
+        ("受阻", "blocked"),
+        ("未完成", "failed"),
+        ("失败", "failed"),
+    ):
+        if fragment in prefix:
+            return status, status == "partial" and "待收尾" in prefix
+    return "done", False

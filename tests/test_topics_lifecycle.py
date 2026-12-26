@@ -751,7 +751,7 @@ def test_pointers_and_wiki_expansion_use_different_activity_windows(
         assert titles == ["最新发布进展", "近期复盘结果"]
         for title in (
             "三天内普通主题",
-            "等待作者修改（等外部）",
+            "等待作者修改 (waiting external)",
             "长期置顶主题",
             "仍有待办主题",
         ):

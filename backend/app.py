@@ -86,6 +86,7 @@ from backend.core import (
     devices,
     embeddings,
     events,
+    i18n,
     media,
     storage,
     telemetry,
@@ -119,7 +120,14 @@ from backend.knowledge import (
 from backend.knowledge.guardian import evaluate_guardian
 from backend.knowledge.mentions import MentionInputs
 from backend.knowledge.mentions import parse_form as parse_mention_form
-from backend.knowledge.router import SECRET, classify, record
+from backend.knowledge.router import (
+    REMINDER,
+    SECRET,
+    TODO,
+    classify,
+    matches_keyword,
+    record,
+)
 from backend.ops import server_runtime, update_gate
 from backend.plugins import manager as plugin_manager
 from backend.plugins.manifest import NAME, PLUGIN_ID
@@ -630,7 +638,8 @@ async def upload_limit(request: Request, call_next):
             limit = voice_api.BODY_BYTES
         if len(length) > 9 or int(length) > limit:
             return JSONResponse({"detail": "上传请求过大"}, status_code=413)
-    return await call_next(request)
+    with i18n.request_language(request.headers.get("accept-language", "")):
+        return await call_next(request)
 
 
 @app.get("/api/dreams")
@@ -857,11 +866,13 @@ def read_quote(reply_to, role):
 
 
 def _local_lookup_reply(db, text, domain):
-    scope = next(
-        (key for key, label in storage.labels(db, True).items() if label in text),
-        domain,
+    explicit = next(
+        (key for key, label in storage.labels(db, True).items()
+         if matches_keyword(text, label) or matches_keyword(text, key)),
+        None,
     )
-    if "待办" in text:
+    scope = explicit or domain
+    if TODO.search(text):
         from backend.core import todos as _todos
 
         scope = "daily"
@@ -869,8 +880,8 @@ def _local_lookup_reply(db, text, domain):
             "SELECT content, summary FROM messages JOIN tasks ON id=source_msg_id WHERE status='todo' ORDER BY id DESC LIMIT 8"
         ).fetchall()
         lines = [_todos.summarize_todo(r["content"], r["summary"]) or r["content"] for r in rows]
-        return scope, ("\n".join("· " + line for line in lines) or "还没有相关记录。")
-    elif scope == "daily" and "日常" not in text:
+        return scope, ("\n".join("· " + line for line in lines) or i18n.ui_text(db, "chat.empty"))
+    elif scope == "daily" and not explicit:
         notes = db.execute(
             "SELECT content FROM memory_entries WHERE archived ORDER BY created_at DESC,id DESC LIMIT 5"
         )
@@ -879,7 +890,7 @@ def _local_lookup_reply(db, text, domain):
             "SELECT content FROM memory_entries WHERE archived AND domain=? ORDER BY created_at DESC,id DESC LIMIT 5",
             (scope,),
         )
-    return scope, ("\n".join("· " + row[0] for row in notes) or "还没有相关记录。")
+    return scope, ("\n".join("· " + row[0] for row in notes) or i18n.ui_text(db, "chat.empty"))
 
 
 def _effective_auto_provider() -> str:
@@ -904,7 +915,7 @@ def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=N
             active_spaces = storage.spaces(db)
             active_ids = {s["slug"] for s in active_spaces}
             # Keep the explicit reminder hint, but leave other routing to the organizer.
-            domain = "daily" if "daily" in active_ids and re.search("提醒我|待办|别忘了", routing_text) else None
+            domain = "daily" if "daily" in active_ids and REMINDER.search(routing_text) else None
             guard = evaluate_guardian(db, text, domain)
             db.execute("BEGIN IMMEDIATE")
             mid = db.execute(
@@ -933,6 +944,7 @@ def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=N
             r"(?:查|列出|统计|看|显示).{0,16}待办|待办.{0,4}(?:多少|数量|有哪些)", text
         )
         or re.search(r"记了什么|记得什么|有哪些待办|有什么待办", text)
+        or re.search(r"^(?:please )?(?:show|list|find|what are)\b.{0,32}\b(?:notes|records|to-?dos?|tasks?)\b", text, re.IGNORECASE)
         or (
             re.search(r"记录|笔记|待办|记忆|归档", text)
             and re.search(
@@ -950,7 +962,7 @@ def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=N
         if lookup:
             domain, reply = _local_lookup_reply(db, text, domain)
         elif greeting:
-            reply = "你好！今天想记点什么，或者需要我派发后台子任务帮你调研吗？"
+            reply = i18n.ui_text(db, "chat.greeting")
         else:
             reply = ""
         active = storage.spaces(db)
@@ -986,11 +998,12 @@ def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=N
             domain = parent["domain"]
             db.execute("UPDATE messages SET domain=? WHERE id=?", (domain, mid))
         if not archived and not reply:
-            fallback_reply = "附件已保存。" if attachments else "收到。"
-            db.execute("UPDATE messages SET reply=? WHERE id=?", (fallback_reply, mid))
+            fallback_reply = i18n.ui_text(db, "chat.attachment" if attachments else "chat.received")
+            db.execute("UPDATE messages SET reply=?,context_kind=? WHERE id=?",
+                       (fallback_reply, "interrupted" if attachments else "chat", mid))
         if archived and domain:
             reply = record(db, mid, domain, text)
-            db.execute("UPDATE messages SET reply=? WHERE id=?", (reply, mid))
+            db.execute("UPDATE messages SET reply=?,context_kind='offline_receipt' WHERE id=?", (reply, mid))
             propose_memory(db, domain)
         storage.sync_message_fts(db, mid)
         guard = evaluate_guardian(db, text, domain)
@@ -1063,6 +1076,37 @@ PROMISE = re.compile(
     rf"(?!的|(?:了)?(?:{_PREFERENCE_TARGET}|配置|设置|偏好)的)"
     r"(?![^。！？；.!?;，,\n]*[？?]|[^。！？；.!?;，,\n]*(?:吗|么|没有)[ \t]*(?:[。！.!]|$))",
 )
+_EN_WRITE_CLAIM = re.compile(
+    r"(?:^|[.!?;\n])\s*(?:[-*]\s+)?(?:I(?:['’]ve| have)?\s+|(?=(?:saved|updated|added|removed|deleted) (?:to |your |the |this )))"
+    r"(?:already |just )?"
+    r"(?:saved|recorded|updated|added|removed|deleted|stored)\s+"
+    r"(?:[^.!?\n]{0,60}?\b)?(?P<target>to-?do(?: list)?|profile|preferences?|rules?|memory)\b"
+    r"(?![^.!?\n]*\?)", re.IGNORECASE,
+)
+
+
+def _write_claims(text):
+    """Map natural-language claims to verification scopes, never to translated receipts."""
+    text = _QUOTED_CLAIM.sub(" ", text)
+    for claim in PROMISE.findall(text):
+        if "待办" in claim:
+            yield "todo"
+        elif "画像" in claim:
+            yield "profile"
+        elif "规则" in claim:
+            yield "behavior"
+        else:
+            yield "record" if claim in ("写入", "保存", "记下") else "preference"
+    for match in _EN_WRITE_CLAIM.finditer(text):
+        target = match["target"].lower()
+        if target.startswith("to"):
+            yield "todo"
+        elif target.startswith("rule"):
+            yield "behavior"
+        else:
+            yield "profile" if target == "profile" else "preference"
+
+
 WRITE_TOOLS = {
     "manage_todo",
     "toggle_todo",
@@ -1112,23 +1156,23 @@ def preference_outcomes(writes):
 
 
 def verified_claim(claim, writes, outcomes):
-    if "待办" in claim:
+    if claim == "todo":
         evidence = [c for c in writes if c["name"] in ("manage_todo", "toggle_todo")]
-    elif "画像" in claim:
+    elif claim == "profile":
         evidence = [
             c
             for c in outcomes
             if c["name"] in ("manage_profile", "update_profile")
             and c.get("arguments", {}).get("scope") != "behavior"
         ]
-    elif "规则" in claim:
+    elif claim == "behavior":
         evidence = [
             c
             for c in outcomes
             if c["name"] in ("manage_behavior", "manage_routing_rule")
             or c.get("arguments", {}).get("scope") == "behavior"
         ]
-    elif outcomes or claim not in ("写入", "保存", "记下"):
+    elif outcomes or claim != "record":
         evidence = outcomes
     else:
         evidence = [
@@ -1147,7 +1191,8 @@ def verified_claim(claim, writes, outcomes):
     return bool(evidence) and all(c.get("ok") for c in evidence)
 
 
-def guarded_stream(run, prompt, *, steered_texts=None, memory_requests=None, on_memory_retry=None, lookup_card=None):
+def guarded_stream(run, prompt, *, steered_texts=None, memory_requests=None, on_memory_retry=None, lookup_card=None,
+                   language=i18n.DEFAULT_LANGUAGE):
     """Stream live deltas immediately (low TTFT) and run deterministic post-write verification."""
     trace = []
     requests = memory_requests() if memory_requests else ()
@@ -1202,39 +1247,32 @@ def guarded_stream(run, prompt, *, steered_texts=None, memory_requests=None, on_
                 continue
             telemetry.record_event("memory_missing")
             memory_warning = delivery.MEMORY_WARNING
-            if not streamed_live and PROMISE.search(_QUOTED_CLAIM.sub(" ", pending)):
+            if not streamed_live and any(_write_claims(pending)):
                 pending = ""
         elif requests and not missing:
             telemetry.record_event("memory_verified")
-        claims = PROMISE.findall(_QUOTED_CLAIM.sub(" ", pending))
+        claims = list(_write_claims(pending))
         if requests and not missing:
-            claims = [claim for claim in claims if "待办" in claim
-                      or ("画像" in claim and "profile" not in confirmed_scopes)
-                      or ("规则" in claim and "behavior" not in confirmed_scopes)]
+            claims = [claim for claim in claims if claim in ("todo", "profile", "behavior") and claim not in confirmed_scopes]
         if claims:
             if not writes and not finish.get("decision"):
                 if streamed_live:
-                    warning_suffix = (
-                        "\n\n> ⚠️ **系统核验提示**：本轮未检测到成功的写入工具调用，"
-                        "上述保存或更新操作尚未实际生效。"
-                    )
+                    warning_suffix = i18n.t("write.no_tool", language)
                     pending += warning_suffix
                 elif not attempt:
-                    prompt += "\n系统纠错：上次回复声称写入但未调用写工具。仅按用户原意调用对应工具并核实 ok: true，否则如实说明未写入。"
+                    prompt += "\n[Host correction] The previous reply claimed a write without a tool call. Use only the requested write tool and verify ok: true, or state that nothing was saved."
                     continue
                 else:
-                    pending = "未能确认写入成功。"
+                    pending = i18n.t("write.unconfirmed", language)
             elif not all(
                 verified_claim(word, writes, preferences_written)
                 for word in claims
             ):
                 if streamed_live:
-                    warning_suffix = (
-                        "\n\n> ⚠️ **系统核验提示**：部分写入操作未能确认成功，请核实状态。"
-                    )
+                    warning_suffix = i18n.t("write.partial", language)
                     pending += warning_suffix
                 else:
-                    pending = "未能确认写入成功。"
+                    pending = i18n.t("write.unconfirmed", language)
         if failures and (claims or not pending.strip()):
             fail_note = "\n偏好操作中出现失败：" + "；".join(dict.fromkeys(failures))
             pending += fail_note
@@ -1318,6 +1356,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         live_chunks: list[str] = []
         streamed_tail = ""
         with database() as db:
+            language = i18n.output_language(db, execution.meta.accept_language if execution and execution.meta else "")
             approval_checkpoint = db.execute(
                 "SELECT COALESCE(MAX(rowid), 0) FROM approvals WHERE message_id=?",
                 (turn["id"],),
@@ -1385,7 +1424,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                 for ev in guarded_stream(
                     run, prompt, steered_texts=execution.steered_texts if execution else None,
                     memory_requests=memory_requests, on_memory_retry=lambda: turn.update(_memory_delivery_retry=True),
-                    lookup_card=lookup_card,
+                    lookup_card=lookup_card, language=language,
                 ):
                     if "delta" in ev and ev.get("live"):
                         streamed_live = True
@@ -1556,7 +1595,8 @@ def generate_events(turn, cloud, provider, *, images=()):
             telemetry.record_event("memory_missing")
             if streamed_live:
                 streamed_tail += suffix
-        if not answer and not decision_card:
+        generated_receipt = not answer and not decision_card
+        if generated_receipt:
             if tool_calls_trace:
                 answer = "操作结果：" + "；".join(
                     t["summary"] for t in tool_calls_trace
@@ -1589,10 +1629,17 @@ def generate_events(turn, cloud, provider, *, images=()):
             yield {"delta": streamed_tail}
         if notice:
             answer = notice + ("\n\n" + answer if answer else "")
+        context_kind = "chat"
+        if generated_receipt and tool_calls_trace and all(
+            call.get("ok") and call.get("name") in ("dispatch_subtask", "retry_subtask")
+            for call in tool_calls_trace
+        ):
+            context_kind = "subtask_receipt"
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
-                "UPDATE messages SET reply=?, tool_calls=?, report_path=?, report_chars=?, memory_refs=? WHERE id=?",
+                """UPDATE messages SET reply=?, tool_calls=?, report_path=?, report_chars=?, memory_refs=?,
+                   context_kind=? WHERE id=?""",
                 (
                     answer,
                     json.dumps(tool_calls_trace, ensure_ascii=False)
@@ -1603,6 +1650,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                     memory_refs.serialize(db, turn.get("_memory_ref_context"),
                                           "\n".join((request, *(execution.steered_requests if execution else ()))),
                                           answer, tool_calls_trace, choice=choice),
+                    context_kind,
                     reply_id(),
                 ),
             )
@@ -1619,7 +1667,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                 title = decision_card["title"]
                 db.notify_domain("decision.required", {
                     "message_id": reply_id(),
-                    "title": subtasks.safe_detail(title) if title != "请确认" else "主会话",
+                    "title": subtasks.safe_detail(title) if title != decisions.DEFAULT_TITLE else "主会话",
                     "summary": subtasks.safe_detail(decision_card["questions"][0]["prompt"]),
                 })
         if completed:
@@ -1999,7 +2047,9 @@ def respond(
         )
         with database() as db:
             mid = db.execute(
-                "INSERT INTO messages(domain,content,reply,created_at,archived) VALUES (coalesce((SELECT target FROM space_redirects WHERE source='daily'),'daily'),?,?,?,0)",
+                """INSERT INTO messages(domain,content,reply,created_at,archived,context_kind)
+                   VALUES (coalesce((SELECT target FROM space_redirects WHERE source='daily'),'daily'),
+                           ?,?,?,0,'compaction')""",
                 (text, reply, subtasks.now()),
             ).lastrowid
             storage.sync_message_fts(db, mid, text, reply)
@@ -2045,6 +2095,7 @@ def respond(
             resolved = resolution[0] if resolution else None
             if turn.get("steer_status") == "queued":
                 meta = chat_meta(provider, cloud=cloud, decision=resolved)
+                meta.accept_language = request.headers.get("accept-language", "")
                 meta.legacy = legacy if not busy else None
                 meta.legacy_request = legacy is not None
                 scheduler.queued_meta[turn["id"]] = meta

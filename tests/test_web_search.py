@@ -287,7 +287,7 @@ def test_native_failure_resumes_without_replaying_commands():
             assert turn.session_id == "active-session"
             assert turn.require_session
             assert turn.web_mcp
-            assert "勿重跑" in turn.user_text
+            assert "do not repeat commands or edits" in turn.user_text
             yield RuntimeEvent("done")
 
     async def run():

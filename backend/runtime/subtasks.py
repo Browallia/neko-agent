@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Path, Query
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from backend.agent import decisions, preferences, reply_sanitizer
-from backend.core import config, delivery_gate, events, media, storage, telemetry
+from backend.core import config, delivery_gate, events, i18n, media, storage, telemetry
 from backend.core.storage import (
     TURN_SQL,
     add_usage,
@@ -57,7 +57,7 @@ ANALYSIS_TASK_MODES = closeout.ANALYSIS_TASK_MODES
 DEPENDENCY_MODES = ("queue", "pipeline")
 GATE_TASK_MODES = ("review", "design")
 SYSTEM = (
-    "你是后台执行子任务的专家助手。请直接完成当前任务并输出最终中文结果，说明依据和不确定性，不要回复'已派发'。\n\n"
+    "Complete the background task. Report results, evidence and uncertainties, not a dispatch receipt.\n\n"
     + closeout.CLOSEOUT_PROMPT_CONTRACT
 )
 
@@ -601,13 +601,14 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         domain = keyword_match(body.prompt, storage.spaces(db))
+        receipt = i18n.ui_text(db, "subtask.queued")
         mid = db.execute(
             """INSERT INTO messages(domain,content,reply,created_at,archived,
-          reply_to,quoted_role,quoted_text,mentions_json) VALUES(?,?,?,?,0,?,?,?,?)""",
+          reply_to,quoted_role,quoted_text,mentions_json,context_kind) VALUES(?,?,?,?,0,?,?,?,?,'subtask_receipt')""",
             (
                 domain,
                 content or body.prompt,
-                "已安排后台处理，完成后结果会自动发到这里。",
+                receipt,
                 stamp,
                 reply_to,
                 role if reply_to else None,
@@ -615,9 +616,7 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
                 mentions_json,
             ),
         ).lastrowid
-        storage.sync_message_fts(
-            db, mid, content or body.prompt, "已安排后台处理，完成后结果会自动发到这里。"
-        )
+        storage.sync_message_fts(db, mid, content or body.prompt, receipt)
         row = db.execute(
             """INSERT INTO subtasks(
                  message_id,title,prompt,target_provider,target_model,
@@ -1657,7 +1656,7 @@ def record_step(tid: int, attempt: int, step: dict[str, Any]):
             return
 
         # Coalesce consecutive no-summary thinking rows into a single row with cumulative duration
-        if kind == "thinking" and title == "深度思考" and not summary:
+        if kind == "thinking" and title in step_summary.THINKING_LABELS and not summary:
             last = db.execute(
                 """SELECT id, item_id, duration_ms FROM subtask_steps
                    WHERE subtask_id=? AND attempt=? ORDER BY id DESC LIMIT 1""",
@@ -1671,16 +1670,16 @@ def record_step(tid: int, attempt: int, step: dict[str, Any]):
                 if (
                     last_full
                     and last_full["kind"] == "thinking"
-                    and last_full["title"] == "深度思考"
+                    and last_full["title"] in step_summary.THINKING_LABELS
                     and not (last_full["summary"] or "").strip()
                 ):
                     if item_id is None or last["item_id"] != item_id:
                         total_dur = (last["duration_ms"] or 0) + (duration_ms or 0)
                         merged_dur = total_dur if total_dur > 0 else None
                         merged_detail = (
-                            f"深度思考 · {step_summary._format_duration_brief(merged_dur)}"
+                            f"{title} · {step_summary._format_duration_brief(merged_dur)}"
                             if merged_dur is not None
-                            else "深度思考"
+                            else title
                         )
                         db.execute(
                             """UPDATE subtask_steps
@@ -1754,12 +1753,12 @@ def update_progress(tid: int, attempt: int, text: str):
     raw = (text or "").strip()
     if not raw:
         return
-    if raw.startswith("正在执行命令：") or raw.startswith("正在执行命令:"):
+    if raw.startswith(step_summary.COMMAND_PREFIXES):
         cmd_part = re.split(r"[:：]", raw, maxsplit=1)[1].strip()
         step = step_summary.summarize_step("command", {"command": cmd_part}, status="running")
         record_step(tid, attempt, step)
         return
-    kind = "thinking" if "深度思考" in raw else "message"
+    kind = "thinking" if any(label in raw for label in step_summary.THINKING_LABELS) else "message"
     cleaned = " ".join(step_summary.redact_sensitive(raw).split())[:200]
     if not cleaned:
         return
@@ -1841,13 +1840,8 @@ def _write_callback(db, row, meta, status, reply, report_path=None, report_chars
     src = db.execute("SELECT domain FROM messages WHERE id=?", (anchor,)).fetchone()
     domain = src["domain"] if src else None
     cb_meta = callback_metadata(row, meta, status)
-    state = {
-        "done": "后台已完成",
-        "partial": "后台任务部分完成（待收尾）" if cb_meta["pending_wrapup"] else "后台任务部分完成",
-        "blocked": "后台任务受阻",
-        "failed": "后台任务未完成",
-        "waiting_auth": "等待授权",
-    }[status]
+    key = "pending_wrapup" if status == "partial" and cb_meta["pending_wrapup"] else status
+    state = i18n.ui_text(db, "callback." + key)
     archived = int(row["status"] == "done" and not SECRET.search(row["result"] or reply))
     mid = db.execute(
         """INSERT INTO messages(
@@ -2324,7 +2318,7 @@ def _queue_retry(
     if updated["delivery_mode"] == "callback":
         event(db, updated)
     else:
-        publish(db, updated, label or "已重新开始这项后台任务。")
+        publish(db, updated, label or i18n.ui_text(db, "subtask.retry"), context_kind="subtask_receipt")
     return updated
 
 
@@ -2757,8 +2751,11 @@ def _classify_terminal(tid):
         logger.warning("子任务 #%s 归类调度失败 (%s)", tid, type(exc).__name__)
 
 
-def publish(db, row, reply):
-    db.execute("UPDATE messages SET reply=? WHERE id=?", (reply, row["message_id"]))
+def publish(db, row, reply, *, context_kind="chat"):
+    db.execute(
+        "UPDATE messages SET reply=?, context_kind=? WHERE id=?",
+        (reply, context_kind, row["message_id"]),
+    )
     storage.sync_message_fts(db, row["message_id"])
     event(db, row)
 
@@ -3182,7 +3179,7 @@ def recover():
             if row["delivery_mode"] == "callback":
                 event(db, row)
             else:
-                publish(db, row, "服务重启，已自动重新排队处理。")
+                publish(db, row, i18n.ui_text(db, "subtask.requeued"), context_kind="subtask_receipt")
 
 
 def task_messages(db, task):
@@ -3219,7 +3216,12 @@ def task_messages(db, task):
                 base[0] = {**base[0], "content": base[0]["content"] + "\n\n" + dep_digest}
             else:
                 base.insert(0, {"role": "system", "content": dep_digest})
+    # Snapshots predate language preferences. Resolve at run time, also on retry.
+    language_rule = i18n.reply_instruction(get_settings(db))
+    if base and base[0].get("role") == "system":
+        base[0] = {**base[0], "content": base[0]["content"] + "\n" + language_rule}
     if isinstance(task, dict):
+        task["_language_rule"] = language_rule
         task["_dependency_digest"] = dep_digest
     return base
 

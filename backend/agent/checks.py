@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 from backend.agent.cli_chat import run_sync
-from backend.core import config
+from backend.core import config, i18n
 from backend.knowledge.router import SECRET
 from backend.runtime.adapters.process import managed_process
 from backend.runtime.local_tools import LocalTools
@@ -82,9 +82,8 @@ def check_cli(program, probe):
         }
         local = LocalTools(cwd, env)
         command = shlex.join([path, *PROBES[probe]])
-        raw = run_sync(local.run_command(command, timeout_sec=10))
-        status, _, output = local.clean(raw).partition("\n")
-    return _receipt(probe, status, output)
+        code, output = run_sync(local.run_command_result(command, timeout_sec=10))
+    return _receipt(probe, code, local.clean(output))
 
 
 async def watch_probe(program, probe):
@@ -107,18 +106,18 @@ async def watch_probe(program, probe):
                 if len(data) > 65536:
                     raise ValueError("探针输出超过上限")
             code = await proc.wait()
-        return _receipt(probe, f"退出码 {code}", local.clean(data.decode("utf8", errors="replace")))
+        return _receipt(probe, code, local.clean(data.decode("utf8", errors="replace")))
 
 
-def _receipt(probe, status, output):
+def _receipt(probe, code, output):
     login = probe == "auth_status"
     waiting = probe in ("status", "auth_status") and bool(WAITING.search(output))
     if login:
         # Never expose identity, raw credentials, URLs or device codes from auth output.
         confirmed = (
-            status == "退出码 0" and not waiting and bool(POSITIVE.search(output))
+            code == 0 and not waiting and bool(POSITIVE.search(output))
         )
-        safe = "已确认登录" if confirmed else ""
+        safe = i18n.t("check.login") if confirmed else ""
     else:
         safe = (
             "\n".join(
@@ -129,13 +128,14 @@ def _receipt(probe, status, output):
             if "PRIVATE KEY" not in output
             else ""
         )
-    ok = status == "退出码 0" and bool(safe) and not waiting
-    state = "等待授权或登录" if waiting else "检查已返回" if ok else "无法确认"
+    ok = code == 0 and bool(safe) and not waiting
+    state = i18n.t("check.waiting") if waiting else "检查已返回" if ok else i18n.t("check.failed")
     return {
         "ok": ok,
         "probe": probe,
         "state": state,
-        "exit": status,
+        "exit_code": code,
+        "exit": f"退出码 {code}" if code is not None else "命令超时",
         "output": safe,
         "waiting": waiting,
     }
@@ -147,7 +147,7 @@ PLEDGE = re.compile(
 )
 
 
-def final_answer(draft, results, needs_login):
+def final_answer(draft, results, needs_login, *, language=i18n.DEFAULT_LANGUAGE):
     """Use the latest receipt for each probe. None means one in-loop correction."""
     if not results:
         return draft if draft.strip() else None
@@ -156,10 +156,18 @@ def final_answer(draft, results, needs_login):
     for (program, probe), receipt in results.items():
         if probe == "auth_status":
             has_login = True
-        value = receipt["output"] if receipt["ok"] else receipt["state"]
-        lines.append(f"{program} · {probe}：{value}（{receipt['exit']}）")
+        if not receipt["ok"]:
+            value = i18n.t("check.waiting" if receipt["waiting"] else "check.failed", language)
+        else:
+            value = i18n.t("check.login", language) if probe == "auth_status" else receipt["output"]
+        if language == "en":
+            code = receipt["exit_code"]
+            exit_label = f"exit {code}" if code is not None else "timed out"
+            lines.append(f"{program} · {probe}: {value} ({exit_label})")
+        else:
+            lines.append(f"{program} · {probe}：{value}（{receipt['exit']}）")
     if needs_login and not has_login:
-        lines.append("尚未核实登录状态。")
+        lines.append(i18n.t("check.unverified", language))
     if (
         not draft.strip()
         or PLEDGE.search(draft)
@@ -171,6 +179,7 @@ def final_answer(draft, results, needs_login):
     if has_login:
         if len(results) == 1:
             return lines[0]
-        if "已确认登录" not in draft:
-            return "已确认登录。" + draft
+        confirmed = i18n.t("check.login", language)
+        if confirmed not in draft:
+            return confirmed + (". " if language == "en" else "。") + draft
     return draft

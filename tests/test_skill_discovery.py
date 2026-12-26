@@ -451,7 +451,7 @@ def test_successful_discovery_report_round_trip_and_create_only(
     skills.delete_skill(p["slug"])
     dreaming.resolve(p["id"], dreaming.Resolve(action="accept"))
     assert skills.read_skill(p["slug"])["content"] == p["content_preview"]
-    assert f"- {p['slug']} / {p['title']}：{p['trigger']}" in skills.prompt_index()
+    assert f"- {p['slug']} / {p['title']}: {p['trigger']}" in skills.prompt_index()
     snapshot = dreaming.read_report(path, dreaming.meta(), {}, NOW)["report"][
         "proposals"
     ][0]

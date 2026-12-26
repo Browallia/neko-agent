@@ -411,11 +411,7 @@ def _deterministic_summary(
             if re.search(r"决定|改用|设为|以后|默认|优先|确认|同意|选定|采用", content):
                 buckets["decisions"].append(content)
 
-        if (
-            reply
-            and re.search(r"结论|建议|已更新|已完成|已派发|已记录", reply)
-            and not reply.startswith(("已派发子任务", "已重新派发子任务"))
-        ):
+        if reply and re.search(r"结论|建议|已更新|已完成|已派发|已记录", reply):
             buckets["decisions"].append(reply[:100])
 
     # L0 already carries behavior.md and global routing. Drop legacy copies on re-compaction.
@@ -938,10 +934,9 @@ def pending_handoff_for_prompt(db, provider: str) -> tuple[int | None, str | Non
     from_label = format_endpoint(handoff["from_provider"], handoff["from_model"])
     to_label = format_endpoint(handoff["to_provider"], handoff["to_model"])
     note = (
-        f"## 模型无缝交接说明（Handoff）\n"
-        f"用户刚刚把主会话模型从「{from_label}」切换到当前的「{to_label}」。\n"
-        f"系统已为你自动注入压缩后的会话摘要、最近关键对话与子任务状态。"
-        f"请自然承接上文语境直接继续对话，不要说不记得之前内容，也不要让用户重复背景。"
+        f"## Model Handoff: {from_label} to {to_label}\n"
+        "Continue from the supplied summary, recent dialogue and task state. "
+        "Do not ask the user to repeat background already provided."
     )
     return handoff["id"], note
 

@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.agent import compaction, preferences
-from backend.core import config, delivery_gate, storage, web_search_config
+from backend.core import config, delivery_gate, i18n, storage, web_search_config
 from backend.core.storage import get_settings
 from backend.runtime import adapters, budget_guard, codex_catalog, subtasks
 from backend.runtime.provider_registry import registry as runtime_registry
@@ -142,6 +142,8 @@ def update_instructions(body: Instructions):
 
 
 class SettingsPatch(BaseModel):
+    ui_locale: i18n.Language | None = None
+    reply_language: i18n.Language | None = None
     main_provider: str | None = Field(None, pattern=r"^[a-z][a-z0-9_-]{1,39}$")
     provider_models: dict[str, str] | None = None
     agy_model: str | None = None
@@ -218,6 +220,7 @@ def resolved_model(provider: str, override: str, settings: dict, *, routes=None)
     return "本地规则"
 
 
+@router.patch("/api/settings")
 @router.put("/api/settings")
 def update_settings(body: SettingsPatch, request: Request = None):
     if (body.stt_base_url is not None or body.stt_model is not None) and (
@@ -285,7 +288,7 @@ def _update_settings(body, db):
                 raise HTTPException(400, '未知或不可用的模型')
         selected.update(body.provider_models)
         patch.update({'provider_model:' + pid: value for pid, value in body.provider_models.items()})
-    for key in ("context_rotate_max_tokens", "context_idle_rotate_hours", "chat_coalesce_window_ms"):
+    for key in (*i18n.DEFAULT_SETTINGS, "context_rotate_max_tokens", "context_idle_rotate_hours", "chat_coalesce_window_ms"):
         if (value := getattr(body, key)) is not None:
             patch[key] = value
     for key in web_search_config.DEFAULTS:

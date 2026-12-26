@@ -360,9 +360,9 @@ def test_harness_prompt_purity_and_delegation_principles(monkeypatch, tmp_path):
             text_for_model="宜兴元旦有啥好玩的",
         )
     full = env.full_system_prompt
-    assert "回复纯净红线" in full
-    assert "无需主动调用 `assign_space`" in full
-    assert "高响应的即时交互入口" in full
+    assert "Never expose drafts, self-talk, or process narration" in full
+    assert "Routine replies need no `assign_space`" in full
+    assert "Keep main chat fast" in full
     assert "dispatch_subtask" in full
 
 

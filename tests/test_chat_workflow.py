@@ -1648,7 +1648,7 @@ def test_multipart_turn_stream_history_download_and_interrupted_followup(agent_h
                 assert [path.read_bytes() for path in paths] == [b"notes", PNG, JPEG]
                 assert db.execute("SELECT content FROM memory_entries WHERE id=?", (mid,)).fetchone()[0] == "附件 [note.txt], [same], [same]"
                 assert db.execute("SELECT count(*) FROM memory_entries WHERE id=?", (mid,)).fetchone()[0] == 1
-                db.execute("UPDATE messages SET reply='回复已中断' WHERE id=?", (mid,))
+                db.execute("UPDATE messages SET reply='Interrupted',context_kind='interrupted' WHERE id=?", (mid,))
             assert (await client.post("/api/chat/send", json={"text": "继续看图"}, headers=SSE)).status_code == 200
 
     asyncio.run(verify())
@@ -1925,7 +1925,7 @@ def test_guarded_stream_retries_and_blocks_unverified_write_claims(reply):
 
     assert list(web.guarded_stream(run, "保存请求"))[-1]["finish"]["reply"] == "未能确认写入成功。"
     assert len(calls) == 2
-    assert "系统纠错" in calls[-1]
+    assert "[Host correction] The previous reply claimed a write" in calls[-1]
 
 
 @pytest.mark.parametrize(("name", "ok", "expected"), [

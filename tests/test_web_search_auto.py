@@ -59,10 +59,10 @@ def test_web_route_matrix(mcp, rejected, capability, explicit, auto):
 
 
 @pytest.mark.parametrize(("backend", "prompt"), [
-    ("native", "使用执行器提供的原生联网工具"),
-    ("builtin", "使用应用提供的内置 web_search / web_fetch"),
-    ("hybrid", "原生工具缺失或调用失败时，直接调用应用提供的内置 web_search / web_fetch"),
-    ("off", "本轮已关闭联网搜索和网页抓取"),
+    ("native", "Use native web tools"),
+    ("builtin", "Use built-in web_search / web_fetch"),
+    ("hybrid", "If unavailable or unsuccessful, use built-in web_search / web_fetch"),
+    ("off", "Web search and fetching are disabled"),
 ])
 def test_web_prompt_stays_in_static_prefix(backend, prompt):
     prepared = prepare_turn(
@@ -74,7 +74,7 @@ def test_web_prompt_stays_in_static_prefix(backend, prompt):
     assert prepared.system_dynamic == "volatile"
     assert prepared.web_mcp is (backend in ("builtin", "hybrid"))
     if backend == "native":
-        assert "内置" not in prepared.system_static
+        assert "built-in" not in prepared.system_static
 
 
 def test_codex_capability_uses_config_and_catalog(monkeypatch, tmp_path):
@@ -467,7 +467,8 @@ def test_agy_main_web_arguments(monkeypatch, web_schemas, mode, builtin):
     monkeypatch.setattr(agy, "managed_process", process)
     monkeypatch.setattr(agy, "read_stdout_line", read)
     events = list(cli_chat.stream(
-        "agy", "default", [{"role": "user", "content": "test"}],
+        "agy", "default", [{"role": "system", "content": "Reply language: English."},
+                           {"role": "user", "content": "test"}],
         web_schemas, web_settings=WebSearchConfig(mode=mode),
     ))
     assert events[-1]["round_end"]["tool_calls"] == []
@@ -477,6 +478,7 @@ def test_agy_main_web_arguments(monkeypatch, web_schemas, mode, builtin):
             "permissions": {"deny": ["read_url(*)", "execute_url(*)"]},
         }
     payload = captured[captured.index("--print") + 1]
+    assert payload.count("Reply language: English.") == 1
     assert ('"name": "web_search"' in payload) is builtin
 
 
@@ -607,7 +609,7 @@ def test_main_session_tracks_mode_backend_and_retry(
     assert retry_turn.session_id == (hybrid_sid if activity else "")
     assert retry_turn.require_session is activity
     if activity:
-        assert "请继续当前用户任务" in retry_turn.user_text
+        assert "Continue the user's task" in retry_turn.user_text
         assert retry_turn.fallback_prompt == ""
         hybrid_save, retired_save = saved[-2:]
         assert hybrid_save[0].endswith("|web=auto:hybrid|web_mcp=1")

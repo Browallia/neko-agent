@@ -15,10 +15,11 @@ LIVE = "s.status IN ('queued','running','waiting_approval')"
 RELATED = "(s.message_id=m.id OR s.anchor_message_id=m.id)"
 SOURCE = f"""m.callback_subtask_id IS NULL AND m.morning_briefing IS NULL
     AND coalesce(m.steer_status, 'done') NOT IN ('queued', 'running')
-    AND NOT m.system_record AND m.merged_into_id IS NULL AND m.topic_id IS NULL AND NOT m.topic_locked
+    AND NOT m.system_record AND m.context_kind NOT IN ('cancelled','compaction')
+    AND m.merged_into_id IS NULL AND m.topic_id IS NULL AND NOT m.topic_locked
     AND NOT EXISTS (SELECT 1 FROM subtasks s WHERE {RELATED} AND {LIVE})"""
 DOMAIN = f"""{SOURCE} AND NOT m.filed AND NOT m.domain_locked AND (
-    m.domain IS NULL OR trim(m.domain) IN ('','仅聊天','null','None') OR NOT m.archived)
+    m.domain IS NULL OR trim(m.domain) IN ('','null','None') OR NOT m.archived)
     AND (m.reply!='' OR m.decision IS NOT NULL OR EXISTS (
         SELECT 1 FROM subtasks s WHERE {RELATED} AND s.status IN ('done','failed','cancelled')))"""
 TOPIC = f"""{SOURCE} AND (m.archived OR m.domain_locked OR t.source_msg_id IS NOT NULL)

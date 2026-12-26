@@ -68,13 +68,13 @@ def test_harness_static_prefix_persona_and_cache_stability(env_home):
             db, domain="work", turn=turn2, text_for_model="帮我看下项目进度"
         )
 
-    assert "像一只安静、机灵、温柔陪伴在身边的猫" in env1.static_prefix
-    assert "专业利落" in env1.static_prefix
-    assert "永远优先" in env1.static_prefix
+    assert "like a quiet, clever, gentle cat" in env1.static_prefix
+    assert "be professional and direct" in env1.static_prefix
+    assert "always take precedence" in env1.static_prefix
     assert env1.prefix_hash == env2.prefix_hash
     assert env1.static_prefix == env2.static_prefix
-    assert "日常" in env1.dynamic_suffix
-    assert "工作" in env2.dynamic_suffix
+    assert "Space: daily" in env1.dynamic_suffix
+    assert "Space: work" in env2.dynamic_suffix
 
     storage.write_behavior("# 交互行为规则\n- 回复尽量简短\n")
     with storage.database() as db:
@@ -801,7 +801,7 @@ def test_harness_wiki_context_budget_excludes_body(monkeypatch):
     context = harness._relevant_wiki_context(None, "搜索", None)
     assert len(context) <= 1200
     assert "read_wiki(page_id=...)" in context
-    assert "page_id=1 · 截至 2026-Q3" in context
+    assert "page_id=1 · As of 2026-Q3" in context
     assert "PRIVATE_BODY" not in context and "UNNEEDED_TITLE" not in context
     assert "可" * 161 not in context
 

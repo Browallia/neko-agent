@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from backend.core import config, storage
+from backend.core import config, i18n, storage
 from backend.core.web_search_config import WebSearchConfig
 from backend.knowledge.router import SECRET
 from backend.plugins import manager as plugins
@@ -40,6 +40,8 @@ from backend.runtime.adapters.base import RunnerResult as RunnerResult
 from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
 from backend.runtime.adapters.process import subtask_env, wait_or_cancel
 from backend.runtime.local_tools import (
+    TOOL_ERROR_PREFIX,
+    TOOL_ERROR_PREFIXES,
     ToolRegistry,
     ToolSpec,
     create_local_tool_registry,
@@ -154,9 +156,14 @@ _REVIEW_CONTRACT = (
     "\n5. " + _ANALYSIS_CLOSEOUT_NOTE
 )
 _OUTPUT_FORMAT_NOTE = (
-    "输出要求：直接用中文交付可验证的结论。长篇分析/设计/评审先在开头写「## 核心结论摘要」"
-    "（3–5 条自洽要点，300–600 字），详细分析、路径与表格放「## 详细正文」；简短任务直接作答。"
+    "Give verifiable conclusions directly. For long analysis, design or review reports, "
+    "start with ## Executive summary (3–5 self-contained points, 300–600 characters), then "
+    "## Details for analysis, paths and tables. Localize headings. Answer short tasks directly."
 )
+
+
+def _language_rule(task):
+    return task.get("_language_rule") or i18n.reply_instruction({})
 
 
 def subtask_sandbox(task: dict) -> str:
@@ -217,7 +224,7 @@ def build_cli_prompt(task: dict, context_messages: list[dict]) -> str:
         parts.append(experience)
 
     # Footer: concise mode contract + output formatting + structured <closeout> protocol
-    footer_items = [task_mode_contract(mode), _OUTPUT_FORMAT_NOTE, closeout.CLOSEOUT_PROMPT_CONTRACT]
+    footer_items = [task_mode_contract(mode), _OUTPUT_FORMAT_NOTE, closeout.CLOSEOUT_PROMPT_CONTRACT, _language_rule(task)]
     parts.append("## 执行边界与结项协议\n" + "\n\n".join(footer_items))
     return "\n\n".join(parts)
 
@@ -228,12 +235,13 @@ def build_followup_prompt(
     new_instruction: str,
     *,
     handoff: str | None = None,
+    include_language: bool = True,
 ) -> str:
     """Build a self-contained continuation prompt when native session resume is unavailable."""
     if task.get("main"):
         return f"{handoff}\n\n{new_instruction}" if handoff else new_instruction
     parts = [
-        f"你正在继续处理后台子任务「{task['title']}」。请基于已有上下文直接执行用户的最新追加要求，用中文输出清晰结论。\n\n"
+        f"你正在继续处理后台子任务「{task['title']}」。请基于已有上下文直接执行用户的最新追加要求，输出清晰结论。\n\n"
         + closeout.CLOSEOUT_PROMPT_CONTRACT
     ]
     dependency_digest = (task.get("_dependency_digest") or "").strip()
@@ -253,8 +261,25 @@ def build_followup_prompt(
             parts.append("## 此前结果摘要\n" + prev)
     if handoff:
         parts.append(handoff)
+    if include_language:
+        parts.append(_language_rule(task))
     parts.append(f"## 最新追加指令\n\n{new_instruction}")
     return "\n\n".join(parts)
+
+
+def _native_worker_prompt(task, context_messages):
+    """Keep a resumed user's text intact. The native system field also covers resume failure."""
+    followup = task.get("_followup_prompt")
+    if not followup:
+        return build_cli_prompt(task, context_messages), "", ""
+    history = task.get("_history_messages") or []
+    handoff = task.get("_handoff_prompt")
+    resumed = bool(task.get("native_session_id"))
+    full = build_followup_prompt(task, history, followup, handoff=handoff, include_language=not resumed)
+    if not resumed:
+        return full, "", ""
+    prompt = f"{handoff}\n\n{followup}" if handoff else followup
+    return prompt, full, task.get("_language_rule", "")
 
 
 def command_label(command):
@@ -396,7 +421,7 @@ async def _stream_agy_builtin(adapter, turn, settings, cancel_event):
             started = time.monotonic()
             yield adapters.RuntimeEvent("step", summarize_step("web", item, status="running"))
             result = await wait_or_cancel(registry.execute(call), cancel_event)
-            status = "failed" if result.startswith("工具错误") else "done"
+            status = "failed" if result.startswith(TOOL_ERROR_PREFIXES) else "done"
             yield adapters.RuntimeEvent("step", summarize_step(
                 "web", item, status=status, duration_ms=int((time.monotonic() - started) * 1000),
             ))
@@ -623,18 +648,7 @@ async def run_codex(
     started = time.monotonic()
     workdir = _safe_workdir(task.get("workdir"))
     timeout = config.SUBTASK_TIMEOUT
-    followup_text = task.get("_followup_prompt")
-    history = list(task.get("_history_messages") or [])
-    handoff = task.get("_handoff_prompt")
-    if followup_text and task.get("native_session_id"):
-        prompt = f"{handoff}\n\n{followup_text}" if handoff else followup_text
-        fallback_prompt = build_followup_prompt(task, history, followup_text, handoff=handoff)
-    elif followup_text:
-        prompt = build_followup_prompt(task, history, followup_text, handoff=handoff)
-        fallback_prompt = ""
-    else:
-        prompt = build_cli_prompt(task, context_messages)
-        fallback_prompt = ""
+    prompt, fallback_prompt, language_rule = _native_worker_prompt(task, context_messages)
 
     model = (task.get("target_model") or "").strip() or "default"
     raw_effort = (task.get("target_effort") or "").strip()
@@ -658,6 +672,7 @@ async def run_codex(
 
     turn = RuntimeTurn(
         messages=[{"role": "user", "content": prompt}],
+        system_static=language_rule,
         provider_id=pid,
         metered_request=metered_request if pid == "codex" and model in codex_deepseek.MODELS
         and task.get("pipeline_key") else None,
@@ -814,18 +829,7 @@ async def run_claude(
         return RunnerResult(text=None, error=f"未配置 {label}")
     started = time.monotonic()
     workdir = _safe_workdir(task.get("workdir"))
-    followup_text = task.get("_followup_prompt")
-    history = list(task.get("_history_messages") or [])
-    handoff = task.get("_handoff_prompt")
-    if followup_text and task.get("native_session_id"):
-        prompt = f"{handoff}\n\n{followup_text}" if handoff else followup_text
-        fallback_prompt = build_followup_prompt(task, history, followup_text, handoff=handoff)
-    elif followup_text:
-        prompt = build_followup_prompt(task, history, followup_text, handoff=handoff)
-        fallback_prompt = ""
-    else:
-        prompt = build_cli_prompt(task, context_messages)
-        fallback_prompt = ""
+    prompt, fallback_prompt, language_rule = _native_worker_prompt(task, context_messages)
 
     model = (task.get("target_model") or "").strip() or (dsh_catalog.choices()[0] if is_dsh else config.CLAUDE_DEFAULT_MODEL)
     raw_effort = (task.get("target_effort") or "").strip()
@@ -836,6 +840,7 @@ async def run_claude(
     sandbox = dsh_subtask_sandbox(task) if is_dsh else subtask_sandbox(task)
     turn = RuntimeTurn(
         messages=[{"role": "user", "content": prompt}],
+        system_static=language_rule,
         model=model,
         workdir=workdir,
         effort=effort,
@@ -1262,7 +1267,7 @@ async def run_api_model(
                             status="running",
                         )
                     )
-                result = "工具错误：本轮工具不可用"
+                result = f"{TOOL_ERROR_PREFIX}：本轮工具不可用"
                 dispatcher = web_registry if tool_name in WEB_TOOLS else registry
                 if tool_name in allowed and dispatcher is not None:
                     result = await dispatcher.execute(
@@ -1272,7 +1277,7 @@ async def run_api_model(
                     )
                 dur_ms = int((time.monotonic() - t_start) * 1000)
                 failed_tool = isinstance(result, str) and (
-                    result.startswith("工具错误") or result.startswith("命令执行失败")
+                    result.startswith(TOOL_ERROR_PREFIXES)
                 )
                 if on_step is not None:
                     await on_step(

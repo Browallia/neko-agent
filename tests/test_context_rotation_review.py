@@ -293,7 +293,8 @@ def test_recent_dialogue_keeps_whole_turns_without_delta_spill():
     assert "旧问题" not in payload and "旧答" not in payload
     assert payload.count(cli_chat._format_dialogue_transcript(history[2:])) == 1
     assert payload.count("最后回复") == 1 and "<turn_delta>" not in payload
-    assert cli_chat._recent_dialogue(history[-2:], 10) == "[助手]\n最后回复"
+    last = "[Assistant]\n最后回复"
+    assert cli_chat._recent_dialogue(history[-2:], len(last)) == last
     history[-1]["content"] = "过长" * 200 + "\n完整末行。"
     tail = cli_chat._recent_dialogue(history, 60)
     assert tail.endswith("完整末行。") and "过长过长" not in tail and len(tail) <= 60

@@ -398,12 +398,12 @@ def test_cli_chat_filters_analysis_phase_and_sanitizes_final_delta(monkeypatch, 
 def test_harness_prompt_enforces_router_worker_layering_and_purity(monkeypatch, tmp_path):
     _init_env(monkeypatch, tmp_path)
     static = harness.build_static_prefix()
-    assert "Router（薄而快）与 Worker（重而慢）硬分层" in static
-    assert "150–500 字" in static
-    assert "回复纯净红线（零自言自语）" in static
-    assert "第一字即面向用户的正式结论或正文" in static
-    assert "完成调研、查看机制、功能盘点" in static
-    assert "必须调用 `present_options`，严禁只在纯文本里手写 `1. / 2.` 编号列表" in static
+    assert "## Router and Worker" in static
+    assert "150–500 characters" in static
+    assert "Never expose drafts, self-talk, or process narration" in static
+    assert "Start with the user-facing conclusion or answer" in static
+    assert "after research, mechanism checks, or feature inventories" in static
+    assert "call `present_options`. Never offer them solely as a numbered text list" in static
 
 
 @pytest.mark.parametrize("with_decision", [False, True])

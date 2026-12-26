@@ -30,12 +30,12 @@ PLUGIN_BRIDGE_PATH = "/internal/plugins/mcp"
 
 _INVOKE_APP_TOOL = types.Tool(
     name="invoke_app_tool",
-    description="调用通过 search_tools 发现的低频应用工具（传入目标工具 name 与 arguments 对象）。",
+    description="Call an app tool discovered via search_tools.",
     inputSchema={
         "type": "object",
         "properties": {
-            "name": {"type": "string", "description": "目标工具名称"},
-            "arguments": {"type": "object", "description": "工具参数对象"},
+            "name": {"type": "string", "description": "Tool name"},
+            "arguments": {"type": "object", "description": "Tool arguments"},
         },
         "required": ["name"],
     },

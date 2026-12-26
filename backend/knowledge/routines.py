@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
-from backend.core import delivery_gate, events, storage, todos
+from backend.core import delivery_gate, events, i18n, storage, todos
 from backend.core.storage import database, propose_memory
 from backend.knowledge import (
     dreaming,
@@ -134,7 +134,7 @@ def update_schedule(sid: int, body: SchedulePatch):
         db.execute("BEGIN IMMEDIATE")
         existing = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
         if not existing:
-            raise HTTPException(404, "任务不存在")
+            raise HTTPException(404, i18n.ui_text(db, "schedule.missing"))
         if body.weekday is not None and existing["kind"] != "weekly_briefing":
             raise HTTPException(422, "仅周报任务支持修改 weekday")
         if existing["kind"] == "custom_watch":
@@ -164,7 +164,7 @@ def delete_schedule(sid: int):
             "DELETE FROM schedules WHERE id=? RETURNING kind", (sid,)
         ).fetchone()
         if not row:
-            raise HTTPException(404, "任务不存在")
+            raise HTTPException(404, i18n.ui_text(db, "schedule.missing"))
         if row["kind"] in ("morning", "weekly_briefing", "custom_watch"):
             # Also refresh open schedule panels on other clients after deleting a watch.
             db.notify("briefing")
@@ -176,6 +176,7 @@ def excerpt(text):
 
 
 def digest(db, now):
+    lang = i18n.output_language(db)
     day = now.date().isoformat()
     since = (now.date() - timedelta(days=1)).isoformat()
     from backend.core import todos as _todos
@@ -183,11 +184,11 @@ def digest(db, now):
     tasks = db.execute("""SELECT content, summary FROM tasks JOIN messages ON source_msg_id=id
                         WHERE status='todo' ORDER BY id DESC LIMIT 10""").fetchall()
     lines = [
-        f"# {day} · 每日早报",
+        f"# {day} · {i18n.t('morning.digest', lang)}",
         "",
-        "## 待办",
+        "## " + i18n.t("morning.todos", lang),
     ]
-    lines.extend([f"- {_todos.summarize_todo(r[0], r[1]) or excerpt(r[0])}" for r in tasks] or ["暂无待办"])
+    lines.extend([f"- {_todos.summarize_todo(r[0], r[1]) or excerpt(r[0])}" for r in tasks] or [i18n.t("morning.no_todos", lang)])
     for key, label in storage.labels(db, active=True).items():
         rows = db.execute(
             """SELECT content,reply,archived,id,created_at FROM memory_entries WHERE domain=?
@@ -206,12 +207,12 @@ def digest(db, now):
         rows = [r for r in rows if r["id"]]
         if rows:
             lines.extend(
-                ["", f"## {label} · {len(rows)} 轮对话，{len(notes)} 条去重记录"]
+                ["", f"## {label} · " + i18n.t("morning.notes", lang, turns=len(rows), notes=len(notes))]
             )
             lines.extend("- " + note for note in notes[:5])
     return (
         "\n".join(lines)
-        + "\n\n## 今日简报\n"
+        + "\n\n## " + i18n.t("morning.today", lang) + "\n"
         + "\n".join("- " + c["text"] for c in dreaming.cards(db, now.date(), now=now))
     )
 
@@ -297,15 +298,16 @@ def _dream_with_budget(now, at, manual, budget):
             loose_ends.scan(now, report)
         except Exception:
             logger.exception("Dreaming 未收尾事项扫描跳过")
+    lang = report.get("language", i18n.DEFAULT_LANGUAGE)
     if budget and (budget.paused or budget.cloud_limit_hit):
-        report["brief_note"] = " ".join(filter(None, (report.get("brief_note"), budget_guard.PAUSE_NOTICE)))
+        report["brief_note"] = " ".join(filter(None, (report.get("brief_note"), "Nightly limit reached; some analysis was skipped." if lang == "en" else budget_guard.PAUSE_NOTICE)))
     elif budget and budget.local_unavailable and not budget.allow_cloud_fallback:
         report["brief_note"] = " ".join(filter(None, (
-            report.get("brief_note"), "本机模型暂时不可用，已用现有资料生成简报。",
+            report.get("brief_note"), "Local model unavailable; briefing based on existing data." if lang == "en" else "本机模型暂时不可用，已用现有资料生成简报。",
         )))
     summary = report["headline"]
     if reclassified:
-        summary += f" · 整理并归类了 {len(reclassified)} 条未归类对话"
+        summary += " · " + i18n.t("dream.filed", lang, n=len(reclassified))
     return report, summary, briefing_day, conflict_data, skills
 
 
@@ -366,7 +368,7 @@ def run(sid, manual=False, now=None):
     with database() as db:
         probe = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
         if not probe:
-            raise HTTPException(404, "任务不存在")
+            raise HTTPException(404, i18n.ui_text(db, "schedule.missing"))
         if not manual and not _due(probe, now):
             return
         if probe["kind"] == "custom_watch":
@@ -434,7 +436,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
             db.execute("BEGIN IMMEDIATE")
             job = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
             if not job:
-                raise HTTPException(404, "任务不存在")
+                raise HTTPException(404, i18n.ui_text(db, "schedule.missing"))
             if not manual and not _due(job, now):
                 if is_dream:
                     dreaming.abort_run()
@@ -453,8 +455,11 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                 message_id, weekly_payload = _publish_weekly_message(
                     db, now, week_key=week_key, plugin_sections=plugin_sections
                 )
+                lang = i18n.output_language(db)
+                dates = f"{weekly_payload['start_date']} – {weekly_payload['end_date']}"
+                span = f" ({dates})" if lang == "en" else f"（{dates}）"
                 lines = [
-                    f"# {weekly_payload['period_key']} · 每周报告（{weekly_payload['start_date']} – {weekly_payload['end_date']}）",
+                    f"# {weekly_payload['period_key']} · {i18n.t('weekly.title', lang)}{span}",
                     "",
                     weekly_payload["headline"],
                 ]
@@ -463,7 +468,8 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                     if sec["kind"] == "plugin_sections"
                 ), [])
                 for sec in published_sections:
-                    lines.append(f"- {sec['title']}：{sec.get('summary') or sec.get('subtitle') or '已更新'}")
+                    text = sec.get("summary") or sec.get("subtitle") or ("Updated" if lang == "en" else "已更新")
+                    lines.append(f"- {sec['title']}" + (": " if lang == "en" else "：") + text)
                 result = "\n".join(lines)
                 if events.has_domain_listeners():
                     domain_events = [
@@ -592,7 +598,7 @@ def run_now(sid: int, feed_only: bool = False):
 def _require_morning_schedule(db, sid):
     job = db.execute("SELECT kind FROM schedules WHERE id=?", (sid,)).fetchone()
     if not job:
-        raise HTTPException(404, "任务不存在")
+        raise HTTPException(404, i18n.ui_text(db, "schedule.missing"))
     if job["kind"] != "morning":
         raise HTTPException(422, "仅晨间简报支持只发到主会话")
 

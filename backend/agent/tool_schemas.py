@@ -8,35 +8,35 @@ _DECISION_QUESTION_FIELDS = {
     "selection_mode": {
         "type": "string",
         "enum": ["single", "multiple"],
-        "description": "默认单选。需要用户勾选多项时填 multiple，支持 2–20 个选项。",
+        "description": "Single by default; multiple for checklists.",
     },
-    "min_select": {"type": "integer", "minimum": 0, "description": "多选最少勾选数，默认 1"},
+    "min_select": {"type": "integer", "minimum": 0, "description": "Default 1"},
     "max_select": {
         "type": ["integer", "null"],
         "minimum": 0,
-        "description": "多选最多勾选数，缺省或 null 时可全选",
+        "description": "Omit or null for all.",
     },
-    "submit_label": {"type": "string", "description": "多选提交按钮，最多 20 字，默认确认采纳"},
-    "detail_display": {**_DECISION_DETAIL_DISPLAY, "description": "多选详情默认折叠"},
+    "submit_label": {"type": "string", "description": "Checklist button, max 20 chars"},
+    "detail_display": {**_DECISION_DETAIL_DISPLAY, "description": "Collapsed by default"},
 }
 _DECISION_OPTION_FIELDS = {
-    "id": {"type": "string", "description": "可选的稳定选项编号"},
-    "label": {"type": "string", "description": "简洁清晰的标题，多选建议控制在 12 字以内"},
-    "description": {"type": "string", "description": "选项的补充说明"},
-    "recommended": {"type": "boolean", "description": "推荐项，单选每题最多一项，多选可推荐多项"},
+    "id": {"type": "string", "description": "Stable option ID"},
+    "label": {"type": "string", "description": "Short title, ideally <=12 chars"},
+    "description": {"type": "string", "description": "Option details"},
+    "recommended": {"type": "boolean", "description": "At most one for single choice."},
     "action": {
         "type": "string",
         "enum": ["dismiss", "cancel"],
-        "description": "仅限单选，用于关闭确认卡，不发送聊天消息。",
+        "description": "Single choice: close without sending a message.",
     },
-    "default_selected": {"type": "boolean", "description": "多选时是否默认勾选"},
-    "group": {"type": "string", "description": "多选分组标题，最多 24 字"},
-    "detail_display": {**_DECISION_DETAIL_DISPLAY, "description": "覆盖本题的多选详情展示方式"},
-    "detail_meta": {"type": "string", "description": "多选详情末尾的备注，最多 40 字"},
+    "default_selected": {"type": "boolean", "description": "Prechecked for multiple choice"},
+    "group": {"type": "string", "description": "Checklist group, max 24 chars"},
+    "detail_display": {**_DECISION_DETAIL_DISPLAY, "description": "Override display for this option"},
+    "detail_meta": {"type": "string", "description": "Detail footer, max 40 chars"},
 }
 _DECISION_OPTIONS = {
     "type": "array",
-    "description": "预设选项，单选 2–6 项，多选 2–20 项",
+    "description": "2–6 single or 2–20 multiple choices",
     "items": {"type": "object", "properties": _DECISION_OPTION_FIELDS, "required": ["label"]},
 }
 
@@ -45,7 +45,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "read_skill",
-            "description": "按 slug 只读获取已保存的 Skill 正文。",
+            "description": "Read a saved skill by slug.",
             "parameters": {
                 "type": "object",
                 "properties": {"slug": {"type": "string"}},
@@ -58,63 +58,61 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "dispatch_subtask",
-            "description": "异步派发后台子任务。",
+            "description": "Dispatch a background task.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "title": {
                         "type": "string",
-                        "description": "子任务标题，最多 50 字",
+                        "description": "Max 50 chars",
                     },
                     "prompt": {
                         "type": "string",
-                        "description": "给执行器的自包含指令。",
+                        "description": "Self-contained instructions",
                     },
                     "task_mode": {
                         "type": "string",
                         "enum": ["execute", "design", "review", "research"],
                         "description": (
-                            "默认 execute（实现）；design（只读设计）、review（只读评审）、research（调研）。"
+                            "Default execute; design and review are read-only."
                         ),
                     },
                     "task_kind": {
                         "type": "string",
                         "enum": ["simple", "complex", "code"],
-                        "description": "simple=简单查询或文字工作，complex=复杂分析，code=开发。",
+                        "description": "simple for lookup or writing, complex for analysis, code for development.",
                     },
                     "target_provider": {
                         "type": "string",
-                        "description": "执行器名称或 auto",
+                        "description": "Runner or auto",
                     },
                     "target_model": {
                         "type": "string",
-                        "description": "模型名，省略使用执行器默认模型",
+                        "description": "Omit for runner default",
                     },
                     "target_effort": {
                         "type": "string",
-                        "description": "推理强度（如 low/medium/high/xhigh），按模型能力适配；省略时按任务自动匹配。",
+                        "description": "Model-aware effort (low/medium/high/xhigh); omit for automatic selection by task.",
                     },
                     "workdir": {
                         "type": "string",
-                        "description": "工作目录，仅本地 CLI 生效",
+                        "description": "Local CLI only",
                     },
                     "depends_on": {
                         "type": "array",
                         "items": {"type": "integer"},
-                        "description": "前置任务 ID，均进入终态后注入结项摘要并调度。",
+                        "description": "Wait for these IDs, then inject closeouts.",
                     },
                     "dependency_mode": {
                         "type": "string",
                         "enum": ["queue", "pipeline"],
                         "default": "queue",
-                        "description": "queue 各自汇报；pipeline 由下游汇报，review/design 前置仍独立。",
+                        "description": "Separate reports or downstream only; review/design still report.",
                     },
                     "on_dep_fail": {
                         "type": "string",
                         "enum": ["fail", "skip", "continue"],
-                        "description": "前置交付门控：fail（默认）要求全部 done；skip 遇未成功则取消；"
-                                       "continue 接受 partial / blocked / failed / waiting_auth 后继续。"
-                                       "有待修发现的完整评审仍可为 done。",
+                        "description": "fail (default) requires all done; skip cancels; continue accepts partial, blocked, failed or waiting_auth. A review with findings can be done.",
                     },
                 },
                 "required": ["prompt"],
@@ -125,18 +123,18 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "list_subtasks",
-            "description": "列出最近的后台子任务及其状态（queued/running/paused_budget/done/failed/cancelled）与结果摘要。",
+            "description": "List recent tasks with status and result previews.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "status": {
                         "type": "string",
                         "enum": ["queued", "running", "paused_budget", "done", "failed", "cancelled"],
-                        "description": "可选状态过滤",
+                        "description": "Filter by status",
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "返回数量，1-20，默认 8",
+                        "description": "1–20, default 8",
                     },
                 },
             },
@@ -146,21 +144,21 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "get_subtask_result",
-            "description": "巡检指定子任务：获取完整结果、报告路径、执行步骤、触及文件、运行中实时终端尾段与结项 closeout。",
+            "description": "Inspect full result, report path, steps, files, live output and closeout.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "subtask_id": {
                         "type": "integer",
-                        "description": "子任务 ID",
+                        "description": "Task ID",
                     },
                     "include_steps": {
                         "type": "boolean",
-                        "description": "可选：是否返回最近执行步骤与触及文件，默认 false",
+                        "description": "Include recent steps and files (default false)",
                     },
                     "tail_live_chars": {
                         "type": "integer",
-                        "description": "可选：返回运行中实时输出缓冲尾段字符数，默认 1000，上限 8000",
+                        "description": "Live tail chars, default 1000, max 8000",
                     },
                 },
                 "required": ["subtask_id"],
@@ -214,24 +212,23 @@ TOOLS = [
         "function": {
             "name": "send_subtask_message",
             "description": (
-                "向运行中的后台子任务追加要求或立即纠偏，或基于原上下文唤醒已完成/失败/已停止的子任务续跑。"
-                "当用户对同主题的运行中或刚完成子任务补充要求、追问、加检查项或纠偏时，优先调用此工具而非新开 dispatch_subtask。"
+                "Add to or steer a running task, or resume a finished, failed or stopped task. Prefer this to dispatch for same-topic follow-ups."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "subtask_id": {
                         "type": "integer",
-                        "description": "目标后台子任务的真实数字编号（来自最近后台子任务或 list_subtasks）",
+                        "description": "Real ID from recent tasks or list_subtasks",
                     },
                     "message": {
                         "type": "string",
-                        "description": "要追加的补充说明、追问或纠偏指令（不超过 4000 字）",
+                        "description": "Follow-up or correction, max 4000 chars",
                     },
                     "mode": {
                         "type": "string",
                         "enum": ["queue", "steer"],
-                        "description": "queue=顺延追加（当前轮结束后执行，默认）；steer=立即纠偏（软中断当前轮并立刻切入新指令）",
+                        "description": "queue after this turn (default) or steer immediately.",
                     },
                 },
                 "required": ["subtask_id", "message"],
@@ -242,21 +239,21 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "search_memory",
-            "description": "按关键词或场景检索用户的历史记录、笔记、支出、股票笔记、健康数据和记忆。",
+            "description": "Search history, notes, expenses, investments, health and memories.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "搜索关键词，留空则返回该场景最近记录",
+                        "description": "Keywords; empty for recent records",
                     },
                     "domain": {
                         "type": "string",
-                        "description": "可选场景过滤",
+                        "description": "Space slug",
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "返回条数，默认 8",
+                        "description": "Default 8",
                     },
                 },
             },
@@ -373,42 +370,41 @@ TOOLS = [
         "function": {
             "name": "present_options",
             "description": (
-                "展示确认卡。单题用 question + options，多题用 questions；可并选时用 selection_mode: multiple。"
-                "自定义回复和自主决策入口由系统提供。"
+                "Use question + options or questions. Use selection_mode: multiple for checklists. The host provides custom reply and delegation."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "preference_conflict": {
                         "type": "string",
-                        "description": "与记忆冲突时单独提交差异简述，勿含私密细节。",
+                        "description": "Submit only a brief difference, no private details.",
                     },
                     "title": {
                         "type": "string",
-                        "description": "卡片标题，最多 24 字",
+                        "description": "Max 24 chars",
                     },
                     "body": {
                         "type": "string",
-                        "description": "完整回复正文，支持 Markdown。",
+                        "description": "Full Markdown reply",
                     },
                     "lead": {
                         "type": "string",
-                        "description": "未传 body 时的简短说明。",
+                        "description": "Brief intro if no body",
                     },
                     "question": {
                         "type": "string",
-                        "description": "单题问题",
+                        "description": "Single question",
                     },
                     **_DECISION_QUESTION_FIELDS,
                     "options": _DECISION_OPTIONS,
                     "questions": {
                         "type": "array",
-                        "description": "2–4 个并列确认项",
+                        "description": "2–4 questions",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "id": {"type": "string"},
-                                "prompt": {"type": "string", "description": "该确认项的问题说明"},
+                                "prompt": {"type": "string", "description": "Question text"},
                                 **_DECISION_QUESTION_FIELDS,
                                 "options": _DECISION_OPTIONS,
                             },
@@ -417,11 +413,11 @@ TOOLS = [
                     },
                     "allow_custom": {
                         "type": "boolean",
-                        "description": "是否允许自定义文本回复，默认 true",
+                        "description": "Allow free text (default true)",
                     },
                     "allow_delegate": {
                         "type": "boolean",
-                        "description": "是否提供「交给助手自主决策」快捷入口，默认 true",
+                        "description": "Offer delegation (default true)",
                     },
                 },
             },
@@ -472,15 +468,15 @@ register(
 )
 register(
     "read_wiki",
-    "用 query 搜索最多 6 张 Wiki 摘要卡片，可按 space_slug 筛选。命中后用 page_id 精读正文、演进、关联和来源。核对 complete；用户要求全文或逐条核验时，按 read_full_hint 补读。",
+    "Search up to 6 Wiki cards by query and optional space_slug; read by page_id. Check complete and follow read_full_hint for full text or verification.",
     query=string,
     space_slug=string,
     page_id=integer,
     level={"type": "string", "enum": ["outline", "full", "trace"],
-           "description": "传 page_id 时：outline 标题大纲，full 正文（默认），trace 原话与原件来源。"},
-    as_of={"type": "string", "description": "历史版本：YYYY-MM-DD、ISO 时间或 Wiki 快照编号。"},
-    include_timeline={"type": "boolean", "description": "省略返回最近 5 条，true 返回全部，false 省略演进。"},
-    max_chars={"type": "integer", "minimum": 1, "default": 6000, "description": "精读正文字符上限。"},
+           "description": "With page_id: headings, full text (default), or source trace."},
+    as_of={"type": "string", "description": "Date, ISO timestamp or snapshot ID"},
+    include_timeline={"type": "boolean", "description": "Latest 5 by default; true for all, false for none."},
+    max_chars={"type": "integer", "minimum": 1, "default": 6000, "description": "Body character limit"},
 )
 register(
     "save_to_wiki", "将重要结论收入活专页，提供 content 或 message_id", wiki.Compile
@@ -504,21 +500,18 @@ def choices(*values):
 
 register(
     "manage_todo",
-    "明确要求才建待办，create 提供 content 和凝练的 summary（10-30字，包含具体对象与动作，避免无上下文代词）。"
-    "用户指定具体提醒时间时，将相对日期换算为具体日期并单独传 due_at，仅写入 content 不会定时提醒。"
-    "其他操作提供 message_id，reschedule 修改或清除提醒时间。",
+    "Create only on explicit request with content and summary. For timed reminders resolve relative dates and pass due_at separately. Other actions require message_id.",
     action=choices("create", "complete", "reopen", "delete", "reschedule"),
     required=("action",),
     content=string,
     summary={
         "type": "string",
-        "description": "可选：10-30 字的一句话待办简短总结，包含具体对象和动作，方便在顶栏和早报里一眼看懂。",
+        "description": "Concrete action and object, 10–30 chars",
     },
     message_id=integer,
     due_at={
         "type": ["string", "null"],
-        "description": "系统本地时间 YYYY-MM-DD HH:MM[:SS]，例如 2026-12-19 14:00。"
-        "仅在 create 或 reschedule 时传入，reschedule 传 null 可清除提醒。",
+        "description": "Local YYYY-MM-DD HH:MM[:SS] for create/reschedule. Null clears on reschedule.",
     },
 )
 register(
@@ -529,16 +522,16 @@ register(
     probe=choices(*checks.PROBES),
 )
 for name, purpose in (
-    ("manage_profile", "仅管理个人画像中的私人事实，不写做事方式。"),
+    ("manage_profile", "Private profile facts only, not behavior. "),
     (
         "manage_behavior",
-        "仅管理共享交互规则，包括做事方式、条件、例外和派活偏好，不写私人事实。",
+        "Shared behavior, conditions, exceptions and delegation preferences only. No private facts. ",
     ),
 ):
     register(
         name,
         purpose
-        + "先 list，已有相同条目无需操作。remove/replace 的 content 必须是原文，replace 提供 replacement。",
+        + "List first; avoid duplicates. Remove/replace exact content; supply replacement for replace.",
         action=choices("list", "add", "remove", "replace"),
         required=("action",),
         content=string,
@@ -580,15 +573,14 @@ register(
 )
 register(
     "search_tools",
-    "按工具名或用途查找低频工具及用户配置的 MCP 工具。发现外部工具后，只有用户明确要求使用相应外部服务时才可调用。",
+    "Find infrequent or MCP tools by name or purpose. Use external services only on explicit request.",
     required=("query",),
     query=string,
 )
 
 register(
     "schedule_continuation",
-    "为用户已授权的下一步创建自动续跑。前置子任务结束后主会话会自动执行 instruction。"
-    "只有用户已授权的工作可以写入指令。续跑创建后续计划时继承当前链的跳数上限。",
+    "Run only user-authorized instructions in main chat after dependencies finish. Nested plans inherit the hop limit.",
     required=("wait_for_subtask_ids", "instruction"),
     wait_for_subtask_ids={"type": "array", "items": integer, "minItems": 1, "maxItems": 32},
     instruction=string,
@@ -605,10 +597,10 @@ register("list_continuations", "查看最近的自动续跑计划、触发条件
 
 register(
     "attach_reply_image",
-    "发图：将本机 PNG/JPEG/WebP/GIF 图片附到本轮回复。path 或续跑提供的 media_id 二选一。",
-    path={"type": "string", "description": "本机图片路径。相对路径以当前工作目录为准，支持 ~/ 前缀"},
-    media_id={"type": "string", "description": "本次续跑交付数据中的图片 ID"},
-    caption={"type": "string", "description": "可选图注，最多 200 字"},
+    "Attach a local PNG/JPEG/WebP/GIF by path or continuation media_id, not both.",
+    path={"type": "string", "description": "Local path; relative to cwd or ~/"},
+    media_id={"type": "string", "description": "Image ID from this continuation"},
+    caption={"type": "string", "description": "Max 200 chars"},
 )
 
 CORE_TOOLS = {
@@ -634,21 +626,21 @@ MCP_DISCOVERY_TOOLS = {
 }
 
 TOOL_HINTS = {
-    "list_todos": ("待办", "任务清单", "to-do", "todo"),
+    "list_todos": ("待办", "任务清单", "to-do", "todo", "my tasks", "task list"),
     "manage_echo": ("复盘", "回看", "echo"),
     "manage_profile": ("画像", "个人资料", "私人事实", "个人信息", "记住", "记下来", "记下", "remember", "profile"),
     "save_to_wiki": ("wiki", "知识库", "活专页"),
     "attach_reply_image": ("发图", "把图发", "发送图片", "展示图片", "预览图", "示意图", "设计图", "截图", "图表", "画一张", "给我看"),
-    "manage_todo": ("待办", "提醒", "别忘", "to-do", "todo"),
+    "manage_todo": ("待办", "提醒", "别忘", "to-do", "todo", "remind", "don't forget"),
     "cancel_continuation": ("续跑", "延续计划", "auto-continue", "continuation"),
     "list_continuations": ("续跑", "延续计划", "auto-continue", "continuation"),
-    "manage_schedule": ("定时", "早报", "夜间", "dreaming", "每天", "盯梢", "监控变化"),
-    "manage_space": ("空间", "新建空间", "归档空间", "重命名空间", "合并空间"),
-    "assign_space": ("归类到", "归入", "移到空间", "改空间"),
+    "manage_schedule": ("定时", "早报", "夜间", "dreaming", "每天", "盯梢", "监控变化", "schedule a", "briefing", "watch for"),
+    "manage_space": ("空间", "create space", "new space", "rename space", "merge spaces", "archive space", "manage spaces"),
+    "assign_space": ("归类到", "归入", "移到空间", "改空间", "assign to", "move to space", "file under"),
     "manage_routing_rule": ("默认执行器", "路由", "默认模型", "全局路由"),
     "log_record": ("记账", "支出", "花了", "交易", "买入", "卖出", "健康记录"),
     "cancel_subtask": ("取消任务", "停止任务", "停掉", "终止子任务", "停止子任务", "取消子任务", "cancel subtask"),
-    "retry_subtask": ("重试任务", "重跑", "重新跑", "重试子任务", "指定其他模型"),
+    "retry_subtask": ("重试任务", "重跑", "重新跑", "重试子任务", "指定其他模型", "retry subtask", "retry task"),
     "toggle_todo": ("勾选", "完成待办", "划掉待办"),
     "read_skill": ("skill", "技能"),
     "check_cli": ("核验", "登录状态", "授权", "检查 cli"),

@@ -27,7 +27,14 @@ def rhythm(db, today=None):
     return metrics
 
 
-def tags(m):
+def tags(m, language="zh-CN"):
+    if language == "en":
+        return [
+            f"{label} {m[key]}{unit}" for key, label, unit in (
+                ("sleep_hours", "Sleep", " h"), ("sleep_avg", "7-day average", " h"),
+                ("heart_rate", "Heart rate", " bpm"), ("steps", "Steps", ""),
+            ) if m[key] is not None
+        ]
     return [
         f"{label} {m[k]}{unit}"
         for k, label, unit in [

@@ -124,6 +124,7 @@ _BLOCKER_ALIASES = {
     **dict.fromkeys(("human_gate", "human", "auth", "approval", "decision", "人工", "人工确认", "授权"), "human_gate"),
     **dict.fromkeys(("env_sandbox", "sandbox", "env", "environment", "沙箱", "环境", "环境受限"), "env_sandbox"),
 }
+_NEXT_PREFIX = "- **可选下一步**："
 _INCOMPLETE_LABELS = {"partial": "部分完成", "blocked": "受阻", "failed": "失败"}
 _ASYNC_WRAPUP_RE = re.compile(
     r"(?:(?:结项|退出|队列空闲|重启)(?:后|时).{0,28}(?:重启|核验|验证|收尾|执行|完成)"
@@ -669,17 +670,18 @@ def delivery_notice(
         return ""
     if not risk and status not in _INCOMPLETE_LABELS:
         return ""
-    label = "待收尾" if status == "partial" and has_async_wrapup(data, sandbox=sandbox) else _INCOMPLETE_LABELS.get(
+    pending_wrapup = status == "partial" and has_async_wrapup(data, sandbox=sandbox)
+    label = "待收尾" if pending_wrapup else _INCOMPLETE_LABELS.get(
         status, "交付风险"
     )
-    if not risk and label == "待收尾" and _ASYNC_WRAPUP_RE.search(answer):
+    if not risk and pending_wrapup and _ASYNC_WRAPUP_RE.search(answer):
         return ""
     return f"> **{label}**：{risk}" if risk else f"> **{label}**"
 
 
 def receipt_body(text: str) -> str:
     body, _, last = text.rpartition("\n\n")
-    if (last or text).startswith("- **可选下一步**："):
+    if (last or text).startswith(_NEXT_PREFIX):
         text = body
         body, _, last = text.rpartition("\n\n")
     return body if _RISK_NOTE_RE.fullmatch(last or text) else text
@@ -731,7 +733,7 @@ def format_closeout_receipt(
         if not has_report:
             next_step = _clean_value(closeout.get("next") or "")
             if next_step and next_step != "[已隐藏]":
-                lines.append(f"- **可选下一步**：{next_step}")
+                lines.append(_NEXT_PREFIX + next_step)
         return "\n\n".join(lines) or "后台任务已完成。"
 
     details: list[str] = []

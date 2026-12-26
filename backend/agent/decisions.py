@@ -20,6 +20,7 @@ MAX_DESC_LEN = 160
 MAX_CUSTOM_LEN = 1200
 MAX_LEAD_LEN = 600
 MAX_BODY_LEN = 12000
+DEFAULT_TITLE = "请确认"
 DEFAULT_DELEGATE_LABEL = "交给助手自主决策"
 
 _FENCE_RE = re.compile(
@@ -265,7 +266,7 @@ def normalize_decision(
         raise ValueError("至少需要 1 个确认项")
 
     if not title:
-        title = "请确认以下事项" if len(questions) > 1 else "请确认"
+        title = "请确认以下事项" if len(questions) > 1 else DEFAULT_TITLE
 
     decision = {
         "version": 1,

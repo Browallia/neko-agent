@@ -166,17 +166,7 @@ def change(mid: int, body: Change):
                 db.execute(f"DELETE FROM {table} WHERE source_msg_id=?", (mid,))
             if remember and domain:
                 receipt = record(db, mid, domain, row["content"], allow_task=False)
-                if (
-                    row["archived"]
-                    and row["domain"]
-                    and row["reply"]
-                    in (
-                        record(None, mid, row["domain"], row["content"]),
-                        record(
-                            None, mid, row["domain"], row["content"], allow_task=False
-                        ),
-                    )
-                ):
+                if row["context_kind"] == "offline_receipt":
                     db.execute("UPDATE messages SET reply=? WHERE id=?", (receipt, mid))
                     storage.sync_message_fts(db, mid, row["content"], receipt)
             for key in {row["domain"], domain}:

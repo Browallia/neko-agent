@@ -35,6 +35,8 @@ from backend.runtime.tool_output import (
 )
 from backend.safety.secret_detector import SECRET, redact_secrets
 
+TOOL_ERROR_PREFIX = "工具错误"
+TOOL_ERROR_PREFIXES = (TOOL_ERROR_PREFIX, "命令执行失败", "Tool error:", "Command failed:")
 COMMAND_OUTPUT_BYTES = 256 * 1024
 ENV_LIMIT = 65536
 DEFAULT_COMMAND_TIMEOUT = 30.0
@@ -309,7 +311,7 @@ class ToolRegistry:
                     if not broker.verify_and_consume_token(
                         grant.token, decision.fingerprint
                     ):
-                        return self.sanitize("工具错误：审批一次性令牌无效或已过期")
+                        return self.sanitize(f"{TOOL_ERROR_PREFIX}：审批一次性令牌无效或已过期")
 
             if on_progress is not None:
                 label = (
@@ -339,7 +341,7 @@ class ToolRegistry:
         except asyncio.CancelledError:
             raise
         except (KeyError, ValueError, TypeError, OSError, RuntimeError) as exc:
-            result = f"工具错误：{exc}"
+            result = f"{TOOL_ERROR_PREFIX}：{exc}"
         try:
             return encode(format_tool_output(
                 result, spec.output_policy if spec else "compact",
@@ -348,7 +350,7 @@ class ToolRegistry:
                 artifact_scope=scope,
             ))
         except (ValueError, TypeError, RecursionError):
-            return "工具错误：输出格式无效"
+            return f"{TOOL_ERROR_PREFIX}：输出格式无效"
 
     def _sanitize_tool_result(self, text: str) -> str:
         for fn in self._sanitizers:
@@ -779,6 +781,18 @@ class LocalTools:
         *,
         cancel_event: asyncio.Event | None = None,
     ) -> str:
+        code, output = await self.run_command_result(command, cwd, timeout_sec, cancel_event=cancel_event)
+        status = f"退出码 {code}" if code is not None else "命令超时"
+        return status + "\n" + output
+
+    async def run_command_result(
+        self,
+        command: str,
+        cwd: str | None = None,
+        timeout_sec: float = DEFAULT_COMMAND_TIMEOUT,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> tuple[int | None, str]:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("subtask cancelled")
         if timeout_sec is None:
@@ -835,7 +849,7 @@ class LocalTools:
             if cancel_event is not None
             else None
         )
-        status = ""
+        code = None
         try:
             wait_tasks: list[asyncio.Task[Any]] = [drain_task]
             if cancel_task is not None:
@@ -851,9 +865,7 @@ class LocalTools:
             ):
                 raise asyncio.CancelledError("subtask cancelled")
             if drain_task in done:
-                status = f"退出码 {drain_task.result()}"
-            else:
-                status = "命令超时"
+                code = drain_task.result()
         finally:
             if proc.returncode is None:
                 try:
@@ -873,8 +885,8 @@ class LocalTools:
                 await _kill_process_group(proc)
 
         if overflow:
-            return status + "\n输出超过 256 KB。请缩小命令输出范围后重试。"
-        return status + "\n" + data.decode("utf8", "replace")
+            return code, "输出超过 256 KB。请缩小命令输出范围后重试。"
+        return code, data.decode("utf8", "replace")
 
     def specs(self) -> list[ToolSpec]:
         bindings = {

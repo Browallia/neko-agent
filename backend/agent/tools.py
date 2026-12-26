@@ -12,7 +12,7 @@ from fastapi import HTTPException
 
 from backend.agent import checks, decisions, memory_trust, preferences
 from backend.agent.tool_schemas import PREFERENCE_TOOLS
-from backend.core import config, media, storage, todos
+from backend.core import config, i18n, media, storage, todos
 from backend.core.storage import (
     database,
     get_settings,
@@ -22,7 +22,7 @@ from backend.core.storage import (
     write_profile,
 )
 from backend.knowledge import echoes, routines, semantic_router, skills, topics, wiki
-from backend.knowledge.router import LABELS, SECRET
+from backend.knowledge.router import SECRET
 from backend.runtime import continuations, subtasks
 from backend.runtime.provider_registry import registry as runtime_registry
 
@@ -172,11 +172,11 @@ def write_record(name, args, turn):
             if existing_todo:
                 mid = existing_todo["source_msg_id"]
             else:
-                receipt = "已加入待办。" if todo else "已写入记录。"
+                receipt = i18n.ui_text(db, "todo.added" if todo else "note.saved")
                 source_mid = orig_mid if todo else None
                 inserted = db.execute(
-                    """INSERT INTO messages(domain,content,reply,created_at,archived,filed,system_record,topic_id,topic_parent)
-                       VALUES (?,?,?,?,1,1,1,
+                    """INSERT INTO messages(domain,content,reply,created_at,archived,filed,system_record,context_kind,topic_id,topic_parent)
+                       VALUES (?,?,?,?,1,1,1,'filing_receipt',
                          (SELECT topic_id FROM messages WHERE id=? AND domain=?),
                          (SELECT id FROM messages WHERE id=? AND domain=?)) RETURNING id,topic_id""",
                     (
@@ -203,8 +203,7 @@ def write_record(name, args, turn):
                      AND coalesce(domain_locked,0)=0
                      AND (
                        domain IS NULL
-                       OR trim(domain)=''
-                       OR domain='仅聊天'
+                       OR trim(domain) IN ('','null','None')
                        OR (domain=? AND archived=0)
                      )""",
                     (domain, orig_mid, domain),
@@ -930,7 +929,7 @@ def execute_tool(
                 safe_rows.append(
                     {
                         "id": r.get("id"),
-                        "domain": LABELS.get(r.get("domain", ""), r.get("domain")),
+                        "domain": r.get("domain"),
                         "created_at": r.get("created_at"),
                         "content": c,
                         "reply": rep,

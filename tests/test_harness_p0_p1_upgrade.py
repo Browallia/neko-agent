@@ -258,7 +258,7 @@ def test_p0_1_static_dynamic_separation_and_turn_context_in_mcp_mode(isolated_en
             (subtasks.now(),),
         ).lastrowid
 
-    sys_msg = "STATIC_PREFIX_CONTENT\n\n---\n## 本轮动态上下文\n日期：2026-12-20｜场景：工作\n## 当前未闭环账本（实时真值）\n- 进行中子任务：#1"
+    sys_msg = "STATIC_PREFIX_CONTENT" + harness.DYNAMIC_SEP + "Date: 2026-12-20 | Space: work\n## Open items (live)\n- Subtasks: #1"
     mcp_ctx = {"turn": {"id": mid}, "core_tools": sorted(tool_schemas.CORE_TOOLS), "blocked_tools": []}
 
     list(
@@ -276,7 +276,7 @@ def test_p0_1_static_dynamic_separation_and_turn_context_in_mcp_mode(isolated_en
     turn = captured[0]
     # Static prefix stays pure; volatile dynamic context never enters system_static / developerInstructions.
     assert "STATIC_PREFIX_CONTENT" in turn.system_static
-    assert "当前未闭环账本" not in turn.system_static
+    assert "Open items" not in turn.system_static
     assert turn.system_dynamic == ""
     assert turn.system_prompt == turn.system_static
     # Dynamic context + 1-line cold numeric header live inside <turn_context> prefix of user_text.
@@ -285,7 +285,7 @@ def test_p0_1_static_dynamic_separation_and_turn_context_in_mcp_mode(isolated_en
     assert "[ctx:" in turn.user_text
     assert "active_subtasks:" in turn.user_text
     assert f"turn:#{mid}" in turn.user_text
-    assert "当前未闭环账本" in turn.user_text
+    assert "Open items" in turn.user_text
     assert turn.user_text.endswith("帮我看下进展")
 
 
@@ -437,7 +437,7 @@ def test_p0_1_storage_context_messages_eliminates_double_injection_when_ledger_p
             recent_limit=1,
         )
         sys_text = msgs[0]["content"]
-        assert "最近后台子任务状态" not in sys_text
+        assert "Recent background tasks" not in sys_text
         assert "提交季度报告" not in sys_text
         assert "架构评审纪要" not in sys_text
 
@@ -719,14 +719,14 @@ def test_p0_2_subtasks_persist_task_kind_task_mode_and_auto_effort_without_400(i
 def test_p0_2_tool_schemas_and_harness_remove_anti_effort_wording(isolated_env, monkeypatch):
     dispatch = next(t for t in tool_schemas.TOOLS if t["function"]["name"] == "dispatch_subtask")
     props = dispatch["function"]["parameters"]["properties"]
-    assert "仅在用户指定" not in props["target_effort"]["description"]
-    assert "自动匹配" in props["target_effort"]["description"]
+    assert "only when requested" not in props["target_effort"]["description"]
+    assert "automatic selection by task" in props["target_effort"]["description"]
     assert props["task_mode"]["enum"] == ["execute", "design", "review", "research"]
 
     monkeypatch.setattr(subtasks, "routes", lambda: {"codex": ["default"], "claude": ["default"]})
     block = harness._runner_catalog_block()
     assert "effort可省" not in block
-    assert "effort自动升档" in block
+    assert "auto effort escalation" in block
 
 
 def test_p0_2_agy_adapter_passes_effort_when_supported_and_read_only_when_sandboxed(isolated_env, monkeypatch):
@@ -795,7 +795,7 @@ def test_p0_2_agy_adapter_passes_effort_when_supported_and_read_only_when_sandbo
 
 def test_p0_3_core_rules_and_task_mode_read_only_sandbox(isolated_env, monkeypatch):
     assert 'task_mode="design"' in harness.CORE_RULES
-    assert "反锚定" in harness.CORE_RULES
+    assert "Avoid anchoring the brief" in harness.CORE_RULES
     assert "read-only" in harness.CORE_RULES
 
     assert runners.subtask_sandbox({"task_mode": "design"}) == "read-only"
@@ -1083,5 +1083,5 @@ def test_wiki_index_pinned_then_recent_top_twelve(isolated_env):
             db, domain="work", turn={"id": 1, "domain": "work", "content": "你好"}, text_for_model="你好",
         )
         heading, *pointers = env.wiki_index.splitlines()
-        assert "最多 12 条" in heading and "index.md" not in heading
+        assert "up to 12" in heading and "index.md" not in heading
         assert pointers == expected

@@ -208,8 +208,8 @@ async def stream_with_web(
     if activity:
         # Resume the interrupted turn with its existing tool history and avoid repeating writes.
         continuation = (
-            "原生搜索未完成。请继续当前用户任务，使用现在提供的内置联网工具。"
-            "沿用此会话的已有信息和操作记录，勿重跑已经执行的命令或文件修改。"
+            "Native search did not finish. Continue the user's task with the built-in web tools. "
+            "Use existing session context; do not repeat commands or edits."
         )
         request = replace(
             request,

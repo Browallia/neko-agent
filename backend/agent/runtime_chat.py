@@ -137,7 +137,7 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
                     {
                         "id": call.get("id") or f"ollama_err_{idx}",
                         "name": name,
-                        "error": f"工具「{name}」不在本轮可用工具中，请只调用本轮提供的工具。",
+                        "error": f"Unavailable tool: {name}. Use only listed tools.",
                     }
                 )
         calls = valid_calls

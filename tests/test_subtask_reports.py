@@ -362,9 +362,10 @@ def test_fallback_summary_trims_at_complete_sentence_and_item_boundaries():
 
 def test_build_cli_prompt_guides_harness_summary_format():
     prompt = runners.build_cli_prompt({"title": "架构审查", "prompt": "请审查调度器"}, [])
-    assert "## 核心结论摘要" in prompt
-    assert "300–600 字" in prompt
-    assert "## 详细正文" in prompt
+    assert "## Executive summary" in prompt
+    assert "300–600 characters" in prompt
+    assert "## Details" in prompt and "Localize headings" in prompt
+    assert "Reply in natural Simplified Chinese" in prompt
 
 
 def test_closeout_round_trips_multiline_markdown_and_hides_receipt_details():

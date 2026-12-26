@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import stat
 from pathlib import Path
 
@@ -279,7 +280,7 @@ def test_cli_chat_mcp_mode_delivers_card_and_uses_tool_body(isolated_env, monkey
             "codex",
             "default",
             [
-                {"role": "system", "content": "STATIC_PART\n\n---\n## 本轮动态上下文\nDYNAMIC_PART"},
+                {"role": "system", "content": "STATIC_PART" + harness.DYNAMIC_SEP + "DYNAMIC_PART"},
                 {"role": "user", "content": "帮我调研一下"},
             ],
             tool_schemas.TOOLS,
@@ -311,10 +312,10 @@ def test_cli_chat_mcp_mode_delivers_card_and_uses_tool_body(isolated_env, monkey
 
 def test_main_chat_requires_present_options_for_next_step_choices():
     rules = harness.CORE_RULES
-    assert "2–3 个可选择的下一步方案、确认项或分叉路径" in rules
-    assert "必须调用 `present_options`，严禁只在纯文本里手写 `1. / 2.` 编号列表" in rules
-    assert "正文不要重复罗列选项" in rules
-    assert "纯闲聊或无下一步选择时直接回复" in rules
+    assert "2–3 next steps, confirmations, or branching choices" in rules
+    assert "call `present_options`. Never offer them solely as a numbered text list" in rules
+    assert "Keep duplicate options out of the body" in rules
+    assert "Reply directly in casual chat or when there is no next-step choice" in rules
     assert "`recommended: true`" in rules
     assert "reply_user" not in rules
     assert cli_chat._MCP_PROTOCOL.count("\n") == 0
@@ -324,8 +325,8 @@ def test_main_chat_requires_present_options_for_next_step_choices():
 
 def test_p0_1_main_chat_nonblocking_code_build_test_rule_and_id37_sanitizer(isolated_env):
     static = harness.build_static_prefix()
-    assert "主聊严禁改码/构建/测试/深挖" in static
-    assert "必须直接调用 `dispatch_subtask`" in static
+    assert "any code edit (even one CSS line or icon), repo write, build, test suite" in static
+    assert "immediately call `dispatch_subtask`" in static
 
     leaked = "构建已通过，无需重启后端。现在简洁回复用户即可。按钮样式已经修好了。"
     assert reply_sanitizer.sanitize_reply(leaked) == "按钮样式已经修好了。"
@@ -360,8 +361,8 @@ def test_p0_2_kv_cache_day_level_date_and_web_routing_preserves_static_prefix(is
             db, domain="work", turn={"id": 1, "domain": "work", "content": "hi"}, text_for_model="hi"
         )
     # Day-level date (YYYY-MM-DD), no HH:MM clock tearing KV cache
-    assert "日期：" in env.dynamic_suffix
-    assert ":" not in env.dynamic_suffix.splitlines()[0]
+    assert env.scope.startswith("Date: ")
+    assert not re.search(r"\d{2}:\d{2}", env.scope)
 
     turn = RuntimeTurn(
         messages=[{"role": "user", "content": "test"}],
@@ -1088,7 +1089,7 @@ def test_p1_2_harness_uses_space_topics_and_live_sql_active_ledger(isolated_env,
     assert "Harness 架构升级" in dyn
     assert "正在推进 P1 记忆改造" in dyn
     assert "继续啊 又断了" not in dyn  # Noisy fragment topic is gone!
-    assert "当前未闭环账本（实时真值）" in dyn
+    assert "Open items (live)" in dyn
     assert "调研 MCP" in dyn
     assert "提交周报" in dyn
     assert "复盘新缓存策略效果" in dyn

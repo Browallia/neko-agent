@@ -79,7 +79,7 @@ def test_create_and_reschedule_via_api_and_mcp(client):
         tool for tool in app_mcp.list_mcp_tools({}) if tool.name == "manage_todo"
     )
     assert "due_at" in schema.inputSchema["properties"]
-    assert "相对日期" in schema.description
+    assert "resolve relative dates" in schema.description
     title = "拍板苹果健康同步方案"
     created = client.post("/api/tasks", json={"title": title}).json()
     assert created["due_at"] is None

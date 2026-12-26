@@ -19,13 +19,21 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from backend.agent.harness import PromptEnvelope
+from backend.agent.harness import (
+    BEHAVIOR_HEADING,
+    DYNAMIC_SEP,
+    LEDGER_HEADING,
+    ROUTING_HEADING,
+    RUNNER_HEADING,
+    PromptEnvelope,
+)
 from backend.agent.reply_sanitizer import sanitize_reply
 from backend.core import config, media, storage, telemetry
 from backend.core.context_budget import complete_lines
 from backend.core.storage import count_tokens
 from backend.knowledge import memory_review
 from backend.knowledge.router import SECRET
+from backend.knowledge.skills import SKILLS_HEADING
 from backend.runtime import runners
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, dsh_acp, get_adapter
 from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
@@ -33,17 +41,15 @@ from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
-_MCP_PROTOCOL = "应用内操作调用 `neko_app` MCP 工具；未列出的工具先用 `search_tools` 查找，再用 `invoke_app_tool` 调用。"
+_ACTIVE_STATUS = "正在分析并执行…"
+_MCP_PROTOCOL = "Use the `neko_app` MCP for in-app actions. Find unlisted tools with `search_tools`, then call them with `invoke_app_tool`."
 
+_TOOL_PROTOCOL = """You are driving Neko's main chat. Use native tools for local read-only commands. Delegate code edits, builds, tests, and deep investigations.
+For an in-app tool call, emit exactly one JSON object without code fences or commentary:
+  {"calls":[{"name":"tool_name","arguments":{}}]}
+After results arrive, use more tools if needed or answer the user directly. For a direct reply, start with the answer. Omit JSON and internal drafts."""
 
-_TOOL_PROTOCOL = """你正在驱动「Neko」主会话。本机只读命令可用原生工具；改码、构建、测试或深度排查必须派发后台子任务。
-Neko 应用内操作通过下方 JSON 工具协议完成：
-- 如需调用应用工具，请**仅输出一个 JSON 对象**（不含代码围栏或额外解释）：
-  {"calls":[{"name":"工具名","arguments":{}}]}
-- 收到结果后继续调用或直接用自然中文回复用户。
-- 不需要调用工具时，首字即面向用户的正式中文回复，不要包 JSON，也不要输出内部草稿。"""
-
-_DYNAMIC_SEP = "\n\n---\n## 本轮动态上下文\n"
+_DYNAMIC_SEP = DYNAMIC_SEP
 
 
 def _mcp_reply_body(item: dict[str, Any]) -> str:
@@ -259,9 +265,9 @@ def _collect_pending_callbacks(
         if not changed:
             continue
         if is_new or not prior:
-            lines = [f"【后台子任务回传 · #{tid} · {header}】", body]
+            lines = [f"{storage.CALLBACK_PREFIX} · #{tid} · {header}】", body]
         elif "body" in changed:
-            lines = [f"【后台子任务回传 · #{tid} · 正文更新】", body or "原正文已移除。"]
+            lines = [f"{storage.CALLBACK_PREFIX} · #{tid} · 正文更新】", body or "原正文已移除。"]
             if len(body) < len(raw_reply):
                 lines.append("正文有更新（此处为预览，请按任务编号或报告核对全文）。")
         else:
@@ -348,7 +354,7 @@ def _tagged(name: str, text: str) -> str:
 
 
 _BOOTSTRAP_CHARS = 5600  # About 3,500 tokens at 1.6 characters per token.
-_WIKI_HEADING = "## 相关 Wiki 记忆（完整内容用 read_wiki）"
+_WIKI_HEADING = "## Relevant Wiki notes (use read_wiki for full text)"
 
 
 def _recent_dialogue(history, budget: int) -> str:
@@ -371,7 +377,7 @@ def _recent_dialogue(history, budget: int) -> str:
         tail = _format_dialogue_transcript([msg])
         if len(tail) <= budget:
             return tail
-        label = tail.partition("\n")[0] + "\n（前文过长，已省略）"
+        label = tail.partition("\n")[0] + "\n[Earlier text omitted]"
         available = budget - len(label) - 1
         if available <= 0:
             return label if len(label) <= budget else ""
@@ -392,16 +398,16 @@ def _handoff_dialogue(history, budget):
     limit = min(850, budget // 2)
     if len(request) > limit:
         half = (limit - 16) // 2
-        request = request[:half] + "\n（中段已省略）\n" + request[-half:]
-    ask = "[用户 · 最近请求]\n" + request
+        request = request[:half] + "\n[...]\n" + request[-half:]
+    ask = "[Latest request]\n" + request
     tail = _recent_dialogue(history[last_user + 1:], budget - len(ask) - 2)
     return "\n\n".join(filter(None, (ask, tail)))
 
 
 def _static_component_hashes(prefix):
     sections = {
-        "behavior_hash": ("## 共享交互规则（behavior.md）\n", "\n\n## 全局路由"),
-        "skills_hash": ("## Skills（", "\n\n## 可用后台执行器"),
+        "behavior_hash": (BEHAVIOR_HEADING + "\n", "\n\n" + ROUTING_HEADING),
+        "skills_hash": (SKILLS_HEADING + "\n", "\n\n" + RUNNER_HEADING),
     }
     return {field: hashlib.sha256(prefix.partition(start)[2].partition(end)[0].encode()).hexdigest()[:16]
             for field, (start, end) in sections.items()}
@@ -441,19 +447,19 @@ def _native_bootstrap(prompt, history, ledger, *, handoff=False, ref_profile=Non
             overflow.append(text[size:])
 
     handoff_note = prompt.handoff_note or (
-        "## 线程交接\n请承接最近的用户请求、已确认选择与当前未闭环事项；旧对话仅供参考。"
+        "## Thread handoff\nContinue the latest request, confirmed choices and open items. Older dialogue is background only."
         if handoff and history else ""
     )
     include(handoff_note, 900)
     # Storage adds a safety heading outside the summary body budget.
     heading, sep, body = prompt.summary.partition("\n")
-    if sep and heading.startswith("## 会话上下文摘要"):
+    if sep and heading.startswith(storage.SUMMARY_HEADING):
         summary = heading + sep + complete_lines(body)
     else:
         summary = complete_lines(prompt.summary)
     include_complete(summary)
     if history:
-        heading = "## 近期对话\n"
+        heading = "## Recent dialogue\n"
         reserve = min(len(ledger), 1000) + min(len(env.scope), 160) + 3
         budget = min(2600, remaining - reserve - len(heading))
         transcript = (_handoff_dialogue if handoff else _recent_dialogue)(history, budget)
@@ -493,7 +499,7 @@ def _native_bootstrap(prompt, history, ledger, *, handoff=False, ref_profile=Non
 def _native_payloads(messages, prompt, settings, provider, callbacks, header, *, resumed, bridge_payloads=None, handoff=False, ref_payloads=None):
     env = prompt.envelope
     key = _thread_key(provider, "")
-    ledger = env.ledger or "## 当前未闭环账本（实时真值）\n暂无未闭环事项"
+    ledger = env.ledger or LEDGER_HEADING + "\nNone"
     ledger_hash = hashlib.sha256(ledger.encode()).hexdigest()[:16]
     try:
         seen = json.loads(settings.get(key + "seen_wikis") or "[]") if resumed else []
@@ -572,7 +578,7 @@ def _format_dialogue_transcript(dialogue: list[dict[str, Any]]) -> str:
         content = str(msg.get("content") or "").strip()
         if not content:
             continue
-        label = {"user": "用户", "assistant": "助手", "tool": "工具结果"}.get(role, str(role))
+        label = {"user": "User", "assistant": "Assistant", "tool": "Tool result"}.get(role, str(role))
         lines.append(f"[{label}]\n{content}")
     return "\n\n".join(lines)
 
@@ -607,7 +613,7 @@ def _build_mcp_payload(
     else:
         history = _format_dialogue_transcript(dialogue[:-1])
         latest = str(dialogue[-1].get("content") or "")
-        full_user = f"## 近期对话上下文\n{history}\n\n## 当前用户消息\n{latest}"
+        full_user = f"## Recent dialogue\n{history}\n\n## Current user message\n{latest}"
 
     wrapped_full = _wrap_turn_context(full_user, sys_dynamic, cold_header)
 
@@ -618,7 +624,7 @@ def _build_mcp_payload(
             # Fallback heuristic when DB watermark is unavailable: trailing callbacks before latest turn.
             inc_tail = [dialogue[-1]]
             for msg in reversed(dialogue[:-1]):
-                if msg.get("role") == "assistant" and str(msg.get("content") or "").startswith("【后台子任务回传"):
+                if msg.get("role") == "assistant" and str(msg.get("content") or "").startswith(storage.CALLBACK_PREFIX):
                     inc_tail.append(msg)
                 else:
                     break
@@ -665,7 +671,7 @@ def _build_round_payload(
             {
                 "tools": tools or [],
                 "followup": tail,
-                "instruction": "请根据最新工具返回结果或系统提示继续调用必要工具，或直接用自然中文答复用户。",
+                "instruction": "Use the latest tool results or system guidance to continue with any needed tools or answer the user directly.",
             },
             ensure_ascii=False,
         )
@@ -695,18 +701,18 @@ def _validate_calls(
                 {
                     "id": call_id,
                     "name": call.get("name") if isinstance(call, dict) else "",
-                    "error": "工具调用格式无效，请提供合法的 name 和 JSON 对象 arguments。",
+                    "error": "Invalid tool call. Provide a name and JSON object arguments.",
                 }
             )
             continue
         name = call["name"].strip()
         if name not in allowed:
-            hint = "如需低频或外部工具，请先调用 search_tools。" if "search_tools" in allowed else ""
+            hint = " Discover others with search_tools first." if "search_tools" in allowed else ""
             invalid.append(
                 {
                     "id": call_id,
                     "name": name,
-                    "error": f"工具「{name}」不在本轮可用工具中，请只调用本轮提供的工具。{hint}",
+                    "error": f"Unavailable tool: {name}. Use only listed tools.{hint}",
                 }
             )
             continue
@@ -1002,9 +1008,8 @@ def stream(
         if backend:
             turn = prepare_turn(turn, backend)
         if provider == "agy":
-            payload = turn.system_prompt + "\n" + json.dumps(
-                {"tools": active_tools or [], "messages": messages}, ensure_ascii=False
-            )
+            # The JSON bridge already holds the dialogue without its system message.
+            payload = turn.system_prompt + "\n" + payload
             fallback = ""
             turn = replace(turn, system_static="", system_dynamic="")
         full_system, user_payload = turn.system_prompt, payload
@@ -1285,8 +1290,8 @@ def stream(
                     segment["phase"] = phase
                 segment["chunks"].append(chunk)
                 if phase in non_final_phases:
-                    if last_status != "正在分析并执行…":
-                        last_status = "正在分析并执行…"
+                    if last_status != _ACTIVE_STATUS:
+                        last_status = _ACTIVE_STATUS
                         yield {"status": last_status}
                 elif use_app_mcp and not explicit_reply_body and (
                     phase == "final_answer" or (phase is None and provider in ("claude", "codex", "dsh"))

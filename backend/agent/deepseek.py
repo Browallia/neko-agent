@@ -6,7 +6,7 @@ import sqlite3
 import httpx
 
 from backend.agent import preferences
-from backend.core import config, storage
+from backend.core import config
 from backend.core.context_budget import MAX_SUMMARY_CHARS, complete_lines
 from backend.core.storage import context_messages, count_tokens, database, get_settings
 from backend.runtime import aux_llm
@@ -141,8 +141,10 @@ def stream_turn(messages, tools=None, model=None):
 
 def reply(text, domain, before):
     """Simple streaming text reply without tool calling (preserved for lightweight callers)."""
+    from backend.agent.agent import build_system_prompt
+
+    prompt = build_system_prompt(domain)
     with database() as db:
-        prompt = f"你是个人助理。当前场景为{storage.labels(db).get(domain, domain)}，请用简洁中文自然回应用户的问题或记录。"
         db.execute("BEGIN")
         messages = context_messages(db, prompt, text, domain, before)
     for event in stream_turn(messages):

@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 import yaml
 from fastapi import HTTPException
 
-from backend.core import events, storage
+from backend.core import events, i18n, storage
 from backend.knowledge.router import SECRET
 
 USER_SLUG = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -223,7 +223,14 @@ def _user_skill_slugs() -> set[str]:
     return {p.stem for p in folder.glob("*.md") if USER_SLUG.fullmatch(p.stem)}
 
 
-def _read_user_skill(slug: str, *, index_only: bool = False) -> dict:
+def _missing_skill(db=None):
+    if db is not None:
+        return HTTPException(404, i18n.ui_text(db, "skill.missing"))
+    with storage.database() as conn:
+        return HTTPException(404, i18n.ui_text(conn, "skill.missing"))
+
+
+def _read_user_skill(slug: str, *, index_only: bool = False, db=None) -> dict:
     path = path_for(slug)
     try:
         if path.stat().st_size > 65536:
@@ -251,7 +258,7 @@ def _read_user_skill(slug: str, *, index_only: bool = False) -> dict:
             overridden_by_user=False,
         )
     except FileNotFoundError:
-        raise HTTPException(404, "Skill 不存在") from None
+        raise _missing_skill(db) from None
     except (ValueError, TypeError, KeyError):
         raise HTTPException(422, "Skill 文件格式错误") from None
 
@@ -297,12 +304,12 @@ def read_skill(slug, *, index_only=False, db=None):
     if is_plugin_slug(slug):
         record = _plugin_skill_records().get(slug)
         if not record:
-            raise HTTPException(404, "Skill 不存在")
+            raise _missing_skill(db)
         return _plugin_record_to_dict(record, index_only=index_only, disabled=_disabled_plugin_skills(db) if db is not None else disabled_plugin_skills())
 
     # User skill always takes precedence
     try:
-        return _read_user_skill(slug, index_only=index_only)
+        return _read_user_skill(slug, index_only=index_only, db=db)
     except HTTPException as exc:
         if exc.status_code != 404:
             raise
@@ -319,7 +326,7 @@ def read_skill(slug, *, index_only=False, db=None):
             return _plugin_record_to_dict(
                 matches[0], index_only=index_only, disabled=disabled
             )
-    raise HTTPException(404, "Skill 不存在")
+    raise _missing_skill(db)
 
 
 def list_skills(*, include_plugins: bool = True, db=None):
@@ -400,8 +407,11 @@ def delete_skill(slug):
     try:
         path_for(slug).unlink()
     except FileNotFoundError:
-        raise HTTPException(404, "Skill 不存在") from None
+        raise _missing_skill() from None
     events.publish("skills", slug)
+
+
+SKILLS_HEADING = "## Skills (call read_skill first when a skill matches)"
 
 
 def prompt_index():
@@ -421,7 +431,7 @@ def prompt_index():
     # Guarantee user skills get priority up to PROMPT_INDEX_USER_FLOOR (and can use more if plugins don't need it).
     user_overflow = []
     for item in user_items:
-        line = f"- {item['slug']} / {item['title']}：{item['trigger']}\n"
+        line = f"- {item['slug']} / {item['title']}: {item['trigger']}\n"
         if used + len(line) <= PROMPT_INDEX_USER_FLOOR:
             user_lines.append(line)
             used += len(line)
@@ -449,7 +459,7 @@ def prompt_index():
             if index >= len(bucket):
                 continue
             item = bucket[index]
-            line = f"- {item['slug']} / {item['title']}：{item['trigger']}\n"
+            line = f"- {item['slug']} / {item['title']}: {item['trigger']}\n"
             if len(line) <= remaining:
                 plugin_lines.append(line)
                 remaining -= len(line)
@@ -466,7 +476,7 @@ def prompt_index():
 
     lines = [*user_lines, *plugin_lines]
     return (
-        "## Skills（匹配时先调用 read_skill 读取步骤）\n" + "".join(lines)
+        SKILLS_HEADING + "\n" + "".join(lines)
         if lines
         else ""
     )

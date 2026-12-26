@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
-from backend.core import storage, todos
+from backend.core import i18n, storage, todos
 from backend.core.storage import database, fetch_turn, propose_memory
 from backend.knowledge import wiki
 
@@ -39,12 +39,13 @@ def add_task(body: TaskCreate):
                 db.notify("briefing")
             return fetch_turn(db, mid)
         domain = storage.redirect(db, "daily")
+        receipt = i18n.ui_text(db, "todo.added")
         mid = db.execute(
-            """INSERT INTO messages(domain,content,reply,created_at,archived,filed)
-               VALUES(?,?,'已加入待办。',?,1,1)""",
-            (domain, body.title, wiki.now()),
+            """INSERT INTO messages(domain,content,reply,created_at,archived,filed,context_kind)
+               VALUES(?,?,?,?,1,1,'filing_receipt')""",
+            (domain, body.title, receipt, wiki.now()),
         ).lastrowid
-        storage.sync_message_fts(db, mid, body.title, "已加入待办。")
+        storage.sync_message_fts(db, mid, body.title, receipt)
         db.execute(
             "INSERT INTO tasks(source_msg_id,status,due_at,summary) VALUES(?,'todo',?,?)",
             (mid, body.due_at, summary or None),

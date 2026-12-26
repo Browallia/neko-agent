@@ -18,7 +18,7 @@ from pydantic import (
     ValidationError,
 )
 
-from backend.core import storage
+from backend.core import i18n, storage
 from backend.knowledge import skills, topics, wiki
 from backend.knowledge.router import SECRET
 from backend.runtime import aux_llm
@@ -553,6 +553,7 @@ def discover_skills(briefing_day=None, *, now=None, load_state, save_state):
     cursor = run.get("last_max_message_id", 0)
     with storage.database() as db:
         episodes = collect_episodes(db, now)
+        lang = i18n.output_language(db)
     samples = _prompt_episodes(episodes, cursor)
     if not samples:
         return []
@@ -571,7 +572,7 @@ def discover_skills(briefing_day=None, *, now=None, load_state, save_state):
     ][:40]
     result = aux_llm.complete(
         [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": SYSTEM_PROMPT + i18n.output_instruction(lang)},
             {
                 "role": "user",
                 "content": wiki.dump(

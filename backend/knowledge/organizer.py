@@ -107,7 +107,8 @@ def organize(mid):
 def _organize(mid):
     with storage.database() as db:
         row = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
-        if not row or row["filed"] or row["system_record"] or row["callback_subtask_id"] or row["merged_into_id"]:
+        if (not row or row["filed"] or row["system_record"] or row["callback_subtask_id"]
+                or row["merged_into_id"] or row["context_kind"] in ("cancelled", "compaction")):
             logger.debug("回合 #%s 整理跳过：不存在、系统记录、已归档、回调或 Steer 源", mid)
             return
         if row["steer_status"] in ("queued", "running"):

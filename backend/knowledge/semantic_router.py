@@ -75,7 +75,7 @@ class SemanticDecision:
 def is_empty_domain(domain: Any) -> bool:
     if domain is None:
         return True
-    return str(domain).strip() in ("", "仅聊天", "null", "None")
+    return str(domain).strip() in ("", storage.LEGACY_CHAT_DOMAIN, "null", "None")
 
 
 def is_unassigned_row(row: Any, *, include_unarchived: bool = False) -> bool:
@@ -112,15 +112,15 @@ def active_spaces(db) -> list[dict[str, str]]:
 
 def format_spaces_for_prompt(spaces: list[dict[str, str]]) -> str:
     if not spaces:
-        return "- 暂无活跃空间"
+        return "- No active spaces"
     lines: list[str] = []
     for s in spaces:
-        parts = [f"`{s['slug']}`（{s['name']}）"]
+        parts = [f"`{s['slug']}` ({s['name']})"]
         if s.get("description"):
-            parts.append(f"说明：{s['description']}")
+            parts.append(f"Description: {s['description']}")
         if s.get("keywords"):
-            parts.append(f"关键词：{s['keywords']}")
-        lines.append("- " + "｜".join(parts))
+            parts.append(f"Keywords: {s['keywords']}")
+        lines.append("- " + " | ".join(parts))
     return "\n".join(lines)
 
 
