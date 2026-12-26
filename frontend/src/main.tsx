@@ -680,8 +680,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [followupDraft, setFollowupDraft] = useState<{ quote: Quote; draft: string }>();
   const looseEndRequests = useRef(new Set<number>());
   const [pluginDraft, setPluginDraft] = useState<PluginDraft>({});
+  const voiceDraftBusy = useRef(false);
   const composeOccupied = useRef(false);
-  composeOccupied.current = Boolean(draft || quote || files.length || pluginDraft.reference || pluginDraft.pending || followupDraft);
+  composeOccupied.current = Boolean(draft || quote || files.length || mentions.length || pluginDraft.reference || pluginDraft.pending || followupDraft);
   const [dreams, setDreams] = useState<DreamEntry[]>([]);
   const dreamsRequest = useRef(0);
   const proposalPending = useRef(false);
@@ -2247,7 +2248,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     if (!go("主会话")) return false;
     dismissDialog(drawer.current);
     composeOccupied.current = true;
-    if (replace) { setFiles([]); setPluginDraft({}); }
+    if (replace) {
+      setFiles([]);
+      setMentions([]);
+      setPluginDraft({});
+    }
     setFollowupDraft(undefined);
     setQuote(value.quote);
     setDraft(value.draft);
@@ -2266,7 +2271,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       setTurns(current => updateLooseEndInBriefings(current, result.item));
       if (action === "continue" && result.quote) {
         const continuation = { quote: result.quote, draft: result.draft };
-        if (!composeOccupied.current && fillFollowup(continuation)) return;
+        if (!composeOccupied.current && !voiceDraftBusy.current && fillFollowup(continuation)) return;
         setFollowupDraft(continuation);
         if (go("主会话")) dismissDialog(drawer.current);
       } else if (action === "done" || action === "dismiss") {
@@ -4033,6 +4038,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             <ChatComposer
               api={api} mentions={mentions} onMentions={setMentions}
               voiceConfigured={stats?.settings?.stt_configured === true} onVoiceConnection={() => setDevicesOpen(true)}
+              voiceDraftBusy={voiceDraftBusy}
               quote={quote} quotePreview={quote && <QuoteBlock value={quote} />}
               files={files} draft={draft}
               followupDraft={followupDraft ? {

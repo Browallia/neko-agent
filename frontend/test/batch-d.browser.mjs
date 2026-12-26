@@ -112,6 +112,9 @@ async function setup(t) {
           created_at: stamp, decision: { status: "pending", title: "准备出行", questions: [] } }], count: 1 });
         if (path === "/api/spaces") return send([{ slug: "life", name: "生活", archived: 0, page_count: 1 }, { slug: "daily", name: "日常", archived: 0, page_count: 0 }]);
         if (path === "/api/briefing") return send({ date, cards: [], morning_enabled: true, morning_briefing: { scheduled_at: "08:00", loose_ends: state.items } });
+        if (path === "/api/mentions/suggest") return send({ items: [
+          { kind: "wiki", id: "7", label: "之前引用的资料" },
+        ] });
         if (path === "/api/quotas") return send({});
         return send([]);
       })().catch(error => { res.writeHead(500); res.end(String(error)); }));
@@ -131,7 +134,14 @@ async function setup(t) {
       isMobile: phone, hasTouch: phone, reducedMotion: "reduce", serviceWorkers: "block", deviceScaleFactor: 2 });
     page.setDefaultTimeout(6000);
     page.on("pageerror", error => errors.push(error.message));
-    await page.addInitScript(theme => { localStorage.agentToken = "batch-d-test"; localStorage.theme = theme; }, theme);
+    await page.addInitScript(theme => {
+      localStorage.agentToken = "batch-d-test";
+      localStorage.theme = theme;
+      window.SpeechRecognition = class {
+        start() {}
+        abort() { window.didAbortSpeech = true; }
+      };
+    }, theme);
     await page.goto(base + link);
     await page.locator(".morning-loose").waitFor();
     return page;
@@ -285,6 +295,41 @@ test("drop, reply timing and follow-ups reconcile across two tabs without sendin
   await a.getByRole("button", { name: "保留原草稿" }).click();
   await item(a, 2).getByRole("button", { name: "建待办" }).click();
   await item(b, 2).getByText("已建为待办").waitFor();
+  assert.ok(state.writes.every(write => !["/api/chat/send", "/api/chat/upload"].includes(write.path)));
+  assert.deepEqual(errors, []);
+});
+
+test("morning follow-ups do not replace references or active dictation without confirmation", async t => {
+  const { state, errors, open } = await setup(t);
+  const page = await open(false, "light");
+  const replace = page.getByRole("button", { name: "替换草稿", exact: true });
+  const chip = page.getByRole("button", { name: "移除引用：之前引用的资料" });
+  await page.getByRole("button", { name: "随手引用", exact: true }).click();
+  await page.getByRole("button", { name: /之前引用的资料 笔记/ }).click();
+  await chip.waitFor();
+  assert.equal(await input(page).inputValue(), "");
+
+  await item(page, 0).getByRole("button", { name: "继续聊" }).click();
+  await replace.waitFor();
+  assert.equal(await input(page).inputValue(), "");
+  assert.ok(await chip.isVisible());
+  await replace.click();
+  await chip.waitFor({ state: "hidden" });
+  assert.match(await input(page).inputValue(), /把秋季体检时间约好/);
+  await page.getByRole("button", { name: "取消引用", exact: true }).click();
+  await input(page).fill("");
+
+  await page.getByRole("button", { name: "语音速记", exact: true }).click();
+  const recording = page.locator(".composer[data-voice-active]");
+  await recording.waitFor();
+  await item(page, 1).getByRole("button", { name: "继续聊" }).click();
+  await replace.waitFor();
+  assert.equal(await input(page).inputValue(), "");
+  assert.ok(await recording.isVisible());
+  await replace.click();
+  await recording.waitFor({ state: "hidden" });
+  assert.ok(await page.evaluate(() => window.didAbortSpeech));
+  assert.match(await input(page).inputValue(), /买替换滤芯/);
   assert.ok(state.writes.every(write => !["/api/chat/send", "/api/chat/upload"].includes(write.path)));
   assert.deepEqual(errors, []);
 });

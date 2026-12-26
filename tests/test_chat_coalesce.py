@@ -1,4 +1,5 @@
 import asyncio
+import json
 from threading import Event
 from types import SimpleNamespace
 
@@ -9,19 +10,29 @@ from backend import app as web
 from backend.api.chat import ChatScheduler, QueuedMeta, _should_coalesce
 from backend.core import events, storage
 from backend.ops import server_ctl
+from tests.test_quick_search import wiki_page
 
 
 async def _idle(scheduler):
     async with asyncio.timeout(3):
-        while (scheduler.task and not scheduler.task.done()) or getattr(scheduler.app.state, "chat_execution", None):
-            await asyncio.sleep(0.005)
+        while True:
+            if scheduler.task is not None and not scheduler.task.done():
+                await asyncio.shield(scheduler.task)
+            elif execution := getattr(scheduler.app.state, "chat_execution", None):
+                settled = asyncio.Event()
+                execution.worker.add_done_callback(lambda _, settled=settled: settled.set())
+                await settled.wait()
+            else:
+                return
 
 
-def _fake_reply(monkeypatch):
+def _fake_reply(monkeypatch, *, prompts=None):
     calls = []
 
     def reply(turn, cloud, provider, *, images=()):
         calls.append((turn["id"], turn["_batch_request"], tuple(images), provider))
+        if prompts is not None:
+            prompts.append(turn["_batch_prompt"])
         with storage.database() as db:
             db.execute("UPDATE messages SET reply='OK' WHERE id=?", (turn["id"],))
         yield {"delta": "OK"}
@@ -30,8 +41,12 @@ def _fake_reply(monkeypatch):
     return calls
 
 
-def test_batch_timeout_preserves_original_order_and_attachments(agent_home, monkeypatch):  # noqa: F811
-    calls = _fake_reply(monkeypatch)
+def test_batch_timeout_preserves_order_attachments_and_mentions(agent_home, monkeypatch):  # noqa: F811
+    prompts = []
+    calls = _fake_reply(monkeypatch, prompts=prompts)
+    with storage.database() as db:
+        ref_id = wiki_page(db, "coalesce-note", "合帧笔记", "引用资料的唯一正文")
+    refs = [{"kind": "wiki", "id": str(ref_id)}]
     monkeypatch.setattr(web, "selection", lambda: ("auto", ""))
     monkeypatch.setattr(web.subtasks, "routes", lambda: {"codex": ["default"]})
     storage.set_settings({"chat_coalesce_window_ms": 2500})
@@ -40,11 +55,11 @@ def test_batch_timeout_preserves_original_order_and_attachments(agent_home, monk
         sub = events.subscribe()
         try:
             async with _client() as client:
-                a = (await client.post("/api/chat/upload", data={"provider": "codex", "text": "one"},
+                a = (await client.post("/api/chat/upload", data={"provider": "codex", "text": "one", "mentions": json.dumps(refs)},
                                        files={"file": ("one.png", PNG, "image/png")})).json()
                 b = (await client.post("/api/chat/upload", data={"provider": "codex", "text": "two"},
                                        files={"file": ("two.jpg", JPEG, "image/jpeg")})).json()
-                c = (await client.post("/api/chat/send", json={"provider": "codex", "text": "three"})).json()
+                c = (await client.post("/api/chat/send", json={"provider": "codex", "text": "three", "mentions": refs})).json()
                 ids = [res["turn"]["id"] for res in (a, b, c)]
                 assert [res["status"] for res in (a, b, c)] == ["queued"] * 3
                 assert not calls
@@ -63,6 +78,8 @@ def test_batch_timeout_preserves_original_order_and_attachments(agent_home, monk
                 assert start["id"] == ids[-1] and start["merged_ids"] == ids[:-1]
                 await _idle(scheduler)
                 assert calls == [(ids[-1], "one\n\ntwo\n\nthree", (("image/png", PNG), ("image/jpeg", JPEG)), "codex")]
+                assert len(prompts) == 1 and prompts[0].startswith("one\n\ntwo\n\nthree")
+                assert prompts[0].count("引用资料的唯一正文") == 1
                 with storage.database() as db:
                     assert [tuple(r) for r in db.execute("SELECT steer_status,merged_into_id FROM messages ORDER BY id")] == [
                         ("merged", ids[-1]), ("merged", ids[-1]), ("done", None),

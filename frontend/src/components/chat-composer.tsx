@@ -16,6 +16,7 @@ type Props = {
   mentions: MentionRef[];
   onMentions: (items: MentionRef[]) => void;
   voiceConfigured: boolean;
+  voiceDraftBusy?: RefObject<boolean>;
   onVoiceConnection: () => void;
   quote?: Quote;
   quotePreview: ReactNode;
@@ -44,7 +45,7 @@ function fitInput(input: HTMLTextAreaElement, measure: HTMLTextAreaElement) {
 }
 
 export function ChatComposer({
-  api, mentions, onMentions, voiceConfigured, onVoiceConnection, quote, quotePreview, files, draft, disabled, input, failedChat,
+  api, mentions, onMentions, voiceConfigured, voiceDraftBusy, onVoiceConnection, quote, quotePreview, files, draft, disabled, input, failedChat,
   onQuote, onFiles, onDraft, chooseAttachments, removeFailed, send,
   followupDraft, pluginDraft, pluginTextTooLong, onPluginChoice, onClearPluginQuote, onReturnWorkbench,
 }: Props) {
@@ -79,6 +80,11 @@ export function ChatComposer({
     return snippet.length < text.length ? { message: "字数已达上限，只填入了前半段。" } : undefined;
   });
   const voiceBusy = ["starting", "recording", "transcribing"].includes(voice.state.phase);
+  useLayoutEffect(() => {
+    if (!voiceDraftBusy) return;
+    voiceDraftBusy.current = voiceBusy;
+    return () => { voiceDraftBusy.current = false; };
+  }, [voiceBusy, voiceDraftBusy]);
   function submit() {
     if (disabled || voiceBusy || !hasPayload || pluginTextTooLong) return;
     voice.cancel();
@@ -118,10 +124,15 @@ export function ChatComposer({
         <CircleAlert aria-hidden="true" />
         <div role="status" className="workbench-compose-conflict-copy">
           <strong>「继续聊」的草稿已准备好</strong>
-          <span>{files.length || quote || reference ? "替换会清掉现有附件和引用，但不会发送。" : "你的原草稿还在，换用新草稿也不会自动发送。"}</span>
+          <span>{voiceBusy ? "替换会停止这次语音速记，且不会发送。" : files.length || quote || reference || mentions.length ? "替换会清掉现有附件和引用，但不会发送。" : "你的原草稿还在，换用新草稿也不会自动发送。"}</span>
         </div>
         <div className="workbench-compose-choices">
-          <button type="button" className="pill" onClick={followupDraft.apply}>替换草稿</button>
+          <button type="button" className="pill" onClick={() => {
+            voice.cancel();
+            undoVoice.current = null;
+            mention.close();
+            followupDraft.apply();
+          }}>替换草稿</button>
           <button type="button" className="workbench-quote-close" aria-label="保留原草稿" onClick={followupDraft.dismiss}><X aria-hidden="true" /></button>
         </div>
       </div>}

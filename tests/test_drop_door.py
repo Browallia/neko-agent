@@ -21,8 +21,8 @@ def quiet(monkeypatch):
     monkeypatch.setattr(aux_llm, "routes", lambda: [])
 
 
-def _post(client, key, **fields):
-    return client.post("/api/drops", data={"client_key": key, **fields})
+def _post(http, key, **fields):
+    return http.post("/api/drops", data={"client_key": key, **fields})
 
 
 def test_offline_archive_search_route_and_undo(client, monkeypatch):  # noqa: F811

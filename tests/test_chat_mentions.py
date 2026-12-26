@@ -15,7 +15,7 @@ from tests.test_quick_search import message, topic, wiki_page
 def test_send_persists_pointers_and_reads_current_content(batch_a_client, monkeypatch):
     monkeypatch.setattr(web, "FAST", "fake-model")
     scheduler = web.get_chat_scheduler(web.app)
-    monkeypatch.setattr(scheduler, "kick", lambda: None)
+    monkeypatch.setattr(scheduler, "kick", lambda message_id=None: None)
     with storage.database() as db:
         tid = topic(db, "current", "话题标题")
         wid = wiki_page(db, "refs", "笔记标题", "OLD WIKI CONTENT")
@@ -174,7 +174,7 @@ def test_form_and_dispatch_keep_reference_out_of_main_payload(
 ):
     monkeypatch.setattr(web, "FAST", "fake-model")
     scheduler = web.get_chat_scheduler(web.app)
-    monkeypatch.setattr(scheduler, "kick", lambda: None)
+    monkeypatch.setattr(scheduler, "kick", lambda message_id=None: None)
     monkeypatch.setattr(
         subtasks, "resolve_route", lambda *a, **kw: ("codex", "default", None)
     )
@@ -271,6 +271,9 @@ def test_disabled_plugin_skill_is_not_suggested_or_accepted(
 def test_database_migration_preserves_old_turns(batch_a_home):
     with storage.database() as db:
         mid = message(db, "老消息")
+        queued = message(db, "旧合帧消息")
+        db.execute("UPDATE messages SET capture_source='drop' WHERE id=?", (mid,))
+        db.execute("UPDATE messages SET steer_status='queued' WHERE id=?", (queued,))
         db.execute("ALTER TABLE messages DROP COLUMN mentions_json")
         db.execute("PRAGMA user_version=1")
     storage.init()
@@ -280,8 +283,10 @@ def test_database_migration_preserves_old_turns(batch_a_home):
             "SELECT mentions_json FROM messages WHERE id=?", (mid,)
         ).fetchone()[0]
         assert raw is None
-        assert storage.fetch_turn(db, mid)["content"] == "老消息"
-        assert "mentions" not in storage.fetch_turn(db, mid)
+        turn = storage.fetch_turn(db, mid)
+        assert turn["content"] == "老消息" and turn["capture_source"] == "drop"
+        assert "mentions" not in turn
+        assert storage.fetch_turn(db, queued)["steer_status"] == "queued"
 
 
 def test_compact_rejects_references_without_mutating_history(
