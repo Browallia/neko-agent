@@ -8,7 +8,15 @@ from contextlib import closing, contextmanager
 from datetime import date
 from pathlib import Path
 
-from backend.core import events, media, retrieval, telemetry, web_search_config
+from backend.core import (
+    delivery_gate,
+    events,
+    media,
+    retrieval,
+    telemetry,
+    watch_delivery_schema,
+    web_search_config,
+)
 from backend.core.config import ROOT
 from backend.core.context_budget import complete_lines
 from backend.knowledge import topics
@@ -87,6 +95,7 @@ DEFAULT_SETTINGS = {
     },
     **web_search_config.DEFAULTS,
     **budget_guard.DEFAULT_SETTINGS,
+    **delivery_gate.DEFAULT_SETTINGS,
 }
 
 
@@ -507,8 +516,8 @@ def init():
         CREATE TABLE IF NOT EXISTS health(
           day TEXT PRIMARY KEY, steps INTEGER, sleep_hours REAL, heart_rate INTEGER, content TEXT);
         CREATE TABLE IF NOT EXISTS schedules(
-          id INTEGER PRIMARY KEY, kind TEXT NOT NULL, at TEXT NOT NULL,
-          enabled INTEGER DEFAULT 1, last_run TEXT, result TEXT, UNIQUE(kind,at));
+          id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, at TEXT NOT NULL,
+          enabled INTEGER DEFAULT 1, last_run TEXT, result TEXT, last_scheduled_day TEXT, weekday INTEGER);
 
         INSERT INTO schedules(kind,at) SELECT 'dreaming','03:00' FROM first_install;
         DROP TABLE first_install;
@@ -808,6 +817,7 @@ def init():
 
         _migrate_continuation_budget_state(db)
         budget_guard.ensure_schema(db)
+        watch_delivery_schema.ensure_schema(db)
         plan_cols = {r["name"] for r in db.execute("PRAGMA table_info(continuation_plans)")}
         if "root_message_id" not in plan_cols:
             db.execute(
@@ -872,6 +882,7 @@ def init():
             "report_chars": "INTEGER",
             "system_record": "INTEGER NOT NULL DEFAULT 0",
             "morning_briefing": "TEXT",
+            "delivery_event": "TEXT",
             "scheduled_briefing_day": "TEXT",
             "ui_cards": "TEXT",
             "steer_status": "TEXT",
@@ -948,6 +959,7 @@ def init():
             "target_effort": "TEXT NOT NULL DEFAULT ''",
             "task_kind": "TEXT NOT NULL DEFAULT ''",
             "task_mode": "TEXT NOT NULL DEFAULT 'execute'",
+            "local_analysis": "INTEGER NOT NULL DEFAULT 0",
             "quota_fallback_from": "TEXT",
             "delivery_mode": "TEXT NOT NULL DEFAULT 'inline'",
             "workdir": "TEXT",
@@ -1418,6 +1430,12 @@ def hydrate_turns(db, rows):
     briefing_wikis = []
     briefing_proposals = []
     for turn in turns:
+        if raw_event := turn.get("delivery_event"):
+            try:
+                event = json.loads(raw_event)
+            except (TypeError, ValueError):
+                event = None
+            turn["delivery_event"] = event if isinstance(event, dict) else None
         raw_briefing = turn.get("morning_briefing")
         if raw_briefing is None:
             continue
@@ -1489,6 +1507,10 @@ def hydrate_turns(db, rows):
                             briefing_proposals.append(section)
                         else:
                             section.pop("items", None)
+                    case "watch_digest":
+                        if not isinstance(items, list):
+                            continue
+                        section["items"] = [item for item in items if isinstance(item, dict)][:8]
                     case "plugin_sections":
                         if not isinstance(items, list):
                             continue

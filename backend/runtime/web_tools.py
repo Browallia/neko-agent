@@ -121,8 +121,39 @@ async def _read_body(response: httpx.Response) -> tuple[bytes, bool]:
     return bytes(body), False
 
 
+def _valid_validator(value):
+    return isinstance(value, str) and 0 < len(value) <= 512 and all(32 <= ord(c) < 127 for c in value)
+
+
 def _html(value: bytes, encoding: str | None = None) -> BeautifulSoup:
     return BeautifulSoup(value, "html.parser", from_encoding=encoding)
+
+
+def _extract_text(body, content_type, encoding, selector):
+    title = ""
+    if content_type in ("text/html", "application/xhtml+xml"):
+        soup = _html(body, encoding)
+        if soup.title:
+            title = " ".join(soup.title.get_text(" ").split())
+        for node in soup.select(
+            "script, style, noscript, template, iframe, svg, nav, footer, [hidden]"
+        ):
+            node.decompose()
+        content = soup.find("main") or soup.find("article") or soup.body or soup
+        if selector:
+            # Select against the document, after removing noisy/hidden nodes.
+            nodes = selector.select(soup)
+            if not nodes:
+                raise WebToolError("网页选择器未匹配到内容")
+            text = "\n".join(node.get_text(" ", strip=True) for node in nodes)
+        else:
+            text = "\n".join(content.stripped_strings)
+    else:
+        try:
+            text = body.decode(encoding or "utf-8", errors="replace").strip()
+        except LookupError:
+            text = body.decode("utf-8", errors="replace").strip()
+    return title, text
 
 
 def _ddg_results(body: bytes, endpoint: str) -> list[dict]:
@@ -292,14 +323,32 @@ class WebTools:
         return {"provider": self.settings.provider, "query": query, "results": results}
 
     async def fetch(self, url: str) -> dict:
+        return await self._fetch(url)
+
+    async def fetch_watch(self, url: str, *, etag=None, last_modified=None,
+                          selector=None, json_only=False) -> dict:
+        response = await self._fetch(url, watch=True, etag=etag, last_modified=last_modified,
+                                     selector=selector, json_only=json_only)
+        if response.get("truncated"):
+            raise WebToolError("盯梢响应超过大小上限")
+        return response
+
+    async def _fetch(self, url, *, watch=False, etag=None, last_modified=None,
+                     selector=None, json_only=False):
         if not isinstance(url, str):
             raise WebToolError("网页地址无效")
         target = _public_url(url)
+        conditional = {key: value for key, value in {
+            "If-None-Match": etag, "If-Modified-Since": last_modified,
+        }.items() if _valid_validator(value)}
+        validators = {}
         _limits.acquire()
         try:
             async with asyncio.timeout(TIMEOUT), self._client() as client:
-                for _ in range(5):
+                for hop in range(5):
                     pinned, headers, extensions = await _pinned_url(target)
+                    if hop == 0:
+                        headers.update(conditional)
                     async with client.stream(
                         "GET", pinned, headers=headers, extensions=extensions
                     ) as response:
@@ -308,14 +357,26 @@ class WebTools:
                                 str(target.join(response.headers.get("location", "")))
                             )
                             continue
+                        if response.status_code == 304 and hop == 0 and conditional:
+                            return {"not_modified": True}
                         response.raise_for_status()
+                        if watch and hop == 0:
+                            validators = {key: value for key, value in {
+                                "etag": response.headers.get("etag"),
+                                "last_modified": response.headers.get("last-modified"),
+                            }.items() if _valid_validator(value)}
                         content_type = (
                             response.headers.get("content-type", "")
                             .split(";")[0]
                             .strip()
                             .lower()
                         )
-                        if content_type not in (
+                        if json_only:
+                            if content_type != "application/json" and not (
+                                content_type.startswith("application/") and content_type.endswith("+json")
+                            ):
+                                raise WebToolError("JSON 盯梢需要 application/json 响应")
+                        elif content_type not in (
                             "text/html",
                             "application/xhtml+xml",
                             "text/plain",
@@ -334,27 +395,20 @@ class WebTools:
         if truncated:
             return {"url": str(target), "title": "", "text": "",
                     "truncated": True, "notice": "网页过大，请改用更具体的页面。"}
-        title = ""
-        if content_type in ("text/html", "application/xhtml+xml"):
-            soup = _html(body, encoding)
-            if soup.title:
-                title = " ".join(soup.title.get_text(" ").split())
-            for node in soup.select(
-                "script, style, noscript, template, iframe, svg, nav, footer, [hidden]"
-            ):
-                node.decompose()
-            content = soup.find("main") or soup.find("article") or soup.body or soup
-            text = "\n".join(content.stripped_strings)
+        if json_only:
+            return {"body": body, **validators}
+        if selector and content_type not in ("text/html", "application/xhtml+xml"):
+            raise WebToolError("选择器盯梢需要 HTML 响应")
+        if watch:
+            title, text = await asyncio.to_thread(_extract_text, body, content_type, encoding, selector)
         else:
-            try:
-                text = body.decode(encoding or "utf-8", errors="replace").strip()
-            except LookupError:
-                text = body.decode("utf-8", errors="replace").strip()
+            title, text = _extract_text(body, content_type, encoding, selector)
         return {
             "url": str(target),
             "title": title,
             "text": text,
             "truncated": truncated,
+            **validators,
         }
 
     def mount(self, registry: ToolRegistry) -> None:

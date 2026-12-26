@@ -236,6 +236,11 @@ class Devices:
             return {"online_count": len(self._presence), "devices": devices,
                     "active_clients": active_clients}
 
+    def web_online(self) -> bool:
+        with self._lock:
+            return any(presence.streams and not key.startswith("dev:")
+                       for key, presence in self._presence.items())
+
     def online_count(self) -> int:
         with self._lock:
             return len(self._presence)

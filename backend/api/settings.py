@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.agent import compaction, preferences
-from backend.core import config, storage, web_search_config
+from backend.core import config, delivery_gate, storage, web_search_config
 from backend.core.storage import get_settings, set_settings
 from backend.runtime import adapters, budget_guard, codex_catalog, subtasks
 from backend.runtime.provider_registry import registry as runtime_registry
@@ -47,6 +47,7 @@ def public_settings(settings, provider, override, *, routes=None, auto_provider=
     public['provider_models'] = _provider_models(settings)
     public = {k: v for k, v in public.items() if not k.startswith(('provider_thread:', 'provider_model:'))}
     public.update({f"budget_{key}": str(value) for key, value in budget_guard.configured_limits(settings).items()})
+    public["delivery_daily_limit"] = str(delivery_gate.daily_limit(settings))
     public.pop("codex_effort_model", None)
     public.pop("main_context_trace_floor", None)
     public.pop("main_context_epoch", None)
@@ -145,6 +146,15 @@ class SettingsPatch(BaseModel):
     context_idle_rotate_hours: int | None = Field(None, ge=0, le=8760)
     main_effort: str | None = Field(None, max_length=32)
     codex_effort: str | None = Field(None, max_length=32)
+    delivery_gate_enabled: bool | None = None
+    delivery_quiet_enabled: bool | None = None
+    delivery_quiet_start: str | None = Field(None, pattern=delivery_gate.TIME_PATTERN)
+    delivery_quiet_end: str | None = Field(None, pattern=delivery_gate.TIME_PATTERN)
+    delivery_daily_preset: Literal["strict", "balanced", "relaxed", "custom"] | None = None
+    delivery_daily_limit: int | None = Field(None, ge=1, le=100, strict=True)
+    delivery_urgent_reserve: int | None = Field(None, ge=0, le=20, strict=True)
+    delivery_dedup_hours: int | None = Field(None, ge=0, le=168, strict=True)
+    delivery_suppress_when_web_active: bool | None = None
     budget_enabled: bool | None = None
     budget_preset: Literal["strict", "balanced", "relaxed", "custom"] | None = None
     budget_pipeline_tokens: int | None = Field(None, ge=1, le=100_000_000)
@@ -208,10 +218,12 @@ def _update_settings(body):
     )
 
     patch = {}
-    for key in budget_guard.DEFAULT_SETTINGS:
+    for key in budget_guard.DEFAULT_SETTINGS | delivery_gate.DEFAULT_SETTINGS:
         value = getattr(body, key)
         if value is not None:
             patch[key] = str(value).lower() if isinstance(value, bool) else value
+    if body.delivery_daily_preset == "custom" and body.delivery_daily_limit is None:
+        patch["delivery_daily_limit"] = delivery_gate.daily_limit(prev_settings)
     if body.budget_preset == "custom":
         patch = {
             **{f"budget_{key}": value for key, value in budget_guard.configured_limits(prev_settings).items()},

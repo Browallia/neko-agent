@@ -66,6 +66,7 @@ class PluginManager:
         trusted_lan: bool = False,
         runtime_executor=None,
         bind_host: str | None = None,
+        web_online=lambda: False,
         bind_port: int | None = None,
     ):
         self.runtime_executor = runtime_executor
@@ -86,6 +87,7 @@ class PluginManager:
             hashlib.sha256(token.encode()).digest() if token else None
         )
         self._host_token = token
+        self._web_online = web_online
         self.runtime_info = make_runtime_info(token, bind_host, bind_port, trusted_lan)
 
     @property
@@ -631,7 +633,10 @@ class PluginManager:
 
     settle = staticmethod(EventBus.settle)
 
-    async def deliver(self, package, channel, message):
+    def web_online(self):
+        return bool(self._web_online())
+
+    async def deliver(self, package, channel, message, *, prepared=None):
         return await self._event_bus.deliver(
             package,
             channel,
@@ -639,18 +644,22 @@ class PluginManager:
             clock=time.time,
             reserve=self.reserve,
             settle=self.settle,
+            prepared=prepared,
+            web_online=self.web_online(),
         )
 
-    async def notify_user(self, message: NotificationMessage, channels=None):
+    async def notify_user(self, message: NotificationMessage, channels=None, *, prepared=None):
         return await self._event_bus.notify_user(
             message,
             channels,
             packages=self.packages,
             resolve_channel=self.channel,
             notify_channel=self.notify_channel,
+            prepared=prepared,
+            web_online=self.web_online(),
         )
 
-    async def notify_channel(self, package, instance, channel, message):
+    async def notify_channel(self, package, instance, channel, message, *, prepared=None):
         return await self._event_bus.notify_channel(
             package,
             instance,
@@ -659,6 +668,7 @@ class PluginManager:
             perform=self.perform,
             deliver=self.deliver,
             note_result=self.note_result,
+            prepared=prepared,
         )
 
     def get_webhook(self, plugin_id, endpoint):

@@ -1022,7 +1022,8 @@ def execute_tool(
                     None,
                 )
             if action == "create":
-                body = routines.Schedule(kind=args["kind"], at=args["at"])
+                body = routines.Schedule(kind=args["kind"], at=args.get("at"), weekday=args.get("weekday"),
+                                         watch=args.get("watch"))
                 job = dict(routines.create(body))
                 return (
                     True,
@@ -1033,7 +1034,7 @@ def execute_tool(
             if action == "toggle":
                 sid = int(args["schedule_id"])
                 job = dict(
-                    routines.update_schedule(sid, routines.SchedulePatch(enabled=bool(args["enabled"])))
+                    routines.update_schedule(sid, routines.SchedulePatch(enabled=args["enabled"]))
                 )
                 return (
                     True,
@@ -1043,7 +1044,9 @@ def execute_tool(
                 )
             if action == "run":
                 sid = int(args["schedule_id"])
-                job = dict(routines.run_now(sid))
+                from backend.agent.cli_chat import run_sync
+
+                job = dict(run_sync(routines.run_schedule(sid)))
                 return (
                     True,
                     {
@@ -1052,7 +1055,7 @@ def execute_tool(
                         "last_run": job["last_run"],
                         "result_preview": (job.get("result") or "")[:1200],
                     },
-                    "已运行定时整理",
+                    "已执行定时任务",
                     None,
                 )
             if action == "delete":
