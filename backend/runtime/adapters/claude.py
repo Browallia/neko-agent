@@ -195,7 +195,7 @@ class ClaudeBareAdapter:
         mcp_servers: dict[str, Any] = {}
         app_web = bool(turn.web_mcp and turn.app_mcp_context and turn.app_mcp_web)
         if turn.web_mcp and not app_web:
-            mcp_servers[MCP_NAME] = mcp_server()
+            mcp_servers[MCP_NAME] = mcp_server(turn.trust_turn_id)
             allowed_tools.append(f"mcp__{MCP_NAME}__*")
         if turn.app_mcp_context:
             mcp_servers[APP_MCP_NAME] = app_mcp_server(
@@ -363,7 +363,7 @@ class ClaudeBareAdapter:
                             elif etype == "content_block_start":
                                 block = event.get("content_block") or {}
                                 btype = block.get("type")
-                                if btype == "tool_use":
+                                if btype in ("tool_use", "server_tool_use"):
                                     tname = str(block.get("name") or "")
                                     tid = str(block.get("id") or f"claude-tool-{turn_num}-{idx}")
                                     skind = _claude_tool_kind(tname)
@@ -385,7 +385,7 @@ class ClaudeBareAdapter:
                                         status="running",
                                     )
                                     yield RuntimeEvent(
-                                        "step", step, {"builtin_web": _builtin_web_tool(tname)}
+                                        "step", step, {"builtin_web": _builtin_web_tool(tname), "tool_name": tname}
                                     )
                                 elif btype == "thinking":
                                     tid = f"claude-thinking-{turn_num}-{idx}"
@@ -492,7 +492,7 @@ class ClaudeBareAdapter:
                                             status="running",
                                         )
                                         yield RuntimeEvent(
-                                            "step", step, {"builtin_web": _builtin_web_tool(tname)}
+                                            "step", step, {"builtin_web": _builtin_web_tool(tname), "tool_name": tname}
                                         )
                         elif kind in ("user", "tool_result"):
                             items = (

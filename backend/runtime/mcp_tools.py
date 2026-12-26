@@ -23,6 +23,7 @@ from backend.runtime.tool_output import (
     POLICIES,
     ToolOutput,
     declared_policy,
+    mark_untrusted_external,
     redact_output,
 )
 
@@ -154,7 +155,7 @@ async def _call(
             if result.isError:
                 raise RuntimeError("MCP 工具返回错误")
             return ToolOutput(
-                redact_output(content, lambda text: _redact(text, [server])),
+                mark_untrusted_external(redact_output(content, lambda text: _redact(text, [server])), source=tool),
                 declared_policy(getattr(result, "meta", None)),
             )
 

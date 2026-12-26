@@ -578,10 +578,14 @@ async def internal_mcp(request: Request):
         ctx.cancel_token = execution.cancel_token
         ctx.emit_event = execution.emit
     bridge_turn = {"id": message_id} if type(message_id) is int else {}
+    if type(body.get("trust_turn_id")) is int:
+        bridge_turn["_trust_turn_id"] = body["trust_turn_id"]
+    if execution and ctx.scope_type == "main_chat" and ctx.emit_event:
+        bridge_turn["_trust_turn_id"] = execution.root_message_id
     try:
         with safety_context(ctx):
             _, result, _, _ = await asyncio.to_thread(
-                execute_tool, name, args, bridge_turn, plugin_only=True
+                execute_tool, name, args, bridge_turn, plugin_only=True, model_facing=True
             )
     finally:
         if execution and ctx.scope_type == "main_chat" and ctx.emit_event and execution.steer_hook:

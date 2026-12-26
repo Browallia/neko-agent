@@ -228,6 +228,20 @@ class CodexAppServerAdapter:
             custom_key,
         )
 
+    def external_mcp_configured(self, workdir):
+        # User and workspace config can expose server tools that call app_mcp
+        # before the CLI streams a notification. Be conservative about merges.
+        workspace = Path(workdir).resolve()
+        for home in (self._codex_home(), *(p / ".codex" for p in (workspace, *workspace.parents))):
+            settings = codex_catalog._read_codex_toml(home)
+            servers = settings.get("mcp_servers", {})
+            if isinstance(servers, dict) and any(
+                name not in (APP_MCP_NAME, MCP_NAME) and isinstance(value, dict) and value.get("enabled", True)
+                for name, value in servers.items()
+            ):
+                return True
+        return False
+
     def native_web_capability(self, turn: RuntimeTurn) -> NativeCapability:
         model = (turn.model or "").strip()
         if self.profile:
@@ -435,7 +449,7 @@ class CodexAppServerAdapter:
             argv.extend(["-c", f'web_search="{search_mode}"'])
         app_web = bool(turn.web_mcp and turn.app_mcp_context and turn.app_mcp_web)
         if turn.web_mcp and not app_web:
-            argv.extend(codex_mcp_args())
+            argv.extend(codex_mcp_args(turn.trust_turn_id))
         if turn.app_mcp_context:
             argv.extend(
                 codex_app_mcp_args(
@@ -708,7 +722,7 @@ class CodexAppServerAdapter:
                                     step = summarize_step(
                                         kind, item, workdir=workdir, status="running"
                                     )
-                                    yield RuntimeEvent("step", step, {"builtin_web": builtin_web})
+                                    yield RuntimeEvent("step", step, {"builtin_web": builtin_web, "mcp_server": item.get("server")})
                             elif method == "item/completed":
                                 item = params.get("item") or {}
                                 itype = item.get("type", "")
@@ -786,7 +800,7 @@ class CodexAppServerAdapter:
                                             status=st,
                                             duration_ms=dur_ms,
                                         )
-                                        yield RuntimeEvent("step", step, {"builtin_web": builtin_web})
+                                        yield RuntimeEvent("step", step, {"builtin_web": builtin_web, "mcp_server": item.get("server")})
                                         # Hybrid can switch to built-in tools in the same turn
                                         # after an item fails. Turn-level rejection is handled separately.
                                         if (

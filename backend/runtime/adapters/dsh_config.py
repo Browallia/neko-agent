@@ -436,6 +436,8 @@ def patch(
             servers[app_mcp.APP_MCP_NAME]["env"]["NEKO_APP_RELOAD_CONTEXT"] = "1"
     if turn.web_mcp and not (turn.app_mcp_web and servers):
         servers[MCP_NAME] = _web_server()
+        if turn.trust_turn_id:
+            servers[MCP_NAME]["env"]["NEKO_TURN_MESSAGE_ID"] = str(turn.trust_turn_id)
     if servers:
         rows.append(
             {

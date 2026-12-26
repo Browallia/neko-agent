@@ -11,7 +11,8 @@ import subprocess
 import threading
 import unicodedata
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
+from functools import lru_cache
 from itertools import combinations
 from pathlib import Path
 from typing import Any
@@ -897,6 +898,111 @@ def _parse_frontmatter_markdown(text: str) -> dict[str, Any] | None:
     }
 
 
+def extract_markdown_outline(markdown: str, *, max_headings: int = 30) -> list[dict]:
+    headings = []
+    fence = ""
+    offset = 0
+    for raw in markdown.splitlines(keepends=True):
+        line = raw.rstrip("\r\n")
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if marker:
+            run, tail = marker.groups()
+            if fence and run.startswith(fence) and not tail.strip():
+                fence = ""
+            elif not fence and (run[0] == "~" or "`" not in tail):
+                fence = run
+        elif not fence and (match := re.match(r"^ {0,3}(#{1,6})(?:[ \t]+|$)(.*)$", line)):
+            heading = re.sub(r"[ \t]+#+[ \t]*$", "", match[2]).strip()
+            headings.append((offset, offset + len(raw), len(match[1]), heading))
+        offset += len(raw)
+    result = []
+    for i, (offset, start, level, heading) in enumerate(headings[:max(0, max_headings)]):
+        end = headings[i + 1][0] if i + 1 < len(headings) else len(markdown)
+        prose = []
+        fence = ""
+        for line in markdown[start:end].splitlines():
+            if match := re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line):
+                if not fence:
+                    fence = match[1]
+                elif match[1].startswith(fence) and not match[2].strip():
+                    fence = ""
+                continue
+            if fence or line.startswith(("    ", "\t")):
+                continue
+            if not line.strip():
+                if prose:
+                    break
+                continue
+            prose.append(line.strip())
+            if sum(map(len, prose)) >= 100:
+                break
+        preview = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", " ".join(prose))
+        preview = re.sub(r"<[^>]*>|[`*_~]", "", preview).strip(" -#>")
+        result.append({"level": level, "heading": heading[:160], "char_offset": offset,
+                       "section_chars": end - offset, "preview": preview[:60]})
+    return result
+
+
+def _snapshot_items(stdout):
+    return [dict(zip(("sha", "date", "message"), parts, strict=True)) for line in stdout.splitlines()
+            if len(parts := line.split("\x1f", 2)) == 3]
+
+
+def _as_of_query(value):
+    message = "as_of 格式需为 YYYY-MM-DD、ISO 时间或快照编号"
+    if not isinstance(value, str) or not (clean := value.strip()) or len(clean) > 64:
+        raise ValueError(message)
+    if _SHA_RE.fullmatch(clean.lower()):
+        return "sha", clean.lower()
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", clean):
+            stamp = datetime.combine(date.fromisoformat(clean), time(23, 59, 59))
+        elif re.fullmatch(r"\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}.*", clean):
+            stamp = datetime.fromisoformat(clean)
+        else:
+            raise ValueError(message)
+    except ValueError:
+        raise ValueError(message) from None
+    return "date", stamp.astimezone().isoformat()
+
+
+def _historical_links(text):
+    links, backlinks = [], []
+    footer = text.rsplit("\n## 双向关联\n", 1)[-1].split("\n## 原件溯源", 1)[0]
+    if footer == text:
+        return links, backlinks
+    for line in footer.splitlines():
+        if line.startswith(("- 出链：", "- 反链：")) and (match := _WIKILINK_RE.fullmatch(line[5:])):
+            space, _, slug = match[1].partition("/")
+            if space and slug:
+                target = links if line.startswith("- 出链") else backlinks
+                target.append({"space_slug": space, "slug": slug, "title": match[2] or slug})
+    return links, backlinks
+
+
+def _frontmatter_id(text, page_id):
+    # Exported mirrors place the ID at the top; do not match a body line.
+    header = text[:256].split("\n---", 1)[0]
+    return header.startswith("---\n") and bool(re.search(rf"^id:[ \t]*{page_id}[ \t]*$", header, re.MULTILINE))
+
+
+@lru_cache(maxsize=256)
+def _historical_path(root, sha, page_id):
+    repo = WikiGitRepo(root)
+    if not repo.available:
+        return None
+    # Let Git search blob contents in one process; verify frontmatter before using a hit.
+    hit = repo._run("grep", "-l", "-z", "-E", f"^id:[[:blank:]]*{page_id}[[:blank:]]*$", sha, "--", "*.md")
+    prefix = sha + ":"
+    for entry in hit.stdout.split("\0") if hit.returncode == 0 else ():
+        path = entry.removeprefix(prefix)
+        if entry != path and len(Path(path).parts) == 2:
+            blob = repo._run("show", f"{sha}:{path}")
+            if blob.returncode == 0 and _frontmatter_id(blob.stdout, page_id):
+                return path
+    return None
+
+
 class WikiGitRepo:
     """Isolated local Git repository inside memory/wiki for atomic snapshots and rollback."""
 
@@ -971,6 +1077,54 @@ class WikiGitRepo:
                         {"sha": parts[0], "date": parts[1], "message": parts[2]}
                     )
             return items
+
+    def resolve_commit_as_of(self, as_of: str) -> dict | None:
+        kind, value = _as_of_query(as_of)
+        if not self._git or not (self.root / ".git").exists():
+            return None
+        if kind == "sha":
+            verified = self._run("rev-parse", "--verify", f"{value}^{{commit}}")
+            if verified.returncode:
+                return None
+            # Check the pinned commit, not a movable revision or an arbitrary pathspec.
+            result = self._run("show", "-s", "--format=%H%x1f%aI%x1f%s", verified.stdout.strip(), "--")
+        else:
+            result = self._run("log", f"--before={value}", "-n1", "--format=%H%x1f%aI%x1f%s", "--")
+        return next(iter(_snapshot_items(result.stdout)), None) if result.returncode == 0 else None
+
+    def earliest_snapshot_date(self):
+        if not self._git or not (self.root / ".git").exists():
+            return None
+        result = self._run("log", "--reverse", "--format=%aI", "--")
+        return next(iter(result.stdout.splitlines()), None) if result.returncode == 0 else None
+
+    def read_page_at_commit(self, commit_sha, *, page_id, space_slug=None, slug=None):
+        if not re.fullmatch(r"[0-9a-f]{40}", commit_sha) or type(page_id) is not int or page_id <= 0:
+            raise ValueError("无效的 Wiki 版本或专页编号")
+        if not self._git or not (self.root / ".git").exists():
+            return None
+
+        def from_path(path):
+            blob = self._run("show", f"{commit_sha}:{path}")
+            if blob.returncode or not (page := _parse_frontmatter_markdown(blob.stdout)):
+                return None
+            if page["id"] not in (None, page_id) or path != f"{page['space_slug']}/{page['slug']}.md":
+                return None
+            page["id"] = page_id
+            page["links"], page["backlinks"] = _historical_links(blob.stdout)
+            return page
+
+        if space_slug and slug and (page := from_path(f"{space_slug}/{slug}.md")):
+            return page
+        path = _historical_path(self.root, commit_sha, page_id)
+        return from_path(path) if path else None
+
+    def page_history(self, space_slug, slug, *, limit=20):
+        if not self._git or not (self.root / ".git").exists():
+            return []
+        result = self._run("--literal-pathspecs", "log", "--follow", f"-n{max(1, min(limit, 100))}",
+                           "--format=%h%x1f%aI%x1f%s", "--", f"{space_slug}/{slug}.md")
+        return _snapshot_items(result.stdout) if result.returncode == 0 else []
 
     def rollback(self, sha: str) -> str:
         """Restore Wiki markdown files to a previous snapshot commit and record a restore commit."""

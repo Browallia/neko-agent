@@ -443,6 +443,9 @@ register(
     query=string,
     space_slug=string,
     page_id=integer,
+    level={"type": "string", "enum": ["outline", "full", "trace"],
+           "description": "传 page_id 时：outline 标题大纲，full 正文（默认），trace 原话与原件来源。"},
+    as_of={"type": "string", "description": "历史版本：YYYY-MM-DD、ISO 时间或 Wiki 快照编号。"},
     include_timeline={"type": "boolean", "description": "省略返回最近 5 条，true 返回全部，false 省略演进。"},
     max_chars={"type": "integer", "minimum": 1, "default": 6000, "description": "精读正文字符上限。"},
 )
@@ -634,5 +637,5 @@ TOOL_OUTPUT_POLICIES = {
 
 def tool_output_policy(name, args):
     if name == "read_wiki" and args.get("page_id"):
-        return "exact"
+        return "compact" if args.get("level") == "outline" else "exact"
     return TOOL_OUTPUT_POLICIES.get(name, "compact")

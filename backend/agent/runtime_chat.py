@@ -5,7 +5,7 @@ from contextlib import aclosing, closing
 from dataclasses import replace
 
 from backend.agent import cli_chat, reply_sanitizer
-from backend.core import telemetry
+from backend.core import storage, telemetry
 from backend.core.storage import count_tokens
 from backend.runtime import budget_guard, codex_deepseek
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, get_adapter
@@ -15,7 +15,7 @@ from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
 
-def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True, native_prompt=None, budget_pipeline=None, budget_execution=None, memory_retry=False):
+def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True, native_prompt=None, budget_pipeline=None, budget_execution=None, memory_retry=False, trust_turn_id=None, ref_context=None):
     async def reserve(prepared_messages, checkpoint):
         if budget_pipeline:
             return await asyncio.to_thread(
@@ -34,7 +34,8 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
             prefix_hash=prefix_hash, session_state=session_state, images=images, web_settings=web_settings,
             mcp_turn_ctx=mcp_turn_ctx,
             steer_hook=steer_hook, native_prompt=native_prompt,
-            allow_tools=allow_tools, memory_retry=memory_retry,
+            allow_tools=allow_tools, memory_retry=memory_retry, trust_turn_id=trust_turn_id,
+            ref_context=ref_context,
             **({"metered_request": reserve_bridge} if metered else {}),
         )
         return
@@ -54,6 +55,8 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
 
     def prepare(request, backend):
         nonlocal schemas
+        if backend in ("native", "hybrid") and trust_turn_id:
+            storage.mark_turn_tainted(trust_turn_id, "native:web_available")
         request = prepare_turn(request, backend)
         schemas = tools if backend == "builtin" else [
             tool for tool in tools or [] if tool["function"]["name"] not in WEB_TOOLS

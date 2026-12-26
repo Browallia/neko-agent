@@ -319,9 +319,9 @@ def test_r4_dreaming_profile_read_modify_write_holds_lock(agent_home, monkeypatc
         assert lock.locked()
         return read_profile()
 
-    def checked_write(value):
-        assert lock.locked()
-        write_profile(value)
+    def checked_write(value, **kwargs):
+        assert lock.locked() and kwargs["db"].in_transaction
+        write_profile(value, **kwargs)
 
     monkeypatch.setattr(storage, "read_profile", checked_read)
     monkeypatch.setattr(storage, "write_profile", checked_write)

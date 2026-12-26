@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.agent import compaction, preferences
 from backend.core import config, storage, web_search_config
-from backend.core.storage import get_settings, set_settings
+from backend.core.storage import get_settings
 from backend.runtime import adapters, budget_guard, codex_catalog, subtasks
 from backend.runtime.provider_registry import registry as runtime_registry
 
@@ -69,9 +69,8 @@ def read_settings():
     return public_settings(get_settings(), *selection())
 
 
-def selection(*, readonly=False):
-    text = preferences.read(create=False) if readonly else preferences.read()
-    return _selection(preferences.parse(text, preserve_main=True))
+def selection():
+    return _selection(preferences.parse(preferences.read(), preserve_main=True))
 
 
 def _selection(rules):
@@ -86,47 +85,46 @@ validate_rules = preferences.validate_rules
 
 @router.get("/api/instructions")
 def instructions():
-    content = preferences.read()
-    return {"content": content, "rules": preferences.parse(content)}
+    with preferences.LOCK:
+        content = preferences.read()
+        return {"content": content, "rules": preferences.parse(content)}
 
 
 class Instructions(BaseModel):
     content: str = Field(max_length=16000)
 
 
-def _apply_route(save, patch, previous, current):
-    # Keep readers off the new instructions until the epoch and settings commit.
-    # Take the writer lock first, matching compaction's preferences.read() order.
-    with storage.database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        with preferences.LOCK:
-            original = preferences.read()
-            try:
-                save()
-                storage.write_settings(db, patch)
-                handoff = compaction.prepare_handoff(*previous, *current, db)
-                db.commit()
-            except BaseException:
-                storage.write(storage.MEM / "instructions.md", original)
-                raise
-    compaction.finish_handoff()
+def _apply_route(save, patch, previous, current, db):
+    storage.write_settings(db, patch)
+    handoff = compaction.prepare_handoff(*previous, *current, db)
+    save(db)
     return handoff
 
 
-def save_instructions(content, rules):
-    """Apply a validated instruction edit from either the API or the routing tool."""
-    with preferences.ROUTE_LOCK:
-        old, new = selection(), _selection(rules)
+def edit_instructions(transform):
+    """Serialize read/modify/write and keep preference history in the handoff transaction."""
+    changed = False
+    handoff = None
+    with preferences.ROUTE_LOCK, storage.preference_transaction() as db:
+        original = preferences.read()
+        content, rules, options = transform(db, original)
+        old, new = _selection(preferences.parse(original, preserve_main=True)), _selection(rules)
         if old != new:
-            settings, routes = get_settings(), subtasks.routes()
-
-            def endpoint(route):
-                return route[0], resolved_model(*route, settings, routes=routes)
-
-            previous, current = endpoint(old), endpoint(new)
+            settings, routes = get_settings(db), subtasks.routes()
+            previous = (old[0], resolved_model(*old, settings, routes=routes))
+            current = (new[0], resolved_model(*new, settings, routes=routes))
             if previous != current:
-                return _apply_route(lambda: preferences.save(content), {}, previous, current)
-        preferences.save(content)
+                handoff = compaction.prepare_handoff(*previous, *current, db)
+                changed = True
+        receipt = preferences.save(content, db=db, **options)
+    if changed:
+        compaction.finish_handoff()
+    return rules, receipt, handoff
+
+
+def save_instructions(content, rules):
+    """Apply a validated instruction edit with normal model handoff semantics."""
+    return edit_instructions(lambda db, original: (content, rules, {}))[2]
 
 
 @router.put("/api/instructions")
@@ -206,11 +204,19 @@ def update_settings(body: SettingsPatch, request: Request = None):
     ):
         raise HTTPException(403, "请在主机上修改语音服务设置")
     with preferences.ROUTE_LOCK:
-        return _update_settings(body)
+        with storage.preference_transaction() as db:
+            updated, chosen, override, routes, auto_provider, handoff, changed = _update_settings(body, db)
+        if changed:
+            compaction.finish_handoff()
+        return {
+            **public_settings(updated, chosen, override, routes=routes, auto_provider=auto_provider),
+            "handoff": handoff,
+            "context_state": compaction.context_state(),
+        }
 
 
-def _update_settings(body):
-    prev_settings = get_settings()
+def _update_settings(body, db):
+    prev_settings = get_settings(db)
     prev_provider, prev_override = selection()
     auto_provider = _effective_auto_provider()
     routes = subtasks.routes()
@@ -326,17 +332,12 @@ def _update_settings(body):
         validate_rules({"main": (chosen, new_override)})
         try:
             handoff = _apply_route(
-                lambda: preferences.remember({"main": (chosen, new_override)}), patch,
-                (prev_provider, prev_model), (chosen, model),
+                lambda db: preferences.remember({"main": (chosen, new_override)}, db=db), patch,
+                (prev_provider, prev_model), (chosen, model), db,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        updated = get_settings()
     else:
-        updated = set_settings(patch)
+        storage.write_settings(db, patch)
         handoff = None
-    return {
-        **public_settings(updated, chosen, new_override, routes=routes, auto_provider=auto_provider),
-        "handoff": handoff,
-        "context_state": compaction.context_state(),
-    }
+    return get_settings(db), chosen, new_override, routes, auto_provider, handoff, model_changed

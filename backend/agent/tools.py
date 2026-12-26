@@ -4,13 +4,13 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import date
 from pathlib import Path
 
 from fastapi import HTTPException
 
-from backend.agent import checks, decisions, preferences
+from backend.agent import checks, decisions, memory_trust, preferences
 from backend.agent.tool_schemas import PREFERENCE_TOOLS
 from backend.core import config, media, storage, todos
 from backend.core.storage import (
@@ -40,7 +40,7 @@ def checked_text(value):
     return value.strip()
 
 
-def edit_profile(args, *, source=None):
+def edit_profile(args, *, source=None, db=None):
     scope = args.get("scope")
     if scope not in ("profile", "behavior"):
         raise ValueError("未知画像范围")
@@ -99,9 +99,9 @@ def edit_profile(args, *, source=None):
     elif action == "replace":
         confirmed_entry = replacement.removeprefix("- ").strip()
     if scope == "behavior":
-        storage.write_behavior(updated, source=source, confirmed_entry=confirmed_entry)
+        storage.write_behavior(updated, source=source, confirmed_entry=confirmed_entry, db=db, actor="assistant")
     else:
-        write_profile(updated, source=source, confirmed_entry=confirmed_entry)
+        write_profile(updated, source=source, confirmed_entry=confirmed_entry, db=db, actor="assistant")
     if (storage.read_behavior() if scope == "behavior" else read_profile()) != updated:
         raise ValueError("偏好回读不一致")
     result = {"scope": scope, "verified": True, "changed": True}
@@ -292,31 +292,12 @@ def knowledge_tool(name, args, turn):
             raise ValueError("未知操作")
         return wiki.patch_space(slug, wiki.SpacePatch(**data))
     if name == "read_wiki":
-        if data.get("page_id"):
-            max_chars = data.get("max_chars", 6000)
-            if type(max_chars) is not int or max_chars < 1:
-                raise ValueError("max_chars 必须为正整数")
-            item = wiki.read_page(data["page_id"])
-            for field in ("timeline", "sources", "entities", "links", "raw_refs"):
-                item.pop(f"{field}_json", None)
-            include_timeline = data.get("include_timeline")
-            timeline_count = len(item["timeline"])
-            if include_timeline is False:
-                item.pop("timeline", None)
-            elif include_timeline is not True:
-                item["timeline"] = item["timeline"][-5:]
-            body = item.get("conclusions") or ""
-            item["conclusions"] = body[:max_chars]
-            item["body_chars"] = len(body)
-            item["body_truncated"] = len(body) > max_chars
-            item["timeline_count"] = timeline_count
-            item["timeline_omitted"] = include_timeline is False
-            item["timeline_truncated"] = len(item.get("timeline", ())) < timeline_count
-            item["complete"] = not (item["body_truncated"] or item["timeline_truncated"])
-            if not item["complete"]:
-                item["read_full_hint"] = {"page_id": data["page_id"], "max_chars": max(1, len(body)),
-                                          "include_timeline": True}
-            return item
+        level = data.get("level", "full")
+        if data.get("page_id") is not None:
+            return wiki.read_for_tool(data["page_id"], level=level, as_of=data.get("as_of"),
+                                      max_chars=data.get("max_chars", 6000), include_timeline=data.get("include_timeline"))
+        if level != "full" or data.get("as_of") is not None:
+            raise ValueError("大纲、溯源或时光机查询需提供 page_id")
         return wiki.search_cards(data.get("space_slug"), data.get("query", ""))
     if name == "save_to_wiki":
         if not data.get("message_id"):
@@ -381,6 +362,7 @@ def execute_tool(
     request_approval: Callable[[str, dict, dict], str] | None = None,
     plugin_only: bool = False,
     emit_reply_media: bool = True,
+    model_facing: bool = False,
 ) -> tuple[bool, dict, str, dict | None]:
     """Execute a registered tool safely. Returns (ok, payload, summary, created_subtask)."""
     from backend.plugins import manager as plugins
@@ -487,6 +469,9 @@ def execute_tool(
                     None,
                 )
         if binding:
+            external = memory_trust.plugin_is_external(binding)
+            if external:
+                storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, f"plugin:{name}")
             try:
                 result = service.invoke_sync(name, args, binding)
             except plugins.PluginError as exc:
@@ -514,6 +499,13 @@ def execute_tool(
                         if isinstance(existing, list) and len(existing) < 2:
                             existing.append(card)
             ok = bool(result.get("ok"))
+            if external and model_facing:
+                from backend.runtime.tool_output import mark_untrusted_external
+
+                output_policy = result.pop("_output_policy", None)
+                result = {"ok": ok, **mark_untrusted_external(result, source=name)}
+                if output_policy:
+                    result["_output_policy"] = output_policy
             return ok, result, "插件调用完成" if ok else "插件调用失败", None
         choice = (turn.get("_preference_choice") or {}).get("choice")
         if choice and name == "present_options":
@@ -642,8 +634,10 @@ def execute_tool(
                     "save_to_wiki": "已写入 Wiki",
                 }[name]
             payload = {"ok": True, "result": result}
-            if name == "save_to_wiki" or (name == "read_wiki" and args.get("page_id")):
+            if name == "save_to_wiki" or (name == "read_wiki" and args.get("page_id") and result.get("found") is not False):
                 payload["wiki_page"] = {"id": result["id"], "title": result["title"]}
+                if result.get("historical"):
+                    payload["wiki_page"].update(space_slug=result["space_slug"], as_of=result["resolved_sha"])
             return True, payload, echo_summary, None
         if name == "schedule_continuation":
             plan = continuations.schedule(turn["id"], continuations.Schedule.model_validate(args))
@@ -760,6 +754,7 @@ def execute_tool(
                 )
             include_steps = bool(args.get("include_steps", False))
             tail_live_chars = max(0, min(8000, int(args.get("tail_live_chars", 1000))))
+            storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, "system:subtask_result")
             row = subtasks.detail(tid)
             exec_data = subtasks.execution(tid)
             raw_steps = [
@@ -1074,10 +1069,14 @@ def execute_tool(
         if name in ("manage_todo", "log_record"):
             result = write_record(name, args, turn)
             return True, {"ok": True, **result}, tool_label + "成功", None
+
+        def preference_guard(db):
+            return memory_trust.guard(db, name, args, turn)
+
         if name == "manage_routing_rule":
             return (
                 True,
-                {"ok": True, "rules": preferences.manage(args)},
+                {"ok": True, "rules": preferences.manage(args, source=turn.get("id"), guard=preference_guard)},
                 tool_label + "成功",
                 None,
             )
@@ -1090,12 +1089,14 @@ def execute_tool(
                 raise ValueError("交互规则不能修改画像")
             if scope == "behavior":
                 tool_label = TOOL_LABELS["manage_behavior"]
-            with preferences.LOCK:
+            writing = name == "update_profile" or args.get("action") != "list"
+            with (storage.preference_transaction() if writing else nullcontext()) as db:
+                source = preference_guard(db) if writing else None
                 if name == "update_profile":
                     note = checked_text(args["note"])
-                    edit_profile({"scope": "profile", "action": "add", "content": note}, source=turn.get("id"))
+                    edit_profile({"scope": "profile", "action": "add", "content": note}, source=source, db=db)
                     return True, {"ok": True, "added": note}, "已更新个人画像", None
-                result = edit_profile({**args, "scope": scope}, source=turn.get("id"))
+                result = edit_profile({**args, "scope": scope}, source=source, db=db)
             summary = tool_label + (
                 "：条目已存在，无需修改" if result.get("changed") is False else "成功"
             )
@@ -1122,6 +1123,9 @@ def execute_tool(
             "暂不支持该操作",
             None,
         )
+    except memory_trust.Blocked as exc:
+        return False, {"ok": False, "error": str(exc), "blocked_by": exc.reason,
+                       "confirmation_tool": "present_options"}, str(exc), None
     except HTTPException as exc:
         return (
             False,

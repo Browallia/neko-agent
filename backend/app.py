@@ -43,6 +43,7 @@ from backend.api import devices as devices_api
 from backend.api import doctor as doctor_api
 from backend.api import events as events_api
 from backend.api import media as media_api
+from backend.api import memory as memory_api
 from backend.api import mentions as mentions_api
 from backend.api import messages as messages_api
 from backend.api import pending_decisions as pending_decisions_api
@@ -105,6 +106,7 @@ from backend.core.storage import (
 from backend.knowledge import (
     dreaming,
     echoes,
+    memory_refs,
     mentions,
     routines,
     topics,
@@ -548,6 +550,7 @@ app.include_router(topics_api.router)
 app.include_router(updates_api.router)
 app.include_router(skills_api.router)
 app.include_router(settings_api.router)
+app.include_router(memory_api.router)
 app.include_router(tasks_api.router)
 app.include_router(providers.api)
 app.include_router(routines.api)
@@ -569,7 +572,7 @@ async def validation_error(request: Request, exc: RequestValidationError):
         return JSONResponse(
             {"detail": "设备请求参数无效"}, status_code=422, headers=devices_api.NO_STORE
         )
-    if request.url.path == "/api/settings":
+    if request.url.path == "/api/settings" or request.url.path.startswith("/api/memory/"):
         return JSONResponse(
             {"detail": "设置参数无效，请检查输入"},
             status_code=422,
@@ -1575,7 +1578,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
-                "UPDATE messages SET reply=?, tool_calls=?, report_path=?, report_chars=? WHERE id=?",
+                "UPDATE messages SET reply=?, tool_calls=?, report_path=?, report_chars=?, memory_refs=? WHERE id=?",
                 (
                     answer,
                     json.dumps(tool_calls_trace, ensure_ascii=False)
@@ -1583,6 +1586,9 @@ def generate_events(turn, cloud, provider, *, images=()):
                     else None,
                     report_path,
                     report_chars,
+                    memory_refs.serialize(db, turn.get("_memory_ref_context"),
+                                          "\n".join((request, *(execution.steered_requests if execution else ()))),
+                                          answer, tool_calls_trace, choice=choice),
                     reply_id(),
                 ),
             )

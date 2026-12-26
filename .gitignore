@@ -161,3 +161,8 @@ tests/*
 !tests/test_chat_mentions.py
 !tests/test_doctor.py
 !tests/test_voice_transcribe.py
+
+!tests/test_memory_provenance_snapshots.py
+!tests/test_memory_poisoning_guard.py
+!tests/test_memory_refs_attribution.py
+!tests/test_read_wiki_outline_as_of.py

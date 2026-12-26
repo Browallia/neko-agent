@@ -14,7 +14,6 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from backend.agent import preferences
 from backend.core import events, storage
 from backend.knowledge import (
     echoes,
@@ -271,8 +270,13 @@ def learn(db, state):
     for r in signals:
         state["last_signal"] = r["id"]
         if r["kind"] == "route":
+            if not r["source_message_id"]:
+                continue  # Older snippets cannot prove a user origin.
+            source = next(storage.iter_trusted_user_utterances(db, message_id=r["source_message_id"]), None)
+            if not source:
+                continue
             slug = storage.redirect(db, r["target"])
-            word = keyword(r["snippet"])
+            word = keyword(source["content"][:120])
             if slug not in names or len(word) < 2:
                 continue
             space_row = db.execute(
@@ -356,22 +360,22 @@ def propose_merge(state, source, draft):
     )
 
 
-def accept_merge(state, p):
-    with preferences.LOCK:
-        source = storage.read_behavior()
-        if wiki.digest(source) != p["version"]:
-            raise HTTPException(409, "共享记忆已变更，请忽略旧提案并重新整理")
-        lines = source.splitlines(keepends=True)
-        for i in p["lines"][1:]:
-            lines[i - 1] = ""
-        lines[p["lines"][0] - 1] = "- " + p["replacement"] + "\n"
-        updated = "".join(lines)
-        if SECRET.search(p["replacement"]) or len(updated) > 8192:
-            raise HTTPException(422, "无法合并记忆")
-        storage.write_behavior(updated)
-        if storage.read_behavior() != updated:
-            raise HTTPException(500, "共享记忆回读失败")
-        state.setdefault("memory_history", []).append({**p, "confirmed_at": wiki.now()})
+def accept_merge(state, p, db):
+    source = storage.read_behavior()
+    if wiki.digest(source) != p["version"]:
+        raise HTTPException(409, "共享记忆已变更，请忽略旧提案并重新整理")
+    lines = source.splitlines(keepends=True)
+    for i in p["lines"][1:]:
+        lines[i - 1] = ""
+    lines[p["lines"][0] - 1] = "- " + p["replacement"] + "\n"
+    updated = "".join(lines)
+    if SECRET.search(p["replacement"]) or len(updated) > 8192:
+        raise HTTPException(422, "无法合并记忆")
+    storage.write_behavior(updated, db=db, actor="dreaming", confirmed_entry=p["replacement"],
+                           merged=[line.removeprefix("- ").strip() for line in p["original"]])
+    if storage.read_behavior() != updated:
+        raise HTTPException(500, "共享记忆回读失败")
+    state.setdefault("memory_history", []).append({**p, "confirmed_at": wiki.now()})
 
 
 def conflict_pairs(drafts, memory):
@@ -553,12 +557,7 @@ def collect_review_delta(db, today):
     state = meta()
     if snap:
         state["last_snapshot"] = snap
-    rows = list(
-        db.execute(
-            "SELECT id FROM messages WHERE id>? AND morning_briefing IS NULL ORDER BY id",
-            (state["last_dreamed_message_id"],),
-        )
-    )
+    rows = list(storage.iter_trusted_user_utterances(db, after_id=state["last_dreamed_message_id"]))
     if rows:
         state["last_dreamed_message_id"] = rows[-1]["id"]
     signals = learn(db, state)
@@ -1978,8 +1977,7 @@ class Resolve(BaseModel):
 
 @api.post("/proposals/{proposal_id}/resolve")
 def resolve(proposal_id: str, body: Resolve):
-    with storage.database() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with storage.preference_transaction() as db:
         state = meta()
         now = datetime.now().astimezone()
         pruned = skill_discovery.prune(state, now)
@@ -2001,7 +1999,7 @@ def resolve(proposal_id: str, body: Resolve):
         else:
             accepted = state.get("accepted", [])
             if p.get("kind") == "memory":
-                accept_merge(state, p)
+                accept_merge(state, p, db)
             elif p.get("kind") == "skill":
                 if any(
                     item.get("local_slug") == p["slug"]
@@ -2040,10 +2038,9 @@ def resolve(proposal_id: str, body: Resolve):
                 )
                 wiki.export(db, "采纳空间关键词 " + space["slug"])
             else:
-                with preferences.LOCK:
-                    storage.write_profile(
-                        storage.read_profile().rstrip() + "\n- " + p["text"] + "\n"
-                    )
+                storage.write_profile(
+                    storage.read_profile().rstrip() + "\n- " + p["text"] + "\n", db=db, actor="dreaming"
+                )
             state["accepted"] = list(dict.fromkeys([*accepted, proposal_id]))
         state["pending_proposals"].remove(p)
         save(state)

@@ -100,13 +100,14 @@ def change(mid: int, body: Change):
         else:
             domain = row["domain"]
 
-        if domain != row["domain"]:
+        if domain != row["domain"] and next(storage.iter_trusted_user_utterances(db, message_id=mid), None):
             storage.friction(
                 db,
                 "route",
                 row["domain"] or "unassigned",
                 domain or "unassigned",
                 row["content"],
+                source_message_id=mid,
             )
 
         filed = row["filed"] if body.filed is None else body.filed

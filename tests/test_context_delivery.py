@@ -132,6 +132,7 @@ def test_explicit_memory_uses_specific_readback_not_generic_success(home, result
     # Beyond the rejected 180-char proposal; retain all conditions and details.
     entry = "以后合入前先独立复审，例外：" + "保留原方案的适用范围与条件，" * 18 + "不改变水位"
     prompt = f"{entry}，帮我记住。"
+    turn = {"id": new_message(prompt)}
     requests = delivery.memory_requests(prompt)
     assert requests == (("", entry),)
     assert len(entry) > 180
@@ -147,7 +148,7 @@ def test_explicit_memory_uses_specific_readback_not_generic_success(home, result
             card, _ = decisions.normalize_decision({"preference_conflict": "这次和原规则冲突"})
         if len(attempts) == 2 and result == "written_on_retry":
             assert "系统核验" in prompt
-            assert tools.execute_tool("manage_behavior", {"action": "add", "content": entry}, {})[0]
+            assert tools.execute_tool("manage_behavior", {"action": "add", "content": entry}, turn)[0]
         yield {"delta": "好的，以后会注意。", "live": True}
         yield {"finish": {"reply": "好的，以后会注意。", "tool_calls": trace, "decision": card}}
 
@@ -246,6 +247,7 @@ def stored_reply(mid):
     ("Please remember that I prefer concise replies!", "Reply preference: User prefers concise replies.", False),
 ])
 def test_memory_normalized_readback_preserves_reply(home, request_text, entry, preexisting):
+    turn = {"id": new_message(request_text)}
     attempts = []
     reply = "已保存画像。之后会按这个偏好处理，也可以随时调整。"
     if preexisting:
@@ -256,7 +258,7 @@ def test_memory_normalized_readback_preserves_reply(home, request_text, entry, p
         trace = []
         if not preexisting:
             args = {"action": "add", "content": entry}
-            ok, _, summary, _ = tools.execute_tool("manage_profile", args, {})
+            ok, _, summary, _ = tools.execute_tool("manage_profile", args, turn)
             assert ok
             trace = [{"name": "manage_profile", "ok": ok, "arguments": args, "summary": summary}]
         yield {"finish": {"reply": reply, "tool_calls": trace, "decision": None}}

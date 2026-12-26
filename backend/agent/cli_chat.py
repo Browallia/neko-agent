@@ -24,6 +24,7 @@ from backend.agent.reply_sanitizer import sanitize_reply
 from backend.core import config, media, storage, telemetry
 from backend.core.context_budget import complete_lines
 from backend.core.storage import count_tokens
+from backend.knowledge import memory_review
 from backend.knowledge.router import SECRET
 from backend.runtime import runners
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, dsh_acp, get_adapter
@@ -420,7 +421,7 @@ def _thread_change_reason(old, new):
     return "configuration"
 
 
-def _native_bootstrap(prompt, history, ledger, *, handoff=False):
+def _native_bootstrap(prompt, history, ledger, *, handoff=False, ref_profile=None):
     env = prompt.envelope
     remaining = _BOOTSTRAP_CHARS - len(_tagged("session_bootstrap", "x")) + 1
     sections, overflow = [], []
@@ -476,7 +477,11 @@ def _native_bootstrap(prompt, history, ledger, *, handoff=False):
             remaining -= extra
         for text, size in zip(optional, sizes, strict=True):
             if size:
-                sections.append(complete_lines(text, size) if text == env.wiki_index else text[:size])
+                partial = complete_lines(text, size) if text == env.wiki_index else text[:size]
+                sections.append(partial)
+                if ref_profile is not None and text == prompt.profile:
+                    full_entries = set(memory_review.lines("profile", text))
+                    ref_profile.update(t for i, t in memory_review.lines("profile", partial) if (i, t) in full_entries)
         if wiki:
             wiki_lines = wiki[:sizes[-1]].removeprefix(_WIKI_HEADING + "\n")
     else:
@@ -485,7 +490,7 @@ def _native_bootstrap(prompt, history, ledger, *, handoff=False):
     return _tagged("session_bootstrap", "\n".join(sections)), overflow, seen
 
 
-def _native_payloads(messages, prompt, settings, provider, callbacks, header, *, resumed, bridge_payloads=None, handoff=False):
+def _native_payloads(messages, prompt, settings, provider, callbacks, header, *, resumed, bridge_payloads=None, handoff=False, ref_payloads=None):
     env = prompt.envelope
     key = _thread_key(provider, "")
     ledger = env.ledger or "## 当前未闭环账本（实时真值）\n暂无未闭环事项"
@@ -510,7 +515,8 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
     user = str(messages[-1].get("content") or "") if len(messages) > 1 else ""
     resumed_user, full_user = bridge_payloads if bridge_payloads is not None else (user, user)
     history = messages[1:prompt.current_start(messages)]
-    bootstrap, overflow, seen_full = _native_bootstrap(prompt, history, ledger, handoff=handoff)
+    full_profile = set() if ref_payloads is not None else None
+    bootstrap, overflow, seen_full = _native_bootstrap(prompt, history, ledger, handoff=handoff, ref_profile=full_profile)
     directives = "\n".join(filter(None, (env.directives, prompt.directives)))
     full_delta = _tagged("turn_delta", "\n".join(filter(None, (header, directives, *overflow))))
     full = bootstrap + full_delta + full_user
@@ -521,6 +527,9 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
         *(str(item["content"]) for item in callbacks),
     ))))
     seen_delta = [wiki_id for wiki_id, line in env.wiki_hits if wiki_id in new_ids and line in wiki_delta]
+
+    if ref_payloads is not None:
+        ref_payloads.extend([(set(), set(seen_delta)), (full_profile, set(seen_full))])
 
     static_components = _static_component_hashes(env.static_prefix)
 
@@ -782,6 +791,8 @@ def stream(
     native_prompt: NativePrompt | None = None,
     metered_request=None,
     memory_retry: bool = False,
+    trust_turn_id: int | None = None,
+    ref_context=None,
 ) -> Iterator[dict[str, Any]]:
     """Stream one CLI-backed main-session round with native MCP, session persistence, and cancel safety."""
     adapter = get_adapter(provider)
@@ -819,8 +830,11 @@ def stream(
     turn_mid = (mcp_turn_ctx or {}).get("turn", {}).get("id")
     if turn_mid is None and native_prompt is not None:
         turn_mid = native_prompt.mid
+    trust_turn_id = trust_turn_id or (mcp_turn_ctx or {}).get("turn", {}).get("_trust_turn_id") or turn_mid
     next_cb_revs: CallbackSeen = {}
     context_snapshots = None
+    ref_payloads = []
+    attribution_primary = 1
     native_done = False
     native_resumed = False
     native_context = None
@@ -838,7 +852,8 @@ def stream(
 
     def prepare(turn, backend):
         nonlocal active_tools, full_system, user_payload, session_key, next_cb_revs, context_snapshots
-        nonlocal attempted_resume, fresh_reason
+        nonlocal attempted_resume, fresh_reason, attribution_primary
+        ref_payloads.clear()
         web_mcp = bool(supports_mcp and backend in ("builtin", "hybrid"))
         session_key = base_session_key
         if web_settings is not None:
@@ -846,6 +861,12 @@ def stream(
         if memory_retry:
             # Same thread identity; this internal round exposes neither web channel.
             backend, web_mcp = "off", False
+        if trust_turn_id and not memory_retry and (backend in ("native", "hybrid") or
+                not backend and allow_native_tools and getattr(adapter, "native_web_search", False)):
+            storage.mark_turn_tainted(trust_turn_id, "native:web_available")
+        external_mcp_configured = getattr(adapter, "external_mcp_configured", None)
+        if trust_turn_id and external_mcp_configured and external_mcp_configured(turn.workdir):
+            storage.mark_turn_tainted(trust_turn_id, "native:external_mcp_available")
         is_followup_round = bool(
             in_turn_session
             and (in_turn_key == session_key or (not in_turn_key and web_settings is None))
@@ -872,6 +893,8 @@ def stream(
                 )
                 if loaded_session and last_mid > 0:
                     pending_callbacks = callbacks
+                    if callbacks and trust_turn_id:
+                        storage.mark_turn_tainted(trust_turn_id, "system:callback_context")
         if native_prompt is not None:
             settings = storage.get_settings()
             prior_key = in_turn_key or settings.get(_thread_key(provider, "key"), "")
@@ -891,11 +914,12 @@ def stream(
                 pending_callbacks = None
                 next_cb_revs = {}
             attempted_resume = bool(turn.session_id)
+            attribution_primary = 0 if attempted_resume else 1
         if use_app_mcp:
             if native_prompt is not None:
                 payload, fallback, incremental_snapshot, full_snapshot = _native_payloads(
                     messages, native_prompt, settings, provider, pending_callbacks or [], cold_header,
-                    resumed=bool(turn.session_id), handoff=True,
+                    resumed=bool(turn.session_id), handoff=True, ref_payloads=ref_payloads if ref_context else None,
                 )
                 sys_static = "\n\n".join((native_prompt.envelope.static_prefix, _MCP_PROTOCOL))
                 context_snapshots = (incremental_snapshot, full_snapshot)
@@ -916,6 +940,7 @@ def stream(
                 web_mcp=web_mcp,
                 app_mcp_web=web_mcp,
                 app_mcp_context=str(ctx_path) if ctx_path else "",
+                trust_turn_id=trust_turn_id,
                 safety_hook_url=safety_hook_url,
                 safety_secret_file=str(safety_secret_path) if safety_secret_path else "",
             )
@@ -965,6 +990,7 @@ def stream(
             payload, fallback, incremental_snapshot, full_snapshot = _native_payloads(
                 messages, native_prompt, settings, provider, pending_callbacks or [], cold_header,
                 resumed=bool(turn.session_id), bridge_payloads=(payload, fallback), handoff=True,
+                ref_payloads=ref_payloads if ref_context else None,
             )
             context_snapshots = (incremental_snapshot, full_snapshot)
         if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) and sys_dynamic:
@@ -1028,6 +1054,7 @@ def stream(
                 idle_timeout=180.0 if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) else None,
                 is_idle_paused=is_idle_paused,
                 main_session=allow_tools and provider == "dsh",
+                trust_turn_id=trust_turn_id,
                 midloop_steer=steer_hook if provider == "dsh" or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
             )
             stream_it = (
@@ -1040,6 +1067,22 @@ def stream(
             )
             async with aclosing(stream_it) as events:
                 async for evt in events:
+                    if ref_context and ref_payloads and evt.kind in ("session", "done"):
+                        index = (0 if evt.meta.get("resumed") else 1) if evt.kind == "session" else attribution_primary
+                        profile_ids, wiki_ids = ref_payloads[index]
+                        ref_context.injected_profile.update(profile_ids)
+                        ref_context.injected_wiki.update(wiki_ids)
+                        ref_payloads.clear()
+                    if trust_turn_id and evt.kind == "step" and isinstance(evt.value, dict):
+                        from backend.runtime.app_mcp import APP_MCP_NAME
+
+                        kind = evt.value.get("kind")
+                        server, tool = evt.meta.get("mcp_server"), str(evt.meta.get("tool_name") or "")
+                        external_mcp = (server and server != APP_MCP_NAME) or (
+                            tool.startswith("mcp__") and not tool.startswith(f"mcp__{APP_MCP_NAME}__")
+                        )
+                        if kind == "web" or evt.meta.get("builtin_web") or kind == "mcp" and external_mcp:
+                            await asyncio.to_thread(storage.mark_turn_tainted, trust_turn_id, f"native:{kind}")
                     # A retry can change the session key before queued events are consumed.
                     yield evt, session_key, next_cb_revs, context_snapshots
 
