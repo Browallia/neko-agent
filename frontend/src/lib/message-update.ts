@@ -1,3 +1,4 @@
+import type { LooseEnd } from "./batch-d";
 import type { BriefingTopic, MorningBriefing, Turn } from "./chat-types";
 
 type BriefingSection = MorningBriefing["sections"][number];
@@ -128,6 +129,17 @@ export function updateTopicsInBriefings(
     const sections = briefing.sections.map((section) => section.kind === "topics" ? {
       ...section,
       items: section.items.map((topic) => topic.topic_id === topicId ? update(topic) : topic),
+    } : section);
+    return { ...turn, morning_briefing: { ...briefing, sections } };
+  });
+}
+
+export function updateLooseEndInBriefings(turns: Turn[], item: LooseEnd): Turn[] {
+  return turns.map(turn => {
+    const briefing = turn.morning_briefing;
+    if (!briefing?.sections.some(section => section.kind === "loose_ends" && section.items.some(row => row.id === item.id))) return turn;
+    const sections = briefing.sections.map(section => section.kind === "loose_ends" ? {
+      ...section, items: section.items.map(row => row.id === item.id ? item : row),
     } : section);
     return { ...turn, morning_briefing: { ...briefing, sections } };
   });

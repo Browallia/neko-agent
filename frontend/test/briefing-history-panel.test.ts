@@ -15,7 +15,7 @@ Object.assign(globalThis, {
 const { createRoot } = await import("react-dom/client");
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === "./briefing-plugin-sections") {
+    if (specifier === "./briefing-plugin-sections" || specifier === "./briefing-loose-ends") {
       return nextResolve(specifier + ".tsx", context);
     }
     return nextResolve(specifier, context);

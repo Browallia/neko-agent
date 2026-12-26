@@ -1,5 +1,7 @@
 import { useId, useRef, useState } from "react";
 import { ArrowUpRight, BookOpen, CalendarRange, ChevronDown, ChevronRight, HeartPulse, History, ListTodo, MoonStar, RotateCcw, Sparkles, Sunrise, Trash2 } from "lucide-react";
+import { BriefingLooseEnds } from "./briefing-loose-ends";
+import type { ActOnLooseEnd } from "../lib/batch-d";
 import type { BriefingPluginSection, MorningBriefing } from "../lib/chat-types";
 import { todoDisplayDetail, todoDisplaySummary } from "../lib/todo-display";
 import { proposalLabels, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
@@ -11,6 +13,8 @@ import "./morning-briefing-card.css";
 type Props = {
   briefing: MorningBriefing;
   scheduledAt: string | null;
+  actOnLooseEnd?: ActOnLooseEnd;
+  locateLooseEnd?: (id: number) => void;
   editSchedule: () => void;
   finishTodo: (id: number) => Promise<boolean>;
   updateTopic?: UpdateTopic;
@@ -45,7 +49,7 @@ function spaceTone(slug: string): string {
 export function MorningBriefingCard({
   briefing, scheduledAt, editSchedule, finishTodo, openSpace, openEcho, openHistory,
   openDreaming, openProposals, openWiki, deleteWiki, rollbackWiki,
-  askPrompt, openPluginDetail, canOpenWorkbench, openWorkbench, updateTopic, dismissTopicAction, resolveProposal, resolvingProposal,
+  actOnLooseEnd, locateLooseEnd, askPrompt, openPluginDetail, canOpenWorkbench, openWorkbench, updateTopic, dismissTopicAction, resolveProposal, resolvingProposal,
 }: Props) {
   const { date, sections } = briefing;
   const titleId = useId();
@@ -174,6 +178,9 @@ export function MorningBriefingCard({
             {error && <p className="morning-error" role="alert">{error}</p>}
           </section>
         );
+      case "loose_ends":
+        return section.items.length ? <BriefingLooseEnds key={section.kind} items={section.items} date={date}
+          act={actOnLooseEnd} locate={locateLooseEnd} /> : null;
       case "topics":
         if (!section.items.length) return null;
         return (
@@ -438,11 +445,11 @@ export function MorningBriefingCard({
   const overview = [];
   const updates = [];
   // The API emits plugin sections last. Order the two reading columns independently.
-  const order = ["todos", "echoes", "topics", "plugin_sections", "wiki", "proposals"];
+  const order = ["todos", "loose_ends", "echoes", "topics", "plugin_sections", "wiki", "proposals"];
   for (const section of [...sections].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))) {
     const content = renderSection(section);
     if (!content) continue;
-    if (["todos", "topics", "echoes"].includes(section.kind)) overview.push(content);
+    if (["todos", "loose_ends", "topics", "echoes"].includes(section.kind)) overview.push(content);
     else updates.push(content);
   }
   const summary = [todos.length && `${pending} 项待办`, echoes.length && `${echoes.length} 条复盘到期`]

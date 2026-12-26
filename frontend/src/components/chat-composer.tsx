@@ -14,6 +14,7 @@ type Props = {
   disabled: boolean;
   input: RefObject<HTMLTextAreaElement | null>;
   failedChat: ChatSubmission[];
+  followupDraft?: { apply: () => void; dismiss: () => void };
   onQuote: (quote?: Quote) => void;
   onFiles: (files: File[]) => void;
   onDraft: (text: string) => void;
@@ -35,7 +36,7 @@ function fitInput(input: HTMLTextAreaElement, measure: HTMLTextAreaElement) {
 export function ChatComposer({
   quote, quotePreview, files, draft, disabled, input, failedChat,
   onQuote, onFiles, onDraft, chooseAttachments, removeFailed, send,
-  pluginDraft, pluginTextTooLong, onPluginChoice, onClearPluginQuote, onReturnWorkbench,
+  followupDraft, pluginDraft, pluginTextTooLong, onPluginChoice, onClearPluginQuote, onReturnWorkbench,
 }: Props) {
   const { reference, pending } = pluginDraft ?? {};
   const hasPayload = !!draft.trim() || files.length > 0 || !!reference;
@@ -59,6 +60,17 @@ export function ChatComposer({
 
   return (
     <div className="composer" data-neko-part="composer">
+      {followupDraft && <div className="quote-preview workbench-compose-conflict">
+        <CircleAlert aria-hidden="true" />
+        <div role="status" className="workbench-compose-conflict-copy">
+          <strong>「继续聊」的草稿已准备好</strong>
+          <span>{files.length || quote || reference ? "替换会清掉现有附件和引用，但不会发送。" : "你的原草稿还在，换用新草稿也不会自动发送。"}</span>
+        </div>
+        <div className="workbench-compose-choices">
+          <button type="button" className="pill" onClick={followupDraft.apply}>替换草稿</button>
+          <button type="button" className="workbench-quote-close" aria-label="保留原草稿" onClick={followupDraft.dismiss}><X aria-hidden="true" /></button>
+        </div>
+      </div>}
       {quote && (
         <div className="quote-preview">
           {quotePreview}

@@ -1,3 +1,4 @@
+import type { LooseEnd } from "./batch-d";
 import type { DreamProposalItem, TopicFollowupFields, TopicStatus } from "./dream-types";
 import type { DecisionData, DecisionReplyPayload } from "../components/decision-card";
 import type { Subtask } from "../components/subtasks";
@@ -167,6 +168,7 @@ export type MorningBriefing = {
   headline?: string;
   sections: (
     | { kind: "todos"; items: BriefingTodo[] }
+    | { kind: "loose_ends"; items: LooseEnd[] }
     | { kind: "topics"; items: BriefingTopic[] }
     | { kind: "echoes"; items: { id: number; decision_quote?: string; due_date?: string; space_slug?: string }[] }
     | { kind: "wiki"; items: BriefingWikiItem[]; curation?: BriefingWikiCuration }

@@ -1,9 +1,11 @@
+import type { ChatCoalescing } from "./batch-d";
 import type { AppEvent } from "../hooks/use-events";
 import type { ReplyMedia, Turn } from "./chat-types";
 
 export type ChatCursor = { id?: number; seq: number; status: string };
 export type ChatPage = {
   messages: Turn[];
+  chat_coalescing?: ChatCoalescing;
   generating_message_id?: number | null;
   generating_reply?: string;
   generating_delta_seq?: number;

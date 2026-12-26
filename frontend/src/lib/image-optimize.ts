@@ -37,14 +37,29 @@ function bitmapSize(bytes: DataView, png: boolean, jpg: boolean) {
 
 export async function prepareThemeImageUpload(file: File, purpose: "slot" | "wallpaper") {
   if (!file.size || file.size > 24 * MB) throw Error("图片太大，请先缩小后再试");
+  return prepareImageUpload(file, (purpose === "slot" ? 1 : 4) * MB, purpose === "slot" ? 2048 : 4096, false);
+}
+
+export async function prepareDropImageUpload(file: File) {
+  if (!file.size || file.size > 24 * MB) throw Error("图片太大或为空，请换一张");
+  return prepareImageUpload(file, 2 * MB, 2048, true);
+}
+
+async function prepareImageUpload(file: File, limit: number, maxEdge: number, keepAnimation: boolean) {
   const header = new Uint8Array(await file.slice(0, 33).arrayBuffer());
   const text = (offset: number, length: number) => String.fromCharCode(...header.slice(offset, offset + length));
   const png = header[0] === 137 && text(1, 7) === "PNG\r\n\x1a\n";
   const jpg = header[0] === 255 && header[1] === 216 && header[2] === 255;
   const webp = text(0, 4) === "RIFF" && text(8, 4) === "WEBP";
-  if (!png && !jpg && !webp) throw Error("请选择静态 PNG、JPEG 或 WebP 图片");
-  const limit = (purpose === "slot" ? 1 : 4) * MB;
-  const maxEdge = purpose === "slot" ? 2048 : 4096;
+  const gif = text(0, 6) === "GIF87a" || text(0, 6) === "GIF89a";
+  const original = { file, optimized: false };
+  const originalAnimation = () => {
+    if (file.size > 10 * MB) throw Error("动图太大，请选一张小一点的图片");
+    return original;
+  };
+  if (keepAnimation && gif) return originalAnimation();
+  if (!png && !jpg && !webp) throw Error(keepAnimation ? "请选择 PNG、JPEG、GIF 或 WebP 图片" : "请选择静态 PNG、JPEG 或 WebP 图片");
+  if (keepAnimation && file.size <= limit) return original;
   let size = bitmapSize(new DataView(jpg ? await file.slice(0, 256 * 1024).arrayBuffer() : header.buffer), png, jpg);
   if (jpg && !size) size = jpegSize(new DataView(await file.arrayBuffer()));
   if (file.size <= limit && (!size || Math.max(...size) <= maxEdge)) return { file, optimized: false };
@@ -58,6 +73,7 @@ export async function prepareThemeImageUpload(file: File, purpose: "slot" | "wal
       const kind = bytes.getUint32(pos + (png ? 4 : 0));
       if ([0x6163544c, 0x6663544c, 0x66644154, 0x414e494d, 0x414e4d46].includes(kind) ||
           (kind === 0x56503858 && pos + 8 < bytes.byteLength && bytes.getUint8(pos + 8) & 2)) {
+        if (keepAnimation) return originalAnimation();
         throw Error("请选择不会动的图片");
       }
       const size = bytes.getUint32(pos + (png ? 0 : 4), webp);

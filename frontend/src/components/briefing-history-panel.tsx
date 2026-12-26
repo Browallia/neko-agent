@@ -1,5 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Calendar, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
+import { BriefingLooseEnds } from "./briefing-loose-ends";
+import type { ActOnLooseEnd, LooseEnd } from "../lib/batch-d";
+import type { SubscribeEvents } from "../hooks/use-events";
 import type { BriefingPluginSection } from "../lib/chat-types";
 import { BriefingPluginSections } from "./briefing-plugin-sections";
 import "./briefing-history-panel.css";
@@ -18,6 +21,7 @@ type DailyBriefingResponse = {
       open_todos?: number;
       active_topics?: number;
     };
+    loose_ends?: LooseEnd[];
     todos?: { id: number; content: string; summary?: string | null; done?: boolean }[];
     topics?: { topic_id: number; space_label: string; title: string; summary?: string }[];
   };
@@ -86,9 +90,12 @@ export function BriefingHistoryPanel({
   fetchJson,
   postJson,
   onAskPrompt,
-  onOpenDetail,
+  onOpenDetail, actOnLooseEnd, locateLooseEnd, subscribeEvents,
   canOpenWorkbench, onOpenWorkbench,
 }: {
+  actOnLooseEnd?: ActOnLooseEnd;
+  locateLooseEnd?: (id: number) => void;
+  subscribeEvents?: SubscribeEvents;
   todayIso: string;
   initial?: { date: string; week?: string };
   fetchJson: (path: string, signal?: AbortSignal) => Promise<any>;
@@ -116,6 +123,9 @@ export function BriefingHistoryPanel({
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshVersion, setRefreshVersion] = useState(0);
+  useEffect(() => subscribeEvents?.(event => {
+    if (event.type === "sync" || event.type === "briefing") setRefreshVersion(version => version + 1);
+  }), [subscribeEvents]);
   const [error, setError] = useState("");
   const fetchJsonRef = useRef(fetchJson);
   const periodKey = mode === "daily" ? selectedDate : selectedWeek;
@@ -327,6 +337,8 @@ export function BriefingHistoryPanel({
                 <strong>{dailyData.morning_briefing?.title || `${dailyData.date} 简报`}</strong>
                 <p>{dailyData.morning_briefing?.headline || "当日暂无宿主摘要"}</p>
               </div>
+              {dailyData.date === selectedDate && <BriefingLooseEnds items={dailyData.morning_briefing?.loose_ends ?? []}
+                date={dailyData.date} act={actOnLooseEnd} locate={locateLooseEnd} />}
               {dailySections.length > 0 ? (
                 <BriefingPluginSections
                   items={dailySections}

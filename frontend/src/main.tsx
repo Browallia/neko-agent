@@ -17,6 +17,7 @@ import {
   MoonStar,
   PanelLeftClose,
   History,
+  Inbox,
   Archive,
   Clock3,
   RefreshCw,
@@ -53,6 +54,10 @@ import { PluginWorkbench } from "./plugin-views/registry";
 import { CHAT_TEXT_LIMIT, offerPluginCompose, ownWorkbenchHash, resolvePluginCompose, withPluginQuote,
   type ComposeChoice, type PluginDraft } from "./plugin-views/workbench-context";
 import type { WorkbenchActions } from "./plugin-views/host-bridge";
+import { ChatCoalescingBar, ChatCoalescingSettings } from "./components/chat-coalescing";
+import { DropDoorSheet, DropReceiptCard, type DropSheetMode } from "./components/drop-door-sheet";
+import { useDrops } from "./hooks/use-drops";
+import { coalesceWindow, type ActOnLooseEnd, type ChatCoalescing, type CoalesceWindow, type DropReceipt, type LooseEndResult } from "./lib/batch-d";
 import { ChatComposer } from "./components/chat-composer";
 import { PluginNav, PluginsView, usePluginCatalog, WorkspaceNav, type PluginHubNavigation } from "./components/plugins";
 import { initialView, useAppHistory } from "./hooks/use-plugin-history";
@@ -114,7 +119,7 @@ import { PluginViewCard, type ViewRenderFetcher } from "./components/plugin-view
 import { ChatStatusBar } from "./components/chat-status-bar";
 import { BriefingTopButton, type BriefingShortcut } from "./components/briefing-top-button";
 import { todoDisplayDetail, todoDisplaySummary } from "./lib/todo-display";
-import { clearWikiCurationFromBriefings, mergeMessageUpdate, mergeTurn, removeProposalFromBriefings, removeWikiFromBriefings, updateTopicsInBriefings } from "./lib/message-update";
+import { clearWikiCurationFromBriefings, mergeMessageUpdate, mergeTurn, removeProposalFromBriefings, removeWikiFromBriefings, updateLooseEndInBriefings, updateTopicsInBriefings } from "./lib/message-update";
 import { ScheduleTimeEditor } from "./components/schedule-time-editor";
 import { SpaceTopicsView } from "./components/space-topics";
 import { TopicDetailView } from "./components/topic-detail";
@@ -227,6 +232,7 @@ type DreamStatus = {
 type Settings = WebSearchPreferences & BudgetPreferences & {
   context_rotate_max_tokens: string;
   context_idle_rotate_hours: string;
+  chat_coalesce_window_ms?: string;
   main_effort?: string;
   codex_effort?: string;
   effective_effort?: string;
@@ -443,7 +449,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   targetRef.current = target;
   const scrolledTargetRef = useRef<number | undefined>(undefined);
   const fetchedMissingTargetRef = useRef<number | undefined>(undefined);
-  const [toast, setToast] = useState<{ message: string; undo?: () => void; tone?: string }>();
+  const [toast, setToast] = useState<{ message: string; undo?: () => void; tone?: string; scope?: "followup" }>();
   const [changing, setChanging] = useState(false);
   const [fallback, setFallback] = useState(localStorage.fallback !== "false");
   const [runningJobId, setRunningJobId] = useState<number | null>(null);
@@ -605,7 +611,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   useEffect(() => {
     if (toast) {
-      const timer = setTimeout(() => setToast(undefined), toast.undo ? 4000 : 2600);
+      const timer = setTimeout(() => setToast(undefined), toast.undo ? (toast.scope === "followup" ? 5000 : 4000) : 2600);
       return () => clearTimeout(timer);
     }
   }, [toast]);
@@ -641,7 +647,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   briefingTurnIds.current = turns.filter((turn) => turn.morning_briefing).map((turn) => turn.id);
   const [quote, setQuote] = useState<Quote>();
   const [draft, setDraft] = useState("");
+  const [followupDraft, setFollowupDraft] = useState<{ quote: Quote; draft: string }>();
+  const looseEndRequests = useRef(new Set<number>());
   const [pluginDraft, setPluginDraft] = useState<PluginDraft>({});
+  const composeOccupied = useRef(false);
+  composeOccupied.current = Boolean(draft || quote || files.length || pluginDraft.reference || pluginDraft.pending || followupDraft);
   const [dreams, setDreams] = useState<DreamEntry[]>([]);
   const dreamsRequest = useRef(0);
   const proposalPending = useRef(false);
@@ -688,6 +698,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [eventsOffline, setEventsOffline] = useState(false);
   const chatJournal = useRef<AppEvent[] | null>(null);
   const chatRevision = useRef(0);
+  const [chatWait, setChatWait] = useState<ChatCoalescing | null>(null);
+  const coalesceSettingsRevision = useRef(0);
   const settledChatIds = useRef(new Set<number>());
   const liveStatus = liveChat.status;
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
@@ -751,8 +763,39 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }, [ready, chat, compactOpen, refreshContext]);
   const subscribeEvents = useEvents(ready, api, observeBuild);
   const inbox = usePendingInbox(ready, api, subscribeEvents);
+  const drops = useDrops(ready, api, subscribeEvents);
+  const [dropMode, setDropMode] = useState<DropSheetMode>();
+  const [receiptId, setReceiptId] = useState<number>();
+  const [receiptPhoto, setReceiptPhoto] = useState<File>();
+  const [undoingDrop, setUndoingDrop] = useState<number>();
+  const undoDropRequest = useRef<object | undefined>(undefined);
+  const openDropOnLaunch = useRef(new URLSearchParams(window.location.search).get("drop") === "1");
+  const dropReceipt = drops.receipts.find(item => item.id === receiptId && item.status !== "undone");
+  const dropGeneration = authGeneration.current;
+  const closeDrop = () => setDropMode(undefined);
+  const showDrop = useCallback(() => {
+    setDropMode({ kind: "capture" });
+    void drops.refresh();
+  }, [drops.refresh]);
+  useEffect(() => {
+    if (!ready || !openDropOnLaunch.current) return;
+    openDropOnLaunch.current = false;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("drop");
+    window.history.replaceState(window.history.state, "", url);
+    showDrop();
+  }, [ready, showDrop]);
   useEffect(() => {
     if (!locked) return;
+    setToast(undefined);
+    setDropMode(undefined);
+    setReceiptId(undefined);
+    setReceiptPhoto(undefined);
+    setUndoingDrop(undefined);
+    undoDropRequest.current = undefined;
+    setChatWait(null);
+    setFollowupDraft(undefined);
+    looseEndRequests.current = new Set();
     setInboxOpen(false);
     setInboxTask(undefined);
     decisionRequests.current.clear();
@@ -1404,6 +1447,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       if (generation !== authGeneration.current) return;
       setStats(page);
       if (revision === chatRevision.current) {
+        setChatWait(page.chat_coalescing ?? null);
         for (const turn of page.messages as Turn[]) {
           if (turn.steer_status === "done" || turn.steer_status === "merged") settledChatIds.current.add(turn.id);
         }
@@ -1462,18 +1506,24 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     chatRefresh.current?.abort();
     const request = new AbortController();
     chatRefresh.current = request;
+    const settingsRevision = coalesceSettingsRevision.current;
     const journal: AppEvent[] = [];
     chatJournal.current = journal;
     try {
-      const page: ChatPage = await (await api("messages?view=history", { signal: request.signal })).json();
+      const page: ChatPage & { settings?: Settings } = await (await api("messages?view=history", { signal: request.signal })).json();
       if (request.signal.aborted) return;
+      let wait = page.chat_coalescing ?? null;
       let cursor = snapshotCursor(page);
+      if (page.settings) setStats(current => current?.settings && settingsRevision === coalesceSettingsRevision.current ? {
+        ...current, settings: { ...current.settings, chat_coalesce_window_ms: page.settings!.chat_coalesce_window_ms },
+      } : current);
       const saved = new Map(page.messages.map((turn) => [turn.id, turn]));
       for (const turn of page.messages) {
         if (turn.steer_status === "done" || turn.steer_status === "merged") settledChatIds.current.add(turn.id);
       }
       const replay: { event: AppEvent; before: ChatCursor }[] = [];
       for (const event of journal) {
+        if (event.type === "chat_coalescing") wait = event;
         const id = event.to_id ?? event.id;
         const status = typeof id === "number" ? saved.get(id)?.steer_status : undefined;
         if ((event.type === "chat_started" || event.type === "chat_steered") &&
@@ -1482,6 +1532,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         replay.push({ event, before: cursor });
         cursor = chatCursorAfter(cursor, event);
       }
+      setChatWait(wait);
       liveChatRef.current = cursor;
       setLiveChat(cursor);
       setStoppingId((current) => current === cursor.id ? current : undefined);
@@ -1610,12 +1661,17 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       json("messages/" + id).then((updated: Turn) => {
         if (generation !== authGeneration.current || messageRequests.get(id) !== request) return;
         setTurns((current) => mergeMessageUpdate(current, updated, liveChatRef.current.id, !archive || Boolean(updated.archived)));
-      }).catch(() => {}).finally(() => {
+      }).catch((error) => {
+        if (error.status === 404 && generation === authGeneration.current && messageRequests.get(id) === request) {
+          setTurns(current => current.filter(turn => turn.id !== id || !turn.filed));
+        }
+      }).finally(() => {
         if (messageRequests.get(id) === request) messageRequests.delete(id);
       });
     };
     const unsubscribe = subscribeEvents((event) => {
       const { type, id, turn } = event;
+      if (event.type === "chat_coalescing") setChatWait(event);
       if (type.startsWith("chat_")) {
         const target = event.to_id ?? id;
         if ((type === "chat_started" || type === "chat_steered") &&
@@ -1994,6 +2050,117 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       setCompacting(false);
     }
   }
+
+  async function flushChatWait() {
+    try {
+      await api("chat/flush", { method: "POST" });
+      void refreshChat();
+    } catch {
+      setToast({ message: "没能提前开始回复，请重试" });
+    }
+  }
+
+  async function saveChatWait(value: CoalesceWindow) {
+    const generation = authGeneration.current;
+    coalesceSettingsRevision.current++;
+    try {
+      const result: Settings = await (await api("settings", {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_coalesce_window_ms: value }),
+      })).json();
+      if (generation !== authGeneration.current) return false;
+      coalesceSettingsRevision.current++;
+      setStats(current => current?.settings ? {
+        ...current, settings: { ...current.settings, chat_coalesce_window_ms: result.chat_coalesce_window_ms ?? String(value) },
+      } : current);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function saveDropReceipt(receipt: DropReceipt, photo?: File) {
+    if (dropGeneration !== authGeneration.current) return;
+    drops.apply(receipt);
+    setReceiptPhoto(current => receipt.id === receiptId ? photo ?? current : photo);
+    setReceiptId(receipt.id);
+    closeDrop();
+  }
+
+  async function undoDrop(receipt: DropReceipt) {
+    if (undoDropRequest.current) return;
+    const request = {};
+    undoDropRequest.current = request;
+    setUndoingDrop(receipt.id);
+    try {
+      const { receipt: updated }: { receipt: DropReceipt } = await postJson(`drops/${receipt.id}/undo`, {});
+      if (dropGeneration !== authGeneration.current) return;
+      drops.apply(updated);
+      setTurns(current => current.filter(turn => turn.id !== receipt.message_id));
+      if (receiptId === receipt.id) { setReceiptId(undefined); setReceiptPhoto(undefined); }
+      setDropMode(current => current?.kind === "view" && current.id === receipt.id ? undefined : current);
+      setToast({ message: updated.degraded_note || "已撤销这次随手存" });
+    } catch (error) {
+      if (dropGeneration !== authGeneration.current) return;
+      const message = error instanceof TypeError ? "没能确认是否撤销，请重试" : (error as Error).message;
+      if (dropMode?.kind === "view") throw new Error(message);
+      setToast({ message });
+    } finally {
+      if (undoDropRequest.current === request) {
+        undoDropRequest.current = undefined;
+        setUndoingDrop(undefined);
+      }
+    }
+  }
+
+  function locateLooseEnd(id: number) {
+    if (go("主会话", id)) dismissDialog(drawer.current);
+  }
+
+  function fillFollowup(value: { quote: Quote; draft: string }, replace = false) {
+    if (!go("主会话")) return false;
+    dismissDialog(drawer.current);
+    composeOccupied.current = true;
+    if (replace) { setFiles([]); setPluginDraft({}); }
+    setFollowupDraft(undefined);
+    setQuote(value.quote);
+    setDraft(value.draft);
+    requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
+    return true;
+  }
+
+  const actOnLooseEnd: ActOnLooseEnd = async (id, action) => {
+    const requests = looseEndRequests.current;
+    if (requests.has(id)) return;
+    requests.add(id);
+    const generation = authGeneration.current;
+    try {
+      const result: LooseEndResult = await postJson(`loose-ends/${id}/action`, { action });
+      if (generation !== authGeneration.current) return;
+      setTurns(current => updateLooseEndInBriefings(current, result.item));
+      if (action === "continue" && result.quote) {
+        const continuation = { quote: result.quote, draft: result.draft };
+        if (!composeOccupied.current && fillFollowup(continuation)) return;
+        setFollowupDraft(continuation);
+        if (go("主会话")) dismissDialog(drawer.current);
+      } else if (action === "done" || action === "dismiss") {
+        setToast({ scope: "followup", message: action === "done" ? "已标为处理完毕" : "以后不再提醒这件事", undo: () => {
+          setToast(undefined);
+          void actOnLooseEnd(id, "reopen").catch(error => {
+            if (generation === authGeneration.current) setToast({ scope: "followup", message: (error as Error).message });
+          });
+        } });
+      } else if (action === "todo") {
+        void refreshLibrary().catch(() => {});
+        setToast({ scope: "followup", message: "已建为待办" });
+      }
+    } catch (error) {
+      if ((error as { status?: number }).status === 409) void refreshChat();
+      throw error instanceof TypeError ? new Error("暂时没能确认，请重试") : error;
+    } finally {
+      requests.delete(id);
+    }
+  };
 
   async function saveContextSettings(patch: { context_rotate_max_tokens: number; context_idle_rotate_hours: number }) {
     const generation = authGeneration.current;
@@ -2625,6 +2792,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     } else setMobile(!mobile);
   };
 
+  const toastInDrawer = panel === "Dreaming 记忆" && toast?.scope === "followup";
+  const toastNotice = toast && <div className="app-toast" role="status" aria-live="polite" data-tone={toast.tone}>
+    {toast.message}
+    {toast.undo && <button type="button" disabled={locked || (toast.scope !== "followup" && blocked)} onClick={toast.undo}>撤销</button>}
+  </div>;
+
   const warning = error && (
     <div role="alert">
       {error}
@@ -3014,6 +3187,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   }}
                 />
               )}
+              {chat && ready && <button type="button" className="drop-entry" aria-label="随手存" aria-haspopup="dialog" aria-controls="drop-door"
+                aria-expanded={!!dropMode} onClick={showDrop}><Inbox aria-hidden="true" /><span>随手存</span></button>}
               {chat && (
                 <ContextCompactControl
                   state={stats?.context_state}
@@ -3043,16 +3218,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         </header>
         {!panel && !versionOpen && <VersionNotice build={newBuild} onRefresh={refreshBuild}
           update={versionUpdate} onOpen={openVersion} />}
-        {toast && (
-          <div className="app-toast" role="status" aria-live="polite" data-tone={toast.tone}>
-            {toast.message}
-            {toast.undo && (
-              <button disabled={blocked} onClick={toast.undo}>
-                撤销
-              </button>
-            )}
-          </div>
-        )}
+        {!toastInDrawer && toastNotice}
         {chat && !locked && (
           <ChatStatusBar
             todos={todos}
@@ -3207,6 +3373,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         <MorningBriefingCard
                           briefing={t.morning_briefing}
                           scheduledAt={morningTime}
+                          actOnLooseEnd={actOnLooseEnd} locateLooseEnd={locateLooseEnd}
                           editSchedule={() => {
                             setSchedulesLoaded(false);
                             open("定时任务");
@@ -3720,9 +3887,17 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 </button>
               </div>
             )}
+            {dropReceipt && <DropReceiptCard receipt={dropReceipt} photo={receiptPhoto} spaceName={dropReceipt.space_slug ? scenes[dropReceipt.space_slug]?.name : undefined}
+              busy={undoingDrop === dropReceipt.id} edit={() => setDropMode({ kind: "edit", id: dropReceipt.id })}
+              view={() => setDropMode({ kind: "view", id: dropReceipt.id })} undo={() => void undoDrop(dropReceipt)}
+              close={() => { setReceiptId(undefined); setReceiptPhoto(undefined); }} />}
+            <ChatCoalescingBar wait={chatWait} replying={busy && coalesceWindow(stats?.settings?.chat_coalesce_window_ms) !== 0} flush={flushChatWait} />
             <ChatComposer
               quote={quote} quotePreview={quote && <QuoteBlock value={quote} />}
               files={files} draft={draft}
+              followupDraft={followupDraft ? {
+                apply: () => fillFollowup(followupDraft, true), dismiss: () => setFollowupDraft(undefined),
+              } : undefined}
               pluginDraft={pluginDraft} onPluginChoice={choosePluginCompose}
               onClearPluginQuote={() => setPluginDraft(current => ({ ...current, reference: undefined }))}
               onReturnWorkbench={pluginDraft.reference && workbenchLink(pluginDraft.reference.pluginId, pluginDraft.reference.returnHash) ?
@@ -3738,6 +3913,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           </footer>
         )}
       </div>
+      {ready && <DropDoorSheet api={api} mode={dropMode} receipts={drops.receipts} spaces={domains.map(slug => scenes[slug])}
+        loaded={drops.loaded} loadError={drops.loadError} refresh={drops.refresh} select={setDropMode} close={closeDrop}
+        saved={saveDropReceipt} undo={undoDrop} busyUndo={undoingDrop}
+        openWiki={id => { if (openWiki({ kind: "page", id })) closeDrop(); }} openAttachment={openAttachment} preview={openImagePreview} />}
       <ModalDialog
         ref={detailViewModal}
         className="app-drawer"
@@ -3803,6 +3982,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           </button>}
           <DialogClose />
         </header>
+        {toastInDrawer && toastNotice}
         <section className="app-drawer-body" key={panel} ref={drawerBody}>
           {panel && !versionOpen && (newBuild || versionUpdate.restartNotice) &&
             <VersionNotice build={newBuild} onRefresh={refreshBuild} update={versionUpdate} onOpen={openVersion} />}
@@ -3965,6 +4145,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <nav className="quota-nav" aria-label="模型与额度快捷入口">
                 <button type="button" onClick={() => document.getElementById("usage")?.scrollIntoView()}>运行统计</button>
                 <button type="button" onClick={() => document.getElementById("main-model")?.scrollIntoView()}>主会话模型</button>
+                <button type="button" onClick={() => document.getElementById("reply-timing")?.scrollIntoView()}>回复节奏</button>
                 <button type="button" onClick={() => document.getElementById("routing")?.scrollIntoView()}>模型分配偏好</button>
               </nav>
               <div className="row section-head-row" id="limits">
@@ -4111,6 +4292,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     },
                   )}
                 </div>
+              </div>
+              <div id="reply-timing">
+                <h3>回复节奏</h3>
+                <ChatCoalescingSettings value={coalesceWindow(stats.settings?.chat_coalesce_window_ms)} busy={changing} save={saveChatWait} />
               </div>
               {stats.settings && <BudgetSettings
                 settings={stats.settings}
@@ -4391,6 +4576,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     <h3>每日 / 每周简报回看</h3>
                     <BriefingHistoryPanel
                       todayIso={briefingDate}
+                      actOnLooseEnd={actOnLooseEnd} locateLooseEnd={locateLooseEnd} subscribeEvents={subscribeEvents}
                       initial={dest.history}
                       fetchJson={json}
                       postJson={postJson}
