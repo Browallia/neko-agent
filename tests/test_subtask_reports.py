@@ -219,7 +219,8 @@ def test_code_delivery_prefers_takeaways_and_shows_only_material_risks(
             "- 分页过滤条件也纳入缓存键。\n"
             "did: 完成修复\n"
             "verified: ruff check 通过\n"
-            f"pitfalls: 临时目录保留；pytest 弃用提示；未在真机实测；{risk}\n"
+            "pitfalls: 临时目录保留；pytest 弃用提示；未在真机实测\n"
+            f"risk: {risk}\n"
             "</closeout>"
         ),
     )

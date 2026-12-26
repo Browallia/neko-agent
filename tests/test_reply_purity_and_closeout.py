@@ -797,3 +797,45 @@ def test_readonly_pytest_skip_does_not_mask_real_failure(failure):
     note = f"只读沙箱 /tmp 不可写，无法启动 pytest，另有{failure}"
     assert closeout.verification_failed({"verified": note}, sandbox="read-only")
     assert failure.strip("；") in closeout.delivery_risk({"verified": note}, sandbox="read-only")
+
+
+@pytest.mark.parametrize("fields", [
+    {"verified": "基线双文件复现 4 failed；修复后定向检查通过；全量 pytest -q 2408 passed、3 skipped、0 failed"},
+    {"verified": "baseline repro: 4 failed; full pytest: 2408 passed, 0 failed"},
+    {"verified": "baseline pytest: 4 failed. Retest: 12 passed"},
+    {"verified": "单测先失败后通过；pytest failed -> passed"},
+    {"verified": "验证失败门禁通过；测试报错回滚断言通过；ruff 通过"},
+    {"verified": "verification failed gate passed; build failed rollback path passed"},
+    {"pitfalls": "WebKit 缺少系统库，未能启动"},
+])
+def test_terminal_verification_does_not_report_historical_or_incidental_failure(fields):
+    data = {"status": "done", **fields}
+    assert not closeout.verification_failed(data)
+    assert closeout.delivery_risk(data) == ""
+
+
+@pytest.mark.parametrize("fields, risk", [
+    ({"verified": "ruff 通过；pytest 2403 passed、4 failed"}, "pytest 2403 passed、4 failed"),
+    ({"verified": "pytest failed"}, "pytest failed"),
+    ({"verified": "基线 4 failed；全量 0 failed；ruff failed"}, "ruff failed"),
+    ({"verified": "pytest failed；ruff passed"}, "pytest failed"),
+    ({"verified": "pytest failed; full pytest not passed"}, "pytest failed"),
+    ({"verified": "pytest failed, 4 failed；integration 0 failed；build failed"}, "build failed"),
+    ({"risk": "基线 pytest 4 failed", "verified": "全量 0 failed"}, "基线 pytest 4 failed"),
+])
+def test_terminal_verification_keeps_unresolved_and_explicit_failures(fields, risk):
+    data = {"status": "done", **fields}
+    assert closeout.verification_failed(data)
+    assert closeout.delivery_risk(data) == risk
+
+
+def test_repaired_closeout_resets_risk_without_losing_chronological_evidence():
+    failure = {"status": "blocked", "blocker_kind": "code", "risk": "单测失败", "verified": "pytest failed"}
+    repair = {"status": "done", "blocker_kind": "none", "verified": "pytest 2408 passed, 0 failed"}
+    turns = [closeout.format_closeout_block(data) for data in (failure, repair)]
+    merged, _ = closeout.extract_closeout(runners._aggregate_turn_outputs(turns))
+    assert "risk" not in merged
+    assert merged["verified"] == "pytest failed；pytest 2408 passed, 0 failed"
+    assert subtasks.delivery_status({"status": "done", "task_mode": "execute"}, data=merged) == "done"
+    assert not closeout.verification_failed(merged)
+    assert closeout.verification_failed(closeout.merge_closeouts([failure, repair, failure]))

@@ -13,8 +13,14 @@ from typing import Any
 from backend.knowledge.router import SECRET
 from backend.runtime import step_summary
 
+ANALYSIS_TASK_MODES = frozenset({"review", "design", "research"})
+ASYNC_ACCEPTANCE_NOTE = (
+    "若任务只要求提交脱离式异步操作（如延迟平滑重启），确认已受理（退出码 0、状态 scheduled/draining）后，"
+    "填 status: done / blocker_kind: none；异步待确认项写 pitfalls，不写 risk。"
+)
 CLOSEOUT_PROMPT_CONTRACT = (
     "任务结束时，请在回复最末尾附一段轻量结构化结项块（系统会自动解析沉淀，用户聊天区不会展示原始标签；无内容字段写“无”或省略）：\n"
+    f"{ASYNC_ACCEPTANCE_NOTE}\n"
     "<closeout>\n"
     "status: done | partial | blocked\n"
     "blocker_kind: none | code | human_gate | env_sandbox\n"
@@ -123,10 +129,18 @@ _ASYNC_WRAPUP_RE = re.compile(
     r"(?:(?:结项|退出|队列空闲|重启)(?:后|时).{0,28}(?:重启|核验|验证|收尾|执行|完成)"
     r"|(?:后台|异步|独立进程|定时任务|自动进程).{0,24}(?:重启|核验|验证|收尾|执行|完成)"
     r"|(?:重启|核验|验证|收尾).{0,24}(?:已安排|已调度|后台执行|异步执行|由独立进程)"
-    r"|(?:scheduled|queued|after (?:exit|restart)).{0,32}(?:restart|verification|finish))",
+    r"|(?:queued|after (?:exit|restart)).{0,32}(?:restart|verification|finish)"
+    r"|\b(?:scheduled|draining)\b.{0,32}(?:重启|排空|restart|\bPID\b)"
+    r"|(?:重启|排空|restart|\bPID\b).{0,32}\b(?:scheduled|draining)\b"
+    r"|切换进程|待[^；;。\n]{0,16}(?:重启|排空|切换|核验)|新\s*PID[^；;。\n]{0,12}(?:未|待))",
     re.IGNORECASE,
 )
-_MATERIAL_GAP_RE = re.compile(r"缺(?:失|少|漏)|尚未(?:实现|交付|修复)|未能(?:实现|交付|修复)|需要手动|等待授权")
+_MATERIAL_GAP_RE = re.compile(
+    r"缺(?:失|少|漏)|尚缺|(?:尚未|未能)(?:实现|交付|修复|调度|提交|受理)|需要手动|等待授权"
+    r"|\b(?:not (?:yet )?(?:implemented|delivered|fixed|scheduled|queued|accepted)"
+    r"|requires? manual intervention|awaiting approval)\b",
+    re.IGNORECASE,
+)
 _RISK_NOTE_RE = re.compile(r"^> \*\*(?:部分完成|待收尾|受阻|失败|交付风险)\*\*(?:：.+)?$")
 _GENERIC_REPORT_FALLBACK = "子任务已结项，详细结果见完整报告。"
 _SUMMARY_LIMIT = 550
@@ -179,17 +193,34 @@ _PROCESS_ONLY_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A failure *gate/path* being tested is not itself a failing verification.
+_FAILURE_RESULT = (
+    r"(?:(?:未通过|失败|报错)(?!\s*(?:门禁|路径|场景|用例|分支|逻辑|处理|回滚|提示|断言|状态|行为|策略))"
+    r"|failed\b(?!\s+(?:cases?|paths?|gates?|guards?|branches|branch|handling|rollback)\b)"
+    r"|(?:退出码|exit code)\s*[:=]?\s*[1-9]\d*)"
+)
 _VERIFICATION_FAILURE_RE = re.compile(
     r"(?:测试|单测|验证|构建|编译|pytest|ruff|vitest|npm (?:test|run build)|tests?|build|lint|verification|CI)"
     r"`?\s*(?:仍(?:然)?|尚|未能|还|有\s*\d+\s*(?:项|个|条))?\s*"
-    r"(?:未通过|失败|报错|failed\b|(?:退出码|exit code)\s*[:=]?\s*[1-9]\d*)"
-    r"|\b[1-9]\d*\s+failed\b"
+    + _FAILURE_RESULT + r"|\b[1-9]\d*\s+failed\b"
     r"|阻塞\s*[：:]"
     r"|(?:无法|未能|不能|阻塞)\s*(?:交付|发布|上线|部署|启动|运行|推送|提交|联调|完成)",
     re.IGNORECASE,
 )
-_VERIFICATION_PASS_RE = re.compile(r"(?<!未)(?<!没)(?<!不)通过|\b(?:passed|successful|succeeded)\b", re.IGNORECASE)
-_NOTE_SPLIT_RE = re.compile(r"[；;]|(?<=。)\s*")
+_VERIFICATION_PASS_RE = re.compile(
+    r"(?<!未)(?<!没)(?<!不)通过|(?<!not )\b(?:passed|successful|succeeded)\b", re.IGNORECASE,
+)
+_HISTORICAL_FAILURE_RE = re.compile(
+    r"基线|修复前|改动前|修改前|复现|原分支|\bbaseline\b|\bbefore (?:the )?fix\b|"
+    r"\brepro(?:duc(?:e|ed|ing|tion))?\b", re.IGNORECASE,
+)
+_FINAL_PASS_OVERRIDE_RE = re.compile(
+    r"\b0\s+failed\b|零失败|全量.{0,48}(?:(?<![未没不])(?<!没有)通过|(?<!not )\bpassed\b)"
+    r"|\ball\s+(?:tests?|checks?)\s+passed\b|\bfull\s+(?:pytest|tests?|checks?).{0,48}(?<!not )\bpassed\b",
+    re.IGNORECASE,
+)
+_RECOVERED_CHECK_RE = re.compile(r"先失败后通过|\bfailed\s*(?:->|→)\s*passed\b", re.IGNORECASE)
+_NOTE_SPLIT_RE = re.compile(r"[；;\n]|(?<=[。！？])\s*|(?<=[.!?])\s+")
 _PYTEST_RE = re.compile(r"(?<![A-Za-z0-9_])pytest(?![A-Za-z0-9_])", re.IGNORECASE)
 _READONLY_TEMP_RE = re.compile(
     r"只读沙箱|\bread-only (?:sandbox|file ?system)\b|\bEROFS\b|无可用临时目录|"
@@ -204,11 +235,11 @@ _PYTEST_NOT_RUN_RE = re.compile(
     re.IGNORECASE,
 )
 _CONCRETE_FAILURE_RE = re.compile(
-    r"\b[1-9]\d*\s+failed\b|(?<![A-Za-z0-9_])AssertionError(?![A-Za-z0-9_])|断言(?:失败|报错)|"
+    r"\b[1-9]\d*\s+failed\b|(?<![A-Za-z0-9_])AssertionError(?![A-Za-z0-9_])|"
     r"(?:ruff|lint|vitest|测试用例|断言|验证|构建|编译)`?\s*"
     r"(?:检查\s*)?(?:有\s*\d+\s*(?:项|个|条))?\s*"
-    r"(?:未通过|失败|报错|failed\b|error\b|(?:退出码|exit code)\s*[:=]?\s*[1-9]\d*)|"
-    r"(?<![A-Za-z0-9_])ruff`?\s+[A-Z]+\d{3,4}(?![A-Za-z0-9_])|(?:无法|未能|不能)\s*(?:交付|完成)",
+    rf"(?:{_FAILURE_RESULT}|error\b)"
+    r"|(?<![A-Za-z0-9_])ruff`?\s+[A-Z]+\d{3,4}(?![A-Za-z0-9_])|(?:无法|未能|不能)\s*(?:交付|完成)",
     re.IGNORECASE,
 )
 _ROUTINE_NOTE_RE = re.compile(
@@ -529,26 +560,51 @@ def _verification_note_failed(note: str, sandbox: str | None, *, verified: bool 
     )
 
 
-def verification_failed(closeout: dict[str, Any], *, sandbox: str | None = None) -> bool:
-    for key in ("verified", "risk"):
-        value = str(closeout.get(key) or "")
-        notes = _NOTE_SPLIT_RE.split(value) if sandbox == "read-only" else (value,)
-        if any(_verification_note_failed(note, sandbox, verified=key == "verified") for note in notes):
+def _unresolved_verification_note(value: str, sandbox: str | None) -> str:
+    """Walk backward so passing evidence never excuses a subsequent failure."""
+    later_pass = final_pass = False
+    for note in reversed(_NOTE_SPLIT_RE.split(value)):
+        current = _RECOVERED_CHECK_RE.sub(" passed ", note)
+        if _verification_note_failed(current, sandbox, verified=True):
+            if not (final_pass or (later_pass and _HISTORICAL_FAILURE_RE.search(note))):
+                return note.strip()
+        else:
+            later_pass |= bool(_VERIFICATION_PASS_RE.search(current))
+            final_pass |= bool(_FINAL_PASS_OVERRIDE_RE.search(current))
+    return ""
+
+
+def verification_failed(
+    closeout: dict[str, Any], *, sandbox: str | None = None, task_mode: str | None = None,
+) -> bool:
+    # In a completed analysis, legacy risk notes can describe the subject rather than the report.
+    if not (task_mode in ANALYSIS_TASK_MODES and closeout.get("status") == "done"):
+        if any(_verification_note_failed(note, sandbox) for note in _NOTE_SPLIT_RE.split(str(closeout.get("risk") or ""))):
             return True
-    return False
+    return bool(_unresolved_verification_note(str(closeout.get("verified") or ""), sandbox))
 
 
-def verification_passed(closeout: dict[str, Any], *, sandbox: str | None = None) -> bool:
-    return not verification_failed(closeout, sandbox=sandbox) and bool(
+def verification_passed(
+    closeout: dict[str, Any], *, sandbox: str | None = None, task_mode: str | None = None,
+) -> bool:
+    return not verification_failed(closeout, sandbox=sandbox, task_mode=task_mode) and bool(
         _VERIFICATION_PASS_RE.search(str(closeout.get("verified") or ""))
     )
 
 
-def delivery_risk(closeout: dict[str, str], *, task_status: str = "done", sandbox: str | None = None) -> str:
+def delivery_risk(
+    closeout: dict[str, str], *, task_status: str = "done", sandbox: str | None = None,
+    include_verified: bool = True,
+) -> str:
     """Return a concise risk note only for incomplete tasks or genuine delivery-blocking issues."""
     incomplete = task_status != "done" or closeout.get("status") in _INCOMPLETE_LABELS
-    for key in ("risk", "verified", "pitfalls"):
-        value = _clean_value(closeout.get(key) or "")
+    fields = {"risk": closeout.get("risk")}
+    if include_verified:
+        fields["verified"] = _unresolved_verification_note(str(closeout.get("verified") or ""), sandbox)
+    if incomplete:
+        fields["pitfalls"] = closeout.get("pitfalls")
+    for key, raw in fields.items():
+        value = _clean_value(raw or "")
         if not value or value == "[已隐藏]":
             continue
         for note in _NOTE_SPLIT_RE.split(value):
@@ -569,11 +625,22 @@ def delivery_risk(closeout: dict[str, str], *, task_status: str = "done", sandbo
     return ""
 
 
-def has_async_wrapup(data: dict[str, Any]) -> bool:
-    if data.get("status") != "partial" or verification_failed(data):
-        return False
-    notes = " ".join(str(data.get(key) or "") for key in ("risk", "pitfalls", "answer"))
-    return not _MATERIAL_GAP_RE.search(notes) and bool(_ASYNC_WRAPUP_RE.search(notes))
+def _wrapup_notes(data: dict[str, Any]) -> str:
+    return "\n".join(str(data.get(key) or "") for key in ("risk", "pitfalls", "answer", "verified"))
+
+
+def has_material_gap(data: dict[str, Any]) -> bool:
+    return bool(_MATERIAL_GAP_RE.search(_wrapup_notes(data)))
+
+
+def has_async_wrapup(data: dict[str, Any], *, sandbox: str | None = None) -> bool:
+    return (
+        data.get("status") == "partial"
+        and normalize_blocker_kind(data.get("blocker_kind")) in (None, "none")
+        and not verification_failed(data, sandbox=sandbox)
+        and not has_material_gap(data)
+        and bool(_ASYNC_WRAPUP_RE.search(_wrapup_notes(data)))
+    )
 
 
 def _covers_risk(answer: str, risk: str) -> bool:
@@ -602,7 +669,7 @@ def delivery_notice(
         return ""
     if not risk and status not in _INCOMPLETE_LABELS:
         return ""
-    label = "待收尾" if status == "partial" and has_async_wrapup(data) else _INCOMPLETE_LABELS.get(
+    label = "待收尾" if status == "partial" and has_async_wrapup(data, sandbox=sandbox) else _INCOMPLETE_LABELS.get(
         status, "交付风险"
     )
     if not risk and label == "待收尾" and _ASYNC_WRAPUP_RE.search(answer):
@@ -727,27 +794,26 @@ def merge_closeouts(items: list[dict[str, str]]) -> dict[str, str]:
                 combined = extra
         merged["answer"] = combined
 
-    # Additive fields: merge distinct entries across turns
+    # Keep verification in order, including a failure that recurs after a passing turn.
     for key in ("did", "artifacts", "images", "verified", "pitfalls"):
         parts: list[str] = []
         for item in valid:
             val = (item.get(key) or "").strip()
-            if val and val != "[已隐藏]" and val not in parts:
+            if val and val != "[已隐藏]" and (key == "verified" or val not in parts):
                 parts.append(val)
         if parts:
             merged[key] = "；".join(parts)
 
-    # Point-in-time fields: prefer latest non-empty value
+    # A successful closeout resets earlier blockers and risks, not findings or evidence.
+    current_turns = valid[status_index:] if status == "done" else valid
     for key in ("risk", "next"):
-        for item in reversed(valid):
+        for item in reversed(current_turns if key == "risk" else valid):
             val = (item.get(key) or "").strip()
             if val and val != "[已隐藏]":
                 merged[key] = val
                 break
 
-    # A successful closeout resets earlier blocker declarations, not findings or evidence.
-    blocker_turns = valid[status_index:] if status == "done" else valid
-    for item in reversed(blocker_turns):
+    for item in reversed(current_turns):
         if declared := normalize_blocker_kind(item.get("blocker_kind")):
             merged["blocker_kind"] = declared
             break

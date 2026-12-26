@@ -123,6 +123,7 @@ def _safe_workdir(requested: str | None) -> str:
 _DEFAULT_EXECUTE_BOUNDARY = (
     "默认交付边界：仅做本地修改与本地验证；未明确要求时禁止 `git push`、部署/重启线上服务、对外发送消息或擅自落盘独立总结文件。"
     "复用指定 workdir 或单一 git worktree 持续迭代；禁止在 /tmp 或仓库外反复全量复制包含 node_modules、.venv 等依赖目录的整仓。"
+    f"\n{closeout.ASYNC_ACCEPTANCE_NOTE}"
 )
 _ANALYSIS_CLOSEOUT_NOTE = (
     "status / blocker_kind 描述本任务报告是否交付完整，不描述评审对象能否合入。"

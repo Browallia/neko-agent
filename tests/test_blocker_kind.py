@@ -402,3 +402,31 @@ def test_merge_done_resets_stale_blocker_but_retains_findings_and_new_blockers(l
     assert merged["blocker_kind"] == latest_blocker.get("blocker_kind", "none")
     assert (merged["risk"], merged["verified"], merged["artifacts"]) == ("发现 2 项 P1", "pytest failed", "检查清单")
     assert subtasks.delivery_status({"status": "done", "task_mode": "execute"}, data=merged) == "partial"
+
+
+@pytest.mark.parametrize(("verified", "summary"), [
+    ("基线复现 4 failed；全量 2408 passed、0 failed", "验证通过"),
+    ("ruff 通过；pytest 2403 passed、4 failed", "验证未通过"),
+])
+def test_explicit_execute_done_separates_delivery_from_verification(task_env, verified, summary):
+    mid, add = task_env
+    tid = add()
+    subtasks.finish(tid, 1, "done", result=closeout.format_closeout_block({
+        "status": "done", "blocker_kind": "none", "verified": verified,
+        "pitfalls": "WebKit 缺少系统库，未能启动",
+    }))
+    _assert_read_views(mid, tid, outcome="done", blocker="none")
+    with storage.database() as db:
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        meta = storage.fetch_turn(db, row["result_message_id"])["callback_meta"]
+    assert meta["verification_summary"] == summary
+
+
+@pytest.mark.parametrize(("risk", "error", "expected"), [
+    ("沙箱无法运行 gh", None, "env_sandbox"),
+    ("pytest 未通过", None, "code"),
+    (None, "沙箱无法运行 gh", "env_sandbox"),
+])
+def test_blocker_prioritizes_current_risk_or_error_over_prose(risk, error, expected):
+    data = {"status": "partial", "risk": risk, "next": "需要人工确认方案"}
+    assert subtasks.blocker_kind({"status": "done", "error": error}, data=data) == expected

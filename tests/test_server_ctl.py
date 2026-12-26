@@ -32,6 +32,7 @@ import sys
 from pathlib import Path
 
 from backend import app as web
+from backend.core import storage
 from backend.ops import server_runtime as runtime
 from backend.ops.server_runner import Server, main
 from backend.runtime import continuations, runners
@@ -43,7 +44,7 @@ async def run(task, *args, **kwargs):
     if task["prompt"] != "Schedule a test restart":
         return runners.RunnerResult(text="Queued task ran.")
     continuations.schedule(task["message_id"], continuations.Schedule(
-        wait_for_subtask_ids=[task["id"]], instruction="Resume after the restart.",
+        wait_for_subtask_ids=[task["id"]], instruction="Resume after the restart.", trigger_mode="all_succeeded",
     ))
     # Simulate a native CLI shell in the real managed process group.
     env = cli_env({**subtask_env(task["id"]), "PYTHONPATH": os.environ["PYTHONPATH"]})
@@ -58,7 +59,10 @@ async def run(task, *args, **kwargs):
         async with asyncio.timeout(6):
             while not Path("subtask-may-finish").exists():
                 await asyncio.sleep(0.04)
-    return runners.RunnerResult(text="Restart scheduled by test subtask.")
+    return runners.RunnerResult(text=(
+        "Restart scheduled by test subtask.\\n<closeout>\\nstatus: partial\\nblocker_kind: none\\n"
+        "answer: Restart scheduled by test subtask.\\nrisk: New instance health check is pending.\\n</closeout>"
+    ))
 
 original_startup = Server.startup
 
@@ -71,7 +75,11 @@ async def startup(self, sockets=None):
         runtime.write_json(path, registration)
 
 def reply(turn):
-    yield {"delta": "Continuation resumed."}
+    text = f"Continuation resumed in process {os.getpid()}."
+    with storage.database() as db:
+        db.execute("UPDATE messages SET reply=? WHERE id=?", (text, turn["id"]))
+        storage.sync_message_fts(db, turn["id"])
+    yield {"delta": text}
 
 Server.startup = startup
 runners.run_subtask = run
@@ -624,6 +632,8 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
     assert backend.http.get("/api/version", headers=backend.auth).json()["restart_status"] is None
     task = backend.http.get(f"/api/subtasks/{task_id}", headers=backend.auth).json()
     assert (task["status"], task["attempt"]) == ("done", 1)
+    execution = backend.http.get(f"/api/subtasks/{task_id}/execution", headers=backend.auth)
+    assert execution.status_code == 200 and execution.json()["delivery_status"] == "partial"
     messages = backend.http.get("/api/messages", headers=backend.auth).json()["messages"]
     message = next(turn for turn in messages if turn["id"] == task["message_id"])
     assert "Restart scheduled by test subtask." in message["reply"]
@@ -631,9 +641,9 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
 
     def continued():
         messages = backend.http.get("/api/messages", headers=backend.auth).json()["messages"]
-        return any((turn.get("continuation_meta") or {}).get("completed_at") for turn in messages)
+        return next((turn for turn in messages if (turn.get("continuation_meta") or {}).get("completed_at")), None)
 
-    until(continued)
+    assert f"Continuation resumed in process {status['new_pid']}." in until(continued)["reply"]
     record = runtime.read_json(backend.runtime / "server.json")
     assert record["cwd"] == str(backend.cwd)
     assert TOKEN not in json.dumps(record)
@@ -849,3 +859,44 @@ def test_failed_startup_diagnostics_limit_and_redact(tmp_path, monkeypatch):
     assert len(tail) == 30
     assert tail[0] == "line 2 [已脱敏]"
     assert tail[-1] == "line 31 [已脱敏]"
+
+
+@pytest.mark.parametrize("force, launch_fails", [(False, False), (False, True), (True, False)])
+def test_schedule_sets_drain_before_helper_connects_and_releases_on_launch_failure(
+    tmp_path, monkeypatch, force, launch_fails,
+):
+    server = {
+        "pid": os.getpid(), "started_at": "original", "managed_by": "standalone",
+        "python_executable": sys.executable, "cwd": str(tmp_path),
+    }
+    options = {"force": force, "delay": 3, "wait_idle": 10}
+    monkeypatch.setattr(events, "monotonic", lambda: 100.0)
+
+    async def launch(*args, **kwargs):
+        await asyncio.sleep(0)
+        assert events.is_draining() is not force
+        if not force:
+            assert events.drain_info() == {
+                "id": server_ctl.restart_status(tmp_path)["id"], "reason": "restart", "expires_at": 118.0,
+            }
+        if launch_fails:
+            raise OSError("fake spawn failure")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    try:
+        if launch_fails:
+            with pytest.raises(server_ctl.RestartError, match="could not launch restart helper"):
+                asyncio.run(server_ctl.schedule(tmp_path, server, ("standalone", []), options))
+            assert server_ctl.restart_status(tmp_path)["status"] == "failed"
+            assert not events.is_draining()
+            with events.activity("subtask_dispatch", start_work=True) as admitted:
+                assert admitted
+        else:
+            reply = asyncio.run(server_ctl.schedule(tmp_path, server, ("standalone", []), options))
+            assert reply["status"] == "scheduled"
+            assert events.is_draining() is not force
+            if not force:
+                assert events.drain_info()["id"] == reply["id"]
+    finally:
+        if state := server_ctl.restart_status(tmp_path):
+            events.set_draining(state["id"], False)

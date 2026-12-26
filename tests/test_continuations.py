@@ -1097,3 +1097,90 @@ def test_migration_backfills_existing_branch_lineage_idempotently(source):
     for _ in range(2):
         storage.init()
         assert [get_plan(plan["id"]) for plan in expected] == expected
+
+
+@pytest.mark.parametrize(("state", "risk"), [
+    ("scheduled", "新进程健康校验尚未完成"),
+    (None, "平滑重启命令返回 scheduled，待宿主执行"),
+    (None, "当前处于 draining（排空），新 PID 尚未可见"),
+    (None, "待宿主完成重启，再核对健康状态"),
+])
+def test_async_restart_passes_both_gates_without_spending_breaker_hop(source, tmp_path, state, risk):
+    tid = task(source)
+    downstream = task(source, status="queued", depends_on=[tid], dependency_mode="pipeline")
+    plan = schedule(source, tid, trigger_mode="all_succeeded")
+    state_path = tmp_path / "runtime" / "restart_status.json"
+    if state:
+        state_path.parent.mkdir(exist_ok=True)
+        state_path.write_text(json.dumps({"status": state, "id": "detached-restart", "triggered_by_subtask_id": tid}))
+    finish(tid, result=f"<closeout>\nstatus: partial\nblocker_kind: none\nrisk: {risk}\n</closeout>")
+    # Another restart can replace the live status file before the downstream is claimed.
+    if state:
+        state_path.write_text(json.dumps({"status": "failed", "id": "other", "triggered_by_subtask_id": tid}))
+    with storage.database() as db:
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        meta = json.loads(row["runner_meta"])
+        if state:
+            assert meta["async_wrapup"] == {"kind": "restart", "id": "detached-restart"}
+        assert subtasks.callback_metadata(row, meta, "partial")["pending_wrapup"]
+        assert subtasks._active_delivery_downstream_ids(db, row, "partial") == (downstream,)
+        stored = db.execute("SELECT * FROM continuation_plans WHERE id=?", (plan["id"],)).fetchone()
+        snapshot = json.loads(stored["progress_snapshot"])
+        assert (stored["status"], stored["no_progress_streak"]) == ("triggered", 0)
+        assert snapshot["outcomes"]["done"] == 1
+        assert snapshot["cause_fingerprints"] == []
+        assert snapshot["verified_failed"] == 0
+        assert "异步收尾/重启排空" in stored["dependency_context"]
+    claimed = subtasks.claim()
+    assert claimed["id"] == downstream
+    with storage.database() as db:
+        subtasks.task_messages(db, claimed)
+    assert "异步收尾/重启排空" in claimed["_dependency_digest"]
+    assert callbacks(tid) == []
+
+
+@pytest.mark.parametrize("extra", [
+    "pitfalls: 核心功能尚未实现\n",
+    "blocker_kind: human_gate\n",
+    "verified: ruff 通过；pytest 4 failed\n",
+    "risk: 平滑重启状态 draining，但沙箱无法运行必要检查\n",
+])
+def test_restart_signal_cannot_override_material_gap_blocker_or_failed_check(source, tmp_path, extra):
+    tid = task(source)
+    downstream = task(source, status="queued", depends_on=[tid], dependency_mode="pipeline")
+    plan = schedule(source, tid, trigger_mode="all_succeeded")
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(exist_ok=True)
+    (runtime / "restart_status.json").write_text(json.dumps({
+        "status": "draining", "id": "accepted", "triggered_by_subtask_id": tid,
+    }))
+    risk = "" if extra.startswith("risk:") else "risk: 平滑重启状态 draining\n"
+    finish(tid, result=f"<closeout>\nstatus: partial\n{risk}{extra}</closeout>")
+    assert subtasks.claim() is None
+    with storage.database() as db:
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        meta = json.loads(row["runner_meta"])
+        assert meta["async_wrapup"]["id"] == "accepted"
+        assert not subtasks.callback_metadata(row, meta, "partial")["pending_wrapup"]
+        assert db.execute("SELECT status FROM subtasks WHERE id=?", (downstream,)).fetchone()[0] == "failed"
+        stored = db.execute("SELECT * FROM continuation_plans WHERE id=?", (plan["id"],)).fetchone()
+        assert (stored["status"], stored["no_progress_streak"]) == ("failed", 1)
+        assert json.loads(stored["progress_snapshot"])["cause_fingerprints"]
+
+
+@pytest.mark.parametrize("invalid", ["unrelated", "failed", "malformed"])
+def test_finish_ignores_unrelated_or_invalid_restart_state(source, tmp_path, invalid):
+    tid = task(source)
+    plan = schedule(source, tid, trigger_mode="all_succeeded")
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(exist_ok=True)
+    state = {
+        "status": "failed" if invalid == "failed" else "scheduled", "id": "restart",
+        "triggered_by_subtask_id": tid + (invalid == "unrelated"),
+    }
+    (runtime / "restart_status.json").write_text("{" if invalid == "malformed" else json.dumps(state))
+    finish(tid, result="<closeout>\nstatus: partial\nrisk: 新进程健康校验尚未完成\n</closeout>")
+    with storage.database() as db:
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        assert "async_wrapup" not in json.loads(row["runner_meta"])
+    assert get_plan(plan["id"])["status"] == "failed"

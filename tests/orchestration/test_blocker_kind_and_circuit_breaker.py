@@ -650,7 +650,7 @@ def test_real_readonly_review_gap_blocks_default_dependencies_and_breaks_second_
 @P0
 @pytest.mark.parametrize(("mode", "fields", "kind"), [
     ("review", {"blocker_kind": "env_sandbox"}, "env_sandbox"),
-    ("execute", {"verified": "pytest 9 failed"}, "code"),
+    ("execute", {"blocker_kind": "code", "verified": "pytest 9 failed"}, "code"),
     ("execute", {"risk": "验证未通过"}, "code"),
 ])
 def test_done_does_not_override_explicit_analysis_blocker_or_execute_failure(harness, mode, fields, kind):

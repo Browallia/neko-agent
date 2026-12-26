@@ -199,7 +199,7 @@ async def handle_control(path, policy, reader, writer, app=None):
             raise RestartError("the server instance changed")
         if payload.get("action") == "restart":
             options = validated_options(payload)
-            response = await schedule(path, server, policy, options)
+            response = await schedule(path, server, policy, options, app=app)
         elif payload.get("action") == "drain":
             set_control_drain(path, payload, app)
             response = {"status": "ok"}
@@ -279,7 +279,7 @@ async def handle_control(path, policy, reader, writer, app=None):
             os.kill(os.getpid(), signal.SIGTERM)
 
 
-async def schedule(path, server, policy, options):
+async def schedule(path, server, policy, options, *, app=None):
     if update_gate.withheld(path):
         raise RestartError("an update cutover requires recovery")
     try:
@@ -295,10 +295,19 @@ async def schedule(path, server, policy, options):
         ).isoformat(),
         "triggered_by_subtask_id": options.get("triggered_by_subtask_id"),
     }
+    drain_acquired = launched = False
     try:
         update(path, state, "scheduled")
         if policy[0] == "requires_policy":
             raise RestartError("set NEKO_RESTART_CMD or explicitly configure NEKO_RESTART_MODE=supervised")
+        if not options["force"]:
+            # Close admission before yielding to the helper; it renews this same lease.
+            drain_acquired = events.set_draining(
+                state["id"], True, ttl=min(DRAIN_TTL, options["delay"] + options["wait_idle"] + 5),
+                reason="restart", wake=drain_wake(app),
+            )
+            if not drain_acquired:
+                raise RestartError("another drain is in progress")
         with runtime.append_log(path / "restart.log") as log:
             # The inherited lock remains held when the server and its caller exit.
             await asyncio.create_subprocess_exec(
@@ -308,11 +317,14 @@ async def schedule(path, server, policy, options):
                 start_new_session=True, close_fds=True, pass_fds=(fd,),
                 env={**os.environ, "_NEKO_RESTART_POLICY": json.dumps(policy)},
             )
+        launched = True
     except (OSError, ValueError, RestartError) as exc:
         error = str(exc) if isinstance(exc, RestartError) else "could not launch restart helper"
         update(path, state, "failed", error=error)
         raise RestartError(error) from exc
     finally:
+        if drain_acquired and not launched:
+            events.set_draining(state["id"], False)
         os.close(fd)
     events.publish("update_status")
     return {"status": "scheduled", "id": state["id"], "status_file": str(path / "restart_status.json")}
@@ -575,12 +587,12 @@ def stop_standalone(path, old, state, options):
 
 
 def run_restart(client, path, old, state, options, policy, *, expected_version=None):
-    try:
-        rollback = runtime.rollback_command()
-    except ValueError as exc:
-        raise RestartError(str(exc)) from exc
     lease = None if options["force"] else DrainLease(old, state["id"], options["delay"] + options["wait_idle"])
     try:
+        try:
+            rollback = runtime.rollback_command()
+        except ValueError as exc:
+            raise RestartError(str(exc)) from exc
         return restart_with_lease(client, path, old, state, options, policy, rollback, expected_version, lease)
     except RestartCancelled:
         marker = cancel_marker(path, state)

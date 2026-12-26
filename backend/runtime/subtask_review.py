@@ -270,7 +270,9 @@ def _default_options(
             ],
         )
 
-    if closeout.verification_failed(closeout_data or {}, sandbox=subtasks.task_sandbox(task)):
+    if closeout.verification_failed(
+        closeout_data or {}, sandbox=subtasks.task_sandbox(task), task_mode=task.get("task_mode"),
+    ):
         opts: list[dict[str, Any]] = [
             {"label": "核查验证失败并修复", "recommended": True},
         ]
@@ -305,8 +307,10 @@ def _default_options(
     return None
 
 
-def _allow_options(data, *, waiting_auth=False):
-    return not waiting_auth and (not closeout.has_async_wrapup(data) or bool(_extract_actions(data)))
+def _allow_options(task, data, *, meta=None, waiting_auth=False, db=None):
+    return not waiting_auth and (
+        not subtasks.is_async_wrapup_delivery(task, data=data, meta=meta, db=db) or bool(_extract_actions(data))
+    )
 
 
 def callback_attention_reason(db, task, closeout_data: dict[str, Any] | None, *, review_callback: bool) -> str:
@@ -314,14 +318,14 @@ def callback_attention_reason(db, task, closeout_data: dict[str, Any] | None, *,
     task_dict = dict(task)
     status = task_dict.get("status") or "done"
     data = closeout_data or {}
-    if status == "done" and not _allow_options(data):
+    if status == "done" and not _allow_options(task_dict, data, db=db):
         return ""
     cstatus = _closeout_status(data)
     review_enabled = review_callback and (
         should_review(get_settings(db).get("post_subtask_review", "auto"))
     )
     sandbox = subtasks.task_sandbox(task_dict)
-    verification_failed = closeout.verification_failed(data, sandbox=sandbox)
+    verification_failed = closeout.verification_failed(data, sandbox=sandbox, task_mode=task_dict.get("task_mode"))
     risk = closeout.delivery_risk(data, task_status=status, sandbox=sandbox)
 
     if (
@@ -411,7 +415,9 @@ def _review_payload(tid, message, delivery, data, body):
     status = delivery.get("status")
     failed_steps = []
     if (status != "done" or data.get("status") in ("partial", "blocked", "failed")
-            or closeout.verification_failed(data, sandbox=subtasks.task_sandbox(delivery))):
+            or closeout.verification_failed(
+                data, sandbox=subtasks.task_sandbox(delivery), task_mode=delivery.get("task_mode"),
+            )):
         if "steps" in delivery:
             failed_steps = _recent_failed_steps(delivery)
         else:
@@ -463,7 +469,7 @@ def review_subtask(
         message = db.execute(
             """SELECT cb.reply, cb.decision, cb.callback_revision,
                       parent.content AS user_question, parent.reply AS dispatch_reply,
-                      task.workdir, task.result_message_id, task.task_mode
+                      task.workdir, task.result_message_id, task.task_mode, task.runner_meta
                FROM messages cb LEFT JOIN messages parent ON parent.id=cb.reply_to
                JOIN subtasks task ON task.id=cb.callback_subtask_id
                WHERE cb.id=? AND task.id=?""",
@@ -471,11 +477,13 @@ def review_subtask(
         ).fetchone()
     if not message:
         return None
+    meta = None
     if delivery is None:
         if message["result_message_id"] != cb_message_id:
             return None
         try:
             delivery = subtasks.execution(tid)
+            meta = subtasks._json_object(message["runner_meta"])
         except subtasks.HTTPException:
             return None
 
@@ -487,7 +495,7 @@ def review_subtask(
         delivery = {**delivery, "blocker_kind": subtasks.blocker_kind(delivery, data=data)}
     status = delivery.get("status") or "done"
     waiting_auth = delivery.get("waiting_auth")
-    allow_options = _allow_options(data, waiting_auth=waiting_auth) and not message["decision"]
+    allow_options = _allow_options(delivery, data, meta=meta, waiting_auth=waiting_auth) and not message["decision"]
     options = _default_options(delivery, data) if allow_options else None
     original = message["reply"]
     fallback = delivery.get("model_fallback")

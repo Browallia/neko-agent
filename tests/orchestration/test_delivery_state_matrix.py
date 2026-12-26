@@ -445,3 +445,44 @@ def test_p0_07_mixed_fanout_and_fanin_ownership(harness, queue_terminal):
     assert len(harness.check.delivery_unique(upstream)) == 1
     assert not metadata(harness.row(upstream)).get("deferred_delivery_completed")
     assert harness.check.delivery_unique(gate)[0]["id"] == gate_callback["id"]
+
+
+@P0
+def test_repaired_baseline_allows_pipeline_review_and_continuation(harness):
+    execute = harness.dispatch(task_mode="execute")
+    review = harness.dispatch(
+        task_mode="review", depends_on=[execute], dependency_mode="pipeline", on_dep_fail="fail",
+    )
+    plan = harness.plan(review, mode="all_succeeded")
+    assert subtasks.claim()["id"] == execute
+    harness.finish(execute, 1, "done", (
+        "<closeout>\nstatus: done\nblocker_kind: none\nanswer: 4 项失败已修复。\n"
+        "verified: 基线双文件复现 4 failed；全量 pytest -q 2408 passed、3 skipped、0 failed\n</closeout>"
+    ))
+    row = harness.row(execute)
+    assert metadata(row)["delivery_deferred_by_downstream"] == [review]
+    assert subtasks.delivery_status(row) == "done"
+    assert subtasks.blocker_kind(row) == "none"
+    assert subtasks.callback_metadata(row, metadata(row), "done")["verification_summary"] == "验证通过"
+    assert harness.plan_row(plan)["status"] == "pending"
+    assert subtasks.claim()["id"] == review
+    harness.finish(review, 1, "done", closeout_text())
+    assert harness.plan_row(plan)["status"] == "triggered"
+    assert harness.plan_row(plan)["no_progress_streak"] == 0
+
+
+@P0
+@pytest.mark.parametrize("declaration", ["", "status: done\nblocker_kind: code\n"])
+def test_dependency_gate_explains_actual_verification_downgrade(harness, declaration):
+    upstream = harness.dispatch()
+    child = harness.dispatch(depends_on=[upstream], on_dep_fail="fail")
+    assert subtasks.claim()["id"] == upstream
+    harness.finish(upstream, 1, "done", (
+        f"<closeout>\n{declaration}answer: 缓存键已经更新。\nverified: ruff 通过；pytest 4 failed\n</closeout>"
+    ))
+    assert subtasks.claim() is None
+    row = harness.row(child)
+    assert row["status"] == "failed"
+    assert "partial / code" in row["error"]
+    assert "pytest 4 failed" in row["error"]
+    assert "缓存键已经更新" not in row["error"]

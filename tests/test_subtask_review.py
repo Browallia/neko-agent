@@ -239,3 +239,38 @@ def test_readonly_pytest_skip_alone_does_not_raise_attention_or_create_review_ca
         assert subtask_review.callback_attention_reason(db, row, data, review_callback=False) == ""
     assert subtask_review.review_subtask(task, initial["id"], use_llm=False) is None
     assert _fetch(task)["decision"] is None
+
+
+@pytest.mark.parametrize("hard_signal", [False, True])
+@pytest.mark.parametrize("use_snapshot", [False, True])
+def test_async_restart_does_not_surface_review_options(task, tmp_path, monkeypatch, hard_signal, use_snapshot):
+    deliveries = []
+    monkeypatch.setattr(subtask_review, "submit", lambda *_, delivery: deliveries.append(delivery))
+    if hard_signal:
+        runtime = tmp_path / "runtime"
+        runtime.mkdir(exist_ok=True)
+        (runtime / "restart_status.json").write_text(json.dumps({
+            "status": "draining", "id": "accepted", "triggered_by_subtask_id": task,
+        }))
+    risk = "新进程健康校验尚未完成" if hard_signal else "平滑重启已受理：scheduled"
+    subtasks.finish(task, 1, "done", result=(
+        f"<closeout>\nstatus: partial\nblocker_kind: none\nanswer: {P0}\nrisk: {risk}\n</closeout>"
+    ))
+    initial = _fetch(task)
+    assert initial["callback_meta"]["pending_wrapup"]
+    with storage.database() as db:
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (task,)).fetchone()
+        data = subtasks._json_object(row["runner_meta"])["closeout"]
+        assert subtask_review.callback_attention_reason(db, row, data, review_callback=True) == ""
+
+    # Neither the immediate snapshot nor reloading the delivery lets suggested
+    # options from the polish model turn a detached wrap-up into a decision card.
+    monkeypatch.setattr(aux_llm, "routes", lambda: ["test"])
+    monkeypatch.setattr(aux_llm, "complete", lambda *_, **__: {
+        "reply": POLISHED,
+        "options": [{"label": "重跑后台任务"}, {"label": "调整继续方式"}],
+    })
+    [delivery] = deliveries
+    result = subtask_review.review_subtask(task, initial["id"], delivery=delivery if use_snapshot else None)
+    assert result and result["summary"] == POLISHED and result["decision"] is None
+    assert _fetch(task)["decision"] is None

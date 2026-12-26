@@ -252,9 +252,11 @@ def build_progress_snapshot(db, rows):
         meta = subtasks._json_object(row["runner_meta"])
         data = meta.get("closeout")
         data = data if isinstance(data, dict) else {}
-        outcome = subtasks.delivery_status(row, data=data)
+        outcome = subtasks.delivery_status(row, data=data, meta=meta)
+        if outcome == "partial" and subtasks.is_async_wrapup_delivery(row, data=data, meta=meta, db=db):
+            outcome = "done"
         outcomes[outcome] += 1
-        sandbox = meta.get("sandbox")
+        sandbox = subtasks.task_sandbox(row, meta=meta)
         sandbox = sandbox if isinstance(sandbox, str) and sandbox in _SANDBOX_MODES else ""
         if sandbox:
             sandboxes.add(sandbox)
@@ -272,8 +274,8 @@ def build_progress_snapshot(db, rows):
             artifacts.update(item.strip() for item in items if isinstance(item, str) and item.strip() != "[已隐藏]" and item.strip())
         if row["report_path"]:
             artifacts.add(row["report_path"])
-        passed += closeout.verification_passed(data, sandbox=sandbox)
-        failed += closeout.verification_failed(data, sandbox=sandbox)
+        passed += closeout.verification_passed(data, sandbox=sandbox, task_mode=row["task_mode"])
+        failed += closeout.verification_failed(data, sandbox=sandbox, task_mode=row["task_mode"])
 
     for step in db.execute(
         """SELECT kind,title,detail,files_json FROM subtask_steps AS step
@@ -587,6 +589,7 @@ def _evaluate(db, plan_id, *, terminal_task_id=None):
         delivery_status,
         dependency_delivery_rows,
         dependency_digest,
+        is_async_wrapup_delivery,
     )
 
     # An earlier evaluation in this transaction may have cancelled this plan.
@@ -617,10 +620,12 @@ def _evaluate(db, plan_id, *, terminal_task_id=None):
             db, plan, rows, snapshot, progress, terminal_task_id=terminal_task_id,
         ) else None
     # A terminal execution may still have a partial, blocked, or auth-gated delivery.
-    bad = [
-        f"#{row['id']}（{row['status'] if row['status'] == 'cancelled' else delivery_status(row)}）"
-        for row in rows if delivery_status(row) != "done"
-    ]
+    bad = []
+    for row in rows:
+        outcome = delivery_status(row)
+        if outcome != "done" and not (outcome == "partial" and is_async_wrapup_delivery(row, db=db)):
+            label = "cancelled" if row["status"] == "cancelled" else outcome
+            bad.append(f"#{row['id']}（{label}）")
     if plan["trigger_mode"] == "all_succeeded" and bad:
         return _fail_pending(
             db, plan, f"要求前置子任务全部成功，未成功任务为 {'、'.join(bad)}。", progress=progress,
