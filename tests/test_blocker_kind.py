@@ -377,3 +377,28 @@ def test_compact_long_report_keeps_closeout_blocker(task_env):
     assert item["report_path"]
     assert item["delivery_status"] == "partial"
     assert item["blocker_kind"] == item["closeout"]["blocker_kind"] == "env_sandbox"
+
+
+@pytest.mark.parametrize("mode", ["review", "design", "research"])
+def test_only_explicit_done_analysis_ignores_findings_as_delivery_risk(mode):
+    row = {"status": "done", "task_mode": mode, "sandbox": "read-only"}
+    findings = {"risk": "存在 2 项 P1 待修"}
+    assert subtasks.delivery_status(row, data={**findings, "status": "done"}) == "done"
+    for stated in ("", "status: invalid\n"):
+        data, _ = closeout.extract_closeout(f"<closeout>\n{stated}risk: 存在 2 项 P1 待修\n</closeout>")
+        assert subtasks.delivery_status(row, data=data) == "partial"
+    merged = closeout.merge_closeouts([findings, {"verified": "ruff 通过"}])
+    assert subtasks.delivery_status(row, data=merged) == "partial"
+
+
+@pytest.mark.parametrize("latest_blocker", [{}, {"blocker_kind": "none"}, {"blocker_kind": "env_sandbox"}])
+def test_merge_done_resets_stale_blocker_but_retains_findings_and_new_blockers(latest_blocker):
+    merged = closeout.merge_closeouts([
+        {"status": "blocked", "blocker_kind": "code", "verified": "pytest failed", "artifacts": "检查清单"},
+        {"status": "done", "risk": "发现 2 项 P1", **latest_blocker},
+        {"did": "补充了建议"},
+    ])
+    assert merged["status"] == "done"
+    assert merged["blocker_kind"] == latest_blocker.get("blocker_kind", "none")
+    assert (merged["risk"], merged["verified"], merged["artifacts"]) == ("发现 2 项 P1", "pytest failed", "检查清单")
+    assert subtasks.delivery_status({"status": "done", "task_mode": "execute"}, data=merged) == "partial"

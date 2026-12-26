@@ -25,7 +25,8 @@ CLOSEOUT_PROMPT_CONTRACT = (
     "images: 需展示的本机 PNG/JPEG/WebP/GIF 路径（可用 path | 图注，多图用分号或换行；无则省略）\n"
     "verified: 验证命令与结果（未验证则写 无）\n"
     "pitfalls: 跨任务经验沉淀、踩坑记录或常规备注（无则写 无）\n"
-    "risk: 仅记录影响交付正确性的当前阻塞或仍未通过的必要验证（无则省略）\n"
+    "risk: 仅记录影响本任务交付正确性的当前阻塞或未通过的必要验证；"
+    "被评审对象的缺陷或合入风险写入 answer / pitfalls / next（无则省略）\n"
     "next: 确需用户直接执行的单一具体短动作（祈使句，多条用分号或换行拆开；"
     "严禁写成“确认是否…”“决定…”“A 或 B”这类元问题或混合分支；无则省略）\n"
     "</closeout>"
@@ -188,6 +189,28 @@ _VERIFICATION_FAILURE_RE = re.compile(
     re.IGNORECASE,
 )
 _VERIFICATION_PASS_RE = re.compile(r"(?<!未)(?<!没)(?<!不)通过|\b(?:passed|successful|succeeded)\b", re.IGNORECASE)
+_NOTE_SPLIT_RE = re.compile(r"[；;]|(?<=。)\s*")
+_PYTEST_RE = re.compile(r"(?<![A-Za-z0-9_])pytest(?![A-Za-z0-9_])", re.IGNORECASE)
+_READONLY_TEMP_RE = re.compile(
+    r"只读沙箱|\bread-only (?:sandbox|file ?system)\b|\bEROFS\b|无可用临时目录|"
+    r"\bno usable temporary directory\b|"
+    r"(?:/tmp|临时目录)[^；;。]{0,30}(?:不可写|只读|无法写入|not writable)",
+    re.IGNORECASE,
+)
+_PYTEST_NOT_RUN_RE = re.compile(
+    r"未(?:能)?(?:启动|运行|执行|跑)|(?:无法|不能)(?:启动|运行|执行)|跳过|"
+    r"\b(?:not run|skipped|(?:could not|cannot|unable to) (?:start|run)|failed to start)\b|"
+    r"\bno usable temporary directory\b|无可用临时目录",
+    re.IGNORECASE,
+)
+_CONCRETE_FAILURE_RE = re.compile(
+    r"\b[1-9]\d*\s+failed\b|(?<![A-Za-z0-9_])AssertionError(?![A-Za-z0-9_])|断言(?:失败|报错)|"
+    r"(?:ruff|lint|vitest|测试用例|断言|验证|构建|编译)`?\s*"
+    r"(?:检查\s*)?(?:有\s*\d+\s*(?:项|个|条))?\s*"
+    r"(?:未通过|失败|报错|failed\b|error\b|(?:退出码|exit code)\s*[:=]?\s*[1-9]\d*)|"
+    r"(?<![A-Za-z0-9_])ruff`?\s+[A-Z]+\d{3,4}(?![A-Za-z0-9_])|(?:无法|未能|不能)\s*(?:交付|完成)",
+    re.IGNORECASE,
+)
 _ROUTINE_NOTE_RE = re.compile(
     r"(?:临时(?:文件|目录|克隆|仓库)|(?:/var)?/tmp/|弃用(?:提示|警告)|DeprecationWarning|"
     r"未(?:清理|删除)[^，。；;]{0,12}临时|未(?:在)?真机(?:上)?实测)",
@@ -324,7 +347,7 @@ def _parse_kv_body(body: str, workdir: str | None = None) -> dict[str, str]:
                 parsed["status"] = "partial"
             elif "阻塞" in cleaned or "block" in cleaned.lower():
                 parsed["status"] = "blocked"
-            else:
+            elif cleaned in ("完成", "已完成"):
                 parsed["status"] = "done"
         else:
             parsed[key] = cleaned
@@ -344,8 +367,6 @@ def extract_closeout(
     clean_text = (text[: match.start()] + text[match.end() :]).strip()
     if not parsed:
         return None, clean_text or text
-    if "status" not in parsed:
-        parsed["status"] = "done"
     return parsed, clean_text
 
 
@@ -491,31 +512,52 @@ def summarize_report(text: str, *, limit: int = _SUMMARY_LIMIT) -> str:
     return _excerpt(_HEADING_RE.sub("\n", prose), limit=limit, max_units=4)
 
 
-def verification_failed(closeout: dict[str, Any]) -> bool:
-    return any(
-        _VERIFICATION_FAILURE_RE.search(str(closeout.get(key) or ""))
-        for key in ("verified", "risk")
+def _readonly_pytest_skip_evidence(note: str, sandbox: str | None) -> bool:
+    return bool(
+        sandbox == "read-only" and _PYTEST_RE.search(note)
+        and _READONLY_TEMP_RE.search(note) and _PYTEST_NOT_RUN_RE.search(note)
     )
 
 
-def verification_passed(closeout: dict[str, Any]) -> bool:
-    return not verification_failed(closeout) and bool(
+def _verification_note_failed(note: str, sandbox: str | None, *, verified: bool = False) -> bool:
+    # Ignore the startup error, never a separately reported assertion, lint error or failed test count.
+    if _readonly_pytest_skip_evidence(note, sandbox):
+        return bool(_CONCRETE_FAILURE_RE.search(note))
+    return bool(
+        _VERIFICATION_FAILURE_RE.search(note)
+        or (verified and sandbox == "read-only" and _CONCRETE_FAILURE_RE.search(note))
+    )
+
+
+def verification_failed(closeout: dict[str, Any], *, sandbox: str | None = None) -> bool:
+    for key in ("verified", "risk"):
+        value = str(closeout.get(key) or "")
+        notes = _NOTE_SPLIT_RE.split(value) if sandbox == "read-only" else (value,)
+        if any(_verification_note_failed(note, sandbox, verified=key == "verified") for note in notes):
+            return True
+    return False
+
+
+def verification_passed(closeout: dict[str, Any], *, sandbox: str | None = None) -> bool:
+    return not verification_failed(closeout, sandbox=sandbox) and bool(
         _VERIFICATION_PASS_RE.search(str(closeout.get("verified") or ""))
     )
 
 
-def delivery_risk(closeout: dict[str, str], *, task_status: str = "done") -> str:
+def delivery_risk(closeout: dict[str, str], *, task_status: str = "done", sandbox: str | None = None) -> str:
     """Return a concise risk note only for incomplete tasks or genuine delivery-blocking issues."""
     incomplete = task_status != "done" or closeout.get("status") in _INCOMPLETE_LABELS
     for key in ("risk", "verified", "pitfalls"):
         value = _clean_value(closeout.get(key) or "")
         if not value or value == "[已隐藏]":
             continue
-        for note in re.split(r"[；;]|(?<=。)\s*", value):
+        for note in _NOTE_SPLIT_RE.split(value):
             note = note.strip()
             if not note:
                 continue
-            is_failure = bool(_VERIFICATION_FAILURE_RE.search(note))
+            is_failure = _verification_note_failed(note, sandbox, verified=key == "verified")
+            if not is_failure and _readonly_pytest_skip_evidence(note, sandbox):
+                continue
             if _ROUTINE_NOTE_RE.search(note) and not is_failure:
                 continue
             if key == "risk" or is_failure or (key == "pitfalls" and incomplete):
@@ -552,10 +594,10 @@ def _covers_risk(answer: str, risk: str) -> bool:
 
 
 def delivery_notice(
-    data: dict[str, str], answer: str, *, task_status: str = "done"
+    data: dict[str, str], answer: str, *, task_status: str = "done", sandbox: str | None = None,
 ) -> str:
     status = task_status if task_status in _INCOMPLETE_LABELS else data.get("status", "done")
-    risk = delivery_risk(data, task_status=task_status)
+    risk = delivery_risk(data, task_status=task_status, sandbox=sandbox)
     if risk and _covers_risk(answer[:2000], risk):
         return ""
     if not risk and status not in _INCOMPLETE_LABELS:
@@ -598,6 +640,7 @@ def format_closeout_receipt(
     has_report: bool = False,
     full: bool = False,
     task_status: str = "done",
+    sandbox: str | None = None,
 ) -> str:
     """Format a user-facing chat receipt or full structured fallback for metadata-only results."""
     raw_answer = _clean_value(closeout.get("answer") or "", multiline=True)
@@ -615,7 +658,7 @@ def format_closeout_receipt(
         answer = _GENERIC_REPORT_FALLBACK if has_report else (clean_result or did)
 
     lines = [answer] if answer else []
-    if not full and (notice := delivery_notice(closeout, answer, task_status=task_status)):
+    if not full and (notice := delivery_notice(closeout, answer, task_status=task_status, sandbox=sandbox)):
         lines.append(notice)
     if not full:
         if not has_report:
@@ -654,17 +697,19 @@ def merge_closeouts(items: list[dict[str, str]]) -> dict[str, str]:
             merged["blocker_kind"] = declared
         else:
             merged.pop("blocker_kind", None)
-        if merged.get("status") == "done" and not delivery_risk(merged):
+        if merged.get("status") == "done" and not declared:
             merged["blocker_kind"] = "none"
         return merged
 
     merged: dict[str, str] = {}
-    status = "done"
-    for item in valid:
+    status = None
+    status_index = 0
+    for index, item in enumerate(valid):
         st = (item.get("status") or "").strip().lower()
         if st in _VALID_STATUSES:
-            status = st
-    merged["status"] = status
+            status, status_index = st, index
+    if status:
+        merged["status"] = status
 
     # Answer: preserve primary answer and concisely append follow-up answer when both exist
     answers: list[str] = []
@@ -693,20 +738,20 @@ def merge_closeouts(items: list[dict[str, str]]) -> dict[str, str]:
             merged[key] = "；".join(parts)
 
     # Point-in-time fields: prefer latest non-empty value
-    for key in ("risk", "next", "blocker_kind"):
+    for key in ("risk", "next"):
         for item in reversed(valid):
             val = (item.get(key) or "").strip()
             if val and val != "[已隐藏]":
-                if key == "blocker_kind":
-                    normalized = normalize_blocker_kind(val)
-                    if normalized:
-                        merged[key] = normalized
-                        break
-                else:
-                    merged[key] = val
-                    break
+                merged[key] = val
+                break
 
-    if status == "done" and not delivery_risk(merged):
+    # A successful closeout resets earlier blocker declarations, not findings or evidence.
+    blocker_turns = valid[status_index:] if status == "done" else valid
+    for item in reversed(blocker_turns):
+        if declared := normalize_blocker_kind(item.get("blocker_kind")):
+            merged["blocker_kind"] = declared
+            break
+    if status == "done" and "blocker_kind" not in merged:
         merged["blocker_kind"] = "none"
 
     return merged

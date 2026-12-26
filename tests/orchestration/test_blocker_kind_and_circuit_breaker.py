@@ -575,3 +575,106 @@ def test_cb09_legacy_plans_and_closeout_upgrade_and_recover_idempotently(harness
     _assert_read_views(harness, tid, "failed", None)
     mid = _run_continuation(harness, pending)
     assert _turn(mid)["continuation_meta"]["subtasks"][0]["blocker_kind"] is None
+
+
+_READONLY_PYTEST_NOTE = "ruff 通过；只读沙箱 /tmp 不可写，无法启动 pytest"
+
+
+@P0
+@pytest.mark.parametrize(("risk", "verified"), [
+    pytest.param("存在 4 项 P1 待修和 1 处 ruff I001，修复并补测后再合入", _READONLY_PYTEST_NOTE, id="597-risk-only"),
+    pytest.param("存在 3 项 P1 待修；只读沙箱 /tmp 不可写，无法启动 pytest", _READONLY_PYTEST_NOTE, id="598-risk-and-skip"),
+])
+def test_readonly_review_unblocks_default_dependency_and_keeps_findings(harness, risk, verified):
+    tid = harness.dispatch(task_mode="review")
+    child = harness.dispatch(depends_on=[tid])
+    _script(harness, blocker_kind="none", risk=risk, verified=verified, next="修复评审发现的 P1 问题")
+    _run_task(harness, tid)
+    row = harness.row(tid)
+    assert metadata(row)["sandbox"] == "read-only"
+    _assert_read_views(harness, tid, "done", "none")
+
+    callback, = harness.check.delivery_unique(tid)
+    snapshot = metadata(row)["callback_deliveries"][str(callback["id"])]
+    assert (snapshot["status"], snapshot["meta"]["delivery_status"], snapshot["meta"]["blocker_kind"]) == (
+        "done", "done", "none",
+    )
+    assert snapshot["meta"]["verification_summary"] == "验证通过"
+    assert callback["quoted_text"].startswith("后台已完成 · ")
+    subtask_review.review_subtask(tid, callback["id"], use_llm=False)
+    decision = _turn(callback["id"])["decision"]
+    assert decision["questions"][0]["options"][0]["label"] == "修复评审发现的 P1 问题"
+
+    _run_task(harness, child)
+    assert f"结项风险（closeout.risk）：{risk}" in harness.adapters["codex"].turns[-1].user_text
+
+
+@P0
+def test_readonly_review_triggers_all_succeeded_without_no_progress(harness):
+    mid = harness.source
+    for _ in range(2):
+        tid = harness.dispatch(source=mid, task_mode="review")
+        plan_id = harness.plan(tid, source=mid, mode="all_succeeded")
+        _script(harness, blocker_kind="none", risk="存在 4 项 P1 待修", verified=_READONLY_PYTEST_NOTE)
+        _run_task(harness, tid)
+        plan = harness.plan_row(plan_id)
+        assert (plan["status"], plan["no_progress_streak"], plan["halt_reason"]) == ("triggered", 0, None)
+        snapshot = json.loads(plan["progress_snapshot"])
+        assert snapshot["outcomes"]["done"] == 1
+        assert snapshot["blocker_kinds"] == snapshot["cause_fingerprints"] == []
+        mid = _run_continuation(harness, plan_id)
+
+
+@P0
+@pytest.mark.parametrize("outcome", ["partial", "blocked"])
+def test_real_readonly_review_gap_blocks_default_dependencies_and_breaks_second_hop(harness, outcome):
+    mid = harness.source
+    for hop in range(2):
+        tid = harness.dispatch(source=mid, task_mode="review")
+        child = harness.dispatch(source=mid, depends_on=[tid])
+        pid = harness.plan(tid, source=mid)
+        _script(harness, status=outcome, blocker_kind="env_sandbox", risk="只读沙箱无法读取必要审阅材料")
+        _run_task(harness, tid)
+        _assert_read_views(harness, tid, outcome, "env_sandbox")
+        assert subtasks.claim() is None
+        failed = harness.row(child)
+        assert failed["status"] == "failed" and f"{outcome} / env_sandbox" in failed["error"]
+        if outcome == "partial":
+            assert "请补齐前置交付" in failed["error"]
+        if hop == 0:
+            mid = _run_continuation(harness, pid)
+        else:
+            _breaker(harness, pid, "env_sandbox", "repeated_env_sandbox")
+
+
+@P0
+@pytest.mark.parametrize(("mode", "fields", "kind"), [
+    ("review", {"blocker_kind": "env_sandbox"}, "env_sandbox"),
+    ("execute", {"verified": "pytest 9 failed"}, "code"),
+    ("execute", {"risk": "验证未通过"}, "code"),
+])
+def test_done_does_not_override_explicit_analysis_blocker_or_execute_failure(harness, mode, fields, kind):
+    tid = harness.dispatch(task_mode=mode)
+    child = harness.dispatch(depends_on=[tid])
+    _script(harness, **fields)
+    _run_task(harness, tid)
+    _assert_read_views(harness, tid, "partial", kind)
+    assert subtasks.claim() is None
+    assert harness.row(child)["status"] == "failed"
+
+
+@P0
+def test_finish_uses_effective_readonly_sandbox_for_legacy_analysis_pipeline(harness):
+    # Legacy closeout has no explicit status: only sandbox-aware risk filtering can clear it.
+    tid = harness.dispatch(task_mode="research")
+    child = harness.dispatch(depends_on=[tid], dependency_mode="pipeline")
+    assert subtasks.claim()["id"] == tid
+    harness.finish(tid, 1, "done", result=(
+        "<closeout>\nanswer: 已交付研究报告\nverified: 只读沙箱 /tmp 不可写，无法启动 pytest\n</closeout>"
+    ), meta={"sandbox": "read-only"})
+    _assert_read_views(harness, tid, "done", "none")
+    assert metadata(harness.row(tid))["delivery_deferred_by_downstream"] == [child]
+    assert not harness.callbacks(tid)
+    _run_task(harness, child)
+    assert metadata(harness.row(tid))["deferred_delivery_completed"]
+    assert not harness.check.delivery_unique(tid)

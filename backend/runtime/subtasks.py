@@ -51,6 +51,7 @@ api = APIRouter(prefix="/api/subtasks")
 TaskId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 logger = logging.getLogger(__name__)
 TASK_MODES = ("execute", "design", "review", "research")
+ANALYSIS_TASK_MODES = frozenset({"review", "design", "research"})
 DEPENDENCY_MODES = ("queue", "pipeline")
 GATE_TASK_MODES = ("review", "design")
 SYSTEM = (
@@ -1106,6 +1107,13 @@ def _compute_elapsed_ms(row: dict[str, Any], meta: dict[str, Any]) -> int | None
     return None
 
 
+def task_sandbox(row, *, meta: dict[str, Any] | None = None) -> str | None:
+    if meta is None:
+        meta = _json_object(row["runner_meta"]) if "runner_meta" in row.keys() else {}
+    sandbox = meta.get("sandbox") or (row["sandbox"] if "sandbox" in row.keys() else None)
+    return sandbox if isinstance(sandbox, str) else None
+
+
 def delivery_status(row, *, data: dict[str, Any] | None = None, report_path: str | None | object = _UNSET) -> str:
     """Classify a task's delivered outcome, including legacy rows without closeout."""
     status = row["status"] if "status" in row.keys() else None
@@ -1129,6 +1137,14 @@ def delivery_status(row, *, data: dict[str, Any] | None = None, report_path: str
     stated = str(data.get("status") or "").strip().lower()
     if stated in ("partial", "blocked", "failed"):
         return stated
+    mode = normalize_task_mode(row["task_mode"] if "task_mode" in row.keys() else None)
+    if mode in ANALYSIS_TASK_MODES:
+        if closeout.normalize_blocker_kind(data.get("blocker_kind")) not in (None, "none"):
+            return "partial"
+        # An analysis can be complete even when its subject isn't ready to ship.
+        if stated == "done":
+            return "done"
+        return "partial" if closeout.delivery_risk(data, sandbox=task_sandbox(row, meta=meta)) else "done"
     return "partial" if closeout.delivery_risk(data) else "done"
 
 
@@ -1187,10 +1203,10 @@ def blocker_kind(
     clues = "\n".join(str(data.get(key) or "") for key in ("risk", "verified", "next", "answer"))
     if _SAFETY_DENIAL.search(clues) or _HUMAN_GATE.search(clues):
         return "human_gate"
-    sandbox = meta.get("sandbox") or (row["sandbox"] if "sandbox" in row.keys() else None)
+    sandbox = task_sandbox(row, meta=meta)
     if _ENV_LIMIT.search(clues) and (sandbox == "read-only" or _ENV_EXPLICIT.search(clues)):
         return "env_sandbox"
-    if closeout.verification_failed(data):
+    if closeout.verification_failed(data, sandbox=sandbox):
         return "code"
     return None
 
@@ -1219,17 +1235,17 @@ def callback_metadata(row, meta: dict[str, Any], status: str) -> dict[str, Any]:
 
     artifacts = items("artifacts")
     verified = items("verified")
-    failed = closeout.verification_failed({
-        "verified": data.get("verified"),
-        "risk": closeout.delivery_risk(data, task_status=row["status"]),
-    })
+    sandbox = task_sandbox(row, meta=meta)
+    failed = closeout.verification_failed(data, sandbox=sandbox) or closeout.verification_failed({
+        "risk": closeout.delivery_risk(data, task_status=row["status"], sandbox=sandbox),
+    }, sandbox=sandbox)
     return {
         "subtask_id": row["id"],
         "delivery_status": status,
         "blocker_kind": blocker_kind(row, data=data),
         "closeout": {"status": data.get("status"), "risk": safe_detail(data.get("risk"), workdir)},
         "task_mode": (row["task_mode"] if "task_mode" in row.keys() else None) or "execute",
-        "sandbox": safe_detail(meta.get("sandbox"), workdir),
+        "sandbox": safe_detail(sandbox, workdir),
         "title": safe_detail(row["title"], workdir),
         "executor": safe_detail(row["target_provider"], workdir),
         "elapsed_ms": _compute_elapsed_ms(dict(row), meta),
@@ -1238,7 +1254,7 @@ def callback_metadata(row, meta: dict[str, Any], status: str) -> dict[str, Any]:
         "verified": verified,
         "verification_summary": (
             "验证未通过" if failed
-            else "验证通过" if closeout.verification_passed(data)
+            else "验证通过" if closeout.verification_passed(data, sandbox=sandbox)
             else "有验证记录" if verified else ""
         ),
         "pending_wrapup": status == "partial" and closeout.has_async_wrapup(data),
@@ -1896,7 +1912,10 @@ def _write_deferred_callback(db, row, meta):
     data = meta.get("closeout") or {}
     result = row["result"] or f"子任务未完成：{row['error'] or row['status']}"
     reply = (
-        closeout.format_closeout_receipt(data, result, has_report=bool(row["report_path"]), task_status=row["status"])
+        closeout.format_closeout_receipt(
+            data, result, has_report=bool(row["report_path"]), task_status=row["status"],
+            sandbox=task_sandbox(row, meta=meta),
+        )
         if data or row["report_path"] else result
     )
     fallback = _json_object(row["retry_context"]).get("fallback")
@@ -2277,12 +2296,16 @@ def finish(
         stored_report_path = new_report_path or row["report_path"]
         stored_report_chars = new_report_chars if new_report_path else row["report_chars"]
 
+        merged_meta = _json_object(row["runner_meta"])
+        if isinstance(meta, dict):
+            merged_meta.update(meta)
         if parsed_closeout or new_report_path:
             delivery_reply = closeout.format_closeout_receipt(
                 parsed_closeout or {},
                 visible_result or (f"子任务失败：{error}" if status != "done" else ""),
                 has_report=bool(new_report_path),
                 task_status=status,
+                sandbox=task_sandbox(row, meta=merged_meta),
             )
         else:
             delivery_reply = result or f"子任务失败：{error}"
@@ -2303,9 +2326,6 @@ def finish(
             pipeline=budget_guard.pipeline_for_task(db, row), execution=execution, steps=steps,
             reported=0 if api_calls else reported, estimated=0 if api_calls else estimated,
         )
-        merged_meta = _json_object(row["runner_meta"])
-        if isinstance(meta, dict):
-            merged_meta.update(meta)
         # A resumed attempt can finish without a closeout of its own.
         merged_meta.pop("closeout", None)
         merged_meta.pop("blocker_override", None)
@@ -2315,7 +2335,8 @@ def finish(
         if parsed_closeout:
             merged_meta["closeout"] = parsed_closeout
         cb_status = delivery_status(
-            {"status": status, "result": result, "error": error},
+            {"status": status, "result": result, "error": error,
+             "task_mode": row["task_mode"], "runner_meta": merged_meta},
             data=parsed_closeout or {}, report_path=new_report_path,
         )
         if cb_status != "done" and _approval_blocked(db, row):
@@ -2896,6 +2917,8 @@ def _claim(exclude_ids, settled):
                             continue
                         if policy != "continue":
                             err = f"{detail}，已中止下游任务"
+                            if status_map[bad_id] == "partial":
+                                err += "。请补齐前置交付；仅在接受所有前置未成功的后果时，才显式使用 on_dep_fail=continue 重派。"
                             failed_row = db.execute(
                                 """UPDATE subtasks SET status='failed', error=?, finished_at=?, progress=NULL
                                    WHERE id=? AND status='queued' RETURNING *""",
