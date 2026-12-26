@@ -23,15 +23,13 @@ from backend.runtime.adapters.openai_compat import OllamaAdapter, OpenAICompatAd
 logger = logging.getLogger(__name__)
 
 
-def routes() -> list[tuple[str, str]]:
-    available = runners.available_routes()
+def routes(*, available=None, selection=None, settings=None) -> list[tuple[str, str]]:
+    available = runners.available_routes() if available is None else available
     if not available:
         return []
     try:
-        provider, override = preferences.parse(preferences.read()).get(
-            "main", ("auto", "")
-        )
-        settings = storage.get_settings()
+        provider, override = selection or preferences.parse(preferences.read()).get("main", ("auto", ""))
+        settings = storage.get_settings() if settings is None else settings
     except (OSError, sqlite3.Error):
         return []
     if provider == "auto":

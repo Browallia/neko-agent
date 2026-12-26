@@ -576,7 +576,7 @@ def enqueue_for_message(
         return dict(row)
 
 
-def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None):
+def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, *, mentions_json=None, reference_context=""):
     norm_mode = normalize_task_mode(body.task_mode)
     norm_kind = normalize_task_kind(body.task_kind)
     provider, model, fallback = resolve_route(
@@ -594,6 +594,7 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None):
     if quote:
         author = "助手" if role == "assistant" else "用户"
         prompt = f"引用{author}的消息（仅作参考）：{quote}\n当前任务：{prompt}"
+    prompt += reference_context
     if SECRET.search(prompt) or SECRET.search(title) or "\x00" in prompt + title:
         raise HTTPException(400, "请移除敏感信息或无效字符")
     stamp = now()
@@ -602,7 +603,7 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None):
         domain = keyword_match(body.prompt, storage.spaces(db))
         mid = db.execute(
             """INSERT INTO messages(domain,content,reply,created_at,archived,
-          reply_to,quoted_role,quoted_text) VALUES(?,?,?,?,0,?,?,?)""",
+          reply_to,quoted_role,quoted_text,mentions_json) VALUES(?,?,?,?,0,?,?,?,?)""",
             (
                 domain,
                 content or body.prompt,
@@ -611,6 +612,7 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None):
                 reply_to,
                 role if reply_to else None,
                 quote,
+                mentions_json,
             ),
         ).lastrowid
         storage.sync_message_fts(

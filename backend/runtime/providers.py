@@ -106,13 +106,13 @@ def key_status():
     }
 
 
-def check_deepseek():
+def check_deepseek(*, timeout=None):
     with _credentials:
         status = key_status()
         key = config.DEEPSEEK_API_KEY
     if key:
         try:
-            status["balance"] = quotas.deepseek(key)
+            status["balance"] = quotas.deepseek(key) if timeout is None else quotas.deepseek(key, timeout=timeout)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code in (401, 403):
                 status.update(status="unconfigured", notice="密钥未通过验证，请更换")
@@ -155,12 +155,12 @@ def cli_env():
     return env
 
 
-def probe(provider):
+def probe(provider, *, timeout=5, check_app_server=True):
     exe = binary(provider)
     status = {"command": f"{provider} login", "status": "not_installed"}
     if not exe:
         return status
-    if provider == "codex":
+    if provider == "codex" and check_app_server:
         from backend.runtime.adapters import get_adapter
 
         adapter = get_adapter("codex")
@@ -182,14 +182,14 @@ def probe(provider):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,
-            timeout=5,
+            timeout=timeout,
             check=False,
         )
         status["status"] = "ready" if check.returncode == 0 else "logged_out"
     except FileNotFoundError:
         pass
     except (OSError, subprocess.SubprocessError):
-        status.update(status="logged_out", notice="未能完成检测，请稍后重试")
+        status.update(status="logged_out" if check_app_server else "unavailable", notice="未能完成检测，请稍后重试")
     return status
 
 

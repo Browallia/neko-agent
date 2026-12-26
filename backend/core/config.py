@@ -301,3 +301,53 @@ def codex_provider() -> dict | None:
             return runtime_codex_provider()
         current = current[key]
     return validate_codex_provider(current)
+
+
+STT_DEFAULTS = {"stt_base_url": "", "stt_model": "whisper-1"}
+STT_LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def validate_stt_endpoint(value: str) -> str:
+    from backend.core.public_network import is_public_address
+
+    value = value.strip().rstrip("/")
+    try:
+        endpoint = urlsplit(value)
+        host = endpoint.hostname
+        if (
+            len(value) > 2048 or not host or endpoint.port == 0
+            or endpoint.netloc.endswith(":") or any(c in value for c in "?#\\")
+            or any(c in endpoint.netloc for c in "@%")
+            or any(c.isspace() or not c.isprintable() for c in value)
+            or (endpoint.scheme != "https" and not (endpoint.scheme == "http" and host in STT_LOOPBACK))
+        ):
+            raise ValueError
+        if host not in STT_LOOPBACK:
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                # Do not allow local names, numeric shorthand, or known metadata names.
+                name = host.rstrip(".").encode("idna").decode("ascii")
+                if (
+                    "." not in name or name.endswith((".local", ".localhost", ".internal"))
+                    or not re.fullmatch(r"[a-zA-Z0-9.-]+", name)
+                    or all(piece.isdecimal() for piece in name.split("."))
+                ):
+                    raise ValueError from None
+            else:
+                if not is_public_address(host):
+                    raise ValueError
+    except (ValueError, UnicodeError):
+        raise ValueError("语音服务需使用有效的公网 HTTPS 或本机地址") from None
+    return value
+
+
+def stt_api_key() -> str:
+    from backend.ops.server_runtime import private_config
+
+    with private_config(ROOT / "secrets.json") as source:
+        values = json.load(source) if source is not None else {}
+    key = values.get("STT_API_KEY", "") if isinstance(values, dict) else None
+    if not isinstance(key, str) or len(key) > 512 or any(not 33 <= ord(c) <= 126 for c in key):
+        raise ValueError("语音服务凭证格式无效")
+    return key

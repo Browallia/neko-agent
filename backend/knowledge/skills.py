@@ -130,12 +130,15 @@ def validate(title, trigger, executor, content):
 def disabled_plugin_skills() -> set[str]:
     try:
         with storage.database() as db:
-            row = db.execute(
-                "SELECT value FROM settings WHERE key=?",
-                (DISABLED_PLUGIN_SKILLS_KEY,),
-            ).fetchone()
+            return _disabled_plugin_skills(db)
     except Exception:
         return set()
+
+
+def _disabled_plugin_skills(db) -> set[str]:
+    row = db.execute(
+        "SELECT value FROM settings WHERE key=?", (DISABLED_PLUGIN_SKILLS_KEY,),
+    ).fetchone()
     if not row:
         return set()
     try:
@@ -286,7 +289,7 @@ def _plugin_record_to_dict(
     return item
 
 
-def read_skill(slug, *, index_only=False):
+def read_skill(slug, *, index_only=False, db=None):
     if not isinstance(slug, str) or not slug.strip():
         raise HTTPException(422, "无效的 Skill 标识")
 
@@ -295,7 +298,7 @@ def read_skill(slug, *, index_only=False):
         record = _plugin_skill_records().get(slug)
         if not record:
             raise HTTPException(404, "Skill 不存在")
-        return _plugin_record_to_dict(record, index_only=index_only)
+        return _plugin_record_to_dict(record, index_only=index_only, disabled=_disabled_plugin_skills(db) if db is not None else disabled_plugin_skills())
 
     # User skill always takes precedence
     try:
@@ -306,7 +309,7 @@ def read_skill(slug, *, index_only=False):
 
     # Fallback: unique short slug match in active plugin skills
     if USER_SLUG.fullmatch(slug):
-        disabled = disabled_plugin_skills()
+        disabled = _disabled_plugin_skills(db) if db is not None else disabled_plugin_skills()
         matches = [
             rec
             for rec in _plugin_skill_records().values()
@@ -319,7 +322,7 @@ def read_skill(slug, *, index_only=False):
     raise HTTPException(404, "Skill 不存在")
 
 
-def list_skills(*, include_plugins: bool = True):
+def list_skills(*, include_plugins: bool = True, db=None):
     user_items = []
     folder = storage.MEM / "skills"
     user_slugs = set()
@@ -335,7 +338,7 @@ def list_skills(*, include_plugins: bool = True):
     if not include_plugins:
         return user_items
 
-    disabled = disabled_plugin_skills()
+    disabled = _disabled_plugin_skills(db) if db is not None else disabled_plugin_skills()
     plugin_items = [
         _plugin_record_to_dict(
             record, index_only=True, disabled=disabled, user_slugs=user_slugs

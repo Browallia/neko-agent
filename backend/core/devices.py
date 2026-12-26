@@ -84,13 +84,13 @@ class Devices:
             self._tokens = {row["token_hash"]: row["id"] for row in rows}
             self._last_seen = {row["id"]: row["last_seen_at"] for row in rows}
 
-    def authenticate(self, token: str) -> str | None:
+    def authenticate(self, token: str, *, touch=True) -> str | None:
         if not token.startswith(DEVICE_TOKEN_PREFIX) or len(token) != len(DEVICE_TOKEN_PREFIX) + 43:
             return None
         digest = hashlib.sha256(token.encode()).hexdigest()
         with self._lock:
             device_id = self._tokens.get(digest)
-            if device_id:
+            if device_id and touch:
                 self._touch_locked(device_id)
             return device_id
 

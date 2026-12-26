@@ -72,13 +72,13 @@ def codex():
     return {}
 
 
-def deepseek(api_key=None):
+def deepseek(api_key=None, *, timeout=6):
     config.validate_deepseek_endpoint()
     base = config.DEEPSEEK_BASE_URL.removesuffix("/v1")
     r = httpx.get(
         base + "/user/balance",
         headers={"Authorization": "Bearer " + (api_key or config.DEEPSEEK_API_KEY)},
-        timeout=6,
+        timeout=timeout,
         trust_env=False,
     )
     r.raise_for_status()
