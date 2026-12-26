@@ -1,3 +1,4 @@
+import type { MentionRef } from "./batch-a";
 import type { DreamProposalItem, TopicFollowupFields, TopicStatus } from "./dream-types";
 import type { DecisionData, DecisionReplyPayload } from "../components/decision-card";
 import type { Subtask } from "../components/subtasks";
@@ -24,6 +25,7 @@ export type ChatSubmission = {
   selected: string;
   attachments: File[];
   reference?: Quote;
+  mentions?: MentionRef[];
   decisionReply?: DecisionReplyPayload;
 };
 
@@ -328,6 +330,7 @@ export type PluginViewCardData = {
 export type AttentionCard = { title: string; summary: string; receipts: string[]; deep_link?: string };
 
 export type Turn = {
+  mentions?: MentionRef[];
   resolved_decision_turn?: Turn;
   attention_cards?: AttentionCard[];
   steer_status?: "queued" | "running" | "merged" | "done" | null;
