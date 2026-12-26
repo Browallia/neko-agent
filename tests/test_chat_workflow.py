@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from backend import app as web
-from backend.agent import decisions
+from backend.agent import decisions, delivery
 from backend.core import config, embeddings, storage
 from backend.knowledge import organizer
 from backend.runtime.adapters import RuntimeIdleTimeout
@@ -596,13 +596,15 @@ def test_detached_chat_keeps_running_unless_explicitly_stopped(agent_home, monke
     observed_cancellation = []
     organized = []
     tool_calls = [{"name": "search_memory", "ok": True, "summary": "已查阅记录"}]
-    decision = {"title": "下一步", "status": "pending", "questions": []}
+    decision, _ = decisions.normalize_decision({"question": "下一步？", "options": ["继续", "结束"]})
 
     def run(turn, prompt, provider, model, *, images):
         assert release.wait(5)
         observed_cancellation.append(get_current_cancel_token().is_cancelled)
         for _ in range(270):
             yield {"status": "处理中"}
+        if not get_current_cancel_token().is_cancelled:
+            assert delivery.deliver(turn["id"], decision, "完整答复")["ok"]
         yield {"delta": "完整答复"}
         yield {"finish": {"reply": "完整答复", "tool_calls": tool_calls, "decision": decision}}
 

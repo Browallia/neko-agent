@@ -556,7 +556,7 @@ def test_p0_1_last_mid_watermark_catches_interleaved_and_polished_callbacks(isol
         )
     )
     assert "回调A润色后精炼结论" in captured[2].user_text
-    assert "已润色更新" in captured[2].user_text
+    assert "正文更新" in captured[2].user_text
     assert "回调B结果" not in captured[2].user_text
     assert cb2 > m1
 

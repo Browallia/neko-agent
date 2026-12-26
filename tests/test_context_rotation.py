@@ -646,3 +646,29 @@ def test_instructions_provider_change_and_deepseek_override_clear(home, monkeypa
     result = settings.update_settings(settings.SettingsPatch(deepseek_model=""))
     assert result["handoff"]["to_model"] == "default"
     assert settings.selection() == ("deepseek", "")
+
+
+def test_staged_refresh_waits_for_window_slack_and_rotates_without_rule_fallback(home, monkeypatch):
+    monkeypatch.setattr(compaction, "KEEP_RECENT_TURNS", 4)
+    ids = _turns(8)
+    _native(ids[-1])
+    _trace(ids[-1], 70000)
+    submitted = _stage(monkeypatch, ids)
+    work, args = submitted[0]
+    work(*args)
+
+    for tail_len in (1, 2, 3):
+        [mid] = _turns(1)
+        _native(mid)
+        _trace(mid, 70000)
+        assert compaction.maybe_schedule_precompute("codex", "default", 0, mid) == (tail_len == 3)
+    assert len(submitted) == 2
+
+    # A hard limit before the new background job runs must still adopt the old draft.
+    _trace(mid, 95000)
+    result = compaction.prepare_turn_rotation(mid + 1, provider="codex", model="default")
+    assert result["compaction"]["upto_message_id"] == ids[-1]
+    assert result["compaction"]["quality"] == "llm"
+    with storage.database() as db:
+        counts = telemetry.event_summary(db)
+    assert counts["summary_staged_adopted"] == 1 and not counts.get("summary_rule_fallback")

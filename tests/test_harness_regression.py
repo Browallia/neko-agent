@@ -54,6 +54,13 @@ def _finish_claimed(tid: int, status: str, result: str | None, error: str | None
     subtasks.finish(tid, 1, status, result, error, tokens, meta or {})
 
 
+def _chat_message(mid):
+    with storage.database() as db:
+        db.execute("INSERT INTO messages(id, content, reply, created_at, archived) VALUES (?, '原始请求', '', ?, 0)",
+                   (mid, subtasks.now()))
+
+
+
 # ===========================================================================
 # P0-1: App stdio MCP Server + Explicit Output Channel + Non-blocking + #37
 # ===========================================================================
@@ -62,6 +69,7 @@ def _finish_claimed(tid: int, status: str, result: str | None, error: str | None
 @pytest.mark.parametrize("selection_mode", ["single", "multiple"])
 @pytest.mark.parametrize("compact", [True, False])
 def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env, monkeypatch, selection_mode, compact):
+    _chat_message(1)
     monkeypatch.setenv("NEKO_MCP_COMPACT_RESULT", "1" if compact else "0")
     ctx_file = isolated_env / "mcp_context.json"
     events_file = isolated_env / "mcp_events.jsonl"
@@ -92,7 +100,7 @@ def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env, 
             receipt = result.structuredContent
             assert receipt == {
                 "ok": True, "delivered": True, "has_options": True, "body_chars": len(body),
-                "instruction": "已交付给用户，直接结束本轮，勿重复输出正文或选项。",
+                "instruction": "正文和选项已保存到本轮聊天，可结束本轮；不要重复输出。",
             }
             (text,) = result.content
             assert json.loads(text.text) == receipt
@@ -125,6 +133,7 @@ def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env, 
 
 
 def test_app_mcp_keeps_legacy_reply_user_handler(isolated_env):
+    _chat_message(1)
     events_file = isolated_env / "mcp_events.jsonl"
     ctx = {
         "turn": {"id": 1, "domain": "work", "content": "看下方案"},
@@ -237,6 +246,7 @@ def test_app_mcp_passes_safety_secret_by_private_file(isolated_env, monkeypatch)
 
 @pytest.mark.parametrize("tool_name", ["present_options", "reply_user"])
 def test_cli_chat_mcp_mode_delivers_card_and_uses_tool_body(isolated_env, monkeypatch, tool_name):
+    _chat_message(10)
     seen_turns: list[RuntimeTurn] = []
 
     class FakeMcpCodex:

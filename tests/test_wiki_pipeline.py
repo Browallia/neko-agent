@@ -317,17 +317,22 @@ def test_wiki_tool_bounds_detail_and_preserves_full_ui_page(client):  # noqa: F8
     assert preview["conclusions"] == body[:6000]
     assert preview["body_truncated"] is True and preview["body_chars"] == len(body)
     assert preview["timeline"] == timeline[-5:]
+    assert not preview["complete"] and preview["timeline_truncated"]
+    assert preview["timeline_count"] == len(timeline) and not preview["timeline_omitted"]
+    assert preview["read_full_hint"] == {"page_id": pid, "max_chars": len(body), "include_timeline": True}
     assert not {"timeline_json", "sources_json", "entities_json", "links_json", "raw_refs_json"} & preview.keys()
 
     detail = tools.knowledge_tool(
         "read_wiki", {"page_id": pid, "max_chars": len(body), "include_timeline": True}, {},
     )
     assert detail["conclusions"] == body and detail["timeline"] == timeline
-    assert "body_truncated" not in detail
+    assert detail["complete"] and not detail["body_truncated"] and not detail["timeline_truncated"]
+    assert "read_full_hint" not in detail
     short = tools.knowledge_tool(
         "read_wiki", {"page_id": pid, "max_chars": 20, "include_timeline": False}, {},
     )
     assert short["conclusions"] == body[:20] and "timeline" not in short
+    assert short["timeline_omitted"] and short["timeline_truncated"] and not short["complete"]
     ok, error, _, _ = tools.execute_tool("read_wiki", {"page_id": pid, "max_chars": 0}, {})
     assert not ok and "max_chars" in error["error"]
 

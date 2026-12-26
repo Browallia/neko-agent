@@ -20,7 +20,7 @@ import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
-from backend.core import config, retrieval
+from backend.core import config, retrieval, telemetry
 from backend.knowledge.router import SECRET
 from backend.runtime.tool_output import POLICIES, encode, format_tool_output
 
@@ -148,15 +148,29 @@ def _load_context() -> dict[str, Any]:
     return {"turn": {}, "core_tools": sorted(tool_schemas.CORE_TOOLS), "blocked_tools": []}
 
 
-def _append_event(events_file: str, record: dict[str, Any]) -> None:
+def _append_event(events_file: str, record: dict[str, Any]) -> bool:
     if not events_file:
-        return
+        return False
     try:
         with open(events_file, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            data = json.dumps(record, ensure_ascii=False) + "\n"
+            if fh.write(data) != len(data):
+                return False
             fh.flush()
-    except OSError:
-        pass
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def _write_delivery_event(events_file, record, mid):
+    from backend.agent.delivery import EventWriteError
+
+    try:
+        if _append_event(events_file, {**record, "delivery_mid": mid}):
+            return
+    except OSError as exc:
+        raise EventWriteError from exc
+    raise EventWriteError
 
 
 def _remote_safety_check(tool_name: str, tool_input: dict[str, Any], turn: dict[str, Any]) -> str:
@@ -238,11 +252,12 @@ def _mcp_result(name: str, result: Any, *, policy: str = "compact") -> Any:
     if not isinstance(result, dict):
         return result
     # Roll back the wire format without bypassing output redaction or policy.
-    if os.getenv("NEKO_MCP_COMPACT_RESULT") == "0" and name != "search_tools":
+    if os.getenv("NEKO_MCP_COMPACT_RESULT") == "0" and name != "search_tools" and not (name in ("present_options", "reply_user") and result.get("ok") is False):
         return result
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=encode(result))],
         structuredContent=result,
+        isError=name in ("present_options", "reply_user") and result.get("ok") is False,
         _meta={"neko.output_policy": policy},
     )
 
@@ -337,8 +352,8 @@ def execute_mcp_call(
     ctx: dict[str, Any],
 ) -> dict[str, Any]:
     """Execute one MCP tool call synchronously and record telemetry/UI events."""
-    from backend.agent import decisions, reply_sanitizer, tool_schemas
-    from backend.agent.tools import execute_tool, present_options_receipt
+    from backend.agent import decisions, delivery, reply_sanitizer, tool_schemas
+    from backend.agent.tools import execute_tool
     from backend.plugins import manager as plugins
     from backend.runtime.provider_registry import registry
 
@@ -354,7 +369,7 @@ def execute_mcp_call(
     call_id = f"mcp_{uuid.uuid4().hex[:10]}"
 
     # Accept legacy calls without advertising a second option-card tool.
-    if name == "reply_user" and not plugin_only:
+    if name == "reply_user" and not plugin_only and not ctx.get("memory_delivery_retry"):
         raw_body = str(args.get("body") or "").strip()
         if not raw_body:
             return {"ok": False, "error": "body 不能为空"}
@@ -366,28 +381,17 @@ def execute_mcp_call(
             choice = (turn.get("_preference_choice") or {}).get("choice")
             if choice:
                 return {"ok": False, "error": "用户已选择，不再重复发选项卡"}
-            decision_card, _ = decisions.normalize_decision({**args, "body": body})
-        summary = "已生成回复与推荐选项" if decision_card else "已生成回复"
-        _append_event(
-            events_file,
-            {
-                "id": call_id,
-                "kind": "reply_user",
-                "name": "reply_user",
-                "arguments": args,
-                "ok": True,
-                "summary": summary,
-                "body": body,
-                "decision": decision_card,
-                "subtask": None,
-            },
+            try:
+                decision_card, _ = decisions.normalize_decision({**args, "body": body})
+            except ValueError as exc:
+                return delivery.failure(str(exc))
+        record = {"id": call_id, "kind": "reply_user", "name": "reply_user",
+                  "arguments": args, "ok": True, "summary": "已生成回复",
+                  "body": body, "decision": decision_card, "subtask": None}
+        return delivery.deliver(
+            turn.get("id"), decision_card, body,
+            write_event=lambda mid: _write_delivery_event(events_file, record, mid),
         )
-        return {
-            "ok": True,
-            "delivered": True,
-            "has_options": bool(decision_card),
-            "instruction": "正文与选项已交付给用户，可直接结束本轮。",
-        }
 
     if name == "invoke_app_tool":
         target = str(args.get("name") or "").strip()
@@ -399,7 +403,9 @@ def execute_mcp_call(
         name = target
         args = target_args
 
-    if name in blocked:
+    if name in blocked or (ctx.get("memory_delivery_retry") and name not in {
+        "manage_behavior", "manage_profile", "update_profile", "present_options", "search_tools",
+    }):
         return {"ok": False, "error": f"工具「{name}」不适用于本轮"}
 
     if name == "search_tools":
@@ -474,29 +480,40 @@ def execute_mcp_call(
 
     decision_card = result_obj.get("decision") if (name == "present_options" and ok) else None
     body_text = (
-        str(result_obj.get("body") or result_obj.get("lead") or "")
+        reply_sanitizer.sanitize_reply(str(result_obj.get("body") or result_obj.get("lead") or ""))
         if (name == "present_options" and ok)
         else ""
     )
     wiki_page = result_obj.get("wiki_page") if ok and name in ("read_wiki", "save_to_wiki") else None
-    _append_event(
-        events_file,
-        {
-            "id": call_id,
-            "kind": "tool",
-            "name": name,
-            "arguments": {} if name == "attach_reply_image" else args,
-            "ok": ok,
-            "summary": summary,
-            "subtask": subtask_row,
-            "decision": decision_card,
-            "body": body_text,
-            **({"wiki_page": wiki_page} if wiki_page else {}),
-            **({"reply_media": result_obj["media"]} if name == "attach_reply_image" and ok else {}),
-        },
-    )
-    if name == "present_options" and ok:
-        return present_options_receipt(body_text)
+    record = {
+        "id": call_id,
+        "kind": "tool",
+        "name": name,
+        "arguments": {} if name == "attach_reply_image" else args,
+        "ok": ok,
+        "summary": summary,
+        "subtask": subtask_row,
+        "decision": decision_card,
+        "body": body_text,
+        **({"wiki_page": wiki_page} if wiki_page else {}),
+        **({"reply_media": result_obj["media"]} if name == "attach_reply_image" and ok else {}),
+    }
+    if name == "present_options":
+        if ok and decision_card:
+            result_obj = delivery.deliver(
+                turn.get("id"), decision_card, body_text,
+                write_event=lambda mid: _write_delivery_event(events_file, record, mid),
+            )
+            if result_obj["ok"]:
+                return result_obj
+        if not ok or not decision_card:
+            telemetry.record_event("card_validation_failed")
+        result_obj = delivery.failure(str(result_obj.get("error") or "未生成有效选项卡"))
+        record.update(ok=False, summary=result_obj["error"], decision=None, body="")
+    try:
+        _append_event(events_file, record)
+    except OSError:
+        pass
     return result_obj
 
 

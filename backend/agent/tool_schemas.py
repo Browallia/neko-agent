@@ -439,7 +439,7 @@ register(
 )
 register(
     "read_wiki",
-    "用 query 搜索最多 6 张 Wiki 摘要卡片，可按 space_slug 筛选。命中后用 page_id 精读正文、演进、关联和来源。",
+    "用 query 搜索最多 6 张 Wiki 摘要卡片，可按 space_slug 筛选。命中后用 page_id 精读正文、演进、关联和来源。核对 complete；用户要求全文或逐条核验时，按 read_full_hint 补读。",
     query=string,
     space_slug=string,
     page_id=integer,
@@ -599,7 +599,7 @@ MCP_DISCOVERY_TOOLS = {
 TOOL_HINTS = {
     "list_todos": ("待办", "任务清单", "to-do", "todo"),
     "manage_echo": ("复盘", "回看", "echo"),
-    "manage_profile": ("画像", "个人资料", "私人事实", "个人信息", "记住", "profile"),
+    "manage_profile": ("画像", "个人资料", "私人事实", "个人信息", "记住", "记下来", "记下", "remember", "profile"),
     "save_to_wiki": ("wiki", "知识库", "活专页"),
     "attach_reply_image": ("发图", "把图发", "发送图片", "展示图片", "预览图", "示意图", "设计图", "截图", "图表", "画一张", "给我看"),
     "manage_todo": ("待办", "提醒", "别忘", "to-do", "todo"),

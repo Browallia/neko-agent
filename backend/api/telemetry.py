@@ -9,3 +9,9 @@ router = APIRouter()
 def runtime_usage():
     with storage.database() as db:
         return telemetry.summary(db)
+
+
+@router.get("/api/runtime/context-events")
+def context_events():
+    with storage.database() as db:
+        return telemetry.event_summary(db)

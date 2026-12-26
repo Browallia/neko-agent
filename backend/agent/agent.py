@@ -12,8 +12,10 @@ from backend.agent import (
     compaction,
     decisions,
     deepseek,
+    delivery,
     harness,
     preferences,
+    reply_sanitizer,
     runtime_chat,
 )
 from backend.agent.tool_schemas import (
@@ -26,7 +28,7 @@ from backend.agent.tool_schemas import (
     TOOLS,
     tool_output_policy,
 )
-from backend.agent.tools import TOOL_LABELS, execute_tool, present_options_receipt
+from backend.agent.tools import TOOL_LABELS, execute_tool
 from backend.core import config, retrieval, storage, telemetry
 from backend.core.storage import (
     context_messages,
@@ -95,12 +97,12 @@ _EXTRACT_DECISION = (
 )
 
 
-def recover_decision(answer: str) -> dict | None:
+def recover_decision(answer: str, *, explicit=False) -> dict | None:
     """Best-effort recovery for replies missing a tool call."""
     text = re.sub(r"```.*?(?:```|$)", "", answer[-3000:], flags=re.DOTALL)
     if SECRET.search(text) or not (
         _CONFIRM_REQUEST.search(text)
-        or (_CONFIRM_LIST.search(text) and re.search(r"[？?]|是否|指什么|选哪", text))
+        or (_CONFIRM_LIST.search(text) and (explicit or re.search(r"[？?]|是否|指什么|选哪", text)))
     ):
         return None
     try:
@@ -316,10 +318,12 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         selected_tools = LOCAL_TOOLS | (hinted_tools & {"attach_reply_image"})
         if plugins.schemas():
             selected_tools.add("search_tools")
-    web_settings = WebSearchConfig.parse(settings)
+    memory_retry = turn.get("_memory_delivery_retry")
+    retry_allowed = {"manage_behavior", "manage_profile", "update_profile", "present_options", "search_tools"}
+    web_settings = None if memory_retry else WebSearchConfig.parse(settings)
     window = compaction.context_window(provider, model)
     web_registry = ToolRegistry(context_window=window)
-    if web_settings.mode in ("auto", "builtin"):
+    if web_settings and web_settings.mode in ("auto", "builtin"):
         WebTools(web_settings).mount(web_registry)
     external_tools = ToolRegistry(context_window=window)
     external_loaded = False
@@ -352,6 +356,10 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 t for t in round_tools if t["function"]["name"] not in PREFERENCE_TOOLS
             ]
         blocked = set()
+        if memory_retry:
+            blocked.update((set(BUILTIN_TOOL_NAMES) | set(WEB_TOOLS)) - retry_allowed)
+            if round_tools is not None:
+                round_tools = [t for t in round_tools if t["function"]["name"] in retry_allowed]
         if direct or corrected:
             blocked.update(("dispatch_subtask", "retry_subtask"))
         if followup or corrected:
@@ -398,6 +406,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 "context_window": window,
                 "core_tools": sorted(mcp_tools_selected),
                 "blocked_tools": sorted(blocked | ({"present_options"} if choice else set())),
+                "memory_delivery_retry": bool(memory_retry),
             }
         round_streamed = False
         mcp_body_fallback = ""
@@ -611,7 +620,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             }
             started_tool = time.monotonic()
             if fn_name == "search_tools":
-                if not external_loaded and not local_model:
+                if not external_loaded and not local_model and not memory_retry:
                     async def discover(cancel):
                         from backend.runtime.adapters.process import wait_or_cancel
 
@@ -629,7 +638,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 for schema in search_pool:
                     fn = schema["function"]
                     name = fn["name"]
-                    if name in blocked or name in selected_tools or (choice and name == "present_options"):
+                    if name in blocked or name in selected_tools or (choice and name == "present_options") or (memory_retry and name not in retry_allowed):
                         continue
                     score = len(terms.intersection(retrieval.tokenize(name + " " + fn["description"])))
                     if score:
@@ -669,6 +678,22 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             else:
                 tool_options = {"emit_reply_media": False} if fn_name == "attach_reply_image" else {}
                 ok, result_obj, summary, subtask_row = execute_tool(fn_name, parsed_args, turn, **tool_options)
+            card_receipt = None
+            if fn_name == "present_options":
+                if ok:
+                    candidate = result_obj.get("decision")
+                    body = reply_sanitizer.sanitize_reply(result_obj.get("body") or result_obj.get("lead") or "")
+                    card_receipt = delivery.deliver(turn.get("id"), candidate, body) if candidate else (
+                        delivery.failure("未生成有效选项卡")
+                    )
+                    if not card_receipt["ok"]:
+                        ok, summary = False, card_receipt["error"]
+                        if candidate:
+                            round_lead = "\n\n".join(filter(None, (body, decisions.format_context_hint(candidate))))
+                    else:
+                        round_lead = body
+                else:
+                    card_receipt = delivery.failure(str(result_obj.get("error") or summary))
             if fn_name == "attach_reply_image" and ok:
                 yield {"reply_media": result_obj["media"]}
             telemetry.tool(started_tool, ok)
@@ -686,7 +711,6 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 known_tasks.update(item["id"] for item in result_obj["subtasks"])
             if fn_name == "present_options" and ok:
                 decision_card = result_obj["decision"]
-                round_lead = result_obj.get("body") or result_obj.get("lead") or ""
                 yield {"decision": decision_card}
             if subtask_row is not None:
                 created_subtasks.append(subtask_row)
@@ -713,11 +737,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                     **wiki_ref,
                 }
             }
-            tool_msg_payload = (
-                present_options_receipt(round_lead)
-                if fn_name == "present_options" and ok
-                else result_obj
-            )
+            tool_msg_payload = card_receipt or result_obj
             policy = tool_output_policy(fn_name, parsed_args)
             if isinstance(tool_msg_payload, dict) and fn_name not in BUILTIN_TOOL_NAMES:
                 policy = tool_msg_payload.pop("_output_policy", policy)
@@ -734,8 +754,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         if cards and not choice:
             if not decision_card:
                 message = "未能生成确认卡，本轮未继续执行。"
-                full_answer += message
-                yield {"delta": message}
+                full_answer = "\n\n".join(filter(None, (full_answer, round_lead, message)))
+                yield {"delta": full_answer}
             elif round_lead and (not full_answer.strip() or len(round_lead) > len(full_answer)):
                 full_answer = round_lead
                 yield {"delta": round_lead}
@@ -757,8 +777,6 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                     messages.append({"role": "user", "content": new_text})
                 turn["id"] = claimed[-1].id
                 full_answer = ""
-                if execution:
-                    execution.steered_texts.extend(message.text for message in claimed)
                 new_text_lower = new_text.casefold()
                 selected_tools |= {
                     name for name, cues in TOOL_HINTS.items() if any(cue in new_text_lower for cue in cues)

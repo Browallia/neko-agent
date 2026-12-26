@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import app as web
-from backend.agent import cli_chat, decisions, harness, reply_sanitizer
+from backend.agent import cli_chat, decisions, delivery, harness, reply_sanitizer
 from backend.core import config, events, storage
 from backend.knowledge import organizer
 from backend.knowledge.router import SECRET
@@ -173,6 +173,7 @@ def test_main_knock_notifies_once_after_decision_is_persisted(monkeypatch, tmp_p
     })
 
     def fake_run(turn, prompt):
+        assert delivery.deliver(turn["id"], decision, "请选部署时间。")["ok"]
         yield {"decision": decision}
         yield {"finish": {"reply": "请选部署时间。", "tool_calls": [], "decision": decision}}
 
@@ -428,6 +429,7 @@ def test_main_chat_long_reply_archives_to_memory_reports_and_returns_structured_
 
     def fake_run_turn(turn, prompt, provider, model, image=None):
         if card:
+            assert delivery.deliver(turn["id"], card, long_clean)["ok"]
             yield {"decision": card}
         yield {"delta": leaked_long}
         yield {

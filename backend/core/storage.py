@@ -46,6 +46,7 @@ MORNING_MANUAL_DAY_KEY = "morning_briefing_manual_day"
 NATIVE_PROVIDERS = ("codex", "claude", "dsh")
 NATIVE_SESSION_FIELDS = (
     "id", "key", "last_mid", "cb_revs", "ledger_hash", "seen_wikis", "last_active_at", "scope",
+    "behavior_hash", "skills_hash",
 )
 
 def native_thread_key(provider, field):

@@ -11,7 +11,7 @@ from threading import Lock
 import httpx
 
 from backend.agent import deepseek
-from backend.core import media, storage
+from backend.core import media, storage, telemetry
 from backend.core.context_budget import MAX_SUMMARY_CHARS, complete_lines
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.safety.secret_detector import redact_secrets
@@ -232,6 +232,7 @@ def _threshold(
         )
     return {
         "context_tokens": tokens,
+        "recent_turns": rows,
         "rotate_limit_tokens": target,
         "soft_limit_tokens": (target * 75 + 99) // 100,
         "context_window": window,
@@ -703,6 +704,7 @@ def prepare_turn_rotation(
                    WHERE id=?""", (reason, epoch + 1, staged["id"]),
             )
             result = dict(staged, status="active", trigger_reason=reason, session_epoch=epoch + 1)
+            telemetry.record_event("summary_staged_adopted", db)
         elif reason == "idle":
             return None
         else:
@@ -723,11 +725,13 @@ def prepare_turn_rotation(
                 result = _insert_summary(
                     db, epoch + 1, _metadata(base, rows), summary, mode="auto", quality="rule", reason=reason,
                 )
+                telemetry.record_event("summary_rule_fallback", db)
             # Filtered or pending turns may leave no safe summary source. Retire
             # the overfull thread without advancing the history boundary.
             if not result and not (native and settings.get(storage.native_thread_key(provider, "id"))):
                 return None
         _advance_epoch(db, epoch)
+        telemetry.record_event(f"context_rotated_{reason}", db)
     if result:
         _refresh_summary_mirror()
     from backend.runtime.adapters import dsh_acp
@@ -759,6 +763,21 @@ _precomputing = set()
 _last_attempt = {}
 
 
+def _prewrite_interval(state, staged):
+    if not staged:
+        return 1
+    # Leave one eligible row of slack for the async writer. The staged tail
+    # must still fit even if the next turn starts before this draft is ready.
+    keep = KEEP_RECENT_TURNS
+    if state["session_mode"] != "native_thread":
+        keep = min(keep, max(1, state["auto_compact_turns"] - 1))
+        if state.get("recent_turns", 0) >= state["auto_compact_turns"] - 1:
+            return 1
+    if state["context_tokens"] * 10 >= state["rotate_limit_tokens"] * 9:
+        return 1
+    return max(1, keep - 1)
+
+
 def maybe_schedule_precompute(provider, model, epoch, mid):
     """Called by the completion pipeline after the turn and its telemetry are committed."""
     from backend.knowledge.organizer import submit_context
@@ -778,9 +797,9 @@ def maybe_schedule_precompute(provider, model, epoch, mid):
         count = _recent_counts(db, staged["upto_message_id"] if staged else active_upto, mid + 1)["recent"]
         above_soft = state["context_tokens"] >= state["soft_limit_tokens"] or (
             state["session_mode"] == "stateless_window"
-            and _recent_counts(db, active_upto, mid + 1)["recent"] * 4 >= state["auto_compact_turns"] * 3
+            and state["recent_turns"] * 4 >= state["auto_compact_turns"] * 3
         )
-    if not repair and (not above_soft or count < (2 if staged else 1)):
+    if not repair and (not above_soft or count < _prewrite_interval(state, staged)):
         return False
     if not aux_llm.routes():
         return False
@@ -792,6 +811,7 @@ def maybe_schedule_precompute(provider, model, epoch, mid):
         _last_attempt[storage.ROOT] = (epoch, mid)
 
     if submit_context(_precompute, key, mid, repair):
+        telemetry.record_event("summary_prewrite_scheduled")
         return True
     with _precompute_lock:
         _precomputing.discard(key)
@@ -823,6 +843,7 @@ def _precompute(key, mid, repair):
             rows = _summary_input(db, rows)
         summary = _llm_summary(prev["summary"] if prev else "", rows, staged=True)
         if not summary:
+            telemetry.record_event("summary_prewrite_failed")
             return
         with storage.database() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -835,9 +856,11 @@ def _precompute(key, mid, repair):
                 _insert_summary(
                     db, epoch, _metadata(prev, rows), summary, mode="auto", quality="llm", reason="soft_limit", status="staged",
                 )
+                telemetry.record_event("summary_staged_ready", db)
         if repair:
             _refresh_summary_mirror()
     except Exception:
+        telemetry.record_event("summary_prewrite_failed")
         logger.exception("后台上下文摘要预写失败")
     finally:
         with _precompute_lock:
@@ -866,6 +889,7 @@ def prepare_handoff(from_provider, from_model, to_provider, to_model, db=None) -
             (epoch + 1, staged["id"]),
         )
         comp = dict(staged, status="active", mode="handoff", trigger_reason="handoff", session_epoch=epoch + 1)
+        telemetry.record_event("summary_staged_adopted", db)
     else:
         rows = _source_rows(db, comp["upto_message_id"] if comp else 0, None)
         if len(rows) > KEEP_RECENT_TURNS or (not comp and len(rows) >= 2):
@@ -876,6 +900,7 @@ def prepare_handoff(from_provider, from_model, to_provider, to_model, db=None) -
                 db, epoch + 1, _metadata(comp, rows), summary, mode="handoff", quality="rule", reason="handoff",
             )
     _advance_epoch(db, epoch)
+    telemetry.record_event("context_rotated_model", db)
     handoff = None
     if max_id:
         handoff = {

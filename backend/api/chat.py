@@ -155,6 +155,7 @@ class ChatExecution:
     emit: Callable[[dict], None] | None = None
     steer_hook: MidLoopSteerHook | None = None
     steered_texts: list[str] = field(default_factory=list)
+    steered_requests: list[str] = field(default_factory=list)
     association_lock: RLock = field(default_factory=RLock)
 
     def __post_init__(self):
@@ -195,8 +196,14 @@ def _claim(db, ids, previous=None):
             raise RuntimeError("Chat queue changed during claim")
     if previous is None:
         return
+    delivered = db.execute("SELECT reply, decision FROM messages WHERE id=?", (previous,)).fetchone()
+    if delivered and delivered["decision"]:
+        # A tool may have committed a card while the adapter was accepting steering.
+        db.execute("UPDATE messages SET decision=?, reply=? WHERE id=?", (delivered["decision"], delivered["reply"], target))
+        db.notify_decision(target)
+        storage.sync_message_fts(db, target)
     changed = db.execute(
-        """UPDATE messages SET steer_status='merged', merged_into_id=?, reply='', ui_cards=NULL
+        """UPDATE messages SET steer_status='merged', merged_into_id=?, reply='', decision=NULL, ui_cards=NULL
            WHERE id=? AND steer_status='running' RETURNING id""",
         (target, previous),
     ).fetchone()
@@ -295,8 +302,9 @@ class ChatScheduler:
             return []
         with self.admission, database() as db:
             if db.execute(
-                "SELECT 1 FROM approvals WHERE message_id=? AND status='pending' LIMIT 1",
-                (execution.reply_message_id,),
+                """SELECT 1 FROM approvals WHERE message_id=? AND status='pending'
+                   UNION ALL SELECT 1 FROM messages WHERE id=? AND decision IS NOT NULL LIMIT 1""",
+                (execution.reply_message_id, execution.reply_message_id),
             ).fetchone():
                 return []
             return self._inputs(db, [mid for mid, _ in self._prefix(db, execution)])
@@ -308,6 +316,7 @@ class ChatScheduler:
             with database() as db:
                 db.execute("BEGIN IMMEDIATE")
                 cards = fetch_turn(db, previous)["ui_cards"] + fetch_turn(db, target)["ui_cards"]
+                steered = [fetch_turn(db, mid) for mid in ids]
                 _claim(db, ids, previous)
                 rows = db.execute(
                     "SELECT * FROM reply_media WHERE message_id=? ORDER BY ord", (previous,),
@@ -324,6 +333,8 @@ class ChatScheduler:
                 )]
             for mid in ids:
                 self.queued_meta.pop(mid, None)
+            execution.steered_requests.extend(message["content"] for message in steered)
+            execution.steered_texts.extend(self.model_text(message) for message in steered)
             execution.safety.message_id = target
             execution.reply_message_id = target
             execution.live_buffer.reset(target)

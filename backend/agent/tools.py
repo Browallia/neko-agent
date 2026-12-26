@@ -272,16 +272,6 @@ def write_record(name, args, turn):
         return result
 
 
-def present_options_receipt(body: str) -> dict:
-    return {
-        "ok": True,
-        "delivered": True,
-        "has_options": True,
-        "body_chars": len(body),
-        "instruction": "已交付给用户，直接结束本轮，勿重复输出正文或选项。",
-    }
-
-
 def knowledge_tool(name, args, turn):
     data = args.copy()
     if name == "manage_space":
@@ -310,15 +300,22 @@ def knowledge_tool(name, args, turn):
             for field in ("timeline", "sources", "entities", "links", "raw_refs"):
                 item.pop(f"{field}_json", None)
             include_timeline = data.get("include_timeline")
+            timeline_count = len(item["timeline"])
             if include_timeline is False:
                 item.pop("timeline", None)
             elif include_timeline is not True:
                 item["timeline"] = item["timeline"][-5:]
             body = item.get("conclusions") or ""
-            if len(body) > max_chars:
-                item["conclusions"] = body[:max_chars]
-                item["body_chars"] = len(body)
-                item["body_truncated"] = True
+            item["conclusions"] = body[:max_chars]
+            item["body_chars"] = len(body)
+            item["body_truncated"] = len(body) > max_chars
+            item["timeline_count"] = timeline_count
+            item["timeline_omitted"] = include_timeline is False
+            item["timeline_truncated"] = len(item.get("timeline", ())) < timeline_count
+            item["complete"] = not (item["body_truncated"] or item["timeline_truncated"])
+            if not item["complete"]:
+                item["read_full_hint"] = {"page_id": data["page_id"], "max_chars": max(1, len(body)),
+                                          "include_timeline": True}
             return item
         return wiki.search_cards(data.get("space_slug"), data.get("query", ""))
     if name == "save_to_wiki":

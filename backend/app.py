@@ -33,6 +33,7 @@ from backend.agent import (
     compaction,
     decisions,
     deepseek,
+    delivery,
     preferences,
     reply_sanitizer,
 )
@@ -1091,9 +1092,10 @@ def verified_claim(claim, writes, outcomes):
     return bool(evidence) and all(c.get("ok") for c in evidence)
 
 
-def guarded_stream(run, prompt, *, steered_texts=None):
+def guarded_stream(run, prompt, *, steered_texts=None, memory_requests=None, on_memory_retry=None, lookup_card=None):
     """Stream live deltas immediately (low TTFT) and run deterministic post-write verification."""
     trace = []
+    requests = memory_requests() if memory_requests else ()
     for attempt in range(2):
         finish = None
         streamed_live = False
@@ -1103,10 +1105,12 @@ def guarded_stream(run, prompt, *, steered_texts=None):
                 finish = event["finish"]
                 trace.extend(finish["tool_calls"])
             elif "delta" in event:
-                if event.get("live"):
+                if event.get("live") and not requests:
                     streamed_live = True
                     yield {"delta": event["delta"], "live": True}
             else:
+                if memory_requests:
+                    requests = memory_requests()
                 yield event
         if finish is None:
             return
@@ -1122,7 +1126,36 @@ def guarded_stream(run, prompt, *, steered_texts=None):
             if not c.get("ok")
         ]
         warning_suffix = ""
+        memory_warning = ""
+        requests = memory_requests() if memory_requests else requests
+        missing = delivery.missing_memories(requests)
+        card = finish.get("decision")
+        if missing and not card and lookup_card:
+            card = lookup_card()
+        deferred = (card or {}).get("preference_conflict")
+        if missing and not deferred:
+            if not attempt and not streamed_live and not card:
+                telemetry.record_event("memory_retry")
+                if on_memory_retry:
+                    on_memory_retry()
+                prompt += (
+                    "\n系统核验：原用户消息有明确的长期记忆请求，但未能回读对应条目。"
+                    "仅核对并补交未完成的长期记忆，不重复其他操作。保留条件与例外；"
+                    "有偏好冲突用确认卡，不直接改写；未能验证就如实说明。"
+                )
+                continue
+            telemetry.record_event("memory_missing")
+            memory_warning = delivery.MEMORY_WARNING
+            if not streamed_live and PROMISE.search(_QUOTED_CLAIM.sub(" ", pending)):
+                pending = ""
+        elif requests and not missing:
+            telemetry.record_event("memory_verified")
         claims = PROMISE.findall(_QUOTED_CLAIM.sub(" ", pending))
+        if requests and not missing:
+            scopes = {scope for scope, _ in requests}
+            claims = [claim for claim in claims if "待办" in claim
+                      or ("画像" in claim and scopes != {"profile"})
+                      or ("规则" in claim and scopes != {"behavior"})]
         if claims:
             if not writes and not finish.get("decision"):
                 if streamed_live:
@@ -1152,6 +1185,9 @@ def guarded_stream(run, prompt, *, steered_texts=None):
             pending += fail_note
             if streamed_live:
                 warning_suffix += fail_note
+        if memory_warning:
+            pending = (pending + memory_warning).strip()
+            warning_suffix += memory_warning
         if streamed_live and warning_suffix:
             yield {"delta": warning_suffix, "live": True}
         yield {
@@ -1274,8 +1310,28 @@ def generate_events(turn, cloud, provider, *, images=()):
                 context_epoch = compaction.session_epoch(db)
             turn["_context_epoch"] = context_epoch
             streamed_live = False
+            request = turn.get("_batch_request") or turn["content"]
+
+            def memory_requests():
+                if "_continuation_context" in turn:
+                    return ()
+                if choice := turn.get("_preference_choice"):
+                    return delivery.memory_requests(choice.get("request") or "") if choice["choice"] == "remember" else ()
+                texts = (request, *(execution.steered_requests if execution else ()))
+                return tuple(dict.fromkeys(item for text in texts for item in delivery.memory_requests(text)))
+
+            def lookup_card():
+                try:
+                    return delivery.saved_card(reply_id())[0]
+                except (sqlite3.Error, OSError, ValueError):
+                    return None
+
             with telemetry.track(runtime_trace):
-                for ev in guarded_stream(run, prompt, steered_texts=execution.steered_texts if execution else None):
+                for ev in guarded_stream(
+                    run, prompt, steered_texts=execution.steered_texts if execution else None,
+                    memory_requests=memory_requests, on_memory_retry=lambda: turn.update(_memory_delivery_retry=True),
+                    lookup_card=lookup_card,
+                ):
                     if "delta" in ev and ev.get("live"):
                         streamed_live = True
                         live_chunks.append(ev["delta"])
@@ -1385,20 +1441,56 @@ def generate_events(turn, cloud, provider, *, images=()):
         if cancel_tok is not None and cancel_tok.is_cancelled and not completed:
             return
         choice = turn.get("_preference_choice")
+        # The chat record—not a tool trace or the live event stream—is the receipt.
+        try:
+            saved, saved_body = delivery.saved_card(reply_id())
+        except (sqlite3.Error, OSError, ValueError):
+            saved, saved_body = None, ""
+        if saved:
+            if not decision_card or decision_card.get("card_id") != saved.get("card_id"):
+                yield {"decision": saved}
+                answer = saved_body or answer
+            answer = answer or saved_body
+            decision_card = saved
+        else:
+            decision_card = None
+        request_text = "\n".join((turn.get("_batch_request") or turn["content"],
+                                   *(execution.steered_requests if execution else ())))
+        if not completed and not choice and "_continuation_context" not in turn and not (
+            decision_card and decision_card.get("preference_conflict")
+        ) and delivery.missing_memories(delivery.memory_requests(request_text)):
+            telemetry.record_event("memory_missing")
+            answer += delivery.MEMORY_WARNING
+            if streamed_live:
+                streamed_failure += delivery.MEMORY_WARNING
+        expects_card = not choice and (delivery.expects_card(request_text, answer) or any(
+            call.get("name") == "present_options" for call in tool_calls_trace
+        ))
         if decision_card is None and answer:
             cleaned, extracted = decisions.extract_from_text(answer)
             if choice and extracted:
                 answer = cleaned or "已收到你的选择，未重复发卡。"
                 extracted = None
-            if extracted is None and not choice and not local_model:
-                extracted = agent.recover_decision(answer)
+            if extracted is None and not choice:
+                extracted = delivery.card_from_choice_text(answer)
+                if extracted is None and not local_model:
+                    extracted = agent.recover_decision(answer, explicit=expects_card)
             if extracted is not None:
-                answer = cleaned
-                decision_card = extracted
-                yield {"decision": decision_card}
+                expects_card = True
+                if delivery.deliver(reply_id(), extracted, cleaned, recovered=True)["ok"]:
+                    answer = cleaned
+                    decision_card = extracted
+                    yield {"decision": decision_card}
+        if expects_card and not decision_card:
+            telemetry.record_event("card_missing")
+            suffix = "\n\n> 系统核验：本轮未能交付选项卡；如正文列有选项，可直接回复你的选择。"
+            answer += suffix
+            if streamed_live:
+                yield {"delta": suffix}
         if (
             choice
             and choice["choice"] == "remember"
+            and not (completed and delivery.memory_requests(choice.get("request") or ""))
             and not any(
                 is_write(c) and c.get("ok") and c.get("name") in agent.PREFERENCE_TOOLS
                 for c in tool_calls_trace
@@ -1406,6 +1498,9 @@ def generate_events(turn, cloud, provider, *, images=()):
         ):
             suffix = "\n未能确认长期偏好更新成功。"
             answer += suffix
+            telemetry.record_event("memory_missing")
+            if streamed_live:
+                yield {"delta": suffix}
         if not answer and not decision_card:
             if tool_calls_trace:
                 answer = "操作结果：" + "；".join(
@@ -1442,14 +1537,11 @@ def generate_events(turn, cloud, provider, *, images=()):
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
-                "UPDATE messages SET reply=?, tool_calls=?, decision=?, report_path=?, report_chars=? WHERE id=?",
+                "UPDATE messages SET reply=?, tool_calls=?, report_path=?, report_chars=? WHERE id=?",
                 (
                     answer,
                     json.dumps(tool_calls_trace, ensure_ascii=False)
                     if tool_calls_trace
-                    else None,
-                    json.dumps(decision_card, ensure_ascii=False)
-                    if decision_card
                     else None,
                     report_path,
                     report_chars,

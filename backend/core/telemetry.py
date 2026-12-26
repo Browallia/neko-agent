@@ -1,13 +1,20 @@
 """Structured local runtime traces. Store identifiers and numeric metrics only."""
 
+import logging
+import sqlite3
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+
+logger = logging.getLogger(__name__)
 
 _trace = ContextVar("chat_trace", default=None)
 
 
 def ensure_schema(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS runtime_event_counts(
+        day TEXT NOT NULL, event TEXT NOT NULL, count INTEGER NOT NULL,
+        PRIMARY KEY (day, event))""")
     db.execute("""CREATE TABLE IF NOT EXISTS runtime_traces(
         id INTEGER PRIMARY KEY, turn_id INTEGER, subtask_id INTEGER,
         provider TEXT NOT NULL, model TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -140,9 +147,31 @@ def record_harness(
         )
 
 
+def record_event(event, db=None):
+    """Count fixed-name lifecycle events, including those in MCP subprocesses."""
+    try:
+        if db is None:
+            from backend.core.storage import database
+
+            with database() as conn:
+                conn.execute("PRAGMA busy_timeout=500")
+                record_event(event, conn)
+            return
+        db.execute("""INSERT INTO runtime_event_counts VALUES(date('now'), ?, 1)
+            ON CONFLICT(day,event) DO UPDATE SET count=count+1""", (event,))
+    except (sqlite3.Error, OSError):
+        logger.warning("Could not count runtime event %s", event)
+
+
+def event_summary(db):
+    ensure_schema(db)
+    return dict(db.execute("""SELECT event, sum(count) FROM runtime_event_counts
+        WHERE day >= date('now', '-29 days') GROUP BY event ORDER BY event"""))
+
+
 def summary(db):
     ensure_schema(db)
-    return [dict(row) for row in db.execute("""SELECT provider,
+    rows = [dict(row) for row in db.execute("""SELECT provider,
         count(*) AS runs, sum(outcome!='ok') AS failed, cast(avg(ttft_ms) AS INTEGER) AS ttft_ms,
         sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
         sum(cached_input_tokens) AS cached_input_tokens,
@@ -155,6 +184,25 @@ def summary(db):
         sum(tool_errors) AS tool_errors
         FROM runtime_traces WHERE created_at >= datetime('now','-30 days')
         GROUP BY provider ORDER BY provider""")]
+    by_provider = {row["provider"]: row for row in rows}
+    for row in rows:
+        row.update(main_context_p50=None, main_context_p95=None, main_avg_uncached_input_tokens=None)
+    for row in db.execute("""SELECT provider, cast(avg(max(0, input_tokens-cached_input_tokens)) AS INTEGER) AS uncached
+        FROM runtime_traces WHERE subtask_id IS NULL AND created_at >= datetime('now','-30 days')
+        GROUP BY provider"""):
+        by_provider[row["provider"]]["main_avg_uncached_input_tokens"] = row["uncached"]
+    for row in db.execute("""WITH depths AS (
+          SELECT provider, context_tokens,
+                 row_number() OVER (PARTITION BY provider ORDER BY context_tokens) AS pos,
+                 count(*) OVER (PARTITION BY provider) AS n
+          FROM runtime_traces WHERE subtask_id IS NULL AND context_tokens IS NOT NULL
+            AND created_at >= datetime('now','-30 days')
+        ) SELECT provider,
+            max(CASE WHEN pos=(n+1)/2 THEN context_tokens END) AS p50,
+            max(CASE WHEN pos=(95*n+99)/100 THEN context_tokens END) AS p95
+          FROM depths GROUP BY provider"""):
+        by_provider[row["provider"]].update(main_context_p50=row["p50"], main_context_p95=row["p95"])
+    return rows
 
 
 def tokens_from_usage(usage):
