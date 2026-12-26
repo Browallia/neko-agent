@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,7 @@ const loose = [
   status: "open", space_name: "生活", space_slug: "life", todo_message_id: null, created_at: "2026-12-23T08:00:00+08:00" }));
 
 async function setup(t) {
-  const state = { wait: undefined, drops: [], items: structuredClone(loose.slice(0, 3)), writes: [], window: "0", streams: new Set(), running: false };
+  const state = { wait: undefined, items: structuredClone(loose), writes: [], window: "0", streams: new Set(), running: false };
   const publish = payload => {
     for (const stream of state.streams) stream.write(`data: ${JSON.stringify(payload)}\n\n`);
   };
@@ -66,27 +66,6 @@ async function setup(t) {
             publish({ type: "chat_started", id: 40, turn: turn(40, "别忘了周日出发", { steer_status: "running" }) });
             return send({ flushed: true });
           }
-          if (path === "/api/drops") {
-            const receipt = { id: 1, message_id: 51, requested_target: "auto", requested_space: null, status: "processing",
-              resolved_target: "space", space_slug: "life", summary: "", degraded_note: "", note: "", url: "https://example.test/trail",
-              wiki_page_id: null, todo_message_id: null, created_at: stamp, updated_at: stamp, revision: 1 };
-            state.drops = [receipt];
-            return send({ receipt }, 202);
-          }
-          if (path === "/api/drops/1") {
-            const { target, note, space_slug } = JSON.parse(body);
-            const receipt = { ...state.drops[0], requested_target: target, requested_space: space_slug, resolved_target: target,
-              status: "done", revision: 2, note, space_slug };
-            state.drops = [receipt];
-            publish({ type: "drop_updated", receipt });
-            return send({ receipt });
-          }
-          if (path === "/api/drops/1/undo") {
-            const receipt = { ...state.drops[0], status: "undone", revision: 3, message_id: null };
-            state.drops = [];
-            publish({ type: "drop_updated", receipt });
-            return send({ receipt });
-          }
           const match = /^\/api\/loose-ends\/(\d+)\/action$/.exec(path);
           if (match) {
             const { action } = JSON.parse(body);
@@ -101,12 +80,10 @@ async function setup(t) {
           steer_status: state.running ? "running" : state.wait ? "queued" : "done",
         }), brief()], chat_coalescing: state.wait, generating_message_id: state.running ? 40 : null });
         if (path === "/api/messages/41") return send(brief());
-        if (path === "/api/messages/51" && state.drops.length) return send(turn(51, "https://example.test/trail\n周末徒步的路线", { filed: 1 }));
         const source = sources.find(item => path === `/api/messages/${item.id}`);
         if (source) return send(source);
         if (path === "/api/chat/stats") return send(stats());
         if (path === "/api/context") return send(context);
-        if (path === "/api/drops") return send(state.drops);
         if (path === "/api/subtasks") return send({ items: [{ id: 1, status: "running", title: "整理日程", depends_on: [] }], routes: {} });
         if (path === "/api/pending-decisions") return send({ items: [{ kind: "decision", item_uid: "test", message_id: 11, state_version: 1,
           created_at: stamp, decision: { status: "pending", title: "准备出行", questions: [] } }], count: 1 });
@@ -129,7 +106,7 @@ async function setup(t) {
   });
   const base = `http://127.0.0.1:${server.httpServer.address().port}/`;
   const errors = [];
-  const open = async (phone, theme, link = "") => {
+  const open = async (phone, theme) => {
     const page = await browser.newPage({ viewport: phone ? { width: 390, height: 844 } : { width: 1440, height: 900 },
       isMobile: phone, hasTouch: phone, reducedMotion: "reduce", serviceWorkers: "block", deviceScaleFactor: 2 });
     page.setDefaultTimeout(6000);
@@ -142,15 +119,13 @@ async function setup(t) {
         abort() { window.didAbortSpeech = true; }
       };
     }, theme);
-    await page.goto(base + link);
+    await page.goto(base);
     await page.locator(".morning-loose").waitFor();
     return page;
   };
   return { state, publish, errors, open };
 }
 
-const drop = page => page.getByRole("button", { name: "随手存", exact: true });
-const sheet = page => page.locator("dialog.drop-door[open]");
 const input = page => page.getByRole("textbox", { name: "消息", exact: true });
 const item = (page, index) => page.locator(".morning-loose-item").nth(index);
 const shot = async (page, name) => {
@@ -180,26 +155,9 @@ test("Tide layout fits 390px and 1440px in both themes", async t => {
     await fits(page.locator(".workspace > header"));
     await fits(page.locator(".morning-loose"));
     assert.equal(await item(page, 0).locator(".morning-loose-actions button").evaluateAll(els => new Set(els.map(el => el.getBoundingClientRect().top)).size), 1);
-    if (phone) await touches(page.locator(".drop-entry, .morning-loose-actions button, .morning-loose-quote button"));
+    if (phone) await touches(page.locator(".morning-loose-actions button, .morning-loose-quote button"));
     await item(page, 0).scrollIntoViewIfNeeded();
     await shot(page, `briefing-${name}`);
-    await drop(page).click();
-    await sheet(page).getByRole("button", { name: "收进知识库" }).waitFor();
-    await sheet(page).getByRole("textbox").fill("https://example.test/trail\n周末带家人去徒步的路线参考");
-    await shot(page, `drop-${name}`);
-    await fits(sheet(page));
-    const bounds = await sheet(page).boundingBox();
-    assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= (phone ? 844 : 900) + 1);
-    if (phone) await touches(sheet(page).locator(".drop-capture button, .drop-targets button, .drop-submit"));
-    if (phone) {
-      await page.setViewportSize({ width: 390, height: 470 });
-      await page.waitForFunction(() => document.querySelector("dialog.drop-door").getBoundingClientRect().bottom <= 471);
-      await sheet(page).getByRole("button", { name: "存下来" }).scrollIntoViewIfNeeded();
-      await page.setViewportSize({ width: 390, height: 844 });
-    }
-    await page.keyboard.press("Escape");
-    await sheet(page).waitFor({ state: "hidden" });
-    assert.equal(await drop(page).evaluate(el => el === document.activeElement), true);
     publish({ type: "chat_coalescing", ids: [40], flush_at_ms: Date.now() + 4000 });
     await page.locator(".chat-wait").waitFor();
     await fits(page.locator(".chat-wait"));
@@ -221,44 +179,16 @@ test("Tide layout fits 390px and 1440px in both themes", async t => {
   assert.deepEqual(errors, []);
 });
 
-test("drop, reply timing and follow-ups reconcile across two tabs without sending a draft", async t => {
+test("reply timing and follow-ups reconcile across two tabs without sending a draft", async t => {
   const { state, publish, errors, open } = await setup(t);
   state.window = "2500";
   state.wait = { ids: [40], flush_at_ms: Date.now() + 8000 };
-  const a = await open(true, "light", "?drop=1");
+  const a = await open(true, "light");
   const b = await open(false, "dark");
   await b.getByRole("button", { name: "现在就回" }).waitFor(); // Initial state came from GET /messages.
   state.wait = undefined;
   publish({ type: "chat_coalescing", ids: [], flush_at_ms: null });
-  await sheet(a).waitFor();
-  assert.equal(new URL(a.url()).searchParams.has("drop"), false);
-  await sheet(a).getByRole("textbox").fill("https://example.test/trail\n周末徒步的路线");
-  const photo = await readFile(new URL("../src/assets/tide/coast-day.webp", import.meta.url));
-  await sheet(a).locator("input[multiple]").setInputFiles({ name: "路线.webp", mimeType: "image/webp", buffer: photo });
-  await sheet(a).getByRole("button", { name: "移除附件 路线.webp" }).waitFor();
-  await sheet(a).getByRole("button", { name: "存下来" }).click();
-  const receipt = a.getByRole("region", { name: "随手存回执" });
-  await receipt.getByText(/已收到，正在帮你归类/).waitFor();
-  assert.match(state.writes[0].body, /name="client_key"\r\n\r\n[a-f0-9]{32}/);
-  assert.match(state.writes[0].body, /name="files"; filename=/);
-  state.drops[0] = { ...state.drops[0], status: "done", summary: "周末徒步的路线", degraded_note: "网页暂时打不开，已保留原链接。" };
-  publish({ type: "drop_updated", receipt: state.drops[0] });
-  await receipt.getByText("网页暂时打不开，已保留原链接。", { exact: true }).waitFor();
-  assert.equal(await a.locator("#turn51").count(), 0);
-  await shot(a, "receipt-390-light");
-  await drop(b).click();
-  await sheet(b).getByText("周末徒步的路线", { exact: true }).click();
-  await sheet(b).getByText(/https:\/\/example\.test\/trail\s+周末徒步的路线/).waitFor();
-  await receipt.getByRole("button", { name: "改去向" }).click();
-  await sheet(a).getByRole("button", { name: "存进笔记" }).click();
-  await sheet(a).getByRole("button", { name: "日常", exact: true }).click();
-  await sheet(a).getByRole("button", { name: "保存修改" }).click();
-  await receipt.getByText("已收进「日常」").waitFor();
-  assert.deepEqual(JSON.parse(state.writes.find(write => write.method === "PATCH").body), { target: "space", space_slug: "daily", note: "" });
-  await receipt.getByRole("button", { name: "撤销", exact: true }).click();
-  await sheet(b).getByText("这条内容已不在最近记录里。").waitFor();
-  await sheet(b).getByRole("button", { name: "关闭", exact: true }).click();
-  await receipt.waitFor({ state: "hidden" });
+  await b.getByRole("button", { name: "现在就回" }).waitFor({ state: "hidden" });
   const wait = a.getByRole("button", { name: "现在就回" });
   state.wait = { ids: [40], flush_at_ms: Date.now() + 3800 };
   publish({ type: "chat_coalescing", ...state.wait });

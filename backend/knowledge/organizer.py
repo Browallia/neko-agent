@@ -220,14 +220,13 @@ def _ingest_turn(mid, domain, title, reply):
 
 def _submit_wiki(fn, *args):
     if not _wiki_capacity.acquire(blocking=False):
-        return False
+        return
     try:
         job = _wiki_pool.submit(fn, *args)
     except RuntimeError:
         _wiki_capacity.release()
-        return False
+        return
     job.add_done_callback(lambda _: _wiki_capacity.release())
-    return True
 
 
 def submit_subtask_wiki(tid: int, *, force: bool = False) -> None:

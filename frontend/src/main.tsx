@@ -17,7 +17,6 @@ import {
   MoonStar,
   PanelLeftClose,
   History,
-  Inbox,
   Archive,
   Clock3,
   RefreshCw,
@@ -56,9 +55,7 @@ import { CHAT_TEXT_LIMIT, offerPluginCompose, ownWorkbenchHash, resolvePluginCom
   type ComposeChoice, type PluginDraft } from "./plugin-views/workbench-context";
 import type { WorkbenchActions } from "./plugin-views/host-bridge";
 import { ChatCoalescingBar, ChatCoalescingSettings } from "./components/chat-coalescing";
-import { DropDoorSheet, DropReceiptCard, type DropSheetMode } from "./components/drop-door-sheet";
-import { useDrops } from "./hooks/use-drops";
-import { coalesceWindow, type ActOnLooseEnd, type ChatCoalescing, type CoalesceWindow, type DropReceipt, type LooseEndResult } from "./lib/batch-d";
+import { coalesceWindow, type ActOnLooseEnd, type ChatCoalescing, type CoalesceWindow, type LooseEndResult } from "./lib/batch-d";
 import { ChatComposer } from "./components/chat-composer";
 import { QuickSearchDialog } from "./components/quick-search-dialog";
 import { SearchDetailDialog, type SearchDetail } from "./components/search-detail-dialog";
@@ -797,36 +794,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }, [ready, chat, compactOpen, refreshContext]);
   const subscribeEvents = useEvents(ready, api, observeBuild);
   const inbox = usePendingInbox(ready, api, subscribeEvents);
-  const drops = useDrops(ready, api, subscribeEvents);
-  const [dropMode, setDropMode] = useState<DropSheetMode>();
-  const [receiptId, setReceiptId] = useState<number>();
-  const [receiptPhoto, setReceiptPhoto] = useState<File>();
-  const [undoingDrop, setUndoingDrop] = useState<number>();
-  const undoDropRequest = useRef<object | undefined>(undefined);
-  const openDropOnLaunch = useRef(new URLSearchParams(window.location.search).get("drop") === "1");
-  const dropReceipt = drops.receipts.find(item => item.id === receiptId && item.status !== "undone");
-  const dropGeneration = authGeneration.current;
-  const closeDrop = () => setDropMode(undefined);
-  const showDrop = useCallback(() => {
-    setDropMode({ kind: "capture" });
-    void drops.refresh();
-  }, [drops.refresh]);
-  useEffect(() => {
-    if (!ready || !openDropOnLaunch.current) return;
-    openDropOnLaunch.current = false;
-    const url = new URL(window.location.href);
-    url.searchParams.delete("drop");
-    window.history.replaceState(window.history.state, "", url);
-    showDrop();
-  }, [ready, showDrop]);
   useEffect(() => {
     if (!locked) return;
     setToast(undefined);
-    setDropMode(undefined);
-    setReceiptId(undefined);
-    setReceiptPhoto(undefined);
-    setUndoingDrop(undefined);
-    undoDropRequest.current = undefined;
     setChatWait(null);
     setFollowupDraft(undefined);
     looseEndRequests.current = new Set();
@@ -2254,40 +2224,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
   }
 
-  function saveDropReceipt(receipt: DropReceipt, photo?: File) {
-    if (dropGeneration !== authGeneration.current) return;
-    drops.apply(receipt);
-    setReceiptPhoto(current => receipt.id === receiptId ? photo ?? current : photo);
-    setReceiptId(receipt.id);
-    closeDrop();
-  }
-
-  async function undoDrop(receipt: DropReceipt) {
-    if (undoDropRequest.current) return;
-    const request = {};
-    undoDropRequest.current = request;
-    setUndoingDrop(receipt.id);
-    try {
-      const { receipt: updated }: { receipt: DropReceipt } = await postJson(`drops/${receipt.id}/undo`, {});
-      if (dropGeneration !== authGeneration.current) return;
-      drops.apply(updated);
-      setTurns(current => current.filter(turn => turn.id !== receipt.message_id));
-      if (receiptId === receipt.id) { setReceiptId(undefined); setReceiptPhoto(undefined); }
-      setDropMode(current => current?.kind === "view" && current.id === receipt.id ? undefined : current);
-      setToast({ message: updated.degraded_note || "已撤销这次随手存" });
-    } catch (error) {
-      if (dropGeneration !== authGeneration.current) return;
-      const message = error instanceof TypeError ? "没能确认是否撤销，请重试" : (error as Error).message;
-      if (dropMode?.kind === "view") throw new Error(message);
-      setToast({ message });
-    } finally {
-      if (undoDropRequest.current === request) {
-        undoDropRequest.current = undefined;
-        setUndoingDrop(undefined);
-      }
-    }
-  }
-
   function locateLooseEnd(id: number) {
     if (go("主会话", id)) dismissDialog(drawer.current);
   }
@@ -3372,8 +3308,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   }}
                 />
               )}
-              {chat && ready && <button type="button" className="drop-entry" aria-label="随手存" aria-haspopup="dialog" aria-controls="drop-door"
-                aria-expanded={!!dropMode} onClick={showDrop}><Inbox aria-hidden="true" /><span>随手存</span></button>}
               {chat && (
                 <ContextCompactControl
                   state={stats?.context_state}
@@ -4090,10 +4024,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 </button>
               </div>
             )}
-            {dropReceipt && <DropReceiptCard receipt={dropReceipt} photo={receiptPhoto} spaceName={dropReceipt.space_slug ? scenes[dropReceipt.space_slug]?.name : undefined}
-              busy={undoingDrop === dropReceipt.id} edit={() => setDropMode({ kind: "edit", id: dropReceipt.id })}
-              view={() => setDropMode({ kind: "view", id: dropReceipt.id })} undo={() => void undoDrop(dropReceipt)}
-              close={() => { setReceiptId(undefined); setReceiptPhoto(undefined); }} />}
             <ChatCoalescingBar wait={chatWait} replying={busy && coalesceWindow(stats?.settings?.chat_coalesce_window_ms) !== 0} flush={flushChatWait} />
             <ChatComposer
               api={api} mentions={mentions} onMentions={setMentions}
@@ -4119,10 +4049,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           </footer>
         )}
       </div>
-      {ready && <DropDoorSheet api={api} mode={dropMode} receipts={drops.receipts} spaces={domains.map(slug => scenes[slug])}
-        loaded={drops.loaded} loadError={drops.loadError} refresh={drops.refresh} select={setDropMode} close={closeDrop}
-        saved={saveDropReceipt} undo={undoDrop} busyUndo={undoingDrop}
-        openWiki={id => { if (openWiki({ kind: "page", id })) closeDrop(); }} openAttachment={openAttachment} preview={openImagePreview} />}
       <ModalDialog
         ref={detailViewModal}
         className="app-drawer"

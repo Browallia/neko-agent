@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { browserDevice, nekoClientId } from "../lib/agent-token";
 import { readEvents } from "../lib/event-stream";
 
-import type { ChatCoalescing, DropReceipt } from "../lib/batch-d";
+import type { ChatCoalescing } from "../lib/batch-d";
 import type { DecisionUpdate } from "../lib/pending-inbox";
 import type { ApprovalItem } from "../lib/approval-types";
 import type { PluginViewCardData, ReplyMedia, ToolTrace, Turn } from "../lib/chat-types";
@@ -60,7 +60,7 @@ export type PluginNavEvent = {
 };
 
 export type AppEvent = (GatewayEvent | PluginEvent | PluginNavEvent
-  | ({ type: "chat_coalescing" } & ChatCoalescing) | { type: "drop_updated"; receipt: DropReceipt }) & Partial<DecisionUpdate> & {
+  | ({ type: "chat_coalescing" } & ChatCoalescing)) & Partial<DecisionUpdate> & {
   build_id?: string;
   online_count?: number;
   pair_changed?: boolean;

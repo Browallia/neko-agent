@@ -163,7 +163,6 @@ async def _invoke(
     adapter: RuntimeAdapter | None = None,
     effort: str | None = None,
     require_local: bool = False,
-    images: tuple[tuple[str, bytes], ...] = (),
 ) -> tuple[str, int | None, dict[str, Any]]:
     resolved = adapter or adapters.get_adapter(provider)
     if resolved is None:
@@ -188,7 +187,6 @@ async def _invoke(
             turn = RuntimeTurn(
                 messages=[{"role": "user", "content": payload}],
                 model=model,
-                images=images,
                 effort=codex_effort,
                 workdir=cwd,
                 sandbox="read-only",
@@ -203,7 +201,6 @@ async def _invoke(
     turn = RuntimeTurn(
         messages=messages,
         model=model,
-        images=images,
         sandbox="read-only",
         allow_native_tools=False,
         auxiliary=True,
@@ -225,7 +222,6 @@ def complete(
     effort: str | None = None,
     route: tuple[str, str] | None = None,
     require_local: bool = False,
-    images: tuple[tuple[str, bytes], ...] = (),
 ) -> Any:
     """Try configured routes in order, or pin a request to one route without fallback."""
     candidates: list[tuple[str, str, RuntimeAdapter | None]]
@@ -269,7 +265,6 @@ def complete(
                     deadline=timeout,
                     adapter=injected,
                     effort=effort,
-                    images=images,
                     require_local=require_local or (budget is not None and tier == "local_free"),
                 )
             )

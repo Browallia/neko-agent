@@ -64,6 +64,8 @@ def native_thread_key(provider, field):
 
 
 # Shared by the history window and compaction. A row must count toward both or neither.
+# Keep legacy capture_source='drop' records out of chat context and follow-up detection,
+# without rewriting archived messages or their old receipt table.
 CONTEXT_TURN_FILTER = """
     coalesce(system_record,0)=0 AND morning_briefing IS NULL
     AND coalesce(capture_source,'') != 'drop'
@@ -111,8 +113,6 @@ class Connection(sqlite3.Connection):
     uploaded_paths: list[str]
     wiki_raw_paths: list[Path]
     wiki_exports: list[tuple[str, str]]
-    wiki_removed_pages: list[tuple[str, str]]
-    delete_after_commit: list[Path]
     preference_paths: dict[Path, str | None]
 
     def notify(self, kind: str, subject: int | None = None):
@@ -149,8 +149,6 @@ def database():
         db.uploaded_paths = []
         db.wiki_raw_paths = []
         db.wiki_exports = []
-        db.wiki_removed_pages = []
-        db.delete_after_commit = []
         db.preference_paths = {}
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
@@ -186,21 +184,12 @@ def database():
                     except OSError:
                         pass
             raise
-        for path in db.delete_after_commit:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                logger.warning("已撤回记录的附件或原件未能清理")
-        if db.wiki_exports or db.wiki_removed_pages:
+        if db.wiki_exports:
             from backend.knowledge import wiki
 
             try:
                 db.execute("BEGIN IMMEDIATE")
-                for space, slug in db.wiki_removed_pages:
-                    if not db.execute("SELECT 1 FROM wiki_pages WHERE space_slug=? AND slug=?", (space, slug)).fetchone():
-                        wiki.path({"space_slug": space, "slug": slug}).unlink(missing_ok=True)
-                if db.wiki_exports:
-                    wiki.publish_mirror(db, db.wiki_exports)
+                wiki.publish_mirror(db, db.wiki_exports)
             except Exception:
                 logger.exception("Wiki 数据已提交，Markdown 镜像发布失败，下次导出将重建镜像")
             finally:
@@ -850,30 +839,6 @@ def init():
             );
             CREATE INDEX IF NOT EXISTS idx_loose_ends_open ON loose_ends(status,detected_day DESC);
             CREATE INDEX IF NOT EXISTS idx_loose_ends_fp ON loose_ends(fingerprint,status);
-            CREATE TABLE IF NOT EXISTS drop_receipts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                message_id INTEGER UNIQUE REFERENCES messages(id) ON DELETE SET NULL,
-                client_key TEXT NOT NULL UNIQUE,
-                requested_target TEXT NOT NULL CHECK(requested_target IN ('auto','todo','space','wiki')),
-                requested_space TEXT,
-                status TEXT NOT NULL DEFAULT 'processing' CHECK(status IN ('processing','done','failed','undone')),
-                resolved_target TEXT NOT NULL DEFAULT 'space' CHECK(resolved_target IN ('todo','space','wiki')),
-                space_slug TEXT,
-                wiki_page_id INTEGER REFERENCES wiki_pages(id) ON DELETE SET NULL,
-                todo_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
-                url TEXT,
-                url_title TEXT,
-                summary TEXT NOT NULL DEFAULT '',
-                degraded_note TEXT NOT NULL DEFAULT '',
-                note TEXT NOT NULL DEFAULT '',
-                wiki_text TEXT NOT NULL DEFAULT '',
-                image_description TEXT NOT NULL DEFAULT '',
-                revision INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_drop_receipts_created ON drop_receipts(created_at DESC,id DESC);
-            CREATE INDEX IF NOT EXISTS idx_drop_receipts_pending ON drop_receipts(id) WHERE status='processing';
             CREATE TABLE IF NOT EXISTS reply_media (
                 id TEXT PRIMARY KEY,
                 message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
@@ -894,10 +859,6 @@ def init():
             CREATE INDEX IF NOT EXISTS reply_media_by_sha ON reply_media(sha256);
             CREATE INDEX IF NOT EXISTS reply_media_by_path ON reply_media(rel_path);
         """)
-
-        drop_cols = {r["name"] for r in db.execute("PRAGMA table_info(drop_receipts)")}
-        if "image_description" not in drop_cols:
-            db.execute("ALTER TABLE drop_receipts ADD COLUMN image_description TEXT NOT NULL DEFAULT ''")
 
         task_cols = {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}
         for name in ("due_at", "reminded_at", "completed_at", "summary"):

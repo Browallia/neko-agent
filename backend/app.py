@@ -41,7 +41,6 @@ from backend.api import approvals as approvals_api
 from backend.api import artifacts as artifacts_api
 from backend.api import devices as devices_api
 from backend.api import doctor as doctor_api
-from backend.api import drops as drops_api
 from backend.api import events as events_api
 from backend.api import loose_ends as loose_ends_api
 from backend.api import media as media_api
@@ -109,7 +108,6 @@ from backend.core.storage import (
 )
 from backend.knowledge import (
     dreaming,
-    drops,
     echoes,
     memory_refs,
     mentions,
@@ -255,7 +253,6 @@ async def lifespan(app):
 
     def start_workers():
         scheduler.kick(flush=True)
-        drops.resume_pending()
         return [
             asyncio.create_task(routines.scheduler()),
             asyncio.create_task(watches.watch_scheduler()),
@@ -554,7 +551,6 @@ app.include_router(voice_api.router)
 app.include_router(events_api.router)
 app.include_router(devices_api.router)
 app.include_router(doctor_api.router)
-app.include_router(drops_api.router)
 app.include_router(loose_ends_api.router)
 app.include_router(plugins_api.router)
 app.include_router(telemetry_api.router)
@@ -618,8 +614,7 @@ async def upload_limit(request: Request, call_next):
     theme_upload = (request.method == "POST" and len(parts) == 6 and parts[1:3] == ["api", "plugins"]
                     and parts[4:] == ["theme", "uploads"])
     voice_upload = request.method == "POST" and path == voice_api.PATH
-    drop_upload = request.method == "POST" and path == "/api/drops"
-    if theme_upload or voice_upload or drop_upload or path in {"/api/chat", "/api/chat/upload"}:
+    if theme_upload or voice_upload or path in {"/api/chat", "/api/chat/upload"}:
         try:
             _authorize(request, theme_upload_preflight=theme_upload)
         except HTTPException as exc:

@@ -35,6 +35,41 @@ def _make_client(monkeypatch, tmp_path):
     return TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 12345))
 
 
+def test_message_archive_works_with_legacy_capture_data(monkeypatch, tmp_path):
+    client = _make_client(monkeypatch, tmp_path)
+    version = storage.schema_version()
+    with storage.database() as db:
+        assert not db.execute("PRAGMA table_info(drop_receipts)").fetchall()
+        # Model an already-upgraded database, whose unused receipt table is left in place.
+        db.execute("""CREATE TABLE drop_receipts (
+            id INTEGER PRIMARY KEY,
+            message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+            status TEXT NOT NULL
+        )""")
+        mid = db.execute(
+            """INSERT INTO messages(domain,content,reply,created_at,archived,filed,capture_source)
+               VALUES('daily','旧归档记录','已保存',?,1,1,'drop')""",
+            (subtasks.now(),),
+        ).lastrowid
+        db.execute("INSERT INTO drop_receipts VALUES(1,?,'done')", (mid,))
+        receipt_schema = db.execute("PRAGMA table_info(drop_receipts)").fetchall()
+
+    storage.init()
+    storage.init()
+    assert storage.schema_version() == version
+
+    response = client.patch(f"/api/messages/{mid}", json={"filed": False})
+    assert response.status_code == 200, response.text
+    assert response.json()["filed"] == 0 and response.json()["content"] == "旧归档记录"
+    with storage.database() as db:
+        assert db.execute("PRAGMA table_info(drop_receipts)").fetchall() == receipt_schema
+        assert tuple(db.execute("SELECT * FROM drop_receipts").fetchone()) == (1, mid, "done")
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert not db.execute(
+            f"SELECT 1 FROM messages WHERE id=? AND {storage.CONTEXT_TURN_FILTER}", (mid,)
+        ).fetchone()
+
+
 def test_manage_todo_expanded_text_syncs_origin_turn_without_duplicate_task(
     monkeypatch, tmp_path
 ):

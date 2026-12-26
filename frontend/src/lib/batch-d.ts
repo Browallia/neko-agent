@@ -1,48 +1,5 @@
 import type { Quote } from "./chat-types";
 
-export type DropTarget = "auto" | "todo" | "space" | "wiki";
-export type DropReceipt = {
-  id: number;
-  message_id: number | null;
-  requested_target: DropTarget;
-  requested_space: string | null;
-  status: "processing" | "done" | "failed" | "undone";
-  resolved_target: Exclude<DropTarget, "auto">;
-  space_slug: string | null;
-  todo_message_id: number | null;
-  wiki_page_id: number | null;
-  url: string | null;
-  url_title: string | null;
-  summary: string;
-  degraded_note: string;
-  note: string;
-  revision: number;
-  created_at: string;
-  updated_at: string;
-};
-
-export function mergeDropReceipt(receipts: DropReceipt[], incoming: DropReceipt) {
-  const current = receipts.find(receipt => receipt.id === incoming.id);
-  // The HTTP acknowledgement may arrive after the corresponding SSE update.
-  if (current && (current.revision > incoming.revision || (current.revision === incoming.revision &&
-    (current.status === "undone" || (current.status !== "processing" && incoming.status === "processing"))))) return receipts;
-  return [incoming, ...receipts.filter(receipt => receipt.id !== incoming.id)].sort((a, b) => b.id - a.id);
-}
-
-export const DROP_LIMIT = 20;
-export const DROP_MAX_IMAGES = 5;
-export const DROP_TEXT_LIMIT = 1800;
-
-export function dropForm(clientKey: string, target: DropTarget, space: string, text: string, files: File[]) {
-  const form = new FormData();
-  form.set("client_key", clientKey);
-  form.set("target", target);
-  if (target === "space" && space) form.set("space_slug", space);
-  form.set("text", text.trim());
-  for (const file of files) form.append("files", file);
-  return form;
-}
-
 export type CoalesceWindow = 0 | 2500 | 4000;
 export type ChatCoalescing = { ids: number[]; flush_at_ms: number | null };
 

@@ -62,7 +62,6 @@ class WikiIngestRequest:
     wiki_page_id: int | None = None
     report_path: str | None = None
     subtask_id: int | None = None
-    drop_id: int | None = None
     closeout: dict = field(default_factory=dict)
     summary: str = ""
     conclusions: str = ""
@@ -274,12 +273,7 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
         basis = basis[intent.end():].strip(" ：:，,。") or basis
     title = event.title or wiki.heading(basis)
     raw = f"{original}\n\n{content}" if original and original.strip() != content else content
-    if event.drop_id:
-        prefix = f"drop-{event.drop_id}"
-    elif event.subtask_id:
-        prefix = f"subtask-{event.subtask_id}"
-    else:
-        prefix = str(event.message_id or "note")
+    prefix = f"subtask-{event.subtask_id}" if event.subtask_id else str(event.message_id or "note")
     source_path = report_path or f"memory/raw/{prefix}-{wiki.digest(raw)}.md"
     duplicate = _same_source(db, space, source_path, event.wiki_page_id)
     if duplicate:

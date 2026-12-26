@@ -129,7 +129,7 @@ test("native touch swipes on the built app at 390×844 respect the drawer and na
   await sidebar.locator(".sidebar-settings").click();
   const dialog = page.locator("dialog.app-drawer[open]");
   await dialog.waitFor();
-  const [, dialogY] = await center(dialog.locator("header"));
+  const [, dialogY] = await center(dialog.locator(":scope > header[data-sheet-header]"));
   await swipe(cdp, 80, dialogY, 130);
   assert.equal(await dialog.isVisible(), true);
   assert.equal(await isOpen(), false, "an open app drawer must block the sidebar gesture");
