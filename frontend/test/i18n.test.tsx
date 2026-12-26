@@ -1,6 +1,16 @@
 import { act, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
+import { AttentionCards } from "../src/components/attention-cards";
+import { BriefingLooseEnds } from "../src/components/briefing-loose-ends";
+import { DoctorPanel } from "../src/components/doctor-panel";
+import { MemorySetting } from "../src/components/memory-setting";
+import { StackedBarsChart } from "../src/components/stacked-bars-chart";
+import { SubtaskBoard } from "../src/components/subtask-board";
+import type { Subtask } from "../src/components/subtasks";
+import { WikiInspector } from "../src/components/wiki/wiki-inspector";
+import type { WikiPage } from "../src/lib/wiki/wiki-types";
+import { connectWorkbenchPort, createHostBridge, sandboxWorkbenchDocument } from "../src/plugin-views/host-bridge";
 import { LanguagePicker } from "../src/components/language-picker";
 import { ChatCoalescingSettings } from "../src/components/chat-coalescing";
 import { WatchSchedulePanel } from "../src/components/watch-schedule-panel";
@@ -34,6 +44,8 @@ it("has unique, complete domains and matching placeholders, without translating 
   const slots = (text: string) => text.match(/\{\d+\}/g)?.sort() ?? [];
   for (const [key, text] of Object.entries(english)) {
     expect(text.trim(), key).not.toBe("");
+    expect(text, key).not.toMatch(/[（），。；：、]/);
+    if (key.startsWith("{0}")) expect(text, key).toBe(text.trim());
     expect(slots(text), key).toEqual(slots(key));
   }
   await setLanguages(en);
@@ -114,4 +126,135 @@ it("switches open settings, approvals and watches without replacing a draft or c
     expect(host.querySelector(".watch-editor textarea")).toBe(draft);
     expect(draft.value).toBe("my edits");
   } finally { act(() => root.unmount()); }
+});
+
+it("falls back to navigator.language in WebViews with an empty languages list", () => {
+  vi.spyOn(navigator, "languages", "get").mockReturnValue([]);
+  vi.spyOn(navigator, "language", "get").mockReturnValue("en-AU");
+  expect(resolveLocale("auto")).toBe("en");
+  expect(resolveLocale("auto", [])).toBe("zh-CN");
+});
+
+it.each([["2026-12-27", "日", "Sun"], ["2026-12-28", "一", "Mon"]])(
+  "switches the axis, accessible name and open chart detail together for %s", async (date, zhDay, enDay) => {
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const chart = { series: [], items: [{ date, total: 5, segments: {} }] };
+    function Chart() {
+      useSyncExternalStore(subscribeLanguage, getLocale);
+      return <StackedBarsChart variant="briefing" chart={chart} />;
+    }
+    try {
+      act(() => root.render(<Chart />));
+      const bar = host.querySelector<HTMLButtonElement>(".sbc-column")!;
+      act(() => bar.click());
+      for (const [settings, day, colon] of [[zh, `周${zhDay}`, "："], [en, enDay, ": "], [zh, `周${zhDay}`, "："]] as const) {
+        await act(() => setLanguages(settings));
+        expect(bar.getAttribute("aria-label")).toBe(`${date} ${day}${colon}5`);
+        expect(bar.querySelector(".sbc-date b")?.textContent).toBe(day);
+        expect(host.querySelector(".sbc-detail time")?.textContent).toBe(`${date.slice(5)} ${day}`);
+      }
+    } finally { act(() => root.unmount()); }
+  },
+);
+
+it("renders complete status counts, task groups, memory actions and Wiki empty states on a live switch", async () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const api = vi.fn(async (path: string) => Response.json(path === "system/doctor" ? {
+    human: ["system", "models"].map(id => ({ id, title: id, status: "error", message: "Check" })),
+  } : { kind: path.split("/")[1], content: "draft", entries: [] }));
+  const tasks = [{ id: 1, title: "Test", status: "running" },
+    { id: 2, depends_on: [1], dependency_mode: "pipeline", status: "queued" }] as Subtask[];
+  const page = { id: 1, title: "Page", entities: [] } as WikiPage;
+  const noop = vi.fn();
+  function Panel() {
+    useSyncExternalStore(subscribeLanguage, getLocale);
+    return <>
+      <DoctorPanel api={api} onDismiss={noop} onAction={noop} />
+      <SubtaskBoard tasks={tasks} filter="active" setFilter={noop} expansion={{}} setExpansion={noop} renderTask={() => null} />
+      {(["profile", "behavior", "instructions"] as const).map(kind =>
+        <MemorySetting key={kind} kind={kind} api={api} notify={noop} openConversation={noop} changed={noop} />)}
+      <WikiInspector page={page} nodes={new Map()} edges={[]} toc={[]} issues={[]} active=""
+        jump={noop} openPage={noop} openGraph={noop} openConversation={noop} />
+    </>;
+  }
+  const texts = (selector: string) => Array.from(host.querySelectorAll(selector), node => node.textContent);
+  try {
+    await act(async () => root.render(<Panel />));
+    act(() => host.querySelectorAll<HTMLButtonElement>(".memory-switch button:last-child").forEach(b => b.click()));
+    expect(texts(".batch-doctor-summary .batch-lamp-label")).toEqual(["2 项需处理"]);
+    expect(texts(".board-meta > span:first-child")).toEqual(["2 项连续流程 ·"]);
+    expect(texts(".memory-setting .primary")).toEqual(["保存关于我", "保存回复风格与习惯", "保存模型分配偏好"]);
+    await act(() => setLanguages(en));
+    expect(texts(".batch-doctor-summary .batch-lamp-label")).toEqual(["Needs attention: 2"]);
+    expect(texts(".board-meta > span:first-child")).toEqual(["Sequence: 2 tasks ·"]);
+    expect(texts(".board-counts > span:first-child")).toEqual(["Matches: 2"]);
+    expect(texts(".memory-setting .primary")).toEqual(["Save About me", "Save Reply style & preferences", "Save Model preferences"]);
+    expect(texts(".wiki-inspector-content [role=group] > small")).toEqual(["No outgoing links yet", "No incoming links yet"]);
+    expect(api).toHaveBeenCalledTimes(4);
+  } finally { act(() => root.unmount()); host.remove(); }
+});
+
+it("localizes punctuation and item counts without reformatting names", async () => {
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const item = { id: 1, source_message_id: 2, title: "Title", quote: "Note", reason: "", status: "open",
+    space_slug: null, space_name: null, created_at: "2026-12-27", todo_message_id: null } as const;
+  try {
+    await setLanguages(en);
+    act(() => root.render(<>
+      <AttentionCards cards={[{ title: "Test", summary: "", receipts: ["A", "B", "C"] }]} />
+      <BriefingLooseEnds date={item.created_at} items={[item]} />
+      <BriefingLooseEnds date={item.created_at} items={[item, { ...item, id: 2 }]} />
+    </>));
+    expect(host.querySelector("summary")?.textContent).toBe("View receipts (3)");
+    expect(Array.from(host.querySelectorAll(".morning-loose-count"), n => n.textContent)).toEqual(["1 item", "2 items"]);
+    expect(tr("已选 {0} / {1} 项", 1, 5)).toBe("1 of 5 selected");
+    expect(tr("较早未处理 · {0} 项", 3)).toBe("Older requests: 3");
+    const sources = ["甲、乙", "Work"].join(tr("、"));
+    expect(tr("为保护隐私，云端整理已跳过这些来源：{0}。", sources)).toBe("For privacy, the cloud review skipped these sources: 甲、乙, Work.");
+    expect(tr("本机已下载 {0}，当前运行 {1}。", "v2", "v1")).toBe("Downloaded v2. Currently running v1.");
+    expect(tr("Safari（Mac）")).toBe("Safari (Mac)");
+    await setLanguages(zh);
+    expect(tr("查看回执（{0}）", 3)).toBe("查看回执（3）");
+    expect(tr("已选 {0} / {1} 项", 1, 5)).toBe("已选 1 / 5 项");
+  } finally { act(() => root.unmount()); }
+});
+
+function workbench(signal: AbortSignal) {
+  return createHostBridge({ pluginId: "sample", pluginName: "Sample", routeHash: "#sample", hash: "#sample",
+    api: vi.fn(), subscribeEvents: () => () => {}, viewIds: [], signal,
+    actions: { compose: vi.fn(), writeHash: vi.fn(), openHostRoute: vi.fn(), openView: vi.fn(), toast: vi.fn() } }).bridge;
+}
+
+it("never observes theme or locale for a pre-aborted workbench", async () => {
+  const observe = vi.spyOn(window.MutationObserver.prototype, "observe");
+  const listen = vi.spyOn(window, "addEventListener");
+  const bridge = workbench(AbortSignal.abort());
+  expect(observe).not.toHaveBeenCalled();
+  expect(listen.mock.calls.some(([type]) => type === "resize")).toBe(false);
+  await setLanguages(en);
+  expect(bridge.locale.get()).toBe("zh-CN");
+});
+
+it("sends translated sandbox errors at boot and on each locale change until abort", async () => {
+  const controller = new AbortController();
+  const bridge = workbench(controller.signal);
+  const postMessage = vi.fn();
+  const port = { postMessage, close: vi.fn() } as unknown as MessagePort;
+  try {
+    connectWorkbenchPort(port, bridge, { js: "", css: "", routeHash: "#sample" }, controller.signal, vi.fn());
+    expect(postMessage.mock.calls[0][0].messages.closed).toBe("工作台已关闭");
+    await setLanguages(en);
+    expect(postMessage.mock.lastCall![0]).toEqual({ type: "locale", value: "en", messages: {
+      closed: "The workspace is closed", unavailable: "Workspace requests are unavailable",
+      compose: "Start a draft from the workspace", invalidEntry: "Invalid workspace entry point",
+    } });
+    expect(() => sandboxWorkbenchDocument("bad", "bad", "https://localhost")).toThrow("Invalid workspace handshake parameters");
+    expect(sandboxWorkbenchDocument("a".repeat(32), "b".repeat(32), "https://localhost")).not.toMatch(/工作台/);
+  } finally { controller.abort(); }
+  await setLanguages(zh);
+  expect(bridge.locale.get()).toBe("en");
+  expect(postMessage).toHaveBeenCalledTimes(2);
 });

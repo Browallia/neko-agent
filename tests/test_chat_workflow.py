@@ -587,12 +587,15 @@ def test_followup_persists_before_active_stream_finishes(agent_home, monkeypatch
 
 
 
-@pytest.mark.parametrize("explicit_stop", [False, True])
-def test_detached_chat_keeps_running_unless_explicitly_stopped(agent_home, monkeypatch, explicit_stop):
+@pytest.mark.parametrize(("explicit_stop", "locale", "expected"), [
+    (False, "zh-CN", "完整答复"), (True, "zh-CN", "已停止回复。"), (True, "auto", "Reply stopped."),
+])
+def test_detached_chat_keeps_running_unless_explicitly_stopped(agent_home, monkeypatch, explicit_stop, locale, expected):
     from backend.core import events
     from backend.runtime.adapters.process import get_current_cancel_token
 
     release = threading.Event()
+    storage.set_settings({"ui_locale": locale})
     observed_cancellation = []
     organized = []
     tool_calls = [{"name": "search_memory", "ok": True, "summary": "已查阅记录"}]
@@ -638,6 +641,7 @@ def test_detached_chat_keeps_running_unless_explicitly_stopped(agent_home, monke
             "method": "POST", "path": "/api/chat/send", "query_string": b"",
             "headers": [
                 (b"accept", b"text/event-stream"),
+                (b"accept-language", b"en-US"),
                 (b"content-type", b"application/json"),
                 (b"authorization", b"Bearer test-agent-token"),
             ],
@@ -666,11 +670,10 @@ def test_detached_chat_keeps_running_unless_explicitly_stopped(agent_home, monke
                 page = (await client.get("/api/messages")).json()
                 assert page["generating_message_id"] is None
                 saved = next(turn for turn in page["messages"] if turn["id"] == mid)
+                assert saved["reply"] == expected
                 if explicit_stop:
-                    assert saved["reply"] == "已停止回复。"
                     assert not organized
                 else:
-                    assert saved["reply"] == "完整答复"
                     assert saved["tool_calls"] == tool_calls
                     assert saved["decision"] == decision
                     assert organized[0]["id"] == mid

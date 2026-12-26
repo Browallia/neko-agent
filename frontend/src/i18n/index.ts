@@ -11,7 +11,12 @@ let locale: Locale = "zh-CN";
 let english: Record<Message, string> | undefined;
 let revision = 0;
 
-export function resolveLocale(value: Language, languages: readonly string[] = globalThis.navigator?.languages ?? []): Locale {
+function deviceLanguages() {
+  const browser = globalThis.navigator;
+  return browser?.languages?.length ? browser.languages : browser?.language ? [browser.language] : [];
+}
+
+export function resolveLocale(value: Language, languages: readonly string[] = deviceLanguages()): Locale {
   if (value !== "auto") return value;
   for (const tag of languages) {
     if (/^en(?:[-_]|$)/i.test(tag)) return "en";

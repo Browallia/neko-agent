@@ -3,7 +3,9 @@
 import json
 from datetime import datetime
 
-from backend.core import storage
+import pytest
+
+from backend.core import i18n, storage
 from backend.knowledge import dreaming, routines, wiki, wiki_engine
 from backend.runtime import aux_llm
 from tests.test_v2_harness_wiki import client, env_home  # noqa: F401
@@ -165,7 +167,9 @@ def test_relation_edges_survive_sync_and_export(env_home, client):  # noqa: F811
     assert by_pair[(p3["id"], p2["id"])]["relation_label"] == "属于"
 
 
-def test_dreaming_extract_wiki_relations_and_pipeline(env_home, client, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize(("language", "label"), [("zh-CN", "依赖"), ("en", "Depends on")])
+def test_dreaming_extract_wiki_relations_and_pipeline(env_home, client, monkeypatch, language, label):  # noqa: F811
+    storage.set_settings({"reply_language": language})
     p1 = _compile(client, "投资纪律", "原则：严格分散仓位，不追高。", space="stock")
     p2 = _compile(client, "半导体复盘", "结论：满仓追涨导致回撤扩大。", space="stock")
     p3 = _compile(client, "风控模型", "依赖投资纪律定义的仓位上限参数。", space="work")
@@ -181,6 +185,7 @@ def test_dreaming_extract_wiki_relations_and_pipeline(env_home, client, monkeypa
 
     def fake_complete(messages, **kwargs):
         assert "as_of" in messages[0]["content"]
+        assert i18n.output_instruction(language) in messages[0]["content"]
         pages = json.loads(messages[1]["content"])["pages"]
         assert all({"entities", "as_of"} <= page.keys() for page in pages)
         return {
@@ -195,8 +200,7 @@ def test_dreaming_extract_wiki_relations_and_pipeline(env_home, client, monkeypa
                 {
                     "source_id": p3["id"],
                     "target_id": p1["id"],
-                    "relation": "depends_on",
-                    "label": "依赖",
+                    "relation": "depends_on",  # No custom label: use the job language.
                 },
                 # Invalid entries should be ignored safely
                 {"source_id": p1["id"], "target_id": p1["id"], "relation": "relates"},
@@ -218,7 +222,7 @@ def test_dreaming_extract_wiki_relations_and_pipeline(env_home, client, monkeypa
         if e["relation"]
     }
     assert rel_map[(p2["id"], p1["id"])] == ("conflicts", "冲突")
-    assert rel_map[(p3["id"], p1["id"])] == ("depends_on", "依赖")
+    assert rel_map[(p3["id"], p1["id"])] == ("depends_on", label)
 
     # 3. Verify routines._dream invokes extract_wiki_relations right after curate_wiki
     order: list[str] = []

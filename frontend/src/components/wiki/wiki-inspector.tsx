@@ -49,13 +49,16 @@ export function WikiInspector({ page, nodes, edges, toc, active, jump, openPage,
     </Section>
     {!!toc.length && <Section compact={compact} title={tr("大纲")}><WikiOutline toc={toc} active={active} jump={jump} /></Section>}
     <Section compact={compact} title={tr("双向链接  {0}", (page.links?.length ?? 0) + (page.backlinks?.length ?? 0))}>
-      {([[tr("引用了"), page.links ?? []], [tr("被引用"), page.backlinks ?? []]] as const).map(([title, links]) =>
+      {([
+        [tr("引用了"), page.links ?? [], tr("暂未引用其他页面")],
+        [tr("被引用"), page.backlinks ?? [], tr("暂无其他页面引用此页")],
+      ] as const).map(([title, links, empty]) =>
         <div key={title} role="group" aria-label={`${title} · ${links.length}`}>
           {links.map((link, index) => <button type="button" className="wiki-related-link" key={`${link.id}-${index}`} onClick={() => openPage(link.id)}>
             {title === tr("引用了") ? <ArrowUpRight /> : <ArrowDownRight />}{link.title}
             <small>{link.relation_label && `${link.relation_label} · `}{title}</small>
           </button>)}
-          {!links.length && <small>{tr("暂无")}{title}</small>}
+          {!links.length && <small>{empty}</small>}
         </div>)}
       {broken.map((issue) => <p className="wiki-warn" key={issue.text}>{issue.text}</p>)}
     </Section>

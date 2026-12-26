@@ -351,6 +351,12 @@ test("language changes reach an already mounted workbench without replacing its 
   await page.goto(base + "/#sample");
   const frame = page.frameLocator(".sandbox-workbench-frame");
   await frame.locator("#detail").waitFor({ state: "attached" });
+  const composeError = () => frame.locator("html").evaluate(async () => {
+    Object.defineProperty(navigator, "userActivation", { configurable: true, value: { isActive: false } });
+    try { return await window.nekoBridge.chat.compose({ text: "draft" }).catch(error => error.message); }
+    finally { delete navigator.userActivation; }
+  });
+  assert.equal(await composeError(), "请从工作台交互发起草稿");
   assert.equal(await frame.locator("html").evaluate(el => {
     window.nekoBridge.locale.subscribe(value => el.dataset.received = value);
     return window.nekoBridge.locale.get();
@@ -362,4 +368,5 @@ test("language changes reach an already mounted workbench without replacing its 
   await page.locator(".language-picker fieldset").first().getByText("English").click();
   await frame.locator('html[lang="en"][data-received="en"]').waitFor({ state: "attached" });
   assert.equal(await frame.locator("html").evaluate(() => window.nekoBridge.locale.get()), "en");
+  assert.equal(await composeError(), "Start a draft from the workspace");
 });

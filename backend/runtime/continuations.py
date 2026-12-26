@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field, StringConstraints
 
 from backend.agent import decisions
-from backend.core import media, storage
+from backend.core import i18n, media, storage
 from backend.knowledge.router import SECRET
 from backend.runtime import budget_guard, closeout
 
@@ -806,13 +806,13 @@ def settle_delivery(db, plan_id, mid, error=None, *, stopped=False, attempts=Non
         return
     reply = turn["reply"] or ""
     if not reply.strip() and not turn["decision"] and not stopped:
-        error = error or "主 Agent 未生成回复。"
+        error = error or i18n.ui_text(db, "chat.no_reply")
     _settle(db, plan_id, error, stopped=stopped)
     ids = plan_task_ids(plan)
     if error or stopped:
         rows = subtasks.release_deferred_callbacks(db, ids, inline=True)
         summary = subtasks.dependency_digest(rows, include_error=True)
-        notice = "已停止回复。" if stopped else f"自动续跑未完成。{error}"
+        notice = i18n.ui_text(db, "chat.stopped") if stopped else i18n.ui_text(db, "chat.continuation_failed", error=error)
         updated_reply = "\n\n".join(filter(None, (reply.strip() or notice, summary)))
         if updated_reply != reply:
             db.execute("UPDATE messages SET reply=? WHERE id=?", (updated_reply, mid))

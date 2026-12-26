@@ -18,7 +18,7 @@ function CrossDomainSignals({ report }: { report: DreamReport }) {
   const total = signals.reduce((count, group) => count + group.facts.length, 0);
   const privacy = skipped.length > 0 && <p className="dream-privacy-note">
     <LockKeyhole aria-hidden="true" />
-    <span>{tr("为保护隐私，云端整理已跳过这些来源：")}{skipped.map(source => source.plugin_name).join("、")}。</span>
+    <span>{tr("为保护隐私，云端整理已跳过这些来源：{0}。", skipped.map(source => source.plugin_name).join(tr("、")))}</span>
   </p>;
   return <section className="dream-section dream-cross-domain" aria-label={tr("跨领域关联与插件摘要")}>
     {notes.length > 0 && <>

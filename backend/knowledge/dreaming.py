@@ -739,9 +739,10 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
         ],
     }
 
+    language = i18n.output_language(db)
     plan = aux_llm.complete(
         [
-            {"role": "system", "content": _WIKI_CURATION_PROMPT + "\n" + i18n.output_instruction(i18n.output_language(db))},
+            {"role": "system", "content": _WIKI_CURATION_PROMPT + "\n" + i18n.output_instruction(language)},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ],
         structured=True,
@@ -774,7 +775,7 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
             continue
         if src_page["space_slug"] != dst_page["space_slug"]:
             continue
-        reason = str(item.get("reason") or "合并同主题内容").strip()[:80]
+        reason = str(item.get("reason") or ("Same topic" if language == "en" else "合并同主题内容")).strip()[:80]
         valid_merges.append(
             {
                 "source_id": src_id,
@@ -807,7 +808,7 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
         pg = editable_by_id[pid]
         if _is_protected_wiki_page(pg):
             continue
-        reason = str(item.get("reason") or "低价值碎片记录").strip()[:80]
+        reason = str(item.get("reason") or ("Low-value fragment" if language == "en" else "低价值碎片记录")).strip()[:80]
         valid_prunes.append(
             {
                 "page_id": pid,
@@ -837,7 +838,7 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
             draft = working_targets.get(target["id"], target)
             if _is_protected_wiki_page(draft):
                 continue
-            merged = wiki_pipeline.structured_merge(draft, source)
+            merged = wiki_pipeline.structured_merge(draft, source, language=language)
             if merged is not None:
                 proposals.append((m, merged))
                 working_targets[target["id"]] = {
@@ -963,9 +964,14 @@ def extract_wiki_relations(db, *, max_edges: int = _WIKI_RELATION_MAX_EDGES) -> 
     if len(pages) < 2:
         return result
 
+    language = i18n.output_language(db)
+    labels = wiki_engine.RELATION_LABELS if language != "en" else {
+        "evolves": "Evolved from", "depends_on": "Depends on", "part_of": "Part of",
+        "conflicts": "Conflicts with", "relates": "Related to",
+    }
     reply = aux_llm.complete(
         [
-            {"role": "system", "content": _WIKI_RELATION_PROMPT},
+            {"role": "system", "content": _WIKI_RELATION_PROMPT + "\n" + i18n.output_instruction(language)},
             {"role": "user", "content": json.dumps({"pages": pages}, ensure_ascii=False)},
         ],
         structured=True,
@@ -987,8 +993,7 @@ def extract_wiki_relations(db, *, max_edges: int = _WIKI_RELATION_MAX_EDGES) -> 
             continue
         lbl_raw = str(item.get("label") or "").strip()
         reason_raw = str(item.get("reason") or "").strip()
-        # Keep concise semantic label on edge; default to standard Chinese relation label
-        concise_label = lbl_raw[:16] if lbl_raw else wiki_engine.RELATION_LABELS.get(rel)
+        concise_label = lbl_raw[:16] if lbl_raw else labels.get(rel)
         if not concise_label and reason_raw:
             concise_label = reason_raw[:16]
         candidates.append(
@@ -2945,6 +2950,7 @@ def _plugin_signals_markdown(report):
 
     names = {group["plugin_id"]: group["plugin_name"] for group in signals}
     en = report.get("language") == "en"
+    colon = ": " if en else "："
     lines = ["", "## Cross-domain insights and plugin summaries" if en else "## 跨领域关联与插件摘要"]
     for note in notes:
         lines.append("- " + plain(note["text"]))
@@ -2952,7 +2958,7 @@ def _plugin_signals_markdown(report):
             if ref["source"] == "plugin_fact":
                 label = plain(names.get(ref["plugin_id"], ref["plugin_id"]))
                 lines.append(
-                    f"  - {label} · `{ref['fact_id']}`：“{plain(ref['quote'])}”"
+                    f"  - {label} · `{ref['fact_id']}`{colon}“{plain(ref['quote'])}”"
                 )
             else:
                 lines.append(f"  - {'Topic' if en else '主题'} #{ref['topic_id']}")
@@ -2961,10 +2967,10 @@ def _plugin_signals_markdown(report):
         for group in signals:
             lines.append("- " + plain(group["plugin_name"]))
             lines.extend(
-                f"  - `{f['fact_id']}`：{plain(f['text'])}" for f in group["facts"]
+                f"  - `{f['fact_id']}`{colon}{plain(f['text'])}" for f in group["facts"]
             )
     if skipped:
-        labels = "、".join(plain(item["plugin_name"]) for item in skipped)
+        labels = (", " if en else "、").join(plain(item["plugin_name"]) for item in skipped)
         lines.extend(["", f"Sensitive facts withheld from cloud: {labels}." if en else f"云端路由已跳过敏感事实：{labels}。"])
     return lines
 
@@ -2972,6 +2978,10 @@ def _plugin_signals_markdown(report):
 def render_dream_markdown(report, *, include_plugin_signals=True):
     lang = report.get("language", i18n.DEFAULT_LANGUAGE)
     en = lang == "en"
+
+    def parenthetical(text):
+        return f" ({text})" if en else f"（{text}）"
+
     lines = [f"# {report['day']} · {i18n.t('dream.title', lang)}", "", f"> {report['headline']}"]
     if report["todos"]:
         lines.extend(["", "## " + i18n.t("dream.todos", lang)])
@@ -2979,7 +2989,7 @@ def render_dream_markdown(report, *, include_plugin_signals=True):
             label = " · ".join(filter(None, (t["space_name"], t["topic_title"])))
             checked = "x" if t["status"] == "done" else " "
             archive_label = " · " + i18n.t("dream.archived", lang) if t.get("archived") else ""
-            lines.append(f"- [{checked}] {t['content']}（{label}）{archive_label}")
+            lines.append(f"- [{checked}] {t['content']}{parenthetical(label)}{archive_label}")
     if report["topics"]:
         lines.extend(["", "## " + i18n.t("dream.topics", lang)])
         for t in report["topics"]:
@@ -2989,7 +2999,7 @@ def render_dream_markdown(report, *, include_plugin_signals=True):
             if t["subtask_count"]:
                 metrics.append(f"Subtasks: {t['subtask_count']}" if en else f"{t['subtask_count']} 子任务")
             lines.extend(
-                ["", f"### {t['space_name']} · {t['title']}（{' · '.join(metrics)}）"]
+                ["", f"### {t['space_name']} · {t['title']}{parenthetical(' · '.join(metrics))}"]
             )
             if t["summary"] and t["summary"] not in t["key_conclusions"]:
                 lines.append("- " + t["summary"])
@@ -3005,7 +3015,7 @@ def render_dream_markdown(report, *, include_plugin_signals=True):
         status = item.get("status", "pending")
         text = item["text"]
         skill = item.get("skill")
-        label = f"（{status_labels[status]}）" if status in status_labels else ""
+        label = parenthetical(status_labels[status]) if status in status_labels else ""
         if skill and (skill.get("title") or skill.get("slug")):
             text = f"**Skill · {skill.get('title') or skill['slug']}**{label}"
             if skill.get("trigger"):

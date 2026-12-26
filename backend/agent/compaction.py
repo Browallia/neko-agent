@@ -11,7 +11,7 @@ from threading import Lock
 import httpx
 
 from backend.agent import deepseek
-from backend.core import media, storage, telemetry
+from backend.core import i18n, media, storage, telemetry
 from backend.core.context_budget import MAX_SUMMARY_CHARS, complete_lines
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.safety.secret_detector import redact_secrets
@@ -322,11 +322,14 @@ def _parse_existing_sections(summary: str) -> dict[str, list[str]]:
     }
     if not summary:
         return sections
+    english = dict(zip(deepseek.SUMMARY_HEADINGS["en"], sections, strict=True))
     current = None
     for line in redact_secrets(summary).splitlines():
         stripped = line.strip()
         if stripped.startswith("###"):
-            if "目标" in stripped or "话题" in stripped:
+            if stripped[3:].strip() in english:
+                current = english[stripped[3:].strip()]
+            elif "目标" in stripped or "话题" in stripped:
                 current = "goals"
             elif "事实" in stripped or "信息" in stripped:
                 current = "facts"
@@ -364,11 +367,14 @@ def _deterministic_summary(
     instructions_text: str = "",
 ) -> str:
     """Fast, zero-network structured distiller preserving goals, facts, decisions, and open items."""
+    language = i18n.output_language(db)
+    en = language == "en"
+    headings = deepseek.SUMMARY_HEADINGS[language]
     names = storage.labels(db)
     buckets = _parse_existing_sections(previous_summary)
 
     done = {row[0] for row in db.execute("SELECT title FROM space_topics WHERE status='done'")}
-    buckets["goals"] = [item for item in buckets["goals"] if item.split("（", 1)[0] not in done]
+    buckets["goals"] = [item for item in buckets["goals"] if re.split(r"（| \(", item, maxsplit=1)[0] not in done]
     buckets["facts"] = [item for item in buckets["facts"] if not re.search(r"(?:^|\] )选择[：:]", item)]
     from backend.knowledge.topics import private_turn
 
@@ -392,21 +398,21 @@ def _deterministic_summary(
             progress = _clean_line(topic.get("progress") or "", 70)
             conclusion = _clean_line(topic.get("conclusion") or "", 90)
             if title and title not in done and topic.get("status") != "done":
-                entry = f"{title}（{progress}）" if progress else title
+                entry = (f"{title} ({progress})" if en else f"{title}（{progress}）") if progress else title
                 buckets["goals"].append(entry)
             if conclusion:
                 buckets["decisions"].append(
-                    f"{title}：{conclusion}" if title else conclusion
+                    (f"{title}: {conclusion}" if en else f"{title}：{conclusion}") if title else conclusion
                 )
 
         if content:
-            domain_label = names.get(row["domain"], row["domain"])
+            domain_label = names.get(row["domain"], row["domain"]) or ("Chat" if en else "仅聊天")
             if (
                 row["archived"]
                 or re.search(r"\d|花了|预算|计划|架构|调研|股票|项目|方案", content)
                 or len(buckets["facts"]) < 4
             ):
-                buckets["facts"].append(f"[{domain_label or '仅聊天'}] {content}")
+                buckets["facts"].append(f"[{domain_label}] {content}")
 
             if re.search(r"决定|改用|设为|以后|默认|优先|确认|同意|选定|采用", content):
                 buckets["decisions"].append(content)
@@ -418,19 +424,19 @@ def _deterministic_summary(
     buckets["decisions"] = [x for x in buckets["decisions"] if not x.startswith("路由规则：")]
 
     # Open todos and active subtasks are injected live via Active Ledger (never frozen here).
-    goals = _dedup_tail(buckets["goals"], 4) or ["持续中的主会话协助与个人记忆整理"]
-    facts = _dedup_tail(buckets["facts"], 6) or ["暂无额外新增事实"]
-    decisions = _dedup_tail(buckets["decisions"], 5) or ["暂无显式新增决策"]
+    goals = _dedup_tail(buckets["goals"], 4) or ["Ongoing chat and memory organization" if en else "持续中的主会话协助与个人记忆整理"]
+    facts = _dedup_tail(buckets["facts"], 6) or ["No new facts" if en else "暂无额外新增事实"]
+    decisions = _dedup_tail(buckets["decisions"], 5) or ["No new decisions" if en else "暂无显式新增决策"]
 
     md = "\n".join(
         [
-            "### 当前目标与进行中话题",
+            f"### {headings[0]}",
             *(f"- {x}" for x in goals),
             "",
-            "### 关键事实与已确认信息",
+            f"### {headings[1]}",
             *(f"- {x}" for x in facts),
             "",
-            "### 已做决策与偏好约定",
+            f"### {headings[2]}",
             *(f"- {x}" for x in decisions),
         ]
     )
@@ -452,11 +458,11 @@ def _format_turns_for_llm(rows: list) -> str:
         if not content and not reply and not image_hint:
             continue
         if content:
-            lines.append(f"[#{row['id']} {row['domain'] or '仅聊天'}] 用户：{content}")
+            lines.append(f"[#{row['id']} {row['domain'] or 'chat'}] User: {content}")
         else:
             lines.append(f"[#{row['id']}]")
         if reply:
-            lines.append(f"助手：{reply}")
+            lines.append(f"Assistant: {reply}")
         if image_hint:
             lines.append(image_hint)
     return "\n".join(lines)

@@ -216,7 +216,7 @@ export function ContinuationBanner({ turn }: { turn: Pick<Turn, "content" | "con
   const tasks = meta?.subtasks ?? [];
   const status = meta?.halt_reason ? tr("已自动暂停")
     : meta?.status === "failed" ? tr("未完成") : meta?.status === "cancelled" ? tr("已停止") : "";
-  const linked = tasks.slice(0, 2).map(task => `#${task.id}（${callbackLabels[task.callback_status]}）`).join("、");
+  const linked = tasks.slice(0, 2).map(task => tr("#{0}（{1}）", task.id, callbackLabels[task.callback_status])).join(tr("、"));
   const label = [
     id === undefined ? tr("自动续跑") : tr("自动续跑 #{0}", id), status,
     linked && `${linked}${tasks.length > 2 ? tr(" 等 {0} 项", tasks.length) : ""}`,

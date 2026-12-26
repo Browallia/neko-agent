@@ -265,26 +265,28 @@ export function createHostBridge(options: {
   const themeListeners = new Set<(theme: ThemeSnapshot) => void>();
   const localeListeners = new Set<(locale: Locale) => void>();
   let locale = getLocale();
-  const stopLocale = subscribeLanguage(() => {
-    if (locale === getLocale()) return;
-    locale = getLocale();
-    for (const listener of localeListeners) listener(locale);
-  });
   let theme = readTheme();
   let hash = ownWorkbenchHash(routeHash, options.hash) ? options.hash : routeHash;
   let lastCompose = -Infinity;
   let lastToast = -Infinity;
-  const stopTheme = observeTheme(next => {
-    theme = next;
-    for (const listener of themeListeners) listener(next);
-  });
-  signal.addEventListener("abort", () => {
-    stopTheme();
-    stopLocale();
-    localeListeners.clear();
-    routeListeners.clear();
-    themeListeners.clear();
-  }, { once: true });
+  if (!signal.aborted) {
+    const stopLocale = subscribeLanguage(() => {
+      if (locale === getLocale()) return;
+      locale = getLocale();
+      for (const listener of localeListeners) listener(locale);
+    });
+    const stopTheme = observeTheme(next => {
+      theme = next;
+      for (const listener of themeListeners) listener(next);
+    });
+    signal.addEventListener("abort", () => {
+      stopTheme();
+      stopLocale();
+      localeListeners.clear();
+      routeListeners.clear();
+      themeListeners.clear();
+    }, { once: true });
+  }
   const notify = (message: string, tone: ToastTone) => {
     signal.throwIfAborted();
     if (message && performance.now() - lastToast >= 1000) {
@@ -372,6 +374,15 @@ export function isWorkbenchHello(event: Pick<MessageEvent, "origin" | "source" |
     /^[0-9a-f]{32}$/.test(token) && event.data?.type === "neko:ready" && event.data.token === token;
 }
 
+// Send only the current messages over the private port. The serialized iframe
+// has no host imports and can stay mounted across language changes.
+function sandboxMessages() {
+  return {
+    unavailable: tr("工作台请求不可用"), compose: tr("请从工作台交互发起草稿"),
+    invalidEntry: tr("工作台入口无效"), closed: tr("工作台已关闭"),
+  };
+}
+
 type Boot = { js: string; css: string; routeHash: string };
 type RpcFetch = { controller: AbortController; reader?: ReadableStreamDefaultReader<Uint8Array>; reading?: boolean };
 
@@ -381,7 +392,7 @@ export function connectWorkbenchPort(port: MessagePort, bridge: HostBridge, boot
   const pending = new Set<number>();
   const post = (message: object) => { if (!signal.aborted) port.postMessage(message); };
   const subscribe = [bridge.events.subscribe(value => post({ type: "event", value })),
-    bridge.locale.subscribe(value => post({ type: "locale", value })),
+    bridge.locale.subscribe(value => post({ type: "locale", value, messages: sandboxMessages() })),
     bridge.theme.subscribe(value => post({ type: "theme", value })),
     bridge.nav.subscribe(value => post({ type: "hash", value }))];
   const cancel = (id: number) => {
@@ -473,7 +484,7 @@ export function connectWorkbenchPort(port: MessagePort, bridge: HostBridge, boot
       post({ type: "result", id, error: tr("工作台操作未完成：请求无效、超出配额或已取消") });
     } finally { pending.delete(id); }
   };
-  post({ type: "boot", ...boot, hash: bridge.nav.getHash(), theme: bridge.theme.get(), locale: bridge.locale.get() });
+  post({ type: "boot", ...boot, hash: bridge.nav.getHash(), theme: bridge.theme.get(), locale: bridge.locale.get(), messages: sandboxMessages() });
   return close;
 }
 
@@ -493,7 +504,9 @@ function sandboxBootstrap(token: string, parentOrigin: string, consume: typeof c
     let hash = "";
     let locale: Locale = "zh-CN";
     const localeListeners = new Set<(value: Locale) => void>();
-    function applyLocale(value: Locale) {
+    let messages: ReturnType<typeof sandboxMessages>;
+    function applyLocale(value: Locale, next: typeof messages) {
+      messages = next;
       locale = value;
       document.documentElement.lang = value;
       emit(localeListeners, value);
@@ -515,7 +528,7 @@ function sandboxBootstrap(token: string, parentOrigin: string, consume: typeof c
     }
     function rpc<T>(method: string, args: unknown[], key = ++id): Promise<T> {
       return new Promise((resolve, reject) => {
-        if (closed || (pending.size >= 64 && method !== "api.cancel")) { reject(Error("工作台请求不可用")); return; }
+        if (closed || (pending.size >= 64 && method !== "api.cancel")) { reject(Error(messages.unavailable)); return; }
         pending.set(key, { resolve, reject });
         try { port.postMessage({ type: "rpc", id: key, method, args }); }
         catch (error) { pending.delete(key); reject(error); }
@@ -566,7 +579,7 @@ function sandboxBootstrap(token: string, parentOrigin: string, consume: typeof c
       api: { fetch: fetchPlugin, stream: async (path, init, onChunk) => consume(await fetchPlugin(path, init), onChunk) },
       events: { subscribe: listener => subscribe(eventListeners, listener) },
       chat: { compose: value => navigator.userActivation?.isActive === false ?
-        Promise.reject(Error("请从工作台交互发起草稿")) : rpc("chat.compose", [value]) },
+        Promise.reject(Error(messages.compose)) : rpc("chat.compose", [value]) },
       nav: { getHash: () => hash, subscribe: listener => subscribe(hashListeners, listener),
         setHash: value => rpc("nav.setHash", [value]), openHostRoute: value => rpc("nav.openHostRoute", [value]) },
       locale: { get: () => locale, subscribe: listener => subscribe(localeListeners, listener) },
@@ -581,7 +594,7 @@ function sandboxBootstrap(token: string, parentOrigin: string, consume: typeof c
       if (data.type === "boot" && !booted) {
         booted = true;
         hash = data.hash;
-        applyLocale(data.locale);
+        applyLocale(data.locale, data.messages);
         applyTheme(data.theme);
         const style = document.createElement("style");
         style.textContent = data.css;
@@ -591,7 +604,7 @@ function sandboxBootstrap(token: string, parentOrigin: string, consume: typeof c
         try {
           const mod = await importModule(url);
           const mount = mod.createWorkbench ?? mod.default;
-          if (typeof mount !== "function") throw Error("工作台入口无效");
+          if (typeof mount !== "function") throw Error(messages.invalidEntry);
           await mount(bridge, root, data.routeHash);
           port.postMessage({ type: "booted", ok: true });
         } catch {
@@ -604,7 +617,7 @@ function sandboxBootstrap(token: string, parentOrigin: string, consume: typeof c
         if (data.error) request.reject(Error(data.error));
         else request.resolve(data.value);
       } else if (data.type === "event") emit(eventListeners, data.value);
-      else if (data.type === "locale") applyLocale(data.value);
+      else if (data.type === "locale") applyLocale(data.value, data.messages);
       else if (data.type === "theme") applyTheme(data.value);
       else if (data.type === "hash") { hash = data.value; emit(hashListeners, hash); }
     };
@@ -612,7 +625,7 @@ function sandboxBootstrap(token: string, parentOrigin: string, consume: typeof c
       closed = true;
       port.postMessage({ type: "closing" });
       port.close();
-      for (const request of pending.values()) request.reject(Error("工作台已关闭"));
+      for (const request of pending.values()) request.reject(Error(messages.closed));
       pending.clear();
     }, { once: true });
   });
@@ -622,7 +635,7 @@ function sandboxBootstrap(token: string, parentOrigin: string, consume: typeof c
 export const WORKBENCH_SANDBOX = "allow-scripts allow-forms allow-downloads";
 
 export function sandboxWorkbenchDocument(token: string, nonce: string, parentOrigin: string) {
-  if (!/^[0-9a-f]{32}$/.test(token) || !/^[0-9a-f]{32}$/.test(nonce)) throw Error("无效的工作台握手参数");
+  if (!/^[0-9a-f]{32}$/.test(token) || !/^[0-9a-f]{32}$/.test(nonce)) throw Error(tr("无效的工作台握手参数"));
   const csp = `default-src 'none'; script-src 'nonce-${nonce}' blob:; style-src 'unsafe-inline'; img-src data: blob:; ` +
     "font-src data:; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; base-uri 'none'; form-action 'none'";
   // A literal loader avoids bundler helpers leaking into the serialized closure.

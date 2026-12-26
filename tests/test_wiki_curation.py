@@ -10,7 +10,7 @@ from test_semantic_routing import client, env_home  # noqa: F401
 from test_topics_and_dreaming import add_turn
 
 from backend.agent import deepseek
-from backend.core import storage
+from backend.core import i18n, storage
 from backend.knowledge import dreaming, organizer, routines, wiki
 from backend.runtime import aux_llm, subtasks
 
@@ -325,7 +325,9 @@ def test_deepseek_prompt_rejects_bugfix_and_ops_noise(monkeypatch):
     assert "wiki_worthy" in seen[0] and "topic_hint" in seen[0]
 
 
-def test_curate_wiki_merge_prune_guardrails_and_rollback(env_home, client, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("language", ["zh-CN", "en"])
+def test_curate_wiki_merge_prune_guardrails_and_rollback(env_home, client, monkeypatch, language):  # noqa: F811
+    storage.set_settings({"reply_language": language})
     monkeypatch.setattr(aux_llm, "routes", lambda: [("mock", "v1")])
     with storage.database() as db:
         p_manual = wiki.compile_to_wiki(
@@ -384,6 +386,7 @@ def test_curate_wiki_merge_prune_guardrails_and_rollback(env_home, client, monke
     calls = []
 
     def fake_curate(messages, **kwargs):
+        assert i18n.output_instruction(language) in messages[0]["content"]
         data = json.loads(messages[1]["content"])
         calls.append(kwargs["structured"])
         if not kwargs["structured"]:

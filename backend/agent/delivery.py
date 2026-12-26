@@ -10,7 +10,6 @@ from backend.core import storage, telemetry
 from backend.knowledge.router import SECRET
 
 logger = logging.getLogger(__name__)
-MEMORY_WARNING = "\n\n> 系统核验：未能确认本次明确要求的长期记忆已保存。"
 
 
 class EventWriteError(OSError):

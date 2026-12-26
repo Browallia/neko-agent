@@ -198,7 +198,7 @@ export function VersionPanel({ update, inDialog = false }: { update: VersionUpda
         )}
         {manual && <p className="version-warning">{tr("此版本需要手动升级，请先阅读完整发布说明。")}</p>}
         {diskVersion && info && <p className="version-drift">
-          {tr("本机已下载")} {displayVersion(diskVersion)}{tr("，当前运行")} {displayVersion(info.current_version)}。
+          {tr("本机已下载 {0}，当前运行 {1}。", displayVersion(diskVersion), displayVersion(info.current_version))}
           {canFinishFromWeb
             ? tr("更新前会自动检查界面和所需组件，重启后生效。")
             : tr("请联系管理员完成更新并重启。")}

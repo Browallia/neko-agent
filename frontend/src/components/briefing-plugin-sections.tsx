@@ -1,3 +1,4 @@
+import { shortWeekday } from "../i18n/format.ts";
 import { tr } from "../i18n/index.ts";
 import { useId } from "react";
 import { Activity, AlertTriangle, ArrowUpRight, FolderGit2, HeartPulse, LayoutDashboard, Puzzle, Sparkles } from "lucide-react";
@@ -54,15 +55,15 @@ function LineTrend({ series, endDate }: { series: BriefingLineSparkline; endDate
     const date = dates?.length === values.length ? new Date(dates[i])
       : new Date(end - (values.length - 1 - i) * 86400000);
     const iso = Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : "";
-    const day = !iso ? String(i + 1) : values.length <= 7 ? tr("日一二三四五六")[date.getUTCDay()] : iso.slice(5).replace("-", "/");
-    return { x: 14 + dx * i, y: y(value), day, title: `${iso || day}：${format(value)}` };
+    const day = !iso ? String(i + 1) : values.length <= 7 ? shortWeekday(date.getUTCDay()) : iso.slice(5).replace("-", "/");
+    return { x: 14 + dx * i, y: y(value), day, title: tr("{0}：{1}", iso || day, format(value)) };
   });
   const path = points.map((point, i) => i === 0 ? `M${point.x} ${point.y}`
     : `C${point.x - dx * .58} ${points[i - 1].y} ${point.x - dx * .42} ${point.y} ${point.x} ${point.y}`).join(" ");
   const ticks = points.length > 7 ? 5 : points.length;
   return <figure className="briefing-trend">
     <figcaption><span>{label}</span><span>{tr("平均")} {format(average)}</span></figcaption>
-    <svg viewBox="0 0 340 48" role="img" aria-label={`${label}，${points.map(p => p.title).join("；")}`}>
+    <svg viewBox="0 0 340 48" role="img" aria-label={tr("{0}，{1}", label, points.map(p => p.title).join(tr("；")))}>
       <defs>
         <linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
           <stop stopColor="currentColor" stopOpacity=".24" />

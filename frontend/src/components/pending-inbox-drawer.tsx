@@ -249,7 +249,7 @@ export function PendingInboxDrawer(props: Props) {
         {recent.map(renderRow)}
         {!!older.length && <div className="decision-inbox-older">
           <button type="button" aria-expanded={olderOpen} onClick={() => setOlderOpen(open => !open)}>
-            {tr("较早未处理 ·")} {older.length} {tr("项")} <ChevronDown size={15} />
+            {tr("较早未处理 · {0} 项", older.length)} <ChevronDown size={15} />
           </button>
           {olderOpen && <>
             {older.map((row, index) => renderRow(row, recent.length + index))}

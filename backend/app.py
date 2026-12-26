@@ -1221,7 +1221,7 @@ def guarded_stream(run, prompt, *, steered_texts=None, memory_requests=None, on_
         writes = [call for call in trace if is_write(call)]
         preferences_written = preference_outcomes(writes)
         failures = [
-            c.get("summary") or "偏好写入未成功"
+            c.get("summary") or i18n.t("write.preference_failed", language)
             for c in preferences_written
             if not c.get("ok")
         ]
@@ -1239,14 +1239,15 @@ def guarded_stream(run, prompt, *, steered_texts=None, memory_requests=None, on_
                 if on_memory_retry:
                     on_memory_retry()
                 prompt += (
-                    "\n系统核验：原用户消息有明确的长期记忆请求，但未能回读对应条目。"
-                    "仅核对并补交未完成的长期记忆，不重复其他操作。保留条件与例外；"
-                    "有偏好冲突用确认卡，不直接改写；未能验证就如实说明。"
-                    f"\n待核对条目（范围、内容）：{json.dumps(missing, ensure_ascii=False)}"
+                    "\n[Host verification] Requested long-term memories could not be read back. "
+                    "Verify and save only missing entries; do not repeat other actions. Preserve conditions "
+                    "and exceptions. Use a confirmation card for conflicts instead of overwriting preferences. "
+                    "Report any unverified changes honestly."
+                    f"\nMissing entries (scope, content): {json.dumps(missing, ensure_ascii=False)}"
                 )
                 continue
             telemetry.record_event("memory_missing")
-            memory_warning = delivery.MEMORY_WARNING
+            memory_warning = i18n.t("write.memory_warning", language)
             if not streamed_live and any(_write_claims(pending)):
                 pending = ""
         elif requests and not missing:
@@ -1274,7 +1275,8 @@ def guarded_stream(run, prompt, *, steered_texts=None, memory_requests=None, on_
                 else:
                     pending = i18n.t("write.unconfirmed", language)
         if failures and (claims or not pending.strip()):
-            fail_note = "\n偏好操作中出现失败：" + "；".join(dict.fromkeys(failures))
+            details = ("; " if language == "en" else "；").join(dict.fromkeys(failures))
+            fail_note = i18n.t("write.failures", language, details=details)
             pending += fail_note
             if streamed_live:
                 warning_suffix += fail_note
@@ -1312,7 +1314,8 @@ def generate_events(turn, cloud, provider, *, images=()):
 
     effective_provider = _effective_auto_provider() if provider == "auto" else provider
     if not runtime_registry.main_selectable(effective_provider):
-        notice = "当前主聊执行器已停用或不可用。"
+        with database() as db:
+            notice = i18n.ui_text(db, "chat.unavailable")
         turn["_continuation_error"] = notice
         yield {"delta": notice}
         return
@@ -1329,7 +1332,8 @@ def generate_events(turn, cloud, provider, *, images=()):
         can_see_image = not selected_model.lower().startswith("deepseek")
     notice = ""
     if images and not offline(provider) and not can_see_image:
-        notice = "图片已保存。当前执行器无法读取图片，请切换到支持图片的模型。"
+        with database() as db:
+            notice = i18n.ui_text(db, "chat.no_vision")
         yield {"delta": notice + ("\n\n" if text else "")}
         if not text:
             with database() as db:
@@ -1485,7 +1489,7 @@ def generate_events(turn, cloud, provider, *, images=()):
             outcome = type(exc).__name__
             logger.warning("%s Agent 回复失败 (%s)", provider, type(exc).__name__)
             if "_continuation_context" in turn:
-                turn["_continuation_error"] = f"主 Agent 调用失败（{outcome}）。"
+                turn["_continuation_error"] = i18n.t("chat.call_failed", language, outcome=outcome)
             if not answer and not decision_card:
                 with database() as db:
                     approval = db.execute(
@@ -1495,20 +1499,20 @@ def generate_events(turn, cloud, provider, *, images=()):
                         (reply_id(), approval_checkpoint),
                     ).fetchone()
                 if approval and approval["status"] == "expired":
-                    answer = "安全审批已过期，相关操作未执行。可点击重试并重新审批。"
+                    answer = i18n.t("chat.expired", language)
                 elif isinstance(exc, (adapters.RuntimeIdleTimeout, TimeoutError, httpx.TimeoutException)):
                     if approval and approval["status"] == "pending":
-                        get_approval_broker().cancel_for_message(reply_id(), "执行超时，审批已取消")
-                        answer = "等待安全审批期间执行超时，审批已取消。可点击重试。"
+                        get_approval_broker().cancel_for_message(reply_id(), i18n.t("chat.approval_cancelled", language))
+                        answer = i18n.t("chat.approval_timeout", language)
                     elif isinstance(exc, adapters.RuntimeIdleTimeout):
-                        answer = "模型长时间无响应，已因静默超时结束本轮。可点击重试。"
+                        answer = i18n.t("chat.idle", language)
                     else:
-                        answer = "模型调用超时，本轮已结束。可点击重试。"
+                        answer = i18n.t("chat.timeout", language)
                 else:
-                    answer = f"{provider} 调用失败，请检查登录、模型权限或网络。"
+                    answer = i18n.t("chat.provider_error", language, provider=provider)
             outcomes = preference_outcomes([c for c in tool_calls_trace if is_write(c)])
             if outcomes:
-                suffix = "\n" + "；".join(c["summary"] for c in outcomes)
+                suffix = "\n" + ("; " if language == "en" else "；").join(c["summary"] for c in outcomes)
                 answer += suffix
             if live_chunks and answer:
                 streamed_tail = "\n\n" + answer
@@ -1554,16 +1558,17 @@ def generate_events(turn, cloud, provider, *, images=()):
             decision_card and decision_card.get("preference_conflict")
         ) and delivery.missing_memories(delivery.memory_requests(request_text)):
             telemetry.record_event("memory_missing")
-            answer += delivery.MEMORY_WARNING
+            suffix = i18n.t("write.memory_warning", language)
+            answer += suffix
             if streamed_live:
-                streamed_tail += delivery.MEMORY_WARNING
+                streamed_tail += suffix
         expects_card = not choice and (delivery.expects_card(request_text, answer) or any(
             call.get("name") == "present_options" for call in tool_calls_trace
         ))
         if decision_card is None and answer:
             cleaned, extracted = decisions.extract_from_text(answer)
             if choice and extracted:
-                answer = cleaned or "已收到你的选择，未重复发卡。"
+                answer = cleaned or i18n.t("chat.choice", language)
                 extracted = None
             if extracted is None and not choice:
                 extracted = delivery.card_from_choice_text(answer)
@@ -1577,7 +1582,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                     yield {"decision": decision_card}
         if expects_card and not decision_card:
             telemetry.record_event("card_missing")
-            suffix = "\n\n> 系统核验：本轮未能交付选项卡；如正文列有选项，可直接回复你的选择。"
+            suffix = i18n.t("chat.card_missing", language)
             answer += suffix
             if streamed_live:
                 streamed_tail += suffix
@@ -1590,7 +1595,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                 for c in tool_calls_trace
             )
         ):
-            suffix = "\n未能确认长期偏好更新成功。"
+            suffix = i18n.t("write.preference_unverified", language)
             answer += suffix
             telemetry.record_event("memory_missing")
             if streamed_live:
@@ -1598,9 +1603,8 @@ def generate_events(turn, cloud, provider, *, images=()):
         generated_receipt = not answer and not decision_card
         if generated_receipt:
             if tool_calls_trace:
-                answer = "操作结果：" + "；".join(
-                    t["summary"] for t in tool_calls_trace
-                )
+                details = ("; " if language == "en" else "；").join(t["summary"] for t in tool_calls_trace)
+                answer = i18n.t("chat.results", language, details=details)
             else:
                 yield {"delta": turn["reply"]}
                 return
@@ -1688,11 +1692,13 @@ def continuation_reply(turn):
     provider = selection()[0]
     effective_provider = _effective_auto_provider() if provider == "auto" else provider
     if not runtime_registry.main_selectable(effective_provider):
-        turn["_continuation_error"] = "当前主聊执行器已停用或不可用。"
+        with database() as db:
+            turn["_continuation_error"] = i18n.ui_text(db, "chat.unavailable")
         return
     cloud = effective_provider == "deepseek" and bool(config.DEEPSEEK_API_KEY)
     if offline(provider) or (effective_provider == "deepseek" and not cloud):
-        turn["_continuation_error"] = "当前没有可执行续跑的主聊模型。"
+        with database() as db:
+            turn["_continuation_error"] = i18n.ui_text(db, "chat.no_model")
         return
     yield from generate_events(turn, cloud, provider)
 

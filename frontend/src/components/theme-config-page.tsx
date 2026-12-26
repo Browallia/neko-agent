@@ -296,7 +296,7 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
       const draftPlaces = Object.values(changes).flatMap(override => places(item.ref, override));
       const savedPlaces = Object.values(saved).flatMap(override => places(item.ref, override));
       const confirm = (labels: string[]) => window.confirm(labels.length
-        ? tr("这张图片正用于{0}。删除后这些位置会改用原来的图片或恢复默认，确定删除吗？", [...new Set(labels)].join("、"))
+        ? tr("这张图片正用于{0}。删除后这些位置会改用原来的图片或恢复默认，确定删除吗？", [...new Set(labels)].join(tr("、")))
         : tr("删除「{0}」？", item.name));
       const knownPlaces = [...draftPlaces, ...savedPlaces];
       if (!confirm(knownPlaces)) return;
@@ -375,6 +375,8 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
     + texturePreview(textures, previewId) + (wallpaperRefs.length ? texturePreview(textures, compareId) : "")
     + validation.preview.hand_preview;
   const asset = (slot: string) => previewImage(assets[slot]) ?? resolveBuiltInThemeAsset(slot);
+  const [paletteName, originalName] = paletteLabels[base];
+  const baseName = paletteName === originalName ? paletteName : tr("{0}（{1}）", paletteName, originalName);
   const selectedFont = paletteValues["--font-sans"] ?? "system";
   const selectedRadius = paletteValues["--radius-md"] ?? "12px";
   const fontChoices = useMemo(() => [...new Set(current.fonts.map(face => face.family))], [current.fonts]);
@@ -391,7 +393,7 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
       <button type="button" className="pill" onClick={leave}><ArrowLeft size={16} />{tr("插件中心")}</button>
       <div><h2>{plugin.manifest.name} <span className="theme-static">{tr("纯外观主题")}</span>
         {activePalette && <span className="theme-use-status">{tr("● 当前使用中")}</span>}</h2>
-        <small>v{plugin.manifest.version} · {source} {tr("· 基于")}{paletteLabels[base][0]}（{paletteLabels[base][1]}{tr("） · 仅改变界面外观，不运行后台程序")}</small>
+        <small>v{plugin.manifest.version} · {source} {tr("· 基于{0} · 仅改变界面外观，不运行后台程序", baseName)}</small>
       </div>
       <div className="theme-config-controls">
         <button type="button" className="pill" onClick={restoreTheme}><RotateCcw size={15} />{tr("切回内置默认主题")}</button>
@@ -423,7 +425,7 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
               uploads={uploads} images={data.images} choose={choose} upload={(slot, file) => void upload(file, slot)} remove={item => void remove(item)}
               preview={previewImage} usage={ref => {
                 const labels = Object.values(changes).flatMap(override => places(ref, override));
-                return labels.length ? tr("用于：{0}", [...new Set(labels)].join("、")) : tr("未使用");
+                return labels.length ? tr("用于：{0}", [...new Set(labels)].join(tr("、"))) : tr("未使用");
               }} open={libraryOpen} setOpen={setLibraryOpen} maxCount={data.upload_usage?.max_count ?? 32} disabled={imageBusy} />}
           </Group>
           {!baseline && <Group title={tr("自定义背景壁纸")} hint={tr("为聊天添加背景图 · 单张不超过 4 MB")}>

@@ -103,12 +103,86 @@ MESSAGES = {
         "\n\n> ⚠️ **系统核验提示**：部分写入操作未能确认成功，请核实状态。",
         "\n\n> **Verification:** Some changes could not be verified.",
     ),
+    "write.preference_failed": ("偏好写入未成功", "Could not save the preference"),
+    "write.failures": (
+        "\n偏好操作中出现失败：{details}",
+        "\nPreference errors: {details}",
+    ),
+    "write.memory_warning": (
+        "\n\n> 系统核验：未能确认本次明确要求的长期记忆已保存。",
+        "\n\n> **Verification:** I couldn't verify that your request was saved to long-term memory.",
+    ),
+    "write.preference_unverified": (
+        "\n未能确认长期偏好更新成功。",
+        "\nI couldn't verify the preference update.",
+    ),
+    "chat.results": ("操作结果：{details}", "Results: {details}"),
+    "chat.choice": (
+        "已收到你的选择，未重复发卡。",
+        "Got your choice. I skipped the duplicate card.",
+    ),
+    "chat.card_missing": (
+        "\n\n> 系统核验：本轮未能交付选项卡；如正文列有选项，可直接回复你的选择。",
+        "\n\n> The options card couldn't be displayed. If the choices are listed above, reply with your pick.",
+    ),
+    "chat.approval": ("等待安全确认：{action}", "Waiting for approval: {action}"),
+    "chat.approved": ("已确认，继续执行…", "Approved. Continuing…"),
+    "chat.resolved": ("审批已结束，继续处理…", "Approval closed. Continuing…"),
+    "chat.error": (
+        "主 Agent 执行异常，请检查服务日志。",
+        "The chat failed. Check the service logs for details.",
+    ),
+    "chat.expired": (
+        "安全审批已过期，相关操作未执行。可点击重试并重新审批。",
+        "Approval expired, so the action did not run. Retry to review it again.",
+    ),
+    "chat.approval_timeout": (
+        "等待安全审批期间执行超时，审批已取消。可点击重试。",
+        "The request timed out while waiting for approval. Approval was cancelled. Please retry.",
+    ),
+    "chat.idle": (
+        "模型长时间无响应，已因静默超时结束本轮。可点击重试。",
+        "The model stopped responding. Please retry.",
+    ),
+    "chat.timeout": (
+        "模型调用超时，本轮已结束。可点击重试。",
+        "The model request timed out. Please retry.",
+    ),
+    "chat.provider_error": (
+        "{provider} 调用失败，请检查登录、模型权限或网络。",
+        "The request to {provider} failed. Check your sign-in, model access or network connection.",
+    ),
+    "chat.call_failed": (
+        "主 Agent 调用失败（{outcome}）。",
+        "The chat request failed ({outcome}).",
+    ),
+    "chat.unavailable": (
+        "当前主聊执行器已停用或不可用。",
+        "The selected chat provider is disabled or unavailable.",
+    ),
+    "chat.no_vision": (
+        "图片已保存。当前执行器无法读取图片，请切换到支持图片的模型。",
+        "Image saved. Switch to a model that can read images to use it in chat.",
+    ),
+    "chat.no_model": (
+        "当前没有可执行续跑的主聊模型。",
+        "No chat model is available to continue this task.",
+    ),
     "chat.decision": ("已记录你的决定。", "Decision recorded."),
     "check.login": ("已确认登录", "Login confirmed"),
     "check.unverified": ("尚未核实登录状态。", "Login status not verified."),
     "check.no_result": ("尚未取得核验结果。", "No verification result yet."),
     "check.waiting": ("等待授权或登录", "Waiting for authorization or login"),
     "check.failed": ("无法确认", "Unconfirmed"),
+    "chat.approval_cancelled": (
+        "执行超时，审批已取消",
+        "Request timed out. Approval cancelled.",
+    ),
+    "chat.no_reply": ("主 Agent 未生成回复。", "The model returned no reply."),
+    "chat.continuation_failed": (
+        "自动续跑未完成。{error}",
+        "Couldn't continue automatically. {error}",
+    ),
     "chat.stopped": ("已停止回复。", "Reply stopped."),
     "chat.cancelled": ("已取消发送。", "Message cancelled."),
     "chat.interrupted": (

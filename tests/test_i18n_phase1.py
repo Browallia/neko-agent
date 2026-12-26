@@ -337,7 +337,9 @@ def test_prompt_and_first_tool_batch_stay_small(batch_a_home, monkeypatch):
     assert len(core) == len(tool_schemas.CORE_TOOLS) == 13
     schemas = json.dumps(core, ensure_ascii=False)
     assert len(schemas.encode()) < 11500
-    assert not re.search(r"[\u4e00-\u9fff]", schemas)
+    assert not re.search(
+        r"[\u4e00-\u9fff]", json.dumps(tool_schemas.TOOLS, ensure_ascii=False)
+    )
 
 
 @pytest.mark.parametrize(
@@ -495,3 +497,188 @@ def test_probe_status_uses_exit_code_not_display_text():
     assert "Login confirmed" in answer and "exit 0" in answer
     assert not checks._receipt("auth_status", 1, "Authenticated")["ok"]
     assert not checks._receipt("auth_status", None, "Authenticated")["ok"]
+
+
+def test_english_chat_host_receipts_and_approval_status(batch_a_client, monkeypatch):
+    from backend import app as web
+    from backend.api import chat
+
+    statuses = []
+    monkeypatch.setattr(
+        chat.ChatLiveBuffer, "set_status", lambda self, status: statuses.append(status)
+    )
+    monkeypatch.setattr(web, "offline", lambda provider: False)
+    monkeypatch.setattr(web, "_effective_auto_provider", lambda: "ollama")
+    storage.set_settings({"ui_locale": "auto", "reply_language": "en"})
+
+    def run(turn, *args, **kwargs):
+        yield {"approval_required": {"action_summary": "确认 {0}"}}
+        yield {"approval_resolved": {"status": "approved"}}
+        if turn["content"] == "fail":
+            raise RuntimeError("private error")
+        calls = [
+            {"name": "search_memory", "ok": True, "summary": s} for s in ("One", "二")
+        ]
+        yield {"finish": {"reply": "", "tool_calls": calls}}
+
+    monkeypatch.setattr(web.agent, "run_turn", run)
+
+    async def check():
+        async with batch_a_client() as client:
+            for text, expected in (
+                ("go", "Results: One; 二"),
+                ("fail", i18n.t("chat.error", "en")),
+            ):
+                response = await client.post(
+                    "/api/chat/send",
+                    json={"text": text},
+                    headers={"Accept": "text/event-stream", "Accept-Language": "en"},
+                )
+                assert (
+                    expected in response.text and "private error" not in response.text
+                )
+
+    asyncio.run(check())
+    assert statuses == ["Waiting for approval: 确认 {0}", "Approved. Continuing…"] * 2
+
+
+def test_english_preference_failure_and_readback(batch_a_home):
+    from backend import app as web
+
+    def run(prompt):
+        yield {
+            "finish": {
+                "reply": "",
+                "tool_calls": [{"name": "manage_profile", "ok": False}],
+            }
+        }
+
+    result = list(
+        web.guarded_stream(
+            run,
+            "Remember this",
+            language="en",
+            memory_requests=lambda: (("profile", "unsaved fact"),),
+        )
+    )[-1]["finish"]["reply"]
+    assert "Preference errors: Could not save the preference" in result
+    assert "saved to long-term memory" in result
+    assert not re.search(r"[\u4e00-\u9fff；：]", result)
+
+
+def test_automatic_wiki_distillation_and_merge_language(batch_a_home, monkeypatch):
+    from backend.knowledge import wiki_pipeline
+    from backend.runtime import aux_llm
+
+    prompts = []
+
+    def complete(messages, **kwargs):
+        if kwargs["structured"]:
+            return {"should_save": True}
+        prompts.append(messages)
+        return {
+            "title": "Design",
+            "summary": "Overview",
+            "conclusions": "### Details\n\nDesign notes",
+        }
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    storage.set_settings({"reply_language": "en"})
+    with i18n.request_language("zh-CN"), storage.database() as db:
+        page = wiki_pipeline.ingest_to_wiki(
+            db,
+            wiki_pipeline.WikiIngestRequest(
+                kind="turn", space_slug="work", content="架构设计原文"
+            ),
+        )
+        assert page["timeline"][0]["delta"].startswith("Created from")
+        assert wiki_pipeline.structured_merge(
+            page, page, language=i18n.output_language(db)
+        )
+    assert len(prompts) == 2
+    assert all(i18n.output_instruction("en") in m[0]["content"] for m in prompts)
+    assert "架构设计原文" in prompts[0][1]["content"]
+
+
+def test_compaction_language_and_reuse_across_switches(batch_a_home, monkeypatch):
+    from backend.agent import deepseek
+
+    prompts = []
+
+    def complete(messages, **kwargs):
+        prompts.append(messages[0]["content"])
+        return "### Confirmed facts\n- Keep this fact"
+
+    monkeypatch.setattr(deepseek.aux_llm, "complete", complete)
+    storage.set_settings({"reply_language": "en"})
+    summary = deepseek.summarize_context("", "中文原文")
+    assert (
+        i18n.output_instruction("en") in prompts[0]
+        and "### Confirmed facts" in prompts[0]
+    )
+    with storage.database() as db:
+        local = compaction._deterministic_summary(db, summary, [])
+        assert "### Confirmed facts\n- Keep this fact" in local
+        storage.write_settings(db, {"reply_language": "zh-CN"})
+        assert (
+            "### 关键事实与已确认信息\n- Keep this fact"
+            in compaction._deterministic_summary(db, local, [])
+        )
+    deepseek.summarize_context(summary, "English evidence")
+    assert i18n.output_instruction("zh-CN") in prompts[-1]
+
+
+def test_english_dream_punctuation_and_verbatim_evidence():
+    from backend.knowledge import dreaming
+
+    report = dict(
+        language="en",
+        day="2026-12-27",
+        headline="Review",
+        conflicts_text="",
+        brief_note="",
+        todos=[
+            dict(space_name="Work", topic_title="Plan", status="todo", content="Check")
+        ],
+        topics=[
+            dict(
+                space_name="Work",
+                title="Plan",
+                status="active",
+                turn_count=1,
+                subtask_count=0,
+                summary="",
+                key_conclusions=[],
+            )
+        ],
+        insights=[],
+        proposals=[dict(kind="rule", text="Rule", status="accepted")],
+        plugin_signals=[
+            dict(plugin_id="a", plugin_name="A", facts=[dict(fact_id="f", text="Fact")])
+        ],
+        cross_domain_notes=[
+            dict(
+                text="Note",
+                evidence=[
+                    dict(
+                        source="plugin_fact",
+                        plugin_id="a",
+                        fact_id="f",
+                        quote="原话：甲、乙",
+                    )
+                ],
+            )
+        ],
+        plugin_signal_meta=dict(
+            cloud_skipped=[dict(plugin_name="B"), dict(plugin_name="C")]
+        ),
+        stats=dict(active_topics=1, open_todos=1, reclassified_turns=0),
+    )
+    md = dreaming.render_dream_markdown(report)
+    assert "Check (Work · Plan)" in md and "Rule (Accepted)" in md
+    assert "`f`: “原话：甲、乙”" in md and "`f`: Fact" in md and "B, C." in md
+    assert not re.search("[（）：、。]", md.replace("原话：甲、乙", ""))
+    report.pop("language")
+    report["topics"] = []
+    md = dreaming.render_dream_markdown(report)
+    assert "Check（Work · Plan）" in md and "B、C。" in md

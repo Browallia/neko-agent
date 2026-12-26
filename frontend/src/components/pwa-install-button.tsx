@@ -46,8 +46,8 @@ function InstallButton({ install }: { install: InstallControl }) {
           </p>
           <ul>
             <li><strong>{tr("Chrome 桌面")}</strong>{tr("：右上角「⋮」→「投放、保存和分享」→「将页面安装为应用」（如有此选项）。")}</li>
-            <li><strong>Safari（Mac）</strong>{tr("：「文件」→「添加到程序坞」。")}</li>
-            <li><strong>Safari（iPhone / iPad）</strong>{tr("：「分享」→「添加到主屏幕」。如有「作为网页 App 打开」开关，请打开它。")}</li>
+            <li><strong>{tr("Safari（Mac）")}</strong>{tr("：「文件」→「添加到程序坞」。")}</li>
+            <li><strong>{tr("Safari（iPhone / iPad）")}</strong>{tr("：「分享」→「添加到主屏幕」。如有「作为网页 App 打开」开关，请打开它。")}</li>
           </ul>
         </ModalDialog>
       )}

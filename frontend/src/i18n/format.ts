@@ -1,5 +1,12 @@
 import { getLocale, tr } from "./index.ts";
 
+// getUTCDay is Sunday-first. Compact Chinese chart labels omit 周 on narrow axes.
+const week = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
+export function shortWeekday(day: number) {
+  const key = week[day];
+  return key ? (getLocale() === "zh-CN" ? key[1] : tr(key)) : "";
+}
+
 const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
 export function metric(value: number) {
   return Number.isFinite(value) ? compact.format(value) : "—";

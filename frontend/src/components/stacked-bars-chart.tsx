@@ -1,4 +1,4 @@
-import { tr } from "../i18n/index.ts";
+import { getLocale, tr } from "../i18n/index.ts";
 import { ChevronLeft, ChevronRight, Hand, X } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { StackedBarsData, StackedBarsItem } from "../lib/chat-types";
@@ -50,7 +50,7 @@ function ChartDetail({ id, item, parts, total, format, delta, first, last, switc
     <header className="sbc-detail-head">
       <div className="sbc-detail-heading" id={`${id}-title`} aria-live="polite">
         {item.date && <b><time dateTime={item.date} title={item.date}>
-          {day.monthDay} {tr("周")}{day.weekday}
+          {day.monthDay} {day.weekday && tr("周{0}", day.weekday)}
         </time></b>}
         {item.label && <b>{item.label}</b>}
         <strong>{total}</strong>
@@ -204,12 +204,12 @@ export function StackedBarsChart({ chart, variant }: { chart: StackedBarsData; v
               </span>
               <span className="sbc-date" aria-hidden="true">
                 {item.date ? <time dateTime={item.date}>
-                  <b><span className="sbc-date-prefix">{tr("周")}</span>{date.weekday}</b>
+                  <b>{getLocale() === "zh-CN" && date.weekday && <span className="sbc-date-prefix">{tr("周")}</span>}{date.weekday}</b>
                   <span><span className="sbc-date-prefix">{date.monthDay.slice(0, 3)}</span>{date.day}</span>
                 </time> : <><b>{item.label}</b>{item.sublabel && <span>{item.sublabel}</span>}</>}
               </span>
             </>;
-            const description = `${date.title}：${total}`;
+            const description = tr("{0}：{1}", date.title, total);
             const key = `${index}:${item.date ?? item.label}`;
             return interactive ? <button key={key} type="button" className="sbc-column"
               aria-label={description} aria-expanded={active} aria-controls={active ? detailId : undefined}
@@ -237,7 +237,7 @@ export function StackedBarsChart({ chart, variant }: { chart: StackedBarsData; v
     </> : interactive && <p className="sbc-hint"><Hand aria-hidden="true" />{tr("轻触柱子或日期查看详情")}</p>}
     {items.length > capacity && <nav className="sbc-page" aria-label={tr("图表分页")}>
       <ChartControl label={tr("上一页数据")} disabled={start === 0} onClick={() => { close(); setAnchor(start - 1); }}><ChevronLeft /></ChartControl>
-      <span aria-live="polite">{tr("第")} {start + 1}–{end} {tr("列 /")} {items.length} {tr("列")}</span>
+      <span aria-live="polite">{tr("第 {0}–{1} 列 / {2} 列", start + 1, end, items.length)}</span>
       <ChartControl label={tr("下一页数据")} disabled={end === items.length} onClick={() => { close(); setAnchor(end); }}><ChevronRight /></ChartControl>
     </nav>}
   </figure>;

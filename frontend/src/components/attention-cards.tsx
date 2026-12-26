@@ -14,7 +14,7 @@ export function AttentionCards({ cards }: { cards: AttentionCard[] }) {
           {card.summary && <p>{card.summary}</p>}
           {link && <a href={link.href}>{link.label} <ArrowUpRight size={15} aria-hidden /></a>}
           {card.receipts.length > 0 && <details>
-            <summary>{tr("查看回执（")}{card.receipts.length}）</summary>
+            <summary>{tr("查看回执（{0}）", card.receipts.length)}</summary>
             {card.receipts.map((text, i) => <p key={i}>{text}</p>)}
           </details>}
         </section>

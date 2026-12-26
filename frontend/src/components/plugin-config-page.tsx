@@ -372,7 +372,7 @@ function PluginConfigForm({ plugin, busy, save, formVersion, patch, setPatch, pr
         {hasDraft && <>
           <span className="plugin-unsaved">{tr("有未保存的更改")}</span>
           <button type="button" className="pill" disabled={busy} onClick={reset}>{tr("重置")}</button>
-          {missing.length > 0 && <small>{tr("待填写：")}{missing.map(([name, field]) => field.title || name).join("、")}</small>}
+          {missing.length > 0 && <small>{tr("待填写：{0}", missing.map(([name, field]) => field.title || name).join(tr("、")))}</small>}
         </>}
         {feedback}
         {blockedAction && <small className="plugin-feedback" role="alert">{tr("请先保存配置，再执行此操作")}</small>}
@@ -395,7 +395,7 @@ function PluginConfigForm({ plugin, busy, save, formVersion, patch, setPatch, pr
         <fieldset disabled={busy} className="plugin-config">
           {!configurable && <p className="plugin-group plugin-empty">{tr("此插件无需额外配置，开启即可使用")}</p>}
           {configurable && plugin.status === "needs_config" && !hasDraft && missing.length > 0 &&
-            <p className="plugin-config-notice">{tr("待填写：")}{missing.map(([name, field]) => field.title || name).join("、")}</p>}
+            <p className="plugin-config-notice">{tr("待填写：{0}", missing.map(([name, field]) => field.title || name).join(tr("、")))}</p>}
           {renderFields(segmented)}
           {Array.from(groups, ([group, fields]) => {
             const title = group.replace(/\bAdvanced\b/gi, tr("高级"));

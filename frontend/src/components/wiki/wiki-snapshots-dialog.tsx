@@ -41,7 +41,7 @@ export function WikiSnapshotsDialog({ api, onDismiss, onRollback, allowRollback,
   return <WikiDialog title={selected ? tr("确认全库级回滚") : tr("快照历史")} onDismiss={onDismiss} busy={pending}>
     {error && <p role="alert">{error}</p>}
     {selected ? <>
-      <p>{tr("将整个 Wiki恢复到快照")} <code>{selected.sha}</code>（{selected.message}，<time dateTime={selected.date}>{selected.date.slice(0, 16).replace("T", " ")}</time>{tr("）。系统会先保存当前状态的快照。")}</p>
+      <p>{tr("将整个 Wiki恢复到快照")} <code>{selected.sha}</code>{tr("（{0}，", selected.message)}<time dateTime={selected.date}>{selected.date.slice(0, 16).replace("T", " ")}</time>{tr("）。系统会先保存当前状态的快照。")}</p>
       <div className="wiki-action-row">
         <button disabled={pending} onClick={() => { select(undefined); setError(""); }}>{tr("返回快照列表")}</button>
         <button disabled={pending} className="wiki-danger" onClick={rollback}>{pending ? tr("正在回滚…") : tr("确认回滚整个 Wiki")}</button>

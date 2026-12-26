@@ -87,7 +87,7 @@ export function QuickSearchDialog({ api, initialScope, onDismiss, onOpen, onQuot
         const items = data?.groups[group];
         if (!items?.length) return null;
         return <section key={group} aria-label={title}>
-          <h3>{title}<span>{items.length} {tr("条")}</span></h3>
+          <h3>{title}<span>{tr("{0} 条", items.length)}</span></h3>
           {items.map(item => {
             const index = results.indexOf(item);
             const meta = detail(item);

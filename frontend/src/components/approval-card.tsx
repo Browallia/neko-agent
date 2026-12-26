@@ -60,7 +60,7 @@ export function ApprovalCard({
       <div
         className={"ac-receipt " + receipt.icon}
         role="status"
-        aria-label={`${receipt.label}：${receipt.detail}`}
+        aria-label={tr("{0}：{1}", receipt.label, receipt.detail)}
       >
         {receipt.icon === "approved" ? (
           <CheckCircle2 aria-hidden="true" />

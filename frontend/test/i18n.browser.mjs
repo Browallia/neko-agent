@@ -54,6 +54,12 @@ test("Chinese boot, lazy English, cross-tab updates and independent replies", as
   await boot.route("**/assets/*.js", route => route.abort());
   await boot.goto(url);
   assert.equal(await boot.locator("html").getAttribute("lang"), "en");
+  await boot.addInitScript(() => {
+    localStorage.setItem("neko.ui_locale", "auto");
+    Object.defineProperty(navigator, "languages", { value: [] });
+  });
+  await boot.reload();
+  assert.equal(await boot.locator("html").getAttribute("lang"), "en");
   await boot.close();
 
   for (const [label, empty] of [["Tasks", "No background tasks yet"], ["Schedules", "No watches yet."]]) {

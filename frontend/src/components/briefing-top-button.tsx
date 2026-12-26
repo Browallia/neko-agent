@@ -37,7 +37,7 @@ export function BriefingTopButton({
     ? tr("尚未生成早报，点击前往定时设置")
     : isToday
       ? tr("定位到今日早报")
-      : tr("定位到最近早报{0}", date ? `（${date}）` : "");
+      : date ? tr("定位到最近早报（{0}）", date) : tr("定位到最近早报");
   const accessibleLabel = showAttention ? tr("{0}，含待处理提案或 Wiki 更新", description) : description;
 
   function openBriefing() {

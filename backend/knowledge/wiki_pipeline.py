@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 
 from fastapi import HTTPException
 
-from backend.core import config, storage
+from backend.core import config, i18n, storage
 from backend.knowledge import wiki, wiki_engine
 from backend.knowledge.router import SECRET
 from backend.runtime import aux_llm
@@ -136,13 +136,13 @@ def _text(raw, field):
     return value.strip() if isinstance(value, str) else ""
 
 
-def _fallback(content, event):
+def _fallback(content, event, *, en):
     paragraphs = re.split(r"\n\s*\n", content.strip())
     lead = next((p for p in paragraphs if not p.startswith(("#", "|", "```"))), "")
     summary = event.summary or _brief(str(event.closeout.get("answer") or lead or content), 180)
     body = event.conclusions or content
     if body.strip() == summary:
-        heading = "复盘结果" if event.kind == "echo_review" else "要点"
+        heading = ("Review" if en else "复盘结果") if event.kind == "echo_review" else ("Key points" if en else "要点")
         body = f"### {heading}\n\n- {body}"
     rule = ""
     if event.kind in ("offline", "manual"):
@@ -183,14 +183,18 @@ def _complete(prompt, payload, *, structured, timeout):
     )
 
 
-def structured_merge(target, source):
+def _distill_prompt(language):
+    return _DISTILL_PROMPT + "\n" + i18n.output_instruction(language)
+
+
+def structured_merge(target, source, *, language=i18n.DEFAULT_LANGUAGE):
     """Fuse two complete Wiki pages using the ingestion pipeline's output format."""
     fields = ("id", "title", "summary", "conclusions", "discipline_rule", "entities", "as_of", "review_after")
     payload = {
         "existing_page": {key: target[key] for key in fields},
         "incoming_page": {key: source[key] for key in fields},
     }
-    prompt = _DISTILL_PROMPT + (
+    prompt = _distill_prompt(language) + (
         "\n本次输入是两篇完整 Wiki 专页。融合 existing_page 与 incoming_page，"
         "保留双方仍有效的事实、数据表、规则、局限与双链，明确标注各自时间基准。"
         "若合并会丢失关键信息，可以超过建议字数。"
@@ -215,12 +219,11 @@ def structured_merge(target, source):
         review_after = date.fromisoformat(_text(merged, "review_after")).isoformat()
     except ValueError:
         pass
+    rules = dict.fromkeys(filter(None, (target["discipline_rule"], source["discipline_rule"])))
     return {
         "summary": _brief(_text(merged, "summary") or target["summary"] or source["summary"], 180),
         "conclusions": wiki_engine._demote_headings(body),
-        "discipline_rule": _text(merged, "discipline_rule") or "。".join(dict.fromkeys(filter(
-            None, (target["discipline_rule"], source["discipline_rule"])
-        ))),
+        "discipline_rule": _text(merged, "discipline_rule") or (". " if language == "en" else "。").join(rules),
         "as_of": _text(merged, "as_of")[:40] or target["as_of"] or source["as_of"],
         "review_after": review_after,
         "evolution_delta": _brief(_text(merged, "evolution_delta"), 120),
@@ -279,6 +282,7 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
     if duplicate:
         return wiki.page(db, duplicate["id"])
 
+    language = i18n.output_language(db)
     target_id = event.wiki_page_id
     existing, _ = _target(db, space, title, target_id)
     # Offline saving is local. Never run inference while the caller holds a transaction.
@@ -331,7 +335,7 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
         old_fields = ("summary", "conclusions", "discipline_rule", "as_of", "edit_lock")
         if existing:
             payload["existing_page"] = {key: existing[key] for key in old_fields}
-        distillation = _parse_distillation(_complete(_DISTILL_PROMPT, payload, structured=False, timeout=75))
+        distillation = _parse_distillation(_complete(_distill_prompt(language), payload, structured=False, timeout=75))
         if SECRET.search(wiki.dump(distillation)):
             distillation = {}
         has_body = any(_text(distillation, key) for key in ("conclusions", "body", "conclusion"))
@@ -378,7 +382,7 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
     if event.wiki_page_id and (not existing or existing["id"] != event.wiki_page_id):
         raise HTTPException(404, "Wiki 页面不存在")
 
-    result = _persist(db, event, existing, space, slug, title, stamp, content, raw, source_path, distillation)
+    result = _persist(db, event, existing, space, slug, title, stamp, content, raw, source_path, distillation, language)
     if event.subtask_id:
         db.execute(
             """UPDATE subtasks SET runner_meta=json_remove(runner_meta,'$.wiki_status')
@@ -388,9 +392,10 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
     return result
 
 
-def _persist(db, event, existing, space, slug, title, stamp, content, raw, path, distillation):
+def _persist(db, event, existing, space, slug, title, stamp, content, raw, path, distillation, language):
     old = existing or {}
-    fallback = _fallback(content, event)
+    en = language == "en"
+    fallback = _fallback(content, event, en=en)
     summary = (
         event.summary or _text(distillation, "summary")
         or _text(distillation, "conclusion") or fallback["summary"]
@@ -405,17 +410,19 @@ def _persist(db, event, existing, space, slug, title, stamp, content, raw, path,
     delta = _text(distillation, "evolution_delta")
     conflict = _text(distillation, "conflict_note") or old.get("conflict_note", "")
     if existing and wiki.contrary(old["discipline_rule"] + " " + old["summary"], content):
-        conflict = conflict or f"此前「{old['discipline_rule'] or old['summary']}」与本次资料可能冲突，请核对。"
+        previous = old["discipline_rule"] or old["summary"]
+        conflict = conflict or (f"Check for a conflict with the previous entry: “{previous}”." if en
+                                else f"此前「{previous}」与本次资料可能冲突，请核对。")
     if source_only or (existing and event.kind == "echo_review"):
         summary = old["summary"]
         body = old["conclusions"]
         rule = old["discipline_rule"]
         if not source_only:
-            body = f"{body}\n\n### 决策复盘\n\n{content}".strip()
+            body = f"{body}\n\n### {'Decision review' if en else '决策复盘'}\n\n{content}".strip()
     else:
         body = body or fallback["conclusions"]
         if body.strip() == summary.strip():
-            body = f"### 要点\n\n- {body.strip()}"
+            body = f"### {'Key points' if en else '要点'}\n\n- {body.strip()}"
         summary = _brief(summary, 180)
 
     entities = distillation.get("entities")
@@ -434,11 +441,11 @@ def _persist(db, event, existing, space, slug, title, stamp, content, raw, path,
     else:
         kind = "merge" if existing else "create"
     if not existing and event.kind != "echo_review":
-        delta = f"建页 · 沉淀自 {event.title or title}"
+        delta = f"Created from {event.title or title}" if en else f"建页 · 沉淀自 {event.title or title}"
     elif not delta or delta in (summary, body):
         delta = fallback["summary"]
         if delta in (summary, body):
-            delta = f"新增来源 · {event.title or title}"
+            delta = f"Source added · {event.title or title}" if en else f"新增来源 · {event.title or title}"
     source = {
         "kind": "subtask_report" if path.startswith("reports/") else "raw_note",
         "label": event.title or title, "path": path, "created_at": stamp, "chars": len(content),

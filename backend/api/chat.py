@@ -576,8 +576,7 @@ class ChatScheduler:
                 def replies():
                     with database() as db:
                         inputs = self._inputs(db, ids, budget=execution.mention_budget, execution=execution)
-                    with i18n.request_language(meta.accept_language):
-                        yield from self.reply_events(turn, execution, inputs)
+                    yield from self.reply_events(turn, execution, inputs)
 
                 start_chat(
                     self.app, lock, turn, replies, execution=execution, merged_ids=ids[:-1],
@@ -593,6 +592,7 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
     loop = asyncio.get_running_loop()
     execution = execution or ChatExecution(turn["id"], turn["id"], None)
     cancel_token = execution.cancel_token
+    header = execution.meta.accept_language if execution.meta else ""
 
     def emit(payload):
         with execution.association_lock:
@@ -600,10 +600,14 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
             if "delta" in payload and payload["delta"]:
                 execution.live_buffer.append(payload["delta"])
             status = payload.get("status")
-            if approval := payload.get("approval_required"):
-                status = f"等待安全确认：{approval['action_summary']}"
-            elif approval := payload.get("approval_resolved"):
-                status = "已确认，继续执行…" if approval["status"] == "approved" else "审批已结束，继续处理…"
+            if payload.get("approval_required") or payload.get("approval_resolved"):
+                # Approval callbacks can also arrive from outside the producer thread.
+                with i18n.request_language(header), database() as db:
+                    if approval := payload.get("approval_required"):
+                        status = i18n.ui_text(db, "chat.approval", action=approval["action_summary"])
+                    else:
+                        approved = payload["approval_resolved"]["status"] == "approved"
+                        status = i18n.ui_text(db, "chat.approved" if approved else "chat.resolved")
             if status:
                 execution.live_buffer.set_status(status)
             subtask = (payload.get("tool_result") or {}).get("subtask")
@@ -626,6 +630,9 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
         if legacy is not None and payload:
             legacy.emit(payload)
 
+    # run_in_executor does not inherit ContextVars. Keep the request language
+    # through generator close, exception handling and the final database write.
+    @i18n.request_language(header)
     def produce():
         set_current_cancel_token(cancel_token)
         sctx = execution.safety = SafetyContext(
@@ -647,7 +654,8 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
                     emit(ev)
         except Exception:
             logger.exception("Chat generation failed for message %s", execution.reply_message_id)
-            error = "主 Agent 执行异常，请检查服务日志。"
+            with database() as db:
+                error = i18n.ui_text(db, "chat.error")
         finally:
             set_current_cancel_token(None)
             execution.live_buffer.flush()

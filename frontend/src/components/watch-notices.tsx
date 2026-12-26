@@ -43,7 +43,7 @@ export function WatchDigest({ items, overflowCount, ask }: {
     <h3><Sunrise aria-hidden="true" />{tr("昨夜汇总与盯梢变化")}</h3>
     <DigestList items={items.slice(0, 3)} ask={ask} />
     {items.length > 3 && <details className="watch-disclosure">
-      <summary>{tr("展开其余")} {items.length - 3} {tr("条")} <ChevronDown aria-hidden="true" /></summary>
+      <summary>{tr("展开其余 {0} 条", items.length - 3)} <ChevronDown aria-hidden="true" /></summary>
       <DigestList items={items.slice(3)} ask={ask} />
     </details>}
     {overflowCount > 0 && <p>{tr("这份早报还有")} {overflowCount} {tr("条延后提醒未展开列出。")}</p>}

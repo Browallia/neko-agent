@@ -372,7 +372,7 @@ export function BriefingHistoryPanel({
             </button>
             <span className="briefing-week-label">
               {weeklyData?.period_key === currentWeekKey
-                ? `${weeklyData.period_key}（${weeklyData.start_date.slice(5)} – ${weeklyData.end_date.slice(5)}）`
+                ? tr("{0}（{1} – {2}）", weeklyData.period_key, weeklyData.start_date.slice(5), weeklyData.end_date.slice(5))
                 : currentWeekKey || tr("最近周报")}
             </span>
             <button

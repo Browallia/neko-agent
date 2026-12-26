@@ -1,3 +1,4 @@
+import { shortWeekday } from "../i18n/format.ts";
 import { tr } from "../i18n/index.ts";
 import type { StackedBarsData, StackedBarsItem, StackedBarsTone } from "./chat-types.ts";
 
@@ -12,7 +13,7 @@ export function stackedBarTone(tone: StackedBarsTone | undefined, index: number)
 export function stackedBarDay(item: StackedBarsItem) {
   if (!item.date) return { title: item.label || "", weekday: "", monthDay: "", day: "" };
   const day = new Date(`${item.date}T00:00:00Z`).getUTCDay();
-  const weekday = Number.isFinite(day) ? tr("日一二三四五六")[day] : "";
+  const weekday = shortWeekday(day);
   return {
     title: [item.date, weekday && tr("周{0}", weekday), item.label].filter(Boolean).join(" "),
     weekday,

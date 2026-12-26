@@ -185,7 +185,7 @@ export function ChatComposer({
         <ul className="chat-failed" aria-live="polite">
           {failedChat.map((value, index) => (
             <li key={index}>
-              <span>{tr("发送未确认 ·")} {value.text || value.attachments.map((file) => file.name).join("、")}</span>
+              <span>{tr("发送未确认 ·")} {value.text || value.attachments.map((file) => file.name).join(tr("、"))}</span>
               <button type="button" disabled={!!draft || files.length > 0 || !!quote || !!reference || !!pending || mentions.length > 0 || voiceBusy} onClick={() => {
                 onDraft(value.text);
                 onFiles(value.attachments);

@@ -22,8 +22,9 @@
           try { return localStorage.getItem(key); } catch { return null; }
         }
         const language = read("neko.ui_locale");
+        const languages = globalThis.navigator?.languages;
         const preferred = language === "auto"
-          ? globalThis.navigator?.languages?.find(tag => /^(en|zh)(?:[-_]|$)/i.test(tag))
+          ? (languages?.length ? languages : [globalThis.navigator?.language]).find(tag => /^(en|zh)(?:[-_]|$)/i.test(tag))
           : language;
         document.documentElement.lang = /^(en)(?:[-_]|$)/i.test(preferred || "") ? "en" : "zh-CN";
         if (document.documentElement.lang === "en") document.title = "Neko · Chat";

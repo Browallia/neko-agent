@@ -185,7 +185,7 @@ export function MemorySetting({ kind, api, disabled, notify, openConversation, c
     {restore.invalid ? <>
       <p>{tr("这个版本有不再可用的模型分配。当前偏好没有改动。")}</p>
       <ul>{restore.invalid.map((line, i) => <li key={i}><MemoryInlineText text={line} /></li>)}</ul>
-    </> : <p>{tr("恢复这个版本会替换当前的「")}{label}{tr("」，不会改动其他类别。")}</p>}
+    </> : <p>{tr("恢复这个版本会替换当前的「{0}」，不会改动其他类别。", label)}</p>}
     <div className="memory-actions">
       <button type="button" className="primary" disabled={busy || disabled || outdated} onClick={() => void write("restore", restore)}>
         {restore.invalid ? tr("跳过不可用项并恢复") : tr("确认恢复")}
@@ -224,7 +224,7 @@ export function MemorySetting({ kind, api, disabled, notify, openConversation, c
         value={text} onChange={(event) => setText(event.target.value)} />
       <div className="memory-actions memory-edit-actions">
         {dirty && <button type="button" className="memory-action" disabled={busy} onClick={() => setText(view.content)}>{tr("放弃草稿")}</button>}
-        <button type="button" className="primary" disabled={!dirty || busy || disabled || outdated} onClick={() => void write("save")}>{tr("保存")}{label}</button>
+        <button type="button" className="primary" disabled={!dirty || busy || disabled || outdated} onClick={() => void write("save")}>{tr("保存{0}", label)}</button>
       </div>
     </> : view.entries.length ? <>
       {longList && <div className="memory-filters">

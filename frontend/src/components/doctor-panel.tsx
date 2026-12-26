@@ -71,7 +71,7 @@ export function DoctorPanel({ api, onDismiss, onAction }: { api: AppApi; onDismi
         <div className="batch-doctor-summary" role="status">
           {states.map(status => {
             const count = cards.filter(item => item.status === status).length;
-            return !!count && <span key={status} className="batch-lamp-label" data-lamp={status}><i />{count} {tr("项")}{lamps[status]}</span>;
+            return !!count && <span key={status} className="batch-lamp-label" data-lamp={status}><i />{tr("{0} 项{1}", count, lamps[status])}</span>;
           })}
           <span className="batch-doctor-done">{tr("检查完成")}</span>
         </div>

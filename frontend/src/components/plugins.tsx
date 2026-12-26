@@ -284,7 +284,7 @@ export function PluginNav({ catalog, loadError, active, onClick }: {
     : loadError ? tr("暂无法读取状态") : tr("正在读取状态");
   const attention = catalog?.items.some((item) => item.status === "needs_config" || item.status === "degraded");
   const notice = loadError ? tr("状态更新失败") : attention ? tr("有插件待配置或运行异常") : "";
-  const description = catalog && notice ? `${summary}，${notice}` : summary;
+  const description = catalog && notice ? tr("{0}，{1}", summary, notice) : summary;
 
   return (
     <button className="nav primary-nav plugin-nav" type="button" aria-label={tr("插件中心，{0}", description)}

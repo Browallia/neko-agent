@@ -19,7 +19,7 @@ export function BriefingLooseEnds({ items, date, act, locate }: {
   if (!items.length) return null;
   return <section className="morning-section morning-loose" aria-labelledby={title}>
     <h3 id={title}><Compass aria-hidden="true" /><span>{tr("近一周差点漏掉的事")}</span><small>{items.some(item => item.status === "open") ? tr("还没放进待办") : tr("都已收尾")}</small>
-      <span className="morning-loose-count">{items.length} {tr("项")}</span></h3>
+      <span className="morning-loose-count">{items.length === 1 ? tr("1 项") : tr("{0} 项", items.length)}</span></h3>
     <ul>{items.map(item => <LooseEndRow key={item.id} item={item} date={date} act={act} locate={locate} />)}</ul>
   </section>;
 }

@@ -85,7 +85,7 @@ export function DeliveryGateSettings({ settings, morningEnabled, busy, save }: {
               edit({ delivery_daily_preset: value, ...(value === "custom" && changes.delivery_daily_limit == null && previous != null
                 ? { delivery_daily_limit: String(previous) } : {}) });
             }} />
-            <span><b>{label}</b>{limit != null && <small>{tr("每天")} {limit} {tr("条")}</small>}</span>
+            <span><b>{label}</b>{limit != null && <small>{tr("每天 {0} 条", limit)}</small>}</span>
           </label>)}
         </div>
         {values.delivery_daily_preset === "custom" && <label>{tr("每天最多推送（条）")}<input type="number" min={1} max={100}

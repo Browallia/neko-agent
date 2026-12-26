@@ -110,7 +110,7 @@ export function SpaceTopicsView({ data, error, searched, locate, quote, open, ..
       {error && <p role="alert">{error}</p>}
       {data.topics.map((topic) => <TopicCard key={topic.id} topic={topic} open={open} {...actions} />)}
       {data.ungrouped_turns.length > 0 && <details className="topic-card topic-ungrouped">
-        <summary>{tr("待整理记录 ·")} {data.ungrouped_turns.length} {tr("条")} <ChevronDown /></summary>
+        <summary>{tr("待整理记录 · {0} 条", data.ungrouped_turns.length)} <ChevronDown /></summary>
         <div className="topic-card-body"><ol className="topic-timeline">
           {data.ungrouped_turns.map((turn) => <li key={turn.id}>
             <time dateTime={turn.created_at}>{shortDay(turn.created_at)}</time>

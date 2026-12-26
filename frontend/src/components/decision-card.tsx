@@ -449,7 +449,7 @@ export function DecisionCard<Id extends number | string>({
                 setDraft={draft => setChecklistDrafts(previous => ({ ...previous, [q.id]: draft }))}
                 locked={locked} allowNote={canInteract && allowCustom} />
               {isMulti && <span className="dc-check-progress" aria-live="polite">
-                {tr("已选")} {checklistDraft(q.id).ids.length} / {q.options.length} {tr("项")}
+                {tr("已选 {0} / {1} 项", checklistDraft(q.id).ids.length, q.options.length)}
                 {(q.min_select ?? 1) > 0 && tr(" · 至少选 {0} 项", q.min_select ?? 1)}
                 {q.max_select != null && tr(" · 最多选 {0} 项", q.max_select)}
               </span>}
@@ -524,7 +524,7 @@ export function DecisionCard<Id extends number | string>({
                         <button
                           type="button"
                           className="dc-inline-confirm"
-                          aria-label={`${dismissMode ? tr("确认关闭") : tr("确认选择")}：${opt.label}`}
+                          aria-label={tr("{0}：{1}", dismissMode ? tr("确认关闭") : tr("确认选择"), opt.label)}
                           disabled={dismissMode ? dismissLocked : locked}
                           onClick={(event) => {
                             // A double click on the row can land on the newly shown button.
@@ -684,7 +684,7 @@ export function DecisionCard<Id extends number | string>({
       {!resolved && canInteract && (allowCustom || allowDelegate || isMulti || hasChecklist || (!closed && onDismiss)) && (
         <div className="dc-footer">
           {hasChecklist && !isMulti && <span className="dc-check-progress" aria-live="polite">
-            {tr("已选")} {selectedCount} / {singleQ.options.length} {tr("项")}
+            {tr("已选 {0} / {1} 项", selectedCount, singleQ.options.length)}
             {minimum > 0 && tr(" · 至少选 {0} 项", minimum)}
             {maximum < singleQ.options.length && tr(" · 最多选 {0} 项", maximum)}
           </span>}

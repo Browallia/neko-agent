@@ -743,6 +743,20 @@ def test_triggered_delivery_fallback_survives_retries(source, outcome):
     assert not continuations.has_ready()
 
 
+@pytest.mark.parametrize(("stopped", "expected"), [
+    (True, "Reply stopped."), (False, "Couldn't continue automatically. The model returned no reply."),
+])
+def test_english_continuation_fallback_preserves_results(source, stopped, expected):
+    storage.set_settings({"ui_locale": "en"})
+    tid = task(source)
+    plan = schedule(source, tid)
+    finish(tid, result="原始结果")
+    _, turn = continuations.next_turn()
+    reply = continuations.finish_delivery(plan["id"], turn["id"], stopped=stopped)["reply"]
+    assert reply.startswith(expected)
+    assert "原始结果" in reply
+
+
 def test_successful_plan_clears_deferred_debt_before_another_plan_cancels(source):
     first, second = task(source), task(source)
     schedule(source, first)

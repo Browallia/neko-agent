@@ -399,7 +399,7 @@ export function MorningBriefingCard({
         return (
           <section className="morning-section morning-proposals" key={section.kind}>
             <div className="morning-wiki-header">
-              <h3><Sparkles aria-hidden="true" />{tr("待确认提案")} <span className="morning-wiki-pill">{items.length} {tr("条")}</span></h3>
+              <h3><Sparkles aria-hidden="true" />{tr("待确认提案")} <span className="morning-wiki-pill">{tr("{0} 条", items.length)}</span></h3>
               <button type="button" className="morning-proposals-open" onClick={openProposals}>
                 {tr("查看详情")} <ChevronRight aria-hidden="true" />
               </button>
