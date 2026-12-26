@@ -2,13 +2,14 @@ import json
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import httpx
 import pytest
 from test_semantic_routing import client, env_home  # noqa: F401
 
 from backend.core import events, storage
-from backend.knowledge import drops, organizer, wiki_pipeline
+from backend.knowledge import drops, organizer, wiki, wiki_pipeline
 from backend.runtime import aux_llm, web_tools
 
 PNG = b"\x89PNG\r\n\x1a\nimage"
@@ -289,3 +290,238 @@ def test_link_only_cannot_create_an_automatic_reminder(client, monkeypatch):  # 
     fn, args = jobs.pop()
     receipt = fn(*args)
     assert (receipt["url_title"], receipt["resolved_target"], receipt["todo_message_id"]) == ("Public article", "space", None)
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_photo_without_vision_never_calls_text_model(client, monkeypatch, queued):  # noqa: F811
+    jobs = []
+    monkeypatch.setattr(organizer, "submit_context", lambda fn, *args: jobs.append((fn, args)) or True)
+    monkeypatch.setattr(aux_llm, "routes", lambda: [("ollama", "vision")] if queued else [("deepseek", "chat")])
+    monkeypatch.setattr(aux_llm, "complete", lambda *a, **k: pytest.fail("pure photo sent without image data"))
+    res = client.post("/api/drops", data={"client_key": "photo"}, files={"file": ("photo.png", PNG)})
+    if queued:
+        assert res.status_code == 202
+        # The route can change between admission and worker execution.
+        monkeypatch.setattr(aux_llm, "routes", lambda: [("deepseek", "chat")])
+        fn, args = jobs.pop()
+        receipt = fn(*args)
+    else:
+        assert res.status_code == 200
+        receipt = res.json()["receipt"]
+    assert not jobs
+    assert (receipt["status"], receipt["resolved_target"], receipt["space_slug"]) == ("done", "space", "daily")
+    assert "原图已存好" in receipt["degraded_note"]
+    assert client.get(f"/api/messages/{receipt['message_id']}/attachment").content == PNG
+    with storage.database() as db:
+        assert not db.execute("SELECT 1 FROM wiki_pages").fetchone()
+
+
+@pytest.mark.parametrize("mode,queue_full", [("builtin", False), ("off", False), ("builtin", True)])
+def test_link_patch_keeps_scraped_title_and_summary_without_refetch(client, monkeypatch, mode, queue_full):  # noqa: F811
+    storage.set_settings({"web_search_mode": "builtin"})
+    jobs = []
+    monkeypatch.setattr(organizer, "submit_context", lambda fn, *args: jobs.append((fn, args)) or True)
+    monkeypatch.setattr(aux_llm, "routes", lambda: [("deepseek", "chat")])
+    url = "https://example.org/saved"
+
+    async def fetch(self, link):
+        assert link == url
+        return {"title": "已抓取的标题", "text": "需要保留的网页资料"}
+
+    monkeypatch.setattr(web_tools.WebTools, "fetch", fetch)
+    monkeypatch.setattr(aux_llm, "complete", lambda *a, **k: {"action": "space", "summary": "已保存的摘要"})
+    assert _post(client, "saved-link", text=url).status_code == 202
+    fn, args = jobs.pop()
+    original = fn(*args)
+    assert (original["url_title"], original["summary"]) == ("已抓取的标题", "已保存的摘要")
+
+    monkeypatch.setattr(web_tools.WebTools, "fetch", lambda *a, **k: pytest.fail("PATCH must not refetch a saved link"))
+    storage.set_settings({"web_search_mode": mode})
+    if queue_full:
+        monkeypatch.setattr(organizer, "submit_context", lambda *args: False)
+
+    def complete(messages, **kwargs):
+        source = json.loads(messages[1]["content"])
+        assert (source["url_title"], source["webpage"], kwargs["images"]) == (original["url_title"], "", ())
+        return {"action": "space", "summary": "不能覆盖已保存的摘要"}
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    path = f"/api/drops/{original['id']}"
+    response = client.patch(path, json={"note": "之后写周报用"})
+    receipt = response.json()["receipt"]
+    if response.status_code == 202:
+        fn, args = jobs.pop()
+        receipt = fn(*args)
+    assert (receipt["url"], receipt["url_title"], receipt["summary"], receipt["note"], receipt["degraded_note"]) == (
+        url, original["url_title"], original["summary"], "之后写周报用", "",
+    )
+    response = client.patch(path, json={"target": "space", "space_slug": "work"})
+    assert response.status_code == 200 and not jobs
+    moved = response.json()["receipt"]
+    assert (moved["space_slug"], moved["url_title"], moved["summary"]) == ("work", original["url_title"], original["summary"])
+    assert client.get("/api/drops").json() == [moved]
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, moved["message_id"])
+        assert turn["reply"] == "已保存的摘要\n之后写周报用"
+
+
+def test_photo_patch_reuses_saved_description_and_summary(client, monkeypatch):  # noqa: F811
+    jobs = []
+    monkeypatch.setattr(organizer, "submit_context", lambda fn, *args: jobs.append((fn, args)) or True)
+    monkeypatch.setattr(aux_llm, "routes", lambda: [("ollama", "vision")])
+    monkeypatch.setattr(aux_llm, "complete", lambda *a, **k: {"summary": "发票照片", "image_description": "午饭花了 68 元"})
+    assert client.post("/api/drops", data={"client_key": "photo"}, files={"file": ("photo.png", PNG)}).status_code == 202
+    fn, args = jobs.pop()
+    receipt = fn(*args)
+    monkeypatch.setattr(aux_llm, "complete", lambda *a, **k: pytest.fail("explicit move should reuse saved vision result"))
+    moved = client.patch(f"/api/drops/{receipt['id']}", json={"target": "space", "space_slug": "life", "note": "报销"})
+    assert moved.status_code == 200 and not jobs
+    item = moved.json()["receipt"]
+    assert (item["summary"], item["degraded_note"]) == ("发票照片", "")
+    assert "image_description" not in item
+    with storage.database() as db:
+        assert db.execute("SELECT amount FROM life_logs WHERE source_msg_id=?", (item["message_id"],)).fetchone()[0] == 68
+
+
+def _run_job(jobs):
+    fn, args = jobs.pop(0)
+    return fn(*args)
+
+
+@pytest.fixture
+def wiki_jobs(monkeypatch):
+    jobs = []
+
+    def submit(fn, *args):
+        jobs.append((fn, args))
+        return True
+
+    monkeypatch.setattr(organizer, "submit_context", submit)
+    monkeypatch.setattr(organizer, "_submit_wiki", submit)
+    return jobs
+
+
+def test_drain_defers_wiki_worker_and_resume_completes_it(client, wiki_jobs):  # noqa: F811
+    response = _post(client, "drain", text="重启后要恢复的原文", target="wiki")
+    assert response.status_code == 202
+    item = _run_job(wiki_jobs)
+    assert item["status"] == "processing" and item["resolved_target"] == "wiki"
+    assert events.set_draining("drop-test", True)
+    try:
+        assert _run_job(wiki_jobs) is None
+        assert client.get("/api/drops").json() == [item]
+        with storage.database() as db:
+            assert db.execute("SELECT wiki_text FROM drop_receipts WHERE id=?", (item["id"],)).fetchone()[0] == "重启后要恢复的原文"
+            assert not db.execute("SELECT 1 FROM wiki_pages").fetchone()
+    finally:
+        events.set_draining("drop-test", False)
+    drops.resume_pending()
+    _run_job(wiki_jobs)
+    saved = _run_job(wiki_jobs)
+    assert (saved["status"], saved["resolved_target"]) == ("done", "wiki") and saved["wiki_page_id"]
+    assert not wiki_jobs
+
+
+def test_wiki_queue_rejection_during_drain_keeps_pending(client, wiki_jobs, monkeypatch):  # noqa: F811
+    def reject(*args):
+        events.set_draining("drop-queue-test", True)
+        return False
+
+    monkeypatch.setattr(organizer, "_submit_wiki", reject)
+    _post(client, "drain-queue", text="保留排队中的归档", target="wiki")
+    try:
+        assert _run_job(wiki_jobs)["status"] == "processing"
+        with storage.database() as db:
+            assert tuple(db.execute("SELECT status,wiki_text FROM drop_receipts").fetchone()) == ("processing", "保留排队中的归档")
+    finally:
+        events.set_draining("drop-queue-test", False)
+
+
+@pytest.mark.parametrize("move,needs_notice", [({"note": "补充午饭支出 68 元"}, False), ({"space_slug": "work"}, True), ({"target": "space"}, True)])
+def test_shared_wiki_retained_notice_only_when_leaving_destination(client, wiki_jobs, move, needs_notice):  # noqa: F811
+    with storage.database() as db:
+        manual = wiki_pipeline.ingest_to_wiki(db, wiki_pipeline.WikiIngestRequest(
+            kind="manual", space_slug="daily", title="shared", content="original wiki content", use_model=False,
+        ))
+    _post(client, "shared-reroute", text="shared", target="wiki")
+    _run_job(wiki_jobs)
+    original = _run_job(wiki_jobs)
+    assert original["wiki_page_id"] == manual["id"]
+    response = client.patch(f"/api/drops/{original['id']}", json=move)
+    revised = _run_job(wiki_jobs) if response.status_code == 202 else response.json()["receipt"]
+    assert revised["status"] == "done"
+    assert ("原记录已移出" in revised["degraded_note"]) == needs_notice
+    if not needs_notice:
+        assert revised["wiki_page_id"] == original["wiki_page_id"]
+    with storage.database() as db:
+        assert "original wiki content" in wiki.page(db, manual["id"])["conclusions"]
+
+
+def test_undo_wins_against_uncommitted_wiki_worker(client, wiki_jobs, monkeypatch):  # noqa: F811
+    reached, proceed = Event(), Event()
+    finish = drops._finish_wiki
+
+    def pause(*args, **kw):
+        reached.set()
+        assert proceed.wait(timeout=5)
+        return finish(*args, **kw)
+
+    monkeypatch.setattr(drops, "_finish_wiki", pause)
+    _post(client, "wiki-race", text="要撤销的原文", target="wiki")
+    item = _run_job(wiki_jobs)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(_run_job, wiki_jobs)
+        try:
+            assert reached.wait(timeout=5)
+            undone = client.post(f"/api/drops/{item['id']}/undo").json()["receipt"]
+            assert undone["status"] == "undone"
+        finally:
+            proceed.set()
+        assert worker.result(timeout=5) == undone
+    with storage.database() as db:
+        assert not db.execute("SELECT 1 FROM wiki_pages").fetchone()
+    assert not list((storage.MEM / "raw").glob(f"drop-{item['id']}-*.md"))
+
+
+def test_deferred_wiki_mirror_removal_without_full_export(env_home, monkeypatch):  # noqa: F811
+    with storage.database() as db:
+        page = wiki_pipeline.ingest_to_wiki(db, wiki_pipeline.WikiIngestRequest(
+            kind="manual", space_slug="daily", title="deleted page", content="original content", use_model=False,
+        ))
+    mirror = wiki.path(page)
+    assert mirror.is_file()
+    monkeypatch.setattr(wiki, "publish_mirror", lambda *a: pytest.fail("full export not requested"))
+    with pytest.raises(RuntimeError, match="rollback"), storage.database() as db:
+        wiki.delete_wiki_page(db, page["id"], after_commit=True, reexport=False)
+        assert mirror.is_file()
+        raise RuntimeError("rollback")
+    assert mirror.is_file()
+    with storage.database() as db:
+        wiki.delete_wiki_page(db, page["id"], after_commit=True, reexport=False)
+        assert mirror.is_file()
+    assert not mirror.exists()
+
+
+@pytest.mark.parametrize("mime,data", [
+    ("image/png", PNG), ("image/jpeg", b"\xff\xd8\xffjpeg"),
+    ("image/gif", b"GIF89aimage"), ("image/webp", b"RIFF\x00\x00\x00\x00WEBPimage"),
+])
+def test_drop_accepts_picker_image_formats_by_content(client, mime, data):  # noqa: F811
+    response = client.post("/api/drops", data={"client_key": "picker"}, files={"file": ("image", data, "application/octet-stream")})
+    assert response.status_code == 200
+    mid = response.json()["receipt"]["message_id"]
+    attachment = client.get(f"/api/messages/{mid}/attachment")
+    assert (attachment.headers["content-type"], attachment.content) == (mime, data)
+    pdf = client.post("/api/drops", data={"client_key": "pdf"}, files={"file": ("fake.png", b"%PDF-1.4", "image/png")})
+    assert pdf.status_code == 415
+
+
+def test_drop_description_migration_preserves_existing_receipts(client):  # noqa: F811
+    original = _post(client, "old-schema", text="已有记录").json()["receipt"]
+    with storage.database() as db:
+        db.execute("ALTER TABLE drop_receipts DROP COLUMN image_description")
+    storage.init()
+    storage.init()
+    assert client.get("/api/drops").json() == [original]
+    with storage.database() as db:
+        assert db.execute("SELECT image_description FROM drop_receipts").fetchone()[0] == ""

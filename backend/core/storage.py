@@ -171,7 +171,7 @@ def database():
                 path.unlink(missing_ok=True)
             except OSError:
                 logger.warning("已撤回记录的附件或原件未能清理")
-        if db.wiki_exports:
+        if db.wiki_exports or db.wiki_removed_pages:
             from backend.knowledge import wiki
 
             try:
@@ -179,7 +179,8 @@ def database():
                 for space, slug in db.wiki_removed_pages:
                     if not db.execute("SELECT 1 FROM wiki_pages WHERE space_slug=? AND slug=?", (space, slug)).fetchone():
                         wiki.path({"space_slug": space, "slug": slug}).unlink(missing_ok=True)
-                wiki.publish_mirror(db, db.wiki_exports)
+                if db.wiki_exports:
+                    wiki.publish_mirror(db, db.wiki_exports)
             except Exception:
                 logger.exception("Wiki 数据已提交，Markdown 镜像发布失败，下次导出将重建镜像")
             finally:
@@ -833,6 +834,7 @@ def init():
                 degraded_note TEXT NOT NULL DEFAULT '',
                 note TEXT NOT NULL DEFAULT '',
                 wiki_text TEXT NOT NULL DEFAULT '',
+                image_description TEXT NOT NULL DEFAULT '',
                 revision INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -859,6 +861,10 @@ def init():
             CREATE INDEX IF NOT EXISTS reply_media_by_sha ON reply_media(sha256);
             CREATE INDEX IF NOT EXISTS reply_media_by_path ON reply_media(rel_path);
         """)
+
+        drop_cols = {r["name"] for r in db.execute("PRAGMA table_info(drop_receipts)")}
+        if "image_description" not in drop_cols:
+            db.execute("ALTER TABLE drop_receipts ADD COLUMN image_description TEXT NOT NULL DEFAULT ''")
 
         task_cols = {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}
         for name in ("due_at", "reminded_at", "completed_at", "summary"):

@@ -208,7 +208,7 @@ def scan(now, report):
             '只输出 JSON {"items":[{"source_message_id":1,"title":"24字以内",'
             '"quote":"逐字摘自用户 content 的80字以内原话","reason":"20字以内"}]}。没有就返回空 items。'
         )}, {"role": "user", "content": json.dumps(redact_secret_fields(payload), ensure_ascii=False)}],
-        structured=True, timeout=30, max_attempts=1,
+        structured=True, timeout=30,
     )
     if not isinstance(review, dict) or not isinstance(drafts := review.get("items"), list):
         return 0

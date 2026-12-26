@@ -1,4 +1,5 @@
 import asyncio
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,7 @@ from test_chat_workflow import JPEG, PNG, SSE, _client, _frames, agent_home  # n
 from backend import app as web
 from backend.api.chat import ChatScheduler, QueuedMeta, _should_coalesce
 from backend.core import events, storage
+from backend.ops import server_ctl
 
 
 async def _idle(scheduler):
@@ -118,13 +120,13 @@ def test_flush_cancel_settings_and_legacy(agent_home, monkeypatch):  # noqa: F81
     ("short", 42, None, False), ("short", None, ({}, "{}"), False), ("short", None, None, True),
 ])
 def test_bypass_control_and_structure(text, reply_to, decision, legacy):
-    assert not _should_coalesce({"content": text, "reply_to": reply_to}, QueuedMeta("codex", "m", False, decision, legacy_request=legacy))
-    assert _should_coalesce({"content": "x" * 119, "reply_to": None}, QueuedMeta("codex", "m", False))
+    assert not _should_coalesce({"content": text, "reply_to": reply_to, "image_count": 0}, QueuedMeta("codex", "m", False, decision, legacy_request=legacy))
+    assert _should_coalesce({"content": "x" * 119, "reply_to": None, "image_count": 0}, QueuedMeta("codex", "m", False))
 
 
-def _put(scheduler, text, *, route=("codex", "m", False), images=0):
+def _put(scheduler, text, *, route=("codex", "m", False), images=0, reply_to=None):
     with storage.database() as db:
-        mid = db.execute("INSERT INTO messages(content,reply,created_at,archived,steer_status) VALUES(?,'','',0,'queued')", (text,)).lastrowid
+        mid = db.execute("INSERT INTO messages(content,reply,created_at,archived,steer_status,reply_to) VALUES(?,'','',0,'queued',?)", (text, reply_to)).lastrowid
         for _ in range(images):
             db.execute("INSERT INTO attachments(message_id,name,mime,data) VALUES(?,'x','image/png',?)", (mid, PNG))
     scheduler.queued_meta[mid] = QueuedMeta(*route)
@@ -151,7 +153,7 @@ def test_incompatible_arrival_flushes_prefix_without_stealing_tail(agent_home, f
     storage.set_settings({"chat_coalesce_window_ms": 2500})
 
     async def verify():
-        a = _put(scheduler, "first", route=first, images=count)
+        a = _put(scheduler, "first", route=first, images=0 if first[0] == "ollama" else count)
         scheduler.kick(a)
         assert scheduler.waiting_ids == [a]
         b = _put(scheduler, "second", route=second, images=count)
@@ -207,5 +209,113 @@ def test_continuous_arrivals_cap_out_of_order_callbacks_and_recover(agent_home, 
         if execution:
             await execution.worker
         assert calls == [first, a, b, last]
+
+    asyncio.run(verify())
+
+
+def test_disabled_coalescing_keeps_normal_continuation_and_steering(agent_home):  # noqa: F811
+    app = SimpleNamespace(state=SimpleNamespace())
+    entered, release = Event(), Event()
+    observed = []
+
+    def reply(turn, execution, inputs):
+        observed.append(([message.id for message in inputs], execution.idle_boundary_id))
+        if len(observed) == 1:
+            entered.set()
+            if not release.wait(timeout=5):
+                pytest.fail("first turn was not released")
+        else:
+            # A later arrival with a quote and code block may still steer when
+            # disabled, just like a structured content already in the backlog.
+            tail = _put(scheduler, "```tail```", reply_to=first)
+            observed.append([message.id for message in scheduler._peek(execution)])
+            scheduler._commit(execution, [tail])
+        yield {"delta": "OK"}
+
+    scheduler = app.state.chat_scheduler = ChatScheduler(app, reply, None, None)
+
+    async def verify():
+        try:
+            scheduler.kick(first)
+            assert await asyncio.to_thread(entered.wait, 5)
+            backlog = [_put(scheduler, "前半段"), _put(scheduler, "长" * 120), _put(scheduler, "引用", reply_to=first)]
+            scheduler.kick(backlog[-1])
+        finally:
+            release.set()
+        await _idle(scheduler)
+        with storage.database() as db:
+            tail, = db.execute("SELECT id FROM messages WHERE content='```tail```'").fetchone()
+        assert observed == [([first], None), (backlog, None), [tail]]
+        assert scheduler.coalescing_snapshot() is None
+
+    first = _put(scheduler, "running")
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("window", [2500, 4000])
+def test_ollama_image_starts_immediately_and_runs_alone(agent_home, window):  # noqa: F811
+    app = SimpleNamespace(state=SimpleNamespace())
+    calls = []
+
+    def reply(turn, execution, inputs):
+        calls.append([(message.id, message.images) for message in inputs])
+        yield {"delta": "OK"}
+
+    scheduler = app.state.chat_scheduler = ChatScheduler(app, reply, None, None)
+    storage.set_settings({"chat_coalesce_window_ms": window})
+
+    async def verify():
+        photo = _put(scheduler, "看图", route=("ollama", "vision", False), images=1)
+        scheduler.kick(photo)
+        assert scheduler.coalescing_snapshot() is None and scheduler.task is not None
+        text = _put(scheduler, "后一句", route=("ollama", "vision", False))
+        scheduler.kick(text)
+        await _idle(scheduler)
+        assert calls == [[(photo, [("image/png", PNG)])], [(text, [])]]
+
+    asyncio.run(verify())
+
+
+def test_cancelling_only_waiting_message_clears_snapshot_without_generation(agent_home, monkeypatch):  # noqa: F811
+    calls = _fake_reply(monkeypatch)
+    storage.set_settings({"chat_coalesce_window_ms": 2500})
+
+    async def verify():
+        subscription = events.subscribe()
+        try:
+            async with _client() as client:
+                mid = (await client.post("/api/chat/send", json={"text": "取消这条"})).json()["turn"]["id"]
+                scheduler = web.app.state.chat_scheduler
+                handle = scheduler.timer
+                assert handle is not None
+                assert (await client.post(f"/api/chat/{mid}/cancel")).json() == {"ok": True}
+                assert handle.cancelled() and scheduler.task is None and not calls
+                assert (await client.get("/api/messages")).json().get("chat_coalescing") is None
+                assert (await client.post("/api/chat/flush")).json() == {"flushed": False}
+                seen = []
+                async with asyncio.timeout(2):
+                    while not seen or seen[-1]["type"] != "chat_done":
+                        seen.append(await subscription[1].get())
+                assert [ev["ids"] for ev in seen if ev["type"] == "chat_coalescing"] == [[mid], []]
+        finally:
+            events.unsubscribe(subscription)
+
+    asyncio.run(verify())
+
+
+def test_drain_controller_clears_wait_without_consuming_durable_messages(agent_home):  # noqa: F811
+    app = SimpleNamespace(state=SimpleNamespace())
+    scheduler = app.state.chat_scheduler = ChatScheduler(app, None, None, None)
+    storage.set_settings({"chat_coalesce_window_ms": 4000})
+
+    async def verify():
+        mid = _put(scheduler, "等待中的消息")
+        scheduler.kick(mid)
+        timer = scheduler.timer
+        assert timer is not None
+        server_ctl.clear_chat_wait(app)
+        assert timer.cancelled() and scheduler.coalescing_snapshot() is None and scheduler.task is None
+        with storage.database() as db:
+            assert db.execute("SELECT steer_status FROM messages WHERE id=?", (mid,)).fetchone()[0] == "queued"
 
     asyncio.run(verify())

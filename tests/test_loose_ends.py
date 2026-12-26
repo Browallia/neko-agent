@@ -1,6 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +8,7 @@ from test_semantic_routing import client, env_home  # noqa: F401
 
 from backend.core import storage
 from backend.knowledge import dreaming, loose_ends, routines, topics
-from backend.runtime import aux_llm
+from backend.runtime import aux_llm, budget_guard
 
 NOW = datetime(2026, 12, 20, 8, tzinfo=UTC)
 
@@ -38,7 +38,7 @@ def _review(monkeypatch, *items):
     calls = []
 
     def respond(messages, **kwargs):
-        assert kwargs == {"structured": True, "timeout": 30, "max_attempts": 1}
+        assert kwargs == {"structured": True, "timeout": 30}
         calls.append(json.loads(messages[1]["content"]))
         return {"items": items if isinstance(items, list) else list(items)}
 
@@ -225,3 +225,67 @@ def test_dreaming_calls_radar_once_and_isolates_errors_or_pause(env_home, monkey
     assert calls == [(NOW, {"headline": "original"})]
     assert routines._dream_with_budget(NOW, "02:30", True, SimpleNamespace(paused=True))[1] == "original"
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("cloud_block", ["token_cap", "fallback_disabled"])
+def test_scan_uses_local_route_when_budget_blocks_first_cloud_route(env_home, monkeypatch, cloud_block):  # noqa: F811
+    monkeypatch.delenv("NEKO_BUDGET_GUARD_DISABLED", raising=False)
+    storage.set_settings({"budget_preset": "custom", "budget_dreaming_tokens": 100, "budget_dreaming_calls": 4,
+                          "budget_dreaming_cloud_fallback": "false"})
+    mid = _add("明天准备预约体检")
+    monkeypatch.setattr(aux_llm, "routes", lambda: [("deepseek", "chat"), ("ollama", "local")])
+    called = []
+
+    async def invoke(provider, model, messages, structured, **kwargs):
+        called.append((provider, model, kwargs["require_local"]))
+        return json.dumps({"items": [_draft(mid, "预约体检", "预约体检")]}), 30, {}
+
+    monkeypatch.setattr(aux_llm, "_invoke", invoke)
+    with budget_guard.dreaming_run() as budget:
+        if cloud_block == "token_cap":
+            with storage.database() as db:
+                budget_guard.record(db, "dreaming", "deepseek", "metered_api", execution=budget.key, calls=1, reported=100)
+        else:
+            budget.local_unavailable = True
+        assert loose_ends.scan(NOW, {}) == 1
+        assert not budget.paused
+        assert budget.cloud_limit_hit == (cloud_block == "token_cap")
+    assert called == [("ollama", "local", True)]
+    item, = _rows()
+    assert item["source_message_id"] == mid
+
+
+def test_naive_local_and_offset_timestamps_use_same_scan_window(env_home, monkeypatch):  # noqa: F811
+    now = NOW.astimezone(timezone(timedelta(hours=8)))
+    start = (now - timedelta(days=7)).astimezone().replace(tzinfo=None)
+    end = now - timedelta(hours=6)
+    local = _add("我准备预约年度体检", created_at=start.isoformat(sep=" "))
+    offset = _add("我准备整理采购发票", created_at=end.isoformat())
+    _add("我准备联系医生", created_at=(start - timedelta(seconds=1)).isoformat(sep=" "))
+    _add("我准备写邮件", created_at=(end + timedelta(seconds=1)).isoformat())
+    calls = _review(monkeypatch, _draft(local, "年度体检", "预约年度体检"), _draft(offset, "采购发票", "整理采购发票"))
+    assert loose_ends.scan(now, {}) == 2
+    assert {row["source_message_id"] for row in calls[0]["candidates"]} == {local, offset}
+
+
+def test_old_dismissed_and_expired_items_purged_even_with_full_open_pool(client, monkeypatch):  # noqa: F811
+    from backend.api import loose_ends as api
+
+    titles = ["预约医生", "整理发票", "联系厂商", "整理账单", "写年度总结", "买生活用品"]
+    drafts = [_draft(_add(f"我准备{title}"), title, title) for title in titles]
+    _review(monkeypatch, *drafts[:3])
+    assert loose_ends.scan(NOW, {}) == 3
+    old_dismissed, old_expired, recent = _rows()
+    loose_ends.transition(old_dismissed["id"], "dismiss", NOW - timedelta(days=91))
+    loose_ends.transition(recent["id"], "dismiss", NOW - timedelta(days=89))
+    with storage.database() as db:
+        db.execute("UPDATE loose_ends SET status='expired',resolved_at=? WHERE id=?",
+                   ((NOW - timedelta(days=91)).isoformat(), old_expired["id"]))
+    calls = _review(monkeypatch, *drafts[3:])
+    assert loose_ends.scan(NOW, {}) == 3
+    assert loose_ends.scan(NOW, {}) == 0 and len(calls) == 1
+    assert not {old_dismissed["id"], old_expired["id"]} & {item["id"] for item in _rows()}
+    monkeypatch.setattr(api, "datetime", SimpleNamespace(now=lambda: NOW))
+    response = client.post(f"/api/loose-ends/{recent['id']}/action", json={"action": "reopen"})
+    assert response.status_code == 409
+    assert [(item["id"], item["status"]) for item in _rows() if item["status"] != "open"] == [(recent["id"], "dismissed")]

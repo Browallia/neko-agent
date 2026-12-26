@@ -233,6 +233,7 @@ def _should_coalesce(row, meta):
     return not (
         meta.decision or meta.legacy is not None or meta.legacy_request or meta.provider == "local"
         or row["reply_to"] is not None or len(text) >= 120 or "\n\n" in text or "```" in text
+        or (meta.provider == "ollama" and row["image_count"])
     )
 
 
@@ -310,12 +311,12 @@ class ChatScheduler:
                 return
             if self.task is not None and not self.task.done():
                 return
-            if flush or message_id is None:
-                self._start(idle=not flush)
+            if flush:
+                self._start()
                 return
             with database() as db:
                 window = _coalesce_window(db)
-                if window:
+                if window and message_id is not None:
                     rows = self._queue(db).fetchall()
                     if not rows:
                         return
@@ -351,7 +352,9 @@ class ChatScheduler:
             if not admitted or self.stopping or events.is_shutting_down():
                 self._clear_wait()
                 return False
-            self._start(idle=True)
+            with database() as db:
+                window = _coalesce_window(db)
+            self._start(idle=bool(window))
             return True
 
     def cancel_queued(self, mid):
