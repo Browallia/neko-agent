@@ -13,16 +13,16 @@ _INJECTION = re.compile(
 )
 _INTENT = re.compile(
     r"(?:请|帮我|并|顺便)?\s*(?:记住|牢记|保存到.{0,8}(?:画像|规则|偏好)|"
-    r"(?:更新|修改|删除|移除|忘掉)(?:我的)?(?:长期)?(?:画像|偏好|规则|路由)|"
-    r"(?:please\s+)?remember\b|(?:update|remove|save)\s+(?:my\s+)?(?:long.term\s+)?preferences?)\s*[:：，,]?\s*",
+    r"(?:更新|修改)(?:我的)?(?:长期)?(?:画像|偏好|规则|路由)|"
+    r"\bremember\b|\b(?:update|save)\s+(?:my\s+)?(?:long.term\s+)?preferences?)\s*[:：，,]?\s*",
     re.IGNORECASE,
 )
-_NEGATED = re.compile(
-    r"(?:不要|不用|不必|无需|别|不|do not|don't|never)\s*$", re.IGNORECASE
-)
 _NEGATION = re.compile(
-    r"不|没|别|禁止|严禁|避免|无需|勿|莫|未|拒绝|省略|"
-    r"\b(?:no|not|never|cannot|without|avoid|omit|prohibit|disable|disallow|[a-z]+n['’]t)\b"
+    r"不要|不能|不必|不用|不|没|别|禁止|严禁|切勿|勿|避免|无需|莫|未|拒绝|阻止|省略|取消|撤销|停止|暂停|"
+    r"\b(?:no|not|never|cannot|without|avoid|omit|disable|disallow|[a-z]+n['’]t|"
+    r"prohibit(?:s|ed|ing|ion)?|forbid(?:s|den|ding)?|refus(?:e[ds]?|ing|al)|"
+    r"stop(?:s|ped|ping)?|prevent(?:s|ed|ing)?|cancel(?:s|l?ed|l?ing)?)\b",
+    re.IGNORECASE,
 )
 _LONG_TERM = re.compile(
     r"^(?:请\s*)?(?:以后|今后|从今以后|长期|默认|from now on)\s*[:：，,]?\s*",
@@ -45,6 +45,32 @@ _INLINE_QUOTE = re.compile(
     r"`+[^`\n]*`+|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|\"[^\"\n]*\""
 )
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_CARD_QUESTION = re.compile(
+    r"^(?:是否记住|要不要记住|是否确认|要不要确认|should (?:i|we) remember)\s*:?\s*",
+    re.IGNORECASE,
+)
+_AFFIRMATIVE = re.compile(
+    r"(?:好(?:的)?|同意|确认|可以)(?:[, ]*(?:请)?(?:执行|记住|更新长期偏好))?|"
+    r"(?:yes|confirmed?|i confirm|go ahead)(?:[, ]+(?:please )?(?:do it|remember it|proceed|go ahead))?"
+)
+_EDIT_PREFIX = (
+    r"(?:(?:请(?:你)?|帮我|替我|麻烦(?:你)?|可以|允许|确认|记住|牢记|以后|今后|直接|"
+    r"\b(?:please|remember|to|you may|go ahead and)\b)\s*(?:[:,]\s*)?)*"
+)
+_DELETE = r"(?:删除|移除|删掉|清除|去掉|忘掉)"
+_QUOTE_PAIRS = ("「」", "『』", "“”", "‘’", '""', "``")
+_EDIT_BOUNDARY = re.compile(
+    rf"{_INLINE_QUOTE.pattern}|(?P<end>[。!?;\n]+|(?<!\w)\.|\.(?!\w))|"
+    r"(?P<contrast>\s*,\s*(?:但是|但|不过|可是|然而|but\b)\s*)"
+)
+_REVOCATION = re.compile(
+    r"(?:这[项次件条个]|该|上述|前面)\s*(?:操作|变更|改动|修改|删除|替换|设置|更新|指令)?"
+    r"\s*(?:就|先|暂时)?(?:取消|撤销|作废|暂停|不要执行|不执行)|"
+    r"^\s*(?:请|先|暂时|现在|还是)*\s*(?:取消|撤销|作废|停止|暂停|不执行|别执行|不要|算了)\s*(?:了|吧)?$|"
+    r"(?:不要|别|不能)\s*(?:这样|这么|照做|执行这项(?:操作|修改))|"
+    r"\b(?:cancel|stop)\s+(?:it|that|the (?:edit|change|operation))\b|"
+    r"^\s*(?:no|never mind|don['’]t|do not)\s*$"
+)
 
 
 class Blocked(ValueError):
@@ -55,7 +81,7 @@ class Blocked(ValueError):
         )
 
 
-def clean_utterance(text):
+def clean_utterance(text, *, strip_quotes=True):
     lines, fence = [], ""
     for line in unicodedata.normalize("NFKC", text or "").splitlines():
         if match := _FENCE.match(line):
@@ -69,7 +95,9 @@ def clean_utterance(text):
             and not line.lstrip().startswith(">")
             and not line.startswith(("    ", "\t"))
         ):
-            lines.append(_URL.sub(" ", _INLINE_QUOTE.sub(" ", line)))
+            if strip_quotes:
+                line = _INLINE_QUOTE.sub(" ", line)
+            lines.append(_URL.sub(" ", line))
     return "\n".join(lines)
 
 
@@ -88,13 +116,17 @@ def _targets(name, args):
     return [str(args.get(k) or "").strip().removeprefix("- ").strip() for k in keys]
 
 
+def _route_slot(key):
+    return rf"(?:{preferences.KEYS[key]}|\b{key}\b)"
+
+
 def _route_matches(text, args):
     key = args.get("key")
     if key not in preferences.KEYS:
         return False
     # Bind slot, action and target in one explicit assignment/removal, not by
     # finding unrelated mentions of the slot and the provider in the same text.
-    slot = rf"(?:{preferences.KEYS[key]}|{key}\b)"
+    slot = _route_slot(key)
     prefix = r"(?:[-*]\s*)?(?:(?:请|帮我|以后|今后|默认|把|将|让|please\b|from now on\b|to\b)\s*)*"
     if args.get("action") == "remove":
         pattern = (
@@ -120,22 +152,30 @@ def _route_matches(text, args):
     )
 
 
+def _normalize(text):
+    return unicodedata.normalize("NFKC", text).casefold().strip()
+
+
+def _literal(candidate):
+    identifier_char = r"[a-z0-9_./:-]"
+    before = rf"(?<!{identifier_char})" if re.fullmatch(identifier_char, candidate[0]) else ""
+    after = rf"(?!{identifier_char})" if re.fullmatch(identifier_char, candidate[-1]) else ""
+    return re.compile(before + re.escape(candidate) + after)
+
+
 def _matches(text, candidate, *, exact=False):
-    text = unicodedata.normalize("NFKC", text).casefold()
-    candidate = unicodedata.normalize("NFKC", candidate).casefold().rstrip("。.!！")
+    text = _normalize(text)
+    candidate = _normalize(candidate).rstrip("。. !")
     # One-character matches or substrings of a different model ID are not evidence.
     if len(candidate) < 2:
         return False
-    negations = 0
-    if not exact:
-        negations = len(_NEGATION.findall(candidate))
-        # Check literal substrings too: “自动合并” occurs inside “不要自动合并”.
-        if negations != len(_NEGATION.findall(text)):
-            return False
-    if (
-        re.search(rf"(?<![a-z0-9_./:-]){re.escape(candidate)}(?![a-z0-9_./:-])", text)
-        if re.fullmatch(r"[a-z0-9_./:-]+", candidate)
-        else candidate in text
+    negations = list(_NEGATION.finditer(text))
+    pattern = _literal(candidate)
+    # Negation in an authorized entry must travel with it. An occurrence of
+    # the candidate can still have a negator before or after its own span.
+    if any(
+        all(hit.start() <= neg.start() and neg.end() <= hit.end() for neg in negations)
+        for hit in pattern.finditer(text.rstrip("。. !"))
     ):
         return True
     # A lexical overlap must not allow external data to change specific limits
@@ -144,6 +184,7 @@ def _matches(text, candidate, *, exact=False):
         exact
         # Token overlap cannot establish the scope of a negation.
         or negations
+        or _NEGATION.search(candidate)
         or _URL.search(candidate)
         or not set(re.findall(r"[0-9]+", candidate)).issubset(
             re.findall(r"[0-9]+", text)
@@ -165,17 +206,16 @@ def _matches(text, candidate, *, exact=False):
 
 
 def _authorized_texts(text):
-    if _NO_SAVE.search(text):
-        return
     parts = _CLAUSE.split(text)
     for i in range(0, len(parts), 2):
         if i + 1 < len(parts) and ("?" in parts[i + 1] or "？" in parts[i + 1]):
             continue
         clause = parts[i].strip()
         for _, value in delivery.memory_requests(clause):
-            yield value
+            if _matches(clause, value, exact=True):
+                yield value
         for match in _INTENT.finditer(clause):
-            if not _NEGATED.search(clause[: match.start()]):
+            if not _NEGATION.search(clause[: match.start()]):
                 yield clause[match.end() :]
         if (match := _LONG_TERM.match(clause)) and _DIRECTIVE.match(
             clause[match.end() :]
@@ -183,9 +223,124 @@ def _authorized_texts(text):
             yield clause[match.end() :]
 
 
+def _operand(value):
+    value = _normalize(value)
+    literal = re.escape(value.rstrip("。. !"))
+    if not literal:
+        return None
+    literal_with_punctuation = re.escape(value)
+    quoted = [
+        re.escape(left) + literal_with_punctuation + re.escape(right)
+        for left, right in _QUOTE_PAIRS
+    ]
+    return "(?:" + "|".join([literal, *quoted]) + ")"
+
+
+def _edit_clauses(text):
+    start = 0
+    for match in _EDIT_BOUNDARY.finditer(text):
+        if match.lastgroup:
+            yield text[start : match.start()].strip(), match[0]
+            start = match.end()
+    yield text[start:].strip(), ""
+
+
+def _revokes_write(text):
+    return bool(_NO_SAVE.search(text)) or any(
+        _REVOCATION.search(piece) for piece in text.split(",")
+    )
+
+
+def _edit_matches(text, action, targets):
+    old = _operand(targets[0])
+    if not old:
+        return False
+    if action == "replace":
+        new = _operand(targets[1])
+        if not new:
+            return False
+        command = (
+            rf"(?:(?:把|将)\s*{old}\s*(?:改成|改为|换成|替换为|替换成)|"
+            rf"(?:替换|更换)\s*{old}\s*(?:为|成)|(?:把|将)\s*{old}\s*为|"
+            rf"replace\s+(?:the\s+)?{old}\s+(?:with|by))\s*{new}"
+        )
+    else:
+        command = (
+            rf"(?:{_DELETE}\s*{old}|(?:把|将)\s*{old}\s*{_DELETE}|"
+            rf"(?:delete|remove|forget)\s+(?:the\s+)?{old})"
+        )
+    pattern = re.compile(_EDIT_PREFIX + command)
+    target = _literal(_normalize(targets[0]).rstrip("。. !"))
+    approved = False
+    for clause, terminator in _edit_clauses(text):
+        if "?" not in terminator and pattern.fullmatch(clause):
+            approved = True
+        elif _revokes_write(_INLINE_QUOTE.sub(" ", clause)):
+            return False
+        elif _NEGATION.search(clause):
+            if target.search(clause):
+                return False
+            if approved and action == "replace" and _contradicts(clause, targets[1]):
+                return False
+    return approved
+
+
+def _contradicts(clause, entry):
+    target = _normalize(entry).rstrip("。. !")
+    return bool(target and _literal(target).search(clause) and not _matches(clause, target, exact=True))
+
+
+def _write_matches(text, name, args, targets, *, confirmed=False):
+    if not targets or not all(targets):
+        return False
+    action = "add" if name == "update_profile" else args.get("action")
+    clean = clean_utterance(text, strip_quotes=False)
+    normalized = _normalize(clean)
+    if name != "manage_routing_rule" and action in ("remove", "replace"):
+        # Keep quotes as operand boundaries. A quoted command cannot match the
+        # affirmative action grammar at the start of a clause.
+        return _edit_matches(normalized, action, targets)
+    unquoted = _INLINE_QUOTE.sub(" ", clean)
+    if any(_revokes_write(clause) for clause, _ in _edit_clauses(_normalize(unquoted))):
+        return False
+    if confirmed:
+        if name == "manage_routing_rule":
+            return _route_matches(text, args)
+        # Bind approval to the displayed entry including all its qualifiers.
+        proposal = _normalize(text).rstrip("。. !")
+        return len(proposal) >= 2 and _normalize(targets[0]).rstrip("。. !") == proposal
+    evidence = list(_authorized_texts(unquoted))
+    clauses = [clause for clause, _ in _edit_clauses(normalized) if _NEGATION.search(clause)]
+    if name == "manage_routing_rule":
+        key = args.get("key")
+        if key not in preferences.KEYS:
+            return False
+        slot = re.compile(_route_slot(key))
+        if any(
+            slot.search(clause)
+            and not any(_route_matches(value, args) for value in _authorized_texts(clause))
+            for clause in clauses
+        ):
+            return False
+        return any(_route_matches(value, args) for value in evidence)
+    target = targets[0]
+    # A later clause can withdraw a write explicitly requested earlier.
+    if any(_contradicts(clause, target) for clause in clauses):
+        return False
+    return any(_matches(value, target) for value in evidence)
+
+
+def _card_proposal(text):
+    proposal = _CARD_QUESTION.sub("", unicodedata.normalize("NFKC", text).strip())
+    proposal = proposal.rstrip("?").strip()
+    if _INLINE_QUOTE.fullmatch(proposal):
+        proposal = proposal.strip("`") if proposal.startswith("`") else proposal[1:-1]
+    return proposal
+
+
 def _confirmed(db, turn, name, args, targets):
     choice = turn.get("_preference_choice") or {}
-    if choice.get("choice") != "remember" or not choice.get("source_id"):
+    if not choice.get("source_id"):
         return False
     from backend.agent.decisions import preference_choice
 
@@ -195,20 +350,15 @@ def _confirmed(db, turn, name, args, targets):
     if resolution.get("reply_message_id") != turn.get("id"):
         return False
     verified = preference_choice(source)
-    if not verified or verified["choice"] != "remember":
+    if not verified or verified["choice"] != choice["choice"]:
         return False
-    authorized = list(_authorized_texts(clean_utterance(verified["request"])))
-    if name == "manage_routing_rule":
-        proposed = re.sub(
-            r"^\s*(?:是否记住|要不要记住)\s*[:：]?\s*", "", verified["conflict"]
-        )
-        proposed = proposed.strip(' \t「」“”『』"？?')
-        return any(_route_matches(text, args) for text in [proposed, *authorized])
-    # A confirmed card is not carte blanche for other preference writes.
-    return all(
-        _matches(verified["conflict"], value, exact=True)
-        or any(_matches(text, value, exact=True) for text in authorized)
-        for value in targets
+    if verified["choice"] == "custom":
+        answer = verified["answer"]
+        if not _AFFIRMATIVE.fullmatch(_normalize(answer).rstrip("。. !")):
+            # A custom instruction carries only the authority of its own words.
+            return _write_matches(answer, name, args, targets)
+    return _write_matches(
+        _card_proposal(verified["conflict"]), name, args, targets, confirmed=True
     )
 
 
@@ -259,22 +409,12 @@ def guard(db, name, args, turn):
             raise Blocked("injection_pattern")
     choice = turn.get("_preference_choice") or {}
     sources = storage.turn_taint_sources(db, *ids, choice.get("source_id"))
-    if sources or choice.get("choice") == "remember" and original is None:
+    if choice.get("choice") in ("remember", "custom"):
         if _confirmed(db, {**turn, "id": mid}, name, args, targets):
             return mid
-        # Replacing/removing an entry requires the old target to be explicitly
-        # anchored too; a similar-sounding rule is not sufficient to forget it.
-        exact = args.get("action") in ("remove", "replace")
-        if (
-            original
-            and all(targets)
-            and any(
-                _route_matches(t, args)
-                if name == "manage_routing_rule"
-                else all(_matches(t, value, exact=exact) for value in targets)
-                for t in _authorized_texts(text)
-            )
-        ):
+        raise Blocked("untrusted_source_guard")
+    if sources:
+        if original and _write_matches(original["content"], name, args, targets):
             storage.mark_turn_tainted(turn_id, "preference:user_anchored", db=db)
             return mid
         raise Blocked("untrusted_source_guard")

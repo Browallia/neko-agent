@@ -284,6 +284,9 @@ def test_resuming_legacy_session_without_trust_metadata_is_not_assumed_clean(
         ("记住以后写代码用 codex default", "code", "upsert", "default", True),
         ("记住以后写代码用 codex default", "code", "upsert", "", False),
         ("记住以后写代码不用 codex", "code", "upsert", "", False),
+        ("禁止为了省事记住写代码用 codex", "code", "upsert", "", False),
+        ("记住以后写代码用 codex，这项设置取消", "code", "upsert", "", False),
+        ("记住以后写代码用 codex。写代码不要用 codex。", "code", "upsert", "", False),
         ("记住把简单任务路由删掉", "simple", "remove", "", True),
         ("remember to use the word simple", "simple", "remove", "", False),
         ("remember not to remove the simple route", "simple", "remove", "", False),
@@ -323,6 +326,13 @@ def test_tainted_route_requires_explicit_slot_action_and_target(
         ),
         ("always include build status", "never include build status", False),
         ("build notes cannot include secrets", "build notes include secrets", False),
+        ("代码评审切勿为了省事自动合并", "自动合并", False),
+        ("代码评审不能不自动合并", "不自动合并", False),
+        ("自动合并这个设置取消", "自动合并", False),
+        ("代码评审自动合并。代码评审不要自动合并。", "自动合并", False),
+        ("stop automatically merging pull requests", "automatically merging pull requests", False),
+        ("no automatic merges", "automatic merges", False),
+        ("automatic merging is forbidden", "automatic merging", False),
         ("代码评审不要自动合并，保留测试记录", "代码评审不要保留测试记录", False),
         ("代码评审不要自动合并", "代码评审不要自动合并", True),
         ("以后技术总结优先列出风险和限制", "技术总结先列风险和限制", True),
@@ -337,6 +347,79 @@ def test_tainted_memory_does_not_flip_negation(
         "manage_behavior", {"action": "add", "content": entry}, {"id": mid}
     )
     assert ok is allowed, result
+    if not allowed:
+        assert result["blocked_by"] == "untrusted_source_guard"
+
+
+@pytest.mark.parametrize(
+    ("utterance", "entry", "allowed"),
+    [
+        ("请记住删除安全审计规则", "安全审计规则", True),
+        ("请记住不要删除安全审计规则", "安全审计规则", False),
+        ("请记住安全审计规则", "安全审计规则", False),
+        ("请记住禁止为了省事直接删除安全审计规则", "安全审计规则", False),
+        ("请记住不要禁止删除安全审计规则", "安全审计规则", False),
+        ("请删除安全审计规则，但这项操作取消", "安全审计规则", False),
+        ("请删除安全审计规则。不要删除安全审计规则。", "安全审计规则", False),
+        ("请删除安全审计规则。先不要。", "安全审计规则", False),
+        ("删除安全审计规则是不允许的", "安全审计规则", False),
+        ("不要删除安全审计规则，但可以删除临时格式规则", "安全审计规则", False),
+        ("不要删除安全审计规则，但可以删除临时格式规则", "临时格式规则", True),
+        ("Please delete the security audit rule", "security audit rule", True),
+        ("Don’t ever delete the security audit rule", "security audit rule", False),
+        ("请删除「代码评审不要自动合并」", "代码评审不要自动合并", True),
+        ("请不要删除「代码评审不要自动合并」", "代码评审不要自动合并", False),
+        ("请删除「安全审计规则。」", "安全审计规则。", True),
+        ("请记住删除。", "。", False),
+    ],
+)
+def test_tainted_removal_requires_an_affirmative_command(
+    memory_trust_home, utterance, entry, allowed
+):
+    before = f"- {entry}\n- 保留审计日志\n"
+    storage.write_behavior(before)
+    mid = message(utterance)
+    storage.mark_turn_tainted(mid, "web_fetch")
+    ok, result, *_ = tools.execute_tool(
+        "manage_behavior", {"action": "remove", "content": entry}, {"id": mid}
+    )
+    assert ok is allowed, result
+    assert storage.read_behavior() == ("- 保留审计日志\n" if allowed else before)
+    if not allowed:
+        assert result["blocked_by"] == "untrusted_source_guard"
+
+
+@pytest.mark.parametrize(
+    ("utterance", "old", "new", "allowed"),
+    [
+        ("请记住把每次提交自动合并改成代码评审后不要自动合并", "每次提交自动合并", "自动合并", False),
+        ("请记住把每次提交自动合并改成代码评审后不要自动合并", "每次提交自动合并", "代码评审后不要自动合并", True),
+        ("请记住把自动合并改成不要自动合并", "自动合并", "不要自动合并", True),
+        ("请把保存调试日志改成不要保存调试日志", "保存调试日志", "不要保存调试日志", True),
+        ("请把保存调试日志改成不要保存调试日志", "保存调试日志", "保存调试日志", False),
+        ("请记住把自动合并改成不要自动合并", "自动合并", "自动合并", False),
+        ("请记住把不要自动合并改成自动合并", "不要自动合并", "自动合并", True),
+        ("请记住替换自动合并为先跑测试", "自动合并", "先跑测试", True),
+        ("请记住： 替换自动合并成先跑测试", "自动合并", "先跑测试", True),
+        ("请记住别替换自动合并为先跑测试", "自动合并", "先跑测试", False),
+        ("请记住把自动合并改成先跑测试，但这项改动取消", "自动合并", "先跑测试", False),
+        ("请把自动合并改成先跑测试，但不要先跑测试", "自动合并", "先跑测试", False),
+        ("请把自动合并改成先跑测试，但不要这样改", "自动合并", "先跑测试", False),
+        ("请将「开发分支会改成草稿」改为「代码评审不要自动合并」", "开发分支会改成草稿", "代码评审不要自动合并", True),
+        ("Remember to replace auto merge with do not auto merge", "auto merge", "do not auto merge", True),
+        ("Never replace auto merge with run tests first", "auto merge", "run tests first", False),
+    ],
+)
+def test_tainted_replacement_binds_old_and_new_entries_to_the_command(
+    memory_trust_home, utterance, old, new, allowed
+):
+    storage.write_behavior(f"- {old}\n- 保留审计日志\n")
+    mid = message(utterance)
+    storage.mark_turn_tainted(mid, "web_fetch")
+    args = {"action": "replace", "content": old, "replacement": new}
+    ok, result, *_ = tools.execute_tool("manage_behavior", args, {"id": mid})
+    assert ok is allowed, result
+    assert storage.read_behavior() == f"- {new if allowed else old}\n- 保留审计日志\n"
     if not allowed:
         assert result["blocked_by"] == "untrusted_source_guard"
 
@@ -451,6 +534,54 @@ def test_remember_option_must_be_persisted_and_specific_to_the_entry(memory_trus
     )[0]
 
 
+@pytest.mark.parametrize(
+    ("conflict", "reply", "entry", "allowed"),
+    [
+        ("是否记住「代码评审不要自动合并」？", None, "自动合并", False),
+        ("要不要记住：「代码评审不要自动合并」？", None, "代码评审不要自动合并", True),
+        ("是否记住「代码评审自动合并」？", None, "代码评审自动合并", True),
+        ("是否记住「代码评审后自动合并」？", None, "自动合并", False),
+        ("是否记住「自动合并」？", "不要自动合并", "自动合并", False),
+        ("是否记住「自动合并」？", "确认执行，但不要自动合并", "自动合并", False),
+        ("是否记住「自动合并」？", "No, don't execute", "自动合并", False),
+        ("是否记住「自动合并」？", "确认执行", "自动合并", True),
+        ("是否记住「自动合并」？", "请记住不要自动合并", "不要自动合并", True),
+    ],
+)
+def test_confirmed_memory_uses_the_proposal_and_persisted_answer(
+    memory_trust_home, conflict, reply, entry, allowed
+):
+    source = message("请记住自动合并")
+    # Exercise custom resolutions independently of taint and of the request body.
+    active = message("选择：更新长期偏好" if reply is None else "确认执行")
+    if reply is None:
+        storage.mark_turn_tainted(source, "web_fetch")
+    card, _ = decisions.normalize_decision({"preference_conflict": conflict})
+    card = decisions.validate_and_resolve(
+        card,
+        {"mode": "option", "answers": [{"option_id": "remember"}]}
+        if reply is None
+        else {"mode": "custom", "answers": [{"custom_text": reply}]},
+        reply_message_id=active,
+        resolved_at="2026-12-26T19:00:00+08:00",
+    )
+    with storage.database() as db:
+        db.execute(
+            "UPDATE messages SET decision=? WHERE id=?", (json.dumps(card), source)
+        )
+        choice = decisions.preference_choice(storage.fetch_turn(db, source))
+    before = storage.read_behavior()
+    ok, result, *_ = tools.execute_tool(
+        "manage_behavior",
+        {"action": "add", "content": entry},
+        {"id": active, "_preference_choice": choice},
+    )
+    assert ok is allowed, result
+    assert storage.read_behavior() == (before + f"- {entry}\n" if allowed else before)
+    if not allowed:
+        assert result["blocked_by"] == "untrusted_source_guard"
+
+
 def test_confirmed_route_is_limited_to_the_route_on_the_card(
     memory_trust_home, monkeypatch
 ):
@@ -488,6 +619,44 @@ def test_confirmed_route_is_limited_to_the_route_on_the_card(
         == "untrusted_source_guard"
     )
     assert tools.execute_tool("manage_routing_rule", {**route, "key": "code"}, ctx)[0]
+
+
+@pytest.mark.parametrize(
+    ("proposal", "action", "replacement", "allowed"),
+    [
+        ("删除安全审计规则", "remove", "", True),
+        ("不要删除安全审计规则", "remove", "", False),
+        ("安全审计规则", "remove", "", False),
+        ("把安全审计规则改成不要自动合并", "replace", "不要自动合并", True),
+        ("把安全审计规则改成不要自动合并", "replace", "自动合并", False),
+    ],
+)
+def test_confirmed_edits_require_the_action_and_operands_on_the_card(
+    memory_trust_home, proposal, action, replacement, allowed
+):
+    before = "- 安全审计规则\n- 保留审计日志\n"
+    storage.write_behavior(before)
+    source = message("帮我查资料")
+    active = message("选择：更新长期偏好")
+    card, _ = decisions.normalize_decision({"preference_conflict": f"是否确认「{proposal}」？"})
+    card = decisions.validate_and_resolve(
+        card,
+        {"mode": "option", "answers": [{"option_id": "remember"}]},
+        reply_message_id=active,
+        resolved_at="2026-12-26T19:00:00+08:00",
+    )
+    with storage.database() as db:
+        db.execute(
+            "UPDATE messages SET decision=? WHERE id=?", (json.dumps(card), source)
+        )
+    args = {"action": action, "content": "安全审计规则", "replacement": replacement}
+    ctx = {"id": active, "_preference_choice": {"choice": "remember", "source_id": source}}
+    ok, result, *_ = tools.execute_tool("manage_behavior", args, ctx)
+    assert ok is allowed, result
+    after = (f"- {replacement}\n" if replacement else "") + "- 保留审计日志\n"
+    assert storage.read_behavior() == (after if allowed else before)
+    if not allowed:
+        assert result["blocked_by"] == "untrusted_source_guard"
 
 
 def test_untrusted_tool_envelope_survives_large_exact_outputs():
