@@ -986,11 +986,22 @@ def _frontmatter_id(text, page_id):
     return header.startswith("---\n") and bool(re.search(rf"^id:[ \t]*{page_id}[ \t]*$", header, re.MULTILINE))
 
 
-@lru_cache(maxsize=256)
+class _HistoricalPathMissing(LookupError):
+    pass
+
+
 def _historical_path(root, sha, page_id):
+    try:
+        return _find_historical_path(root, sha, page_id)
+    except _HistoricalPathMissing:
+        return None
+
+
+@lru_cache(maxsize=256)
+def _find_historical_path(root, sha, page_id):
     repo = WikiGitRepo(root)
     if not repo.available:
-        return None
+        raise _HistoricalPathMissing
     # Let Git search blob contents in one process; verify frontmatter before using a hit.
     hit = repo._run("grep", "-l", "-z", "-E", f"^id:[[:blank:]]*{page_id}[[:blank:]]*$", sha, "--", "*.md")
     prefix = sha + ":"
@@ -1000,7 +1011,8 @@ def _historical_path(root, sha, page_id):
             blob = repo._run("show", f"{sha}:{path}")
             if blob.returncode == 0 and _frontmatter_id(blob.stdout, page_id):
                 return path
-    return None
+    # lru_cache must not remember a miss: Git or a blob read can fail transiently.
+    raise _HistoricalPathMissing
 
 
 class WikiGitRepo:

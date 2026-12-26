@@ -101,7 +101,8 @@ def serialize(db, context, query, reply, tool_trace, *, choice=None):
                 "source_message_id": source,
                 "via": "matched",
             }
-            if entry.rstrip("。！.") in conflict:
+            stripped = entry.rstrip("。！.")
+            if stripped and stripped in conflict:
                 conflict_refs.append({**item, "via": "conflict"})
                 continue
             entry_terms = _terms(entry)

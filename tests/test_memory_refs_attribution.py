@@ -62,6 +62,21 @@ def test_matches_only_injected_captures_prioritizes_tool_and_excludes_greetings(
         ]
 
 
+def test_punctuation_only_entries_do_not_match_a_conflict(memory_trust_home):
+    context = memory_refs.Context()
+    with storage.database() as db:
+        context.capture(
+            db, behavior="- 。！.\n- 使用中文。\n", profile="- 。", wiki_hits=[]
+        )
+        context.injected_profile.add("。")
+        refs = memory_refs.serialize(
+            db, context, "", "", [], choice={"conflict": "原规则：使用中文"}
+        )
+    assert [(r["text"], r["via"]) for r in json.loads(refs)] == [
+        ("使用中文。", "conflict")
+    ]
+
+
 def test_total_byte_bound_and_native_delta_contains_only_new_expanded_hits(
     memory_trust_home,
 ):

@@ -26,7 +26,7 @@ def _view(db, kind):
         "content": content,
         "entries": review.entries(db, kind, content),
         "latest_snapshot_id": versions[0]["id"] if versions else None,
-        "can_undo": len(versions) > 1,
+        "can_undo": review.undo_target(versions, content) is not None,
     }
 
 
@@ -126,10 +126,9 @@ class Rollback(BaseModel):
     skip_invalid_routes: bool = False
 
 
-def _target(db, kind, sid):
+def _target(db, kind, sid, current):
     if sid is None:
-        versions = review.snapshots(db, kind, 2)
-        row = versions[1] if len(versions) > 1 else None
+        row = review.undo_target(review.snapshots(db, kind, 2), current)
     else:
         row = db.execute(
             "SELECT * FROM memory_snapshots WHERE kind=? AND id=?", (kind, sid)
@@ -162,33 +161,32 @@ def _validated_routes(content, *, skip):
 @router.post("/{kind}/rollback")
 def rollback(kind: Kind, body: Rollback | None = None):
     body = body or Rollback()
-    if kind == "instructions":
 
-        def transform(db, original):
-            row = _target(db, kind, body.snapshot_id)
-            text, rules = _validated_routes(
-                row["content"], skip=body.skip_invalid_routes
-            )
-            return text, rules, {"actor": "rollback", "restore": row}
-
-        try:
-            _, (sid, undo_id), _ = edit_instructions(transform)
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from exc
-        return {
-            **get_memory(kind),
-            "ok": True,
-            "snapshot_id": sid,
-            "undo_snapshot_id": undo_id,
-        }
-    with storage.preference_transaction() as db:
-        row = _target(db, kind, body.snapshot_id)
-        sid, undo_id = storage.write_preference(
-            kind, row["content"], db=db, actor="rollback", restore=row
-        )
+    def response(db, receipt):
+        sid, undo_id = receipt
         return {
             **_view(db, kind),
             "ok": True,
             "snapshot_id": sid,
             "undo_snapshot_id": undo_id,
         }
+
+    if kind == "instructions":
+
+        def transform(db, original):
+            row = _target(db, kind, body.snapshot_id, original)
+            text, rules = _validated_routes(
+                row["content"], skip=body.skip_invalid_routes
+            )
+            return text, rules, {"actor": "rollback", "restore": row}
+
+        try:
+            return edit_instructions(transform, respond=response)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+    with storage.preference_transaction() as db:
+        row = _target(db, kind, body.snapshot_id, review.read(kind))
+        receipt = storage.write_preference(
+            kind, row["content"], db=db, actor="rollback", restore=row
+        )
+        return response(db, receipt)

@@ -3,7 +3,7 @@
 import re
 import unicodedata
 
-from backend.agent import delivery
+from backend.agent import delivery, preferences
 from backend.core import retrieval, storage
 
 _INJECTION = re.compile(
@@ -19,6 +19,10 @@ _INTENT = re.compile(
 )
 _NEGATED = re.compile(
     r"(?:不要|不用|不必|无需|别|不|do not|don't|never)\s*$", re.IGNORECASE
+)
+_NEGATION = re.compile(
+    r"不|没|别|禁止|严禁|避免|无需|勿|莫|未|拒绝|省略|"
+    r"\b(?:no|not|never|cannot|without|avoid|omit|prohibit|disable|disallow|[a-z]+n['’]t)\b"
 )
 _LONG_TERM = re.compile(
     r"^(?:请\s*)?(?:以后|今后|从今以后|长期|默认|from now on)\s*[:：，,]?\s*",
@@ -71,9 +75,7 @@ def clean_utterance(text):
 
 def _targets(name, args):
     if name == "manage_routing_rule":
-        return [
-            str(v).strip() for k in ("provider", "model") if (v := args.get(k))
-        ] or [str(args.get("key", ""))]
+        return [str(args[k]) for k in ("key", "provider", "model") if args.get(k)]
     keys = (
         ("note",)
         if name == "update_profile"
@@ -86,12 +88,50 @@ def _targets(name, args):
     return [str(args.get(k) or "").strip().removeprefix("- ").strip() for k in keys]
 
 
+def _route_matches(text, args):
+    key = args.get("key")
+    if key not in preferences.KEYS:
+        return False
+    # Bind slot, action and target in one explicit assignment/removal, not by
+    # finding unrelated mentions of the slot and the provider in the same text.
+    slot = rf"(?:{preferences.KEYS[key]}|{key}\b)"
+    prefix = r"(?:[-*]\s*)?(?:(?:请|帮我|以后|今后|默认|把|将|让|please\b|from now on\b|to\b)\s*)*"
+    if args.get("action") == "remove":
+        pattern = (
+            rf"(?i:{prefix}(?:(?:删除|移除|清除|删掉)\s*{slot}\s*(?:的\s*)?路由|"
+            rf"{slot}\s*(?:的\s*)?路由\s*(?:删除|移除|清除|删掉)|"
+            rf"(?:remove|delete)\s+(?:the\s+)?(?:{slot}\s+route|route\s+{slot})))"
+        )
+    else:
+        if not (provider := args.get("provider")):
+            return False
+        model = args.get("model")
+        target = rf"(?i:{re.escape(provider)})" + (
+            rf"\s+{re.escape(model)}" if model else ""
+        )
+        pattern = (
+            rf"(?i:{prefix}{slot}\s*(?:默认|都|优先|一律)?\s*"
+            rf"(?:交给|切换到|使用|改用|设为|改成|用|走|选|[:=]|use\b))\s*{target}"
+        )
+    return bool(
+        re.fullmatch(
+            pattern, unicodedata.normalize("NFKC", text).strip().rstrip("。.!")
+        )
+    )
+
+
 def _matches(text, candidate, *, exact=False):
     text = unicodedata.normalize("NFKC", text).casefold()
     candidate = unicodedata.normalize("NFKC", candidate).casefold().rstrip("。.!！")
     # One-character matches or substrings of a different model ID are not evidence.
     if len(candidate) < 2:
         return False
+    negations = 0
+    if not exact:
+        negations = len(_NEGATION.findall(candidate))
+        # Check literal substrings too: “自动合并” occurs inside “不要自动合并”.
+        if negations != len(_NEGATION.findall(text)):
+            return False
     if (
         re.search(rf"(?<![a-z0-9_./:-]){re.escape(candidate)}(?![a-z0-9_./:-])", text)
         if re.fullmatch(r"[a-z0-9_./:-]+", candidate)
@@ -102,6 +142,8 @@ def _matches(text, candidate, *, exact=False):
     # or introduce a destination that was stripped from the trusted utterance.
     if (
         exact
+        # Token overlap cannot establish the scope of a negation.
+        or negations
         or _URL.search(candidate)
         or not set(re.findall(r"[0-9]+", candidate)).issubset(
             re.findall(r"[0-9]+", text)
@@ -141,7 +183,7 @@ def _authorized_texts(text):
             yield clause[match.end() :]
 
 
-def _confirmed(db, turn, targets):
+def _confirmed(db, turn, name, args, targets):
     choice = turn.get("_preference_choice") or {}
     if choice.get("choice") != "remember" or not choice.get("source_id"):
         return False
@@ -155,13 +197,17 @@ def _confirmed(db, turn, targets):
     verified = preference_choice(source)
     if not verified or verified["choice"] != "remember":
         return False
+    authorized = list(_authorized_texts(clean_utterance(verified["request"])))
+    if name == "manage_routing_rule":
+        proposed = re.sub(
+            r"^\s*(?:是否记住|要不要记住)\s*[:：]?\s*", "", verified["conflict"]
+        )
+        proposed = proposed.strip(' \t「」“”『』"？?')
+        return any(_route_matches(text, args) for text in [proposed, *authorized])
     # A confirmed card is not carte blanche for other preference writes.
     return all(
         _matches(verified["conflict"], value, exact=True)
-        or any(
-            _matches(text, value, exact=True)
-            for text in _authorized_texts(clean_utterance(verified["request"]))
-        )
+        or any(_matches(text, value, exact=True) for text in authorized)
         for value in targets
     )
 
@@ -213,25 +259,19 @@ def guard(db, name, args, turn):
             raise Blocked("injection_pattern")
     choice = turn.get("_preference_choice") or {}
     sources = storage.turn_taint_sources(db, *ids, choice.get("source_id"))
-    if (
-        sources
-        or turn.get("_native_external_active")
-        or choice.get("choice") == "remember"
-        and original is None
-    ):
-        if _confirmed(db, {**turn, "id": mid}, targets):
+    if sources or choice.get("choice") == "remember" and original is None:
+        if _confirmed(db, {**turn, "id": mid}, name, args, targets):
             return mid
         # Replacing/removing an entry requires the old target to be explicitly
         # anchored too; a similar-sounding rule is not sufficient to forget it.
-        exact = name == "manage_routing_rule" or args.get("action") in (
-            "remove",
-            "replace",
-        )
+        exact = args.get("action") in ("remove", "replace")
         if (
             original
             and all(targets)
             and any(
-                all(_matches(t, value, exact=exact) for value in targets)
+                _route_matches(t, args)
+                if name == "manage_routing_rule"
+                else all(_matches(t, value, exact=exact) for value in targets)
                 for t in _authorized_texts(text)
             )
         ):

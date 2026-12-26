@@ -94,6 +94,69 @@ def test_history_cap_dedup_and_independent_baselines(http):
     assert storage.read_profile() == "# 一\n- 保持这条\n"
 
 
+@pytest.mark.parametrize("kind", ["profile", "behavior", "instructions"])
+@pytest.mark.parametrize("single_snapshot", [True, False])
+def test_default_rollback_restores_latest_snapshot_after_external_edit(
+    http, kind, single_snapshot
+):
+    saved = "# 最近的已保存版本\n- 保留条目\n"
+    manual = "# 外部手改\n- 手动输入\n"
+    latest, _ = storage.write_preference(kind, saved)
+    if single_snapshot:
+        with storage.database() as db:
+            db.execute(
+                "DELETE FROM memory_snapshots WHERE kind=? AND id!=?", (kind, latest)
+            )
+    path = storage.MEM / f"{kind}.md"
+    view_url = f"/api/memory/{kind}"
+    assert http.get(view_url).json()["can_undo"] is not single_snapshot
+
+    path.write_text(manual, encoding="utf8")
+    assert http.get(view_url).json()["can_undo"] is True
+    result = http.post(view_url + "/rollback")
+    assert result.status_code == 200, result.text
+    data = result.json()
+    assert data["content"] == path.read_text() == saved
+    assert (
+        data["snapshot_id"]
+        == data["latest_snapshot_id"]
+        > data["undo_snapshot_id"]
+        > latest
+    )
+    assert http.post(view_url + "/rollback").json()["content"] == manual
+
+
+def test_instructions_rollback_view_is_from_its_own_transaction(http, monkeypatch):
+    restored = "- 主 Agent：local\n"
+    concurrent = "- 主 Agent：local\n- 并发写入的规则\n"
+    sid, _ = preferences.save(restored)
+    latest, _ = preferences.save("- 主 Agent：auto\n")
+
+    def finish_handoff():
+        # Finish runs after the route and SQLite locks are released. Force the
+        # next writer to commit before the rollback request returns.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(preferences.save, concurrent).result(timeout=3)
+
+    monkeypatch.setattr(settings.compaction, "finish_handoff", finish_handoff)
+    result = http.post("/api/memory/instructions/rollback", json={"snapshot_id": sid})
+    assert result.status_code == 200, result.text
+    data = result.json()
+    assert data["content"] == restored
+    assert [entry["text"] for entry in data["entries"]] == ["主 Agent：local"]
+    assert (
+        data["snapshot_id"]
+        == data["latest_snapshot_id"]
+        > latest
+        == data["undo_snapshot_id"]
+    )
+    view = http.get("/api/memory/instructions").json()
+    assert (
+        view["content"] == concurrent
+        and view["latest_snapshot_id"] > data["snapshot_id"]
+    )
+
+
 def test_instructions_rollback_validates_inactive_provider_and_keeps_handoff(
     http, monkeypatch
 ):

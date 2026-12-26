@@ -1,4 +1,5 @@
 import json
+import subprocess
 
 import pytest
 from fastapi import HTTPException
@@ -146,6 +147,30 @@ def test_as_of_finds_renamed_and_deleted_page_by_frontmatter_id(history):
     assert wiki.read_page(pid, old)["slug"] == current["slug"]
     wiki.remove_page(pid)
     assert wiki.read_page(pid, old)["id"] == pid
+
+
+@pytest.mark.parametrize("failing_command", ["grep", "show"])
+def test_historical_path_retries_after_transient_git_failure(
+    history, monkeypatch, failing_command
+):
+    repo, pid, old = history
+    sha = repo.resolve_commit_as_of(old)["sha"]
+    original = wiki_engine.WikiGitRepo._run
+    failed, greps = False, 0
+
+    def run(self, *args):
+        nonlocal failed, greps
+        greps += args[0] == "grep"
+        if not failed and args[0] == failing_command:
+            failed = True
+            return subprocess.CompletedProcess(args, 128, "", "temporary Git failure")
+        return original(self, *args)
+
+    monkeypatch.setattr(wiki_engine.WikiGitRepo, "_run", run)
+    assert repo.read_page_at_commit(sha, page_id=pid) is None
+    assert repo.read_page_at_commit(sha, page_id=pid)["id"] == pid
+    assert repo.read_page_at_commit(sha, page_id=pid)["id"] == pid
+    assert greps == 2  # The transient miss was retried; only the hit was cached.
 
 
 def test_restore_one_page_leaves_other_rows_unchanged(history):

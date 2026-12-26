@@ -101,8 +101,8 @@ def _apply_route(save, patch, previous, current, db):
     return handoff
 
 
-def edit_instructions(transform):
-    """Serialize read/modify/write and keep preference history in the handoff transaction."""
+def edit_instructions(transform, *, respond=None):
+    """Edit instructions and optionally build the response inside the handoff transaction."""
     changed = False
     handoff = None
     with preferences.ROUTE_LOCK, storage.preference_transaction() as db:
@@ -117,9 +117,10 @@ def edit_instructions(transform):
                 handoff = compaction.prepare_handoff(*previous, *current, db)
                 changed = True
         receipt = preferences.save(content, db=db, **options)
+        result = respond(db, receipt) if respond else (rules, receipt, handoff)
     if changed:
         compaction.finish_handoff()
-    return rules, receipt, handoff
+    return result
 
 
 def save_instructions(content, rules):

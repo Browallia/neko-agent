@@ -1098,6 +1098,11 @@ def init():
             PRIMARY KEY(message_id,source))""")
         db.execute("CREATE INDEX IF NOT EXISTS idx_turn_taint_age ON turn_taint(created_at)")
         db.execute("DELETE FROM turn_taint WHERE created_at < datetime('now','-7 days')")
+        db.execute("""CREATE TABLE IF NOT EXISTS native_session_trust(
+            provider TEXT NOT NULL, session_id TEXT NOT NULL,
+            message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+            tainted INTEGER NOT NULL, PRIMARY KEY(provider,session_id))""")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_native_session_trust_mid ON native_session_trust(message_id)")
         attention.ensure_schema(db)
         if "builtin_digest" not in {r[1] for r in db.execute("PRAGMA table_info(plugins)")}:
             db.execute("ALTER TABLE plugins ADD COLUMN builtin_digest TEXT NOT NULL DEFAULT ''")
@@ -2157,6 +2162,29 @@ def iter_trusted_user_utterances(db, *, message_id=None, after_id=None):
     yield from db.execute(f"SELECT id,content,created_at FROM messages WHERE {where} ORDER BY id", params)
 
 
+_USER_ANCHORED = "preference:user_anchored"
+_PRIOR_SESSION_TAINT = "session:prior_taint"
+
+
+def bind_native_session_turn(provider, session_id, message_id, *, resuming):
+    """Make session taint sticky and publish it before a resumed CLI can call MCP."""
+    if not session_id or type(message_id) is not int or message_id <= 0:
+        return
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        # New sessions start clean unless this turn already consumed external data;
+        # a pre-upgrade session of unknown provenance is not assumed clean.
+        direct = db.execute("""SELECT 1 FROM turn_taint WHERE message_id=? AND source NOT IN (?,?)
+            LIMIT 1""", (message_id, _USER_ANCHORED, _PRIOR_SESSION_TAINT)).fetchone()
+        row = db.execute("""INSERT INTO native_session_trust(provider,session_id,message_id,tainted)
+            SELECT ?,?,id,? FROM messages WHERE id=?
+            ON CONFLICT(provider,session_id) DO UPDATE SET message_id=excluded.message_id,
+                tainted=native_session_trust.tainted OR ?
+            RETURNING tainted""", (provider, session_id, resuming or bool(direct), message_id, bool(direct))).fetchone()
+        if resuming and row and row[0]:
+            mark_turn_tainted(message_id, _PRIOR_SESSION_TAINT, db=db)
+
+
 def mark_turn_tainted(message_id, source, *, db=None):
     if type(message_id) is not int or message_id <= 0:
         return
@@ -2166,6 +2194,10 @@ def mark_turn_tainted(message_id, source, *, db=None):
     db.execute("DELETE FROM turn_taint WHERE created_at < datetime('now','-7 days')")
     db.execute("""INSERT INTO turn_taint(message_id,source) SELECT id,? FROM messages WHERE id=?
         ON CONFLICT(message_id,source) DO UPDATE SET created_at=CURRENT_TIMESTAMP""", (source[:100], message_id))
+    if source not in (_USER_ANCHORED, _PRIOR_SESSION_TAINT):
+        # Web/app MCP and bridge tools can record taint after the session event,
+        # even if the CLI turn is cancelled and never saves its session metadata.
+        db.execute("UPDATE native_session_trust SET tainted=1 WHERE message_id=? AND tainted=0", (message_id,))
 
 
 def turn_taint_sources(db, *message_ids):
@@ -2174,7 +2206,7 @@ def turn_taint_sources(db, *message_ids):
         return ()
     return tuple(r[0] for r in db.execute(
         f"SELECT DISTINCT source FROM turn_taint WHERE message_id IN ({','.join('?' for _ in ids)}) "
-        "AND created_at >= datetime('now','-7 days') AND source != 'preference:user_anchored' ORDER BY source", ids
+        "AND created_at >= datetime('now','-7 days') AND source != ? ORDER BY source", (*ids, _USER_ANCHORED)
     ))
 
 

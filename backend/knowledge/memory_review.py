@@ -186,6 +186,15 @@ def _hash(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def undo_target(versions, current):
+    if not versions:
+        return None
+    if versions[0]["content_hash"] != _hash(current):
+        # The current file is a new, as yet unsnapshotted version.
+        return versions[0]
+    return versions[1] if len(versions) > 1 else None
+
+
 def _snapshot(db, kind, text, actor, summary, source):
     # A legacy hand-edited secret must not be copied into the history database.
     safe = redact_secrets(text)

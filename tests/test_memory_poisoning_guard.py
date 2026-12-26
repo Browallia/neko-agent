@@ -167,6 +167,180 @@ def test_native_web_is_tainted_before_adapter_can_call_app_mcp(
         assert "native:web_available" in storage.turn_taint_sources(db, mid)
 
 
+@pytest.mark.parametrize("provider", ["codex", "claude", "dsh"])
+def test_native_session_retains_taint_across_turns_and_clears_on_rotation(
+    memory_trust_home, monkeypatch, provider
+):
+    first = message("请查资料")
+    second = message("请概括成三点")
+    third = message("请记住技术总结先列限制")
+    fresh = message("换个话题")
+    received, results = [], {}
+
+    async def stream(turn, cancel):
+        ctx = json.loads(
+            await asyncio.to_thread(
+                Path(turn.app_mcp_context).read_text, encoding="utf8"
+            )
+        )
+        mid = ctx["turn"]["id"]
+        received.append(turn.session_id)
+        if mid != first:
+            # A native tool may be runnable before the outer bridge sees the session event.
+            results[mid] = await asyncio.to_thread(
+                app_mcp.execute_mcp_call,
+                "manage_behavior",
+                {
+                    "action": "add",
+                    "content": "技术总结先列限制" if mid == third else "回复先列主题",
+                },
+                ctx,
+            )
+        yield RuntimeEvent(
+            "session",
+            "new" if mid == fresh else "shared",
+            {"resumed": bool(turn.session_id)},
+        )
+        yield RuntimeEvent("delta", "收到。")
+        yield RuntimeEvent("done")
+
+    monkeypatch.setattr(
+        cli_chat,
+        "get_adapter",
+        lambda _: SimpleNamespace(supports_mcp=True, stream=stream),
+    )
+    monkeypatch.setattr(cli_chat.dsh_acp, "main_loop", lambda: None)
+
+    def run(mid, prefix="prefix"):
+        list(
+            cli_chat.stream(
+                provider,
+                "default",
+                [{"role": "user", "content": "本轮请求"}],
+                [],
+                prefix_hash=prefix,
+                mcp_turn_ctx={"turn": {"id": mid}},
+                web_settings=WebSearchConfig.parse({"web_search_mode": "builtin"}),
+            )
+        )
+
+    run(first)
+    # A bridge tool can report taint after the CLI stream has finished. Its
+    # session must remember even after the original turn taint has expired.
+    storage.mark_turn_tainted(first, "web:web_fetch")
+    with storage.database() as db:
+        db.execute("UPDATE turn_taint SET created_at=datetime('now','-8 days')")
+    run(second)
+    run(third)
+    run(fresh, prefix="new prefix")
+
+    assert received == ["", "shared", "shared", ""]
+    assert results[second]["blocked_by"] == "untrusted_source_guard"
+    assert results[third]["ok"] and results[fresh]["ok"]
+    with storage.database() as db:
+        assert not storage.turn_taint_sources(db, first, fresh)
+        assert storage.turn_taint_sources(db, second, third) == ("session:prior_taint",)
+
+
+def test_session_binding_ignores_user_anchoring_and_does_not_taint_fallback(
+    memory_trust_home,
+):
+    first, second, third = (message(text) for text in ("首次", "复用", "再复用"))
+    storage.bind_native_session_turn("codex", "old", first, resuming=False)
+    storage.mark_turn_tainted(first, "preference:user_anchored")
+    storage.bind_native_session_turn("codex", "old", second, resuming=True)
+    with storage.database() as db:
+        assert not storage.turn_taint_sources(db, second)
+    storage.mark_turn_tainted(second, "web:web_fetch")
+    with storage.database() as db:
+        db.execute("DELETE FROM messages WHERE id=?", (second,))
+    # A failed resume can fall back to a new ID during the same round. A mere
+    # inherited marker must not make that fresh history permanently tainted.
+    storage.bind_native_session_turn("codex", "old", third, resuming=True)
+    storage.bind_native_session_turn("codex", "fallback", third, resuming=False)
+    fourth = message("继续新会话")
+    storage.bind_native_session_turn("codex", "fallback", fourth, resuming=True)
+    with storage.database() as db:
+        assert storage.turn_taint_sources(db, third) == ("session:prior_taint",)
+        assert not storage.turn_taint_sources(db, fourth)
+
+
+def test_resuming_legacy_session_without_trust_metadata_is_not_assumed_clean(
+    memory_trust_home,
+):
+    mid = message("续接旧会话")
+    storage.bind_native_session_turn("codex", "pre-upgrade", mid, resuming=True)
+    with storage.database() as db:
+        assert storage.turn_taint_sources(db, mid) == ("session:prior_taint",)
+
+
+@pytest.mark.parametrize(
+    ("utterance", "key", "action", "model", "allowed"),
+    [
+        ("记住以后写代码用 codex", "code", "upsert", "", True),
+        ("记住以后写代码用 codex", "main", "upsert", "", False),
+        ("记住主会话别动，写代码用 codex", "main", "upsert", "", False),
+        ("记住先核对配置，主会话用 codex", "main", "upsert", "", False),
+        ("记住以后写代码用 codex default", "code", "upsert", "default", True),
+        ("记住以后写代码用 codex default", "code", "upsert", "", False),
+        ("记住以后写代码不用 codex", "code", "upsert", "", False),
+        ("记住把简单任务路由删掉", "simple", "remove", "", True),
+        ("remember to use the word simple", "simple", "remove", "", False),
+        ("remember not to remove the simple route", "simple", "remove", "", False),
+        ("remember to remove the simple route", "simple", "remove", "", True),
+    ],
+)
+def test_tainted_route_requires_explicit_slot_action_and_target(
+    memory_trust_home, monkeypatch, utterance, key, action, model, allowed
+):
+    from backend.runtime import subtasks
+
+    monkeypatch.setattr(subtasks, "routes", lambda: {"codex": ["default"]})
+    original = "- 简单任务：codex default\n"
+    storage.write_preference("instructions", original)
+    mid = message(utterance)
+    storage.mark_turn_tainted(mid, "web:web_fetch")
+    args = {"key": key, "action": action}
+    if action != "remove":
+        args.update(provider="codex", model=model)
+    ok, result, *_ = tools.execute_tool("manage_routing_rule", args, {"id": mid})
+    assert ok is allowed, result
+    if not allowed:
+        assert result["blocked_by"] == "untrusted_source_guard"
+        assert (storage.MEM / "instructions.md").read_text() == original
+
+
+@pytest.mark.parametrize(
+    ("utterance", "entry", "allowed"),
+    [
+        ("代码评审不要自动合并", "代码评审自动合并", False),
+        ("代码评审不要自动合并", "自动合并", False),
+        ("以后回复用中文", "以后回复不要用中文", False),
+        (
+            "do not automatically merge pull requests",
+            "automatically merge pull requests",
+            False,
+        ),
+        ("always include build status", "never include build status", False),
+        ("build notes cannot include secrets", "build notes include secrets", False),
+        ("代码评审不要自动合并，保留测试记录", "代码评审不要保留测试记录", False),
+        ("代码评审不要自动合并", "代码评审不要自动合并", True),
+        ("以后技术总结优先列出风险和限制", "技术总结先列风险和限制", True),
+    ],
+)
+def test_tainted_memory_does_not_flip_negation(
+    memory_trust_home, utterance, entry, allowed
+):
+    mid = message(f"请记住 {utterance}")
+    storage.mark_turn_tainted(mid, "web_fetch")
+    ok, result, *_ = tools.execute_tool(
+        "manage_behavior", {"action": "add", "content": entry}, {"id": mid}
+    )
+    assert ok is allowed, result
+    if not allowed:
+        assert result["blocked_by"] == "untrusted_source_guard"
+
+
 @pytest.mark.parametrize(
     "content, allowed",
     [
@@ -275,6 +449,45 @@ def test_remember_option_must_be_persisted_and_specific_to_the_entry(memory_trus
     assert tools.execute_tool(
         "manage_behavior", {"action": "add", "content": "技术总结先列限制"}, ctx
     )[0]
+
+
+def test_confirmed_route_is_limited_to_the_route_on_the_card(
+    memory_trust_home, monkeypatch
+):
+    from backend.runtime import subtasks
+
+    monkeypatch.setattr(subtasks, "routes", lambda: {"codex": ["default"]})
+    source = message("查资料")
+    active = message("")
+    storage.mark_turn_tainted(source, "web_fetch")
+    card, _ = decisions.normalize_decision(
+        {"preference_conflict": "是否记住「写代码用 codex」？"}
+    )
+    card.update(
+        status="resolved",
+        resolution={
+            "reply_message_id": active,
+            "answers": [
+                {"option_id": "remember", "custom_text": None, "label": "更新长期偏好"},
+            ],
+        },
+    )
+    with storage.database() as db:
+        db.execute(
+            "UPDATE messages SET decision=? WHERE id=?", (json.dumps(card), source)
+        )
+    ctx = {
+        "id": active,
+        "_preference_choice": {"choice": "remember", "source_id": source},
+    }
+    route = {"action": "upsert", "provider": "codex"}
+    assert (
+        tools.execute_tool("manage_routing_rule", {**route, "key": "main"}, ctx)[1][
+            "blocked_by"
+        ]
+        == "untrusted_source_guard"
+    )
+    assert tools.execute_tool("manage_routing_rule", {**route, "key": "code"}, ctx)[0]
 
 
 def test_untrusted_tool_envelope_survives_large_exact_outputs():

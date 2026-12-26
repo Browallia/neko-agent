@@ -893,8 +893,6 @@ def stream(
                 )
                 if loaded_session and last_mid > 0:
                     pending_callbacks = callbacks
-                    if callbacks and trust_turn_id:
-                        storage.mark_turn_tainted(trust_turn_id, "system:callback_context")
         if native_prompt is not None:
             settings = storage.get_settings()
             prior_key = in_turn_key or settings.get(_thread_key(provider, "key"), "")
@@ -915,6 +913,8 @@ def stream(
                 next_cb_revs = {}
             attempted_resume = bool(turn.session_id)
             attribution_primary = 0 if attempted_resume else 1
+        if pending_callbacks and trust_turn_id:
+            storage.mark_turn_tainted(trust_turn_id, "system:callback_context")
         if use_app_mcp:
             if native_prompt is not None:
                 payload, fallback, incremental_snapshot, full_snapshot = _native_payloads(
@@ -1035,6 +1035,25 @@ def stream(
 
     workdir = str(config.router_workspace())
 
+    async def stream_bound(turn, cancel_event):
+        if turn.session_id and trust_turn_id:
+            await asyncio.to_thread(
+                storage.bind_native_session_turn, provider, turn.session_id, trust_turn_id, resuming=True,
+            )
+        async with aclosing(adapter.stream(turn, cancel_event)) as events:
+            async for evt in events:
+                if (
+                    allow_tools and trust_turn_id and evt.kind == "session"
+                    and isinstance(evt.value, str) and evt.value != turn.session_id
+                ):
+                    # Bind the real ID before allowing more tool events, including
+                    # when stream_with_web buffers the public session event.
+                    await asyncio.to_thread(
+                        storage.bind_native_session_turn, provider, evt.value, trust_turn_id,
+                        resuming=bool(evt.meta.get("resumed")),
+                    )
+                yield evt
+
     def factory(cancel_event: asyncio.Event):
         async def _gen():
             desc = runtime_registry.get_descriptor(provider)
@@ -1060,10 +1079,10 @@ def stream(
             stream_it = (
                 stream_with_web(
                     adapter, turn_req, web_settings, cancel_event, prepare=prepare,
-                    retry_native=not memory_retry,
+                    run=stream_bound, retry_native=not memory_retry,
                 )
                 if web_settings is not None
-                else adapter.stream(prepare(turn_req, ""), cancel_event)
+                else stream_bound(prepare(turn_req, ""), cancel_event)
             )
             async with aclosing(stream_it) as events:
                 async for evt in events:
