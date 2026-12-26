@@ -49,6 +49,8 @@ class Candidate:
     subject_id: int | None = None
     expires_at: float | None = None
     deferrable: bool = True
+    collapse_key: str = ""
+    hard_bypass: bool = False  # Host-authorized, independent of the message category.
 
 
 @dataclass(frozen=True)
@@ -187,11 +189,7 @@ def _feed(db, c, decision_id, now, reason):
 
 def _defer(db, c, did, reason, now):
     stamp = now.isoformat(timespec="seconds")
-    collapse = (
-        f"{c.source_kind}:{c.source_id}"
-        if c.source_id
-        else f"{c.source_kind}:{_fingerprint(c)}"
-    )
+    collapse = c.collapse_key or f"{c.source_kind}:{c.source_id or _fingerprint(c)}"
     db.execute(
         """INSERT INTO delivery_deferred_items(
         target_day,source_kind,source_id,collapse_key,severity,urgency_rank,title,summary,url,
@@ -236,7 +234,7 @@ def daily_limit(settings):
 def _policy(db, c, now, web_online, digest):
     from backend.core import storage
 
-    if c.category in ("approval", "manual"):
+    if c.hard_bypass:
         return "push_now", "hard_bypass", ""
     if (c.expires_at is not None and c.expires_at <= now.timestamp()) or _stale(
         db, c.source_kind, c.subject_id
@@ -443,11 +441,11 @@ def from_channel(message, *, event=None, data=None, channel_id=""):
                 "approval": "approval_id",
             }.get(kind, "")
         )
-    category = (
-        "approval"
-        if event == "approval.required"
-        else (kind if kind != "plugin" else message.category)
-    )
+    # Plugin categories still route channels, but reserved categories cannot
+    # grant host policy exceptions. Only the host can emit approval.required.
+    category = kind if kind != "plugin" else message.category
+    if kind == "plugin" and category in ("approval", "manual", "todo"):
+        category = "plugin"
     return Candidate(
         kind,
         str(sid) if sid is not None else "",
@@ -459,6 +457,7 @@ def from_channel(message, *, event=None, data=None, channel_id=""):
         url=safe_text(message.url, 2048),
         subject_id=sid,
         channel_id=channel_id,
+        hard_bypass=event == "approval.required",
     )
 
 

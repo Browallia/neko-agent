@@ -44,6 +44,40 @@ ENTRY = re.compile(r"[a-zA-Z_]\w*:[a-zA-Z_]\w*", re.ASCII)
 NAME = re.compile(r"[a-z][a-z0-9_]{0,47}")
 SKILL_SLUG = re.compile(r"[A-Za-z0-9_-]{1,64}")
 EVENT = re.compile(r"[a-z][a-z0-9_]*\.(?:[a-z][a-z0-9_]*|\*)")
+RESERVED_EVENT_NAMESPACES = frozenset(
+    {
+        "approval",
+        "subtask",
+        "decision",
+        "todo",
+        "echo",
+        "dreaming",
+        "briefing",
+        "host",
+        "system",
+        "plugin",
+        "security",
+        "auth",
+        "runtime",
+        "channel",
+    }
+)
+
+
+def plugin_event_namespace(plugin_id: str) -> str:
+    """Derive the canonical event namespace owned by a plugin ID."""
+    slug = plugin_id.removeprefix("neko-plugin-").replace("-", "_").lower()
+    return slug
+
+
+def validate_publish_pattern(plugin_id: str, pattern: str) -> bool:
+    """Allow plugins to publish only within their own non-reserved namespace."""
+    if not isinstance(pattern, str) or not EVENT.fullmatch(pattern):
+        return False
+    namespace = pattern.split(".", 1)[0]
+    if namespace in RESERVED_EVENT_NAMESPACES:
+        return False
+    return namespace == plugin_event_namespace(plugin_id)
 SEMVER = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
@@ -931,6 +965,16 @@ def load_manifest(package: Path):
             pattern = permission.removeprefix("events:subscribe:")
             require(EVENT.fullmatch(pattern), "无效的事件权限")
             patterns.append(pattern)
+        elif permission.startswith("events:publish:"):
+            require(
+                version_key(manifest["min_pa_version"]) >= version_key("1.5.0"),
+                "events:publish 权限要求 min_pa_version 至少为 1.5.0",
+            )
+            pattern = permission.removeprefix("events:publish:")
+            require(
+                validate_publish_pattern(manifest["id"], pattern),
+                "插件仅可在自身非保留命名空间内发布事件",
+            )
         else:
             require(
                 permission

@@ -1,6 +1,7 @@
 import asyncio
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
+from threading import Event
 
 import httpx
 import pytest
@@ -165,6 +166,7 @@ def test_baseline_304_noise_hash_veto_and_delivery(db_root, monkeypatch):
         ) == (2, 121)
         msg = storage.fetch_turn(db, results[-1]["message_id"])
         assert msg["system_record"] and msg["delivery_event"]["source_id"] == str(sid)
+        assert datetime.fromisoformat(msg["created_at"]).utcoffset() == timedelta(0)
 
 
 def test_json_path_canonicalization_match_and_rejection(db_root, monkeypatch):
@@ -352,6 +354,67 @@ def test_budget_and_llm_failure_retry_then_daily_noise_brake(db_root, monkeypatc
         )
 
 
+def test_noise_notice_does_not_replace_deferred_change(db_root, monkeypatch):
+    local_time = datetime(2026, 1, 2, 12, tzinfo=timezone(timedelta(hours=8)))
+    monkeypatch.setattr(watches, "now_local", lambda: local_time)
+    sid = create(
+        notify_on_init=True, notify_policy="morning_only", max_llm_runs_per_day=1
+    )
+    snapshots = iter(
+        [watches.Snapshot("release", "new"), watches.Snapshot("later", "more")]
+    )
+
+    async def snapshot(_):
+        return next(snapshots)
+
+    async def model(*args, **kwargs):
+        return (
+            '{"meaningful_change":true,"title":"Release","summary":"New version"}',
+            12,
+        )
+
+    monkeypatch.setattr(watches, "snapshot", snapshot)
+    monkeypatch.setattr(aux_llm, "untrusted_route", lambda: ("local", "test"))
+    monkeypatch.setattr(aux_llm, "infer_once", model)
+    assert asyncio.run(watches.run(sid, manual=True))["result"] == "changed_morning"
+    assert asyncio.run(watches.run(sid, manual=True))["result"] == "noisy_paused"
+    with storage.database() as db:
+        rows = db.execute(
+            "SELECT source_kind,source_id,collapse_key,title,summary,url,updated_at "
+            "FROM delivery_deferred_items ORDER BY id"
+        ).fetchall()
+        assert len(rows) == 2
+        assert all(
+            (r["source_kind"], r["source_id"]) == ("custom_watch", str(sid))
+            for r in rows
+        )
+        assert rows[0]["collapse_key"] != rows[1]["collapse_key"]
+        assert (rows[0]["title"], rows[0]["summary"], rows[0]["url"]) == (
+            "Release",
+            "New version",
+            "https://example.org/",
+        )
+        assert "已达今日判定上限" in rows[1]["title"]
+        assert all(r["updated_at"] == local_time.isoformat() for r in rows)
+        digest, live, stale = delivery_gate.watch_digest(
+            db, "2026-01-03", now=local_time
+        )
+        assert len(digest["items"]) == len(live) == 2 and stale == []
+    routines.update_schedule(sid, routines.SchedulePatch(enabled=False))
+    with storage.database() as db:
+        assert delivery_gate.watch_digest(db, "2026-01-03", now=local_time) == (
+            None,
+            [],
+            live,
+        )
+
+
+def test_watch_clock_matches_delivery_gate():
+    now = watches.now_local()
+    assert now.utcoffset() is not None
+    assert now.utcoffset() == delivery_gate.local_now().utcoffset()
+
+
 def test_meaningful_hash_and_gate_are_atomic_on_failure(db_root, monkeypatch):
     sid = create(notify_on_init=True)
 
@@ -414,6 +477,195 @@ def test_capacity_interval_weekday_and_backoff(db_root, monkeypatch):
     with pytest.raises(HTTPException) as exc:
         asyncio.run(watches.run(sid, manual=True))
     assert exc.value.status_code == 409
+
+
+@pytest.mark.parametrize("reset", ["gate_config", "gate_type", "reenable", "restart"])
+def test_error_backoff_reset(db_root, monkeypatch, reset):
+    sid = create(schedule_mode="interval", interval_minutes=15)
+
+    async def bad_fetch(_):
+        raise ValueError("bad")
+
+    monkeypatch.setattr(watches, "snapshot", bad_fetch)
+    with storage.database() as db:
+        db.execute(
+            "UPDATE watch_specs SET consecutive_errors=4,last_gate_hash='baseline' "
+            "WHERE schedule_id=?",
+            (sid,),
+        )
+    assert asyncio.run(watches.run(sid, manual=True))["result"] == "fetch_error"
+    assert state(sid)["consecutive_errors"] == 5
+    assert (
+        state(sid)["cooldown_until"]
+        == state(sid)["next_run_at"]
+        == "2026-01-02T13:00:00+00:00"
+    )
+    monkeypatch.setattr(
+        watches, "now_local", lambda: datetime(2026, 1, 2, 12, 20, tzinfo=UTC)
+    )
+    assert sid not in watches._due()
+
+    if reset == "restart":
+        watches.recover()
+        assert sid in watches._due()  # No residual delay from the previous process.
+    elif reset == "reenable":
+        routines.update_schedule(sid, routines.SchedulePatch(enabled=False))
+        routines.update_schedule(sid, routines.SchedulePatch(enabled=True))
+    else:
+        patch = {"gate_config": {"url": "https://example.org/other"}}
+        if reset == "gate_type":
+            patch = {
+                "gate_type": "llm_only",
+                "gate_config": {"url": "https://example.org/"},
+            }
+        routines.update_schedule(
+            sid,
+            routines.SchedulePatch(
+                watch=spec(schedule_mode="interval", interval_minutes=15, **patch)
+            ),
+        )
+    assert (
+        state(sid)["cooldown_until"] is None and state(sid)["consecutive_errors"] == 0
+    )
+    assert state(sid)["last_gate_hash"] == (
+        "baseline" if reset in ("reenable", "restart") else None
+    )
+    assert asyncio.run(watches.run(sid, manual=True))["result"] == "fetch_error"
+    assert state(sid)["consecutive_errors"] == 1
+
+
+@pytest.mark.parametrize("stage", ["claim", "snapshot", "inference"])
+def test_manual_cancellation_interrupts_run_and_releases_lease(
+    db_root, monkeypatch, stage
+):
+    sid = create(notify_on_init=True)
+    other = create()
+    assert watches._claim(
+        other, True
+    )  # The interrupted run takes the last global slot.
+    retry = create()
+
+    async def scenario():
+        reached = asyncio.Event()
+        unblock_claim = Event()
+        loop = asyncio.get_running_loop()
+        original_claim = watches._claim
+
+        def claim(sid, manual):
+            loop.call_soon_threadsafe(reached.set)
+            assert unblock_claim.wait(5)
+            return original_claim(sid, manual)
+
+        async def snapshot(_):
+            if stage == "snapshot":
+                reached.set()
+                await asyncio.Future()
+            return watches.Snapshot("new", "evidence")
+
+        async def infer(*args, **kwargs):
+            reached.set()
+            await asyncio.Future()
+
+        if stage == "claim":
+            monkeypatch.setattr(watches, "_claim", claim)
+        monkeypatch.setattr(watches, "snapshot", snapshot)
+        monkeypatch.setattr(aux_llm, "infer_once", infer)
+        monkeypatch.setattr(aux_llm, "untrusted_route", lambda: ("local", "test"))
+        task = asyncio.create_task(watches.run(sid, manual=True))
+        try:
+            await asyncio.wait_for(reached.wait(), 5)
+        finally:
+            task.cancel()
+            unblock_claim.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        row = last(sid)
+        assert (row["status"], row["outcome"]) == ("interrupted", "interrupted")
+        assert row["finished_at"] is not None
+        assert state(sid)["last_gate_hash"] is None
+        with storage.database() as db:
+            assert tuple(
+                db.execute(
+                    "SELECT lease_until,running_run_id FROM watch_specs WHERE schedule_id=?",
+                    (sid,),
+                ).fetchone()
+            ) == (None, None)
+        assert original_claim(
+            retry, True
+        )  # Another watch can claim the freed slot immediately.
+
+    asyncio.run(scenario())
+
+
+def test_cancel_during_finish_refunds_unsent_push(db_root, monkeypatch):
+    sid = create(notify_on_init=True)
+    original_finish = watches._finish
+    monkeypatch.setattr(
+        watches, "now_local", lambda: datetime(2026, 1, 2, 12, tzinfo=UTC)
+    )
+
+    async def snapshot(_):
+        return watches.Snapshot("new", "evidence")
+
+    async def infer(*args, **kwargs):
+        return (
+            '{"meaningful_change":true,"title":"Release","summary":"New version"}',
+            12,
+        )
+
+    async def send(*args, **kwargs):
+        pytest.fail("Must not send after cancelling the watch")
+
+    monkeypatch.setattr(watches, "snapshot", snapshot)
+    monkeypatch.setattr(aux_llm, "infer_once", infer)
+    monkeypatch.setattr(aux_llm, "untrusted_route", lambda: ("local", "test"))
+    monkeypatch.setattr(delivery_gate, "deliver_candidate", send)
+
+    async def scenario():
+        committed = asyncio.Event()
+        unblock_finish = Event()
+        loop = asyncio.get_running_loop()
+
+        def finish(*args, **kwargs):
+            result = original_finish(*args, **kwargs)
+            loop.call_soon_threadsafe(committed.set)
+            assert unblock_finish.wait(5)
+            return result
+
+        monkeypatch.setattr(watches, "_finish", finish)
+        task = asyncio.create_task(watches.run(sid, manual=True))
+        try:
+            await asyncio.wait_for(committed.wait(), 5)
+        finally:
+            task.cancel()
+            unblock_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+
+    asyncio.run(scenario())
+    row = last(sid)
+    assert (row["status"], row["outcome"]) == ("done", "changed_feed")
+    assert state(sid)["last_gate_hash"] == "new"
+    with storage.database() as db:
+        assert (
+            db.execute("SELECT used_normal FROM delivery_daily_quota").fetchone()[0]
+            == 0
+        )
+        assert not db.execute(
+            "SELECT 1 FROM delivery_gate_log WHERE delivery_state='pending'"
+        ).fetchone()
+    assert watches._claim(sid, True)
+
+
+def test_cancelling_old_claim_does_not_release_replacement(db_root):
+    sid = create()
+    _, old_id, _ = watches._claim(sid, True)
+    routines.update_schedule(sid, routines.SchedulePatch(at="13:30"))
+    _, new_id, _ = watches._claim(sid, True)
+    watches._cancel_claim(sid, old_id)
+    assert (last(sid)["id"], last(sid)["status"]) == (new_id, "running")
+    with pytest.raises(HTTPException, match="正在检查"):
+        watches._claim(sid, True)
 
 
 def test_approved_probe_runs_fixed_argv_without_shell(db_root, monkeypatch):

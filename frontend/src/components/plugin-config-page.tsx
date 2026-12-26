@@ -107,6 +107,15 @@ export function permissionLabel(permission: string) {
   switch (`${category}:${action}`) {
     case "network:outbound": return `可向 ${target} 发起网络请求`;
     case "events:subscribe": return `可订阅事件「${getLabel(eventLabels, target) || target}」`;
+    case "events:publish": {
+      const friendly = getLabel(eventLabels, target);
+      if (friendly) return `可向其他插件发送联动通知「${friendly}」`;
+      if (target && target.endsWith(".*")) {
+        return `可向其他插件发送联动通知（范围：${target.slice(0, -2)} 的全部类型）`;
+      }
+      const scope = target ? target.split(".")[0] : "本插件";
+      return `可向其他插件发送联动通知（范围：${scope}）`;
+    }
     case "process:spawn": return target === "*" ? "可启动外部程序" : `可启动 ${target} 程序`;
     default: return "插件声明的其他权限";
   }

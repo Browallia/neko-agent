@@ -7,6 +7,7 @@ import { chromium } from "playwright";
 import { preview } from "vite";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
+const theme = process.env.NEKO_INBOX_THEME ?? "light";
 const stamp = new Date().toISOString();
 const highRisk = id => ({
   kind: "approval", item_uid: `approval:${id}`, state_version: 1, message_id: 10, created_at: stamp,
@@ -18,7 +19,9 @@ const decision = (id, created_at = stamp) => ({
   kind: "decision", item_uid: `decision:${id}:test`, state_version: 1, message_id: id, created_at,
   decision: { card_id: "test", state_version: 1, status: "pending", title: "确认计划",
     questions: [{ id: "q1", prompt: id === 4 ? "旧消息里的计划" : "下一步怎么安排？",
-      options: [{ id: "yes", label: "按原计划", recommended: true }, { id: "no", label: "改到下周" }] }] },
+      options: [{ id: "yes", label: "按原计划", recommended: true,
+        description: "保持原定时间，先整理现有记录，再核对每项验收结果并汇总需要跟进的事项。" },
+      { id: "no", label: "改到下周" }] }] },
 });
 const toTurn = item => ({ id: item.message_id, content: "", reply: "测试记录", filed: 0, archived: 0,
   created_at: item.created_at, decision: item.decision });
@@ -122,7 +125,7 @@ test("desktop and 390px inbox preserve remote receipts, send guard fields, and l
   for (const page of [desktop, mobile]) {
     page.setDefaultTimeout(7000);
     page.on("pageerror", error => errors.push(error.message));
-    await page.addInitScript(() => { localStorage.agentToken = "test"; localStorage.theme = "light"; });
+    await page.addInitScript(value => { localStorage.agentToken = "test"; localStorage.theme = value; }, theme);
   }
   await Promise.all([desktop.goto(url), mobile.goto(url)]);
   const trigger = page => page.locator(".decision-inbox-trigger");
@@ -205,13 +208,56 @@ test("desktop and 390px inbox preserve remote receipts, send guard fields, and l
   assert.ok((await approveSecond(desktop).boundingBox()).y < desktopBefore);
   assert.equal(posts.length, 1);
 
+  for (const page of [desktop, mobile]) {
+    assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
+    const radio = drawer(page).getByRole("radio", { name: /按原计划/ });
+    const confirm = drawer(page).getByRole("button", { name: "确认选择：按原计划" });
+    assert.equal(await confirm.count(), 0);
+    if (page === mobile) await radio.tap();
+    else await radio.click();
+    await confirm.waitFor();
+    assert.equal(await radio.getAttribute("aria-checked"), "true");
+    assert.equal(posts.length, 1);
+
+    const layout = await confirm.evaluate(button => {
+      const row = button.closest(".dc-option-row");
+      const box = button.getBoundingClientRect();
+      const rowBox = row.getBoundingClientRect();
+      const style = getComputedStyle(button);
+      const swatch = row.appendChild(document.createElement("span"));
+      swatch.style.color = "var(--on-accent)";
+      const onAccent = getComputedStyle(swatch).color;
+      swatch.remove();
+      const range = document.createRange();
+      const overlapsText = [...row.querySelectorAll(".dc-option-label, .dc-rec-badge, .dc-option-desc")].some(el => {
+        range.selectNodeContents(el);
+        return [...range.getClientRects()].some(rect =>
+          rect.left < box.right && rect.right > box.left && rect.top < box.bottom && rect.bottom > box.top);
+      });
+      return {
+        inside: box.left > rowBox.left && box.right < rowBox.right && box.top >= rowBox.top && box.bottom <= rowBox.bottom,
+        overlapsText, width: box.width, height: box.height, noWrap: style.whiteSpace === "nowrap",
+        centerOffset: (box.top + box.bottom - rowBox.top - rowBox.bottom) / 2,
+        color: style.color, onAccent,
+      };
+    });
+    assert.ok(layout.inside && layout.noWrap && !layout.overlapsText);
+    assert.equal(layout.height, page === mobile ? 44 : 34);
+    assert.ok(layout.width >= 44);
+    if (page === desktop) assert.ok(Math.abs(layout.centerOffset) < 1);
+    assert.equal(layout.color, layout.onAccent);
+  }
+
   await desktop.keyboard.press("Escape");
   await drawer(desktop).waitFor({ state: "hidden" });
   staleNext = true;
   await second.getByRole("button", { name: "批准一次" }).tap();
   await drawer(mobile).getByText(/已在另一设备确认/).waitFor();
   assert.equal(await drawer(mobile).getByRole("alert").count(), 0);
-  await drawer(mobile).getByRole("radio", { name: /按原计划/ }).tap();
+  const decisionResponse = mobile.waitForResponse(response => new URL(response.url()).pathname === "/api/chat/send");
+  await drawer(mobile).getByRole("button", { name: "确认选择：按原计划" }).tap();
+  assert.ok((await decisionResponse).ok());
+  assert.equal(posts.length, 3);
   assert.equal(posts.at(-1).body.decision_reply.message_id, 11);
   await drawer(mobile).getByRole("button", { name: /较早未处理/ }).tap();
   const older = drawer(mobile).locator(".decision-inbox-row").filter({ hasText: "旧消息里的计划" });

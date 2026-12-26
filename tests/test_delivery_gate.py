@@ -99,14 +99,12 @@ def test_quota_is_atomic_and_failure_refunds_exact_bucket(db_root):
     gate.settle(urgent, False)
     gate.settle(urgent, False)
     gate.settle(admitted[0], False)
-    assert (
-        gate.admit(candidate("manual", category="manual"), now=at(2)).reason
-        == "hard_bypass"
+    manual = candidate("manual", category="manual", hard_bypass=True)
+    assert gate.admit(manual, now=at(2)).reason == "hard_bypass"
+    approval = gate.from_channel(
+        NotificationMessage("approval", ""), event="approval.required"
     )
-    assert (
-        gate.admit(candidate("approval", category="approval"), now=at(2)).reason
-        == "hard_bypass"
-    )
+    assert gate.admit(approval, now=at(2)).reason == "hard_bypass"
     with storage.database() as db:
         assert tuple(
             db.execute(
@@ -239,19 +237,30 @@ def test_channel_fail_skip_throw_and_bypass(db_root):
                     await bus.deliver(package, channel, msg, **kwargs)
             else:
                 await bus.deliver(package, channel, msg, **kwargs)
-        bypass = NotificationMessage("urgent auth", "approve", category="approval")
-        await bus.deliver(
-            package,
-            channel,
-            bypass,
-            clock=lambda: 1000,
-            reserve=bus.reserve,
-            settle=bus.settle,
-        )
-        assert received[-1].bypass_quiet_hours
         storage.set_settings(
             {"delivery_quiet_start": "00:00", "delivery_quiet_end": "23:59"}
         )
+
+        async def approval_hook(event, data):
+            return await bus.deliver(
+                package,
+                channel,
+                NotificationMessage("urgent auth", "approve"),
+                **kwargs,
+            )
+
+        package.timeout = 5
+        package.manifest = {
+            "hooks": [{"event": "approval.required", "handler": "approval_hook"}]
+        }
+        package.instance = SimpleNamespace(approval_hook=approval_hook)
+        await bus.dispatch_hooks(
+            package,
+            "approval.required",
+            {"approval_id": "123"},
+            note_result=lambda *_: None,
+        )
+        assert received[-1].title == "urgent auth" and received[-1].bypass_quiet_hours
         denied = await bus.deliver(
             package,
             channel,
@@ -283,6 +292,74 @@ def test_channel_fail_skip_throw_and_bypass(db_root):
             db.execute("SELECT count(*) FROM delivery_deferred_items").fetchone()[0]
             == 1
         )
+
+
+@pytest.mark.parametrize("event", [None, "briefing.morning", "approval.resolved"])
+@pytest.mark.parametrize("category", ["approval", "manual"])
+def test_message_category_does_not_grant_hard_bypass(db_root, event, category):
+    msg = NotificationMessage("test", "", category=category, bypass_quiet_hours=True)
+    decision = gate.admit(gate.from_channel(msg, event=event), now=at(2))
+    assert (decision.disposition, decision.reason) == ("defer_morning", "quiet_hours")
+
+
+def test_child_task_does_not_keep_approval_privileges_after_hook(db_root):
+    storage.set_settings(
+        {"delivery_quiet_start": "00:00", "delivery_quiet_end": "23:59"}
+    )
+    bus = EventBus()
+
+    async def scenario():
+        resumed = asyncio.Event()
+        background = None
+
+        async def deliver_later():
+            await resumed.wait()
+            return await bus.deliver(
+                package,
+                channel,
+                NotificationMessage("background", "", category="approval"),
+                clock=lambda: 1000,
+                reserve=bus.reserve,
+                settle=bus.settle,
+            )
+
+        async def approval_hook(event, data):
+            nonlocal background
+            background = asyncio.create_task(deliver_later())
+
+        async def send(message):
+            pytest.fail("The background task no longer has the approval hook context")
+
+        package = SimpleNamespace(
+            id="test",
+            timeout=5,
+            instance=SimpleNamespace(approval_hook=approval_hook),
+            manifest={
+                "hooks": [{"event": "approval.required", "handler": "approval_hook"}]
+            },
+        )
+        channel = SimpleNamespace(channel_id="test", send=send)
+        await bus.dispatch_hooks(
+            package, "approval.required", {}, note_result=lambda *_: None
+        )
+        assert background is not None
+        resumed.set()
+        assert (
+            await asyncio.wait_for(background, 5)
+        ).skipped_reason == "gate:quiet_hours"
+
+    asyncio.run(scenario())
+
+
+def test_plugin_todo_category_does_not_bypass_web_suppression(db_root):
+    with storage.database() as db:
+        db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived) VALUES ('chat','ok',?,0)",
+            (at(12).isoformat(),),
+        )
+    msg = NotificationMessage("Plugin update", "", category="todo")
+    decision = gate.admit(gate.from_channel(msg), web_online=True)
+    assert decision.reason == "user_active_in_web"
 
 
 def test_prepared_fanout_is_charged_once_and_never_trusts_metadata(

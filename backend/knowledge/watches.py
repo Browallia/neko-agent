@@ -173,7 +173,7 @@ class WatchSpec(BaseModel):
 
 
 def now_local():
-    return datetime.now()
+    return delivery_gate.local_now()
 
 
 def _utc(value):
@@ -241,6 +241,9 @@ def _from_row(row, *, audit=False):
     obj["gate_config"] = json.loads(obj.pop("gate_config_json"))
     obj["weekdays"] = json.loads(obj.pop("weekdays_json"))
     if not audit:
+        # Expose the effective next run while keeping scheduling and backoff independent.
+        if obj["next_run_at"] and obj["cooldown_until"]:
+            obj["next_run_at"] = max(obj["next_run_at"], obj["cooldown_until"])
         for key in (
             "last_gate_snippet",
             "last_gate_etag",
@@ -294,7 +297,8 @@ def create(db, at, spec):
 def update(db, job, *, at=None, enabled=None, spec=None):
     at = job["at"] if at is None else at
     enabled = job["enabled"] if enabled is None else enabled
-    if enabled and not job["enabled"]:
+    reenabled = enabled and not job["enabled"]
+    if reenabled:
         require_capacity(db)
     old = db.execute(
         "SELECT * FROM watch_specs WHERE schedule_id=?", (job["id"],)
@@ -308,15 +312,18 @@ def update(db, job, *, at=None, enabled=None, spec=None):
             if old["running_run_id"] is not None:
                 _interrupt(db, old["running_run_id"], _utc(now))
             values.update(lease_until=None, running_run_id=None, updated_at=_utc(now))
-        if spec is not None and any(
+        gate_changed = spec is not None and any(
             values[k] != old[k] for k in ("gate_type", "gate_config_json")
-        ):
+        )
+        if gate_changed:
             values.update(
                 last_gate_hash=None,
                 last_gate_etag=None,
                 last_gate_last_modified=None,
                 last_gate_snippet="",
             )
+        if gate_changed or reenabled:
+            values.update(consecutive_errors=0, cooldown_until=None)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     if values:
@@ -340,6 +347,18 @@ def _interrupt(db, rid, stamp):
     )
 
 
+def _cancel_claim(sid, rid):
+    with storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        released = db.execute(
+            """UPDATE watch_specs SET lease_until=NULL,running_run_id=NULL
+               WHERE schedule_id=? AND running_run_id=? RETURNING schedule_id""",
+            (sid, rid),
+        ).fetchone()
+        if released:
+            _interrupt(db, rid, _utc(now_local()))
+
+
 def recover():
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -348,7 +367,10 @@ def recover():
             (_utc(now_local()),),
         )
         db.execute(
-            "UPDATE watch_specs SET lease_until=NULL,running_run_id=NULL WHERE running_run_id IS NOT NULL"
+            """UPDATE watch_specs SET lease_until=NULL,running_run_id=NULL,
+               consecutive_errors=0,cooldown_until=NULL
+               WHERE lease_until IS NOT NULL OR running_run_id IS NOT NULL
+               OR cooldown_until IS NOT NULL OR consecutive_errors<>0"""
         )
 
 
@@ -605,6 +627,7 @@ def _finish(
                         dedup_key=key,
                         notify_policy="morning_only",
                         subject_id=sid,
+                        collapse_key=f"custom_watch:{sid}:noise",
                     ),
                     now=now,
                 )
@@ -618,7 +641,7 @@ def _finish(
             "consecutive_errors": errors,
             "cooldown_until": cooldown,
             "updated_at": end,
-            "next_run_at": max(next_run(spec, current["at"], now), cooldown or ""),
+            "next_run_at": next_run(spec, current["at"], now),
             "lease_until": None,
             "running_run_id": None,
         }
@@ -678,13 +701,55 @@ def _settle_usage(reservation, provider, reported, messages, text):
 
 
 async def _run(sid, manual):
-    claim = await asyncio.to_thread(_claim, sid, manual)
-    if not claim:
-        return None
-    spec, rid, start = claim
+    claiming = asyncio.create_task(asyncio.to_thread(_claim, sid, manual))
+    try:
+        claim = await asyncio.shield(claiming)
+        return await _run_claimed(*claim) if claim else None
+    except asyncio.CancelledError:
+
+        async def release():
+            # A cancelled wait cannot stop the claim thread from committing.
+            try:
+                claim = await claiming
+            except Exception:
+                return  # No lease was acquired.
+            if claim:
+                await asyncio.to_thread(_cancel_claim, sid, claim[1])
+
+        try:
+            await asyncio.shield(release())
+        except Exception:
+            logger.exception("盯梢取消后无法清理租约")
+        raise
+
+
+async def _run_claimed(spec, rid, start):
+    sid = spec["schedule_id"]
 
     async def finish(outcome, **kwargs):
-        return await asyncio.to_thread(_finish, spec, rid, start, outcome, **kwargs)
+        finishing = asyncio.create_task(
+            asyncio.to_thread(_finish, spec, rid, start, outcome, **kwargs)
+        )
+        try:
+            return await asyncio.shield(finishing)
+        except asyncio.CancelledError:
+
+            async def settle_unsent():
+                # If the commit admitted a push, no channel will send it.
+                _, decision = await finishing
+                if decision and decision.disposition == "push_now":
+                    await asyncio.to_thread(
+                        delivery_gate.settle,
+                        decision,
+                        False,
+                        fallback=kwargs["candidate"],
+                    )
+
+            try:
+                await asyncio.shield(settle_unsent())
+            except Exception:
+                logger.exception("盯梢取消后无法处理未发送通知")
+            raise
 
     try:
         observed = await snapshot(spec)
