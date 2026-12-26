@@ -1,8 +1,9 @@
 import os
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from anyio import from_thread
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.agent import compaction, preferences
 from backend.core import config, storage, web_search_config
@@ -141,6 +142,7 @@ class SettingsPatch(BaseModel):
     codex_model: str | None = None
     claude_model: str | None = None
     dsh_model: str | None = None
+    chat_coalesce_window_ms: Literal[0, 2500, 4000] | None = None
     context_rotate_max_tokens: int | None = Field(None, ge=4096)
     context_idle_rotate_hours: int | None = Field(None, ge=0, le=8760)
     main_effort: str | None = Field(None, max_length=32)
@@ -165,6 +167,14 @@ class SettingsPatch(BaseModel):
     include_profile_in_cloud: bool | None = None
     deepseek_model: str | None = Field(None, max_length=80)
     post_subtask_review: Literal["off", "auto", "always"] | None = None
+
+
+    @field_validator("chat_coalesce_window_ms", mode="before")
+    @classmethod
+    def _coalesce_milliseconds(cls, value):
+        if value is not None and type(value) is not int:
+            raise ValueError("请选择 0、2500 或 4000 毫秒")
+        return value
 
 
 def _effective_auto_provider() -> str:
@@ -192,9 +202,13 @@ def resolved_model(provider: str, override: str, settings: dict, *, routes=None)
 
 
 @router.put("/api/settings")
-def update_settings(body: SettingsPatch):
+def update_settings(body: SettingsPatch, request: Request = None):
     with preferences.ROUTE_LOCK:
-        return _update_settings(body)
+        result = _update_settings(body)
+    if request is not None and body.chat_coalesce_window_ms is not None:
+        if scheduler := getattr(request.app.state, "chat_scheduler", None):
+            from_thread.run_sync(scheduler.reconfigure)
+    return result
 
 
 def _update_settings(body):
@@ -230,7 +244,7 @@ def _update_settings(body):
                 raise HTTPException(400, '未知或不可用的模型')
         selected.update(body.provider_models)
         patch.update({'provider_model:' + pid: value for pid, value in body.provider_models.items()})
-    for key in ("context_rotate_max_tokens", "context_idle_rotate_hours"):
+    for key in ("context_rotate_max_tokens", "context_idle_rotate_hours", "chat_coalesce_window_ms"):
         if (value := getattr(body, key)) is not None:
             patch[key] = value
     for key in web_search_config.DEFAULTS:

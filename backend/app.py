@@ -40,7 +40,9 @@ from backend.agent import (
 from backend.api import approvals as approvals_api
 from backend.api import artifacts as artifacts_api
 from backend.api import devices as devices_api
+from backend.api import drops as drops_api
 from backend.api import events as events_api
+from backend.api import loose_ends as loose_ends_api
 from backend.api import media as media_api
 from backend.api import messages as messages_api
 from backend.api import pending_decisions as pending_decisions_api
@@ -100,6 +102,7 @@ from backend.core.storage import (
 )
 from backend.knowledge import (
     dreaming,
+    drops,
     echoes,
     routines,
     topics,
@@ -236,7 +239,8 @@ async def lifespan(app):
     )
 
     def start_workers():
-        scheduler.kick()
+        scheduler.kick(flush=True)
+        drops.resume_pending()
         return [
             asyncio.create_task(routines.scheduler()),
             asyncio.create_task(routines.todo_scheduler()),
@@ -268,7 +272,7 @@ async def lifespan(app):
     finally:
         events.begin_shutdown()
         try:
-            scheduler.stopping = True
+            scheduler.stop()
             for worker in workers:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
@@ -524,6 +528,8 @@ app.include_router(artifacts_api.router)
 app.include_router(media_api.router)
 app.include_router(events_api.router)
 app.include_router(devices_api.router)
+app.include_router(drops_api.router)
+app.include_router(loose_ends_api.router)
 app.include_router(plugins_api.router)
 app.include_router(telemetry_api.router)
 app.include_router(messages_api.router)
@@ -579,7 +585,7 @@ async def upload_limit(request: Request, call_next):
     parts = path.split("/")
     theme_upload = (request.method == "POST" and len(parts) == 6 and parts[1:3] == ["api", "plugins"]
                     and parts[4:] == ["theme", "uploads"])
-    if theme_upload or path in {"/api/chat", "/api/chat/upload"}:
+    if theme_upload or path in {"/api/chat", "/api/chat/upload"} or (request.method == "POST" and path == "/api/drops"):
         try:
             _authorize(request, theme_upload_preflight=theme_upload)
         except HTTPException as exc:
@@ -717,6 +723,9 @@ def messages(
             (before, before),
         ).fetchall()
         turns = hydrate_turns(db, rows[::-1])
+        coalescing = scheduler.coalescing_snapshot()
+    if coalescing:
+        live["chat_coalescing"] = coalescing
     return {"messages": turns, **live, **chat_stats()}
 
 
@@ -1643,9 +1652,16 @@ def send(body: Chat, request: Request):
     )
 
 
+@app.post("/api/chat/flush")
+async def flush_chat(request: Request):
+    return {"flushed": get_chat_scheduler(request.app).flush()}
+
+
 @app.post("/api/chat/{message_id}/cancel")
 async def cancel_chat(message_id: int, request: Request):
     execution = getattr(request.app.state, "chat_execution", None)
+    if execution is None and get_chat_scheduler(request.app).cancel_queued(message_id):
+        return {"ok": True}
     if execution is None or message_id not in (execution.root_message_id, execution.reply_message_id):
         raise HTTPException(404, "当前回复已结束")
     await asyncio.to_thread(execution.cancel_token.cancel)
@@ -1958,6 +1974,7 @@ def respond(
             if turn.get("steer_status") == "queued":
                 meta = chat_meta(provider, cloud=cloud, decision=resolved)
                 meta.legacy = legacy if not busy else None
+                meta.legacy_request = legacy is not None
                 scheduler.queued_meta[turn["id"]] = meta
                 events.publish("chat_user_message", turn["id"], {"turn": turn})
                 if resolved:
@@ -2033,13 +2050,13 @@ def accept_chat(scheduler, turn, legacy, busy):
             if meta is not None:
                 meta.legacy = None
                 busy = True
-    scheduler.kick()
+    scheduler.kick(turn["id"])
     if legacy is not None:
         if busy:
             legacy.start(turn)
             legacy.queue.put_nowait({"queued": True, "turn": turn})
         return legacy.response()
-    return {"turn": turn, "status": "queued" if busy else "started"}
+    return {"turn": turn, "status": "queued" if busy or turn["id"] in scheduler.waiting_ids else "started"}
 
 
 def queued_chat_reply(turn, execution, inputs):

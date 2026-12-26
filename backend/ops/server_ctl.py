@@ -86,6 +86,11 @@ def drain_wake(app):
     return lambda: loop.call_soon_threadsafe(scheduler.kick)
 
 
+def clear_chat_wait(app):
+    if app is not None and (scheduler := getattr(app.state, "chat_scheduler", None)) is not None:
+        scheduler.clear_wait()
+
+
 def set_control_drain(path, payload, app):
     drain_id = payload.get("id")
     if not isinstance(drain_id, str) or not drain_id:
@@ -110,6 +115,7 @@ def set_control_drain(path, payload, app):
         raise RestartError("invalid drain lease")
     if not events.set_draining(drain_id, True, ttl=ttl, reason=reason, wake=drain_wake(app)):
         raise RestartError("another drain is in progress")
+    clear_chat_wait(app)
 
 
 def cancel_restart(path, server, restart_id, reason=None):
@@ -308,6 +314,7 @@ async def schedule(path, server, policy, options, *, app=None):
             )
             if not drain_acquired:
                 raise RestartError("another drain is in progress")
+            clear_chat_wait(app)
         with runtime.append_log(path / "restart.log") as log:
             # The inherited lock remains held when the server and its caller exit.
             await asyncio.create_subprocess_exec(

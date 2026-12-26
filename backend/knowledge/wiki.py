@@ -20,7 +20,7 @@ from backend.knowledge.router import SECRET
 
 api = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
-WIKI_SOURCES = ("manual", "subtask", "turn", "offline", "echo_review")
+WIKI_SOURCES = ("manual", "subtask", "turn", "offline", "echo_review", "drop")
 # Only offline compilation infers a security identifier, and only in market context.
 MARKET = re.compile("股票|持仓|股价|追高|追涨|回调|止损|满仓|财报|加仓|建仓|证券|估值")
 SYMBOL = re.compile(r"(?<![A-Za-z0-9])(?:[A-Z]{2,5}|[0-9]{6})(?![A-Za-z0-9])")
@@ -680,16 +680,19 @@ def edit_page(page_id: int, body: Edit):
         return page(db, page_id)
 
 
-def delete_wiki_page(db, page_id: int, *, event: str | None = None, reexport: bool = True):
+def delete_wiki_page(db, page_id: int, *, event: str | None = None, reexport: bool = True, after_commit=False):
     """Delete a wiki page cleanly while preserving immutable memory/raw/ originals."""
     from backend.knowledge import wiki_engine
 
     old = page(db, page_id)
     db.execute("DELETE FROM wiki_pages WHERE id=?", (page_id,))
     wiki_engine.delete_page_fts(db, page_id)
-    path(old).unlink(missing_ok=True)
+    if after_commit:
+        db.wiki_removed_pages.append((old["space_slug"], old["slug"]))
+    else:
+        path(old).unlink(missing_ok=True)
     if reexport:
-        export(db, event or f"删除 #{page_id}")
+        export(db, event or f"删除 #{page_id}", after_commit=after_commit)
     else:
         wiki_engine.export_notes_index(db)
     return old

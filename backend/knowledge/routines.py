@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from backend.core import events, storage, todos
 from backend.core.storage import database, propose_memory
-from backend.knowledge import dreaming, organizer, topic_backfill, topics
+from backend.knowledge import dreaming, loose_ends, organizer, topic_backfill, topics
 from backend.runtime import aux_llm, budget_guard, tool_output
 
 logger = logging.getLogger(__name__)
@@ -266,6 +266,11 @@ def _dream_with_budget(now, at, manual, budget):
             conflicts_text=conflicts,
             plugin_facts=plugin_facts,
         )
+    if not (budget and budget.paused):
+        try:
+            loose_ends.scan(now, report)
+        except Exception:
+            logger.exception("Dreaming 未收尾事项扫描跳过")
     if budget and (budget.paused or budget.cloud_limit_hit):
         report["brief_note"] = " ".join(filter(None, (report.get("brief_note"), budget_guard.PAUSE_NOTICE)))
     elif budget and budget.local_unavailable and not budget.allow_cloud_fallback:
@@ -292,19 +297,20 @@ def _due(job, now):
 
 
 def _publish_morning_message(db, now, scheduled_day=None, *, plugin_sections=None):
+    card = dreaming.morning_message(db, now, plugin_sections=plugin_sections)
     message_id = db.execute(
         """INSERT INTO messages(content,reply,created_at,archived,system_record,
                                 morning_briefing,scheduled_briefing_day)
            VALUES ('','',?,0,1,?,?)""",
         (
             now.isoformat(timespec="seconds"),
-            json.dumps(
-                dreaming.morning_message(db, now, plugin_sections=plugin_sections),
-                ensure_ascii=False,
-            ),
+            json.dumps(card, ensure_ascii=False),
             scheduled_day,
         ),
     ).lastrowid
+    for section in card["sections"]:
+        if section["kind"] == "loose_ends":
+            loose_ends.record_shown(db, section["items"], now.date().isoformat())
     db.notify("message", message_id)
     return message_id
 

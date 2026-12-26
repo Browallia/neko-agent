@@ -58,7 +58,9 @@ def native_thread_key(provider, field):
 # Shared by the history window and compaction. A row must count toward both or neither.
 CONTEXT_TURN_FILTER = """
     coalesce(system_record,0)=0 AND morning_briefing IS NULL
+    AND coalesce(capture_source,'') != 'drop'
     AND coalesce(steer_status,'done') NOT IN ('queued','running')
+    AND NOT (steer_status IS 'done' AND reply='已取消发送。')
     AND lower(content) NOT LIKE '/compact%' AND content NOT LIKE '/压缩%'
     AND NOT (filed=1 AND reply IN ('已加入待办。', '已写入记录。'))
     AND reply NOT LIKE '已派发子任务%' AND reply NOT LIKE '已重新派发子任务%'
@@ -81,6 +83,7 @@ DEFAULT_SETTINGS = {
     "main_context_trace_floor": "0",
     "main_context_epoch": "0",
     "context_idle_rotate_hours": "4",
+    "chat_coalesce_window_ms": "0",
     **{
         f"{provider}_main_thread_{field}": ""
         for provider in NATIVE_PROVIDERS for field in NATIVE_SESSION_FIELDS
@@ -98,6 +101,8 @@ class Connection(sqlite3.Connection):
     uploaded_paths: list[str]
     wiki_raw_paths: list[Path]
     wiki_exports: list[tuple[str, str]]
+    wiki_removed_pages: list[tuple[str, str]]
+    delete_after_commit: list[Path]
 
     def notify(self, kind: str, subject: int | None = None):
         self.notifications.add((kind, subject))
@@ -133,6 +138,8 @@ def database():
         db.uploaded_paths = []
         db.wiki_raw_paths = []
         db.wiki_exports = []
+        db.wiki_removed_pages = []
+        db.delete_after_commit = []
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         try:
@@ -159,11 +166,19 @@ def database():
                     except OSError:
                         pass
             raise
+        for path in db.delete_after_commit:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("已撤回记录的附件或原件未能清理")
         if db.wiki_exports:
             from backend.knowledge import wiki
 
             try:
                 db.execute("BEGIN IMMEDIATE")
+                for space, slug in db.wiki_removed_pages:
+                    if not db.execute("SELECT 1 FROM wiki_pages WHERE space_slug=? AND slug=?", (space, slug)).fetchone():
+                        wiki.path({"space_slug": space, "slug": slug}).unlink(missing_ok=True)
                 wiki.publish_mirror(db, db.wiki_exports)
             except Exception:
                 logger.exception("Wiki 数据已提交，Markdown 镜像发布失败，下次导出将重建镜像")
@@ -219,6 +234,7 @@ def previous_interrupted_images(db, before_id: int) -> list[tuple[str, bytes]]:
     row = db.execute(
         """SELECT id, reply FROM messages
            WHERE id < ? AND callback_subtask_id IS NULL AND coalesce(system_record, 0)=0
+             AND capture_source!='drop'
              AND coalesce(steer_status, 'done') NOT IN ('queued', 'running', 'merged')
            ORDER BY id DESC LIMIT 1""",
         (before_id,),
@@ -391,7 +407,8 @@ def _migrate_messages_nullable_domain(db):
                   scheduled_briefing_day TEXT,
                   ui_cards TEXT,
                   steer_status TEXT,
-                  merged_into_id INTEGER REFERENCES messages_new(id) ON DELETE SET NULL
+                  merged_into_id INTEGER REFERENCES messages_new(id) ON DELETE SET NULL,
+                  capture_source TEXT NOT NULL DEFAULT ''
                 )
             """)
             new_cols = {
@@ -778,6 +795,50 @@ def init():
         _migrate_subtasks_drop_unique(db)
         db.executescript("""
             BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS loose_ends (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+                topic_id INTEGER REFERENCES space_topics(id) ON DELETE SET NULL,
+                space_slug TEXT,
+                title TEXT NOT NULL,
+                quote TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                fingerprint TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open'
+                  CHECK(status IN ('open','converted_todo','continued','done','dismissed','expired')),
+                todo_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+                detected_day TEXT NOT NULL,
+                last_shown_day TEXT,
+                shown_count INTEGER NOT NULL DEFAULT 0,
+                resolved_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_loose_ends_open ON loose_ends(status,detected_day DESC);
+            CREATE INDEX IF NOT EXISTS idx_loose_ends_fp ON loose_ends(fingerprint,status);
+            CREATE TABLE IF NOT EXISTS drop_receipts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id INTEGER UNIQUE REFERENCES messages(id) ON DELETE SET NULL,
+                client_key TEXT NOT NULL UNIQUE,
+                requested_target TEXT NOT NULL CHECK(requested_target IN ('auto','todo','space','wiki')),
+                requested_space TEXT,
+                status TEXT NOT NULL DEFAULT 'processing' CHECK(status IN ('processing','done','failed','undone')),
+                resolved_target TEXT NOT NULL DEFAULT 'space' CHECK(resolved_target IN ('todo','space','wiki')),
+                space_slug TEXT,
+                wiki_page_id INTEGER REFERENCES wiki_pages(id) ON DELETE SET NULL,
+                todo_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+                url TEXT,
+                url_title TEXT,
+                summary TEXT NOT NULL DEFAULT '',
+                degraded_note TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                wiki_text TEXT NOT NULL DEFAULT '',
+                revision INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_drop_receipts_created ON drop_receipts(created_at DESC,id DESC);
+            CREATE INDEX IF NOT EXISTS idx_drop_receipts_pending ON drop_receipts(id) WHERE status='processing';
             CREATE TABLE IF NOT EXISTS reply_media (
                 id TEXT PRIMARY KEY,
                 message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
@@ -858,6 +919,7 @@ def init():
             "topic": "TEXT",
             "topic_parent": "INTEGER REFERENCES messages(id)",
             "filed": "INTEGER NOT NULL DEFAULT 0",
+            "capture_source": "TEXT NOT NULL DEFAULT ''",
             "reply_to": "INTEGER REFERENCES messages(id)",
             "quoted_role": "TEXT",
             "quoted_text": "TEXT",
@@ -1413,6 +1475,7 @@ def hydrate_turns(db, rows):
         for ref_list in refs_by_msg.values():
             for ref in ref_list:
                 ref["title"] = _subtasks.safe_detail(ref.get("title"))
+    briefing_loose_ends = []
     briefing_todos = []
     briefing_topics = []
     briefing_wikis = []
@@ -1463,6 +1526,10 @@ def hydrate_turns(db, rows):
                         else:
                             items = [item for item in items if type(item.get("id")) is int]
                         section["items"] = items
+                    case "loose_ends":
+                        if not isinstance(items, list):
+                            continue
+                        briefing_loose_ends.append(section)
                     case "wiki":
                         if not isinstance(items, list):
                             continue
@@ -1507,6 +1574,13 @@ def hydrate_turns(db, rows):
                         continue
                 briefing["sections"].append(section)
         turn["morning_briefing"] = briefing
+    if briefing_loose_ends:
+        from backend.knowledge import loose_ends
+
+        loose_ends.hydrate(db, briefing_loose_ends)
+        for turn in turns:
+            if briefing := turn.get("morning_briefing"):
+                briefing["sections"] = [s for s in briefing["sections"] if s["kind"] != "loose_ends" or s["items"]]
     if briefing_todos:
         from backend.core import todos as _todos
 

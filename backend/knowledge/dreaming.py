@@ -19,6 +19,7 @@ from backend.core import events, storage
 from backend.knowledge import (
     echoes,
     guardian,
+    loose_ends,
     semantic_router,
     skill_discovery,
     skills,
@@ -1366,6 +1367,7 @@ def morning_sections(db, now):
     return {
         "todos": todo_items,
         "topics": recent[:3],
+        "loose_ends": loose_ends.morning_items(db, now, recent[:3]),
         "echoes": due,
         "wiki": wiki_items,
         "wiki_curation": wiki_curation,
@@ -1379,7 +1381,7 @@ def morning_briefing(db, now, scheduled_at, ready, legacy_cards):
     yesterday = (today - timedelta(days=1)).isoformat()
     turns = db.execute(
         """SELECT count(*) FROM messages WHERE callback_subtask_id IS NULL
-           AND morning_briefing IS NULL AND created_at>=? AND created_at<?""",
+           AND morning_briefing IS NULL AND capture_source!='drop' AND created_at>=? AND created_at<?""",
         (yesterday, day),
     ).fetchone()[0]
     summary = next((card for card in legacy_cards if card["kind"] == "dreaming"), {})
@@ -1411,6 +1413,8 @@ def morning_briefing(db, now, scheduled_at, ready, legacy_cards):
             "active_topics": active_count,
         },
     }
+    if sections["loose_ends"]:
+        payload["loose_ends"] = sections["loose_ends"]
     if sections.get("wiki") or sections.get("wiki_curation"):
         payload["wiki"] = sections["wiki"]
         if sections.get("wiki_curation"):
@@ -1641,7 +1645,7 @@ def morning_message(db, now, *, plugin_sections: list[dict] | None = None):
             proposals.setdefault(item["id"], item)
     sections = [
         {"kind": kind, "items": items[kind]}
-        for kind in ("todos", "topics", "echoes")
+        for kind in ("todos", "loose_ends", "topics", "echoes")
         if items.get(kind)
     ]
     wiki_items = items.get("wiki") or []
@@ -1749,6 +1753,11 @@ async def briefing(date: str | None = None):
                 topics.reconcile_briefing_topics(
                     db, core.get("topics", []), now=now, snapshot_at=snapshot["updated_at"],
                 )
+                if isinstance(items := core.pop("loose_ends", None), list):
+                    section = {"items": items}
+                    loose_ends.hydrate(db, [section])
+                    if section["items"]:
+                        core["loose_ends"] = section["items"]
             else:
                 yesterday = (target_day_obj - timedelta(days=1)).isoformat()
                 core = {

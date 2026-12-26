@@ -86,6 +86,8 @@ def change(mid: int, body: Change):
         if not row:
             raise HTTPException(404, "消息不存在")
 
+        if row["capture_source"] == "drop":
+            raise HTTPException(422, "请在随手存回执里修改去向")
         if row["morning_briefing"] is not None:
             raise HTTPException(422, "晨间简报不能归档或归类")
         if body.topic_id is not None and row["callback_subtask_id"] is not None:
