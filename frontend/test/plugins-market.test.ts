@@ -435,6 +435,8 @@ test("plugin details explain manifest capabilities and permission scopes in Chin
     "webhooks:ingress": "可通过专用回调地址接收外部请求",
     "events:subscribe:subtask.*": "可订阅事件「所有子任务事件」",
     "events:subscribe:echo.due": "可订阅事件「复盘(Echo)到期」",
+    "events:publish:forge_collab.*": "可向其他插件发送联动通知（范围：forge_collab 的全部类型）",
+    "events:publish:forge_collab.batch_ready": "可向其他插件发送联动通知（范围：forge_collab）",
     "process:spawn:cloudflared": "可启动 cloudflared 程序",
   };
   const item = {
