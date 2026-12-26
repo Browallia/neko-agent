@@ -68,6 +68,29 @@ def resolve(card, option):
                        decision_reply=card_reply(card, option))
 
 
+@pytest.mark.parametrize(
+    ("preset", "expected"),
+    [
+        ("strict", (100_000, 10, 150, 500_000, 40, 60_000, 10)),
+        ("balanced", (300_000, 30, 500, 1_500_000, 120, 150_000, 20)),
+        ("relaxed", (800_000, 60, 1_000, 5_000_000, 300, 300_000, 40)),
+    ],
+)
+def test_budget_preset_limits(preset, expected):
+    assert budget.configured_limits({"budget_preset": preset}) == dict(
+        zip(budget.LIMIT_KEYS, expected, strict=True)
+    )
+
+
+def test_fresh_settings_use_balanced_budget(source):
+    with storage.database() as db:
+        saved = storage.get_settings(db)
+        effective = budget.settings(db)
+    assert saved["budget_preset"] == "balanced"
+    assert effective == budget.configured_limits({"budget_preset": "balanced"})
+    assert {key: int(saved[f"budget_{key}"]) for key in budget.LIMIT_KEYS} == effective
+
+
 def test_billing_tiers_use_only_metered_tokens_and_allow_estimate_buffer(source):
     assert budget.classify_billing_tier("codex", "test") == "cli_subscription"
     assert budget.classify_billing_tier("ollama", "test") == "local_free"
