@@ -1,19 +1,20 @@
+import { tr } from "../i18n/index.ts";
 import { Folder, RotateCcw, Trash2, Upload } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { fetchThemeAsset, type AssetApi, type ThemeUpload } from "../lib/theme-runtime.ts";
 
-export const slots = [
-  ["助手头像", "avatar"], ["侧栏休息猫", "sidebar_rest_light"], ["欢迎页插画", "welcome_morning"],
-  ["白天欢迎页", "welcome_day"], ["夜间欢迎页", "welcome_night"], ["夜间休息猫", "sidebar_rest_dark"],
-  ["默认空状态", "empty_default"], ["搜索空状态", "empty_search"], ["梦境待机", "dream_idle"], ["梦境进行中", "dream_active"],
-  ["早报插画", "briefing_cat"], ["梦境插画", "dream_cat"],
-  ["海岸（浅色）", "scene_coast_light"], ["海岸（深色）", "scene_coast_dark"],
-  ["梦海（浅色）", "scene_dream_light"], ["梦海（深色）", "scene_dream_dark"],
-  ["天空（浅色）", "scene_air_light"], ["天空（深色）", "scene_air_dark"],
+export const slots = () => [
+  [tr("助手头像"), "avatar"], [tr("侧栏休息猫"), "sidebar_rest_light"], [tr("欢迎页插画"), "welcome_morning"],
+  [tr("白天欢迎页"), "welcome_day"], [tr("夜间欢迎页"), "welcome_night"], [tr("夜间休息猫"), "sidebar_rest_dark"],
+  [tr("默认空状态"), "empty_default"], [tr("搜索空状态"), "empty_search"], [tr("梦境待机"), "dream_idle"], [tr("梦境进行中"), "dream_active"],
+  [tr("早报插画"), "briefing_cat"], [tr("梦境插画"), "dream_cat"],
+  [tr("海岸（浅色）"), "scene_coast_light"], [tr("海岸（深色）"), "scene_coast_dark"],
+  [tr("梦海（浅色）"), "scene_dream_light"], [tr("梦海（深色）"), "scene_dream_dark"],
+  [tr("天空（浅色）"), "scene_air_light"], [tr("天空（深色）"), "scene_air_dark"],
 ] as const;
 
 export function imagePlace(key: string) {
-  return slots.find(([, id]) => id === key)?.[0] ?? (key === "wallpaper_light" ? "浅色壁纸" : key === "wallpaper_dark" ? "深色壁纸" : "插画");
+  return slots().find(([, id]) => id === key)?.[0] ?? (key === "wallpaper_light" ? tr("浅色壁纸") : key === "wallpaper_dark" ? tr("深色壁纸") : tr("插画"));
 }
 
 export function imageSize(bytes: number) {
@@ -106,8 +107,8 @@ export function ImagePicker({ label, action, disabled, children }: {
 }
 
 export function ImageOptions({ uploads, images }: { uploads: ThemeUpload[]; images: string[] }) {
-  return <>{uploads.length > 0 && <optgroup label="我的上传">{uploads.map(item => <option value={item.ref} key={item.id}>{item.name}</option>)}</optgroup>}
-    {images.length > 0 && <optgroup label="插件自带">{images.map(path => <option value={path} key={path}>{path.split("/").at(-1)}</option>)}</optgroup>}</>;
+  return <>{uploads.length > 0 && <optgroup label={tr("我的上传")}>{uploads.map(item => <option value={item.ref} key={item.id}>{item.name}</option>)}</optgroup>}
+    {images.length > 0 && <optgroup label={tr("插件自带")}>{images.map(path => <option value={path} key={path}>{path.split("/").at(-1)}</option>)}</optgroup>}</>;
 }
 
 export function ThemeAssetSlots({ assets, asset, uploads, images, choose, upload, remove, preview, usage, open, setOpen, disabled, maxCount }: {
@@ -117,33 +118,33 @@ export function ThemeAssetSlots({ assets, asset, uploads, images, choose, upload
   usage: (ref: string) => string; open: boolean; setOpen: (open: boolean) => void; disabled: boolean; maxCount: number;
 }) {
   const slotImages = uploads.filter(item => item.size_bytes <= 1024 ** 2);
-  const card = ([label, slot]: typeof slots[number], index: number) => {
+  const card = ([label, slot]: ReturnType<typeof slots>[number], index: number) => {
     const ref = assets[slot];
     const item = uploads.find(item => item.ref === ref);
     return <div key={slot} className="theme-upload-slot" data-featured={index === 2 || undefined} data-uploaded={!!item || undefined}>
-      <ImagePicker label="上传图片" disabled={disabled} action={file => upload(slot, file)}>{button => <>
+      <ImagePicker label={tr("上传图片")} disabled={disabled} action={file => upload(slot, file)}>{button => <>
         <div className="theme-slot-thumb" data-avatar={slot === "avatar" || undefined}>{asset(slot) && <img src={asset(slot)} alt="" />}</div>
-        <div className="theme-slot-copy"><div><strong>{label}</strong><span className="theme-upload-source" data-package={!!ref && !item || undefined}>{item ? "我的上传" : ref ? "插件自带" : "默认图"}</span></div>
-          <small>{item ? `${item.name} · ${imageSize(item.size_bytes)}` : ref ? "可上传本地图片覆盖" : "当前使用系统默认插画"}</small>
+        <div className="theme-slot-copy"><div><strong>{label}</strong><span className="theme-upload-source" data-package={!!ref && !item || undefined}>{item ? tr("我的上传") : ref ? tr("插件自带") : tr("默认图")}</span></div>
+          <small>{item ? `${item.name} · ${imageSize(item.size_bytes)}` : ref ? tr("可上传本地图片覆盖") : tr("当前使用系统默认插画")}</small>
         </div>
         <div className="theme-image-actions">{button}{ref && <button type="button" className="pill" disabled={disabled} onClick={() => choose(slot, null)}>
-          <RotateCcw size={14} />恢复默认</button>}</div>
+          <RotateCcw size={14} />{tr("恢复默认")}</button>}</div>
         {(slotImages.length > 0 || images.length > 0) && <select className="theme-image-select" aria-label={label} disabled={disabled}
           value={ref ?? ""} onChange={event => choose(slot, event.target.value || null)}>
-          <option value="">使用默认图</option><ImageOptions uploads={slotImages} images={images} />
+          <option value="">{tr("使用默认图")}</option><ImageOptions uploads={slotImages} images={images} />
         </select>}
       </>}</ImagePicker>
     </div>;
   };
   return <>
-    <div className="theme-upload-slots">{slots.slice(0, 3).map(card)}</div>
-    <details className="theme-upload-details"><summary>更多插画（15 项）</summary><div className="theme-upload-slots">{slots.slice(3).map(card)}</div></details>
+    <div className="theme-upload-slots">{slots().slice(0, 3).map(card)}</div>
+    <details className="theme-upload-details"><summary>{tr("更多插画（15 项）")}</summary><div className="theme-upload-slots">{slots().slice(3).map(card)}</div></details>
     <details className="theme-upload-details theme-upload-library" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-      <summary><span><Folder size={15} />我上传的图片</span><small>已存 {uploads.length} / {maxCount} 张</small></summary>
-      {!uploads.length ? <p>上传的图片会显示在这里，可以再次使用。</p> : <ul>{uploads.map(item => <li key={item.id}>
+      <summary><span><Folder size={15} />{tr("我上传的图片")}</span><small>{tr("已存")} {uploads.length} / {maxCount} {tr("张")}</small></summary>
+      {!uploads.length ? <p>{tr("上传的图片会显示在这里，可以再次使用。")}</p> : <ul>{uploads.map(item => <li key={item.id}>
         <span className="theme-library-thumb">{preview(item.ref) && <img src={preview(item.ref)} alt="" />}</span>
         <span className="theme-library-copy"><strong>{item.name}</strong><small>{usage(item.ref)} · {imageSize(item.size_bytes)}</small></span>
-        <button type="button" className="pill" disabled={disabled} aria-label={`删除 ${item.name}`} onClick={() => remove(item)}><Trash2 size={14} /></button>
+        <button type="button" className="pill" disabled={disabled} aria-label={tr("删除 {0}", item.name)} onClick={() => remove(item)}><Trash2 size={14} /></button>
       </li>)}</ul>}
     </details>
   </>;

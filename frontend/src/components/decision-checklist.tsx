@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useId, useState } from "react";
 import { Check, CheckCircle2, ChevronDown, MessageSquareText, PenLine } from "lucide-react";
 import type { DecisionAnswer, DecisionQuestion } from "./decision-card";
@@ -13,7 +14,7 @@ export function checklistAnswer(q: DecisionQuestion, draft: ChecklistDraft): Dec
     mode,
     option_id: null,
     option_ids,
-    label: mode === "custom" ? "已补充说明" : "已选 " + option_ids.length + " 项",
+    label: mode === "custom" ? tr("已补充说明") : tr("已选 {0} 项", option_ids.length),
     custom_text,
   };
 }
@@ -25,14 +26,14 @@ export function checklistReplyText(questions: DecisionQuestion[], answers: Decis
       const labels = answer.option_ids?.map(id => q.options.find(option => option.id === id)!.label);
       const shown = labels?.slice(0, labelLimit ?? labels.length);
       let text = answer.label;
-      if (shown?.length) text += "：" + shown.join("、");
-      if (labels && shown && labels.length > shown.length) text += "等 " + labels.length + " 项";
+      if (shown?.length) text += tr("：") + shown.join(tr("、"));
+      if (labels && shown && labels.length > shown.length) text += tr("等 {0} 项", labels.length);
       if (answer.custom_text) {
-        text = labels?.length ? text + "\n补充说明：" + answer.custom_text : answer.custom_text;
+        text = labels?.length ? text + tr("\n补充说明：") + answer.custom_text : answer.custom_text;
       }
-      return questions.length > 1 ? "- " + q.prompt + "：" + text : text;
+      return questions.length > 1 ? "- " + q.prompt + tr("：") + text : text;
     });
-    return (questions.length > 1 ? "确认以下选择：\n" : "") + lines.join("\n");
+    return (questions.length > 1 ? tr("确认以下选择：\n") : "") + lines.join("\n");
   }
 
   const limit = 1400;
@@ -71,11 +72,11 @@ export function DecisionChecklist({ question, draft, setDraft, locked, allowNote
   return <div className="dc-checklist" role="group" aria-label={question.prompt}>
     <div className="dc-check-tools">
       {recommended.length > 0 && <button type="button" disabled={locked || recommended.length > limit}
-        className="dc-action-btn" onClick={() => setIds(recommended.map(option => option.id))}>只选推荐</button>}
+        className="dc-action-btn" onClick={() => setIds(recommended.map(option => option.id))}>{tr("只选推荐")}</button>}
       <button type="button" disabled={locked || options.length > limit}
-        className="dc-action-btn" onClick={() => setIds(options.map(option => option.id))}>全选</button>
+        className="dc-action-btn" onClick={() => setIds(options.map(option => option.id))}>{tr("全选")}</button>
       <button type="button" disabled={locked || count === 0}
-        className="dc-action-btn" onClick={() => setIds([])}>清空</button>
+        className="dc-action-btn" onClick={() => setIds([])}>{tr("清空")}</button>
     </div>
     {Array.from(groups).map(([name, items], index) => {
       const groupId = prefix + "-group-" + index;
@@ -89,7 +90,7 @@ export function DecisionChecklist({ question, draft, setDraft, locked, allowNote
             else next.add(name);
             return next;
           })}>
-          {name || "其他选项"}
+          {name || tr("其他选项")}
           <span className="dc-check-count">{items.filter(option => draft.ids.includes(option.id)).length}/{items.length}</span>
           <ChevronDown aria-hidden="true" />
         </button>}
@@ -107,13 +108,13 @@ export function DecisionChecklist({ question, draft, setDraft, locked, allowNote
                   onClick={() => setIds(selected ? draft.ids.filter(id => id !== option.id) : [...draft.ids, option.id])}>
                   <span className="dc-checkbox" aria-hidden="true">{selected && <Check />}</span>
                   <span className="dc-check-label">{option.label}</span>
-                  {option.recommended && <span className="dc-rec-badge">推荐</span>}
+                  {option.recommended && <span className="dc-rec-badge">{tr("推荐")}</span>}
                 </button>
                 {detail && !inline && <button type="button" className="dc-check-detail-toggle"
-                  aria-label={(open ? "收起详情：" : "展开详情：") + option.label}
+                  aria-label={(open ? tr("收起详情：") : tr("展开详情：")) + option.label}
                   aria-expanded={open} aria-controls={detailId}
                   onClick={() => setExpanded(previous => ({ ...previous, [option.id]: !open }))}>
-                  <span>{open ? "收起" : "详情"}</span><ChevronDown aria-hidden="true" />
+                  <span>{open ? tr("收起") : tr("详情")}</span><ChevronDown aria-hidden="true" />
                 </button>}
               </div>
               {detail && <div id={detailId} className="dc-check-detail" hidden={!inline && !open}>
@@ -125,17 +126,17 @@ export function DecisionChecklist({ question, draft, setDraft, locked, allowNote
         </div>
         {!grouped && items.length > 8 && <button type="button" className="dc-action-btn"
           aria-expanded={showAll} aria-controls={groupId} onClick={() => setShowAll(value => !value)}>
-          {showAll ? "收起其余选项" : "展开其余 " + (items.length - 6) + " 项"}
+          {showAll ? tr("收起其余选项") : tr("展开其余 {0} 项", items.length - 6)}
         </button>}
       </div>;
     })}
     {allowNote && <div className="dc-check-remark">
       <button type="button" className="dc-action-btn" disabled={locked} aria-expanded={noteOpen}
         aria-controls={noteOpen ? prefix + "-note" : undefined} onClick={() => setNoteOpen(value => !value)}>
-        <PenLine aria-hidden="true" />{noteOpen ? "收起补充说明" : draft.note.trim() ? "查看补充说明" : "添加补充说明"}
+        <PenLine aria-hidden="true" />{noteOpen ? tr("收起补充说明") : draft.note.trim() ? tr("查看补充说明") : tr("添加补充说明")}
       </button>
       {noteOpen && <div className="dc-custom-box compact">
-        <textarea id={prefix + "-note"} aria-label="补充说明" placeholder="还有什么想补充？"
+        <textarea id={prefix + "-note"} aria-label={tr("补充说明")} placeholder={tr("还有什么想补充？")}
           rows={2} maxLength={1200} disabled={locked} value={draft.note}
           onChange={event => setDraft({ ...draft, note: event.target.value })} />
       </div>}
@@ -151,12 +152,12 @@ export function ChecklistReceipt({ question, answer }: { question: DecisionQuest
     {selected.length > 0 && <ul className="dc-check-receipt-list">
       {selected.map(option => <li key={option.id}>
         <CheckCircle2 aria-hidden="true" /><span>{option.label}</span>
-        {option.recommended && <span className="dc-rec-badge">推荐</span>}
+        {option.recommended && <span className="dc-rec-badge">{tr("推荐")}</span>}
       </li>)}
     </ul>}
     {answer?.custom_text && <div className="dc-resolved-note">
-      <MessageSquareText aria-hidden="true" /><span><b>补充说明：</b>{answer.custom_text}</span>
+      <MessageSquareText aria-hidden="true" /><span><b>{tr("补充说明：")}</b>{answer.custom_text}</span>
     </div>}
-    {remaining > 0 && <div className="dc-check-remaining">其余 {remaining} 项未选择</div>}
+    {remaining > 0 && <div className="dc-check-remaining">{tr("其余")} {remaining} {tr("项未选择")}</div>}
   </>;
 }

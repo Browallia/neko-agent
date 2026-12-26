@@ -1,3 +1,4 @@
+import { tr, getLocale } from "../i18n/index.ts";
 import { useEffect, useRef, useState } from "react";
 import type { AppApi } from "../lib/batch-a";
 
@@ -9,9 +10,6 @@ type Speech = {
   onend: (() => void) | null;
 };
 const formats = { "audio/webm": "webm", "audio/mp4": "mp4", "audio/ogg": "ogg", "audio/wav": "wav", "audio/mpeg": "mp3" } as const;
-const failure = "语音转文字暂时没连上，请稍后再试，或直接打字。";
-const silence = "刚才没听清，再说一遍吧。";
-const fallback = "当前连接不能在网页里用麦克风，可以试试手机键盘上的听写。";
 const maxAudio = 8 * 1024 * 1024;
 type Recording = {
   started: number;
@@ -59,7 +57,7 @@ export function useVoiceInput(api: AppApi, configured: boolean, onFill: (text: s
     if (text.trim()) {
       const receipt = onFillRef.current(text.trim());
       setState({ phase: receipt?.inserted === false ? "notice" : "filled", message: receipt?.message });
-    } else setState({ phase: "notice", message: error || silence });
+    } else setState({ phase: "notice", message: error || tr("刚才没听清，再说一遍吧。") });
   }
 
   function cancel() {
@@ -89,7 +87,7 @@ export function useVoiceInput(api: AppApi, configured: boolean, onFill: (text: s
 
   async function start() {
     if (current.current) return;
-    if (!window.isSecureContext) { setState({ phase: "notice", message: fallback }); return; }
+    if (!window.isSecureContext) { setState({ phase: "notice", message: tr("当前连接不能在网页里用麦克风，可以试试手机键盘上的听写。") }); return; }
     const session: Recording = { started: Date.now(), controller: new AbortController(), transcript: "" };
     current.current = session;
     const recording = () => {
@@ -104,7 +102,7 @@ export function useVoiceInput(api: AppApi, configured: boolean, onFill: (text: s
     try {
       if (Recognition && !(canRecord && preferRecorder.current)) {
         const speech = session.speech = new Recognition();
-        speech.lang = "zh-CN";
+        speech.lang = getLocale();
         speech.interimResults = true;
         speech.continuous = false;
         speech.onresult = event => {
@@ -116,8 +114,8 @@ export function useVoiceInput(api: AppApi, configured: boolean, onFill: (text: s
           if (current.current !== session) return;
           const permission = error === "not-allowed";
           if (canRecord && !permission && error !== "no-speech") preferRecorder.current = true;
-          finish(session, session.transcript, permission ? "请允许麦克风权限后再试。" : error === "no-speech" ? silence
-            : preferRecorder.current ? "网页听写没连上，再点一次可改用录音转文字。" : failure);
+          finish(session, session.transcript, permission ? tr("请允许麦克风权限后再试。") : error === "no-speech" ? tr("刚才没听清，再说一遍吧。")
+            : preferRecorder.current ? tr("网页听写没连上，再点一次可改用录音转文字。") : tr("语音转文字暂时没连上，请稍后再试，或直接打字。"));
         };
         speech.onend = () => finish(session, session.transcript);
         session.stop = () => {
@@ -131,7 +129,7 @@ export function useVoiceInput(api: AppApi, configured: boolean, onFill: (text: s
         recording();
         return;
       }
-      if (!canRecord) { finish(session, "", "当前浏览器不能直接听写，可以使用手机键盘上的听写。"); return; }
+      if (!canRecord) { finish(session, "", tr("当前浏览器不能直接听写，可以使用手机键盘上的听写。")); return; }
       setState({ phase: "starting" });
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (current.current !== session) { stream.getTracks().forEach(track => track.stop()); return; }
@@ -143,10 +141,10 @@ export function useVoiceInput(api: AppApi, configured: boolean, onFill: (text: s
       recorder.ondataavailable = ({ data }) => {
         if (current.current !== session || !data.size) return;
         size += data.size;
-        if (size > maxAudio) { finish(session, "", "录音太长了，请分几段说。"); return; }
+        if (size > maxAudio) { finish(session, "", tr("录音太长了，请分几段说。")); return; }
         chunks.push(data);
       };
-      recorder.onerror = () => finish(session, "", failure);
+      recorder.onerror = () => finish(session, "", tr("语音转文字暂时没连上，请稍后再试，或直接打字。"));
       recorder.onstop = async () => {
         if (current.current !== session) return;
         window.clearInterval(session.timer);
@@ -156,27 +154,27 @@ export function useVoiceInput(api: AppApi, configured: boolean, onFill: (text: s
         session.stream = undefined;
         const mime = (recorder.mimeType || chunks[0]?.type || "").split(";")[0].toLowerCase();
         if (!chunks.length || !Object.hasOwn(formats, mime)) {
-          finish(session, "", !chunks.length ? silence : "这段录音无法转成文字，可以使用手机键盘上的听写。");
+          finish(session, "", !chunks.length ? tr("刚才没听清，再说一遍吧。") : tr("这段录音无法转成文字，可以使用手机键盘上的听写。"));
           return;
         }
         const body = new FormData();
         body.append("audio", new Blob(chunks, { type: mime }), `recording.${formats[mime as keyof typeof formats]}`);
         chunks.length = 0;
         setState({ phase: "transcribing" });
-        session.timeout = window.setTimeout(() => finish(session, "", failure), 40_000);
+        session.timeout = window.setTimeout(() => finish(session, "", tr("语音转文字暂时没连上，请稍后再试，或直接打字。")), 40_000);
         try {
           const result: { enabled: boolean; text: string } = await (await api("voice/transcribe", {
             method: "POST", body, signal: session.controller.signal,
           })).json();
-          finish(session, result.enabled ? result.text : "", result.enabled ? undefined : "还没开启录音转文字，可以使用手机键盘上的听写。");
-        } catch { finish(session, "", failure); }
+          finish(session, result.enabled ? result.text : "", result.enabled ? undefined : tr("还没开启录音转文字，可以使用手机键盘上的听写。"));
+        } catch { finish(session, "", tr("语音转文字暂时没连上，请稍后再试，或直接打字。")); }
       };
       session.stop = () => {
         window.clearInterval(session.timer);
         session.stop = undefined;
         setState({ phase: "transcribing" });
-        session.timeout = window.setTimeout(() => finish(session, "", failure), 4000);
-        try { if (recorder.state !== "inactive") recorder.stop(); } catch { finish(session, "", failure); }
+        session.timeout = window.setTimeout(() => finish(session, "", tr("语音转文字暂时没连上，请稍后再试，或直接打字。")), 4000);
+        try { if (recorder.state !== "inactive") recorder.stop(); } catch { finish(session, "", tr("语音转文字暂时没连上，请稍后再试，或直接打字。")); }
       };
       recorder.start(250);
       recording();
@@ -184,9 +182,9 @@ export function useVoiceInput(api: AppApi, configured: boolean, onFill: (text: s
       if (current.current !== session) return;
       const name = error instanceof Error ? error.name : "";
       if (session.speech && canRecord && name !== "NotAllowedError") preferRecorder.current = true;
-      finish(session, "", name === "NotAllowedError" ? "请允许麦克风权限后再试。"
-        : name === "NotFoundError" ? "没有找到麦克风，可以使用手机键盘上的听写。"
-        : preferRecorder.current && session.speech ? "网页听写没连上，再点一次可改用录音转文字。" : failure);
+      finish(session, "", name === "NotAllowedError" ? tr("请允许麦克风权限后再试。")
+        : name === "NotFoundError" ? tr("没有找到麦克风，可以使用手机键盘上的听写。")
+        : preferRecorder.current && session.speech ? tr("网页听写没连上，再点一次可改用录音转文字。") : tr("语音转文字暂时没连上，请稍后再试，或直接打字。"));
     }
   }
 

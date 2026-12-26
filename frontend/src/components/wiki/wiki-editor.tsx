@@ -1,3 +1,4 @@
+import { tr } from "../../i18n/index.ts";
 import { useEffect, useEffectEvent, useId, useRef, useState, type ReactNode } from "react";
 import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
@@ -67,7 +68,7 @@ export default function WikiEditor({ page, index, saving, onDirty, save, cancel,
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }), history(), EditorView.lineWrapping,
         autocompletion({ override: [complete], activateOnTyping: true }),
         keymap.of([...completionKeymap, ...markdownKeymap, ...defaultKeymap, ...historyKeymap]),
-        EditorView.contentAttributes.of({ "aria-label": "Markdown 正文" }),
+        EditorView.contentAttributes.of({ "aria-label": tr("Markdown 正文") }),
         EditorView.updateListener.of((event) => { if (event.docChanged) edited({ conclusions: event.state.doc.toString() }); }),
       ] }),
     });
@@ -100,46 +101,46 @@ export default function WikiEditor({ page, index, saving, onDirty, save, cancel,
 
   return <form className={`wiki-edit is-${mode}`} onSubmit={(event) => { event.preventDefault(); submitDraft(); }}>
     <div className="wiki-edit-top">
-      <label className="wiki-sr-only" htmlFor={title}>专页标题</label>
+      <label className="wiki-sr-only" htmlFor={title}>{tr("专页标题")}</label>
       <input id={title} className="wiki-edit-title" name="title" value={draft.title} readOnly={saving} required maxLength={160}
         onChange={(event) => update({ title: event.target.value })} />
       <div className="wiki-action-row">
-        <button type="button" disabled={saving} onClick={cancel}>取消</button>
-        <button className="primary" type="submit" disabled={saving || !draft.title.trim()}>{saving ? "保存中…" : "保存"}</button>
+        <button type="button" disabled={saving} onClick={cancel}>{tr("取消")}</button>
+        <button className="primary" type="submit" disabled={saving || !draft.title.trim()}>{saving ? tr("保存中…") : tr("保存")}</button>
       </div>
     </div>
-    <p className="wiki-edit-hint">手动修改后，系统不会覆盖你的正文，自动整理的内容会另记在演进日志里。标题会自动适配页面层级。</p>
+    <p className="wiki-edit-hint">{tr("手动修改后，系统不会覆盖你的正文，自动整理的内容会另记在演进日志里。标题会自动适配页面层级。")}</p>
     <details className="wiki-edit-properties">
-      <summary>页面属性与摘要</summary>
+      <summary>{tr("页面属性与摘要")}</summary>
       <div>
-        {([["summary", "摘要"], ["discipline_rule", "个人原则"], ["conflict_note", "待核对"]] as const).map(([key, label]) =>
+        {([["summary", tr("摘要")], ["discipline_rule", tr("个人原则")], ["conflict_note", tr("待核对")]] as const).map(([key, label]) =>
           <label key={key}>{label}<textarea name={key} readOnly={saving} value={draft[key]} onChange={(event) => update({ [key]: event.target.value })} /></label>)}
-        <label>事实基准<input name="as_of" readOnly={saving} maxLength={40} value={draft.as_of} onChange={(event) => update({ as_of: event.target.value })} /></label>
-        <label>复核日<input name="review_after" readOnly={saving} type="date" value={draft.review_after} onChange={(event) => update({ review_after: event.target.value })} /></label>
-        <label><input type="checkbox" disabled={saving} checked={draft.pinned} onChange={(event) => update({ pinned: event.target.checked })} />置顶</label>
+        <label>{tr("事实基准")}<input name="as_of" readOnly={saving} maxLength={40} value={draft.as_of} onChange={(event) => update({ as_of: event.target.value })} /></label>
+        <label>{tr("复核日")}<input name="review_after" readOnly={saving} type="date" value={draft.review_after} onChange={(event) => update({ review_after: event.target.value })} /></label>
+        <label><input type="checkbox" disabled={saving} checked={draft.pinned} onChange={(event) => update({ pinned: event.target.checked })} />{tr("置顶")}</label>
       </div>
     </details>
     <div className="wiki-action-row wiki-editor-modes">
-      <button type="button" aria-pressed={mode === "edit"} onClick={() => setMode("edit")}>编辑</button>
-      <button type="button" aria-pressed={mode === "preview"} onClick={() => setMode("preview")}>预览 Markdown</button>
-      <button className="wiki-split-toggle" type="button" aria-pressed={mode === "split"} onClick={() => setMode("split")}>分屏</button>
+      <button type="button" aria-pressed={mode === "edit"} onClick={() => setMode("edit")}>{tr("编辑")}</button>
+      <button type="button" aria-pressed={mode === "preview"} onClick={() => setMode("preview")}>{tr("预览 Markdown")}</button>
+      <button className="wiki-split-toggle" type="button" aria-pressed={mode === "split"} onClick={() => setMode("split")}>{tr("分屏")}</button>
     </div>
     <div className="wiki-edit-panes">
       <div className="wiki-cm" hidden={mode === "preview"} ref={host} />
       {mode !== "edit" && <div className="wiki-edit-preview">{preview(draft)}</div>}
     </div>
-    {mode !== "preview" && <div className="wiki-edit-tools" aria-label="编辑快捷工具">
-      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("[[", "", true)}>关联页面</button>
-      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("\n### ")}>小标题</button>
-      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("**", "**")}>粗体</button>
-      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("\n- ")}>列表</button>
-      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("\n> [!note]\n> ")}>提示块</button>
-      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("\n```\n", "\n```\n")}>代码块</button>
-      <button type="button" onClick={() => { if (!saving && editor.current) undo(editor.current); }}>撤销</button>
-      <button type="button" onClick={() => { if (!saving && editor.current) redo(editor.current); }}>重做</button>
+    {mode !== "preview" && <div className="wiki-edit-tools" aria-label={tr("编辑快捷工具")}>
+      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("[[", "", true)}>{tr("关联页面")}</button>
+      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("\n### ")}>{tr("小标题")}</button>
+      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("**", "**")}>{tr("粗体")}</button>
+      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("\n- ")}>{tr("列表")}</button>
+      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("\n> [!note]\n> ")}>{tr("提示块")}</button>
+      <button type="button" onPointerDown={(event) => event.preventDefault()} onClick={() => insert("\n```\n", "\n```\n")}>{tr("代码块")}</button>
+      <button type="button" onClick={() => { if (!saving && editor.current) undo(editor.current); }}>{tr("撤销")}</button>
+      <button type="button" onClick={() => { if (!saving && editor.current) redo(editor.current); }}>{tr("重做")}</button>
       <button className="wiki-keyboard-action" type="button" onClick={() => (document.activeElement as HTMLElement | null)?.blur()}
-        onPointerDown={(event) => event.preventDefault()}>收起键盘</button>
-      <button className="wiki-keyboard-action primary" type="submit" disabled={saving || !draft.title.trim()}>保存</button>
+        onPointerDown={(event) => event.preventDefault()}>{tr("收起键盘")}</button>
+      <button className="wiki-keyboard-action primary" type="submit" disabled={saving || !draft.title.trim()}>{tr("保存")}</button>
     </div>}
   </form>;
 }

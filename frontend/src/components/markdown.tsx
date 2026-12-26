@@ -1,4 +1,5 @@
-import { createElement, Fragment, memo, useRef, useState, type ReactNode } from "react";
+import { tr, getLocale, subscribeLanguage } from "../i18n/index.ts";
+import { useSyncExternalStore, createElement, Fragment, memo, useRef, useState, type ReactNode } from "react";
 import MarkdownIt, { type Token } from "markdown-it";
 import { Check, Copy } from "lucide-react";
 import { localMarkdownPath, markdownLinkPath } from "../lib/markdown-artifacts";
@@ -6,6 +7,7 @@ import { isWebLink, isWikiPageLink, secureWebLink } from "../lib/markdown-links"
 import { ArtifactText, MarkdownArtifactLink } from "./artifact-links";
 
 function CodeBlock({ lang, code, threshold }: { lang: string; code: string; threshold?: number }) {
+  useSyncExternalStore(subscribeLanguage, getLocale);
   const [expanded, setExpanded] = useState(false);
   const [selectionHint, setSelectionHint] = useState(false);
   const content = useRef<HTMLElement>(null);
@@ -35,12 +37,12 @@ function CodeBlock({ lang, code, threshold }: { lang: string; code: string; thre
           }}
         >
           {copied ? <Check /> : <Copy />}
-          {copied ? "已复制" : "复制"}
+          {copied ? tr("已复制") : tr("复制")}
         </button>
       </div>
       {long && <button type="button" className="pill" aria-expanded={expanded}
-        onClick={() => setExpanded(!expanded)}>{expanded ? "收起代码" : "展开全部"}</button>}
-      {selectionHint && <small role="status">剪贴板不可用，请手动复制</small>}
+        onClick={() => setExpanded(!expanded)}>{expanded ? tr("收起代码") : tr("展开全部")}</button>}
+      {selectionHint && <small role="status">{tr("剪贴板不可用，请手动复制")}</small>}
       <pre className={long && !expanded ? "md-code-preview" : undefined}>
         <code ref={content}>{code}</code>
       </pre>

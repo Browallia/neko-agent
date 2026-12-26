@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import type { AssetApi } from "./theme-runtime.ts";
 
 export function createLocalThemeAssetClient(fetcher: typeof fetch = fetch) {
@@ -14,7 +15,7 @@ export function createLocalThemeAssetClient(fetcher: typeof fetch = fetch) {
       pending = api("plugins/themes/local-token", { method: "POST", signal, redirect: "error" })
         .then(response => response.json()).then(({ token, upload_token }) => {
           signal.throwIfAborted();
-          if (typeof token !== "string" || !token || /[^!-~]/.test(token)) throw Error("无效的主题资源令牌");
+          if (typeof token !== "string" || !token || /[^!-~]/.test(token)) throw Error(tr("无效的主题资源令牌"));
           return credential = { token, uploadToken: typeof upload_token === "string" && /^[!-~]+$/.test(upload_token) ? upload_token : undefined };
         }).finally(() => {
           if (!signal.aborted) pending = undefined;
@@ -37,7 +38,7 @@ export function createLocalThemeAssetClient(fetcher: typeof fetch = fetch) {
         signal.throwIfAborted();
         const headers = new Headers(options.headers);
         const token = manage ? sent.uploadToken : sent.token;
-        if (!token) throw Error("暂时无法管理图片，请刷新后重试");
+        if (!token) throw Error(tr("暂时无法管理图片，请刷新后重试"));
         headers.set("Authorization", "Bearer " + token);
         const response = await fetcher("./api/" + path, { ...options, cache: "no-store", redirect: "error", headers, signal });
         // Concurrent 401s for an old credential must not invalidate its replacement.
@@ -49,7 +50,7 @@ export function createLocalThemeAssetClient(fetcher: typeof fetch = fetch) {
         void response.body?.cancel().catch(() => {});
         response = await attempt();
       }
-      if (!response.ok && !manage) throw Object.assign(new Error("无法加载主题资源"), { status: response.status });
+      if (!response.ok && !manage) throw Object.assign(new Error(tr("无法加载主题资源")), { status: response.status });
       return response;
     },
   };

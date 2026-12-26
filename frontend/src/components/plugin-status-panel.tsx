@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useState, type ReactNode } from "react";
 
 import { QrCode } from "./qr-code";
@@ -14,14 +15,14 @@ export type StatusPanel = {
   setup_guide?: SetupGuide;
 };
 
-const checkLabels: Record<string, string> = { pass: "通过", fail: "失败", warn: "警告", skip: "跳过", pending: "待检查" };
+const checkLabels: Record<string, string> = { get pass() { return tr("通过"); }, get fail() { return tr("失败"); }, get warn() { return tr("警告"); }, get skip() { return tr("跳过"); }, get pending() { return tr("待检查"); } };
 const phaseLabels: Record<string, string> = {
-  stopped: "已停止",
-  starting: "启动中",
-  running: "运行中",
-  reconnecting: "重连中",
-  degraded: "运行异常",
-  error: "运行失败",
+  get stopped() { return tr("已停止"); },
+  get starting() { return tr("启动中"); },
+  get running() { return tr("运行中"); },
+  get reconnecting() { return tr("重连中"); },
+  get degraded() { return tr("运行异常"); },
+  get error() { return tr("运行失败"); },
 };
 
 export function hasPluginDiagnostics(panel?: StatusPanel | null) {
@@ -50,14 +51,14 @@ export function PluginStatusPanel({ panel, description, fallbackBadge, onAction,
   async function copy() {
     try {
       await navigator.clipboard.writeText(url);
-      setCopyMessage("地址已复制");
+      setCopyMessage(tr("地址已复制"));
     } catch {
-      setCopyMessage("复制失败，请手动复制地址");
+      setCopyMessage(tr("复制失败，请手动复制地址"));
     }
   }
 
   return (
-    <section className="plugin-group plugin-status-panel" aria-label="插件状态">
+    <section className="plugin-group plugin-status-panel" aria-label={tr("插件状态")}>
       <div className="plugin-status-summary">
         {badge ? <strong data-tone={panel.badge?.tone}>{badge}</strong>
           : phase ? <strong>{Object.hasOwn(phaseLabels, phase) ? phaseLabels[phase] : phase}</strong>
@@ -73,9 +74,9 @@ export function PluginStatusPanel({ panel, description, fallbackBadge, onAction,
               <div className="plugin-access">
                 {typeof access?.label === "string" && <strong>{access.label}</strong>}
                 <a href={url} target="_blank" rel="noopener noreferrer">{url}</a>
-                <button type="button" className="pill" onClick={() => void copy()}>复制地址</button>
+                <button type="button" className="pill" onClick={() => void copy()}>{tr("复制地址")}</button>
                 {copyMessage && <small role="status">{copyMessage}</small>}
-                {access?.ephemeral === true && <p>此地址会随服务重启变更。</p>}
+                {access?.ephemeral === true && <p>{tr("此地址会随服务重启变更。")}</p>}
                 {access?.show_qr === true && <QrCode url={url} className="plugin-qr" />}
               </div>
             )}
@@ -88,7 +89,7 @@ export function PluginStatusPanel({ panel, description, fallbackBadge, onAction,
                     <span>{check.label}</span>
                     {typeof check.status === "string" && (
                       <strong data-tone={check.status} title={check.status}>
-                        {Object.hasOwn(checkLabels, check.status) ? checkLabels[check.status] : "状态未知"}
+                        {Object.hasOwn(checkLabels, check.status) ? checkLabels[check.status] : tr("状态未知")}
                       </strong>
                     )}
                     {typeof check.detail === "string" && <small>{check.detail}</small>}

@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { ChevronLeft, ChevronRight, Hand, X } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { StackedBarsData, StackedBarsItem } from "../lib/chat-types";
@@ -6,11 +7,11 @@ import {
 } from "../lib/stacked-bars.ts";
 import "./stacked-bars-chart.css";
 
-const numbers = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
-const smallNumbers = new Intl.NumberFormat("zh-CN", { maximumSignificantDigits: 2 });
-const signedNumbers = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2, signDisplay: "exceptZero" });
-const compactNumbers = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 });
-const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
+const numbers = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+const smallNumbers = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 2 });
+const signedNumbers = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2, signDisplay: "exceptZero" });
+const compactNumbers = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+const percent = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
 
 type ChartPart = ReturnType<typeof stackedBarParts>[number];
 type Format = (value: number) => string;
@@ -49,17 +50,17 @@ function ChartDetail({ id, item, parts, total, format, delta, first, last, switc
     <header className="sbc-detail-head">
       <div className="sbc-detail-heading" id={`${id}-title`} aria-live="polite">
         {item.date && <b><time dateTime={item.date} title={item.date}>
-          {day.monthDay} 周{day.weekday}
+          {day.monthDay} {tr("周")}{day.weekday}
         </time></b>}
         {item.label && <b>{item.label}</b>}
         <strong>{total}</strong>
-        {delta !== undefined && <span className="sbc-delta">较目标 {delta}</span>}
+        {delta !== undefined && <span className="sbc-delta">{tr("较目标")} {delta}</span>}
         {item.badge && <span className="sbc-badge" data-status={item.badge.tone}>{item.badge.label}</span>}
       </div>
       <div className="sbc-controls">
-        <ChartControl label="上一列" disabled={first} onClick={() => switchBy(-1)}><ChevronLeft /></ChartControl>
-        <ChartControl label="下一列" disabled={last} onClick={() => switchBy(1)}><ChevronRight /></ChartControl>
-        <ChartControl label="关闭详情" onClick={close}><X /></ChartControl>
+        <ChartControl label={tr("上一列")} disabled={first} onClick={() => switchBy(-1)}><ChevronLeft /></ChartControl>
+        <ChartControl label={tr("下一列")} disabled={last} onClick={() => switchBy(1)}><ChevronRight /></ChartControl>
+        <ChartControl label={tr("关闭详情")} onClick={close}><X /></ChartControl>
       </div>
     </header>
     {item.detail?.summary && <p className="sbc-summary">{item.detail.summary}</p>}
@@ -121,8 +122,8 @@ export function StackedBarsChart({ chart, variant }: { chart: StackedBarsData; v
   const { max, ticks } = stackedBarScale(peak);
   const y = (value: number) => `${100 - value / max * 100}%`;
   const refsAreClose = target && average && Math.abs(target.value - average.value) / max < .17;
-  const targetLabel = target?.label || "目标";
-  const averageLabel = average?.label || "均值";
+  const targetLabel = target?.label || tr("目标");
+  const averageLabel = average?.label || tr("均值");
   const { start, end } = stackedBarPage(items.length, capacity, selected ?? anchor ?? items.length - 1);
   const page = items.slice(start, end);
   const format = (value: number) => `${value > 0 && value < .01 ? smallNumbers.format(value) : numbers.format(value)}${unit}`;
@@ -150,7 +151,7 @@ export function StackedBarsChart({ chart, variant }: { chart: StackedBarsData; v
       }
     }}>
     <figcaption className="sbc-caption">
-      <strong id={`${id}-label`}>{chart.label || "分段趋势"}</strong>
+      <strong id={`${id}-label`}>{chart.label || tr("分段趋势")}</strong>
       <div className="sbc-references">
         {average && <span className="sbc-reference" data-reference="average">{averageLabel} <b>{format(average.value)}</b></span>}
         {target && <span className="sbc-reference" data-reference="target">{targetLabel} <b>{format(target.value)}</b></span>}
@@ -203,7 +204,7 @@ export function StackedBarsChart({ chart, variant }: { chart: StackedBarsData; v
               </span>
               <span className="sbc-date" aria-hidden="true">
                 {item.date ? <time dateTime={item.date}>
-                  <b><span className="sbc-date-prefix">周</span>{date.weekday}</b>
+                  <b><span className="sbc-date-prefix">{tr("周")}</span>{date.weekday}</b>
                   <span><span className="sbc-date-prefix">{date.monthDay.slice(0, 3)}</span>{date.day}</span>
                 </time> : <><b>{item.label}</b>{item.sublabel && <span>{item.sublabel}</span>}</>}
               </span>
@@ -221,7 +222,7 @@ export function StackedBarsChart({ chart, variant }: { chart: StackedBarsData; v
       </div>
       <div className="sbc-reference-rail" aria-hidden="true">
         {target && <span data-reference="target" title={targetLabel} style={{ top: y(target.value) }}>{targetLabel}</span>}
-        {average && !refsAreClose && <span data-reference="average" style={{ top: y(average.value) }}>{short(average.value)} 均</span>}
+        {average && !refsAreClose && <span data-reference="average" style={{ top: y(average.value) }}>{short(average.value)} {tr("均")}</span>}
       </div>
     </div>
     {selected !== undefined ? <>
@@ -233,11 +234,11 @@ export function StackedBarsChart({ chart, variant }: { chart: StackedBarsData; v
         delta={target ? `${signedNumbers.format(items[selected].total - target.value)}${unit}` : undefined}
         first={selected === 0} last={selected === items.length - 1}
         switchBy={offset => choose(selected + offset)} close={() => close(true)} />
-    </> : interactive && <p className="sbc-hint"><Hand aria-hidden="true" />轻触柱子或日期查看详情</p>}
-    {items.length > capacity && <nav className="sbc-page" aria-label="图表分页">
-      <ChartControl label="上一页数据" disabled={start === 0} onClick={() => { close(); setAnchor(start - 1); }}><ChevronLeft /></ChartControl>
-      <span aria-live="polite">第 {start + 1}–{end} 列 / {items.length} 列</span>
-      <ChartControl label="下一页数据" disabled={end === items.length} onClick={() => { close(); setAnchor(end); }}><ChevronRight /></ChartControl>
+    </> : interactive && <p className="sbc-hint"><Hand aria-hidden="true" />{tr("轻触柱子或日期查看详情")}</p>}
+    {items.length > capacity && <nav className="sbc-page" aria-label={tr("图表分页")}>
+      <ChartControl label={tr("上一页数据")} disabled={start === 0} onClick={() => { close(); setAnchor(start - 1); }}><ChevronLeft /></ChartControl>
+      <span aria-live="polite">{tr("第")} {start + 1}–{end} {tr("列 /")} {items.length} {tr("列")}</span>
+      <ChartControl label={tr("下一页数据")} disabled={end === items.length} onClick={() => { close(); setAnchor(end); }}><ChevronRight /></ChartControl>
     </nav>}
   </figure>;
 }

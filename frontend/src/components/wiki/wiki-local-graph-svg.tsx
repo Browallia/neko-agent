@@ -1,3 +1,4 @@
+import { tr } from "../../i18n/index.ts";
 import { useMemo, useState } from "react";
 import { Maximize2 } from "lucide-react";
 import { graphCategory, type WikiGraphEdge, type WikiLocalNode } from "../../lib/wiki/wiki-types";
@@ -18,7 +19,7 @@ export function WikiLocalGraph({ id, nodes, edges, openPage, openGraph }: {
     if (end === target) adjacent.add(source);
   }
   return <>
-    <svg className="wiki-local-svg" viewBox="0 0 260 150" role="group" aria-label={hops === 1 ? "当前专页的一跳关系图" : "当前专页的两跳关系图"}>
+    <svg className="wiki-local-svg" viewBox="0 0 260 150" role="group" aria-label={hops === 1 ? tr("当前专页的一跳关系图") : tr("当前专页的两跳关系图")}>
       {layout.edges.map((edge, i) => {
         const a = layout.positions.get(edge.source)!;
         const b = layout.positions.get(edge.target)!;
@@ -28,7 +29,7 @@ export function WikiLocalGraph({ id, nodes, edges, openPage, openGraph }: {
           data-active={target === undefined ? undefined : edge.source === target || edge.target === target} />;
       })}
       {[...layout.positions.values()].map((point) => {
-        const title = nodes.get(point.id)?.title ?? "当前专页";
+        const title = nodes.get(point.id)?.title ?? tr("当前专页");
         const active = point.id === id;
         const label = title.length > 9 ? title.slice(0, 9) + "…" : title;
         return <g key={point.id} role={active ? undefined : "button"} tabIndex={active ? undefined : 0}
@@ -52,8 +53,8 @@ export function WikiLocalGraph({ id, nodes, edges, openPage, openGraph }: {
       })}
     </svg>
     <div className="wiki-action-row wiki-inspector-action">
-      <button type="button" aria-label={hops === 1 ? "显示两跳" : "显示一跳"} onClick={() => setHops(hops === 1 ? 2 : 1)}>{hops === 1 ? "一跳" : "两跳"}</button>
-      <button type="button" aria-label="展开全局图谱" title="展开全局图谱" onClick={openGraph}><Maximize2 /></button>
+      <button type="button" aria-label={hops === 1 ? tr("显示两跳") : tr("显示一跳")} onClick={() => setHops(hops === 1 ? 2 : 1)}>{hops === 1 ? tr("一跳") : tr("两跳")}</button>
+      <button type="button" aria-label={tr("展开全局图谱")} title={tr("展开全局图谱")} onClick={openGraph}><Maximize2 /></button>
     </div>
   </>;
 }

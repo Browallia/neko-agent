@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 export type TodoDisplaySource = {
   content: string;
   summary?: string | null;
@@ -63,7 +64,7 @@ export function todoShortDueLabel(dueAt: string | null | undefined, todayIso?: s
   const today = todayIso || new Date().toLocaleDateString("sv-SE");
   const overdue = Boolean(day && today && day < today);
   if (day === today) {
-    return { label: time ? `今天 ${time}` : "今天", overdue: false };
+    return { label: time ? tr("今天 {0}", time) : tr("今天"), overdue: false };
   }
   return {
     label: time ? `${dueAt.slice(5, 10)} ${time}` : dueAt.slice(5, 10),

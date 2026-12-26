@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 export type PairingEndpoint = {
   url: string;
   label: string;
@@ -84,7 +85,7 @@ export async function copyPairingLink(input: HTMLInputElement) {
     input.focus();
     input.select();
     input.setSelectionRange(0, input.value.length);
-    if (!document.execCommand("copy")) throw Error("请选择并手动复制链接");
+    if (!document.execCommand("copy")) throw Error(tr("请选择并手动复制链接"));
   }
 }
 

@@ -1,3 +1,5 @@
+import { metric } from "../i18n/format.ts";
+import { getLocale, tr } from "../i18n/index.ts";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronRight, RefreshCw } from "lucide-react";
@@ -33,21 +35,21 @@ function formatResetShort(reset?: string) {
   const sameDay = d.toDateString() === now.toDateString();
   if (sameDay) {
     return (
-      d.toLocaleTimeString("zh-CN", {
+      d.toLocaleTimeString(getLocale(), {
         hour: "2-digit",
         minute: "2-digit",
         hour12: false,
-      }) + " 重置"
+      }) + tr(" 重置")
     );
   }
   return (
-    d.toLocaleString("zh-CN", {
+    d.toLocaleString(getLocale(), {
       month: "numeric",
       day: "numeric",
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
-    }) + " 重置"
+    }) + tr(" 重置")
   );
 }
 
@@ -62,6 +64,7 @@ function formatCompactCurrency(label: string, amount: string) {
   const num = Number(amount);
   const sym = label === "USD" ? "$" : label === "CNY" ? "¥" : "";
   if (Number.isNaN(num)) return sym + amount;
+  if (num >= 1000) return sym + metric(num);
   if (num >= 100) return sym + Math.round(num);
   return sym + (Math.round(num * 10) / 10).toString();
 }
@@ -110,11 +113,11 @@ export function QuotaRingsWidget({
           color: meta.color,
           track: meta.track,
           fillPercent: 100,
-          headline: hasOllama ? "本机" : "离线",
+          headline: hasOllama ? tr("本机") : tr("离线"),
           isLoading: false,
           sourceLabel: hasOllama
-            ? `本机模型 · ${modelsByProvider?.ollama}`
-            : "仅本地规则 · 无订阅限制",
+            ? tr("本机模型 · {0}", modelsByProvider?.ollama)
+            : tr("仅本地规则 · 无订阅限制"),
           buckets: [],
         },
       ];
@@ -153,12 +156,12 @@ export function QuotaRingsWidget({
         fillPercent,
         headline,
         isLoading,
-        sourceLabel: info?.source || (isLoading ? "正在获取额度…" : "暂未取得额度"),
+        sourceLabel: info?.source || (isLoading ? tr("正在获取额度…") : tr("暂未取得额度")),
         buckets,
         at: info?.at,
       };
     });
-  }, [quotas, modelsByProvider, subtaskRoutes, providers]);
+  }, [quotas, modelsByProvider, subtaskRoutes, providers, getLocale()]);
 
   const orbits = sources.filter(src => !["deepseek", "local", "ollama"].includes(src.key) &&
     !src.buckets.some(bucket => bucket.amount != null));
@@ -224,12 +227,12 @@ export function QuotaRingsWidget({
       .map((s) => (s.at ? Date.parse(s.at) : 0))
       .filter((t) => t > 0);
     if (!times.length) return "";
-    return new Date(Math.max(...times)).toLocaleTimeString("zh-CN", {
+    return new Date(Math.max(...times)).toLocaleTimeString(getLocale(), {
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
     });
-  }, [sources]);
+  }, [sources, getLocale()]);
 
   const hoverCard = hovered
     ? createPortal(
@@ -243,14 +246,14 @@ export function QuotaRingsWidget({
         >
           <div className="qr-hover-head">
             <div>
-              <span className="qr-hover-title">实时模型额度</span>
-              {latestAt && <small>更新于 {latestAt}</small>}
+              <span className="qr-hover-title">{tr("实时模型额度")}</span>
+              {latestAt && <small>{tr("更新于")} {latestAt}</small>}
             </div>
             <button
               type="button"
               className="qr-refresh-btn"
-              aria-label="刷新额度"
-              title="刷新额度"
+              aria-label={tr("刷新额度")}
+              title={tr("刷新额度")}
               onClick={(e) => {
                 e.stopPropagation();
                 onRefresh();
@@ -275,7 +278,7 @@ export function QuotaRingsWidget({
                     <div className="qr-balance-row">
                       {src.buckets.map((b) => (
                         <div className="qr-balance-pill" key={b.label}>
-                          <span>{b.label} 余额</span>
+                          <span>{b.label} {tr("余额")}</span>
                           <b>
                             {b.amount != null
                               ? formatCurrency(b.label, b.amount)
@@ -336,7 +339,7 @@ export function QuotaRingsWidget({
               onOpenDrawer();
             }}
           >
-            <span>查看完整额度与路由设置</span>
+            <span>{tr("查看完整额度与路由设置")}</span>
             <ChevronRight />
           </button>
         </div>,
@@ -357,10 +360,10 @@ export function QuotaRingsWidget({
           "qr-trigger" +
           (loading ? " loading" : "")
         }
-        aria-label="模型与额度"
+        aria-label={tr("模型与额度")}
         aria-description={tooltip}
         aria-haspopup="dialog"
-        title={`模型与额度 · ${tooltip}`}
+        title={tr("模型与额度 · {0}", tooltip)}
         onFocus={event => { if (event.currentTarget.matches(":focus-visible")) openHover(); }}
         onBlur={(e) => {
           if (!cardRef.current?.contains(e.relatedTarget as Node)) {

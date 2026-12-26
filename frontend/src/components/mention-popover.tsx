@@ -1,13 +1,14 @@
+import { tr } from "../i18n/index.ts";
 import { useId, useRef, useState, type RefObject } from "react";
 import { MENTION_LIMIT, matchRanges, mentionAt, mentionKey, type AppApi, type MentionKind, type MentionRef, type MentionSuggestion } from "../lib/batch-a";
 import { useTypeahead } from "../hooks/use-typeahead";
 import { Highlight, mentionLabels, ReferenceIcon } from "./reference-labels";
 
-const kinds = { all: "全部", ...mentionLabels };
 type Token = NonNullable<ReturnType<typeof mentionAt>>;
 
 export function useMentionPicker(api: AppApi, draft: string, picked: MentionRef[], field: RefObject<HTMLTextAreaElement | null>,
   onDraft: (draft: string) => void, onPicked: (items: MentionRef[]) => void) {
+  const kinds = { all: tr("全部"), ...mentionLabels };
   const id = useId();
   const [token, setToken] = useState<Token | null>(null);
   const [kind, setKind] = useState<"all" | MentionKind>("all");
@@ -78,10 +79,10 @@ export function useMentionPicker(api: AppApi, draft: string, picked: MentionRef[
     setToken(null);
   }
 
-  const popover = open && <div className="batch-mention-popover" id={id} role="group" aria-label="随手引用"
+  const popover = open && <div className="batch-mention-popover" id={id} role="group" aria-label={tr("随手引用")}
     onBlur={e => { if (e.relatedTarget !== field.current && !e.currentTarget.contains(e.relatedTarget)) close(); }}
     onKeyDown={e => { if (e.key === "Escape") { e.preventDefault(); close(); field.current?.focus(); } }}>
-    <div className="batch-filters" role="group" aria-label="引用分类">
+    <div className="batch-filters" role="group" aria-label={tr("引用分类")}>
       {(Object.keys(kinds) as (keyof typeof kinds)[]).map(key => <button key={key} type="button" aria-pressed={key === kind}
         onMouseDown={e => e.preventDefault()} onClick={() => { setKind(key); setIndex(0); }}>{kinds[key]}</button>)}
     </div>
@@ -93,7 +94,7 @@ export function useMentionPicker(api: AppApi, draft: string, picked: MentionRef[
           {item.subtitle && <span className="batch-snippet">{item.subtitle}</span>}</span>
         <small>{mentionLabels[item.kind]}</small>
       </button>)}
-      {!items.length && <p className="batch-empty" role="status">{full ? "最多引用 5 项，请先移除一项。" : loading ? "正在找…" : error ? "暂时找不到资料，请稍后再试。" : "没有可选的资料，试试换个词。"}</p>}
+      {!items.length && <p className="batch-empty" role="status">{full ? tr("最多引用 5 项，请先移除一项。") : loading ? tr("正在找…") : error ? tr("暂时找不到资料，请稍后再试。") : tr("没有可选的资料，试试换个词。")}</p>}
     </div>
   </div>;
 

@@ -1,8 +1,8 @@
+import { tr } from "../i18n/index.ts";
 import type { StackedBarsData, StackedBarsItem, StackedBarsTone } from "./chat-types.ts";
 
 export const STACKED_BAR_MIN_TARGET_WIDTH = 44;
 const tones: StackedBarsTone[] = ["deep", "mid", "accent", "warm", "info", "warn"];
-const weekdays = "日一二三四五六";
 
 export function stackedBarTone(tone: StackedBarsTone | undefined, index: number) {
   // Never interpolate an unchecked plugin value into a CSS property.
@@ -12,9 +12,9 @@ export function stackedBarTone(tone: StackedBarsTone | undefined, index: number)
 export function stackedBarDay(item: StackedBarsItem) {
   if (!item.date) return { title: item.label || "", weekday: "", monthDay: "", day: "" };
   const day = new Date(`${item.date}T00:00:00Z`).getUTCDay();
-  const weekday = Number.isFinite(day) ? weekdays[day] : "";
+  const weekday = Number.isFinite(day) ? tr("日一二三四五六")[day] : "";
   return {
-    title: [item.date, weekday && `周${weekday}`, item.label].filter(Boolean).join(" "),
+    title: [item.date, weekday && tr("周{0}", weekday), item.label].filter(Boolean).join(" "),
     weekday,
     monthDay: item.date.slice(5),
     day: item.date.slice(8),
@@ -55,6 +55,6 @@ export function stackedBarAverage({ items, average, show_average }: StackedBarsD
     && Math.max(...dates) - Math.min(...dates) === 6 * 86400000;
   return {
     value: items.reduce((sum, item) => sum + item.total, 0) / items.length,
-    label: isWeek ? "7 日均值" : "均值",
+    label: isWeek ? tr("7 日均值") : tr("均值"),
   };
 }

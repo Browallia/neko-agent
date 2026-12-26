@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import type { VersionUpdate } from "../hooks/use-version-update";
 import { DialogClose, ModalDialog, SheetHandle } from "./modal-dialog";
 import "./update-banner.css";
@@ -41,9 +42,9 @@ function needsManualUpgrade(release: ReturnType<typeof matchingRelease>) {
 
 export function UpdateBanner({ build, onRefresh }: { build: string; onRefresh: () => void }) {
   return (
-    <section className="update-banner" aria-label="界面更新">
-      <span role="status">{build === "reload" ? "部分界面资源需要重新加载" : "Neko 界面已更新"}</span>
-      <button type="button" className="pill update-primary" onClick={onRefresh}>刷新界面</button>
+    <section className="update-banner" aria-label={tr("界面更新")}>
+      <span role="status">{build === "reload" ? tr("部分界面资源需要重新加载") : tr("Neko 界面已更新")}</span>
+      <button type="button" className="pill update-primary" onClick={onRefresh}>{tr("刷新界面")}</button>
     </section>
   );
 }
@@ -64,24 +65,24 @@ export function VersionNotice({ build, onRefresh, update, onOpen }: {
   const release = matchingRelease(update.info, update.latest);
   const canApply = update.info?.can_apply && update.latest && version === update.latest && !needsManualUpgrade(release);
   const relevant = !transaction?.target_version || transaction.target_version === version;
-  const stage = update.busy === "apply" ? "正在发起更新" : relevant ? update.stage : "";
+  const stage = update.busy === "apply" ? tr("正在发起更新") : relevant ? update.stage : "";
   const firstHighlight = !updating && version === update.latest
     ? releaseHighlights(release)[0] : null;
   const error = update.applyError || (relevant && (transaction?.error || transaction?.rollback_error));
 
   return (
-    <section className="update-banner release-notice" aria-label="新版本更新">
+    <section className="update-banner release-notice" aria-label={tr("新版本更新")}>
       <span role="status">{version
-        ? (version === update.latest ? "发现新版本 " : "应用更新 ") + displayVersion(version)
-        : "应用更新"}{stage && " · " + stage}</span>
+        ? (version === update.latest ? tr("发现新版本 ") : tr("应用更新 ")) + displayVersion(version)
+        : tr("应用更新")}{stage && " · " + stage}</span>
       {firstHighlight && <span className="release-preview">{firstHighlight}</span>}
       <div className="release-actions">
-        {canApply && <button type="button" className="pill" aria-haspopup="dialog" onClick={onOpen}>详情</button>}
-        <button type="button" className="pill" disabled={updating} onClick={update.dismiss}>忽略</button>
+        {canApply && <button type="button" className="pill" aria-haspopup="dialog" onClick={onOpen}>{tr("详情")}</button>}
+        <button type="button" className="pill" disabled={updating} onClick={update.dismiss}>{tr("忽略")}</button>
         <button type="button" className="pill update-primary"
           disabled={Boolean(canApply && (update.busy || update.pending))}
           onClick={canApply ? () => void update.action("apply") : onOpen}>
-          {canApply ? "更新" : "查看详情"}
+          {canApply ? tr("更新") : tr("查看详情")}
         </button>
       </div>
       {error && <span className="release-error" role="alert">{error}</span>}
@@ -92,13 +93,13 @@ export function VersionNotice({ build, onRefresh, update, onOpen }: {
 function RestartBanner({ update }: { update: VersionUpdate }) {
   if (!update.restartNotice) return null;
   return (
-    <section className="update-banner release-notice restart-notice" aria-label="服务重启">
+    <section className="update-banner release-notice restart-notice" aria-label={tr("服务重启")}>
       <span role="status">{update.restartNotice}</span>
       <div className="release-actions">
         {update.canDismissRestart && <button type="button" className="pill"
-          onClick={update.dismissRestart}>忽略</button>}
+          onClick={update.dismissRestart}>{tr("忽略")}</button>}
         {update.canCancelRestart && <button type="button" className="pill"
-          disabled={Boolean(update.busy)} onClick={() => void update.action("cancelRestart")}>取消重启</button>}
+          disabled={Boolean(update.busy)} onClick={() => void update.action("cancelRestart")}>{tr("取消重启")}</button>}
         {update.restartLabel && <button type="button" className="pill update-primary"
           disabled={Boolean(update.busy)} onClick={() => void update.action("restart")}>{update.restartLabel}</button>}
       </div>
@@ -112,9 +113,9 @@ export function SidebarVersionButton({ update, onOpen }: {
   onOpen: () => void;
 }) {
   const version = update.info?.current_version;
-  const label = version ? displayVersion(version) : "版本";
+  const label = version ? displayVersion(version) : tr("版本");
   const canCheck = update.info?.can_check && !update.pending;
-  const hint = update.latest ? "有新版本" : canCheck ? "检查更新" : "查看详情";
+  const hint = update.latest ? tr("有新版本") : canCheck ? tr("检查更新") : tr("查看详情");
   const description = label + " · " + hint;
   return (
     <button type="button" className="sidebar-footer-row sidebar-version" aria-haspopup="dialog"
@@ -136,10 +137,10 @@ export function VersionDialog({ open, onDismiss, build, onRefresh, update }: {
   update: VersionUpdate;
 }) {
   return (
-    <ModalDialog open={open} sheet className="version-dialog" aria-label="应用版本" onDismiss={onDismiss}>
+    <ModalDialog open={open} sheet className="version-dialog" aria-label={tr("应用版本")} onDismiss={onDismiss}>
       <header data-sheet-header>
         <SheetHandle />
-        <h2>应用版本</h2>
+        <h2>{tr("应用版本")}</h2>
         <div className="spacer" />
         <DialogClose />
       </header>
@@ -167,17 +168,17 @@ export function VersionPanel({ update, inDialog = false }: { update: VersionUpda
   const showManualRestart = diskVersion && !canFinishFromWeb;
   const webInstallUnavailable = latest && !info?.can_apply && !manual;
   const showManualApply = webInstallUnavailable && info?.can_check && info.deploy_mode !== "external";
-  const status = busy === "check" ? "正在检查更新"
-    : busy === "apply" ? "正在发起更新"
-    : stage || (checked && !latest && !error && !diskVersion ? "已是最新版本" : "");
+  const status = busy === "check" ? tr("正在检查更新")
+    : busy === "apply" ? tr("正在发起更新")
+    : stage || (checked && !latest && !error && !diskVersion ? tr("已是最新版本") : "");
 
   return (
     <section className={inDialog ? "version-panel" : "card version-panel"}>
       <div className="version-panel-content">
         <div className="version-compare">
-          {!inDialog && <b>应用版本</b>}
-          {info?.current_version && <span>当前 {displayVersion(info.current_version)}</span>}
-          {latest && <span className="version-target" aria-label={`可更新到 ${displayVersion(latest)}`}>
+          {!inDialog && <b>{tr("应用版本")}</b>}
+          {info?.current_version && <span>{tr("当前")} {displayVersion(info.current_version)}</span>}
+          {latest && <span className="version-target" aria-label={tr("可更新到 {0}", displayVersion(latest))}>
             <span aria-hidden="true">→</span> {displayVersion(latest)}
           </span>}
           {date && <time dateTime={date}>{date}</time>}
@@ -185,40 +186,39 @@ export function VersionPanel({ update, inDialog = false }: { update: VersionUpda
         {highlights.length > 0 ? (
           <div className="version-highlights">
             <div className="version-highlights-head">
-              <b>更新内容</b>
-              {notesUrl && <a href={notesUrl} target="_blank" rel="noopener noreferrer">完整日志 ↗</a>}
+              <b>{tr("更新内容")}</b>
+              {notesUrl && <a href={notesUrl} target="_blank" rel="noopener noreferrer">{tr("完整日志 ↗")}</a>}
             </div>
             <ul>{highlights.map((item, index) => <li key={index}><span>{item}</span></li>)}</ul>
           </div>
         ) : notesUrl && latest && (
           <p className="version-notes-link"><a href={notesUrl} target="_blank" rel="noopener noreferrer">
-            查看 {displayVersion(latest)} 完整发布说明 ↗
+            {tr("查看")} {displayVersion(latest)} {tr("完整发布说明 ↗")}
           </a></p>
         )}
-        {manual && <p className="version-warning">此版本需要手动升级，请先阅读完整发布说明。</p>}
+        {manual && <p className="version-warning">{tr("此版本需要手动升级，请先阅读完整发布说明。")}</p>}
         {diskVersion && info && <p className="version-drift">
-          本机已下载 {displayVersion(diskVersion)}，当前运行 {displayVersion(info.current_version)}。
+          {tr("本机已下载")} {displayVersion(diskVersion)}{tr("，当前运行")} {displayVersion(info.current_version)}。
           {canFinishFromWeb
-            ? "更新前会自动检查界面和所需组件，重启后生效。"
-            : "请联系管理员完成更新并重启。"}
+            ? tr("更新前会自动检查界面和所需组件，重启后生效。")
+            : tr("请联系管理员完成更新并重启。")}
         </p>}
         {status && <p role="status">{status}</p>}
         {error && <p role="alert">{error}</p>}
         {info?.pending_update.rollback_error && <p role="alert">{info.pending_update.rollback_error}</p>}
-        {webInstallUnavailable && <p>当前无法从网页更新，请联系管理员。</p>}
+        {webInstallUnavailable && <p>{tr("当前无法从网页更新，请联系管理员。")}</p>}
         {(showManualRestart || showManualApply) && <details>
-          <summary>命令行手动更新</summary>
-          {showManualRestart && <p>准备好界面文件和依赖后，按部署方式重启。若由 Neko 自行管理，可运行 <code>python -m backend.ops.server_ctl restart</code>。</p>}
-          {showManualApply && <p>若服务由外部托管，请在托管器外的安装目录运行 <code>python -m backend.ops.updater apply</code>。</p>}
+          <summary>{tr("查看更新方法")}</summary>
+          <p>{showManualRestart ? tr("请让管理员在当前工作完成后重新启动 Neko。") : tr("请让管理员在 Neko 所在设备上安装新版本，然后重新启动。")}</p>
         </details>}
       </div>
       <div className="row">
         <button type="button" className="pill" disabled={Boolean(busy) || !canCheck || pending}
-          onClick={() => void action("check")}>检查更新</button>
+          onClick={() => void action("check")}>{tr("检查更新")}</button>
         {latest && canApply && <button type="button" className="pill version-apply"
-          disabled={Boolean(busy) || pending} onClick={() => void action("apply")}>一键平滑更新</button>}
+          disabled={Boolean(busy) || pending} onClick={() => void action("apply")}>{tr("一键平滑更新")}</button>}
         {canCancel && <button type="button" className="pill"
-          disabled={Boolean(busy)} onClick={() => void action("cancel")}>取消更新</button>}
+          disabled={Boolean(busy)} onClick={() => void action("cancel")}>{tr("取消更新")}</button>}
       </div>
     </section>
   );

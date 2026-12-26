@@ -9,6 +9,9 @@ import {
   Wrench, ClipboardList, type LucideIcon,
 } from "lucide-react";
 
+import { tr } from "../i18n/index.ts";
+import type { Message } from "../i18n/messages.ts";
+
 type Tone = "tech" | "study" | "work" | "finance" | "life";
 
 type SpaceIcon = {
@@ -19,10 +22,10 @@ type SpaceIcon = {
   tone: Tone;
 };
 
-function group(label: string, tone: Tone, entries: [string, string, string, LucideIcon][]) {
+function group(label: Message, tone: Tone, entries: [string, Message, string, LucideIcon][]) {
   return {
-    label,
-    icons: entries.map(([key, label, keywords, Icon]): SpaceIcon => ({ key, label, keywords, Icon, tone })),
+    get label() { return tr(label); },
+    icons: entries.map(([key, label, keywords, Icon]): SpaceIcon => ({ key, get label() { return tr(label); }, keywords, Icon, tone })),
   };
 }
 

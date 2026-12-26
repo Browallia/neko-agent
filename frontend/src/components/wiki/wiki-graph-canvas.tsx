@@ -1,3 +1,4 @@
+import { tr } from "../../i18n/index.ts";
 import { APPEARANCE_ATTRIBUTES } from "../../lib/theme";
 import { useEffect, useEffectEvent, useRef } from "react";
 import { fitGraph, hitNode, labelBudget, makeLayout, nodeTree, zoomAt, type Camera, type GraphPoint, type Point } from "../../lib/wiki/wiki-graph-engine";
@@ -459,5 +460,5 @@ export function WikiGraphCanvas({ root, nodes, edges, selected, hits, focus, onS
   }, [focus, root, nodes, edges]);
   useEffect(() => { engine.current?.draw(); }, [selected, hits]);
 
-  return <canvas ref={canvas} className="wiki-graph-canvas" aria-label="知识图谱，键盘可使用上方搜索和节点列表" />;
+  return <canvas ref={canvas} className="wiki-graph-canvas" aria-label={tr("知识图谱，键盘可使用上方搜索和节点列表")} />;
 }

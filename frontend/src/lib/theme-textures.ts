@@ -1,6 +1,11 @@
+import { tr } from "../i18n/index.ts";
 import spec from "../../../backend/plugins/theme_textures.json" with { type: "json" };
 
+// The original labels double as selectors in saved styles. Only translate for display.
 export const areas = spec.areas;
+export function areaLabel(area: Area) {
+  return tr(({ bubbles: "对话气泡", sidebar: "侧边栏", composer: "输入框", canvas: "背景画布", cards: "卡片浮层" } as const)[area]);
+}
 export type Area = keyof typeof areas;
 const edges = ["off", "fine", "tide", "warm"] as const;
 export type Texture = { blur: number; light: number; shadow: number; edge: typeof edges[number]; paper: boolean };
@@ -8,10 +13,10 @@ export type Textures = Partial<Record<Area, Texture>>;
 export const areaKeys = Object.keys(areas) as Area[];
 export const clean = spec.presets.clean as Texture;
 export const presets = [
-  { id: "clean", label: "清爽默认", hint: "干净通透", value: clean },
-  { id: "glass", label: "毛玻璃磨砂", hint: "清透柔雾", value: spec.presets.glass as Texture },
-  { id: "paper", label: "柔和纸感", hint: "温润书页", value: spec.presets.paper as Texture },
-  { id: "relief", label: "轻盈浮雕", hint: "微抬立体", value: spec.presets.relief as Texture },
+  { id: "clean", get label() { return tr("清爽默认"); }, get hint() { return tr("干净通透"); }, value: clean },
+  { id: "glass", get label() { return tr("毛玻璃磨砂"); }, get hint() { return tr("清透柔雾"); }, value: spec.presets.glass as Texture },
+  { id: "paper", get label() { return tr("柔和纸感"); }, get hint() { return tr("温润书页"); }, value: spec.presets.paper as Texture },
+  { id: "relief", get label() { return tr("轻盈浮雕"); }, get hint() { return tr("微抬立体"); }, value: spec.presets.relief as Texture },
 ] as const;
 
 type Finish = Exclude<keyof typeof spec.presets, "clean">;

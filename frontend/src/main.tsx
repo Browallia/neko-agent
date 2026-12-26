@@ -1,3 +1,6 @@
+import { spaceLabel } from "./i18n/format.ts";
+import { LanguagePicker } from "./components/language-picker";
+import { tr, getLocale, getLanguages, listenLanguages, setLanguages, subscribeLanguage, type LanguageSettings } from "./i18n/index.ts";
 import { AppearancePicker } from "./components/appearance-picker";
 import { BaselineBanner } from "./components/baseline-banner";
 import { useAppearance, usePluginAppearance } from "./hooks/use-appearance";
@@ -201,10 +204,10 @@ import {
 
 type SpaceScene = { slug: string; name: string; sample: string; icon?: string | null };
 const defaults: Record<string, SpaceScene> = {
-  life: { slug: "life", name: "生活", sample: "午饭花了 38 元" },
-  daily: { slug: "daily", name: "日常", sample: "明天记得去取快递" },
-  work: { slug: "work", name: "工作", sample: "帮我派一个子任务调研当前项目架构" },
-  stock: { slug: "stock", name: "股票", sample: "宁德时代 300750 放观察池" },
+  life: { slug: "life", get name() { return tr("生活"); }, get sample() { return tr("午饭花了 38 元"); } },
+  daily: { slug: "daily", get name() { return tr("日常"); }, get sample() { return tr("明天记得去取快递"); } },
+  work: { slug: "work", get name() { return tr("工作"); }, get sample() { return tr("帮我派一个子任务调研当前项目架构"); } },
+  stock: { slug: "stock", get name() { return tr("股票"); }, get sample() { return tr("宁德时代 300750 放观察池"); } },
 };
 type Scene = string;
 const tone = (slug?: string | null) =>
@@ -234,7 +237,7 @@ type DreamStatus = {
   summary?: string;
   error?: string;
 };
-type Settings = WebSearchPreferences & BudgetPreferences & DeliveryPreferences & {
+type Settings = LanguageSettings & WebSearchPreferences & BudgetPreferences & DeliveryPreferences & {
   context_rotate_max_tokens: string;
   context_idle_rotate_hours: string;
   chat_coalesce_window_ms?: string;
@@ -268,33 +271,39 @@ type Stats = {
 };
 
 const providers: Record<string, string> = {
-  auto: "智能自动",
+  get auto() { return tr("智能自动"); },
   agy: "AGY",
   codex: "Codex",
   claude: "Claude",
   dsh: "DeepSeek DSH",
-  local: "本地规则",
+  get local() { return tr("本地规则"); },
   deepseek: "DeepSeek",
   ollama: "Ollama",
 };
 const kinds: Record<JobKind, string> = {
-  morning: "每日早报",
-  weekly_briefing: "每周报告",
-  dreaming: "Dreaming 夜间整理",
+  get morning() { return tr("每日早报"); },
+  get weekly_briefing() { return tr("每周报告"); },
+  get dreaming() { return tr("Dreaming 夜间整理"); },
 };
 const WEEKDAY_OPTIONS = [
-  { value: "0", label: "每周一" },
-  { value: "1", label: "每周二" },
-  { value: "2", label: "每周三" },
-  { value: "3", label: "每周四" },
-  { value: "4", label: "每周五" },
-  { value: "5", label: "每周六" },
-  { value: "6", label: "每周日" },
+  { value: "0", get label() { return tr("每周一"); } },
+  { value: "1", get label() { return tr("每周二"); } },
+  { value: "2", get label() { return tr("每周三"); } },
+  { value: "3", get label() { return tr("每周四"); } },
+  { value: "4", get label() { return tr("每周五"); } },
+  { value: "5", get label() { return tr("每周六"); } },
+  { value: "6", get label() { return tr("每周日"); } },
 ];
 
 type View = Scene | "主会话" | "历史" | "归档摘要" | "插件" | "Wiki";
 const WikiWorkspace = lazy(() => import("./components/wiki/wiki-workspace"));
 type Panel = "子任务" | "Dreaming 记忆" | "定时任务" | "模型与额度";
+
+const viewLabels = ["主会话", "历史", "归档摘要", "插件", "子任务", "Dreaming 记忆", "定时任务", "模型与额度"] as const;
+function viewLabel(value: string) {
+  const key = viewLabels.find(label => label === value);
+  return key ? tr(key) : value;
+}
 
 const turnClock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 
@@ -302,15 +311,15 @@ function stamp(date: string) {
   const d = new Date(date);
   return (
     (d.toDateString() === new Date().toDateString()
-      ? "今天"
-      : d.toLocaleDateString("zh-CN")) +
+      ? tr("今天")
+      : d.toLocaleDateString(getLocale())) +
     " " +
     (Number.isFinite(+d) ? turnClock.format(d) : "")
   );
 }
 function source(t: Turn) {
-  if (t.callback_subtask_id) return "子任务回传";
-  return t.subtask_id ? "派发任务" : t.is_task ? "日常待办" : "主会话";
+  if (t.callback_subtask_id) return tr("子任务回传");
+  return t.subtask_id ? tr("派发任务") : t.is_task ? tr("日常待办") : tr("主会话");
 }
 
 function excerpt(text: string, limit: number) {
@@ -328,11 +337,11 @@ function tag(t: Turn) {
     case "stock":
       return s.match(/\d{5,6}|[A-Z]{2,5}/)?.[0];
     case "daily":
-      if (t.is_task) return t.task_status === "done" ? "已完成" : "待办";
+      if (t.is_task) return t.task_status === "done" ? tr("已完成") : tr("待办");
       return /提醒|待办|记得|别忘|计划|安排|打卡|每天|每周|闹钟|明天|后天|下周|今晚/.test(
         s,
       )
-        ? "待办"
+        ? tr("待办")
         : "";
     case "work":
       return s.match(
@@ -345,9 +354,9 @@ function tag(t: Turn) {
       return m
         ? "¥" + Number(m[1] || m[2]).toFixed(2)
         : /健康|跑步|睡眠|运动|体重|血压/.test(s)
-          ? "健康"
+          ? tr("健康")
           : /爸爸|妈妈|家人|父母/.test(s)
-            ? "家人"
+            ? tr("家人")
             : "";
     }
   }
@@ -366,16 +375,16 @@ function Welcome({
     minutes = now.getHours() * 60 + now.getMinutes();
   const [art, slot, title] =
     minutes < 300 || minutes >= 1140
-      ? ["lamp", "welcome_night", "晚安前，把今天轻轻收好吧。"] as const
+      ? ["lamp", "welcome_night", tr("晚安前，把今天轻轻收好吧。")] as const
       : minutes < 690
-        ? ["listen", "welcome_morning", "早安，今天也慢慢来。"] as const
-        : ["curled", "welcome_day", "午后好，有什么想随手记下的吗？"] as const;
+        ? ["listen", "welcome_morning", tr("早安，今天也慢慢来。")] as const
+        : ["curled", "welcome_day", tr("午后好，有什么想随手记下的吗？")] as const;
   return (
     <section className="welcome" data-neko-part="welcome">
       <img className={art} src={resolveThemeAsset(slot)} alt="" />
       <h1>{title}</h1>
       <p>
-        和 Neko 随手说一句，即可自动归类、沉淀 Wiki，或交给后台任务深入调研。
+        {tr("和 Neko 随手说一句，即可自动归类、沉淀 Wiki，或交给后台任务深入调研。")}
       </p>
       <div className="examples">
         {domains.map((key) => {
@@ -407,12 +416,17 @@ function isTransitionalReply(
   const reply = (t.reply || "").trim();
   if (!reply && !t.decision) return true;
   if (!reply && t.decision) return false;
-  return /^(已派发子任务|已安排后台处理|已停止这项后台任务|已重新开始|已重新派发|子任务已取消|服务重启|回复已中断)/.test(
+  return /^(已派发子任务|已安排后台处理|已停止这项后台任务|已重新开始|已重新派发|子任务已取消|服务重启|回复已中断|Queued for background processing|Background task restarted|Task requeued after a service restart|Reply interrupted by a service restart)/.test(
     reply,
   );
 }
 
+function requestError(error: unknown) {
+  return error instanceof Error && error.name === "Error" ? error.message : tr("请求失败，请检查服务并重试");
+}
+
 function App({ pairingError = "" }: { pairingError?: string }) {
+  const locale = useSyncExternalStore(subscribeLanguage, getLocale);
   const [pairingNotice, setPairingNotice] = useState(pairingError);
   const [loginPending, setLoginPending] = useState(false);
   const appearance = useAppearance();
@@ -490,6 +504,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const wiki = view === "Wiki";
   const sidebarSwipeCanOpen = !wiki && (!workbench || Boolean(topicRoute));
   const [spaces, setSpaces] = useState<Space[]>([]);
+  const wikiSpaces = useMemo(() => spaces.map(space => ({ ...space, name: spaceLabel(space) })), [spaces, locale]);
   const [spaceName, setSpaceName] = useState<string>();
   const [newSpaceIcon, setNewSpaceIcon] = useState("");
   const [spaceSuggestions, setSpaceSuggestions] = useState<SpaceSuggestion[]>([]);
@@ -512,9 +527,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       s.slug,
       {
         slug: s.slug,
-        name: s.name,
+        name: spaceLabel(s),
         icon: s.icon,
-        sample: Object.hasOwn(defaults, s.slug) ? defaults[s.slug].sample : "记录" + s.name + "的进展",
+        sample: Object.hasOwn(defaults, s.slug) ? defaults[s.slug].sample : tr("记录{0}的进展", s.name),
       },
     ]),
   );
@@ -600,7 +615,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     if (!response.ok) {
       const detail = (await response.json().catch(() => ({}))).detail;
       throw Object.assign(
-        new Error(typeof detail === "string" ? detail : "请求失败，请检查服务并重试"),
+        new Error(tr("请求失败，请检查服务并重试")),
         { status: response.status, detail },
       );
     }
@@ -757,10 +772,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const filters = !chat && !category && !plugins && !workbench && !wiki
     ? Array.from(new Set(records.map(filterKey).filter(Boolean) as string[]))
     : [];
-  if (archive && records.some((t) => t.filed)) filters.push("已收起");
+  if (archive && records.some((t) => t.filed)) filters.push(tr("已收起"));
   const selectedFilter = filters.includes(filter) ? filter : "";
   const matching = chat || category || plugins || workbench || wiki ? [] : records.filter((t) =>
-    (!selectedFilter || (archive && selectedFilter === "已收起" ? t.filed : filterKey(t) === selectedFilter)) &&
+    (!selectedFilter || (archive && selectedFilter === tr("已收起") ? t.filed : filterKey(t) === selectedFilter)) &&
     [t.content, t.reply, t.attachment, tag(t), ...(t.attention_cards?.map(c => c.title + " " + c.summary) ?? [])].join(" ").toLowerCase().includes(search.trim().toLowerCase()),
   ).reverse();
 
@@ -844,7 +859,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     inbox.refresh();
     if (conflict.status === "pending" || !inboxOpen) setToast({
       message: conflict.status === "pending" ? conflict.message : conflict.resolution_summary
-        ? `这项确认已处理 · ${conflict.resolution_summary}` : "这项确认已处理",
+        ? tr("这项确认已处理 · {0}", conflict.resolution_summary) : tr("这项确认已处理"),
     });
     return true;
   }
@@ -864,7 +879,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     return refreshProtected(draft, files.length, Boolean(quote || pluginDraft.reference || pluginDraft.pending), Boolean(document.querySelector("dialog[open]")));
   }
   function refreshBuild() {
-    requestBuildRefresh(hasRefreshEdits(), () => window.confirm("刷新会关闭当前面板并丢弃未发送或未保存的内容。继续刷新？"),
+    requestBuildRefresh(hasRefreshEdits(), () => window.confirm(tr("刷新会关闭当前面板并丢弃未发送或未保存的内容。继续刷新？")),
       () => window.location.reload());
   }
   useEffect(() => {
@@ -885,7 +900,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const pluginDirectory = usePluginCatalog(ready, api, subscribeEvents);
   const { workspaceNav } = pluginDirectory;
   const announceThemeFallback = useCallback((name: string) =>
-    setToast({ message: `已从「${name}」恢复默认潮汐青` }), []);
+    setToast({ message: tr("已从「{0}」恢复默认潮汐青", name) }), []);
   const pluginAppearance = usePluginAppearance(appearance, pluginDirectory.catalog?.items, themeApi, locked, announceThemeFallback);
   stopTheme.current = pluginAppearance.stop;
   const workspaceSlot = workspaceNav?.find(slot => slot.route_hash === view);
@@ -915,7 +930,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       });
       const data = await response.json();
       if (!response.ok) {
-        throw new Error(data?.detail || "视图渲染失败");
+        throw new Error(tr("视图渲染失败"));
       }
       return data.view as PluginViewCardData;
     },
@@ -966,7 +981,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       }
     } catch (err) {
       if (drawer.current?.open && panelRef.current === "Dreaming 记忆") {
-        setQuickEntryError(err instanceof Error ? err.message : "打开看板失败");
+        setQuickEntryError(err instanceof Error ? err.message : tr("打开看板失败"));
       }
     } finally {
       setQuickEntryBusy("");
@@ -997,7 +1012,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       );
       setDetailViewCard({ ...card, live_render: true, rendered: true });
     } catch (err) {
-      setDetailViewError(err instanceof Error ? err.message : "无法加载详细看板");
+      setDetailViewError(err instanceof Error ? err.message : tr("无法加载详细看板"));
     } finally {
       setDetailViewLoading(false);
     }
@@ -1149,7 +1164,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         const result: Subtask = await (await api(`subtasks/${taskFocus}`, { signal: request.signal })).json();
         if (!request.signal.aborted) queue.merge([result]);
       } catch {
-        if (!request.signal.aborted) setToast({ message: "找不到这项后台任务，它可能已被移除。" });
+        if (!request.signal.aborted) setToast({ message: tr("找不到这项后台任务，它可能已被移除。") });
       }
     })();
     return () => request.abort();
@@ -1216,7 +1231,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         setDreamPhase("done");
         setDreamNotice({
           kind: "done",
-          text: next.summary || "记忆与简报已更新",
+          text: next.summary || tr("记忆与简报已更新"),
         });
       } else {
         setDreamPhase("idle");
@@ -1284,14 +1299,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       };
       return [summary, ...current.filter((item) => item.slug !== slug)];
     });
-    setToast({ message: `已保存 Skill「${updated.title}」` });
+    setToast({ message: tr("已保存 Skill「{0}」", updated.title) });
     return updated;
   }
 
   async function deleteSkill(slug: string, title: string): Promise<void> {
     await api("skills/" + encodeURIComponent(slug), { method: "DELETE" });
     await refreshSkills();
-    setToast({ message: `已删除 Skill「${title}」` });
+    setToast({ message: tr("已删除 Skill「{0}」", title) });
   }
 
   async function togglePluginSkill(slug: string, enabled: boolean): Promise<SkillDetail> {
@@ -1304,7 +1319,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     ).json();
     await refreshSkills();
     setToast({
-      message: `${enabled ? "已启用" : "已停用"}插件 Skill「${updated.title}」`,
+      message: tr("{0}插件 Skill「{1}」", enabled ? tr("已启用") : tr("已停用"), updated.title),
     });
     return updated;
   }
@@ -1318,7 +1333,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       })
     ).json();
     await refreshSkills();
-    setToast({ message: `已复制为自定义 Skill「${created.title}」` });
+    setToast({ message: tr("已复制为自定义 Skill「{0}」", created.title) });
     return created;
   }
 
@@ -1343,7 +1358,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       setTurns((current) => clearWikiCurationFromBriefings(current, sha));
       void refreshLibrary().catch(() => {});
       void refreshChat().catch(() => {});
-      setToast({ message: "已回滚昨夜 Wiki 整理" });
+      setToast({ message: tr("已回滚昨夜 Wiki 整理") });
       return true;
     } catch {
       return false;
@@ -1400,12 +1415,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       ]);
       if (generation !== authGeneration.current) return false;
       if (updates.some((update) => update.status === "rejected")) {
-        setError("提案已处理，部分数据刷新失败。请重新打开「Dreaming 记忆」查看。");
+        setError(tr("提案已处理，部分数据刷新失败。请重新打开「Dreaming 记忆」查看。"));
       }
       return true;
     } catch (e) {
       if (generation === authGeneration.current) {
-        setError(e instanceof Error ? e.message : String(e));
+        setError(requestError(e));
       }
       return false;
     } finally {
@@ -1450,7 +1465,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       }
       return result;
     } catch (e) {
-      onError(e instanceof Error ? e.message : String(e));
+      onError(requestError(e));
     }
   }
   async function spaceRequest(
@@ -1484,9 +1499,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   async function load() {
     const generation = authGeneration.current;
     const revision = chatRevision.current;
+    const initialLanguages = getLanguages();
     try {
       let page = await json("messages?view=history");
       if (generation !== authGeneration.current) return;
+      if (page.settings?.ui_locale && initialLanguages === getLanguages()) {
+        await setLanguages(page.settings).catch(() => setToast({ message: tr("页面加载失败，请重试") }));
+        if (generation !== authGeneration.current) return;
+      }
       setStats(page);
       if (revision === chatRevision.current) {
         for (const turn of page.messages as Turn[]) {
@@ -1512,7 +1532,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       const earlier = pages.reverse().flat();
       if (earlier.length) setTurns((current) => mergeHistoryTurns(current, earlier));
     } catch (e) {
-      setError(String(e));
+      setError(requestError(e));
     } finally {
       setIndexing(false);
     }
@@ -1632,7 +1652,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         setToast({ message: topicStatusLabels[updated.status], undo: () => {
           setToast(undefined);
           void updateTopic(id, { status: "active", status_locked: false }).then((ok) => {
-            if (!ok) setToast({ message: "恢复失败，请重试" });
+            if (!ok) setToast({ message: tr("恢复失败，请重试") });
           });
         } });
       }
@@ -1661,7 +1681,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       await api(`chat/${id}/cancel`, { method: "POST" });
     } catch (e) {
       setStoppingId(undefined);
-      setError(String(e));
+      setError(requestError(e));
       void refreshChat();
     }
   }
@@ -1724,7 +1744,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         if (previous !== next) setLiveChat(next);
         setTurns((current) => applyChatEvent(current, previous, event));
         if (type === "chat_steered") {
-          if (event.reply_media_omitted) setToast({ message: "回复最多保留 4 张图片，本次合并已达到上限。" });
+          if (event.reply_media_omitted) setToast({ message: tr("回复最多保留 4 张图片，本次合并已达到上限。") });
           setStoppingId((current) => current === event.from_id ? event.to_id : current);
           setApprovals((current) => current.map((item) =>
             item.scope_type === "main_chat" && item.message_id === event.from_id
@@ -1741,7 +1761,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         const approval = event.approval_required ?? event.approval_resolved;
         if (approval) setApprovals((current) => upsertApproval(current, approval));
         if (event.compacted) {
-          setToast({ message: `上下文较长，已自动压缩早期 ${event.compacted.source_count} 轮摘要` });
+          setToast({ message: tr("上下文较长，已自动压缩早期 {0} 轮摘要", event.compacted.source_count) });
           void refreshContext().catch(() => {});
         }
       }
@@ -1837,7 +1857,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         .then((fetched: Turn) => {
           if (generation !== authGeneration.current || targetRef.current !== targetId) return;
           if (fetched.filed) {
-            setSearchDetail({ kind: "message", id: String(targetId), label: "已归档原话" });
+            setSearchDetail({ kind: "message", id: String(targetId), label: tr("已归档原话") });
             setTarget(undefined);
             return;
           }
@@ -1929,7 +1949,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       }
     },
     async openView(viewId, params, signal) {
-      if (!workspacePlugin?.views?.some(meta => meta.id === viewId && meta.ready && meta.enabled)) throw Error("看板未启用");
+      if (!workspacePlugin?.views?.some(meta => meta.id === viewId && meta.ready && meta.enabled)) throw Error(tr("看板未启用"));
       const card = await renderPluginView(workspacePlugin.manifest.id, viewId, params, { surface: "briefing_drawer", signal });
       signal.throwIfAborted();
       setDetailViewError("");
@@ -1973,7 +1993,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   function quoteIntoChat(id: number, text: string) {
     if (!go("主会话")) return;
     setSearchDetail(undefined);
-    setQuote({ reply_to: id, quoted_role: "user", quoted_text: text || "这条对话" });
+    setQuote({ reply_to: id, quoted_role: "user", quoted_text: text || tr("这条对话") });
     focusComposer();
   }
 
@@ -1982,7 +2002,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     if (!isMention(item)) return;
     const duplicate = mentions.some(ref => mentionKey(ref) === mentionKey(item));
     if (!duplicate && mentions.length >= MENTION_LIMIT) {
-      setToast({ message: "最多引用 5 项，请先移除一项。" });
+      setToast({ message: tr("最多引用 5 项，请先移除一项。") });
       return;
     }
     if (!go("主会话")) return;
@@ -2040,7 +2060,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     fetchedMissingTargetRef.current = undefined;
     setView(next);
     setTarget(id);
-    document.title = "Neko · " + (workspaceNav?.find(slot => slot.route_hash === next)?.label || scenes[next as Scene]?.name || (parseTopicHash(next) ? "话题详情" : next));
   }
 
   const schedulesRequest = useRef(0);
@@ -2071,7 +2090,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     const updated: ScheduleRow & { watch?: WatchJob["watch"] } = await (await api(path, {
       method, ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
     })).json();
-    if (generation !== authGeneration.current) throw new Error("登录已失效");
+    if (generation !== authGeneration.current) throw new Error(tr("登录已失效"));
     setJobs(current => {
       if (updated.watch) {
         const row: WatchJob = { ...updated, kind: "custom_watch", watch: updated.watch };
@@ -2088,7 +2107,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   async function removeWatch(id: number) {
     const generation = authGeneration.current;
     await api(`schedules/${id}`, { method: "DELETE" });
-    if (generation !== authGeneration.current) throw new Error("登录已失效");
+    if (generation !== authGeneration.current) throw new Error(tr("登录已失效"));
     setJobs(current => current.filter(job => job.id !== id));
     void refreshSchedules().catch(() => {});
   }
@@ -2101,7 +2120,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     const updated: DeliveryPreferences = await (await api("settings", {
       method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch),
     })).json();
-    if (generation !== authGeneration.current) throw new Error("登录已失效");
+    if (generation !== authGeneration.current) throw new Error(tr("登录已失效"));
     setStats(current => generation === authGeneration.current && current?.settings
       ? { ...current, settings: { ...current.settings, ...deliveryValues(updated) } } : current);
   }
@@ -2167,7 +2186,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
     setDest({ tab: "记忆" });
     setError("");
-    refreshPanel(next).catch((e) => setError(String(e)));
+    refreshPanel(next).catch((e) => setError(requestError(e)));
   }
 
   async function compactNow() {
@@ -2188,7 +2207,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             ? { ...prev, context_state: res.state } : prev,
         );
       }
-      if (write === contextWriteRequest.current) setToast({ message: res.message || "上下文已压缩" });
+      if (write === contextWriteRequest.current) setToast({ message: res.message || tr("上下文已压缩") });
       else void refreshContext().catch(() => {});
     } finally {
       setCompacting(false);
@@ -2249,7 +2268,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         setFollowupDraft(continuation);
         if (go("主会话")) dismissDialog(drawer.current);
       } else if (action === "done" || action === "dismiss") {
-        setToast({ scope: "followup", message: action === "done" ? "已标为处理完毕" : "以后不再提醒这件事", undo: () => {
+        setToast({ scope: "followup", message: action === "done" ? tr("已标为处理完毕") : tr("以后不再提醒这件事"), undo: () => {
           setToast(undefined);
           void actOnLooseEnd(id, "reopen").catch(error => {
             if (generation === authGeneration.current) setToast({ scope: "followup", message: (error as Error).message });
@@ -2257,11 +2276,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         } });
       } else if (action === "todo") {
         void refreshLibrary().catch(() => {});
-        setToast({ scope: "followup", message: "已建为待办" });
+        setToast({ scope: "followup", message: tr("已建为待办") });
       }
     } catch (error) {
       if ((error as { status?: number }).status === 409) void refreshChat();
-      throw error instanceof TypeError ? new Error("暂时没能确认，请重试") : error;
+      throw error instanceof TypeError ? new Error(tr("暂时没能确认，请重试")) : error;
     } finally {
       requests.delete(id);
     }
@@ -2286,7 +2305,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       settings: settingsRequest === contextSettingsRequest.current ? result : prev.settings,
       context_state: write === contextWriteRequest.current ? result.context_state : prev.context_state,
     } : prev);
-    if (settingsRequest === contextSettingsRequest.current) setToast({ message: "上下文设置已保存" });
+    if (settingsRequest === contextSettingsRequest.current) setToast({ message: tr("上下文设置已保存") });
     if (write !== contextWriteRequest.current) void refreshContext().catch(() => {});
   }
 
@@ -2308,7 +2327,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           fmt && fmt.raw !== "default"
             ? `${fmt.channel || meta.name} · ${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`
             : meta.name;
-        setToast({ message: `已切换至 ${label}` });
+        setToast({ message: tr("已切换至 {0}", label) });
       }
     }
   }
@@ -2373,7 +2392,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       if (path === "tasks" || path.startsWith("schedules")) await refreshLibrary();
       return true;
     } catch (e) {
-      if (!fromMorningBriefing) setError(String(e));
+      if (!fromMorningBriefing) setError(requestError(e));
       return false;
     } finally {
       if (!fromMorningBriefing) setChanging(false);
@@ -2389,13 +2408,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       setToast({
         message: changingDomain
           ? nextDomain === ""
-            ? "已设为仅聊天"
+            ? tr("已设为仅聊天")
             : t.archived
-              ? "已归入「" + (scenes[nextDomain]?.name || nextDomain) + "」"
-              : "已记入分类记忆"
+              ? tr("已归入「{0}」", scenes[nextDomain]?.name || nextDomain)
+              : tr("已记入分类记忆")
           : patch.filed
-            ? "已归档此轮对话"
-            : "已移回会话",
+            ? tr("已归档此轮对话")
+            : tr("已移回会话"),
         undo: () => {
           setToast(undefined);
           mutate(
@@ -2423,7 +2442,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       applyInboxMessageReceipt(updated);
     } catch (error) {
       if (!acceptDecisionConflict(error)) {
-        setToast({ message: error instanceof Error ? error.message : "关闭确认卡失败" });
+        setToast({ message: error instanceof Error ? error.message : tr("关闭确认卡失败") });
       }
     } finally {
       dismissingDecision.current = undefined;
@@ -2482,7 +2501,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       if (!decisionReply) {
         setFailedChat((current) => [...current, { text, selected, attachments, reference, mentions }]);
       }
-      if (!decisionReply || !acceptDecisionConflict(error)) setError(String(error));
+      if (!decisionReply || !acceptDecisionConflict(error)) setError(requestError(error));
     } finally {
       if (decisionReply) {
         pendingDecisionIds.current.delete(decisionReply.message_id);
@@ -2536,13 +2555,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 30000);
     } catch (e) {
-      setError(String(e));
+      setError(requestError(e));
     }
   }
 
   function quoteButton(t: Turn, role: Quote["quoted_role"]) {
     if (role === "user" && isContinuationTurn(t)) return null;
-    const text = role === "assistant" ? t.reply : t.content || "［附件］";
+    const text = role === "assistant" ? t.reply : t.content || tr("［附件］");
     if (!text.trim()) return null;
     return (
       <QuoteButton quote={{ reply_to: t.id, quoted_role: role, quoted_text: text }}
@@ -2557,7 +2576,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   async function quoteTopicTurn(id: number) {
     try {
       const turn: Turn = await json("messages/" + id);
-      setQuote({ reply_to: id, quoted_role: "user", quoted_text: turn.content || "［附件］" });
+      setQuote({ reply_to: id, quoted_role: "user", quoted_text: turn.content || tr("［附件］") });
       go("主会话");
       requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
     } catch (error) {
@@ -2583,11 +2602,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           <CustomSelect
             className="turn-space"
             disabled={blocked}
-            ariaLabel="修改分类"
-            placeholder="仅聊天"
+            ariaLabel={tr("修改分类")}
+            placeholder={tr("仅聊天")}
             value={t.domain && (t.archived || (t.topic_id && t.topic_title)) ? t.domain : ""}
             options={[
-              { value: "", label: "仅聊天" },
+              { value: "", label: tr("仅聊天") },
               ...domains.map((d) => ({
                 value: d,
                 label: scenes[d].name,
@@ -2606,7 +2625,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             }
           >
             {t.task_status === "done" ? <CheckSquare /> : <SquareIcon />}
-            {t.task_status === "done" ? "已完成" : "待办"}
+            {t.task_status === "done" ? tr("已完成") : tr("待办")}
           </button>
         ) : t.archived && tag(t) ? (
           <code>{tag(t)}</code>
@@ -2626,43 +2645,43 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         {!chat && t.content && quoteButton(t, "user")}
         {quoteButton(t, "assistant")}
         {!t.archived && (
-          <button type="button" aria-label="记住" title="记住"
+          <button type="button" aria-label={tr("记住")} title={tr("记住")}
             disabled={blocked}
             onClick={() => change(t, { domain: t.domain || domains[0] || "daily" })}
           >
             <BookmarkPlus />
-            记住
+            {tr("记住")}
           </button>
         )}
-        <button type="button" aria-label={t.filed ? "移回会话" : "归档此轮"} title={t.filed ? "移回会话" : "归档此轮"}
+        <button type="button" aria-label={t.filed ? tr("移回会话") : tr("归档此轮")} title={t.filed ? tr("移回会话") : tr("归档此轮")}
           disabled={blocked}
           onClick={() => change(t, { filed: !t.filed })}
         >
           {t.filed ? (
             <>
               <ArchiveRestore />
-              移回会话
+              {tr("移回会话")}
             </>
           ) : (
             <>
               <Archive />
-              归档此轮
+              {tr("归档此轮")}
             </>
           )}
         </button>
         {t.reply.trim() && (
-          <button type="button" aria-label="复制" title="复制"
+          <button type="button" aria-label={tr("复制")} title={tr("复制")}
             onClick={async () => {
               try {
                 await navigator.clipboard.writeText(t.reply);
-                setToast({ message: "已复制内容" });
+                setToast({ message: tr("已复制内容") });
               } catch {
-                setError("无法访问剪贴板，请手动复制");
+                setError(tr("无法访问剪贴板，请手动复制"));
               }
             }}
           >
             <Copy />
-            复制
+            {tr("复制")}
           </button>
         )}
       </>
@@ -2724,13 +2743,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       if (isDream) {
         await refreshDreamResults(true);
         prevDreamRunningRef.current = false;
-        const summary = updated?.dreaming?.summary || "记忆与简报已更新";
+        const summary = updated?.dreaming?.summary || tr("记忆与简报已更新");
         if (updated?.dreaming) setDreamStatus(updated.dreaming);
         setDreamLeaving(false);
         setDreamPhase("done");
         setDreamNotice({ kind: "done", text: summary });
         if (!panel) {
-          setToast({ message: "Dreaming 整理完成 · " + summary });
+          setToast({ message: tr("Dreaming 整理完成 · ") + summary });
         }
       } else {
         if (updated.message_id) {
@@ -2739,12 +2758,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           dismissDialog(drawer.current);
           go("主会话", turn.id);
         }
-        setToast({ message: "晨间简报已发到主会话" });
+        setToast({ message: tr("晨间简报已发到主会话") });
         void refreshLibrary().catch(() => {});
       }
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (isDream && msg.includes("正在整理中")) {
+      const msg = requestError(e);
+      if (isDream && String((e as { detail?: unknown })?.detail ?? msg).includes("正在整理中")) {
         prevDreamRunningRef.current = true;
         setDreamPhase("running");
         const st = await json("dreaming/status").catch(() => null);
@@ -2775,11 +2794,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       runningJobId === j.id || (isThisDream && isDreaming);
     const runLabel = isJobRunning
       ? isThisDream
-        ? "整理中…"
-        : "运行中…"
+        ? tr("整理中…")
+        : tr("运行中…")
       : panel === "定时任务"
-        ? "立即运行"
-        : "立即整理";
+        ? tr("立即运行")
+        : tr("立即整理");
     return (
       <div className="row">
         <button
@@ -2797,18 +2816,18 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           disabled={blocked || isJobRunning}
           onClick={() => mutate("schedules/" + j.id, { enabled: !j.enabled })}
         >
-          {j.enabled ? "暂停" : "开启"}
+          {j.enabled ? tr("暂停") : tr("开启")}
         </button>
         {panel === "定时任务" && (
           <button
             type="button"
             disabled={blocked || isJobRunning}
             className="danger-btn"
-            aria-label="删除定时任务"
+            aria-label={tr("删除定时任务")}
             onClick={() => mutate("schedules/" + j.id, undefined, "DELETE")}
           >
             <Trash2 />
-            删除
+            {tr("删除")}
           </button>
         )}
       </div>
@@ -2817,7 +2836,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
 
   function nav(name: View | Panel, icon: ReactNode, count?: number) {
     const domain = domains.find((d) => d === name);
-    const label = domain ? scenes[domain].name : name;
+    const label = domain ? scenes[domain].name : viewLabel(name);
     return (
       <button
         key={name}
@@ -2846,7 +2865,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       <>
         {providerOrder(stats?.providers).map(
           (key) => {
-            const value = key === "auto" ? stats?.model : stats?.models[key];
+            const value = key === "auto" ? stats?.model : key === "local" ? tr("本地规则") : stats?.models[key];
             const meta = resolveProviderMeta(key, stats?.providers);
             const fmt =
               value && meta.multiModel
@@ -2875,9 +2894,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     {meta.tagline} ·{" "}
                     {fmt
                       ? fmt.raw === "default"
-                        ? "本机默认模型"
+                        ? tr("本机默认模型")
                         : `${fmt.channel ? fmt.channel + " · " : ""}${fmt.title}${fmt.tier ? " " + fmt.tier : ""}`
-                      : value || "未配置"}
+                      : value || tr("未配置")}
                   </small>
                 </span>
                 {provider === key && <Check />}
@@ -2900,27 +2919,28 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const toastInDrawer = panel === "Dreaming 记忆" && (toast?.scope === "followup" || toast?.scope === "memory");
   const toastNotice = toast && <div className="app-toast" role="status" aria-live="polite" data-tone={toast.tone}>
     {toast.message}
-    {toast.undo && <button type="button" disabled={locked || (toast.scope !== "followup" && blocked)} onClick={toast.undo}>撤销</button>}
+    {toast.undo && <button type="button" disabled={locked || (toast.scope !== "followup" && blocked)} onClick={toast.undo}>{tr("撤销")}</button>}
   </div>;
 
   const warning = error && (
     <div role="alert">
       {error}
-      <button type="button" aria-label="清除提示" title="清除提示" onClick={() => setError("")}>
+      <button type="button" aria-label={tr("清除提示")} title={tr("清除提示")} onClick={() => setError("")}>
         <X />
       </button>
     </div>
   );
 
   const brand = (
-    <button type="button" className="brand" aria-label="打开侧边栏" title="打开侧边栏" onClick={toggle}>
+    <button type="button" className="brand" aria-label={tr("打开侧边栏")} title={tr("打开侧边栏")} onClick={toggle}>
       <img src={resolveThemeAsset("avatar")} alt="" />
     </button>
   );
 
-  const title = topicRoute ? "话题详情" : category ? scenes[category].name
-    : plugins && pluginAppearance.choices.length ? (themePage ? `插件中心 / ${themePage}` : "插件中心")
-    : workspaceSlot?.label ?? view;
+  const title = topicRoute ? tr("话题详情") : category ? scenes[category].name
+    : plugins && pluginAppearance.choices.length ? (themePage ? tr("插件中心 / {0}", themePage) : tr("插件中心"))
+    : workspaceSlot?.label ?? viewLabel(view);
+  useEffect(() => { document.title = locked ? "Neko" : `Neko · ${title}`; }, [title, locked]);
   const allSubtaskRoutes = stats?.subtask_routes ?? queue.routes;
 
   const providerEfforts = stats?.provider_efforts ?? queue.providerEfforts;
@@ -2974,14 +2994,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       <div className="logo">
         {brand}
         <strong>Neko</strong>
-        <button type="button" ref={navClose} aria-label="收起侧边栏" title="收起侧边栏" onClick={toggle}>
+        <button type="button" ref={navClose} aria-label={tr("收起侧边栏")} title={tr("收起侧边栏")} onClick={toggle}>
           {mobile ? <X /> : <PanelLeftClose />}
         </button>
       </div>
       <nav>
-        <button type="button" className="nav batch-search-launch" aria-label="全站快搜" title="全站快搜" aria-haspopup="dialog"
+        <button type="button" className="nav batch-search-launch" aria-label={tr("全站快搜")} title={tr("全站快搜")} aria-haspopup="dialog"
           aria-keyshortcuts="Control+K Meta+K" onClick={openQuickSearch}>
-          <Search aria-hidden="true" /><span>全站快搜</span><kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}</kbd>
+          <Search aria-hidden="true" /><span>{tr("全站快搜")}</span><kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}</kbd>
         </button>
         {nav("主会话", <MessageCircleHeart aria-hidden="true" />)}
         <WorkspaceNav slots={workspaceNav} active={panel ? undefined : view} go={go} />
@@ -2989,16 +3009,16 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         <PluginNav catalog={pluginDirectory.catalog} loadError={pluginDirectory.loadError}
           active={plugins && !panel} onClick={() => go("插件")} />
         <div className="space-heading">
-          <button className="nav space-toggle" type="button" title="自动归类" aria-label="自动归类"
+          <button className="nav space-toggle" type="button" title={tr("自动归类")} aria-label={tr("自动归类")}
             aria-controls="nav-spaces" aria-expanded={spacesOpen} onClick={() => setSpacesOpen(!spacesOpen)}>
-            <Folders /><span>自动归类</span><ChevronRight className="tide-chevron" />
+            <Folders /><span>{tr("自动归类")}</span><ChevronRight className="tide-chevron" />
           </button>
           <div className="space-controls">
             <button
               ref={newSpaceButton}
               type="button"
-              title="新建空间"
-              aria-label="新建空间"
+              title={tr("新建空间")}
+              aria-label={tr("新建空间")}
               aria-expanded={spaceName !== undefined}
               disabled={!spaces.length || !!spaceAction}
               onClick={() => {
@@ -3010,8 +3030,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             </button>
             <button
               type="button"
-              title="从近期会话与子任务归纳空间"
-              aria-label="归纳空间"
+              title={tr("从近期会话与子任务归纳空间")}
+              aria-label={tr("归纳空间")}
               aria-busy={spaceAction === "suggest"}
               disabled={!spaces.length || !!spaceAction}
               onClick={async () => {
@@ -3024,7 +3044,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 if (result) {
                   setSpaceSuggestions(result.suggestions);
                   if (!result.suggestions.length) {
-                    setToast({ message: "暂未发现新的空间建议" });
+                    setToast({ message: tr("暂未发现新的空间建议") });
                   }
                 }
               }}
@@ -3057,14 +3077,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               ) {
                 setSpaceName(undefined);
                 setSpacesOpen(true);
-                setToast({ message: `已创建空间「${name}」` });
+                setToast({ message: tr("已创建空间「{0}」", name) });
               }
             }}
           >
             <input
               autoFocus
-              aria-label="空间名称"
-              placeholder="新空间名称"
+              aria-label={tr("空间名称")}
+              placeholder={tr("新空间名称")}
               maxLength={40}
               value={spaceName}
               onChange={(e) => setSpaceName(e.target.value)}
@@ -3075,38 +3095,38 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               disabled={!!spaceAction}
               onSelect={setNewSpaceIcon}
             />
-            <button type="submit" aria-label="创建空间" title="创建空间" disabled={!spaceName.trim() || !!spaceAction}>
+            <button type="submit" aria-label={tr("创建空间")} title={tr("创建空间")} disabled={!spaceName.trim() || !!spaceAction}>
               <Check />
             </button>
           </form>
         )}
         {!!spaceSuggestions.length && (
-          <section className="space-suggestions" aria-label="空间建议">
+          <section className="space-suggestions" aria-label={tr("空间建议")}>
             <div className="space-suggestion-heading">
-              <b>空间建议</b>
-              <button type="button" aria-label="关闭空间建议" title="关闭空间建议" onClick={() => setSpaceSuggestions([])}>
+              <b>{tr("空间建议")}</b>
+              <button type="button" aria-label={tr("关闭空间建议")} title={tr("关闭空间建议")} onClick={() => setSpaceSuggestions([])}>
                 <X />
               </button>
             </div>
             {spaceSuggestions.map((suggestion) => (
               <div className="space-suggestion" key={suggestion.slug}>
                 <b>{suggestion.name}</b>
-                <p>{suggestion.reason} · 匹配 {suggestion.count} 条记录</p>
+                <p>{suggestion.reason} {tr("· 匹配")} {suggestion.count} {tr("条记录")}</p>
                 <button
                   type="button"
                   className="pill"
                   disabled={!!spaceAction}
-                  aria-label={`采纳空间建议「${suggestion.name}」`}
+                  aria-label={tr("采纳空间建议「{0}」", suggestion.name)}
                   onClick={async () => {
                     const result = await spaceRequest("spaces/apply", suggestion.slug, "POST", suggestion);
                     if (result) {
                       setSpacesOpen(true);
                       setSpaceSuggestions((current) => current.filter((s) => s.slug !== suggestion.slug));
-                      setToast({ message: `已创建「${suggestion.name}」，归类 ${result.count} 条记录` });
+                      setToast({ message: tr("已创建「{0}」，归类 {1} 条记录", suggestion.name, result.count) });
                     }
                   }}
                 >
-                  {spaceAction === suggestion.slug ? "采纳中…" : "采纳"}
+                  {spaceAction === suggestion.slug ? tr("采纳中…") : tr("采纳")}
                 </button>
               </div>
             ))}
@@ -3117,7 +3137,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             nav(d, <SpaceIcon space={scenes[d]} />, spaces.find((s) => s.slug === d)?.topic_count ?? 0),
           )}</div>
         </div>
-        <h4>记忆与后台</h4>
+        <h4>{tr("记忆与后台")}</h4>
         {nav("子任务", <Workflow aria-hidden="true" />, tasks.filter(pending).length)}
         {nav("Dreaming 记忆", <MoonStar aria-hidden="true" />)}
         {nav("定时任务", <Clock3 aria-hidden="true" />)}
@@ -3150,7 +3170,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           choices={pluginAppearance.choices} current={pluginAppearance.current} select={selectPalette} setPalette={selectPalette}
           manage={() => openThemeHub()} market={() => openThemeHub(undefined, "market")} configure={openThemeHub} />
         <PwaInstallButton install={pwaInstall} />
-        <button type="button" className="sidebar-settings" title="模型与额度" aria-label="模型与额度" aria-haspopup="dialog"
+        <button type="button" className="sidebar-settings" title={tr("模型与额度")} aria-label={tr("模型与额度")} aria-haspopup="dialog"
           onClick={() => {
             open("模型与额度");
             requestAnimationFrame(() => document.getElementById("main-model")?.scrollIntoView());
@@ -3167,11 +3187,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     for (const [slug, scene] of Object.entries(scenes)) {
       map[slug] = scene.name;
     }
-    for (const sp of spaces) {
-      map[sp.slug] = sp.name;
-    }
     return map;
-  }, [scenes, spaces]);
+  }, [scenes]);
 
   const briefingShortcut = useMemo<BriefingShortcut | null>(() => {
     let latestBriefingTurn: Turn | null = null;
@@ -3223,7 +3240,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       {!locked && (
         <>
           <aside ref={sidebar} data-neko-part="sidebar">{navBody}</aside>
-          <button ref={sidebarMask} className="mask" aria-label="关闭导航" title="关闭导航"
+          <button ref={sidebarMask} className="mask" aria-label={tr("关闭导航")} title={tr("关闭导航")}
             inert={!mobile} onClick={() => setMobile(false)} />
         </>
       )}
@@ -3241,7 +3258,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {!locked && chat && <WorkspaceNav slots={workspaceNav} go={go} mobile />}
           {!locked && chat ? (
             <>
-              <strong className="chat-heading">主会话</strong>
+              <strong className="chat-heading">{tr("主会话")}</strong>
               <ModelPicker
                 codexChannels={codexChannels}
                 dynamicProviders={stats?.providers}
@@ -3267,24 +3284,24 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {!locked && (
             <>
               <div className="spacer" />
-              <button type="button" className="batch-header-search" aria-label="全站快搜" title="全站快搜" aria-haspopup="dialog"
+              <button type="button" className="batch-header-search" aria-label={tr("全站快搜")} title={tr("全站快搜")} aria-haspopup="dialog"
                 onClick={openQuickSearch}><Search aria-hidden="true" /></button>
               <PendingInboxTrigger items={inbox.items} onOpen={() => setInboxOpen(true)} />
               {pendingCount > 0 && (
                 <button type="button"
                   className="pill active-tasks-pill"
-                  title="查看后台任务"
-                  aria-label={`${pendingCount} 项后台处理中，查看详情`}
+                  title={tr("查看后台任务")}
+                  aria-label={tr("{0} 项后台处理中，查看详情", pendingCount)}
                   onClick={() => open("子任务")}
                 >
                   <Loader2 className="spin" />
-                  {pendingCount}<span>项后台处理中</span>
+                  {pendingCount}<span>{tr("项后台处理中")}</span>
                 </button>
               )}
-              {themePage && plugins && <span className="theme-static theme-header-status">纯外观主题</span>}
+              {themePage && plugins && <span className="theme-static theme-header-status">{tr("纯外观主题")}</span>}
               {!chat && !topicRoute && (
                 <button className="pill" onClick={() => go("主会话")}>
-                  回到主会话 <ArrowUpRight />
+                  {tr("回到主会话")} <ArrowUpRight />
                 </button>
               )}
               {chat && (
@@ -3314,9 +3331,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <button
                 className={"moon" + (isDreaming ? " is-dreaming" : "")}
                 aria-label={
-                  isDreaming ? "正在做梦 · 查看 Dreaming 记忆" : "Dreaming 记忆"
+                  isDreaming ? tr("正在做梦 · 查看 Dreaming 记忆") : tr("Dreaming 记忆")
                 }
-                title={isDreaming ? "正在做梦 💭" : "Dreaming 记忆"}
+                title={isDreaming ? tr("正在做梦 💭") : tr("Dreaming 记忆")}
                 onClick={() => open("Dreaming 记忆")}
               >
                 <MoonStar />
@@ -3339,7 +3356,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         )}
         {pairingNotice && <div role="alert" data-neko-protected="device-pairing">
           {pairingNotice}
-          <button type="button" aria-label="关闭配对提示" title="关闭配对提示" onClick={() => setPairingNotice("")}><X /></button>
+          <button type="button" aria-label={tr("关闭配对提示")} title={tr("关闭配对提示")} onClick={() => setPairingNotice("")}><X /></button>
         </div>}
         {!panel && warning}
         {chat && !locked && dreamPhase !== "idle" && (
@@ -3364,12 +3381,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 )}
               </span>
               <span className="dream-status-label">
-                {dreamPhase === "running" ? "正在做梦 💭" : "梦境整理完成"}
+                {dreamPhase === "running" ? tr("正在做梦 💭") : tr("梦境整理完成")}
               </span>
               <span className="dream-status-detail">
                 {dreamPhase === "running"
-                  ? "正在整理近期记忆与简报…"
-                  : dreamStatus.summary || "已更新近期整理与简报"}
+                  ? tr("正在整理近期记忆与简报…")
+                  : dreamStatus.summary || tr("已更新近期整理与简报")}
               </span>
               <ChevronRight className="dream-status-arrow" aria-hidden="true" />
             </button>
@@ -3392,34 +3409,34 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   authGeneration.current++;
                   load();
                 } catch (error) {
-                  setPairingNotice(error instanceof Error ? error.message : "配对码无效或已过期，请重新扫码");
+                  setPairingNotice(error instanceof Error ? error.message : tr("配对码无效或已过期，请重新扫码"));
                 } finally {
                   setLoginPending(false);
                 }
               }}
             >
               <img src={resolveBuiltInThemeAsset("avatar")} width="80" alt="Neko" />
-              <h2>访问主会话</h2>
+              <h2>{tr("访问主会话")}</h2>
               <input
                 name="key"
                 type="password"
                 required
                 autoComplete="off"
-                aria-label="访问口令或 8 位配对码"
+                aria-label={tr("访问口令或 8 位配对码")}
                 aria-describedby="login-pairing-hint"
-                placeholder="输入访问口令，或 8 位配对码"
+                placeholder={tr("输入访问口令，或 8 位配对码")}
               />
-              <small id="login-pairing-hint">在已登录设备左下角打开「设备与连接」，用手机扫二维码；访问口令可向管理员获取。</small>
+              <small id="login-pairing-hint">{tr("在已登录设备左下角打开「设备与连接」，用手机扫二维码；访问口令可向管理员获取。")}</small>
               <button className="primary" disabled={loginPending}>
-                {loginPending ? "连接中…" : "进入"}
+                {loginPending ? tr("连接中…") : tr("进入")}
               </button>
               {appearance.selection.startsWith("plugin:") && <button type="button" className="pill"
-                onClick={() => appearance.select("tide")}>重置外观</button>}
+                onClick={() => appearance.select("tide")}>{tr("重置外观")}</button>}
             </form>
           ) : topicRoute ? (
             <TopicDetailView key={topicRoute.id} topic={detailResource.data} error={detailResource.error}
               spaceName={detailResource.data && scenes[detailResource.data.space_slug]?.name || undefined}
-              backLabel={"space" in topicRoute.source ? "返回自动归类" : "返回主会话"} back={backFromTopic}
+              backLabel={"space" in topicRoute.source ? tr("返回自动归类") : tr("返回主会话")} back={backFromTopic}
               locate={(id) => go("主会话", id)} quote={quoteTopicTurn}
               retry={() => setTopicDataRevision((revision) => revision + 1)}
               toggle={(id, done) => mutate("tasks/" + id, { done })}
@@ -3429,8 +3446,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               authSignal={workbenchSession.current.signal} hash={workspaceHash} actions={workbenchActions}
               revision={pluginDirectory.workbenchRevisions.get(workspaceSlot.plugin_id) ?? 0} />
           ) : wiki ? (
-            <Suspense fallback={<p role="status">正在打开 Wiki…</p>}>
-              <WikiWorkspace api={api} route={wikiRoute} navigate={openWiki} spaces={spaces}
+            <Suspense fallback={<p role="status">{tr("正在打开 Wiki…")}</p>}>
+              <WikiWorkspace api={api} route={wikiRoute} navigate={openWiki} spaces={wikiSpaces}
                 navigationGuard={wikiNavigationGuard} subscribeEvents={subscribeEvents}
                 changed={() => void refreshLibrary().catch(() => {})}
                 notify={(message) => setToast({ message })}
@@ -3451,7 +3468,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   domains={domains}
                   fill={(text) => {
                     if (!draft) setDraft(text);
-                    else setToast({ message: "已为你保留当前草稿" });
+                    else setToast({ message: tr("已为你保留当前草稿") });
                     input.current?.focus({ preventScroll: true });
                   }}
                 />
@@ -3463,7 +3480,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     className="pill older"
                     onClick={() => setLimit(limit + 100)}
                   >
-                    加载更早记录
+                    {tr("加载更早记录")}
                   </button>
                 )}
                 {visible.map((t, i) => {
@@ -3515,7 +3532,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           }}
                           askWatch={prompt => {
                             if (!draft) setDraft(prompt);
-                            else setToast({ message: "已为你保留当前草稿" });
+                            else setToast({ message: tr("已为你保留当前草稿") });
                             input.current?.focus();
                           }}
                           openPluginDetail={(sec) => void openBriefingPluginDetail(sec)}
@@ -3623,7 +3640,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       {showsReply(t) && <div className="reply">
                         <div className="reply-body" data-neko-part="bubble-assistant">
                           <div className="reply-byline">
-                            <img className="reply-avatar" src={resolveThemeAsset("avatar")} alt="助手" />
+                            <img className="reply-avatar" src={resolveThemeAsset("avatar")} alt={tr("助手")} />
                             <strong>Neko</strong><time dateTime={t.created_at} title={timestamp}>{timestamp.slice(-5)}</time>
                           </div>
                           {isCallback && (
@@ -3653,7 +3670,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               ) : streamedReply.display ? (
                                 <Markdown text={streamedReply.display} />
                               ) : t.decision || t.reply_media?.length ? null : (
-                                "回复已中断"
+                                tr("回复已中断")
                               )}
                               {approvals
                                 .filter((a) => a.scope_type === "main_chat" && a.message_id === t.id)
@@ -3667,7 +3684,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               {!isStreaming && streamedReply.hasPendingBlock && !t.decision && (
                                 <div className="dc-streaming-hint">
                                   <Loader2 className="spin" />
-                                  <span>正在整理确认选项…</span>
+                                  <span>{tr("正在整理确认选项…")}</span>
                                 </div>
                               )}
                             </>
@@ -3690,7 +3707,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           )}
                           {t.continuation_meta?.subtasks.filter(task => !task.has_callback).map(task => (
                             <CallbackDelivery key={task.id} id={task.id} meta={task.callback_meta}
-                              executionLabel={`查看 #${task.id} 执行轨迹`}
+                              executionLabel={tr("查看 #{0} 执行轨迹", task.id)}
                               reportPath={task.report_path} reportChars={task.report_chars}
                               json={json} api={api} subscribe={subscribeEvents} blocked={changing}
                               source={queue.tasks[task.id]} routes={allSubtaskRoutes}
@@ -3715,7 +3732,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             />
                           )}
                           {!!t.ui_cards?.length && (
-                            <div className="pvc-ui-cards" aria-label="插件看板">
+                            <div className="pvc-ui-cards" aria-label={tr("插件看板")}>
                               {t.ui_cards.slice(0, 2).map((card) => (
                                 <PluginViewCard
                                   key={`${card.plugin_id}:${card.view_id}`}
@@ -3736,12 +3753,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           {!isCallback && t.report_path && (
                             <ReportChip id={t.id} endpoint={`messages/${t.id}/report`}
                               filename={t.report_path} chars={t.report_chars}
-                              fallbackTitle="完整回复报告" json={json} />
+                              fallbackTitle={tr("完整回复报告")} json={json} />
                           )}
                           {[...subtaskRefs.values()].map(ref => (
                             <button key={ref.id} type="button" className="subtask-moved-ref"
                               onClick={() => go("主会话", ref.anchor_message_id)}>
-                              子任务 #{ref.id} 已在新回复中继续 · 点击跳转 <ArrowUpRight />
+                              {tr("子任务 #")}{ref.id} {tr("已在新回复中继续 · 点击跳转")} <ArrowUpRight />
                             </button>
                           ))}
                           {showControls && controls(
@@ -3766,8 +3783,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   <Search />
                   <input
                     type="search"
-                    aria-label={category ? "搜索空间记录" : undefined}
-                    placeholder={"搜索" + title + "记录"}
+                    aria-label={category ? tr("搜索空间记录") : undefined}
+                    placeholder={tr("搜索{0}记录", title)}
                     value={search}
                     onChange={(e) => {
                       setSearch(e.target.value);
@@ -3788,11 +3805,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               </div>
               {category ? (
                 <>
-                  <div className="filters" aria-label="主题状态">
+                  <div className="filters" aria-label={tr("主题状态")}>
                     {(["all", "active", "paused", "done", "archived"] as const).map((status) =>
                       <button type="button" key={status} className="pill" aria-pressed={topicStatus === status}
                         onClick={() => setTopicStatus(status)}>
-                        {status === "all" ? "全部" : topicStatusLabels[status]}
+                        {status === "all" ? tr("全部") : topicStatusLabels[status]}
                       </button>)}
                   </div>
                   <SpaceTopicsView
@@ -3825,7 +3842,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             setLimit(100);
                           }}
                         >
-                          {scenes[k as Scene]?.name || k || "全部"}
+                          {scenes[k as Scene]?.name || k || tr("全部")}
                         </button>
                       ))}
                     </div>
@@ -3837,18 +3854,18 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         alt=""
                       />
                       {search || selectedFilter
-                        ? "没有匹配的记录"
-                        : "暂无" + title + "记录"}
+                        ? tr("没有匹配的记录")
+                        : tr("暂无{0}记录", title)}
                     </div>
                   )}
-                  {indexing && <p>正在查找更早记录…</p>}
+                  {indexing && <p>{tr("正在查找更早记录…")}</p>}
                   {matching.slice(0, limit).map((t) => (
                     <article className={"card " + tone(t.domain)} key={t.id}>
                       <div className="row">
                         {archive ? (
-                          source(t) + (t.filed ? " · 已收起" : "")
+                          source(t) + (t.filed ? tr(" · 已收起") : "")
                         ) : t.filed ? (
-                          "已收起"
+                          tr("已收起")
                         ) : (
                           source(t)
                         )}
@@ -3878,12 +3895,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
                             {t.callback_subtask_id && t.subtask_report_path && (
                               <ReportChip id={t.callback_subtask_id} filename={t.subtask_report_path}
-                                chars={t.subtask_report_chars} fallbackTitle="后台任务完整报告" json={json} />
+                                chars={t.subtask_report_chars} fallbackTitle={tr("后台任务完整报告")} json={json} />
                             )}
                             {!t.subtask_report_path && t.report_path && (
                               <ReportChip id={t.id} endpoint={`messages/${t.id}/report`}
                                 filename={t.report_path} chars={t.report_chars}
-                                fallbackTitle="完整回复报告" json={json} />
+                                fallbackTitle={tr("完整回复报告")} json={json} />
                             )}
                             {t.decision && (
                               <DecisionCard
@@ -3911,12 +3928,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                 <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />
                                 {t.callback_subtask_id && t.subtask_report_path && (
                                   <ReportChip id={t.callback_subtask_id} filename={t.subtask_report_path}
-                                    chars={t.subtask_report_chars} fallbackTitle="后台任务完整报告" json={json} />
+                                    chars={t.subtask_report_chars} fallbackTitle={tr("后台任务完整报告")} json={json} />
                                 )}
                                 {!t.subtask_report_path && t.report_path && (
                                   <ReportChip id={t.id} endpoint={`messages/${t.id}/report`}
                                     filename={t.report_path} chars={t.report_chars}
-                                    fallbackTitle="完整回复报告" json={json} />
+                                    fallbackTitle={tr("完整回复报告")} json={json} />
                                 )}
                                 {t.decision && (
                                   <DecisionCard
@@ -3933,7 +3950,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             {controls(t, Boolean(t.reply.trim()))}
                             {t.content && (
                               <details>
-                                <summary>对我的原话操作</summary>
+                                <summary>{tr("对我的原话操作")}</summary>
                                 <Quick
                                   turn={t}
                                   role="user"
@@ -3947,7 +3964,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             className="locate"
                             onClick={() => go("主会话", t.id)}
                           >
-                            定位原文 <ArrowUpRight />
+                            {tr("定位原文")} <ArrowUpRight />
                           </button>
                         ) : null}
                       </div>
@@ -3955,7 +3972,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   ))}
                   {matching.length > limit && (
                     <button className="pill" onClick={() => setLimit(limit + 100)}>
-                      加载更早记录
+                      {tr("加载更早记录")}
                     </button>
                   )}
                 </>
@@ -3967,7 +3984,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           <div className="chat-return" inert={!showReturnButton}>
             <button
               type="button"
-              aria-label="回到底部" title="回到底部"
+              aria-label={tr("回到底部")} title={tr("回到底部")}
               aria-controls="chat-feed"
               onClick={() => chatScroll.current?.scrollToBottom(
                 matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
@@ -3994,8 +4011,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               )}
             {exhausted && (
               <div className="warning">
-                云端预算已用完
-                {canFallback ? "，将使用本机模型" : "，草稿已保留"}
+                {tr("云端预算已用完")}
+                {canFallback ? tr("，将使用本机模型") : tr("，草稿已保留")}
                 <button type="button"
                   onClick={() => {
                     choose(local);
@@ -4010,7 +4027,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       );
                   }}
                 >
-                  切到本机模型
+                  {tr("切到本机模型")}
                 </button>
               </div>
             )}
@@ -4043,7 +4060,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         className="app-drawer"
         open={!locked && Boolean(detailViewCard)}
         sheet
-        aria-label={detailViewCard?.title || "插件看板详情"}
+        aria-label={detailViewCard?.title || tr("插件看板详情")}
         onDismiss={() => {
           setDetailViewCard(null);
           setDetailViewError("");
@@ -4051,7 +4068,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       >
         <header data-sheet-header>
           <SheetHandle />
-          <h2>{detailViewCard?.title || "插件看板详情"}</h2>
+          <h2>{detailViewCard?.title || tr("插件看板详情")}</h2>
           <div className="spacer" />
           <DialogClose />
         </header>
@@ -4059,7 +4076,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {detailViewError ? (
             <p className="pvc-error" role="alert">{detailViewError}</p>
           ) : detailViewLoading && detailViewCard && !detailViewCard.rendered ? (
-            <p className="pvc-empty">正在加载看板…</p>
+            <p className="pvc-empty">{tr("正在加载看板…")}</p>
           ) : detailViewCard ? (
             <PluginViewCard
               card={detailViewCard}
@@ -4082,7 +4099,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       {!locked && quickScope && <QuickSearchDialog api={api} initialScope={quickScope} onDismiss={() => setQuickScope(undefined)}
         onOpen={openSearchItem} onQuote={quoteSearchItem} />}
       {!locked && searchDetail && <SearchDetailDialog key={`${searchDetail.kind}:${searchDetail.id}`} item={searchDetail} api={api}
-        spaceName={slug => scenes[slug]?.name || "已归类"} onDismiss={() => setSearchDetail(undefined)}
+        spaceName={slug => scenes[slug]?.name || tr("已归类")} onDismiss={() => setSearchDetail(undefined)}
         onQuote={turn => quoteIntoChat(turn.id, turn.content)} onRestore={async turn => {
           if (!await mutate(`messages/${turn.id}`, { filed: false })) return false;
           setSearchDetail(undefined);
@@ -4097,7 +4114,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         className={panel === "子任务" ? "app-drawer subtask-board-drawer" : "app-drawer"}
         open={Boolean(panel)}
         sheet
-        aria-label={panel}
+        aria-label={panel && tr(panel)}
         onDismiss={() => {
           setPanel(undefined);
           setTaskFocus(undefined);
@@ -4107,14 +4124,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       >
         <header data-sheet-header>
           <SheetHandle />
-          <h2>{panel}</h2>
+          <h2>{panel && tr(panel)}</h2>
           <div className="spacer" />
           {panel === "子任务" && <button type="button" className="board-new-task" aria-expanded={taskComposerOpen}
             aria-controls="board-task-composer" onClick={() => setTaskComposerOpen(open => !open)}>
-            {taskComposerOpen ? "收起新建" : "新建任务"}
+            {taskComposerOpen ? tr("收起新建") : tr("新建任务")}
           </button>}
           {panel === "模型与额度" && <button type="button" className="pill batch-doctor-entry" aria-haspopup="dialog" onClick={() => setDoctorOpen(true)}>
-            <Stethoscope aria-hidden="true" />系统一键体检
+            <Stethoscope aria-hidden="true" />{tr("系统一键体检")}
           </button>}
           <DialogClose />
         </header>
@@ -4145,22 +4162,22 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     if (ok) {
                       setNewTaskTitle("");
                       setNewTaskPrompt("");
-                      setToast({ message: "已加入后台处理队列" });
+                      setToast({ message: tr("已加入后台处理队列") });
                     }
                   }}
                 >
-                  <strong>新建后台任务</strong>
+                  <strong>{tr("新建后台任务")}</strong>
                   <div className="drawer-select-stack">
                     <CustomSelect
-                      ariaLabel="执行器"
+                      ariaLabel={tr("执行器")}
                       value={newTaskProvider}
                       options={[
                         {
                           value: "auto",
-                          label: "智能自动",
-                          badge: "优先本机配置",
+                          label: tr("智能自动"),
+                          badge: tr("优先本机配置"),
                           badgeTone: "default",
-                          description: "依据路由记忆与可用执行器自动选择",
+                          description: tr("根据你的偏好自动选择可用的服务"),
                         },
                         ...Object.keys(allSubtaskRoutes).map((key) => {
                           const meta = resolveProviderMeta(key, stats?.providers);
@@ -4169,7 +4186,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             label: meta.name,
                             dotColor: meta?.color,
                             description: allSubtaskRoutes[key]?.[0]
-                              ? `默认模型：${allSubtaskRoutes[key][0]}`
+                              ? tr("默认模型：{0}", allSubtaskRoutes[key][0])
                               : undefined,
                           };
                         }),
@@ -4182,16 +4199,16 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     />
                     {activeSubtaskModels.length > 0 && (
                       <CustomSelect
-                        ariaLabel="子任务模型"
+                        ariaLabel={tr("子任务模型")}
                         value={newTaskModel}
                         options={[
                           {
                             ...modelOption(newTaskProvider, activeSubtaskModels[0]),
                             value: "",
-                            label: "默认模型",
+                            label: tr("默认模型"),
                             badge: displayModel(newTaskProvider, activeSubtaskModels[0]).title,
                             badgeTone: "default",
-                            description: "跟随该执行器的首选模型",
+                            description: tr("使用该服务的首选模型"),
                           },
                           ...activeSubtaskModels.map((m) => modelOption(newTaskProvider, m)),
                         ]}
@@ -4209,7 +4226,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   </div>
                   <input
                     type="text"
-                    placeholder="任务标题（可选）"
+                    placeholder={tr("任务标题（可选）")}
                     maxLength={100}
                     value={newTaskTitle}
                     onChange={(e) => setNewTaskTitle(e.target.value)}
@@ -4217,7 +4234,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   <textarea
                     rows={3}
                     className="drawer-textarea"
-                    placeholder="写下想交给后台深入调研或处理的事项…"
+                    placeholder={tr("写下想交给后台深入调研或处理的事项…")}
                     value={newTaskPrompt}
                     onChange={(e) => setNewTaskPrompt(e.target.value)}
                     required
@@ -4232,11 +4249,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     }
                   >
                     <Send />
-                    开始处理
+                    {tr("开始处理")}
                   </button>
                 </form>
                 <div className="card">
-                  <small>或在对话框快捷填入：</small>
+                  <small>{tr("或在对话框快捷填入：")}</small>
                   <div
                     className="filters"
                     style={{ marginTop: 8, marginBottom: 0 }}
@@ -4278,16 +4295,25 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           )}
           {panel === "模型与额度" && stats && (
             <>
-              <nav className="quota-nav" aria-label="模型与额度快捷入口">
-                <button type="button" onClick={() => document.getElementById("usage")?.scrollIntoView()}>运行统计</button>
-                <button type="button" onClick={() => document.getElementById("main-model")?.scrollIntoView()}>主会话模型</button>
-                <button type="button" onClick={() => document.getElementById("reply-timing")?.scrollIntoView()}>回复节奏</button>
-                <button type="button" onClick={() => document.getElementById("routing")?.scrollIntoView()}>模型分配偏好</button>
+              <LanguagePicker save={async patch => {
+                const generation = authGeneration.current;
+                const response = await api("settings", {
+                  method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch),
+                });
+                const updated: LanguageSettings = await response.json();
+                if (generation !== authGeneration.current) return;
+                await setLanguages(updated);
+              }} />
+              <nav className="quota-nav" aria-label={tr("模型与额度快捷入口")}>
+                <button type="button" onClick={() => document.getElementById("usage")?.scrollIntoView()}>{tr("运行统计")}</button>
+                <button type="button" onClick={() => document.getElementById("main-model")?.scrollIntoView()}>{tr("主会话模型")}</button>
+                <button type="button" onClick={() => document.getElementById("reply-timing")?.scrollIntoView()}>{tr("回复节奏")}</button>
+                <button type="button" onClick={() => document.getElementById("routing")?.scrollIntoView()}>{tr("模型分配偏好")}</button>
                 {stats.settings?.delivery_gate_enabled != null && <button type="button"
-                  onClick={() => document.getElementById("delivery-settings")?.scrollIntoView()}>推送防刷屏</button>}
+                  onClick={() => document.getElementById("delivery-settings")?.scrollIntoView()}>{tr("推送防刷屏")}</button>}
               </nav>
               <div className="row section-head-row" id="limits">
-                <h3>账号与额度</h3>
+                <h3>{tr("账号与额度")}</h3>
                 <button
                   type="button"
                   className="pill refresh-pill"
@@ -4295,13 +4321,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   onClick={() => { setUsageRefreshKey((key) => key + 1); void accounts.check(); }}
                 >
                   <RefreshCw className={quotasLoading ? "spin" : ""} />
-                  刷新
+                  {tr("刷新")}
                 </button>
               </div>
               {accounts.error && <p role="alert">{accounts.error}</p>}
               {!window.isSecureContext && (
                 <p>
-                  当前连接未加密。请在服务器本机或 HTTPS 页面输入密钥和授权码。
+                  {tr("当前连接未加密。请在服务器本机或 HTTPS 页面输入密钥和授权码。")}
                 </p>
               )}
               <Gauges
@@ -4313,14 +4339,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               />
               <RuntimeUsage api={api} refreshKey={usageRefreshKey} providers={stats.providers} />
               <div className="row model-nav" id="main-model">
-                <h3>主会话模型</h3>
+                <h3>{tr("主会话模型")}</h3>
                 <button type="button"
                   className="pill"
                   onClick={() =>
                     document.getElementById("limits")?.scrollIntoView()
                   }
                 >
-                  账号与额度
+                  {tr("账号与额度")}
                 </button>
                 <button type="button"
                   className="pill"
@@ -4328,7 +4354,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     document.getElementById("routing")?.scrollIntoView()
                   }
                 >
-                  模型分配偏好
+                  {tr("模型分配偏好")}
                 </button>
               </div>
               <div className="card">{models()}</div>
@@ -4346,10 +4372,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             resolveProviderMeta(provider, stats?.providers)?.color,
                         }}
                       />
-                      <b>{resolveProviderMeta(provider, stats.providers).name} 主模型</b>
+                      <b>{resolveProviderMeta(provider, stats.providers).name} {tr("主模型")}</b>
                     </div>
                     <CustomSelect
-                      ariaLabel="主模型"
+                      ariaLabel={tr("主模型")}
                       disabled={blocked}
                       value={stats.models[provider] || ""}
                       options={(selectableModels[provider] || []).map((m) => modelOption(provider, m))}
@@ -4360,11 +4386,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <div className="card drawer-field-card">
                 <MainEffortControl {...mainEffort} />
               </div>
-              <h3 id="routing">模型分配偏好</h3>
+              <h3 id="routing">{tr("模型分配偏好")}</h3>
               <div className="card">
-                <b>告诉 Neko 哪类任务用哪个模型</b>
+                <b>{tr("告诉 Neko 哪类任务用哪个模型")}</b>
                 <p>
-                  Neko 会参考这里的偏好自动分配任务。你也可以在对话里为某个任务指定模型。
+                  {tr("Neko 会参考这里的偏好自动分配任务。你也可以在对话里为某个任务指定模型。")}
                 </p>
                 <MemorySetting kind="instructions" api={api} disabled={blocked} notify={setToast}
                   openConversation={(id) => go("主会话", id)} changed={() => {
@@ -4373,19 +4399,19 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     void json("chat/stats").then((next) => { if (!signal.aborted) setStats(next); }).catch(() => {});
                   }} />
               </div>
-              <h3>后台任务用的模型</h3>
+              <h3>{tr("后台任务用的模型")}</h3>
               <div className="card drawer-field-card">
-                <b>子任务默认使用</b>
-                <p>没有匹配到偏好时使用。为单个任务指定模型后，以该任务的选择为准。</p>
+                <b>{tr("子任务默认使用")}</b>
+                <p>{tr("没有匹配到偏好时使用。为单个任务指定模型后，以该任务的选择为准。")}</p>
                 <CustomSelect
-                  ariaLabel="子任务默认使用"
+                  ariaLabel={tr("子任务默认使用")}
                   disabled={blocked}
                   value={stats.settings?.default_subtask_provider || "auto"}
                   options={[
                     {
                       value: "auto",
-                      label: "自动 · 从可用模型中选",
-                      badge: "默认",
+                      label: tr("自动 · 从可用模型中选"),
+                      badge: tr("默认"),
                       badgeTone: "default",
                     },
                     ...Object.keys(allSubtaskRoutes).map((k) => {
@@ -4395,7 +4421,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         label: meta.name,
                         dotColor: meta?.color,
                         description: allSubtaskRoutes[k]?.[0]
-                          ? `默认：${allSubtaskRoutes[k][0]}`
+                          ? tr("默认：{0}", allSubtaskRoutes[k][0])
                           : undefined,
                       };
                     }),
@@ -4414,8 +4440,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           <span>{resolveProviderMeta(k, stats.providers).name}</span>
                           <small style={{ marginLeft: "auto" }}>
                             {avail
-                              ? `已就绪 · ${allSubtaskRoutes[k][0]}`
-                              : stats?.provider_notices?.[k] || "未配置"}
+                              ? tr("已就绪 · {0}", allSubtaskRoutes[k][0])
+                              : stats?.provider_notices?.[k] || tr("未配置")}
                           </small>
                         </div>
                       );
@@ -4424,7 +4450,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 </div>
               </div>
               <div id="reply-timing">
-                <h3>回复节奏</h3>
+                <h3>{tr("回复节奏")}</h3>
                 <ChatCoalescingSettings value={coalesceWindow(stats.settings?.chat_coalesce_window_ms)} busy={changing} save={saveChatWait} />
               </div>
               {stats.settings && <BudgetSettings
@@ -4434,17 +4460,16 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               />}
               {stats.settings?.delivery_gate_enabled != null && <DeliveryGateSettings settings={stats.settings}
                 morningEnabled={hasMorningSchedule} busy={changing} save={saveDeliverySettings} />}
-              <h3>联网搜索</h3>
+              <h3>{tr("联网搜索")}</h3>
               {stats.settings && <WebSearchSettings
                 settings={stats.settings}
                 busy={changing}
                 save={(patch) => mutate("settings", patch, "PUT")}
               />}
-              <h3>对话内容与隐私</h3>
+              <h3>{tr("对话内容与隐私")}</h3>
               <div className="card">
                 <p>
-                  AGY、Codex 和 DeepSeek
-                  会接收最近多轮对话、核心记忆摘要及最近子任务状态，并通过工具调用执行你的指令。
+                  {tr("AGY、Codex 和 DeepSeek 会接收最近多轮对话、核心记忆摘要及最近子任务状态，并通过工具调用执行你的指令。")}
                 </p>
                 <label className="row">
                   <input
@@ -4460,12 +4485,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       )
                     }
                   />
-                  允许云端模型读取「关于我」
+                  {tr("允许云端模型读取「关于我」")}
                 </label>
               </div>
               {remaining != null && (
                 <div className="card">
-                  <b>DeepSeek 本地预算策略</b>
+                  <b>{tr("DeepSeek 本地预算策略")}</b>
                   <label className="row">
                     <input
                       type="checkbox"
@@ -4475,7 +4500,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         localStorage.fallback = String(e.target.checked);
                       }}
                     />
-                    用完时自动切回本机模型
+                    {tr("用完时自动切回本机模型")}
                   </label>
                 </div>
               )}
@@ -4484,9 +4509,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {panel === "模型与额度" && <VersionPanel update={versionUpdate} />}
           {panel === "定时任务" && (
             <>
-              <div className="schedule-tabs" role="group" aria-label="定时任务分类">
-                <button type="button" aria-pressed={scheduleView === "watches"} onClick={() => setScheduleView("watches")}>有变化才提醒</button>
-                <button type="button" aria-pressed={scheduleView === "routines"} onClick={() => setScheduleView("routines")}>早报与定时整理</button>
+              <div className="schedule-tabs" role="group" aria-label={tr("定时任务分类")}>
+                <button type="button" aria-pressed={scheduleView === "watches"} onClick={() => setScheduleView("watches")}>{tr("有变化才提醒")}</button>
+                <button type="button" aria-pressed={scheduleView === "routines"} onClick={() => setScheduleView("routines")}>{tr("早报与定时整理")}</button>
               </div>
               <div hidden={scheduleView !== "watches"}>
                 <WatchSchedulePanel jobs={jobs.filter(job => job.kind === "custom_watch")} loading={!schedulesLoaded}
@@ -4505,13 +4530,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   remove={removeWatch} history={watchHistory} />
               </div>
               <div hidden={scheduleView !== "routines"}>
-                <p>按 Neko 所在设备的时间运行，错过时当天补跑。</p>
+                <p>{tr("按 Neko 所在设备的时间运行，错过时当天补跑。")}</p>
                 {schedulesLoaded && !schedulesFailed && !firstMorningJob && (
                   <div className="card" ref={morningSchedule}>
-                    <b>每日早报</b>
-                    <ScheduleTimeEditor creating label="早报时间"
+                    <b>{tr("每日早报")}</b>
+                    <ScheduleTimeEditor creating label={tr("早报时间")}
                       initialTime="09:00"
-                      action="启用每日早报" disabled={blocked}
+                      action={tr("启用每日早报")} disabled={blocked}
                       save={(at) => mutate("schedules", { kind: "morning", at }, "POST")} />
                   </div>
                 )}
@@ -4531,7 +4556,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   }}
                 >
                   <CustomSelect
-                    ariaLabel="任务类型"
+                    ariaLabel={tr("任务类型")}
                     value={newJobKind}
                     options={Object.entries(kinds).map(([k, v]) => ({
                       value: k,
@@ -4541,7 +4566,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   />
                   {newJobKind === "weekly_briefing" && (
                     <CustomSelect
-                      ariaLabel="周报星期"
+                      ariaLabel={tr("周报星期")}
                       value={String(newJobWeekday)}
                       options={WEEKDAY_OPTIONS}
                       onChange={(val) => setNewJobWeekday(Number(val))}
@@ -4550,12 +4575,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   <input
                     type="time"
                     name="at"
-                    aria-label="执行时间"
+                    aria-label={tr("执行时间")}
                     required
                     defaultValue="08:00"
                   />
                   <button className="primary" disabled={blocked}>
-                    创建任务
+                    {tr("创建任务")}
                   </button>
                 </form>
                 {routineJobs.map((j) => (
@@ -4563,11 +4588,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     <b>
                       {kinds[j.kind] || j.kind}
                       {j.kind === "weekly_briefing" &&
-                        ` · ${WEEKDAY_OPTIONS[j.weekday ?? 0]?.label || "每周一"}`}
+                        ` · ${WEEKDAY_OPTIONS[j.weekday ?? 0]?.label || tr("每周一")}`}
                     </b>
                     {j.kind === "weekly_briefing" && (
                       <CustomSelect
-                        ariaLabel="修改周报星期"
+                        ariaLabel={tr("修改周报星期")}
                         value={String(j.weekday ?? 0)}
                         options={WEEKDAY_OPTIONS}
                         onChange={(val) =>
@@ -4575,20 +4600,20 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         }
                       />
                     )}
-                    <ScheduleTimeEditor initialTime={j.at} label={(kinds[j.kind] || j.kind) + "执行时间"}
-                      action="保存时间" disabled={blocked || runningJobId === j.id || (j.kind === "dreaming" && isDreaming)}
+                    <ScheduleTimeEditor initialTime={j.at} label={(kinds[j.kind] || j.kind) + tr("执行时间")}
+                      action={tr("保存时间")} disabled={blocked || runningJobId === j.id || (j.kind === "dreaming" && isDreaming)}
                       save={(at) => mutate("schedules/" + j.id, { at })} />
-                    <p>{j.enabled ? "已开启" : "已暂停"}</p>
+                    <p>{j.enabled ? tr("已开启") : tr("已暂停")}</p>
                     {jobButtons(j)}
                     {j.last_run ? (
                       <details>
-                        <summary>最近结果 · {stamp(j.last_run)}</summary>
+                        <summary>{tr("最近结果 ·")} {stamp(j.last_run)}</summary>
                         <div className="text">
                           <Markdown text={j.result} />
                         </div>
                       </details>
                     ) : (
-                      <p>尚未运行</p>
+                      <p>{tr("尚未运行")}</p>
                     )}
                   </div>
                 ))}
@@ -4599,7 +4624,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
             <>
               {quickEntries.length > 0 && (
                 <>
-                  <div className="plugin-quick-entry-bar" role="group" aria-label="插件看板快捷入口">
+                  <div className="plugin-quick-entry-bar" role="group" aria-label={tr("插件看板快捷入口")}>
                     {quickEntries.map((entry) => (
                       <button
                         key={entry.key}
@@ -4641,7 +4666,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       entries={dreams}
                       day={dest.dreamDay}
                       space={space}
-                      spaceName={spaces.find((item) => item.slug === space)?.name}
+                      spaceName={space && scenes[space]?.name}
                       clearSpace={clearSpace}
                       expanded={dreamDetailsOpen}
                       toggleExpanded={() => setDreamDetailsOpen((open) => !open)}
@@ -4671,15 +4696,15 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       <div className="dream-body">
                         <b>
                           {isDreaming
-                            ? "正在做梦 💭 · 整理记忆中…"
+                            ? tr("正在做梦 💭 · 整理记忆中…")
                             : dreamJob
                               ? dreamJob.enabled
-                                ? "每日 " + dreamJob.at + " Dreaming 整理"
-                                : "Dreaming 夜间整理已暂停"
-                              : "尚未开启 Dreaming 夜间整理"}
+                                ? tr("每日 ") + dreamJob.at + tr(" Dreaming 整理")
+                                : tr("Dreaming 夜间整理已暂停")
+                              : tr("尚未开启 Dreaming 夜间整理")}
                         </b>
                         {lastDreamRun && (
-                          <p>最近整理 · {stamp(lastDreamRun)}</p>
+                          <p>{tr("最近整理 ·")} {stamp(lastDreamRun)}</p>
                         )}
                         {dreamJob ? (
                           jobButtons(dreamJob)
@@ -4695,7 +4720,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               )
                             }
                           >
-                            开启每日 03:00 整理
+                            {tr("开启每日 03:00 整理")}
                           </button>
                         )}
                         {!isDreaming && dreamNotice && (
@@ -4707,7 +4732,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             )}
                             <span>
                               {dreamNotice.kind === "done"
-                                ? "刚刚完成 · " + dreamNotice.text
+                                ? tr("刚刚完成 · ") + dreamNotice.text
                                 : dreamNotice.text}
                             </span>
                             {dreamNotice.kind === "done" && dreams.length > 0 && (
@@ -4719,7 +4744,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                   visit({ tab: "记忆", dreamDay: dreams[0].day });
                                 }}
                               >
-                                查看结果
+                                {tr("查看结果")}
                               </button>
                             )}
                           </div>
@@ -4727,7 +4752,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       </div>
                     </div>
 
-                    <h3>每日 / 每周简报回看</h3>
+                    <h3>{tr("每日 / 每周简报回看")}</h3>
                     <BriefingHistoryPanel
                       todayIso={briefingDate}
                       actOnLooseEnd={actOnLooseEnd} locateLooseEnd={locateLooseEnd} subscribeEvents={subscribeEvents}
@@ -4751,7 +4776,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       <UserRound
                         style={{ width: 15, height: 15, verticalAlign: -2 }}
                       />{" "}
-                      关于我
+                      {tr("关于我")}
                     </h3>
                     <div className="card">
                       <MemorySetting kind="profile" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
@@ -4762,11 +4787,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       <SlidersHorizontal
                         style={{ width: 15, height: 15, verticalAlign: -2 }}
                       />{" "}
-                      回复风格与习惯
+                      {tr("回复风格与习惯")}
                     </h3>
                     <div className="card">
                       <p className="drawer-card-hint">
-                        告诉 Neko 你喜欢的回复方式和提醒偏好，之后的对话都会参考。
+                        {tr("告诉 Neko 你喜欢的回复方式和提醒偏好，之后的对话都会参考。")}
                       </p>
                       <MemorySetting kind="behavior" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
                         api={api} notify={notifyMemoryPreference} changed={memoryChanged} onEntryUndo={refreshMemoryPreferences} openConversation={(id) => go("主会话", id)} />
@@ -4777,7 +4802,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         style={{ width: 15, height: 15, verticalAlign: -2 }}
                       />{" "}
                       Skills
-                      {skillsList.length > 0 && ` · ${skillsList.length} 项`}
+                      {skillsList.length > 0 && tr(" · {0} 项", skillsList.length)}
                     </h3>
                     <SkillsManager
                       skills={skillsList}
@@ -4791,8 +4816,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     />
 
                     <h3>
-                      日常待办 ·{" "}
-                      {spaceTodos.filter((t) => t.status === "todo").length} 项未完成
+                      {tr("日常待办 ·")}{" "}
+                      {spaceTodos.filter((t) => t.status === "todo").length} {tr("项未完成")}
                     </h3>
                     <div className="card">
                       {spaceTodos.length ? (
@@ -4836,7 +4861,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           </div>
                         ))
                       ) : (
-                        <p>暂无待办事项</p>
+                        <p>{tr("暂无待办事项")}</p>
                       )}
                     </div>
 
@@ -4891,17 +4916,21 @@ import.meta.hot?.dispose(pwaInstall.dispose);
 import.meta.hot?.dispose(disposeAppViewport);
 const root = createRoot(document.getElementById("root")!);
 const pairCode = takePairCode(window.location, window.history);
-if (pairCode === null) {
-  root.render(<App />);
-} else {
-  root.render(<p className="pairing-boot" role="status" data-neko-protected="device-pairing">正在配对设备…</p>);
-  void redeemDevicePairCode(pairCode).then(
-    () => root.render(<App />),
-    error => root.render(<App pairingError={
-      error instanceof DevicePairError ? error.message : "设备配对失败，请重新扫码"
-    } />),
-  );
-}
+const languages = listenLanguages();
+import.meta.hot?.dispose(languages.dispose);
+void languages.ready.then(() => {
+  if (pairCode === null) {
+    root.render(<App />);
+  } else {
+    root.render(<p className="pairing-boot" role="status" data-neko-protected="device-pairing">{tr("正在配对设备…")}</p>);
+    void redeemDevicePairCode(pairCode).then(
+      () => root.render(<App />),
+      error => root.render(<App pairingError={
+        error instanceof DevicePairError ? error.message : tr("设备配对失败，请重新扫码")
+      } />),
+    );
+  }
+});
 
 if (import.meta.env.PROD && "serviceWorker" in navigator) {
   void navigator.serviceWorker.register("/sw.js").catch((error: unknown) => {

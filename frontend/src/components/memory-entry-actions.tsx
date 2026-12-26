@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useState } from "react";
 
 export function MemoryEntryEditor({ original, busy, onSave, onCancel }: {
@@ -11,7 +12,7 @@ export function MemoryEntryEditor({ original, busy, onSave, onCancel }: {
     event.preventDefault();
     if (canSave) onSave(next);
   }}>
-    <textarea className="memory-editor" aria-label="修改这条偏好" autoFocus rows={3} maxLength={8192} value={draft}
+    <textarea className="memory-editor" aria-label={tr("修改这条偏好")} autoFocus rows={3} maxLength={8192} value={draft}
       disabled={busy} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => {
         if (event.nativeEvent.isComposing) return;
         if (event.key === "Escape") {
@@ -24,10 +25,10 @@ export function MemoryEntryEditor({ original, busy, onSave, onCancel }: {
           if (canSave && !event.repeat) onSave(next);
         }
       }} />
-    <small className="memory-meta">可用双星号加粗，用反引号标出关键词。</small>
+    <small className="memory-meta">{tr("可用双星号加粗，用反引号标出关键词。")}</small>
     <div className="memory-actions memory-edit-actions">
-      <button type="button" className="memory-action" disabled={busy} onClick={onCancel}>取消</button>
-      <button type="submit" className="primary" disabled={!canSave}>保存</button>
+      <button type="button" className="memory-action" disabled={busy} onClick={onCancel}>{tr("取消")}</button>
+      <button type="submit" className="primary" disabled={!canSave}>{tr("保存")}</button>
     </div>
   </form>;
 }
@@ -36,10 +37,10 @@ export function MemoryForgetConfirm({ busy, onForget, onCancel }: {
   busy: boolean; onForget: () => void; onCancel: () => void;
 }) {
   return <div className="memory-confirm is-danger">
-    <p>忘掉后，之后的回复不再参考这条偏好。</p>
+    <p>{tr("忘掉后，之后的回复不再参考这条偏好。")}</p>
     <div className="memory-actions memory-edit-actions">
-      <button type="button" className="memory-action" autoFocus disabled={busy} onClick={onCancel}>取消</button>
-      <button type="button" className="memory-action is-danger" disabled={busy} onClick={onForget}>确认忘掉</button>
+      <button type="button" className="memory-action" autoFocus disabled={busy} onClick={onCancel}>{tr("取消")}</button>
+      <button type="button" className="memory-action is-danger" disabled={busy} onClick={onForget}>{tr("确认忘掉")}</button>
     </div>
   </div>;
 }

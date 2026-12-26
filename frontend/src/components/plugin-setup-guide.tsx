@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useRef, useState } from "react";
 
 type CopyItem = { id?: string; label: string; value: string; hint?: string; multiline?: boolean; collapsed?: boolean };
@@ -48,7 +49,7 @@ function CopyCard({ item, masked }: { item: CopyItem; masked: boolean }) {
     try {
       await navigator.clipboard.writeText(item.value);
       if (attempt !== copyAttempt.current) return;
-      setFeedback("已复制");
+      setFeedback(tr("已复制"));
     } catch {
       if (attempt !== copyAttempt.current) return;
       if (details.current) details.current.open = true;
@@ -59,7 +60,7 @@ function CopyCard({ item, masked }: { item: CopyItem; masked: boolean }) {
         selection?.removeAllRanges();
         selection?.addRange(range);
       }
-      setFeedback("剪贴板不可用，请手动复制");
+      setFeedback(tr("剪贴板不可用，请手动复制"));
     }
     timer.current = setTimeout(() => setFeedback(""), 1800);
   }
@@ -68,11 +69,11 @@ function CopyCard({ item, masked }: { item: CopyItem; masked: boolean }) {
     <div className="plugin-copy-card">
       <div className="plugin-copy-heading">
         <strong>{item.label}</strong>
-        <button type="button" className="pill" aria-label={`复制 ${item.label}`} onClick={() => void copy()}>复制</button>
+        <button type="button" className="pill" aria-label={tr("复制 {0}", item.label)} onClick={() => void copy()}>{tr("复制")}</button>
       </div>
       {typeof item.hint === "string" && <small>{item.hint}</small>}
       {masked || (item.multiline === true && item.collapsed === true)
-        ? <details ref={details}><summary>{masked ? "显示凭证 ••••••••" : "查看内容"}</summary><pre ref={(node) => { content.current = node; }}>{item.value}</pre></details>
+        ? <details ref={details}><summary>{masked ? tr("显示凭证 ••••••••") : tr("查看内容")}</summary><pre ref={(node) => { content.current = node; }}>{item.value}</pre></details>
         : <code ref={(node) => { content.current = node; }} className={item.multiline === true ? "plugin-copy-code" : undefined}>{item.value}</code>}
       {feedback && <small role="status">{feedback}</small>}
     </div>
@@ -86,7 +87,7 @@ export function PluginCopyItems({ items, masked = false }: { items: unknown; mas
       ? <CopyCard key={typeof item.id === "string" ? item.id : item.label} item={item} masked={masked} /> : null);
 }
 
-const statusLabels = { done: "已完成", current: "进行中", pending: "待完成", warn: "需检查" };
+const statusLabels = { get done() { return tr("已完成"); }, get current() { return tr("进行中"); }, get pending() { return tr("待完成"); }, get warn() { return tr("需检查"); } };
 
 export function PluginSetupGuide({ guide, onAction, canAct, folded = false }: {
   guide: SetupGuide;
@@ -98,7 +99,7 @@ export function PluginSetupGuide({ guide, onAction, canAct, folded = false }: {
     (step) => typeof step?.id === "string" && typeof step.title === "string",
   ) : [];
   if (!steps.length) return null;
-  const title = typeof guide.title === "string" ? guide.title : "配置向导";
+  const title = typeof guide.title === "string" ? guide.title : tr("配置向导");
   const ready = guide.collapsed_when_ready === true && steps.every((step) => step.status === "done");
   const body = <>
     {typeof guide.subtitle === "string" && <p>{guide.subtitle}</p>}
@@ -136,6 +137,6 @@ export function PluginSetupGuide({ guide, onAction, canAct, folded = false }: {
     </ol>
   </>;
   return ready || folded
-    ? <details key={title} className="plugin-guide"><summary>{title}{ready && "（已完成）"}</summary>{body}</details>
+    ? <details key={title} className="plugin-guide"><summary>{title}{ready && tr("（已完成）")}</summary>{body}</details>
     : <section key={title} className="plugin-guide" aria-label={title}><h4>{title}</h4>{body}</section>;
 }

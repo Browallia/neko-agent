@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Gauge } from "lucide-react";
@@ -6,18 +7,18 @@ import { formatModelDisplay, PROVIDER_META, type ProviderKey } from "../lib/mode
 export type ProviderEfforts = Record<string, Record<string, string[]>>;
 
 const descriptions: Record<string, string> = {
-  "": "跟随模型默认",
-  minimal: "最少推理开销",
-  low: "日常问答，快速响应",
-  medium: "兼顾速度和推理深度",
-  high: "复杂分析与多步任务",
-  xhigh: "深入分析与复杂推理",
-  max: "最高推理强度",
-  ultra: "最高推理强度",
+  get ""() { return tr("跟随模型默认"); },
+  get minimal() { return tr("最少推理开销"); },
+  get low() { return tr("日常问答，快速响应"); },
+  get medium() { return tr("兼顾速度和推理深度"); },
+  get high() { return tr("复杂分析与多步任务"); },
+  get xhigh() { return tr("深入分析与复杂推理"); },
+  get max() { return tr("最高推理强度"); },
+  get ultra() { return tr("最高推理强度"); },
 };
 
 export function effortLabel(value: string) {
-  if (!value) return "默认";
+  if (!value) return tr("默认");
   if (value === "xhigh") return "XHigh";
   return value[0].toUpperCase() + value.slice(1);
 }
@@ -46,8 +47,8 @@ export function EffortSelector({
   if (!options?.length) return null;
   const selected = selectedEffort({ options, value });
   return (
-    <div className={variant === "menu" ? "effort-menu" : "effort-pills"} role="group" aria-label="推理强度">
-      {variant === "pills" && <span>推理强度</span>}
+    <div className={variant === "menu" ? "effort-menu" : "effort-pills"} role="group" aria-label={tr("推理强度")}>
+      {variant === "pills" && <span>{tr("推理强度")}</span>}
       {["", ...options.filter(Boolean)].map((level) => (
         <button
           type="button"
@@ -96,15 +97,15 @@ export function MainEffortControl({ provider, model, automatic, ...props }: Main
   return (
     <>
       {automatic && display && (
-        <small className="main-effort-hint">自动选用 · {meta.name} / {display.title}</small>
+        <small className="main-effort-hint">{tr("自动选用 ·")} {meta.name} / {display.title}</small>
       )}
       {props.options?.length ? (
         <EffortSelector {...props} />
       ) : (
         <small className="main-effort-hint">
           {embedded
-            ? `推理强度由模型档位决定（${embedded}）`
-            : "当前模型不支持自定义推理强度"}
+            ? tr("推理强度由模型档位决定（{0}）", embedded)
+            : tr("当前模型不支持自定义推理强度")}
         </small>
       )}
     </>
@@ -118,8 +119,8 @@ export function EffortQuickTrigger({ options, value = "", onChange, disabled, pr
   const [position, setPosition] = useState<{ top: number; left: number } | null>(null);
   const open = position !== null;
   const meta = PROVIDER_META[provider as ProviderKey];
-  const route = automatic && meta && model ? ` · 自动选用 ${meta.name} / ${formatModelDisplay(provider!, model).title}` : "";
-  const label = `推理强度 · ${effortLabel(value)}${route}`;
+  const route = automatic && meta && model ? tr(" · 自动选用 {0} / {1}", meta.name, formatModelDisplay(provider!, model).title) : "";
+  const label = tr("推理强度 · {0}{1}", effortLabel(value), route);
 
   useEffect(() => {
     if (!open) return;
@@ -182,7 +183,7 @@ export function EffortQuickTrigger({ options, value = "", onChange, disabled, pr
         <ChevronDown aria-hidden="true" />
       </button>
       {position && createPortal(
-        <div ref={popover} id={id} role="dialog" aria-label="选择推理强度" className="effort-quick-popover" style={position}>
+        <div ref={popover} id={id} role="dialog" aria-label={tr("选择推理强度")} className="effort-quick-popover" style={position}>
           <EffortSelector options={options} value={value} disabled={disabled} variant="menu" onChange={(effort) => {
             setPosition(null);
             trigger.current?.focus();

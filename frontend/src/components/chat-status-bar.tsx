@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, Clock3, X } from "lucide-react";
 import { todoDisplayDetail, todoDisplaySummary, todoShortDueLabel } from "../lib/todo-display";
@@ -86,10 +87,10 @@ export function ChatStatusBar({
           });
         }, 420);
       } else {
-        setError("待办未能完成，请重试");
+        setError(tr("待办未能完成，请重试"));
       }
     } catch {
-      setError("待办未能完成，请重试");
+      setError(tr("待办未能完成，请重试"));
     } finally {
       inFlight.current.delete(id);
       setSaving(new Set(inFlight.current));
@@ -98,7 +99,7 @@ export function ChatStatusBar({
 
   return (
     <div className="chat-status-strip-wrap">
-      <div className="chat-status-strip" role="region" aria-label="未完成待办">
+      <div className="chat-status-strip" role="region" aria-label={tr("未完成待办")}>
         <button
           ref={triggerRef}
           type="button"
@@ -113,11 +114,11 @@ export function ChatStatusBar({
           <span className="chat-status-todo-check" aria-hidden="true">
             <Check />
           </span>
-          <span className="chat-status-todo-count">{openTodos.length} 项待办</span>
+          <span className="chat-status-todo-count">{openTodos.length} {tr("项待办")}</span>
           {nextSummary && (
             <>
               <span className="chat-status-sep" aria-hidden="true">·</span>
-              <span className="chat-status-todo-next">下一项：{nextSummary}</span>
+              <span className="chat-status-todo-next">{tr("下一项：")}{nextSummary}</span>
             </>
           )}
           <ChevronDown className="chat-status-caret" aria-hidden="true" />
@@ -129,24 +130,24 @@ export function ChatStatusBar({
           <button
             type="button"
             className="chat-status-backdrop"
-            aria-label="关闭待办列表" title="关闭待办列表"
+            aria-label={tr("关闭待办列表")} title={tr("关闭待办列表")}
             onClick={() => setOpen(false)}
           />
           <div
             id="chat-status-todo-popover"
             className="chat-status-popover"
             role="dialog"
-            aria-label="未完成待办"
+            aria-label={tr("未完成待办")}
           >
             <div className="chat-status-popover-head">
               <div className="chat-status-popover-title">
-                <strong>未完成待办</strong>
+                <strong>{tr("未完成待办")}</strong>
                 <span className="chat-status-popover-badge">{openTodos.length}</span>
               </div>
               <button
                 type="button"
                 className="chat-status-popover-close"
-                aria-label="关闭待办面板" title="关闭待办面板"
+                aria-label={tr("关闭待办面板")} title={tr("关闭待办面板")}
                 onClick={() => setOpen(false)}
               >
                 <X />
@@ -177,7 +178,7 @@ export function ChatStatusBar({
                         className="chat-status-todo-checkbox"
                         role="checkbox"
                         aria-checked={busy || doneFlash}
-                        aria-label={`完成待办：${summary}`} title={`完成待办：${summary}`}
+                        aria-label={tr("完成待办：{0}", summary)} title={tr("完成待办：{0}", summary)}
                         disabled={busy || doneFlash}
                         onClick={() => void handleComplete(item.id)}
                       >
@@ -216,7 +217,7 @@ export function ChatStatusBar({
                                   onLocateTodo(item.id);
                                 }}
                               >
-                                定位原文
+                                {tr("定位原文")}
                               </button>
                             )}
                           </div>
@@ -227,7 +228,7 @@ export function ChatStatusBar({
                 })}
               </ul>
             ) : (
-              <p className="chat-status-popover-empty">所有待办都已完成</p>
+              <p className="chat-status-popover-empty">{tr("所有待办都已完成")}</p>
             )}
 
             {error && (

@@ -1,11 +1,13 @@
+import { metric } from "../i18n/format.ts";
+import { tr } from "../i18n/index.ts";
 export const statusLabels = {
-  queued: "排队中",
-  running: "处理中",
-  waiting_approval: "待确认",
-  paused_budget: "达到上限，已暂停",
-  done: "已完成",
-  failed: "未完成",
-  cancelled: "已停止",
+  get queued() { return tr("排队中"); },
+  get running() { return tr("处理中"); },
+  get waiting_approval() { return tr("待确认"); },
+  get paused_budget() { return tr("达到上限，已暂停"); },
+  get done() { return tr("已完成"); },
+  get failed() { return tr("未完成"); },
+  get cancelled() { return tr("已停止"); },
 } as const;
 
 export type StepKind =
@@ -75,19 +77,17 @@ export type SubtaskStats = {
 
 export function formatTokensCompact(tokens?: number | null): string {
   if (!tokens || tokens <= 0) return "";
-  if (tokens >= 100000) return `${Math.round(tokens / 1000)}k tok`;
-  if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}k tok`;
-  return `${tokens} tok`;
+  return `${metric(tokens)} tok`;
 }
 
 export function formatElapsedMs(ms?: number | null): string {
   if (ms == null || ms < 0) return "";
-  if (ms < 1000) return "<1 秒";
+  if (ms < 1000) return tr("<1 秒");
   const sec = Math.floor(ms / 1000);
-  if (sec < 60) return `${sec} 秒`;
+  if (sec < 60) return tr("{0} 秒", sec);
   const min = Math.floor(sec / 60);
   const rem = sec % 60;
-  return rem > 0 ? `${min} 分 ${rem} 秒` : `${min} 分`;
+  return rem > 0 ? tr("{0} 分 {1} 秒", min, rem) : tr("{0} 分", min);
 }
 
 export function formatStepDuration(ms?: number | null): string {
@@ -118,10 +118,10 @@ export function buildCardStatsText(task: {
 }): string {
   const parts: string[] = [];
   if (task.step_count && task.step_count > 0) {
-    parts.push(`${task.step_count} 步`);
+    parts.push(tr("{0} 步", task.step_count));
   }
   if (task.files_count && task.files_count > 0) {
-    parts.push(`${task.files_count} 文件`);
+    parts.push(tr("{0} 文件", task.files_count));
   }
   const tok = formatTokensCompact(task.tokens);
   if (tok) {
@@ -140,34 +140,34 @@ export type SubtaskModelFallback = {
 
 export function formatModelFallback(fallback?: SubtaskModelFallback | null): string {
   if (!fallback) return "";
-  const label = fallback.trigger === "automatic" ? "失败后按记忆规则自动接力" : "重试时按记忆规则接力";
+  const label = fallback.trigger === "automatic" ? tr("失败后按记忆规则自动接力") : tr("重试时按记忆规则接力");
   return `${label} · ${fallback.from_model} → ${fallback.to_model}`;
 }
 
 export function stepKindMeta(kind?: string | null): { label: string; symbol: string } {
   switch (kind) {
     case "command":
-      return { label: "命令", symbol: "▶" };
+      return { label: tr("命令"), symbol: "▶" };
     case "file_edit":
-      return { label: "编辑", symbol: "✎" };
+      return { label: tr("编辑"), symbol: "✎" };
     case "file_read":
-      return { label: "读取", symbol: "📖" };
+      return { label: tr("读取"), symbol: "📖" };
     case "search":
-      return { label: "检索", symbol: "⌕" };
+      return { label: tr("检索"), symbol: "⌕" };
     case "web":
-      return { label: "联网", symbol: "🌐" };
+      return { label: tr("联网"), symbol: "🌐" };
     case "mcp":
       return { label: "MCP", symbol: "⚙" };
     case "thinking":
-      return { label: "思考", symbol: "💭" };
+      return { label: tr("思考"), symbol: "💭" };
     case "plan":
-      return { label: "计划", symbol: "☑" };
+      return { label: tr("计划"), symbol: "☑" };
     case "approval":
-      return { label: "确认", symbol: "🛡" };
+      return { label: tr("确认"), symbol: "🛡" };
     case "model_fallback":
-      return { label: "模型接力", symbol: "⇄" };
+      return { label: tr("模型接力"), symbol: "⇄" };
     default:
-      return { label: "步骤", symbol: "·" };
+      return { label: tr("步骤"), symbol: "·" };
   }
 }
 
@@ -275,43 +275,43 @@ export function buildReportEndpoint(id: number, filename?: string | null, endpoi
 
 export function safeSnapshot(value?: string | null): string {
   if (!value) return "";
-  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(value)) return "[已隐藏]";
+  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(value)) return tr("[已隐藏]");
   return value
     .split("\n")
     .map((line) => {
-      let out = line.replace(/\bneko_dev_[A-Za-z0-9_-]{24,}/g, "[已隐藏]");
+      let out = line.replace(/\bneko_dev_[A-Za-z0-9_-]{24,}/g, tr("[已隐藏]"));
       out = out.replace(
         /\b((?:proxy-)?authorization\s*[:=][ \t]*bearer[ \t]+)(?!(?:token|access[-_]token|bearer[-_]token|your[-_]token|placeholder)\b)[A-Za-z0-9._~+/=-]+/gi,
-        "$1[已隐藏]",
+        tr("$1[已隐藏]"),
       );
       out = out.replace(
         /\b(bearer)[ \t]+(?!(?:token|access[-_]token|bearer[-_]token|your[-_]token|placeholder)\b)(?:[A-Za-z0-9._~+/=-]{32,}|(?=[A-Za-z0-9._~+/=-]*[a-z])(?=[A-Za-z0-9._~+/=-]*[A-Z])[A-Za-z0-9._~+/=-]{20,}|(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]{12,})/gi,
-        "$1 [已隐藏]",
+        tr("$1 [已隐藏]"),
       );
       out = out.replace(
         /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)(\s*[:=]\s*)(?!bearer\b)([^\s"',;}{)]+)/gi,
-        "$1$2[已隐藏]",
+        tr("$1$2[已隐藏]"),
       );
       out = out.replace(
         /\b([A-Za-z0-9_.-]*(?:token|secret|password|passwd|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?code|device[_-]?code|verification[_-]?code)|验证码|授权码|设备码|密码|口令)(['"]?\s*(?:[:=：]|是|为)\s*)(['"]?)(?!\[已隐藏\])([^\s'",;&|}\])]+)\3/gi,
-        "$1$2[已隐藏]",
+        tr("$1$2[已隐藏]"),
       );
       out = out.replace(
         /\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/g,
-        "[已隐藏]",
+        tr("[已隐藏]"),
       );
       out = out.replace(
         /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
-        "[已隐藏]",
+        tr("[已隐藏]"),
       );
       out = out.replace(
         /(?:\/(?:home|Users)\/[^\s'"`,;)}\])）》，。；：/]+(\/[^\s'"`,;)}\])）》，。；：]*)?|[A-Za-z]:[\\/]Users[\\/][^\s'"`,;)}\])）》，。；：\\/]+([\\/][^\s'"`,;)}\])）》，。；：]*)?)/g,
         (_m, posixRest?: string, winRest?: string) => `~${posixRest || winRest || ""}`,
       );
-      out = out.replace(/\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b/g, "[已隐藏]");
-      out = out.replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, "[已隐藏]");
+      out = out.replace(/\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b/g, tr("[已隐藏]"));
+      out = out.replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, tr("[已隐藏]"));
       if (/^(?:(?:proxy-)?authorization\s*[:=]\s*)?(?:bearer|basic)\s+\[已隐藏\]$/i.test(out.trim())) {
-        return "[已隐藏]";
+        return tr("[已隐藏]");
       }
       return out;
     })

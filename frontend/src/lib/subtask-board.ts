@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { groupSubtaskDependencies, type TaskDependencies } from "./subtask-dependencies.ts";
 import { statusLabels } from "./subtask-ui.ts";
 
@@ -5,7 +6,13 @@ export type BoardStatus = "queued" | "running" | "waiting_approval" | "paused_bu
 export type BoardFilter = "all" | "active" | "done" | "error";
 
 export const boardStatusLabels: Record<BoardStatus, string> = {
-  ...statusLabels, running: "进行中", failed: "失败",
+  get queued() { return statusLabels.queued; },
+  get running() { return tr("进行中"); },
+  get waiting_approval() { return statusLabels.waiting_approval; },
+  get paused_budget() { return statusLabels.paused_budget; },
+  get done() { return statusLabels.done; },
+  get failed() { return tr("失败"); },
+  get cancelled() { return statusLabels.cancelled; },
 };
 
 type BoardTask = TaskDependencies & {

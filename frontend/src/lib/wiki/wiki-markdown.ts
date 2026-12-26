@@ -1,3 +1,4 @@
+import { tr } from "../../i18n/index.ts";
 import MarkdownIt, { type Token } from "markdown-it";
 import { markdownLinkPath } from "../markdown-artifacts";
 import { isWebLink, isWikiPageLink } from "../markdown-links";
@@ -9,7 +10,7 @@ parser.validateLink = (url) => isWebLink(url) || isWikiPageLink(url) || Boolean(
 export const WIKI_LINK = /^\[\[([^\[\]|\n]+?)(?:\|([^\[\]\n]+?))?\]\]/;
 const CALLOUT = /^\[!(note|tip|warning|danger|quote)\]([+-])?[ \t]*([^\n]*)(?:\n|$)/i;
 const calloutTitles: Record<string, string> = {
-  note: "提示", tip: "技巧", warning: "注意", danger: "警告", quote: "引用",
+  get note() { return tr("提示"); }, get tip() { return tr("技巧"); }, get warning() { return tr("注意"); }, get danger() { return tr("警告"); }, get quote() { return tr("引用"); },
 };
 
 parser.inline.ruler.before("link", "wiki_link", (state, silent) => {
@@ -52,7 +53,7 @@ export function parseWikiMarkdown(source: string, prefix = "wiki-h") {
     const slug = text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "").slice(0, 65);
     const id = `${prefix}-${toc.length + 1}${slug ? "-" + slug : ""}`;
     token.attrSet("id", id);
-    toc.push({ id, level, text: text || "未命名章节" });
+    toc.push({ id, level, text: text || tr("未命名章节") });
   }
   return { tokens, toc };
 }

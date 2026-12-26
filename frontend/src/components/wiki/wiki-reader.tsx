@@ -1,3 +1,4 @@
+import { tr } from "../../i18n/index.ts";
 import { useEffect, useRef, useState } from "react";
 import { BookOpen, CalendarDays, Eye, Pin, ShieldCheck } from "lucide-react";
 import { Markdown, WikiMarkdownTokens } from "../markdown";
@@ -8,8 +9,8 @@ import type { WikiPage } from "../../lib/wiki/wiki-types";
 
 export function WikiNodeSummary({ node }: { node: WikiGraphNode }) {
   return <>
-    <small>{node.space_name || node.space_slug}{node.as_of ? ` · 截至 ${node.as_of}` : ""} · {node.degree} 条关联</small>
-    <p>{node.summary || "暂无摘要"}</p>
+    <small>{node.space_name || node.space_slug}{node.as_of ? tr(" · 截至 {0}", node.as_of) : ""} · {node.degree} {tr("条关联")}</small>
+    <p>{node.summary || tr("暂无摘要")}</p>
     {!!node.entities?.length && <small>{node.entities.join(" · ")}</small>}
   </>;
 }
@@ -24,7 +25,7 @@ function Wikilink({ node, target, label, open, preview, create }: {
   const held = useRef(false);
   const clear = () => window.clearTimeout(timer.current);
   useEffect(() => clear, []);
-  if (!node) return <button type="button" className="wiki-wikilink is-broken" title="目标页面尚未创建"
+  if (!node) return <button type="button" className="wiki-wikilink is-broken" title={tr("目标页面尚未创建")}
     onClick={() => create(target)}>{label}</button>;
   return <span className="wiki-link-wrap"
     onPointerEnter={(event) => {
@@ -64,11 +65,11 @@ function Wikilink({ node, target, label, open, preview, create }: {
         if (!held.current || event.detail === 0) open(node.id);
         held.current = false;
       }}>{label}</button>
-    <button type="button" className="wiki-link-preview" aria-label={`预览 ${node.title}`} onClick={() => preview(node)}>
+    <button type="button" className="wiki-link-preview" aria-label={tr("预览 {0}", node.title)} onClick={() => preview(node)}>
       <Eye size={14} />
     </button>
     {hovered && <span className="wiki-link-popover" role="tooltip">
-      <strong>{node.title}</strong><small>{node.space_name} · {node.degree} 条关联{node.as_of && ` · 截至 ${node.as_of}`}</small>
+      <strong>{node.title}</strong><small>{node.space_name} · {node.degree} {tr("条关联")}{node.as_of && tr(" · 截至 {0}", node.as_of)}</small>
       <span>{node.summary}</span>
     </span>}
   </span>;
@@ -95,20 +96,20 @@ export function WikiReader({ page, spaceName, children }: {
     <div className="wiki-title-block tide-scene">
       <div className="wiki-page-meta">
         <span><BookOpen size={14} aria-hidden="true" />{spaceName}</span>
-        {!!page.pinned && <span><Pin size={13} aria-hidden="true" />置顶</span>}
+        {!!page.pinned && <span><Pin size={13} aria-hidden="true" />{tr("置顶")}</span>}
       </div>
       <h1>{page.title}</h1>
       <div className="wiki-page-meta">
-        <time><CalendarDays size={13} aria-hidden="true" />{page.updated_at?.slice(0, 10)} 更新</time>
-        <span><ShieldCheck size={13} aria-hidden="true" />{page.edit_lock === "manual_body" ? "手工保护" : "自动沉淀"}</span>
-        {page.as_of && <span>截至 {page.as_of}</span>}
-        {page.review_after && <span>复核日 {page.review_after}</span>}
+        <time><CalendarDays size={13} aria-hidden="true" />{page.updated_at?.slice(0, 10)} {tr("更新")}</time>
+        <span><ShieldCheck size={13} aria-hidden="true" />{page.edit_lock === "manual_body" ? tr("手工保护") : tr("自动沉淀")}</span>
+        {page.as_of && <span>{tr("截至")} {page.as_of}</span>}
+        {page.review_after && <span>{tr("复核日")} {page.review_after}</span>}
         {!!page.entities?.length && <span>{page.entities.join(" · ")}</span>}
       </div>
     </div>
-    {page.summary && <div className="wiki-summary" aria-label="摘要"><Markdown text={page.summary} inline /></div>}
-    {page.discipline_rule && <div className="wiki-callout is-tip"><strong>个人原则</strong><Markdown text={page.discipline_rule} inline /></div>}
-    {page.conflict_note && <div className="wiki-callout is-warning"><strong>待核对</strong><Markdown text={page.conflict_note} inline /></div>}
+    {page.summary && <div className="wiki-summary" aria-label={tr("摘要")}><Markdown text={page.summary} inline /></div>}
+    {page.discipline_rule && <div className="wiki-callout is-tip"><strong>{tr("个人原则")}</strong><Markdown text={page.discipline_rule} inline /></div>}
+    {page.conflict_note && <div className="wiki-callout is-warning"><strong>{tr("待核对")}</strong><Markdown text={page.conflict_note} inline /></div>}
     {children}
   </article>;
 }

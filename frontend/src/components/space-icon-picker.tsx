@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { Search } from "lucide-react";
 import { createPortal } from "react-dom";
@@ -12,7 +13,7 @@ export function SpaceIcon({ space }: { space: Parameters<typeof resolveSpaceIcon
 
 export function SpaceIconPicker({
   space,
-  label = "选择空间图标",
+  label = tr("选择空间图标"),
   disabled,
   onSelect,
 }: {
@@ -41,7 +42,7 @@ export function SpaceIconPicker({
         ref={trigger}
         type="button"
         className="space-icon-trigger"
-        title={`选择图标 · ${selected.label}`}
+        title={tr("选择图标 · {0}", selected.label)}
         aria-label={label}
         aria-haspopup="dialog"
         aria-expanded={open}
@@ -68,15 +69,15 @@ export function SpaceIconPicker({
         >
           <div className="space-icon-dialog-title">
             <h2 id={title}>{label}</h2>
-            <DialogClose label="关闭图标选择器" />
+            <DialogClose label={tr("关闭图标选择器")} />
           </div>
           <label className="space-icon-search">
             <Search aria-hidden="true" />
             <input
               ref={search}
               type="search"
-              aria-label="搜索图标"
-              placeholder="搜索图标，例如 读书、AI"
+              aria-label={tr("搜索图标")}
+              placeholder={tr("搜索图标，例如 读书、AI")}
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value);
@@ -85,7 +86,7 @@ export function SpaceIconPicker({
             />
           </label>
           <div className="space-icon-results" ref={results}>
-            {!groups.length && <p role="status">没有匹配的图标</p>}
+            {!groups.length && <p role="status">{tr("没有匹配的图标")}</p>}
             {groups.map(({ label, icons }) => (
               <div key={label} role="group" aria-label={label}>
                 <h3>{label}</h3>

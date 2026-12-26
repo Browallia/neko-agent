@@ -1,0 +1,7 @@
+.language-picker.card { display: grid; gap: 12px; padding: 14px; }
+.language-picker fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+.language-picker legend { font-weight: 600; padding: 0; }
+.language-picker fieldset > div { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; margin: 5px 0; }
+.language-picker button { display: block; min-height: 44px; padding: 4px; border: var(--hairline); border-radius: var(--radius-sm); background: var(--bg-hover); }
+.language-picker button[aria-pressed="true"] { color: var(--accent-primary); border-color: currentColor; background: var(--accent-soft); }
+.language-picker small { color: var(--text-secondary); }

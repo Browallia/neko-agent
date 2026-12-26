@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 export type WatchKind = "web_hash" | "web_selector" | "json_field" | "approved_probe" | "llm_only";
 export type WatchPolicy = "auto" | "push_now" | "feed_only" | "morning_only" | "silent_log";
 export type WatchMode = "daily" | "weekly" | "interval";
@@ -40,42 +41,43 @@ export type WatchJob = ScheduleRow & {
 };
 export type WatchRun = { id: number; started_at: string; outcome: string; status: string; summary: string };
 
-export const WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+export const watchDays = () => [tr("周一"), tr("周二"), tr("周三"), tr("周四"), tr("周五"), tr("周六"), tr("周日")];
 export const WATCH_POLICIES = [
-  { value: "auto", label: "有变化就推送", description: "重要变化会尝试推送，仍遵守防刷屏设置。" },
-  { value: "feed_only", label: "安静留在聊天里", description: "只留一条记录，手机不响。" },
-  { value: "morning_only", label: "攒进每日早报", description: "和同一件事的其他变化一起汇报。" },
+  { value: "auto", get label() { return tr("有变化就推送"); }, get description() { return tr("重要变化会尝试推送，仍遵守防刷屏设置。"); } },
+  { value: "feed_only", get label() { return tr("安静留在聊天里"); }, get description() { return tr("只留一条记录，手机不响。"); } },
+  { value: "morning_only", get label() { return tr("攒进每日早报"); }, get description() { return tr("和同一件事的其他变化一起汇报。"); } },
 ] as const;
 
 const outcomes: Record<string, { text: string; tone?: "change" | "warn" }> = {
-  baseline_init: { text: "已记下当前内容，先不提醒" },
-  gate_304: { text: "没有变化，未用 AI" },
-  gate_unchanged: { text: "没有变化，未用 AI" },
-  gate_filtered: { text: "有变化，但没达到提醒条件" },
-  llm_vetoed: { text: "没有值得提醒的变化" },
-  changed_pushed: { text: "有变化，已推送", tone: "change" },
-  changed_feed: { text: "有变化，已留在聊天里", tone: "change" },
-  changed_morning: { text: "有变化，已攒进早报", tone: "change" },
-  changed_dropped: { text: "有变化，这次没有提醒" },
-  fetch_error: { text: "没能读到内容", tone: "warn" },
-  llm_error: { text: "这次没能判断有没有变化", tone: "warn" },
-  noisy_paused: { text: "已达到这项盯梢的每日 AI 上限", tone: "warn" },
-  budget_skipped: { text: "已达到后台用量上限", tone: "warn" },
-  interrupted: { text: "检查已中断", tone: "warn" },
+  baseline_init: { get text() { return tr("已记下当前内容，先不提醒"); } },
+  gate_304: { get text() { return tr("没有变化，未用 AI"); } },
+  gate_unchanged: { get text() { return tr("没有变化，未用 AI"); } },
+  gate_filtered: { get text() { return tr("有变化，但没达到提醒条件"); } },
+  llm_vetoed: { get text() { return tr("没有值得提醒的变化"); } },
+  changed_pushed: { get text() { return tr("有变化，已推送"); }, tone: "change" },
+  changed_feed: { get text() { return tr("有变化，已留在聊天里"); }, tone: "change" },
+  changed_morning: { get text() { return tr("有变化，已攒进早报"); }, tone: "change" },
+  changed_dropped: { get text() { return tr("有变化，这次没有提醒"); } },
+  fetch_error: { get text() { return tr("没能读到内容"); }, tone: "warn" },
+  llm_error: { get text() { return tr("这次没能判断有没有变化"); }, tone: "warn" },
+  noisy_paused: { get text() { return tr("已达到这项盯梢的每日 AI 上限"); }, tone: "warn" },
+  budget_skipped: { get text() { return tr("已达到后台用量上限"); }, tone: "warn" },
+  interrupted: { get text() { return tr("检查已中断"); }, tone: "warn" },
 };
 
 export function watchOutcome(result: string | null | undefined) {
-  return result ? Object.hasOwn(outcomes, result) ? outcomes[result] : { text: "检查已结束" } : { text: "还没检查过" };
+  return result ? Object.hasOwn(outcomes, result) ? outcomes[result] : { text: tr("检查已结束") } : { text: tr("还没检查过") };
 }
 
 export function watchFrequency(job: WatchJob) {
   const { schedule_mode, interval_minutes, weekdays, active_window_start, active_window_end } = job.watch;
   const frequency = schedule_mode === "interval" && interval_minutes != null
-    ? `每 ${interval_minutes % 60 ? `${interval_minutes} 分钟` : `${interval_minutes / 60} 小时`}`
+    ? tr("每 {0}", interval_minutes % 60 ? tr("{0} 分钟", interval_minutes) : tr("{0} 小时", interval_minutes / 60))
     : job.at;
-  const days = weekdays?.length ? weekdays.map(day => WEEKDAYS[day]).join("、") + " " : "";
-  return `${days || (schedule_mode === "daily" ? "每天 " : "")}${frequency}`
-    + (active_window_start ? ` · 只在 ${active_window_start}–${active_window_end} 检查` : "");
+  const daysOfWeek = watchDays();
+  const days = weekdays?.length ? weekdays.map(day => daysOfWeek[day]).join(tr("、")) + " " : "";
+  return `${days || (schedule_mode === "daily" ? tr("每天 ") : "")}${frequency}`
+    + (active_window_start ? tr(" · 只在 {0}–{1} 检查", active_window_start, active_window_end) : "");
 }
 
 export function safeWebLink(value?: string | null) {
@@ -130,34 +132,34 @@ export function watchPayload(draft: WatchDraft, job?: WatchJob) {
   const previous = job?.watch;
   const url = draft.url.trim();
   const instruction = draft.instruction.trim();
-  if (!draft.name.trim()) throw new Error("请给这项盯梢起个名字。");
-  if (!instruction) throw new Error("请写一句你想留意的变化。");
+  if (!draft.name.trim()) throw new Error(tr("请给这项盯梢起个名字。"));
+  if (!instruction) throw new Error(tr("请写一句你想留意的变化。"));
   if (draft.gate !== "approved_probe" && (draft.gate !== "llm_only" || url) && !safeWebLink(url)) {
-    throw new Error("请填写可公开访问的完整网页链接（以 https:// 或 http:// 开头）。");
+    throw new Error(tr("请填写可公开访问的完整网页链接（以 https:// 或 http:// 开头）。"));
   }
   const interval = draft.mode === "interval";
-  if (interval && !wholeBetween(draft.minutes, 15, 1440)) throw new Error("检查间隔须为 15 到 1440 分钟的整数。");
-  if (!interval && !validClock(draft.time)) throw new Error("请选择检查时间。");
-  if (draft.mode === "weekly" && !draft.weekdays.length) throw new Error("请至少选一天。");
+  if (interval && !wholeBetween(draft.minutes, 15, 1440)) throw new Error(tr("检查间隔须为 15 到 1440 分钟的整数。"));
+  if (!interval && !validClock(draft.time)) throw new Error(tr("请选择检查时间。"));
+  if (draft.mode === "weekly" && !draft.weekdays.length) throw new Error(tr("请至少选一天。"));
   if (draft.windowEnabled) {
     if (!validClock(draft.start) || !validClock(draft.end) || draft.start === draft.end) {
-      throw new Error("请选择不同的开始和结束时间。");
+      throw new Error(tr("请选择不同的开始和结束时间。"));
     }
-    if (!interval && !inTimeRange(draft.time, draft.start, draft.end)) throw new Error("定时检查的时间要在允许检查的时段内。");
+    if (!interval && !inTimeRange(draft.time, draft.start, draft.end)) throw new Error(tr("定时检查的时间要在允许检查的时段内。"));
   }
-  if (!wholeBetween(draft.aiLimit, 1, 24)) throw new Error("每天最多请 AI 判断的次数须为 1 到 24 的整数。");
+  if (!wholeBetween(draft.aiLimit, 1, 24)) throw new Error(tr("每天最多请 AI 判断的次数须为 1 到 24 的整数。"));
 
   let config: GateConfig = {};
   switch (draft.gate) {
     case "web_selector":
-      if (!draft.selector.trim()) throw new Error("请填写想盯的网页区域，或者改为检查整页文字。");
+      if (!draft.selector.trim()) throw new Error(tr("请填写想盯的网页区域，或者改为检查整页文字。"));
       config = { url, selector: draft.selector.trim() };
       break;
     case "json_field":
       config = { ...(previous?.gate_type === "json_field" ? previous.gate_config : {}), url, json_path: draft.path.trim() };
       break;
     case "approved_probe":
-      if (previous?.gate_type !== "approved_probe") throw new Error("请先在本机设置好要检查的程序。");
+      if (previous?.gate_type !== "approved_probe") throw new Error(tr("请先在本机设置好要检查的程序。"));
       config = previous.gate_config;
       break;
     default:
@@ -179,25 +181,26 @@ export function watchPayload(draft: WatchDraft, job?: WatchJob) {
 }
 
 const watchErrors: Record<string, string> = {
-  "最多同时启用 20 项盯梢": "最多同时开启 20 项盯梢。先暂停一项，再试一次。",
-  "盯梢正在错误退避": "这项盯梢刚刚连续检查失败，稍后再试。",
-  "盯梢不存在或已暂停": "这项盯梢已暂停或不存在，请刷新状态。",
-  "此盯梢正在检查": "这项盯梢正在检查，等这次结束再试。",
-  "正有其他盯梢在运行，请稍后重试": "有其他盯梢正在检查，请稍后再试。",
-  "盯梢配置已变更，本次检查中断": "设置有变化，本次检查已中断。",
-  "盯梢配置不可携带敏感凭证": "链接和检查内容不能包含登录密钥等敏感信息。",
-  "探针不在本机批准清单内": "这项本机检查已不在允许使用的清单里。",
-  "定时检查时间必须落在活跃时段内": "定时检查的时间要在允许检查的时段内。",
+  get "最多同时启用 20 项盯梢"() { return tr("最多同时开启 20 项盯梢。先暂停一项，再试一次。"); },
+  get "盯梢正在错误退避"() { return tr("这项盯梢刚刚连续检查失败，稍后再试。"); },
+  get "盯梢不存在或已暂停"() { return tr("这项盯梢已暂停或不存在，请刷新状态。"); },
+  get "此盯梢正在检查"() { return tr("这项盯梢正在检查，等这次结束再试。"); },
+  get "正有其他盯梢在运行，请稍后重试"() { return tr("有其他盯梢正在检查，请稍后再试。"); },
+  get "盯梢配置已变更，本次检查中断"() { return tr("设置有变化，本次检查已中断。"); },
+  get "盯梢配置不可携带敏感凭证"() { return tr("链接和检查内容不能包含登录密钥等敏感信息。"); },
+  get "探针不在本机批准清单内"() { return tr("这项本机检查已不在允许使用的清单里。"); },
+  get "定时检查时间必须落在活跃时段内"() { return tr("定时检查的时间要在允许检查的时段内。"); },
 };
 
 export function watchRequestError(error: unknown, action: "save" | "run" | "toggle" | "delete") {
-  const { status, message } = (error ?? {}) as { status?: number; message?: string };
-  if (message && Object.hasOwn(watchErrors, message)) return watchErrors[message];
-  if (status === 422 && action !== "delete") return "这些设置不能保存，请检查链接和更多选项后重试。";
-  if (status === 404) return "找不到这项盯梢，请刷新状态。";
-  if (status === 503) return "Neko 正忙，请稍后再试。";
+  const { status, message, detail } = (error ?? {}) as { status?: number; message?: string; detail?: unknown };
+  const reason = typeof detail === "string" ? detail : message;
+  if (reason && Object.hasOwn(watchErrors, reason)) return watchErrors[reason];
+  if (status === 422 && action !== "delete") return tr("这些设置不能保存，请检查链接和更多选项后重试。");
+  if (status === 404) return tr("找不到这项盯梢，请刷新状态。");
+  if (status === 503) return tr("Neko 正忙，请稍后再试。");
   return {
-    save: "没能保存盯梢，请重试。", run: "没能完成这次检查，请刷新状态后重试。",
-    toggle: "没能更改盯梢状态，请重试。", delete: "没能删除盯梢，请重试。",
+    save: tr("没能保存盯梢，请重试。"), run: tr("没能完成这次检查，请刷新状态后重试。"),
+    toggle: tr("没能更改盯梢状态，请重试。"), delete: tr("没能删除盯梢，请重试。"),
   }[action];
 }

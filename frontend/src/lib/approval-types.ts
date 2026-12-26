@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 export type ApprovalDecisionScope = "once" | "session" | "rule" | "deny";
 export type ApprovalStatus =
   | "pending"
@@ -49,21 +50,21 @@ export type ApprovalItem = {
 };
 
 const CATEGORY_LABELS: Record<string, string> = {
-  destructive_delete: "毁灭性删除",
-  prod_deploy: "强推 / 发布",
-  credential: "敏感凭证",
-  out_of_workspace: "越界写入",
-  system_modify: "系统配置修改",
-  outbound: "对外发送或修改外部数据",
-  space_delete: "删除空间",
-  schedule_change: "定时任务变更",
-  policy_change: "安全策略保护",
-  secret_access: "核心私钥保护",
+  get destructive_delete() { return tr("毁灭性删除"); },
+  get prod_deploy() { return tr("强推 / 发布"); },
+  get credential() { return tr("敏感凭证"); },
+  get out_of_workspace() { return tr("越界写入"); },
+  get system_modify() { return tr("系统配置修改"); },
+  get outbound() { return tr("对外发送或修改外部数据"); },
+  get space_delete() { return tr("删除空间"); },
+  get schedule_change() { return tr("定时任务变更"); },
+  get policy_change() { return tr("安全策略保护"); },
+  get secret_access() { return tr("核心私钥保护"); },
 };
 
 export function categoryLabel(category?: string | null): string {
-  if (!category) return "高危操作";
-  return CATEGORY_LABELS[category] || category;
+  if (!category) return tr("高危操作");
+  return Object.hasOwn(CATEGORY_LABELS, category) ? CATEGORY_LABELS[category] : tr("高危操作");
 }
 
 export function remainingSeconds(expiresAt?: string | null, nowMs = Date.now()): number {
@@ -75,7 +76,7 @@ export function remainingSeconds(expiresAt?: string | null, nowMs = Date.now()):
 
 export function formatCountdown(expiresAt?: string | null, nowMs = Date.now()): string {
   const sec = remainingSeconds(expiresAt, nowMs);
-  if (sec <= 0) return "已超时";
+  if (sec <= 0) return tr("已超时");
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
@@ -86,26 +87,26 @@ export function formatApprovalReceipt(item: ApprovalItem): {
   label: string;
   detail: string;
 } {
-  const target = item.action_summary || item.tool_name;
+  const target = item.action_summary || categoryLabel(item.category);
   if (item.status === "approved") {
     const scopeLabel =
       item.decision_scope === "rule"
-        ? "已记住规则"
+        ? tr("已记住规则")
         : item.decision_scope === "session"
-          ? "本会话放行"
-          : "已批准一次";
+          ? tr("本会话放行")
+          : tr("已批准一次");
     return { icon: "approved", label: scopeLabel, detail: target };
   }
   if (item.status === "denied") {
     const detail = item.decision_reason
-      ? `${target} · 原因：${item.decision_reason}`
+      ? tr("{0} · 原因：{1}", target, item.decision_reason)
       : target;
-    return { icon: "denied", label: "已拒绝", detail };
+    return { icon: "denied", label: tr("已拒绝"), detail };
   }
   if (item.status === "expired") {
-    return { icon: "expired", label: "已超时自动拒绝", detail: target };
+    return { icon: "expired", label: tr("已超时自动拒绝"), detail: target };
   }
-  return { icon: "cancelled", label: "已取消", detail: target };
+  return { icon: "cancelled", label: tr("已取消"), detail: target };
 }
 
 export function upsertApproval(list: ApprovalItem[], item: ApprovalItem): ApprovalItem[] {

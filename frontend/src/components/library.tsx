@@ -1,3 +1,5 @@
+import { spaceLabel } from "../i18n/format.ts";
+import { tr } from "../i18n/index.ts";
 import { useEffect, useId, useState, type ReactNode } from "react";
 import {
   BellRing,
@@ -103,15 +105,15 @@ export function BriefingDetails({
     if (isSkillProposal(c)) {
       onNotify?.(
         action === "accept"
-          ? `已采纳 Skill「${c.title || c.slug || "未命名"}」`
-          : "已忽略该 Skill 建议",
+          ? tr("已采纳 Skill「{0}」", c.title || c.slug || tr("未命名"))
+          : tr("已忽略该 Skill 建议"),
       );
     } else if (c.proposal_kind === "space") {
       onNotify?.(
-        action === "accept" ? `已创建空间「${c.name}」` : "已忽略该空间建议",
+        action === "accept" ? tr("已创建空间「{0}」", c.name) : tr("已忽略该空间建议"),
       );
     } else {
-      onNotify?.(action === "accept" ? "已记下该偏好建议" : "已忽略该建议");
+      onNotify?.(action === "accept" ? tr("已记下该偏好建议") : tr("已忽略该建议"));
     }
   }
 
@@ -139,7 +141,7 @@ export function BriefingDetails({
                 <>
                   <button type="button" className="dream-briefing-open" onClick={() => visit({ tab: "记忆", dreamDay: c.day })}>
                     <span className="dream-briefing-heading">
-                      <MoonStar aria-hidden="true" /> <b>Dreaming 整理</b>
+                      <MoonStar aria-hidden="true" /> <b>{tr("Dreaming 整理")}</b>
                       {c.day && <time dateTime={c.day}>{shortDay(c.day)}</time>}
                     </span>
                     <span className="dream-briefing-headline">{c.headline || c.text}</span>
@@ -148,11 +150,11 @@ export function BriefingDetails({
                       <small key={t.topic_id} className={`dream-topic-chip ${spaceTone(t.space_slug)}`}><i className="topic-dot" />{t.title}</small>
                     )}</span>}
                   </button>
-                  {c.conflicts_text && <p className="dream-next">记忆冲突待核对 · {c.conflicts_text}</p>}
+                  {c.conflicts_text && <p className="dream-next">{tr("记忆冲突待核对 ·")} {c.conflicts_text}</p>}
                 </>
               ) : c.kind === "proposal" ? (
                 <>
-                  <b>{c.proposal_kind === "space" ? "空间建议" : "偏好建议"}</b> · {c.text}
+                  <b>{c.proposal_kind === "space" ? tr("空间建议") : tr("偏好建议")}</b> · {c.text}
                   <div className="row">
                     {(["accept", "ignore"] as const).map((action, i) => (
                       <button
@@ -162,7 +164,7 @@ export function BriefingDetails({
                         disabled={Boolean(resolving)}
                         onClick={() => resolveCard(c, action)}
                       >
-                        {i ? "先不用" : "记下来"}
+                        {i ? tr("先不用") : tr("记下来")}
                       </button>
                     ))}
                   </div>
@@ -267,21 +269,21 @@ export function TurnToolbar({
             <div className="turn-primary-actions">
               <button
                 className={savedWiki === undefined ? "" : "wiki-saved"}
-                aria-label="写入 Wiki" title="写入 Wiki"
+                aria-label={tr("写入 Wiki")} title={tr("写入 Wiki")}
                 type="button"
                 disabled={busy}
                 onClick={() =>
                   save(
                     "wiki/compile",
                     { message_id: turn.id, role: source },
-                    "已写入 Wiki",
+                    tr("已写入 Wiki"),
                   )
                 }
               >
                 <BookMarked />
-                写入 Wiki
+                {tr("写入 Wiki")}
               </button>
-              <button aria-label="转为待办" title="转为待办"
+              <button aria-label={tr("转为待办")} title={tr("转为待办")}
                 type="button"
                 disabled={busy}
                 onClick={() =>
@@ -295,12 +297,12 @@ export function TurnToolbar({
                           .trim()
                           .slice(0, 80) || text.slice(0, 80),
                     },
-                    "已转为待办",
+                    tr("已转为待办"),
                   )
                 }
               >
                 <ListTodo />
-                转为待办
+                {tr("转为待办")}
               </button>
               {topicSlot}
             </div>
@@ -308,7 +310,7 @@ export function TurnToolbar({
           {!canKnowledge && topicSlot}
           {canKnowledge && rightSlot && <span className="toolbar-sep" aria-hidden="true" />}
           {rightSlot}
-          {savedWiki !== undefined && <button type="button" onClick={() => visit({ wikiPage: savedWiki })} className="wiki-saved" title="打开专页" aria-label="打开专页">已写入 Wiki ↗</button>}
+          {savedWiki !== undefined && <button type="button" onClick={() => visit({ wikiPage: savedWiki })} className="wiki-saved" title={tr("打开专页")} aria-label={tr("打开专页")}>{tr("已写入 Wiki ↗")}</button>}
           {note && (
             <span className="toolbar-feedback" aria-live="polite">
               {note}
@@ -368,20 +370,20 @@ function SpaceEditor({
         });
       }}
     >
-      {spaces && <b>{edit.slug ? "编辑空间" : "新建空间"}</b>}
+      {spaces && <b>{edit.slug ? tr("编辑空间") : tr("新建空间")}</b>}
       <label>
-        名称
+        {tr("名称")}
         <input
           required
           name="name"
           maxLength={40}
           readOnly={busy}
           defaultValue={edit.name}
-          placeholder="例如：日本旅行、阅读笔记"
+          placeholder={tr("例如：日本旅行、阅读笔记")}
         />
       </label>
       <div className="space-icon-field">
-        <span>图标</span>
+        <span>{tr("图标")}</span>
         <SpaceIconPicker
           space={{ slug: edit.slug, icon: pickedIcon ?? edit.icon }}
           disabled={busy}
@@ -389,27 +391,27 @@ function SpaceEditor({
         />
       </div>
       <label>
-        自动归类关键词
+        {tr("自动归类关键词")}
         <input
           name="keywords"
           maxLength={1000}
           readOnly={busy}
           defaultValue={edit.keywords}
-          placeholder="例如：京都、奈良、机票"
+          placeholder={tr("例如：京都、奈良、机票")}
         />
       </label>
       <label>
-        简介
+        {tr("简介")}
         <input
           name="description"
           maxLength={500}
           readOnly={busy}
           defaultValue={edit.description}
-          placeholder="简单说明这个空间用来放什么"
+          placeholder={tr("简单说明这个空间用来放什么")}
         />
       </label>
       <label>
-        排序（数字越小越靠前）
+        {tr("排序（数字越小越靠前）")}
         <input
           type="number"
           required
@@ -419,9 +421,9 @@ function SpaceEditor({
         />
       </label>
       <div className="row">
-        <button className="primary" disabled={busy}>保存</button>
+        <button className="primary" disabled={busy}>{tr("保存")}</button>
         <button type="button" onClick={close} disabled={busy}>
-          取消
+          {tr("取消")}
         </button>
         {spaces && edit.slug && (
           <button
@@ -430,34 +432,34 @@ function SpaceEditor({
               change(path, "PATCH", { archived: !edit.archived })
             }
           >
-            {edit.archived ? "恢复显示" : "归档隐藏"}
+            {edit.archived ? tr("恢复显示") : tr("归档隐藏")}
           </button>
         )}
       </div>
       {spaces && edit.slug && (
         <details>
-          <summary>合并到其他空间</summary>
+          <summary>{tr("合并到其他空间")}</summary>
           <select
-            aria-label="合并目标"
+            aria-label={tr("合并目标")}
             value={target}
             onChange={(e) => {
               setTarget(e.target.value);
               setConfirm(false);
             }}
           >
-            <option value="">选择目标空间</option>
+            <option value="">{tr("选择目标空间")}</option>
             {spaces
               .filter((s) => s.slug !== edit.slug && !s.archived)
               .map((s) => (
                 <option key={s.slug} value={s.slug}>
-                  {s.name}
+                  {spaceLabel(s)}
                 </option>
               ))}
           </select>
           {target && (
             <>
               <p>
-                该空间的全部对话、Wiki 页面和决策复盘将移至目标空间，原空间会被删除，且无法撤销。
+                {tr("该空间的全部对话、Wiki 页面和决策复盘将移至目标空间，原空间会被删除，且无法撤销。")}
               </p>
               <button
                 type="button"
@@ -468,7 +470,7 @@ function SpaceEditor({
                     : setConfirm(true)
                 }
               >
-                {confirm ? "确认迁移并删除原空间" : "合并空间"}
+                {confirm ? tr("确认迁移并删除原空间") : tr("合并空间")}
               </button>
             </>
           )}
@@ -500,26 +502,26 @@ export function SpaceManagement({ space, canDelete, busy, request, notify }: {
 
   return (
     <>
-      <div className="space-actions" role="group" aria-label="空间管理">
+      <div className="space-actions" role="group" aria-label={tr("空间管理")}>
         <button type="button" aria-haspopup="dialog" disabled={busy} onClick={() => setAction("edit")}>
-          <Pencil aria-hidden="true" /> 编辑空间
+          <Pencil aria-hidden="true" /> {tr("编辑空间")}
         </button>
         {canDelete && (
           <button type="button" aria-haspopup="dialog" disabled={busy} onClick={() => setAction("delete")}>
-            <Trash2 aria-hidden="true" /> 删除空间
+            <Trash2 aria-hidden="true" /> {tr("删除空间")}
           </button>
         )}
       </div>
       {action && (
         <ModalDialog className="space-management-dialog" aria-labelledby={title} onDismiss={close}>
-          <h2 id={title}>{editing ? "编辑空间" : "确认删除空间"}</h2>
+          <h2 id={title}>{editing ? tr("编辑空间") : tr("确认删除空间")}</h2>
           {editing ? (
             <SpaceEditor edit={space} request={change} close={close} busy={busy} />
           ) : (
             <>
-              <p>删除「{space.name}」？原有记录会保留。</p>
+              <p>{tr("删除「")}{spaceLabel(space)}{tr("」？原有记录会保留。")}</p>
               <div className="row">
-                <button type="button" onClick={close} disabled={busy}>取消</button>
+                <button type="button" onClick={close} disabled={busy}>{tr("取消")}</button>
                 <button
                   type="button"
                   className="danger-btn"
@@ -527,11 +529,11 @@ export function SpaceManagement({ space, canDelete, busy, request, notify }: {
                   onClick={async () => {
                     if (await change("spaces/" + encodeURIComponent(space.slug), "DELETE")) {
                       close();
-                      notify(`已隐藏空间「${space.name}」`);
+                      notify(tr("已隐藏空间「{0}」", space.name));
                     }
                   }}
                 >
-                  确认删除
+                  {tr("确认删除")}
                 </button>
               </div>
             </>
@@ -550,16 +552,16 @@ function Spaces({ spaces, request }: { spaces: Space[]; request: Request }) {
   return (
     <>
       <button className="pill" onClick={() => setEdit({})}>
-        ＋ 新建空间
+        {tr("＋ 新建空间")}
       </button>
       {spaces.map((s) => (
         <button key={s.slug} className="shelf" onClick={() => setEdit(s)}>
           <SpaceIcon space={s} />
           <span>
-            {s.name}
-            {s.archived ? " · 已隐藏" : ""}
+            {spaceLabel(s)}
+            {s.archived ? tr(" · 已隐藏") : ""}
             <small>
-              {s.message_count} 条记录 · {s.page_count} 篇 Wiki
+              {s.message_count} {tr("条记录 ·")} {s.page_count} {tr("篇 Wiki")}
             </small>
           </span>
         </button>
@@ -579,17 +581,17 @@ function EchoCard({
   return (
     <article className="card">
       <small>
-        {e.due_date} · {done ? "已复盘" : e.is_due ? "已到期" : "待复盘"}
+        {e.due_date} · {done ? tr("已复盘") : e.is_due ? tr("已到期") : tr("待复盘")}
       </small>
       <div className="compare">
         <div>
-          <b>当时的判断</b>
+          <b>{tr("当时的判断")}</b>
           <p>{e.decision_quote}</p>
-          {e.expectation && <p>预期 · {e.expectation}</p>}
+          {e.expectation && <p>{tr("预期 ·")} {e.expectation}</p>}
         </div>
         <div>
-          <b>实际结果</b>
-          <p>{e.actual_outcome || "到期后写下实际进展"}</p>
+          <b>{tr("实际结果")}</b>
+          <p>{e.actual_outcome || tr("到期后写下实际进展")}</p>
         </div>
       </div>
       {done ? (
@@ -600,13 +602,13 @@ function EchoCard({
               className="pill"
               onClick={() => visit({ wikiPage })}
             >
-              查看 Wiki ↗
+              {tr("查看 Wiki ↗")}
             </button>
           )}
         </>
       ) : (
         <details open={focus || e.is_due}>
-          <summary>填写复盘</summary>
+          <summary>{tr("填写复盘")}</summary>
           <form
             onSubmit={(ev) => {
               ev.preventDefault();
@@ -622,22 +624,22 @@ function EchoCard({
               required
               className="drawer-textarea"
               name="actual"
-              aria-label="实际结果"
-              placeholder="后来实际发展怎么样？"
+              aria-label={tr("实际结果")}
+              placeholder={tr("后来实际发展怎么样？")}
               maxLength={4000}
             />
             <textarea
               className="drawer-textarea"
               name="reflection"
-              aria-label="复盘心得"
-              placeholder="下次遇到类似情况会怎么做？"
+              aria-label={tr("复盘心得")}
+              placeholder={tr("下次遇到类似情况会怎么做？")}
               maxLength={4000}
             />
             <label>
               <input type="checkbox" defaultChecked name="write" />{" "}
-              同时写入 Wiki
+              {tr("同时写入 Wiki")}
             </label>
-            <button className="primary">保存复盘</button>
+            <button className="primary">{tr("保存复盘")}</button>
           </form>
         </details>
       )}
@@ -680,15 +682,15 @@ export function Library({ dest, visit, request, spaces, children }: Actions & {
   return (
     <div className="library">
       <div className="filters tabs">
-        {([["记忆", "记忆"], ["复盘", "决策复盘"], ["空间", "空间"]] as const)
+        {([["记忆", tr("记忆")], ["复盘", tr("决策复盘")], ["空间", tr("空间")]] as const)
           .map(([t, label]) => <button key={t} aria-pressed={tab === t} onClick={() => show({ tab: t })}>{label}</button>)}
       </div>
       {(tab === "记忆" || tab === "复盘") && (
         <div className="filters">
-          <button className="pill" aria-pressed={!selected} onClick={clearSpace}>全部</button>
+          <button className="pill" aria-pressed={!selected} onClick={clearSpace}>{tr("全部")}</button>
           {spaces.filter((s) => !s.archived).map((s) => (
             <button className="pill" key={s.slug} aria-pressed={s.slug === selected} onClick={() => filter(s.slug)}>
-              <SpaceIcon space={s} />{s.name}
+              <SpaceIcon space={s} />{spaceLabel(s)}
             </button>
           ))}
         </div>
@@ -697,7 +699,7 @@ export function Library({ dest, visit, request, spaces, children }: Actions & {
       {tab === "空间" && <Spaces spaces={spaces} request={mutate} />}
       {tab === "复盘" && (wall.length ? wall.map((e) => (
         <EchoCard key={e.id} echo={e} focus={e.id === dest.echo} visit={visit} request={mutate} />
-      )) : <p>在对话中说明要回看的内容和时间，到期后可在此对照预期与实际结果。</p>)}
+      )) : <p>{tr("在对话中说明要回看的内容和时间，到期后可在此对照预期与实际结果。")}</p>)}
     </div>
   );
 }

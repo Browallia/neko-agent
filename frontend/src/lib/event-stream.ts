@@ -1,5 +1,6 @@
+import { tr } from "../i18n/index.ts";
 export async function* readEvents(response: Response): AsyncGenerator<any> {
-  if (!response.body) throw Error("服务未返回事件流");
+  if (!response.body) throw Error(tr("服务未返回事件流"));
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
   try {

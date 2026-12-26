@@ -11,6 +11,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Neko" />
+    <title>Neko · 主会话</title>
     <style id="neko-theme-bootstrap"></style>
     <script>
       (() => {
@@ -20,6 +21,12 @@
         function read(key) {
           try { return localStorage.getItem(key); } catch { return null; }
         }
+        const language = read("neko.ui_locale");
+        const preferred = language === "auto"
+          ? globalThis.navigator?.languages?.find(tag => /^(en|zh)(?:[-_]|$)/i.test(tag))
+          : language;
+        document.documentElement.lang = /^(en)(?:[-_]|$)/i.test(preferred || "") ? "en" : "zh-CN";
+        if (document.documentElement.lang === "en") document.title = "Neko · Chat";
         const savedTheme = read("theme");
         const savedPalette = read("palette");
         const theme = savedTheme === "dark" || savedTheme === "system" ? savedTheme : "light";
@@ -85,7 +92,6 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png" />
     <link rel="apple-touch-icon" href="/icon-180.png" />
-    <title>Neko · 主会话</title>
   </head>
   <body>
     <div id="root"></div>

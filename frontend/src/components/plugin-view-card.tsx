@@ -1,3 +1,4 @@
+import { tr, getLocale, subscribeLanguage } from "../i18n/index.ts";
 import { APPEARANCE_ATTRIBUTES, currentResolvedTheme, readSandboxThemeAliases } from "../lib/theme";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Info, LayoutDashboard, Loader2, Play, RefreshCw, Sparkles } from "lucide-react";
@@ -73,7 +74,7 @@ export function buildSandboxedSrcDoc(
   const safeFragment = fragmentHtml.replace(/<\s*(?:meta|base)\b[^>]*>/gi, "");
   const safeToken = JSON.stringify(bridgeToken).replace(/</g, "\\u003c");
   return `<!DOCTYPE html>
-<html lang="zh-CN" data-theme="${theme}">
+<html lang="${getLocale()}" data-theme="${theme}">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}">
@@ -119,6 +120,7 @@ ${safeFragment}
     } catch (e) {}
   }
   window.nekoView = {
+    get locale() { return document.documentElement.lang; },
     requestParams: function(params) {
       if (params && typeof params === "object") {
         window.parent.postMessage({ type: "neko:request_param", token: TOKEN, params: params }, "*");
@@ -133,6 +135,11 @@ ${safeFragment}
   window.addEventListener("message", function(ev) {
     var msg = ev.data;
     if (ev.source !== window.parent || !msg || msg.token !== TOKEN) return;
+    if (msg.type === "neko:locale" && (msg.locale === "en" || msg.locale === "zh-CN")) {
+      document.documentElement.lang = msg.locale;
+      window.dispatchEvent(new CustomEvent("locale", { detail: msg.locale }));
+      reportHeight();
+    }
     if (msg.type === "neko:theme" && msg.tokens && typeof msg.tokens === "object") {
       if (msg.theme) document.documentElement.setAttribute("data-theme", msg.theme);
       var root = document.documentElement.style;
@@ -269,7 +276,7 @@ function BarLineChartBlock({ block }: { block: ChartBlock }) {
     setSelected(null);
   }, [block]);
 
-  if (!hasData) return <div className="pvc-empty">暂无图表数据</div>;
+  if (!hasData) return <div className="pvc-empty">{tr("暂无图表数据")}</div>;
 
   const bars = series.filter((item) => item.kind === "bar");
   const curves = series.filter((item) => item.kind !== "bar");
@@ -373,7 +380,7 @@ function BarLineChartBlock({ block }: { block: ChartBlock }) {
         </div>
       )}
       <div className="pvc-chart-plot" ref={plotRef}>
-        <svg className="pvc-chart-svg" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={block.title || "趋势图表"}>
+        <svg className="pvc-chart-svg" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={block.title || tr("趋势图表")}>
           <defs>
             {series.map((item) => (
               <linearGradient key={item.index} id={`${id}-series-${item.index}`} x1="0%" y1="0%" x2="0%" y2="100%">
@@ -467,7 +474,7 @@ function BarLineChartBlock({ block }: { block: ChartBlock }) {
         <div
           className="pvc-chart-targets"
           role="group"
-          aria-label={block.title || "趋势图表"}
+          aria-label={block.title || tr("趋势图表")}
           style={{ left: plotL, right: width - plotR }}
           onPointerLeave={() => setHovered(null)}
           onKeyDown={(event) => {
@@ -568,10 +575,10 @@ function StackedBarTrack({
   unit?: string;
 }) {
   const total = segments.reduce((acc, s) => acc + Math.max(0, s.value), 0);
-  if (total <= 0) return <div className="pvc-empty">暂无分段数据</div>;
+  if (total <= 0) return <div className="pvc-empty">{tr("暂无分段数据")}</div>;
   return (
     <>
-      <div className="pvc-stacked-track" role="img" aria-label="分段占比条">
+      <div className="pvc-stacked-track" role="img" aria-label={tr("分段占比条")}>
         {segments.map((seg, idx) => {
           const pct = (seg.value / total) * 100;
           return (
@@ -683,7 +690,7 @@ function DeclarativeBlockRenderer({ block }: { block: PluginViewBlock }) {
               <StackedBarTrack segments={block.segments} unit={block.unit} />
             </div>
           ) : (
-            <div className="pvc-empty">暂无占比数据</div>
+            <div className="pvc-empty">{tr("暂无占比数据")}</div>
           )}
         </section>
       );
@@ -755,7 +762,7 @@ function DeclarativeBlockRenderer({ block }: { block: PluginViewBlock }) {
           {head}
           <div className="pvc-table-wrap">
             {block.rows.length === 0 ? (
-              <div className="pvc-empty">{block.empty_text || "暂无数据记录"}</div>
+              <div className="pvc-empty">{block.empty_text || tr("暂无数据记录")}</div>
             ) : (
               <table className="pvc-table">
                 <thead>
@@ -811,6 +818,10 @@ export function SandboxedHtmlFrame({
     () => buildSandboxedSrcDoc(html, currentResolvedTheme(), bridgeToken),
     [html, bridgeToken],
   );
+  const syncLanguage = useCallback(() => {
+    iframeRef.current?.contentWindow?.postMessage({ type: "neko:locale", token: bridgeToken, locale: getLocale() }, "*");
+  }, [bridgeToken]);
+  useEffect(() => subscribeLanguage(syncLanguage), [syncLanguage]);
   const syncTheme = useCallback(() => {
     iframeRef.current?.contentWindow?.postMessage(
       { type: "neko:theme", token: bridgeToken, theme: currentResolvedTheme(), tokens: hostThemeTokens() },
@@ -854,7 +865,7 @@ export function SandboxedHtmlFrame({
         className="pvc-sandbox-frame"
         title={title}
         srcDoc={srcDoc}
-        onLoad={syncTheme}
+        onLoad={() => { syncTheme(); syncLanguage(); }}
         sandbox="allow-scripts"
         referrerPolicy="no-referrer"
         style={{ height: `${height}px` }}
@@ -927,7 +938,7 @@ export function PluginViewCard({
         setCurrent({ ...next, rendered: true });
         setExpanded(true);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "视图渲染失败");
+        setError(err instanceof Error ? err.message : tr("视图渲染失败"));
       } finally {
         setLoading(false);
       }
@@ -964,11 +975,11 @@ export function PluginViewCard({
               type="button"
               className="pvc-btn"
               disabled={loading}
-              aria-label={`刷新 ${current.title}`}
+              aria-label={tr("刷新 {0}", current.title)}
               onClick={() => void triggerRender()}
             >
               {loading ? <Loader2 className="spin" /> : <RefreshCw />}
-              刷新
+              {tr("刷新")}
             </button>
           )}
           {current.ask_prompt && onAsk && (
@@ -978,7 +989,7 @@ export function PluginViewCard({
               onClick={() => onAsk(current.ask_prompt!)}
             >
               <Sparkles />
-              让 Neko 解读
+              {tr("让 Neko 解读")}
             </button>
           )}
         </div>
@@ -997,7 +1008,7 @@ export function PluginViewCard({
             <p className="pvc-fallback">{current.fallback_markdown}</p>
           ) : (
             <p className="pvc-deferred-hint">
-              展开后会加载最新数据。
+              {tr("展开后会加载最新数据。")}
             </p>
           )}
           <button
@@ -1007,18 +1018,18 @@ export function PluginViewCard({
             onClick={() => void triggerRender()}
           >
             {loading ? <Loader2 className="spin" /> : <Play />}
-            {loading ? "正在加载…" : "展开查看"}
+            {loading ? tr("正在加载…") : tr("展开查看")}
           </button>
         </div>
       ) : loading && !hasContent ? (
         <div className="pvc-empty">
           <Loader2 className="spin" aria-hidden="true" />
-          <span>正在加载看板…</span>
+          <span>{tr("正在加载看板…")}</span>
         </div>
       ) : current.status === "error" ? (
         <div className="pvc-error" role="alert">
           <AlertTriangle aria-hidden="true" />
-          <span>{current.fallback_markdown || "看板数据加载失败，请点击刷新重试。"}</span>
+          <span>{current.fallback_markdown || tr("看板数据加载失败，请点击刷新重试。")}</span>
         </div>
       ) : current.mode === "sandbox_html" ? (
         current.html?.trim() ? (
@@ -1033,7 +1044,7 @@ export function PluginViewCard({
         ) : (
           <div className="pvc-empty">
             <LayoutDashboard aria-hidden="true" />
-            <span>{current.fallback_markdown || "暂无可视化内容"}</span>
+            <span>{current.fallback_markdown || tr("暂无可视化内容")}</span>
           </div>
         )
       ) : current.spec && current.spec.blocks.length > 0 ? (
@@ -1046,7 +1057,7 @@ export function PluginViewCard({
         <div className="pvc-empty">
           <LayoutDashboard aria-hidden="true" />
           <span>
-            {current.spec?.empty_message || current.fallback_markdown || "暂无可展示的数据"}
+            {current.spec?.empty_message || current.fallback_markdown || tr("暂无可展示的数据")}
           </span>
         </div>
       )}
@@ -1057,7 +1068,7 @@ export function PluginViewCard({
             <p className="pvc-disclaimer">{current.spec.disclaimer}</p>
           )}
           {current.as_of && (
-            <span>数据时间：{current.as_of.slice(0, 16).replace("T", " ")}</span>
+            <span>{tr("数据时间：")}{current.as_of.slice(0, 16).replace("T", " ")}</span>
           )}
         </footer>
       )}

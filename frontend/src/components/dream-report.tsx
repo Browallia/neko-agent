@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { ArrowUpRight, BookOpen, ChevronDown, Download, History, ListTodo, LockKeyhole, MoonStar, NotebookPen, ShieldCheck, Sparkles } from "lucide-react";
 import { digestSensitivityLabels, dreamDetailsAvailable, dreamMetrics, filterDreamReport, proposalLabels, shortDay, spaceTone, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type DreamEntry, type DreamReport, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
 import { Markdown } from "./markdown";
@@ -17,24 +18,24 @@ function CrossDomainSignals({ report }: { report: DreamReport }) {
   const total = signals.reduce((count, group) => count + group.facts.length, 0);
   const privacy = skipped.length > 0 && <p className="dream-privacy-note">
     <LockKeyhole aria-hidden="true" />
-    <span>为保护隐私，云端整理已跳过这些来源：{skipped.map(source => source.plugin_name).join("、")}。</span>
+    <span>{tr("为保护隐私，云端整理已跳过这些来源：")}{skipped.map(source => source.plugin_name).join("、")}。</span>
   </p>;
-  return <section className="dream-section dream-cross-domain" aria-label="跨领域关联与插件摘要">
+  return <section className="dream-section dream-cross-domain" aria-label={tr("跨领域关联与插件摘要")}>
     {notes.length > 0 && <>
-      <h3><Sparkles aria-hidden="true" />跨领域关联</h3>
+      <h3><Sparkles aria-hidden="true" />{tr("跨领域关联")}</h3>
       {notes.map(note => <article key={note.text} className="dream-cross-note">
         <p>{note.text}</p>
-        <ul className="dream-evidence" aria-label="已核对的证据来源">
+        <ul className="dream-evidence" aria-label={tr("已核对的证据来源")}>
           {note.evidence.map(ref => ref.source === "topic" ?
-            <li key={`topic:${ref.topic_id}`} title="整理时引用的主题">主题 · {topics.get(ref.topic_id) || `#${ref.topic_id}`}</li> :
+            <li key={`topic:${ref.topic_id}`} title={tr("整理时引用的主题")}>{tr("主题 ·")} {topics.get(ref.topic_id) || `#${ref.topic_id}`}</li> :
             <li key={JSON.stringify([ref.plugin_id, ref.fact_id, ref.quote])} title={ref.quote}>
-              {groups.get(ref.plugin_id)?.plugin_name ?? "插件来源"} · {ref.quote}
+              {groups.get(ref.plugin_id)?.plugin_name ?? tr("插件来源")} · {ref.quote}
             </li>)}
         </ul>
       </article>)}
     </>}
     {signals.length > 0 && <details className="dream-plugin-signals">
-      <summary><ChevronDown aria-hidden="true" /><strong>来自插件的参考信息</strong><small>{signals.length} 个来源 · {total} 条记录</small></summary>
+      <summary><ChevronDown aria-hidden="true" /><strong>{tr("来自插件的参考信息")}</strong><small>{signals.length} {tr("个来源 ·")} {total} {tr("条记录")}</small></summary>
       <div className="dream-signal-groups">
         {signals.map(group => <div key={group.plugin_id} className="dream-signal-group">
           <h4>{group.plugin_name}</h4>
@@ -73,38 +74,38 @@ export function DreamReportView({
   const emptySpace = Boolean(space) && !hasDetails;
   const heroContent = <>
     <span className="dream-hero-date"><MoonStar aria-hidden="true" /> <time dateTime={entry.day}>{entry.day}</time></span>
-    <strong className="dream-headline">{report?.headline || "每日记忆"}</strong>
+    <strong className="dream-headline">{report?.headline || tr("每日记忆")}</strong>
     <span className="topic-metrics">
       {space && <small>{spaceName || space}</small>}
       {report && dreamMetrics(report.stats).map((metric) => <small key={metric}><b>{metric.split(" ")[0]}</b> {metric.slice(metric.indexOf(" ") + 1)}</small>)}
-      {!!report?.cross_domain_notes?.length && <small><b>{report.cross_domain_notes.length}</b> 条跨领域关联</small>}
-      {!!report?.plugin_signals?.length && <small><b>{report.plugin_signals.reduce((n, group) => n + group.facts.length, 0)}</b> 条插件参考信息</small>}
+      {!!report?.cross_domain_notes?.length && <small><b>{report.cross_domain_notes.length}</b> {tr("条跨领域关联")}</small>}
+      {!!report?.plugin_signals?.length && <small><b>{report.plugin_signals.reduce((n, group) => n + group.facts.length, 0)}</b> {tr("条插件参考信息")}</small>}
     </span>
   </>;
   return (
-    <section className="dream-report" id="recent-dreams" aria-label="Dreaming 整理结果">
+    <section className="dream-report" id="recent-dreams" aria-label={tr("Dreaming 整理结果")}>
       <div className="dream-report-toolbar">
-        <div className="dream-date-list" aria-label="报告日期">
+        <div className="dream-date-list" aria-label={tr("报告日期")}>
           {entries.map((item) => <button key={item.day} className="pill" title={item.day}
             aria-label={item.day} aria-pressed={entry.day === item.day}
             onClick={() => { if (entry.day !== item.day) select(item.day); }}>{shortDay(item.day)}</button>)}
         </div>
         {!space && <a download={entry.day + ".md"} href={"data:text/markdown;charset=utf-8," + encodeURIComponent(entry.memory)}>
-          <Download /> 导出文档
+          <Download /> {tr("导出文档")}
         </a>}
       </div>
       {!hasDetails ? <>
         <div className="dream-hero tide-scene">{heroContent}</div>
         {emptySpace && <div className="dream-section dream-empty">
-          <p>该空间当日暂无整理记录</p>
-          <button type="button" className="pill" onClick={clearSpace}>查看全部</button>
+          <p>{tr("该空间当日暂无整理记录")}</p>
+          <button type="button" className="pill" onClick={clearSpace}>{tr("查看全部")}</button>
         </div>}
       </> : (
         <button type="button" className="dream-hero tide-scene" aria-expanded={expanded}
           aria-controls="dream-report-details" onClick={toggleExpanded}>
           {heroContent}
           <span className="dream-details-toggle">
-            {expanded ? "收起详情" : "展开详情"} <ChevronDown aria-hidden="true" />
+            {expanded ? tr("收起详情") : tr("展开详情")} <ChevronDown aria-hidden="true" />
           </span>
         </button>
       )}
@@ -114,13 +115,13 @@ export function DreamReportView({
             <div>
               <CrossDomainSignals report={report} />
               {report.todos.length > 0 && <section className="dream-section">
-                <h3><ListTodo aria-hidden="true" />待办与提醒</h3>
+                <h3><ListTodo aria-hidden="true" />{tr("待办与提醒")}</h3>
                 {report.todos.map((item) => <TopicTodoRow key={item.message_id} item={item}
                   done={item.archived || (todoStates.get(item.message_id) ?? (item.status === "done"))} toggle={toggle}
                   context={[item.space_name, item.topic_title].filter(Boolean).join(" · ")} />)}
               </section>}
               {report.topics.length > 0 && <section className="dream-topics">
-                <h3><BookOpen aria-hidden="true" />核心主题进展</h3>
+                <h3><BookOpen aria-hidden="true" />{tr("核心主题进展")}</h3>
                 {report.topics.map((topic) => <article key={topic.topic_id} className={`dream-section dream-topic ${spaceTone(topic.space_slug)}`}>
                   <div className="dream-topic-heading">
                     <h4>{topic.title}</h4>
@@ -132,19 +133,19 @@ export function DreamReportView({
                   <TopicFollowups id={topic.topic_id} status={topic.status} actions={topicFollowupTexts(topic)}
                     update={updateTopic} dismiss={dismissTopicAction} />
                   <div className="topic-actions">
-                    {topic.latest_message_id != null && <button type="button" onClick={() => locate(topic.latest_message_id!)}>定位原文 <ArrowUpRight /></button>}
-                    <button type="button" onClick={() => enter(topic.space_slug)}>进入空间 <ArrowUpRight /></button>
+                    {topic.latest_message_id != null && <button type="button" onClick={() => locate(topic.latest_message_id!)}>{tr("定位原文")} <ArrowUpRight /></button>}
+                    <button type="button" onClick={() => enter(topic.space_slug)}>{tr("进入空间")} <ArrowUpRight /></button>
                   </div>
                 </article>)}
               </section>}
               {report.insights.length > 0 && <section className="dream-section">
-                <h3><NotebookPen aria-hidden="true" />沉淀的决策与偏好</h3>
+                <h3><NotebookPen aria-hidden="true" />{tr("沉淀的决策与偏好")}</h3>
                 <ul>{report.insights.map((item) => <li key={item.message_id}>{item.text}</li>)}</ul>
               </section>}
             </div>
             <div>
               {pending.length > 0 && <section className="dream-section">
-                <h3><Sparkles aria-hidden="true" />待确认提案</h3>
+                <h3><Sparkles aria-hidden="true" />{tr("待确认提案")}</h3>
                 <ul className="dream-proposals">{pending.map((item) => <li key={item.id}>
                   {item.kind === "skill" ? <SkillProposalCard skill={item.skill} text={item.text}
                     id={item.id} resolving={resolving} locate={locate}
@@ -156,17 +157,17 @@ export function DreamReportView({
                 </li>)}</ul>
               </section>}
               {history.length > 0 && <section className="dream-section">
-                <h3><History aria-hidden="true" />提案记录</h3>
+                <h3><History aria-hidden="true" />{tr("提案记录")}</h3>
                 <ul className="dream-proposals">{history.map((item) => <li key={item.id}>
                   {item.kind === "skill" ? <SkillProposalCard skill={item.skill} text={item.text} locate={locate} /> : item.text}{" "}
                   <small className={item.status === "accepted" ? "topic-status done" : "topic-status"}>
-                    {item.status === "accepted" ? "已接受" : item.status === "rejected" ? "已忽略" : "状态未知"}
+                    {item.status === "accepted" ? tr("已接受") : item.status === "rejected" ? tr("已忽略") : tr("状态未知")}
                   </small>
                 </li>)}</ul>
               </section>}
               {(report.conflicts_text || review.length > 0) && <section className="dream-section dream-review">
-                <h3><ShieldCheck aria-hidden="true" />待核对事项</h3>
-                {report.conflicts_text && <p>记忆冲突待核对 · {report.conflicts_text}</p>}
+                <h3><ShieldCheck aria-hidden="true" />{tr("待核对事项")}</h3>
+                {report.conflicts_text && <p>{tr("记忆冲突待核对 ·")} {report.conflicts_text}</p>}
                 {review.length > 0 && <ul>{review.map((item) => <li key={item.id}>{item.text}</li>)}</ul>}
               </section>}
             </div>

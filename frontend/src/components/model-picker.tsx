@@ -1,3 +1,4 @@
+import { tr, getLocale } from "../i18n/index.ts";
 import { mainEffortLabel, MainEffortControl, type MainEffortProps } from "./codex-effort";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -148,10 +149,10 @@ export function ModelPicker({
       const label = sub && [sub.channel, sub.title].filter(Boolean).join(" · ");
       return {
         prefix: "",
-        title: "智能自动",
+        title: tr("智能自动"),
         tier: label || undefined,
         tierTone: "default" as const,
-        tooltip: `智能自动 · ${label || "跟随服务端"}`,
+        tooltip: tr("智能自动 · {0}", label || tr("跟随服务端")),
       };
     }
     if (activeProvider === "local" || activeProvider === "ollama") {
@@ -161,9 +162,9 @@ export function ModelPicker({
         tier:
           activeProvider === "ollama"
             ? modelsByProvider.ollama || undefined
-            : "离线",
+            : tr("离线"),
         tierTone: "default" as const,
-        tooltip: `${meta.name} · ${modelsByProvider[activeProvider] || meta.tagline}`,
+        tooltip: `${meta.name} · ${(activeProvider === "ollama" && modelsByProvider.ollama) || meta.tagline}`,
       };
     }
     const effectiveModel = currentModel || modelsByProvider[activeProvider];
@@ -172,12 +173,12 @@ export function ModelPicker({
     return {
       prefix: fmt.channel || meta.name,
       channel: fmt.channel,
-      title: fmt.raw === "default" ? "默认模型" : fmt.title,
+      title: fmt.raw === "default" ? tr("默认模型") : fmt.title,
       tier: fmt.raw === "default" ? undefined : fmt.tier,
       tierTone: fmt.tierTone,
       tooltip: [meta.name, fmt.channel, fmt.title, fmt.tier].filter(Boolean).join(" · "),
     };
-  }, [activeProvider, autoModel, autoProvider, currentModel, modelsByProvider, dynamicProviders, codexChannels]);
+  }, [activeProvider, autoModel, autoProvider, currentModel, modelsByProvider, dynamicProviders, codexChannels, getLocale()]);
 
   const tooltip = triggerDisplay.tooltip;
   const effortBar = (
@@ -261,7 +262,7 @@ export function ModelPicker({
           ref={menuRef}
           className="mp-popover"
           role="dialog"
-          aria-label="选择主会话模型"
+          aria-label={tr("选择主会话模型")}
           style={{
             top: coords.top,
             left: coords.left,
@@ -270,8 +271,8 @@ export function ModelPicker({
         >
           {/* Desktop Split-Pane View */}
           <div className="mp-split">
-            <div className="mp-rail" role="group" aria-label="模型来源">
-              <div className="mp-section-label">模型来源</div>
+            <div className="mp-rail" role="group" aria-label={tr("模型来源")}>
+              <div className="mp-section-label">{tr("模型来源")}</div>
               {providerOrder(dynamicProviders).map((key, index) => {
                 const meta = resolveProviderMeta(key, dynamicProviders);
                 const configured = isConfigured(key);
@@ -316,20 +317,20 @@ export function ModelPicker({
                         <small>
                           {configured
                             ? multi
-                              ? `${getModels(key).length} 个模型`
+                              ? tr("{0} 个模型", getModels(key).length)
                               : key === "auto"
-                                ? "服务端默认"
+                                ? tr("服务端默认")
                                 : key === "local"
-                                  ? "离线记事"
-                                  : "本机运行"
-                            : key === "dsh" ? "在模型与额度中检测环境" : "未配置"}
+                                  ? tr("离线记事")
+                                  : tr("本机运行")
+                            : key === "dsh" ? tr("在模型与额度中检测环境") : tr("未配置")}
                         </small>
                       </span>
                       {isActive && (
                         <span
                           className="mp-active-dot"
                           style={{ background: meta.color }}
-                          aria-label="当前使用"
+                          aria-label={tr("当前使用")}
                         />
                       )}
                       {multi && configured && (
@@ -361,12 +362,12 @@ export function ModelPicker({
                 <div className="mp-single-card">
                   <p>
                     {focusedProvider === "auto"
-                      ? `按你的偏好自动选择模型。当前使用：${autoModel ? formatModelDisplay(autoProvider || "auto", autoModel).title : "尚未选择"}`
+                      ? tr("按你的偏好自动选择模型。当前使用：{0}", autoModel ? formatModelDisplay(autoProvider || "auto", autoModel).title : tr("尚未选择"))
                       : focusedProvider === "local"
-                        ? "完全离线运行，不消耗任何订阅或云端余额，适合快速分类记事与待办管理。"
+                        ? tr("完全离线运行，不消耗任何订阅或云端余额，适合快速分类记事与待办管理。")
                         : focusedConfigured
-                          ? `本机私有模型运行（${modelsByProvider.ollama}），数据不离开本机。`
-                          : "此来源还不能使用。请到「模型与额度」登录账号或填写服务密钥。"}
+                          ? tr("本机私有模型运行（{0}），数据不离开本机。", modelsByProvider.ollama)
+                          : tr("此来源还不能使用。请到「模型与额度」登录账号或填写服务密钥。")}
                   </p>
                   {focusedConfigured && (
                     <button
@@ -379,10 +380,10 @@ export function ModelPicker({
                     >
                       {activeProvider === focusedProvider ? (
                         <>
-                          <Check /> 当前已启用 {focusedMeta.name}
+                          <Check /> {tr("当前已启用")} {focusedMeta.name}
                         </>
                       ) : (
-                        <>切换至 {focusedMeta.name}</>
+                        <>{tr("切换至")} {focusedMeta.name}</>
                       )}
                     </button>
                   )}
@@ -393,8 +394,8 @@ export function ModelPicker({
 
           {/* Mobile Single-Column Grouped Accordion View */}
           <div className="mp-accordion">
-            <div className="mp-section-label">选择主会话模型</div>
-            <div className="mp-current">当前 · {tooltip}</div>
+            <div className="mp-section-label">{tr("选择主会话模型")}</div>
+            <div className="mp-current">{tr("当前 ·")} {tooltip}</div>
             {effortBar}
             {providerOrder(dynamicProviders).map((key) => {
               const meta = resolveProviderMeta(key, dynamicProviders);
@@ -435,7 +436,7 @@ export function ModelPicker({
                     <span className="mp-provider-text">
                       <span className="mp-provider-name">{meta.name}</span>
                       <small>
-                        {configured ? meta.tagline : providerNotices?.[key] || "未配置"}
+                        {configured ? meta.tagline : providerNotices?.[key] || tr("未配置")}
                       </small>
                     </span>
                     {isActive && !multi && <Check className="mp-acc-check" />}
@@ -464,7 +465,7 @@ export function ModelPicker({
         type="button"
         className={"mp-trigger" + (open ? " open" : "")}
         data-channel={triggerDisplay.channel}
-        aria-label={`切换主会话模型，当前 ${tooltip}${effort ? `，推理强度 ${effort}` : ""}`}
+        aria-label={tr("切换主会话模型，当前 {0}{1}", tooltip, effort ? tr("，推理强度 {0}", effort) : "")}
         aria-expanded={open}
         aria-haspopup="dialog"
         title={tooltip}

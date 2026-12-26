@@ -1,6 +1,7 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useState } from "react";
 
-export function QrCode({ url, className, label = "访问地址二维码" }: { url: string; className?: string; label?: string }) {
+export function QrCode({ url, className, label = tr("访问地址二维码") }: { url: string; className?: string; label?: string }) {
   const [image, setImage] = useState<{ url: string; size: number; path: string }>();
   useEffect(() => {
     let cancelled = false;

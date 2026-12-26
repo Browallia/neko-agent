@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useId, useState } from "react";
 import {
   BookmarkPlus,
@@ -92,7 +93,7 @@ export function ApprovalCard({
     try {
       await onResolve(item.id, buildResolvePayload(decision, reason));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "提交确认失败，请重试");
+      setError(tr("提交确认失败，请重试"));
     } finally {
       setSubmitting(null);
     }
@@ -102,22 +103,22 @@ export function ApprovalCard({
     <section
       className={"ac-card" + (compact ? " compact" : "")}
       data-neko-protected="approval-card"
-      aria-label="操作确认"
+      aria-label={tr("操作确认")}
     >
       <div className="ac-head">
         <div className="ac-badges">
           <span className="ac-level-badge">
             <ShieldAlert aria-hidden="true" />
-            {inbox ? "高危操作确认" : item.risk_level === "L3" ? "高风险确认" : "需要确认"}
+            {inbox ? tr("高危操作确认") : item.risk_level === "L3" ? tr("高风险确认") : tr("需要确认")}
           </span>
-          <span className="ac-cat-badge" title={[item.tool_name, item.adapter].filter(Boolean).join(" · ")}>操作：{categoryLabel(item.category)}</span>
+          <span className="ac-cat-badge">{tr("操作：")}{categoryLabel(item.category)}</span>
           {item.scope_type === "subtask" && item.subtask_id && (
-            <span className="ac-cat-badge">子任务 #{item.subtask_id}</span>
+            <span className="ac-cat-badge">{tr("子任务 #")}{item.subtask_id}</span>
           )}
         </div>
         <span className={"ac-timer" + (secLeft <= 30 ? " urgent" : "")}>
           <Clock3 aria-hidden="true" />
-          剩余 {countdown}
+          {tr("剩余")} {countdown}
         </span>
       </div>
 
@@ -134,7 +135,7 @@ export function ApprovalCard({
               className="ac-expand-btn"
               onClick={() => setExpanded((v) => !v)}
             >
-              {expanded ? "收起命令预览" : "展开完整预览"}
+              {expanded ? tr("收起命令预览") : tr("展开完整预览")}
             </button>
           )}
         </div>
@@ -142,18 +143,18 @@ export function ApprovalCard({
 
       <div className="ac-scope-row">
         <span className={"ac-scope-chip" + (scope.reversible === false ? " warn" : "")}>
-          可撤销：{scope.reversible === false ? "否" : "是"}
+          {tr("可撤销：")}{scope.reversible === false ? tr("否") : tr("是")}
         </span>
         {paths.slice(0, 2).map((p) => (
           <span key={p} className="ac-scope-chip" title={p}>
-            路径：{p}
+            {tr("路径：")}{p}
           </span>
         ))}
       </div>
 
       {ruleLabel && (
         <p className="ac-rule-hint" id={ruleHintId}>
-          记住后将直接放行：{ruleLabel}
+          {tr("记住后将直接放行：")}{ruleLabel}
         </p>
       )}
 
@@ -165,7 +166,7 @@ export function ApprovalCard({
           onClick={() => void handleAction("once")}
         >
           <Check aria-hidden="true" />
-          {submitting === "once" ? "提交中…" : "批准一次"}
+          {submitting === "once" ? tr("提交中…") : tr("批准一次")}
         </button>
         <button
           type="button"
@@ -174,7 +175,7 @@ export function ApprovalCard({
           onClick={() => void handleAction("session")}
         >
           <ShieldCheck aria-hidden="true" />
-          {submitting === "session" ? "提交中…" : "本会话放行"}
+          {submitting === "session" ? tr("提交中…") : tr("本会话放行")}
         </button>
         {item.suggested_rule && (
           <button
@@ -185,7 +186,7 @@ export function ApprovalCard({
             onClick={() => void handleAction("rule")}
           >
             <BookmarkPlus aria-hidden="true" />
-            {submitting === "rule" ? "保存中…" : "以后同类操作不再询问"}
+            {submitting === "rule" ? tr("保存中…") : tr("以后同类操作不再询问")}
           </button>
         )}
         <button
@@ -201,7 +202,7 @@ export function ApprovalCard({
           }}
         >
           <X aria-hidden="true" />
-          拒绝
+          {tr("拒绝")}
         </button>
       </div>
 
@@ -212,7 +213,7 @@ export function ApprovalCard({
             className="ac-deny-input"
             maxLength={300}
             disabled={Boolean(submitting) || secLeft <= 0}
-            placeholder="可选：告诉 Neko 为什么拒绝（如：先只预览，不要真的删除）"
+            placeholder={tr("可选：告诉 Neko 为什么拒绝（如：先只预览，不要真的删除）")}
             value={denyReason}
             onChange={(e) => setDenyReason(e.target.value)}
             onKeyDown={(e) => {
@@ -232,7 +233,7 @@ export function ApprovalCard({
                 setDenyReason("");
               }}
             >
-              取消
+              {tr("取消")}
             </button>
             <button
               type="button"
@@ -240,7 +241,7 @@ export function ApprovalCard({
               disabled={Boolean(submitting) || secLeft <= 0}
               onClick={() => void handleAction("deny", denyReason)}
             >
-              {submitting === "deny" ? "拒绝中…" : "确认拒绝"}
+              {submitting === "deny" ? tr("拒绝中…") : tr("确认拒绝")}
             </button>
           </div>
         </div>

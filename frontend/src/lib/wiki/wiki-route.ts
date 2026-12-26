@@ -1,3 +1,4 @@
+import { tr } from "../../i18n/index.ts";
 export type WikiRoute =
   | { kind: "home" }
   | { kind: "page"; id: number; edit?: boolean; asOf?: string }
@@ -40,5 +41,5 @@ export function wikiHash(route: WikiRoute): string {
 
 export function allowWikiNavigation(hash: string, current: string, dirty: boolean, saving: boolean,
   confirm: (message: string) => boolean) {
-  return hash === current || (!saving && (!dirty || confirm("有未保存的 Wiki 修订。放弃修改并离开？")));
+  return hash === current || (!saving && (!dirty || confirm(tr("有未保存的 Wiki 修订。放弃修改并离开？"))));
 }

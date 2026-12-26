@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { ArrowLeft, RotateCcw } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import builtIns from "../../../backend/plugins/theme_palettes.json" with { type: "json" };
@@ -66,10 +67,10 @@ function removeDraftImage(draft: ThemeOverrides, saved: ThemeOverrides, ref: str
   }));
 }
 
-const colorFields = [
-  ["--accent-primary", "主强调色"], ["--bg-canvas", "页面底色"], ["--bg-user-bubble", "我的消息气泡"],
-  ["--text-primary", "标题文字"], ["--text-body", "正文文字"], ["--bg-surface", "卡片底色"],
-  ["--accent-button", "主要按钮"], ["--on-accent", "按钮文字"],
+const colorFields = () => [
+  ["--accent-primary", tr("主强调色")], ["--bg-canvas", tr("页面底色")], ["--bg-user-bubble", tr("我的消息气泡")],
+  ["--text-primary", tr("标题文字")], ["--text-body", tr("正文文字")], ["--bg-surface", tr("卡片底色")],
+  ["--accent-button", tr("主要按钮")], ["--on-accent", tr("按钮文字")],
 ] as const;
 const pairs = [
   ["--text-primary", "--bg-canvas"], ["--text-primary", "--bg-surface"],
@@ -101,7 +102,7 @@ function ColorField({ label, value, set }: { label: string; value: string; set: 
   return <label className="theme-field">
     <span>{label}</span>
     <span className="theme-color-input">
-      <input type="color" value={validHex.test(value) ? value : "#000000"} aria-label={label + "取色器"}
+      <input type="color" value={validHex.test(value) ? value : "#000000"} aria-label={label + tr("取色器")}
         onChange={event => set(event.target.value)} />
       <input value={value} aria-label={label} maxLength={7} aria-invalid={!validHex.test(value)}
         onChange={event => set(event.target.value)} />
@@ -251,7 +252,7 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
     setImageStatus(undefined);
     try { await run(signal); }
     catch (error) {
-      if (!signal.aborted) setImageStatus({ text: error instanceof Error ? error.message : "操作没有完成，请重试", error: true });
+      if (!signal.aborted) setImageStatus({ text: error instanceof Error ? error.message : tr("操作没有完成，请重试"), error: true });
     } finally {
       if (!signal.aborted) {
         imageRequest.current = null;
@@ -270,7 +271,7 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
       const response = await uploadsApi(uploadPath, { method: "POST", body, signal });
       const result = await response.json().catch(() => ({}));
       signal.throwIfAborted();
-      if (!response.ok || !result.item) throw Error([400, 413, 422].includes(response.status) && typeof result.detail === "string" ? result.detail : "图片没有上传成功，请重试");
+      if (!response.ok || !result.item) throw Error([400, 413, 422].includes(response.status) && typeof result.detail === "string" ? result.detail : tr("图片没有上传成功，请重试"));
       const item: ThemeUpload = result.item;
       setAdded(previous => [item, ...previous.filter(other => other.id !== item.id)]);
       setRemoved(previous => previous.filter(id => id !== item.id));
@@ -281,7 +282,7 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
         return { wallpaper: value.mode === "shared" ? { ...value, light: withImage("light"), dark: withImage("dark") }
           : { ...value, [mode]: withImage(mode) } };
       });
-      setImageStatus({ text: prepared.optimized ? "图片较大，已缩小后上传。保存后生效。" : "图片已上传，保存后生效。" });
+      setImageStatus({ text: prepared.optimized ? tr("图片较大，已缩小后上传。保存后生效。") : tr("图片已上传，保存后生效。") });
       refresh();
     });
   }
@@ -295,8 +296,8 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
       const draftPlaces = Object.values(changes).flatMap(override => places(item.ref, override));
       const savedPlaces = Object.values(saved).flatMap(override => places(item.ref, override));
       const confirm = (labels: string[]) => window.confirm(labels.length
-        ? `这张图片正用于${[...new Set(labels)].join("、")}。删除后这些位置会改用原来的图片或恢复默认，确定删除吗？`
-        : `删除「${item.name}」？`);
+        ? tr("这张图片正用于{0}。删除后这些位置会改用原来的图片或恢复默认，确定删除吗？", [...new Set(labels)].join("、"))
+        : tr("删除「{0}」？", item.name));
       const knownPlaces = [...draftPlaces, ...savedPlaces];
       if (!confirm(knownPlaces)) return;
       const path = `${uploadPath}/${encodeURIComponent(item.id)}`;
@@ -310,7 +311,7 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
         response = await uploadsApi(path + "?force=1", { method: "DELETE", signal });
       }
       signal.throwIfAborted();
-      if (!response.ok && response.status !== 404) throw Error("图片暂时无法删除，请重试");
+      if (!response.ok && response.status !== 404) throw Error(tr("图片暂时无法删除，请重试"));
       setAdded(previous => previous.filter(other => other.id !== item.id));
       setRemoved(previous => [...previous, item.id]);
       setDraft(previous => {
@@ -318,7 +319,7 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
         const next = removeDraftImage(previous, saved, item.ref);
         return comparableOverrides(next) === comparableOverrides(removeDraftImage(saved, saved, item.ref)) ? undefined : next;
       });
-      setImageStatus({ text: "图片已删除" });
+      setImageStatus({ text: tr("图片已删除") });
       refresh();
     });
   }
@@ -337,7 +338,7 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
     change({ tokens });
   }
   const paletteValues = colorSets[mode];
-  const invalidColor = modes.some(mode => colorFields.some(([name]) => !validHex.test(colorSets[mode][name])));
+  const invalidColor = modes.some(mode => colorFields().some(([name]) => !validHex.test(colorSets[mode][name])));
   const report = modes.flatMap(mode => pairs.map(([fg, bg]) => ({ mode, ratio: contrast(colorSets[mode][fg], colorSets[mode][bg]) })));
   const lowest = Math.min(...report.map(pair => pair.ratio));
   const lines = delta.thinking?.lines ?? defaults.thinking.lines;
@@ -355,9 +356,9 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
     const opacity = assistantTextureOpacity(delta.textures?.bubbles, mode);
     return opacity === undefined ? [] : readingContrast(mode, opacity);
   }));
-  const warnings = invalidColor ? "请输入 6 位颜色代码（如 #1A7F7A）" : lowest < 2 ? "文字太难看清，请加大文字与背景的颜色差别后再保存"
-    : lowest < 4.5 ? "文字可能不够清晰，建议加大颜色差别" : textureLowest < 4.5 ? "壁纸较醒目，建议调高遮罩或降低气泡透亮度"
-      : wallpaperLowest < 4.5 ? "壁纸较醒目，建议调高遮罩或文字底板" : "✓ 文字清晰易读";
+  const warnings = invalidColor ? tr("请输入 6 位颜色代码（如 #1A7F7A）") : lowest < 2 ? tr("文字太难看清，请加大文字与背景的颜色差别后再保存")
+    : lowest < 4.5 ? tr("文字可能不够清晰，建议加大颜色差别") : textureLowest < 4.5 ? tr("壁纸较醒目，建议调高遮罩或降低气泡透亮度")
+      : wallpaperLowest < 4.5 ? tr("壁纸较醒目，建议调高遮罩或文字底板") : tr("✓ 文字清晰易读");
   const canSave = !busy && !imageBusy && !validation.pending && !validation.error && !invalidColor && !invalidLines && lowest >= 2;
   const previewId = prefix.replace(/[^a-z0-9]/gi, "");
   const otherMode = mode === "light" ? "dark" : "light";
@@ -387,92 +388,92 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
 
   return <section className="theme-config">
     <header className="theme-config-toolbar">
-      <button type="button" className="pill" onClick={leave}><ArrowLeft size={16} />插件中心</button>
-      <div><h2>{plugin.manifest.name} <span className="theme-static">纯外观主题</span>
-        {activePalette && <span className="theme-use-status">● 当前使用中</span>}</h2>
-        <small>v{plugin.manifest.version} · {source} · 基于{paletteLabels[base][0]}（{paletteLabels[base][1]}） · 仅改变界面外观，不运行后台程序</small>
+      <button type="button" className="pill" onClick={leave}><ArrowLeft size={16} />{tr("插件中心")}</button>
+      <div><h2>{plugin.manifest.name} <span className="theme-static">{tr("纯外观主题")}</span>
+        {activePalette && <span className="theme-use-status">{tr("● 当前使用中")}</span>}</h2>
+        <small>v{plugin.manifest.version} · {source} {tr("· 基于")}{paletteLabels[base][0]}（{paletteLabels[base][1]}{tr("） · 仅改变界面外观，不运行后台程序")}</small>
       </div>
       <div className="theme-config-controls">
-        <button type="button" className="pill" onClick={restoreTheme}><RotateCcw size={15} />切回内置默认主题</button>
+        <button type="button" className="pill" onClick={restoreTheme}><RotateCcw size={15} />{tr("切回内置默认主题")}</button>
         <PluginSwitch plugin={plugin} toggle={toggle} disabled={busy || imageBusy} />
       </div>
     </header>
-    <PluginTabs label="主题插件设置" prefix={prefix} active={tab} setActive={setTab} tabs={[
-      { id: "appearance", label: "外观配置" }, { id: "manage", label: "权限与管理" },
+    <PluginTabs label={tr("主题插件设置")} prefix={prefix} active={tab} setActive={setTab} tabs={[
+      { id: "appearance", label: tr("外观配置") }, { id: "manage", label: tr("权限与管理") },
     ]} />
     {feedback}
     <div role="tabpanel" id={prefix + tab + "-panel"} aria-labelledby={prefix + tab}>
     {tab === "manage" ? <div className="theme-form-group" data-neko-protected="plugin-controls">
-      <h3>仅改变界面外观</h3>
+      <h3>{tr("仅改变界面外观")}</h3>
       <div className="theme-config-controls">
-        {plugin.update_source && <button type="button" className="pill" disabled={busy || imageBusy} onClick={update}>检查更新</button>}
-        <button type="button" className="pill" disabled={busy || imageBusy} onClick={reload}>重新加载</button>
-        <button type="button" className="pill" disabled={busy || imageBusy} onClick={uninstall}>卸载插件</button>
+        {plugin.update_source && <button type="button" className="pill" disabled={busy || imageBusy} onClick={update}>{tr("检查更新")}</button>}
+        <button type="button" className="pill" disabled={busy || imageBusy} onClick={reload}>{tr("重新加载")}</button>
+        <button type="button" className="pill" disabled={busy || imageBusy} onClick={uninstall}>{tr("卸载插件")}</button>
       </div>
     </div> : <>
-      {data.palettes.length > 1 && <label className="theme-field theme-palette-select">插件色板
+      {data.palettes.length > 1 && <label className="theme-field theme-palette-select">{tr("插件色板")}
         <select value={current.id} disabled={busy || imageBusy} onChange={event => { setPaletteId(event.target.value); setLineInput(undefined); setArea("bubbles"); }}>
           {data.palettes.map(palette => <option key={palette.id} value={palette.id}>{palette.name}</option>)}
         </select>
       </label>}
       <div className="theme-config-workspace" data-textures-open={expanded || undefined}>
         <fieldset className="theme-form-column" disabled={busy || imageBusy}>
-          <Group title="头像与插画" hint="支持 PNG、JPEG 或 WebP，单张不超过 1 MB">
-            {baseline ? <p>当前使用默认外观，已暂停加载自定义图片。</p> : <ThemeAssetSlots assets={assets} asset={asset}
+          <Group title={tr("头像与插画")} hint={tr("支持 PNG、JPEG 或 WebP，单张不超过 1 MB")}>
+            {baseline ? <p>{tr("当前使用默认外观，已暂停加载自定义图片。")}</p> : <ThemeAssetSlots assets={assets} asset={asset}
               uploads={uploads} images={data.images} choose={choose} upload={(slot, file) => void upload(file, slot)} remove={item => void remove(item)}
               preview={previewImage} usage={ref => {
                 const labels = Object.values(changes).flatMap(override => places(ref, override));
-                return labels.length ? `用于：${[...new Set(labels)].join("、")}` : "未使用";
+                return labels.length ? tr("用于：{0}", [...new Set(labels)].join("、")) : tr("未使用");
               }} open={libraryOpen} setOpen={setLibraryOpen} maxCount={data.upload_usage?.max_count ?? 32} disabled={imageBusy} />}
           </Group>
-          {!baseline && <Group title="自定义背景壁纸" hint="为聊天添加背景图 · 单张不超过 4 MB">
+          {!baseline && <Group title={tr("自定义背景壁纸")} hint={tr("为聊天添加背景图 · 单张不超过 4 MB")}>
             <ThemeWallpaperEditor value={wallpaper} mode={mode} set={wallpaper => change({ wallpaper })} upload={file => void upload(file)}
               preview={previewImage} uploads={uploads} images={data.images} disabled={imageBusy} />
           </Group>}
-          <Group title="基础风格与配色" hint={`当前编辑：${mode === "light" ? "浅色" : "深色"}模式颜色 · 未调整的颜色会沿用所选基础风格`}>
+          <Group title={tr("基础风格与配色")} hint={tr("当前编辑：{0}模式颜色 · 未调整的颜色会沿用所选基础风格", mode === "light" ? tr("浅色") : tr("深色"))}>
             <div className="theme-segment">
               {PALETTES.map(id => <button key={id} type="button" aria-pressed={id === base} onClick={() => change({ extends: id })}>
-                {paletteLabels[id][0]} <span className="theme-base-english">{paletteLabels[id][1]}{id === "tide" && "（默认）"}</span>
+                {paletteLabels[id][0]} <span className="theme-base-english">{paletteLabels[id][1]}{id === "tide" && tr("（默认）")}</span>
               </button>)}
             </div>
-            <div className="theme-color-grid theme-main-colors">{colorFields.slice(0, 3).map(([name, label]) =>
+            <div className="theme-color-grid theme-main-colors">{colorFields().slice(0, 3).map(([name, label]) =>
               <ColorField key={name} label={label} value={paletteValues[name]} set={value => token(name, value)} />)}</div>
-            <details className="theme-advanced"><summary>更多配色</summary>
-              <div className="theme-color-grid">{colorFields.slice(3).map(([name, label]) =>
+            <details className="theme-advanced"><summary>{tr("更多配色")}</summary>
+              <div className="theme-color-grid">{colorFields().slice(3).map(([name, label]) =>
                 <ColorField key={name} label={label} value={paletteValues[name]} set={value => token(name, value)} />)}</div>
             </details>
           </Group>
-          <Group title="字体与圆角风格" hint="可使用系统字体或主题自带字体">
+          <Group title={tr("字体与圆角风格")} hint={tr("可使用系统字体或主题自带字体")}>
             <div className="theme-two-columns">
-              <label className="theme-field">正文字体
+              <label className="theme-field">{tr("正文字体")}
                 <select value={selectedFont} onChange={event => token("--font-sans", event.target.value, "shared")}>
-                  <option value="system">系统无衬线 + 衬线标题（默认）</option>
-                  <option value="serif">系统衬线</option><option value="mono">系统等宽</option>
+                  <option value="system">{tr("系统无衬线 + 衬线标题（默认）")}</option>
+                  <option value="serif">{tr("系统衬线")}</option><option value="mono">{tr("系统等宽")}</option>
                   {fontChoices.map(family => {
                     const value = `"${family}", var(--neko-base-font-sans)`;
-                    return <option key={family} value={value}>{family}（主题自带）</option>;
+                    return <option key={family} value={value}>{family}{tr("（主题自带）")}</option>;
                   })}
                   {!["system", "serif", "mono", ...fontChoices.map(family => `"${family}", var(--neko-base-font-sans)`)].includes(selectedFont)
-                    && <option value={selectedFont}>主题自带字体</option>}
+                    && <option value={selectedFont}>{tr("主题自带字体")}</option>}
                 </select>
               </label>
-              <div className="theme-field"><span>卡片和输入框的圆角</span>
-                <div className="theme-segment">{[["8px", "紧凑"], ["12px", "标准"], ["16px", "柔和"]].map(([value, label]) =>
+              <div className="theme-field"><span>{tr("卡片和输入框的圆角")}</span>
+                <div className="theme-segment">{[["8px", tr("紧凑")], ["12px", tr("标准")], ["16px", tr("柔和")]].map(([value, label]) =>
                   <button type="button" key={value} aria-pressed={selectedRadius === value} onClick={() => token("--radius-md", value, "shared")}>
                     {label}</button>)}</div>
               </div>
             </div>
           </Group>
-          <Group title="思考时的提示语" hint={`每行写一句，最多 24 句，每句不超过 40 字（已填 ${lines.length} 句）`}>
-            <textarea aria-label="思考时的提示语" placeholder={"每行写一句，例如：\n正在翻找相关记录…\n理一下思路，马上回复你…"} rows={3} aria-invalid={invalidLines} value={lineInput ?? lines.join("\n")}
+          <Group title={tr("思考时的提示语")} hint={tr("每行写一句，最多 24 句，每句不超过 40 字（已填 {0} 句）", lines.length)}>
+            <textarea aria-label={tr("思考时的提示语")} placeholder={tr("每行写一句，例如：\n正在翻找相关记录…\n理一下思路，马上回复你…")} rows={3} aria-invalid={invalidLines} value={lineInput ?? lines.join("\n")}
               onChange={event => {
                 setLineInput(event.target.value);
                 change({ thinking: { ...delta.thinking, lines: event.target.value.split("\n").map(line => line.trim()).filter(Boolean) } });
               }} />
-            <label className="theme-thinking-preset">思考样式
+            <label className="theme-thinking-preset">{tr("思考样式")}
               <select value={thinkingPreset} onChange={event =>
                 change({ thinking: { ...delta.thinking, preset: event.target.value as "cat" | "minimal" } })}>
-                <option value="cat">猫咪</option><option value="minimal">极简</option>
+                <option value="cat">{tr("猫咪")}</option><option value="minimal">{tr("极简")}</option>
               </select>
             </label>
           </Group>
@@ -487,14 +488,14 @@ export function ThemeConfigPage({ plugin, api, assetApi, uploadsApi, baseline, r
           showPreview={() => previewRef.current?.scrollIntoView({ block: "start" })} />
       </div>
       <footer className="theme-save-bar">
-        <span role={imageStatus?.error ? "alert" : "status"}>{invalidLines ? "思考文案须为 24 条以内，每条最多 40 字" : validation.error ? "请先处理质感设置中的提醒" : validation.pending && hasChanges ? "正在检查效果…" : imageBusy ? "正在处理图片…" : imageStatus?.text ?? (hasChanges ? "● 有未保存更改" : "")}</span>
+        <span role={imageStatus?.error ? "alert" : "status"}>{invalidLines ? tr("思考文案须为 24 条以内，每条最多 40 字") : validation.error ? tr("请先处理质感设置中的提醒") : validation.pending && hasChanges ? tr("正在检查效果…") : imageBusy ? tr("正在处理图片…") : imageStatus?.text ?? (hasChanges ? tr("● 有未保存更改") : "")}</span>
         <button type="button" className="pill" disabled={busy || imageBusy} onClick={() => {
           const { [current.id]: _, ...rest } = changes;
           setDraft(rest);
           setLineInput(undefined);
-        }}><RotateCcw size={15} />重置此主题的自定义设置</button>
-        {!activePalette && plugin.enabled && !hasChanges && <button type="button" className="pill" onClick={() => useTheme(current.id)}>使用主题</button>}
-        <button type="button" className="primary" disabled={!canSave} onClick={() => void apply().catch(() => {})}>{plugin.enabled ? "保存并应用主题" : "保存配置"}</button>
+        }}><RotateCcw size={15} />{tr("重置此主题的自定义设置")}</button>
+        {!activePalette && plugin.enabled && !hasChanges && <button type="button" className="pill" onClick={() => useTheme(current.id)}>{tr("使用主题")}</button>}
+        <button type="button" className="primary" disabled={!canSave} onClick={() => void apply().catch(() => {})}>{plugin.enabled ? tr("保存并应用主题") : tr("保存配置")}</button>
       </footer>
     </>}
     </div>

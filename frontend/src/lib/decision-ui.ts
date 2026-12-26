@@ -1,9 +1,10 @@
+import { tr } from "../i18n/index.ts";
 import type { DecisionGuard } from "./pending-inbox";
 import type { Turn } from "./chat-types";
 
 export function attentionLink(value: unknown) {
   if (typeof value !== "string" || !/^#[a-zA-Z0-9][a-zA-Z0-9/_-]{0,127}$/.test(value)) return;
-  return { href: value, label: value.startsWith("#projects/") ? "查看项目" : "查看详情" };
+  return { href: value, label: value.startsWith("#projects/") ? tr("查看项目") : tr("查看详情") };
 }
 
 export type DismissMode = "dismiss" | "cancel";

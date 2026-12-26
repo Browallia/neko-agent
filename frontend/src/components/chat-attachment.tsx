@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useState } from "react";
 import { Paperclip, X } from "lucide-react";
 import { useMediaURL } from "../lib/media-cache";
@@ -24,7 +25,7 @@ export function DraftAttachment({ file, remove }: { file: File; remove: () => vo
   return (
     <div className="chat-attachment">
       {url && <img src={url} alt={file.name} />}
-      <button type="button" className="file" aria-label={`移除附件 ${file.name}`} title={`移除附件 ${file.name}`} onClick={remove}>
+      <button type="button" className="file" aria-label={tr("移除附件 {0}", file.name)} title={tr("移除附件 {0}", file.name)} onClick={remove}>
         <Paperclip />
         <span title={file.name}>{file.name}</span>
         <X />
@@ -78,9 +79,9 @@ function AttachmentImage({
 }) {
   const { url, error } = useMediaURL(path, api);
   return (
-    <button className="file chat-attachment" aria-label={`查看图片 ${name}`} onClick={open}>
+    <button className="file chat-attachment" aria-label={tr("查看图片 {0}", name)} onClick={open}>
       {url ? <img src={url} alt={name} loading="lazy" /> : <Paperclip />}
-      <span title={name}>{error ? `打开 ${name}` : name}</span>
+      <span title={name}>{error ? tr("打开 {0}", name) : name}</span>
     </button>
   );
 }

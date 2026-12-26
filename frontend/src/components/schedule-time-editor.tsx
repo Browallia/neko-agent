@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useId, useState } from "react";
 
 type Props = {
@@ -33,7 +34,7 @@ export function ScheduleTimeEditor({ initialTime, label, action, save, disabled,
       <input id={id} type="time" name="at" required value={time} disabled={disabled || saving}
         onChange={(event) => setDraft(event.target.value)} />
       <button type="submit" className={creating ? "primary" : "pill"} disabled={disabled || saving || !canSave}>
-        {saving ? "保存中…" : action}
+        {saving ? tr("保存中…") : action}
       </button>
     </form>
   );

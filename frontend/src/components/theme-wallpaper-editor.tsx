@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { ShieldCheck, Trash2 } from "lucide-react";
 import type { ResolvedTheme } from "../lib/theme.ts";
 import { wallpaperView, type Wallpaper, type WallpaperView } from "../lib/theme-wallpaper.ts";
@@ -5,9 +6,9 @@ import type { ThemeUpload } from "../lib/theme-runtime.ts";
 import { ImageOptions, ImagePicker, imageSize } from "./theme-asset-slots.tsx";
 
 const presets = [
-  { name: "素雅轻纱", hint: "轻柔安静", light: 80, dark: 80, blur: 4, surface: 92 },
-  { name: "柔和氛围", hint: "推荐默认", light: 72, dark: 78, blur: 0, surface: 88 },
-  { name: "清晰显图", hint: "透显原图", light: 48, dark: 48, blur: 0, surface: 90 },
+  { get name() { return tr("素雅轻纱"); }, get hint() { return tr("轻柔安静"); }, light: 80, dark: 80, blur: 4, surface: 92 },
+  { get name() { return tr("柔和氛围"); }, get hint() { return tr("推荐默认"); }, light: 72, dark: 78, blur: 0, surface: 88 },
+  { get name() { return tr("清晰显图"); }, get hint() { return tr("透显原图"); }, light: 48, dark: 48, blur: 0, surface: 90 },
 ];
 
 function Segment<T extends string>({ title, value, options, set }: { title: string; value: T; options: [T, string][]; set: (value: T) => void }) {
@@ -43,29 +44,29 @@ export function ThemeWallpaperEditor({ value, mode, set, upload, preview, upload
     set({ ...value, mode: strategy, light: { ...value.light, image }, dark: { ...value.dark, image } });
   }
   return <div className="theme-wallpaper-editor">
-    <div className="theme-segment" role="group" aria-label="壁纸浅深设置">
-      <button type="button" aria-pressed={value.mode === "shared"} onClick={() => setMode("shared")}>浅深共用（推荐）</button>
-      <button type="button" aria-pressed={value.mode === "split"} onClick={() => setMode("split")}>浅深分开</button>
+    <div className="theme-segment" role="group" aria-label={tr("壁纸浅深设置")}>
+      <button type="button" aria-pressed={value.mode === "shared"} onClick={() => setMode("shared")}>{tr("浅深共用（推荐）")}</button>
+      <button type="button" aria-pressed={value.mode === "split"} onClick={() => setMode("split")}>{tr("浅深分开")}</button>
     </div>
-    {value.mode === "split" && <small>正在设置{mode === "light" ? "浅色" : "深色"}壁纸，可在即时预览切换。</small>}
+    {value.mode === "split" && <small>{tr("正在设置")}{mode === "light" ? tr("浅色") : tr("深色")}{tr("壁纸，可在即时预览切换。")}</small>}
     <div className="theme-wallpaper-pick" data-has-image={!!view.image || undefined}>
-      <ImagePicker label={view.image ? "更换壁纸" : "点击上传壁纸，或把图片拖到这里"} disabled={disabled} action={upload}>{button => <>
-        {view.image && <figure>{preview(view.image) && <img src={preview(view.image)} alt="当前壁纸" />}
-          <figcaption>{item ? `${item.name} · ${imageSize(item.size_bytes)}` : "插件自带壁纸"}</figcaption></figure>}
+      <ImagePicker label={view.image ? tr("更换壁纸") : tr("点击上传壁纸，或把图片拖到这里")} disabled={disabled} action={upload}>{button => <>
+        {view.image && <figure>{preview(view.image) && <img src={preview(view.image)} alt={tr("当前壁纸")} />}
+          <figcaption>{item ? `${item.name} · ${imageSize(item.size_bytes)}` : tr("插件自带壁纸")}</figcaption></figure>}
         <div className="theme-wallpaper-choice">
-          {view.image ? <strong>{item?.name ?? "插件自带壁纸"}</strong> : <small>建议挑选构图舒展或色调柔和的图片</small>}
+          {view.image ? <strong>{item?.name ?? tr("插件自带壁纸")}</strong> : <small>{tr("建议挑选构图舒展或色调柔和的图片")}</small>}
           <div className="theme-image-actions">{button}
-            {view.image && <button type="button" className="pill" onClick={() => change({ image: null })}><Trash2 size={14} />移除壁纸</button>}
+            {view.image && <button type="button" className="pill" onClick={() => change({ image: null })}><Trash2 size={14} />{tr("移除壁纸")}</button>}
           </div>
-          {(uploads.length > 0 || images.length > 0) && <select className="theme-image-select" aria-label="从已有图片选壁纸" value={view.image ?? ""}
+          {(uploads.length > 0 || images.length > 0) && <select className="theme-image-select" aria-label={tr("从已有图片选壁纸")} value={view.image ?? ""}
             onChange={event => change({ image: event.target.value || null })}>
-            <option value="">从已有图片选</option><ImageOptions uploads={uploads} images={images} />
+            <option value="">{tr("从已有图片选")}</option><ImageOptions uploads={uploads} images={images} />
           </select>}
         </div>
       </>}</ImagePicker>
     </div>
     {view.image && <>
-      <div className="theme-wallpaper-presets" role="group" aria-label="壁纸观感">
+      <div className="theme-wallpaper-presets" role="group" aria-label={tr("壁纸观感")}>
         {presets.map(preset => <button type="button" key={preset.name}
           aria-pressed={view.veil === preset[mode] && view.blur === preset.blur && value.surface_opacity === preset.surface}
           onClick={() => set({ ...value, surface_opacity: preset.surface,
@@ -74,18 +75,18 @@ export function ThemeWallpaperEditor({ value, mode, set, upload, preview, upload
           })}><strong>{preset.name}</strong><small>{preset.hint}</small></button>)}
       </div>
       <div className="theme-two-columns">
-        <Segment title="适配方式" value={view.fit} options={[["cover", "铺满画面"], ["contain", "完整居中"], ["tile", "平铺纹理"]]} set={fit => change({ fit })} />
-        <Segment title="生效范围" value={value.scope} options={[["chat", "仅聊天区"], ["window", "整个窗口"]]} set={scope => set({ ...value, scope })} />
+        <Segment title={tr("适配方式")} value={view.fit} options={[["cover", tr("铺满画面")], ["contain", tr("完整居中")], ["tile", tr("平铺纹理")]]} set={fit => change({ fit })} />
+        <Segment title={tr("生效范围")} value={value.scope} options={[["chat", tr("仅聊天区")], ["window", tr("整个窗口")]]} set={scope => set({ ...value, scope })} />
       </div>
-      {view.fit !== "tile" && <Segment title="画面重心" value={view.position} options={[["center", "居中"], ["top", "偏上"], ["bottom", "偏下"], ["left", "偏左"], ["right", "偏右"]]}
+      {view.fit !== "tile" && <Segment title={tr("画面重心")} value={view.position} options={[["center", tr("居中")], ["top", tr("偏上")], ["bottom", tr("偏下")], ["left", tr("偏左")], ["right", tr("偏右")]]}
         set={position => change({ position })} />}
       <div className="theme-wallpaper-sliders">
-        <Slider label="背景遮罩浓度" min={35} max={92} value={view.veil} suffix="%" low="更显原图" high="更柔和护眼" set={veil => change({ veil })} />
-        <Slider label="画面柔和度（轻柔虚化）" min={0} max={20} value={view.blur} low="清晰" high="柔雾" set={blur => change({ blur })} />
-        <Slider label="文字底板清晰度" min={70} max={98} value={value.surface_opacity} suffix="%" low="轻盈半透" high="实心清晰" set={surface_opacity => set({ ...value, surface_opacity })} />
+        <Slider label={tr("背景遮罩浓度")} min={35} max={92} value={view.veil} suffix="%" low={tr("更显原图")} high={tr("更柔和护眼")} set={veil => change({ veil })} />
+        <Slider label={tr("画面柔和度（轻柔虚化）")} min={0} max={20} value={view.blur} low={tr("清晰")} high={tr("柔雾")} set={blur => change({ blur })} />
+        <Slider label={tr("文字底板清晰度")} min={70} max={98} value={value.surface_opacity} suffix="%" low={tr("轻盈半透")} high={tr("实心清晰")} set={surface_opacity => set({ ...value, surface_opacity })} />
       </div>
     </>}
-    <div className="theme-wallpaper-protection"><ShieldCheck size={17} /><div><strong>{view.image ? "已自动开启文字清晰保护" : "壁纸不会盖住聊天文字"}</strong>
-      <p>铺上壁纸后，助手回复、欢迎页和时间标签默认会加上底板。选用气泡质感后，气泡会改用该质感的底色。</p></div></div>
+    <div className="theme-wallpaper-protection"><ShieldCheck size={17} /><div><strong>{view.image ? tr("已自动开启文字清晰保护") : tr("壁纸不会盖住聊天文字")}</strong>
+      <p>{tr("铺上壁纸后，助手回复、欢迎页和时间标签默认会加上底板。选用气泡质感后，气泡会改用该质感的底色。")}</p></div></div>
   </div>;
 }

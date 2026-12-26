@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { ChevronDown, ListFilter, Workflow } from "lucide-react";
 import { Fragment, useId, useMemo, useState, type ReactNode } from "react";
 import { boardGroupProgress, boardGroupView, boardStatusLabels, groupBoardTasks, matchesBoardFilter, type BoardFilter, type BoardGroup, type BoardStatus } from "../lib/subtask-board";
@@ -5,8 +6,8 @@ import { safeSnapshot } from "../lib/subtask-ui";
 import type { BoardRow, Subtask } from "./subtasks";
 import "./subtask-board.css";
 
-const filters = { all: "全部", active: "进行中", done: "已完成", error: "失败/取消" } as const;
-const modes = { pipeline: "连续流程", dependency: "关联任务" } as const;
+const filters = { get all() { return tr("全部"); }, get active() { return tr("进行中"); }, get done() { return tr("已完成"); }, get error() { return tr("失败/取消"); } } as const;
+const modes = { get pipeline() { return tr("连续流程"); }, get dependency() { return tr("关联任务"); } } as const;
 
 type RenderTask = (task: Subtask, row: BoardRow) => ReactNode;
 
@@ -21,14 +22,14 @@ function GroupTrack({ group, filter, expanded, onToggle, renderTask }: {
   const [contextOpen, setContextOpen] = useState(false);
   const { context, contextIndex, rows } = boardGroupView(group, filter, contextOpen);
   const { counts, completedFraction } = boardGroupProgress(group);
-  const name = safeSnapshot(group.titleTask.title).split(/\r?\n/, 1)[0].trim() || `关联任务 #${group.id}`;
-  const contextLabel = contextOpen ? `${context.length}  项其他相关任务已展开`
-    : context.length === 1 ? `#${context[0].task.id} ${boardStatusLabels[context[0].task.status]} · 不符合当前筛选`
-      : `${context.length}  项其他相关任务`;
+  const name = safeSnapshot(group.titleTask.title).split(/\r?\n/, 1)[0].trim() || tr("关联任务 #{0}", group.id);
+  const contextLabel = contextOpen ? tr("{0}  项其他相关任务已展开", context.length)
+    : context.length === 1 ? tr("#{0} {1} · 不符合当前筛选", context[0].task.id, boardStatusLabels[context[0].task.status])
+      : tr("{0}  项其他相关任务", context.length);
 
   const taskRows = rows.map(({ task, dependencies, isRoot, matches }) => {
-    const start = isRoot ? group.rootCount > 1 ? "并行起点" : "第一步" : "";
-    const reference = dependencies.length ? `依赖 ${dependencies.map(dep => `#${dep}`).join("、")}` : "";
+    const start = isRoot ? group.rootCount > 1 ? tr("并行起点") : tr("第一步") : "";
+    const reference = dependencies.length ? tr("依赖 {0}", dependencies.map(dep => `#${dep}`).join("、")) : "";
     return <Fragment key={task.id}>
       {renderTask(task, {
         matched: filter === "all" ? undefined : matches,
@@ -40,7 +41,7 @@ function GroupTrack({ group, filter, expanded, onToggle, renderTask }: {
     <button type="button" className="board-context" aria-expanded={contextOpen}
       onClick={() => setContextOpen(!contextOpen)}>
       <span aria-hidden="true">···</span><span>{contextLabel}</span>
-      <span>{contextOpen ? "收起其他任务" : "查看完整流程"}</span><ChevronDown aria-hidden="true" />
+      <span>{contextOpen ? tr("收起其他任务") : tr("查看完整流程")}</span><ChevronDown aria-hidden="true" />
     </button>
   </Fragment>);
 
@@ -50,7 +51,7 @@ function GroupTrack({ group, filter, expanded, onToggle, renderTask }: {
       <span className="board-heading-text">
         <strong title={name}>{name}</strong>
         <span className="board-meta">
-          <span>{group.tasks.length} 项{group.kind !== "single" && modes[group.kind]} ·</span>
+          <span>{group.tasks.length} {tr("项")}{group.kind !== "single" && modes[group.kind]} ·</span>
           {(Object.keys(counts) as BoardStatus[]).filter(status => counts[status] > 0).map((status, index) => <Fragment key={status}>
             {index > 0 && <span aria-hidden="true">/</span>}
             <span data-status={status}>{counts[status]} {boardStatusLabels[status]}</span>
@@ -85,16 +86,16 @@ export function SubtaskBoard({ tasks, filter, setFilter, expansion, setExpansion
   const multi = visible.filter(group => group.kind !== "single").length;
 
   return <div className="subtask-board">
-    <div className="board-filters" role="group" aria-label="子任务状态筛选">
+    <div className="board-filters" role="group" aria-label={tr("子任务状态筛选")}>
       {(Object.keys(filters) as BoardFilter[]).map(key => <button type="button" key={key}
         aria-pressed={filter === key} onClick={() => setFilter(key)}>{filters[key]} {counts[key]}</button>)}
     </div>
     <div className="board-counts" role="status">
-      {filter === "all" ? <span>{multi} 组关联流程 · {visible.length - multi} 项独立任务</span>
-        : <><span><ListFilter aria-hidden="true" />筛选出 {counts[filter]} 项</span>{multi > 0 && <span>已保留前后相关任务，方便查看</span>}</>}
+      {filter === "all" ? <span>{multi} {tr("组关联流程 ·")} {visible.length - multi} {tr("项独立任务")}</span>
+        : <><span><ListFilter aria-hidden="true" />{tr("筛选出")} {counts[filter]} {tr("项")}</span>{multi > 0 && <span>{tr("已保留前后相关任务，方便查看")}</span>}</>}
     </div>
     <div className="board-list">
-      {!visible.length && <p>{tasks.length ? "没有符合筛选条件的任务" : "这里还没有后台任务"}</p>}
+      {!visible.length && <p>{tasks.length ? tr("没有符合筛选条件的任务") : tr("这里还没有后台任务")}</p>}
       {visible.map(group => {
         if (group.kind === "single") return <Fragment key={group.id}>
           {renderTask(group.tasks[0].task, { matched: filter === "all" ? undefined : true })}

@@ -1,3 +1,5 @@
+import { metric } from "../i18n/format.ts";
+import { tr } from "../i18n/index.ts";
 import { useEffect, useState } from "react";
 import { resolveProviderMeta, type DynamicProviders } from "../lib/model-meta";
 import { BrandImage } from "./model-brand";
@@ -44,8 +46,8 @@ export function RuntimeUsage({
 
   return (
     <section className="card runtime-usage" id="usage">
-      <h3>近 30 天运行统计</h3>
-      {failed ? <p>暂无法加载统计</p> : !rows ? <p>正在加载…</p> : !rows.length && <p>暂无运行记录</p>}
+      <h3>{tr("近 30 天运行统计")}</h3>
+      {failed ? <p>{tr("暂无法加载统计")}</p> : !rows ? <p>{tr("正在加载…")}</p> : !rows.length && <p>{tr("暂无运行记录")}</p>}
       {rows?.map(row => (
         <div className="usage-provider" key={row.provider}>
           <b className="gauge-head-title">
@@ -53,15 +55,15 @@ export function RuntimeUsage({
             {resolveProviderMeta(row.provider, providers).name}
           </b>
           <dl>
-            <dt>运行</dt><dd>{row.runs} 次</dd>
-            <dt>未正常完成</dt><dd>{row.failed} 次</dd>
-            {row.ttft_ms != null && <><dt>平均首字</dt><dd>{row.ttft_ms} ms</dd></>}
-            {row.input_tokens != null && <><dt>输入</dt><dd>{row.input_tokens.toLocaleString()} tokens</dd></>}
-            {row.output_tokens != null && <><dt>输出</dt><dd>{row.output_tokens.toLocaleString()} tokens</dd></>}
+            <dt>{tr("运行")}</dt><dd>{row.runs} {tr("次")}</dd>
+            <dt>{tr("未正常完成")}</dt><dd>{row.failed} {tr("次")}</dd>
+            {row.ttft_ms != null && <><dt>{tr("平均首字")}</dt><dd>{row.ttft_ms} ms</dd></>}
+            {row.input_tokens != null && <><dt>{tr("输入")}</dt><dd>{metric(row.input_tokens)} tokens</dd></>}
+            {row.output_tokens != null && <><dt>{tr("输出")}</dt><dd>{metric(row.output_tokens)} tokens</dd></>}
             {!!row.cache_observed_input_tokens && row.cached_input_tokens != null && <>
-              <dt>缓存命中</dt><dd>{(100 * row.cached_input_tokens / row.cache_observed_input_tokens).toFixed(1)}%</dd>
+              <dt>{tr("缓存命中")}</dt><dd>{(100 * row.cached_input_tokens / row.cache_observed_input_tokens).toFixed(1)}%</dd>
             </>}
-            {row.tool_calls > 0 && <><dt>工具成功</dt><dd>{row.tool_calls - row.tool_errors}/{row.tool_calls}</dd></>}
+            {row.tool_calls > 0 && <><dt>{tr("工具成功")}</dt><dd>{row.tool_calls - row.tool_errors}/{row.tool_calls}</dd></>}
           </dl>
         </div>
       ))}

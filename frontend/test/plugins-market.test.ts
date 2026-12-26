@@ -301,7 +301,7 @@ for (const approve of [true, false]) {
     assert.match(dialog.querySelector(".plugin-trust-body ul")?.textContent ?? "", /可读写此插件自己的本地数据/);
     const technical = dialog.querySelector("details:not([open])");
     assert.ok(technical);
-    assert.deepEqual(Array.from(technical.querySelectorAll("code"), el => el.textContent), [fingerprint, "storage:own"]);
+    assert.deepEqual(Array.from(technical.querySelectorAll("code"), el => el.textContent), [fingerprint]);
     const choice = [...dialog.querySelectorAll("footer button")].find(button => button.textContent === (approve ? "信任并启用" : "取消"));
     assert.ok(choice);
     await act(async () => choice.click());
@@ -459,12 +459,12 @@ test("plugin details explain manifest capabilities and permission scopes in Chin
   await tab(container, "权限与管理");
   const details = container.querySelector(".plugin-management");
   assert.ok(details);
-  assert.match(details.textContent, /SHA-256 指纹/);
+  assert.match(details.textContent, /文件校验指纹/);
   assert.ok(!container.querySelector(".plugin-status-panel"));
   assert.deepEqual(Array.from(details.querySelectorAll(".plugin-capabilities li"), (li) => li.textContent),
     ["插件接口", "主会话提醒", "消息通道", "事件响应", "助手工具", "界面扩展", "接收外部回调", "后台服务", "内置 Skill"]);
   assert.deepEqual(Array.from(details.querySelectorAll(".plugin-permissions li"), li => li.textContent), Object.values(descriptions));
-  assert.deepEqual(Array.from(details.querySelectorAll("details:not([open]) li code"), el => el.textContent), Object.keys(descriptions));
+  for (const key of Object.keys(descriptions)) assert.equal(details.textContent.includes(key), false);
 });
 
 test("setup guide renders safe links, copies values and calls declared actions", async (t) => {

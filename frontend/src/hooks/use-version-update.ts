@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useRef, useState } from "react";
 import type { SubscribeEvents } from "./use-events";
 
@@ -38,20 +39,20 @@ type Action = "check" | "apply" | "cancel" | "restart" | "cancelRestart";
 type Api = (path: string, options?: RequestInit) => Promise<Response>;
 
 const stages: Record<string, string> = {
-  downloading: "正在校验更新包和准备依赖",
-  staged: "更新已准备就绪",
-  draining: "等待会话、任务和审批结束",
-  cutover: "正在切换版本",
-  verifying: "正在核验新版",
-  verified: "更新完成",
-  rollback_draining: "等待会话、任务和审批结束后回滚",
-  rolling_back: "正在回滚",
-  rollback_verifying: "正在核验旧版",
-  rolled_back: "已恢复到旧版",
-  failed: "更新失败",
-  interrupted: "更新进程已中断",
-  cancelled: "更新已取消",
-  cancelling: "正在取消",
+  get downloading() { return tr("正在校验更新包和准备依赖"); },
+  get staged() { return tr("更新已准备就绪"); },
+  get draining() { return tr("等待会话、任务和审批结束"); },
+  get cutover() { return tr("正在切换版本"); },
+  get verifying() { return tr("正在核验新版"); },
+  get verified() { return tr("更新完成"); },
+  get rollback_draining() { return tr("等待会话、任务和审批结束后回滚"); },
+  get rolling_back() { return tr("正在回滚"); },
+  get rollback_verifying() { return tr("正在核验旧版"); },
+  get rolled_back() { return tr("已恢复到旧版"); },
+  get failed() { return tr("更新失败"); },
+  get interrupted() { return tr("更新进程已中断"); },
+  get cancelled() { return tr("更新已取消"); },
+  get cancelling() { return tr("正在取消"); },
 };
 const cancellable = new Set(["downloading", "staged", "draining"]);
 const active = new Set([
@@ -172,8 +173,8 @@ export function useVersionUpdate(
       } catch (error) {
         if (lifecycle.signal.aborted) return;
         if (kind === "apply") onManualUpdate(false);
-        const message = kind === "restart" ? "暂时无法发起重启，请稍后再试。"
-          : kind === "cancelRestart" ? "暂时无法取消重启，请稍后再试。" : (error as Error).message;
+        const message = kind === "restart" ? tr("暂时无法发起重启，请稍后再试。")
+          : kind === "cancelRestart" ? tr("暂时无法取消重启，请稍后再试。") : (error as Error).message;
         setActionError({ kind, message });
       } finally {
         acting = false;
@@ -211,15 +212,15 @@ export function useVersionUpdate(
   const restartFailed = restart?.status === "failed" || restart?.status === "rolled_back";
   const timedOut = restart?.status === "deferred_busy";
   const restartKey = JSON.stringify([restart?.id, restart?.status, info?.disk_build_id]);
-  const restartNotice = busy === "restart" ? "正在安排重启…"
-    : switching ? "正在重启，连接恢复后会自动继续。"
-    : waiting ? "正在等待当前工作完成后重启"
-      + (restart.active_subtasks ? `（还有 ${restart.active_subtasks} 项任务进行中）` : "")
-      + "。新任务会在重启后自动开始。"
+  const restartNotice = busy === "restart" ? tr("正在安排重启…")
+    : switching ? tr("正在重启，连接恢复后会自动继续。")
+    : waiting ? tr("正在等待当前工作完成后重启")
+      + (restart.active_subtasks ? tr("（还有 {0} 项任务进行中）", restart.active_subtasks) : "")
+      + tr("。新任务会在重启后自动开始。")
     : restartKey === dismissedRestart ? ""
-    : timedOut ? "等了太久，服务暂未重启。你可以稍后再试。"
-    : restartFailed ? "服务重启未成功，可以再试一次。"
-    : info?.build_drift && !updating ? "界面已有新改动，重启后生效。" : "";
+    : timedOut ? tr("等了太久，服务暂未重启。你可以稍后再试。")
+    : restartFailed ? tr("服务重启未成功，可以再试一次。")
+    : info?.build_drift && !updating ? tr("界面已有新改动，重启后生效。") : "";
   const restartError = actionError?.kind === "restart" || actionError?.kind === "cancelRestart"
     ? actionError.message : undefined;
 
@@ -229,7 +230,7 @@ export function useVersionUpdate(
     restartError,
     canCancelRestart: Boolean(info?.can_restart && waiting && !switching),
     restartLabel: info?.can_restart && !waiting && !switching && !updating
-      ? timedOut ? "重新平滑重启" : restartFailed ? "重试重启" : "平滑重启" : "",
+      ? timedOut ? tr("重新平滑重启") : restartFailed ? tr("重试重启") : tr("平滑重启") : "",
     canDismissRestart: !waiting && !switching && busy !== "restart",
     dismissRestart: () => setDismissedRestart(restartKey),
     pending,

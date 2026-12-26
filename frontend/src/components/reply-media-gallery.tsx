@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useRef, useState } from "react";
 import type { ReplyMedia } from "../lib/chat-types";
 import { useMediaURL, type MediaApi, type PreviewImage } from "../lib/media-cache";
@@ -36,7 +37,7 @@ function Tile({ item, api, open, solo }: {
   const label = item.caption || item.name;
   const ratio = solo && item.width > 0 && item.height > 0
     ? Math.min(16 / 9, Math.max(3 / 4, item.width / item.height)) : 4 / 3;
-  const failure = error || (decodeFailed ? "图片无法解码" : "");
+  const failure = error || (decodeFailed ? tr("图片无法解码") : "");
   return (
     <div ref={ref} className="reply-media-tile">
       {unavailable ? <div className="reply-media-frame" role="status" style={{ aspectRatio: ratio }}>
@@ -44,9 +45,9 @@ function Tile({ item, api, open, solo }: {
       </div> : <button type="button"
         className={`reply-media-frame${url || failure ? "" : " is-loading"}`}
         style={{ aspectRatio: ratio }}
-        aria-label={failure ? `重试加载 ${item.name}` : `查看图片 ${label}`}
+        aria-label={failure ? tr("重试加载 {0}", item.name) : tr("查看图片 {0}", label)}
         onClick={failure ? () => { setDecodeFailed(false); retry(); } : open}>
-        {failure ? <span className="reply-media-error">{failure} · 重试</span>
+        {failure ? <span className="reply-media-error">{failure} {tr("· 重试")}</span>
           : url && <img src={url} alt={label} decoding="async" onError={() => setDecodeFailed(true)} />}
       </button>}
       <div className="reply-media-caption">

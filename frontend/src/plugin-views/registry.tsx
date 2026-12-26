@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react";
 import type { Api, Plugin } from "../components/plugins";
 import type { PluginNavEvent, SubscribeEvents } from "../hooks/use-events";
@@ -119,7 +120,7 @@ async function fetchAssetText(slot: WorkspaceNavSlot, api: Api, path: string, si
   const query = slot.fingerprint ? `?fingerprint=${encodeURIComponent(slot.fingerprint)}` : "";
   const asset = path.split("/").map(encodeURIComponent).join("/");
   const response = await api(`plugins/${slot.plugin_id}/ui/${asset}${query}`, { signal, redirect: "error" });
-  if (!response.ok) throw Error("加载插件工作台失败");
+  if (!response.ok) throw Error(tr("加载插件工作台失败"));
   return response.text();
 }
 
@@ -140,9 +141,9 @@ async function loadPackagedWorkbench(cacheKey: string, readAssets: WorkbenchHost
   const mod = await importModuleSource(js);
   signal.throwIfAborted();
   const factory = typeof mod.createWorkbench === "function" ? mod.createWorkbench : mod.default;
-  if (typeof factory !== "function") throw Error("插件工作台入口无效");
+  if (typeof factory !== "function") throw Error(tr("插件工作台入口无效"));
   const View = factory(sdk) as ComponentType<WorkbenchProps>;
-  if (typeof View !== "function") throw Error("插件工作台组件无效");
+  if (typeof View !== "function") throw Error(tr("插件工作台组件无效"));
   const loaded = { View, css };
   if (resolvedViews.size >= 16) resolvedViews.delete(resolvedViews.keys().next().value!);
   resolvedViews.set(cacheKey, loaded);
@@ -192,9 +193,9 @@ function PackagedWorkbench({ slot, signal, readAssets, ...props }: WorkbenchHost
     if (loaded?.css) return mountStyle(slot.plugin_id, slot.id, loaded.css);
   }, [loaded, slot.plugin_id, slot.id]);
   if (loaded) return <loaded.View routeHash={slot.route_hash} {...props} />;
-  if (error) return <div role="alert"><p>无法加载高信任工作台</p>
-    <button type="button" onClick={() => setAttempt(n => n + 1)}>重试</button></div>;
-  return <p role="status">正在加载{slot.label}…</p>;
+  if (error) return <div role="alert"><p>{tr("无法加载高信任工作台")}</p>
+    <button type="button" onClick={() => setAttempt(n => n + 1)}>{tr("重试")}</button></div>;
+  return <p role="status">{tr("正在加载")}{slot.label}…</p>;
 }
 
 type PluginWorkbenchProps = {
@@ -237,7 +238,7 @@ function ScopedWorkbench({ slot, plugin, api, subscribeEvents, authSignal, hash,
     return () => { unsubscribe(); signal.removeEventListener("abort", aborted); controller.abort(); };
   }, [assetKey, api, authSignal, subscribeEvents]);
   useLayoutEffect(() => scope?.setHash(hash), [scope, hash]);
-  if (!scope || scope.signal.aborted) return <p role="status">正在加载{slot.label}…</p>;
+  if (!scope || scope.signal.aborted) return <p role="status">{tr("正在加载")}{slot.label}…</p>;
   if (slot.isolation === "sandbox_iframe") return <SandboxWorkbench slot={slot} {...scope} />;
   const props = { bridge: scope.bridge, api: scope.bridge.api.fetch, subscribeEvents: scope.bridge.events.subscribe,
     hash, writeHash: (value: string) => { void scope.bridge.nav.setHash(value).catch(() => {}); } };
@@ -245,7 +246,7 @@ function ScopedWorkbench({ slot, plugin, api, subscribeEvents, authSignal, hash,
     return <PackagedWorkbench slot={slot} signal={scope.signal} readAssets={scope.readAssets} {...props} />;
   }
   const entry = slot.workbench ? registry.get(slot.workbench) : undefined;
-  return entry?.owner === slot.plugin_id ? <Suspense fallback={<p role="status">正在加载{slot.label}…</p>}>
+  return entry?.owner === slot.plugin_id ? <Suspense fallback={<p role="status">{tr("正在加载")}{slot.label}…</p>}>
     <entry.View routeHash={slot.route_hash} {...props} />
   </Suspense> : null;
 }

@@ -46,7 +46,7 @@ test("categoryLabel maps known categories to human-readable Chinese", () => {
   assert.equal(categoryLabel("prod_deploy"), "强推 / 发布");
   assert.equal(categoryLabel("credential"), "敏感凭证");
   assert.equal(categoryLabel("space_delete"), "删除空间");
-  assert.equal(categoryLabel("unknown_cat"), "unknown_cat");
+  assert.equal(categoryLabel("unknown_cat"), "高危操作");
 });
 
 test("countdown formats remaining mm:ss and expires cleanly", () => {

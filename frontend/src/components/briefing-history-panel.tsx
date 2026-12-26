@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Calendar, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { BriefingLooseEnds } from "./briefing-loose-ends";
@@ -222,9 +223,9 @@ export function BriefingHistoryPanel({
   const showingRefresh = refreshing || (loading && Boolean(mode === "daily" ? dailyData : weeklyData));
 
   return (
-    <section ref={panel} tabIndex={-1} className="briefing-history-card" aria-label="每日与每周简报回看">
+    <section ref={panel} tabIndex={-1} className="briefing-history-card" aria-label={tr("每日与每周简报回看")}>
       <div className="briefing-history-topbar">
-        <div className="briefing-mode-tabs" role="tablist" aria-label="简报周期">
+        <div className="briefing-mode-tabs" role="tablist" aria-label={tr("简报周期")}>
           <button
             type="button"
             role="tab"
@@ -232,7 +233,7 @@ export function BriefingHistoryPanel({
             className={"briefing-mode-tab" + (mode === "daily" ? " is-active" : "")}
             onClick={() => setMode("daily")}
           >
-            每日简报
+            {tr("每日简报")}
           </button>
           <button
             type="button"
@@ -241,7 +242,7 @@ export function BriefingHistoryPanel({
             className={"briefing-mode-tab" + (mode === "weekly" ? " is-active" : "")}
             onClick={() => setMode("weekly")}
           >
-            每周报告
+            {tr("每周报告")}
           </button>
         </div>
 
@@ -250,10 +251,10 @@ export function BriefingHistoryPanel({
           className="pill briefing-refresh-btn"
           disabled={refreshing || loading}
           onClick={() => void handleRefresh()}
-          title="重新拉取该周期的插件简报数据"
+          title={tr("重新拉取该周期的插件简报数据")}
         >
           <RefreshCw className={showingRefresh ? "spin" : undefined} aria-hidden="true" />
-          {showingRefresh ? "刷新中…" : "补刷新"}
+          {showingRefresh ? tr("刷新中…") : tr("补刷新")}
         </button>
       </div>
 
@@ -263,7 +264,7 @@ export function BriefingHistoryPanel({
             <button
               type="button"
               className="briefing-nav-btn"
-              aria-label="前一天" title="前一天"
+              aria-label={tr("前一天")} title={tr("前一天")}
               onClick={() => setSelectedDate((d) => shiftIsoDate(d, -1))}
             >
               <ChevronLeft aria-hidden="true" />
@@ -272,7 +273,7 @@ export function BriefingHistoryPanel({
               <Calendar aria-hidden="true" />
               <input
                 type="date"
-                aria-label="选择简报日期"
+                aria-label={tr("选择简报日期")}
                 max={todayIso}
                 value={selectedDate}
                 onChange={(e) => {
@@ -283,7 +284,7 @@ export function BriefingHistoryPanel({
             <button
               type="button"
               className="briefing-nav-btn"
-              aria-label="后一天" title="后一天"
+              aria-label={tr("后一天")} title={tr("后一天")}
               disabled={selectedDate >= todayIso}
               onClick={() => setSelectedDate((d) => shiftIsoDate(d, 1))}
             >
@@ -295,13 +296,13 @@ export function BriefingHistoryPanel({
                 className="pill briefing-today-btn"
                 onClick={() => setSelectedDate(todayIso)}
               >
-                回到今天
+                {tr("回到今天")}
               </button>
             )}
           </div>
 
           {calendar?.month === calendarMonth && !!calendar.dates.length && (
-            <div className="briefing-calendar-strip" aria-label="当月有记录的日期">
+            <div className="briefing-calendar-strip" aria-label={tr("当月有记录的日期")}>
               {calendar.dates.map((day) => {
                 const info = calendar.days?.find((item) => item.date === day);
                 return (
@@ -314,7 +315,7 @@ export function BriefingHistoryPanel({
                     }
                     aria-pressed={day === selectedDate}
                     onClick={() => setSelectedDate(day)}
-                    title={info?.has_plugin ? `${day} · 含插件内容` : day}
+                    title={info?.has_plugin ? tr("{0} · 含插件内容", day) : day}
                   >
                     {day.slice(5)}
                   </button>
@@ -330,12 +331,12 @@ export function BriefingHistoryPanel({
           )}
 
           {loading && !dailyData ? (
-            <p className="briefing-history-muted">加载 {selectedDate} 简报中…</p>
+            <p className="briefing-history-muted">{tr("加载")} {selectedDate} {tr("简报中…")}</p>
           ) : dailyData ? (
             <div className="briefing-history-body" aria-busy={loading || refreshing}>
               <div className="briefing-history-headline tide-scene">
-                <strong>{dailyData.morning_briefing?.title || `${dailyData.date} 简报`}</strong>
-                <p>{dailyData.morning_briefing?.headline || "当日暂无宿主摘要"}</p>
+                <strong>{dailyData.morning_briefing?.title || tr("{0} 简报", dailyData.date)}</strong>
+                <p>{dailyData.morning_briefing?.headline || tr("当日暂无宿主摘要")}</p>
               </div>
               {dailyData.date === selectedDate && <BriefingLooseEnds items={dailyData.morning_briefing?.loose_ends ?? []}
                 date={dailyData.date} act={actOnLooseEnd} locate={locateLooseEnd} />}
@@ -349,7 +350,7 @@ export function BriefingHistoryPanel({
                 />
               ) : (
                 <p className="briefing-history-muted">
-                  该日期暂无插件贡献段落（若数据刚同步，可点击右上角「补刷新」）。
+                  {tr("该日期暂无插件贡献段落（若数据刚同步，可点击右上角「补刷新」）。")}
                 </p>
               )}
             </div>
@@ -361,7 +362,7 @@ export function BriefingHistoryPanel({
             <button
               type="button"
               className="briefing-nav-btn"
-              aria-label="上一周" title="上一周"
+              aria-label={tr("上一周")} title={tr("上一周")}
               disabled={!currentWeekKey}
               onClick={() =>
                 currentWeekKey && setSelectedWeek(shiftIsoWeek(currentWeekKey, -1))
@@ -372,12 +373,12 @@ export function BriefingHistoryPanel({
             <span className="briefing-week-label">
               {weeklyData?.period_key === currentWeekKey
                 ? `${weeklyData.period_key}（${weeklyData.start_date.slice(5)} – ${weeklyData.end_date.slice(5)}）`
-                : currentWeekKey || "最近周报"}
+                : currentWeekKey || tr("最近周报")}
             </span>
             <button
               type="button"
               className="briefing-nav-btn"
-              aria-label="下一周" title="下一周"
+              aria-label={tr("下一周")} title={tr("下一周")}
               disabled={!currentWeekKey}
               onClick={() =>
                 currentWeekKey && setSelectedWeek(shiftIsoWeek(currentWeekKey, 1))
@@ -388,7 +389,7 @@ export function BriefingHistoryPanel({
           </div>
 
           {!!weeklyData?.available_weeks?.length && (
-            <div className="briefing-calendar-strip" aria-label="历史周报">
+            <div className="briefing-calendar-strip" aria-label={tr("历史周报")}>
               {weeklyData.available_weeks.map((wk) => (
                 <button
                   key={wk}
@@ -412,12 +413,12 @@ export function BriefingHistoryPanel({
           )}
 
           {loading && !weeklyData ? (
-            <p className="briefing-history-muted">加载每周报告中…</p>
+            <p className="briefing-history-muted">{tr("加载每周报告中…")}</p>
           ) : weeklyData ? (
             <div className="briefing-history-body" aria-busy={loading || refreshing}>
               <div className="briefing-history-headline tide-scene">
-                <strong>{weeklyData.briefing?.title || `每周报告 · ${weeklyData.period_key}`}</strong>
-                <p>{weeklyData.briefing?.headline || "本周暂无汇总记录"}</p>
+                <strong>{weeklyData.briefing?.title || tr("每周报告 · {0}", weeklyData.period_key)}</strong>
+                <p>{weeklyData.briefing?.headline || tr("本周暂无汇总记录")}</p>
               </div>
               {weeklySections.length > 0 ? (
                 <BriefingPluginSections
@@ -429,7 +430,7 @@ export function BriefingHistoryPanel({
                 />
               ) : (
                 <p className="briefing-history-muted">
-                  该周暂无插件周报段落，可点击「补刷新」重新拉取。
+                  {tr("该周暂无插件周报段落，可点击「补刷新」重新拉取。")}
                 </p>
               )}
             </div>

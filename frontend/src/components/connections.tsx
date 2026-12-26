@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
@@ -40,20 +41,20 @@ export function useConnections(
   enabled: boolean,
 ): Connections {
   const [auth, setAuth] = useState<Auth>();
-  const [error, setError] = useState("");
+  const [error, setError] = useState(false);
   const [checking, setChecking] = useState(false);
   const sequence = useRef(0);
   const check = async () => {
     const n = ++sequence.current;
     setChecking(true);
-    setError("");
+    setError(false);
     try {
       const state = await (await api("providers/auth")).json();
       if (n !== sequence.current) return;
       setAuth(state);
       if (!state.agy.pending && !state.codex.pending) await refresh();
     } catch {
-      if (n === sequence.current) setError("暂时无法检测账号，请重试。");
+      if (n === sequence.current) setError(true);
     } finally {
       if (n === sequence.current) setChecking(false);
     }
@@ -89,7 +90,7 @@ export function useConnections(
     return () => {
       sequence.current++;
       setAuth(undefined);
-      setError("");
+      setError(false);
     };
   }, [enabled]);
   useEffect(() => {
@@ -103,23 +104,23 @@ export function useConnections(
     const timer = setTimeout(() => void latest.current(), 4000);
     return () => clearTimeout(timer);
   }, [auth, checking, error, enabled]);
-  return { auth, checking, error, check, send };
+  return { auth, checking, error: error ? tr("暂时无法检测账号，请重试。") : "", check, send };
 }
 
 export function Badge({ state }: { state?: State }) {
   const label = state?.pending
-    ? "等待授权"
+    ? tr("等待授权")
     : state?.status === "ready"
-      ? "已就绪"
+      ? tr("已就绪")
       : state?.status === "logged_out"
-        ? "待登录"
+        ? tr("待登录")
         : state?.status === "unconfigured"
-          ? "待绑定 API Key"
+          ? tr("待绑定密钥")
           : state?.status === "unavailable"
-            ? "环境不满足"
+            ? tr("环境不满足")
             : state
-            ? "未安装 CLI"
-            : "检测中";
+            ? tr("未安装应用")
+            : tr("检测中");
   return (
     <span
       className={
@@ -229,19 +230,19 @@ export function Connection({
         say(
           mode === "remove"
             ? data.masked_key
-              ? "本机密钥已移除，正在使用环境变量。"
-              : "本机密钥已解绑。"
-            : "验证通过，密钥已生效。",
+              ? tr("本机密钥已移除，正在使用系统提供的密钥。")
+              : tr("本机密钥已解绑。")
+            : tr("验证通过，密钥已生效。"),
         );
       else if (!data.pending)
         say(
           data.status === "ready"
-            ? "登录成功，正在刷新额度。"
-            : "请重新检测登录状态。",
+            ? tr("登录成功，正在刷新额度。")
+            : tr("请重新检测登录状态。"),
         );
       expand(false);
     } catch (e) {
-      fail(e instanceof Error ? e.message : "连接失败，请稍后重试。");
+      fail(tr("连接失败，请稍后重试。"));
       if (mode === "code" && secret) {
         setManual(undefined);
         void accounts.check();
@@ -262,7 +263,7 @@ export function Connection({
             setConfirm(false);
           }}
         >
-          账号与密钥 {state.masked_key}
+          {tr("账号与密钥")} {state.masked_key}
           <ChevronDown />
         </button>
       )}
@@ -270,32 +271,31 @@ export function Connection({
       {visible &&
         (state.status === "not_installed" ? (
           <p>
-            请在服务器上安装 <code>{service}</code>{" "}
-            CLI，确认命令可用后重启服务。
+            {tr("请在 Neko 所在设备安装 {0}，然后重新启动 Neko。", service)}
           </p>
         ) : ds ? (
           <>
             <p>
-              绑定 API Key 启用云端对话与余额展示。
+              {tr("绑定密钥即可使用云端对话并查看余额。")}
               <a
                 href="https://platform.deepseek.com/api_keys"
                 target="_blank"
                 rel="noreferrer"
               >
-                获取 API Key <ArrowUpRight />
+                {tr("获取密钥")} <ArrowUpRight />
               </a>
             </p>
             {state.masked_key && (
               <small>
                 {state.masked_key} ·{" "}
-                {state.saved ? "保存在本机" : "来自环境变量"}
+                {state.saved ? tr("保存在本机") : tr("由系统提供")}
               </small>
             )}
             <SecretForm
-              label="DeepSeek API Key"
+              label={tr("{0} 服务密钥", "DeepSeek")}
               busy={busy}
               submit={(key) => submit("api_key", key)}
-              button={state.masked_key ? "验证并更换" : "验证并绑定"}
+              button={state.masked_key ? tr("验证并更换") : tr("验证并绑定")}
             />
             {state.saved && (
               <div className="row">
@@ -306,10 +306,10 @@ export function Connection({
                     confirm ? submit("remove") : setConfirm(true)
                   }
                 >
-                  {confirm ? "确认解绑本机密钥" : "解绑"}
+                  {confirm ? tr("确认解绑本机密钥") : tr("解绑")}
                 </button>
                 {confirm && (
-                  <button onClick={() => setConfirm(false)}>取消</button>
+                  <button onClick={() => setConfirm(false)}>{tr("取消")}</button>
                 )}
               </div>
             )}
@@ -320,19 +320,19 @@ export function Connection({
               <>
                 <p>
                   <a href={manual.auth_url} target="_blank" rel="noreferrer">
-                    打开授权链接 <ArrowUpRight />
+                    {tr("打开授权链接")} <ArrowUpRight />
                   </a>
-                  ，完成后粘贴授权码。
+                  {tr("，完成后粘贴授权码。")}
                 </p>
                 <SecretForm
-                  label="AGY 授权码"
-                  button="完成授权"
+                  label={tr("AGY 授权码")}
+                  button={tr("完成授权")}
                   busy={busy}
                   submit={(value) => submit("code", value)}
                 />
               </>
             ) : state.pending ? (
-              <p>请在服务器的浏览器里完成登录。三分钟内自动检测。</p>
+              <p>{tr("请在服务器的浏览器里完成登录。三分钟内自动检测。")}</p>
             ) : (
               <>
                 <button
@@ -341,7 +341,7 @@ export function Connection({
                   onClick={() => submit("browser")}
                 >
                   {busy ? <Loader2 className="spin" /> : <ArrowUpRight />}
-                  {agy ? "本机打开浏览器登录" : "本机拉起账号登录"}
+                  {agy ? tr("本机打开浏览器登录") : tr("本机拉起账号登录")}
                 </button>
                 {agy ? (
                   <button
@@ -349,15 +349,15 @@ export function Connection({
                     disabled={busy}
                     onClick={() => submit("code")}
                   >
-                    免浏览器授权
+                    {tr("免浏览器授权")}
                   </button>
                 ) : (
                   <details>
-                    <summary>使用 OpenAI API Key 绑定</summary>
-                    <p>API Key 将安全保存至本机 Codex CLI 配置中。</p>
+                    <summary>{tr("使用 OpenAI 密钥绑定")}</summary>
+                    <p>{tr("密钥将由本机的 Codex 安全保存。")}</p>
                     <SecretForm
-                      label="OpenAI API Key"
-                      button="绑定"
+                      label={tr("{0} 服务密钥", "OpenAI")}
+                      button={tr("绑定")}
                       busy={busy}
                       submit={(value) => submit("api_key", value)}
                     />
@@ -368,19 +368,19 @@ export function Connection({
             <div className="row">
               <code>{state.command}</code>
               <button
-                title="复制登录命令"
+                title={tr("复制登录命令")}
                 onClick={async () => {
                   try {
                     await navigator.clipboard.writeText(state.command!);
                     copy(true);
                     setTimeout(() => copy(false), 1800);
                   } catch {
-                    fail("请手动复制左侧命令。");
+                    fail(tr("请手动复制左侧命令。"));
                   }
                 }}
               >
                 {copied ? <Check /> : <Copy />}
-                {copied ? "已复制" : "复制"}
+                {copied ? tr("已复制") : tr("复制")}
               </button>
             </div>
           </>
@@ -396,7 +396,7 @@ export function Connection({
           }}
         >
           <RefreshCw className={accounts.checking ? "spin" : ""} />
-          {state.pending ? "已完成登录，重新检测" : "重新检测"}
+          {state.pending ? tr("已完成登录，重新检测") : tr("重新检测")}
         </button>
       )}
       <div aria-live="polite">
@@ -420,11 +420,11 @@ export function DshConnection({ accounts }: { accounts: Connections }) {
           const key = document.querySelector<HTMLElement>("[data-deepseek-connection] button");
           key?.scrollIntoView({ block: "nearest" });
           key?.focus();
-        }}>前往 DeepSeek 连接</button>
+        }}>{tr("前往 DeepSeek 连接")}</button>
       )}
       <button className="ghost" onClick={() => void accounts.check()} disabled={accounts.checking}>
         <RefreshCw className={accounts.checking ? "spin" : undefined} />
-        重新检测
+        {tr("重新检测")}
       </button>
     </div>
   );

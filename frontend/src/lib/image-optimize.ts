@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 const MB = 1024 ** 2;
 
 function jpegSize(bytes: DataView) {
@@ -36,20 +37,20 @@ function bitmapSize(bytes: DataView, png: boolean, jpg: boolean) {
 }
 
 export async function prepareThemeImageUpload(file: File, purpose: "slot" | "wallpaper") {
-  if (!file.size || file.size > 24 * MB) throw Error("图片太大，请先缩小后再试");
+  if (!file.size || file.size > 24 * MB) throw Error(tr("图片太大，请先缩小后再试"));
   const header = new Uint8Array(await file.slice(0, 33).arrayBuffer());
   const text = (offset: number, length: number) => String.fromCharCode(...header.slice(offset, offset + length));
   const png = header[0] === 137 && text(1, 7) === "PNG\r\n\x1a\n";
   const jpg = header[0] === 255 && header[1] === 216 && header[2] === 255;
   const webp = text(0, 4) === "RIFF" && text(8, 4) === "WEBP";
-  if (!png && !jpg && !webp) throw Error("请选择静态 PNG、JPEG 或 WebP 图片");
+  if (!png && !jpg && !webp) throw Error(tr("请选择静态 PNG、JPEG 或 WebP 图片"));
   const limit = (purpose === "slot" ? 1 : 4) * MB;
   const maxEdge = purpose === "slot" ? 2048 : 4096;
   let size = bitmapSize(new DataView(jpg ? await file.slice(0, 256 * 1024).arrayBuffer() : header.buffer), png, jpg);
   if (jpg && !size) size = jpegSize(new DataView(await file.arrayBuffer()));
   if (file.size <= limit && (!size || Math.max(...size) <= maxEdge)) return { file, optimized: false };
   if (!size || size.some(edge => edge <= 0 || edge > 12000) || size[0] * size[1] > 64_000_000) {
-    throw Error("图片尺寸过大或无法读取，请先缩小后再试");
+    throw Error(tr("图片尺寸过大或无法读取，请先缩小后再试"));
   }
   if (png || webp) {
     // Do not silently flatten animations during optimization.
@@ -58,17 +59,17 @@ export async function prepareThemeImageUpload(file: File, purpose: "slot" | "wal
       const kind = bytes.getUint32(pos + (png ? 4 : 0));
       if ([0x6163544c, 0x6663544c, 0x66644154, 0x414e494d, 0x414e4d46].includes(kind) ||
           (kind === 0x56503858 && pos + 8 < bytes.byteLength && bytes.getUint8(pos + 8) & 2)) {
-        throw Error("请选择不会动的图片");
+        throw Error(tr("请选择不会动的图片"));
       }
       const size = bytes.getUint32(pos + (png ? 0 : 4), webp);
       pos += size + (png ? 12 : 8 + size % 2);
     }
   }
-  const bitmap = await createImageBitmap(file).catch(() => { throw Error("打不开这张图片，请换一张"); });
+  const bitmap = await createImageBitmap(file).catch(() => { throw Error(tr("打不开这张图片，请换一张")); });
   const canvas = document.createElement("canvas");
   try {
     const context = canvas.getContext("2d");
-    if (!context) throw Error("无法缩小图片，请换一张");
+    if (!context) throw Error(tr("无法缩小图片，请换一张"));
     const type = jpg ? "image/jpeg" : "image/webp"; // WebP preserves transparency.
     let scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
     for (let attempt = 0; attempt < 7; attempt++, scale *= 0.72) {
@@ -78,7 +79,7 @@ export async function prepareThemeImageUpload(file: File, purpose: "slot" | "wal
       const encoded = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, type, .86));
       if (encoded?.size && encoded.size <= limit) return { file: new File([encoded], file.name, { type: encoded.type }), optimized: true };
     }
-    throw Error("图片太大，请先缩小后再试");
+    throw Error(tr("图片太大，请先缩小后再试"));
   } finally {
     bitmap.close();
     canvas.width = canvas.height = 0;

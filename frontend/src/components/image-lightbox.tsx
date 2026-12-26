@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { ChevronLeft, ChevronRight, Download, Maximize, Minus, Plus } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState, type PointerEvent } from "react";
 import { useMediaURL, type MediaApi, type PreviewImage } from "../lib/media-cache";
@@ -29,7 +30,7 @@ function LightboxDialog({ images, initialIndex, api, close }: Props) {
     setSelection((index + step + images.length) % images.length);
   };
   return (
-    <ModalDialog ref={dialog} className="image-lightbox" aria-label="图片预览" onDismiss={close} onKeyDown={event => {
+    <ModalDialog ref={dialog} className="image-lightbox" aria-label={tr("图片预览")} onDismiss={close} onKeyDown={event => {
       if (images.length < 2 || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
       event.preventDefault();
       change(event.key === "ArrowLeft" ? -1 : 1);
@@ -219,19 +220,19 @@ function ImageSlide({ image, index, total, api, change, close }: {
     };
   }, []);
 
-  const failed = error || (decodeFailed ? "图片无法解码" : "");
+  const failed = error || (decodeFailed ? tr("图片无法解码") : "");
   return (
     <>
       <div className="image-lightbox-toolbar">
         <div className="image-lightbox-zoom">
-          <button type="button" aria-label="缩小" disabled={!ready || view.scale <= 1} onClick={() => zoom(1 / 1.25)}><Minus /></button>
-          <button type="button" aria-label="重置缩放" disabled={!ready || view.scale <= 1} onClick={() => updateView(FIT)}>{Math.round(view.scale * 100)}%</button>
-          <button type="button" aria-label="放大" disabled={!ready || view.scale >= 5} onClick={() => zoom(1.25)}><Plus /></button>
-          <button type="button" aria-label="适配屏幕" disabled={!ready || view.scale <= 1} onClick={() => updateView(FIT)}><Maximize /></button>
+          <button type="button" aria-label={tr("缩小")} disabled={!ready || view.scale <= 1} onClick={() => zoom(1 / 1.25)}><Minus /></button>
+          <button type="button" aria-label={tr("重置缩放")} disabled={!ready || view.scale <= 1} onClick={() => updateView(FIT)}>{Math.round(view.scale * 100)}%</button>
+          <button type="button" aria-label={tr("放大")} disabled={!ready || view.scale >= 5} onClick={() => zoom(1.25)}><Plus /></button>
+          <button type="button" aria-label={tr("适配屏幕")} disabled={!ready || view.scale <= 1} onClick={() => updateView(FIT)}><Maximize /></button>
         </div>
         <div className="image-lightbox-actions">
-          {ready && <a href={url} download={image.name} aria-label="下载原图"><Download /></a>}
-          <DialogClose label="关闭预览" />
+          {ready && <a href={url} download={image.name} aria-label={tr("下载原图")}><Download /></a>}
+          <DialogClose label={tr("关闭预览")} />
         </div>
       </div>
       <div className={`image-lightbox-stage${view.scale > 1 ? " is-zoomed" : ""}`} ref={stage}
@@ -240,7 +241,7 @@ function ImageSlide({ image, index, total, api, change, close }: {
           if (event.target === event.currentTarget && !blockBackdrop.current) close();
         }}>
         {unavailable ? <span role="status">{failed}</span>
-          : failed ? <button type="button" onClick={() => { setDecodeFailed(false); retry(); }}>{failed} · 重试</button>
+          : failed ? <button type="button" onClick={() => { setDecodeFailed(false); retry(); }}>{failed} {tr("· 重试")}</button>
           : url ? <img ref={bitmap} src={url} alt={image.caption || image.name} draggable={false}
             style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
             onLoad={() => { setLoadedUrl(url); updateView(FIT); }}
@@ -249,16 +250,16 @@ function ImageSlide({ image, index, total, api, change, close }: {
               if ((event.nativeEvent as globalThis.PointerEvent).pointerType === "touch" || blockBackdrop.current) return;
               if (event.timeStamp - lastTouch.current < 350) return;
               toggleZoom({ x: event.clientX, y: event.clientY });
-            }} /> : <span role="status">正在加载图片…</span>}
+            }} /> : <span role="status">{tr("正在加载图片…")}</span>}
       </div>
       <div className="image-lightbox-footer">
-        {total > 1 && <button type="button" aria-label="上一张" onClick={() => change(-1)}><ChevronLeft /></button>}
+        {total > 1 && <button type="button" aria-label={tr("上一张")} onClick={() => change(-1)}><ChevronLeft /></button>}
         <div className="image-lightbox-label" aria-live="polite">
           {total > 1 && <span>{index + 1} / {total}</span>}
           <span>{image.caption || image.name}</span>
         </div>
-        {total > 1 && <button type="button" aria-label="下一张" onClick={() => change(1)}><ChevronRight /></button>}
-        {ready && <a className="image-lightbox-open" href={url} target="_blank" rel="noopener noreferrer">打开原图</a>}
+        {total > 1 && <button type="button" aria-label={tr("下一张")} onClick={() => change(1)}><ChevronRight /></button>}
+        {ready && <a className="image-lightbox-open" href={url} target="_blank" rel="noopener noreferrer">{tr("打开原图")}</a>}
       </div>
     </>
   );

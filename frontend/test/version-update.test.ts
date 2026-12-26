@@ -189,12 +189,12 @@ test("banner update shows progress and the backend failure after an SSE status c
   assert.equal(notice.querySelector('[role="alert"]')!.textContent, "最近一次版本检查失败，请重新检查");
 });
 
-test("read-only installations show the CLI command without posting an apply request", async (t) => {
+test("read-only installations give instructions for the administrator without posting an apply request", async (t) => {
   const app = mount(t, { latest: "0.9.2", canApply: false });
   await app.render();
   await app.click("查看详情", ".release-notice");
   const dialog = app.container.querySelector("dialog[open]")!;
-  assert.equal(dialog.querySelector("details:not([open]) code")?.textContent, "python -m backend.ops.updater apply");
+  assert.match(dialog.querySelector("details:not([open])")?.textContent ?? "", /管理员.*安装新版本/);
   assert.deepEqual(app.requests, ["GET version"]);
 });
 
@@ -427,7 +427,7 @@ test("a newer disk version without a release shows source restart guidance", asy
   await app.click("v0.9.0 · 检查更新");
   const dialog = app.container.querySelector("dialog[open]")!;
   assert.match(dialog.querySelector(".version-drift")!.textContent, /本机已下载 v0.9.3，当前运行 v0.9.0/);
-  assert.equal(dialog.querySelector("details:not([open]) code")?.textContent, "python -m backend.ops.server_ctl restart");
+  assert.match(dialog.querySelector("details:not([open])")?.textContent ?? "", /管理员.*重新启动 Neko/);
   assert.doesNotMatch(dialog.textContent, /已是最新版本|一键平滑更新/);
 });
 

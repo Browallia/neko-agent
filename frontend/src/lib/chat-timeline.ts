@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import type { AppEvent } from "../hooks/use-events";
 import type { ReplyMedia, Turn } from "./chat-types";
 
@@ -54,10 +55,10 @@ export function chatCursorAfter(cursor: ChatCursor, event: AppEvent): ChatCursor
     if (type === "chat_done") return { seq: 0, status: "" };
     if (type === "chat_delta" && seq !== undefined && seq > cursor.seq) return { ...cursor, seq };
     if (type === "chat_status" && status !== undefined) return { ...cursor, status };
-    if (event.approval_required) return { ...cursor, status: `等待安全确认：${event.approval_required.action_summary}` };
+    if (event.approval_required) return { ...cursor, status: tr("等待安全确认：{0}", event.approval_required.action_summary) };
     if (event.approval_resolved) return {
       ...cursor,
-      status: event.approval_resolved.status === "approved" ? "已确认，继续执行…" : "已拒绝，调整方案中…",
+      status: event.approval_resolved.status === "approved" ? tr("已确认，继续执行…") : tr("已拒绝，调整方案中…"),
     };
   }
   return cursor;

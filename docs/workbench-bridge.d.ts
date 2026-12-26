@@ -41,6 +41,8 @@ export interface HostBridge {
     openHostRoute(target: HostRoute): Promise<void>;
     subscribe: Subscribe<string>;
   };
+  /** Resolved interface language; never the preference “auto”. */
+  locale: { get(): "zh-CN" | "en"; subscribe: Subscribe<"zh-CN" | "en"> };
   theme: { get(): ThemeSnapshot; subscribe: Subscribe<ThemeSnapshot> };
   storage: { get(key: string): Promise<string | null>; set(key: string, value: string): Promise<void>; remove(key: string): Promise<void> };
   ui: {

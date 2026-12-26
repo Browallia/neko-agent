@@ -1,3 +1,4 @@
+import { tr } from "../../i18n/index.ts";
 export type WikiGraphEdgeKind = "wikilink" | "semantic" | "relation";
 
 export type WikiGraphRelation =
@@ -58,11 +59,11 @@ export type PositionedNode = WikiGraphNode & {
 };
 
 export const RELATION_DEFAULT_LABELS: Record<string, string> = {
-  evolves: "演进自",
-  depends_on: "依赖",
-  part_of: "属于",
-  conflicts: "冲突",
-  relates: "补充",
+  get evolves() { return tr("演进自"); },
+  get depends_on() { return tr("依赖"); },
+  get part_of() { return tr("属于"); },
+  get conflicts() { return tr("冲突"); },
+  get relates() { return tr("补充"); },
 };
 
 export type WikiCatalogPage = Pick<WikiGraphNode, "id" | "slug" | "title" | "space_slug" | "summary" | "updated_at" | "entities"> & {
@@ -74,7 +75,7 @@ export type WikiCatalogPage = Pick<WikiGraphNode, "id" | "slug" | "title" | "spa
 
 export type WikiLocalNode = Pick<WikiGraphNode, "id" | "title" | "degree" | "entities"> & { space_name?: string };
 
-export const graphCategories = { concept: "概念", space: "空间", decision: "决策", review: "复盘" } as const;
+export const graphCategories = { get concept() { return tr("概念"); }, get space() { return tr("空间"); }, get decision() { return tr("决策"); }, get review() { return tr("复盘"); } } as const;
 
 /** Presentation only: a space index is still a regular page, not a new kind of graph record. */
 export function graphCategory(node?: Pick<WikiLocalNode, "title" | "entities" | "space_name">): keyof typeof graphCategories {

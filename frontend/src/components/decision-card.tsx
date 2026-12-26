@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useRef, useState } from "react";
 import {
   Check,
@@ -116,7 +117,6 @@ type DraftAnswer =
   | { mode: "custom"; custom_text: string }
   | { mode: "close"; option_id: string };
 
-const DELEGATE_PROMPT_TEXT = "交给助手自主决策，请按你的最佳判断直接处理并继续。";
 
 export function DecisionCard<Id extends number | string>({
   turnId,
@@ -146,14 +146,15 @@ export function DecisionCard<Id extends number | string>({
   const resolved = decision.status === "resolved" && !closed;
   const summary = decision.resolution?.summary;
   const closedLabel = summary === CONTINUATION_TAKEOVER_LABEL || summary === CIRCUIT_BREAK_TAKEOVER_LABEL
-    ? summary
-    : resolutionMode === "cancel" ? "已取消确认" : "已关闭确认";
+    ? tr(summary)
+    : resolutionMode === "cancel" ? tr("已取消确认") : tr("已关闭确认");
   const canInteract = !readOnly && !closed;
   const locked = resolved || disabled || submitting || !canInteract || !onSubmit;
   const dismissLocked = resolved || disabled || submitting || !canInteract || (!closed && !onDismiss);
   const allowCustom = decision.allow_custom !== false;
   const allowDelegate = decision.allow_delegate !== false;
-  const delegateLabel = decision.delegate_label || "交给助手自主决策";
+  const delegateLabel = !decision.delegate_label || decision.delegate_label === "交给助手自主决策"
+    ? tr("交给助手自主决策") : decision.delegate_label;
 
   // Selecting a row only edits the local draft. Closing is never an answer.
   const [drafts, setDrafts] = useState<Record<string, DraftAnswer>>({});
@@ -188,7 +189,7 @@ export function DecisionCard<Id extends number | string>({
         <span>{closedLabel}</span>
         <button type="button" className="dc-action-btn" aria-expanded={false}
           onClick={() => setClosedExpanded(true)}>
-          展开查看
+          {tr("展开查看")}
           <ChevronDown aria-hidden="true" />
         </button>
       </div>
@@ -240,7 +241,7 @@ export function DecisionCard<Id extends number | string>({
         },
       ],
     };
-    onSubmit(`选择：${opt.label}`, payload);
+    onSubmit(tr("选择：{0}", opt.label), payload);
   }
 
   function submitSingleCustom(q: DecisionQuestion) {
@@ -256,7 +257,7 @@ export function DecisionCard<Id extends number | string>({
           question_id: q.id,
           mode: "custom",
           option_id: null,
-          label: "自定义回复",
+          label: tr("自定义回复"),
           custom_text: customText,
         },
       ],
@@ -277,7 +278,7 @@ export function DecisionCard<Id extends number | string>({
         custom_text: "",
       })),
     };
-    onSubmit(DELEGATE_PROMPT_TEXT, payload);
+    onSubmit(tr("交给助手自主决策，请按你的最佳判断直接处理并继续。"), payload);
   }
 
   function submitMulti() {
@@ -304,7 +305,7 @@ export function DecisionCard<Id extends number | string>({
           label: d.label,
           custom_text: "",
         });
-        lines.push(`- ${q.prompt}：${d.label}`);
+        lines.push(`- ${q.prompt}${tr("：")}${d.label}`);
       } else {
         const text = d.custom_text.trim();
         if (!text) return;
@@ -312,10 +313,10 @@ export function DecisionCard<Id extends number | string>({
           question_id: q.id,
           mode: "custom",
           option_id: null,
-          label: "自定义回复",
+          label: tr("自定义回复"),
           custom_text: text,
         });
-        lines.push(`- ${q.prompt}：${text}`);
+        lines.push(`- ${q.prompt}${tr("：")}${text}`);
       }
     }
 
@@ -324,7 +325,7 @@ export function DecisionCard<Id extends number | string>({
       mode: allCustom ? "custom" : "option",
       answers,
     };
-    const text = hasChecklist ? checklistReplyText(questions, answers) : `确认以下选择：\n${lines.join("\n")}`;
+    const text = hasChecklist ? checklistReplyText(questions, answers) : tr("确认以下选择：\n{0}", lines.join("\n"));
     onSubmit(text, payload);
   }
 
@@ -367,32 +368,32 @@ export function DecisionCard<Id extends number | string>({
   const statusPill = submitting ? (
     <span className="dc-status pending">
       <Loader2 className="spin" />
-      提交中…
+      {tr("提交中…")}
     </span>
   ) : resolved ? (
     <span className="dc-status resolved">
       {isDelegated ? <Sparkles /> : <Check />}
-      {isDelegated ? "已交由助手决策" : "已确认"}
+      {isDelegated ? tr("已交由助手决策") : tr("已确认")}
     </span>
   ) : closed ? (
     <span className="dc-status">{closedLabel}</span>
   ) : isMulti && answeredCount > 0 ? (
     <span className="dc-status pending">
-      已选 {answeredCount}/{questions.length}
+      {tr("已选")} {answeredCount}/{questions.length}
     </span>
   ) : (
-    <span className="dc-status pending">待确认</span>
+    <span className="dc-status pending">{tr("待确认")}</span>
   );
 
   const legacyChoiceText = isDelegated ? summary || delegateLabel : decision.resolution?.answers?.map(answer =>
     answer.mode === "custom" ? answer.custom_text?.trim() || answer.label : answer.label,
-  ).filter(Boolean).join(" · ") || summary || "已确认";
+  ).filter(Boolean).join(" · ") || summary || tr("已确认");
 
   const checklistAnswers = decision.resolution?.answers?.filter(answer => answer.option_ids) || [];
   const resolvedCount = checklistAnswers.reduce((sum, answer) => sum + (answer.option_ids?.length ?? 0), 0);
   const hasNote = checklistAnswers.some(answer => answer.custom_text);
   const choiceText = checklistAnswers.length
-    ? (resolvedCount || !hasNote ? `已选 ${resolvedCount} 项${hasNote ? " · 含补充说明" : ""}` : "已补充说明")
+    ? (resolvedCount || !hasNote ? tr("已选 {0} 项{1}", resolvedCount, hasNote ? tr(" · 含补充说明") : "") : tr("已补充说明"))
     : legacyChoiceText;
   const selectedCount = hasChecklist && !isMulti ? checklistDraft(singleQ.id).ids.length : 0;
   const minimum = singleQ.min_select ?? 1;
@@ -400,7 +401,7 @@ export function DecisionCard<Id extends number | string>({
 
   const receipt = resolved && <button type="button" className={"dc-receipt" + (hasChecklist ? " dc-check-receipt" : "")}
     id={readOnly ? undefined : `decision-${turnId}`} aria-expanded={resolvedExpanded}
-    aria-label={`已确认：${choiceText}，${resolvedExpanded ? "收起" : "展开"}详情`}
+    aria-label={tr("已确认：{0}，{1}详情", choiceText, resolvedExpanded ? tr("收起") : tr("展开"))}
     onClick={() => setResolvedExpanded(value => !value)}>
     <Check aria-hidden="true" /><span>{choiceText}</span><ChevronDown aria-hidden="true" />
   </button>;
@@ -415,18 +416,18 @@ export function DecisionCard<Id extends number | string>({
         (resolved ? " resolved" : " pending") +
         (submitting ? " submitting" : "")
       }
-      aria-label={decision.title || "确认选项卡"}
+      aria-label={decision.title || tr("确认选项卡")}
     >
       <div className="dc-head">
         <div className="dc-head-title">
           <ListChecks aria-hidden="true" />
-          <span>{(!isMulti && singleQ.prompt) || decision.title || "请确认"}</span>
+          <span>{(!isMulti && singleQ.prompt) || decision.title || tr("请确认")}</span>
         </div>
         {(!inbox || submitting || isMulti) && statusPill}
         {closed && (
           <button type="button" className="dc-action-btn" aria-expanded={true}
             onClick={() => setClosedExpanded(false)}>
-            收起
+            {tr("收起")}
             <ChevronUp aria-hidden="true" />
           </button>
         )}
@@ -448,9 +449,9 @@ export function DecisionCard<Id extends number | string>({
                 setDraft={draft => setChecklistDrafts(previous => ({ ...previous, [q.id]: draft }))}
                 locked={locked} allowNote={canInteract && allowCustom} />
               {isMulti && <span className="dc-check-progress" aria-live="polite">
-                已选 {checklistDraft(q.id).ids.length} / {q.options.length} 项
-                {(q.min_select ?? 1) > 0 && ` · 至少选 ${q.min_select ?? 1} 项`}
-                {q.max_select != null && ` · 最多选 ${q.max_select} 项`}
+                {tr("已选")} {checklistDraft(q.id).ids.length} / {q.options.length} {tr("项")}
+                {(q.min_select ?? 1) > 0 && tr(" · 至少选 {0} 项", q.min_select ?? 1)}
+                {q.max_select != null && tr(" · 最多选 {0} 项", q.max_select)}
               </span>}
             </>}
           </div>;
@@ -509,7 +510,7 @@ export function DecisionCard<Id extends number | string>({
                           <span className="dc-option-top">
                             <span className="dc-option-label">{opt.label}</span>
                             {opt.recommended && (
-                              <span className="dc-rec-badge">推荐</span>
+                              <span className="dc-rec-badge">{tr("推荐")}</span>
                             )}
                           </span>
                           {opt.description && (
@@ -523,7 +524,7 @@ export function DecisionCard<Id extends number | string>({
                         <button
                           type="button"
                           className="dc-inline-confirm"
-                          aria-label={`${dismissMode ? "确认关闭" : "确认选择"}：${opt.label}`}
+                          aria-label={`${dismissMode ? tr("确认关闭") : tr("确认选择")}：${opt.label}`}
                           disabled={dismissMode ? dismissLocked : locked}
                           onClick={(event) => {
                             // A double click on the row can land on the newly shown button.
@@ -533,7 +534,7 @@ export function DecisionCard<Id extends number | string>({
                           }}
                         >
                           <Check aria-hidden="true" />
-                          确认
+                          {tr("确认")}
                         </button>
                       )}
                     </div>
@@ -546,7 +547,7 @@ export function DecisionCard<Id extends number | string>({
                 <div className="dc-resolved-note">
                   <MessageSquareText aria-hidden="true" />
                   <span>
-                    <b>自定义回复：</b>
+                    <b>{tr("自定义回复：")}</b>
                     {resolvedAns.custom_text}
                   </span>
                 </div>
@@ -563,7 +564,7 @@ export function DecisionCard<Id extends number | string>({
                       onClick={() => toggleCustom(q.id)}
                     >
                       <PenLine />
-                      自定义这项回复
+                      {tr("自定义这项回复")}
                     </button>
                   ) : (
                     <div className="dc-custom-box compact">
@@ -571,7 +572,7 @@ export function DecisionCard<Id extends number | string>({
                         rows={2}
                         maxLength={1200}
                         disabled={locked}
-                        placeholder={`针对「${q.prompt.slice(0, 24)}」输入自定义说明…`}
+                        placeholder={tr("针对「{0}」输入自定义说明…", q.prompt.slice(0, 24))}
                         value={
                           draftAns?.mode === "custom" ? draftAns.custom_text : ""
                         }
@@ -592,7 +593,7 @@ export function DecisionCard<Id extends number | string>({
                           disabled={locked}
                           onClick={() => toggleCustom(q.id)}
                         >
-                          取消自定义
+                          {tr("取消自定义")}
                         </button>
                       </div>
                     </div>
@@ -611,7 +612,7 @@ export function DecisionCard<Id extends number | string>({
               rows={2}
               maxLength={1200}
               disabled={locked}
-              placeholder="输入你的补充说明或自定义方案…"
+              placeholder={tr("输入你的补充说明或自定义方案…")}
               value={
                 drafts[singleQ.id]?.mode === "custom"
                   ? (drafts[singleQ.id] as { mode: "custom"; custom_text: string })
@@ -645,7 +646,7 @@ export function DecisionCard<Id extends number | string>({
                 disabled={locked}
                 onClick={() => toggleCustom(singleQ.id)}
               >
-                取消
+                {tr("取消")}
               </button>
               <button
                 type="button"
@@ -665,7 +666,7 @@ export function DecisionCard<Id extends number | string>({
                 onClick={() => submitSingleCustom(singleQ)}
               >
                 <Send />
-                发送回复
+                {tr("发送回复")}
               </button>
             </div>
           </div>
@@ -675,7 +676,7 @@ export function DecisionCard<Id extends number | string>({
         {isDelegated && (
           <div className="dc-resolved-note delegate">
             <Sparkles aria-hidden="true" />
-            <span>已交给助手按最佳判断自主决策并继续执行</span>
+            <span>{tr("已交给助手按最佳判断自主决策并继续执行")}</span>
           </div>
         )}
       </div>
@@ -683,9 +684,9 @@ export function DecisionCard<Id extends number | string>({
       {!resolved && canInteract && (allowCustom || allowDelegate || isMulti || hasChecklist || (!closed && onDismiss)) && (
         <div className="dc-footer">
           {hasChecklist && !isMulti && <span className="dc-check-progress" aria-live="polite">
-            已选 {selectedCount} / {singleQ.options.length} 项
-            {minimum > 0 && ` · 至少选 ${minimum} 项`}
-            {maximum < singleQ.options.length && ` · 最多选 ${maximum} 项`}
+            {tr("已选")} {selectedCount} / {singleQ.options.length} {tr("项")}
+            {minimum > 0 && tr(" · 至少选 {0} 项", minimum)}
+            {maximum < singleQ.options.length && tr(" · 最多选 {0} 项", maximum)}
           </span>}
           <div className="dc-footer-secondary">
             {!isMulti && !hasChecklist && allowCustom && singleQ && (
@@ -699,7 +700,7 @@ export function DecisionCard<Id extends number | string>({
                 onClick={() => toggleCustom(singleQ.id)}
               >
                 <PenLine />
-                自定义回复
+                {tr("自定义回复")}
               </button>
             )}
             {allowDelegate && (
@@ -717,7 +718,7 @@ export function DecisionCard<Id extends number | string>({
               <button type="button" className="dc-action-btn" disabled={dismissLocked}
                 onClick={() => dismiss("cancel")}>
                 <X />
-                取消确认
+                {tr("取消确认")}
               </button>
             )}
           </div>
@@ -730,10 +731,10 @@ export function DecisionCard<Id extends number | string>({
             >
               <Check />
               {hasChecklist && !isMulti
-                ? `${singleQ.submit_label || "确认采纳"} (${selectedCount} 项)`
+                ? tr("{0} ({1} 项)", singleQ.submit_label || tr("确认采纳"), selectedCount)
                 : allAnswered
-                ? "确认提交"
-                : `确认提交 (${answeredCount}/${questions.length})`}
+                ? tr("确认提交")
+                : tr("确认提交 ({0}/{1})", answeredCount, questions.length)}
             </button>
           )}
         </div>

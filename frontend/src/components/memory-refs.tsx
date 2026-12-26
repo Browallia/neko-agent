@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useState } from "react";
 import { ArrowUpRight, Bookmark, ChevronDown } from "lucide-react";
 import { currentMemoryEntry, memoryEntryNotice, memoryRefLabel, memoryRefs, memoryRequest, type MemoryApi,
@@ -17,7 +18,7 @@ export function MemoryRefsCapsule(props: Props) {
   const [open, setOpen] = useState(false);
   if (!items.length) return null;
   return <details className="memory-capsule" onToggle={(event) => setOpen(event.currentTarget.open)}>
-    <summary><Bookmark aria-hidden="true" />参考了 {memoryRefLabel(items)}<ChevronDown aria-hidden="true" /></summary>
+    <summary><Bookmark aria-hidden="true" />{tr("参考了")} {memoryRefLabel(items)}<ChevronDown aria-hidden="true" /></summary>
     {open && <MemoryRefsList {...props} items={items} />}
   </details>;
 }
@@ -66,9 +67,9 @@ function MemoryRefsList({ items, api, signal, revision, changed, notify, openCon
       if (signal.aborted) return;
       if ((error as { status?: number }).status === 409) {
         setMode(undefined);
-        setIssue({ index, text: "这条偏好已变更或存在重复，没有保存。" });
+        setIssue({ index, text: tr("这条偏好已变更或存在重复，没有保存。") });
         changed();
-      } else setIssue({ index, text: "没能保存，请确认内容不为空、不含敏感信息后重试。" });
+      } else setIssue({ index, text: tr("没能保存，请确认内容不为空、不含敏感信息后重试。") });
     } finally { if (!signal.aborted) setBusy(false); }
   }
 
@@ -76,11 +77,11 @@ function MemoryRefsList({ items, api, signal, revision, changed, notify, openCon
     <ul className="memory-list">{items.map((item, index) => {
       if (item.kind === "wiki") return <li key={index} className="memory-row memory-wiki-row">
         <div className="memory-wiki-label">
-          <span className="memory-chip" data-kind="wiki">Wiki 笔记{item.as_of && " · 当时的版本"}</span>
+          <span className="memory-chip" data-kind="wiki">{tr("Wiki 笔记")}{item.as_of && tr(" · 当时的版本")}</span>
           <strong title={item.title}>{item.title}</strong>
         </div>
         <button type="button" className="memory-action is-source" onClick={() => openWiki(item.page_id, item.as_of)}>
-          {item.as_of ? "看旧版" : "打开"}<ArrowUpRight aria-hidden="true" />
+          {item.as_of ? tr("看旧版") : tr("打开")}<ArrowUpRight aria-hidden="true" />
         </button>
       </li>;
       const view = checked === checkKey ? views[item.kind] : undefined;
@@ -92,17 +93,17 @@ function MemoryRefsList({ items, api, signal, revision, changed, notify, openCon
           setExpanded(opened ? -1 : index); setMode(undefined); setIssue(undefined);
         }}>
           <span className="memory-row-head">
-            <span className="memory-chip" data-kind={item.kind}>{item.kind === "profile" ? "关于我" : "回复习惯"}</span>
-            {view && !entry && <small className="memory-meta">后来已改</small>}
+            <span className="memory-chip" data-kind={item.kind}>{item.kind === "profile" ? tr("关于我") : tr("回复习惯")}</span>
+            {view && !entry && <small className="memory-meta">{tr("后来已改")}</small>}
             <ChevronDown aria-hidden="true" />
           </span>
           <span className={opened ? "memory-sr-only" : undefined}><MemoryInlineText text={item.text} clamp links={false} /></span>
         </button>
         {opened && <div className="memory-capsule-detail">
           <p><MemoryInlineText text={item.text} /></p>
-          {checked !== checkKey ? <small role="status">正在核对这条偏好…</small> : !view ? <div className="memory-actions">
-            <small role="status">暂时无法核对。</small><button type="button" className="memory-action" onClick={() => setRetry((n) => n + 1)}>重试</button>
-          </div> : !entry && <small>这条偏好后来已变更，或无法在当前记忆中唯一找到。</small>}
+          {checked !== checkKey ? <small role="status">{tr("正在核对这条偏好…")}</small> : !view ? <div className="memory-actions">
+            <small role="status">{tr("暂时无法核对。")}</small><button type="button" className="memory-action" onClick={() => setRetry((n) => n + 1)}>{tr("重试")}</button>
+          </div> : !entry && <small>{tr("这条偏好后来已变更，或无法在当前记忆中唯一找到。")}</small>}
           {mode === "edit" && entry ? <MemoryEntryEditor original={item.text} busy={busy}
             onSave={(text) => void update(index, item, text)} onCancel={() => { setMode(undefined); setIssue(undefined); }} />
           : mode === "forget" && entry ? <MemoryForgetConfirm busy={busy} onForget={() => void update(index, item)}
@@ -111,13 +112,13 @@ function MemoryRefsList({ items, api, signal, revision, changed, notify, openCon
             excerpt={sourceMatches ? entry?.source_excerpt : undefined} date={sourceMatches ? entry?.updated_at : undefined}
             unavailable={sourceMatches && entry?.message_available === false && Boolean(entry.source_message_id || entry.source_excerpt)}
             api={api} open={openConversation} disabled={busy} actions={entry && <>
-              <button type="button" className="memory-action" disabled={busy} onClick={() => { setIssue(undefined); setMode("edit"); }}>修改</button>
-              <button type="button" className="memory-action is-danger" disabled={busy} onClick={() => { setIssue(undefined); setMode("forget"); }}>忘掉</button>
+              <button type="button" className="memory-action" disabled={busy} onClick={() => { setIssue(undefined); setMode("edit"); }}>{tr("修改")}</button>
+              <button type="button" className="memory-action is-danger" disabled={busy} onClick={() => { setIssue(undefined); setMode("forget"); }}>{tr("忘掉")}</button>
             </>} />}
           {issue?.index === index && <small role="alert">{issue.text}</small>}
         </div>}
       </li>;
     })}</ul>
-    <p className="memory-hint">这是 Neko 回答时参考的内容，不会随你之后的修改而改写。</p>
+    <p className="memory-hint">{tr("这是 Neko 回答时参考的内容，不会随你之后的修改而改写。")}</p>
   </div>;
 }

@@ -1,3 +1,5 @@
+import type { Message } from "../i18n/messages.ts";
+import { tr } from "../i18n/index.ts";
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, History, Undo2 } from "lucide-react";
 import { compactMemoryDate, currentMemoryEntry, isMissingMemoryRoute, memoryEntryNotice, memoryLabels, memoryRequest, sameMemoryVersion, trustDate, type MemoryApi,
@@ -9,12 +11,12 @@ import { MemorySource } from "./memory-source";
 import "./memory-trust.css";
 
 const placeholders = {
-  profile: "记录你的长期偏好、背景或工作习惯…",
-  behavior: "例如：- 回复尽量简短直接\n- 不需要主动提醒",
-  instructions: "例如：日常问答用 DeepSeek，复杂分析用 AGY，写代码用 Codex。",
+  get profile() { return tr("记录你的长期偏好、背景或工作习惯…"); },
+  get behavior() { return tr("例如：- 回复尽量简短直接\n- 不需要主动提醒"); },
+  get instructions() { return tr("例如：日常问答用 DeepSeek，复杂分析用 AGY，写代码用 Codex。"); },
 };
-const sourceNames: Record<string, string> = { user_chat: "来自对话", user_edit: "手动编辑", dreaming: "夜间整理", legacy: "早期记录" };
-const actorNames: Record<string, string> = { assistant: "对话更新", user: "你手动修改", dreaming: "夜间整理", rollback: "恢复旧版本", baseline: "原有版本" };
+const sourceNames: Record<string, string> = { get user_chat() { return tr("来自对话"); }, get user_edit() { return tr("手动编辑"); }, get dreaming() { return tr("夜间整理"); }, get legacy() { return tr("早期记录"); } };
+const actorNames: Record<string, string> = { get assistant() { return tr("对话更新"); }, get user() { return tr("你手动修改"); }, get dreaming() { return tr("夜间整理"); }, get rollback() { return tr("恢复旧版本"); }, get baseline() { return tr("原有版本"); } };
 
 export function MemorySetting({ kind, api, disabled, notify, openConversation, changed, onEntryUndo = changed, sessionSignal, refreshRevision = 0 }: {
   kind: MemoryKind; api: MemoryApi; disabled?: boolean; notify: (notice: MemoryNotice) => void;
@@ -30,7 +32,7 @@ export function MemorySetting({ kind, api, disabled, notify, openConversation, c
   const [search, setSearch] = useState("");
   const [sourceFilter, setSourceFilter] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<Exclude<Message, `${string}{0}${string}`> | "">("");
   const [history, setHistory] = useState(false);
   const [retry, setRetry] = useState(0);
   const [restore, setRestore] = useState<{ id?: number; invalid?: string[] }>();
@@ -85,7 +87,7 @@ export function MemorySetting({ kind, api, disabled, notify, openConversation, c
         // Do not invite a second save if the write succeeded but the metadata refresh fails.
         setText(saved[key]);
         setView({ ...current, content: saved[key], entries: [], can_undo: false });
-        notify({ message: `${label}已保存` });
+        notify({ message: tr("{0}已保存", label) });
         changed();
         try { apply(await memoryRequest<MemoryView>(api, path, signal)); }
         catch {
@@ -102,7 +104,7 @@ export function MemorySetting({ kind, api, disabled, notify, openConversation, c
         apply(next);
         setRestore(undefined);
         setHistory(false);
-        notify({ message: target?.id ? `已恢复「${label}」` : `已撤回「${label}」上次改动` });
+        notify({ message: target?.id ? tr("已恢复「{0}」", label) : tr("已撤回「{0}」上次改动", label) });
         changed();
       }
     } catch (failure) {
@@ -181,59 +183,59 @@ export function MemorySetting({ kind, api, disabled, notify, openConversation, c
 
   const confirmation = restore && <div className="memory-confirm">
     {restore.invalid ? <>
-      <p>这个版本有不再可用的模型分配。当前偏好没有改动。</p>
+      <p>{tr("这个版本有不再可用的模型分配。当前偏好没有改动。")}</p>
       <ul>{restore.invalid.map((line, i) => <li key={i}><MemoryInlineText text={line} /></li>)}</ul>
-    </> : <p>恢复这个版本会替换当前的「{label}」，不会改动其他类别。</p>}
+    </> : <p>{tr("恢复这个版本会替换当前的「")}{label}{tr("」，不会改动其他类别。")}</p>}
     <div className="memory-actions">
       <button type="button" className="primary" disabled={busy || disabled || outdated} onClick={() => void write("restore", restore)}>
-        {restore.invalid ? "跳过不可用项并恢复" : "确认恢复"}
+        {restore.invalid ? tr("跳过不可用项并恢复") : tr("确认恢复")}
       </button>
-      <button type="button" className="memory-action" disabled={busy} onClick={() => { setRestore(undefined); setError(""); }}>取消</button>
+      <button type="button" className="memory-action" disabled={busy} onClick={() => { setRestore(undefined); setError(""); }}>{tr("取消")}</button>
     </div>
   </div>;
   const status = <>
-    {error && <p className="memory-error" role="alert">{error}</p>}
-    {busy && <small role="status">正在处理…</small>}
+    {error && <p className="memory-error" role="alert">{tr(error)}</p>}
+    {busy && <small role="status">{tr("正在处理…")}</small>}
     {error && (!view || outdated) && <button type="button" className="memory-action" disabled={busy} onClick={() => {
-      if (dirty && !window.confirm("重新读取会丢弃未保存的草稿。继续吗？")) return;
+      if (dirty && !window.confirm(tr("重新读取会丢弃未保存的草稿。继续吗？"))) return;
       setHistory(false); setRestore(undefined); setRetry((n) => n + 1);
-    }}>重新读取</button>}
+    }}>{tr("重新读取")}</button>}
   </>;
 
   return <section className="memory-setting" aria-label={label}>
     <div className="memory-setting-tools">
-      <div className="memory-switch" role="group" aria-label={`${label}显示方式`}>
-        <button type="button" aria-pressed={!editing} onClick={() => changeView(false)}>条目{view && ` ${view.entries.length}`}</button>
-        <button type="button" aria-pressed={editing} onClick={() => changeView(true)}>纯文本</button>
+      <div className="memory-switch" role="group" aria-label={tr("{0}显示方式", label)}>
+        <button type="button" aria-pressed={!editing} onClick={() => changeView(false)}>{tr("条目")}{view && ` ${view.entries.length}`}</button>
+        <button type="button" aria-pressed={editing} onClick={() => changeView(true)}>{tr("纯文本")}</button>
       </div>
       <div className="memory-tool-actions">
         <button type="button" className="memory-action" disabled={!view || busy} onClick={() => { if (!outdated) setError(""); setHistory(true); setRestore(undefined); }}>
-          <History aria-hidden="true" />历史
+          <History aria-hidden="true" />{tr("历史")}
         </button>
-        <button type="button" className="memory-action" title="撤回上次改动" disabled={!view?.can_undo || dirty || busy || disabled || outdated || Boolean(restore)}
-          onClick={() => void write("restore")}><Undo2 aria-hidden="true" />撤回</button>
+        <button type="button" className="memory-action" title={tr("撤回上次改动")} disabled={!view?.can_undo || dirty || busy || disabled || outdated || Boolean(restore)}
+          onClick={() => void write("restore")}><Undo2 aria-hidden="true" />{tr("撤回")}</button>
       </div>
     </div>
     {!history && <>{status}{confirmation}</>}
-    {dirty && !editing && <p className="memory-hint">有未保存的草稿，切回纯文本可继续编辑。</p>}
+    {dirty && !editing && <p className="memory-hint">{tr("有未保存的草稿，切回纯文本可继续编辑。")}</p>}
     {view && (editing ? <>
       <textarea rows={7} className="memory-editor memory-full-editor" aria-label={label} autoFocus
         placeholder={placeholders[kind]} disabled={busy || disabled} maxLength={kind === "instructions" ? 16000 : 8192}
         value={text} onChange={(event) => setText(event.target.value)} />
       <div className="memory-actions memory-edit-actions">
-        {dirty && <button type="button" className="memory-action" disabled={busy} onClick={() => setText(view.content)}>放弃草稿</button>}
-        <button type="button" className="primary" disabled={!dirty || busy || disabled || outdated} onClick={() => void write("save")}>保存{label}</button>
+        {dirty && <button type="button" className="memory-action" disabled={busy} onClick={() => setText(view.content)}>{tr("放弃草稿")}</button>}
+        <button type="button" className="primary" disabled={!dirty || busy || disabled || outdated} onClick={() => void write("save")}>{tr("保存")}{label}</button>
       </div>
     </> : view.entries.length ? <>
       {longList && <div className="memory-filters">
-        <input type="search" aria-label="筛选记忆" placeholder="筛选记忆…" value={search} onChange={event => { setSearch(event.target.value); setEntryMode(undefined); }} />
-        <div className="memory-actions" role="group" aria-label="按来源筛选">
-          {[["", "全部"], ...Object.entries(sourceNames).filter(([type]) => type !== "legacy")].map(([type, name]) =>
+        <input type="search" aria-label={tr("筛选记忆")} placeholder={tr("筛选记忆…")} value={search} onChange={event => { setSearch(event.target.value); setEntryMode(undefined); }} />
+        <div className="memory-actions" role="group" aria-label={tr("按来源筛选")}>
+          {[["", tr("全部")], ...Object.entries(sourceNames).filter(([type]) => type !== "legacy")].map(([type, name]) =>
             <button key={type} type="button" className="memory-action" aria-pressed={sourceFilter === type}
               onClick={() => { setSourceFilter(type); setEntryMode(undefined); }}>{name}</button>)}
         </div>
       </div>}
-      {!entries?.length && <p className="memory-hint">没找到符合条件的记忆。</p>}
+      {!entries?.length && <p className="memory-hint">{tr("没找到符合条件的记忆。")}</p>}
       <ul className="memory-list">{entries?.map((entry) => {
         const key = `${entry.line_no}:${entry.text}`;
         const opened = expanded === key;
@@ -249,7 +251,7 @@ export function MemorySetting({ kind, api, disabled, notify, openConversation, c
               <ChevronDown aria-hidden="true" />
             </span>
             {!opened && <small className="memory-meta">
-              {sourceNames[entry.source_type] ?? "来源未记录"}{updated && ` · ${updated}`}{hasSource && " · 有原话"}
+              {sourceNames[entry.source_type] ?? tr("来源未记录")}{updated && ` · ${updated}`}{hasSource && tr(" · 有原话")}
             </small>}
           </button>
           {opened && <div className="memory-setting-detail">
@@ -258,24 +260,24 @@ export function MemorySetting({ kind, api, disabled, notify, openConversation, c
               api={api} open={openConversation} variant="card" disabled={busy}
               unavailable={entry.message_available === false && hasSource} />
             {kind === "instructions" ? <div className="memory-actions memory-entry-actions memory-edit-actions">
-              <button type="button" className="memory-action" disabled={busy || disabled} onClick={() => changeView(true)}>去纯文本编辑</button>
+              <button type="button" className="memory-action" disabled={busy || disabled} onClick={() => changeView(true)}>{tr("去纯文本编辑")}</button>
             </div> : entryMode === "edit" ? <MemoryEntryEditor original={entry.text} busy={Boolean(writeDisabled)}
               onSave={value => void writeEntry(entry, value)} onCancel={() => setEntryMode(undefined)} />
             : entryMode === "forget" ? <MemoryForgetConfirm busy={Boolean(writeDisabled)}
               onForget={() => void writeEntry(entry)} onCancel={() => setEntryMode(undefined)} />
             : <div className="memory-actions memory-entry-actions memory-edit-actions">
-              <button type="button" className="memory-action" disabled={writeDisabled} onClick={() => setEntryMode("edit")}>修改</button>
-              <button type="button" className="memory-action is-danger" disabled={writeDisabled} onClick={() => setEntryMode("forget")}>忘掉</button>
+              <button type="button" className="memory-action" disabled={writeDisabled} onClick={() => setEntryMode("edit")}>{tr("修改")}</button>
+              <button type="button" className="memory-action is-danger" disabled={writeDisabled} onClick={() => setEntryMode("forget")}>{tr("忘掉")}</button>
             </div>}
           </div>}
         </li>;
       })}</ul>
-    </> : <p className="memory-hint">暂无可单独查看的条目。切换到「纯文本」即可查看或编辑完整内容。</p>)}
+    </> : <p className="memory-hint">{tr("暂无可单独查看的条目。切换到「纯文本」即可查看或编辑完整内容。")}</p>)}
     {history && <MemoryHistory api={api} path={path} label={label} busy={busy} disabled={dirty || disabled || outdated}
       openConversation={openConversation} restoring={restore?.id} onSelect={(id) => { setRestore(id == null ? undefined : { id }); if (!outdated) setError(""); }}
       onDismiss={() => { setHistory(false); setRestore(undefined); if (!outdated) setError(""); }}>
       {status}{confirmation}
-      {dirty && <p className="memory-hint">请先保存或放弃草稿，再恢复历史版本。</p>}
+      {dirty && <p className="memory-hint">{tr("请先保存或放弃草稿，再恢复历史版本。")}</p>}
     </MemoryHistory>}
   </section>;
 }
@@ -296,26 +298,26 @@ function MemoryHistory({ api, path, label, busy, disabled, restoring, onSelect, 
       .then(({ snapshots }) => setItems(snapshots)).catch(() => { if (!controller.signal.aborted) setError(true); });
     return () => controller.abort();
   }, [api, path, retry]);
-  return <ModalDialog sheet className="memory-history" aria-label={`${label} · 历史版本`} onDismiss={onDismiss}
+  return <ModalDialog sheet className="memory-history" aria-label={tr("{0} · 历史版本", label)} onDismiss={onDismiss}
     onCancel={(event) => { if (busy) event.preventDefault(); }}>
-    <header data-sheet-header><SheetHandle /><h2>{label} · 历史版本</h2><DialogClose /></header>
+    <header data-sheet-header><SheetHandle /><h2>{label} {tr("· 历史版本")}</h2><DialogClose /></header>
     <div className="memory-history-body">
-      <p className="memory-hint">选一条记录，查看这次加了什么、删了什么。</p>
-      {error ? <div className="memory-actions"><p role="alert">没能读取历史版本。</p>
-        <button type="button" className="memory-action" onClick={() => setRetry((n) => n + 1)}>重试</button></div>
-        : !items ? <p role="status">正在读取历史版本…</p> : !items.length && <p role="status">还没有历史版本。</p>}
+      <p className="memory-hint">{tr("选一条记录，查看这次加了什么、删了什么。")}</p>
+      {error ? <div className="memory-actions"><p role="alert">{tr("没能读取历史版本。")}</p>
+        <button type="button" className="memory-action" onClick={() => setRetry((n) => n + 1)}>{tr("重试")}</button></div>
+        : !items ? <p role="status">{tr("正在读取历史版本…")}</p> : !items.length && <p role="status">{tr("还没有历史版本。")}</p>}
       <ol className="memory-list">{items?.map((item, i) => <li key={item.id}>
         <button type="button" className="memory-action memory-history-item" aria-expanded={selected === item.id} disabled={busy}
           onClick={() => { setSelected(selected === item.id ? undefined : item.id); onSelect(); }}>
-          <strong>{actorNames[item.actor] ?? "内容更新"}</strong><time dateTime={item.created_at}>{trustDate(item.created_at)}</time>
+          <strong>{actorNames[item.actor] ?? tr("内容更新")}</strong><time dateTime={item.created_at}>{trustDate(item.created_at)}</time>
         </button>
         {selected === item.id && <div className="memory-history-detail">
-          {i === items.length - 1 ? <p className="memory-hint">这是最早保留的版本，以下为当时的内容。</p>
-            : !item.added_lines.length && !item.removed_lines.length && <p className="memory-hint">没有文字增删。</p>}
+          {i === items.length - 1 ? <p className="memory-hint">{tr("这是最早保留的版本，以下为当时的内容。")}</p>
+            : !item.added_lines.length && !item.removed_lines.length && <p className="memory-hint">{tr("没有文字增删。")}</p>}
           <MemoryDiff added={item.added_lines} removed={item.removed_lines} baseline={i === items.length - 1} />
           <MemorySource key={item.source_message_id} id={item.source_message_id} api={api} open={openConversation} disabled={busy} />
           {restoring === item.id ? children : <button type="button" className="memory-action" disabled={disabled || busy}
-            onClick={() => onSelect(item.id)}>恢复到此版本</button>}
+            onClick={() => onSelect(item.id)}>{tr("恢复到此版本")}</button>}
         </div>}
       </li>)}</ol>
       {restoring === undefined && children}
@@ -325,7 +327,7 @@ function MemoryHistory({ api, path, label, busy, disabled, restoring, onSelect, 
 
 function MemoryDiff({ added, removed, baseline }: { added: string[]; removed: string[]; baseline: boolean }) {
   return <div className="trust-diff">
-    {!baseline && !!removed.length && <section><h4>删去</h4>{removed.map((line, i) => <p className="trust-removed" key={i}><MemoryInlineText text={line || "（空行）"} stripBullet /></p>)}</section>}
-    {!!added.length && <section><h4>{baseline ? "当时的内容" : "加入"}</h4>{added.map((line, i) => <p className={baseline ? "" : "trust-added"} key={i}><MemoryInlineText text={line || "（空行）"} stripBullet /></p>)}</section>}
+    {!baseline && !!removed.length && <section><h4>{tr("删去")}</h4>{removed.map((line, i) => <p className="trust-removed" key={i}><MemoryInlineText text={line || tr("（空行）")} stripBullet /></p>)}</section>}
+    {!!added.length && <section><h4>{baseline ? tr("当时的内容") : tr("加入")}</h4>{added.map((line, i) => <p className={baseline ? "" : "trust-added"} key={i}><MemoryInlineText text={line || tr("（空行）")} stripBullet /></p>)}</section>}
   </div>;
 }

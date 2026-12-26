@@ -1,3 +1,4 @@
+import { tr, getLocale, subscribeLanguage, type Locale } from "../i18n/index.ts";
 import type { Api } from "../components/plugins";
 import type { SubscribeEvents } from "../hooks/use-events";
 import { APPEARANCE_ATTRIBUTES, currentResolvedTheme, readSandboxThemeAliases } from "../lib/theme.ts";
@@ -32,7 +33,7 @@ function pickHeaders(headers: HeadersInit | undefined, allowed: string[]) {
 
 function scopedPath(pluginId: string, path: string) {
   if (!PLUGIN_ID.test(pluginId) || typeof path !== "string" || path.length > 8192 || /[\s\\#\u0000-\u001f\u007f-\u009f]/u.test(path)) {
-    throw Error("无效的插件 API 路径");
+    throw Error(tr("无效的插件 API 路径"));
   }
   const prefix = `plugins/${pluginId}/api/`;
   const full = path.startsWith("/api/" + prefix) ? path.slice(5) : path;
@@ -43,11 +44,11 @@ function scopedPath(pluginId: string, path: string) {
   if (!pathname || /^[/.]/.test(pathname) ||
     pathname.includes("..") || pathname.includes("//") || /(?:^|\/)\.(?:\/|$)/.test(pathname) ||
     /[:;]|%(?:2e|2f|5c|25|3f|23|3a|3b|0[0-9a-f]|1[0-9a-f]|7f)/i.test(pathname)) {
-    throw Error("插件 API 路径超出作用域");
+    throw Error(tr("插件 API 路径超出作用域"));
   }
   const decoded = decodeURIComponent(pathname);
   if (/[\s\u0000-\u001f\u007f-\u009f]/u.test(decoded) || /^(?:plugins|api)(?:\/|$)/i.test(decoded)) {
-    throw Error("插件 API 路径超出作用域");
+    throw Error(tr("插件 API 路径超出作用域"));
   }
   return prefix + relative;
 }
@@ -59,7 +60,7 @@ function pluginRequest(path: string, pluginId: string, init: PluginRequest = {})
   const bytes = body == null ? 0 : typeof body === "string" ? encoder.encode(body).byteLength :
     body instanceof Blob ? body.size : body instanceof ArrayBuffer || ArrayBuffer.isView(body) ? body.byteLength : Infinity;
   if (!METHODS.includes(method) || bytes > MAX_REQUEST_BYTES || (method === "GET" && body != null)) {
-    throw Error("不支持的插件请求方法或请求体");
+    throw Error(tr("不支持的插件请求方法或请求体"));
   }
   return [url, { method, headers: pickHeaders(init.headers, REQUEST_HEADERS), body: body as BodyInit, redirect: "error", credentials: "omit" }];
 }
@@ -69,11 +70,11 @@ export function createScopedPluginApi(pluginId: string, fetchHost: Api, options:
 } = {}): HostBridge["api"]["fetch"] {
   let active = 0;
   return async (path, init) => {
-    if (options.allowed === false) throw Error("插件未声明 API 能力");
+    if (options.allowed === false) throw Error(tr("插件未声明 API 能力"));
     const [url, sanitized] = pluginRequest(path, pluginId, init);
     const signal = options.signal && init?.signal ? AbortSignal.any([options.signal, init.signal]) : options.signal ?? init?.signal;
     signal?.throwIfAborted();
-    if (active >= MAX_REQUESTS) throw Error("插件 API 在途请求过多");
+    if (active >= MAX_REQUESTS) throw Error(tr("插件 API 在途请求过多"));
     active++;
     let released = false;
     function release() {
@@ -87,7 +88,7 @@ export function createScopedPluginApi(pluginId: string, fetchHost: Api, options:
       const response = await fetchHost(url, { ...sanitized, signal });
       if (response.status === 401) {
         options.onUnauthorized?.();
-        throw Error("工作台的访问令牌已失效");
+        throw Error(tr("工作台的访问令牌已失效"));
       }
       signal?.throwIfAborted();
       const headers = pickHeaders(response.headers, RESPONSE_HEADERS);
@@ -179,24 +180,24 @@ export function clearPluginUiStorage(pluginId: string) {
 }
 
 export function createPluginStorage(pluginId: string, storage: Pick<Storage, "getItem" | "setItem">, signal?: AbortSignal): HostBridge["storage"] {
-  if (!PLUGIN_ID.test(pluginId)) throw Error("无效的插件 ID");
+  if (!PLUGIN_ID.test(pluginId)) throw Error(tr("无效的插件 ID"));
   const namespace = storageKey(pluginId);
   function values(key: string) {
     signal?.throwIfAborted();
-    if (typeof key !== "string" || !/^[a-z0-9_.:-]{1,120}$/i.test(key)) throw Error("无效的工作台存储键");
+    if (typeof key !== "string" || !/^[a-z0-9_.:-]{1,120}$/i.test(key)) throw Error(tr("无效的工作台存储键"));
     const raw = JSON.parse(storage.getItem(namespace) ?? "[]") as [string, string][];
     return new Map(raw);
   }
   function save(items: Map<string, string>) {
     let bytes = 0;
     for (const [k, v] of items) bytes += encoder.encode(k).byteLength + encoder.encode(v).byteLength;
-    if (items.size > 32 || bytes > 64 * 1024) throw Error("工作台存储配额为 64 KiB、最多 32 个键");
+    if (items.size > 32 || bytes > 64 * 1024) throw Error(tr("工作台存储配额为 64 KiB、最多 32 个键"));
     storage.setItem(namespace, JSON.stringify([...items]));
   }
   return {
     async get(key) { return values(key).get(key) ?? null; },
     async set(key, value) {
-      if (typeof value !== "string" || value.length > 64 * 1024) throw Error("无效的工作台存储值");
+      if (typeof value !== "string" || value.length > 64 * 1024) throw Error(tr("无效的工作台存储值"));
       save(values(key).set(key, value));
     },
     async remove(key) {
@@ -262,6 +263,13 @@ export function createHostBridge(options: {
   const scopedEvents = createScopedPluginEvents(pluginId, options.subscribeEvents, signal);
   const routeListeners = new Set<(hash: string) => void>();
   const themeListeners = new Set<(theme: ThemeSnapshot) => void>();
+  const localeListeners = new Set<(locale: Locale) => void>();
+  let locale = getLocale();
+  const stopLocale = subscribeLanguage(() => {
+    if (locale === getLocale()) return;
+    locale = getLocale();
+    for (const listener of localeListeners) listener(locale);
+  });
   let theme = readTheme();
   let hash = ownWorkbenchHash(routeHash, options.hash) ? options.hash : routeHash;
   let lastCompose = -Infinity;
@@ -272,6 +280,8 @@ export function createHostBridge(options: {
   });
   signal.addEventListener("abort", () => {
     stopTheme();
+    stopLocale();
+    localeListeners.clear();
     routeListeners.clear();
     themeListeners.clear();
   }, { once: true });
@@ -292,15 +302,15 @@ export function createHostBridge(options: {
     events: { subscribe: scopedEvents },
     chat: { async compose(payload) {
       signal.throwIfAborted();
-      if (window.navigator.userActivation?.isActive === false) throw Error("请从工作台交互发起草稿");
-      if (!payload || (payload.mode !== undefined && payload.mode !== "preserve")) throw Error("无效的插件草稿请求");
+      if (window.navigator.userActivation?.isActive === false) throw Error(tr("请从工作台交互发起草稿"));
+      if (!payload || (payload.mode !== undefined && payload.mode !== "preserve")) throw Error(tr("无效的插件草稿请求"));
       const label = text(payload.quote?.label, 80);
       const link = payload.quote?.deep_link;
       const quote = label ? { label, summary: text(payload.quote?.summary, 400), entity_ref: text(payload.quote?.entity_ref, 120),
         deep_link: ownWorkbenchHash(routeHash, link) ? link : undefined } : undefined;
       const draft = text(payload.text, 1800, true);
-      if (!draft && !quote) throw Error("插件草稿为空");
-      if (performance.now() - lastCompose < 500) throw Error("插件草稿请求过于频繁");
+      if (!draft && !quote) throw Error(tr("插件草稿为空"));
+      if (performance.now() - lastCompose < 500) throw Error(tr("插件草稿请求过于频繁"));
       lastCompose = performance.now();
       actions.compose({ pluginId, pluginName, returnHash: quote?.deep_link ?? hash, text: draft, quote });
     } },
@@ -308,7 +318,7 @@ export function createHostBridge(options: {
       getHash: () => hash,
       async setHash(value) {
         signal.throwIfAborted();
-        if (!ownWorkbenchHash(routeHash, value)) throw Error("路由超出当前工作台作用域");
+        if (!ownWorkbenchHash(routeHash, value)) throw Error(tr("路由超出当前工作台作用域"));
         actions.writeHash(value);
       },
       async openHostRoute(target) {
@@ -321,10 +331,11 @@ export function createHostBridge(options: {
           actions.openHostRoute({ kind: "wiki", page_id: target.page_id });
         } else if (target?.kind === "plugin_settings") {
           actions.openHostRoute({ kind: "plugin_settings" });
-        } else throw Error("无效的宿主路由");
+        } else throw Error(tr("无效的宿主路由"));
       },
       subscribe: listener => subscribe(routeListeners, listener),
     },
+    locale: { get: () => locale, subscribe: listener => subscribe(localeListeners, listener) },
     theme: { get: () => theme, subscribe: listener => subscribe(themeListeners, listener) },
     storage: createPluginStorage(pluginId, {
       getItem: key => window.localStorage.getItem(key), setItem: (key, value) => window.localStorage.setItem(key, value),
@@ -336,15 +347,15 @@ export function createHostBridge(options: {
       async openView(id, params = {}) {
         signal.throwIfAborted();
         if (!options.viewIds.includes(id) || !params || typeof params !== "object" || Array.isArray(params) ||
-          JSON.stringify(params).length > 8192) throw Error("无效的插件看板或参数");
+          JSON.stringify(params).length > 8192) throw Error(tr("无效的插件看板或参数"));
         await actions.openView(id, params, signal);
       },
       async copyText(value, label) {
         signal.throwIfAborted();
-        if (typeof value !== "string" || value.length > 8192 || encoder.encode(value).byteLength > 8192) throw Error("剪贴板文本超出 8 KiB");
-        if (!navigator.clipboard) throw Error("当前浏览器环境不可访问剪贴板");
+        if (typeof value !== "string" || value.length > 8192 || encoder.encode(value).byteLength > 8192) throw Error(tr("剪贴板文本超出 8 KiB"));
+        if (!navigator.clipboard) throw Error(tr("当前浏览器环境不可访问剪贴板"));
         await navigator.clipboard.writeText(value);
-        if (!signal.aborted) notify(text(label, 100) || "已复制到剪贴板", "ok");
+        if (!signal.aborted) notify(text(label, 100) || tr("已复制到剪贴板"), "ok");
       },
     },
   };
@@ -370,6 +381,7 @@ export function connectWorkbenchPort(port: MessagePort, bridge: HostBridge, boot
   const pending = new Set<number>();
   const post = (message: object) => { if (!signal.aborted) port.postMessage(message); };
   const subscribe = [bridge.events.subscribe(value => post({ type: "event", value })),
+    bridge.locale.subscribe(value => post({ type: "locale", value })),
     bridge.theme.subscribe(value => post({ type: "theme", value })),
     bridge.nav.subscribe(value => post({ type: "hash", value }))];
   const cancel = (id: number) => {
@@ -391,7 +403,7 @@ export function connectWorkbenchPort(port: MessagePort, bridge: HostBridge, boot
   async function dispatch(method: string, args: unknown[], id: number) {
     switch (method) {
       case "api.open": {
-        if (requests.size >= MAX_REQUESTS || requests.has(id)) throw Error("插件 API 在途请求过多");
+        if (requests.size >= MAX_REQUESTS || requests.has(id)) throw Error(tr("插件 API 在途请求过多"));
         const request: RpcFetch = { controller: new AbortController() };
         requests.set(id, request);
         try {
@@ -412,7 +424,7 @@ export function connectWorkbenchPort(port: MessagePort, bridge: HostBridge, boot
       case "api.read": {
         const key = args[0] as number;
         const request = requests.get(key);
-        if (!request?.reader || request.reading) throw Error("请求流不可用");
+        if (!request?.reader || request.reading) throw Error(tr("请求流不可用"));
         request.reading = true;
         try {
           const result = await request.reader.read();
@@ -433,7 +445,7 @@ export function connectWorkbenchPort(port: MessagePort, bridge: HostBridge, boot
       case "ui.toast": return bridge.ui.toast(args[0] as string, args[1] as ToastTone);
       case "ui.openView": return bridge.ui.openView(args[0] as string, args[1] as Record<string, unknown>);
       case "ui.copyText": return bridge.ui.copyText(args[0] as string, args[1] as string);
-      default: throw Error("不支持的工作台操作");
+      default: throw Error(tr("不支持的工作台操作"));
     }
   }
   port.onmessage = async ({ data }) => {
@@ -450,7 +462,7 @@ export function connectWorkbenchPort(port: MessagePort, bridge: HostBridge, boot
     const { id, method, args } = data;
     if (data.type !== "rpc" || !Number.isSafeInteger(id) || id < 1 || pending.has(id) || !Array.isArray(args) || args.length > 2) return;
     if (pending.size >= 64 && method !== "api.cancel") {
-      post({ type: "result", id, error: "工作台请求过多" });
+      post({ type: "result", id, error: tr("工作台请求过多") });
       return;
     }
     pending.add(id);
@@ -458,10 +470,10 @@ export function connectWorkbenchPort(port: MessagePort, bridge: HostBridge, boot
       post({ type: "result", id, value: await dispatch(method, args, id) });
     } catch {
       // Never relay raw host errors, which may contain request paths or secrets.
-      post({ type: "result", id, error: "工作台操作未完成：请求无效、超出配额或已取消" });
+      post({ type: "result", id, error: tr("工作台操作未完成：请求无效、超出配额或已取消") });
     } finally { pending.delete(id); }
   };
-  post({ type: "boot", ...boot, hash: bridge.nav.getHash(), theme: bridge.theme.get() });
+  post({ type: "boot", ...boot, hash: bridge.nav.getHash(), theme: bridge.theme.get(), locale: bridge.locale.get() });
   return close;
 }
 
@@ -479,6 +491,13 @@ function sandboxBootstrap(token: string, parentOrigin: string, consume: typeof c
     const port = event.ports[0];
     let id = 0;
     let hash = "";
+    let locale: Locale = "zh-CN";
+    const localeListeners = new Set<(value: Locale) => void>();
+    function applyLocale(value: Locale) {
+      locale = value;
+      document.documentElement.lang = value;
+      emit(localeListeners, value);
+    }
     let theme: ThemeSnapshot;
     let booted = false;
     let closed = false;
@@ -550,6 +569,7 @@ function sandboxBootstrap(token: string, parentOrigin: string, consume: typeof c
         Promise.reject(Error("请从工作台交互发起草稿")) : rpc("chat.compose", [value]) },
       nav: { getHash: () => hash, subscribe: listener => subscribe(hashListeners, listener),
         setHash: value => rpc("nav.setHash", [value]), openHostRoute: value => rpc("nav.openHostRoute", [value]) },
+      locale: { get: () => locale, subscribe: listener => subscribe(localeListeners, listener) },
       theme: { get: () => theme, subscribe: listener => subscribe(themeListeners, listener) },
       storage: { get: key => rpc("storage.get", [key]), set: (key, value) => rpc("storage.set", [key, value]),
         remove: key => rpc("storage.remove", [key]) },
@@ -561,6 +581,7 @@ function sandboxBootstrap(token: string, parentOrigin: string, consume: typeof c
       if (data.type === "boot" && !booted) {
         booted = true;
         hash = data.hash;
+        applyLocale(data.locale);
         applyTheme(data.theme);
         const style = document.createElement("style");
         style.textContent = data.css;
@@ -583,6 +604,7 @@ function sandboxBootstrap(token: string, parentOrigin: string, consume: typeof c
         if (data.error) request.reject(Error(data.error));
         else request.resolve(data.value);
       } else if (data.type === "event") emit(eventListeners, data.value);
+      else if (data.type === "locale") applyLocale(data.value);
       else if (data.type === "theme") applyTheme(data.value);
       else if (data.type === "hash") { hash = data.value; emit(hashListeners, hash); }
     };
@@ -604,5 +626,5 @@ export function sandboxWorkbenchDocument(token: string, nonce: string, parentOri
   const csp = `default-src 'none'; script-src 'nonce-${nonce}' blob:; style-src 'unsafe-inline'; img-src data: blob:; ` +
     "font-src data:; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; base-uri 'none'; form-action 'none'";
   // A literal loader avoids bundler helpers leaking into the serialized closure.
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>html,body{margin:0;background:var(--bg-canvas);color:var(--text-primary);font-family:var(--font-sans,system-ui)}*,*::before,*::after{box-sizing:border-box}</style></head><body><main id="workbench"></main><script nonce="${nonce}">(${sandboxBootstrap.toString()})(${JSON.stringify(token)},${JSON.stringify(parentOrigin).replace(/</g, "\\u003c")},(${consumeResponse.toString()}),url=>import(url));</script></body></html>`;
+  return `<!DOCTYPE html><html lang="${getLocale()}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>html,body{margin:0;background:var(--bg-canvas);color:var(--text-primary);font-family:var(--font-sans,system-ui)}*,*::before,*::after{box-sizing:border-box}</style></head><body><main id="workbench"></main><script nonce="${nonce}">(${sandboxBootstrap.toString()})(${JSON.stringify(token)},${JSON.stringify(parentOrigin).replace(/</g, "\\u003c")},(${consumeResponse.toString()}),url=>import(url));</script></body></html>`;
 }

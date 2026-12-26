@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowUpRight, Check, ChevronDown, Lock, Moon } from "lucide-react";
 import {
@@ -111,7 +112,7 @@ function DecisionRowActions({ item, onSubmit, onDismiss }: {
     try {
       await action();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "提交失败，请重试");
+      setError(cause instanceof Error ? cause.message : tr("提交失败，请重试"));
     } finally {
       inFlight.current = false;
       setSubmitting(false);
@@ -198,21 +199,21 @@ export function PendingInboxDrawer(props: Props) {
     const approval = item.kind === "approval" ? item.approval : undefined;
     const card = item.kind === "decision" ? item.decision : undefined;
     const plugin = card?.attention_source;
-    const label = plugin ? (props.pluginNames[plugin.plugin_id] ? `${props.pluginNames[plugin.plugin_id]} · 插件` : "插件提醒")
-      : card?.preference_conflict ? "偏好冲突" : card?.circuit_break ? "继续处理前确认" : "需要你选择";
+    const label = plugin ? (props.pluginNames[plugin.plugin_id] ? tr("{0} · 插件", props.pluginNames[plugin.plugin_id]) : tr("插件提醒"))
+      : card?.preference_conflict ? tr("偏好冲突") : card?.circuit_break ? tr("继续处理前确认") : tr("需要你选择");
     return (
       <InboxRow key={row.item_uid} item={item} live={Boolean(current)} receipt={receipt}
         clientId={clientId} held={held} hoverBlocked={hoverBlocked} onCollapse={trackCollapse} onRemove={remove}>
         <article className={`decision-inbox-card${approval ? " high-risk" : ""}`}>
           <div className="decision-inbox-meta">
             {card && <strong className={card.attention_source ? "plugin" : ""}>{label}</strong>}
-            {!card?.attention_source && <span>{item.subtask_id ? `子任务 #${item.subtask_id}` : "主会话"}</span>}
+            {!card?.attention_source && <span>{item.subtask_id ? tr("子任务 #{0}", item.subtask_id) : tr("主会话")}</span>}
             <div className="decision-inbox-links">
               {!!(item.message_id || (approval && item.subtask_id)) &&
                 <button type="button" onClick={() => locate(item, !item.message_id)}>
-                  定位原文 <ArrowUpRight size={13} aria-hidden="true" />
+                  {tr("定位原文")} <ArrowUpRight size={13} aria-hidden="true" />
                 </button>}
-              {approval && item.subtask_id && !!item.message_id && <button type="button" onClick={() => locate(item, true)}>看子任务 <ArrowUpRight size={13} aria-hidden="true" /></button>}
+              {approval && item.subtask_id && !!item.message_id && <button type="button" onClick={() => locate(item, true)}>{tr("看子任务")} <ArrowUpRight size={13} aria-hidden="true" /></button>}
             </div>
           </div>
           {item.kind === "approval"
@@ -225,14 +226,14 @@ export function PendingInboxDrawer(props: Props) {
 
   return (
     <ModalDialog ref={dialog} className="decision-inbox" data-neko-protected="approval-card"
-      sheet aria-label="待我拍板" onDismiss={onClose}>
+      sheet aria-label={tr("待我拍板")} onDismiss={onClose}>
       <header className="decision-inbox-head" data-sheet-header>
         <SheetHandle />
         <div>
-          <h2>待我拍板 {items.length > 0 && <span>{items.length} 项待确认</span>}</h2>
-          <p>需要你决定的事，可以直接在这里处理</p>
+          <h2>{tr("待我拍板")} {items.length > 0 && <span>{items.length} {tr("项待确认")}</span>}</h2>
+          <p>{tr("需要你决定的事，可以直接在这里处理")}</p>
         </div>
-        <span className="decision-inbox-swipe-hint">下滑可关闭</span>
+        <span className="decision-inbox-swipe-hint">{tr("下滑可关闭")}</span>
         <DialogClose />
       </header>
       <div className="decision-inbox-body" ref={scroller} inert={collapsingRows.size > 0}
@@ -248,28 +249,28 @@ export function PendingInboxDrawer(props: Props) {
         {recent.map(renderRow)}
         {!!older.length && <div className="decision-inbox-older">
           <button type="button" aria-expanded={olderOpen} onClick={() => setOlderOpen(open => !open)}>
-            较早未处理 · {older.length} 项 <ChevronDown size={15} />
+            {tr("较早未处理 ·")} {older.length} {tr("项")} <ChevronDown size={15} />
           </button>
           {olderOpen && <>
             {older.map((row, index) => renderRow(row, recent.length + index))}
-            <button type="button" onClick={() => setOlderOpen(false)}>全部收起</button>
+            <button type="button" onClick={() => setOlderOpen(false)}>{tr("全部收起")}</button>
           </>}
         </div>}
         {!rows.length && !items.length && <p className="decision-inbox-complete" role="status">
-          <Check size={17} aria-hidden="true" /> 全部拍板完成
+          <Check size={17} aria-hidden="true" /> {tr("全部拍板完成")}
         </p>}
       </div>
       {!!incoming.length && <button type="button" className="decision-inbox-new" onClick={() => {
         setRows(previous => previous.some(row => !live.has(row.item_uid))
           ? [...previous, ...sortInbox(incoming)] : sortInbox(items));
         scroller.current?.scrollTo({ top: 0 });
-      }}>有 {incoming.length} 项新待拍板 · 查看</button>}
+      }}>{tr("有")} {incoming.length} {tr("项新待拍板 · 查看")}</button>}
       {proposalCount > 0 && <button className="decision-inbox-night" type="button" onClick={() => {
         dismissDialog(dialog.current);
         props.onProposals();
       }}>
-        <span><Moon size={15} aria-hidden="true" /> 另有 {proposalCount} 条夜间整理建议</span>
-        <strong>去查看 <ArrowUpRight size={14} aria-hidden="true" /></strong>
+        <span><Moon size={15} aria-hidden="true" /> {tr("另有")} {proposalCount} {tr("条夜间整理建议")}</span>
+        <strong>{tr("去查看")} <ArrowUpRight size={14} aria-hidden="true" /></strong>
       </button>}
     </ModalDialog>
   );

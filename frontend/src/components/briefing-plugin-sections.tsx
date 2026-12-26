@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useId } from "react";
 import { Activity, AlertTriangle, ArrowUpRight, FolderGit2, HeartPulse, LayoutDashboard, Puzzle, Sparkles } from "lucide-react";
 import type { BriefingPluginSection, BriefingTone, BriefingSparkline, BriefingLineSparkline } from "../lib/chat-types";
@@ -18,7 +19,6 @@ function toneClass(tone?: BriefingTone): string {
   }
 }
 
-const weekdays = "日一二三四五六";
 const numberFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 
 const icons = new Map([
@@ -42,7 +42,7 @@ function LineTrend({ series, endDate }: { series: BriefingLineSparkline; endDate
   const low = Math.min(...values), high = Math.max(...values);
   const average = values.reduce((sum, v) => sum + v, 0) / values.length;
   if (!Number.isFinite(average) || !Number.isFinite(high - low)) return null;
-  const label = series.label || "变化趋势";
+  const label = series.label || tr("变化趋势");
   function format(value: number) {
     return `${numberFormat.format(value)}${unit ? " " + unit : ""}`;
   }
@@ -54,14 +54,14 @@ function LineTrend({ series, endDate }: { series: BriefingLineSparkline; endDate
     const date = dates?.length === values.length ? new Date(dates[i])
       : new Date(end - (values.length - 1 - i) * 86400000);
     const iso = Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : "";
-    const day = !iso ? String(i + 1) : values.length <= 7 ? weekdays[date.getUTCDay()] : iso.slice(5).replace("-", "/");
+    const day = !iso ? String(i + 1) : values.length <= 7 ? tr("日一二三四五六")[date.getUTCDay()] : iso.slice(5).replace("-", "/");
     return { x: 14 + dx * i, y: y(value), day, title: `${iso || day}：${format(value)}` };
   });
   const path = points.map((point, i) => i === 0 ? `M${point.x} ${point.y}`
     : `C${point.x - dx * .58} ${points[i - 1].y} ${point.x - dx * .42} ${point.y} ${point.x} ${point.y}`).join(" ");
   const ticks = points.length > 7 ? 5 : points.length;
   return <figure className="briefing-trend">
-    <figcaption><span>{label}</span><span>平均 {format(average)}</span></figcaption>
+    <figcaption><span>{label}</span><span>{tr("平均")} {format(average)}</span></figcaption>
     <svg viewBox="0 0 340 48" role="img" aria-label={`${label}，${points.map(p => p.title).join("；")}`}>
       <defs>
         <linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
@@ -127,7 +127,7 @@ export function BriefingPluginSections({
                 )}
               </div>
               {item.plugin_name && item.plugin_name !== item.title && <small>{item.plugin_name}</small>}
-              {sync && <time title={updated} dateTime={item.data_as_of}>{sync} 更新</time>}
+              {sync && <time title={updated} dateTime={item.data_as_of}>{sync} {tr("更新")}</time>}
               {item.badge?.label && (
                 <span className={`briefing-plugin-badge ${toneClass(item.badge.tone)}`}>
                   {item.badge.label}
@@ -184,7 +184,7 @@ export function BriefingPluginSections({
                 <div className="briefing-plugin-actions">
                   {workbench && <button type="button" className="briefing-plugin-action briefing-workbench"
                     onClick={() => onOpenWorkbench?.(item)}>
-                    <LayoutDashboard aria-hidden="true" />进入工作台 <ArrowUpRight aria-hidden="true" />
+                    <LayoutDashboard aria-hidden="true" />{tr("进入工作台")} <ArrowUpRight aria-hidden="true" />
                   </button>}
                   {item.detail_view && onOpenDetail && (
                     <button
@@ -192,7 +192,7 @@ export function BriefingPluginSections({
                       className="briefing-plugin-action"
                       onClick={() => onOpenDetail(item)}
                     >
-                      {item.detail_view.label || "查看看板"} <ArrowUpRight aria-hidden="true" />
+                      {item.detail_view.label || tr("查看看板")} <ArrowUpRight aria-hidden="true" />
                     </button>
                   )}
                   {item.ask_prompt && onAsk && (
@@ -202,7 +202,7 @@ export function BriefingPluginSections({
                       onClick={() => onAsk(item.ask_prompt!)}
                     >
                       <Sparkles aria-hidden="true" />
-                      让 Neko 解读
+                      {tr("让 Neko 解读")}
                     </button>
                   )}
                 </div>

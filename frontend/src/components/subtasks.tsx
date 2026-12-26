@@ -1,3 +1,5 @@
+import { readingSize } from "../i18n/format.ts";
+import { tr, getLocale } from "../i18n/index.ts";
 import { createPortal } from "react-dom";
 import "./execution.css";
 import { DialogClose, ModalDialog, SheetHandle } from "./modal-dialog";
@@ -58,14 +60,14 @@ import type { ApprovalDecisionScope, ApprovalItem } from "../lib/approval-types"
 export { statusLabels };
 
 export const runnerLabels: Record<string, string> = {
-  auto: "智能自动",
+  get auto() { return tr("智能自动"); },
   agy: "AGY",
   codex: "Codex",
   claude: "Claude",
   dsh: "DSH",
   deepseek: "DeepSeek",
   ollama: "Ollama",
-  local: "本地规则",
+  get local() { return tr("本地规则"); },
 };
 
 export function formatRunnerName(provider: string, model?: string | null): string {
@@ -83,21 +85,21 @@ export function formatRunnerName(provider: string, model?: string | null): strin
 
 export function humanizeProgress(progress?: string | null): string {
   const raw = (progress || "").trim();
-  if (!raw) return "执行分析中…";
+  if (!raw) return tr("执行分析中…");
   if (/执行步骤\s*[:：]\s*tool|step_update|tool_call|tool_use/i.test(raw)) {
-    return "调用工具…";
+    return tr("调用工具…");
   }
   if (/执行步骤\s*[:：]\s*(thinking|thought|reasoning)/i.test(raw)) {
-    return "深度推理中…";
+    return tr("深度推理中…");
   }
   if (/正在启动\s*(agy|codex)\s*cli/i.test(raw)) {
-    return "准备执行环境…";
+    return tr("准备执行环境…");
   }
   if (/(agy|codex)\s*会话已(就绪|启动)/i.test(raw)) {
-    return "检索上下文…";
+    return tr("检索上下文…");
   }
   if (/^(正在生成回复|codex 输出)[:：]/i.test(raw)) {
-    return "生成分析结果…";
+    return tr("生成分析结果…");
   }
   return raw;
 }
@@ -166,19 +168,15 @@ export function ReportChip({ id, filename, chars, json, endpoint, fallbackTitle,
   const [open, setOpen] = useState(false);
   if (!filename) return null;
   const reportEndpoint = buildReportEndpoint(id, filename, endpoint);
-  const size = footer && chars != null && chars >= 10000
-    ? `约 ${(chars / 10000).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} 万字`
-    : !footer && chars != null && chars >= 1000
-    ? `约 ${(chars / 1000).toLocaleString("zh-CN", { maximumFractionDigits: 1 })}k 字`
-    : chars != null ? `${chars.toLocaleString("zh-CN")} 字` : "";
+  const size = chars == null ? "" : readingSize(chars, !!footer);
   const charsPerMinute = 3000;
   const minutes = footer && chars != null && chars > 0 ? Math.max(1, Math.round(chars / charsPerMinute)) : null;
   const className = footer ? "subtask-report-footer" : compact ? "board-report-action" : "subtask-report-chip";
   return <>
     <button type="button" className={className} aria-haspopup="dialog" title={filename} onClick={() => setOpen(true)}>
       <FileText aria-hidden="true" />
-      <span>阅读完整报告</span>
-      {!compact && size && <small>· {size}{minutes && ` · ${minutes} 分钟阅读`}</small>}
+      <span>{tr("阅读完整报告")}</span>
+      {!compact && size && <small>· {size}{minutes && tr(" · {0} 分钟阅读", minutes)}</small>}
       {footer && <ArrowRight className="subtask-report-arrow" aria-hidden="true" />}
     </button>
     {open && createPortal(
@@ -189,18 +187,18 @@ export function ReportChip({ id, filename, chars, json, endpoint, fallbackTitle,
 }
 
 const callbackLabels: Record<CallbackStatus, string> = {
-  done: "已完成",
-  partial: "部分完成",
-  failed: "未完成",
-  blocked: "受阻",
-  waiting_auth: "等待授权",
+  get done() { return tr("已完成"); },
+  get partial() { return tr("部分完成"); },
+  get failed() { return tr("未完成"); },
+  get blocked() { return tr("受阻"); },
+  get waiting_auth() { return tr("等待授权"); },
 };
 
 const blockerLabels: Record<BlockerKind, string> = {
   none: "",
-  code: "代码可修",
-  human_gate: "需人工确认",
-  env_sandbox: "环境受限",
+  get code() { return tr("代码可修"); },
+  get human_gate() { return tr("需人工确认"); },
+  get env_sandbox() { return tr("环境受限"); },
 };
 
 const continuationPrefix = /^【自动续跑 #(\d+)】/;
@@ -216,12 +214,12 @@ export function ContinuationBanner({ turn }: { turn: Pick<Turn, "content" | "con
   const instruction = content.slice(prefix?.[0].length ?? 0).trim();
   const id = meta?.plan_id ?? prefix?.[1];
   const tasks = meta?.subtasks ?? [];
-  const status = meta?.halt_reason ? "已自动暂停"
-    : meta?.status === "failed" ? "未完成" : meta?.status === "cancelled" ? "已停止" : "";
+  const status = meta?.halt_reason ? tr("已自动暂停")
+    : meta?.status === "failed" ? tr("未完成") : meta?.status === "cancelled" ? tr("已停止") : "";
   const linked = tasks.slice(0, 2).map(task => `#${task.id}（${callbackLabels[task.callback_status]}）`).join("、");
   const label = [
-    id === undefined ? "自动续跑" : `自动续跑 #${id}`, status,
-    linked && `${linked}${tasks.length > 2 ? ` 等 ${tasks.length} 项` : ""}`,
+    id === undefined ? tr("自动续跑") : tr("自动续跑 #{0}", id), status,
+    linked && `${linked}${tasks.length > 2 ? tr(" 等 {0} 项", tasks.length) : ""}`,
   ].filter(Boolean).join(" · ");
   const caption = <><RotateCcw aria-hidden="true" /><span>{label}</span></>;
   return instruction ? <details className="continuation-banner">
@@ -237,14 +235,14 @@ export function CallbackBanner({ status, meta, quotedText }: {
 }) {
   const prefix = quotedText?.split(" · ", 1)[0] || "";
   const state = status ?? (
-    prefix.startsWith("等待授权") ? "waiting_auth"
-      : prefix.includes("部分完成") ? "partial"
-        : prefix.includes("受阻") ? "blocked"
-          : /未完成|失败/.test(prefix) ? "failed" : "done"
+    /^(等待授权|Awaiting authorization)/i.test(prefix) ? "waiting_auth"
+      : /部分完成|partially completed/i.test(prefix) ? "partial"
+        : /受阻|Task blocked/i.test(prefix) ? "blocked"
+          : /未完成|失败|Task failed/i.test(prefix) ? "failed" : "done"
   );
   const Icon = state === "done" ? CheckCircle2 : state === "waiting_auth" ? Clock3 : AlertCircle;
   const blocker = meta?.blocker_kind && blockerLabels[meta.blocker_kind];
-  const label = [callbackLabels[state], blocker, meta?.pending_wrapup && "待收尾", meta?.title].filter(Boolean).join(" · ");
+  const label = [callbackLabels[state], blocker, meta?.pending_wrapup && tr("待收尾"), meta?.title].filter(Boolean).join(" · ");
   return <div className={`callback-banner ${state}`}>
     <Icon aria-hidden="true" />
     <span>{label}</span>
@@ -261,32 +259,32 @@ export function CallbackDelivery({ meta, reportPath, reportChars, executionLabel
   const summary = [
     meta?.executor && formatRunnerName(meta.executor),
     formatElapsedMs(meta?.elapsed_ms),
-    count > 0 && `${count} 项产物`,
+    count > 0 && tr("{0} 项产物", count),
     meta?.verification_summary,
   ].filter(Boolean).join(" · ");
   return <div className="callback-delivery">
     {summary && <details className="callback-details">
-      <summary aria-label={`执行与交付明细 · ${summary}`}>
+      <summary aria-label={tr("执行与交付明细 · {0}", summary)}>
         <span>{summary}</span><ChevronDown aria-hidden="true" />
       </summary>
       <div className="callback-details-body">
         {artifacts.length > 0 && <>
-          <strong>产物</strong>
+          <strong>{tr("产物")}</strong>
           <ul>{artifacts.map((item, index) => <li key={index}>{item}</li>)}</ul>
-          {artifacts.length < count && <small>展示前 {artifacts.length} 项产物</small>}
+          {artifacts.length < count && <small>{tr("展示前")} {artifacts.length} {tr("项产物")}</small>}
         </>}
         {verified.length > 0 && <>
-          <strong>验证</strong>
+          <strong>{tr("验证")}</strong>
           <ul>{verified.map((item, index) => <li key={index}>{item}</li>)}</ul>
         </>}
-        {!artifacts.length && !verified.length && <span>无产物或验证记录</span>}
+        {!artifacts.length && !verified.length && <span>{tr("无产物或验证记录")}</span>}
       </div>
     </details>}
     <button type="button" className="callback-execution" onClick={() => setOpen(true)}>
-      {executionLabel ?? "查看执行步骤"} <ArrowUpRight aria-hidden="true" />
+      {executionLabel ?? tr("查看执行步骤")} <ArrowUpRight aria-hidden="true" />
     </button>
     <ReportChip id={drawerProps.id} filename={reportPath} chars={reportChars}
-      fallbackTitle="后台任务完整报告" json={drawerProps.json} />
+      fallbackTitle={tr("后台任务完整报告")} json={drawerProps.json} />
     {open && createPortal(
       <ExecutionDrawer {...drawerProps} close={() => setOpen(false)} />,
       document.body,
@@ -331,21 +329,21 @@ function ReportViewer({ endpoint, fallbackTitle, json, close }: {
     onDismiss={close}>
     <header data-sheet-header>
       <div>
-        <h2 id={titleId}>{report?.title || fallbackTitle || "完整报告"}</h2>
-        {report && <small>{report.filename} · {report.chars.toLocaleString()} 字</small>}
+        <h2 id={titleId}>{report?.title || fallbackTitle || tr("完整报告")}</h2>
+        {report && <small>{report.filename} · {readingSize(report.chars)}</small>}
       </div>
       <SheetHandle />
       <div className="subtask-report-actions">
         <button type="button" disabled={!report} onClick={async () => {
           if (!report) return;
           try { await navigator.clipboard.writeText(report.content); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* unavailable */ }
-        }}>{copied ? <Check /> : <Copy />}{copied ? "已复制" : "复制 Markdown"}</button>
-        <button type="button" disabled={!report} onClick={download}><Download />下载 .md</button>
-        <DialogClose label="关闭报告" />
+        }}>{copied ? <Check /> : <Copy />}{copied ? tr("已复制") : tr("复制 Markdown")}</button>
+        <button type="button" disabled={!report} onClick={download}><Download />{tr("下载 .md")}</button>
+        <DialogClose label={tr("关闭报告")} />
       </div>
     </header>
     <div className="subtask-report-content">
-      {error ? <p role="alert">报告暂时无法读取。</p> : report ? <Markdown text={report.content} /> : <p>正在读取报告…</p>}
+      {error ? <p role="alert">{tr("报告暂时无法读取。")}</p> : report ? <Markdown text={report.content} /> : <p>{tr("正在读取报告…")}</p>}
     </div>
   </ModalDialog>;
 }
@@ -467,16 +465,16 @@ export function useSubtasks(
         }
         setWarning("");
       } catch {
-        if (!closed) setWarning("后台状态同步中断，正在重连…");
+        if (!closed) setWarning(tr("后台状态同步中断，正在重连…"));
       }
     }
     const unsubscribe = subscribe((event) => {
       if (event.type === "server_restarting") {
-        setWarning("服务正在平滑重启，正在等待恢复…");
+        setWarning(tr("服务正在平滑重启，正在等待恢复…"));
         return;
       }
       if (event.type === "offline") {
-        setWarning("后台状态同步中断，正在重连…");
+        setWarning(tr("后台状态同步中断，正在重连…"));
         return;
       }
       if (event.type === "sync") syncProgress = true;
@@ -532,7 +530,7 @@ function formatDuration(task: Subtask, liveMs: number | null): string | null {
 }
 
 // Layout-only: the caller supplies the group and the children in display order.
-export function TaskTrack({ tasks, children, label = "子任务" }: { tasks: Subtask[]; children: ReactNode; label?: string }) {
+export function TaskTrack({ tasks, children, label = tr("子任务") }: { tasks: Subtask[]; children: ReactNode; label?: string }) {
   const [expanded, setExpanded] = useState(true);
   const id = useId();
   const grouped = tasks.length > 1;
@@ -544,12 +542,12 @@ export function TaskTrack({ tasks, children, label = "子任务" }: { tasks: Sub
       {grouped && <button type="button" className="track-heading" aria-controls={id} aria-expanded={expanded}
         onClick={() => setExpanded(!expanded)}>
         <Workflow aria-hidden="true" /><strong>{label}</strong>
-        <span>{completed} / {tasks.length} 已完成</span>
+        <span>{completed} / {tasks.length} {tr("已完成")}</span>
         <span className="track-meter" aria-hidden="true">
           <i style={{ transform: `scaleX(${completed / tasks.length})` }} />
         </span>
         {attention && <span className="track-alert">{statusLabels[attention.status]}</span>}
-        <span className="spacer" />{expanded ? "收起" : "展开"}<ChevronDown aria-hidden="true" />
+        <span className="spacer" />{expanded ? tr("收起") : tr("展开")}<ChevronDown aria-hidden="true" />
       </button>}
       <div className={grouped ? "tide-fold" : undefined} inert={grouped && !expanded} id={id}><div>{children}</div></div>
     </div>
@@ -565,7 +563,7 @@ export function ChatSubtaskCards({ tasks, renderTask }: {
     <div className="chat-subtask-stack">
       {groupMessageSubtasks(tasks).map(group => group.tasks.length === 1
         ? <Fragment key={group.id}>{renderTask(group.tasks[0])}</Fragment>
-        : <TaskTrack key={group.id} tasks={group.tasks} label="依赖链">
+        : <TaskTrack key={group.id} tasks={group.tasks} label={tr("依赖链")}>
             {group.tasks.map(task => renderTask(task))}
           </TaskTrack>)}
     </div>
@@ -621,25 +619,25 @@ export function TaskCard({
   const actionLine =
     status === "paused_budget" ? statusLabels.paused_budget
     : status === "waiting_approval" || pendingApprovals.length > 0
-      ? `需安全确认：${pendingApprovals[0]?.action_summary || humanizeProgress(safeSnapshot(task.progress))}`
+      ? tr("需安全确认：{0}", pendingApprovals[0]?.action_summary || humanizeProgress(safeSnapshot(task.progress)))
       : status === "queued"
-        ? "正在排队准备…"
+        ? tr("正在排队准备…")
         : status === "running"
           ? humanizeProgress(safeSnapshot(task.progress))
         : status === "done"
-          ? (task.progress ? safeSnapshot(task.progress) : "已完成 · 点击查看轨迹与续聊")
+          ? (task.progress ? safeSnapshot(task.progress) : tr("已完成 · 点击查看轨迹与续聊"))
           : status === "failed"
-            ? safeSnapshot(task.error) || "执行未完成 · 点击查看错误详情"
-            : "任务已停止 · 点击继续对话或重试";
+            ? safeSnapshot(task.error) || tr("执行未完成 · 点击查看错误详情")
+            : tr("任务已停止 · 点击继续对话或重试");
 
-  const statusLabel = pendingApprovals.length ? "待确认" : (board ? boardStatusLabels : statusLabels)[status];
+  const statusLabel = pendingApprovals.length ? tr("待确认") : (board ? boardStatusLabels : statusLabels)[status];
   const actions = <>
     {isActive && <button type="button" className="subtask-stop-btn" disabled={blocked} onClick={() => act("cancel")}>
-      <Square />停止
+      <Square />{tr("停止")}
     </button>}
     {(status === "failed" || status === "cancelled") && (
       <button type="button" className="subtask-retry-btn" disabled={blocked} onClick={() => act("retry")}>
-        <RotateCcw />重试
+        <RotateCcw />{tr("重试")}
       </button>
     )}
     {board && task.report_path && <ReportChip id={task.id} filename={task.report_path} chars={task.report_chars} json={json} compact />}
@@ -668,7 +666,7 @@ export function TaskCard({
           {!board && <span className="subtask-meta-compact">
             <ModelBrand provider={task.target_provider} />
             {runnerLabel}
-            {task.step_count != null && task.step_count > 0 && ` · ${task.step_count} 步`}
+            {task.step_count != null && task.step_count > 0 && tr(" · {0} 步", task.step_count)}
             {duration && ` · ${duration}`}
           </span>}
           <span className="subtask-state">{statusLabel}</span>
@@ -885,13 +883,13 @@ export function ExecutionDrawer({
   }, [task?.messages, optimisticMsgs.length]);
 
   if (!task) return <ModalDialog sheet className="drawer execution execution-3band"
-    aria-label="后台任务执行记录" onDismiss={close}>
+    aria-label={tr("后台任务执行记录")} onDismiss={close}>
     <header className="execution-header" data-sheet-header>
-      <strong>#{id} 执行记录</strong>
-      <DialogClose label="关闭执行记录" />
+      <strong>#{id} {tr("执行记录")}</strong>
+      <DialogClose label={tr("关闭执行记录")} />
     </header>
     <p className="execution-empty-msg">
-      {failed ? "暂时无法读取执行记录，正在自动重试…" : "正在读取执行记录…"}
+      {failed ? tr("暂时无法读取执行记录，正在自动重试…") : tr("正在读取执行记录…")}
     </p>
   </ModalDialog>;
 
@@ -938,7 +936,7 @@ export function ExecutionDrawer({
             throwIfAgentAuthFailed(res, token);
             if (!res.ok) {
               const err = await res.json().catch(() => ({}));
-              throw Error(typeof err.detail === "string" ? err.detail : "发送失败");
+              throw Error(typeof err.detail === "string" ? err.detail : tr("发送失败"));
             }
             return res;
           });
@@ -947,7 +945,7 @@ export function ExecutionDrawer({
     } catch (err) {
       setOptimisticMsgs((prev) => prev.filter((m) => m.id !== optimistic.id));
       setDraft(payload.content);
-      setSendError(err instanceof Error ? err.message : "消息发送失败，请重试");
+      setSendError(err instanceof Error ? err.message : tr("消息发送失败，请重试"));
     } finally {
       setSending(false);
     }
@@ -957,7 +955,7 @@ export function ExecutionDrawer({
     <ModalDialog
       sheet
       className="drawer execution execution-3band"
-      aria-label="后台任务执行记录"
+      aria-label={tr("后台任务执行记录")}
       onDismiss={close}
     >
       {/* Fixed Header */}
@@ -966,7 +964,7 @@ export function ExecutionDrawer({
         <div className="execution-title-wrap">
           <strong className="execution-title">#{task.id} {task.title}</strong>
           <span className={"execution-status-pill " + task.status}>
-            {task.waiting_auth ? "等待授权" : statusLabels[task.status]}
+            {task.waiting_auth ? tr("等待授权") : statusLabels[task.status]}
           </span>
         </div>
         <div className="execution-header-actions">
@@ -974,7 +972,7 @@ export function ExecutionDrawer({
             <button
               type="button"
               className="subtask-stop-btn"
-              aria-label="停止子任务" title="停止子任务"
+              aria-label={tr("停止子任务")} title={tr("停止子任务")}
               disabled={blocked}
               onClick={() => act("cancel")}
             >
@@ -988,10 +986,10 @@ export function ExecutionDrawer({
               onClick={() => act("retry")}
             >
               <RotateCcw />
-              重试
+              {tr("重试")}
             </button>
           ) : null}
-          <DialogClose label="关闭执行记录" />
+          <DialogClose label={tr("关闭执行记录")} />
         </div>
       </header>
 
@@ -1013,49 +1011,49 @@ export function ExecutionDrawer({
       {/* Scrollable Middle Area (4 Separated Blocks) */}
       <div className="execution-scroll" ref={scrollRef}>
         {failed && !snapshot ? (
-          <p className="execution-empty-msg">暂时无法读取执行记录，正在自动重试…</p>
+          <p className="execution-empty-msg">{tr("暂时无法读取执行记录，正在自动重试…")}</p>
         ) : (
           <div className="subtask-detail execution-blocks">
             {/* Block 1: Top Stats Strip */}
-            <section className="exec-kpi-strip" aria-label="执行统计">
+            <section className="exec-kpi-strip" aria-label={tr("执行统计")}>
               <div className="exec-kpi-item">
-                <span className="exec-kpi-label">执行器</span>
+                <span className="exec-kpi-label">{tr("执行器")}</span>
                 <strong className="exec-kpi-val">
                   {runnerName}{effort ? ` · ${effort}` : ""}
                 </strong>
               </div>
               {elapsedDisplay && (
                 <div className="exec-kpi-item">
-                  <span className="exec-kpi-label">耗时</span>
+                  <span className="exec-kpi-label">{tr("耗时")}</span>
                   <strong className="exec-kpi-val">{elapsedDisplay}</strong>
                 </div>
               )}
               <div className="exec-kpi-item">
-                <span className="exec-kpi-label">步骤 / 轮次</span>
+                <span className="exec-kpi-label">{tr("步骤 / 轮次")}</span>
                 <strong className="exec-kpi-val">
-                  {stats?.step_counts.total ?? mergedSteps.filter((s) => !s.status).length} 步
+                  {stats?.step_counts.total ?? mergedSteps.filter((s) => !s.status).length} {tr("步")}
                   {" · "}
-                  {stats?.num_turns ?? task.metrics?.num_turns ?? 1} 轮
+                  {stats?.num_turns ?? task.metrics?.num_turns ?? 1} {tr("轮")}
                 </strong>
               </div>
               {stats && (stats.step_counts.command > 0 || stats.step_counts.file > 0 || stats.step_counts.search > 0) && (
                 <div className="exec-kpi-item">
-                  <span className="exec-kpi-label">分类</span>
+                  <span className="exec-kpi-label">{tr("分类")}</span>
                   <strong className="exec-kpi-val">
                     {[
-                      stats.step_counts.command ? `命令 ${stats.step_counts.command}` : "",
-                      stats.step_counts.file ? `文件 ${stats.files_count || stats.step_counts.file}` : "",
-                      stats.step_counts.search ? `检索 ${stats.step_counts.search}` : "",
+                      stats.step_counts.command ? tr("命令 {0}", stats.step_counts.command) : "",
+                      stats.step_counts.file ? tr("文件 {0}", stats.files_count || stats.step_counts.file) : "",
+                      stats.step_counts.search ? tr("检索 {0}", stats.step_counts.search) : "",
                     ].filter(Boolean).join(" / ")}
                   </strong>
                 </div>
               )}
               {(task.tokens > 0 || cacheRate) && (
                 <div className="exec-kpi-item">
-                  <span className="exec-kpi-label">Token / 缓存</span>
+                  <span className="exec-kpi-label">{tr("Token / 缓存")}</span>
                   <strong className="exec-kpi-val">
                     {formatTokensCompact(task.tokens) || "0 tok"}
-                    {cacheRate ? ` · 命中 ${cacheRate}` : ""}
+                    {cacheRate ? tr(" · 命中 {0}", cacheRate) : ""}
                   </strong>
                 </div>
               )}
@@ -1064,7 +1062,7 @@ export function ExecutionDrawer({
             {task.quota_fallback_from && (
               <p className="subtask-note">
                 {runnerLabels[task.quota_fallback_from] || task.quota_fallback_from}{" "}
-                额度暂满，已自动切换至 {runnerName}
+                {tr("额度暂满，已自动切换至")} {runnerName}
               </p>
             )}
             {task.model_fallback && (
@@ -1078,13 +1076,13 @@ export function ExecutionDrawer({
                 const route = retryModels.find((option) => option.key === retryRoute);
                 if (route) act("retry", { target_model: route.model, target_provider: route.provider });
               }}>
-                <select aria-label="指定重试模型" value={retryRoute} onChange={(event) => setRetryRoute(event.target.value)}>
-                  <option value="">指定重试模型</option>
+                <select aria-label={tr("指定重试模型")} value={retryRoute} onChange={(event) => setRetryRoute(event.target.value)}>
+                  <option value="">{tr("指定重试模型")}</option>
                   {retryModels.map(({ provider, model, key }) => (
                     <option key={key} value={key}>{runnerLabels[provider] || provider} · {model}</option>
                   ))}
                 </select>
-                <button className="subtask-retry-btn" type="submit" disabled={!retryRoute || blocked}>用所选模型重试</button>
+                <button className="subtask-retry-btn" type="submit" disabled={!retryRoute || blocked}>{tr("用所选模型重试")}</button>
               </form>
             )}
 
@@ -1093,7 +1091,7 @@ export function ExecutionDrawer({
               <section className="subtask-section exec-live-section">
                 <div className="exec-section-head">
                   <small className="subtask-section-label">
-                    实时输出流{task.progress ? ` · ${humanizeProgress(task.progress)}` : ""}
+                    {tr("实时输出流")}{task.progress ? ` · ${humanizeProgress(task.progress)}` : ""}
                   </small>
                   <button
                     type="button"
@@ -1101,17 +1099,17 @@ export function ExecutionDrawer({
                     onClick={() => setFollowLive((v) => !v)}
                   >
                     {followLive ? <Pause size={12} /> : <Play size={12} />}
-                    {followLive ? "暂停跟随" : "自动滚底"}
+                    {followLive ? tr("暂停跟随") : tr("自动滚底")}
                   </button>
                 </div>
                 <pre ref={liveBoxRef} className="exec-live-output">
-                  {task.live_output || "正在等待回复…"}
+                  {task.live_output || tr("正在等待回复…")}
                 </pre>
               </section>
             ) : task.result ? (
               <section className="subtask-section">
                 <div className="exec-section-head">
-                  <small className="subtask-section-label">最终结论</small>
+                  <small className="subtask-section-label">{tr("最终结论")}</small>
                   <div className="subtask-detail-actions">
                     <button
                       type="button"
@@ -1126,12 +1124,12 @@ export function ExecutionDrawer({
                       }}
                     >
                       {copied ? <Check /> : <Copy />}
-                      {copied ? "已复制" : "复制结果"}
+                      {copied ? tr("已复制") : tr("复制结果")}
                     </button>
                     {onLocate && (
                       <button type="button" onClick={() => { close(); onLocate(); }}>
                         <ArrowUpRight />
-                        回到对话
+                        {tr("回到对话")}
                       </button>
                     )}
                   </div>
@@ -1147,7 +1145,7 @@ export function ExecutionDrawer({
               <div className="subtask-detail-actions">
                 <button type="button" onClick={() => { close(); onLocate(); }}>
                   <ArrowUpRight />
-                  回到对话
+                  {tr("回到对话")}
                 </button>
               </div>
             ) : null}
@@ -1155,14 +1153,14 @@ export function ExecutionDrawer({
             {/* Block 3: Expandable Merged Trajectory List */}
             <section className="subtask-section">
               <div className="exec-section-head">
-                <small className="subtask-section-label">执行步骤（最新在前）</small>
+                <small className="subtask-section-label">{tr("执行步骤（最新在前）")}</small>
                 {stats && stats.step_counts.failed > 0 && (
-                  <span className="exec-failed-badge">{stats.step_counts.failed} 项异常</span>
+                  <span className="exec-failed-badge">{stats.step_counts.failed} {tr("项异常")}</span>
                 )}
               </div>
               {!failed && !mergedSteps.some((step) => step.detail || step.title) && (
                 <p className="exec-muted-hint">
-                  {isActive ? "等待执行器上报步骤…" : "未保存详细步骤，仅显示状态节点。"}
+                  {isActive ? tr("等待执行器上报步骤…") : tr("未保存详细步骤，仅显示状态节点。")}
                 </p>
               )}
               <ol className="exec-trace-list">
@@ -1173,16 +1171,16 @@ export function ExecutionDrawer({
                       task.waiting_auth &&
                       step.attempt === task.attempt &&
                       ["failed", "done"].includes(step.status)
-                        ? "等待授权"
+                        ? tr("等待授权")
                         : statusLabels[step.status];
                     return (
                       <li key={key} className="exec-trace-lifecycle">
                         <span className={"exec-life-dot " + step.status} />
                         <span className="exec-life-label">
-                          {task.attempt > 1 ? `第 ${step.attempt} 次 · ` : ""}
+                          {task.attempt > 1 ? tr("第 {0} 次 · ", step.attempt) : ""}
                           {label}
                         </span>
-                        <time>{new Date(step.created_at).toLocaleTimeString("zh-CN")}</time>
+                        <time>{new Date(step.created_at).toLocaleTimeString(getLocale())}</time>
                       </li>
                     );
                   }
@@ -1195,7 +1193,7 @@ export function ExecutionDrawer({
                       ? expandedSteps[key]
                       : isStepDefaultExpanded(step);
                   const durText = formatStepDuration(step.duration_ms);
-                  const titleText = step.title || step.detail || "执行步骤";
+                  const titleText = step.title || step.detail || tr("执行步骤");
 
                   return (
                     <li key={key} className={"exec-step-card " + stepSt}>
@@ -1224,7 +1222,7 @@ export function ExecutionDrawer({
                           <span className="exec-step-dur">{durText}</span>
                         )}
                         <span className={"exec-step-state " + stepSt}>
-                          {stepSt === "running" ? "进行中" : stepSt === "failed" ? "失败" : "完成"}
+                          {stepSt === "running" ? tr("进行中") : stepSt === "failed" ? tr("失败") : tr("完成")}
                         </span>
                         {hasPreview && (
                           <span className="exec-step-caret" aria-hidden="true">
@@ -1247,7 +1245,7 @@ export function ExecutionDrawer({
             {threadMessages.length > 0 && (
               <section className="subtask-section exec-thread-section">
                 <small className="subtask-section-label">
-                  任务内追问（不会发到主对话）
+                  {tr("任务内追问（不会发到主对话）")}
                 </small>
                 <div className="exec-thread-list">
                   {threadMessages.map((msg) => (
@@ -1257,23 +1255,23 @@ export function ExecutionDrawer({
                     >
                       <div className="exec-msg-meta">
                         <span className="exec-msg-role">
-                          {msg.role === "user" ? "你" : "子任务助手"}
+                          {msg.role === "user" ? tr("你") : tr("子任务助手")}
                         </span>
                         {msg.role === "user" && msg.turn_seq > 1 && (
                           <span className={"exec-msg-mode " + msg.mode}>
-                            {msg.mode === "steer" ? "立刻调整" : "稍后处理"}
+                            {msg.mode === "steer" ? tr("立刻调整") : tr("稍后处理")}
                           </span>
                         )}
                         {msg.role === "user" && msg.status !== "done" && (
                           <span className={"exec-msg-status " + msg.status}>
                             {msg.status === "pending"
-                              ? "等待送达"
+                              ? tr("等待送达")
                               : msg.status === "processing"
-                                ? "执行中"
-                                : "失败"}
+                                ? tr("执行中")
+                                : tr("失败")}
                           </span>
                         )}
-                        <time>{new Date(msg.created_at).toLocaleTimeString("zh-CN")}</time>
+                        <time>{new Date(msg.created_at).toLocaleTimeString(getLocale())}</time>
                       </div>
                       <div className="exec-msg-body">
                         {msg.role === "assistant" ? (
@@ -1294,30 +1292,30 @@ export function ExecutionDrawer({
       {/* Fixed Bottom Bar: Direct Drawer Chat Composer */}
       {isBudgetPaused ? (
         <footer className="execution-composer">
-          <p role="status">任务已达到运行上限，请先在主聊天的确认卡中选择继续或停下。</p>
+          <p role="status">{tr("任务已达到运行上限，请先在主聊天的确认卡中选择继续或停下。")}</p>
         </footer>
       ) : <footer className="execution-composer">
         {isActive && (
-          <div className="exec-mode-bar" role="radiogroup" aria-label="发送时机">
+          <div className="exec-mode-bar" role="radiogroup" aria-label={tr("发送时机")}>
             <button
               type="button"
               role="radio"
               aria-checked={sendMode === "queue"}
               className={"exec-mode-pill" + (sendMode === "queue" ? " active" : "")}
-              title="不打断当前步骤，做完后再处理这条消息"
+              title={tr("不打断当前步骤，做完后再处理这条消息")}
               onClick={() => setSendMode("queue")}
             >
-              等当前步骤结束
+              {tr("等当前步骤结束")}
             </button>
             <button
               type="button"
               role="radio"
               aria-checked={sendMode === "steer"}
               className={"exec-mode-pill steer" + (sendMode === "steer" ? " active" : "")}
-              title="会在当前任务中尽快处理，可能打断正在进行的步骤"
+              title={tr("会在当前任务中尽快处理，可能打断正在进行的步骤")}
               onClick={() => setSendMode("steer")}
             >
-              立刻调整方向
+              {tr("立刻调整方向")}
             </button>
           </div>
         )}
@@ -1335,8 +1333,8 @@ export function ExecutionDrawer({
             disabled={sending}
             placeholder={
               isActive
-                ? "给正在运行的任务补充说明…"
-                : "接着这个任务提问，或请 Neko 继续做…"
+                ? tr("给正在运行的任务补充说明…")
+                : tr("接着这个任务提问，或请 Neko 继续做…")
             }
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -1350,8 +1348,8 @@ export function ExecutionDrawer({
             type="submit"
             className="exec-send-btn"
             disabled={sending || !draft.trim()}
-            aria-label="发送给子任务"
-            title={isActive ? (sendMode === "steer" ? "立刻调整" : "稍后处理") : "续聊"}
+            aria-label={tr("发送给子任务")}
+            title={isActive ? (sendMode === "steer" ? tr("立刻调整") : tr("稍后处理")) : tr("续聊")}
           >
             <ArrowUp aria-hidden="true" />
           </button>

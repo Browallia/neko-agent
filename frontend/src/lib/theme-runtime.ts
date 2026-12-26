@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { wallpaperDeclarations, wallpaperView, type Wallpaper } from "./theme-wallpaper.ts";
 import type { Textures } from "./theme-textures.ts";
 import { applyAppearance, resolveTheme, type Appearance, type Palette, type ResolvedTheme } from "./theme.ts";
@@ -161,17 +162,17 @@ export async function fetchThemeAsset(api: AssetApi, theme: Pick<ThemeChoice, "p
   if (!/^[a-z0-9][a-z0-9-]{2,47}$/.test(theme.pluginId) || !Object.hasOwn(types, suffix) ||
     path.length > 512 || parts.length < 2 || (!uploaded && parts[0] !== "assets") ||
     /[\\:?#\x00-\x1f\x7f-\x9f]|%[0-9a-f]{2}/i.test(path) || parts.some(part => !part || part.startsWith("."))) {
-    throw Error("主题资源路径无效");
+    throw Error(tr("主题资源路径无效"));
   }
   signal.throwIfAborted();
   const relative = parts.map(encodeURIComponent).join("/");
   const target = uploaded ? `uploads/${parts[1]}` : `assets/${relative}?fingerprint=${encodeURIComponent(theme.fingerprint)}`;
   const response = await api(`plugins/${encodeURIComponent(theme.pluginId)}/theme/${target}`,
     { signal, redirect: "error" });
-  if (!response.ok) throw Object.assign(new Error("无法加载主题资源"), { status: response.status });
+  if (!response.ok) throw Object.assign(new Error(tr("无法加载主题资源")), { status: response.status });
   const blob = await response.blob();
   if (!blob.size || blob.size > (uploaded && wallpaper ? 4 : 1) * 1024 * 1024 || blob.type !== types[suffix]) {
-    throw Error("主题资源格式无效");
+    throw Error(tr("主题资源格式无效"));
   }
   return blob;
 }

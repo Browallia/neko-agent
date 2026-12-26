@@ -302,11 +302,12 @@ test("Trust confirmation distinguishes a sandbox from same-origin opt-in on a 39
     assert.equal(await toggle.getAttribute("data-neko-protected"), "plugin-controls");
     await toggle.click();
     const dialog = page.getByRole("dialog", { name: `启用「${item.manifest.id}」` });
-    const details = dialog.getByText("查看技术细节", { exact: true });
+    const details = dialog.getByText("核对来源", { exact: true });
     const rawTier = dialog.getByText(tier, { exact: true });
     assert.equal(await rawTier.isVisible(), false);
     await details.click();
-    await rawTier.waitFor();
+    await dialog.getByText(tier === "trusted_esm" ? /共享访问权限/ : /页面运行方式：独立运行/).waitFor();
+    assert.equal(await rawTier.count(), 0);
     await details.click();
     assert.equal(await dialog.getAttribute("data-neko-protected"), "plugin-trust-dialog");
     const confirm = dialog.getByRole("button", { name: buttonLabel, exact: true });
@@ -339,3 +340,26 @@ test("unchanged dev-projects package mounts on legacy ESM props and reads its sc
     await page.getByRole("heading", { name: "还没有进行中的项目" }).waitFor();
     assert.equal(await page.locator(".sandbox-workbench-frame").count(), 0);
   });
+
+test("language changes reach an already mounted workbench without replacing its document", async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  page.setDefaultTimeout(8000);
+  activeSandbox = true;
+  await mock(page);
+  await page.goto(base + "/#sample");
+  const frame = page.frameLocator(".sandbox-workbench-frame");
+  await frame.locator("#detail").waitFor({ state: "attached" });
+  assert.equal(await frame.locator("html").evaluate(el => {
+    window.nekoBridge.locale.subscribe(value => el.dataset.received = value);
+    return window.nekoBridge.locale.get();
+  }), "zh-CN");
+  await page.route("**/api/runtime/usage", r => r.fulfill({ json: [] }));
+  await page.route("**/api/messages", r => r.fulfill({ json: { ...stats, usage: {} } }));
+  await page.locator(".sidebar-settings").click();
+  await page.route("**/api/settings", r => r.fulfill({ json: { ui_locale: "en", reply_language: "zh-CN" } }));
+  await page.locator(".language-picker fieldset").first().getByText("English").click();
+  await frame.locator('html[lang="en"][data-received="en"]').waitFor({ state: "attached" });
+  assert.equal(await frame.locator("html").evaluate(() => window.nekoBridge.locale.get()), "en");
+});

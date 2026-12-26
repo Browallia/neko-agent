@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useId, useState } from "react";
 import { createPortal } from "react-dom";
 import { Markdown } from "./markdown";
@@ -57,9 +58,9 @@ function PluginDocImage({ endpoint, alt, api }: { endpoint: string; alt: string;
     let objectUrl: string | undefined;
     async function load() {
       const response = await api(endpoint, { signal: controller.signal, redirect: "error" });
-      if (!response.ok) throw Error("图片不可用");
+      if (!response.ok) throw Error(tr("图片不可用"));
       const blob = await response.blob();
-      if (!imageTypes.has(blob.type)) throw Error("图片格式无效");
+      if (!imageTypes.has(blob.type)) throw Error(tr("图片格式无效"));
       if (controller.signal.aborted) return;
       objectUrl = URL.createObjectURL(blob);
       setUrl(objectUrl);
@@ -70,17 +71,17 @@ function PluginDocImage({ endpoint, alt, api }: { endpoint: string; alt: string;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [api, endpoint]);
-  if (failed) return <span className="plugin-doc-image-unavailable">{alt || "配图"}（配图暂不可用）</span>;
-  if (!url) return <span>{alt || "配图"}（正在加载）</span>;
+  if (failed) return <span className="plugin-doc-image-unavailable">{alt || tr("配图")}{tr("（配图暂不可用）")}</span>;
+  if (!url) return <span>{alt || tr("配图")}{tr("（正在加载）")}</span>;
   return <>
-    <button type="button" className="plugin-doc-image" aria-label={`放大 ${alt || "配图"}`}
+    <button type="button" className="plugin-doc-image" aria-label={tr("放大 {0}", alt || tr("配图"))}
       onClick={() => setEnlarged(true)}>
       <img src={url} alt={alt} onError={() => setFailed(true)} />
     </button>
     {enlarged && createPortal(
-      <ModalDialog className="preview plugin-image-preview" aria-label={alt || "配图预览"}
+      <ModalDialog className="preview plugin-image-preview" aria-label={alt || tr("配图预览")}
         onDismiss={() => setEnlarged(false)}>
-        <div className="preview-head"><DialogClose label="关闭配图预览" /></div>
+        <div className="preview-head"><DialogClose label={tr("关闭配图预览")} /></div>
         <img src={url} alt={alt} onError={() => setFailed(true)} />
       </ModalDialog>,
       document.body,
@@ -110,7 +111,7 @@ function PluginDocsArticle({ pluginId, meta, config, api, initialPath }: DocsPro
     const controller = new AbortController();
     void api(`${endpoint}?${new URLSearchParams({ path })}`, { signal: controller.signal })
       .then(async (response) => {
-        if (!response.ok) throw Error("教程不可用");
+        if (!response.ok) throw Error(tr("教程不可用"));
         const tutorial: Tutorial = await response.json();
         if (!controller.signal.aborted) setResult({ path, tutorial });
       }).catch(() => {
@@ -127,9 +128,9 @@ function PluginDocsArticle({ pluginId, meta, config, api, initialPath }: DocsPro
   }
 
   return <div className="subtask-report-content" key={path} aria-busy={!current}>
-    <nav className="plugin-doc-topics" aria-label="教程章节">
+    <nav className="plugin-doc-topics" aria-label={tr("教程章节")}>
       <button type="button" className="pill" aria-current={path === meta.entry ? "page" : undefined}
-        onClick={() => navigate(meta.entry)}>概览</button>
+        onClick={() => navigate(meta.entry)}>{tr("概览")}</button>
       {meta.topics?.filter((topic) => topic.path !== meta.entry).map((topic) =>
         <button type="button" key={topic.id} className="pill"
           aria-current={path === topic.path ? "page" : undefined}
@@ -137,10 +138,10 @@ function PluginDocsArticle({ pluginId, meta, config, api, initialPath }: DocsPro
       {history.length > 1 && <button type="button" className="pill" onClick={() => {
         setResult(undefined);
         setHistory(history.slice(0, -1));
-      }}>返回上一篇</button>}
+      }}>{tr("返回上一篇")}</button>}
     </nav>
-    {current?.error ? <p role="alert">无法读取教程。 <button type="button" className="pill"
-      onClick={() => { setResult(undefined); setRetry(retry + 1); }}>重试</button></p>
+    {current?.error ? <p role="alert">{tr("无法读取教程。")} <button type="button" className="pill"
+      onClick={() => { setResult(undefined); setRetry(retry + 1); }}>{tr("重试")}</button></p>
       : tutorial ? <>
         {tutorial.quick_links.filter((link) => matchesConfig(link.match_config, config)).map((link, index) => {
           const href = httpsUrl(link.url);
@@ -162,7 +163,7 @@ function PluginDocsArticle({ pluginId, meta, config, api, initialPath }: DocsPro
           },
           collapsibleCodeThreshold: 25,
         }} />
-      </> : <p role="status">正在读取教程…</p>}
+      </> : <p role="status">{tr("正在读取教程…")}</p>}
   </div>;
 }
 
@@ -180,7 +181,7 @@ export function PluginDocsPanel({ id, close, companion, onInputModality, ...prop
     <header data-sheet-header>
       <h2 id={titleId}>{props.meta.title}</h2>
       {!companion && <SheetHandle key="handle" />}
-      <DialogClose key="close" label="关闭图文配置教程" />
+      <DialogClose key="close" label={tr("关闭图文配置教程")} />
     </header>
     <PluginDocsBody {...props} />
   </ModalDialog>;

@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import type { ApprovalItem } from "./approval-types";
 import type { DecisionData } from "../components/decision-card";
 import type { Turn } from "./chat-types";
@@ -70,11 +71,11 @@ export function isOlder(item: PendingItem, now = Date.now()) {
 }
 
 export function receiptText(update: DecisionUpdate | undefined, clientId: string) {
-  if (update?.status === "expired") return "已超时";
-  if (update?.status === "cancelled") return "已取消";
+  if (update?.status === "expired") return tr("已超时");
+  if (update?.status === "cancelled") return tr("已取消");
   return update?.client_id
-    ? update.client_id === clientId ? "已确认" : "已在另一设备确认"
-    : "已处理";
+    ? update.client_id === clientId ? tr("已确认") : tr("已在另一设备确认")
+    : tr("已处理");
 }
 
 export function conflictReceipt(error: unknown): DecisionConflict | undefined {

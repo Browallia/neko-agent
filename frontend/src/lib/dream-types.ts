@@ -1,6 +1,7 @@
+import { tr } from "../i18n/index.ts";
 export type TopicStatus = "active" | "done" | "paused" | "archived";
 export const topicStatusLabels: Record<TopicStatus, string> = {
-  active: "进行中", done: "已完成", paused: "已暂停", archived: "已归档",
+  get active() { return tr("进行中"); }, get done() { return tr("已完成"); }, get paused() { return tr("已暂停"); }, get archived() { return tr("已归档"); },
 };
 
 export type DreamStats = {
@@ -75,11 +76,11 @@ export type DreamProposalItem = {
 export type ProposalResolution = { id: string; action: "accept" | "dismiss" | "ignore" };
 export type ResolveProposal = (id: string, action: ProposalResolution["action"]) => Promise<boolean>;
 export const proposalLabels: Partial<Record<string, string>> = {
-  skill: "Skill 建议", space: "空间建议", memory: "记忆合并", route: "归类规则", preference: "偏好建议",
+  get skill() { return tr("Skill 建议"); }, get space() { return tr("空间建议"); }, get memory() { return tr("记忆合并"); }, get route() { return tr("归类规则"); }, get preference() { return tr("偏好建议"); },
 };
 export type DigestSensitivity = "normal" | "personal" | "sensitive";
 export const digestSensitivityLabels: Record<DigestSensitivity, string> = {
-  normal: "常规", personal: "个人", sensitive: "敏感",
+  get normal() { return tr("常规"); }, get personal() { return tr("个人"); }, get sensitive() { return tr("敏感"); },
 };
 export type DreamPluginSource = { plugin_id: string; plugin_name: string };
 export type DreamPluginSignal = DreamPluginSource & {
@@ -124,10 +125,10 @@ export function shortDay(date: string) {
 
 export function dreamMetrics(stats: DreamStats) {
   return [
-    [stats.open_todos, "项待办"],
-    [stats.active_topics, "个主题"],
-    [stats.reclassified_turns, "条自动归类"],
-    [stats.proposals, "项待确认"],
+    [stats.open_todos, tr("项待办")],
+    [stats.active_topics, tr("个主题")],
+    [stats.reclassified_turns, tr("条自动归类")],
+    [stats.proposals, tr("项待确认")],
   ].flatMap(([count, unit]) => count ? [`${count} ${unit}`] : []);
 }
 
@@ -147,10 +148,10 @@ export function filterDreamReport(report: DreamReport, space: string, now = Date
   if (topics.length < report.topics.length) {
     if (topics.length) {
       const { title } = topics[0];
-      const summary = `${title} · ${topics.length} 个近期主题${openTodos ? ` · ${openTodos} 项待办` : ""}`;
+      const summary = tr("{0} · {1} 个近期主题{2}", title, topics.length, openTodos ? tr(" · {0} 项待办", openTodos) : "");
       headline = [...summary].length <= 40 ? summary : title;
     } else {
-      headline = openTodos ? `${openTodos} 项待办待跟进` : "记忆已整理 · 暂无近期主题";
+      headline = openTodos ? tr("{0} 项待办待跟进", openTodos) : tr("记忆已整理 · 暂无近期主题");
     }
   }
   if (!space) return { ...report, headline, topics, stats: { ...report.stats, active_topics: topics.length } };

@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useId, useRef, useState } from "react";
 import { ArrowLeft, ArrowUpRight, Reply } from "lucide-react";
 import { topicFollowupTexts, topicStatusLabels, spaceTone, type DismissTopicAction, type TopicDetail, type UpdateTopic } from "../lib/dream-types";
@@ -28,8 +29,8 @@ export function TopicDetailView({ topic, error, spaceName, backLabel, back, retr
       <button ref={backButton} type="button" onClick={back}><ArrowLeft aria-hidden="true" />{backLabel}</button>
       {topic && <span><i className="topic-dot" aria-hidden="true" /> {spaceName || topic.space_slug}</span>}
     </div>
-    {error && <div className="topic-actions" role="alert"><span>{error}</span><button onClick={retry}>重试</button></div>}
-    {topic ? <TopicContent topic={topic} {...actions} /> : !error && <TopicLoading label="正在读取话题…" />}
+    {error && <div className="topic-actions" role="alert"><span>{error}</span><button onClick={retry}>{tr("重试")}</button></div>}
+    {topic ? <TopicContent topic={topic} {...actions} /> : !error && <TopicLoading label={tr("正在读取话题…")} />}
   </section>;
 }
 
@@ -56,7 +57,7 @@ function TopicContent({ topic: t, locate, quote, update, dismiss, toggle }: Turn
   const id = useId();
   const followups = topicFollowupTexts(t);
   const counts = [t.turn_count, t.subtask_count, t.todo_count + followups.length];
-  const labels = ["对话", "子任务", "待办"];
+  const labels = [tr("对话"), tr("子任务"), tr("待办")];
   const turns = hideNoise ? t.turns.filter((turn) => !turn.is_noise) : t.turns;
   const ordered = oldest ? turns.slice().reverse() : turns;
   const tasks = new Map(t.subtasks.map((item) => [item.id, item]));
@@ -75,21 +76,21 @@ function TopicContent({ topic: t, locate, quote, update, dismiss, toggle }: Turn
         <div className="topic-actions">
           <TopicFollowups {...statusProps} canRestore restoreArchived />
           <TopicRename topic={t} update={update} />
-          {t.turns[0] && <button className="topic-continue" onClick={() => quote(t.turns[0].id)}>继续此话题 <Reply aria-hidden="true" /></button>}
+          {t.turns[0] && <button className="topic-continue" onClick={() => quote(t.turns[0].id)}>{tr("继续此话题")} <Reply aria-hidden="true" /></button>}
         </div>
       </div>
       <div className="topic-metrics">
         {t.status === "active" && <span className="topic-status active">{topicStatusLabels.active}</span>}
         {t.status === "active" && <TopicWait wait_state={t.wait_state} wait_note={t.wait_note} />}
-        <small>{t.turn_count} 轮对话</small><small>{t.subtask_count} 个子任务</small><small>{t.open_todo_count} 项待办未完成</small>
-        <small>最近活跃 <time dateTime={t.last_activity_at}>{t.last_activity_at.slice(0, 10)}</time></small>
+        <small>{t.turn_count} {tr("轮对话")}</small><small>{t.subtask_count} {tr("个子任务")}</small><small>{t.open_todo_count} {tr("项待办未完成")}</small>
+        <small>{tr("最近活跃")} <time dateTime={t.last_activity_at}>{t.last_activity_at.slice(0, 10)}</time></small>
       </div>
       {(t.conclusion || t.progress || t.summary) && <div className="topic-detail-progress">
-        <strong>当前进展</strong>
+        <strong>{tr("当前进展")}</strong>
         {[...new Set([t.conclusion, t.progress, t.summary].filter(Boolean))].map((text) => <p key={text}>{text}</p>)}
       </div>}
     </div>
-    <div role="tablist" aria-label="话题内容" className="topic-detail-tabs" onKeyDown={(event) => {
+    <div role="tablist" aria-label={tr("话题内容")} className="topic-detail-tabs" onKeyDown={(event) => {
       const index = tabs.indexOf(tab);
       const next = event.key === "ArrowRight" ? (index + 1) % tabs.length : event.key === "ArrowLeft" ?
         (index + tabs.length - 1) % tabs.length : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : -1;
@@ -106,17 +107,17 @@ function TopicContent({ topic: t, locate, quote, update, dismiss, toggle }: Turn
     <div className="topic-detail-tracks">
       <section id={`${id}-turns`} className="topic-detail-panel topic-detail-turns" data-selected={tab === "turns"} {...panelA11y("turns")}>
         <div className="topic-detail-section-head">
-          <h2 id={`${id}-turns-title`}>关联对话</h2>
+          <h2 id={`${id}-turns-title`}>{tr("关联对话")}</h2>
           <div className="topic-actions">
-            <button onClick={() => setOldest(!oldest)}>{oldest ? "时间正序" : "最新优先"}</button>
-            <label><input type="checkbox" checked={hideNoise} onChange={(event) => setHideNoise(event.target.checked)} /> 隐藏寒暄</label>
+            <button onClick={() => setOldest(!oldest)}>{oldest ? tr("时间正序") : tr("最新优先")}</button>
+            <label><input type="checkbox" checked={hideNoise} onChange={(event) => setHideNoise(event.target.checked)} /> {tr("隐藏寒暄")}</label>
           </div>
         </div>
         {ordered.length ? <ol className="topic-detail-stream">
           {ordered.map((turn) => <li key={turn.id} className="topic-card">
             <div className="topic-turn-meta">
               <time dateTime={turn.created_at}>{turn.created_at.slice(0, 10)} {turn.created_at.slice(11, 16)}</time>
-              {turn.has_report && <span className="topic-status">含完整报告</span>}
+              {turn.has_report && <span className="topic-status">{tr("含完整报告")}</span>}
             </div>
             {turn.content && <b>{turn.content}</b>}
             {turn.reply_excerpt && <p>{turn.reply_excerpt}</p>}
@@ -129,35 +130,35 @@ function TopicContent({ topic: t, locate, quote, update, dismiss, toggle }: Turn
               })}
             </div>}
             <div className="topic-actions">
-              <button onClick={() => locate(turn.id)}>定位原文 <ArrowUpRight aria-hidden="true" /></button>
-              <button onClick={() => quote(turn.id)}>引用续问 <Reply aria-hidden="true" /></button>
+              <button onClick={() => locate(turn.id)}>{tr("定位原文")} <ArrowUpRight aria-hidden="true" /></button>
+              <button onClick={() => quote(turn.id)}>{tr("引用续问")} <Reply aria-hidden="true" /></button>
             </div>
           </li>)}
-        </ol> : <p className="topic-detail-empty">{t.turns.length ? "没有其他对话" : "暂无关联对话"}</p>}
+        </ol> : <p className="topic-detail-empty">{t.turns.length ? tr("没有其他对话") : tr("暂无关联对话")}</p>}
       </section>
       <div className="topic-detail-background">
         <section id={`${id}-subtasks`} className="topic-detail-panel" data-selected={tab === "subtasks"} {...panelA11y("subtasks")}>
-          <div className="topic-detail-section-head"><h2 id={`${id}-subtasks-title`}>后台子任务</h2></div>
+          <div className="topic-detail-section-head"><h2 id={`${id}-subtasks-title`}>{tr("后台子任务")}</h2></div>
           {t.subtasks.length ? <ol className="topic-detail-stream">{t.subtasks.map((s) => <li className="topic-card" key={s.id}
             tabIndex={-1} ref={(el) => { if (el) taskCards.current.set(s.id, el); else taskCards.current.delete(s.id); }}>
             <span className="topic-task-meta">#{s.id} <span className={`topic-status ${s.status}`}>{statusLabels[s.status]}</span></span>
             <strong>{s.title}</strong>
             {s.conclusion && <p>{s.conclusion}</p>}
             <div className="topic-actions">
-              {s.result_message_id && <button onClick={() => locate(s.result_message_id!)}>查看回传结果 <ArrowUpRight aria-hidden="true" /></button>}
-              <button onClick={() => locate(s.anchor_message_id || s.message_id)}>定位派发原文 <ArrowUpRight aria-hidden="true" /></button>
+              {s.result_message_id && <button onClick={() => locate(s.result_message_id!)}>{tr("查看回传结果")} <ArrowUpRight aria-hidden="true" /></button>}
+              <button onClick={() => locate(s.anchor_message_id || s.message_id)}>{tr("定位派发原文")} <ArrowUpRight aria-hidden="true" /></button>
             </div>
-          </li>)}</ol> : <p className="topic-detail-empty">暂无后台子任务</p>}
+          </li>)}</ol> : <p className="topic-detail-empty">{tr("暂无后台子任务")}</p>}
         </section>
         <section id={`${id}-todos`} className="topic-detail-panel" data-selected={tab === "todos"} {...panelA11y("todos")}>
-          <div className="topic-detail-section-head"><h2 id={`${id}-todos-title`}>待办与跟进</h2></div>
+          <div className="topic-detail-section-head"><h2 id={`${id}-todos-title`}>{tr("待办与跟进")}</h2></div>
           {t.todos.length || followups.length ? <div className="topic-card topic-detail-todos">
             {t.todos.map((todo) => <TopicTodoRow key={todo.message_id} item={todo} done={todo.status === "done"} toggle={toggle} />)}
             <TopicFollowups {...statusProps} actions={followups} hideStatusControls locateAction={(text) => {
               const action = t.next_action_items?.find((item) => item.text === text);
               return action && (() => locate(action.source_message_id));
             }} />
-          </div> : <p className="topic-detail-empty">暂无待办或跟进建议</p>}
+          </div> : <p className="topic-detail-empty">{tr("暂无待办或跟进建议")}</p>}
         </section>
       </div>
     </div>

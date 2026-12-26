@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useState } from "react";
 import { ArrowUpRight, ChevronDown, Pencil, Reply } from "lucide-react";
 import { shortDay, spaceTone, topicPreview, topicStatusLabels, type UpdateTopic, type DismissTopicAction, type SpaceTopic, type SpaceTopicsResponse, type TopicTodo } from "../lib/dream-types";
@@ -26,7 +27,7 @@ export function TopicTodoRow({ item, done, toggle, context }: {
       <span>
         <span className="topic-todo-content">{todoDisplaySummary(item)}</span>
         {todoDisplayDetail(item) && <small>{todoDisplayDetail(item)}</small>}
-        {(context || archived) && <small>{[context, archived && "已归档"].filter(Boolean).join(" · ")}</small>}
+        {(context || archived) && <small>{[context, archived && tr("已归档")].filter(Boolean).join(" · ")}</small>}
       </span>
     </label>
   );
@@ -42,7 +43,7 @@ export function TopicRename({ topic: t, update }: { topic: SpaceTopic; update: U
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   if (!renaming) return <button type="button" onClick={() => { setTitle(t.title); setError(""); setRenaming(true); }}>
-    <Pencil aria-hidden="true" /> 重命名
+    <Pencil aria-hidden="true" /> {tr("重命名")}
   </button>;
   return <form onSubmit={async (event) => {
     event.preventDefault();
@@ -50,12 +51,12 @@ export function TopicRename({ topic: t, update }: { topic: SpaceTopic; update: U
     setError("");
     try {
       if (await update(t.id, { title: title.trim() })) setRenaming(false);
-      else setError("名称保存失败，请检查内容后重试");
+      else setError(tr("名称保存失败，请检查内容后重试"));
     } finally { setSaving(false); }
   }}>
-    <input aria-label="主题名称" value={title} maxLength={80} required onChange={(event) => setTitle(event.target.value)} />
-    <button type="submit" disabled={saving || !title.trim()}>保存</button>
-    <button type="button" disabled={saving} onClick={() => setRenaming(false)}>取消</button>
+    <input aria-label={tr("主题名称")} value={title} maxLength={80} required onChange={(event) => setTitle(event.target.value)} />
+    <button type="submit" disabled={saving || !title.trim()}>{tr("保存")}</button>
+    <button type="button" disabled={saving} onClick={() => setRenaming(false)}>{tr("取消")}</button>
     {error && <small role="alert">{error}</small>}
   </form>;
 }
@@ -63,9 +64,9 @@ export function TopicRename({ topic: t, update }: { topic: SpaceTopic; update: U
 function TopicCard({ topic: t, update, dismiss, open }: TopicActions & { topic: SpaceTopic; open: (id: number) => void }) {
   const preview = topicPreview(t);
   const counts = [
-    t.turn_count && `${t.turn_count} 轮对话`,
-    t.todo_count && `${t.todo_count} 项待办`,
-    t.subtask_count && `${t.subtask_count} 个子任务`,
+    t.turn_count && tr("{0} 轮对话", t.turn_count),
+    t.todo_count && tr("{0} 项待办", t.todo_count),
+    t.subtask_count && tr("{0} 个子任务", t.subtask_count),
   ].filter(Boolean);
   return (
     <article className={`topic-card ${spaceTone(t.space_slug)}`}>
@@ -73,7 +74,7 @@ function TopicCard({ topic: t, update, dismiss, open }: TopicActions & { topic: 
         <span className="topic-card-heading">
           <i aria-hidden="true" className="topic-dot" />
           <strong>{t.title}</strong>
-          {t.pinned && <small>置顶</small>}
+          {t.pinned && <small>{tr("置顶")}</small>}
           {t.status === "active" && <span className="topic-status active">{topicStatusLabels.active}</span>}
           <time dateTime={t.last_activity_at}>{shortDay(t.last_activity_at)}</time>
         </span>
@@ -81,7 +82,7 @@ function TopicCard({ topic: t, update, dismiss, open }: TopicActions & { topic: 
         {t.status === "active" && <TopicWait wait_state={t.wait_state} wait_note={t.wait_note} />}
         <span className="topic-card-footer">
           <span className="topic-metrics">{counts.map((count) => <small key={count}>{count}</small>)}</span>
-          <span className="topic-expand">进入话题 <ArrowUpRight aria-hidden="true" /></span>
+          <span className="topic-expand">{tr("进入话题")} <ArrowUpRight aria-hidden="true" /></span>
         </span>
       </button>
       <div className="topic-card-controls">
@@ -102,21 +103,21 @@ export function TopicLoading({ label }: { label: string }) {
 export function SpaceTopicsView({ data, error, searched, locate, quote, open, ...actions }: TopicActions & TurnActions & {
   data: SpaceTopicsResponse | null; error: string; searched: boolean; open: (id: number) => void;
 }) {
-  if (!data) return error ? <p role="alert">{error}</p> : <TopicLoading label="正在读取主题…" />;
-  if (!data.topics.length && !data.ungrouped_turns.length) return <p>{error || (searched ? "没有匹配的主题或记录" : "暂无主题记录")}</p>;
+  if (!data) return error ? <p role="alert">{error}</p> : <TopicLoading label={tr("正在读取主题…")} />;
+  if (!data.topics.length && !data.ungrouped_turns.length) return <p>{error || (searched ? tr("没有匹配的主题或记录") : tr("暂无主题记录"))}</p>;
   return (
     <div className="space-topics">
       {error && <p role="alert">{error}</p>}
       {data.topics.map((topic) => <TopicCard key={topic.id} topic={topic} open={open} {...actions} />)}
       {data.ungrouped_turns.length > 0 && <details className="topic-card topic-ungrouped">
-        <summary>待整理记录 · {data.ungrouped_turns.length} 条 <ChevronDown /></summary>
+        <summary>{tr("待整理记录 ·")} {data.ungrouped_turns.length} {tr("条")} <ChevronDown /></summary>
         <div className="topic-card-body"><ol className="topic-timeline">
           {data.ungrouped_turns.map((turn) => <li key={turn.id}>
             <time dateTime={turn.created_at}>{shortDay(turn.created_at)}</time>
-            <b>{turn.content || "会话记录"}</b>
+            <b>{turn.content || tr("会话记录")}</b>
             <div className="topic-actions">
-              <button onClick={() => locate(turn.id)}>定位原文 <ArrowUpRight /></button>
-              <button onClick={() => quote(turn.id)}>引用原文 <Reply /></button>
+              <button onClick={() => locate(turn.id)}>{tr("定位原文")} <ArrowUpRight /></button>
+              <button onClick={() => quote(turn.id)}>{tr("引用原文")} <Reply /></button>
             </div>
           </li>)}
         </ol></div>

@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { Check } from "lucide-react";
 import type { ProposalResolution } from "../lib/dream-types";
 
@@ -12,11 +13,11 @@ export function ProposalActions({ id, resolving, onResolve, skill = false }: {
     <div className={"row proposal-actions" + (skill ? " skill-briefing-actions" : "")}>
       <button type="button" className={skill ? "pill skill-adopt-btn" : "pill"}
         disabled={Boolean(resolving)} onClick={() => onResolve("accept")}>
-        {skill && <Check aria-hidden="true" />} {action === "accept" ? "采纳中…" : "采纳"}
+        {skill && <Check aria-hidden="true" />} {action === "accept" ? tr("采纳中…") : tr("采纳")}
       </button>
       <button type="button" className={skill ? "pill skill-dismiss-btn" : "pill"}
         disabled={Boolean(resolving)} onClick={() => onResolve(skill ? "dismiss" : "ignore")}>
-        {action === "dismiss" || action === "ignore" ? "处理中…" : "先不用"}
+        {action === "dismiss" || action === "ignore" ? tr("处理中…") : tr("先不用")}
       </button>
     </div>
   );

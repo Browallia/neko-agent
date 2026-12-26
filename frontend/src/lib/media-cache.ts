@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useState } from "react";
 
 export type MediaApi = (path: string, options?: RequestInit) => Promise<Response>;
@@ -45,7 +46,7 @@ function acquire(path: string, api: MediaApi) {
     const controller = new AbortController();
     const cache = path.startsWith("media/") ? "no-cache" : "no-store";
     const promise = api(path, { signal: controller.signal, cache }).then(response => {
-      if (!response.ok) throw Object.assign(new Error("图片加载失败"), { status: response.status });
+      if (!response.ok) throw Object.assign(new Error(tr("图片加载失败")), { status: response.status });
       return response.blob();
     }).then(blob => {
       if (!controller.signal.aborted && current === generation) remember(path, blob);
@@ -87,7 +88,7 @@ export function useMediaURL(path: string, api: MediaApi, enabled = true) {
       if (active && current === generation) {
         const unavailable = error?.status === 404 || error?.status === 410;
         setResult({ path, attempt, unavailable,
-          error: unavailable ? "图片已清理或不可用" : error instanceof Error ? error.message : "图片加载失败",
+          error: unavailable ? tr("图片已清理或不可用") : error instanceof Error ? error.message : tr("图片加载失败"),
         });
       }
     });

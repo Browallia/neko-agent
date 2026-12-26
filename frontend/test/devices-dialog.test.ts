@@ -104,7 +104,7 @@ test("direct loopback access stays blocked when no backend endpoint exists", asy
   assert.equal(issued(), 0);
   assert.match(container.textContent ?? "", /当前仅允许本机访问.*手机还不能扫码连接/);
   assert.equal(container.querySelector("details")?.hasAttribute("open"), false);
-  assert.match(container.querySelector("details")?.textContent ?? "", /HOST=0.0.0.0.*NEKO_PUBLIC_URL/);
+  assert.match(container.querySelector("details")?.textContent ?? "", /同一网络内的访问.*远程连接插件/);
   assert.equal(container.querySelector('input[aria-label="设备连接链接"]'), null);
 });
 

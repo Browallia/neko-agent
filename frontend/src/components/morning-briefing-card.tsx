@@ -1,3 +1,4 @@
+import { tr, getLocale } from "../i18n/index.ts";
 import { useId, useRef, useState } from "react";
 import { ArrowUpRight, BookOpen, CalendarRange, ChevronDown, ChevronRight, HeartPulse, History, ListTodo, MoonStar, RotateCcw, Sparkles, Sunrise, Trash2 } from "lucide-react";
 import { BriefingLooseEnds } from "./briefing-loose-ends";
@@ -37,7 +38,7 @@ type Props = {
   openPluginDetail?: (section: BriefingPluginSection) => void;
 };
 
-const dateFormat = new Intl.DateTimeFormat("zh-CN", {
+const dateFormat = () => new Intl.DateTimeFormat(getLocale(), {
   month: "long", day: "numeric", weekday: "short", timeZone: "UTC",
 });
 const collapsedWikiLimit = 2;
@@ -91,9 +92,9 @@ export function MorningBriefingCard({
     setSaving(new Set(inFlight.current));
     setError("");
     try {
-      if (!await finishTodo(id)) setError("待办未能完成，请重试");
+      if (!await finishTodo(id)) setError(tr("待办未能完成，请重试"));
     } catch {
-      setError("待办未能完成，请重试");
+      setError(tr("待办未能完成，请重试"));
     } finally {
       inFlight.current.delete(id);
       setSaving(new Set(inFlight.current));
@@ -111,10 +112,10 @@ export function MorningBriefingCard({
         setConfirmDeleteId((cur) => (cur === id ? null : cur));
         setRemovedWikiIds((cur) => new Set(cur).add(id));
       } else {
-        setWikiError("Wiki 页面未能删除，请重试");
+        setWikiError(tr("Wiki 页面未能删除，请重试"));
       }
     } catch {
-      setWikiError("Wiki 页面未能删除，请重试");
+      setWikiError(tr("Wiki 页面未能删除，请重试"));
     } finally {
       deletingRef.current.delete(id);
       setDeletingIds(new Set(deletingRef.current));
@@ -131,10 +132,10 @@ export function MorningBriefingCard({
         setConfirmRollback(false);
         setRolledBackSha(sha);
       } else {
-        setWikiError("撤销整理失败，请稍后重试");
+        setWikiError(tr("撤销整理失败，请稍后重试"));
       }
     } catch {
-      setWikiError("撤销整理失败，请稍后重试");
+      setWikiError(tr("撤销整理失败，请稍后重试"));
     } finally {
       setRollingBack(false);
     }
@@ -146,8 +147,8 @@ export function MorningBriefingCard({
         if (!section.items.length) return null;
         return (
           <section className="morning-section" key={section.kind}>
-            <h3><ListTodo aria-hidden="true" />今日待办 <span className="morning-todo-count">
-              {currentTodos.length - pending} / {currentTodos.length} 已完成
+            <h3><ListTodo aria-hidden="true" />{tr("今日待办")} <span className="morning-todo-count">
+              {currentTodos.length - pending} / {currentTodos.length} {tr("已完成")}
             </span></h3>
             <ul>
               {section.items.map((todo) => {
@@ -164,7 +165,7 @@ export function MorningBriefingCard({
                       <span>
                         <span className="morning-todo-content">{summary}</span>
                         {detail && <small className="morning-todo-detail">{detail}</small>}
-                        {todo.archived && <small>已归档</small>}
+                        {todo.archived && <small>{tr("已归档")}</small>}
                       </span>
                       {due && (
                         <time className={overdue && !todo.archived ? "morning-todo-overdue" : undefined}
@@ -187,8 +188,8 @@ export function MorningBriefingCard({
         if (!section.items.length) return null;
         return (
           <section className="morning-section morning-topics-section" key={section.kind}>
-            <h3><BookOpen aria-hidden="true" />{isWeekly ? "本周进展" : "近期进展"}
-              <small>{section.items.length} 个关注主题</small>
+            <h3><BookOpen aria-hidden="true" />{isWeekly ? tr("本周进展") : tr("近期进展")}
+              <small>{section.items.length} {tr("个关注主题")}</small>
             </h3>
             <ul>
               {section.items.map((topic) => (
@@ -221,8 +222,8 @@ export function MorningBriefingCard({
         if (!visibleItems.length && !hasCuration) return null;
 
         const curationParts: string[] = [];
-        if (curation?.merged_count) curationParts.push(`合并 ${curation.merged_count} 篇`);
-        if (curation?.pruned_count) curationParts.push(`清理 ${curation.pruned_count} 篇`);
+        if (curation?.merged_count) curationParts.push(tr("合并 {0} 篇", curation.merged_count));
+        if (curation?.pruned_count) curationParts.push(tr("清理 {0} 篇", curation.pruned_count));
         const sha = curation?.rollback_sha || null;
         const isRolledBack = Boolean(sha && rolledBackSha === sha);
 
@@ -230,23 +231,23 @@ export function MorningBriefingCard({
           <section className="morning-section morning-wiki-section" key={section.kind}>
             <div className="morning-wiki-header">
               <h3>
-                <span>{isWeekly ? "本周 Dreaming" : "昨夜 Dreaming"}
-                  <small>更新 {wikiItems.length} 篇 Wiki{proposalCount > 0 && `，发现 ${proposalCount} 条新提案`}</small>
+                <span>{isWeekly ? tr("本周 Dreaming") : tr("昨夜 Dreaming")}
+                  <small>{tr("更新")} {wikiItems.length} {tr("篇 Wiki")}{proposalCount > 0 && tr("，发现 {0} 条新提案", proposalCount)}</small>
                 </span>
               </h3>
-              <button type="button" className="morning-report-link" aria-label="查看完整 Dreaming" onClick={openDreaming}>
-                完整报告 <ArrowUpRight aria-hidden="true" />
+              <button type="button" className="morning-report-link" aria-label={tr("查看完整 Dreaming")} onClick={openDreaming}>
+                {tr("完整报告")} <ArrowUpRight aria-hidden="true" />
               </button>
             </div>
             {hasCuration && (
               <div className="morning-wiki-curation" role="status">
                 <span className="morning-wiki-curation-text">
-                  昨夜 Dreaming {curationParts.join(" · ")}
+                  {tr("昨夜 Dreaming")} {curationParts.join(" · ")}
                 </span>
                 {sha && rollbackWiki && (
                   <div className="morning-wiki-curation-actions">
                     {isRolledBack ? (
-                      <span className="morning-wiki-done-tag">已撤销</span>
+                      <span className="morning-wiki-done-tag">{tr("已撤销")}</span>
                     ) : confirmRollback ? (
                       <>
                         <button
@@ -255,7 +256,7 @@ export function MorningBriefingCard({
                           disabled={rollingBack}
                           onClick={() => void handleRollbackWiki(sha)}
                         >
-                          {rollingBack ? "正在撤销…" : "确认撤销"}
+                          {rollingBack ? tr("正在撤销…") : tr("确认撤销")}
                         </button>
                         <button
                           type="button"
@@ -263,7 +264,7 @@ export function MorningBriefingCard({
                           disabled={rollingBack}
                           onClick={() => setConfirmRollback(false)}
                         >
-                          取消
+                          {tr("取消")}
                         </button>
                       </>
                     ) : (
@@ -273,7 +274,7 @@ export function MorningBriefingCard({
                         onClick={() => setConfirmRollback(true)}
                       >
                         <RotateCcw aria-hidden="true" />
-                        <span>撤销本次整理</span>
+                        <span>{tr("撤销本次整理")}</span>
                       </button>
                     )}
                   </div>
@@ -311,9 +312,9 @@ export function MorningBriefingCard({
                             </span>
                           )}
                           {item.review_after && <span className="morning-wiki-summary">
-                            复核已到期 · {item.review_after}{item.as_of && ` · 基准 ${item.as_of}`}
+                            {tr("复核已到期 ·")} {item.review_after}{item.as_of && tr(" · 基准 {0}", item.as_of)}
                           </span>}
-                          {item.conflict_note && <span className="morning-wiki-summary">待核对 · {item.conflict_note}</span>}
+                          {item.conflict_note && <span className="morning-wiki-summary">{tr("待核对 ·")} {item.conflict_note}</span>}
                         </button>
                         {deleteWiki && (
                           <div className="morning-wiki-actions">
@@ -325,7 +326,7 @@ export function MorningBriefingCard({
                                   disabled={deleting}
                                   onClick={() => void handleDeleteWiki(item.id)}
                                 >
-                                  {deleting ? "删除中…" : "确认删除"}
+                                  {deleting ? tr("删除中…") : tr("确认删除")}
                                 </button>
                                 <button
                                   type="button"
@@ -333,15 +334,15 @@ export function MorningBriefingCard({
                                   disabled={deleting}
                                   onClick={() => setConfirmDeleteId(null)}
                                 >
-                                  取消
+                                  {tr("取消")}
                                 </button>
                               </>
                             ) : (
                               <button
                                 type="button"
                                 className="morning-wiki-delete-btn"
-                                aria-label={`删除 ${item.title}`}
-                                title="删除此 Wiki 页面"
+                                aria-label={tr("删除 {0}", item.title)}
+                                title={tr("删除此 Wiki 页面")}
                                 onClick={() => setConfirmDeleteId(item.id)}
                               >
                                 <Trash2 aria-hidden="true" />
@@ -366,7 +367,7 @@ export function MorningBriefingCard({
                   if (wikiExpanded) setConfirmDeleteId(null);
                 }}
               >
-                {wikiExpanded ? "收起" : `展开其余 ${extraCount} 篇`}
+                {wikiExpanded ? tr("收起") : tr("展开其余 {0} 篇", extraCount)}
                 <ChevronDown aria-hidden="true" />
               </button>
             )}
@@ -378,9 +379,9 @@ export function MorningBriefingCard({
         if (!section.items.length) return null;
         return (
           <section key={section.kind} className="morning-section morning-echoes">
-            <h3><History aria-hidden="true" />回看 Echo <small>{section.items.length} 条到期</small>
+            <h3><History aria-hidden="true" />{tr("回看 Echo")} <small>{section.items.length} {tr("条到期")}</small>
               <button type="button" className="morning-reminder" onClick={() => openEcho(section.items[0].id)}>
-                去复盘 <ChevronRight aria-hidden="true" />
+                {tr("去复盘")} <ChevronRight aria-hidden="true" />
               </button>
             </h3>
             {section.items[0].decision_quote && <blockquote>{section.items[0].decision_quote}</blockquote>}
@@ -390,7 +391,7 @@ export function MorningBriefingCard({
         const { items, count } = section;
         if (!items) return count > 0 ? (
           <button key={section.kind} type="button" className="morning-reminder" onClick={openProposals}>
-            {count} 条提案待确认 <ChevronRight aria-hidden="true" />
+            {count} {tr("条提案待确认")} <ChevronRight aria-hidden="true" />
           </button>
         ) : null;
         if (!items.length) return null;
@@ -398,16 +399,16 @@ export function MorningBriefingCard({
         return (
           <section className="morning-section morning-proposals" key={section.kind}>
             <div className="morning-wiki-header">
-              <h3><Sparkles aria-hidden="true" />待确认提案 <span className="morning-wiki-pill">{items.length} 条</span></h3>
+              <h3><Sparkles aria-hidden="true" />{tr("待确认提案")} <span className="morning-wiki-pill">{items.length} {tr("条")}</span></h3>
               <button type="button" className="morning-proposals-open" onClick={openProposals}>
-                查看详情 <ChevronRight aria-hidden="true" />
+                {tr("查看详情")} <ChevronRight aria-hidden="true" />
               </button>
             </div>
             <ul id={proposalListId}>
               {(proposalsExpanded ? items : items.slice(0, collapsedProposalLimit)).map((item) => (
                 <li className="morning-proposal" key={item.id}>
                   <div className="morning-proposal-copy">
-                    <span className="topic-status">{proposalLabels[item.kind] ?? "提案"}</span>
+                    <span className="topic-status">{proposalLabels[item.kind] ?? tr("提案")}</span>
                     <div className="morning-wiki-title morning-proposal-preview">{item.title || item.text}</div>
                     {item.title && item.text && <p className="morning-wiki-summary morning-proposal-preview">{item.text}</p>}
                   </div>
@@ -420,7 +421,7 @@ export function MorningBriefingCard({
               <button type="button" className="morning-wiki-toggle"
                 aria-expanded={proposalsExpanded} aria-controls={proposalListId}
                 onClick={() => setProposalsExpanded(!proposalsExpanded)}>
-                {proposalsExpanded ? "收起" : `展开其余 ${extraCount} 条`} <ChevronDown aria-hidden="true" />
+                {proposalsExpanded ? tr("收起") : tr("展开其余 {0} 条", extraCount)} <ChevronDown aria-hidden="true" />
               </button>
             )}
           </section>
@@ -457,10 +458,10 @@ export function MorningBriefingCard({
     if (["todos", "loose_ends", "topics", "echoes"].includes(section.kind)) overview.push(content);
     else updates.push(content);
   }
-  const summary = [todos.length && `${pending} 项待办`, echoes.length && `${echoes.length} 条复盘到期`]
+  const summary = [todos.length && tr("{0} 项待办", pending), echoes.length && tr("{0} 条复盘到期", echoes.length)]
     .filter(Boolean).join("　·　");
   const periodLabel = isWeekly
-    ? `每周报告 · ${briefing.period_key || date}${briefing.start_date && briefing.end_date ? ` (${briefing.start_date.slice(5)}–${briefing.end_date.slice(5)})` : ""}`
+    ? tr("每周报告 · {0}{1}", briefing.period_key || date, briefing.start_date && briefing.end_date ? ` (${briefing.start_date.slice(5)}–${briefing.end_date.slice(5)})` : "")
     : null;
 
   return (
@@ -473,11 +474,11 @@ export function MorningBriefingCard({
           {isWeekly ? (
             <span>{periodLabel}</span>
           ) : (
-            <span>晨间简报 · <time dateTime={date}>{dateFormat.format(new Date(date)).replace(/\s*(周.)/, " $1")}</time></span>
+            <span>{tr("晨间简报 ·")} <time dateTime={date}>{dateFormat().format(new Date(date)).replace(/\s*(周.)/, " $1")}</time></span>
           )}
         </h2>
         {!isWeekly && <div className="morning-greeting">
-          <span className="morning-day">早安。</span><span className="morning-night">晚上好。</span>
+          <span className="morning-day">{tr("早安。")}</span><span className="morning-night">{tr("晚上好。")}</span>
         </div>}
         {(briefing.headline || (!isWeekly && summary)) && (
           <p className="morning-weekly-headline">{briefing.headline || summary}</p>
@@ -488,18 +489,18 @@ export function MorningBriefingCard({
         updatesRef.current?.scrollIntoView({ block: "start" });
       }}>
         <HeartPulse aria-hidden="true" />
-        {plugins.length ? "插件与记忆" : "查看记忆"}
+        {plugins.length ? tr("插件与记忆") : tr("查看记忆")}
         <ChevronDown aria-hidden="true" />
       </button>}
       {overview.length || updates.length ? <div className="morning-columns">
         {!!overview.length && <div>{overview}</div>}
         {!!updates.length && <div ref={updatesRef} tabIndex={-1}>{updates}</div>}
-      </div> : <p className="morning-empty">{isWeekly ? "本周暂无汇总事项" : "今日暂无待办或跟进事项"}</p>}
+      </div> : <p className="morning-empty">{isWeekly ? tr("本周暂无汇总事项") : tr("今日暂无待办或跟进事项")}</p>}
       <footer className="morning-footer">
-        {!hasWiki && <button type="button" onClick={openDreaming}>查看完整 Dreaming</button>}
-        {openHistory && <button type="button" onClick={openHistory}><History aria-hidden="true" />简报回看</button>}
+        {!hasWiki && <button type="button" onClick={openDreaming}>{tr("查看完整 Dreaming")}</button>}
+        {openHistory && <button type="button" onClick={openHistory}><History aria-hidden="true" />{tr("简报回看")}</button>}
         <button type="button" onClick={editSchedule}>
-          {scheduledAt ? `每日 ${scheduledAt} 推送 · ` : ""}调整时间
+          {scheduledAt ? tr("每日 {0} 推送 · ", scheduledAt) : ""}{tr("调整时间")}
         </button>
       </footer>
     </section>

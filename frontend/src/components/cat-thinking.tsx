@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import type { ThinkingTheme } from "../lib/theme-runtime";
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { ChevronDown, Loader2, Square } from "lucide-react";
@@ -99,7 +100,7 @@ function TurnElapsed({ since }: { since: string }) {
   const seconds = Math.floor((now - Date.parse(since)) / 1000);
   if (!Number.isFinite(seconds) || seconds < 0) return null;
   const minutes = String(Math.floor(seconds / 60)).padStart(2, "0");
-  return <span className="cat-thinking__elapsed" aria-hidden="true" title="本轮已用时间">
+  return <span className="cat-thinking__elapsed" aria-hidden="true" title={tr("本轮已用时间")}>
     {minutes}:{String(seconds % 60).padStart(2, "0")}
   </span>;
 }
@@ -107,14 +108,14 @@ function TurnElapsed({ since }: { since: string }) {
 export function CatThinking({ liveStatus, since, children, stop, stopping, theme }: {
   liveStatus?: string; since?: string; children?: ReactNode; stop?: () => void; stopping?: boolean; theme?: ThinkingTheme;
 }) {
-  const [{ scene, line, roll = 0 }, setCurrent] = useState<{ scene: Scene; line: string; roll?: number }>({
+  const [{ scene, line, roll = 0 }, setCurrent] = useState<{ scene: Scene; line: Scene["lines"][number]; roll?: number }>({
     scene: scenes[0], line: scenes[0].lines[2],
   });
   const [expanded, setExpanded] = useState(false);
   const detailId = useId();
   const hasStatus = Boolean(liveStatus?.trim() || children);
   const themedLine = theme?.lines[Math.floor(roll * theme.lines.length)];
-  const captionText = liveStatus === "正在联网检索…" ? liveStatus : themedLine ?? line;
+  const captionText = liveStatus === "正在联网检索…" ? tr("正在联网检索…") : themedLine ?? tr(line);
 
   useEffect(() => {
     const media = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -151,7 +152,7 @@ export function CatThinking({ liveStatus, since, children, stop, stopping, theme
         <button
           className="cat-thinking__row cat-thinking__toggle"
           type="button"
-          aria-label={`${captionText} ${expanded ? "收起" : "查看"}技术步骤`}
+          aria-label={tr("{0} {1}技术步骤", captionText, expanded ? tr("收起") : tr("查看"))}
           aria-expanded={expanded}
           aria-controls={detailId}
           onClick={() => setExpanded((open) => !open)}
@@ -164,8 +165,8 @@ export function CatThinking({ liveStatus, since, children, stop, stopping, theme
       )}
       <div className="cat-thinking__actions">
         {since && <TurnElapsed since={since} />}
-        {stop && <button type="button" className="stop-reply-btn" aria-label="停止回复"
-          title={stopping ? "正在停止…" : "停止回复"} aria-busy={stopping} disabled={stopping} onClick={stop}>
+        {stop && <button type="button" className="stop-reply-btn" aria-label={tr("停止回复")}
+          title={stopping ? tr("正在停止…") : tr("停止回复")} aria-busy={stopping} disabled={stopping} onClick={stop}>
           {stopping ? <Loader2 className="spin" aria-hidden="true" /> : <Square fill="currentColor" aria-hidden="true" />}
         </button>}
       </div>

@@ -1,3 +1,5 @@
+import { metric } from "../i18n/format.ts";
+import { tr, getLocale } from "../i18n/index.ts";
 import { useEffect, useState } from "react";
 import { Badge, Connection, DshConnection, type Connections } from "./connections";
 import { BrandImage } from "./model-brand";
@@ -24,7 +26,7 @@ export type Quotas = Record<
 >;
 
 const extraLabels = {
-  ready: "已就绪", logged_out: "待登录", unconfigured: "待配余额令牌", error: "查询异常",
+  get ready() { return tr("已就绪"); }, get logged_out() { return tr("待登录"); }, get unconfigured() { return tr("待配余额令牌"); }, get error() { return tr("查询异常"); },
 };
 
 function localLink(url?: string) {
@@ -40,7 +42,7 @@ function QuotaLine({ bucket, now, color, track }: {
   const currency = label === "CNY" ? "¥" : label === "USD" ? "$" : "";
   const hasMeter = percent != null && Number.isFinite(percent);
   return <div className="bucket" data-tone={quotaTone(percent)}>
-    <span>{formatBucketLabel(label)}{amount != null && " 余额"}</span>
+    <span>{formatBucketLabel(label)}{amount != null && tr(" 余额")}</span>
     {countdown && <time dateTime={reset} title={countdown.exact}>
       {countdown.remaining}<span>{countdown.exact}</span>
     </time>}
@@ -101,7 +103,7 @@ export function Gauges({
               ) : (
                 <small>
                   {info?.at &&
-                    new Date(info.at).toLocaleString("zh-CN", {
+                    new Date(info.at).toLocaleString(getLocale(), {
                       hour: "2-digit",
                       minute: "2-digit",
                       hour12: false,
@@ -110,14 +112,14 @@ export function Gauges({
               )}
             </div>
             <div className="gauge-source">
-              {buckets.some(bucket => bucket.percent != null) && "剩余额度 · "}
+              {buckets.some(bucket => bucket.percent != null) && tr("剩余额度 · ")}
               {local
                 ? ollama
-                  ? `本机运行 · ${ollama} · 无订阅限制`
-                  : "未配置"
+                  ? tr("本机运行 · {0} · 无订阅限制", ollama)
+                  : tr("未配置")
                 : key === "dsh"
-                  ? `${meta.tagline}${accounts.auth?.dsh?.shares_key_with === "deepseek" ? " · 余额与 DeepSeek 共享" : ""}`
-                  : info?.source || (data ? "无法读取额度" : "正在读取…")}
+                  ? `${meta.tagline}${accounts.auth?.dsh?.shares_key_with === "deepseek" ? tr(" · 余额与 DeepSeek 共享") : ""}`
+                  : info?.source || (data ? tr("无法读取额度") : tr("正在读取…"))}
             </div>
             <div className="buckets">
               {buckets.map((b) => (
@@ -131,18 +133,18 @@ export function Gauges({
             </div>
             {!local && info?.at && (
               <small>
-                更新于 {new Date(info.at).toLocaleTimeString("zh-CN")}{" "}
+                {tr("更新于")} {new Date(info.at).toLocaleTimeString(getLocale())}{" "}
               </small>
             )}
             {reported > 0 && (
               <small>
-                本应用累计 · 供应商已上报 {reported.toLocaleString()} Token
+                {tr("本应用累计 · 供应商已上报")} {metric(reported)} Token
               </small>
             )}
             {key === "dsh" ? <DshConnection accounts={accounts} /> : service && <Connection service={service} accounts={accounts} />}
             {link && (
               <a className="quota-manage" href={link} target="_blank" rel="noopener noreferrer">
-                配置模型源与余额令牌 ↗
+                {tr("配置模型源与余额令牌 ↗")}
               </a>
             )}
           </div>

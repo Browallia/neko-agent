@@ -79,7 +79,7 @@ test("mergeExecutionSteps merges same (attempt, item_id) in place and preserves 
 });
 
 test("card stats and duration/token formatters produce compact readable labels", () => {
-  assert.equal(formatTokensCompact(18420), "18.4k tok");
+  assert.equal(formatTokensCompact(18420), "18.4K tok");
   assert.equal(formatTokensCompact(640), "640 tok");
   assert.equal(formatElapsedMs(95000), "1 分 35 秒");
   assert.equal(formatStepDuration(420), "420ms");
@@ -87,7 +87,7 @@ test("card stats and duration/token formatters produce compact readable labels",
   assert.equal(formatCacheHitRate(10000, 6200), "62%");
   assert.equal(
     buildCardStatsText({ step_count: 7, files_count: 3, tokens: 18420 }),
-    "7 步 · 3 文件 · 18.4k tok",
+    "7 步 · 3 文件 · 18.4K tok",
   );
 });
 

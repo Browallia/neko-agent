@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useId, useRef, useState } from "react";
 import { Check, ChevronDown } from "lucide-react";
 
@@ -20,7 +21,7 @@ export function CustomSelect({
   onChange,
   ariaLabel,
   disabled,
-  placeholder = "请选择",
+  placeholder = tr("请选择"),
   className = "",
 }: {
   value: string;

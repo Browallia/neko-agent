@@ -71,8 +71,8 @@ test("only a marked 401 can reject the current agent token", (t) => {
 
   for (const response of proxyResponses) {
     assert.equal(isAgentTokenRejectedResponse(response), false);
-    assert.throws(() => throwIfAgentAuthFailed(response, "saved", lockSession), /网关或代理鉴权已失效.*本地令牌已保留/);
-    assert.throws(() => throwIfAgentAuthFailed(response, "saved"), /网关或代理鉴权已失效/);
+    assert.throws(() => throwIfAgentAuthFailed(response, "saved", lockSession), /请刷新页面重新连接.*登录信息已保留/);
+    assert.throws(() => throwIfAgentAuthFailed(response, "saved"), /请刷新页面重新连接/);
     assert.equal(browser.localStorage.getItem("agentToken"), "saved");
     assert.equal(locks, 0);
   }
@@ -81,16 +81,16 @@ test("only a marked 401 can reject the current agent token", (t) => {
   assert.equal(isAgentTokenRejectedResponse(success), false);
   assert.doesNotThrow(() => throwIfAgentAuthFailed(success, "saved", lockSession));
   assert.equal(isAgentTokenRejectedResponse(rejected), true);
-  assert.throws(() => throwIfAgentAuthFailed(rejected, "previous", lockSession), /请输入正确的访问令牌/);
+  assert.throws(() => throwIfAgentAuthFailed(rejected, "previous", lockSession), /请输入正确的访问口令/);
   assert.equal(browser.localStorage.getItem("agentToken"), "saved");
   assert.equal(locks, 0);
 
-  assert.throws(() => throwIfAgentAuthFailed(rejected, "saved", lockSession), /请输入正确的访问令牌/);
+  assert.throws(() => throwIfAgentAuthFailed(rejected, "saved", lockSession), /请输入正确的访问口令/);
   assert.equal(browser.localStorage.getItem("agentToken"), null);
   assert.equal(locks, 1);
 
   saveAgentToken("saved");
-  assert.throws(() => throwIfAgentAuthFailed(rejected, "saved"), /请输入正确的访问令牌/);
+  assert.throws(() => throwIfAgentAuthFailed(rejected, "saved"), /请输入正确的访问口令/);
   assert.equal(browser.localStorage.getItem("agentToken"), null);
 });
 

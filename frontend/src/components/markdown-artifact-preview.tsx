@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useEffect, useId, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { Markdown } from "./markdown";
@@ -47,7 +48,7 @@ export function MarkdownArtifactPreview({ path, read, close }: {
     const controller = new AbortController();
     const timeout = setTimeout(() => {
       controller.abort();
-      setError("读取 Markdown 文件超时，请检查网络后重试。");
+      setError(tr("读取 Markdown 文件超时，请检查网络后重试。"));
     }, 12_000);
     read(path, controller.signal).then(
       (artifact) => {
@@ -57,7 +58,7 @@ export function MarkdownArtifactPreview({ path, read, close }: {
         if (!controller.signal.aborted)
           setError(reason instanceof Error && reason.message
             ? reason.message
-            : "读取 Markdown 文件失败，请重试。");
+            : tr("读取 Markdown 文件失败，请重试。"));
       },
     ).finally(() => clearTimeout(timeout));
     return () => {
@@ -73,9 +74,9 @@ export function MarkdownArtifactPreview({ path, read, close }: {
       } else if (!copyFromDialog(fullPath, button)) {
         throw Error("Clipboard unavailable");
       }
-      setCopyStatus("已复制");
+      setCopyStatus(tr("已复制"));
     } catch {
-      setCopyStatus("无法访问剪贴板，请选中文件路径复制。");
+      setCopyStatus(tr("无法访问剪贴板，请选中文件路径复制。"));
     }
   }
 
@@ -90,10 +91,10 @@ export function MarkdownArtifactPreview({ path, read, close }: {
         <SheetHandle />
         <div className="subtask-report-actions">
           <button type="button" onClick={(event) => void copyPath(event.currentTarget)}>
-            {copyStatus === "已复制" ? <Check /> : <Copy />}
-            {copyStatus === "已复制" ? "已复制" : "复制路径"}
+            {copyStatus === tr("已复制") ? <Check /> : <Copy />}
+            {copyStatus === tr("已复制") ? tr("已复制") : tr("复制路径")}
           </button>
-          <DialogClose label="关闭 Markdown 预览" />
+          <DialogClose label={tr("关闭 Markdown 预览")} />
         </div>
       </header>
       <div className="subtask-report-content" aria-busy={!result && !error}>
@@ -101,14 +102,14 @@ export function MarkdownArtifactPreview({ path, read, close }: {
         {error ? (
           <>
             <p role="alert">{error}</p>
-            <button type="button" onClick={() => setAttempt(n => n + 1)}>重试</button>
+            <button type="button" onClick={() => setAttempt(n => n + 1)}>{tr("重试")}</button>
           </>
         ) : result ? (
           <>
-            {result.truncated && <p role="status">文件超过 512 KB，预览仅显示开头 512 KB。</p>}
-            {result.content ? <Markdown text={result.content} /> : <p>文件为空。</p>}
+            {result.truncated && <p role="status">{tr("文件超过 512 KB，预览仅显示开头 512 KB。")}</p>}
+            {result.content ? <Markdown text={result.content} /> : <p>{tr("文件为空。")}</p>}
           </>
-        ) : <p role="status">正在读取 Markdown 文件…</p>}
+        ) : <p role="status">{tr("正在读取 Markdown 文件…")}</p>}
       </div>
     </ModalDialog>
   );

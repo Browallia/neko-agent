@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
 import { ArrowUp, ArrowUpRight, AtSign, CircleAlert, Mic, Paperclip, Puzzle, ShieldCheck, X } from "lucide-react";
 import { clipboardImages } from "../lib/chat-input";
@@ -67,17 +68,17 @@ export function ChatComposer({
     const free = 1800 - left.length - right.length - join.length;
     if (free <= 0) {
       undoVoice.current = null;
-      return { inserted: false, message: "输入框已满，刚才的内容没有填入。" };
+      return { inserted: false, message: tr("输入框已满，刚才的内容没有填入。") };
     }
     const snippet = text.slice(0, free).replace(/[\uD800-\uDBFF]$/, "");
-    if (!snippet) return { inserted: false, message: "输入框已满，刚才的内容没有填入。" };
+    if (!snippet) return { inserted: false, message: tr("输入框已满，刚才的内容没有填入。") };
     const next = left + join + snippet + right;
     undoVoice.current = { before: draft, after: next };
     onDraft(next);
     requestAnimationFrame(() => {
       if (input.current?.value === next) input.current.setSelectionRange(start + join.length + snippet.length, start + join.length + snippet.length);
     });
-    return snippet.length < text.length ? { message: "字数已达上限，只填入了前半段。" } : undefined;
+    return snippet.length < text.length ? { message: tr("字数已达上限，只填入了前半段。") } : undefined;
   });
   const voiceBusy = ["starting", "recording", "transcribing"].includes(voice.state.phase);
   useLayoutEffect(() => {
@@ -123,8 +124,8 @@ export function ChatComposer({
       {followupDraft && <div className="quote-preview workbench-compose-conflict">
         <CircleAlert aria-hidden="true" />
         <div role="status" className="workbench-compose-conflict-copy">
-          <strong>「继续聊」的草稿已准备好</strong>
-          <span>{voiceBusy ? "替换会停止这次语音速记，且不会发送。" : files.length || quote || reference || mentions.length ? "替换会清掉现有附件和引用，但不会发送。" : "你的原草稿还在，换用新草稿也不会自动发送。"}</span>
+          <strong>{tr("「继续聊」的草稿已准备好")}</strong>
+          <span>{voiceBusy ? tr("替换会停止这次语音速记，且不会发送。") : files.length || quote || reference || mentions.length ? tr("替换会清掉现有附件和引用，但不会发送。") : tr("你的原草稿还在，换用新草稿也不会自动发送。")}</span>
         </div>
         <div className="workbench-compose-choices">
           <button type="button" className="pill" onClick={() => {
@@ -132,15 +133,15 @@ export function ChatComposer({
             undoVoice.current = null;
             mention.close();
             followupDraft.apply();
-          }}>替换草稿</button>
-          <button type="button" className="workbench-quote-close" aria-label="保留原草稿" onClick={followupDraft.dismiss}><X aria-hidden="true" /></button>
+          }}>{tr("替换草稿")}</button>
+          <button type="button" className="workbench-quote-close" aria-label={tr("保留原草稿")} onClick={followupDraft.dismiss}><X aria-hidden="true" /></button>
         </div>
       </div>}
       {quote && (
         <div className="quote-preview">
           {quotePreview}
           <button type="button"
-            aria-label="取消引用" title="取消引用"
+            aria-label={tr("取消引用")} title={tr("取消引用")}
             onClick={() => {
               onQuote(undefined);
               input.current?.focus();
@@ -150,7 +151,7 @@ export function ChatComposer({
           </button>
         </div>
       )}
-      {reference?.quote && <div className="quote-preview workbench-quote" aria-label="插件引用">
+      {reference?.quote && <div className="quote-preview workbench-quote" aria-label={tr("插件引用")}>
         <Puzzle aria-hidden="true" className="workbench-quote-icon" />
         <div className="workbench-quote-copy">
           <div className="workbench-quote-title">
@@ -160,9 +161,9 @@ export function ChatComposer({
           {reference.quote.summary && <span className="workbench-quote-summary" title={reference.quote.summary}>{reference.quote.summary}</span>}
         </div>
         {onReturnWorkbench && <button className="workbench-quote-return" type="button" onClick={onReturnWorkbench}>
-          <span>返回工作台</span><ArrowUpRight aria-hidden="true" />
+          <span>{tr("返回工作台")}</span><ArrowUpRight aria-hidden="true" />
         </button>}
-        <button className="workbench-quote-close" type="button" aria-label="取消插件引用" onClick={() => {
+        <button className="workbench-quote-close" type="button" aria-label={tr("取消插件引用")} onClick={() => {
           onClearPluginQuote?.();
           input.current?.focus();
         }}><X aria-hidden="true" /></button>
@@ -170,28 +171,28 @@ export function ChatComposer({
       {pending && <div className="quote-preview workbench-compose-conflict">
         <CircleAlert aria-hidden="true" />
         <div role="status" className="workbench-compose-conflict-copy">
-          <strong>收到「{pending.pluginName}」的{pending.quote ? "插件引用" : "草稿建议"}</strong>
-          <span>已保留你未发送的内容，不会自动覆盖。</span>
+          <strong>{tr("收到「")}{pending.pluginName}{tr("」的")}{pending.quote ? tr("插件引用") : tr("草稿建议")}</strong>
+          <span>{tr("已保留你未发送的内容，不会自动覆盖。")}</span>
         </div>
         <div className="workbench-compose-choices">
-          {pending.quote && <button className="primary" type="button" onClick={() => onPluginChoice?.("attach")}>仅附加引用</button>}
-          {pending.text && <button className={pending.quote ? "pill" : "primary"} type="button" onClick={() => onPluginChoice?.("replace")}>替换草稿</button>}
-          <button className="workbench-quote-close" type="button" aria-label="忽略插件建议" title="忽略" onClick={() => onPluginChoice?.("ignore")}><X aria-hidden="true" /></button>
+          {pending.quote && <button className="primary" type="button" onClick={() => onPluginChoice?.("attach")}>{tr("仅附加引用")}</button>}
+          {pending.text && <button className={pending.quote ? "pill" : "primary"} type="button" onClick={() => onPluginChoice?.("replace")}>{tr("替换草稿")}</button>}
+          <button className="workbench-quote-close" type="button" aria-label={tr("忽略插件建议")} title={tr("忽略")} onClick={() => onPluginChoice?.("ignore")}><X aria-hidden="true" /></button>
         </div>
       </div>}
-      {pluginTextTooLong && <p className="workbench-quote-limit" role="status">草稿与插件引用合计超过 1800 字，请缩短草稿或取消插件引用。</p>}
+      {pluginTextTooLong && <p className="workbench-quote-limit" role="status">{tr("草稿与插件引用合计超过 1800 字，请缩短草稿或取消插件引用。")}</p>}
       {failedChat.length > 0 && (
         <ul className="chat-failed" aria-live="polite">
           {failedChat.map((value, index) => (
             <li key={index}>
-              <span>发送未确认 · {value.text || value.attachments.map((file) => file.name).join("、")}</span>
+              <span>{tr("发送未确认 ·")} {value.text || value.attachments.map((file) => file.name).join("、")}</span>
               <button type="button" disabled={!!draft || files.length > 0 || !!quote || !!reference || !!pending || mentions.length > 0 || voiceBusy} onClick={() => {
                 onDraft(value.text);
                 onFiles(value.attachments);
                 onQuote(value.reference);
                 onMentions(value.mentions ?? []);
                 removeFailed(index);
-              }}>恢复到输入框</button>
+              }}>{tr("恢复到输入框")}</button>
             </li>
           ))}
         </ul>
@@ -211,10 +212,10 @@ export function ChatComposer({
         <textarea
           ref={input}
           rows={1}
-          aria-label="消息"
+          aria-label={tr("消息")}
           maxLength={1800}
           value={draft}
-          placeholder={voiceBusy ? "识别结果将填入这里…" : "说点什么，或随手记一笔…"}
+          placeholder={voiceBusy ? tr("识别结果将填入这里…") : tr("说点什么，或随手记一笔…")}
           aria-controls={mention.open && !voiceBusy ? mention.id : undefined}
           onChange={(e) => { onDraft(e.target.value); if (!voiceBusy) mention.sync(e.currentTarget); }}
           onSelect={(e) => { if (!voiceBusy) mention.sync(e.currentTarget); }}
@@ -262,17 +263,17 @@ export function ChatComposer({
           }}
         />
         <button type="button"
-          aria-label="上传图片或文件" title="上传图片或文件"
+          aria-label={tr("上传图片或文件")} title={tr("上传图片或文件")}
           onClick={() => picker.current?.click()}
         >
           <Paperclip size={20} />
         </button>
-        <button type="button" className="batch-mention-trigger" aria-label="随手引用" title="随手引用"
+        <button type="button" className="batch-mention-trigger" aria-label={tr("随手引用")} title={tr("随手引用")}
           aria-expanded={mention.open && !voiceBusy} disabled={voiceBusy} onMouseDown={e => e.preventDefault()} onClick={mention.toggle}>
           <AtSign aria-hidden="true" />
         </button>
-        {voice.available && <button type="button" className="batch-mic" aria-label={voiceBusy ? "语音速记进行中" : "语音速记"}
-          title="语音速记" aria-pressed={voiceBusy} disabled={voiceBusy && voice.state.phase !== "recording"} onClick={() => {
+        {voice.available && <button type="button" className="batch-mic" aria-label={voiceBusy ? tr("语音速记进行中") : tr("语音速记")}
+          title={tr("语音速记")} aria-pressed={voiceBusy} disabled={voiceBusy && voice.state.phase !== "recording"} onClick={() => {
             if (voiceBusy) { voice.stop(); return; }
             mention.close();
             voiceSelection.current = { draft, start: input.current?.selectionStart ?? draft.length, end: input.current?.selectionEnd ?? draft.length };
@@ -280,9 +281,9 @@ export function ChatComposer({
             input.current?.blur();
             void voice.start();
           }}><Mic aria-hidden="true" /></button>}
-        {reference && <span className="workbench-quote-hint"><ShieldCheck aria-hidden="true" />仅回填草稿 · 永不自动发送</span>}
+        {reference && <span className="workbench-quote-hint"><ShieldCheck aria-hidden="true" />{tr("仅回填草稿 · 永不自动发送")}</span>}
         <div className="spacer" />
-        <button type="button" className="send" aria-label="发送" title="发送"
+        <button type="button" className="send" aria-label={tr("发送")} title={tr("发送")}
           disabled={disabled || voiceBusy || !hasPayload || pluginTextTooLong} onClick={submit}>
           <ArrowUp aria-hidden="true" />
         </button>

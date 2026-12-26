@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 const TOKEN_KEY = "agentToken";
 
 export function readAgentToken(): string {
@@ -36,10 +37,10 @@ export function throwIfAgentAuthFailed(
 ): void {
   if (response.status !== 401) return;
   if (!isAgentTokenRejectedResponse(response)) {
-    throw Error("网关或代理鉴权已失效，请刷新页面重连（本地令牌已保留）");
+    throw Error(tr("请刷新页面重新连接，登录信息已保留。"));
   }
   if (token === readAgentToken()) onTokenRejected();
-  throw Error("请输入正确的访问令牌");
+  throw Error(tr("请输入正确的访问口令"));
 }
 
 const CLIENT_ID_KEY = "nekoClientId";
@@ -98,7 +99,7 @@ export class DevicePairError extends Error {
 }
 
 export async function redeemDevicePairCode(code: string): Promise<void> {
-  if (!PAIR_CODE_PATTERN.test(code)) throw new DevicePairError("配对码无效，请扫描新的二维码", 400);
+  if (!PAIR_CODE_PATTERN.test(code)) throw new DevicePairError(tr("配对码无效，请扫描新的二维码"), 400);
   const response = await fetch("./api/devices/pair", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Neko-Client-Id": nekoClientId() },
@@ -110,12 +111,12 @@ export async function redeemDevicePairCode(code: string): Promise<void> {
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new DevicePairError(
-      typeof result?.detail === "string" ? result.detail : "设备配对失败，请重新扫码",
+      response.status === 400 ? tr("配对码无效或已过期，请重新扫码") : tr("设备配对失败，请重新扫码"),
       response.status,
     );
   }
   if (typeof result?.token !== "string" || !/^neko_dev_[A-Za-z0-9_-]{43}$/.test(result.token)) {
-    throw new DevicePairError("未收到有效设备令牌，请重新扫码", response.status);
+    throw new DevicePairError(tr("设备未能完成验证，请重新扫码"), response.status);
   }
   saveAgentToken(result.token);
 }
@@ -142,7 +143,7 @@ export async function submitLoginCredential(
   deps: LoginCredentialDeps = {},
 ): Promise<"paired" | "token"> {
   const raw = input.trim();
-  if (!raw) throw new DevicePairError("请输入访问令牌或 8 位配对码", 400);
+  if (!raw) throw new DevicePairError(tr("请输入访问口令或 8 位配对码"), 400);
   const redeem = deps.redeem ?? redeemDevicePairCode;
   const verifyToken = deps.verifyToken ?? verifyAccessToken;
   const saveToken = deps.saveToken ?? saveAgentToken;

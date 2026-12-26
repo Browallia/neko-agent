@@ -1,3 +1,4 @@
+import { tr } from "../../i18n/index.ts";
 import { useEffect, useRef, useState } from "react";
 import { WikiDialog } from "./wiki-dialog";
 import { wikiRequest, type WikiApi, type WikiSnapshot } from "../../lib/wiki/wiki-types";
@@ -37,22 +38,22 @@ export function WikiSnapshotsDialog({ api, onDismiss, onRollback, allowRollback,
       setPending(false);
     }
   }
-  return <WikiDialog title={selected ? "确认全库级回滚" : "快照历史"} onDismiss={onDismiss} busy={pending}>
+  return <WikiDialog title={selected ? tr("确认全库级回滚") : tr("快照历史")} onDismiss={onDismiss} busy={pending}>
     {error && <p role="alert">{error}</p>}
     {selected ? <>
-      <p>将整个 Wiki恢复到快照 <code>{selected.sha}</code>（{selected.message}，<time dateTime={selected.date}>{selected.date.slice(0, 16).replace("T", " ")}</time>）。系统会先保存当前状态的快照。</p>
+      <p>{tr("将整个 Wiki恢复到快照")} <code>{selected.sha}</code>（{selected.message}，<time dateTime={selected.date}>{selected.date.slice(0, 16).replace("T", " ")}</time>{tr("）。系统会先保存当前状态的快照。")}</p>
       <div className="wiki-action-row">
-        <button disabled={pending} onClick={() => { select(undefined); setError(""); }}>返回快照列表</button>
-        <button disabled={pending} className="wiki-danger" onClick={rollback}>{pending ? "正在回滚…" : "确认回滚整个 Wiki"}</button>
+        <button disabled={pending} onClick={() => { select(undefined); setError(""); }}>{tr("返回快照列表")}</button>
+        <button disabled={pending} className="wiki-danger" onClick={rollback}>{pending ? tr("正在回滚…") : tr("确认回滚整个 Wiki")}</button>
       </div>
     </> : <>
-      <p>快照记录整个 Wiki。恢复任意版本都会执行全库级回滚。</p>
-      {!items && !error && <p role="status">正在读取快照…</p>}
-      {items?.length === 0 && <p>暂无快照。</p>}
+      <p>{tr("快照记录整个 Wiki。恢复任意版本都会执行全库级回滚。")}</p>
+      {!items && !error && <p role="status">{tr("正在读取快照…")}</p>}
+      {items?.length === 0 && <p>{tr("暂无快照。")}</p>}
       <ol className="wiki-snapshots">{items?.map((item, index) => <li key={item.sha}>
-        <strong>{item.message}{index === 0 ? " · 最新快照" : ""}</strong>
+        <strong>{item.message}{index === 0 ? tr(" · 最新快照") : ""}</strong>
         <small><time>{item.date.slice(0, 16).replace("T", " ")}</time> · <code>{item.sha}</code></small>
-        <button onClick={() => select(item)}>回滚到此版本</button>
+        <button onClick={() => select(item)}>{tr("回滚到此版本")}</button>
       </li>)}</ol>
     </>}
   </WikiDialog>;

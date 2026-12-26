@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import { useState } from "react";
 import { Sun } from "lucide-react";
 
@@ -33,11 +34,11 @@ export function BriefingTopButton({
   const briefingKey = turnId === null ? null : JSON.stringify([turnId, date]);
   const showAttention = hasAttention && briefingKey !== null && briefingKey !== readBriefing;
   const description = turnId === null
-    ? "尚未生成早报，点击前往定时设置"
+    ? tr("尚未生成早报，点击前往定时设置")
     : isToday
-      ? "定位到今日早报"
-      : `定位到最近早报${date ? `（${date}）` : ""}`;
-  const accessibleLabel = showAttention ? `${description}，含待处理提案或 Wiki 更新` : description;
+      ? tr("定位到今日早报")
+      : tr("定位到最近早报{0}", date ? `（${date}）` : "");
+  const accessibleLabel = showAttention ? tr("{0}，含待处理提案或 Wiki 更新", description) : description;
 
   function openBriefing() {
     if (turnId === null || briefingKey === null) {
@@ -57,13 +58,13 @@ export function BriefingTopButton({
     <button
       type="button"
       className={`briefing-trigger${isToday ? " is-today" : ""}${turnId === null ? " is-scheduled" : ""}`}
-      title={!isToday && turnId !== null && date ? `最近早报 · ${date}` : accessibleLabel}
+      title={!isToday && turnId !== null && date ? tr("最近早报 · {0}", date) : accessibleLabel}
       aria-label={accessibleLabel}
       onClick={openBriefing}
     >
       <Sun aria-hidden="true" />
       <span className="briefing-trigger-label">
-        <span className="briefing-today-prefix">{isToday ? "今日" : ""}</span>早报
+        <span className="briefing-today-prefix">{isToday ? tr("今日") : ""}</span>{tr("早报")}
       </span>
     </button>
   );

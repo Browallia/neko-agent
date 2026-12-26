@@ -1,12 +1,12 @@
+import { tr } from "../i18n/index.ts";
 import { Check, ChevronRight, Copy, Image, MessageSquare, PanelLeft, PenLine, RotateCcw, Sparkles, TextCursorInput } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
-import { areaKeys, areas, clean, currentPreset, editTexture, presets, type Area, type Texture, type Textures } from "../lib/theme-textures.ts";
+import { areaKeys, areaLabel, areas, clean, currentPreset, editTexture, presets, type Area, type Texture, type Textures } from "../lib/theme-textures.ts";
 import { safeCompiledCss, type ThemeOverrides } from "../lib/theme-runtime.ts";
 import type { Api } from "./plugins.tsx";
 
 type Preview = { package_preview: string; hand_preview: string; assets: string[] };
 const empty: Preview = { package_preview: "", hand_preview: "", assets: [] };
-const unavailable = "暂时无法检查，请重试。";
 
 export function useStylePreview(api: Api, pluginId: string, fingerprint: string, paletteId: string,
   hasPackage: boolean, { custom_css = "", disable_package_styles = false, textures = {} }: ThemeOverrides[string]) {
@@ -35,7 +35,7 @@ export function useStylePreview(api: Api, pluginId: string, fingerprint: string,
         if (signal.aborted) return;
         if (data.ok === false) {
           const { line, message } = data.diagnostic;
-          setResult({ key, error: `${Number.isInteger(line) ? `第 ${line} 行：` : ""}${message}` });
+          setResult({ key, error: `${Number.isInteger(line) ? tr("第 {0} 行：", line) : ""}${message}` });
           return;
         }
         if (data.ok !== true || ![data.package_preview, data.hand_preview].every(css => css === "" || safeCompiledCss(css))
@@ -45,9 +45,9 @@ export function useStylePreview(api: Api, pluginId: string, fingerprint: string,
       } catch (error) {
         if (signal.aborted) return;
         const status = error instanceof Error && "status" in error ? error.status : undefined;
-        if (status === 409) setResult({ key, error: "主题已更新，请重新打开设置。" });
-        else if (status === 404) setResult({ key, error: "找不到这套主题配色，请重新打开设置。" });
-        else setResult({ key, error: unavailable, retryable: true });
+        if (status === 409) setResult({ key, error: tr("主题已更新，请重新打开设置。") });
+        else if (status === 404) setResult({ key, error: tr("找不到这套主题配色，请重新打开设置。") });
+        else setResult({ key, error: tr("暂时无法检查，请重试。"), retryable: true });
       }
     }, 400);
     return () => { clearTimeout(timer); controller.abort(); };
@@ -68,18 +68,18 @@ export function useStylePreview(api: Api, pluginId: string, fingerprint: string,
 }
 
 export const areaIcons = { bubbles: MessageSquare, sidebar: PanelLeft, composer: TextCursorInput, canvas: Image, cards: Copy };
-const hints = { bubbles: "Neko 和你的消息框", sidebar: "左侧会话与导航", composer: "底部打字与发送框", canvas: "聊天页整体底色", cards: "对话里的信息小卡片" };
-const edgeChoices = [["fine", "极细浅边"], ["tide", "清透微光"], ["warm", "暖色细边"]] as const;
+const hints = { get bubbles() { return tr("Neko 和你的消息框"); }, get sidebar() { return tr("左侧会话与导航"); }, get composer() { return tr("底部打字与发送框"); }, get canvas() { return tr("聊天页整体底色"); }, get cards() { return tr("对话里的信息小卡片"); } };
+const edgeChoices = () => [["fine", tr("极细浅边")], ["tide", tr("清透微光")], ["warm", tr("暖色细边")]] as const;
 
 export function areaFinish(area: Area, textures: Textures) {
-  return !textures[area] ? "沿用默认" : currentPreset(area, textures[area])?.label ?? "已微调";
+  return !textures[area] ? tr("沿用默认") : currentPreset(area, textures[area])?.label ?? tr("已微调");
 }
 
 function Slider({ label, ends, max, value, set }: {
   label: string; ends: [string, string]; max: number; value: number; set: (value: number) => void;
 }) {
   const id = useId();
-  const text = !value ? ends[0] : value < max * .4 ? "轻微" : value < max * .75 ? "柔和" : ends[1];
+  const text = !value ? ends[0] : value < max * .4 ? tr("轻微") : value < max * .75 ? tr("柔和") : ends[1];
   return <div className="texture-slider">
     <label htmlFor={id}>{label}<span aria-hidden="true">{text}</span></label>
     <input id={id} type="range" min={0} max={max} value={value} aria-valuetext={text}
@@ -123,9 +123,9 @@ export function TextureEditor({ expanded, setExpanded, area, setArea, delta, cha
     }
   }
   const snippets = [
-    ...(areas[area].blur ? [["毛玻璃效果", "backdrop-filter: blur(14px);"]] : []),
-    ["柔和渐变", "background-image: linear-gradient(145deg, #a8d2c355, transparent);"],
-    ...(role === "canvas" ? [] : [["细细描边", role === "panel" ? "border-right: 1px solid #599c8a33;" :
+    ...(areas[area].blur ? [[tr("毛玻璃效果"), "backdrop-filter: blur(14px);"]] : []),
+    [tr("柔和渐变"), "background-image: linear-gradient(145deg, #a8d2c355, transparent);"],
+    ...(role === "canvas" ? [] : [[tr("细细描边"), role === "panel" ? "border-right: 1px solid #599c8a33;" :
       area === "bubbles" ? "border: 1px solid #599c8a33;" : "border-color: #599c8a33;"]]),
   ];
 
@@ -133,81 +133,81 @@ export function TextureEditor({ expanded, setExpanded, area, setArea, delta, cha
     <div className="texture-heading">
       <button type="button" className="texture-toggle" aria-expanded={expanded} aria-controls={panel} onClick={() => setExpanded(!expanded)}>
         <span className="texture-badge"><Sparkles size={19} /></span>
-        <span><strong>进阶质感与微调</strong><small>想加点柔雾、光影，或换个气泡边框？</small></span>
+        <span><strong>{tr("进阶质感与微调")}</strong><small>{tr("想加点柔雾、光影，或换个气泡边框？")}</small></span>
         <ChevronRight size={17} className="texture-chevron" />
       </button>
     </div>
     <div id={panel} hidden={!expanded} className="texture-body">
       <fieldset disabled={busy}>
         <div className="texture-step">
-          <h3><b>1</b> 选你要改的部位</h3>
-          <button type="button" className="pill texture-view-link" onClick={showPreview}>查看预览</button>
+          <h3><b>1</b> {tr("选你要改的部位")}</h3>
+          <button type="button" className="pill texture-view-link" onClick={showPreview}>{tr("查看预览")}</button>
         </div>
-        <div className="texture-areas" role="group" aria-label="选择部位">{areaKeys.map(key => {
+        <div className="texture-areas" role="group" aria-label={tr("选择部位")}>{areaKeys.map(key => {
           const Icon = areaIcons[key];
           return <button type="button" key={key} aria-pressed={area === key} onClick={() => pick(key)}>
             <span className="texture-area-icon"><Icon size={15} /></span>{area === key && <Check className="texture-check" size={14} />}
-            <strong>{areas[key].label}</strong><small>{hints[key]}</small>
+            <strong>{areaLabel(key)}</strong><small>{hints[key]}</small>
           </button>;
         })}</div>
         <div className="texture-settings">
-          <div className="texture-step"><h3><b>2</b> {role === "canvas" ? "给背景换个风格" : "一键套风格，或拖滑块细调"}</h3><strong>{label}</strong></div>
-          <div className="texture-presets" role="group" aria-label="质感预设">{presets.map(item =>
+          <div className="texture-step"><h3><b>2</b> {role === "canvas" ? tr("给背景换个风格") : tr("一键套风格，或拖滑块细调")}</h3><strong>{areaLabel(area)}</strong></div>
+          <div className="texture-presets" role="group" aria-label={tr("质感预设")}>{presets.map(item =>
             <button type="button" key={item.id} aria-pressed={preset?.id === item.id} onClick={() => setTexture(item.value)}>
               <span aria-hidden="true" className={`texture-swatch texture-swatch-${item.id}`}><i /></span>
               <strong>{item.label}</strong><small>{item.hint}</small>
             </button>)}</div>
-          {role === "canvas" ? <p className="texture-area-note">背景只调底色和氛围，不加边框或阴影。</p> : <div className="texture-sliders">
-            <Slider label="毛玻璃模糊度" max={16} value={value.blur} ends={["清晰", "浓雾"]}
+          {role === "canvas" ? <p className="texture-area-note">{tr("背景只调底色和氛围，不加边框或阴影。")}</p> : <div className="texture-sliders">
+            <Slider label={tr("毛玻璃模糊度")} max={16} value={value.blur} ends={[tr("清晰"), tr("浓雾")]}
               set={blur => setTexture({ ...value, blur })} />
-            <Slider label="背景透亮度" max={38} value={value.light} ends={["实心不透", "轻盈通透"]}
+            <Slider label={tr("背景透亮度")} max={38} value={value.light} ends={[tr("实心不透"), tr("轻盈通透")]}
               set={light => setTexture({ ...value, light })} />
-            {role === "surface" && <Slider label="阴影深浅" max={20} value={value.shadow} ends={["平贴画面", "立体柔光"]}
+            {role === "surface" && <Slider label={tr("阴影深浅")} max={20} value={value.shadow} ends={[tr("平贴画面"), tr("立体柔光")]}
               set={shadow => setTexture({ ...value, shadow })} />}
             <div className="texture-slider texture-edge">
               <button type="button" role="switch" aria-checked={value.edge !== "off"} onClick={() => setTexture({ ...value, edge: value.edge === "off" ? "tide" : "off" })}>
-                <strong>{area === "bubbles" ? "气泡描边" : role === "panel" ? "右侧分隔线" : "细边框"}</strong><i aria-hidden="true" />
+                <strong>{area === "bubbles" ? tr("气泡描边") : role === "panel" ? tr("右侧分隔线") : tr("细边框")}</strong><i aria-hidden="true" />
               </button>
-              <div role="group" aria-label="描边风格">{edgeChoices.map(([edge, text]) =>
+              <div role="group" aria-label={tr("描边风格")}>{edgeChoices().map(([edge, text]) =>
                 <button type="button" key={edge} aria-pressed={value.edge === edge} onClick={() => setTexture({ ...value, edge })}>{text}</button>)}</div>
             </div>
           </div>}
           <div className="texture-resets">
-            <button type="button" title="只还原这个部位的滑块和预设" className="pill" disabled={!textures[area]} onClick={() => setTexture()}><RotateCcw size={14} />还原此部位</button>
-            <button type="button" className="pill" disabled={!custom} onClick={() => change({ textures: {}, custom_css: "", disable_package_styles: false })}>还原全部质感</button>
+            <button type="button" title={tr("只还原这个部位的滑块和预设")} className="pill" disabled={!textures[area]} onClick={() => setTexture()}><RotateCcw size={14} />{tr("还原此部位")}</button>
+            <button type="button" className="pill" disabled={!custom} onClick={() => change({ textures: {}, custom_css: "", disable_package_styles: false })}>{tr("还原全部质感")}</button>
           </div>
         </div>
         {hasPackage && <label className="texture-package"><input type="checkbox" checked={!delta.disable_package_styles}
-          onChange={event => change({ disable_package_styles: !event.target.checked })} />保留主题自带效果</label>}
+          onChange={event => change({ disable_package_styles: !event.target.checked })} />{tr("保留主题自带效果")}</label>}
         <div className="texture-drawer">
           <button type="button" className="texture-drawer-toggle" aria-expanded={writing} aria-controls={drawer} onClick={() => setWriting(!writing)}>
-            <PenLine size={15} /><strong>自己写样式</strong><ChevronRight size={15} className="texture-chevron" />
+            <PenLine size={15} /><strong>{tr("自己写样式")}</strong><ChevronRight size={15} className="texture-chevron" />
           </button>
           <div id={drawer} hidden={!writing} className="texture-drawer-body">
             {writing && <>
-              <p>点选部位填好开头，也可以直接加入常用效果。手写效果通过检查后会显示在预览里，也可能盖过同一部位的滑块效果。</p>
-              <div className="texture-chips" role="group" aria-label="填入部位开头">{areaKeys.map(key =>
-                <button type="button" className="pill" key={key} aria-pressed={area === key} onClick={() => pick(key, true)}>{areas[key].label}</button>)}</div>
-              <div className="texture-chips" role="group" aria-label="常用效果">{snippets.map(([text, declaration]) =>
+              <p>{tr("点选部位填好开头，也可以直接加入常用效果。手写效果通过检查后会显示在预览里，也可能盖过同一部位的滑块效果。")}</p>
+              <div className="texture-chips" role="group" aria-label={tr("填入部位开头")}>{areaKeys.map(key =>
+                <button type="button" className="pill" key={key} aria-pressed={area === key} onClick={() => pick(key, true)}>{areaLabel(key)}</button>)}</div>
+              <div className="texture-chips" role="group" aria-label={tr("常用效果")}>{snippets.map(([text, declaration]) =>
                 <button type="button" className="pill" key={text} onClick={() => {
                   const empty = starter(label), block = `${label} {\n  ${declaration}\n}`;
                   change({ custom_css: hand.includes(empty) ? hand.replace(empty, block) : append(block) });
                 }}>＋ {text}</button>)}</div>
-              <label className="texture-editor-label" htmlFor={drawer + "-text"}>当前编写部位：{label}</label>
+              <label className="texture-editor-label" htmlFor={drawer + "-text"}>{tr("当前编写部位：")}{areaLabel(area)}</label>
               <textarea id={drawer + "-text"} ref={editor} rows={6} value={hand} spellCheck={false} maxLength={16384}
                 placeholder={starter(label)} aria-describedby={notice} aria-invalid={Boolean(validation.error)}
                 onChange={event => change({ custom_css: event.target.value })} />
               <div className="texture-chips">
-                <button type="button" className="pill" disabled={!hand} onClick={() => change({ custom_css: "" })}>清空手写</button>
+                <button type="button" className="pill" disabled={!hand} onClick={() => change({ custom_css: "" })}>{tr("清空手写")}</button>
                 {validation.error && validation.lastHand && validation.lastHand !== hand &&
-                  <button type="button" className="pill" onClick={() => change({ custom_css: validation.lastHand })}>撤回未通过的改动</button>}
+                  <button type="button" className="pill" onClick={() => change({ custom_css: validation.lastHand })}>{tr("撤回未通过的改动")}</button>}
               </div>
             </>}
           </div>
         </div>
         {(writing || validation.error || validation.pending) && <p id={notice} role="status" className="texture-notice" data-warning={!!validation.error || undefined}>
-          {validation.error ?? (validation.pending ? "正在检查效果…" : hand.trim() ? "检查通过，已同步到预览。" : "登录和确认等重要操作不受这些改动影响。")}
-          {validation.retry && <button type="button" className="pill" onClick={validation.retry}>重试</button>}
+          {validation.error ?? (validation.pending ? tr("正在检查效果…") : hand.trim() ? tr("检查通过，已同步到预览。") : tr("登录和确认等重要操作不受这些改动影响。"))}
+          {validation.retry && <button type="button" className="pill" onClick={validation.retry}>{tr("重试")}</button>}
         </p>}
       </fieldset>
     </div>

@@ -1,3 +1,4 @@
+import { tr } from "../i18n/index.ts";
 import type { ChatSubmission, Turn } from "./chat-types";
 
 const MAX_ATTACHMENTS = 5;
@@ -18,8 +19,8 @@ export function appendAttachments(current: File[], chosen: File[]) {
   const remaining = MAX_ATTACHMENTS - current.length;
   const files = [...current, ...valid.slice(0, remaining)];
   const warnings = [];
-  if (valid.length !== chosen.length) warnings.push("请选择非空且不超过 10 MiB 的附件");
-  if (valid.length > remaining) warnings.push(`每条消息最多上传 ${MAX_ATTACHMENTS} 个附件`);
+  if (valid.length !== chosen.length) warnings.push(tr("请选择非空且不超过 10 MiB 的附件"));
+  if (valid.length > remaining) warnings.push(tr("每条消息最多上传 {0} 个附件", MAX_ATTACHMENTS));
   return { files, warning: warnings.join("。") };
 }
 
