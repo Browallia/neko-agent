@@ -1,10 +1,9 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ChatCoalescingBar, ChatCoalescingSettings } from "../src/components/chat-coalescing";
+import { ChatCoalescingSettings } from "../src/components/chat-coalescing";
 import { MorningBriefingCard } from "../src/components/morning-briefing-card";
 import type { LooseEnd } from "../src/lib/batch-d";
-import { applyChatEvent, chatCursorAfter } from "../src/lib/chat-timeline";
 import { updateLooseEndInBriefings } from "../src/lib/message-update";
 import type { Turn } from "../src/lib/chat-types";
 
@@ -26,7 +25,6 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
-  vi.useRealTimers();
 });
 function button(text: string) {
   const found = [...container.querySelectorAll("button")].find(b => b.textContent?.trim() === text);
@@ -35,23 +33,6 @@ function button(text: string) {
 }
 
 describe("连发消息", () => {
-  it("counts down from the server deadline, accepts an extension and then retires the bar", async () => {
-    vi.useFakeTimers({ now: 100_000 });
-    const flush = vi.fn(async () => {});
-    const render = (deadline: number) => act(() => root.render(<ChatCoalescingBar flush={flush} replying={false}
-      wait={{ ids: [1], flush_at_ms: deadline }} />));
-    render(102_500);
-    expect(container.querySelector("strong")?.textContent).toBe("3 秒后");
-    act(() => vi.advanceTimersByTime(625));
-    expect(container.querySelector("strong")?.textContent).toBe("2 秒后");
-    render(104_625);
-    expect(container.querySelector("strong")?.textContent).toBe("4 秒后");
-    await act(async () => { button("现在就回").click(); });
-    expect(flush).toHaveBeenCalledOnce();
-    act(() => vi.advanceTimersByTime(4000));
-    expect(container.textContent).toBe("");
-  });
-
   it("exposes the three allowed numeric settings and keeps the previous selection on failure", async () => {
     const save = vi.fn(async () => false);
     act(() => root.render(<ChatCoalescingSettings value={0} busy={false} save={save} />));
@@ -67,14 +48,6 @@ describe("连发消息", () => {
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     await act(async () => { toggle.click(); });
     expect(save).toHaveBeenLastCalledWith(0);
-  });
-
-  it("does not mutate turns or a running chat cursor when the server announces a wait", () => {
-    const turns: Turn[] = [];
-    const cursor = { id: 1, seq: 2, status: "" };
-    const event = { type: "chat_coalescing" as const, ids: [2, 3], flush_at_ms: 7000 };
-    expect(applyChatEvent(turns, cursor, event)).toBe(turns);
-    expect(chatCursorAfter(cursor, event)).toBe(cursor);
   });
 });
 

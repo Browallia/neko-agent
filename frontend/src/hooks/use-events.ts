@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef } from "react";
 import { browserDevice, nekoClientId } from "../lib/agent-token";
 import { readEvents } from "../lib/event-stream";
 
-import type { ChatCoalescing } from "../lib/batch-d";
 import type { DecisionUpdate } from "../lib/pending-inbox";
 import type { ApprovalItem } from "../lib/approval-types";
 import type { PluginViewCardData, ReplyMedia, ToolTrace, Turn } from "../lib/chat-types";
@@ -29,6 +28,7 @@ type GatewayEvent = {
     | "providers"
     | "skills"
     | "message"
+    | "chat_coalescing"
     | "chat_user_message"
     | "chat_steered"
     | "chat_delta"
@@ -59,8 +59,7 @@ export type PluginNavEvent = {
   badge_tone: "default" | "attention" | "active";
 };
 
-export type AppEvent = (GatewayEvent | PluginEvent | PluginNavEvent
-  | ({ type: "chat_coalescing" } & ChatCoalescing)) & Partial<DecisionUpdate> & {
+export type AppEvent = (GatewayEvent | PluginEvent | PluginNavEvent) & Partial<DecisionUpdate> & {
   build_id?: string;
   online_count?: number;
   pair_changed?: boolean;

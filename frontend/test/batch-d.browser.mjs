@@ -18,7 +18,7 @@ const loose = [
   status: "open", space_name: "生活", space_slug: "life", todo_message_id: null, created_at: "2026-12-23T08:00:00+08:00" }));
 
 async function setup(t) {
-  const state = { wait: undefined, items: structuredClone(loose), writes: [], window: "0", streams: new Set(), running: false };
+  const state = { items: structuredClone(loose), writes: [], window: "0", streams: new Set() };
   const publish = payload => {
     for (const stream of state.streams) stream.write(`data: ${JSON.stringify(payload)}\n\n`);
   };
@@ -59,13 +59,6 @@ async function setup(t) {
             state.window = String(JSON.parse(body).chat_coalesce_window_ms);
             return send(stats().settings);
           }
-          if (path === "/api/chat/flush") {
-            state.wait = undefined;
-            state.running = true;
-            publish({ type: "chat_coalescing", ids: [], flush_at_ms: null });
-            publish({ type: "chat_started", id: 40, turn: turn(40, "别忘了周日出发", { steer_status: "running" }) });
-            return send({ flushed: true });
-          }
           const match = /^\/api\/loose-ends\/(\d+)\/action$/.exec(path);
           if (match) {
             const { action } = JSON.parse(body);
@@ -76,9 +69,7 @@ async function setup(t) {
               draft: `继续聊聊之前提到的这件事：${item.title}` } : { item });
           }
         }
-        if (path === "/api/messages") return send({ ...stats(), messages: [...sources, turn(40, "别忘了周日出发", {
-          steer_status: state.running ? "running" : state.wait ? "queued" : "done",
-        }), brief()], chat_coalescing: state.wait, generating_message_id: state.running ? 40 : null });
+        if (path === "/api/messages") return send({ ...stats(), messages: [...sources, turn(40, "别忘了周日出发", { steer_status: "done" }), brief()] });
         if (path === "/api/messages/41") return send(brief());
         const source = sources.find(item => path === `/api/messages/${item.id}`);
         if (source) return send(source);
@@ -123,7 +114,7 @@ async function setup(t) {
     await page.locator(".morning-loose").waitFor();
     return page;
   };
-  return { state, publish, errors, open };
+  return { state, errors, open };
 }
 
 const input = page => page.getByRole("textbox", { name: "消息", exact: true });
@@ -146,7 +137,7 @@ async function touches(locator) {
 }
 
 test("Tide layout fits 390px and 1440px in both themes", async t => {
-  const { open, errors, publish } = await setup(t);
+  const { open, errors } = await setup(t);
   for (const phone of [true, false]) for (const theme of ["light", "dark"]) {
     const page = await open(phone, theme);
     const name = `${phone ? "390" : "1440"}-${theme}`;
@@ -158,11 +149,6 @@ test("Tide layout fits 390px and 1440px in both themes", async t => {
     if (phone) await touches(page.locator(".morning-loose-actions button, .morning-loose-quote button"));
     await item(page, 0).scrollIntoViewIfNeeded();
     await shot(page, `briefing-${name}`);
-    publish({ type: "chat_coalescing", ids: [40], flush_at_ms: Date.now() + 4000 });
-    await page.locator(".chat-wait").waitFor();
-    await fits(page.locator(".chat-wait"));
-    if (phone) await touches(page.locator(".chat-wait button"));
-    await shot(page, `wait-${name}`);
     if (phone) {
       await page.getByRole("button", { name: "打开侧边栏" }).click();
       await page.locator(".sidebar-settings").click();
@@ -180,23 +166,10 @@ test("Tide layout fits 390px and 1440px in both themes", async t => {
 });
 
 test("reply timing and follow-ups reconcile across two tabs without sending a draft", async t => {
-  const { state, publish, errors, open } = await setup(t);
+  const { state, errors, open } = await setup(t);
   state.window = "2500";
-  state.wait = { ids: [40], flush_at_ms: Date.now() + 8000 };
   const a = await open(true, "light");
   const b = await open(false, "dark");
-  await b.getByRole("button", { name: "现在就回" }).waitFor(); // Initial state came from GET /messages.
-  state.wait = undefined;
-  publish({ type: "chat_coalescing", ids: [], flush_at_ms: null });
-  await b.getByRole("button", { name: "现在就回" }).waitFor({ state: "hidden" });
-  const wait = a.getByRole("button", { name: "现在就回" });
-  state.wait = { ids: [40], flush_at_ms: Date.now() + 3800 };
-  publish({ type: "chat_coalescing", ...state.wait });
-  await a.locator(".chat-wait strong").getByText("4 秒后").waitFor();
-  await shot(a, "wait-390-light");
-  await wait.click();
-  await b.getByText("正在回答，这时发的话也会一起看").waitFor();
-  assert.equal(state.writes.filter(write => write.path === "/api/chat/flush").length, 1);
   await b.locator(".sidebar-settings").click();
   await b.getByRole("button", { name: "回复节奏", exact: true }).click();
   const settings = b.getByRole("region", { name: "连发短消息合并" });

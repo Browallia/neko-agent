@@ -54,8 +54,8 @@ import { PluginWorkbench } from "./plugin-views/registry";
 import { CHAT_TEXT_LIMIT, offerPluginCompose, ownWorkbenchHash, resolvePluginCompose, withPluginQuote,
   type ComposeChoice, type PluginDraft } from "./plugin-views/workbench-context";
 import type { WorkbenchActions } from "./plugin-views/host-bridge";
-import { ChatCoalescingBar, ChatCoalescingSettings } from "./components/chat-coalescing";
-import { coalesceWindow, type ActOnLooseEnd, type ChatCoalescing, type CoalesceWindow, type LooseEndResult } from "./lib/batch-d";
+import { ChatCoalescingSettings } from "./components/chat-coalescing";
+import { coalesceWindow, type ActOnLooseEnd, type CoalesceWindow, type LooseEndResult } from "./lib/batch-d";
 import { ChatComposer } from "./components/chat-composer";
 import { QuickSearchDialog } from "./components/quick-search-dialog";
 import { SearchDetailDialog, type SearchDetail } from "./components/search-detail-dialog";
@@ -735,7 +735,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [eventsOffline, setEventsOffline] = useState(false);
   const chatJournal = useRef<AppEvent[] | null>(null);
   const chatRevision = useRef(0);
-  const [chatWait, setChatWait] = useState<ChatCoalescing | null>(null);
   const coalesceSettingsRevision = useRef(0);
   const settledChatIds = useRef(new Set<number>());
   const liveStatus = liveChat.status;
@@ -803,7 +802,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   useEffect(() => {
     if (!locked) return;
     setToast(undefined);
-    setChatWait(null);
     setFollowupDraft(undefined);
     looseEndRequests.current = new Set();
     setInboxOpen(false);
@@ -1491,7 +1489,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       if (generation !== authGeneration.current) return;
       setStats(page);
       if (revision === chatRevision.current) {
-        setChatWait(page.chat_coalescing ?? null);
         for (const turn of page.messages as Turn[]) {
           if (turn.steer_status === "done" || turn.steer_status === "merged") settledChatIds.current.add(turn.id);
         }
@@ -1556,7 +1553,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     try {
       const page: ChatPage & { settings?: Settings } = await (await api("messages?view=history", { signal: request.signal })).json();
       if (request.signal.aborted) return;
-      let wait = page.chat_coalescing ?? null;
       let cursor = snapshotCursor(page);
       if (page.settings) setStats(current => current?.settings && settingsRevision === coalesceSettingsRevision.current ? {
         ...current, settings: { ...current.settings, chat_coalesce_window_ms: page.settings!.chat_coalesce_window_ms },
@@ -1567,7 +1563,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       }
       const replay: { event: AppEvent; before: ChatCursor }[] = [];
       for (const event of journal) {
-        if (event.type === "chat_coalescing") wait = event;
         const id = event.to_id ?? event.id;
         const status = typeof id === "number" ? saved.get(id)?.steer_status : undefined;
         if ((event.type === "chat_started" || event.type === "chat_steered") &&
@@ -1576,7 +1571,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         replay.push({ event, before: cursor });
         cursor = chatCursorAfter(cursor, event);
       }
-      setChatWait(wait);
       liveChatRef.current = cursor;
       setLiveChat(cursor);
       setStoppingId((current) => current === cursor.id ? current : undefined);
@@ -1715,7 +1709,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     };
     const unsubscribe = subscribeEvents((event) => {
       const { type, id, turn } = event;
-      if (event.type === "chat_coalescing") setChatWait(event);
+      if (type === "chat_coalescing") return;
       if (type.startsWith("chat_")) {
         const target = event.to_id ?? id;
         if ((type === "chat_started" || type === "chat_steered") &&
@@ -2198,15 +2192,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       else void refreshContext().catch(() => {});
     } finally {
       setCompacting(false);
-    }
-  }
-
-  async function flushChatWait() {
-    try {
-      await api("chat/flush", { method: "POST" });
-      void refreshChat();
-    } catch {
-      setToast({ message: "没能提前开始回复，请重试" });
     }
   }
 
@@ -4029,7 +4014,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 </button>
               </div>
             )}
-            <ChatCoalescingBar wait={chatWait} replying={busy && coalesceWindow(stats?.settings?.chat_coalesce_window_ms) !== 0} flush={flushChatWait} />
             <ChatComposer
               api={api} mentions={mentions} onMentions={setMentions}
               voiceConfigured={stats?.settings?.stt_configured === true} onVoiceConnection={() => setDevicesOpen(true)}
