@@ -540,15 +540,24 @@ def test_builtin_app_mcp_uses_local_app_policy(safety_env, monkeypatch):
         mid = db.execute(
             "INSERT INTO messages(domain,content,reply,created_at,archived) VALUES ('work','后台评审','',datetime('now'),0)"
         ).lastrowid
-    ctx = {"turn": {"id": mid, "domain": "work"}}
+    events_file = safety_env["root"] / "app-mcp-events.jsonl"
+    ctx = {"turn": {"id": mid, "domain": "work"}, "events_file": str(events_file)}
+    body = "评审已准备好，请选择下一步。"
     for name, args in [
         ("dispatch_subtask", {"prompt": "评审 PR", "target_provider": "claude"}),
         ("list_subtasks", {}),
         ("manage_todo", {"action": "create", "content": "提交评审意见"}),
-        ("present_options", {"question": "继续吗？", "options": [{"label": "继续"}, {"label": "暂停"}]}),
+        ("present_options", {"body": body, "question": "继续吗？", "options": [{"label": "继续"}, {"label": "暂停"}]}),
     ]:
         result = app_mcp.execute_mcp_call(name, args, ctx)
         assert result["ok"], result
+    assert result["delivered"] is True
+    event = json.loads(events_file.read_text(encoding="utf-8").splitlines()[-1])
+    assert event["name"] == "present_options" and event["ok"] is True
+    assert event["delivery_mid"] == mid and event["body"] == body
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, mid)
+    assert turn["reply"] == body and turn["decision"]["card_id"] == event["decision"]["card_id"]
     assert safety_env["broker"].list_approvals() == []
 
 

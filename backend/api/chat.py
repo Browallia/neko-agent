@@ -220,11 +220,11 @@ def _claim(db, ids, previous=None):
 
 
 class ChatScheduler:
-    def __init__(self, app, reply_events, default_meta, model_text):
+    def __init__(self, app, reply_events, default_meta, model_text: Callable[[dict], str] | None):
         self.app = app
         self.reply_events = reply_events
         self.default_meta = default_meta
-        self.model_text = model_text
+        self.model_text = model_text if model_text is not None else (lambda turn: turn["content"])
         self.admission = RLock()
         self.queued_meta = {}
         self.task = None
@@ -318,6 +318,8 @@ class ChatScheduler:
                 cards = fetch_turn(db, previous)["ui_cards"] + fetch_turn(db, target)["ui_cards"]
                 steered = [fetch_turn(db, mid) for mid in ids]
                 _claim(db, ids, previous)
+                # A formatter error must not leave the durable anchor ahead of the execution.
+                steered_texts = [self.model_text(message) for message in steered]
                 rows = db.execute(
                     "SELECT * FROM reply_media WHERE message_id=? ORDER BY ord", (previous,),
                 ).fetchall()
@@ -334,7 +336,7 @@ class ChatScheduler:
             for mid in ids:
                 self.queued_meta.pop(mid, None)
             execution.steered_requests.extend(message["content"] for message in steered)
-            execution.steered_texts.extend(self.model_text(message) for message in steered)
+            execution.steered_texts.extend(steered_texts)
             execution.safety.message_id = target
             execution.reply_message_id = target
             execution.live_buffer.reset(target)

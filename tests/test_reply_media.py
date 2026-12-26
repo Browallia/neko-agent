@@ -241,6 +241,8 @@ print(json.dumps(app_mcp.execute_mcp_call('invoke_app_tool', {
     execution.safety = SafetyContext(message_id=current)
     scheduler = ChatScheduler(SimpleNamespace(), None, None, None)
     scheduler._commit(execution, [target])
+    assert execution.steered_requests == execution.steered_texts == [view(target)["content"]]
+    assert execution.reply_message_id == execution.safety.message_id == target
     assert published[-1][0] == "chat_steered"
     assert published[-1][2]["turn"]["reply_media"] == [attached["media"]]
     assert not view(current).get("reply_media")
@@ -304,15 +306,34 @@ def test_resumed_native_chat_includes_image_only_callback(house):
     callback = message()
     with storage.database() as db:
         db.execute("UPDATE messages SET callback_subtask_id=? WHERE id=?", (tid, callback))
-    import_image(source, callback, caption="子任务图注")
+    attached = import_image(source, callback, caption="子任务图注")
 
+    first = message()
     callbacks, revisions = cli_chat._collect_pending_callbacks(
-        last_mid=previous, current_mid=message(), seen_cb_revs={},
+        last_mid=previous, current_mid=first, seen_cb_revs={},
     )
 
-    assert revisions == {callback: 0}
+    assert set(revisions) == {callback}
+    assert revisions[callback]["rev"] == 0 and revisions[callback]["media"]
     assert len(callbacks) == 1
     assert "[助手附图：callback.png (1×1)｜子任务图注]" in callbacks[0]["content"]
+
+    cli_chat._save_native_session("codex", "media-test", "test-thread", first, revisions)
+    _, last_mid, seen = cli_chat._load_native_session_meta("codex", "media-test")
+    assert (last_mid, seen) == (first, revisions)
+    current = message()
+    assert cli_chat._collect_pending_callbacks(
+        last_mid=last_mid, current_mid=current, seen_cb_revs=seen,
+    ) == ([], seen)
+
+    with storage.database() as db:
+        db.execute("UPDATE reply_media SET caption=? WHERE id=?", ("更新图注", attached["id"]))
+    [update], updated = cli_chat._collect_pending_callbacks(
+        last_mid=last_mid, current_mid=current, seen_cb_revs=seen,
+    )
+    assert "[助手附图：callback.png (1×1)｜更新图注]" in update["content"]
+    assert updated[callback]["rev"] == seen[callback]["rev"]
+    assert updated[callback]["media"] != seen[callback]["media"]
     assert str(source) not in callbacks[0]["content"]
 
 
@@ -605,3 +626,25 @@ def test_steer_preserves_four_media_and_reports_overflow(house, monkeypatch):
     _, _, payload = published[-1]
     assert payload["reply_media_omitted"] == 1
     assert payload["turn"]["reply_media"] == expected[:4]
+
+
+def test_steer_formatter_error_does_not_commit_claim(house, monkeypatch):
+    previous, target = message("running"), message("queued")
+    execution = ChatExecution(previous, previous, None)
+    execution.safety = SafetyContext(message_id=previous)
+    published = []
+    monkeypatch.setattr(events, "publish", lambda *args: published.append(args))
+
+    def bad_formatter(turn):
+        raise ValueError("cannot format pending message")
+
+    scheduler = ChatScheduler(SimpleNamespace(), None, None, bad_formatter)
+    with pytest.raises(ValueError, match="cannot format pending message"):
+        scheduler._commit(execution, [target])
+
+    assert view(previous)["steer_status"] == "running"
+    assert view(previous)["merged_into_id"] is None
+    assert view(target)["steer_status"] == "queued"
+    assert execution.reply_message_id == execution.safety.message_id == previous
+    assert not execution.steered_requests and not execution.steered_texts
+    assert not published
