@@ -330,11 +330,6 @@ export function DecisionCard<Id extends number | string>({
 
   function selectOption(q: DecisionQuestion, opt: DecisionOption, dismissMode?: DismissMode) {
     if (dismissMode ? dismissLocked : locked) return;
-    if (inbox && !isMulti) {
-      if (dismissMode) dismiss(dismissMode);
-      else submitSingleOption(q, opt);
-      return;
-    }
     setCustomOpen((prev) => ({ ...prev, [q.id]: false }));
     setDrafts((prev) => ({
       ...prev,
