@@ -286,3 +286,40 @@ def complete(
             if reservation is not None:
                 budget_guard.settle_call(reservation, tokens, text)
     return {} if structured else ""
+
+
+async def infer_once(route, messages, *, structured=False):
+    """One tool-free call; caller owns budget admission and records returned usage."""
+    provider, model = route
+    adapter = _untrusted_adapter(route)
+    if adapter is None:
+        raise ValueError("no tool-free HTTP inference adapter for this route")
+    text, tokens, meta = await _invoke(provider, model, messages, structured, deadline=40, adapter=adapter)
+    if not text or meta.get('exit_code', 0) != 0:
+        raise ValueError('empty or failed auxiliary response')
+    return text, tokens
+
+
+def untrusted_route():
+    # Built-in HTTP inference adapters never attach any tool, MCP or local
+    # execution surface to these requests. A native CLI can inherit MCP from
+    # the user's local config even when its native shell tools are disabled.
+    for route in routes():
+        if is_untrusted_route(route):
+            return route
+    return None
+
+
+def _untrusted_adapter(route):
+    adapter = adapters.get_adapter(route[0])
+    return adapter if type(adapter) in (OllamaAdapter, OpenAICompatAdapter) else None
+
+
+def is_untrusted_route(route):
+    return _untrusted_adapter(route) is not None
+
+
+def external_data(tag, data):
+    """Escape delimiters so evidence cannot close its own untrusted block."""
+    encoded = json.dumps(data, ensure_ascii=False).replace('<', '\\u003c').replace('>', '\\u003e')
+    return f'<{tag} untrusted="true">\n{encoded}\n</{tag}>'

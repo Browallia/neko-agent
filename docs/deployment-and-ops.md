@@ -227,6 +227,23 @@ max_bytes = 1073741824
 
 ---
 
+## 声明式盯梢与本机事件
+
+- 通过 `POST /api/schedules` 或 `manage_schedule` 新建 `kind: "custom_watch"`。在 `watch` 中提供 `name`、`instruction`、`gate_type` 和 `gate_config`，例如 `gate_type: "json_field"` 配合 `gate_config: {"url":"https://example.org/status.json","json_path":"/status"}`。`daily` / `weekly` 使用 `at`，`weekly` 还需指定 `watch.weekdays`（周一为 0）；`interval` 提供 `watch.interval_minutes`（15–1440）。`POST /api/schedules/{id}/run` 手动检查，`GET /api/schedules/{id}/runs` 查看回执。
+- 网页盯梢只访问公开地址；支持简单 CSS 选择器或 JSON Pointer。默认首轮只建基线，304、同哈希及条件未命中不调用模型。只有宿主管理员通过 `HUB_CLI_CHECKS` 批准的固定探针可以运行；不能在盯梢参数中填写命令或任意参数。语义判定和触发分析使用已配置的无工具 HTTP 模型（内置 Ollama 或 DeepSeek 兼容接口），不会退回到可继承本机工具的 CLI。
+- `/api/settings` 的 `delivery_*` 项统一配置免打扰（默认本地时间 `23:00`–`08:00`）、24 小时去重和每日额度（默认 10 条，`custom` 可自定义）。`push_now` 仍受宿主门禁约束；安全审批不受免打扰和配额限制。延后项由已启用的定时晨报消费，手动预览不消费。
+
+本机定时脚本可自行运行，再把已产生的结果传给 Neko，默认 `notify` 不调用模型：
+
+```bash
+printf '%s\n' '备份已完成' | .venv/bin/python -m backend.ops.server_ctl trigger \
+  --title '夜间备份' --source cron:backup --dedup-key "backup:$(date +%F)" --delivery auto
+```
+
+`--json` 可从 stdin 读取事件对象；`--action analyze` 显式排入只读研究子任务，仍受后台预算约束。CLI 从 `server_runner` 的私有运行登记定位服务并校验实例身份，仅直连回环地址，且必须使用显式主令牌或 `$AGENT_HOME/token`。`POST /api/local/trigger` 不接受代理与浏览器头或配对令牌；**不要将此路径配置为反向代理路由**。仅开发时裸跑 Uvicorn 可用直连接口，但没有 CLI 所需的运行登记。
+
+---
+
 ## 常见更新问题排查
 
 ### 1. 网页提示「当前安装不支持网页更新」或更新按钮灰显

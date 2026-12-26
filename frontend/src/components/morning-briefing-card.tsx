@@ -5,6 +5,7 @@ import { todoDisplayDetail, todoDisplaySummary } from "../lib/todo-display";
 import { proposalLabels, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
 import { TopicFollowups, TopicWait } from "./topic-followups";
 import { BriefingPluginSections } from "./briefing-plugin-sections";
+import { WatchDigest } from "./watch-notices";
 import { ProposalActions } from "./proposal-actions";
 import "./morning-briefing-card.css";
 
@@ -26,6 +27,7 @@ type Props = {
   deleteWiki?: (id: number) => Promise<boolean>;
   rollbackWiki?: (sha: string) => Promise<boolean>;
   askPrompt?: (prompt: string) => void;
+  askWatch?: (prompt: string) => void;
   canOpenWorkbench?: (section: BriefingPluginSection) => boolean;
   openWorkbench?: (section: BriefingPluginSection) => void;
   openPluginDetail?: (section: BriefingPluginSection) => void;
@@ -45,7 +47,7 @@ function spaceTone(slug: string): string {
 export function MorningBriefingCard({
   briefing, scheduledAt, editSchedule, finishTodo, openSpace, openEcho, openHistory,
   openDreaming, openProposals, openWiki, deleteWiki, rollbackWiki,
-  askPrompt, openPluginDetail, canOpenWorkbench, openWorkbench, updateTopic, dismissTopicAction, resolveProposal, resolvingProposal,
+  askPrompt, askWatch, openPluginDetail, canOpenWorkbench, openWorkbench, updateTopic, dismissTopicAction, resolveProposal, resolvingProposal,
 }: Props) {
   const { date, sections } = briefing;
   const titleId = useId();
@@ -417,6 +419,9 @@ export function MorningBriefingCard({
           </section>
         );
       }
+      case "watch_digest":
+        return section.items.length ? <WatchDigest key={section.kind} items={section.items}
+          overflowCount={section.overflow_count} ask={askWatch ?? askPrompt} /> : null;
       case "plugin_sections":
         if (!section.items.length) return null;
         return (
@@ -438,7 +443,7 @@ export function MorningBriefingCard({
   const overview = [];
   const updates = [];
   // The API emits plugin sections last. Order the two reading columns independently.
-  const order = ["todos", "echoes", "topics", "plugin_sections", "wiki", "proposals"];
+  const order = ["todos", "echoes", "topics", "watch_digest", "plugin_sections", "wiki", "proposals"];
   for (const section of [...sections].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))) {
     const content = renderSection(section);
     if (!content) continue;

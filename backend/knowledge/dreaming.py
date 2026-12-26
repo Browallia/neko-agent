@@ -1624,7 +1624,7 @@ def save_weekly_briefing_snapshot(
     return core
 
 
-def morning_message(db, now, *, plugin_sections: list[dict] | None = None):
+def morning_message(db, now, *, plugin_sections: list[dict] | None = None, watch_digest=None):
     """Build the snapshot for the main feed using the existing briefing queries."""
     day = now.date().isoformat()
     items, _ = morning_sections(db, now)
@@ -1654,6 +1654,8 @@ def morning_message(db, now, *, plugin_sections: list[dict] | None = None):
         sections.append({"kind": "proposals", "count": len(proposals), "items": list(proposals.values())})
     if plugin_sections:
         sections.append({"kind": "plugin_sections", "items": plugin_sections})
+    if watch_digest:
+        sections.append(watch_digest)
     return {"date": day, "sections": sections}
 
 

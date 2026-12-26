@@ -50,6 +50,7 @@ def root(monkeypatch, tmp_path):
     storage.init()
     with storage.database() as db:
         db.execute("UPDATE schedules SET enabled=0")
+        storage.write_settings(db, {"delivery_quiet_enabled": "false"})
     return tmp_path
 
 
@@ -1024,7 +1025,7 @@ def test_subtask_hook_dedup_and_lifecycle(root, monkeypatch, bundled_notifier):
             )
             assert (await host.notify_user(duplicate))[
                 0
-            ].skipped_reason == "deduplicated"
+            ].skipped_reason == "gate:dedup_24h"
             await host.reload(NOTIFIER)
             assert host.get(NOTIFIER).enabled and host.schemas()
             await host.uninstall(NOTIFIER)
@@ -1317,6 +1318,12 @@ def test_disable_cancels_pushes_detaches_hooks_and_invalidates_old_tools(
         "due_date": "2026-12-18",
         "decision_quote": "检查隔离",
     }
+
+    with storage.database() as db:
+        db.executemany(
+            "INSERT INTO decision_echoes(id,decision_quote,due_date,created_at) VALUES (?,?,?,?)",
+            ((eid, notice["decision_quote"], notice["due_date"], notice["due_date"]) for eid in (31, 32, 33)),
+        )
 
     async def scenario():
         host = await start_host(root)

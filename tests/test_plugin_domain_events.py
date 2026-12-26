@@ -9,7 +9,7 @@ from types import MappingProxyType
 
 import pytest
 
-from backend.core import config, storage
+from backend.core import config, events, storage
 from backend.plugins.manager import PluginManager
 from backend.plugins.manifest import load_manifest
 from backend.plugins.models import FAILURE_LIMIT
@@ -356,5 +356,75 @@ async def test_domain_event_dag_budget_self_trigger_filter_hops_worker_thread_an
         # Uninstall clears publish rate-limit buckets
         await mgr.uninstall("hop1")
         assert "hop1" not in mgr._event_bus.publish_buckets
+    finally:
+        await mgr.close()
+
+
+@pytest.mark.anyio
+async def test_domain_hook_notifications_use_host_gate(
+    host_root, tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    from backend.core import delivery_gate
+
+    monkeypatch.setattr(
+        delivery_gate, "local_now", lambda: datetime(2026, 1, 2, 2, tzinfo=UTC)
+    )
+    src_dir = tmp_path / "src"
+    publisher = "neko-plugin-alpha"
+    subscriber = "neko-plugin-beta"
+    _write_plugin(src_dir, publisher, permissions=["events:publish:alpha.ready"])
+    _write_plugin(
+        src_dir,
+        subscriber,
+        capabilities=["hooks"],
+        permissions=[
+            "events:subscribe:alpha.ready",
+            "events:subscribe:approval.required",
+        ],
+        hooks=[
+            {"event": "alpha.ready", "handler": "on_event"},
+            {"event": "approval.required", "handler": "on_event"},
+        ],
+        code=(
+            "from neko_plugin_sdk import DeliveryResult, NotificationMessage, PluginBase\n"
+            "class DemoPlugin(PluginBase):\n"
+            "    channel_id = 'test'\n"
+            "    def __init__(self, ctx):\n"
+            "        super().__init__(ctx)\n"
+            "        self.sent = []\n"
+            "        self.results = []\n"
+            "    async def send(self, message):\n"
+            "        self.sent.append(message)\n"
+            "        return DeliveryResult(True, self.channel_id)\n"
+            "    async def on_event(self, event, data):\n"
+            "        message = NotificationMessage(event, data.get('category', ''), category=data.get('category', 'general'))\n"
+            "        result = await self.ctx.deliver_with_dedup(self, message)\n"
+            "        self.results.append(result)\n"
+            "        return result\n"
+        ),
+    )
+    mgr = PluginManager(host_root, builtins=host_root / "empty-builtin")
+    await mgr.start()
+    try:
+        for pid in (publisher, subscriber):
+            st = await mgr.external("local", str(src_dir / pid), pid)
+            await mgr.enable(pid, True, st["fingerprint"], confirm=True)
+        ctx = mgr.get(publisher).instance.ctx
+        beta = mgr.get(subscriber)
+        for category in ("approval", "manual"):
+            assert ctx.emit_domain_event("alpha.ready", {"category": category})
+            await asyncio.wait_for(beta.queue.join(), 5)
+        assert [r.skipped_reason for r in beta.instance.results] == [
+            "gate:quiet_hours"
+        ] * 2
+        assert beta.instance.sent == [] and beta.failures == 0
+
+        assert events.emit_domain_event("approval.required", {"approval_id": "host-1"})
+        await asyncio.sleep(0)  # Let the host callback enqueue the event.
+        await asyncio.wait_for(beta.queue.join(), 5)
+        [sent] = beta.instance.sent
+        assert sent.title == "approval.required" and sent.bypass_quiet_hours
     finally:
         await mgr.close()

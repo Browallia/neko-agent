@@ -702,3 +702,27 @@ test("the daily spread orders sections independent of API order and anchors the 
   assert.equal(detail.mock.calls[0].arguments[0], plugin);
   assert.equal(ask.mock.calls[0].arguments[0], "看看睡眠");
 });
+
+test("deferred watches show merged counts and put extra rows behind a disclosure", (t) => {
+  const { container, render } = mount(t);
+  const prompts: string[] = [];
+  render(createElement(MorningBriefingCard, {
+    ...actions, askWatch: prompt => prompts.push(prompt),
+    briefing: { ...empty, sections: [{ kind: "watch_digest", overflow_count: 2, items: [
+      { id: 1, source_kind: "custom_watch", title: "新书到馆", occurrence_count: 3, summary: "增加了三本书", url: "https://example.com/books" },
+      { id: 2, source_kind: "local_trigger", title: "本机记录", url: "javascript:alert(1)" },
+      { id: 3, source_kind: "plugin", title: "其他提醒" },
+      { id: 4, source_kind: "custom_watch", title: "第四条" },
+    ] }] },
+  }));
+  const section = container.querySelector(".watch-digest")!;
+  assert.equal(section.querySelector("h3")?.textContent, "昨夜汇总与盯梢变化");
+  assert.match(section.textContent!, /合并 3 次/);
+  assert.match(section.textContent!, /还有 2 条延后提醒/);
+  assert.equal(section.querySelector("details")?.open, false);
+  assert.match(section.querySelector("details")?.textContent ?? "", /展开其余 1 条.*第四条/);
+  assert.equal(section.querySelectorAll("a").length, 1);
+  assert.equal(section.querySelector("a")?.href, "https://example.com/books");
+  act(() => section.querySelector("button")?.click());
+  assert.deepEqual(prompts, ["聊聊早报里的「新书到馆」这条变化。"]);
+});

@@ -1895,9 +1895,11 @@ class PolicyEngine:
                 suggested_rule=None,
             )
 
-        if tool_name == "manage_schedule" and action in ("create", "delete"):
+        if tool_name == "manage_schedule" and action in ("create", "delete", "toggle"):
             if action == "create":
                 desc = f"新增定时任务（{args.get('kind', '')} @ {args.get('at', '')}）"
+            elif action == "toggle":
+                desc = f"更改定时任务启用状态（#{args.get('schedule_id', '')}）"
             else:
                 desc = f"删除定时任务（#{args.get('schedule_id', '')}）"
             return PolicyDecision(
@@ -1906,7 +1908,7 @@ class PolicyEngine:
                 rule_id=f"l2.manage_schedule.{action}",
                 summary=desc,
                 preview=preview,
-                impact_scope={"paths": [], "reversible": action == "create", "adapter": adapter},
+                impact_scope={"paths": [], "reversible": action != "delete", "adapter": adapter},
                 fingerprint=fp,
                 suggested_rule={
                     "kind": "app_tool",

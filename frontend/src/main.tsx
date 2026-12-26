@@ -124,6 +124,11 @@ import { BriefingTopButton, type BriefingShortcut } from "./components/briefing-
 import { todoDisplayDetail, todoDisplaySummary } from "./lib/todo-display";
 import { clearWikiCurationFromBriefings, mergeMessageUpdate, mergeTurn, removeProposalFromBriefings, removeWikiFromBriefings, updateTopicsInBriefings } from "./lib/message-update";
 import { ScheduleTimeEditor } from "./components/schedule-time-editor";
+import { WatchSchedulePanel } from "./components/watch-schedule-panel";
+import { WatchEventCard } from "./components/watch-notices";
+import { DeliveryGateSettings } from "./components/delivery-gate-settings";
+import { deliveryValues, type DeliveryPatch, type DeliveryPreferences } from "./lib/delivery-preferences";
+import type { ScheduleRow, WatchJob, WatchRun } from "./lib/watch-schedules";
 import { SpaceTopicsView } from "./components/space-topics";
 import { TopicDetailView } from "./components/topic-detail";
 import { TurnTopicEntry } from "./components/chat-blocks";
@@ -214,15 +219,8 @@ type TodoItem = {
   due_at: string | null;
 };
 type JobKind = "morning" | "dreaming" | "weekly_briefing";
-type Job = {
-  id: number;
-  kind: JobKind;
-  at: string;
-  weekday?: number | null;
-  enabled: number;
-  last_run: string;
-  result: string;
-};
+type Job = ScheduleRow & { kind: JobKind; weekday?: number | null };
+type Schedule = Job | WatchJob;
 type DreamStatus = {
   running: boolean;
   schedule_id?: number | null;
@@ -234,7 +232,7 @@ type DreamStatus = {
   summary?: string;
   error?: string;
 };
-type Settings = WebSearchPreferences & BudgetPreferences & {
+type Settings = WebSearchPreferences & BudgetPreferences & DeliveryPreferences & {
   context_rotate_max_tokens: string;
   context_idle_rotate_hours: string;
   main_effort?: string;
@@ -663,8 +661,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [stats, setStats] = useState<Stats>();
   const provider = stats?.settings?.main_provider || "auto";
   const [quotas, setQuotas] = useState<Quotas>();
-  const [jobs, setJobs] = useState<Job[]>([]);
+  const [jobs, setJobs] = useState<Schedule[]>([]);
+  const [scheduleView, setScheduleView] = useState<"watches" | "routines">("watches");
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
+  const [schedulesFailed, setSchedulesFailed] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
 
   const model = provider === "auto" ? stats?.model : stats?.models[provider];
@@ -2025,9 +2025,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       const nextJobs = await json("schedules");
       if (sequence === schedulesRequest.current && generation === authGeneration.current) {
         setJobs(nextJobs);
+        setSchedulesFailed(false);
       }
     } catch (error) {
       if (sequence === schedulesRequest.current && generation === authGeneration.current) {
+        setSchedulesFailed(true);
         setScheduleJump(false);
       }
       throw error;
@@ -2038,13 +2040,53 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
   }
 
+  async function changeWatch(path: string, method: "POST" | "PATCH", body?: object) {
+    const generation = authGeneration.current;
+    const updated: ScheduleRow & { watch?: WatchJob["watch"] } = await (await api(path, {
+      method, ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+    })).json();
+    if (generation !== authGeneration.current) throw new Error("登录已失效");
+    setJobs(current => {
+      if (updated.watch) {
+        const row: WatchJob = { ...updated, kind: "custom_watch", watch: updated.watch };
+        return [...current.filter(job => job.id !== row.id), row].sort((a, b) => a.at.localeCompare(b.at) || a.id - b.id);
+      }
+      // Manual checks return the parent row and final disposition, not the watch spec.
+      return current.map(job => job.id === updated.id && job.kind === "custom_watch"
+        ? { ...job, last_run: updated.last_run, result: updated.result } : job);
+    });
+    void refreshSchedules().catch(() => {});
+    return updated;
+  }
+
+  async function removeWatch(id: number) {
+    const generation = authGeneration.current;
+    await api(`schedules/${id}`, { method: "DELETE" });
+    if (generation !== authGeneration.current) throw new Error("登录已失效");
+    setJobs(current => current.filter(job => job.id !== id));
+    void refreshSchedules().catch(() => {});
+  }
+
+  const watchHistory = useCallback(async (id: number, signal: AbortSignal): Promise<WatchRun[]> =>
+    json(`schedules/${id}/runs`, signal), [json]);
+
+  async function saveDeliverySettings(patch: DeliveryPatch) {
+    const generation = authGeneration.current;
+    const updated: DeliveryPreferences = await (await api("settings", {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch),
+    })).json();
+    if (generation !== authGeneration.current) throw new Error("登录已失效");
+    setStats(current => generation === authGeneration.current && current?.settings
+      ? { ...current, settings: { ...current.settings, ...deliveryValues(updated) } } : current);
+  }
+
   useEffect(() => {
-    if (panel !== "定时任务" || !scheduleJump || !schedulesLoaded) return;
+    if (panel !== "定时任务" || scheduleView !== "routines" || !scheduleJump || !schedulesLoaded) return;
     const input = morningSchedule.current?.querySelector("input");
     input?.scrollIntoView({ block: "nearest" });
     input?.focus({ preventScroll: true });
     setScheduleJump(false);
-  }, [panel, scheduleJump, schedulesLoaded]);
+  }, [panel, scheduleView, scheduleJump, schedulesLoaded]);
 
   useEffect(() => {
     if (panel !== "Dreaming 记忆" || !proposalJump || !briefingDetails.current) return;
@@ -2089,6 +2131,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setDreamDetailsOpen(false);
     setMobile(false);
     setPanel(next);
+    if (next === "定时任务") {
+      setScheduleView("watches");
+      setSchedulesLoaded(false);
+      setSchedulesFailed(false);
+    }
     if (next === "模型与额度") {
       setUsageRefreshKey((k) => k + 1);
     }
@@ -2535,11 +2582,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     );
   }
 
-  const firstMorningJob = jobs.find((job) => job.kind === "morning" && job.enabled)
-    ?? jobs.find((job) => job.kind === "morning");
-  const dreamJob =
-    jobs.find((j) => j.kind === "dreaming" && j.enabled) ||
-    jobs.find((j) => j.kind === "dreaming");
+  const routineJobs = jobs.filter(job => job.kind !== "custom_watch");
+  const firstMorningJob = routineJobs.find((job) => job.kind === "morning" && job.enabled)
+    ?? routineJobs.find((job) => job.kind === "morning");
+  const dreamJobs = routineJobs.filter(job => job.kind === "dreaming");
+  const dreamJob = dreamJobs.find(job => job.enabled) ?? dreamJobs[0];
   const lastDreamRun = dreamJob?.last_run || dreamStatus.last_run;
 
   async function runSchedule(j: Job) {
@@ -3341,8 +3388,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           briefing={t.morning_briefing}
                           scheduledAt={morningTime}
                           editSchedule={() => {
-                            setSchedulesLoaded(false);
                             open("定时任务");
+                            setScheduleView("routines");
                             setScheduleJump(true);
                           }}
                           finishTodo={(id) => mutate("tasks/" + id, { done: true }, "PATCH", true)}
@@ -3370,12 +3417,23 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             setDraft(prompt);
                             input.current?.focus();
                           }}
+                          askWatch={prompt => {
+                            if (!draft) setDraft(prompt);
+                            else setToast({ message: "已为你保留当前草稿" });
+                            input.current?.focus();
+                          }}
                           openPluginDetail={(sec) => void openBriefingPluginDetail(sec)}
                           canOpenWorkbench={sec => !!workbenchLink(sec.plugin_id, sec.deep_link)}
                           openWorkbench={sec => openWorkbenchLink(sec.plugin_id, sec.deep_link)}
                         />
                       </article>
                     );
+                  }
+                  if (t.delivery_event && ["custom_watch", "local_trigger"].includes(t.delivery_event.source_kind)) {
+                    return <article key={t.id} id={"turn" + t.id} data-turn-id={t.id} className={target === t.id ? "flash" : undefined}>
+                      {show && <time>{timestamp}</time>}
+                      <WatchEventCard event={t.delivery_event} />
+                    </article>;
                   }
                   const isUiCardOnly =
                     Boolean(t.ui_cards?.length || t.decision || t.attention_cards?.length) &&
@@ -4123,6 +4181,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 <button type="button" onClick={() => document.getElementById("usage")?.scrollIntoView()}>运行统计</button>
                 <button type="button" onClick={() => document.getElementById("main-model")?.scrollIntoView()}>主会话模型</button>
                 <button type="button" onClick={() => document.getElementById("routing")?.scrollIntoView()}>模型分配偏好</button>
+                {stats.settings?.delivery_gate_enabled != null && <button type="button"
+                  onClick={() => document.getElementById("delivery-settings")?.scrollIntoView()}>推送防刷屏</button>}
               </nav>
               <div className="row section-head-row" id="limits">
                 <h3>账号与额度</h3>
@@ -4266,6 +4326,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 busy={changing}
                 save={(patch) => mutate("settings", patch, "PUT")}
               />}
+              {stats.settings?.delivery_gate_enabled != null && <DeliveryGateSettings settings={stats.settings}
+                morningEnabled={hasMorningSchedule} busy={changing} save={saveDeliverySettings} />}
               <h3>联网搜索</h3>
               {stats.settings && <WebSearchSettings
                 settings={stats.settings}
@@ -4316,93 +4378,115 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           {panel === "模型与额度" && <VersionPanel update={versionUpdate} />}
           {panel === "定时任务" && (
             <>
-              <p>按服务器本地时间每日运行，错过时当天补跑。</p>
-              {schedulesLoaded && !firstMorningJob && (
-                <div className="card" ref={morningSchedule}>
-                  <b>每日早报</b>
-                  <ScheduleTimeEditor creating label="早报时间"
-                    initialTime="09:00"
-                    action="启用每日早报" disabled={blocked}
-                    save={(at) => mutate("schedules", { kind: "morning", at }, "POST")} />
-                </div>
-              )}
-              <form
-                className="card"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const data = new FormData(e.currentTarget);
-                  const payload: Record<string, unknown> = {
-                    kind: newJobKind,
-                    at: data.get("at"),
-                  };
-                  if (newJobKind === "weekly_briefing") {
-                    payload.weekday = newJobWeekday;
-                  }
-                  mutate("schedules", payload, "POST");
-                }}
-              >
-                <CustomSelect
-                  ariaLabel="任务类型"
-                  value={newJobKind}
-                  options={Object.entries(kinds).map(([k, v]) => ({
-                    value: k,
-                    label: v,
-                  }))}
-                  onChange={(val) => setNewJobKind(val as JobKind)}
-                />
-                {newJobKind === "weekly_briefing" && (
-                  <CustomSelect
-                    ariaLabel="周报星期"
-                    value={String(newJobWeekday)}
-                    options={WEEKDAY_OPTIONS}
-                    onChange={(val) => setNewJobWeekday(Number(val))}
-                  />
+              <div className="schedule-tabs" role="group" aria-label="定时任务分类">
+                <button type="button" aria-pressed={scheduleView === "watches"} onClick={() => setScheduleView("watches")}>有变化才提醒</button>
+                <button type="button" aria-pressed={scheduleView === "routines"} onClick={() => setScheduleView("routines")}>早报与定时整理</button>
+              </div>
+              <div hidden={scheduleView !== "watches"}>
+                <WatchSchedulePanel jobs={jobs.filter(job => job.kind === "custom_watch")} loading={!schedulesLoaded}
+                  loadFailed={schedulesFailed} disabled={changing} refresh={() => {
+                    setError("");
+                    setSchedulesFailed(false);
+                    setSchedulesLoaded(false);
+                    void refreshSchedules().catch(() => {});
+                  }}
+                  save={async (payload, id) => {
+                    if (id == null) await changeWatch("schedules", "POST", { kind: "custom_watch", ...payload });
+                    else await changeWatch(`schedules/${id}`, "PATCH", payload);
+                  }}
+                  run={async id => (await changeWatch(`schedules/${id}/run`, "POST")).result}
+                  toggle={async (id, enabled) => { await changeWatch(`schedules/${id}`, "PATCH", { enabled }); }}
+                  remove={removeWatch} history={watchHistory} />
+              </div>
+              <div hidden={scheduleView !== "routines"}>
+                <p>按 Neko 所在设备的时间运行，错过时当天补跑。</p>
+                {schedulesLoaded && !schedulesFailed && !firstMorningJob && (
+                  <div className="card" ref={morningSchedule}>
+                    <b>每日早报</b>
+                    <ScheduleTimeEditor creating label="早报时间"
+                      initialTime="09:00"
+                      action="启用每日早报" disabled={blocked}
+                      save={(at) => mutate("schedules", { kind: "morning", at }, "POST")} />
+                  </div>
                 )}
-                <input
-                  type="time"
-                  name="at"
-                  aria-label="执行时间"
-                  required
-                  defaultValue="08:00"
-                />
-                <button className="primary" disabled={blocked}>
-                  创建任务
-                </button>
-              </form>
-              {jobs.map((j) => (
-                <div className="card" key={j.id} ref={j.id === firstMorningJob?.id ? morningSchedule : undefined}>
-                  <b>
-                    {kinds[j.kind] || j.kind}
-                    {j.kind === "weekly_briefing" &&
-                      ` · ${WEEKDAY_OPTIONS[j.weekday ?? 0]?.label || "每周一"}`}
-                  </b>
-                  {j.kind === "weekly_briefing" && (
+                <form
+                  className="card"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const data = new FormData(e.currentTarget);
+                    const payload: Record<string, unknown> = {
+                      kind: newJobKind,
+                      at: data.get("at"),
+                    };
+                    if (newJobKind === "weekly_briefing") {
+                      payload.weekday = newJobWeekday;
+                    }
+                    mutate("schedules", payload, "POST");
+                  }}
+                >
+                  <CustomSelect
+                    ariaLabel="任务类型"
+                    value={newJobKind}
+                    options={Object.entries(kinds).map(([k, v]) => ({
+                      value: k,
+                      label: v,
+                    }))}
+                    onChange={(val) => setNewJobKind(val as JobKind)}
+                  />
+                  {newJobKind === "weekly_briefing" && (
                     <CustomSelect
-                      ariaLabel="修改周报星期"
-                      value={String(j.weekday ?? 0)}
+                      ariaLabel="周报星期"
+                      value={String(newJobWeekday)}
                       options={WEEKDAY_OPTIONS}
-                      onChange={(val) =>
-                        void mutate("schedules/" + j.id, { weekday: Number(val) })
-                      }
+                      onChange={(val) => setNewJobWeekday(Number(val))}
                     />
                   )}
-                  <ScheduleTimeEditor initialTime={j.at} label={(kinds[j.kind] || j.kind) + "执行时间"}
-                    action="保存时间" disabled={blocked || runningJobId === j.id || (j.kind === "dreaming" && isDreaming)}
-                    save={(at) => mutate("schedules/" + j.id, { at })} />
-                  <p>{j.enabled ? "已开启" : "已暂停"}</p>
-                  {jobButtons(j)}
-                  {j.last_run ? (
-                    <details>
-                      <summary>最近结果 · {stamp(j.last_run)}</summary>
-                      <div className="text">
-                        <Markdown text={j.result} />
-                      </div>
-                    </details>
-                  ) : (
-                    <p>尚未运行</p>
-                  )}
-                </div>
-              ))}
+                  <input
+                    type="time"
+                    name="at"
+                    aria-label="执行时间"
+                    required
+                    defaultValue="08:00"
+                  />
+                  <button className="primary" disabled={blocked}>
+                    创建任务
+                  </button>
+                </form>
+                {routineJobs.map((j) => (
+                  <div className="card" key={j.id} ref={j.id === firstMorningJob?.id ? morningSchedule : undefined}>
+                    <b>
+                      {kinds[j.kind] || j.kind}
+                      {j.kind === "weekly_briefing" &&
+                        ` · ${WEEKDAY_OPTIONS[j.weekday ?? 0]?.label || "每周一"}`}
+                    </b>
+                    {j.kind === "weekly_briefing" && (
+                      <CustomSelect
+                        ariaLabel="修改周报星期"
+                        value={String(j.weekday ?? 0)}
+                        options={WEEKDAY_OPTIONS}
+                        onChange={(val) =>
+                          void mutate("schedules/" + j.id, { weekday: Number(val) })
+                        }
+                      />
+                    )}
+                    <ScheduleTimeEditor initialTime={j.at} label={(kinds[j.kind] || j.kind) + "执行时间"}
+                      action="保存时间" disabled={blocked || runningJobId === j.id || (j.kind === "dreaming" && isDreaming)}
+                      save={(at) => mutate("schedules/" + j.id, { at })} />
+                    <p>{j.enabled ? "已开启" : "已暂停"}</p>
+                    {jobButtons(j)}
+                    {j.last_run ? (
+                      <details>
+                        <summary>最近结果 · {stamp(j.last_run)}</summary>
+                        <div className="text">
+                          <Markdown text={j.result} />
+                        </div>
+                      </details>
+                    ) : (
+                      <p>尚未运行</p>
+                    )}
+                  </div>
+                ))}
+              </div>
             </>
           )}
           {panel === "Dreaming 记忆" && (

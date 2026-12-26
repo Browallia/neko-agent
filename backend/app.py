@@ -54,6 +54,7 @@ from backend.api import skills as skills_api
 from backend.api import tasks as tasks_api
 from backend.api import telemetry as telemetry_api
 from backend.api import topics as topics_api
+from backend.api import triggers as triggers_api
 from backend.api import updates as updates_api
 from backend.api import voice as voice_api
 from backend.api.chat import (
@@ -80,6 +81,7 @@ from backend.core import (
     auth_token,
     config,
     decision_state,
+    delivery_gate,
     devices,
     embeddings,
     events,
@@ -110,6 +112,7 @@ from backend.knowledge import (
     mentions,
     routines,
     topics,
+    watches,
     wiki,
 )
 from backend.knowledge.guardian import evaluate_guardian
@@ -218,6 +221,7 @@ async def lifespan(app):
         )
     agy_catalog.warmup()
     init()
+    delivery_gate.recover()
     app.state.devices = devices.Devices()
     app.state.devices.load()
     recover_chat_state()
@@ -230,6 +234,7 @@ async def lifespan(app):
         trusted_lan=LAN is not None,
         bind_host=bind_host,
         bind_port=bind_port,
+        web_online=app.state.devices.web_online,
         runtime_executor=getattr(app.state, "runtime_executor", None),
     )
     try:
@@ -239,6 +244,7 @@ async def lifespan(app):
         logger.warning("插件宿主启动失败")
         await plugin_host.close()
     subtasks.recover()
+    watches.recover()
     continuations.recover()
     logging.getLogger("uvicorn.error").info(
         "Hub approved checks: %s", sorted(agent.checks.configured())
@@ -248,6 +254,7 @@ async def lifespan(app):
         scheduler.kick()
         return [
             asyncio.create_task(routines.scheduler()),
+            asyncio.create_task(watches.watch_scheduler()),
             asyncio.create_task(routines.todo_scheduler()),
             asyncio.create_task(subtasks.worker()),
             asyncio.create_task(embeddings.worker()),
@@ -354,7 +361,8 @@ def _authorize(request: Request, *, theme_upload_preflight=False):
         and NAME.fullmatch(request.path_params.get("endpoint", ""))
     ):
         return
-    if request.method == "POST" and request.scope.get("endpoint") is devices_api.pair:
+    if request.method == "POST" and request.scope.get("endpoint") in {devices_api.pair, triggers_api.local_trigger}:
+        # Pairing and the local trigger enforce their own narrower credentials.
         return
     cfg = current_auth_token(request.app)
     endpoint = request.scope.get("endpoint")
@@ -552,6 +560,7 @@ app.include_router(skills_api.router)
 app.include_router(settings_api.router)
 app.include_router(memory_api.router)
 app.include_router(tasks_api.router)
+app.include_router(triggers_api.router)
 app.include_router(providers.api)
 app.include_router(routines.api)
 app.include_router(wiki.api)

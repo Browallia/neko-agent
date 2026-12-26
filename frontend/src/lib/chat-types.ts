@@ -161,6 +161,15 @@ export type BriefingPluginSection = {
   };
 };
 
+export type WatchNotice = {
+  id?: number;
+  source_kind: string;
+  title: string;
+  summary?: string;
+  url?: string;
+  occurrence_count?: number;
+};
+
 export type MorningBriefing = {
   date: string;
   period_type?: "daily" | "weekly";
@@ -175,6 +184,7 @@ export type MorningBriefing = {
     | { kind: "wiki"; items: BriefingWikiItem[]; curation?: BriefingWikiCuration }
     | { kind: "proposals"; count: number; items?: (Pick<DreamProposalItem, "id" | "kind" | "text"> & { title?: string })[] }
     | { kind: "plugin_sections"; items: BriefingPluginSection[] }
+    | { kind: "watch_digest"; items: WatchNotice[]; overflow_count: number }
   )[];
 };
 
@@ -339,6 +349,7 @@ export type Turn = {
   merged_into_id?: number | null;
   continuation_meta?: ContinuationMeta | null;
   morning_briefing?: MorningBriefing | null;
+  delivery_event?: WatchNotice | null;
   ui_cards?: PluginViewCardData[];
   reply_media?: ReplyMedia[];
   guardian?: { message: string; title: string; wiki_page_id?: number };
