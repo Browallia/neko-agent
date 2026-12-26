@@ -1,4 +1,4 @@
-type TaskDependencies = {
+export type TaskDependencies = {
   id: number;
   depends_on?: readonly number[] | null;
   depends_on_json?: string | null;
@@ -16,13 +16,13 @@ export function readDependencies(task: TaskDependencies): number[] {
     .sort((a, b) => a - b);
 }
 
-/** Group only the tasks displayed in one chat message, ignoring external references. */
-export function groupMessageSubtasks<T extends TaskDependencies>(tasks: readonly T[]): { id: number; tasks: T[] }[] {
-  const byId = new Map(tasks.map(task => [task.id, task]));
+/** Group and order the supplied tasks, keeping external references on their rows. */
+export function groupSubtaskDependencies<T extends TaskDependencies>(tasks: readonly T[]) {
+  const byId = new Map(tasks.map(task => [task.id, { task, dependencies: readDependencies(task) }]));
   const upstream = new Map<number, number[]>();
   const downstream = new Map<number, number[]>();
-  for (const [id, task] of byId) {
-    const deps = readDependencies(task).filter(dep => byId.has(dep));
+  for (const [id, { dependencies }] of byId) {
+    const deps = dependencies.filter(dep => byId.has(dep));
     upstream.set(id, deps);
     for (const dep of deps) {
       let children = downstream.get(dep);
@@ -64,7 +64,16 @@ export function groupMessageSubtasks<T extends TaskDependencies>(tasks: readonly
     }
     // Malformed cycles have no topological order. Keep unresolved cards visible in ID order.
     for (const node of members) if (indegree.get(node)! > 0) ordered.push(node);
-    groups.push({ id, tasks: ordered.map(node => byId.get(node)!) });
+    groups.push({
+      id,
+      newestId: members[members.length - 1],
+      rows: ordered.map(node => ({ ...byId.get(node)!, isRoot: upstream.get(node)!.length === 0 })),
+    });
   }
   return groups;
+}
+
+/** Limit the dependency graph to the tasks displayed in one chat message. */
+export function groupMessageSubtasks<T extends TaskDependencies>(tasks: readonly T[]): { id: number; tasks: T[] }[] {
+  return groupSubtaskDependencies(tasks).map(({ id, rows }) => ({ id, tasks: rows.map(({ task }) => task) }));
 }

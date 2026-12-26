@@ -13,16 +13,18 @@ const day = "2026-12-24T10:00:00Z";
 function task(id, message_id, status, title, extra = {}) {
   return { id, message_id, status, title, target_provider: "codex", target_model: "gpt-5", created_at: day,
     started_at: status === "queued" ? null : status === "running" ? new Date(Date.now() - 190000).toISOString() : day,
-    finished_at: ["queued", "running", "waiting_approval"].includes(status) ? null : "2026-12-24T10:03:10Z",
+    finished_at: ["queued", "running", "waiting_approval", "paused_budget"].includes(status) ? null : "2026-12-24T10:03:10Z",
     attempt: 1, tokens: 0, error: null, result: null, ...extra };
 }
 const tasks = [
   task(380, 800, "done", "整理看板发布清单", { target_provider: "agent-plan" }),
   task(381, 801, "running", "渲染子任务看板编排聚合：移动端和桌面端日夜视觉对照".repeat(4), { depends_on_json: "[380]", dependency_mode: "pipeline" }),
   task(382, 801, "queued", "校验四种视图的文字与布局", { depends_on_json: "[381]" }),
-  task(377, 793, "done", "构建并验证发布产物"),
+  task(383, 802, "paused_budget", "预算用尽后等待确认", { depends_on_json: "[380]" }),
+  task(378, 790, "done", "核对方案 B 的回归范围"),
+  task(377, 801, "done", "构建并验证发布产物"),
   task(375, 790, "done", "确认方案 B", { target_provider: "agent-plan" }),
-  task(376, 791, "cancelled", "只读复审", { depends_on_json: "[375]" }),
+  task(376, 791, "cancelled", "只读复审", { depends_on_json: "[375,378]" }),
   task(374, 789, "done", "修复全站控件尺寸与触控热区".repeat(3), { report_path: filename, report_chars: 1200 }),
   task(373, 788, "running", "深度排查会话主题归类和跨会话检索的相关性"),
   task(371, 787, "done", "方案 A / B 视觉对照", { target_provider: "agent-plan" }),
@@ -89,7 +91,9 @@ for (const [layout, width, height, mobile] of [["mobile", 390, 844, true], ["des
       await opener.click();
       await board.waitFor();
       assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
-      const [pipeline, historical, failure] = await board.locator(".board-track").all();
+      const tracks = await board.locator(".board-track").all();
+      assert.equal(tracks.length, 2);
+      const [pipeline, historical] = tracks;
       const heading = track => track.locator(".board-track-heading");
       const row = (loc, id) => loc.locator(".board-row").filter({ hasText: new RegExp(`#${id} `) });
       const visibleIds = loc => loc.locator(".board-task-id").allTextContents().then(ids => ids.map(id => Number(id.trim().slice(1))));
@@ -102,14 +106,20 @@ for (const [layout, width, height, mobile] of [["mobile", 390, 844, true], ["des
         await mkdir(process.env.NEKO_UI_SHOTS, { recursive: true });
         await page.screenshot({ path: join(process.env.NEKO_UI_SHOTS, `board-${layout}-${theme}-${name}.png`), animations: "disabled" });
       };
-      assert.equal(await board.locator(".board-counts").innerText(), "3 组编排 · 4 项独立任务");
-      assert.match(await heading(pipeline).innerText(), /3 项流水线/);
+      assert.equal(await board.locator(".board-counts").innerText(), "2 组关联流程 · 6 项独立任务");
+      assert.match(await heading(pipeline).innerText(), /4 项连续流程/);
+      assert.equal(await heading(pipeline).locator('[data-status="paused_budget"]').innerText(), "1 达到上限，已暂停");
       assert.equal(await heading(historical).getAttribute("aria-expanded"), "false");
-      assert.equal(await heading(failure).getAttribute("aria-expanded"), "true");
-      assert.deepEqual(await visibleIds(pipeline), [380, 381, 382]);
+      assert.equal(await heading(historical).locator("strong").innerText(), "只读复审");
+      assert.deepEqual(await heading(historical).locator("[data-status]").allTextContents(), ["2 已完成", "1 已停止"]);
+      await heading(historical).click();
+      assert.deepEqual(await visibleIds(historical), [375, 378, 376]);
+      for (const id of [375, 378]) assert.match(await row(historical, id).innerText(), /并行起点/);
+      await heading(historical).click();
+      assert.deepEqual(await visibleIds(pipeline), [380, 381, 382, 383]);
       assert.match(await row(pipeline, 381).innerText(), /依赖 #380/);
       assert.match(await row(pipeline, 380).innerText(), /第一步/);
-      assert.equal(await board.locator(".board-list > .board-row").count(), 4);
+      assert.equal(await board.locator(".board-list > .board-row").count(), 6);
       await noOverflow();
       await shot("all");
       await heading(pipeline).click();
@@ -119,37 +129,39 @@ for (const [layout, width, height, mobile] of [["mobile", 390, 844, true], ["des
       await board.waitFor({ state: "hidden" });
       await opener.click();
       assert.equal(await heading(pipeline).getAttribute("aria-expanded"), "false", "remember on drawer reopen");
-      await board.getByRole("button", { name: "进行中 3", exact: true }).click();
+      await board.getByRole("button", { name: "进行中 4", exact: true }).click();
       assert.equal(await heading(pipeline).getAttribute("aria-expanded"), "true", "filters initially reveal matches");
-      assert.deepEqual(await visibleIds(board), [381, 382, 373]);
+      assert.deepEqual(await visibleIds(board), [381, 382, 383, 373]);
       assert.equal(await row(pipeline, 381).getAttribute("data-match"), "yes");
+      assert.equal(await row(pipeline, 383).getAttribute("data-match"), "yes");
+      assert.equal(await row(pipeline, 383).locator(".subtask-state").innerText(), "达到上限，已暂停");
       const context = pipeline.getByRole("button", { name: /查看完整流程|收起其他任务/ });
       assert.match(await context.innerText(), /#380 已完成 · 不符合当前筛选/);
       await context.focus();
       await page.keyboard.press("Enter");
       assert.equal(await context.getAttribute("aria-expanded"), "true");
       assert.ok(await context.evaluate(node => document.activeElement === node));
-      assert.deepEqual(await visibleIds(pipeline), [380, 381, 382]);
+      assert.deepEqual(await visibleIds(pipeline), [380, 381, 382, 383]);
       assert.equal(await row(pipeline, 380).getAttribute("data-match"), "no");
       await context.click();
-      assert.deepEqual(await visibleIds(pipeline), [381, 382]);
+      assert.deepEqual(await visibleIds(pipeline), [381, 382, 383]);
       await noOverflow();
       await context.blur();
       await shot("active");
       await board.getByRole("button", { name: "失败/取消 3", exact: true }).click();
       assert.deepEqual(await visibleIds(board), [376, 372, 370]);
-      await board.getByRole("button", { name: /#375 已完成 · 不符合当前筛选/ }).click();
-      assert.deepEqual(await visibleIds(board), [375, 376, 372, 370]);
+      await board.getByRole("button", { name: /查看完整流程/ }).click();
+      assert.deepEqual(await visibleIds(board), [375, 378, 376, 372, 370]);
       await noOverflow();
       await shot("error");
       await row(board, 372).getByRole("button", { name: "重试", exact: true }).click();
       await row(board, 372).waitFor({ state: "hidden" });
-      await board.getByRole("button", { name: "进行中 4", exact: true }).click();
+      await board.getByRole("button", { name: "进行中 5", exact: true }).click();
       await row(pipeline, 381).getByRole("button", { name: "停止", exact: true }).click();
       await row(pipeline, 381).waitFor({ state: "hidden" });
       assert.deepEqual(actions, [[372, "retry", "POST"], [381, "cancel", "POST"]]);
-      await board.getByRole("button", { name: "已完成 5", exact: true }).click();
-      assert.deepEqual(await visibleIds(board), [380, 377, 375, 374, 371]);
+      await board.getByRole("button", { name: "已完成 6", exact: true }).click();
+      assert.deepEqual(await visibleIds(board), [380, 375, 378, 377, 374, 371]);
       const report = row(board, 374).getByRole("button", { name: "阅读完整报告", exact: true });
       await report.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
       const reportBox = await report.boundingBox();
@@ -171,9 +183,18 @@ for (const [layout, width, height, mobile] of [["mobile", 390, 844, true], ["des
       await row(board, 374).locator(".subtask-bar").click();
       await request;
       await page.locator("dialog.execution[open]").waitFor();
-      assert.deepEqual(opened, [374]);
+      // A sync event may refresh the open drawer. Every request must target the clicked row.
+      assert.deepEqual([...new Set(opened)], [374]);
       await page.locator("dialog.execution").getByRole("button", { name: mobile ? "关闭抽屉" : "关闭执行记录" }).click();
       await page.locator("dialog.execution").waitFor({ state: "hidden" });
+      await board.getByRole("button", { name: "进行中 4", exact: true }).click();
+      await row(pipeline, 383).locator(".subtask-bar").click();
+      const pausedDrawer = page.locator("dialog.execution[open]");
+      await pausedDrawer.getByText("任务已达到运行上限，请先在主聊天的确认卡中选择继续或停下。", { exact: true }).waitFor();
+      assert.equal(await pausedDrawer.locator(".execution-status-pill").innerText(), "达到上限，已暂停");
+      assert.equal(await pausedDrawer.locator(".execution-composer form").count(), 0);
+      await pausedDrawer.getByRole("button", { name: mobile ? "关闭抽屉" : "关闭执行记录" }).click();
+      await pausedDrawer.waitFor({ state: "hidden" });
       const create = board.getByRole("button", { name: "新建任务", exact: true });
       await create.click();
       await board.getByText("新建后台任务", { exact: true }).waitFor();

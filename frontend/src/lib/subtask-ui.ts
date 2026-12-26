@@ -1,3 +1,13 @@
+export const statusLabels = {
+  queued: "排队中",
+  running: "处理中",
+  waiting_approval: "待确认",
+  paused_budget: "达到上限，已暂停",
+  done: "已完成",
+  failed: "未完成",
+  cancelled: "已停止",
+} as const;
+
 export type StepKind =
   | "thinking"
   | "command"
