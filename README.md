@@ -10,7 +10,7 @@
 
 <sub><em>Neko（猫）：像一只独立安静的猫，平时不打扰，复杂任务在后台自主推进，越用越懂你的习惯——交给 Neko，放空大脑去撸猫。</em></sub>
 
-[![Release](https://img.shields.io/badge/Release-v1.5.0-2d7a6e)](https://github.com/Browallia/neko-agent/releases/tag/v1.5.0)
+[![Release](https://img.shields.io/badge/Release-v1.6.0-2d7a6e)](https://github.com/Browallia/neko-agent/releases/tag/v1.6.0)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Frontend](https://img.shields.io/badge/Frontend-React_19_+_Vite-61DAFB?logo=react&logoColor=111)](frontend/package.json)
