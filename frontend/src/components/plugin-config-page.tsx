@@ -592,8 +592,9 @@ function PluginDreamingPrivacy({ plugin, scope, api, busy, savePreferences }: {
       <label className="plugin-pref-row plugin-dream-switch">
         <span>
           <strong>{tr("允许云端模型处理敏感记录")}</strong>
-          <small>{tr("没设置 Dreaming 模型时，会跳过敏感记录。")}{allowCloud ? tr("启用后，敏感记录也可能发给云端模型。") :
-            tr("关闭后，仅本机模型可处理敏感记录。若使用云端模型，报告会注明跳过了哪些来源。")}</small>
+          <small>{allowCloud
+            ? tr("没设置 Dreaming 模型时，会跳过敏感记录。启用后，敏感记录也可能发给云端模型。")
+            : tr("没设置 Dreaming 模型时，会跳过敏感记录。关闭后，仅本机模型可处理敏感记录。若使用云端模型，报告会注明跳过了哪些来源。")}</small>
         </span>
         <input type="checkbox" role="switch" aria-label={tr("允许云端模型处理敏感记录")} checked={allowCloud}
           disabled={busy || !savePreferences || (!enabled && !allowCloud)} onChange={e => update({ allow_cloud_dreaming: e.target.checked })} />

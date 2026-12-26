@@ -71,8 +71,8 @@ function PluginDocImage({ endpoint, alt, api }: { endpoint: string; alt: string;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [api, endpoint]);
-  if (failed) return <span className="plugin-doc-image-unavailable">{alt || tr("配图")}{tr("（配图暂不可用）")}</span>;
-  if (!url) return <span>{alt || tr("配图")}{tr("（正在加载）")}</span>;
+  if (failed) return <span className="plugin-doc-image-unavailable">{tr("{0}（配图暂不可用）", alt || tr("配图"))}</span>;
+  if (!url) return <span>{tr("{0}（正在加载）", alt || tr("配图"))}</span>;
   return <>
     <button type="button" className="plugin-doc-image" aria-label={tr("放大 {0}", alt || tr("配图"))}
       onClick={() => setEnlarged(true)}>
