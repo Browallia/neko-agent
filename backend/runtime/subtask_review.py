@@ -270,7 +270,7 @@ def _default_options(
             ],
         )
 
-    if closeout.verification_failed(closeout_data or {}):
+    if closeout.verification_failed(closeout_data or {}, sandbox=subtasks.task_sandbox(task)):
         opts: list[dict[str, Any]] = [
             {"label": "核查验证失败并修复", "recommended": True},
         ]
@@ -320,8 +320,9 @@ def callback_attention_reason(db, task, closeout_data: dict[str, Any] | None, *,
     review_enabled = review_callback and (
         should_review(get_settings(db).get("post_subtask_review", "auto"))
     )
-    verification_failed = closeout.verification_failed(data)
-    risk = closeout.delivery_risk(data, task_status=status)
+    sandbox = subtasks.task_sandbox(task_dict)
+    verification_failed = closeout.verification_failed(data, sandbox=sandbox)
+    risk = closeout.delivery_risk(data, task_status=status, sandbox=sandbox)
 
     if (
         not review_enabled
@@ -409,7 +410,8 @@ def _review_payload(tid, message, delivery, data, body):
 
     status = delivery.get("status")
     failed_steps = []
-    if status != "done" or data.get("status") in ("partial", "blocked", "failed") or closeout.verification_failed(data):
+    if (status != "done" or data.get("status") in ("partial", "blocked", "failed")
+            or closeout.verification_failed(data, sandbox=subtasks.task_sandbox(delivery))):
         if "steps" in delivery:
             failed_steps = _recent_failed_steps(delivery)
         else:
@@ -550,7 +552,7 @@ def review_subtask(
 
     updated_reply = original
     if can_polish:
-        notice = closeout.delivery_notice(data, review_reply, task_status=status)
+        notice = closeout.delivery_notice(data, review_reply, task_status=status, sandbox=subtasks.task_sandbox(delivery))
         updated_reply = "\n\n".join(filter(None, [review_reply, notice, *retained]))
 
     with database() as db:

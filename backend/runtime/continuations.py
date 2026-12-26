@@ -272,8 +272,8 @@ def build_progress_snapshot(db, rows):
             artifacts.update(item.strip() for item in items if isinstance(item, str) and item.strip() != "[已隐藏]" and item.strip())
         if row["report_path"]:
             artifacts.add(row["report_path"])
-        passed += closeout.verification_passed(data)
-        failed += closeout.verification_failed(data)
+        passed += closeout.verification_passed(data, sandbox=sandbox)
+        failed += closeout.verification_failed(data, sandbox=sandbox)
 
     for step in db.execute(
         """SELECT kind,title,detail,files_json FROM subtask_steps AS step

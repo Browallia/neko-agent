@@ -112,7 +112,9 @@ TOOLS = [
                     "on_dep_fail": {
                         "type": "string",
                         "enum": ["fail", "skip", "continue"],
-                        "description": "依赖失败策略，默认 fail：中止失败；skip：取消；continue：继续。",
+                        "description": "前置交付门控：fail（默认）要求全部 done；skip 遇未成功则取消；"
+                                       "continue 接受 partial / blocked / failed / waiting_auth 后继续。"
+                                       "有待修发现的完整评审仍可为 done。",
                     },
                 },
                 "required": ["prompt"],

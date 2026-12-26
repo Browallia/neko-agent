@@ -220,3 +220,22 @@ def test_polish_keeps_prose_after_redacting_private_details(task, monkeypatch):
     assert "~/repo/report.md" in reply
     assert "联系 [已隐藏]" in reply
     assert "密码是 [已隐藏]" in reply
+
+
+def test_readonly_pytest_skip_alone_does_not_raise_attention_or_create_review_card(task):
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET task_mode='review' WHERE id=?", (task,))
+    subtasks.finish(task, 1, "done", result=(
+        f"<closeout>\nstatus: done\nanswer: {P0}\n"
+        "verified: 只读沙箱 /tmp 不可写，无法启动 pytest\n</closeout>"
+    ), meta={"sandbox": "read-only"})
+    initial = _fetch(task)
+    assert initial["callback_meta"]["delivery_status"] == "done"
+    assert initial["callback_meta"]["verification_summary"] == "有验证记录"
+    assert initial["reply"] == P0
+    with storage.database() as db:
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (task,)).fetchone()
+        data = subtasks._json_object(row["runner_meta"])["closeout"]
+        assert subtask_review.callback_attention_reason(db, row, data, review_callback=False) == ""
+    assert subtask_review.review_subtask(task, initial["id"], use_llm=False) is None
+    assert _fetch(task)["decision"] is None

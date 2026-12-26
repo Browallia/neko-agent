@@ -773,3 +773,25 @@ def test_available_routes_decouples_hardcoded_internal_agy_models(monkeypatch):
     monkeypatch.setenv("AGY_MODELS", "custom-a, custom-b")
     routes_env = runners.available_routes()
     assert routes_env["agy"] == ["default", "custom-a", "custom-b"]
+
+
+@pytest.mark.parametrize("note", [
+    "只读沙箱 /tmp 不可写，无法启动 pytest",
+    "pytest 因只读沙箱 /tmp 不可写受限未执行",
+    "pytest failed to start: EROFS",
+    "pytest: FileNotFoundError: No usable temporary directory found",
+])
+def test_readonly_pytest_skip_is_not_a_verification_failure_or_delivery_risk(note):
+    assert not closeout.verification_failed({"verified": note}, sandbox="read-only")
+    for field in ("risk", "verified", "pitfalls"):
+        assert closeout.delivery_risk({field: note}, sandbox="read-only") == ""
+    assert closeout.delivery_risk({"risk": note}, sandbox="workspace-write") == note
+
+
+@pytest.mark.parametrize("failure", [
+    "pytest 9 failed", "AssertionError", "ruff 检查失败", "ruff I001", "；构建失败", "；AssertionError", "；ruff I001",
+])
+def test_readonly_pytest_skip_does_not_mask_real_failure(failure):
+    note = f"只读沙箱 /tmp 不可写，无法启动 pytest，另有{failure}"
+    assert closeout.verification_failed({"verified": note}, sandbox="read-only")
+    assert failure.strip("；") in closeout.delivery_risk({"verified": note}, sandbox="read-only")
