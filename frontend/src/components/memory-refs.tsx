@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { ArrowUpRight, Bookmark, ChevronDown } from "lucide-react";
-import { canUndoForget, contentAfterForgetting, currentMemoryEntry, memoryRefLabel, memoryRefs, memoryRequest, type MemoryApi,
+import { currentMemoryEntry, memoryEntryNotice, memoryRefLabel, memoryRefs, memoryRequest, type MemoryApi,
   type MemoryNotice, type MemoryReceipt, type MemoryRef, type MemoryView } from "../lib/memory-trust";
+import { MemoryEntryEditor, MemoryForgetConfirm } from "./memory-entry-actions";
+import { MemoryInlineText } from "./memory-inline-text";
 import { MemorySource } from "./memory-source";
 import "./memory-trust.css";
 
@@ -22,7 +24,11 @@ export function MemoryRefsCapsule(props: Props) {
 
 function MemoryRefsList({ items, api, signal, revision, changed, notify, openConversation, openWiki }: Props & { items: MemoryRef[] }) {
   const [views, setViews] = useState<{ profile?: MemoryView; behavior?: MemoryView }>({});
-  const [mode, setMode] = useState<{ index: number; edit?: string }>();
+  const [expanded, setExpanded] = useState(() => {
+    const prefs = items.filter((item) => item.kind !== "wiki");
+    return prefs.length === 1 && [...prefs[0].text].length <= 60 ? items.indexOf(prefs[0]) : -1;
+  });
+  const [mode, setMode] = useState<"edit" | "forget">();
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState<{ index: number; text: string }>();
   const [retry, setRetry] = useState(0);
@@ -55,27 +61,7 @@ function MemoryRefsList({ items, api, signal, revision, changed, notify, openCon
         text === undefined ? { kind: item.kind, text: item.text } : { kind: item.kind, old_text: item.text, new_text: text });
       setMode(undefined);
       changed();
-      const expected = text === undefined ? contentAfterForgetting(view, entry) : undefined;
-      let undoing = false;
-      notify(text === undefined ? {
-        message: "已忘掉这条偏好", duration: 8000,
-        undo: receipt.undo_snapshot_id != null && expected !== undefined ? () => {
-          if (undoing || signal.aborted) return;
-          undoing = true;
-          void (async () => {
-            try {
-              const current = await memoryRequest<MemoryView>(api, `memory/${item.kind}`, signal);
-              if (!canUndoForget(current, receipt, expected)) {
-                notify({ message: "这类偏好后来又有改动，未撤销。可以到历史版本查看。" });
-                return;
-              }
-              await memoryRequest(api, `memory/${item.kind}/rollback`, signal, "POST", { snapshot_id: receipt.undo_snapshot_id });
-              changed();
-              notify({ message: "已找回这条偏好" });
-            } catch { if (!signal.aborted) notify({ message: "没能找回这条偏好，请到历史版本查看。" }); }
-          })();
-        } : undefined,
-      } : { message: "已更新这条偏好" });
+      notify(memoryEntryNotice({ api, kind: item.kind, view, entry, receipt, signal, notify, changed, forgotten: text === undefined }));
     } catch (error) {
       if (signal.aborted) return;
       if ((error as { status?: number }).status === 409) {
@@ -87,48 +73,51 @@ function MemoryRefsList({ items, api, signal, revision, changed, notify, openCon
   }
 
   return <div className="memory-capsule-body">
-    <p className="memory-hint">这是 Neko 回答时参考的内容，不会随你之后的修改而改写。</p>
     <ul className="memory-list">{items.map((item, index) => {
-      if (item.kind === "wiki") return <li key={index}>
-        <small className="memory-meta">Wiki 笔记{item.as_of && " · 当时的版本"}</small>
-        <p>{item.title}</p>
-        <button type="button" className="memory-action" onClick={() => openWiki(item.page_id, item.as_of)}>
-          {item.as_of ? "查看当时的笔记" : "打开笔记"}<ArrowUpRight aria-hidden="true" />
+      if (item.kind === "wiki") return <li key={index} className="memory-row memory-wiki-row">
+        <div className="memory-wiki-label">
+          <span className="memory-chip" data-kind="wiki">Wiki 笔记{item.as_of && " · 当时的版本"}</span>
+          <strong title={item.title}>{item.title}</strong>
+        </div>
+        <button type="button" className="memory-action is-source" onClick={() => openWiki(item.page_id, item.as_of)}>
+          {item.as_of ? "看旧版" : "打开"}<ArrowUpRight aria-hidden="true" />
         </button>
       </li>;
       const view = checked === checkKey ? views[item.kind] : undefined;
       const entry = currentMemoryEntry(view, item.text);
-      const edit = mode?.index === index && mode.edit !== undefined ? mode.edit : undefined;
-      return <li key={index}>
-        <small className="memory-meta">{item.kind === "profile" ? "关于我" : "回复习惯"}</small>
-        <p>{item.text}</p>
-        {checked !== checkKey ? <small role="status">正在核对这条偏好…</small> : !view ? <div className="memory-actions">
-          <small role="status">暂时无法核对。</small><button type="button" className="memory-action" onClick={() => setRetry(retry + 1)}>重试</button>
-        </div> : !entry && <small>这条偏好后来已变更，或无法在当前记忆中唯一找到。</small>}
-        {edit !== undefined && entry ? <form className="memory-entry-edit" onSubmit={(event) => {
-          event.preventDefault(); void update(index, item, edit.trim());
+      const opened = expanded === index;
+      const sourceMatches = item.source_message_id == null || item.source_message_id === entry?.source_message_id;
+      return <li key={index} className={`memory-row${opened ? " is-open" : ""}`}>
+        <button type="button" className="memory-row-toggle" aria-expanded={opened} disabled={busy} onClick={() => {
+          setExpanded(opened ? -1 : index); setMode(undefined); setIssue(undefined);
         }}>
-          <input aria-label="修改这条偏好" autoFocus maxLength={8192} value={edit} disabled={busy} onChange={(event) => setMode({ index, edit: event.target.value })} />
-          <div className="memory-actions">
-            <button type="submit" className="primary" disabled={busy || !edit.trim() || edit.trim() === item.text}>保存</button>
-            <button type="button" className="memory-action" disabled={busy} onClick={() => { setMode(undefined); setIssue(undefined); }}>取消</button>
-          </div>
-        </form> : mode?.index === index && entry ? <div className="memory-actions">
-          <small>忘掉后，之后的回复不再参考这条偏好。</small>
-          <button type="button" className="memory-action is-danger" disabled={busy} onClick={() => void update(index, item)}>确认忘掉</button>
-          <button type="button" className="memory-action" disabled={busy} onClick={() => { setMode(undefined); setIssue(undefined); }}>取消</button>
-        </div> : <div className="memory-actions">
-          <MemorySource key={item.source_message_id ?? entry?.source_message_id} id={item.source_message_id ?? entry?.source_message_id}
-            excerpt={item.source_message_id == null || item.source_message_id === entry?.source_message_id ? entry?.source_excerpt : undefined}
-            api={api} open={openConversation} disabled={busy} excerptOnFailure />
-          {entry && <>
-            <button type="button" className="memory-action" disabled={busy} onClick={() => { setIssue(undefined); setMode({ index, edit: item.text }); }}>修改</button>
-            <button type="button" className="memory-action" disabled={busy} onClick={() => { setIssue(undefined); setMode({ index }); }}>忘掉</button>
-          </>}
+          <span className="memory-row-head">
+            <span className="memory-chip" data-kind={item.kind}>{item.kind === "profile" ? "关于我" : "回复习惯"}</span>
+            {view && !entry && <small className="memory-meta">后来已改</small>}
+            <ChevronDown aria-hidden="true" />
+          </span>
+          <span className={opened ? "memory-sr-only" : undefined}><MemoryInlineText text={item.text} clamp links={false} /></span>
+        </button>
+        {opened && <div className="memory-capsule-detail">
+          <p><MemoryInlineText text={item.text} /></p>
+          {checked !== checkKey ? <small role="status">正在核对这条偏好…</small> : !view ? <div className="memory-actions">
+            <small role="status">暂时无法核对。</small><button type="button" className="memory-action" onClick={() => setRetry((n) => n + 1)}>重试</button>
+          </div> : !entry && <small>这条偏好后来已变更，或无法在当前记忆中唯一找到。</small>}
+          {mode === "edit" && entry ? <MemoryEntryEditor original={item.text} busy={busy}
+            onSave={(text) => void update(index, item, text)} onCancel={() => { setMode(undefined); setIssue(undefined); }} />
+          : mode === "forget" && entry ? <MemoryForgetConfirm busy={busy} onForget={() => void update(index, item)}
+            onCancel={() => { setMode(undefined); setIssue(undefined); }} />
+          : <MemorySource key={item.source_message_id ?? entry?.source_message_id} id={item.source_message_id ?? entry?.source_message_id}
+            excerpt={sourceMatches ? entry?.source_excerpt : undefined} date={sourceMatches ? entry?.updated_at : undefined}
+            unavailable={sourceMatches && entry?.message_available === false && Boolean(entry.source_message_id || entry.source_excerpt)}
+            api={api} open={openConversation} disabled={busy} actions={entry && <>
+              <button type="button" className="memory-action" disabled={busy} onClick={() => { setIssue(undefined); setMode("edit"); }}>修改</button>
+              <button type="button" className="memory-action is-danger" disabled={busy} onClick={() => { setIssue(undefined); setMode("forget"); }}>忘掉</button>
+            </>} />}
+          {issue?.index === index && <small role="alert">{issue.text}</small>}
         </div>}
-        {issue?.index === index && <small role="alert">{issue.text}</small>}
-
       </li>;
     })}</ul>
+    <p className="memory-hint">这是 Neko 回答时参考的内容，不会随你之后的修改而改写。</p>
   </div>;
 }

@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowUpRight } from "lucide-react";
-import { memoryRequest, type MemoryApi } from "../lib/memory-trust";
+import { compactMemoryDate, memoryRequest, type MemoryApi } from "../lib/memory-trust";
+import { MemoryInlineText } from "./memory-inline-text";
 
-export function MemorySource({ id, excerpt, api, open, unavailable = false, disabled = false, excerptOnFailure = false }: {
-  id?: number | null; excerpt?: string; api: MemoryApi; open: (id: number) => void;
-  unavailable?: boolean; disabled?: boolean; excerptOnFailure?: boolean;
+export function MemorySource({ id, excerpt, date, api, open, unavailable = false, disabled = false, variant = "inline", actions }: {
+  id?: number | null; excerpt?: string; date?: string | null; api: MemoryApi; open: (id: number) => void;
+  unavailable?: boolean; disabled?: boolean; variant?: "inline" | "card"; actions?: ReactNode;
 }) {
   const pending = useRef<AbortController | null>(null);
   const [status, setStatus] = useState<"" | "checking" | "missing" | "archived" | "error">("");
@@ -25,13 +26,22 @@ export function MemorySource({ id, excerpt, api, open, unavailable = false, disa
   }
   const missing = unavailable || status === "missing";
   const archived = !missing && status === "archived";
+  const link = messageId !== undefined && !missing && <button type="button" className="memory-action is-source" disabled={disabled || status === "checking"}
+    onClick={() => archived ? open(messageId) : void locate()}>
+    {archived ? "打开已归档原话" : status === "checking" ? "正在找原话…" : "看原话"}<ArrowUpRight aria-hidden="true" />
+  </button>;
+  const note = missing ? <small role="status">{excerpt ? "原对话已不可用，以上是当时的摘录。" : "原对话已不可用。"}</small>
+    : status === "error" && <small role="alert">暂时找不到原话，请重试。</small>;
+  const timestamp = compactMemoryDate(date);
+  const card = (excerpt || variant === "card" && (link || note)) && <div className="memory-source-card">
+    <div className="memory-source-head"><span>记忆来源{timestamp && ` · ${timestamp}`}</span>{variant === "card" && link}</div>
+    {excerpt && <blockquote className="memory-excerpt">“<MemoryInlineText text={excerpt} links={false} />”</blockquote>}
+    {note}
+  </div>;
   return <>
-    {excerpt && (!excerptOnFailure || missing || archived || status === "error") && <blockquote className="memory-excerpt">{excerpt}</blockquote>}
-    {messageId !== undefined && !missing && <button type="button" className="memory-action" disabled={disabled || status === "checking"}
-      onClick={() => archived ? open(messageId) : void locate()}>
-      {archived ? "打开已归档原话" : status === "checking" ? "正在找原话…" : "看原话"}<ArrowUpRight aria-hidden="true" />
-    </button>}
-    {missing && <small role="status">{excerpt ? "原对话已不可用，以上是当时的摘录。" : "原对话已不可用。"}</small>}
-    {status === "error" && <small role="alert">暂时找不到原话，请重试。</small>}
+    {card}
+    {variant === "inline" && !card && note}
+    {actions ? <div className="memory-actions memory-entry-actions">{link}<div className="memory-actions memory-write-actions">{actions}</div></div>
+      : variant === "inline" && link}
   </>;
 }

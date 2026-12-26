@@ -97,3 +97,39 @@ export function trustDate(date?: string | null) {
     year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   }).format(parsed);
 }
+
+export function compactMemoryDate(date?: string | null) {
+  if (!date) return "";
+  const parsed = new Date(date);
+  return Number.isNaN(parsed.getTime()) ? "" : new Intl.DateTimeFormat("zh-CN", {
+    month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(parsed);
+}
+
+export function memoryEntryNotice({ api, kind, view, entry, receipt, signal, notify, changed, forgotten }: {
+  api: MemoryApi; kind: PreferenceKind; view: MemoryView; entry: MemoryEntry; receipt: MemoryReceipt;
+  signal: AbortSignal; notify: (notice: MemoryNotice) => void; changed: () => void; forgotten: boolean;
+}): MemoryNotice {
+  if (!forgotten) return { message: "已更新这条偏好" };
+  const expected = contentAfterForgetting(view, entry);
+  let undoing = false;
+  return {
+    message: "已忘掉这条偏好", duration: 8000,
+    undo: receipt.undo_snapshot_id != null && expected !== undefined ? () => {
+      if (undoing || signal.aborted) return;
+      undoing = true;
+      void (async () => {
+        try {
+          const current = await memoryRequest<MemoryView>(api, `memory/${kind}`, signal);
+          if (!canUndoForget(current, receipt, expected)) {
+            notify({ message: "这类偏好后来又有改动，未撤销。可以到历史版本查看。" });
+            return;
+          }
+          await memoryRequest(api, `memory/${kind}/rollback`, signal, "POST", { snapshot_id: receipt.undo_snapshot_id });
+          changed();
+          notify({ message: "已找回这条偏好" });
+        } catch { if (!signal.aborted) notify({ message: "没能找回这条偏好，请到历史版本查看。" }); }
+      })();
+    } : undefined,
+  };
+}

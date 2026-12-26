@@ -37,10 +37,20 @@ const referenced = { ...turn, id: 2, created_at: today, content: "帮我梳理�
   { kind: "profile", text: profile, source_message_id: 1 }, { kind: "wiki", title: current.title, page_id: 18, as_of: sha },
 ] };
 
-async function setup(t, theme, width) {
+const daytime = '**日间模型路由习惯**：编写或修改代码（`task_kind="code"`）默认使用 `agent-plan`（`gpt-6-2-sol`），设计评审走 `gemini-4-neon`，简单杂活走 `codex`。';
+const nighttime = '**凌晨之后自动切夜间通道**：过了 `00:00` 将 `task_kind="code"` 与设计评审统一切换到 `ies` 系列模型；涉及界面改动时，先出桌面与手机高保真预览图给用户拍板，再进入编码。';
+const review = '**评审与上线节奏**：较大改动完成后自动挂接只读评审，评审确认后一站式完成合入、构建核验与平滑重启。';
+const isolate = '**工程隔离要求**：统一基于主仓库开独立 feature 分支与 `git worktree`，绝不直接改动主运行目录，较大改动自动挂接只读评审。';
+const sceneTurn = { ...referenced, reply: "如果现在按你的习惯派一个新任务，日间写代码会优先走 **agent-plan**，过了凌晨自动切 **ies** 系列，并统一开独立 worktree。", memory_refs: [
+  { kind: "behavior", text: daytime, source_message_id: 1 }, { kind: "behavior", text: nighttime, source_message_id: 1 },
+  { kind: "profile", text: isolate }, { kind: "wiki", title: "任务派发与评审上线清单", page_id: 18, as_of: sha },
+] };
+const sceneExcerpt = "以后过了凌晨十二点帮我自动切到 ies 系列，涉及界面改动都先出预览图给我拍板。";
+
+async function setup(t, theme, width, scene = false) {
   const mobile = width === 390;
-  const page = await browser.newPage({ viewport: { width, height: mobile ? 844 : 900 },
-    isMobile: mobile, hasTouch: mobile, reducedMotion: "reduce", serviceWorkers: "block" });
+  const page = await browser.newPage({ viewport: { width, height: mobile ? (scene ? 1000 : 844) : 900 },
+    isMobile: mobile, hasTouch: mobile, timezoneId: "Asia/Shanghai", reducedMotion: "reduce", serviceWorkers: "block" });
   t.after(() => page.close());
   page.setDefaultTimeout(6500);
   const requests = [], errors = [];
@@ -63,11 +73,21 @@ async function setup(t, theme, width) {
   const versions = { profile: {}, behavior: { 20: oldHabit, 21: habit }, instructions: { 30: "任务使用已停用的旧模型" } };
   let wiki = current;
   const stats = { model: "default", models: { codex: "default" }, settings: { main_provider: "codex" }, usage: {} };
-  const view = (kind) => ({
-    kind, content: docs[kind] ? `- ${docs[kind]}\n` : "", latest_snapshot_id: snapshots[kind], can_undo: true,
-    entries: docs[kind] ? [{ text: docs[kind], line_no: 1, source_type: "user_chat", source_message_id: 1,
-      source_excerpt: sourceText, message_available: true, updated_at: today }] : [],
-  });
+  const view = (kind) => {
+    if (scene && kind !== "instructions") {
+      const entries = (kind === "profile" ? [isolate] : [daytime, nighttime, review]).map((text, i) => ({
+        text, line_no: i + 1, source_type: kind === "behavior" && i < 2 ? "user_chat" : "user_edit",
+        ...(kind === "behavior" && i < 2 && { source_message_id: 1, source_excerpt: sceneExcerpt, message_available: true }),
+        updated_at: i ? yesterday : today,
+      }));
+      return { kind, entries, content: entries.map(({ text }) => `- ${text}\n`).join(""), latest_snapshot_id: snapshots[kind], can_undo: true };
+    }
+    return {
+      kind, content: docs[kind] ? `- ${docs[kind]}\n` : "", latest_snapshot_id: snapshots[kind], can_undo: true,
+      entries: docs[kind] ? [{ text: docs[kind], line_no: 1, source_type: "user_chat", source_message_id: 1,
+        source_excerpt: sourceText, message_available: true, updated_at: today }] : [],
+    };
+  };
   const remember = (kind, text) => {
     const previous = snapshots[kind];
     versions[kind][previous] = docs[kind];
@@ -121,7 +141,7 @@ async function setup(t, theme, width) {
       return ok(wiki);
     }
     const fixtures = {
-      "messages": { ...stats, messages: [turn, referenced] }, "chat/stats": stats, "messages/1": turn, "messages/2": referenced,
+      "messages": { ...stats, messages: [turn, scene ? sceneTurn : referenced] }, "chat/stats": stats, "messages/1": turn, "messages/2": scene ? sceneTurn : referenced,
       "spaces": [{ slug: "life", name: "生活", page_count: 1, archived: 0 }], "wiki": [wiki], "wiki/graph": { nodes: [], edges: [], spaces: [] }, "wiki/lint": { issues: [] },
       "briefing": { cards: [] }, "plugins": { items: [], available: [] }, "tasks": [], "echoes": [], "skills": [], "schedules": [],
       "subtasks": { items: [], cursor: 0, routes: {} },
@@ -155,10 +175,11 @@ test("desktop light: original message, old references, safe forget and preferenc
   assert.equal(requests.filter(({ path }) => path.startsWith("memory/")).length, 0);
   const capsule = page.locator("#turn2 .memory-capsule");
   await capsule.locator("summary").press("Enter");
-  await capsule.getByText(/这条偏好后来已变更/).waitFor();
+  await capsule.getByText("后来已改", { exact: true }).waitFor();
   await checkLayout(page, ".memory-capsule, .memory-capsule-body");
   await shot(page, "batch-b-capsule-1440-light");
   const behavior = capsule.locator("li").filter({ hasText: habit });
+  await behavior.locator(".memory-row-toggle").click();
   await behavior.getByRole("button", { name: "看原话" }).click();
   await page.locator("#turn1.flash").waitFor();
   await behavior.getByRole("button", { name: "修改" }).click();
@@ -169,6 +190,7 @@ test("desktop light: original message, old references, safe forget and preferenc
   assert.equal(await behavior.getByRole("button", { name: "修改" }).count(), 0);
 
   const route = capsule.locator("li").filter({ hasText: profile });
+  await route.locator(".memory-row-toggle").click();
   await route.getByRole("button", { name: "忘掉", exact: true }).click();
   await route.getByRole("button", { name: "确认忘掉" }).click();
   await page.getByText("已忘掉这条偏好").waitFor();
@@ -186,24 +208,31 @@ test("desktop light: original message, old references, safe forget and preferenc
 
   await page.locator("aside nav").getByRole("button", { name: "Dreaming 记忆", exact: true }).click();
   const settings = page.getByRole("region", { name: "回复风格与习惯" });
-  await settings.getByRole("button", { name: "撤回上次改动" }).click();
+  await settings.getByRole("button", { name: "撤回", exact: true }).click();
   await settings.getByText(habit, { exact: true }).waitFor();
-  await settings.getByRole("button", { name: "历史版本" }).click();
+  await settings.getByRole("button", { name: "历史", exact: true }).click();
   const history = page.getByRole("dialog", { name: "回复风格与习惯 · 历史版本" });
   await history.getByRole("button", { name: /对话更新/ }).click();
-  await history.getByText(`- ${oldHabit}`, { exact: true }).waitFor();
+  await history.getByText(oldHabit, { exact: true }).waitFor();
   await checkLayout(page, ".memory-history, .memory-history-body");
   await shot(page, "batch-b-memory-history-1440-light");
   await history.getByRole("button", { name: /原有版本/ }).click();
   await history.getByRole("button", { name: "恢复到此版本" }).click();
   await history.getByRole("button", { name: "确认恢复" }).click();
   await settings.getByText(oldHabit, { exact: true }).waitFor();
+  await settings.locator(".memory-row-toggle").click();
+  await settings.getByRole("button", { name: "忘掉", exact: true }).click();
+  await settings.getByRole("button", { name: "确认忘掉", exact: true }).click();
+  const drawer = page.getByRole("dialog", { name: "Dreaming 记忆" });
+  await drawer.getByRole("button", { name: "撤销", exact: true }).click();
+  await drawer.getByText("已找回这条偏好").waitFor();
+  await settings.getByText(oldHabit, { exact: true }).first().waitFor();
   await settings.getByRole("button", { name: "纯文本" }).click();
   await settings.getByRole("textbox").fill("- 回复先给一行结论");
-  assert.equal(await settings.getByRole("button", { name: "撤回上次改动" }).isDisabled(), true);
+  assert.equal(await settings.getByRole("button", { name: "撤回", exact: true }).isDisabled(), true);
   await settings.getByRole("button", { name: "保存回复风格与习惯" }).click();
   await settings.getByRole("button", { name: "保存回复风格与习惯" }).waitFor();
-  await settings.getByRole("button", { name: "条目" }).click();
+  await settings.getByRole("button", { name: /^条目/ }).click();
   await settings.getByText("回复先给一行结论", { exact: true }).waitFor();
   assert.deepEqual(errors, []);
 });
@@ -212,10 +241,11 @@ test("390px dark: historical citation, outline, date fallback, comparison and si
   const { page, requests, errors } = await setup(t, "dark", 390);
   const capsule = page.locator("#turn2 .memory-capsule");
   await capsule.locator("summary").tap();
-  await capsule.getByRole("button", { name: "修改" }).first().waitFor();
+  await capsule.locator(".memory-row-toggle").first().tap();
+  await capsule.getByRole("button", { name: "修改" }).waitFor();
   await checkLayout(page, ".memory-capsule, .memory-capsule-body");
   await shot(page, "batch-b-capsule-390-dark");
-  await capsule.getByRole("button", { name: "查看当时的笔记" }).tap();
+  await capsule.getByRole("button", { name: "看旧版" }).tap();
   await page.waitForURL(`**/#wiki/page/18?version=${sha}`);
   await page.getByText("提前一小时离开。", { exact: true }).waitFor();
   assert.equal(await page.locator(".wiki-bottom").getByRole("button", { name: "编辑", exact: true }).count(), 0);
@@ -253,16 +283,16 @@ test("390px dark: historical citation, outline, date fallback, comparison and si
   await page.locator("header .brand").tap();
   await page.locator(".sidebar-settings").tap();
   const routing = page.getByRole("region", { name: "模型分配偏好" });
-  await routing.getByRole("button", { name: "历史版本" }).tap();
+  await routing.getByRole("button", { name: "历史", exact: true }).tap();
   const routingHistory = page.getByRole("dialog", { name: "模型分配偏好 · 历史版本" });
   await routingHistory.getByRole("button", { name: /原有版本/ }).tap();
-  await routingHistory.getByText("- 任务使用已停用的旧模型", { exact: true }).waitFor();
+  await routingHistory.getByText("任务使用已停用的旧模型", { exact: true }).waitFor();
   await checkLayout(page, ".memory-history, .memory-history-body");
   const sheet = await routingHistory.boundingBox();
   assert.ok(Math.abs(sheet.y + sheet.height - 844) <= 2, JSON.stringify(sheet));
   await shot(page, "batch-b-memory-history-390-dark");
   await routingHistory.getByRole("button", { name: "关闭", exact: true }).tap();
-  await routing.getByRole("button", { name: "撤回上次改动" }).tap();
+  await routing.getByRole("button", { name: "撤回", exact: true }).tap();
   await routing.getByText("任务使用已停用的旧模型").waitFor();
   await routing.getByRole("button", { name: "跳过不可用项并恢复" }).tap();
   await routing.getByText("暂无可单独查看的条目。", { exact: false }).waitFor();
@@ -270,3 +300,59 @@ test("390px dark: historical citation, outline, date fallback, comparison and si
   assert.deepEqual(requests.filter(({ path }) => path === "memory/instructions/rollback").map(({ body }) => body), [{}, { skip_invalid_routes: true }]);
   assert.deepEqual(errors, []);
 });
+
+for (const [theme, width] of [["light", 1440], ["light", 390], ["dark", 390]]) {
+  test(`${width}px ${theme}: memory redesign clamps previews, reveals excerpts and keeps tools on one line`, async t => {
+    const { page, errors } = await setup(t, theme, width, true);
+    const capsule = page.locator("#turn2 .memory-capsule");
+    await capsule.locator("summary").click();
+    assert.deepEqual(await capsule.evaluate(el => {
+      const css = getComputedStyle(el);
+      return [css.fontSize, css.lineHeight, css.whiteSpace];
+    }), ["13px", "19.76px", "normal"]);
+    const capsuleToggles = capsule.locator(".memory-row-toggle");
+    await capsuleToggles.first().waitFor();
+    assert.equal(await capsuleToggles.filter({ has: page.locator(".is-clamped") }).count(), 3);
+    assert.equal(await capsule.locator("[aria-expanded=true]").count(), 0);
+    assert.equal(await capsule.locator("blockquote").count(), 0);
+    await capsuleToggles.nth(1).press("Enter");
+    await capsule.locator("blockquote").getByText(sceneExcerpt, { exact: true }).waitFor();
+    assert.equal(await capsule.locator("[aria-expanded=true]").count(), 1);
+    assert.equal(await capsuleToggles.nth(0).locator(".is-clamped").evaluate(el => getComputedStyle(el).webkitLineClamp), "2");
+    assert.doesNotMatch(await capsule.innerText(), /\*\*|`/);
+    await checkLayout(page, ".memory-capsule, .memory-capsule-body, .memory-capsule-detail, .memory-entry-actions");
+    assert.equal(await capsuleToggles.nth(1).evaluate(el => el === document.activeElement), true);
+    await capsuleToggles.nth(1).blur();
+    await page.mouse.move(0, 0);
+    await memoryShot(page.locator("#turn2 .reply-body"), `memory-capsule-${width}-${theme}`);
+    await capsule.getByRole("button", { name: "修改", exact: true }).click();
+    const editor = capsule.getByRole("textbox");
+    assert.equal(await editor.inputValue(), nighttime);
+    const height = (await editor.boundingBox()).height;
+    await editor.fill(nighttime.repeat(4));
+    assert.ok((await editor.boundingBox()).height > height);
+    await capsule.getByRole("button", { name: "取消", exact: true }).click();
+
+    if (width === 390) await page.locator("header .brand").tap();
+    await page.locator("aside nav").getByRole("button", { name: "Dreaming 记忆", exact: true }).click();
+    const settings = page.getByRole("region", { name: "回复风格与习惯" });
+    const settingsToggles = settings.locator(".memory-row-toggle");
+    await settingsToggles.first().waitFor();
+    assert.equal(await settings.locator("blockquote").count(), 0);
+    await settingsToggles.nth(1).click();
+    await settings.locator("blockquote").getByText(sceneExcerpt, { exact: true }).waitFor();
+    assert.doesNotMatch(await settings.innerText(), /\*\*|`/);
+    await checkLayout(page, ".memory-setting, .memory-setting-tools, .memory-setting-detail, .memory-source-card");
+    const positions = await settings.locator(".memory-setting-tools button").evaluateAll(buttons => buttons.map(el => el.getBoundingClientRect().top));
+    assert.ok(Math.max(...positions) - Math.min(...positions) <= 3, JSON.stringify(positions));
+    await memoryShot(settings.locator(".."), `memory-settings-${width}-${theme}`);
+    assert.deepEqual(errors, []);
+  });
+}
+
+async function memoryShot(locator, name) {
+  if (!process.env.NEKO_UI_SHOTS) return;
+  await mkdir(process.env.NEKO_UI_SHOTS, { recursive: true });
+  await locator.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+  await locator.page().screenshot({ path: join(process.env.NEKO_UI_SHOTS, `${name}.png`), animations: "disabled" });
+}

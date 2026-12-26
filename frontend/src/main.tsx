@@ -461,7 +461,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   targetRef.current = target;
   const scrolledTargetRef = useRef<number | undefined>(undefined);
   const fetchedMissingTargetRef = useRef<number | undefined>(undefined);
-  const [toast, setToast] = useState<MemoryNotice & { tone?: string; scope?: "followup" }>();
+  const [toast, setToast] = useState<MemoryNotice & { tone?: string; scope?: "followup" | "memory" }>();
   const [changing, setChanging] = useState(false);
   const [fallback, setFallback] = useState(localStorage.fallback !== "false");
   const [runningJobId, setRunningJobId] = useState<number | null>(null);
@@ -620,6 +620,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [memoryRevision, setMemoryRevision] = useState(0);
   const [memoryRefreshRevision, setMemoryRefreshRevision] = useState(0);
   const memoryChanged = () => setMemoryRevision((revision) => revision + 1);
+  const memoryPreferencesChanged = () => {
+    memoryChanged();
+    setMemoryRefreshRevision((revision) => revision + 1);
+  };
+  const notifyMemoryPreference = (notice: MemoryNotice) => setToast({ ...notice, scope: "memory" });
   const [skillsList, setSkillsList] = useState<SkillSummary[]>([]);
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [todos, setTodos] = useState<TodoItem[]>([]);
@@ -2907,7 +2912,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     } else setMobile(!mobile);
   };
 
-  const toastInDrawer = panel === "Dreaming 记忆" && toast?.scope === "followup";
+  const toastInDrawer = panel === "Dreaming 记忆" && (toast?.scope === "followup" || toast?.scope === "memory");
   const toastNotice = toast && <div className="app-toast" role="status" aria-live="polite" data-tone={toast.tone}>
     {toast.message}
     {toast.undo && <button type="button" disabled={locked || (toast.scope !== "followup" && blocked)} onClick={toast.undo}>撤销</button>}
@@ -4765,8 +4770,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       关于我
                     </h3>
                     <div className="card">
-                      <MemorySetting kind="profile" refreshRevision={memoryRefreshRevision} api={api} notify={setToast}
-                        changed={memoryChanged} openConversation={(id) => go("主会话", id)} />
+                      <MemorySetting kind="profile" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
+                        api={api} notify={notifyMemoryPreference} changed={memoryPreferencesChanged} openConversation={(id) => go("主会话", id)} />
                     </div>
 
                     <h3>
@@ -4779,8 +4784,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       <p className="drawer-card-hint">
                         告诉 Neko 你喜欢的回复方式和提醒偏好，之后的对话都会参考。
                       </p>
-                      <MemorySetting kind="behavior" refreshRevision={memoryRefreshRevision} api={api} notify={setToast}
-                        changed={memoryChanged} openConversation={(id) => go("主会话", id)} />
+                      <MemorySetting kind="behavior" sessionSignal={workbenchSession.current.signal} refreshRevision={memoryRefreshRevision}
+                        api={api} notify={notifyMemoryPreference} changed={memoryPreferencesChanged} openConversation={(id) => go("主会话", id)} />
                     </div>
 
                     <h3>

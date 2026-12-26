@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { History, Undo2 } from "lucide-react";
-import { isMissingMemoryRoute, memoryLabels, memoryRequest, sameMemoryVersion, trustDate, type MemoryApi,
-  type MemoryKind, type MemoryNotice, type MemorySnapshot, type MemoryView } from "../lib/memory-trust";
+import { ChevronDown, History, Undo2 } from "lucide-react";
+import { compactMemoryDate, currentMemoryEntry, isMissingMemoryRoute, memoryEntryNotice, memoryLabels, memoryRequest, sameMemoryVersion, trustDate, type MemoryApi,
+  type MemoryEntry, type MemoryKind, type MemoryNotice, type MemoryReceipt, type MemorySnapshot, type MemoryView } from "../lib/memory-trust";
 import { DialogClose, ModalDialog, SheetHandle } from "./modal-dialog";
+import { MemoryEntryEditor, MemoryForgetConfirm } from "./memory-entry-actions";
+import { MemoryInlineText } from "./memory-inline-text";
 import { MemorySource } from "./memory-source";
 import "./memory-trust.css";
 
@@ -14,15 +16,19 @@ const placeholders = {
 const sourceNames: Record<string, string> = { user_chat: "来自对话", user_edit: "手动编辑", dreaming: "夜间整理", legacy: "早期记录" };
 const actorNames: Record<string, string> = { assistant: "对话更新", user: "你手动修改", dreaming: "夜间整理", rollback: "恢复旧版本", baseline: "原有版本" };
 
-export function MemorySetting({ kind, api, disabled, notify, openConversation, changed, refreshRevision = 0 }: {
+export function MemorySetting({ kind, api, disabled, notify, openConversation, changed, sessionSignal, refreshRevision = 0 }: {
   kind: MemoryKind; api: MemoryApi; disabled?: boolean; notify: (notice: MemoryNotice) => void;
-  openConversation: (id: number) => void; changed: () => void; refreshRevision?: number;
+  openConversation: (id: number) => void; changed: () => void; sessionSignal?: AbortSignal; refreshRevision?: number;
 }) {
   const label = memoryLabels[kind];
   const path = `memory/${kind}`;
   const [view, setView] = useState<MemoryView>();
   const [text, setText] = useState("");
   const [editing, setEditing] = useState(false);
+  const [expanded, setExpanded] = useState<string>();
+  const [entryMode, setEntryMode] = useState<"edit" | "forget">();
+  const [search, setSearch] = useState("");
+  const [sourceFilter, setSourceFilter] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [history, setHistory] = useState(false);
@@ -113,10 +119,69 @@ export function MemorySetting({ kind, api, disabled, notify, openConversation, c
     }
   }
 
+  async function writeEntry(entry: MemoryEntry, nextText?: string) {
+    if (kind === "instructions" || !view || work.current || disabled || dirty || outdated || !currentMemoryEntry(view, entry.text)) return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    work.current = controller;
+    setBusy(true);
+    setError("");
+    try {
+      const current = await memoryRequest<MemoryView>(api, path, signal);
+      const currentEntry = currentMemoryEntry(current, entry.text);
+      if (!sameMemoryVersion(view, current) || !currentEntry) {
+        apply(current);
+        setEntryMode(undefined);
+        setError("这类偏好已有新改动，已重新读取。本次没有保存。");
+        return;
+      }
+      const forgotten = nextText === undefined;
+      const receipt = await memoryRequest<MemoryReceipt>(api, "memory/entry", signal, forgotten ? "DELETE" : "PATCH",
+        forgotten ? { kind, text: entry.text } : { kind, old_text: entry.text, new_text: nextText });
+      setEntryMode(undefined);
+      notify(memoryEntryNotice({ api, kind, view: current, entry: currentEntry, receipt, signal: sessionSignal ?? signal, notify, changed, forgotten }));
+      changed();
+      try { apply(await memoryRequest<MemoryView>(api, path, signal)); }
+      catch {
+        if (!signal.aborted) {
+          setOutdated(true);
+          setError("已更新，暂时无法读取最新内容。请重新读取。");
+        }
+      }
+    } catch (failure) {
+      if (signal.aborted) return;
+      if ((failure as { status?: number }).status === 409) {
+        setEntryMode(undefined);
+        try {
+          apply(await memoryRequest<MemoryView>(api, path, signal));
+          setError("这条偏好可能已修改，或和另一条重复。已重新读取，本次没有保存。");
+        } catch {
+          if (!signal.aborted) {
+            setOutdated(true);
+            setError("没能保存，也暂时无法读取最新内容。请重新读取。");
+          }
+        }
+      } else setError("没能保存，请检查内容后重试。");
+    } finally {
+      if (!signal.aborted) { work.current = null; setBusy(false); }
+    }
+  }
+
+  function changeView(nextEditing: boolean) {
+    setEditing(nextEditing);
+    setEntryMode(undefined);
+  }
+
+  const longList = (view?.entries.length ?? 0) >= 8;
+  const query = search.trim().toLocaleLowerCase();
+  const entries = view?.entries.filter(entry => !longList || (
+    (!sourceFilter || entry.source_type === sourceFilter) && (!query || entry.text.toLocaleLowerCase().includes(query))
+  ));
+
   const confirmation = restore && <div className="memory-confirm">
     {restore.invalid ? <>
       <p>这个版本有不再可用的模型分配。当前偏好没有改动。</p>
-      <ul>{restore.invalid.map((line, i) => <li key={i}>{line}</li>)}</ul>
+      <ul>{restore.invalid.map((line, i) => <li key={i}><MemoryInlineText text={line} /></li>)}</ul>
     </> : <p>恢复这个版本会替换当前的「{label}」，不会改动其他类别。</p>}
     <div className="memory-actions">
       <button type="button" className="primary" disabled={busy || disabled || outdated} onClick={() => void write("restore", restore)}>
@@ -137,33 +202,74 @@ export function MemorySetting({ kind, api, disabled, notify, openConversation, c
   return <section className="memory-setting" aria-label={label}>
     <div className="memory-setting-tools">
       <div className="memory-switch" role="group" aria-label={`${label}显示方式`}>
-        <button type="button" aria-pressed={!editing} onClick={() => setEditing(false)}>条目</button>
-        <button type="button" aria-pressed={editing} onClick={() => setEditing(true)}>纯文本</button>
+        <button type="button" aria-pressed={!editing} onClick={() => changeView(false)}>条目{view && ` ${view.entries.length}`}</button>
+        <button type="button" aria-pressed={editing} onClick={() => changeView(true)}>纯文本</button>
       </div>
-      <div className="memory-actions">
+      <div className="memory-tool-actions">
         <button type="button" className="memory-action" disabled={!view || busy} onClick={() => { if (!outdated) setError(""); setHistory(true); setRestore(undefined); }}>
-          <History aria-hidden="true" />历史版本
+          <History aria-hidden="true" />历史
         </button>
-        <button type="button" className="memory-action" disabled={!view?.can_undo || dirty || busy || disabled || outdated || Boolean(restore)}
-          onClick={() => void write("restore")}><Undo2 aria-hidden="true" />撤回上次改动</button>
+        <button type="button" className="memory-action" title="撤回上次改动" disabled={!view?.can_undo || dirty || busy || disabled || outdated || Boolean(restore)}
+          onClick={() => void write("restore")}><Undo2 aria-hidden="true" />撤回</button>
       </div>
     </div>
     {!history && <>{status}{confirmation}</>}
     {dirty && !editing && <p className="memory-hint">有未保存的草稿，切回纯文本可继续编辑。</p>}
     {view && (editing ? <>
-      <textarea rows={kind === "instructions" ? 7 : 4} className="drawer-textarea" aria-label={label}
+      <textarea rows={7} className="memory-editor memory-full-editor" aria-label={label} autoFocus
         placeholder={placeholders[kind]} disabled={busy || disabled} maxLength={kind === "instructions" ? 16000 : 8192}
         value={text} onChange={(event) => setText(event.target.value)} />
-      <div className="memory-actions">
-        <button type="button" className="primary" disabled={!dirty || busy || disabled || outdated} onClick={() => void write("save")}>保存{label}</button>
+      <div className="memory-actions memory-edit-actions">
         {dirty && <button type="button" className="memory-action" disabled={busy} onClick={() => setText(view.content)}>放弃草稿</button>}
+        <button type="button" className="primary" disabled={!dirty || busy || disabled || outdated} onClick={() => void write("save")}>保存{label}</button>
       </div>
-    </> : view.entries.length ? <ul className="memory-list">{view.entries.map((entry) => <li key={`${entry.line_no}:${entry.text}`}>
-      <p>{entry.text}</p>
-      <small className="memory-meta">{sourceNames[entry.source_type] ?? "来源未记录"}{entry.updated_at && ` · ${trustDate(entry.updated_at)}`}</small>
-      <MemorySource key={entry.source_message_id} id={entry.source_message_id} excerpt={entry.source_excerpt} api={api} open={openConversation}
-        disabled={busy} unavailable={entry.message_available === false && Boolean(entry.source_message_id || entry.source_excerpt)} />
-    </li>)}</ul> : <p className="memory-hint">暂无可单独查看的条目。切换到「纯文本」即可查看或编辑完整内容。</p>)}
+    </> : view.entries.length ? <>
+      {longList && <div className="memory-filters">
+        <input type="search" aria-label="筛选记忆" placeholder="筛选记忆…" value={search} onChange={event => { setSearch(event.target.value); setEntryMode(undefined); }} />
+        <div className="memory-actions" role="group" aria-label="按来源筛选">
+          {[["", "全部"], ...Object.entries(sourceNames).filter(([type]) => type !== "legacy")].map(([type, name]) =>
+            <button key={type} type="button" className="memory-action" aria-pressed={sourceFilter === type}
+              onClick={() => { setSourceFilter(type); setEntryMode(undefined); }}>{name}</button>)}
+        </div>
+      </div>}
+      {!entries?.length && <p className="memory-hint">没找到符合条件的记忆。</p>}
+      <ul className="memory-list">{entries?.map((entry) => {
+        const key = `${entry.line_no}:${entry.text}`;
+        const opened = expanded === key;
+        const updated = compactMemoryDate(entry.updated_at);
+        const hasSource = Boolean(entry.source_message_id || entry.source_excerpt);
+        const writeDisabled = busy || disabled || dirty || outdated || !currentMemoryEntry(view, entry.text);
+        return <li className="memory-row" key={key}>
+          <button type="button" className="memory-row-toggle" aria-expanded={opened} disabled={busy && Boolean(entryMode)} onClick={() => {
+            setExpanded(opened ? undefined : key); setEntryMode(undefined);
+          }}>
+            <span className="memory-row-head">
+              <MemoryInlineText text={entry.text} clamp heading={opened} links={false} />
+              <ChevronDown aria-hidden="true" />
+            </span>
+            {!opened && <small className="memory-meta">
+              {sourceNames[entry.source_type] ?? "来源未记录"}{updated && ` · ${updated}`}{hasSource && " · 有原话"}
+            </small>}
+          </button>
+          {opened && <div className="memory-setting-detail">
+            <p><MemoryInlineText text={entry.text} /></p>
+            <MemorySource key={entry.source_message_id} id={entry.source_message_id} excerpt={entry.source_excerpt} date={entry.updated_at}
+              api={api} open={openConversation} variant="card" disabled={busy}
+              unavailable={entry.message_available === false && hasSource} />
+            {kind === "instructions" ? <div className="memory-actions memory-entry-actions memory-edit-actions">
+              <button type="button" className="memory-action" disabled={busy || disabled} onClick={() => changeView(true)}>去纯文本编辑</button>
+            </div> : entryMode === "edit" ? <MemoryEntryEditor original={entry.text} busy={Boolean(writeDisabled)}
+              onSave={value => void writeEntry(entry, value)} onCancel={() => setEntryMode(undefined)} />
+            : entryMode === "forget" ? <MemoryForgetConfirm busy={Boolean(writeDisabled)}
+              onForget={() => void writeEntry(entry)} onCancel={() => setEntryMode(undefined)} />
+            : <div className="memory-actions memory-entry-actions memory-edit-actions">
+              <button type="button" className="memory-action" disabled={writeDisabled} onClick={() => setEntryMode("edit")}>修改</button>
+              <button type="button" className="memory-action is-danger" disabled={writeDisabled} onClick={() => setEntryMode("forget")}>忘掉</button>
+            </div>}
+          </div>}
+        </li>;
+      })}</ul>
+    </> : <p className="memory-hint">暂无可单独查看的条目。切换到「纯文本」即可查看或编辑完整内容。</p>)}
     {history && <MemoryHistory api={api} path={path} label={label} busy={busy} disabled={dirty || disabled || outdated}
       openConversation={openConversation} restoring={restore?.id} onSelect={(id) => { setRestore(id == null ? undefined : { id }); if (!outdated) setError(""); }}
       onDismiss={() => { setHistory(false); setRestore(undefined); if (!outdated) setError(""); }}>
@@ -218,7 +324,7 @@ function MemoryHistory({ api, path, label, busy, disabled, restoring, onSelect, 
 
 function MemoryDiff({ added, removed, baseline }: { added: string[]; removed: string[]; baseline: boolean }) {
   return <div className="trust-diff">
-    {!baseline && !!removed.length && <section><h4>删去</h4>{removed.map((line, i) => <p className="trust-removed" key={i}>{line || "（空行）"}</p>)}</section>}
-    {!!added.length && <section><h4>{baseline ? "当时的内容" : "加入"}</h4>{added.map((line, i) => <p className={baseline ? "" : "trust-added"} key={i}>{line || "（空行）"}</p>)}</section>}
+    {!baseline && !!removed.length && <section><h4>删去</h4>{removed.map((line, i) => <p className="trust-removed" key={i}><MemoryInlineText text={line || "（空行）"} stripBullet /></p>)}</section>}
+    {!!added.length && <section><h4>{baseline ? "当时的内容" : "加入"}</h4>{added.map((line, i) => <p className={baseline ? "" : "trust-added"} key={i}><MemoryInlineText text={line || "（空行）"} stripBullet /></p>)}</section>}
   </div>;
 }
