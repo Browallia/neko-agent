@@ -15,7 +15,7 @@ from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
 
-def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True, native_prompt=None, budget_pipeline=None, budget_execution=None):
+def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True, native_prompt=None, budget_pipeline=None, budget_execution=None, memory_retry=False):
     async def reserve(prepared_messages, checkpoint):
         if budget_pipeline:
             return await asyncio.to_thread(
@@ -34,7 +34,7 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
             prefix_hash=prefix_hash, session_state=session_state, images=images, web_settings=web_settings,
             mcp_turn_ctx=mcp_turn_ctx,
             steer_hook=steer_hook, native_prompt=native_prompt,
-            allow_tools=allow_tools,
+            allow_tools=allow_tools, memory_retry=memory_retry,
             **({"metered_request": reserve_bridge} if metered else {}),
         )
         return
@@ -44,6 +44,7 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
         raise RuntimeFailure(f"不支持的执行器：{provider}")
     if not allow_tools:
         tools = None
+    if not allow_tools or memory_retry:
         web_settings = None
     descriptor = runtime_registry.get_descriptor(provider)
     if descriptor and not descriptor.capabilities.supports_tools:

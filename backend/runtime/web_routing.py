@@ -112,6 +112,7 @@ async def stream_with_web(
     *,
     prepare: Callable[[RuntimeTurn, str], RuntimeTurn] = prepare_turn,
     run=None,
+    retry_native=True,
 ):
     # Endpoint identity is included where an adapter can use more than one upstream.
     supported: NativeCapability | bool = False
@@ -135,7 +136,7 @@ async def stream_with_web(
         supports_mcp=getattr(adapter, "supports_mcp", False),
         rejected=bool(key) and _cached(key),
     )
-    retry = settings.mode == "auto" and backend in ("native", "hybrid")
+    retry = retry_native and settings.mode == "auto" and backend in ("native", "hybrid")
     stream = run or adapter.stream
     control = turn.control
     current_id = control.initial_message_id if control else None

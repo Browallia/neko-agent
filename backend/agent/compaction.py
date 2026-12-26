@@ -899,6 +899,7 @@ def prepare_handoff(from_provider, from_model, to_provider, to_model, db=None) -
             comp = _insert_summary(
                 db, epoch + 1, _metadata(comp, rows), summary, mode="handoff", quality="rule", reason="handoff",
             )
+            telemetry.record_event("summary_rule_fallback", db)
     _advance_epoch(db, epoch)
     telemetry.record_event("context_rotated_model", db)
     handoff = None

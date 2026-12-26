@@ -524,6 +524,7 @@ PREFERENCE_TOOLS = {
     "manage_profile",
     "update_profile",
 }
+MEMORY_RETRY_TOOLS = {"manage_behavior", "manage_profile", "update_profile", "present_options", "search_tools"}
 LOCAL_TOOLS = (PREFERENCE_TOOLS - {"update_profile"}) | {"present_options"}
 register(
     "manage_routing_rule",

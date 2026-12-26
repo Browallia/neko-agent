@@ -23,6 +23,7 @@ from backend.agent.tool_schemas import (
     CORE_TOOLS,
     LOCAL_TOOLS,
     MCP_DISCOVERY_TOOLS,
+    MEMORY_RETRY_TOOLS,
     PREFERENCE_TOOLS,
     TOOL_HINTS,
     TOOLS,
@@ -102,7 +103,7 @@ def recover_decision(answer: str, *, explicit=False) -> dict | None:
     text = re.sub(r"```.*?(?:```|$)", "", answer[-3000:], flags=re.DOTALL)
     if SECRET.search(text) or not (
         _CONFIRM_REQUEST.search(text)
-        or (_CONFIRM_LIST.search(text) and (explicit or re.search(r"[？?]|是否|指什么|选哪", text)))
+        or (explicit and _CONFIRM_LIST.search(text))
     ):
         return None
     try:
@@ -318,12 +319,11 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         selected_tools = LOCAL_TOOLS | (hinted_tools & {"attach_reply_image"})
         if plugins.schemas():
             selected_tools.add("search_tools")
-    memory_retry = turn.get("_memory_delivery_retry")
-    retry_allowed = {"manage_behavior", "manage_profile", "update_profile", "present_options", "search_tools"}
-    web_settings = None if memory_retry else WebSearchConfig.parse(settings)
+    memory_retry = bool(turn.get("_memory_delivery_retry"))
+    web_settings = WebSearchConfig.parse(settings)
     window = compaction.context_window(provider, model)
     web_registry = ToolRegistry(context_window=window)
-    if web_settings and web_settings.mode in ("auto", "builtin"):
+    if not memory_retry and web_settings.mode in ("auto", "builtin"):
         WebTools(web_settings).mount(web_registry)
     external_tools = ToolRegistry(context_window=window)
     external_loaded = False
@@ -357,9 +357,9 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             ]
         blocked = set()
         if memory_retry:
-            blocked.update((set(BUILTIN_TOOL_NAMES) | set(WEB_TOOLS)) - retry_allowed)
+            blocked.update((set(BUILTIN_TOOL_NAMES) | set(WEB_TOOLS)) - MEMORY_RETRY_TOOLS)
             if round_tools is not None:
-                round_tools = [t for t in round_tools if t["function"]["name"] in retry_allowed]
+                round_tools = [t for t in round_tools if t["function"]["name"] in MEMORY_RETRY_TOOLS]
         if direct or corrected:
             blocked.update(("dispatch_subtask", "retry_subtask"))
         if followup or corrected:
@@ -416,6 +416,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             images=images if not cli_session_state.get("session_id") else (),
             web_settings=web_settings,
             mcp_turn_ctx=mcp_ctx,
+            **({"memory_retry": True} if memory_retry else {}),
             **({"budget_pipeline": turn["_budget_pipeline"], "budget_execution": turn["_budget_execution"]}
                if turn.get("_budget_pipeline") else {}),
             **({"native_prompt": runtime_chat.cli_chat.NativePrompt(
@@ -638,7 +639,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 for schema in search_pool:
                     fn = schema["function"]
                     name = fn["name"]
-                    if name in blocked or name in selected_tools or (choice and name == "present_options") or (memory_retry and name not in retry_allowed):
+                    if name in blocked or name in selected_tools or (choice and name == "present_options") or (memory_retry and name not in MEMORY_RETRY_TOOLS):
                         continue
                     score = len(terms.intersection(retrieval.tokenize(name + " " + fn["description"])))
                     if score:

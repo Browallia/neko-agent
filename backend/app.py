@@ -1128,7 +1128,7 @@ def guarded_stream(run, prompt, *, steered_texts=None, memory_requests=None, on_
         warning_suffix = ""
         memory_warning = ""
         requests = memory_requests() if memory_requests else requests
-        missing = delivery.missing_memories(requests)
+        missing, confirmed_scopes = delivery.memory_readback(requests)
         card = finish.get("decision")
         if missing and not card and lookup_card:
             card = lookup_card()
@@ -1142,6 +1142,7 @@ def guarded_stream(run, prompt, *, steered_texts=None, memory_requests=None, on_
                     "\n系统核验：原用户消息有明确的长期记忆请求，但未能回读对应条目。"
                     "仅核对并补交未完成的长期记忆，不重复其他操作。保留条件与例外；"
                     "有偏好冲突用确认卡，不直接改写；未能验证就如实说明。"
+                    f"\n待核对条目（范围、内容）：{json.dumps(missing, ensure_ascii=False)}"
                 )
                 continue
             telemetry.record_event("memory_missing")
@@ -1152,10 +1153,9 @@ def guarded_stream(run, prompt, *, steered_texts=None, memory_requests=None, on_
             telemetry.record_event("memory_verified")
         claims = PROMISE.findall(_QUOTED_CLAIM.sub(" ", pending))
         if requests and not missing:
-            scopes = {scope for scope, _ in requests}
             claims = [claim for claim in claims if "待办" in claim
-                      or ("画像" in claim and scopes != {"profile"})
-                      or ("规则" in claim and scopes != {"behavior"})]
+                      or ("画像" in claim and "profile" not in confirmed_scopes)
+                      or ("规则" in claim and "behavior" not in confirmed_scopes)]
         if claims:
             if not writes and not finish.get("decision"):
                 if streamed_live:
@@ -1261,7 +1261,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         model = ""
         context_epoch = None
         live_chunks: list[str] = []
-        streamed_failure = ""
+        streamed_tail = ""
         with database() as db:
             approval_checkpoint = db.execute(
                 "SELECT COALESCE(MAX(rowid), 0) FROM approvals WHERE message_id=?",
@@ -1417,8 +1417,8 @@ def generate_events(turn, cloud, provider, *, images=()):
                 suffix = "\n" + "；".join(c["summary"] for c in outcomes)
                 answer += suffix
             if live_chunks and answer:
-                streamed_failure = "\n\n" + answer
-                answer = "".join(live_chunks) + streamed_failure
+                streamed_tail = "\n\n" + answer
+                answer = "".join(live_chunks) + streamed_tail
         finally:
             try:
                 with database() as db:
@@ -1462,7 +1462,7 @@ def generate_events(turn, cloud, provider, *, images=()):
             telemetry.record_event("memory_missing")
             answer += delivery.MEMORY_WARNING
             if streamed_live:
-                streamed_failure += delivery.MEMORY_WARNING
+                streamed_tail += delivery.MEMORY_WARNING
         expects_card = not choice and (delivery.expects_card(request_text, answer) or any(
             call.get("name") == "present_options" for call in tool_calls_trace
         ))
@@ -1486,7 +1486,7 @@ def generate_events(turn, cloud, provider, *, images=()):
             suffix = "\n\n> 系统核验：本轮未能交付选项卡；如正文列有选项，可直接回复你的选择。"
             answer += suffix
             if streamed_live:
-                yield {"delta": suffix}
+                streamed_tail += suffix
         if (
             choice
             and choice["choice"] == "remember"
@@ -1500,7 +1500,7 @@ def generate_events(turn, cloud, provider, *, images=()):
             answer += suffix
             telemetry.record_event("memory_missing")
             if streamed_live:
-                yield {"delta": suffix}
+                streamed_tail += suffix
         if not answer and not decision_card:
             if tool_calls_trace:
                 answer = "操作结果：" + "；".join(
@@ -1530,8 +1530,8 @@ def generate_events(turn, cloud, provider, *, images=()):
                 report_chars = None
         if answer and not streamed_live:
             yield {"delta": answer}
-        elif streamed_failure:
-            yield {"delta": streamed_failure}
+        elif streamed_tail:
+            yield {"delta": streamed_tail}
         if notice:
             answer = notice + ("\n\n" + answer if answer else "")
         with database() as db:

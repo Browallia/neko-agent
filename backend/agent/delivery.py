@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import sqlite3
+import unicodedata
 
 from backend.core import storage, telemetry
 from backend.knowledge.router import SECRET
@@ -106,11 +107,30 @@ _REFERENCE = re.compile(r"^(?:这[个件条点些]|上面|上述|刚才|前面|�
 
 
 def _entry(text):
-    return str(text or "").strip().removeprefix("- ").strip().rstrip("。！ ").strip()
+    return str(text or "").strip().removeprefix("- ").strip().rstrip("。！.! ")
+
+
+# Only discard conventional formatting/subjects, not arbitrary text before a
+# colon (it could be a condition), or arbitrary words that could change meaning.
+_MEMORY_LABEL = re.compile(
+    r"^(?:\*\*)?(?:(?:个人|用户|饮品|饮食|交流|交互|回复|写作|语言|格式)?偏好|交互(?:行为)?规则"
+    r"|(?:(?:user|drink|beverage|reply|response|writing|language|format) )?preferences?)(?:\*\*)?[ \t]*:(?:\*\*)?[ \t]*",
+    re.IGNORECASE,
+)
+_MEMORY_SUBJECT = re.compile(r"^(?:我|用户)[ \t]*(?=更?喜欢|偏好|习惯|希望|倾向|通常|常用|需要|不|只|使用|默认)")
+_MEMORY_EN_VERB = re.compile(r"^(?:(?:i|(?:the )?user) )?(prefer|like|want)s? ", re.IGNORECASE)
+
+
+def _memory_key(text, *, strip_label=False):
+    text = unicodedata.normalize("NFKC", _entry(text))
+    if strip_label:
+        text = _MEMORY_LABEL.sub("", text)
+    text = _MEMORY_SUBJECT.sub("", text)
+    return _MEMORY_EN_VERB.sub(lambda m: m[1].lower() + " ", text)
 
 
 def memory_requests(text):
-    """Return exact, self-contained requests; ignore quotes, revocations and temporary instructions."""
+    """Return explicit, self-contained requests; ignore quotes, revocations and temporary instructions."""
     if _MEMORY_EXCLUDE.search(text) or SECRET.search(text):
         return ()
     requests = []
@@ -128,20 +148,37 @@ def memory_requests(text):
     return tuple(dict.fromkeys(requests))
 
 
-def missing_memories(requests):
+def memory_readback(requests):
+    """Return unmet requests and the scopes confirmed by actual stored entries."""
     if not requests:
-        return ()
-    try:
-        current = {
-            scope: {_entry(line) for line in read().splitlines() if line.startswith("- ")}
-            for scope, read in (("behavior", storage.read_behavior), ("profile", storage.read_profile))
+        return (), set()
+    current = {}
+    for scope, read in (("behavior", storage.read_behavior), ("profile", storage.read_profile)):
+        if not any(not target or target == scope for target, _ in requests):
+            continue
+        try:
+            entries = [line for line in read().splitlines() if line.startswith("- ")]
+        except (OSError, UnicodeError):
+            logger.warning("无法回读长期记忆 (%s)", scope)
+            continue
+        current[scope] = {
+            key for entry in entries
+            for key in (_memory_key(entry), _memory_key(entry, strip_label=True))
+            if key
         }
-    except (OSError, UnicodeError):
-        logger.warning("无法回读长期记忆")
-        return requests
-    return tuple((scope, value) for scope, value in requests if not (
-        value in current[scope] if scope else any(value in entries for entries in current.values())
-    ))
+    missing, confirmed = [], set()
+    for scope, value in requests:
+        key = _memory_key(value)
+        matches = {target for target, keys in current.items() if (not scope or scope == target) and key in keys}
+        if matches:
+            confirmed.update(matches)
+        else:
+            missing.append((scope, value))
+    return tuple(missing), confirmed
+
+
+def missing_memories(requests):
+    return memory_readback(requests)[0]
 
 
 _CARD_REQUEST = re.compile(
@@ -153,19 +190,45 @@ _CHOICE_PROMPT = re.compile(
     r"(?:请(?:你)?选择|你(?:想|希望|会)?选哪|你(?:更)?倾向哪|你(?:想|希望)怎么(?:选|推进)|你选哪)"
     r"|\b(?:which (?:option|one) (?:would|do) you|please (?:choose|pick) (?:one|an option))\b", re.IGNORECASE,
 )
-_CHOICES = re.compile(r"(?m)^\s*(?:[-*]\s+)?(?:[1-9A-FＡ-Ｆ][.、)）:：]|方案[一二三四五六A-F1-6][：:])\s*(\S[^\n]*)")
+_CHOICES = re.compile(r"^[ \t]*(?:[-*][ \t]+)?(?:[1-9A-FＡ-Ｆ](?:\.(?!\d)|[、)）:：])|方案[一二三四五六A-F1-6][：:])[ \t]*(\S.*)")
+_OPEN_FOLLOWUP = re.compile(r"你(?:想|希望)怎么推进")
 
 
-def _choice_text(answer):
-    return re.sub(r"```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|(?m:^[ \t]*>[^\n]*)", "", answer)
+def _choice_block(answer):
+    # Keep a barrier where examples/quotes were removed, so they cannot bridge
+    # an otherwise disconnected prompt and list.
+    plain = re.sub(r"```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|(?m:^[ \t]*>[^\n]*)", "\n…\n", answer)
+    lines = plain.splitlines()
+    prompts = [(i, line.strip()) for i, line in enumerate(lines)
+               if not _CHOICES.match(line) and _CHOICE_PROMPT.search(line)]
+    if len(prompts) != 1:
+        return None
+    index, question = prompts[0]
+
+    def adjacent(step):
+        i = index + step
+        if 0 <= i < len(lines) and not lines[i].strip():
+            i += step  # A Markdown paragraph break is allowed, not intervening prose.
+        options = []
+        while 0 <= i < len(lines) and (match := _CHOICES.match(lines[i])):
+            options.append(match[1].strip())
+            i += step
+        return options
+
+    # A prompt introducing a list takes precedence over any earlier list.
+    options = adjacent(1)
+    if not options and not _OPEN_FOLLOWUP.search(question):
+        # A generic trailing "how should we proceed?" does not refer to a choice
+        # among the preceding lines, even when directly below them.
+        options = adjacent(-1)[::-1]
+    return (question, options) if len(options) >= 2 else None
 
 
 def expects_card(request, answer):
     explicit = bool(_CARD_REQUEST.search(request) and not re.search(
         r"不要|不用|别发|不必|无需|\bdon['’]t\b", request, re.IGNORECASE,
     ))
-    plain = _choice_text(answer)
-    return explicit or bool(_CHOICE_PROMPT.search(plain) and len(_CHOICES.findall(plain)) >= 2)
+    return explicit or _choice_block(answer) is not None
 
 
 def card_from_choice_text(answer):
@@ -177,15 +240,16 @@ def card_from_choice_text(answer):
         normalize_decision,
     )
 
-    plain = _choice_text(answer)
-    questions = [line.strip() for line in plain.splitlines() if _CHOICE_PROMPT.search(line)]
-    opts = [option.strip() for option in _CHOICES.findall(plain)]
-    if len(questions) != 1 or not 2 <= len(opts) <= MAX_OPTIONS or len(set(opts)) != len(opts):
+    block = _choice_block(answer)
+    if block is None:
         return None
-    if len(questions[0]) > MAX_PROMPT_LEN or any(len(option) > MAX_LABEL_LEN for option in opts):
+    question, opts = block
+    if len(opts) > MAX_OPTIONS or len(set(opts)) != len(opts):
+        return None
+    if len(question) > MAX_PROMPT_LEN or any(len(option) > MAX_LABEL_LEN for option in opts):
         return None
     try:
-        card, _ = normalize_decision({"question": questions[0], "options": opts})
+        card, _ = normalize_decision({"question": question, "options": opts})
     except ValueError:
         return None
     return card

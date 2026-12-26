@@ -185,9 +185,9 @@ def _collect_pending_callbacks(
     current_mid: int | None,
     seen_cb_revs: CallbackSeen,
     compact: bool = False,
-    recent_only: bool = False,
+    baseline_only: bool = False,
 ) -> tuple[list[dict[str, Any]], CallbackSeen]:
-    """Send new callbacks and only the changed components of prior deliveries."""
+    """Collect delivery deltas, or only checkpoint recent history on a cold start."""
     from backend.agent.decisions import DECISION_CLOSE_MODES, format_context_hint
     from backend.runtime import subtasks as _subtasks
 
@@ -204,7 +204,7 @@ def _collect_pending_callbacks(
                    WHERE m.callback_subtask_id IS NOT NULL AND m.id < ?
                      AND (m.id > ? OR m.id IN (SELECT value FROM json_each(?)))
                    ORDER BY m.id DESC LIMIT ?""",
-                (current_mid, last_mid, json.dumps(list(seen_cb_revs)), 32 if recent_only else -1),
+                (current_mid, last_mid, json.dumps(list(seen_cb_revs)), 32 if baseline_only else -1),
             )]
             storage._hydrate_callbacks(db, rows)
             callback_media = media.by_message(db, [row["id"] for row in rows])
@@ -249,6 +249,8 @@ def _collect_pending_callbacks(
                  "media": image_hint, "report": report, "header": header}
         state = {"rev": rev, **{k: signature(v) for k, v in parts.items()}}
         updated_revs[mid] = state
+        if baseline_only:
+            continue  # History belongs to the bootstrap, not the live delivery queue.
         if not is_new and type(old) is int and rev <= old:
             continue  # Migrate an unchanged legacy checkpoint without replaying it.
         prior = old if isinstance(old, dict) and not is_new else {}
@@ -779,6 +781,7 @@ def stream(
     allow_tools: bool = True,
     native_prompt: NativePrompt | None = None,
     metered_request=None,
+    memory_retry: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Stream one CLI-backed main-session round with native MCP, session persistence, and cancel safety."""
     adapter = get_adapter(provider)
@@ -803,7 +806,8 @@ def stream(
         identity = repr(adapter.web_capability_key()).encode()
         base_session_key += "|profile=" + hashlib.sha256(identity).hexdigest()[:24]
     session_key = base_session_key
-    allow_native_tools = allow_tools and not (mcp_turn_ctx or {}).get("memory_delivery_retry") and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider))
+    memory_retry = memory_retry or bool((mcp_turn_ctx or {}).get("memory_delivery_retry"))
+    allow_native_tools = allow_tools and not memory_retry and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider))
 
     active_tools = tools
     full_system = user_payload = ""
@@ -839,26 +843,32 @@ def stream(
         session_key = base_session_key
         if web_settings is not None:
             session_key += f"|web={web_settings.mode}:{backend}|web_mcp={int(web_mcp)}"
+        if memory_retry:
+            # Same thread identity; this internal round exposes neither web channel.
+            backend, web_mcp = "off", False
         is_followup_round = bool(
             in_turn_session
             and (in_turn_key == session_key or (not in_turn_key and web_settings is None))
         )
         loaded_session, last_mid, seen_cb_revs = "", 0, {}
-        if not is_followup_round and prefix_hash and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
+        if prefix_hash and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
             loaded_session, last_mid, seen_cb_revs = _load_native_session_meta(
                 provider, session_key
             )
+        if is_followup_round and loaded_session != in_turn_session:
+            loaded_session, last_mid, seen_cb_revs = "", 0, {}
         turn = replace(turn, session_id=in_turn_session if is_followup_round else loaded_session)
         next_cb_revs = seen_cb_revs
         pending_callbacks = None
         if use_app_mcp or native_prompt is not None:
-            if turn_mid is not None:
+            # A tool follow-up on the same session must not reset queued revisions.
+            if turn_mid is not None and not (is_followup_round and loaded_session):
                 callbacks, next_cb_revs = _collect_pending_callbacks(
                     last_mid=last_mid if loaded_session else 0,
                     current_mid=turn_mid,
                     seen_cb_revs=seen_cb_revs if loaded_session else {},
                     compact=native_prompt is not None,
-                    recent_only=not loaded_session,
+                    baseline_only=not (loaded_session and last_mid),
                 )
                 if loaded_session and last_mid > 0:
                     pending_callbacks = callbacks
@@ -891,7 +901,8 @@ def stream(
                 context_snapshots = (incremental_snapshot, full_snapshot)
             else:
                 sys_static, _, payload, fallback = _build_mcp_payload(
-                    messages, incremental=bool(loaded_session), pending_callbacks=pending_callbacks,
+                    messages, incremental=bool(loaded_session) and not is_followup_round,
+                    pending_callbacks=pending_callbacks,
                     cold_header=cold_header,
                 )
             turn = replace(turn, system_static=sys_static, system_dynamic="")
@@ -1020,7 +1031,10 @@ def stream(
                 midloop_steer=steer_hook if provider == "dsh" or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
             )
             stream_it = (
-                stream_with_web(adapter, turn_req, web_settings, cancel_event, prepare=prepare)
+                stream_with_web(
+                    adapter, turn_req, web_settings, cancel_event, prepare=prepare,
+                    retry_native=not memory_retry,
+                )
                 if web_settings is not None
                 else adapter.stream(prepare(turn_req, ""), cancel_event)
             )

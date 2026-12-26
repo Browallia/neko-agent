@@ -171,38 +171,34 @@ def event_summary(db):
 
 def summary(db):
     ensure_schema(db)
-    rows = [dict(row) for row in db.execute("""SELECT provider,
-        count(*) AS runs, sum(outcome!='ok') AS failed, cast(avg(ttft_ms) AS INTEGER) AS ttft_ms,
-        sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
-        sum(cached_input_tokens) AS cached_input_tokens,
-        sum(CASE WHEN cached_input_tokens IS NOT NULL THEN input_tokens END) AS cache_observed_input_tokens,
-        round(avg(first_step_cache_ratio), 4) AS avg_first_step_cache_ratio,
-        sum(app_tool_rounds) AS app_tool_rounds,
-        sum(sanitizer_hit) AS sanitizer_hits,
-        sum(native_session_resumed) AS native_session_resumes,
-        sum(tool_calls) AS tool_calls,
-        sum(tool_errors) AS tool_errors
-        FROM runtime_traces WHERE created_at >= datetime('now','-30 days')
-        GROUP BY provider ORDER BY provider""")]
-    by_provider = {row["provider"]: row for row in rows}
-    for row in rows:
-        row.update(main_context_p50=None, main_context_p95=None, main_avg_uncached_input_tokens=None)
-    for row in db.execute("""SELECT provider, cast(avg(max(0, input_tokens-cached_input_tokens)) AS INTEGER) AS uncached
-        FROM runtime_traces WHERE subtask_id IS NULL AND created_at >= datetime('now','-30 days')
-        GROUP BY provider"""):
-        by_provider[row["provider"]]["main_avg_uncached_input_tokens"] = row["uncached"]
-    for row in db.execute("""WITH depths AS (
+    # A single read snapshot covers the provider totals and main-chat metrics.
+    return [dict(row) for row in db.execute("""WITH recent AS (
+          SELECT * FROM runtime_traces WHERE created_at >= datetime('now','-30 days')
+        ), depths AS (
           SELECT provider, context_tokens,
                  row_number() OVER (PARTITION BY provider ORDER BY context_tokens) AS pos,
                  count(*) OVER (PARTITION BY provider) AS n
-          FROM runtime_traces WHERE subtask_id IS NULL AND context_tokens IS NOT NULL
-            AND created_at >= datetime('now','-30 days')
-        ) SELECT provider,
-            max(CASE WHEN pos=(n+1)/2 THEN context_tokens END) AS p50,
-            max(CASE WHEN pos=(95*n+99)/100 THEN context_tokens END) AS p95
-          FROM depths GROUP BY provider"""):
-        by_provider[row["provider"]].update(main_context_p50=row["p50"], main_context_p95=row["p95"])
-    return rows
+          FROM recent WHERE subtask_id IS NULL AND context_tokens IS NOT NULL
+        ), percentiles AS (
+          SELECT provider,
+                 max(CASE WHEN pos=(n+1)/2 THEN context_tokens END) AS p50,
+                 max(CASE WHEN pos=(95*n+99)/100 THEN context_tokens END) AS p95
+          FROM depths GROUP BY provider
+        ), totals AS (
+          SELECT provider, count(*) AS runs, sum(outcome!='ok') AS failed,
+                 cast(avg(ttft_ms) AS INTEGER) AS ttft_ms,
+                 sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
+                 sum(cached_input_tokens) AS cached_input_tokens,
+                 sum(CASE WHEN cached_input_tokens IS NOT NULL THEN input_tokens END) AS cache_observed_input_tokens,
+                 round(avg(first_step_cache_ratio), 4) AS avg_first_step_cache_ratio,
+                 sum(app_tool_rounds) AS app_tool_rounds, sum(sanitizer_hit) AS sanitizer_hits,
+                 sum(native_session_resumed) AS native_session_resumes,
+                 sum(tool_calls) AS tool_calls, sum(tool_errors) AS tool_errors,
+                 cast(avg(CASE WHEN subtask_id IS NULL THEN max(0, input_tokens-cached_input_tokens) END)
+                      AS INTEGER) AS main_avg_uncached_input_tokens
+          FROM recent GROUP BY provider
+        ) SELECT totals.*, p50 AS main_context_p50, p95 AS main_context_p95
+          FROM totals LEFT JOIN percentiles USING (provider) ORDER BY provider""")]
 
 
 def tokens_from_usage(usage):

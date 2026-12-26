@@ -3,13 +3,16 @@
 import json
 import sqlite3
 from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from backend import app as web
 from backend.agent import cli_chat, compaction, decisions, delivery, harness, tools
 from backend.core import config, storage, telemetry
-from backend.runtime import app_mcp
+from backend.runtime import app_mcp, web_routing
+from backend.runtime.adapters.base import RuntimeEvent
 
 CARD_ARGS = {"body": "请选择下一步。", "question": "接下来做什么？", "options": ["继续验证", "先暂停"]}
 
@@ -19,6 +22,7 @@ def home(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    monkeypatch.delenv("NEKO_CONTEXT_V2", raising=False)
     storage.init()
     return tmp_path
 
@@ -222,3 +226,305 @@ def test_runtime_summary_uses_only_observed_main_context_and_cache(home):
         [summary] = telemetry.summary(db)
     assert summary["main_context_p50"] == 10 and summary["main_context_p95"] == 30
     assert summary["main_avg_uncached_input_tokens"] == 30
+
+
+def chat_events(mid):
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, mid)
+    return list(web.generate_events(turn, False, "codex"))
+
+
+def stored_reply(mid):
+    with storage.database() as db:
+        return db.execute("SELECT reply FROM messages WHERE id=?", (mid,)).fetchone()[0]
+
+
+@pytest.mark.parametrize("request_text, entry, preexisting", [
+    ("帮我记住：我喜欢喝美式。", "饮品偏好：喜欢喝美式", True),
+    ("帮我保存到个人画像：我喜欢喝美式！", "**饮品偏好：** 用户喜欢喝美式。", False),
+    ("Please remember that I prefer concise replies.", "I prefer concise replies", True),
+    ("Please remember that I prefer concise replies!", "Reply preference: User prefers concise replies.", False),
+])
+def test_memory_normalized_readback_preserves_reply(home, request_text, entry, preexisting):
+    attempts = []
+    reply = "已保存画像。之后会按这个偏好处理，也可以随时调整。"
+    if preexisting:
+        storage.write_profile(f"- {entry}\n")
+
+    def run(prompt):
+        attempts.append(prompt)
+        trace = []
+        if not preexisting:
+            args = {"action": "add", "content": entry}
+            ok, _, summary, _ = tools.execute_tool("manage_profile", args, {})
+            assert ok
+            trace = [{"name": "manage_profile", "ok": ok, "arguments": args, "summary": summary}]
+        yield {"finish": {"reply": reply, "tool_calls": trace, "decision": None}}
+
+    frames = list(web.guarded_stream(run, request_text, memory_requests=lambda: delivery.memory_requests(request_text)))
+    assert attempts == [request_text]
+    assert frames[-1]["finish"]["reply"] == reply
+    with storage.database() as db:
+        assert telemetry.event_summary(db) == {"memory_verified": 1}
+
+
+@pytest.mark.parametrize("request_text, scope, entry", [
+    ("帮我记住：我喜欢喝美式。", "profile", "饮品偏好：用户不喜欢喝美式"),
+    ("帮我记住：我喜欢喝美式。", "profile", "仅周一：喜欢喝美式"),
+    ("帮我记住：我喜欢喝美式，除了晚上。", "profile", "饮品偏好：喜欢喝美式"),
+    ("帮我保存到个人画像：我喜欢喝美式。", "behavior", "饮品偏好：喜欢喝美式"),
+    ("Please remember that I prefer concise replies.", "profile", "User prefers concise replies in emergencies only"),
+    ("Please remember that I prefer room 120.", "profile", "User prefers room 102"),
+])
+def test_memory_readback_does_not_match_contradictions_conditions_or_wrong_scope(home, request_text, scope, entry):
+    getattr(storage, f"write_{scope}")(f"- {entry}\n")
+    requests = delivery.memory_requests(request_text)
+    assert requests and delivery.missing_memories(requests) == requests
+
+
+@pytest.mark.parametrize("verified_elsewhere", [False, True])
+def test_memory_readback_handles_unreadable_file(home, monkeypatch, verified_elsewhere):
+    requests = delivery.memory_requests("请记住：我喜欢喝美式。")
+
+    def unreadable():
+        raise OSError("unreadable fixture")
+
+    monkeypatch.setattr(storage, "read_behavior", unreadable)
+    if verified_elsewhere:
+        storage.write_profile("- 饮品偏好：喜欢喝美式\n")
+    assert delivery.missing_memories(requests) == (() if verified_elsewhere else requests)
+
+
+def fake_native(monkeypatch, *, capability="yes", on_turn=None):
+    seen = []
+
+    async def stream(turn, cancel):
+        seen.append(turn)
+        yield RuntimeEvent("session", turn.session_id or f"thread-{len(seen)}", {"resumed": bool(turn.session_id)})
+        if on_turn:
+            on_turn(turn)
+        yield RuntimeEvent("delta", "收到。", {"phase": "final_answer"})
+        yield RuntimeEvent("done")
+
+    monkeypatch.setattr(web_routing, "_rejected", {})
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda _: SimpleNamespace(
+        name="codex", supports_mcp=True, native_web_capability=lambda _: capability, stream=stream,
+    ))
+    return seen
+
+
+def add_callback_burst(anchor, start, tag):
+    ids = []
+    for tid in range(start, start + 10):
+        with storage.database() as db:
+            db.execute("""INSERT INTO subtasks(id,message_id,title,prompt,target_provider,target_model,created_at,status)
+                          VALUES (?,?,'测试回传','验证','codex','default',datetime('now'),'done')""", (tid, anchor))
+        ids.append(new_message("", reply=f"{tag}-{tid}:" + "结果。" * 200, callback=tid, header="测试回传"))
+    return ids
+
+
+def test_native_cold_baseline_avoids_old_burst_replay_but_defers_live_burst(home, monkeypatch):
+    seen = fake_native(monkeypatch)
+    anchor = new_message("执行测试", reply="已派发。")
+    history = add_callback_burst(anchor, 100, "old-callback")
+    first = new_message("开始会话")
+    chat_events(first)
+    key = storage.get_settings()[storage.native_thread_key("codex", "key")]
+    _, last_mid, baseline = cli_chat._load_native_session_meta("codex", key)
+    assert last_mid == first and set(baseline) == set(history)
+    assert all(state.get("body") and not state.get("deferred") for state in baseline.values())
+
+    chat_events(new_message("继续会话"))
+    assert seen[1].session_id == "thread-1"
+    assert "old-callback" not in seen[1].user_text and "普通回传待展开" not in seen[1].user_text
+
+    add_callback_burst(anchor, 200, "live-callback")
+    chat_events(new_message("看看新回传"))
+    _, _, revisions = cli_chat._load_native_session_meta("codex", key)
+    assert "普通回传待展开" in seen[2].user_text
+    assert any(state.get("deferred") for state in revisions.values())
+    for _ in range(3):
+        chat_events(new_message("展开剩余回传"))
+    assert all("old-callback" not in turn.user_text for turn in seen[2:])
+    _, _, revisions = cli_chat._load_native_session_meta("codex", key)
+    assert not any(state.get("deferred") for state in revisions.values())
+    for tid in range(200, 210):
+        marker = f"live-callback-{tid}:"
+        assert sum(marker in turn.user_text for turn in seen[2:]) == 1
+
+
+@pytest.mark.parametrize("capability, backend", [("yes", "native"), ("unknown", "hybrid"), ("no", "builtin")])
+def test_memory_retry_resumes_same_native_thread_with_web_disabled(home, monkeypatch, capability, backend):
+    storage.set_settings({"web_search_mode": "auto"})
+    mid = new_message("请保存到个人画像：我喜欢喝美式。")
+    key_name = storage.native_thread_key("codex", "key")
+    id_name = storage.native_thread_key("codex", "id")
+    before_retry = {}
+
+    def on_turn(turn):
+        ctx = json.loads(Path(turn.app_mcp_context).read_text())
+        if not ctx["memory_delivery_retry"]:
+            return
+        assert "待核对条目" in turn.user_text and "我喜欢喝美式" in turn.user_text
+        before_retry.update(storage.get_settings())
+        assert "web_search" in ctx["blocked_tools"]
+        result = app_mcp.execute_mcp_call("manage_profile", {"action": "add", "content": "饮品偏好：喜欢喝美式"}, ctx)
+        assert result["ok"]
+
+    seen = fake_native(monkeypatch, capability=capability, on_turn=on_turn)
+    chat_events(mid)
+    assert len(seen) == 2 and before_retry[id_name] == "thread-1"
+    assert before_retry[key_name].endswith(f"|web=auto:{backend}|web_mcp={int(backend in ('builtin', 'hybrid'))}")
+    assert storage.get_settings()[key_name] == before_retry[key_name]
+    assert storage.get_settings()[id_name] == before_retry[id_name]
+    assert seen[1].web_backend == "off" and not seen[1].allow_native_tools
+    assert not seen[1].app_mcp_web and not seen[1].web_mcp
+    assert stored_reply(mid) == "收到。"
+    chat_events(new_message("继续聊天"))
+    assert [turn.session_id for turn in seen] == ["", "thread-1", "thread-1"]
+    assert [turn.web_backend for turn in seen] == [backend, "off", backend]
+    with storage.database() as db:
+        counts = telemetry.event_summary(db)
+    assert counts["memory_retry"] == counts["memory_verified"] == 1
+    assert {event: n for event, n in counts.items() if event.startswith("thread_rebuilt_")} == {
+        "thread_rebuilt_cold_start": 1,
+    }
+
+
+@pytest.mark.parametrize("separator", ["\n", "\n\n", "\n说明完毕。\n"])
+def test_numbered_progress_and_open_followup_do_not_create_card(home, monkeypatch, separator):
+    request = "请汇报验证情况"
+    reply = "验证结果：\n1. 静态检查通过\n2. 单测全部通过" + separator + "接下来你希望怎么推进？"
+    assert not delivery.expects_card(request, reply)
+    assert delivery.card_from_choice_text(reply) is None
+
+    def run(*args, **kwargs):
+        yield {"finish": {"reply": reply, "tool_calls": [], "decision": None}}
+
+    monkeypatch.setattr(web.agent, "run_turn", run)
+    monkeypatch.setattr(web.agent.aux_llm, "complete", lambda *_, **__: pytest.fail("not an option list"))
+    mid = new_message(request)
+    assert chat_events(mid) == [{"delta": reply}]
+    assert delivery.saved_card(mid) == (None, reply)
+
+
+@pytest.mark.parametrize("reply", [
+    "结果：\n1. 验证通过\n2. 无失败\n\n请选择：\n1. 继续验证\n2. 先暂停",
+    "后续方案：\nA. 继续验证\nB. 先暂停\n\n你想选哪项？",
+])
+def test_choice_card_uses_only_adjacent_contiguous_options(reply):
+    assert delivery.expects_card("下一步", reply)
+    card = delivery.card_from_choice_text(reply)
+    assert [opt["label"] for opt in card["questions"][0]["options"]] == ["继续验证", "先暂停"]
+
+
+@pytest.mark.parametrize("reply", [
+    "请选择：\n1. 继续验证\n正文说明\n2. 先暂停",
+    "请选择：\n```\n1. 继续验证\n2. 先暂停\n```",
+    "1. 继续验证\n2. 先暂停\n> 旧消息\n你选哪项？",
+    "请选择：\n1. 继续验证\n2. 继续验证",
+    "请选择：\n1.5 秒\n2.5 秒",
+])
+def test_card_rejects_split_quoted_or_duplicate_options(reply):
+    assert delivery.card_from_choice_text(reply) is None
+
+
+def test_runtime_summary_has_one_snapshot_across_concurrent_provider_insert(home):
+    def save(provider):
+        trace = telemetry.Trace()
+        trace.add_usage({"input_tokens": 30, "cached_input_tokens": 8, "context_tokens": 42})
+        with storage.database() as writer:
+            trace.save(writer, provider, "default", "ok")
+
+    save("codex")
+    with storage.database() as db:
+        class ConcurrentReader:
+            inserted = False
+
+            def execute(self, sql):
+                cursor = db.execute(sql)
+                if not self.inserted and "FROM runtime_traces" in sql:
+                    self.inserted = True
+                    save("claude")
+                return cursor
+
+        reader = ConcurrentReader()
+        [before] = telemetry.summary(reader)
+        assert reader.inserted and before["provider"] == "codex"
+        assert before["main_context_p95"] == 42 and before["main_avg_uncached_input_tokens"] == 22
+        claude, codex = telemetry.summary(db)
+        assert [claude["provider"], codex["provider"]] == ["claude", "codex"]
+        assert claude["main_context_p50"] == 42 and claude["main_avg_uncached_input_tokens"] == 22
+
+
+def test_handoff_counts_rule_fallback_only_when_creating_rule_summary(home):
+    new_message("第一轮", reply="处理完毕。")
+    with storage.database() as db:
+        first = compaction.prepare_handoff("codex", "default", "claude", "default", db)
+    assert first["compaction_id"] is None
+    new_message("第二轮", reply="也已处理。")
+    with storage.database() as db:
+        second = compaction.prepare_handoff("claude", "default", "codex", "default", db)
+        assert db.execute("SELECT quality FROM session_compactions WHERE id=?", (second["compaction_id"],)).fetchone()[0] == "rule"
+        assert telemetry.event_summary(db) == {"context_rotated_model": 2, "summary_rule_fallback": 1}
+
+
+def test_memory_retry_hides_plugin_and_unrelated_builtin_discovery(home, monkeypatch):
+    discoveries = []
+
+    def plugin_schemas():
+        discoveries.append(True)
+        return [{"function": {"name": "sample_plugin", "description": "Sample plugin", "parameters": {}}}]
+
+    monkeypatch.setattr(app_mcp, "_plugin_schemas", plugin_schemas)
+    def search(query, ctx):
+        return app_mcp.execute_mcp_call("search_tools", {"query": query}, ctx)["tools"]
+
+    assert search("sample_plugin", {})[0]["name"] == "sample_plugin"
+    ctx = {"memory_delivery_retry": True}
+    assert not search("sample_plugin", ctx)
+    assert not search("dispatch_subtask", ctx)
+    assert search("manage_profile", ctx)[0]["name"] == "manage_profile"
+    assert discoveries == [True]
+    assert "dispatch_subtask" not in {tool.name for tool in app_mcp.list_mcp_tools(ctx)}
+    assert not app_mcp.execute_mcp_call("invoke_app_tool", {"name": "sample_plugin"}, ctx)["ok"]
+
+
+def test_streamed_model_error_precedes_missing_card_warning(home, monkeypatch):
+    mid = new_message()
+
+    def fail(*args, **kwargs):
+        yield {"delta": "已经完成部分验证。", "live": True}
+        raise TimeoutError("simulated")
+
+    monkeypatch.setattr(web.agent, "run_turn", fail)
+    frames = chat_events(mid)
+    assert not any("decision" in event for event in frames)
+    streamed = "".join(event["delta"] for event in frames if "delta" in event)
+    assert streamed == stored_reply(mid)
+    assert streamed.index("模型调用超时") < streamed.index("本轮未能交付选项卡")
+    with storage.database() as db:
+        assert telemetry.event_summary(db)["card_missing"] == 1
+
+
+def test_native_tool_followup_keeps_deferred_callback_checkpoint(home, monkeypatch):
+    seen = fake_native(monkeypatch)
+    anchor = new_message("执行测试", reply="已派发。")
+    callback, *_ = add_callback_burst(anchor, 300, "queued-callback")
+    mid = new_message("工具调用续轮")
+    with storage.database() as db:
+        envelope = harness.assemble_prompt(db, domain=None, turn={"id": mid}, text_for_model="工具调用续轮")
+    prefix = envelope.prefix_hash
+    key = f"codex|default||{prefix}|mcp=1"
+    state = {"session_id": "thread-1", "session_key": key}
+    revisions = {callback: {"deferred": True}}
+    cli_chat._save_native_session("codex", key, "thread-1", mid, revisions)
+
+    list(cli_chat.stream(
+        "codex", "default", [{"role": "system", "content": envelope.static_prefix},
+                             {"role": "user", "content": "工具调用续轮"}], [],
+        prefix_hash=prefix, session_state=state, mcp_turn_ctx={"turn": {"id": mid}},
+        native_prompt=cli_chat.NativePrompt(envelope, mid=mid),
+    ))
+    assert seen[0].session_id == "thread-1" and "queued-callback" not in seen[0].user_text
+    assert cli_chat._load_native_session_meta("codex", key)[2] == revisions

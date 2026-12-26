@@ -365,11 +365,12 @@ def execute_mcp_call(
         turn["_checks"] = [tuple(item) for item in turn["_checks"] if isinstance(item, (list, tuple)) and len(item) == 2]
     blocked = set(ctx.get("blocked_tools") or [])
     plugin_only = ctx.get("plugin_only") is True
+    memory_retry = bool(ctx.get("memory_delivery_retry"))
     events_file = str(ctx.get("events_file") or "")
     call_id = f"mcp_{uuid.uuid4().hex[:10]}"
 
     # Accept legacy calls without advertising a second option-card tool.
-    if name == "reply_user" and not plugin_only and not ctx.get("memory_delivery_retry"):
+    if name == "reply_user" and not plugin_only and not memory_retry:
         raw_body = str(args.get("body") or "").strip()
         if not raw_body:
             return {"ok": False, "error": "body 不能为空"}
@@ -403,14 +404,16 @@ def execute_mcp_call(
         name = target
         args = target_args
 
-    if name in blocked or (ctx.get("memory_delivery_retry") and name not in {
-        "manage_behavior", "manage_profile", "update_profile", "present_options", "search_tools",
-    }):
+    if name in blocked or (memory_retry and name not in tool_schemas.MEMORY_RETRY_TOOLS):
         return {"ok": False, "error": f"工具「{name}」不适用于本轮"}
 
     if name == "search_tools":
         query = str(args.get("query") or "").strip()
-        found = _search_secondary_tools(query, blocked, plugin_only=plugin_only)
+        if memory_retry:
+            blocked.update(tool_schemas.BUILTIN_TOOL_NAMES - tool_schemas.MEMORY_RETRY_TOOLS)
+        found = _search_secondary_tools(
+            query, blocked, plugin_only=plugin_only, plugin_schemas=[] if memory_retry else None,
+        )
         payload = {
             "ok": True,
             "tools": found,
@@ -525,6 +528,8 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
         listed = ctx.get("core_tools")
         exposed = tool_schemas.CORE_TOOLS if listed is None else set(listed)
     blocked = set(ctx.get("blocked_tools") or [])
+    if ctx.get("memory_delivery_retry"):
+        exposed = exposed & tool_schemas.MEMORY_RETRY_TOOLS
     tools: list[types.Tool] = []
     for schema in tool_schemas.TOOLS:
         fn = schema["function"]
@@ -581,7 +586,7 @@ async def main() -> None:
         if active is None:
             return []
         tools = list_mcp_tools(active)
-        if web is not None:
+        if web is not None and not active.get("memory_delivery_retry"):
             allowed = web_names.difference(active.get("blocked_tools") or ())
             tools.extend(tool for tool in await web.list_web_tools() if tool.name in allowed)
         return tools
@@ -594,7 +599,8 @@ async def main() -> None:
         if active is None:
             return _mcp_result(name, {"ok": False, "error": "当前没有运行中的主会话轮次"})
         window = active.get("context_window", 128_000)
-        if web is not None and name in web_names and name not in (active.get("blocked_tools") or ()):
+        if (web is not None and not active.get("memory_delivery_retry")
+                and name in web_names and name not in (active.get("blocked_tools") or ())):
             result = await web.call_web_tool(name, arguments, context_window=window)
             return _mcp_result(name, result)
 
