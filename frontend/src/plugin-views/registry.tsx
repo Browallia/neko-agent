@@ -222,6 +222,8 @@ function ScopedWorkbench({ slot, plugin, api, subscribeEvents, authSignal, hash,
         onUnauthorized: () => controller.abort() }),
       viewIds: (plugin.manifest.views ?? []).map(view => view.id),
       actions: {
+        renderSubtasks: slot.isolation === "trusted_esm" && current.current.actions.renderSubtasks
+          ? (...args) => current.current.actions.renderSubtasks!(...args) : undefined,
         compose: value => current.current.actions.compose(value),
         writeHash: value => current.current.actions.writeHash(value),
         openHostRoute: value => current.current.actions.openHostRoute(value),

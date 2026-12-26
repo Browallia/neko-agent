@@ -146,7 +146,8 @@ function TopicContent({ topic: t, locate, quote, update, dismiss, toggle }: Turn
             {s.conclusion && <p>{s.conclusion}</p>}
             <div className="topic-actions">
               {s.result_message_id && <button onClick={() => locate(s.result_message_id!)}>{tr("查看回传结果")} <ArrowUpRight aria-hidden="true" /></button>}
-              <button onClick={() => locate(s.anchor_message_id || s.message_id)}>{tr("定位派发原文")} <ArrowUpRight aria-hidden="true" /></button>
+              {(s.anchor_message_id || s.message_id) != null &&
+                <button onClick={() => locate((s.anchor_message_id || s.message_id)!)}>{tr("定位派发原文")} <ArrowUpRight aria-hidden="true" /></button>}
             </div>
           </li>)}</ol> : <p className="topic-detail-empty">{tr("暂无后台子任务")}</p>}
         </section>

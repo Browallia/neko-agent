@@ -506,8 +506,10 @@ async def webhook(plugin_id: str, endpoint: str, request: Request):
 
 @router.post(INTERNAL_PLUGIN_PATH)
 async def internal_mcp(request: Request):
-    from backend.agent.tools import execute_tool
+    from backend.agent.tools import GLOBAL_TASK_TOOLS, execute_tool
     from backend.knowledge import skills
+    from backend.runtime.adapters.process import wait_or_cancel
+    from backend.runtime.app_mcp import lookup_grant, worker_tool
     from backend.safety.broker import get_approval_broker
     from backend.safety.policy import SafetyContext, safety_context
 
@@ -519,7 +521,8 @@ async def internal_mcp(request: Request):
         raise HTTPException(403, "仅允许本机回环调用")
     provided = request.headers.get("x-pa-safety-secret", "")
     expected = get_approval_broker().hook_secret
-    if not hmac.compare_digest(provided.encode(), expected.encode()):
+    grant = lookup_grant(provided)
+    if grant is None and not hmac.compare_digest(provided.encode(), expected.encode()):
         raise HTTPException(403, "内部秘钥校验失败")
     try:
         body = await request.json()
@@ -528,6 +531,54 @@ async def internal_mcp(request: Request):
     if not isinstance(body, dict):
         raise HTTPException(400, "无效的 MCP 请求")
     operation = body.get("operation")
+    if grant is not None:
+        turn, lead = grant
+        if grant is not lookup_grant(provided):
+            raise HTTPException(403, "工具授权已失效")
+        if lead is not None:
+            if (
+                operation != "project_tool" or not isinstance(body.get("name"), str)
+                or not isinstance(body.get("arguments"), dict)
+                or not isinstance(body.get("call_id"), str)
+                or not lead.access.active() or lead.cancel.is_set() or lead.closed.is_set()
+            ):
+                raise HTTPException(403, "项目工具未授权")
+            try:
+                return await wait_or_cancel(
+                    lead.invoke(body["name"], body["arguments"], body["call_id"]), lead.closed
+                )
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                raise HTTPException(409, "项目运行已停止") from None
+        if operation == "discover":
+            return {"schemas": [s for s in get_host().schemas() if worker_tool(s["function"]["name"])]}
+        if operation != "invoke" or not isinstance(body.get("name"), str) or not worker_tool(body["name"]):
+            raise HTTPException(403, "执行任务不能使用此工具")
+        body = {
+            "name": body["name"], "arguments": body.get("arguments"),
+            "message_id": turn.get("id"), "subtask_id": turn.get("subtask_id"),
+            "attempt": turn.get("attempt"),
+        }
+    if operation == "main_task":
+        execution = getattr(request.app.state, "chat_execution", None)
+        name, args = body.get("name"), body.get("arguments")
+        mid, known = body.get("message_id"), body.get("known_tasks")
+        if (
+            not execution or not execution.safety or execution.cancel_token.is_cancelled
+            or type(mid) is not int or mid not in (execution.root_message_id, execution.reply_message_id)
+            or not isinstance(name, str) or name not in GLOBAL_TASK_TOOLS
+            or not isinstance(args, dict) or not isinstance(known, list)
+            or not all(type(tid) is int for tid in known)
+        ):
+            raise HTTPException(403, "当前主会话没有此任务操作权限")
+        turn = {
+            "id": execution.reply_message_id, "_trust_turn_id": execution.root_message_id,
+            "_known_tasks": set(known),
+        }
+        with safety_context(execution.safety):
+            _, result, summary, subtask = await asyncio.to_thread(execute_tool, name, args, turn)
+        return {"result": result, "summary": summary, "subtask": subtask}
     if operation == "routing_snapshot":
         return runtime_registry.routing_snapshot()
     if operation == "read_skill":
@@ -577,6 +628,10 @@ async def internal_mcp(request: Request):
         ctx.turn_key = f"msg:{execution.root_message_id}"
         ctx.cancel_token = execution.cancel_token
         ctx.emit_event = execution.emit
+    if "continue_with" in args and not (
+        execution and ctx.scope_type == "main_chat" and ctx.emit_event and not execution.cancel_token.is_cancelled
+    ) and "continuation:signal" in service.binding(name)[0].manifest["permissions"]:
+        raise HTTPException(403, "请在当前主会话中安排后续动作")
     bridge_turn = {"id": message_id} if type(message_id) is int else {}
     if type(body.get("trust_turn_id")) is int:
         bridge_turn["_trust_turn_id"] = body["trust_turn_id"]

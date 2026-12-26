@@ -1,0 +1,175 @@
+"""Integration of dispatch, real Git worktrees, resume, and the public cards."""
+
+import asyncio
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+from pydantic import ValidationError
+
+from backend.agent import agent
+from backend.core import config, storage
+from backend.runtime import subtask_review, subtasks
+
+
+def git(path, *args):
+    return subprocess.check_output(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            *args,
+        ],
+        cwd=path,
+        text=True,
+    ).strip()
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    root = tmp_path.resolve() / "agent"
+    monkeypatch.setattr(config, "ROOT", root)
+    monkeypatch.setattr(storage, "ROOT", root)
+    monkeypatch.setattr(storage, "MEM", root / "memory")
+    storage.init()
+    monkeypatch.setattr(
+        subtasks, "resolve_route", lambda *a, **kw: ("codex", "default", None)
+    )
+    monkeypatch.setattr(subtasks, "_classify_terminal", lambda *a, **kw: None)
+    monkeypatch.setattr(subtask_review, "submit", lambda *a, **kw: None)
+    repo = root.parent / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "main")
+    (repo / "app").write_text("base")
+    git(repo, "add", "app")
+    git(repo, "commit", "-m", "initial")
+    calls = []
+
+    async def run(task, messages, *args, **kwargs):
+        path = Path(task["workdir"])
+        calls.append((path, (path / "app").read_text()))
+        (path / "app").write_text(f"task {task['id']}")
+        return subtasks.runners.RunnerResult(text="已完成")
+
+    monkeypatch.setattr(subtasks.runners, "run_subtask", run)
+    return repo, calls
+
+
+def execute(tid):
+    row = subtasks.claim()
+    assert row["id"] == tid
+    asyncio.run(subtasks.execute(row))
+    return subtasks.detail(tid)
+
+
+def test_pin_parallel_tasks_and_report_workspace(project):
+    repo, calls = project
+    base = git(repo, "rev-parse", "HEAD")
+    first = subtasks.enqueue(
+        subtasks.Dispatch(prompt="A", workdir=str(repo), task_kind="code")
+    )
+    turn = {"id": first["message_id"], "domain": "daily"}
+    ok, result, _, _ = agent.execute_tool(
+        "dispatch_subtask",
+        {"prompt": "B", "workdir": str(repo), "base_ref": "main"},
+        turn,
+    )
+    assert ok, result
+    ids = [first["id"], result["subtask_id"]]
+    (repo / "app").write_text("later")
+    git(repo, "commit", "-am", "later")
+    (repo / "app").write_text("user")
+    for tid in ids:
+        task = execute(tid)
+        assert task["status"] == "done", task.get("error")
+        ws = task["workspace"]
+        assert ws["base_sha"] == ws["head_sha"] == base
+        assert ws["base_ref"] == "main"
+        assert ws["dirty"] and ws["changed_files"] == ["app"]
+        assert ws["changed_file_count"] == 1
+        assert ws == subtasks.execution(tid)["workspace"]
+        assert ws == [e for e in subtasks.changes(0) if e["id"] == tid][-1]["workspace"]
+        with storage.database() as db:
+            card = storage.fetch_turn(db, first["message_id"])
+            digest = subtasks.dependency_digest(
+                subtasks.dependency_delivery_rows(db, [tid])
+            )
+            assert base in digest and "有未提交修改" in digest and ws["path"] in digest
+            private = db.execute(
+                "SELECT binding FROM subtask_workspaces WHERE subtask_id=?", (tid,)
+            ).fetchone()[0]
+        assert ws == next(t["workspace"] for t in card["subtasks"] if t["id"] == tid)
+        assert json.loads(private)["owner"] not in json.dumps(
+            [card, task, subtasks.execution(tid)]
+        )
+    assert len({path for path, _ in calls}) == 2
+    assert all(old == "base" and path != repo for path, old in calls)
+    assert (repo / "app").read_text() == "user"
+
+
+def test_resume_does_not_switch_or_recreate_checkout(project):
+    repo, calls = project
+    tid = subtasks.enqueue(subtasks.Dispatch(prompt="A", workdir=str(repo)))["id"]
+    assert execute(tid)["status"] == "done"
+    path = calls[0][0]
+    subtasks.send_message(tid, "继续")
+    assert execute(tid)["status"] == "done"
+    assert calls[1] == (path, f"task {tid}")
+    git(path, "switch", "-c", "elsewhere")
+    subtasks.send_message(tid, "继续")
+    failed = execute(tid)
+    assert failed["status"] == "failed" and "工作树" in failed["error"]
+    assert len(calls) == 2
+    assert "head_sha" not in failed["workspace"]
+    assert git(path, "branch", "--show-current") == "elsewhere"
+
+
+def test_reject_ambiguous_sources_and_keep_review_read_only(project):
+    repo, _ = project
+    git(repo, "branch", "feature")
+    for args in (
+        {"task_kind": "code"},
+        {"workdir": str(repo)},
+        {"workdir": str(repo), "base_ref": "missing"},
+        {"workdir": str(repo), "task_mode": "review", "base_ref": "main"},
+    ):
+        with pytest.raises(HTTPException) as error:
+            subtasks.enqueue(subtasks.Dispatch(prompt="A", **args))
+        assert error.value.status_code == 422
+    with pytest.raises(ValidationError):
+        subtasks.Dispatch(prompt="A", workdir=str(repo) + " ")
+    tid = subtasks.enqueue(
+        subtasks.Dispatch(
+            prompt="review", workdir=str(repo), task_mode="review", task_kind="code"
+        )
+    )["id"]
+    with storage.database() as db:
+        assert not db.execute(
+            "SELECT 1 FROM subtask_workspaces WHERE subtask_id=?", (tid,)
+        ).fetchone()
+
+
+def test_missing_code_binding_cannot_resume_in_source(project):
+    repo, calls = project
+    task = subtasks.enqueue(subtasks.Dispatch(prompt="A", workdir=str(repo), task_kind="code"))
+    with storage.database() as db:
+        db.execute("DELETE FROM subtask_workspaces WHERE subtask_id=?", (task["id"],))
+    stopped = execute(task["id"])
+    assert stopped["status"] == "failed" and "工作区" in stopped["error"]
+    assert not calls and (repo / "app").read_text() == "base"
+
+
+@pytest.mark.parametrize("configured,expected", [
+    ("danger-full-access", "workspace-write"), ("workspace-write", "workspace-write"),
+    ("read-only", "read-only"),
+])
+def test_isolated_sandbox_never_widens(monkeypatch, configured, expected):
+    monkeypatch.setattr(config, "CODEX_SANDBOX", configured)
+    assert subtasks.runners.subtask_sandbox({"_isolated_checkout": True}) == expected
+    assert subtasks.runners.subtask_sandbox({}) == configured

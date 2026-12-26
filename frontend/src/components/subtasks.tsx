@@ -25,10 +25,12 @@ import {
   mergeThreadMessages,
   stepKindMeta,
   statusLabels,
+  workspaceSummary,
   type SubtaskMessage,
   type SubtaskModelFallback,
   type SubtaskStats,
   type SubtaskStep,
+  type SubtaskWorkspace,
 } from "../lib/subtask-ui";
 import { Fragment, type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
@@ -108,7 +110,10 @@ export type Subtask = {
   quota_fallback_from?: string;
   model_fallback?: SubtaskModelFallback;
   id: number;
-  message_id: number;
+  message_id: number | null;
+  owner?: string;
+  execution_status?: keyof typeof statusLabels;
+  delivery_status?: string;
   source_message_id?: number | null;
   depends_on?: number[] | null;
   depends_on_json?: string | null;
@@ -135,6 +140,7 @@ export type Subtask = {
   finished_at: string | null;
   delivery_mode?: string;
   workdir?: string | null;
+  workspace?: SubtaskWorkspace;
   progress?: string | null;
   runner_meta?: string | null;
   result_message_id?: number | null;
@@ -194,6 +200,14 @@ const callbackLabels: Record<CallbackStatus, string> = {
   get waiting_auth() { return tr("等待授权"); },
 };
 
+function deliveryWarning(task: Subtask) {
+  if (task.status !== "done" && task.status !== "failed") return;
+  const outcome = task.delivery_status;
+  if (outcome === "blocked" || outcome === "partial" || outcome === "waiting_auth" || outcome === "failed") {
+    return callbackLabels[outcome];
+  }
+}
+
 const blockerLabels: Record<BlockerKind, string> = {
   none: "",
   get code() { return tr("代码可修"); },
@@ -218,13 +232,14 @@ export function ContinuationBanner({ turn }: { turn: Pick<Turn, "content" | "con
     : meta?.status === "failed" ? tr("未完成") : meta?.status === "cancelled" ? tr("已停止") : "";
   const linked = tasks.slice(0, 2).map(task => tr("#{0}（{1}）", task.id, callbackLabels[task.callback_status])).join(tr("、"));
   const label = [
-    id === undefined ? tr("自动续跑") : tr("自动续跑 #{0}", id), status,
+    meta?.event_summary ? tr("已收到关注的动态") : id === undefined ? tr("自动续跑") : tr("自动续跑 #{0}", id), status,
     linked && `${linked}${tasks.length > 2 ? tr(" 等 {0} 项", tasks.length) : ""}`,
   ].filter(Boolean).join(" · ");
   const caption = <><RotateCcw aria-hidden="true" /><span>{label}</span></>;
   return instruction ? <details className="continuation-banner">
     <summary>{caption}<ChevronDown aria-hidden="true" /></summary>
-    <div className="continuation-instruction">{instruction}</div>
+    {meta?.event_summary && <div className="continuation-instruction">{tr("收到的动态 · {0}", meta.event_summary)}</div>}
+    <div className="continuation-instruction">{meta?.event_summary ? tr("此前安排 · {0}", instruction) : instruction}</div>
   </details> : <div className="continuation-banner"><div>{caption}</div></div>;
 }
 
@@ -534,7 +549,7 @@ export function TaskTrack({ tasks, children, label = tr("子任务") }: { tasks:
   const [expanded, setExpanded] = useState(true);
   const id = useId();
   const grouped = tasks.length > 1;
-  const completed = tasks.filter(task => task.status === "done").length;
+  const completed = tasks.filter(task => task.status === "done" && !deliveryWarning(task)).length;
   const attention = tasks.find(task => task.status === "waiting_approval")
     ?? tasks.find(task => task.status === "failed");
   return (
@@ -574,6 +589,62 @@ export type BoardRow = {
   relationship?: string;
   matched?: boolean;
 };
+
+function WorkspacePath({ label, path }: { label: string; path: string }) {
+  const [copyState, setCopyState] = useState<"copied" | "failed">();
+  useEffect(() => {
+    if (!copyState) return;
+    const timer = window.setTimeout(() => setCopyState(undefined), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copyState]);
+
+  const copyLabel = copyState === "copied" ? tr("{0}路径已复制", label) : tr("复制{0}路径", label);
+  return <>
+    <dt>{label}</dt>
+    <dd className="workspace-path">
+      <span>{path}</span>
+      <button type="button" aria-label={copyLabel} title={copyLabel} onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(path);
+          setCopyState("copied");
+        } catch {
+          setCopyState("failed");
+        }
+      }}>
+        {copyState === "copied" ? <Check /> : <Copy />}
+      </button>
+      {copyState === "failed" && <small role="status">{tr("请选中路径手动复制")}</small>}
+    </dd>
+  </>;
+}
+
+function TaskWorkspace({ workspace, defaultOpen = false }: { workspace: SubtaskWorkspace; defaultOpen?: boolean }) {
+  const [open, setOpen] = useState(defaultOpen);
+  const { path, repo, branch, base_ref, base_sha, head_sha, dirty, changed_files } = workspace;
+  return <details className="subtask-workspace" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>
+      <span>{tr("代码工作区")}</span>
+      {!open && <span className="workspace-branch" title={branch}>{branch}</span>}
+      <span>{workspaceSummary(workspace)}</span>
+      <ChevronDown aria-hidden="true" />
+    </summary>
+    {open && <dl>
+      <WorkspacePath label={tr("独立工作树")} path={path} />
+      <WorkspacePath label={tr("原仓库")} path={repo} />
+      <dt>{tr("分支")}</dt><dd>{branch}</dd>
+      <dt>{tr("基线提交")}</dt><dd>{base_ref && `${base_ref} · `}{base_sha}</dd>
+      {head_sha && <><dt>{tr("当前提交")}</dt><dd>{head_sha}</dd></>}
+      {dirty != null && <><dt>{tr("未提交修改")}</dt><dd>{dirty ? tr("有") : tr("无")}</dd></>}
+      {!!changed_files?.length && <>
+        <dt>{tr("变更文件")}</dt>
+        <dd className="workspace-files">
+          {changed_files.map((file, index) => <div key={index}>{file}</div>)}
+          {(workspace.changed_file_count ?? 0) > changed_files.length && <small>{tr("仅显示前 {0} 个文件", changed_files.length)}</small>}
+        </dd>
+      </>}
+    </dl>}
+  </details>;
+}
 
 export function TaskCard({
   task,
@@ -630,7 +701,8 @@ export function TaskCard({
             ? safeSnapshot(task.error) || tr("执行未完成 · 点击查看错误详情")
             : tr("任务已停止 · 点击继续对话或重试");
 
-  const statusLabel = pendingApprovals.length ? tr("待确认") : (board ? boardStatusLabels : statusLabels)[status];
+  const warning = deliveryWarning(task);
+  const statusLabel = pendingApprovals.length ? tr("待确认") : warning ?? (board ? boardStatusLabels : statusLabels)[status];
   const actions = <>
     {isActive && <button type="button" className="subtask-stop-btn" disabled={blocked} onClick={() => act("cancel")}>
       <Square />{tr("停止")}
@@ -648,7 +720,7 @@ export function TaskCard({
     : hasActionLine ? actionLine : "";
 
   return (
-    <div className={`subtask-capsule ${status}${board ? " board-row" : ""}`}
+    <div className={`subtask-capsule ${warning ? "failed" : status}${board ? " board-row" : ""}`}
       data-task-located={located ? task.id : undefined}
       data-match={board?.matched === undefined ? undefined : board.matched ? "yes" : "no"}>
       <button type="button" className="subtask-bar" aria-haspopup="dialog"
@@ -656,7 +728,7 @@ export function TaskCard({
         onClick={() => setExpanded(true)}>
         <span className={"subtask-indicator " + status} aria-hidden="true">
           {status === "queued" ? <Clock3 /> : status === "paused_budget" ? <Pause /> : isActive ? <span className="subtask-pulse-dot" />
-            : status === "done" ? <Check /> : status === "failed" ? <AlertCircle /> : <Slash />}
+            : warning ? <AlertCircle /> : status === "done" ? <Check /> : status === "failed" ? <AlertCircle /> : <Slash />}
         </span>
         <span className="subtask-title">{board && <span className="board-task-id">#{task.id} </span>}{safeSnapshot(task.title)}</span>
         <span className="subtask-meta">
@@ -691,6 +763,7 @@ export function TaskCard({
         </div>
       )}
 
+      {task.workspace && <TaskWorkspace workspace={task.workspace} />}
       {!board && task.report_path &&
         <ReportChip id={task.id} filename={task.report_path} chars={task.report_chars} json={json} footer />}
       {expanded && createPortal(
@@ -964,7 +1037,7 @@ export function ExecutionDrawer({
         <div className="execution-title-wrap">
           <strong className="execution-title">#{task.id} {task.title}</strong>
           <span className={"execution-status-pill " + task.status}>
-            {task.waiting_auth ? tr("等待授权") : statusLabels[task.status]}
+            {task.waiting_auth ? tr("等待授权") : deliveryWarning(task) ?? statusLabels[task.status]}
           </span>
         </div>
         <div className="execution-header-actions">
@@ -1059,6 +1132,7 @@ export function ExecutionDrawer({
               )}
             </section>
 
+            {task.workspace && <TaskWorkspace workspace={task.workspace} defaultOpen />}
             {task.quota_fallback_from && (
               <p className="subtask-note">
                 {runnerLabels[task.quota_fallback_from] || task.quota_fallback_from}{" "}

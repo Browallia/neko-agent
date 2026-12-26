@@ -318,6 +318,13 @@ def validate_sandbox_html(html: str, *, extra_secrets: tuple[str, ...] = ()) -> 
     return redacted
 
 
+def view_link(link: Any) -> dict[str, str]:
+    # Navigation is additionally scoped to the installed plugin's own route by the host UI.
+    if isinstance(link, str) and re.fullmatch(r"#[a-z][a-z0-9-]{1,31}(?:/[a-zA-Z0-9_-]{1,96})?", link):
+        return {"deep_link": link}
+    return {}
+
+
 def sanitize_view_payload(
     raw: ViewPayload | dict[str, Any],
     *,
@@ -430,6 +437,7 @@ def sanitize_view_payload(
         "as_of": _clip_str(data.get("as_of"), 48),
         "fallback_markdown": _clip_str(data.get("fallback_markdown"), 2000),
         "ask_prompt": _clip_str(data.get("ask_prompt"), 300),
+        **view_link(data.get("deep_link")),
         "live_render": bool(live_render),
         "rendered": True,
     }

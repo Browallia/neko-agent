@@ -96,7 +96,11 @@ TOOLS = [
                     },
                     "workdir": {
                         "type": "string",
-                        "description": "Local CLI only",
+                        "description": "Local CLI working directory. For Git development use the absolute repository root. The host creates an isolated worktree.",
+                    },
+                    "base_ref": {
+                        "type": "string",
+                        "description": "Local branch or full commit for Git writes. Required when multiple branches exist.",
                     },
                     "depends_on": {
                         "type": "array",

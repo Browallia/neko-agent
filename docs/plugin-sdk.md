@@ -164,3 +164,7 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 - **命名空间隔离**：发布前缀必须与当前插件 ID 派生命名空间一致（例如 `neko-plugin-forge-collab` 仅可发布 `forge_collab.*`），禁止发布宿主保留命名空间（`approval.*`、`subtask.*`、`decision.*`、`todo.*`、`echo.*`、`dreaming.*`、`briefing.*`、`host.*`、`system.*`、`plugin.*`、`security.*`、`auth.*`、`runtime.*`、`channel.*`）或其他插件的事件。
 - **有界投递与脱敏**：`data` 须为有界、仅字符串键的 JSON 安全映射（嵌套深度 ≤ 6、单层项数 ≤ 256、总节点数 ≤ 1024、序列化体积 ≤ 64 KiB，拒绝循环引用、DAG 体积爆炸与非有限浮点），经全局凭据脱敏后在宿主事件循环线程中投递（支持从工作线程安全调用）；按发布插件限流（60 次/分钟），自动阻断自触发、双插件乒乓循环与超过 4 跳的因果链。
 - **返回值语义**：仅当至少一个启用中、未熔断且队列未满的订阅插件成功受理该事件时返回 `True`；无可用订阅者、已退役代际（generation）、越权或限流时返回 `False`，调用方可据此降级为提醒卡。
+
+### 接续已授权的主会话动作
+
+声明 `continuation:signal` 后，来源插件可通过 `ctx.continuations` 报告一次性等待的结果或撤回等待。只需提醒时继续使用 Attention。详见[插件关注与主会话接续](watch-delivery.md)。

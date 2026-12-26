@@ -887,7 +887,7 @@ def recall_experience_digest(
     rows = db.execute(
         """SELECT id, title, workdir, status, runner_meta
            FROM subtasks
-           WHERE status IN ('done', 'failed')
+           WHERE owner='main' AND local_analysis=0 AND status IN ('done', 'failed')
              AND runner_meta IS NOT NULL
              AND (? IS NULL OR id != ?)
            ORDER BY id DESC

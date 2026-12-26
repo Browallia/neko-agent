@@ -408,6 +408,8 @@ class ApprovalBroker:
             if not row:
                 raise KeyError("审批请求不存在")
             existing = _row_to_dict(row)
+            if existing["session_key"].startswith("lead:") and decision_scope == "rule":
+                raise ValueError("项目审批不能设为全局规则")
             if decision_state.check(
                 guard, decision_state.approval_state(existing), existing, row["idempotency_key"],
                 compatible_replay=decision_scope == row["decision_scope"],

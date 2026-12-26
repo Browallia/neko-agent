@@ -156,6 +156,7 @@ tests/*
 !tests/test_dreaming_plugin_digest.py
 
 !tests/test_theme_css_sanitizer.py
+!tests/test_workspace_dispatch.py
 
 !tests/test_custom_watches.py
 !tests/test_delivery_gate.py

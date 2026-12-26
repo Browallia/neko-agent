@@ -10,6 +10,7 @@ import { resolveBuiltInThemeAsset, resolveThemeAsset, subscribeThemeAssets, them
 import { AttentionCards } from "./components/attention-cards";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   Workflow,
@@ -1187,6 +1188,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     return () => cancelAnimationFrame(frame);
   }, [panel, taskFocus, taskFilter, tasks, boardExpansion]);
   function taskCard(task: Subtask, board?: BoardRow) {
+    const messageId = task.result_message_id || task.anchor_message_id || task.message_id;
+    const [pluginId, resource] = (task.owner ?? "").split("/");
+    const route = resource && workspaceNav?.find(slot => slot.plugin_id === pluginId)?.route_hash;
+    const link = route && workbenchLink(pluginId, route + "/" + encodeURIComponent(resource));
     return (
       <TaskCard
         key={task.id}
@@ -1204,10 +1209,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           mutate("subtasks/" + task.id + "/" + action, body ?? {}, "POST")
         }
         onLocate={
-          board
+          board && (link || messageId)
             ? () => {
                 dismissDialog(drawer.current);
-                go("主会话", task.result_message_id || task.anchor_message_id || task.message_id);
+                if (link) go(link);
+                else if (messageId) go("主会话", messageId);
               }
             : undefined
         }
@@ -1928,7 +1934,20 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     if (link) go(link);
   }
 
+  const [taskMount, setTaskMount] = useState<{ element: HTMLElement; rows: Subtask[]; pluginId: string }>();
   const workbenchActions: WorkbenchActions = {
+    renderSubtasks(element, items) {
+      if (!workspaceSlot || !Array.isArray(items)) throw Error("无法显示任务");
+      const pluginId = workspaceSlot.plugin_id;
+      const rows = items.filter((item): item is Subtask => {
+        const task = item as Partial<Subtask> | null;
+        return !!task && Number.isSafeInteger(task.id) && typeof task.title === "string"
+          && typeof task.owner === "string" && task.owner.startsWith(pluginId + "/");
+      });
+      const mount = { element, rows, pluginId };
+      setTaskMount(mount);
+      return () => setTaskMount(active => active === mount ? undefined : active);
+    },
     compose(value) {
       if (!go("主会话")) return;
       const next = offerPluginCompose(draft, pluginDraft, value, files.length > 0 || !!quote);
@@ -3442,9 +3461,17 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               toggle={(id, done) => mutate("tasks/" + id, { done })}
               update={updateTopic} dismiss={dismissTopicAction} />
           ) : workspaceSlot && workspacePlugin ? (
+            <>
             <PluginWorkbench slot={workspaceSlot} plugin={workspacePlugin} api={authenticatedFetch} subscribeEvents={subscribeEvents}
               authSignal={workbenchSession.current.signal} hash={workspaceHash} actions={workbenchActions}
               revision={pluginDirectory.workbenchRevisions.get(workspaceSlot.plugin_id) ?? 0} />
+            {taskMount?.pluginId === workspaceSlot.plugin_id && createPortal(
+              <ChatSubtaskCards tasks={taskMount.rows.map(row => {
+                const live = queue.tasks[row.id];
+                if (live?.owner === row.owner && live.attempt >= row.attempt) return live;
+                return row.execution_status ? { ...row, status: row.execution_status } : row;
+              })} renderTask={taskCard} />, taskMount.element)}
+            </>
           ) : wiki ? (
             <Suspense fallback={<p role="status">{tr("正在打开 Wiki…")}</p>}>
               <WikiWorkspace api={api} route={wikiRoute} navigate={openWiki} spaces={wikiSpaces}
@@ -3735,9 +3762,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             <div className="pvc-ui-cards" aria-label={tr("插件看板")}>
                               {t.ui_cards.slice(0, 2).map((card) => (
                                 <PluginViewCard
-                                  key={`${card.plugin_id}:${card.view_id}`}
+                                  key={`${card.plugin_id}:${card.view_id}:${card.deep_link ?? ""}`}
+                                  onOpen={workbenchLink(card.plugin_id, card.deep_link)
+                                    ? () => openWorkbenchLink(card.plugin_id, card.deep_link) : undefined}
                                   card={card}
                                   renderView={renderPluginView}
+                                  subscribeEvents={subscribeEvents}
                                   surface="chat_card"
                                   onAsk={(prompt) => {
                                     setDraft(prompt);

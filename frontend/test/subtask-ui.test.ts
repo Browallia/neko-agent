@@ -15,6 +15,7 @@ import {
   mergeExecutionSteps,
   mergeThreadMessages,
   stepKindMeta,
+  workspaceSummary,
   type SubtaskMessage,
   type SubtaskStep,
 } from "../src/lib/subtask-ui.ts";
@@ -89,6 +90,16 @@ test("card stats and duration/token formatters produce compact readable labels",
     buildCardStatsText({ step_count: 7, files_count: 3, tokens: 18420 }),
     "7 步 · 3 文件 · 18.4K tok",
   );
+});
+
+test("workspace distinguishes missing snapshots, file changes and uncommitted edits", () => {
+  const workspace = { repo: "/src", path: "/tasks/42", branch: "task/42", base_sha: "abc1234" };
+  assert.equal(workspaceSummary(workspace), "暂无快照");
+  assert.equal(workspaceSummary({ ...workspace, head_sha: "def5678", dirty: false }), "暂无文件清单");
+  assert.equal(workspaceSummary({ ...workspace, changed_files: [], dirty: false }), "无文件变更");
+  assert.equal(workspaceSummary({ ...workspace, changed_files: [], dirty: true }), "有未提交修改");
+  assert.equal(workspaceSummary({ ...workspace, changed_files: ["src/a", "src/b"], dirty: false }), "变更 2 个文件");
+  assert.equal(workspaceSummary({ ...workspace, changed_files: ["src/a"], changed_file_count: 126 }), "变更 126 个文件");
 });
 
 test("drawer message builder and optimistic thread reconciliation", () => {

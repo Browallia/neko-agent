@@ -353,6 +353,24 @@ TOOL_LABELS = {
 }
 
 
+TASK_INTERVENTIONS = frozenset({"send_subtask_message", "cancel_subtask", "retry_subtask"})
+GLOBAL_TASK_TOOLS = TASK_INTERVENTIONS | {"list_subtasks", "get_subtask_result"}
+
+
+def plugin_tool_risk(binding):
+    package, tool, _ = binding
+    risk = tool["risk_level"]
+    if risk in ("L0", "L1") and not package.official and any(
+        p == "network:private" or p.startswith("network:outbound")
+        for p in package.manifest["permissions"]
+    ):
+        # Package permissions describe capability, not the effects of each tool.
+        if tool.get("uses_network") or tool.get("side_effect") in ("write", "external_write"):
+            return "L2"
+        return None
+    return risk
+
+
 def execute_tool(
     name: str,
     args: dict,
@@ -366,37 +384,37 @@ def execute_tool(
     """Execute a registered tool safely. Returns (ok, payload, summary, created_subtask)."""
     from backend.plugins import manager as plugins
     from backend.plugins.secrets import redact_data
+    from backend.runtime.lead import PROJECT_PLUGIN, TASK_TOOLS
+    from backend.safety.policy import (
+        SafetyContext,
+        bound_safety_context,
+        get_policy_engine,
+    )
 
     service = plugins.host()
     binding = service.binding(name) if service else None
+    caller = bound_safety_context()
+    base_ctx = caller or SafetyContext()
+    # A main message also carries subtask_id once it has dispatched its first task.
+    # A default SafetyContext is suitable for policy, not a global access grant.
+    main = caller is not None and caller.scope_type == "main_chat" and caller.subtask_id is None
+    if caller is not None and not main:
+        if not binding or getattr(binding[0], "id", None) == PROJECT_PLUGIN:
+            return False, {"ok": False, "error": "执行任务不能再派发或管理项目"}, "工具不可用", None
+    if (name in TASK_TOOLS or name in GLOBAL_TASK_TOOLS) and {
+        "owner", "owner_id", "request_id", "dispatch_key",
+    }.intersection(args):
+        return False, {"ok": False, "error": "任务来源由宿主指定"}, "任务来源无效", None
     if plugin_only and binding is None:
         return False, {"ok": False, "error": "插件工具已停用或不存在"}, "插件不可用", None
-    risk = None
+    risk = plugin_tool_risk(binding) if binding else None
     if binding:
-        package, tool, _ = binding
-        risk = tool["risk_level"]
-        if risk in ("L0", "L1") and not package.official and any(
-            p == "network:private" or p.startswith("network:outbound")
-            for p in package.manifest["permissions"]
-        ):
-            # Package permissions describe what the plugin may do. Classify
-            # each tool by its own effects or fall back to MCP name semantics.
-            external_effect = tool.get("uses_network") or tool.get("side_effect") in (
-                "write", "external_write",
-            )
-            risk = "L2" if external_effect else None
         args = redact_data(args)
     tool_label = TOOL_LABELS.get(name, "执行操作")
     try:
         from backend.runtime.adapters.process import get_current_cancel_token
         from backend.safety.broker import get_approval_broker
-        from backend.safety.policy import (
-            SafetyContext,
-            get_policy_engine,
-            get_safety_context,
-        )
 
-        base_ctx = get_safety_context()
         mid = turn.get("id") if isinstance(turn, dict) else None
         eff_ctx = SafetyContext(
             scope_type=base_ctx.scope_type,
@@ -404,7 +422,7 @@ def execute_tool(
             subtask_id=base_ctx.subtask_id,
             subtask_attempt=base_ctx.subtask_attempt,
             session_key=base_ctx.session_key or "main",
-            turn_key=f"msg:{mid}" if mid is not None else base_ctx.turn_key,
+            turn_key=f"msg:{mid}" if mid is not None and base_ctx.scope_type == "main_chat" else base_ctx.turn_key,
             workdir=base_ctx.workdir,
             adapter="app_tool",
             emit_event=base_ctx.emit_event,
@@ -468,13 +486,37 @@ def execute_tool(
                     None,
                 )
         if binding:
+            from backend.plugins import continuation as signals
+
+            package = binding[0]
+            resumable = signals.PERMISSION in getattr(package, "manifest", {}).get("permissions", ())
+            plan = None
+            if resumable and "continue_with" in binding[1]["parameters"]["properties"]:
+                if not main or not mid or turn.get("_background_app_mcp") or not signals.enabled(service, package.id):
+                    raise ValueError("只有主会话可以管理此关注")
+                if "continue_with" in args:
+                    from uuid import uuid4
+
+                    # Arm first. The source sees only a host-issued handle, never the instruction.
+                    ref = uuid4().hex
+                    body = continuations.EventSchedule(wait_for_event=f"{package.id}:{ref}",
+                                                       instruction=args["continue_with"])
+                    plan = continuations.schedule(mid, body)
+                    args = {**args, "continue_with": ref}
             external = memory_trust.plugin_is_external(binding)
             if external:
                 storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, f"plugin:{name}")
+            accepted = False
             try:
                 result = service.invoke_sync(name, args, binding)
+                accepted = bool(result.get("ok"))
+                if plan and accepted:
+                    result["plan_id"] = plan["id"]
             except plugins.PluginError as exc:
                 return False, {"ok": False, "error": str(exc)}, "插件调用失败", None
+            finally:
+                if plan and not accepted:
+                    continuations.cancel(plan["id"])
             if isinstance(result, dict) and "_ui_view" in result:
                 raw_ui_view = result.pop("_ui_view", None)
                 card = service.resolve_tool_ui_view_sync(binding[0], raw_ui_view)
@@ -638,6 +680,15 @@ def execute_tool(
                 if result.get("historical"):
                     payload["wiki_page"].update(space_slug=result["space_slug"], as_of=result["resolved_sha"])
             return True, payload, echo_summary, None
+        if name in TASK_INTERVENTIONS:
+            with database() as db:
+                target = db.execute(
+                    "SELECT owner FROM subtasks WHERE id=?", (int(args["subtask_id"]),)
+                ).fetchone()
+            if not target or (target["owner"] != "main" and not main):
+                raise ValueError("该任务不在当前会话中")
+            project_task = target["owner"] != "main"
+
         if name == "schedule_continuation":
             plan = continuations.schedule(turn["id"], continuations.Schedule.model_validate(args))
             if plan["status"] == "failed":
@@ -685,7 +736,8 @@ def execute_tool(
                 title=str(title).strip() if title else None,
                 target_provider=provider,
                 target_model=str(model).strip() if model else None,
-                workdir=str(workdir).strip() if workdir else None,
+                workdir=workdir,
+                base_ref=args.get("base_ref"),
                 delivery_mode="callback",
                 task_kind=args.get("task_kind"),
                 task_mode=raw_mode,
@@ -715,16 +767,18 @@ def execute_tool(
             limit = max(1, min(20, int(args.get("limit") or 8)))
             with database() as db:
                 rows = db.execute(
-                    """SELECT id, title, target_provider, target_model, target_effort, status,
+                    """SELECT id, owner, title, target_provider, target_model, target_effort, status,
                               created_at, started_at, finished_at, progress, error,
                               report_path, workdir, task_mode, runner_meta,
                               result, coalesce(result,'') AS result_preview
                        FROM subtasks
-                       WHERE (? IS NULL OR status=?)
+                       WHERE (? OR owner='main') AND (? IS NULL OR status=?)
                        ORDER BY id DESC LIMIT ?""",
-                    (status, status, limit),
+                    (main, status, status, limit),
                 ).fetchall()
             items = [dict(r) for r in rows]
+            if any(item["owner"] != "main" for item in items):
+                storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, "system:subtask_result")
             for item in items:
                 item["delivery_status"] = subtasks.delivery_status(item)
                 item["blocker_kind"] = subtasks.blocker_kind(item)
@@ -753,8 +807,10 @@ def execute_tool(
                 )
             include_steps = bool(args.get("include_steps", False))
             tail_live_chars = max(0, min(8000, int(args.get("tail_live_chars", 1000))))
-            storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, "system:subtask_result")
             row = subtasks.detail(tid)
+            if row.get("owner", "main") != "main" and not main:
+                raise ValueError("该任务不在当前会话中")
+            storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, "system:subtask_result")
             exec_data = subtasks.execution(tid)
             raw_steps = [
                 {
@@ -807,6 +863,7 @@ def execute_tool(
                     "ok": True,
                     "subtask": {
                         "id": row["id"],
+                        "owner": row.get("owner", "main"),
                         "title": row["title"],
                         "status": row["status"],
                         "delivery_status": exec_data["delivery_status"],
@@ -824,6 +881,7 @@ def execute_tool(
                         "steps": raw_steps[-12:] if include_steps else [],
                         "live_buffer": subtasks.safe_detail(live_buf, row.get("workdir")) if live_buf else "",
                         "closeout": closeout_data,
+                        "workspace": exec_data.get("workspace"),
                         "waiting_auth": exec_data["delivery_status"] == "waiting_auth",
                         "error": subtasks.safe_detail(row.get("error"), row.get("workdir")),
                         "created_at": row["created_at"],
@@ -850,9 +908,12 @@ def execute_tool(
             retry = subtasks.RetryBody.model_validate({
                 "fresh": args.get("fresh"), "target_model": args.get("target_model"),
             })
-            row = subtasks.retry_for_turn(
-                tid, turn["id"], fresh=bool(retry.fresh), target_model=retry.target_model
-            )
+            if project_task:
+                row = subtasks.retry(tid, body=retry)
+            else:
+                row = subtasks.retry_for_turn(
+                    tid, turn["id"], fresh=bool(retry.fresh), target_model=retry.target_model
+                )
             return (
                 True,
                 {
@@ -879,8 +940,9 @@ def execute_tool(
                 tid,
                 content,
                 mode=mode,
-                source="main_chat",
-                anchor_message_id=turn.get("id"),
+                # The personal assistant may steer a project, not claim its reply.
+                source="auto" if project_task else "main_chat",
+                anchor_message_id=None if project_task else turn.get("id"),
             )
             row = res["subtask"]
             action_text = {

@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shlex
 import time
 import uuid
@@ -191,6 +192,24 @@ def _extract_turn_reply(
     return "".join(fallback_chunks).strip()
 
 
+def _thread_id(result, turn: RuntimeTurn) -> str:
+    """Validate the resume response before publishing a session or sending input."""
+    thread = result.get("thread") if isinstance(result, dict) else None
+    value = thread.get("id") if isinstance(thread, dict) else None
+    if not isinstance(value, str) or not value:
+        raise RuntimeFailure("Codex 未返回有效 thread_id")
+    if turn.project_tools or turn.require_session:
+        try:
+            actual = str(uuid.UUID(value))
+            expected = str(uuid.UUID(turn.session_id)) if turn.session_id else None
+        except ValueError:
+            raise RuntimeFailure("Codex 会话编号无效，已停止执行") from None
+        if expected and actual != expected:
+            raise RuntimeFailure("Codex 返回的会话与已绑定会话不匹配，已停止执行")
+        return actual
+    return value
+
+
 class CodexAppServerAdapter:
     """Native Codex app-server adapter over local stdio JSON-RPC."""
 
@@ -228,19 +247,31 @@ class CodexAppServerAdapter:
             custom_key,
         )
 
-    def external_mcp_configured(self, workdir):
+    def _mcp_configs(self, workdir):
         # User and workspace config can expose server tools that call app_mcp
         # before the CLI streams a notification. Be conservative about merges.
         workspace = Path(workdir).resolve()
-        for home in (self._codex_home(), *(p / ".codex" for p in (workspace, *workspace.parents))):
+        for home in (Path("/etc/codex"), self._codex_home(), *(p / ".codex" for p in (workspace, *workspace.parents))):
             settings = codex_catalog._read_codex_toml(home)
             servers = settings.get("mcp_servers", {})
-            if isinstance(servers, dict) and any(
-                name not in (APP_MCP_NAME, MCP_NAME) and isinstance(value, dict) and value.get("enabled", True)
-                for name, value in servers.items()
-            ):
-                return True
-        return False
+            if isinstance(servers, dict):
+                yield from servers.items()
+
+    def external_mcp_configured(self, workdir):
+        return any(
+            name not in (APP_MCP_NAME, MCP_NAME) and isinstance(value, dict) and value.get("enabled", True)
+            for name, value in self._mcp_configs(workdir)
+        )
+
+    def _project_overrides(self, workdir):
+        # Codex merges TOML tables: `mcp_servers={}` does not clear lower layers.
+        argv = ["-c", "features.apps=false", "-c", "features.plugins=false",
+                "-c", "features.code_mode=false"]
+        for name, _ in self._mcp_configs(workdir):
+            if name == APP_MCP_NAME or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise RuntimeFailure("本机 MCP 配置与项目工具冲突，无法隔离运行")
+            argv.extend(["-c", f"mcp_servers.{name}.enabled=false"])
+        return argv
 
     def native_web_capability(self, turn: RuntimeTurn) -> NativeCapability:
         model = (turn.model or "").strip()
@@ -447,6 +478,14 @@ class CodexAppServerAdapter:
         if turn.web_backend and not allow_native_tools and not turn.auxiliary:
             search_mode = "live" if turn.web_backend in ("native", "hybrid") else "disabled"
             argv.extend(["-c", f'web_search="{search_mode}"'])
+        if turn.isolated_checkout and allow_native_tools and turn.sandbox == "workspace-write":
+            # Do not inherit a user's broader network or extra write grants.
+            argv.extend(["-c", "sandbox_workspace_write.network_access=false",
+                         "-c", "sandbox_workspace_write.writable_roots=[]"])
+        if turn.project_tools:
+            if allow_native_tools or turn.web_mcp or not turn.app_mcp_context:
+                raise RuntimeFailure("项目工具配置不可用")
+            argv.extend(self._project_overrides(turn.workdir))
         app_web = bool(turn.web_mcp and turn.app_mcp_context and turn.app_mcp_web)
         if turn.web_mcp and not app_web:
             argv.extend(codex_mcp_args(turn.trust_turn_id))
@@ -465,7 +504,7 @@ class CodexAppServerAdapter:
         midloop = turn.midloop_steer if not control and not use_bridge else None
 
         async with (
-            codex_deepseek.bridge(model, argv, base_env, allow_tools=allow_native_tools,
+            codex_deepseek.bridge(model, argv, base_env, allow_tools=allow_native_tools or turn.project_tools,
                                   metered_request=turn.metered_request)
             if use_bridge
             else nullcontext(base_env)
@@ -503,18 +542,18 @@ class CodexAppServerAdapter:
                         )
                         resumed = True
                     except (ValueError, RuntimeFailure):
-                        if turn.require_session:
+                        if turn.require_session or turn.project_tools:
                             raise RuntimeFailure("无法安全续接已绑定的原生会话，已阻止新建独立会话") from None
                         thread_result = None
 
                 if thread_result is None:
+                    if turn.require_session or (turn.project_tools and turn.session_id):
+                        raise RuntimeFailure("缺少已绑定的 Codex 会话，已停止执行")
                     thread_result = await rpc.request(
                         "thread/start", thread_opts, cancel_event=cancel_event
                     )
 
-                thread_id = (thread_result.get("thread") or {}).get("id")
-                if not isinstance(thread_id, str) or not thread_id:
-                    raise RuntimeFailure("Codex 未返回有效 thread_id")
+                thread_id = _thread_id(thread_result, turn)
                 yield RuntimeEvent("session", thread_id, {"resumed": resumed})
                 yield RuntimeEvent("progress", "已就绪，正在分析任务…")
 

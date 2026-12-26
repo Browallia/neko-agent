@@ -18,6 +18,7 @@ from starlette.requests import ClientDisconnect
 
 from backend.core import auth_token, events, storage
 from backend.plugins import (
+    continuation,
     digest_bus,
     package_store,
     preferences,
@@ -51,6 +52,7 @@ from backend.plugins.sdk import (
 from backend.plugins.skill_bridge import SkillBridge
 from backend.plugins.tool_bridge import ToolBridge
 from backend.runtime.codex_profiles import HostCodexProfileFactory
+from backend.runtime.lead import PROJECT_PLUGIN, ProjectAccess
 from backend.runtime.provider_registry import registry as runtime_registry
 
 logger = logging.getLogger(__name__)
@@ -70,6 +72,7 @@ class PluginManager:
         bind_port: int | None = None,
     ):
         self.runtime_executor = runtime_executor
+        self._task_pump = None
         self.root = root
         self.builtins = BUILTINS if builtins is None else builtins
         self.directory = root / "plugins"
@@ -372,6 +375,7 @@ class PluginManager:
             perform=self.perform,
             note_result=self.note_result,
         )
+        projects = ProjectAccess(self, generation) if package.id == PROJECT_PLUGIN else None
         secrets.register(package.id, package.secrets.values())
         try:
             if not package.audit_complete:
@@ -409,6 +413,8 @@ class PluginManager:
                     data_dir=data_dir,
                     secret_store=self.vault,
                     runtime_executor=self.runtime_executor,
+                    projects=projects,
+                    continuations=continuation.Signals(self, generation) if continuation.PERMISSION in permissions else None,
                     host_info=self.runtime_info,
                     host_credentials=self._service_credentials,
                     changed=partial(self.changed, package.id),
@@ -463,6 +469,36 @@ class PluginManager:
             ]
         self.rebuild_tools()
         self.rebuild_skills()
+        if projects and projects.active() and self._task_pump is None:
+            from backend.runtime import owned_tasks
+
+            self._task_pump = asyncio.create_task(owned_tasks.pump(self.deliver_task))
+
+    async def deliver_task(self, owner, payload):
+        """A receipt is valid only for the currently authorized plugin generation."""
+        refused = {"accepted": False, "status": "failed"}
+        if not isinstance(owner, str):
+            return refused
+        plugin_id, _, project_id = owner.partition("/")
+        package = self.packages.get(plugin_id)
+        if plugin_id != PROJECT_PLUGIN or not package or not package.generation:
+            return refused
+        access = ProjectAccess(self, package.generation)
+        try:
+            access.owner(project_id)
+            handler = getattr(package.instance, "on_task_delivery", None)
+            if not callable(handler):
+                return refused
+            receipt = await self.perform(package, package.instance, handler, project_id, payload)
+            if (
+                access.active() and isinstance(receipt, dict)
+                and type(receipt.get("accepted")) is bool
+                and receipt.get("status") in ("queued", "running", "done", "failed", "archived")
+            ):
+                return receipt
+        except (PermissionError, ValueError, PluginError, HTTPException, ClientDisconnect):
+            pass
+        return refused
 
     def _service_credentials(self):
         return tuple(
@@ -605,6 +641,10 @@ class PluginManager:
 
     async def close(self):
         async with self.lock:
+            if self._task_pump is not None:
+                self._task_pump.cancel()
+                await asyncio.gather(self._task_pump, return_exceptions=True)
+                self._task_pump = None
             for package in self.packages.values():
                 await self.unload(package)
 

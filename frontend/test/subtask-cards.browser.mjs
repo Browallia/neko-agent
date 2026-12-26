@@ -16,6 +16,13 @@ const parallel = [
   task(3, 2, "刷新文档"),
   task(2, 2, "一个很长的任务标题用于检查窄屏不被内容撑宽", "running", { depends_on: [1], progress: "正在核对进度" }),
 ];
+const workspace = {
+  path: `/Users/dev/独立工作树/${"worktree".repeat(12)}/task 2`,
+  repo: `/Users/dev/Projects/${"repository".repeat(10)}`,
+  branch: `task/${"branch".repeat(16)}`, base_ref: "main", base_sha: "a".repeat(40),
+};
+const snapshot = { ...workspace, head_sha: "b".repeat(40), dirty: false,
+  changed_files: [`src/${"component".repeat(12)}.tsx`, "test/card.ts"] };
 const mixed = [
   task(9, 3, "发布向量检索性能对比报告", "done", { report_path: "report.md", report_chars: 12400,
     step_count: 43, runner_meta: '{"duration_ms":272000}' }),
@@ -38,17 +45,20 @@ async function checkCards(page, url, width, theme, palette) {
     localStorage.theme = theme;
     localStorage.palette = palette;
   }, [theme, palette]);
+  const running = { ...parallel[1], workspace };
+  const items = [singleton, parallel[0], running, ...mixed];
   await page.route("**/api/**", route => {
-    const path = new URL(route.request().url()).pathname;
+    const { pathname: path, searchParams } = new URL(route.request().url());
     if (path === "/api/events") return route.fulfill({ contentType: "text/event-stream", body: 'data: {"type":"sync"}\n\n' });
     const data = {
       "/api/messages": { ...stats, messages }, "/api/chat/stats": stats,
-      "/api/subtasks": { items: [singleton, ...parallel, ...mixed], cursor: 0, routes: {} },
+      "/api/subtasks": { items, cursor: 0, routes: {} },
       "/api/subtasks/9/report": { title: "向量检索性能对比", content: "报告正文", chars: 12400 },
-      "/api/subtasks/events": [], "/api/subtasks/2/execution": { ...parallel[1], steps: [], messages: [] },
+      "/api/subtasks/events": searchParams.get("after") === "0" ? [{ ...mixed[1], event_id: 1, workspace: snapshot }] : [],
+      "/api/subtasks/2/execution": { ...running, workspace: snapshot, steps: [], messages: [] },
       "/api/tasks": [], "/api/spaces": [], "/api/briefing": { cards: [] },
     };
-    return route.fulfill({ json: data[path] ?? { items: [] } });
+    return route.fulfill({ json: data[path] ?? items.find(task => path === `/api/subtasks/${task.id}`) ?? { items: [] } });
   });
 
   await page.goto(url);
@@ -160,21 +170,69 @@ async function checkCards(page, url, width, theme, palette) {
   assert.ok(await fold.evaluate(el => !el.inert));
   await page.waitForFunction(id => document.getElementById(id)?.clientHeight > 0, foldId);
 
+  await checkWorkspace(page, parallelCards, mixedCards, width, theme, palette);
+  assert.deepEqual(errors, []);
+}
+
+async function checkWorkspace(page, parallelCards, mixedCards, width, theme, palette) {
+  const narrow = width === 390 && theme === "light" && palette === "tide";
+  if (narrow) await page.setViewportSize({ width: 320, height: 844 });
+  const doneWorkspace = mixedCards.locator(".done .subtask-workspace");
+  assert.match(await doneWorkspace.innerText(), /变更 2 个文件/);
+  assert.doesNotMatch(await doneWorkspace.innerText(), /已合入|验证通过/);
+  const cardWorkspace = parallelCards.locator(".subtask-workspace");
+  const summary = cardWorkspace.locator("summary");
+  assert.equal(await parallelCards.locator(".done .subtask-workspace").count(), 0);
+  assert.match(await summary.innerText(), /暂无快照/);
+  for (const header of [summary, doneWorkspace.locator("summary")]) {
+    assert.ok(await header.evaluate(node => node.scrollWidth <= node.clientWidth && node.clientHeight <= 44));
+  }
+  assert.equal(await cardWorkspace.locator("dl").isVisible(), false);
+  await summary.press("Enter");
+  await cardWorkspace.getByText(workspace.path, { exact: true }).waitFor();
+  assert.ok(await cardWorkspace.getByText(workspace.repo, { exact: true }).isVisible());
+  assert.doesNotMatch(await cardWorkspace.innerText(), /无文件变更|未提交修改|当前提交/);
+  if (palette === "tide" && theme === "light") {
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    for (const [label, path] of [["独立工作树", workspace.path], ["原仓库", workspace.repo]]) {
+      await cardWorkspace.getByRole("button", { name: `复制${label}路径` }).click();
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), path);
+    }
+  }
+  assert.equal(await page.locator("dialog.execution[open]").count(), 0);
   await parallelCards.locator(".running .subtask-bar").click();
   const drawer = page.locator("dialog.execution[open]");
-  await drawer.waitFor();
+  const detail = drawer.locator(".subtask-workspace");
+  await detail.getByText(snapshot.head_sha, { exact: true }).waitFor();
+  const text = await detail.innerText();
+  for (const value of [snapshot.branch, snapshot.base_ref, snapshot.base_sha, ...snapshot.changed_files, "变更 2 个文件"]) {
+    assert.ok(text.includes(value), value);
+  }
+  assert.doesNotMatch(text, /已合入|验证通过|暂无快照/);
+  const expandedOverflow = await page.locator(".subtask-capsule, .execution-scroll, .subtask-workspace, .subtask-workspace :is(dl, dd, summary)")
+    .evaluateAll(nodes => nodes.filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.outerHTML.slice(0, 90)));
+  assert.deepEqual(expandedOverflow, []);
   await page.keyboard.press("Escape");
   await drawer.waitFor({ state: "hidden" });
-  assert.deepEqual(errors, []);
+  if (narrow) {
+    await page.locator(".active-tasks-pill").click();
+    const board = page.locator(".subtask-board-drawer");
+    const row = board.locator(".board-row.running");
+    await row.locator(".subtask-workspace summary").click();
+    await row.getByText(workspace.path, { exact: true }).waitFor();
+    assert.ok(await board.evaluate(el => [...el.querySelectorAll(".board-row, .subtask-workspace, .workspace-path")]
+      .every(node => node.scrollWidth <= node.clientWidth + 1)));
+  }
 }
 
 test("chat subtask cards and dependency tracks fit both layouts in every palette and mode", async t => {
   const server = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)),
+    configLoader: "runner", cacheDir: "test/.vite/subtask-cards",
     server: { host: "127.0.0.1", port: 0, hmr: false, watch: null } });
   await server.listen();
   t.after(() => server.close());
   const url = `http://127.0.0.1:${server.httpServer.address().port}`;
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL });
   t.after(() => browser.close());
   for (const width of [1280, 390]) {
     for (const theme of ["light", "dark"]) {

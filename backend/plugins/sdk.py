@@ -229,6 +229,7 @@ class ViewPayload:
     fallback_markdown: str = ""
     status: Literal["ok", "empty", "error"] = "ok"
     ask_prompt: str = ""
+    deep_link: str = ""
 
 
 PROVIDER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
@@ -362,14 +363,35 @@ async def _noop():
     pass
 
 
-@dataclass
+@dataclass(frozen=True)
 class RuntimeExecutionPort:
     executor: Callable | None = None
+    _projects: Any = field(default=None, repr=False, kw_only=True)
 
-    async def run_turn(self, *args, **kwargs):
+    async def run_turn(self, task, context_messages, on_progress, cancel_event, *args, **kwargs):
         from backend.runtime import runners
 
-        return await (self.executor or runners.run_subtask)(*args, **kwargs)
+        task = dict(task)
+        if {"owner", "_lead", "_plugin_mcp"}.intersection(task):
+            raise PermissionError("运行身份和工具由宿主指定")
+        executor = self.executor or runners.run_subtask
+        if "owner_id" in task:
+            if self._projects is None:
+                raise PermissionError("插件没有项目负责人权限")
+            return await self._projects.run(
+                executor, task, context_messages, on_progress, cancel_event, *args, **kwargs
+            )
+        return await executor(task, context_messages, on_progress, cancel_event, *args, **kwargs)
+
+    def list_tasks(self, project_id: str) -> list[dict]:
+        """Return the host's current tasks for one project owned by this plugin."""
+        if self._projects is None:
+            raise PermissionError("插件没有项目任务访问权限")
+        return self._projects.list_tasks(project_id)
+
+    def caller_owner(self) -> str | None:
+        """Only set during a host-authorized project tool invocation."""
+        return self._projects.caller_owner() if self._projects else None
 
     def resolve_route(
         self,
@@ -452,6 +474,11 @@ class RemoteEndpoint:
     ephemeral: bool = False
 
 
+class ContinuationPort(Protocol):
+    def signal(self, ref: str, *, event_id: str, summary: str) -> Literal["accepted", "duplicate", "inactive", "retry"]: ...
+    def cancel(self, ref: str) -> bool: ...
+
+
 @dataclass
 class PluginContext:
     plugin_id: str
@@ -477,6 +504,7 @@ class PluginContext:
     _invalidate_digest_cache: Callable[[], None] | None = field(
         default=None, repr=False, compare=False, kw_only=True
     )
+    continuations: ContinuationPort | None = field(default=None, repr=False, kw_only=True)
     _emit_domain_event: Callable[[str, Mapping[str, Any]], bool] | None = field(
         default=None, repr=False, compare=False, kw_only=True
     )
@@ -878,6 +906,7 @@ __all__ = [
     "VIEW_DECLARATIVE_BLOCKS",
     "ViewPayload",
     "ViewRenderContext",
+    "ContinuationPort",
     "WebhookRequest",
     "atomic_write_text",
     "extract_closeout",

@@ -988,6 +988,7 @@ def load_manifest(package: Path):
                     "http:webhook",
                     "runtime:invoke",
                     "attention:publish",
+                    "continuation:signal",
                 }
                 or (
                     "service" in capabilities

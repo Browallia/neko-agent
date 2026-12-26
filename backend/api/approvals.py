@@ -87,6 +87,8 @@ async def internal_pre_tool(request: Request, body: PreToolHookBody):
     provided = request.headers.get("x-pa-safety-secret", "")
     if not provided or not hmac.compare_digest(provided, broker.hook_secret):
         raise HTTPException(403, "内部安全秘钥校验失败")
+    if body.session_key.startswith("lead:") or body.turn_key.startswith("lead:"):
+        raise HTTPException(403, "项目授权仅允许由宿主发起")
 
     tool_name = body.tool_name
     source = "mcp" if tool_name.lower().startswith("mcp_") else "cli_hook"

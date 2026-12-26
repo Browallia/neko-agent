@@ -212,6 +212,7 @@ export type CallbackMeta = {
 };
 
 export type ContinuationMeta = {
+  event_summary?: string;
   plan_id: number;
   trigger_mode: "all_done" | "all_succeeded";
   hop_count: number;
@@ -334,6 +335,7 @@ export type PluginViewCardData = {
   params?: Record<string, unknown>;
   interactive_params?: Record<string, unknown>;
   as_of?: string;
+  deep_link?: string;
   fallback_markdown?: string;
   ask_prompt?: string;
   live_render?: boolean;

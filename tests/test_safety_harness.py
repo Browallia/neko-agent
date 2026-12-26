@@ -795,3 +795,12 @@ def test_inline_python_checks_resolved_cache_target(safety_env):
     command = """python3 -c 'from pathlib import Path; Path("build/data").unlink()'"""
     result = safety_env["policy"].evaluate("run_command", {"command": command}, cwd=str(workspace))
     assert result.level == "L2"
+
+
+def test_subtask_publish_needs_approval(safety_env):
+    from backend.safety.policy import SafetyContext, safety_context
+
+    with safety_context(SafetyContext(scope_type="subtask", subtask_id=42)):
+        for cmd in ("git push", "git -C . push origin HEAD:develop", "git -c push.default=current push"):
+            decision = safety_env["policy"].evaluate("run_command", {"command": cmd}, cwd=str(safety_env["workspace"]))
+            assert decision.level == "L2", decision.rule_id

@@ -42,8 +42,7 @@ class TerminalClaimResult:
     tripped_plan_ids: tuple[int, ...] = ()
 
 
-class Schedule(BaseModel):
-    wait_for_subtask_ids: Annotated[list[TaskId], Field(min_length=1, max_length=32)]
+class _Instruction(BaseModel):
     instruction: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8000)
     ]
@@ -51,6 +50,15 @@ class Schedule(BaseModel):
     max_hops: Annotated[int, Field(strict=True, ge=1, le=DEFAULT_MAX_HOPS)] = (
         DEFAULT_MAX_HOPS
     )
+
+
+class Schedule(_Instruction):
+    wait_for_subtask_ids: Annotated[list[TaskId], Field(min_length=1, max_length=32)]
+
+
+class EventSchedule(_Instruction):
+    # Internal only. Plugin responses can supply a reference, never an instruction.
+    wait_for_event: str = Field(pattern=r"^[a-z0-9_-]{1,100}:[a-f0-9]{32}$")
 
 
 def _now():
@@ -63,6 +71,9 @@ def _public(row):
     plan.pop("progress_snapshot")
     plan.pop("budget_checkpoint")
     plan["wait_for_subtask_ids"] = _decode_dependencies(plan["wait_for_subtask_ids"]) or []
+    ref = plan.pop("wait_for_event")
+    if ref:
+        plan["event_source"] = ref.split(":")[0]
     return plan
 
 
@@ -78,13 +89,14 @@ def _decode_dependencies(serialized):
     return ids
 
 
-def schedule(source_message_id: int, body: Schedule):
+def schedule(source_message_id: int, body: Schedule | EventSchedule):
     from backend.runtime.subtasks import blocker_kind
 
     instruction = body.instruction
     if "\0" in instruction or SECRET.search(instruction):
         raise ValueError("续跑指令包含敏感信息或无效字符")
-    ids = sorted(set(body.wait_for_subtask_ids))
+    event = body.wait_for_event if isinstance(body, EventSchedule) else None
+    ids = [] if event else sorted(set(body.wait_for_subtask_ids))
     serialized = json.dumps(ids)
     stamp = _now()
     with storage.database() as db:
@@ -119,7 +131,11 @@ def schedule(source_message_id: int, body: Schedule):
             (source_message_id, serialized, body.trigger_mode, instruction),
         ).fetchone()
         if previous:
+            if previous["wait_for_event"] != event:
+                raise ValueError("同一轮中请为不同事件分别说明要继续做的事")
             return _public(previous)
+        if event and db.execute("SELECT 1 FROM continuation_plans WHERE wait_for_event=?", (event,)).fetchone():
+            raise ValueError("该事件已经安排过续跑")
         limit = min(body.max_hops, parent["max_hops"]) if parent else body.max_hops
         hops = parent["hop_count"] if parent else 0
         if hops >= limit:
@@ -142,8 +158,8 @@ def schedule(source_message_id: int, body: Schedule):
         plan = db.execute(
             """INSERT INTO continuation_plans(
                  source_message_id,root_message_id,space_id,wait_for_subtask_ids,trigger_mode,next_instruction,
-                 max_hops,hop_count,created_at,updated_at
-               ) VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+                 max_hops,hop_count,created_at,updated_at,wait_for_event
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
             (
                 source_message_id,
                 root,
@@ -155,6 +171,7 @@ def schedule(source_message_id: int, body: Schedule):
                 hops,
                 stamp,
                 stamp,
+                event,
             ),
         ).fetchone()
         budget_guard.join_continuation(db, root, rows)
@@ -173,7 +190,8 @@ def cancel(plan_id: int):
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
             """UPDATE continuation_plans SET status='cancelled',updated_at=?
-               WHERE id=? AND status='pending' RETURNING *""",
+               WHERE id=? AND (status='pending' OR (wait_for_event IS NOT NULL
+                   AND message_id IS NULL AND status IN ('triggered','paused_budget'))) RETURNING *""",
             (_now(), plan_id),
         ).fetchone()
         if row:
@@ -199,7 +217,8 @@ def listing():
 def _dependencies(db, serialized):
     return db.execute(
         """SELECT * FROM subtasks
-           WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id""",
+           WHERE owner='main' AND local_analysis=0
+             AND id IN (SELECT value FROM json_each(?)) ORDER BY id""",
         (serialized,),
     ).fetchall()
 
@@ -594,7 +613,7 @@ def _evaluate(db, plan_id, *, terminal_task_id=None):
 
     # An earlier evaluation in this transaction may have cancelled this plan.
     plan = db.execute("SELECT * FROM continuation_plans WHERE id=? AND status='pending'", (plan_id,)).fetchone()
-    if plan is None:
+    if plan is None or plan["wait_for_event"]:
         return None
     ids = plan_task_ids(plan)
     if not ids:
@@ -685,6 +704,8 @@ def recover():
                 _settle_missing_turn(db, plan, mid)
             elif turn["reply"] or turn["decision"]:
                 settle_delivery(db, plan["id"], mid)
+            elif plan["wait_for_event"] and not plan["budget_checkpoint"]:
+                settle_delivery(db, plan["id"], mid, "事件处理被中断，请核对已完成的操作。")
         for plan in db.execute(
             """SELECT DISTINCT plan.id,plan.message_id,plan.wait_for_subtask_ids
                FROM messages AS callback
@@ -714,7 +735,7 @@ def has_ready():
         )
 
 
-def next_turn():
+def next_turn(*, source_enabled=None):
     """Called under the main-chat lock. Reuse any turn created before a restart."""
     from backend.runtime import subtasks
 
@@ -734,6 +755,10 @@ def next_turn():
                 if turn["reply"] or turn["decision"]:
                     settle_delivery(db, plan["id"], mid)
                     continue
+            event = plan["wait_for_event"]
+            if event and source_enabled and not source_enabled(event.split(":")[0]):
+                _settle(db, plan["id"], "事件来源已停用")
+                continue
             provider, model = _budget_route()
             pipeline = budget_guard.canonical_pipeline(db, f"chain:{plan['root_message_id']}")
             tier = budget_guard.classify_billing_tier(provider, model)
@@ -756,6 +781,10 @@ def next_turn():
             turn["_budget_plan"] = plan["id"]
             if plan["budget_checkpoint"]:
                 turn["_budget_checkpoint"] = json.loads(plan["budget_checkpoint"])
+            if event:
+                turn["_continuation_context"] = json.loads(plan["dependency_context"])
+                storage.mark_turn_tainted(mid, "plugin:" + event.split(":")[0], db=db)
+                return plan["id"], turn
             attempts = subtasks.continuation_delivery_attempts(db, plan_task_ids(plan))
             images = media.continuation_images(db, attempts)
             turn["_continuation_context"] = (
@@ -808,6 +837,11 @@ def settle_delivery(db, plan_id, mid, error=None, *, stopped=False, attempts=Non
     if not reply.strip() and not turn["decision"] and not stopped:
         error = error or i18n.ui_text(db, "chat.no_reply")
     _settle(db, plan_id, error, stopped=stopped)
+    if plan["wait_for_event"]:
+        if error and not reply:
+            db.execute("UPDATE messages SET reply=? WHERE id=?", (error, mid))
+            storage.sync_message_fts(db, mid)
+        return
     ids = plan_task_ids(plan)
     if error or stopped:
         rows = subtasks.release_deferred_callbacks(db, ids, inline=True)
