@@ -3,6 +3,8 @@
 import asyncio
 import json
 import socket
+from contextlib import AsyncExitStack
+from itertools import islice, zip_longest
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -21,6 +23,9 @@ PATH = "/api/voice/transcribe"
 AUDIO_BYTES = 8 * 1024 * 1024
 BODY_BYTES = 9 * 1024 * 1024
 RESPONSE_BYTES = 64 * 1024
+UPSTREAM_TIMEOUT = 20
+CONNECT_TIMEOUT = 4
+MAX_CONNECT_ATTEMPTS = 3
 MIME = {
     b"audio/webm": "webm",
     b"audio/mp4": "mp4",
@@ -129,17 +134,28 @@ async def _destination(endpoint):
     host = url.raw_host.decode("ascii")
     if host in config.STT_LOOPBACK:
         # Deliberately don't resolve localhost through the host's DNS policy.
-        address = "127.0.0.1" if host == "localhost" else host
+        addresses = ["127.0.0.1" if host == "localhost" else host]
     else:
         answers = await asyncio.get_running_loop().getaddrinfo(
             host,
             url.port or 443,
             type=socket.SOCK_STREAM,
         )
-        if not answers or not all(is_public_address(row[4][0]) for row in answers):
+        unique = dict.fromkeys(row[4][0] for row in answers)
+        if not unique or not all(is_public_address(address) for address in unique):
             raise HTTPException(400, BAD_DESTINATION)
-        address = answers[0][4][0]
-    return url.copy_with(host=address), url.netloc.decode("ascii"), host
+        # Prefer IPv4, but give both families a chance within the retry budget.
+        v4 = (address for address in unique if ":" not in address)
+        v6 = (address for address in unique if ":" in address)
+        addresses = islice(
+            (address for pair in zip_longest(v4, v6) for address in pair if address),
+            MAX_CONNECT_ATTEMPTS,
+        )
+    return (
+        [url.copy_with(host=address) for address in addresses],
+        url.netloc.decode("ascii"),
+        host,
+    )
 
 
 def _settings():
@@ -153,13 +169,17 @@ def _settings():
 
 
 def _upstream_client():
-    return httpx.AsyncClient(timeout=20, trust_env=False, follow_redirects=False)
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(UPSTREAM_TIMEOUT, connect=CONNECT_TIMEOUT),
+        trust_env=False,
+        follow_redirects=False,
+    )
 
 
 async def _transcribe(endpoint, model, key, data, mime):
     try:
-        async with asyncio.timeout(20):
-            url, authority, sni = await _destination(endpoint)
+        async with asyncio.timeout(UPSTREAM_TIMEOUT):
+            urls, authority, sni = await _destination(endpoint)
             headers = {
                 "Host": authority,
                 "Accept-Encoding": "identity",
@@ -167,19 +187,26 @@ async def _transcribe(endpoint, model, key, data, mime):
             }
             if key:
                 headers["Authorization"] = f"Bearer {key}"
-            async with (
-                _upstream_client() as client,
-                client.stream(
-                    "POST",
-                    url,
-                    headers=headers,
-                    extensions={"sni_hostname": sni},
-                    data={"model": model},
-                    files={
-                        "file": (f"recording.{MIME[mime]}", data, mime.decode("ascii"))
-                    },
-                ) as upstream,
-            ):
+            files = {"file": (f"recording.{MIME[mime]}", data, mime.decode("ascii"))}
+            async with _upstream_client() as client, AsyncExitStack() as stack:
+                for index, url in enumerate(urls, 1):
+                    try:
+                        upstream = await stack.enter_async_context(
+                            client.stream(
+                                "POST",
+                                url,
+                                headers=headers,
+                                extensions={"sni_hostname": sni},
+                                data={"model": model},
+                                files=files,
+                            )
+                        )
+                    except (httpx.ConnectError, httpx.ConnectTimeout):
+                        # Retry only connection failures, never a submitted recording.
+                        if index == len(urls):
+                            raise
+                    else:
+                        break
                 upstream.raise_for_status()
                 if (
                     upstream.headers.get("content-encoding", "identity").lower()

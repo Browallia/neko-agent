@@ -17,7 +17,7 @@ def search_quick(
     limit: int = Query(6, ge=1, le=6),
     semantic: Literal["0", "1"] = "0",
 ):
-    q = q.strip()
+    q = q.replace("\x00", "").strip()
     with storage.readonly_database() as db:
         db.execute("BEGIN")
         groups = quick_search.search(

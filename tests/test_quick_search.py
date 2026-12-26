@@ -1,5 +1,8 @@
 import asyncio
 import json
+from contextlib import contextmanager
+
+import pytest
 
 from backend.core import embeddings, storage
 from backend.knowledge import skills, wiki_engine
@@ -179,3 +182,85 @@ def test_semantic_is_explicit(batch_a_client, monkeypatch):
             assert calls == ["message", "wiki"]
 
     asyncio.run(check())
+
+
+def test_short_literal_and_nul_queries_on_paired_device(batch_a_client, monkeypatch):
+    from backend import app as web
+
+    service = web.app.state.devices
+    token = service.redeem(service.issue()["code"], "phone", "ios")["token"]
+    authenticate = service.authenticate
+    touches = []
+
+    def observe(token, *, touch=True):
+        touches.append(touch)
+        return authenticate(token, touch=touch)
+
+    monkeypatch.setattr(service, "authenticate", observe)
+    with storage.database() as db:
+        mid = message(db, "处理 abcdef 进度")
+        tid = topic(db, "deploy", "部署计划")
+
+    async def check():
+        async with batch_a_client(
+            token, peer="192.0.2.30", host="home.example.com"
+        ) as client:
+            for q, clean in [("b", "b"), ("bc", "bc"), ("bc%00d", "bcd")]:
+                response = await client.get(f"/api/search/quick?scope=messages&q={q}")
+                assert response.status_code == 200, response.text
+                payload = response.json()
+                assert payload["query"] == clean
+                [hit] = payload["groups"]["messages"]
+                assert hit["id"] == str(mid)
+                assert [hit["snippet"][a:b] for a, b in hit["highlights"]] == [clean]
+            empty = await client.get("/api/search/quick?scope=messages&q=%00")
+            assert empty.status_code == 200
+            assert empty.json() == {"query": "", "groups": {"messages": []}}
+            suggestions = await client.get(
+                "/api/mentions/suggest", params={"q": "部\x00署计划", "kind": "topic"}
+            )
+            assert suggestions.status_code == 200
+            assert [item["id"] for item in suggestions.json()["items"]] == [str(tid)]
+
+    asyncio.run(check())
+    assert touches == [False] * 5
+
+
+@pytest.mark.parametrize(
+    "broken", [{"message_fts"}, {"search"}, {"message_fts", "search"}]
+)
+def test_quick_search_isolates_match_errors(batch_a_client, monkeypatch, broken):
+    with storage.database() as db:
+        mid = message(db, "deploy")
+        tid = topic(db, "deploy", "部署 deploy")
+    readonly = storage.readonly_database
+    rejected = set()
+
+    @contextmanager
+    def malformed_match():
+        with readonly() as db:
+
+            class Connection:
+                def execute(self, sql, params=()):
+                    for index in broken:
+                        if f"WHERE {index} MATCH ?" in sql:
+                            rejected.add(index)
+                            return db.execute(sql, ('"unterminated', params[1]))
+                    return db.execute(sql, params)
+
+            yield Connection()
+
+    monkeypatch.setattr(storage, "readonly_database", malformed_match)
+
+    async def check():
+        async with batch_a_client() as client:
+            response = await client.get("/api/search/quick?q=deploy")
+            assert response.status_code == 200, response.text
+            groups = response.json()["groups"]
+            assert [hit["id"] for hit in groups["messages"]] == (
+                [] if len(broken) == 2 else [str(mid)]
+            )
+            assert [hit["id"] for hit in groups["topics"]] == [str(tid)]
+
+    asyncio.run(check())
+    assert rejected == broken

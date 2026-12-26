@@ -211,7 +211,7 @@ def test_dns_is_pinned_and_private_answers_blocked(batch_a_client, monkeypatch):
 
     async def check():
         loop = asyncio.get_running_loop()
-        answers = ["1.1.1.1", "169.254.169.254"]
+        answers = ["1.1.1.1", "1.0.0.1", "8.8.8.8", "9.9.9.9", "169.254.169.254"]
 
         async def lookup(host, port, **kw):
             assert host == "voice.example.com" and port == 444
@@ -227,3 +227,157 @@ def test_dns_is_pinned_and_private_answers_blocked(batch_a_client, monkeypatch):
             assert rejected.status_code == 502 and len(calls) == 1
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    "outcome", ["ipv4-only", "fallback", "exhausted", "read-timeout"]
+)
+def test_dual_stack_tries_distinct_pinned_addresses_within_budget(
+    batch_a_client, monkeypatch, outcome
+):
+    storage.set_settings({"stt_base_url": "https://voice.example.com:444/v1"})
+    v6 = "2606:4700:4700::1111"
+    v4, second_v4 = "1.1.1.1", "1.0.0.1"
+    answers = [v6, v6, v4, v4, second_v4, "2606:4700:4700::1001", "8.8.8.8"]
+    calls, lookups = [], []
+
+    async def lookup(host, port, **kwargs):
+        lookups.append((host, port))
+        return [(None, None, None, None, (ip, port)) for ip in answers]
+
+    def handler(request):
+        address = request.url.host
+        calls.append(address)
+        assert request.headers["host"] == "voice.example.com:444"
+        assert request.extensions["sni_hostname"] == "voice.example.com"
+        assert request.url.path == "/v1/audio/transcriptions"
+        if outcome == "read-timeout":
+            raise httpx.ReadTimeout("response failed", request=request)
+        if (
+            outcome == "ipv4-only"
+            and address == v4
+            or outcome == "fallback"
+            and address == second_v4
+        ):
+            assert b"sample-audio" in request.content
+            return httpx.Response(200, stream=httpx.ByteStream(b'{"text":"ok"}'))
+        failure = httpx.ConnectTimeout if address == v4 else httpx.ConnectError
+        raise failure("connection failed", request=request)
+
+    upstream(monkeypatch, handler)
+
+    async def check():
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+        async with batch_a_client() as client:
+            response = await client.post(
+                voice.PATH, files={"audio": ("a.ogg", b"sample-audio", "audio/ogg")}
+            )
+        if outcome in {"ipv4-only", "fallback"}:
+            assert response.status_code == 200 and response.json()["text"] == "ok"
+        else:
+            assert (
+                response.status_code == 502
+                and response.json()["detail"] == voice.FAILURE
+            )
+
+    asyncio.run(check())
+    assert lookups == [("voice.example.com", 444)]
+    assert calls == (
+        [v4] if outcome in {"ipv4-only", "read-timeout"} else [v4, v6, second_v4]
+    )
+
+
+def test_voice_concurrency_rejects_third_request_and_releases_slots(
+    batch_a_client, monkeypatch
+):
+    setup_voice()
+
+    async def check():
+        ready, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def handler(request):
+            calls.append(request)
+            if len(calls) == 2:
+                ready.set()
+            await release.wait()
+            return httpx.Response(200, stream=httpx.ByteStream(b'{"text":"ok"}'))
+
+        upstream(monkeypatch, handler)
+        async with batch_a_client() as client:
+
+            async def send():
+                return await client.post(
+                    voice.PATH, files={"audio": ("a.ogg", b"ok", "audio/ogg")}
+                )
+
+            pending = [asyncio.create_task(send()) for _ in range(2)]
+            try:
+                await asyncio.wait_for(ready.wait(), timeout=3)
+                busy = await asyncio.wait_for(send(), timeout=3)
+                assert busy.status_code == 429 and len(calls) == 2
+            finally:
+                release.set()
+                admitted = await asyncio.gather(*pending)
+            assert [response.status_code for response in admitted] == [200, 200]
+            assert (await send()).status_code == 200 and len(calls) == 3
+            assert web.app.state.voice_active == 0
+
+    asyncio.run(check())
+
+
+def test_insecure_secrets_permissions_refuse_voice_request(batch_a_client, monkeypatch):
+    setup_voice("private-stt-key")
+    (config.ROOT / "secrets.json").chmod(0o644)
+
+    def unexpected(request):
+        pytest.fail("a request using an insecure credential file reached upstream")
+
+    upstream(monkeypatch, unexpected)
+
+    async def check():
+        async with batch_a_client() as client:
+            failed = await client.post(
+                voice.PATH, files={"audio": ("a.ogg", b"ok", "audio/ogg")}
+            )
+            assert (
+                failed.status_code == 502 and failed.json()["detail"] == voice.FAILURE
+            )
+            assert "private-stt-key" not in failed.text
+
+    asyncio.run(check())
+
+
+def test_paired_voice_authentication_does_not_touch_last_seen(
+    batch_a_client, monkeypatch
+):
+    setup_voice()
+    service = web.app.state.devices
+    token = service.redeem(service.issue()["code"], "phone", "ios")["token"]
+    authenticate = service.authenticate
+    touches = []
+
+    def observe(token, *, touch=True):
+        touches.append(touch)
+        return authenticate(token, touch=touch)
+
+    monkeypatch.setattr(service, "authenticate", observe)
+    upstream(
+        monkeypatch,
+        lambda request: httpx.Response(200, stream=httpx.ByteStream(b'{"text":"ok"}')),
+    )
+
+    async def check():
+        async with batch_a_client(
+            token, peer="192.0.2.25", host="agent.example.com"
+        ) as phone:
+            reply = await phone.post(
+                voice.PATH, files={"audio": ("a.ogg", b"ok", "audio/ogg")}
+            )
+            assert reply.status_code == 200 and reply.json() == {
+                "enabled": True,
+                "text": "ok",
+            }
+
+    asyncio.run(check())
+    assert touches and not any(touches)

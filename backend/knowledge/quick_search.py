@@ -1,6 +1,7 @@
 """Bounded lexical queries shared by quick search and mention suggestions."""
 
 import re
+import sqlite3
 from itertools import chain
 
 from backend.core import retrieval
@@ -75,32 +76,38 @@ def _safe_messages(rows):
     return [dict(row) for row in rows if topics.safe_turn(row)]
 
 
+def _match_messages(db, sql, params):
+    try:
+        return _safe_messages(db.execute(sql, params))
+    except sqlite3.OperationalError:
+        # A rejected MATCH must not prevent other indexes or groups from responding.
+        return []
+
+
 def _messages(db, q, limit, *, semantic):
     columns = "m.id,m.domain,m.content,m.reply,m.created_at,m.filed,m.quoted_text,m.tool_calls"
     pools = []
     expr = retrieval.fts_query(q)
     if expr:
         pools.append(
-            _safe_messages(
-                db.execute(
-                    f"""SELECT {columns}
+            _match_messages(
+                db,
+                f"""SELECT {columns}
             FROM message_fts JOIN messages m ON m.id=message_fts.rowid
             WHERE message_fts MATCH ? AND {MESSAGE_FILTER}
             ORDER BY bm25(message_fts,2.0,1.0),m.id DESC LIMIT ?""",
-                    (expr, limit * 4),
-                )
+                (expr, limit * 4),
             )
         )
     if len(q) >= 3:
         pools.append(
-            _safe_messages(
-                db.execute(
-                    f"""SELECT {columns}
+            _match_messages(
+                db,
+                f"""SELECT {columns}
             FROM search JOIN messages m ON m.id=search.rowid
             WHERE search MATCH ? AND {MESSAGE_FILTER}
             ORDER BY m.id DESC LIMIT ?""",
-                    ('"' + q.replace('"', '""') + '"', limit * 4),
-                )
+                ('"' + q.replace('"', '""') + '"', limit * 4),
             )
         )
     # Trigram MATCH needs three characters. Bound single-character/symbol fallback

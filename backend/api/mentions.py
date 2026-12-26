@@ -14,6 +14,7 @@ def suggest_mentions(
     kind: Literal["all", "topic", "wiki", "skill"] = "all",
     limit: int = Query(12, ge=1, le=30),
 ):
+    q = q.replace("\x00", "").strip()
     with storage.readonly_database() as db:
         db.execute("BEGIN")
-        return {"items": quick_search.suggestions(db, q.strip(), kind, limit)}
+        return {"items": quick_search.suggestions(db, q, kind, limit)}

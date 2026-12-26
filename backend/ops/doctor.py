@@ -131,10 +131,10 @@ def _library(root, *, cli=False):
     path = root / "agent.sqlite3"
     size = path.stat().st_size
     with _readonly_database(root, cli=cli, timeout=0.12) as db:
-        deadline = time.monotonic() + 0.95
-        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 500)
         if size <= 50 * MIB:
             try:
+                deadline = time.monotonic() + 0.95
+                db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 500)
                 integrity = db.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
                 check = "quick_check"
             except sqlite3.OperationalError as exc:
@@ -267,8 +267,11 @@ _LOG_EVENTS = (
     (r"ERROR:\s+Exception in ASGI application", "Server reported a request error"),
 )
 _URL = re.compile(r"\b(https?)://[^\s<>\"']+", re.IGNORECASE)
+# Keep the known local credential basename, not hosts containing that name.
 _DOMAIN = re.compile(
-    r"(?<![\w.])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?![\w.])", re.IGNORECASE
+    r"(?<![\w.])(?!secrets\.json(?![\w.-]))"
+    r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?![\w.])",
+    re.IGNORECASE,
 )
 _IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])")
 _IPV6 = re.compile(
@@ -316,7 +319,8 @@ def _redact(text, root, exact):
         text = text.replace(path, paths[path])
     text = _URL.sub(lambda match: match[1] + "://[已隐藏]", text)
     text = _DOMAIN.sub("[域名已隐藏]", text)
-    text = _IPV6.sub("[IPv6 已隐藏]", text)
+    # Keep a redacted listener address as one token for the log allowlist.
+    text = _IPV6.sub("[IPv6已隐藏]", text)
     return _IPV4.sub(lambda m: ".".join(m[0].split(".")[:2]) + ".x.x", text)
 
 
@@ -413,12 +417,13 @@ def _report(root, view, data, *, mode, duration):
     provider, override = selected or ("unknown", "")
     if provider == "auto":
         provider = _auto_provider(builtin, data.get("preferred_runtime"))
-    active = builtin.get(
-        provider,
-        "ready"
-        if provider_status.get(provider, {}).get("health", {}).get("available")
-        else "unknown",
-    )
+    active = builtin.get(provider, "unknown")
+    if provider not in builtin and provider in provider_status:
+        active = (
+            "ready"
+            if provider_status[provider]["health"]["available"]
+            else "unavailable"
+        )
     if provider == "ollama" and not _ollama_main_configured():
         active = "unconfigured"
     # The technical payload accepts only normalized statuses and known provider identifiers.
@@ -436,6 +441,7 @@ def _report(root, view, data, *, mode, duration):
         for key, value in builtin.items()
     )
     reason += f"; selected={provider if provider in (*builtin, 'local', 'unknown') else 'extension'}"
+    reason += f"; active={active if active in states else 'unknown'}"
     if provider == "local" or active in ("unknown", "configured"):
         card("models", "warn", "当前只能使用本地规则，或还未确认对话模型可用。", reason)
     elif active != "ready":
