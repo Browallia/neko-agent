@@ -33,6 +33,7 @@ from backend.knowledge.router import SECRET, classify, keyword_match
 from backend.plugins.secrets import redact as redact_plugin_secret
 from backend.runtime import (
     agy_catalog,
+    budget_guard,
     closeout,
     codex_catalog,
     codex_deepseek,
@@ -538,6 +539,13 @@ def enqueue_for_message(
                 initial_progress,
             ),
         ).fetchone()
+        chain = db.execute(
+            "SELECT root_message_id FROM continuation_plans WHERE message_id=?", (message_id,),
+        ).fetchone()
+        pipeline = (f"chain:{chain['root_message_id']}" if chain
+                    else budget_guard.pipeline_for_task(db, row))
+        row = db.execute("UPDATE subtasks SET pipeline_key=? WHERE id=? RETURNING *",
+                         (pipeline, row["id"])).fetchone()
         exp_digest = closeout.recall_experience_digest(
             db,
             workdir=workdir,
@@ -626,6 +634,8 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None):
                 norm_mode,
             ),
         ).fetchone()
+        row = db.execute("UPDATE subtasks SET pipeline_key=? WHERE id=? RETURNING *",
+                         (f"subtask:{row['id']}", row["id"])).fetchone()
         exp_digest = closeout.recall_experience_digest(
             db,
             workdir=body.workdir,
@@ -663,7 +673,7 @@ def create(body: Dispatch):
 def listing(
     before: int | None = Query(None, gt=0, le=2**63 - 1),
     limit: int = Query(50, ge=1, le=100),
-    status: Literal["queued", "running", "waiting_approval", "done", "failed", "cancelled"] | None = None,
+    status: Literal["queued", "running", "waiting_approval", "paused_budget", "done", "failed", "cancelled"] | None = None,
     include_result_turn: bool = False,
 ):
     with database() as db:
@@ -998,6 +1008,8 @@ def send_message(
         row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         if not row:
             raise HTTPException(404, "子任务不存在")
+        if row["status"] == "paused_budget":
+            raise HTTPException(409, "任务已达到运行上限，请先在主聊天的确认卡中选择继续或停下。")
         if emit_deferred_callback(db, tid):
             row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         _ensure_initial_messages(db, row)
@@ -1696,6 +1708,8 @@ def _write_callback(db, row, meta, status, reply, report_path=None, report_chars
     storage.sync_message_fts(db, mid, "", reply)
     media.move(db, media.pending_images(db, [row["id"]]), mid)
     db.notify("message", mid)
+    if decision:
+        db.notify_decision(mid)
     meta.setdefault("callback_deliveries", {})[str(mid)] = {"status": status, "meta": cb_meta}
     updated = db.execute(
         "UPDATE subtasks SET result_message_id=?, runner_meta=? WHERE id=? RETURNING *",
@@ -1710,7 +1724,7 @@ def _write_callback(db, row, meta, status, reply, report_path=None, report_chars
 def _active_scheduled_downstream_ids(db, tid, delivered_status, *, pipeline_only=False):
     return tuple(row["id"] for row in db.execute(
         """SELECT id FROM subtasks
-           WHERE status IN ('queued','running','waiting_approval')
+           WHERE status IN ('queued','running','waiting_approval','paused_budget')
              AND (?='done' OR on_dep_fail='continue')
              AND (NOT ? OR dependency_mode='pipeline')
              AND EXISTS(SELECT 1 FROM json_each(
@@ -2073,6 +2087,8 @@ def _queue_retry(
         anchor_message_id = storage.reply_anchor(db, anchor_message_id)
     context = _json_object(row["retry_context"])
     context.pop("handoff_prompt", None)
+    context.pop("budget_checkpoint", None)
+    context.pop("budget_resume_session", None)
     previous_handoff = context.pop("failed_handoff", None)
     changed = (provider, model) != (row["target_provider"], row["target_model"])
     if changed:
@@ -2276,6 +2292,17 @@ def finish(
             [m["content"] for m in task_messages(db, row)] + [result] if result else []
         )
         tokens, estimated = add_usage(db, row["target_provider"], reported, *texts)
+        execution = f"subtask:{tid}:{attempt}"
+        tier = budget_guard.classify_billing_tier(row["target_provider"], row["target_model"])
+        steps = budget_guard.task_steps(db, row)
+        api_calls = db.execute(
+            "SELECT 1 FROM budget_ledger WHERE execution_key=? AND calls>0", (execution,),
+        ).fetchone()
+        budget_guard.record(
+            db, "subtask", row["target_provider"], tier,
+            pipeline=budget_guard.pipeline_for_task(db, row), execution=execution, steps=steps,
+            reported=0 if api_calls else reported, estimated=0 if api_calls else estimated,
+        )
         merged_meta = _json_object(row["runner_meta"])
         if isinstance(meta, dict):
             merged_meta.update(meta)
@@ -2304,10 +2331,10 @@ def finish(
             merged_meta["reports"] = reports_hist
         meta_json = json.dumps(merged_meta, ensure_ascii=False) if merged_meta else None
         retry_context = _json_object(row["retry_context"])
-        if retry_context.pop("handoff_prompt", None):
-            stored_retry_context = json.dumps(retry_context, ensure_ascii=False)
-        else:
-            stored_retry_context = row["retry_context"]
+        retry_context.pop("handoff_prompt", None)
+        retry_context.pop("budget_checkpoint", None)
+        retry_context.pop("budget_resume_session", None)
+        stored_retry_context = json.dumps(retry_context, ensure_ascii=False) if retry_context else None
         finished_stamp = now()
         updated = db.execute(
             """UPDATE subtasks SET status=?,result=?,error=?,finished_at=?,
@@ -2342,7 +2369,11 @@ def finish(
             route = _fallback_route(db, updated, error, result)
             if route:
                 event(db, updated)
-                _queue_retry(db, updated, *route, trigger="automatic", live_output=live_output)
+                queued = _queue_retry(db, updated, *route, trigger="automatic", live_output=live_output)
+                tier = budget_guard.classify_billing_tier(*route)
+                hit = budget_guard.check(db, tier, pipeline=budget_guard.pipeline_for_task(db, queued))
+                if hit:
+                    budget_guard.pause_task(db, queued, hit)
                 return
         if status == "failed" and live_output:
             retry_context["failed_handoff"] = _handoff_prompt(db, updated, error, result, live_output)
@@ -2816,7 +2847,7 @@ def _claim(exclude_ids, settled):
                        AND (dependency.type='integer' OR
                             (dependency.value<>'' AND dependency.value NOT GLOB '*[^0-9]*'))
                        AND upstream.id=CAST(dependency.value AS INTEGER)
-                      WHERE upstream.status IN ('queued','running','waiting_approval')
+                      WHERE upstream.status IN ('queued','running','waiting_approval','paused_budget')
                   )
                 ORDER BY candidate.id ASC LIMIT 32""",
                 (last_id, *exclude_ids),
@@ -2834,7 +2865,7 @@ def _claim(exclude_ids, settled):
                     ).fetchall()
                     row_map = {r["id"]: r for r in dep_rows}
                     status_map = {d: delivery_status(row_map[d]) if d in row_map else "missing" for d in dep_ids}
-                    if any(status_map.get(d) in ("queued", "running", "waiting_approval") for d in dep_ids):
+                    if any(status_map.get(d) in ("queued", "running", "waiting_approval", "paused_budget") for d in dep_ids):
                         continue
                     bad_deps = [d for d in dep_ids if status_map[d] != "done"]
                     if bad_deps:
@@ -2875,13 +2906,21 @@ def _claim(exclude_ids, settled):
                                 _settle_without_callback(db, failed_row)
                                 settled.append(failed_row["id"])
                             continue
+                pipeline = budget_guard.pipeline_for_task(db, candidate)
+                tier = budget_guard.classify_billing_tier(candidate["target_provider"], candidate["target_model"])
+                hit = budget_guard.check(db, tier, pipeline=pipeline)
+                if hit:
+                    budget_guard.pause_task(db, candidate, hit)
+                    continue
                 row = db.execute(
-                    """UPDATE subtasks SET status='running', started_at=?, last_activity_at=?,
+                    """UPDATE subtasks SET status='running', pipeline_key=?, started_at=?, last_activity_at=?,
                        progress='正在准备开始…'
                        WHERE id=? AND status='queued' RETURNING *""",
-                    (now(), now(), candidate["id"]),
+                    (pipeline, now(), now(), candidate["id"]),
                 ).fetchone()
                 if row:
+                    budget_guard.record(db, "subtask", row["target_provider"], tier, pipeline=pipeline,
+                                        execution=f"subtask:{row['id']}:{row['attempt']}", runs=1)
                     event(db, row)
                     return dict(row)
 
@@ -3246,10 +3285,25 @@ async def execute(task: dict):
         except (sqlite3.Error, OSError) as exc:
             logger.debug("更新子任务进度失败 (%s)", exc)
 
+    pause_hit = None
+    checkpoint = None
+
     async def on_step(step: dict[str, Any]):
+        nonlocal pause_hit
         try:
             await on_activity()
             await asyncio.to_thread(record_step, tid, attempt, step)
+            if step.get("status") not in ("running", "pending") and step.get("kind") not in ("message", "watchdog"):
+                if budget_guard.classify_billing_tier(task["target_provider"], task["target_model"]) == "cli_subscription":
+                    def check_steps():
+                        with database() as db:
+                            return budget_guard.check(db, "cli_subscription", pipeline=task["pipeline_key"],
+                                                      task=task, action="step", emergency=True)
+
+                    hit = await asyncio.to_thread(check_steps)
+                    if hit and hit.reason == "steps":
+                        pause_hit = hit
+                        cancel_event.set()
         except (sqlite3.Error, OSError) as exc:
             logger.debug("更新子任务步骤失败 (%s)", exc)
 
@@ -3257,6 +3311,21 @@ async def execute(task: dict):
         live_buffer.append(chunk, loop)
 
     async def pop_next_message() -> PendingMessage | None:
+        nonlocal pause_hit
+        if budget_guard.classify_billing_tier(task["target_provider"], task["target_model"]) == "cli_subscription":
+            def check_next():
+                with database() as db:
+                    pending = db.execute(
+                        "SELECT 1 FROM subtask_messages WHERE subtask_id=? AND status='pending'", (tid,),
+                    ).fetchone()
+                    if pending:
+                        return budget_guard.check(db, "cli_subscription", pipeline=task["pipeline_key"],
+                                                  task=task, action="step")
+                    return None
+
+            pause_hit = await asyncio.to_thread(check_next) or pause_hit
+            if pause_hit:
+                return None
         while not inbox.empty():
             with suppress(asyncio.QueueEmpty):
                 inbox.get_nowait()
@@ -3321,11 +3390,24 @@ async def execute(task: dict):
             )
         initial_msg_id: int | None = None
         with database() as db:
+            db.execute("BEGIN IMMEDIATE")
             updated = reroute(db, task, route, reroute_effort)
             if updated is None:
                 return
             task = dict(updated)
-            task["_handoff_prompt"] = _json_object(task.get("retry_context")).get("handoff_prompt")
+            if route[2]:
+                hit = budget_guard.check(
+                    db, budget_guard.classify_billing_tier(*route[:2]),
+                    pipeline=budget_guard.pipeline_for_task(db, updated), action="call",
+                )
+                if hit:
+                    budget_guard.pause_task(db, updated, hit)
+                    return
+            retry_context = _json_object(task.get("retry_context"))
+            task["_handoff_prompt"] = retry_context.get("handoff_prompt")
+            task["_budget_checkpoint"] = retry_context.get("budget_checkpoint")
+            if retry_context.get("budget_resume_session"):
+                task["require_session"] = bool(task.get("native_session_id"))
             current_session = task.get("native_session_id")
             _ensure_initial_messages(db, updated)
             # Claim initial or follow-up pending user message for this attempt
@@ -3408,10 +3490,13 @@ async def execute(task: dict):
         if not error and (not isinstance(result, str) or not result.strip()):
             result = None
             error = "模型输出为空或被截断"
+    except budget_guard.BudgetExceeded as exc:
+        pause_hit, checkpoint = exc.hit, exc.checkpoint
     except asyncio.CancelledError:
-        if cancel_event.is_set():
+        if not cancel_event.is_set():
+            raise
+        if pause_hit is None:
             return
-        raise
     except (TimeoutError, httpx.TimeoutException):
         error = "模型请求超时"
     except runners.RuntimeFailure as exc:
@@ -3445,6 +3530,30 @@ async def execute(task: dict):
         if _cancel_events.get(tid) is cancellation:
             _cancel_events.pop(tid, None)
 
+    if pause_hit is not None:
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM subtasks WHERE id=? AND attempt=? AND status='running'",
+                             (tid, attempt)).fetchone()
+            if row:
+                tier = budget_guard.classify_billing_tier(row["target_provider"], row["target_model"])
+                budget_guard.record(
+                    db, "subtask", row["target_provider"], tier, pipeline=row["pipeline_key"],
+                    execution=f"subtask:{tid}:{attempt}", steps=budget_guard.task_steps(db, row),
+                    reported=reported if tier == "cli_subscription" else None,
+                )
+                retry_context = _json_object(row["retry_context"])
+                if checkpoint:
+                    from backend.runtime.tool_output import redact_output
+
+                    retry_context["budget_checkpoint"] = redact_output(checkpoint)
+                if row["native_session_id"]:
+                    retry_context["budget_resume_session"] = True
+                retry_context["handoff_prompt"] = _handoff_prompt(
+                    db, row, "已达到后台运行上限", result, live_output,
+                )
+                budget_guard.pause_task(db, row, pause_hit, retry_context=retry_context)
+        return
     if cancel_event.is_set():
         return
     await asyncio.to_thread(
@@ -3501,7 +3610,7 @@ async def worker():
             claimed_any = False
             while _active_compute_count() < config.SUBTASK_CONCURRENCY:
                 try:
-                    with events.activity("subtask_dispatch") as admitted:
+                    with events.activity("subtask_dispatch", start_work=True) as admitted:
                         task = await asyncio.to_thread(claim, tuple(_running_tasks)) if admitted else None
                 except Exception:
                     logger.exception("领取子任务失败")

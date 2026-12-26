@@ -166,10 +166,13 @@ def contains_secret(text: str) -> bool:
     return next(_spans(text), None) is not None
 
 
-def redact_secrets(text: str, replacement: str = "[已脱敏]") -> str:
+def redact_secrets(text: str, replacement: str = "[已脱敏]", *, preserve_lines: bool = False) -> str:
     spans = sorted(_spans(text))
     if not spans:
         return text
+    def mask(start, end):
+        return replacement + ("".join(re.findall(r"\r\n|[\r\n]", text[start:end])) if preserve_lines else "")
+
     parts = []
     cursor = 0
     start, end = spans[0]
@@ -177,9 +180,9 @@ def redact_secrets(text: str, replacement: str = "[已脱敏]") -> str:
         if next_start < end:
             end = max(end, next_end)
             continue
-        parts.extend((text[cursor:start], replacement))
+        parts.extend((text[cursor:start], mask(start, end)))
         cursor, start, end = end, next_start, next_end
-    parts.extend((text[cursor:start], replacement, text[end:]))
+    parts.extend((text[cursor:start], mask(start, end), text[end:]))
     return "".join(parts)
 
 

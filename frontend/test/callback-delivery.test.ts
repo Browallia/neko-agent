@@ -142,6 +142,30 @@ test("callback details fold, open the linked execution drawer, and show a readab
   assert.match(window.document.querySelector(".subtask-report-viewer header")!.textContent, /subtask-81-attempt-1-report\.md/);
 });
 
+test("a budget-paused execution drawer directs the user to the confirmation card", async (t) => {
+  const container = window.document.createElement("div");
+  window.document.body.append(container);
+  const root = createRoot(container);
+  t.after(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+  await act(() => root.render(createElement(CallbackDelivery, {
+    id: 81,
+    meta: { subtask_id: 81 },
+    blocked: false,
+    routes: {},
+    act: () => {},
+    json: async () => ({
+      id: 81, title: "缓存核验", status: "paused_budget", target_provider: "codex", steps: [],
+    }),
+  })));
+  await act(async () => container.querySelector<HTMLButtonElement>(".callback-execution")!.click());
+  const composer = window.document.querySelector(".execution-composer")!;
+  assert.match(composer.querySelector('[role="status"]')!.textContent, /主聊天的确认卡中选择继续或停下/);
+  assert.equal(composer.querySelector("textarea, button"), null);
+});
+
 test("new and historical continuations render as a folded system event", async (t) => {
   const container = window.document.createElement("div");
   const root = createRoot(container);

@@ -23,6 +23,7 @@ export type ApprovalImpactScope = {
 
 export type ApprovalItem = {
   id: string;
+  version?: number;
   scope_type: "main_chat" | "subtask";
   message_id?: number | null;
   subtask_id?: number | null;
@@ -112,6 +113,7 @@ export function upsertApproval(list: ApprovalItem[], item: ApprovalItem): Approv
   if (idx === -1) {
     return [item, ...list];
   }
+  if ((list[idx].version ?? 1) > (item.version ?? 1)) return list;
   const next = list.slice();
   next[idx] = { ...next[idx], ...item };
   return next;

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ReplyMedia, Turn } from "../src/lib/chat-types.ts";
-import { applyChatEvent } from "../src/lib/chat-timeline.ts";
-import { mergeTurn } from "../src/lib/message-update.ts";
+import { applyChatEvent, mergeHistoryTurns } from "../src/lib/chat-timeline.ts";
+import { mergeMessageUpdate, mergeTurn } from "../src/lib/message-update.ts";
 
 const item = (id: string): ReplyMedia => ({
   id, name: id + ".png", mime: "image/png", size_bytes: 68, width: 1, height: 1,
@@ -68,4 +68,17 @@ test("live Wiki save results add the created page to a pending tool trace", () =
   assert.equal(started[0].tool_calls?.[0].pending, true);
   assert.equal(done[0].tool_calls?.[0].pending, false);
   assert.deepEqual(done[0].tool_calls?.[0].wiki_page, wikiPage);
+});
+
+test("indexing places an SSE-updated historical decision in order and keeps its newer state", () => {
+  const pending = { ...turn(4, undefined), decision: { status: "pending", state_version: 1 } } as Turn;
+  const resolved = { ...pending, decision: { ...pending.decision!, status: "resolved", state_version: 2 } } as Turn;
+  const earlier = [turn(1, undefined), turn(3, undefined), pending, turn(99, undefined)];
+  const indexed = [turn(100, undefined), turn(101, undefined)];
+  const duringIndexing = mergeMessageUpdate(indexed, resolved);
+  assert.deepEqual(duringIndexing.map(item => item.id), [4, 100, 101]);
+
+  const merged = mergeHistoryTurns(duringIndexing, earlier);
+  assert.deepEqual(merged.map(item => item.id), [1, 3, 4, 99, 100, 101]);
+  assert.equal(merged[2], resolved);
 });

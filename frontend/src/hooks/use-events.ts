@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { browserDevice, nekoClientId } from "../lib/agent-token";
 import { readEvents } from "../lib/event-stream";
 
+import type { DecisionUpdate } from "../lib/pending-inbox";
 import type { ApprovalItem } from "../lib/approval-types";
 import type { PluginViewCardData, ReplyMedia, ToolTrace, Turn } from "../lib/chat-types";
 
@@ -34,6 +35,7 @@ type GatewayEvent = {
     | "chat_meta"
     | "chat_started"
     | "chat_done"
+    | "decision_updated"
     | "approval_required"
     | "approval_resolved";
 };
@@ -56,7 +58,7 @@ export type PluginNavEvent = {
   badge_tone: "default" | "attention" | "active";
 };
 
-export type AppEvent = (GatewayEvent | PluginEvent | PluginNavEvent) & {
+export type AppEvent = (GatewayEvent | PluginEvent | PluginNavEvent) & Partial<DecisionUpdate> & {
   build_id?: string;
   online_count?: number;
   pair_changed?: boolean;

@@ -224,7 +224,7 @@ class ChatScheduler:
         self.stopping = False
 
     def kick(self):
-        with events.activity("chat_admission") as admitted:
+        with events.activity("chat_admission", start_work=True) as admitted:
             if admitted:
                 self._kick()
 
@@ -289,7 +289,7 @@ class ChatScheduler:
         return inputs
 
     def _peek(self, execution):
-        if execution.cancel_token.is_cancelled or get_approval_broker().is_waiting_for_message(
+        if events.is_draining() or execution.cancel_token.is_cancelled or get_approval_broker().is_waiting_for_message(
             execution.reply_message_id
         ):
             return []
@@ -339,6 +339,17 @@ class ChatScheduler:
         started = False
         try:
             if self.stopping:
+                return
+            if events.is_draining() or events.is_quiesced():
+                # A legacy stream may already have received its HTTP response.
+                # End it with the normal queued frame so it cannot hold shutdown open.
+                with self.admission:
+                    for mid, meta in self.queued_meta.items():
+                        if meta.legacy is not None:
+                            with database() as db:
+                                turn = fetch_turn(db, mid)
+                            meta.legacy.queue.put_nowait({"queued": True, "turn": turn})
+                            meta.legacy = None
                 return
             with self.admission:
                 with database() as db:

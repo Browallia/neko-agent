@@ -574,6 +574,8 @@ def review_subtask(
         )
         storage.sync_message_fts(db, cb_message_id, "", updated_reply)
         db.notify("message", cb_message_id)
+        if new_decision != row["decision"]:
+            db.notify_decision(cb_message_id)
         subtasks.notify_callback_updated(db, tid, cb_message_id)
     return {
         "subtask_id": tid,

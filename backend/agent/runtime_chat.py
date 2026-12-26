@@ -1,11 +1,13 @@
 """Translate RuntimeAdapter events to the main conversation's round protocol."""
 
-from contextlib import closing
+import asyncio
+from contextlib import aclosing, closing
 from dataclasses import replace
 
 from backend.agent import cli_chat, reply_sanitizer
 from backend.core import telemetry
 from backend.core.storage import count_tokens
+from backend.runtime import budget_guard, codex_deepseek
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, get_adapter
 from backend.runtime.adapters.process import run_async_stream
 from backend.runtime.provider_registry import registry as runtime_registry
@@ -13,14 +15,27 @@ from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
 
-def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True, native_prompt=None):
+def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True, native_prompt=None, budget_pipeline=None, budget_execution=None):
+    async def reserve(prepared_messages, checkpoint):
+        if budget_pipeline:
+            return await asyncio.to_thread(
+                budget_guard.reserve_api_call, "continuation", provider, model, prepared_messages,
+                pipeline=budget_pipeline, execution=budget_execution, checkpoint=checkpoint,
+            )
+        return None
+
     if provider in ("agy", "codex", "claude", "dsh") or runtime_registry.is_profile(provider):
+        async def reserve_bridge(prepared_messages):
+            return await reserve(prepared_messages, [])
+
+        metered = bool(budget_pipeline and provider == "codex" and model in codex_deepseek.MODELS)
         yield from cli_chat.stream(
             provider, model, messages, tools, effort,
             prefix_hash=prefix_hash, session_state=session_state, images=images, web_settings=web_settings,
             mcp_turn_ctx=mcp_turn_ctx,
             steer_hook=steer_hook, native_prompt=native_prompt,
             allow_tools=allow_tools,
+            **({"metered_request": reserve_bridge} if metered else {}),
         )
         return
 
@@ -47,10 +62,27 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
         prepared.insert(0, {"role": "system", "content": guidance})
         return replace(request, messages=prepared, tools=schemas or None, web_mcp=False)
 
+    async def stream_metered(prepared, cancel):
+        reservation = await reserve(prepared.messages, messages)
+        reported = None
+        output = []
+        try:
+            async with aclosing(adapter.stream(prepared, cancel)) as events:
+                async for event in events:
+                    if event.kind == "usage":
+                        reported = event.value
+                    elif event.kind == "delta":
+                        output.append(event.value)
+                    yield event
+        finally:
+            if reservation is not None:
+                await asyncio.to_thread(budget_guard.settle_call, reservation, reported, "".join(output))
+
     def stream(cancel):
+        run = stream_metered if budget_pipeline else adapter.stream
         if web_settings is None:
-            return adapter.stream(turn, cancel)
-        return stream_with_web(adapter, turn, web_settings, cancel, prepare=prepare)
+            return run(turn, cancel)
+        return stream_with_web(adapter, turn, web_settings, cancel, prepare=prepare, run=run)
 
     chunks = []
     calls = []

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { boardGroupProgress, boardGroupView, groupBoardTasks, matchesBoardFilter, type BoardStatus } from "../src/lib/subtask-board.ts";
+import { boardGroupProgress, boardGroupView, boardStatusLabels, groupBoardTasks, matchesBoardFilter, type BoardStatus } from "../src/lib/subtask-board.ts";
 import { groupMessageSubtasks } from "../src/lib/subtask-dependencies.ts";
 
 const task = (id: number, message_id?: number, depends_on?: number[], status: BoardStatus = "done") => ({
@@ -98,13 +98,19 @@ test("filter collapses non-matches, expands context in place and keeps topology"
   assert.ok(matchesBoardFilter("failed", "error"));
 });
 
-test("progress counts done, failed and cancelled separately for the whole group", () => {
+test("progress counts paused budget, done, failed and cancelled separately for the whole group", () => {
   const [group] = groupBoardTasks([
     task(1, 10), task(2, 20, [1]), task(3, 30, [2], "failed"), task(4, 40, [3], "cancelled"),
+    task(5, 50, [2], "paused_budget"),
   ]);
+  const active = boardGroupView(group, "active");
+  assert.equal(active.matched, 1);
+  assert.deepEqual(ids(active.rows), [5]);
+  assert.equal(boardGroupView(group, "done").matched, 2);
   assert.equal(boardGroupView(group, "error").matched, 2);
   assert.deepEqual(boardGroupProgress(group), {
-    counts: { running: 0, queued: 0, waiting_approval: 0, done: 2, failed: 1, cancelled: 1 },
-    completedFraction: 0.5,
+    counts: { running: 0, queued: 0, waiting_approval: 0, paused_budget: 1, done: 2, failed: 1, cancelled: 1 },
+    completedFraction: 2 / 5,
   });
+  assert.equal(boardStatusLabels[active.rows[0].task.status], "达到上限，已暂停");
 });

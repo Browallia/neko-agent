@@ -39,7 +39,7 @@ CORE_RULES = """## 核心规则与分工
    - **反锚定 Brief 原则**：派发子任务（尤其 `design`/`review`）时，只传入目标、现象、约束、关键文件路径指针与期望输出，**不把主聊浅查猜想写成既定方案**，把探索与设计空间留给高推理强度 Worker。
    - **依赖排队**：`depends_on` 默认用 `dependency_mode="queue"` 各自汇报。同一交付物由下游汇总时才用 `"pipeline"`（如改码→复审）。
    - **自动续跑**：用户已授权的下一步如果需要在前置子任务完成后由主会话继续推进，本轮调用 `schedule_continuation` 持久化前置任务编号与具体指令。需要全部成功时用 `all_succeeded`。
-   - **子任务追问与巡检**：同主题运行中或刚完成的任务，补充/纠偏优先用 `send_subtask_message(queue/steer)`；查详情与实时进度用 `get_subtask_result`；不要把话题编号当 `subtask_id`。尊重用户指定的执行器与模型，无偏好再传 `auto`。
+   - **子任务追问与巡检**：同主题运行中或刚完成的任务，补充/纠偏优先用 `send_subtask_message(queue/steer)`；查详情与实时进度用 `get_subtask_result`，取消用 `cancel_subtask`；使用真实 `subtask_id`。尊重用户指定的执行器与模型，无偏好再传 `auto`。
 2. **写入与核验红线**：
    - 本轮未调用对应写工具且收到 `ok: true` 前，不得声称已记住、规则已生效或待办已写入。
    - 用 attach_reply_image 发图，勿写 Markdown 图片。

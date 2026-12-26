@@ -3,6 +3,43 @@
 from backend.agent import checks, preferences
 from backend.knowledge import echoes, wiki
 
+_DECISION_DETAIL_DISPLAY = {"type": "string", "enum": ["collapsed", "inline"]}
+_DECISION_QUESTION_FIELDS = {
+    "selection_mode": {
+        "type": "string",
+        "enum": ["single", "multiple"],
+        "description": "默认单选。需要用户勾选多项时填 multiple，支持 2–20 个选项。",
+    },
+    "min_select": {"type": "integer", "minimum": 0, "description": "多选最少勾选数，默认 1"},
+    "max_select": {
+        "type": ["integer", "null"],
+        "minimum": 0,
+        "description": "多选最多勾选数，缺省或 null 时可全选",
+    },
+    "submit_label": {"type": "string", "description": "多选提交按钮，最多 20 字，默认确认采纳"},
+    "detail_display": {**_DECISION_DETAIL_DISPLAY, "description": "多选详情默认折叠"},
+}
+_DECISION_OPTION_FIELDS = {
+    "id": {"type": "string", "description": "可选的稳定选项编号"},
+    "label": {"type": "string", "description": "简洁清晰的标题，多选建议控制在 12 字以内"},
+    "description": {"type": "string", "description": "选项的补充说明"},
+    "recommended": {"type": "boolean", "description": "推荐项，单选每题最多一项，多选可推荐多项"},
+    "action": {
+        "type": "string",
+        "enum": ["dismiss", "cancel"],
+        "description": "仅限单选，用于关闭确认卡，不发送聊天消息。",
+    },
+    "default_selected": {"type": "boolean", "description": "多选时是否默认勾选"},
+    "group": {"type": "string", "description": "多选分组标题，最多 24 字"},
+    "detail_display": {**_DECISION_DETAIL_DISPLAY, "description": "覆盖本题的多选详情展示方式"},
+    "detail_meta": {"type": "string", "description": "多选详情末尾的备注，最多 40 字"},
+}
+_DECISION_OPTIONS = {
+    "type": "array",
+    "description": "预设选项，单选 2–6 项，多选 2–20 项",
+    "items": {"type": "object", "properties": _DECISION_OPTION_FIELDS, "required": ["label"]},
+}
+
 TOOLS = [
     {
         "type": "function",
@@ -21,73 +58,61 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "dispatch_subtask",
-            "description": (
-                "派发一个异步后台子任务给后台执行器（本地 CLI agy/codex/claude/dsh 或 API 模型 deepseek/ollama）。"
-                "仅用于复杂多步工作或用户明确要求派发。简单核验用 check_cli。"
-            ),
+            "description": "异步派发后台子任务。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "title": {
                         "type": "string",
-                        "description": "简洁明确的子任务标题（不超过 50 字）",
+                        "description": "子任务标题，最多 50 字",
                     },
                     "prompt": {
                         "type": "string",
-                        "description": (
-                            "发给子 Agent 的完整、自包含任务指令（传目标、约束、关键文件路径指针与期望输出；"
-                            "反锚定原则：诊断/设计任务不要把主聊浅查猜想写成既定方案，把设计空间留给 Worker）。"
-                        ),
+                        "description": "给执行器的自包含指令。",
                     },
                     "task_mode": {
                         "type": "string",
                         "enum": ["execute", "design", "review", "research"],
                         "description": (
-                            "任务执行模式，默认 execute。"
-                            "design=只读根因诊断与架构方案设计（物理 read-only 沙箱）；"
-                            "review=只读代码/方案评审（物理 read-only 沙箱）；"
-                            "research=深度调研与信息归纳；execute=改码/构建/测试等工程实现。"
+                            "默认 execute（实现）；design（只读设计）、review（只读评审）、research（调研）。"
                         ),
                     },
                     "task_kind": {
                         "type": "string",
                         "enum": ["simple", "complex", "code"],
-                        "description": "按实际工作内容选择。简单文字或查询为 simple，复杂研究分析为 complex，编程开发为 code。",
+                        "description": "simple=简单查询或文字工作，complex=复杂分析，code=开发。",
                     },
                     "target_provider": {
                         "type": "string",
-                        "description": "按本次指定或适用记忆明确填写执行器，无偏好再用 auto",
+                        "description": "执行器名称或 auto",
                     },
                     "target_model": {
                         "type": "string",
-                        "description": "可选：指定具体模型名，不指定则使用该执行器默认模型",
+                        "description": "模型名，省略使用执行器默认模型",
                     },
                     "target_effort": {
                         "type": "string",
-                        "description": (
-                            "可选：覆盖子任务推理强度（如 low/medium/high/xhigh，自动按目标模型支持能力阶梯降级，不支持时静默忽略）。"
-                            "省略时系统将按 task_mode/task_kind 自动匹配默认档位（simple→low/medium，execute/code/review→high，design/complex→xhigh/high）。"
-                        ),
+                        "description": "推理强度（如 low/medium/high/xhigh），按模型能力适配；省略时按任务自动匹配。",
                     },
                     "workdir": {
                         "type": "string",
-                        "description": "可选：仅对本地 CLI 执行器（agy/codex/claude/dsh）生效的工作目录路径",
+                        "description": "工作目录，仅本地 CLI 生效",
                     },
                     "depends_on": {
                         "type": "array",
                         "items": {"type": "integer"},
-                        "description": "可选：前置子任务 ID，全部进入终态后按 on_dep_fail 调度，并注入前置结项摘要",
+                        "description": "前置任务 ID，均进入终态后注入结项摘要并调度。",
                     },
                     "dependency_mode": {
                         "type": "string",
                         "enum": ["queue", "pipeline"],
                         "default": "queue",
-                        "description": "queue（默认）：前置各自汇报。pipeline：同一交付物由下游汇报（如改码→复审），不接管 review/design 前置。",
+                        "description": "queue 各自汇报；pipeline 由下游汇报，review/design 前置仍独立。",
                     },
                     "on_dep_fail": {
                         "type": "string",
                         "enum": ["fail", "skip", "continue"],
-                        "description": "可选：前置依赖失败时的策略（fail=中止失败，skip=取消跳过，continue=继续执行），默认 fail",
+                        "description": "依赖失败策略，默认 fail：中止失败；skip：取消；continue：继续。",
                     },
                 },
                 "required": ["prompt"],
@@ -98,13 +123,13 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "list_subtasks",
-            "description": "列出最近的后台子任务及其状态（queued/running/done/failed/cancelled）与结果摘要。",
+            "description": "列出最近的后台子任务及其状态（queued/running/paused_budget/done/failed/cancelled）与结果摘要。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "status": {
                         "type": "string",
-                        "enum": ["queued", "running", "done", "failed", "cancelled"],
+                        "enum": ["queued", "running", "paused_budget", "done", "failed", "cancelled"],
                         "description": "可选状态过滤",
                     },
                     "limit": {
@@ -313,86 +338,44 @@ TOOLS = [
         "function": {
             "name": "present_options",
             "description": (
-                "向用户展示交互式确认选项卡（Decision / Option Card）。凡是给用户 2–3 个可选择的下一步方案、"
-                "确认项或分叉路径（如「接下来你希望…」「要我先做 A 还是 B」），必须调用本工具，严禁只手写纯文本 1. / 2. 编号列表。"
-                "需要用户确认、澄清或选择时也必须调用本工具。"
-                "可把完整正文放在 body，与 options 合一交付。最稳妥项置顶并标 recommended: true，正文不要重复罗列选项。"
-                "单个问题直接传 question + options；有 2-4 个并列确认项时传 questions 数组。"
-                "系统会自动附带「自定义回复」与「交给助手自主决策」入口，不要重复写入 options。"
+                "展示确认卡。单题用 question + options，多题用 questions；可并选时用 selection_mode: multiple。"
+                "自定义回复和自主决策入口由系统提供。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "preference_conflict": {
                         "type": "string",
-                        "description": "本次要求与相关记忆冲突时单独填写，简述原偏好和本次要求，不含私密细节。系统提供仅这次、更新长期偏好、沿用原偏好及自由答。",
+                        "description": "与记忆冲突时单独提交差异简述，勿含私密细节。",
                     },
                     "title": {
                         "type": "string",
-                        "description": "可选：卡片标题（不超过 24 字），例如「请确认规则细节」",
+                        "description": "卡片标题，最多 24 字",
                     },
                     "body": {
                         "type": "string",
-                        "description": "可选：完整正文回复（支持 Markdown 结论/调研总结，与下方推荐选项合一呈现，切勿重复列选项）",
+                        "description": "完整回复正文，支持 Markdown。",
                     },
                     "lead": {
                         "type": "string",
-                        "description": "可选：展示在卡片上方的 1-2 句简短说明（未传 body 时使用）",
+                        "description": "未传 body 时的简短说明。",
                     },
                     "question": {
                         "type": "string",
-                        "description": "单题确认时的问题说明",
+                        "description": "单题问题",
                     },
-                    "options": {
-                        "type": "array",
-                        "description": "单题确认时的预设选项（通常 2–3 项，支持 2–6 项）",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "label": {
-                                    "type": "string",
-                                    "description": "简洁清晰的选项标题",
-                                },
-                                "description": {
-                                    "type": "string",
-                                    "description": "可选：简短补充说明",
-                                },
-                                "recommended": {
-                                    "type": "boolean",
-                                    "description": "可选：是否为推荐项（每题最多 1 个 true）",
-                                },
-                                "action": {
-                                    "type": "string",
-                                    "enum": ["dismiss", "cancel"],
-                                    "description": "仅用于关闭确认卡的选项，不发送聊天消息。",
-                                },
-                            },
-                            "required": ["label"],
-                        },
-                    },
+                    **_DECISION_QUESTION_FIELDS,
+                    "options": _DECISION_OPTIONS,
                     "questions": {
                         "type": "array",
-                        "description": "有 2-4 个并列确认项时使用，每项含 prompt 与 options",
+                        "description": "2–4 个并列确认项",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "prompt": {
-                                    "type": "string",
-                                    "description": "该确认项的问题说明",
-                                },
-                                "options": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "label": {"type": "string"},
-                                            "description": {"type": "string"},
-                                            "recommended": {"type": "boolean"},
-                                            "action": {"type": "string", "enum": ["dismiss", "cancel"]},
-                                        },
-                                        "required": ["label"],
-                                    },
-                                },
+                                "id": {"type": "string"},
+                                "prompt": {"type": "string", "description": "该确认项的问题说明"},
+                                **_DECISION_QUESTION_FIELDS,
+                                "options": _DECISION_OPTIONS,
                             },
                             "required": ["prompt", "options"],
                         },
@@ -458,7 +441,8 @@ register(
     query=string,
     space_slug=string,
     page_id=integer,
-    include_timeline={"type": "boolean", "default": True},
+    include_timeline={"type": "boolean", "description": "省略返回最近 5 条，true 返回全部，false 省略演进。"},
+    max_chars={"type": "integer", "minimum": 1, "default": 6000, "description": "精读正文字符上限。"},
 )
 register(
     "save_to_wiki", "将重要结论收入活专页，提供 content 或 message_id", wiki.Compile
@@ -592,8 +576,8 @@ CORE_TOOLS = {
     "search_tools",
     "search_memory",
     "read_wiki",
-    "save_to_wiki",
-    "list_todos",
+    "read_skill",
+    "attach_reply_image",
     "manage_todo",
     "schedule_continuation",
     "dispatch_subtask",
@@ -602,24 +586,50 @@ CORE_TOOLS = {
     "send_subtask_message",
     "present_options",
     "manage_behavior",
-    "manage_profile",
-    "manage_echo",
+}
+
+# Keep these tools discoverable in native MCP while routing explicit API intents.
+MCP_DISCOVERY_TOOLS = {
+    "list_todos", "manage_echo", "manage_profile", "save_to_wiki",
+    "cancel_continuation", "list_continuations",
 }
 
 TOOL_HINTS = {
+    "list_todos": ("待办", "任务清单", "to-do", "todo"),
+    "manage_echo": ("复盘", "回看", "echo"),
+    "manage_profile": ("画像", "个人资料", "私人事实", "个人信息", "记住", "profile"),
+    "save_to_wiki": ("wiki", "知识库", "活专页"),
     "attach_reply_image": ("发图", "把图发", "发送图片", "展示图片", "预览图", "示意图", "设计图", "截图", "图表", "画一张", "给我看"),
     "manage_todo": ("待办", "提醒", "别忘", "to-do", "todo"),
-    "cancel_continuation": ("续跑", "延续计划", "auto-continue"),
-    "list_continuations": ("续跑", "延续计划", "auto-continue"),
+    "cancel_continuation": ("续跑", "延续计划", "auto-continue", "continuation"),
+    "list_continuations": ("续跑", "延续计划", "auto-continue", "continuation"),
     "manage_schedule": ("定时", "早报", "夜间", "dreaming", "每天"),
     "manage_space": ("空间", "新建空间", "归档空间", "重命名空间", "合并空间"),
     "assign_space": ("归类到", "归入", "移到空间", "改空间"),
     "manage_routing_rule": ("默认执行器", "路由", "默认模型", "全局路由"),
     "log_record": ("记账", "支出", "花了", "交易", "买入", "卖出", "健康记录"),
-    "cancel_subtask": ("取消任务", "停止任务", "停掉", "终止子任务", "取消子任务"),
+    "cancel_subtask": ("取消任务", "停止任务", "停掉", "终止子任务", "停止子任务", "取消子任务", "cancel subtask"),
     "retry_subtask": ("重试任务", "重跑", "重新跑", "重试子任务", "指定其他模型"),
     "toggle_todo": ("勾选", "完成待办", "划掉待办"),
     "read_skill": ("skill", "技能"),
     "check_cli": ("核验", "登录状态", "授权", "检查 cli"),
     "update_profile": ("画像", "记住", "个人"),
 }
+
+
+BUILTIN_TOOL_NAMES = frozenset(schema["function"]["name"] for schema in TOOLS)
+
+# Kept outside the function schemas sent to models.
+TOOL_OUTPUT_POLICIES = {
+    **dict.fromkeys(("read_file", "manage_profile", "update_profile", "manage_behavior",
+                     "read_skill", "check_cli", "get_subtask_result"), "exact"),
+    **dict.fromkeys(("write_file", "edit_file", "dispatch_subtask", "schedule_continuation",
+                     "present_options", "attach_reply_image", "manage_todo",
+                     "cancel_continuation", "reply_user"), "passthrough"),
+}
+
+
+def tool_output_policy(name, args):
+    if name == "read_wiki" and args.get("page_id"):
+        return "exact"
+    return TOOL_OUTPUT_POLICIES.get(name, "compact")

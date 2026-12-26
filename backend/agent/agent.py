@@ -17,13 +17,16 @@ from backend.agent import (
     runtime_chat,
 )
 from backend.agent.tool_schemas import (
+    BUILTIN_TOOL_NAMES,
     CORE_TOOLS,
     LOCAL_TOOLS,
+    MCP_DISCOVERY_TOOLS,
     PREFERENCE_TOOLS,
     TOOL_HINTS,
     TOOLS,
+    tool_output_policy,
 )
-from backend.agent.tools import TOOL_LABELS, execute_tool
+from backend.agent.tools import TOOL_LABELS, execute_tool, present_options_receipt
 from backend.core import config, retrieval, storage, telemetry
 from backend.core.storage import (
     context_messages,
@@ -40,6 +43,7 @@ from backend.runtime import aux_llm, codex_catalog, mcp_tools, subtasks
 from backend.runtime.adapters.process import run_async_stream
 from backend.runtime.local_tools import ToolRegistry
 from backend.runtime.provider_registry import registry as runtime_registry
+from backend.runtime.tool_output import ToolOutput, encode, format_tool_output
 from backend.runtime.web_tools import WEB_TOOLS, WebTools
 
 logger = logging.getLogger(__name__)
@@ -297,26 +301,35 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     created_subtasks: list[dict] = []
     decision_card: dict | None = None
     cli_session_state: dict[str, str] = {}
-    selected_tools = CORE_TOOLS | {
-        name for name, cues in TOOL_HINTS.items() if any(cue in request for cue in cues)
+    request_lower = request.casefold()
+    hinted_tools = {
+        name for name, cues in TOOL_HINTS.items() if any(cue in request_lower for cue in cues)
     }
-    if provider == "deepseek" and steer_hook and not any(cue in request for cue in TOOL_HINTS["manage_todo"]):
+    selected_tools = CORE_TOOLS | hinted_tools
+    if provider == "deepseek" and steer_hook and not any(cue in request_lower for cue in TOOL_HINTS["manage_todo"]):
         selected_tools.discard("manage_todo")
     if approved:
         selected_tools.add("check_cli")
     if choice:
         selected_tools |= PREFERENCE_TOOLS
     if local_model:
-        selected_tools = LOCAL_TOOLS | (selected_tools & {"attach_reply_image"})
+        selected_tools = LOCAL_TOOLS | (hinted_tools & {"attach_reply_image"})
         if plugins.schemas():
             selected_tools.add("search_tools")
     web_settings = WebSearchConfig.parse(settings)
-    web_registry = ToolRegistry(subtasks.safe_detail)
+    window = compaction.context_window(provider, model)
+    web_registry = ToolRegistry(context_window=window)
     if web_settings.mode in ("auto", "builtin"):
         WebTools(web_settings).mount(web_registry)
-    external_tools = ToolRegistry(subtasks.safe_detail)
+    external_tools = ToolRegistry(context_window=window)
     external_loaded = False
 
+    if turn.get("_budget_checkpoint"):
+        messages = turn["_budget_checkpoint"]
+        selected_tools.update(
+            call["function"]["name"] for message in messages for call in message.get("tool_calls", [])
+            if isinstance(call, dict) and isinstance(call.get("function"), dict) and call["function"].get("name")
+        )
     turn_start = len(messages) - 1
     round_limit = MAX_TOOL_ROUNDS
     for round_idx in range(MAX_TOOL_ROUNDS + 4):
@@ -377,9 +390,13 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 "_checks": [list(c) for c in approved],
                 "_known_tasks": sorted(known_tasks),
             }
+            mcp_tools_selected = selected_tools - MCP_DISCOVERY_TOOLS
+            if choice:
+                mcp_tools_selected |= selected_tools & PREFERENCE_TOOLS
             mcp_ctx = {
                 "turn": turn_serial,
-                "core_tools": sorted(selected_tools),
+                "context_window": window,
+                "core_tools": sorted(mcp_tools_selected),
                 "blocked_tools": sorted(blocked | ({"present_options"} if choice else set())),
             }
         round_streamed = False
@@ -390,6 +407,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             images=images if not cli_session_state.get("session_id") else (),
             web_settings=web_settings,
             mcp_turn_ctx=mcp_ctx,
+            **({"budget_pipeline": turn["_budget_pipeline"], "budget_execution": turn["_budget_execution"]}
+               if turn.get("_budget_pipeline") else {}),
             **({"native_prompt": runtime_chat.cli_chat.NativePrompt(
                 envelope, directives="".join(native_directives), epoch=epoch,
                 mid=turn["id"], turn_start=turn_start, **cold_background,
@@ -695,19 +714,21 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 }
             }
             tool_msg_payload = (
-                {
-                    "ok": True,
-                    "presented": True,
-                    "instruction": result_obj.get("instruction", ""),
-                }
+                present_options_receipt(round_lead)
                 if fn_name == "present_options" and ok
                 else result_obj
             )
+            policy = tool_output_policy(fn_name, parsed_args)
+            if isinstance(tool_msg_payload, dict) and fn_name not in BUILTIN_TOOL_NAMES:
+                policy = tool_msg_payload.pop("_output_policy", policy)
+            shaped = format_tool_output(
+                ToolOutput(tool_msg_payload, policy), context_window=window,
+            ) if not (fn_name in WEB_TOOLS or external_tools.get(fn_name)) else tool_msg_payload
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": tc_id,
-                    "content": json.dumps(tool_msg_payload, ensure_ascii=False),
+                    "content": result if external_tools.get(fn_name) else encode(shaped),
                 }
             )
         if cards and not choice:
@@ -738,8 +759,9 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 full_answer = ""
                 if execution:
                     execution.steered_texts.extend(message.text for message in claimed)
+                new_text_lower = new_text.casefold()
                 selected_tools |= {
-                    name for name, cues in TOOL_HINTS.items() if any(cue in new_text for cue in cues)
+                    name for name, cues in TOOL_HINTS.items() if any(cue in new_text_lower for cue in cues)
                 }
                 direct = followup = guard_answer = False
                 round_limit = MAX_TOOL_ROUNDS + 4

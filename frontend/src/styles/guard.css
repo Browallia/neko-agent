@@ -69,7 +69,7 @@ button[data-neko-protected]:not([hidden]),
 
 [data-neko-protected][role="alert"]:not([hidden]),
 [data-neko-protected] :is(.ac-head, .ac-badges, .ac-scope-row, .ac-actions, .ac-deny-box, .ac-deny-actions,
-  .approval-modal-head, .plugin-trust-ack, .devices-link, .devices-pair-status, .devices-client, .devices-remote, footer) {
+  .decision-inbox-head, .plugin-trust-ack, .devices-link, .devices-pair-status, .devices-client, .devices-remote, footer) {
   display: flex;
 }
 
@@ -78,7 +78,7 @@ button[data-neko-protected]:not([hidden]),
   display: grid;
 }
 
-dialog[data-neko-protected]:is(.approval-modal, .devices-dialog)[open] { display: flex; }
+dialog[data-neko-protected]:is(.decision-inbox, .devices-dialog)[open] { display: flex; }
 
 /* Keep room for the controls inside top-layer surfaces that clip or scroll
    their content. Preserve the normal size of short loading/error dialogs. */
@@ -104,7 +104,7 @@ dialog.devices-dialog[data-neko-protected][open] {
   max-block-size: min(740px, calc(var(--app-height, 100dvh) - 24px));
 }
 
-[data-neko-protected] :is(.approval-modal-body, .devices-dialog-body) {
+[data-neko-protected] .devices-dialog-body {
   display: block;
   block-size: auto;
   max-block-size: none;
@@ -181,4 +181,20 @@ dialog.devices-dialog[data-neko-protected][open] {
   [data-neko-protected="device-pairing"][role="alert"]) {
   background-color: var(--bg-surface);
   color: var(--text-body);
+}
+
+dialog.decision-inbox[data-neko-protected] .decision-inbox-night { min-block-size: 44px; }
+dialog.decision-inbox[data-neko-protected] .decision-inbox-row.settled .decision-inbox-card { filter: grayscale(1); }
+
+@media (max-width: 767px) {
+  dialog.decision-inbox[data-neko-protected][open] {
+    max-block-size: min(72dvh, var(--sheet-height));
+  }
+  dialog.decision-inbox[data-neko-protected] :is(.decision-inbox-body button, .decision-inbox-new) {
+    min-block-size: 44px;
+  }
+  dialog.decision-inbox[data-neko-protected] .ac-actions { display: grid; }
+}
+@media (min-width: 768px) {
+  dialog.decision-inbox[data-neko-protected][open] { max-block-size: min(78dvh, 740px); }
 }

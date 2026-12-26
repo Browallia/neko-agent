@@ -1041,6 +1041,8 @@ def load_manifest(package: Path):
             and tool.get("side_effect", "none") in ("none", "write", "external_write"),
             "无效的工具副作用声明",
         )
+        require(tool.get("output_policy", "compact") in ("exact", "compact", "passthrough"),
+                "无效的工具输出规则")
         validate_schema(tool.get("parameters"))
         names.add(name)
     action_ids = set()

@@ -1,7 +1,12 @@
 import { groupSubtaskDependencies, type TaskDependencies } from "./subtask-dependencies.ts";
+import { statusLabels } from "./subtask-ui.ts";
 
-export type BoardStatus = "queued" | "running" | "waiting_approval" | "done" | "failed" | "cancelled";
+export type BoardStatus = "queued" | "running" | "waiting_approval" | "paused_budget" | "done" | "failed" | "cancelled";
 export type BoardFilter = "all" | "active" | "done" | "error";
+
+export const boardStatusLabels: Record<BoardStatus, string> = {
+  ...statusLabels, running: "进行中", failed: "失败",
+};
 
 type BoardTask = TaskDependencies & {
   dependency_mode?: string | null;
@@ -34,14 +39,14 @@ export function groupBoardTasks<T extends BoardTask>(tasks: readonly T[]): Board
 
 export function boardGroupProgress<T extends BoardTask>(group: BoardGroup<T>) {
   const counts: Record<BoardStatus, number> = {
-    running: 0, queued: 0, waiting_approval: 0, done: 0, failed: 0, cancelled: 0,
+    running: 0, queued: 0, waiting_approval: 0, paused_budget: 0, done: 0, failed: 0, cancelled: 0,
   };
   for (const { task } of group.tasks) counts[task.status]++;
   return { counts, completedFraction: counts.done / group.tasks.length };
 }
 
 export function matchesBoardFilter(status: BoardStatus, filter: BoardFilter) {
-  if (filter === "active") return status === "queued" || status === "running" || status === "waiting_approval";
+  if (filter === "active") return status === "queued" || status === "running" || status === "waiting_approval" || status === "paused_budget";
   if (filter === "done") return status === "done";
   if (filter === "error") return status === "failed" || status === "cancelled";
   return true;

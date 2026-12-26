@@ -503,12 +503,22 @@ def test_approvals_api_and_internal_pre_tool_hook(safety_env, monkeypatch):
             time.sleep(0.05)
         assert len(pending) == 1
         aid = pending[0]["id"]
-        res_http = client.post(
-            f"/api/approvals/{aid}/resolve",
-            json={"decision": "deny", "reason": "暂不需要定时"},
-        )
+        path = f"/api/approvals/{aid}/resolve"
+        payload = {"decision": "deny", "reason": "暂不需要定时", "item_uid": f"approval:{aid}",
+                   "expected_version": 2, "idempotency_key": "deny-once"}
+        outdated = client.post(path, json=payload)
+        assert outdated.status_code == 409
+        assert outdated.json()["detail"]["current_status"] == "pending"
+        payload["expected_version"] = 1
+        res_http = client.post(path, json=payload, headers={"X-Neko-Client-Id": "first"})
         assert res_http.status_code == 200
-        assert res_http.json()["approval"]["status"] == "denied"
+        receipt = res_http.json()["approval"]
+        assert receipt["status"] == "denied" and receipt["version"] == 2
+        assert client.post(path, json=payload).json()["approval"] == receipt
+        stale = client.post(path, json={**payload, "decision": "session", "idempotency_key": "another"})
+        assert stale.status_code == 409
+        assert stale.json()["detail"]["latest"] == receipt
+        assert stale.json()["detail"]["client_id"] == "first"
     finally:
         th.join(timeout=5.0)
 

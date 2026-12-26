@@ -13,6 +13,7 @@ from backend.core.config import ROOT
 from backend.core.context_budget import complete_lines
 from backend.knowledge import topics
 from backend.knowledge.router import LABELS
+from backend.runtime import budget_guard
 from backend.safety.secret_detector import redact_secrets
 from backend.version import DB_SCHEMA_VERSION
 
@@ -84,11 +85,13 @@ DEFAULT_SETTINGS = {
         for provider in NATIVE_PROVIDERS for field in NATIVE_SESSION_FIELDS
     },
     **web_search_config.DEFAULTS,
+    **budget_guard.DEFAULT_SETTINGS,
 }
 
 
 class Connection(sqlite3.Connection):
     notifications: set[tuple[str, int | None]]
+    decision_notifications: dict[int, dict]
     domain_notifications: list[tuple[str, dict]]
     media_paths: list[Path]
     uploaded_paths: list[str]
@@ -98,6 +101,23 @@ class Connection(sqlite3.Connection):
     def notify(self, kind: str, subject: int | None = None):
         self.notifications.add((kind, subject))
 
+    def notify_decision(self, mid: int):
+        from backend.core.decision_state import message_state
+
+        row = self.execute("SELECT decision, filed FROM messages WHERE id=?", (mid,)).fetchone()
+        try:
+            card = json.loads(row["decision"]) if row and row["decision"] else None
+        except (TypeError, ValueError):
+            return
+        if not isinstance(card, dict) or not card.get("status") or not card.get("questions"):
+            return
+        state = message_state(mid, card)
+        self.decision_notifications[mid] = {
+            **state,
+            "message_id": mid,
+            "inbox_item": pending_message_item(self, mid) if state["status"] == "pending" and not row["filed"] else None,
+        }
+
     def notify_domain(self, event, data):
         self.domain_notifications.append((event, data))
 
@@ -106,6 +126,7 @@ class Connection(sqlite3.Connection):
 def database():
     with closing(sqlite3.connect(ROOT / "agent.sqlite3", timeout=15, factory=Connection)) as db:
         db.notifications = set()
+        db.decision_notifications = {}
         db.domain_notifications = []
         db.media_paths = []
         db.uploaded_paths = []
@@ -149,6 +170,8 @@ def database():
                 db.rollback()
         for kind, subject in db.notifications:
             events.publish(kind, subject)
+        for mid, payload in db.decision_notifications.items():
+            events.publish("decision_updated", mid, payload)
         for event, data in db.domain_notifications:
             events.emit_domain_event(event, data)
 
@@ -232,7 +255,7 @@ def _migrate_subtasks_drop_unique(db):
     if not row or not row["sql"]:
         return
     sql_upper = row["sql"].upper()
-    if "UNIQUE" not in sql_upper and "WAITING_APPROVAL" in sql_upper:
+    if "UNIQUE" not in sql_upper and "PAUSED_BUDGET" in sql_upper:
         return
     # Existing databases created before multi-subtask tool calling had UNIQUE on message_id.
     db.execute("COMMIT")
@@ -254,7 +277,7 @@ def _migrate_subtasks_drop_unique(db):
                   task_kind TEXT NOT NULL DEFAULT '',
                   task_mode TEXT NOT NULL DEFAULT 'execute',
                   status TEXT NOT NULL DEFAULT 'queued'
-                    CHECK(status IN ('queued','running','waiting_approval','done','failed','cancelled')),
+                    CHECK(status IN ('queued','running','waiting_approval','paused_budget','done','failed','cancelled')),
                   result TEXT,
                   error TEXT,
                   created_at TEXT NOT NULL,
@@ -276,7 +299,8 @@ def _migrate_subtasks_drop_unique(db):
                   retry_context TEXT,
                   depends_on_json TEXT,
                   on_dep_fail TEXT NOT NULL DEFAULT 'fail',
-                  dependency_mode TEXT NOT NULL DEFAULT 'queue'
+                  dependency_mode TEXT NOT NULL DEFAULT 'queue',
+                  pipeline_key TEXT
                 )
             """)
             new_cols = {
@@ -301,6 +325,29 @@ def _migrate_subtasks_drop_unique(db):
         db.execute("PRAGMA foreign_keys=ON")
     db.execute("BEGIN IMMEDIATE")
 
+
+def _migrate_continuation_budget_state(db):
+    definition = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='continuation_plans'"
+    ).fetchone()[0]
+    if "'paused_budget'" in definition:
+        return
+    indexes = db.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name='continuation_plans' AND type='index' AND sql IS NOT NULL"
+    ).fetchall()
+    definition = "CREATE TABLE continuation_plans_new(" + definition.partition("(")[2]
+    definition = re.sub(
+        r"(?i)(CHECK\s*\(\s*status\s+IN\s*\()",
+        r"\1'paused_budget',",
+        definition,
+        count=1,
+    )
+    db.execute(definition)
+    db.execute("INSERT INTO continuation_plans_new SELECT * FROM continuation_plans")
+    db.execute("DROP TABLE continuation_plans")
+    db.execute("ALTER TABLE continuation_plans_new RENAME TO continuation_plans")
+    for index in indexes:
+        db.execute(index["sql"])
 
 
 def _migrate_messages_nullable_domain(db):
@@ -507,7 +554,7 @@ def init():
           task_kind TEXT NOT NULL DEFAULT '',
           task_mode TEXT NOT NULL DEFAULT 'execute',
           status TEXT NOT NULL DEFAULT 'queued'
-            CHECK(status IN ('queued','running','waiting_approval','done','failed','cancelled')),
+            CHECK(status IN ('queued','running','waiting_approval','paused_budget','done','failed','cancelled')),
           result TEXT,
           error TEXT,
           created_at TEXT NOT NULL,
@@ -528,7 +575,8 @@ def init():
           retry_context TEXT,
           depends_on_json TEXT,
           on_dep_fail TEXT NOT NULL DEFAULT 'fail',
-          dependency_mode TEXT NOT NULL DEFAULT 'queue'
+          dependency_mode TEXT NOT NULL DEFAULT 'queue',
+          pipeline_key TEXT
         );
         CREATE TABLE IF NOT EXISTS continuation_plans(
           id INTEGER PRIMARY KEY,
@@ -539,7 +587,7 @@ def init():
           trigger_mode TEXT NOT NULL CHECK(trigger_mode IN ('all_done','all_succeeded')),
           next_instruction TEXT NOT NULL,
           status TEXT NOT NULL DEFAULT 'pending'
-            CHECK(status IN ('pending','triggered','cancelled','failed')),
+            CHECK(status IN ('pending','triggered','paused_budget','cancelled','failed')),
           max_hops INTEGER NOT NULL DEFAULT 5,
           hop_count INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
@@ -552,6 +600,7 @@ def init():
           no_progress_streak INTEGER NOT NULL DEFAULT 0,
           progress_snapshot TEXT,
           halt_reason TEXT,
+          budget_checkpoint TEXT,
           UNIQUE(source_message_id,wait_for_subtask_ids,trigger_mode,next_instruction)
         );
         CREATE INDEX IF NOT EXISTS continuation_plans_status
@@ -756,6 +805,8 @@ def init():
         db.execute("""CREATE INDEX IF NOT EXISTS tasks_unreminded_due ON tasks(due_at)
                       WHERE status='todo' AND reminded_at IS NULL AND due_at IS NOT NULL""")
 
+        _migrate_continuation_budget_state(db)
+        budget_guard.ensure_schema(db)
         plan_cols = {r["name"] for r in db.execute("PRAGMA table_info(continuation_plans)")}
         if "root_message_id" not in plan_cols:
             db.execute(
@@ -783,12 +834,22 @@ def init():
             "no_progress_streak": "INTEGER NOT NULL DEFAULT 0",
             "progress_snapshot": "TEXT",
             "halt_reason": "TEXT",
+            "budget_checkpoint": "TEXT",
         }.items():
             if name not in plan_cols:
                 db.execute(f"ALTER TABLE continuation_plans ADD COLUMN {name} {definition}")
         db.execute(
             "CREATE INDEX IF NOT EXISTS continuation_plans_root ON continuation_plans(root_message_id)"
         )
+
+        approval_cols = {r["name"] for r in db.execute("PRAGMA table_info(approvals)")}
+        for name, definition in {
+            "version": "INTEGER NOT NULL DEFAULT 1",
+            "idempotency_key": "TEXT",
+            "resolved_by_client": "TEXT",
+        }.items():
+            if name not in approval_cols:
+                db.execute(f"ALTER TABLE approvals ADD COLUMN {name} {definition}")
 
         msg_cols = {r["name"] for r in db.execute("PRAGMA table_info(messages)")}
         for name, definition in {
@@ -817,6 +878,8 @@ def init():
         }.items():
             if name not in msg_cols:
                 db.execute(f"ALTER TABLE messages ADD COLUMN {name} {definition}")
+        db.execute("""CREATE INDEX IF NOT EXISTS messages_pending_decision_idx
+                      ON messages(id DESC) WHERE decision IS NOT NULL AND filed=0""")
         db.execute("""CREATE INDEX IF NOT EXISTS idx_messages_steer_queue
                       ON messages(id) WHERE steer_status='queued'""")
         db.execute("""
@@ -1547,6 +1610,30 @@ def hydrate_turns(db, rows):
         if t["subtasks"] and not t.get("subtask_id"):
             t["subtask_id"] = t["subtasks"][0]["id"]
     return turns
+
+
+PENDING_DECISION_WHERE = """decision IS NOT NULL AND filed=0
+    AND CASE WHEN json_valid(decision) THEN
+        json_extract(decision, '$.status') = 'pending'
+        AND json_array_length(decision, '$.questions') > 0 END"""
+
+
+def pending_message_item(db, mid):
+    from backend.core.decision_state import message_state
+
+    row = db.execute(
+        "SELECT id, created_at, callback_subtask_id, decision FROM messages WHERE id=?",
+        (mid,),
+    ).fetchone()
+    card = json.loads(row["decision"])
+    return {
+        **message_state(mid, card),
+        "kind": "decision",
+        "message_id": mid,
+        "subtask_id": row["callback_subtask_id"],
+        "created_at": row["created_at"],
+        "decision": card,
+    }
 
 
 def fetch_turn(db, mid: int):

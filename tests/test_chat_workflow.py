@@ -356,7 +356,9 @@ def test_dismiss_decision_only_updates_the_existing_message(agent_home, monkeypa
             assert resolved["status"] == "resolved"
             assert resolved["resolution"]["mode"] == mode
             assert resolved["resolution"]["reply_message_id"] is None
-            assert (await client.post(path, json={"mode": "cancel"})).json()["decision"] == resolved
+            stale = await client.post(path, json={"mode": "cancel"})
+            assert stale.status_code == 409
+            assert stale.json()["detail"]["latest"]["decision"] == resolved
             assert (await client.get(f"/api/messages/{mid}")).json()["decision"] == resolved
 
     asyncio.run(verify())
@@ -364,20 +366,20 @@ def test_dismiss_decision_only_updates_the_existing_message(agent_home, monkeypa
         assert [tuple(row) for row in db.execute("SELECT id,content,reply FROM messages")] == [
             (mid, "", "验收已完成。"),
         ]
-    assert notifications == [("message", mid)]
+    assert notifications[0] == ("message", mid)
+    assert notifications[1][:2] == ("decision_updated", mid)
+    assert notifications[1][2]["status"] == "resolved"
 
 
 @pytest.mark.parametrize("close_mode", ["dismiss", "cancel"])
 @pytest.mark.parametrize("reply_mode", ["option", "custom", "delegate"])
 def test_submit_decision_after_closing(agent_home, monkeypatch, close_mode, reply_mode):
-    def generate(turn, cloud, provider):
-        turn["_decision_applied"] = True
-        yield {"delta": "收到选择"}
+    def unexpected_model_call(*args, **kwargs):
+        pytest.fail("Submitting a closed decision started a chat model")
 
-    monkeypatch.setattr(web, "generate_events", generate)
+    monkeypatch.setattr(web, "generate_events", unexpected_model_call)
     card, _ = decisions.normalize_decision({
-        "question": "何时部署？",
-        "options": ["现在部署", "今晚部署"],
+        "question": "何时收尾？", "options": ["现在收尾", "今晚收尾"],
     })
     with storage.database() as db:
         mid = db.execute(
@@ -385,37 +387,120 @@ def test_submit_decision_after_closing(agent_home, monkeypatch, close_mode, repl
             ("2026-12-18", "", "验收已完成。", json.dumps(card)),
         ).lastrowid
 
-    answer = {"question_id": "q1", "mode": reply_mode}
-    if reply_mode == "option":
-        answer["option_id"] = "o1"
-    elif reply_mode == "custom":
-        answer["custom_text"] = "明天部署"
-    payload = {
-        "text": "提交部署方案",
-        "decision_reply": {"message_id": mid, "mode": reply_mode, "answers": [answer]},
-    }
+    async def verify():
+        async with _client() as client:
+            closed = await client.post(f"/api/messages/{mid}/decision/dismiss", json={"mode": close_mode})
+            assert closed.status_code == 200
+            response = await client.post("/api/chat/send", json={
+                "text": "提交选择", "decision_reply": {
+                    "message_id": mid, "mode": reply_mode,
+                    "answers": [{"question_id": "q1", "mode": reply_mode, "option_id": "o1", "custom_text": "明天"}],
+                },
+            })
+            assert response.status_code == 409
+            detail = response.json()["detail"]
+            assert detail["code"] == "ALREADY_RESOLVED"
+            assert detail["latest"] == closed.json()
+
+    asyncio.run(verify())
+    with storage.database() as db:
+        assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 1
+
+
+
+def test_checklist_submission_persists_canonical_text_and_history(agent_home, monkeypatch):
+    prompts = []
+
+    def generate(turn, cloud, provider):
+        prompts.append(web.model_text(turn))
+        turn["_decision_applied"] = True
+        yield {"delta": "收到选择"}
+
+    monkeypatch.setattr(web, "generate_events", generate)
+    card, _ = decisions.normalize_decision({
+        "questions": [
+            {
+                "id": "changes", "prompt": "采纳哪些改进？", "selection_mode": "multiple",
+                "min_select": 2, "max_select": 2,
+                "options": [{"id": f"item{i}", "label": f"改进建议 {i}"} for i in range(11)],
+            },
+            {"id": "timing", "prompt": "何时开始？", "options": ["今天", "明天"]},
+        ],
+    })
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(created_at,content,reply,decision,archived) VALUES(?,?,?,?,0)",
+            ("2026-12-18", "", "请选择。", json.dumps(card)),
+        ).lastrowid
 
     async def verify():
         async with _client() as client:
-            dismiss_path = f"/api/messages/{mid}/decision/dismiss"
-            closed = await client.post(dismiss_path, json={"mode": close_mode})
-            assert closed.json()["decision"]["resolution"]["mode"] == close_mode
-            response = await client.post("/api/chat/send", json=payload)
-            assert response.status_code == 200, response.text
-            turn = response.json()["turn"]
-            resolved = (await client.get(f"/api/messages/{mid}")).json()["decision"]
-            assert resolved["status"] == "resolved"
-            resolution = resolved["resolution"]
-            assert resolution["mode"] == reply_mode
-            assert resolution["answers"][0]["mode"] == reply_mode
-            if reply_mode == "custom":
-                assert resolution["answers"][0]["custom_text"] == "明天部署"
-            assert resolution["reply_message_id"] == turn["id"]
-            assert (await client.post("/api/chat/send", json=payload)).status_code == 409
-            assert (await client.post(dismiss_path, json={"mode": close_mode})).json()["decision"] == resolved
-            assert (await client.get(f"/api/messages/{mid}")).json()["decision"] == resolved
+            def payload(ids):
+                return {
+                    "text": "客户端伪造的文案",
+                    "decision_reply": {"message_id": mid, "mode": "option", "answers": [
+                        {"question_id": "changes", "option_ids": ids, "custom_text": "先出方案", "label": "伪造"},
+                        {"question_id": "timing", "option_id": "o2"},
+                    ]},
+                }
+
+            for ids in (["item1"], ["item1", "item1"], ["item1", "unknown"], ["item1", "item2", "item3"]):
+                assert (await client.post("/api/chat/send", json=payload(ids))).status_code == 400
+            invalid = payload(["item1", "item2"])
+            invalid["decision_reply"]["answers"][0]["option_id"] = "item0"
+            assert (await client.post("/api/chat/send", json=invalid)).status_code == 400
+            assert (await client.get(f"/api/messages/{mid}")).json()["decision"] == card
+
+            valid = payload(["item10", "item1"])
+            response = await client.post("/api/chat/send", json=valid, headers=SSE)
+            frames = _frames(response)
+            turn = frames[-1]["turn"]
+            assert turn["content"] == (
+                "确认以下选择：\n- 采纳哪些改进？：已选 2 项：改进建议 1、改进建议 10"
+                "\n补充说明：先出方案\n- 何时开始？：明天"
+            )
+            history = (await client.get("/api/messages?view=history")).json()["messages"]
+            saved = next(row["decision"] for row in history if row["id"] == mid)
+            assert saved["resolution"]["reply_message_id"] == turn["id"]
+            assert saved["resolution"]["answers"][0] == {
+                "question_id": "changes", "mode": "option", "option_id": None,
+                "option_ids": ["item1", "item10"], "labels": ["改进建议 1", "改进建议 10"],
+                "label": "已选 2 项", "custom_text": "先出方案",
+            }
+            hint = decisions.format_context_hint(saved)
+            assert "用户已勾选 2/11 项：改进建议 1 / 改进建议 10；补充说明：先出方案" in hint
+            assert "何时开始？｜明天" in hint
+            assert prompts == [turn["content"] + "\n\n" + hint]
+            assert (await client.post("/api/chat/send", json=valid)).status_code == 409
 
     asyncio.run(verify())
+
+
+def test_checklist_zero_selection_and_bounded_reply():
+    def resolve(card, **answer):
+        return decisions.validate_and_resolve(
+            card, {"mode": "option", "answers": [answer]}, reply_message_id=1, resolved_at="now",
+        )
+
+    options = [{"id": f"item{i}", "label": "改进建议" * 18 + str(i)} for i in range(20)]
+    card, _ = decisions.normalize_decision({
+        "selection_mode": "multiple", "min_select": 0, "options": options,
+    })
+    assert decisions.format_checklist_reply(resolve(card, option_ids=[])) == "已选 0 项"
+    note_only = resolve(card, option_ids=[], mode="custom", custom_text="再收集反馈")
+    assert note_only["resolution"]["mode"] == "custom"
+    assert decisions.format_checklist_reply(note_only) == "再收集反馈"
+    full = resolve(card, option_ids=[o["id"] for o in options], custom_text="补" * 1200)
+    preview = decisions.format_checklist_reply(full)
+    assert len(preview) == 1400
+    assert "等 20 项" in preview
+    assert len(full["resolution"]["answers"][0]["labels"]) == 20
+    assert len(full["resolution"]["answers"][0]["custom_text"]) == 1200
+    with pytest.raises(ValueError, match="不支持补充说明"):
+        resolve({**card, "allow_custom": False}, option_ids=[], custom_text="补充")
+    with pytest.raises(ValueError, match="至少勾选"):
+        resolve({**card, "questions": [{**card["questions"][0], "min_select": 1}]},
+                option_ids=[], mode="custom", custom_text="补充")
 
 
 def test_image_only_reaches_model_and_persists(agent_home, monkeypatch):
@@ -959,13 +1044,16 @@ def test_core_tools_and_unknown_tool_recovery_across_cli_and_ollama(agent_home, 
 
     for expected in (
         "manage_behavior",
-        "manage_profile",
-        "manage_echo",
+        "attach_reply_image",
+        "read_skill",
         "dispatch_subtask",
         "present_options",
     ):
         assert expected in tool_schemas.CORE_TOOLS
-    for hint_only in ("assign_space", "manage_routing_rule", "cancel_subtask", "retry_subtask"):
+    for hint_only in (
+        "assign_space", "manage_routing_rule", "cancel_subtask", "retry_subtask",
+        "list_todos", "manage_profile", "manage_echo", "save_to_wiki",
+    ):
         assert hint_only not in tool_schemas.CORE_TOOLS
         assert hint_only in tool_schemas.TOOL_HINTS
 
@@ -1112,6 +1200,59 @@ def test_wiki_page_metadata_reaches_live_results_and_chat_history(agent_home, mo
     assert all(event["ok"] for event in results)
     assert history[0]["name"] == "save_to_wiki"
     assert "wiki_page_id" not in history[0]["arguments"]
+
+
+@pytest.mark.parametrize(("provider", "request_text", "tool", "args"), [
+    ("deepseek", "查查我的待办清单", "list_todos", {}),
+    ("deepseek", "看看以前的复盘", "manage_echo", {"action": "list"}),
+    ("deepseek", "把结论保存到 Wiki", "save_to_wiki", {"title": "兼容测试", "content": "测试写入"}),
+    ("codex", "查查我的待办清单", "list_todos", {}),
+    ("codex", "看看以前的复盘", "manage_echo", {"action": "list"}),
+    ("codex", "把结论保存到 Wiki", "save_to_wiki", {"title": "兼容测试", "content": "测试写入"}),
+])
+def test_cold_tools_route_through_api_hints_or_native_mcp(
+    agent_home, monkeypatch, provider, request_text, tool, args,
+):
+    from backend.agent import agent
+    from backend.runtime import app_mcp
+
+    monkeypatch.setattr(agent.checks, "configured", lambda: [])
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(domain,content,reply,created_at,archived) VALUES('daily',?,'',datetime('now'),0)",
+            (request_text,),
+        ).lastrowid
+        turn = storage.fetch_turn(db, mid)
+
+    def stream_round(provider, model, messages, tools, effort="", *, mcp_turn_ctx=None, **kwargs):
+        if provider == "codex":
+            advertised = {item.name for item in app_mcp.list_mcp_tools(mcp_turn_ctx)}
+            assert tool not in advertised
+            found = app_mcp.execute_mcp_call("search_tools", {"query": request_text}, mcp_turn_ctx)
+            assert tool in {item["name"] for item in found["tools"]}
+            result = app_mcp.execute_mcp_call(
+                "invoke_app_tool", {"name": tool, "arguments": args}, mcp_turn_ctx,
+            )
+            assert result["ok"], result
+        elif messages[-1]["role"] != "tool":
+            assert tool in {item["function"]["name"] for item in tools}
+            yield {"round_end": {"content": "", "tool_calls": [{
+                "id": "route", "function": {"name": tool, "arguments": json.dumps(args)},
+            }]}}
+            return
+        else:
+            result = json.loads(messages[-1]["content"])
+            assert result["ok"], result
+        yield {"round_end": {"content": "已处理。", "tool_calls": []}}
+
+    monkeypatch.setattr(agent.runtime_chat, "stream_round", stream_round)
+    result = list(agent.run_turn(turn, request_text, provider, "test"))
+    assert result[-1]["finish"]["reply"] == "已处理。"
+    if tool == "save_to_wiki":
+        with storage.database() as db:
+            assert db.execute(
+                "SELECT 1 FROM wiki_pages WHERE title=?", (args["title"],),
+            ).fetchone()
 
 
 def test_direct_native_cli_reply_streams_without_check_cli_receipt(agent_home, monkeypatch):
@@ -1264,7 +1405,7 @@ def test_mcp_call_avoids_parameter_name_collisions_and_mounts_concurrently(agent
                 }
             }
         )
-        assert '"server": "prod"' in res
+        assert json.loads(res)["echo"]["server"] == "prod"
         assert called_with == {
             "tool": "inspect",
             "arguments": {"server": "prod", "tool": "status", "cancel_event": "manual"},
@@ -1944,3 +2085,79 @@ def test_embedding_search_skips_unconfigured_or_empty_index(agent_home, monkeypa
     monkeypatch.setenv("OLLAMA_EMBED_MODEL", "test")
     with storage.database() as db:
         assert embeddings.search(db, "wiki", "问题", domain=None, limit=1) == []
+
+
+def test_pending_inbox_reaches_old_cards_and_replays_one_reply(agent_home, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from backend.knowledge import dreaming
+
+    monkeypatch.setattr(dreaming, "meta", lambda: {"pending_proposals": [{"id": "night"}]})
+    card, _ = decisions.normalize_decision({"question": "先做哪项？", "options": ["复核", "留待明天"]})
+    del card["card_id"], card["state_version"]
+    with storage.database() as db:
+        mid = db.execute(
+            "INSERT INTO messages(created_at, content, reply, archived, decision) VALUES(datetime('now', '-9 days'), '', '', 0, ?)",
+            (json.dumps(card),),
+        ).lastrowid
+        db.executemany(
+            "INSERT INTO messages(created_at, content, reply, archived) VALUES(datetime('now'), ?, '', 0)",
+            [(f"更新 {i}",) for i in range(105)],
+        )
+        db.execute(
+            "INSERT INTO messages(created_at, content, reply, archived, decision, filed) VALUES(datetime('now'), '', '', 0, ?, 1)",
+            (json.dumps(card),),
+        )
+        plugin, _ = decisions.normalize_decision({"question": "插件需要确认", "options": ["继续", "暂停"]})
+        plugin["attention_source"] = {"plugin_id": "calendar", "item_key": "gate", "revision": 2}
+        plugin_mid = db.execute(
+            "INSERT INTO messages(created_at, content, reply, archived, decision, system_record) VALUES(datetime('now'), '', '', 0, ?, 1)",
+            (json.dumps(plugin),),
+        ).lastrowid
+        stamp = datetime.now(UTC)
+        for aid, expires_at in (("active", stamp + timedelta(minutes=5)), ("expired", stamp - timedelta(minutes=5))):
+            db.execute("""INSERT INTO approvals(id, scope_type, adapter, risk_level, category, tool_name,
+                action_summary, rule_id, fingerprint, session_key, created_at, expires_at)
+                VALUES(?, 'main_chat', 'test', 'L2', 'schedule_change', 'test',
+                '测试操作', 'test', 'test', 'main', ?, ?)""", (aid, stamp.isoformat(), expires_at.isoformat()))
+
+    async def verify():
+        async with _client() as client:
+            active = (await client.get("/api/messages")).json()["messages"]
+            assert mid not in [turn["id"] for turn in active]
+            inbox = (await client.get("/api/pending-decisions")).json()
+            assert (inbox["count"], inbox["high_risk_count"], inbox["proposal_count"]) == (3, 1, 1)
+            approval, plugin_item, old_item = inbox["items"]
+            assert approval["item_uid"] == "approval:active"
+            assert plugin_item["message_id"] == plugin_mid
+            assert old_item["item_uid"] == f"decision:{mid}:legacy_{mid}"
+            partial = (await client.get("/api/pending-decisions?limit=1&offset=2")).json()
+            assert partial["items"] == [old_item]
+            assert partial["count"] == 3
+
+            body = {"provider": "local", "text": "选择复核", "decision_reply": {
+                "message_id": mid, "mode": "option", "answers": [{"option_id": "o1"}],
+                "item_uid": old_item["item_uid"], "expected_version": 2, "idempotency_key": "phone",
+            }}
+            wrong = await client.post("/api/chat/send", json=body)
+            assert wrong.status_code == 409
+            assert wrong.json()["detail"]["code"] == "DECISION_CHANGED"
+            body["decision_reply"]["expected_version"] = 1
+            responses = await asyncio.gather(*(
+                client.post("/api/chat/send", json=body, headers={"X-Neko-Client-Id": "phone"})
+                for _ in range(2)
+            ))
+            assert all(response.status_code == 200 for response in responses), [r.text for r in responses]
+            first, retry = [response.json()["turn"] for response in responses]
+            assert first["id"] == retry["id"]
+            body["decision_reply"]["idempotency_key"] = "desktop"
+            stale = await client.post("/api/chat/send", json=body)
+            assert stale.status_code == 409
+            detail = stale.json()["detail"]
+            assert (detail["current_version"], detail["resolution_summary"], detail["client_id"]) == (2, "复核", "phone")
+            assert detail["latest"]["decision"]["resolution"]["reply_message_id"] == first["id"]
+            assert (await client.get("/api/pending-decisions")).json()["count"] == 2
+
+    asyncio.run(verify())
+    with storage.database() as db:
+        assert db.execute("SELECT count(*) FROM messages WHERE content='选择复核'").fetchone()[0] == 1

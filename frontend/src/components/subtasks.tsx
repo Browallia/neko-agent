@@ -5,6 +5,7 @@ import { effortLabel, type ProviderEfforts } from "./codex-effort";
 import type { SubscribeEvents } from "../hooks/use-events";
 import type { BlockerKind, CallbackMeta, CallbackStatus, Turn } from "../lib/chat-types";
 import { agentAuthHeaders, readAgentToken, throwIfAgentAuthFailed } from "../lib/agent-token";
+import { boardStatusLabels } from "../lib/subtask-board";
 import { groupMessageSubtasks } from "../lib/subtask-dependencies.ts";
 import {
   buildCardStatsText,
@@ -21,6 +22,7 @@ import {
   mergeExecutionSteps,
   mergeThreadMessages,
   stepKindMeta,
+  statusLabels,
   type SubtaskMessage,
   type SubtaskModelFallback,
   type SubtaskStats,
@@ -53,14 +55,7 @@ import { Markdown } from "./markdown";
 import { ApprovalCard } from "./approval-card";
 import type { ApprovalDecisionScope, ApprovalItem } from "../lib/approval-types";
 
-export const statusLabels = {
-  queued: "排队中",
-  running: "处理中",
-  waiting_approval: "待确认",
-  done: "已完成",
-  failed: "未完成",
-  cancelled: "已停止",
-} as const;
+export { statusLabels };
 
 export const runnerLabels: Record<string, string> = {
   auto: "智能自动",
@@ -582,10 +577,6 @@ export type BoardRow = {
   matched?: boolean;
 };
 
-export const boardStatusLabels: Record<Subtask["status"], string> = {
-  ...statusLabels, running: "进行中", failed: "失败",
-};
-
 export function TaskCard({
   task,
   board,
@@ -626,7 +617,8 @@ export function TaskCard({
 
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
   const actionLine =
-    status === "waiting_approval" || pendingApprovals.length > 0
+    status === "paused_budget" ? statusLabels.paused_budget
+    : status === "waiting_approval" || pendingApprovals.length > 0
       ? `需安全确认：${pendingApprovals[0]?.action_summary || humanizeProgress(safeSnapshot(task.progress))}`
       : status === "queued"
         ? "正在排队准备…"
@@ -662,7 +654,7 @@ export function TaskCard({
         title={`${safeSnapshot(task.title)} · ${runnerName} · ${actionLine}`}
         onClick={() => setExpanded(true)}>
         <span className={"subtask-indicator " + status} aria-hidden="true">
-          {status === "queued" ? <Clock3 /> : isActive ? <span className="subtask-pulse-dot" />
+          {status === "queued" ? <Clock3 /> : status === "paused_budget" ? <Pause /> : isActive ? <span className="subtask-pulse-dot" />
             : status === "done" ? <Check /> : status === "failed" ? <AlertCircle /> : <Slash />}
         </span>
         <span className="subtask-title">{board && <span className="board-task-id">#{task.id} </span>}{safeSnapshot(task.title)}</span>
@@ -738,7 +730,7 @@ type ExecutionDrawerProps = {
   ) => Promise<void>;
 };
 
-function ExecutionDrawer({
+export function ExecutionDrawer({
   id, source, json, api, subscribe, act, blocked, close, onLocate, approvals = [], onResolveApproval, routes,
 }: ExecutionDrawerProps & { close: () => void }) {
   const liveBoxRef = useRef<HTMLPreElement>(null);
@@ -909,6 +901,7 @@ function ExecutionDrawer({
       : stats?.elapsed_ms ?? task.metrics?.duration_ms ?? null,
   );
   const cacheRate = formatCacheHitRate(stats?.input_tokens, stats?.cached_input_tokens);
+  const isBudgetPaused = task.status === "paused_budget";
 
   const toggleStep = (key: string, currentExpanded: boolean) => {
     setExpandedSteps((prev) => ({ ...prev, [key]: !currentExpanded }));
@@ -916,7 +909,7 @@ function ExecutionDrawer({
 
   async function submitDrawerMessage() {
     const payload = buildDrawerMessagePayload(draft, sendMode, isActive);
-    if (!payload || sending) return;
+    if (!payload || sending || isBudgetPaused) return;
     setSendError("");
     setSending(true);
     const nextSeq = (threadMessages.at(-1)?.turn_seq || 0) + 1;
@@ -1296,7 +1289,11 @@ function ExecutionDrawer({
       </div>
 
       {/* Fixed Bottom Bar: Direct Drawer Chat Composer */}
-      <footer className="execution-composer">
+      {isBudgetPaused ? (
+        <footer className="execution-composer">
+          <p role="status">任务已达到运行上限，请先在主聊天的确认卡中选择继续或停下。</p>
+        </footer>
+      ) : <footer className="execution-composer">
         {isActive && (
           <div className="exec-mode-bar" role="radiogroup" aria-label="发送时机">
             <button
@@ -1356,7 +1353,7 @@ function ExecutionDrawer({
             <ArrowUp aria-hidden="true" />
           </button>
         </form>
-      </footer>
+      </footer>}
     </ModalDialog>
   );
 }

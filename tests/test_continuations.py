@@ -428,23 +428,25 @@ def test_mcp_list_schedule_cancel_and_validate(source):
     tid = task(source)
     ctx = {"turn": {"id": source}}
     names = {tool.name for tool in app_mcp.list_mcp_tools(ctx)}
-    assert {
-        "schedule_continuation",
-        "cancel_continuation",
-        "list_continuations",
-    } <= names
+    assert "schedule_continuation" in names
+    secondary = {"cancel_continuation", "list_continuations"}
+    assert secondary.isdisjoint(names)
+    found = app_mcp.execute_mcp_call("search_tools", {"query": "自动续跑计划"}, ctx)
+    assert secondary <= {tool["name"] for tool in found["tools"]}
     create_args = {"wait_for_subtask_ids": [tid], "instruction": "核对交付"}
     created = app_mcp.execute_mcp_call("schedule_continuation", create_args, ctx)
     assert created["ok"], created
     plan_id = created["plan"]["id"]
-    result = app_mcp.execute_mcp_call("cancel_continuation", {"plan_id": plan_id}, ctx)
+    result = app_mcp.execute_mcp_call(
+        "invoke_app_tool", {"name": "cancel_continuation", "arguments": {"plan_id": plan_id}}, ctx,
+    )
     assert result["ok"], result
     assert not app_mcp.execute_mcp_call(
         "schedule_continuation", {**create_args, "wait_for_subtask_ids": [999]}, ctx
     )["ok"]
     finish(tid)
     continuations.recover()
-    listed = app_mcp.execute_mcp_call("list_continuations", {}, ctx)
+    listed = app_mcp.execute_mcp_call("invoke_app_tool", {"name": "list_continuations"}, ctx)
     assert listed["plans"] == [result["plan"]]
     assert listed["plans"][0]["status"] == "cancelled"
     assert not continuations.has_ready()

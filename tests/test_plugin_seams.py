@@ -348,11 +348,14 @@ def test_main_chat_and_workspace_close_each_other(sample):
         activate(api)
         mid = gate(api, 1, option="上线")
         assert api.get(PLUGIN).json()["workspace_nav"][0]["badge_count"] == 1
+        item, = api.get("/api/pending-decisions").json()["items"]
         body = dict(
             provider="local",
             text="Ship",
             decision_reply=dict(
-                message_id=mid, mode="option", answers=[dict(option_id="choice_0")]
+                message_id=mid, mode="option", answers=[dict(option_id="choice_0")],
+                item_uid=item["item_uid"], expected_version=item["state_version"],
+                idempotency_key="plugin-approval",
             ),
         )
         assert api.post(PLUGIN + "/disable").is_success
@@ -372,7 +375,13 @@ def test_main_chat_and_workspace_close_each_other(sample):
             api.get(f"/api/messages/{mid}").json()["decision"]["resolution"]["mode"]
             == "option"
         )
-        assert api.post("/api/chat/send", json=body).status_code == 409
+        retry = api.post("/api/chat/send", json=body)
+        assert retry.status_code == 200
+        assert retry.json()["turn"]["id"] == ack["id"]
+        body["decision_reply"]["idempotency_key"] = "another-device"
+        stale = api.post("/api/chat/send", json=body)
+        assert stale.status_code == 409
+        assert stale.json()["detail"]["current_version"] == item["state_version"] + 1
         assert api.get(PLUGIN).json()["workspace_nav"][0]["badge_count"] == 0
         second = gate(api, 3)
         assert api.post(

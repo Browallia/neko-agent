@@ -14,9 +14,14 @@ const decision = {
     { id: "keep", label: alternate },
   ] }],
 };
+const report = {
+  filename: "message-42-report.md", title: "完整调研",
+  content: "## 实现明细\n\n以下是归档正文中的完整论证。", chars: 1430,
+};
 const turn = {
   id: 42, content: "请给出选择", reply: "请选择后续步骤。", decision,
   created_at: "2026-01-01T00:00:00", archived: 0, filed: 0,
+  report_path: report.filename, report_chars: report.chars,
 };
 
 test("inline decision confirmation fits both Tide themes and sends exactly one intentional reply", async t => {
@@ -63,6 +68,7 @@ test("inline decision confirmation fits both Tide themes and sends exactly one i
               } };
               return route.fulfill({ json: { turn: currentTurn } });
             }
+            if (path === "/api/messages/42/report") return route.fulfill({ json: report });
             if (path === "/api/events") return route.fulfill({ contentType: "text/event-stream", body: 'data: {"type":"sync"}\n\n' });
             const stats = { messages: [currentTurn], model: "测试模型", models: {}, usage: {} };
             const responses = { "/api/messages": stats, "/api/chat/stats": stats,
@@ -75,6 +81,13 @@ test("inline decision confirmation fits both Tide themes and sends exactly one i
           const first = card.getByRole("radio", { name: new RegExp(recommended) });
           const second = card.getByRole("radio", { name: alternate });
           await first.waitFor();
+          const article = page.locator("#turn42");
+          await article.getByText(turn.reply).waitFor();
+          await article.getByRole("button", { name: /阅读完整报告/ }).click();
+          const viewer = page.getByRole("dialog", { name: report.title });
+          await viewer.getByText("以下是归档正文中的完整论证。").waitFor();
+          await viewer.getByRole("button", { name: mobile ? "关闭抽屉" : "关闭报告" }).click();
+          await viewer.waitFor({ state: "hidden" });
           assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
           assert.equal(await card.locator(".dc-inline-confirm").count(), 0);
           if (mobile) await first.tap();
@@ -134,7 +147,10 @@ test("inline decision confirmation fits both Tide themes and sends exactly one i
           await receipt.click();
           assert.equal(await page.locator(".dc-card.resolved [aria-checked='true']").textContent(), alternate);
           assert.equal(await page.locator(".dc-inline-confirm").count(), 0);
-          assert.deepEqual(sends.map(({ text, decision_reply }) => [text, decision_reply]), [[`选择：${alternate}`, {
+          assert.equal(sends[0].decision_reply.item_uid, "decision:42:legacy_42");
+          assert.equal(sends[0].decision_reply.expected_version, 1);
+          assert.match(sends[0].decision_reply.idempotency_key, /^[a-f0-9]{32}$/);
+          assert.deepEqual(sends.map(({ text, decision_reply: { item_uid, expected_version, idempotency_key, ...reply } }) => [text, reply]), [[`选择：${alternate}`, {
             message_id: 42, mode: "option", answers: [{ question_id: "next", mode: "option",
               option_id: "keep", label: alternate, custom_text: "" }],
           }]]);

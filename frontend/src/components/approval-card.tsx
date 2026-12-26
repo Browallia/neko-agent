@@ -24,10 +24,12 @@ import {
 export function ApprovalCard({
   item,
   compact = false,
+  inbox = false,
   onResolve,
 }: {
   item: ApprovalItem;
   compact?: boolean;
+  inbox?: boolean;
   onResolve: (
     approvalId: string,
     payload: { decision: ApprovalDecisionScope; reason: string },
@@ -84,7 +86,7 @@ export function ApprovalCard({
   const paths = Array.isArray(scope.paths) ? scope.paths.filter(Boolean) : [];
 
   async function handleAction(decision: ApprovalDecisionScope, reason = "") {
-    if (submitting) return;
+    if (submitting || secLeft <= 0) return;
     setError("");
     setSubmitting(decision);
     try {
@@ -106,7 +108,7 @@ export function ApprovalCard({
         <div className="ac-badges">
           <span className="ac-level-badge">
             <ShieldAlert aria-hidden="true" />
-            {item.risk_level === "L3" ? "高风险确认" : "需要确认"}
+            {inbox ? "高危操作确认" : item.risk_level === "L3" ? "高风险确认" : "需要确认"}
           </span>
           <span className="ac-cat-badge" title={[item.tool_name, item.adapter].filter(Boolean).join(" · ")}>操作：{categoryLabel(item.category)}</span>
           {item.scope_type === "subtask" && item.subtask_id && (
@@ -159,7 +161,7 @@ export function ApprovalCard({
         <button
           type="button"
           className="ac-btn primary"
-          disabled={Boolean(submitting)}
+          disabled={Boolean(submitting) || secLeft <= 0}
           onClick={() => void handleAction("once")}
         >
           <Check aria-hidden="true" />
@@ -168,7 +170,7 @@ export function ApprovalCard({
         <button
           type="button"
           className="ac-btn"
-          disabled={Boolean(submitting)}
+          disabled={Boolean(submitting) || secLeft <= 0}
           onClick={() => void handleAction("session")}
         >
           <ShieldCheck aria-hidden="true" />
@@ -178,7 +180,7 @@ export function ApprovalCard({
           <button
             type="button"
             className="ac-btn"
-            disabled={Boolean(submitting)}
+            disabled={Boolean(submitting) || secLeft <= 0}
             aria-describedby={ruleLabel ? ruleHintId : undefined}
             onClick={() => void handleAction("rule")}
           >
@@ -189,7 +191,7 @@ export function ApprovalCard({
         <button
           type="button"
           className="ac-btn danger"
-          disabled={Boolean(submitting)}
+          disabled={Boolean(submitting) || secLeft <= 0}
           onClick={() => {
             if (!denyOpen) {
               setDenyOpen(true);
@@ -209,7 +211,7 @@ export function ApprovalCard({
             type="text"
             className="ac-deny-input"
             maxLength={300}
-            disabled={Boolean(submitting)}
+            disabled={Boolean(submitting) || secLeft <= 0}
             placeholder="可选：告诉 Neko 为什么拒绝（如：先只预览，不要真的删除）"
             value={denyReason}
             onChange={(e) => setDenyReason(e.target.value)}
@@ -224,7 +226,7 @@ export function ApprovalCard({
             <button
               type="button"
               className="ac-btn"
-              disabled={Boolean(submitting)}
+              disabled={Boolean(submitting) || secLeft <= 0}
               onClick={() => {
                 setDenyOpen(false);
                 setDenyReason("");
@@ -235,7 +237,7 @@ export function ApprovalCard({
             <button
               type="button"
               className="ac-btn danger"
-              disabled={Boolean(submitting)}
+              disabled={Boolean(submitting) || secLeft <= 0}
               onClick={() => void handleAction("deny", denyReason)}
             >
               {submitting === "deny" ? "拒绝中…" : "确认拒绝"}

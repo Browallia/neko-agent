@@ -22,6 +22,7 @@ from mcp.server.stdio import stdio_server
 
 from backend.core import config, retrieval
 from backend.knowledge.router import SECRET
+from backend.runtime.tool_output import POLICIES, encode, format_tool_output
 
 APP_MCP_NAME = "neko_app"
 APP_MCP_ADAPTER = "app_mcp"
@@ -57,6 +58,8 @@ def app_mcp_server(
     if safety_hook_url and safety_secret_file:
         env["PA_SAFETY_HOOK_URL"] = safety_hook_url
         env["PA_SAFETY_SECRET_FILE"] = safety_secret_file
+    if os.getenv("NEKO_MCP_COMPACT_RESULT") == "0":
+        env["NEKO_MCP_COMPACT_RESULT"] = "0"
     if web_tools:
         env["NEKO_APP_WEB_TOOLS"] = "1"
     return {
@@ -231,12 +234,21 @@ _PARAM_KEYS = (
 )
 
 
-def _compact_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+def _mcp_result(name: str, result: Any, *, policy: str = "compact") -> Any:
+    if not isinstance(result, dict):
+        return result
+    # Roll back the wire format without bypassing output redaction or policy.
+    if os.getenv("NEKO_MCP_COMPACT_RESULT") == "0" and name != "search_tools":
+        return result
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=encode(result))],
+        structuredContent=result,
+        _meta={"neko.output_policy": policy},
+    )
 
 
 def _json_size(value: Any) -> int:
-    return len(_compact_json(value).encode("utf-8"))
+    return len(encode(value).encode("utf-8"))
 
 
 def _compact_parameter(schema: Any, *, allow_items: bool = True) -> dict:
@@ -287,19 +299,25 @@ def _search_secondary_tools(
     query: str, blocked: set[str], *, plugin_only=False, plugin_schemas=None,
 ) -> list[dict[str, Any]]:
     from backend.agent import tool_schemas
-    terms = [t for t in query.lower().split() if t]
-    plugin_terms = set(retrieval.tokenize(query[:250]))
+    query = query[:250].casefold()
+    terms = query.split()
+    plugin_terms = set(retrieval.tokenize(query))
     matches: list[tuple[int, dict[str, Any]]] = []
     plugin_schemas = _plugin_schemas() if plugin_schemas is None else plugin_schemas
     builtin_schemas = [] if plugin_only else tool_schemas.TOOLS
-    for schema in builtin_schemas + plugin_schemas:
+    builtin_count = len(builtin_schemas)
+    for index, schema in enumerate(builtin_schemas + plugin_schemas):
         fn = schema["function"]
         name = fn["name"]
         if name in blocked or name == "search_tools":
             continue
         hay = f"{name} {fn.get('description', '')}".lower()
         score = sum(1 for t in terms if t in hay) if terms else 1
-        if schema in plugin_schemas and plugin_terms:
+        if name == query:
+            score += len(terms) + 1
+        if index < builtin_count:
+            score = max(score, sum(cue in query for cue in tool_schemas.TOOL_HINTS.get(name, ())))
+        elif plugin_terms:
             score = max(score, len(plugin_terms.intersection(retrieval.tokenize(hay))))
         if score:
             matches.append((score, fn))
@@ -320,7 +338,7 @@ def execute_mcp_call(
 ) -> dict[str, Any]:
     """Execute one MCP tool call synchronously and record telemetry/UI events."""
     from backend.agent import decisions, reply_sanitizer, tool_schemas
-    from backend.agent.tools import execute_tool
+    from backend.agent.tools import execute_tool, present_options_receipt
     from backend.plugins import manager as plugins
     from backend.runtime.provider_registry import registry
 
@@ -477,6 +495,8 @@ def execute_mcp_call(
             **({"reply_media": result_obj["media"]} if name == "attach_reply_image" and ok else {}),
         },
     )
+    if name == "present_options" and ok:
+        return present_options_receipt(body_text)
     return result_obj
 
 
@@ -485,8 +505,8 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
     if ctx.get("plugin_only"):
         exposed = {"search_tools"}
     else:
-        exposed = set(ctx.get("core_tools") or tool_schemas.CORE_TOOLS)
-        exposed.update(("cancel_continuation", "list_continuations"))
+        listed = ctx.get("core_tools")
+        exposed = tool_schemas.CORE_TOOLS if listed is None else set(listed)
     blocked = set(ctx.get("blocked_tools") or [])
     tools: list[types.Tool] = []
     for schema in tool_schemas.TOOLS:
@@ -551,16 +571,26 @@ async def main() -> None:
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict):
+        from backend.agent.tool_schemas import BUILTIN_TOOL_NAMES, tool_output_policy
+
         active = active_context()
         if active is None:
-            return {"ok": False, "error": "当前没有运行中的主会话轮次"}
+            return _mcp_result(name, {"ok": False, "error": "当前没有运行中的主会话轮次"})
+        window = active.get("context_window", 128_000)
         if web is not None and name in web_names and name not in (active.get("blocked_tools") or ()):
-            return await web.call_web_tool(name, arguments)
+            result = await web.call_web_tool(name, arguments, context_window=window)
+            return _mcp_result(name, result)
+
         result = await asyncio.to_thread(execute_mcp_call, name, arguments, active)
-        if name == "search_tools":
-            # Preserve structuredContent without the SDK's pretty-printed, ASCII-escaped text copy.
-            return [types.TextContent(type="text", text=_compact_json(result))], result
-        return result
+        target = arguments.get("name") if name == "invoke_app_tool" else name
+        args = arguments.get("arguments") if name == "invoke_app_tool" else arguments
+        target = target if isinstance(target, str) else name
+        policy = tool_output_policy(target, args if isinstance(args, dict) else {})
+        override = result.pop("_output_policy", None)
+        if override in POLICIES and target not in BUILTIN_TOOL_NAMES:
+            policy = override
+        result = format_tool_output(result, policy, context_window=window)
+        return _mcp_result(target, result, policy=policy)
 
     async with stdio_server() as (read, write):
         await server.run(read, write, server.create_initialization_options())

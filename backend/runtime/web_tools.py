@@ -17,7 +17,6 @@ from backend.runtime.local_tools import ToolRegistry, ToolSpec
 
 TIMEOUT = 12
 MAX_BODY = 1_000_000
-MAX_TEXT = 12_000
 WEB_TOOLS = frozenset({"web_search", "web_fetch"})
 _WEB_RULES = (
     "不要在 Shell 中临时写 Python、curl 或其他爬虫抓取公开网页。"
@@ -116,14 +115,10 @@ async def _read_body(response: httpx.Response) -> tuple[bytes, bool]:
     body = bytearray()
     async for chunk in response.aiter_bytes(chunk_size=16384):
         remaining = MAX_BODY - len(body)
-        body.extend(chunk[:remaining])
         if len(chunk) > remaining:
-            return bytes(body), True
+            return b"", True
+        body.extend(chunk)
     return bytes(body), False
-
-
-def _text(value: str, limit: int) -> str:
-    return " ".join(value.split())[:limit]
 
 
 def _html(value: bytes, encoding: str | None = None) -> BeautifulSoup:
@@ -285,16 +280,11 @@ class WebTools:
             )
             results.append(
                 {
-                    "title": _text(
-                        BeautifulSoup(
-                            str(row.get("title") or ""), "html.parser"
-                        ).get_text(" "),
-                        200,
-                    ),
+                    "title": " ".join(BeautifulSoup(
+                        str(row.get("title") or ""), "html.parser"
+                    ).get_text(" ").split()),
                     "url": url,
-                    "snippet": _text(
-                        BeautifulSoup(str(snippet), "html.parser").get_text(" "), 500
-                    ),
+                    "snippet": " ".join(BeautifulSoup(str(snippet), "html.parser").get_text(" ").split()),
                 }
             )
             if len(results) == count:
@@ -341,11 +331,14 @@ class WebTools:
             raise WebToolError("网页暂时无法访问或请求超时") from exc
         finally:
             _limits.release()
+        if truncated:
+            return {"url": str(target), "title": "", "text": "",
+                    "truncated": True, "notice": "网页过大，请改用更具体的页面。"}
         title = ""
         if content_type in ("text/html", "application/xhtml+xml"):
             soup = _html(body, encoding)
             if soup.title:
-                title = _text(soup.title.get_text(" "), 200)
+                title = " ".join(soup.title.get_text(" ").split())
             for node in soup.select(
                 "script, style, noscript, template, iframe, svg, nav, footer, [hidden]"
             ):
@@ -360,8 +353,8 @@ class WebTools:
         return {
             "url": str(target),
             "title": title,
-            "text": text[:MAX_TEXT],
-            "truncated": truncated or len(text) > MAX_TEXT,
+            "text": text,
+            "truncated": truncated,
         }
 
     def mount(self, registry: ToolRegistry) -> None:

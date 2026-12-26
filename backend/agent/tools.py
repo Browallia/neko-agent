@@ -106,7 +106,8 @@ def edit_profile(args, *, source=None):
         raise ValueError("偏好回读不一致")
     result = {"scope": scope, "verified": True, "changed": True}
     if scope == "behavior":
-        result["current_memory"] = updated
+        result["entry_count"] = sum(line.startswith("- ") for line in lines)
+        result["total_chars"] = len(updated)
     return result
 
 
@@ -271,6 +272,16 @@ def write_record(name, args, turn):
         return result
 
 
+def present_options_receipt(body: str) -> dict:
+    return {
+        "ok": True,
+        "delivered": True,
+        "has_options": True,
+        "body_chars": len(body),
+        "instruction": "已交付给用户，直接结束本轮，勿重复输出正文或选项。",
+    }
+
+
 def knowledge_tool(name, args, turn):
     data = args.copy()
     if name == "manage_space":
@@ -292,10 +303,22 @@ def knowledge_tool(name, args, turn):
         return wiki.patch_space(slug, wiki.SpacePatch(**data))
     if name == "read_wiki":
         if data.get("page_id"):
+            max_chars = data.get("max_chars", 6000)
+            if type(max_chars) is not int or max_chars < 1:
+                raise ValueError("max_chars 必须为正整数")
             item = wiki.read_page(data["page_id"])
-            if data.get("include_timeline") is False:
+            for field in ("timeline", "sources", "entities", "links", "raw_refs"):
+                item.pop(f"{field}_json", None)
+            include_timeline = data.get("include_timeline")
+            if include_timeline is False:
                 item.pop("timeline", None)
-                item.pop("timeline_json", None)
+            elif include_timeline is not True:
+                item["timeline"] = item["timeline"][-5:]
+            body = item.get("conclusions") or ""
+            if len(body) > max_chars:
+                item["conclusions"] = body[:max_chars]
+                item["body_chars"] = len(body)
+                item["body_truncated"] = True
             return item
         return wiki.search_cards(data.get("space_slug"), data.get("query", ""))
     if name == "save_to_wiki":
@@ -705,8 +728,7 @@ def execute_tool(
                     """SELECT id, title, target_provider, target_model, target_effort, status,
                               created_at, started_at, finished_at, progress, error,
                               report_path, workdir, task_mode, runner_meta,
-                              substr(coalesce(result,''), 1, 950) AS result,
-                              substr(coalesce(result,''), 1, 300) AS result_preview
+                              result, coalesce(result,'') AS result_preview
                        FROM subtasks
                        WHERE (? IS NULL OR status=?)
                        ORDER BY id DESC LIMIT ?""",
@@ -774,6 +796,10 @@ def execute_tool(
                     key: ("、".join(map(str, value)) if isinstance(value, list) else str(value))[:limits[key]]
                     for key, value in closeout_data.items() if key in limits and value
                 }
+            result_text = subtasks.safe_detail(row.get("result"), row.get("workdir"))
+            if report_path and not include_steps and len(result_text or "") > 240:
+                # The report pointer already gives the caller the complete result.
+                result_text = "完整结果已保存到报告。"
             if include_steps and isinstance(closeout_data, dict):
                 raw_arts = closeout_data.get("artifacts")
                 art_items = (
@@ -800,12 +826,7 @@ def execute_tool(
                         "target_model": row["target_model"],
                         "target_effort": row["target_effort"],
                         "progress": row.get("progress"),
-                        "result": subtasks.safe_detail(
-                            (row.get("result") or "")[:(
-                                240 if report_path and closeout_data and not include_steps
-                                else 1500 if report_path or not include_steps else 6000
-                            )], row.get("workdir")
-                        ),
+                        "result": result_text,
                         "report_path": row.get("report_path"),
                         "report_chars": row.get("report_chars"),
                         "files_touched": files_touched[:20] if include_steps else [],
@@ -910,8 +931,8 @@ def execute_tool(
                     rows = [dict(r) for r in db.execute(sql, params).fetchall()]
             safe_rows = []
             for r in rows:
-                c = (r.get("content") or "")[:300]
-                rep = (r.get("reply") or "")[:300]
+                c = r.get("content") or ""
+                rep = r.get("reply") or ""
                 if SECRET.search(c) or SECRET.search(rep):
                     continue
                 safe_rows.append(
@@ -1093,7 +1114,6 @@ def execute_tool(
                     "decision": decision,
                     "lead": lead,
                     "body": body or lead,
-                    "instruction": "选择卡已展示给用户；如已在 body 提供完整正文，可不再重复输出，切勿再用文本列表重复选项。",
                 },
                 "已生成确认选项",
                 None,

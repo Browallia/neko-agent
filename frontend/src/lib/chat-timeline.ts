@@ -40,6 +40,11 @@ export function snapshotTurns(turns: Turn[], page: ChatPage) {
   return [...byId.values()].sort((a, b) => a.id - b.id);
 }
 
+export function mergeHistoryTurns(current: Turn[], earlier: Turn[]) {
+  // Keep live updates when an earlier page also contains the same message.
+  return snapshotTurns(earlier, { messages: current });
+}
+
 export function chatCursorAfter(cursor: ChatCursor, event: AppEvent): ChatCursor {
   const { type, id, seq, status, to_id } = event;
   if (type === "chat_started" || type === "chat_steered") {

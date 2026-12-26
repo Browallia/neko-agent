@@ -201,7 +201,7 @@ export type ContinuationMeta = {
   trigger_mode: "all_done" | "all_succeeded";
   hop_count: number;
   max_hops: number;
-  status: "pending" | "triggered" | "failed" | "cancelled";
+  status: "pending" | "triggered" | "paused_budget" | "failed" | "cancelled";
   completed_at?: string | null;
   no_progress_streak?: number;
   halt_reason?:
@@ -328,6 +328,7 @@ export type PluginViewCardData = {
 export type AttentionCard = { title: string; summary: string; receipts: string[]; deep_link?: string };
 
 export type Turn = {
+  resolved_decision_turn?: Turn;
   attention_cards?: AttentionCard[];
   steer_status?: "queued" | "running" | "merged" | "done" | null;
   merged_into_id?: number | null;

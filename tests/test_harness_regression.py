@@ -59,13 +59,21 @@ def _finish_claimed(tid: int, status: str, result: str | None, error: str | None
 # ===========================================================================
 
 
-def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env):
+@pytest.mark.parametrize("selection_mode", ["single", "multiple"])
+@pytest.mark.parametrize("compact", [True, False])
+def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env, monkeypatch, selection_mode, compact):
+    monkeypatch.setenv("NEKO_MCP_COMPACT_RESULT", "1" if compact else "0")
     ctx_file = isolated_env / "mcp_context.json"
     events_file = isolated_env / "mcp_events.jsonl"
     ctx_file.write_text(json.dumps({"turn": {"id": 1}, "events_file": str(events_file)}), encoding="utf-8")
-    body = "调研完成，第一阶段可以先验证兼容性。"
+    body = "调研完成，第一阶段可以先验证兼容性。" * 650
     question = "接下来你希望怎么推进？"
     options = [{"label": "先验证兼容性", "recommended": True}, {"label": "直接上线"}]
+    card_args = {"body": body, "question": question, "options": options}
+    if selection_mode == "multiple":
+        card_args.update(selection_mode="multiple", min_select=0, max_select=2, detail_display="inline")
+        options[0].update(default_selected=True, group="先做", detail_display="collapsed", detail_meta="见效快")
+        options[1]["recommended"] = True
 
     async def call_present_options():
         params = StdioServerParameters(**app_mcp.app_mcp_server(str(ctx_file)))
@@ -76,11 +84,22 @@ def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env):
             assert {"present_options", "invoke_app_tool", "dispatch_subtask"} <= names
             assert {"reply_user", "assign_space"}.isdisjoint(names)
             description = next(tool.description for tool in listed.tools if tool.name == "present_options")
-            assert "接下来你希望" in description
-            assert "严禁只手写纯文本 1. / 2." in description
-            result = await session.call_tool("present_options", {"body": body, "question": question, "options": options})
+            assert "question + options" in description and "questions" in description
+            assert "selection_mode: multiple" in description
+            assert "接下来你希望" not in description
+            result = await session.call_tool("present_options", card_args)
             assert not result.isError
-            assert result.structuredContent["ok"] is True
+            receipt = result.structuredContent
+            assert receipt == {
+                "ok": True, "delivered": True, "has_options": True, "body_chars": len(body),
+                "instruction": "已交付给用户，直接结束本轮，勿重复输出正文或选项。",
+            }
+            (text,) = result.content
+            assert json.loads(text.text) == receipt
+            assert len(text.text.encode("utf-8")) < len(body.encode("utf-8")) / 50
+            assert (r"\u" not in text.text) is compact
+            if compact:
+                assert text.text == json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
 
     asyncio.run(call_present_options())
     (event,) = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines()]
@@ -90,8 +109,19 @@ def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env):
     (card_question,) = event["decision"]["questions"]
     assert card_question["prompt"] == question
     assert [(o["label"], o["recommended"]) for o in card_question["options"]] == [
-        ("先验证兼容性", True), ("直接上线", False),
+        ("先验证兼容性", True), ("直接上线", selection_mode == "multiple"),
     ]
+    if selection_mode == "multiple":
+        assert card_question["selection_mode"] == "multiple"
+        assert (card_question["min_select"], card_question["max_select"]) == (0, 2)
+        assert card_question["detail_display"] == "inline"
+        first = card_question["options"][0]
+        assert (first["default_selected"], first["group"], first["detail_display"], first["detail_meta"]) == (
+            True, "先做", "collapsed", "见效快",
+        )
+    else:
+        assert "selection_mode" not in card_question
+
 
 
 def test_app_mcp_keeps_legacy_reply_user_handler(isolated_env):
@@ -270,13 +300,16 @@ def test_cli_chat_mcp_mode_delivers_card_and_uses_tool_body(isolated_env, monkey
 
 
 def test_main_chat_requires_present_options_for_next_step_choices():
-    for rules in (harness.CORE_RULES, cli_chat._MCP_PROTOCOL):
-        assert "2–3 个可选择的下一步方案、确认项或分叉路径" in rules
-        assert "必须调用 `present_options`，严禁只在纯文本里手写 `1. / 2.` 编号列表" in rules
-        assert "正文不要重复罗列选项" in rules
-        assert "纯闲聊或无下一步选择时直接回复" in rules
-        assert "`recommended: true`" in rules
-        assert "reply_user" not in rules
+    rules = harness.CORE_RULES
+    assert "2–3 个可选择的下一步方案、确认项或分叉路径" in rules
+    assert "必须调用 `present_options`，严禁只在纯文本里手写 `1. / 2.` 编号列表" in rules
+    assert "正文不要重复罗列选项" in rules
+    assert "纯闲聊或无下一步选择时直接回复" in rules
+    assert "`recommended: true`" in rules
+    assert "reply_user" not in rules
+    assert cli_chat._MCP_PROTOCOL.count("\n") == 0
+    assert all(name in cli_chat._MCP_PROTOCOL for name in ("neko_app", "search_tools", "invoke_app_tool"))
+    assert "present_options" not in cli_chat._MCP_PROTOCOL
 
 
 def test_p0_1_main_chat_nonblocking_code_build_test_rule_and_id37_sanitizer(isolated_env):

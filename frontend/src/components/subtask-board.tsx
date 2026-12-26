@@ -1,13 +1,12 @@
 import { ChevronDown, ListFilter, Workflow } from "lucide-react";
 import { Fragment, useId, useMemo, useState, type ReactNode } from "react";
-import { boardGroupProgress, boardGroupView, groupBoardTasks, matchesBoardFilter, type BoardFilter, type BoardGroup, type BoardStatus } from "../lib/subtask-board";
+import { boardGroupProgress, boardGroupView, boardStatusLabels, groupBoardTasks, matchesBoardFilter, type BoardFilter, type BoardGroup, type BoardStatus } from "../lib/subtask-board";
 import { safeSnapshot } from "../lib/subtask-ui";
-import { boardStatusLabels, type BoardRow, type Subtask } from "./subtasks";
+import type { BoardRow, Subtask } from "./subtasks";
 import "./subtask-board.css";
 
 const filters = { all: "全部", active: "进行中", done: "已完成", error: "失败/取消" } as const;
 const modes = { pipeline: "连续流程", dependency: "关联任务" } as const;
-const statuses: BoardStatus[] = ["running", "queued", "waiting_approval", "done", "failed", "cancelled"];
 
 type RenderTask = (task: Subtask, row: BoardRow) => ReactNode;
 
@@ -52,7 +51,7 @@ function GroupTrack({ group, filter, expanded, onToggle, renderTask }: {
         <strong title={name}>{name}</strong>
         <span className="board-meta">
           <span>{group.tasks.length} 项{group.kind !== "single" && modes[group.kind]} ·</span>
-          {statuses.filter(status => counts[status]).map((status, index) => <Fragment key={status}>
+          {(Object.keys(counts) as BoardStatus[]).filter(status => counts[status] > 0).map((status, index) => <Fragment key={status}>
             {index > 0 && <span aria-hidden="true">/</span>}
             <span data-status={status}>{counts[status]} {boardStatusLabels[status]}</span>
           </Fragment>)}

@@ -1,7 +1,6 @@
 """Mount explicitly configured MCP tools on the existing ToolRegistry."""
 
 import asyncio
-import json
 import logging
 import os
 import re
@@ -20,6 +19,12 @@ from backend.core import config
 from backend.knowledge.router import SECRET
 from backend.runtime.adapters.process import wait_or_cancel
 from backend.runtime.local_tools import ToolRegistry, ToolSpec
+from backend.runtime.tool_output import (
+    POLICIES,
+    ToolOutput,
+    declared_policy,
+    redact_output,
+)
 
 logger = logging.getLogger(__name__)
 _NAME = re.compile(r"[A-Za-z0-9_-]{1,32}")
@@ -34,6 +39,7 @@ class Server:
     url: str = ""
     token_env: str = ""
     risk: tuple[tuple[str, str], ...] = ()
+    output_policy: tuple[tuple[str, str], ...] = ()
 
 
 def _servers() -> list[Server]:
@@ -77,7 +83,12 @@ def _servers() -> list[Server]:
                 for rk, rv in raw_risk.items():
                     if isinstance(rk, str) and rv in ("L0", "L1", "L2", "L3"):
                         risk_pairs.append((rk, str(rv)))
-            servers.append(Server(name, frozenset(tools), command, tuple(args), url, token_env, tuple(risk_pairs)))
+            raw_policies = entry.get("output_policy")
+            policies = tuple(
+                (key, value) for key, value in raw_policies.items() if key in tools and value in POLICIES
+            ) if isinstance(raw_policies, dict) else ()
+            servers.append(Server(name, frozenset(tools), command, tuple(args), url, token_env,
+                                  tuple(risk_pairs), policies))
         return servers
     except FileNotFoundError:
         return []
@@ -138,10 +149,14 @@ async def _call(
             result = await session.call_tool(tool, payload)
             content = result.structuredContent
             if content is None:
-                content = [item.text for item in result.content if item.type == "text"]
+                text_items = [item.text for item in result.content if item.type == "text"]
+                content = text_items[0] if len(text_items) == 1 else text_items
             if result.isError:
                 raise RuntimeError("MCP 工具返回错误")
-            return _redact(json.dumps(content, ensure_ascii=False), [server])[:8000]
+            return ToolOutput(
+                redact_output(content, lambda text: _redact(text, [server])),
+                declared_policy(getattr(result, "meta", None)),
+            )
 
     try:
         return await wait_or_cancel(invoke(), cancel_event)
@@ -177,6 +192,8 @@ async def _discover_server(server: Server, servers: list[Server]) -> list[ToolSp
                             pass_args_dict=True,
                             source="mcp",
                             risk_hint=dict(server.risk).get(tool.name),
+                            output_policy=dict(server.output_policy).get(tool.name)
+                            or declared_policy(getattr(tool, "meta", None)) or "compact",
                         )
                     )
                 cursor = page.nextCursor

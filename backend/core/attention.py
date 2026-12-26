@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from fastapi import HTTPException
 
 from backend.agent import decisions
-from backend.core import storage
+from backend.core import decision_state, storage
 from backend.plugins.secrets import redact_data
 from backend.safety.secret_detector import redact_secret_fields
 
@@ -107,6 +107,7 @@ def _close_card(db, mid, summary, stamp):
         if card["status"] == "pending":
             card.update(
                 status="resolved",
+                state_version=decision_state.decision_version(card) + 1,
                 resolution=dict(
                     mode="external",
                     answers=[],
@@ -119,6 +120,7 @@ def _close_card(db, mid, summary, stamp):
                 "UPDATE messages SET decision=? WHERE id=?", (json.dumps(card), mid)
             )
             db.notify("message", mid)
+            db.notify_decision(mid)
 
 
 def digest_sections(db):
@@ -204,6 +206,12 @@ class AttentionInbox:
                     revision=revision,
                     deep_link=deep_link,
                 )
+                if mid:
+                    previous = storage.fetch_turn(db, mid)
+                    previous_card = (previous or {}).get("decision")
+                    if previous_card:
+                        card["card_id"] = previous_card.get("card_id") or f"legacy_{mid}"
+                        card["state_version"] = decision_state.decision_version(previous_card) + 1
                 encoded = json.dumps(card, ensure_ascii=False)
                 if (
                     not mid
@@ -219,6 +227,7 @@ class AttentionInbox:
                     ).lastrowid
                 storage.sync_message_fts(db, mid)
                 db.notify("message", mid)
+                db.notify_decision(mid)
             elif mid:
                 _close_card(db, mid, summary, stamp)
                 mid = None
@@ -320,13 +329,33 @@ class AttentionInbox:
             db.notify("message", mid)
 
 
-async def submit(mid, card, mode, text=None):
+async def submit(mid, card, mode, text, guard, client_id):
     """Do not hold the main database writer while calling a plugin."""
     from backend.plugins import manager
 
     source = card["attention_source"]
     key, revision = source["item_key"], source["revision"]
     async with _submit_lock(source["plugin_id"], key):
+        with storage.database() as db:
+            db.execute("BEGIN")
+            turn = storage.fetch_turn(db, mid)
+            current = (turn or {}).get("decision")
+            if not current:
+                raise HTTPException(404, "确认卡不存在")
+            if decision_state.check_message(guard, turn, mode=mode if text is None else None):
+                if text is None:
+                    return turn
+                ack_id = current["resolution"].get("reply_message_id")
+                ack = (storage.fetch_turn(db, ack_id) if ack_id else None) or turn
+                return dict(ack, resolved_decision_turn=turn, _decision_replay=True)
+            row = db.execute(
+                """SELECT 1 FROM attention_items WHERE plugin_id=? AND item_key=?
+                         AND revision=? AND chat_message_id=? AND status='open' AND level='decision'""",
+                (source["plugin_id"], key, revision, mid),
+            ).fetchone()
+        if not row or current.get("attention_source") != source:
+            raise decision_state.conflict(decision_state.message_state(mid, current), turn, changed=True)
+
         host = manager.host()
         package = host.packages.get(source["plugin_id"]) if host else None
         if (
@@ -336,15 +365,7 @@ async def submit(mid, card, mode, text=None):
             or not package.instance.ctx.attention
         ):
             raise HTTPException(409, "插件未启用，无法处理确认卡")
-        with storage.database() as db:
-            row = db.execute(
-                """SELECT 1 FROM attention_items WHERE plugin_id=? AND item_key=?
-                         AND revision=? AND chat_message_id=? AND status='open' AND level='decision'""",
-                (package.id, key, revision, mid),
-            ).fetchone()
-        if not row:
-            raise HTTPException(409, "确认卡已更新，请刷新后重试")
-        resolution = card.get("resolution") or {}
+        resolution = clean(card.get("resolution") or {})
         answer = (resolution.get("answers") or [{}])[0]
         instance = package.instance
 
@@ -367,14 +388,21 @@ async def submit(mid, card, mode, text=None):
             raise HTTPException(exc.status, str(exc)) from None
         if result is False or isinstance(result, dict) and result.get("ok") is False:
             raise HTTPException(409, "插件未接受本次决定，请刷新后重试")
-        instance.ctx.attention.resolve(
-            key, revision=revision, summary=resolution.get("summary", "")
-        )
         with storage.database() as db:
             db.execute("BEGIN IMMEDIATE")
             turn = storage.fetch_turn(db, mid)
-            if not turn or (turn.get("decision") or {}).get("attention_source") != source:
-                raise HTTPException(409, "确认卡发生变更，请刷新")
+            current = (turn or {}).get("decision")
+            if not current:
+                raise HTTPException(404, "确认卡不存在")
+            if current.get("attention_source") != source:
+                raise decision_state.conflict(decision_state.message_state(mid, current), turn, changed=True)
+            stamp = now()
+            db.execute(
+                """UPDATE attention_items SET status='resolved',updated_at=?,resolved_at=?,
+                       summary=COALESCE(NULLIF(?,''),summary)
+                   WHERE plugin_id=? AND item_key=? AND revision=? AND status='open'""",
+                (stamp, stamp, clean(resolution.get("summary", "")), package.id, key, revision),
+            )
             # Link the acknowledgement in the same transaction as the final answer.
             if text is not None:
                 ack = db.execute(
@@ -384,22 +412,24 @@ async def submit(mid, card, mode, text=None):
                 ).lastrowid
                 storage.sync_message_fts(db, ack)
                 resolution["reply_message_id"] = ack
-            card.update(
-                status="resolved",
-                resolution=resolution
-                or dict(
+            card = decision_state.set_resolution(
+                current,
+                resolution or dict(
                     mode=mode,
                     answers=[],
-                    resolved_at=now(),
+                    resolved_at=stamp,
                     reply_message_id=None,
-                    summary="已关闭",
+                    summary="已关闭确认",
                 ),
+                guard,
+                client_id,
             )
             db.execute(
                 "UPDATE messages SET decision=? WHERE id=?",
-                (json.dumps(clean(card)), mid),
+                (json.dumps(card, ensure_ascii=False), mid),
             )
             db.notify("message", mid)
+            db.notify_decision(mid)
             resolved = storage.fetch_turn(db, mid)
             if text is None:
                 return resolved
