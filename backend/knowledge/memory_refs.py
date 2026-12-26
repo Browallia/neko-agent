@@ -140,16 +140,6 @@ def serialize(db, context, query, reply, tool_trace, *, choice=None):
         if counts[kind] < 3:
             refs.append(item)
             counts[kind] += 1
-    if query_terms and not _GREETING.fullmatch((query or "").strip()):
-        num_auto = 0
-        for pid, (page, line) in context.wiki.items():
-            if pid not in context.injected_wiki or (page["page_id"], None) in seen_wiki:
-                continue
-            if terms & _terms(f"{page['title']} {line.partition(' · ')[2]}"):
-                refs.append({"kind": "wiki", **page, "via": "auto"})
-                num_auto += 1
-                if num_auto == 3:
-                    break
     return _pack(refs)
 
 

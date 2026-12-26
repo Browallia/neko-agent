@@ -37,7 +37,10 @@ def test_matches_only_injected_captures_prioritizes_tool_and_excludes_greetings(
         found = json.loads(
             memory_refs.serialize(db, context, "Python 部署", "先核对迁移", [])
         )
-        assert [i["kind"] for i in found] == ["behavior", "profile", "wiki"]
+        assert [(r["kind"], r["via"]) for r in found] == [
+            ("behavior", "matched"),
+            ("profile", "matched"),
+        ]
         calls = [
             {
                 "name": "read_wiki",
@@ -60,6 +63,44 @@ def test_matches_only_injected_captures_prioritizes_tool_and_excludes_greetings(
             ("behavior", "conflict"),
             ("profile", "matched"),
         ]
+
+
+def test_wiki_refs_require_successful_reads_and_keep_as_of(memory_trust_home):
+    note = wiki.compile_page(
+        wiki.Compile(
+            space_slug="work", title="Python 部署规范", conclusions="部署必须核对迁移"
+        )
+    )
+    pid = note["id"]
+    summary = f"- page_id={pid} · Python 部署先核对迁移"
+    as_of = "2026-10-01T00:00:00+00:00"
+    page = {"id": pid, "as_of": as_of}
+    context = memory_refs.Context()
+    with storage.database() as db:
+        context.capture(db, behavior="", profile="", wiki_hits=[(str(pid), summary)])
+        context.injected_wiki.add(str(pid))
+        query, reply = "Python 部署有哪些步骤？", "部署先核对迁移。"
+        assert memory_refs.serialize(db, context, query, reply, []) is None
+
+        calls = [
+            {"name": "read_wiki", "ok": False, "wiki_page": page},
+            {"name": "search_wiki", "ok": True, "wiki_page": page},
+        ]
+        assert memory_refs.serialize(db, context, query, reply, calls) is None
+
+        calls.append({"name": "read_wiki", "ok": True, "wiki_page": page})
+        refs = memory_refs.serialize(db, context, query, reply, calls)
+
+    assert json.loads(refs) == [
+        {
+            "kind": "wiki",
+            "page_id": pid,
+            "title": note["title"],
+            "space_slug": "work",
+            "via": "tool",
+            "as_of": as_of,
+        }
+    ]
 
 
 def test_punctuation_only_entries_do_not_match_a_conflict(memory_trust_home):
