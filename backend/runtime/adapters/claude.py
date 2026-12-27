@@ -20,6 +20,7 @@ from backend.runtime.adapters.base import (
     RuntimeTurn,
 )
 from backend.runtime.adapters.process import (
+    RuntimeOutputTooLarge,
     cli_env,
     managed_process,
     read_jsonl,
@@ -611,7 +612,9 @@ class ClaudeBareAdapter:
                     continue
                 return
             except RuntimeFailure as exc:
-                if turn.require_session or not session_id or saw_session or isinstance(exc, RuntimeIdleTimeout):
+                if turn.require_session or not session_id or saw_session or isinstance(
+                    exc, (RuntimeIdleTimeout, RuntimeOutputTooLarge)
+                ):
                     raise
                 include_image = sent_images
                 candidate_idx += 1

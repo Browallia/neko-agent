@@ -26,6 +26,7 @@ from backend.runtime.adapters.base import (
 )
 from backend.runtime.adapters.process import (
     JsonRpcChannel,
+    RuntimeOutputTooLarge,
     cli_env,
     managed_process,
     subtask_env,
@@ -555,10 +556,12 @@ class CodexAppServerAdapter:
                         valid_uuid = str(uuid.UUID(turn.session_id))
                         thread_result = await rpc.request(
                             "thread/resume",
-                            {**thread_opts, "threadId": valid_uuid},
+                            {**thread_opts, "threadId": valid_uuid, "excludeTurns": True},
                             cancel_event=cancel_event,
                         )
                         resumed = True
+                    except RuntimeOutputTooLarge:
+                        raise
                     except (ValueError, RuntimeFailure):
                         if turn.require_session or turn.owner_tools:
                             raise RuntimeFailure("无法安全续接已绑定的原生会话，已阻止新建独立会话") from None
@@ -667,6 +670,8 @@ class CodexAppServerAdapter:
                                             },
                                             cancel_event=cancel_event,
                                         )
+                                except RuntimeOutputTooLarge:
+                                    raise
                                 except (RuntimeFailure, OSError, TimeoutError):
                                     steer_wake = None
                                     continue

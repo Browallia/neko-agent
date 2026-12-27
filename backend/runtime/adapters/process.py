@@ -15,6 +15,15 @@ from typing import Any, TypeVar
 
 from backend.runtime.adapters.base import RuntimeFailure, RuntimeIdleTimeout
 
+# Image inputs can be echoed as Base64 in a single JSONL event. Leave room
+# for five 10 MiB attachments plus JSON framing without unbounded buffering.
+STDOUT_LINE_LIMIT = 80 * 1024 * 1024
+
+
+class RuntimeOutputTooLarge(RuntimeFailure):
+    """The CLI transport cannot continue after an oversized stdout frame."""
+
+
 _SAFE_ENV_KEYS = {
     "HOME",
     "USER",
@@ -107,8 +116,6 @@ async def terminate_process_group(
             except PermissionError:
                 with suppress(ProcessLookupError):
                     proc.kill()
-            with suppress(OSError):
-                await proc.wait()
     # The leader may exit on TERM while a descendant ignores it.
     with suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGKILL)
@@ -117,6 +124,9 @@ async def terminate_process_group(
             with suppress(OSError, RuntimeError):
                 while await pipe.read(65536):
                     pass
+    # A full pipe can keep an already exiting subprocess from finishing wait().
+    with suppress(OSError):
+        await proc.wait()
 
 
 @asynccontextmanager
@@ -127,7 +137,7 @@ async def managed_process(
     *,
     stderr: int = asyncio.subprocess.DEVNULL,
     capture_stderr: bool = False,
-    limit: int = 4 * 1024 * 1024,
+    limit: int = STDOUT_LINE_LIMIT,
 ) -> AsyncIterator[asyncio.subprocess.Process]:
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv,
@@ -237,7 +247,14 @@ async def read_stdout_line(
             if cancel_task and (cancel_task in done or cancel_event.is_set()):
                 raise asyncio.CancelledError("runtime cancelled")
             if read_task in done:
-                line = read_task.result()
+                try:
+                    line = read_task.result()
+                except ValueError as exc:
+                    if not isinstance(exc.__context__, asyncio.LimitOverrunError):
+                        raise
+                    raise RuntimeOutputTooLarge(
+                        "模型进程单条输出超过安全上限，已停止本轮。请减少或压缩附件后重试。"
+                    ) from None
                 break
             if not allow_eof and (
                 (exit_task is not None and exit_task in done)
