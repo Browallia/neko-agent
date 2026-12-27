@@ -230,7 +230,9 @@ it("localizes punctuation and item counts without reformatting names", async () 
 it("spaces update notices, privacy hints and image states by locale", async () => {
   const messages = () => [
     tr("本机已下载 {0}，当前运行 {1}。更新前会自动检查界面和所需组件，重启后生效。", "v2", "v1"),
-    tr("本机已下载 {0}，当前运行 {1}。请联系管理员完成更新并重启。", "v2", "v1"),
+    tr("本机已下载 {0}，当前运行 {1}。重启后生效。", "v2", "v1"),
+    tr("更新已就绪，重启后生效。"),
+    tr("刚刚已安排过重启，请等一分钟再试。"),
     tr("没设置 Dreaming 模型时，会跳过敏感记录。启用后，敏感记录也可能发给云端模型。"),
     tr("没设置 Dreaming 模型时，会跳过敏感记录。关闭后，仅本机模型可处理敏感记录。若使用云端模型，报告会注明跳过了哪些来源。"),
     tr("{0}（配图暂不可用）", tr("配图")),
@@ -239,7 +241,9 @@ it("spaces update notices, privacy hints and image states by locale", async () =
   await setLanguages(zh);
   expect(messages()).toEqual([
     "本机已下载 v2，当前运行 v1。更新前会自动检查界面和所需组件，重启后生效。",
-    "本机已下载 v2，当前运行 v1。请联系管理员完成更新并重启。",
+    "本机已下载 v2，当前运行 v1。重启后生效。",
+    "更新已就绪，重启后生效。",
+    "刚刚已安排过重启，请等一分钟再试。",
     "没设置 Dreaming 模型时，会跳过敏感记录。启用后，敏感记录也可能发给云端模型。",
     "没设置 Dreaming 模型时，会跳过敏感记录。关闭后，仅本机模型可处理敏感记录。若使用云端模型，报告会注明跳过了哪些来源。",
     "配图（配图暂不可用）",
@@ -248,7 +252,9 @@ it("spaces update notices, privacy hints and image states by locale", async () =
   await setLanguages(en);
   expect(messages()).toEqual([
     "Downloaded v2. Currently running v1. Neko checks required components before updating. Changes apply after restart.",
-    "Downloaded v2. Currently running v1. Ask your administrator to update and restart.",
+    "v2 is ready to use. Neko is running v1 until it restarts.",
+    "The update is ready and will take effect after a restart.",
+    "A restart was just scheduled. Wait a minute before trying again.",
     "Sensitive entries are skipped when no Dreaming model is set. Sensitive entries may be sent to the cloud.",
     "Sensitive entries are skipped when no Dreaming model is set. When off, only local models can process sensitive entries. Cloud reports list skipped sources.",
     "Illustration (image unavailable)",

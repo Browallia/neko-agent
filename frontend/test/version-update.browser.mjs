@@ -43,7 +43,7 @@ test("version dialog fits both themes, and the mobile header supports swipe dism
             body: 'data: {"type":"sync","online_count":1}\n\n' });
           const info = {
             current_version: "1.2.0", latest_version: "1.3.0", update_available: true,
-            can_check: true, can_apply: true, pending_update: {}, disk_version: "1.3.0", restart_required: true,
+            can_check: true, can_apply: true, can_restart: true, pending_update: {}, disk_version: "1.3.0", restart_required: true,
             latest_release: { version: "1.3.0", published_at: "2026-12-24T10:00:00Z", highlights: items,
               notes_url: "https://example.test/notes" },
           };

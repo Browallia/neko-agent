@@ -1,5 +1,5 @@
 import { tr } from "../i18n/index.ts";
-import type { VersionUpdate } from "../hooks/use-version-update";
+import { canPrepareUpdate, type VersionUpdate } from "../hooks/use-version-update.ts";
 import { DialogClose, ModalDialog, SheetHandle } from "./modal-dialog";
 import "./update-banner.css";
 
@@ -163,7 +163,7 @@ export function VersionPanel({ update, inDialog = false }: { update: VersionUpda
   const manual = needsManualUpgrade(release);
   const canApply = info?.can_apply && !manual;
   const diskVersion = info?.restart_required ? info.disk_version : null;
-  const prepareUpdate = diskVersion && diskVersion === latest && canApply && !info?.can_restart;
+  const prepareUpdate = canApply && canPrepareUpdate(info, latest);
   const showManualRestart = update.restartNeeded && !info?.can_restart && !prepareUpdate;
   const restartGuidance = info?.restart_block_reason === "readonly" || info?.restart_block_reason === "requires_policy"
     ? tr("请让管理员在网页之外重启 Neko。")
@@ -221,7 +221,7 @@ export function VersionPanel({ update, inDialog = false }: { update: VersionUpda
           disabled={Boolean(busy)} onClick={() => void action("restart")}>{update.restartLabel}</button>}
         <button type="button" className="pill" disabled={Boolean(busy) || !canCheck || pending}
           onClick={() => void action("check")}>{tr("检查更新")}</button>
-        {latest && canApply && latest !== (update.restartLabel ? diskVersion : null) && <button type="button"
+        {latest && canApply && (prepareUpdate || latest !== (update.restartLabel ? diskVersion : null)) && <button type="button"
           className={update.restartLabel ? "pill" : "pill version-apply"}
           disabled={Boolean(busy) || pending} onClick={() => void action("apply")}>{tr("一键平滑更新")}</button>}
         {canCancel && <button type="button" className="pill"

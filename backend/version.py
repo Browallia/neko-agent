@@ -21,14 +21,9 @@ def read_release_metadata(root: Path = PROJECT_ROOT) -> dict:
 
 
 def build_id(root: Path = PROJECT_ROOT, *, disk: bool = False) -> str:
-    if disk:
-        try:
-            index = (root / "frontend/dist/index.html").read_bytes()
-        except OSError:
-            pass
-        else:
-            if declared := _BUILD_META.search(index):
-                return declared[1].decode()
+    # Both the startup and disk checks must resolve unchanged files identically.
+    # Keep release metadata authoritative even when a local frontend build has
+    # a different, automatically generated meta tag.
     release_id = read_release_metadata(root).get("build_id")
     if not release_id:
         try:

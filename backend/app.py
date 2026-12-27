@@ -478,6 +478,8 @@ def authorize_restart(request, *, pending_restart: bool):
     server = config.read_toml_config().get("server")
     server = server if isinstance(server, dict) else {}
     policy = os.getenv("NEKO_PAIRED_DEVICE_RESTART", server.get("paired_device_restart", "when_pending"))
+    if isinstance(policy, str):
+        policy = policy.strip().lower()
     return policy == "always" or (policy == "when_pending" and pending_restart)
 
 

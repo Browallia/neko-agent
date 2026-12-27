@@ -65,6 +65,14 @@ const active = new Set([
 const unsuccessful = new Set(["failed", "rolled_back", "cancelled", "interrupted"]);
 const dismissedKey = "neko_dismissed_update_version";
 
+export function canPrepareUpdate(info: VersionInfo | undefined, latest: string | null) {
+  const release = info?.latest_release;
+  return Boolean(info?.restart_required && info.disk_version === latest && latest && info.can_apply
+    && !info.build_drift && !info.schema_drift
+    && (!info.restart_status || ["cancelled", "verified"].includes(info.restart_status.status))
+    && !(release?.version === latest && (release.breaking || release.requires_manual_upgrade)));
+}
+
 export function useVersionUpdate(
   enabled: boolean, api: Api, subscribe: SubscribeEvents, onManualUpdate: (active: boolean) => void,
 ) {
@@ -217,6 +225,7 @@ export function useVersionUpdate(
   const restartFailed = restart?.status === "failed" || restart?.status === "rolled_back";
   const timedOut = restart?.status === "deferred_busy";
   const restartNeeded = Boolean(info?.restart_required || info?.build_drift || info?.schema_drift || timedOut || restartFailed);
+  const prepareUpdate = canPrepareUpdate(info, latest);
   const restartKey = JSON.stringify([restart?.id, restart?.status, info?.disk_build_id, info?.disk_version, info?.disk_schema_version]);
   const restartNotice = busy === "restart" ? tr("正在安排重启…")
     : switching ? tr("正在重启，连接恢复后会自动继续。")
@@ -227,7 +236,7 @@ export function useVersionUpdate(
     : timedOut ? tr("等了太久，服务暂未重启。你可以稍后再试。")
     : restartFailed ? tr("服务重启未成功，可以再试一次。")
     : updating ? ""
-    : info?.restart_required && info.disk_version === latest && info.can_apply && !info.can_restart && !info.schema_drift ? ""
+    : prepareUpdate ? ""
     : info?.restart_required || info?.schema_drift ? tr("更新已就绪，重启后生效。")
     : info?.build_drift ? tr("界面已有新改动，重启后生效。") : "";
   const restartError = actionError?.kind === "restart" || actionError?.kind === "cancelRestart"
@@ -238,7 +247,7 @@ export function useVersionUpdate(
     restartNotice, restartNeeded,
     restartError,
     canCancelRestart: Boolean((info?.can_cancel_restart ?? info?.can_restart) && waiting && !switching),
-    restartLabel: restartNeeded && info?.can_restart && !waiting && !switching && !updating
+    restartLabel: restartNeeded && info?.can_restart && !waiting && !switching && !updating && !prepareUpdate
       ? timedOut ? tr("重新平滑重启") : restartFailed ? tr("重试重启") : tr("平滑重启") : "",
     canDismissRestart: !waiting && !switching && busy !== "restart",
     dismissRestart: () => setDismissedRestart(restartKey),

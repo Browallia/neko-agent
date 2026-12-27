@@ -476,7 +476,7 @@ def cancel(path):
 
 def status(path, *, current_version=None):
     tx = update_gate.transaction(path)
-    if current_version and tx.get("status") in {"failed", "cancelled"}:
+    if current_version and tx.get("status") in {"failed", "cancelled", "rolled_back", "interrupted"}:
         try:
             if version_not_newer(tx.get("target_version"), current_version):
                 return {}
