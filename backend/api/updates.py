@@ -1,6 +1,7 @@
 """Version discovery and authenticated, explicitly requested updates."""
 
 import asyncio
+import logging
 import os
 import random
 import re
@@ -19,6 +20,9 @@ router = APIRouter()
 CHECK_INTERVAL = 6 * 3600
 CHECK_COOLDOWN = 30
 CHECK_WATCH_INTERVAL = 5
+PAIRED_RESTART_COOLDOWN = 60
+RESTART_POLICIES = {"standalone", "hook", "supervised"}
+logger = logging.getLogger("uvicorn.error")
 
 
 class Discovery:
@@ -55,7 +59,10 @@ class Discovery:
                     await asyncio.to_thread(server_ctl.reconcile_status, path)
                     restart = server_ctl.restart_status(path)
                     delay = 1
-                marker = (tx.get("id"), tx.get("updated_at"), restart.get("timestamp"), build_id(config.PROJECT_ROOT))
+                marker = (
+                    tx.get("id"), tx.get("updated_at"), restart.get("timestamp"),
+                    build_id(config.PROJECT_ROOT, disk=True), read_disk_versions(config.PROJECT_ROOT),
+                )
                 if previous is not None and marker != previous:
                     events.publish("update_status")
                 previous = marker
@@ -98,29 +105,28 @@ def discover_state(request):
 
 
 DISK_VERSION = re.compile(rf"""^VERSION[ \t]*=[ \t]*(["'])({release.VERSION_PATTERN})\1[ \t]*(?:\#.*)?$""", re.MULTILINE)
+DISK_SCHEMA_VERSION = re.compile(r"^DB_SCHEMA_VERSION[ \t]*=[ \t]*([0-9]{1,10})[ \t]*(?:#.*)?$", re.MULTILINE)
 
 
-def read_disk_version(root: Path) -> str | None:
+def read_disk_versions(root: Path) -> tuple[str | None, int | None]:
     try:
         with (root / "backend/version.py").open(encoding="utf-8") as source:
-            text = source.read(16 << 10)
-        if match := DISK_VERSION.search(text):
-            release.version_key(match[2])
-            return match[2]
+            metadata = source.read(16 << 10)
     except (OSError, ValueError):
-        pass
-    return None
+        return None, None
+    version = DISK_VERSION.search(metadata)
+    schema = DISK_SCHEMA_VERSION.search(metadata)
+    return (version[2] if version and len(version[2]) <= 40 else None,
+            int(schema[1]) if schema else None)
 
 
-def version_info(request):
-    mode = update_deploy.deployment(config.PROJECT_ROOT)
-    state = discover_state(request)
-    manifest = state.latest or {}
-    current = getattr(request.app.state, "server_launch", None) or {}
-    tx = updater.status(config.ROOT / "runtime")
-    allowed = can_manage(request)
-    disk_version = read_disk_version(config.PROJECT_ROOT)
-    disk_build = build_id(config.PROJECT_ROOT)
+def restart_info(request):
+    root = config.PROJECT_ROOT
+    disk_version, disk_schema = read_disk_versions(root)
+    disk_build = build_id(root, disk=True)
+    build_drift = disk_build != request.app.state.build_id
+    schema_drift = disk_schema is not None and disk_schema > DB_SCHEMA_VERSION
+    restart_required = bool(disk_version and not updater.version_not_newer(disk_version, VERSION))
     try:
         restart = server_ctl.restart_status(config.ROOT / "runtime")
     except (OSError, ValueError):
@@ -130,17 +136,49 @@ def version_info(request):
         {"pid": os.getpid(), "started_at": getattr(request.app.state, "started_at", None)},
     ):
         restart = {}
+    pending = build_drift or schema_drift or restart_required or restart.get("status") in {"deferred_busy", "failed"}
+    waiting = restart.get("status") in server_ctl.CANCELLABLE
+    device_id = getattr(request.state, "device_id", None)
+    paired_restart = waiting and device_id and restart.get("triggered_by") == f"device:{device_id}"
+    authorize_restart = request.app.state.authorize_restart
+    current = getattr(request.app.state, "server_launch", None) or {}
+    policy_block = None
+    if readonly():
+        policy_block = "readonly"
+    elif current.get("policy", (None,))[0] not in RESTART_POLICIES:
+        policy_block = "requires_policy"
+    reason = policy_block if authorize_restart(request, pending_restart=pending) else "auth"
+    cancel_reason = reason
+    if paired_restart and not pending and authorize_restart(request, pending_restart=True):
+        cancel_reason = policy_block
     return {
-        "current_version": VERSION,
-        "build_id": request.app.state.build_id,
-        "build_drift": disk_build != request.app.state.build_id,
+        "build_drift": build_drift,
         "disk_build_id": disk_build,
+        "disk_version": disk_version,
+        "disk_schema_version": disk_schema,
+        "schema_drift": schema_drift,
+        "restart_required": restart_required,
         "restart_status": {key: restart[key] for key in (
             "id", "status", "active_subtasks", "busy_reasons", "deadline_at", "error",
         ) if key in restart} if restart else None,
-        "can_restart": allowed and not readonly() and current.get("policy", (None,))[0] in {
-            "standalone", "hook", "supervised",
-        },
+        "can_restart": reason is None,
+        "can_cancel_restart": waiting and cancel_reason is None,
+        "restart_block_reason": reason,
+    }, cancel_reason
+
+
+def version_info(request):
+    mode = update_deploy.deployment(config.PROJECT_ROOT)
+    state = discover_state(request)
+    manifest = state.latest or {}
+    current = getattr(request.app.state, "server_launch", None) or {}
+    tx = updater.status(config.ROOT / "runtime", current_version=VERSION)
+    allowed = can_manage(request)
+    restart, _ = restart_info(request)
+    return {
+        "current_version": VERSION,
+        "build_id": request.app.state.build_id,
+        **restart,
         "db_schema_version": DB_SCHEMA_VERSION,
         "deploy_mode": mode,
         "latest_version": manifest.get("version"),
@@ -153,14 +191,12 @@ def version_info(request):
             "breaking": bool(manifest.get("breaking")),
             "requires_manual_upgrade": bool(manifest.get("requires_manual_upgrade")),
         } if manifest else None,
-        "disk_version": disk_version,
-        "restart_required": bool(disk_version and not updater.version_not_newer(disk_version, VERSION)),
         "policy": {"mode": "notify" if release.discovery_enabled() else "off"},
         "update_available": bool(manifest) and not updater.version_not_newer(manifest["version"], VERSION),
         "can_check": allowed and release.discovery_enabled(),
         "can_apply": (
             allowed and not readonly() and release.discovery_enabled()
-            and mode != "external" and current.get("policy", (None,))[0] in {"standalone", "hook", "supervised"}
+            and mode != "external" and current.get("policy", (None,))[0] in RESTART_POLICIES
             and not manifest.get("breaking") and not manifest.get("requires_manual_upgrade")
         ),
         "pending_update": {key: tx[key] for key in ("status", "target_version", "error", "rollback_error") if key in tx},
@@ -213,34 +249,74 @@ def cancel(request: Request):
     return result
 
 
+def require_restart(request, *, cancelling=False):
+    restart, cancel_reason = restart_info(request)
+    reason = cancel_reason if cancelling else restart["restart_block_reason"]
+    if reason == "auth":
+        raise HTTPException(403, "这台设备目前没有重启权限")
+    if reason == "readonly":
+        raise HTTPException(403, "当前服务需在网页之外重启")
+    if reason == "requires_policy":
+        raise HTTPException(409, "当前服务需通过托管器重启")
+
+
 @router.post("/api/system/restart", status_code=202)
 async def restart(request: Request):
-    require_manage(request, write=True)
-    if not version_info(request)["can_restart"]:
-        raise HTTPException(409, "当前服务需通过托管器重启")
+    body = await request.body()
+    if body:
+        try:
+            data = await request.json()
+        except ValueError:
+            raise HTTPException(422, "重启请求格式无效") from None
+        if not isinstance(data, dict) or data.get("force", False) is not False or data.get("force_kill", False) is not False:
+            raise HTTPException(403, "网页仅支持平滑重启")
+    require_restart(request)
+    state = request.app.state
+    device_id = getattr(request.state, "device_id", None)
+    triggered_by = f"device:{device_id}" if device_id else "host"
+    now = time.monotonic()
+    last = getattr(state, "last_paired_restart", float("-inf"))
+    if device_id and now - last < PAIRED_RESTART_COOLDOWN:
+        raise HTTPException(429, "请等一分钟再尝试重启")
     path = config.ROOT / "runtime"
+    reserved = scheduled = False
     try:
         server = runtime.read_json(path / "server.json")
-        if not runtime.same_instance(server, {"pid": os.getpid(), "started_at": request.app.state.started_at}):
+        if not runtime.same_instance(server, {"pid": os.getpid(), "started_at": state.started_at}):
             raise server_ctl.RestartError("server registration changed")
+        if device_id:
+            state.last_paired_restart = now
+            reserved = True
         result = await server_ctl.schedule(path, server, tuple(server["policy"]), {
             "wait_idle": server_ctl.WAIT_IDLE, "delay": 0, "timeout": 30, "force": False, "force_kill": False,
-        })
+            "triggered_by": triggered_by,
+        }, app=request.app)
+        scheduled = True
     except updater.ERRORS:
         raise HTTPException(409, "暂时无法发起重启，请稍后再试") from None
+    finally:
+        if reserved and not scheduled and state.last_paired_restart == now:
+            state.last_paired_restart = last
+    logger.info("Web restart scheduled id=%s triggered_by=%s", result["id"], triggered_by)
     return {"status": result["status"], "id": result["id"]}
 
 
 @router.post("/api/system/restart/cancel", status_code=202)
 async def cancel_restart(request: Request):
-    require_manage(request, write=True)
     path = config.ROOT / "runtime"
     try:
         data = await request.json()
+    except ValueError:
+        data = None
+    require_restart(request, cancelling=True)
+    try:
         if not isinstance(data, dict) or not isinstance(data.get("id"), str):
             raise ValueError("missing restart id")
-        return server_ctl.cancel_restart(path, {
+        result = server_ctl.cancel_restart(path, {
             "pid": os.getpid(), "started_at": request.app.state.started_at,
         }, data["id"])
     except updater.ERRORS:
         raise HTTPException(409, "这次重启已结束或正在进行，无法取消") from None
+    device_id = getattr(request.state, "device_id", None)
+    logger.info("Web restart cancelled id=%s triggered_by=%s", data["id"], f"device:{device_id}" if device_id else "host")
+    return result

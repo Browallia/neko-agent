@@ -470,10 +470,22 @@ def authorize_update(request):
     return local_bypass_allowed(request, cfg)
 
 
+def authorize_restart(request, *, pending_restart: bool):
+    if authorize_update(request):
+        return True
+    if not getattr(request.state, "device_id", None):
+        return False
+    server = config.read_toml_config().get("server")
+    server = server if isinstance(server, dict) else {}
+    policy = os.getenv("NEKO_PAIRED_DEVICE_RESTART", server.get("paired_device_restart", "when_pending"))
+    return policy == "always" or (policy == "when_pending" and pending_restart)
+
+
 app = FastAPI(lifespan=lifespan, dependencies=[Depends(authorize)], version=server_runtime.VERSION)
 app.state.started_at = server_runtime.timestamp()
 app.state.build_id = build_id()
 app.state.authorize_update = authorize_update
+app.state.authorize_restart = authorize_restart
 app.state.devices = devices.Devices()
 app.state.auth_token = None
 app.state.local_theme_asset_token = secrets.token_urlsafe(32)

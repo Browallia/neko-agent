@@ -12,7 +12,7 @@ import sys
 import sysconfig
 import tarfile
 import time
-from contextlib import closing, suppress
+from contextlib import asynccontextmanager, closing, suppress
 from pathlib import Path
 
 import httpx
@@ -123,14 +123,19 @@ def test_version_api_exposes_validated_release_and_live_disk_drift(monkeypatch, 
     client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 1234))
     version_url = "/api/version"
     initial = client.get(version_url).json()
-    assert initial["latest_release"] is initial["disk_version"] is None
-    assert not initial["restart_required"]
+    assert initial["latest_release"] is initial["disk_version"] is initial["disk_schema_version"] is None
+    assert not initial["restart_required"] and not initial["schema_drift"]
 
     disk = tmp_path / "backend/version.py"
     disk.parent.mkdir()
     disk.write_text('VERSION = "01.0.0"\nraise RuntimeError("never execute this file")')
     assert client.get(version_url).json()["disk_version"] is None
-    disk.write_text(f"VERSION = '{TARGET}'  # updated checkout\nraise RuntimeError('never execute this file')")
+    disk.write_text(f"VERSION = '{TARGET}'  # updated checkout\n"
+                    f"DB_SCHEMA_VERSION = {DB_SCHEMA_VERSION + 1}  # migration\n"
+                    "raise RuntimeError('never execute this file')")
+    index = tmp_path / "frontend/dist/index.html"
+    index.parent.mkdir(parents=True)
+    index.write_text(f'<meta name="neko-build-id" content="{TARGET}+new">')
     manifest, _ = manifest_for()
     date = "2026-12-24T10:00:00Z"
     url = "https://mirror.example/notes"
@@ -144,14 +149,32 @@ def test_version_api_exposes_validated_release_and_live_disk_drift(monkeypatch, 
     assert client.get(version_url).json() == checked
     assert checked["current_version"] == VERSION
     assert checked["latest_version"] == checked["disk_version"] == TARGET
+    assert checked["disk_build_id"] == f"{TARGET}+new" and checked["build_drift"]
+    assert checked["disk_schema_version"] == DB_SCHEMA_VERSION + 1 and checked["schema_drift"]
     assert checked["restart_required"] and checked["update_available"] and not checked["can_apply"]
     assert checked["latest_release"] == {
         "version": TARGET, "highlights": ["新功能 已上线", "中" * 139 + "…", "补充 0", "补充 1", "补充 2"],
         "published_at": date, "notes_url": url, "highlights_truncated": True,
         "breaking": True, "requires_manual_upgrade": False,
     }
-    disk.write_text(f'VERSION = "{VERSION}"\n')
-    assert not client.get(version_url).json()["restart_required"]
+    disk.write_text(f'VERSION = "{VERSION}"\nDB_SCHEMA_VERSION = {DB_SCHEMA_VERSION}\n')
+    current = client.get(version_url).json()
+    assert not current["restart_required"] and not current["schema_drift"]
+
+
+@pytest.mark.parametrize("status,target,visible", [
+    ("failed", "0.0.0", False), ("failed", VERSION, False),
+    ("cancelled", VERSION, False), ("failed", TARGET, True),
+    ("failed", None, True), ("draining", VERSION, True), ("verified", VERSION, True),
+])
+def test_version_api_filters_stale_transactions(monkeypatch, tmp_path, status, target, visible):
+    monkeypatch.setattr(web.config, "ROOT", tmp_path)
+    monkeypatch.setattr(web, "TOKEN", "")
+    tx = {"status": status, "target_version": target, "error": "test"}
+    runtime.write_json(runtime.runtime_dir(tmp_path) / update_gate.TRANSACTION, tx)
+    client = TestClient(web.app, base_url="http://localhost", client=("127.0.0.1", 1234))
+    assert client.get("/api/version").json()["pending_update"] == (tx if visible else {})
+    assert updater.status(tmp_path / "runtime") == tx
 
 
 @pytest.mark.parametrize("key", ["release_notes", "summary"])
@@ -549,6 +572,124 @@ def test_version_api_requires_explicit_update_authority(monkeypatch, tmp_path):
     assert local.post("/api/system/update/cancel").status_code == 403
     assert local.post("/api/system/restart").status_code == 403
     assert not (tmp_path / "runtime").exists()
+
+
+@pytest.fixture
+def paired_restart_api(monkeypatch, tmp_path):
+    from backend.api import updates
+
+    state = web.app.state
+    path = runtime.runtime_dir(tmp_path)
+    monkeypatch.setattr(web.config, "ROOT", tmp_path)
+    monkeypatch.setattr(web.config, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(web, "TOKEN", "test-host-token")
+    monkeypatch.setattr(state.devices, "authenticate",
+                        lambda token, **_: "dev_test" if token == "test-paired-token" else None)
+    monkeypatch.setenv("NEKO_UPDATE_READONLY", "0")
+    monkeypatch.delenv("NEKO_PAIRED_DEVICE_RESTART", raising=False)
+    monkeypatch.setitem(state._state, "build_id", f"{VERSION}+source")
+    monkeypatch.setitem(state._state, "last_paired_restart", float("-inf"))
+    launch = {"policy": ["standalone", []], "managed_by": "standalone",
+              "cwd": str(tmp_path), "python_executable": sys.executable}
+    monkeypatch.setitem(state._state, "server_launch", launch)
+    server = {**launch, "pid": os.getpid(), "started_at": state.started_at}
+    runtime.write_json(path / "server.json", server)
+    client = TestClient(web.app, headers={"Authorization": "Bearer test-paired-token"})
+    return client, path, server, updates
+
+
+@pytest.mark.parametrize("policy,pending,allowed", [
+    (None, None, False), (None, "build", True), (None, "version", True),
+    (None, "schema", True), (None, "deferred_busy", True), (None, "failed", True),
+    (None, "foreign_failed", False), ("always", None, True), ("never", "schema", False),
+])
+def test_paired_restart_policies(paired_restart_api, monkeypatch, policy, pending, allowed):
+    client, path, server, _ = paired_restart_api
+    root = path.parent
+    if policy:
+        (root / "config.toml").write_text(f'[server]\npaired_device_restart = "{policy}"\n')
+    if pending == "build":
+        index = root / "frontend/dist/index.html"
+        index.parent.mkdir(parents=True)
+        index.write_text("New interface")
+    if pending in {"schema", "version"}:
+        disk = root / "backend/version.py"
+        disk.parent.mkdir()
+        disk.write_text(f"DB_SCHEMA_VERSION = {DB_SCHEMA_VERSION + 1}\n" if pending == "schema"
+                        else f'VERSION = "{TARGET}"\n')
+    if pending in {"deferred_busy", "failed", "foreign_failed"}:
+        server_ctl.update(path, {
+            "old_pid": server["pid"], "old_started_at": "old" if pending == "foreign_failed" else server["started_at"],
+        }, "failed" if pending == "foreign_failed" else pending)
+
+    async def schedule(_path, _server, _policy, options, *, app):
+        assert app is web.app
+        assert options["triggered_by"] == "device:dev_test"
+        assert options["force"] is options["force_kill"] is False
+        return {"status": "scheduled", "id": "test"}
+
+    monkeypatch.setattr(server_ctl, "schedule", schedule)
+    info = client.get("/api/version").json()
+    assert info["can_restart"] == allowed
+    assert info["restart_block_reason"] == (None if allowed else "auth")
+    assert not info["can_apply"] and not info["can_check"]
+    assert client.post("/api/system/restart").status_code == (202 if allowed else 403)
+    assert client.post("/api/system/restart", json={"force": True}).status_code == 403
+    assert client.post("/api/system/update/apply").status_code == 403
+    assert client.patch("/api/settings", json={"stt_base_url": "https://example.test"}).status_code == 403
+
+
+def test_paired_restart_cooldown_audit_and_cancel(paired_restart_api, monkeypatch, caplog):
+    client, path, server, updates = paired_restart_api
+    (path.parent / "config.toml").write_text('[server]\npaired_device_restart = "never"\n')
+    monkeypatch.setenv("NEKO_PAIRED_DEVICE_RESTART", "always")
+    caplog.set_level("INFO", logger="uvicorn.error")
+    wakes = []
+    scheduler = type("Scheduler", (), {
+        "kick": lambda self: wakes.append(True), "clear_wait": lambda self: None,
+    })()
+    monkeypatch.setitem(web.app.state._state, "chat_scheduler", scheduler)
+
+    async def spawn(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(server_ctl.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setenv("NEKO_UPDATE_READONLY", "1")
+    assert client.get("/api/version").json()["restart_block_reason"] == "readonly"
+    assert client.post("/api/system/restart").status_code == 403
+    monkeypatch.setenv("NEKO_UPDATE_READONLY", "0")
+    monkeypatch.setitem(web.app.state._state, "server_launch", {"policy": ("requires_policy", [])})
+    assert client.get("/api/version").json()["restart_block_reason"] == "requires_policy"
+    assert client.post("/api/system/restart").status_code == 409
+    monkeypatch.setitem(web.app.state._state, "server_launch", server)
+    assert client.post("/api/system/restart", headers={"Authorization": "Bearer unpaired"}).status_code == 401
+
+    @asynccontextmanager
+    async def isolated_lifespan(app):
+        yield
+
+    monkeypatch.setattr(web.app.router, "lifespan_context", isolated_lifespan)
+    with client:
+        first = client.post("/api/system/restart")
+        assert first.status_code == 202, first.text
+        restart_id = first.json()["id"]
+        try:
+            assert server_ctl.restart_status(path)["triggered_by"] == "device:dev_test"
+            assert client.post("/api/system/restart").status_code == 429
+            monkeypatch.setenv("NEKO_PAIRED_DEVICE_RESTART", "when_pending")
+            info = client.get("/api/version").json()
+            assert not info["can_restart"] and info["can_cancel_restart"]
+            assert client.post("/api/system/restart/cancel", json={"id": restart_id}).status_code == 202
+            assert wakes == [True]
+            assert f"Web restart scheduled id={restart_id} triggered_by=device:dev_test" in caplog.text
+            assert f"Web restart cancelled id={restart_id} triggered_by=device:dev_test" in caplog.text
+        finally:
+            events.set_draining(restart_id, False)
+        monkeypatch.setenv("NEKO_PAIRED_DEVICE_RESTART", "always")
+        monkeypatch.setitem(web.app.state._state, "last_paired_restart", time.monotonic() - updates.PAIRED_RESTART_COOLDOWN)
+        second = client.post("/api/system/restart")
+        assert second.status_code == 202, second.text
+        events.set_draining(second.json()["id"], False)
 
 
 def test_static_cache_and_build_headers(tmp_path):

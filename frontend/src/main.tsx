@@ -595,11 +595,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }, [localThemeAssets]);
   const loadedBuild = useRef(document.querySelector<HTMLMetaElement>('meta[name="neko-build-id"]')?.content || "");
   const manualUpdate = useRef(false);
-  const [newBuild, setNewBuild] = useState("");
+  const [observedBuild, setObservedBuild] = useState("");
   const observeBuild = useCallback((build?: string | null) => {
     if (!build) return;
     if (!loadedBuild.current) loadedBuild.current = build;
-    setNewBuild(current => buildDrift(loadedBuild.current, build) || (current === "reload" ? current : ""));
+    setObservedBuild(current => buildDrift(loadedBuild.current, build) || (current === "reload" ? current : ""));
   }, []);
   const onManualUpdate = useCallback((active: boolean) => { manualUpdate.current = active; }, []);
   const authenticatedFetch = useCallback(async (path: string, options: RequestInit = {}) => {
@@ -874,6 +874,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
   }), [subscribeEvents]);
   const versionUpdate = useVersionUpdate(ready, api, subscribeEvents, onManualUpdate);
+  const newBuild = buildDrift(loadedBuild.current, observedBuild, versionUpdate.info);
   function openVersion() {
     setMobile(false);
     setVersionOpen(true);
@@ -888,7 +889,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   useEffect(() => {
     const onPreloadError = (event: Event) => {
       event.preventDefault();
-      setNewBuild(current => current || "reload");
+      setObservedBuild(current => current || "reload");
     };
     window.addEventListener("vite:preloadError", onPreloadError);
     return () => window.removeEventListener("vite:preloadError", onPreloadError);

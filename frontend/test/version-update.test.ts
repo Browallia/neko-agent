@@ -7,6 +7,7 @@ import { act, createElement, useState } from "react";
 import ts from "typescript";
 import type { SubscribeEvents } from "../src/hooks/use-events.ts";
 import { useVersionUpdate } from "../src/hooks/use-version-update.ts";
+import { buildDrift } from "../src/lib/update-client.ts";
 
 const window = new Window({ url: "http://localhost/" });
 Object.assign(globalThis, {
@@ -39,7 +40,7 @@ const dismissedKey = "neko_dismissed_update_version";
 
 type Info = NonNullable<ReturnType<typeof useVersionUpdate>["info"]>;
 
-function mount(t: TestContext, settings: { latest?: string; canApply?: boolean } = {}) {
+function mount(t: TestContext, settings: { latest?: string; canApply?: boolean; loadedBuild?: string } = {}) {
   const container = window.document.createElement("div");
   window.document.body.append(container);
   const root = createRoot(container);
@@ -88,8 +89,9 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean }
     return read();
   };
   let refreshes = 0;
-  function App({ build, settingsOpen, enabled }: { build: string; settingsOpen: boolean; enabled: boolean }) {
+  function App({ observed, settingsOpen, enabled }: { observed: string; settingsOpen: boolean; enabled: boolean }) {
     const update = useVersionUpdate(enabled, api, subscribe, onManualUpdate);
+    const build = buildDrift(settings.loadedBuild ?? "0.9.0+loaded", observed, update.info);
     const [open, setOpen] = useState(false);
     const onOpen = () => setOpen(true);
     const onRefresh = () => { refreshes++; };
@@ -114,7 +116,7 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean }
     restartBody: () => restartBody,
     publish: (type: "sync" | "update_status" | "server_restarting" = "update_status") => act(async () => listener?.({ type })),
     render: (build = "", settingsOpen = false, enabled = true) => act(async () => {
-      root.render(createElement(App, { build, settingsOpen, enabled }));
+      root.render(createElement(App, { observed: build, settingsOpen, enabled }));
     }),
     click: (label: string, selector = "", times = 1) => act(async () => {
       const surface = selector ? container.querySelector(selector) : container;
@@ -423,12 +425,41 @@ test("a newer disk version without a release shows source restart guidance", asy
   const app = mount(t);
   app.info.restart_required = true;
   app.info.disk_version = "0.9.3";
+  app.info.restart_block_reason = "readonly";
   await app.render();
   await app.click("v0.9.0 · 检查更新");
   const dialog = app.container.querySelector("dialog[open]")!;
   assert.match(dialog.querySelector(".version-drift")!.textContent, /本机已下载 v0.9.3，当前运行 v0.9.0/);
-  assert.match(dialog.querySelector("details:not([open])")?.textContent ?? "", /管理员.*重新启动 Neko/);
+  assert.match(dialog.textContent, /请让管理员在网页之外重启 Neko/);
   assert.doesNotMatch(dialog.textContent, /已是最新版本|一键平滑更新/);
+});
+
+test("a paired phone on the updated interface can retry from the notice and the version panel", async (t) => {
+  const app = mount(t, { canApply: false, loadedBuild: "0.9.3+new" });
+  Object.assign(app.info, {
+    can_check: false, can_restart: true, build_drift: true, restart_required: true,
+    disk_build_id: "0.9.3+new", disk_version: "0.9.3", restart_status: { id: "earlier", status: "deferred_busy" },
+  });
+  await app.render("0.9.0+old");
+  assert.equal(app.container.querySelector(".restart-notice .update-primary")?.textContent, "重新平滑重启");
+  assert.doesNotMatch(app.container.textContent, /刷新界面/);
+  await app.click("v0.9.0 · 查看详情");
+  const dialog = app.container.querySelector("dialog[open]")!;
+  assert.match(dialog.querySelector(".version-drift")!.textContent, /本机已下载 v0.9.3，当前运行 v0.9.0。重启后生效/);
+  assert.doesNotMatch(dialog.textContent, /管理员|刷新界面/);
+  await app.click("重新平滑重启", ".version-panel");
+  assert.ok(app.requests.includes("POST system/restart"));
+});
+
+test("refresh and restart can coexist when a different interface is loaded", async (t) => {
+  const app = mount(t, { loadedBuild: "0.8.0+older" });
+  Object.assign(app.info, { can_restart: true, build_drift: true, disk_build_id: "0.9.3+new" });
+  await app.render("0.9.0+old");
+  assert.equal(app.container.querySelector(".restart-notice .update-primary")?.textContent, "平滑重启");
+  await app.click("v0.9.0 · 检查更新");
+  const dialog = app.container.querySelector("dialog[open]")!;
+  assert.match(dialog.textContent, /平滑重启/);
+  assert.match(dialog.textContent, /刷新界面/);
 });
 
 

@@ -474,8 +474,14 @@ def cancel(path):
     return {"status": "cancelling"}
 
 
-def status(path):
+def status(path, *, current_version=None):
     tx = update_gate.transaction(path)
+    if current_version and tx.get("status") in {"failed", "cancelled"}:
+        try:
+            if version_not_newer(tx.get("target_version"), current_version):
+                return {}
+        except UpdateError:
+            pass
     if tx and tx.get("status") not in TERMINAL and (path / "update.lock").is_file():
         try:
             with lock(path, "update.lock"):
