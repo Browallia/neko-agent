@@ -1,14 +1,15 @@
 import { tr, getLocale } from "../i18n/index.ts";
 import { useId, useRef, useState } from "react";
-import { ArrowUpRight, BookOpen, CalendarRange, ChevronDown, ChevronRight, HeartPulse, History, ListTodo, MoonStar, RotateCcw, Sparkles, Sunrise, Trash2 } from "lucide-react";
+import { ArrowUpRight, BookOpen, CalendarRange, ChevronDown, ChevronRight, HeartPulse, History, ListTodo, RotateCcw, Sparkles, Sunrise } from "lucide-react";
 import { BriefingLooseEnds } from "./briefing-loose-ends";
 import type { ActOnLooseEnd } from "../lib/batch-d";
-import type { BriefingPluginSection, MorningBriefing } from "../lib/chat-types";
+import type { BriefingPluginSection, BriefingTarget, MorningBriefing } from "../lib/chat-types";
 import { todoDisplayDetail, todoDisplaySummary } from "../lib/todo-display";
 import { proposalLabels, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
 import { TopicFollowups, TopicWait } from "./topic-followups";
 import { BriefingPluginSections } from "./briefing-plugin-sections";
-import { WatchDigest } from "./watch-notices";
+import { BriefingActions, WatchDigest } from "./watch-notices";
+import { briefingDigest, briefingSummary } from "../lib/briefing-text";
 import { ProposalActions } from "./proposal-actions";
 import "./morning-briefing-card.css";
 
@@ -33,6 +34,7 @@ type Props = {
   rollbackWiki?: (sha: string) => Promise<boolean>;
   askPrompt?: (prompt: string) => void;
   askWatch?: (prompt: string) => void;
+  openBriefingTarget?: (target: BriefingTarget) => void;
   canOpenWorkbench?: (section: BriefingPluginSection) => boolean;
   openWorkbench?: (section: BriefingPluginSection) => void;
   openPluginDetail?: (section: BriefingPluginSection) => void;
@@ -52,7 +54,7 @@ function spaceTone(slug: string): string {
 export function MorningBriefingCard({
   briefing, scheduledAt, editSchedule, finishTodo, openSpace, openEcho, openHistory,
   openDreaming, openProposals, openWiki, deleteWiki, rollbackWiki,
-  actOnLooseEnd, locateLooseEnd, askPrompt, askWatch, openPluginDetail, canOpenWorkbench, openWorkbench, updateTopic, dismissTopicAction, resolveProposal, resolvingProposal,
+  actOnLooseEnd, locateLooseEnd, askPrompt, askWatch, openBriefingTarget, openPluginDetail, canOpenWorkbench, openWorkbench, updateTopic, dismissTopicAction, resolveProposal, resolvingProposal,
 }: Props) {
   const { date, sections } = briefing;
   const titleId = useId();
@@ -65,6 +67,7 @@ export function MorningBriefingCard({
   const [error, setError] = useState("");
   const inFlight = useRef(new Set<number>());
 
+  const [manageWikiId, setManageWikiId] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [deletingIds, setDeletingIds] = useState<ReadonlySet<number>>(new Set());
   const [removedWikiIds, setRemovedWikiIds] = useState<ReadonlySet<number>>(new Set());
@@ -82,6 +85,9 @@ export function MorningBriefingCard({
   const proposalCount = sections.find(section => section.kind === "proposals")?.count ?? 0;
   const currentTodos = todos.filter(todo => !todo.archived);
   const pending = currentTodos.filter(todo => !todo.done && !saving.has(todo.id)).length;
+  const digest = briefingDigest(sections.find(section => section.kind === "watch_digest"));
+  const looseCount = sections.find(section => section.kind === "loose_ends")?.items.filter(item => item.status === "open").length ?? 0;
+  const actionCount = digest.actionable.length + pending + echoes.length + looseCount + proposalCount;
   const wiki = sections.find(section => section.kind === "wiki");
   const hasWiki = wiki?.items.some(item => !removedWikiIds.has(item.id))
     || wiki?.curation?.merged_count || wiki?.curation?.pruned_count;
@@ -110,6 +116,7 @@ export function MorningBriefingCard({
       const ok = await deleteWiki(id);
       if (ok) {
         setConfirmDeleteId((cur) => (cur === id ? null : cur));
+        setManageWikiId((cur) => (cur === id ? null : cur));
         setRemovedWikiIds((cur) => new Set(cur).add(id));
       } else {
         setWikiError(tr("Wiki 页面未能删除，请重试"));
@@ -214,6 +221,7 @@ export function MorningBriefingCard({
       case "wiki": {
         const wikiItems = section.items.filter((item) => !removedWikiIds.has(item.id));
         const extraCount = wikiItems.length - collapsedWikiLimit;
+        const mobileExtra = wikiItems.length - 1;
         const visibleItems = wikiExpanded ? wikiItems : wikiItems.slice(0, collapsedWikiLimit);
         const curation = section.curation;
         const hasCuration = Boolean(
@@ -232,7 +240,7 @@ export function MorningBriefingCard({
             <div className="morning-wiki-header">
               <h3>
                 <span>{isWeekly ? tr("本周 Dreaming") : tr("昨夜 Dreaming")}
-                  <small>{tr("更新")} {wikiItems.length} {tr("篇 Wiki")}{proposalCount > 0 && tr("，发现 {0} 条新提案", proposalCount)}</small>
+                  <small>{tr("更新 {0} 篇笔记", wikiItems.length)}</small>
                 </span>
               </h3>
               <button type="button" className="morning-report-link" aria-label={tr("查看完整 Dreaming")} onClick={openDreaming}>
@@ -282,15 +290,17 @@ export function MorningBriefingCard({
               </div>
             )}
             {visibleItems.length > 0 && (
-              <ul className="morning-wiki-list" id={wikiListId}>
+              <ul className="morning-wiki-list" id={wikiListId} data-expanded={wikiExpanded}>
                 {visibleItems.map((item) => {
                   const tone = spaceTone(item.space_slug);
                   const confirming = confirmDeleteId === item.id;
                   const deleting = deletingIds.has(item.id);
+                  const summary = briefingSummary(item.evolution_delta || item.summary || "");
+                  const managing = manageWikiId === item.id;
                   return (
                     <li
                       key={item.id}
-                      className={deleting ? "morning-wiki-item morning-wiki-item-busy" : "morning-wiki-item"}
+                      className={"morning-wiki-item" + (deleting ? " morning-wiki-item-busy" : "")}
                     >
                       <div className="morning-wiki-row">
                         <button
@@ -301,23 +311,18 @@ export function MorningBriefingCard({
                         >
                           <span className="morning-wiki-title-line">
                             <span className={`morning-wiki-space morning-wiki-space-${tone}`}>
-                              <span className="morning-wiki-dot" aria-hidden="true" />
                               {item.space_name}
                             </span>
                             <span className="morning-wiki-title">{item.title}</span>
                           </span>
-                          {(item.evolution_delta || item.summary) && (
-                            <span className="morning-wiki-summary" title={item.evolution_delta || item.summary}>
-                              {item.evolution_delta || item.summary}
-                            </span>
-                          )}
+                          {summary && <span className="morning-wiki-summary" title={summary}>{summary}</span>}
                           {item.review_after && <span className="morning-wiki-summary">
                             {tr("复核已到期 ·")} {item.review_after}{item.as_of && tr(" · 基准 {0}", item.as_of)}
                           </span>}
                           {item.conflict_note && <span className="morning-wiki-summary">{tr("待核对 ·")} {item.conflict_note}</span>}
                         </button>
                         {deleteWiki && (
-                          <div className="morning-wiki-actions">
+                          <div className="morning-wiki-actions" data-managing={managing}>
                             {confirming ? (
                               <>
                                 <button
@@ -337,16 +342,13 @@ export function MorningBriefingCard({
                                   {tr("取消")}
                                 </button>
                               </>
+                            ) : managing ? (
+                              <button type="button" className="morning-wiki-confirm-delete"
+                                onClick={() => setConfirmDeleteId(item.id)}>{tr("删除 {0}", item.title)}</button>
                             ) : (
-                              <button
-                                type="button"
-                                className="morning-wiki-delete-btn"
-                                aria-label={tr("删除 {0}", item.title)}
-                                title={tr("删除此 Wiki 页面")}
-                                onClick={() => setConfirmDeleteId(item.id)}
-                              >
-                                <Trash2 aria-hidden="true" />
-                              </button>
+                              <button type="button" className="morning-wiki-menu"
+                                aria-label={tr("管理笔记「{0}」", item.title)}
+                                onClick={() => setManageWikiId(item.id)}>⋯</button>
                             )}
                           </div>
                         )}
@@ -356,18 +358,25 @@ export function MorningBriefingCard({
                 })}
               </ul>
             )}
-            {extraCount > 0 && (
+            {mobileExtra > 0 && (
               <button
                 type="button"
-                className="morning-wiki-toggle"
+                className="morning-wiki-toggle morning-wiki-more"
+                data-mobile-only={extraCount === 0}
                 aria-expanded={wikiExpanded}
                 aria-controls={wikiListId}
                 onClick={() => {
                   setWikiExpanded(!wikiExpanded);
-                  if (wikiExpanded) setConfirmDeleteId(null);
+                  if (wikiExpanded) {
+                    setConfirmDeleteId(null);
+                    setManageWikiId(null);
+                  }
                 }}
               >
-                {wikiExpanded ? tr("收起") : tr("展开其余 {0} 篇", extraCount)}
+                {wikiExpanded ? tr("收起") : <>
+                  <span className="morning-wiki-more-desktop">{tr("查看其余 {0} 篇", extraCount)}</span>
+                  <span className="morning-wiki-more-mobile">{tr("查看其余 {0} 篇", mobileExtra)}</span>
+                </>}
                 <ChevronDown aria-hidden="true" />
               </button>
             )}
@@ -428,8 +437,7 @@ export function MorningBriefingCard({
         );
       }
       case "watch_digest":
-        return section.items.length ? <WatchDigest key={section.kind} items={section.items}
-          overflowCount={section.overflow_count} ask={askWatch ?? askPrompt} /> : null;
+        return <WatchDigest key={section.kind} {...digest} ask={askWatch ?? askPrompt} />;
       case "plugin_sections":
         if (!section.items.length) return null;
         return (
@@ -450,16 +458,35 @@ export function MorningBriefingCard({
 
   const overview = [];
   const updates = [];
-  // The API emits plugin sections last. Order the two reading columns independently.
-  const order = ["todos", "loose_ends", "echoes", "topics", "watch_digest", "plugin_sections", "wiki", "proposals"];
+  const order = ["watch_digest", "todos", "loose_ends", "echoes", "proposals", "wiki", "topics", "plugin_sections"];
+  if (!isWeekly) {
+    const open = (target: BriefingTarget) => {
+      if (target.kind === "echo") openEcho(target.id);
+      else openBriefingTarget?.(target);
+    };
+    overview.push(<BriefingActions key="actionable" items={digest.actionable} count={actionCount}
+      open={openBriefingTarget ? open : undefined} ask={askWatch ?? askPrompt} />);
+  }
   for (const section of [...sections].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))) {
     const content = renderSection(section);
     if (!content) continue;
-    if (["todos", "loose_ends", "topics", "echoes"].includes(section.kind)) overview.push(content);
-    else updates.push(content);
+    if (["todos", "loose_ends", "echoes", "proposals"].includes(section.kind) || (isWeekly && section.kind === "topics")) {
+      overview.push(content);
+    } else {
+      updates.push(content);
+    }
   }
-  const summary = [todos.length && tr("{0} 项待办", pending), echoes.length && tr("{0} 条复盘到期", echoes.length)]
-    .filter(Boolean).join("　·　");
+  const wikiCount = wiki?.items.filter(item => !removedWikiIds.has(item.id)).length ?? 0;
+  const summary = actionCount ? [
+    tr("{0} 项需要你处理", digest.actionable.length || actionCount),
+    digest.watches.length > 0 && tr("{0} 条盯梢有新动态", digest.watches.length),
+    wikiCount > 0 && tr("昨夜整理了 {0} 篇笔记", wikiCount),
+  ].filter(Boolean).join(" · ") : tr("今早很清爽，没有卡住你的事。");
+  const mobileSummary = actionCount ? [
+    tr("{0} 项待处理", digest.actionable.length || actionCount),
+    digest.watches.length > 0 && tr("{0} 条盯梢", digest.watches.length),
+    wikiCount > 0 && tr("{0} 篇笔记", wikiCount),
+  ].filter(Boolean).join(" · ") : summary;
   const periodLabel = isWeekly
     ? tr("每周报告 · {0}{1}", briefing.period_key || date, briefing.start_date && briefing.end_date ? ` (${briefing.start_date.slice(5)}–${briefing.end_date.slice(5)})` : "")
     : null;
@@ -468,9 +495,7 @@ export function MorningBriefingCard({
     <section className={"morning-briefing" + (isWeekly ? " is-weekly" : "")} aria-labelledby={titleId}>
       <div className="tide-scene morning-cover">
         <h2 id={titleId}>
-          {isWeekly ? <CalendarRange aria-hidden="true" /> : <>
-            <Sunrise className="morning-day" aria-hidden="true" /><MoonStar className="morning-night" aria-hidden="true" />
-          </>}
+          {isWeekly ? <CalendarRange aria-hidden="true" /> : <Sunrise aria-hidden="true" />}
           {isWeekly ? (
             <span>{periodLabel}</span>
           ) : (
@@ -478,13 +503,16 @@ export function MorningBriefingCard({
           )}
         </h2>
         {!isWeekly && <div className="morning-greeting">
-          <span className="morning-day">{tr("早安。")}</span><span className="morning-night">{tr("晚上好。")}</span>
+          {tr("早安。")}
         </div>}
         {(briefing.headline || (!isWeekly && summary)) && (
-          <p className="morning-weekly-headline">{briefing.headline || summary}</p>
+          <p className="morning-weekly-headline">{briefing.headline || <>
+            <span className="morning-summary-desktop">{summary}</span>
+            <span className="morning-summary-mobile">{mobileSummary}</span>
+          </>}</p>
         )}
       </div>
-      {!!overview.length && !!updates.length && <button type="button" className="morning-jump" onClick={() => {
+      {isWeekly && !!overview.length && !!updates.length && <button type="button" className="morning-jump" onClick={() => {
         updatesRef.current?.focus({ preventScroll: true });
         updatesRef.current?.scrollIntoView({ block: "start" });
       }}>
@@ -500,7 +528,7 @@ export function MorningBriefingCard({
         {!hasWiki && <button type="button" onClick={openDreaming}>{tr("查看完整 Dreaming")}</button>}
         {openHistory && <button type="button" onClick={openHistory}><History aria-hidden="true" />{tr("简报回看")}</button>}
         <button type="button" onClick={editSchedule}>
-          {scheduledAt ? tr("每日 {0} 推送 · ", scheduledAt) : ""}{tr("调整时间")}
+          {scheduledAt && <span>{tr("每日 {0} 推送 · ", scheduledAt)}</span>}<span className="morning-adjust">{tr("调整")}</span>
         </button>
       </footer>
     </section>

@@ -235,6 +235,14 @@ MESSAGES = {
         "Let's revisit this: {title}",
     ),
     "schedule.missing": ("任务不存在", "Schedule not found"),
+    "subtask.dependency_paused": (
+        "因前置任务「{title}」未成功，已暂停此步骤。",
+        "Paused because prerequisite “{title}” did not succeed.",
+    ),
+    "subtask.dependency_missing": (
+        "前置任务不可用，已暂停此步骤。",
+        "A prerequisite is unavailable, so this step was paused.",
+    ),
     "morning.title": ("今日早报", "Morning briefing"),
     "morning.digest": ("每日早报", "Daily briefing"),
     "morning.todos": ("待办", "To-dos"),

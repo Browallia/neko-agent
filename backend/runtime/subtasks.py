@@ -54,6 +54,7 @@ TaskId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 logger = logging.getLogger(__name__)
 TASK_MODES = ("execute", "design", "review", "research")
 ANALYSIS_TASK_MODES = closeout.ANALYSIS_TASK_MODES
+MAX_DEP_DEPTH = 16
 DEPENDENCY_MODES = ("queue", "pipeline")
 GATE_TASK_MODES = ("review", "design")
 SYSTEM = (
@@ -1795,6 +1796,7 @@ def save_native_session(tid: int, attempt: int, session_id: str):
 def notify_terminal_plugin_hooks(
     db, row, meta=None, summary="", *, review_callback=False,
     handled_by_continuation=False, delivery_deferred=False,
+    is_cascade_abort=False, root_subtask_id=None,
 ):
     if not events.has_domain_listeners():
         return
@@ -1820,6 +1822,13 @@ def notify_terminal_plugin_hooks(
             closeout_status=closeout_status,
             needs_attention=bool(attention_reason),
             attention_reason=attention_reason,
+        )
+    if row["result_message_id"] and (status == "failed" or payload.get("needs_attention")):
+        payload["decision_message_id"] = row["result_message_id"]
+    if is_cascade_abort:
+        payload.update(
+            is_cascade_abort=True, root_subtask_id=root_subtask_id,
+            dependency_abort=_json_object(row["runner_meta"]).get("dependency_abort"),
         )
     db.notify_domain(event_type, payload)
 
@@ -2315,6 +2324,7 @@ def _queue_retry(
                ) VALUES(?, ?, ?, ?, 'model_fallback', 'done', ?, ?, ?)""",
             (row["id"], next_attempt, stamp, stamp, label, label, summary[:240]),
         )
+    db.notify("briefing")
     if updated["delivery_mode"] == "callback":
         event(db, updated)
     else:
@@ -2772,6 +2782,7 @@ def cancel(tid: TaskId):
         if not row:
             conflict(db, tid)
         row = _settle_without_callback(db, row, reply="已停止这项后台任务。")
+        db.notify("briefing")
         storage.friction(db, "cancel", row["target_provider"], "", row["title"])
     from backend.safety.broker import get_approval_broker
 
@@ -2914,6 +2925,60 @@ def _parse_depends_on(raw: str | None) -> list[int]:
     return []
 
 
+def _resolve_dependency_root(db, row, direct_id, dep_status):
+    base = {"direct_dep_id": direct_id, "dep_status": dep_status}
+    if row is None:
+        return {**base, "root_subtask_id": direct_id, "root_title": "",
+                "root_attempt": None, "root_blocker_kind": None, "root_reason": ""}
+
+    visited = {row["id"]}
+    for _ in range(MAX_DEP_DEPTH):
+        inherited = _json_object(row["runner_meta"]).get("dependency_abort")
+        if isinstance(inherited, dict):
+            root_id = inherited.get("root_subtask_id")
+            if type(root_id) is int and 0 < root_id < 2**63 and root_id not in visited:
+                return {
+                    **base, "root_subtask_id": root_id,
+                    **{key: inherited.get(key) for key in (
+                        "root_title", "root_attempt", "root_blocker_kind", "root_reason",
+                    )},
+                }
+            break
+        # Legacy aborted nodes have no metadata. Independently executed failures stay roots.
+        if row["started_at"] or row["on_dep_fail"] == "continue":
+            break
+        predecessor = None
+        for dependency in _parse_depends_on(row["depends_on_json"]):
+            if dependency in visited or not 0 < dependency < 2**63:
+                continue
+            parent = db.execute("SELECT * FROM subtasks WHERE id=?", (dependency,)).fetchone()
+            if parent is None:
+                continue
+            status = delivery_status(parent)
+            if status in ("done", "queued", "running", "waiting_approval", "paused_budget"):
+                continue
+            if status == "partial" and is_async_wrapup_delivery(parent, db=db):
+                continue
+            predecessor = parent
+            break
+        if predecessor is None:
+            break
+        row = predecessor
+        visited.add(row["id"])
+
+    meta = _json_object(row["runner_meta"])
+    data = meta.get("closeout") if isinstance(meta.get("closeout"), dict) else {}
+    reason = (data.get("risk") or closeout.delivery_risk(
+        data, task_status=row["status"], sandbox=task_sandbox(row, meta=meta),
+    ) or row["error"] or data.get("answer") or row["result"] or "")
+    return {
+        **base, "root_subtask_id": row["id"], "root_attempt": row["attempt"],
+        "root_title": (safe_detail(row["title"], row["workdir"]) or "")[:120],
+        "root_blocker_kind": blocker_kind(row, db=db),
+        "root_reason": (safe_detail(str(reason), row["workdir"]) or "")[:180],
+    }
+
+
 def next_fallback_provider(current_provider: str) -> str | None:
     """Resolve next configured fallback provider from ROOT/config.toml [subtasks].fallback_chain."""
     toml_cfg = config.read_toml_config()
@@ -3054,44 +3119,27 @@ def _claim(exclude_ids, settled):
                     if bad_deps:
                         policy = (candidate["on_dep_fail"] if "on_dep_fail" in candidate.keys() else "fail") or "fail"
                         bad_id = bad_deps[0]
-                        bad_row = row_map.get(bad_id)
-                        bad_meta = _json_object(bad_row["runner_meta"]) if bad_row else {}
-                        bad_closeout = bad_meta.get("closeout") if isinstance(bad_meta.get("closeout"), dict) else {}
-                        reason = None
-                        if bad_row:
-                            reason = bad_closeout.get("risk") or closeout.delivery_risk(
-                                bad_closeout, task_status=bad_row["status"], sandbox=task_sandbox(bad_row, meta=bad_meta),
-                            ) or bad_row["error"] or bad_closeout.get("answer") or bad_row["result"]
-                        reason = (safe_detail(str(reason), bad_row["workdir"] if bad_row else None) or "")[:180] if reason else ""
-                        bk = blocker_kind(bad_row, db=db) if bad_row else None
-                        state = f"{status_map[bad_id]} / {bk}" if bk not in (None, "none") else status_map[bad_id]
-                        detail = f"前置子任务 #{bad_id} 未成功（{state}）"
-                        if reason:
-                            detail += f"：{reason}"
-                        if policy == "skip":
-                            err = f"{detail}，已跳过下游任务"
-                            skipped_row = db.execute(
-                                """UPDATE subtasks SET status='cancelled', error=?, finished_at=?, progress=NULL
-                                   WHERE id=? AND status='queued' RETURNING *""",
-                                (err, now(), candidate["id"]),
-                            ).fetchone()
-                            if skipped_row:
-                                _settle_without_callback(db, skipped_row)
-                                settled.append(skipped_row["id"])
-                            continue
                         if policy != "continue":
-                            err = f"{detail}，已中止下游任务"
-                            if status_map[bad_id] == "partial":
-                                err += "。请补齐前置交付；仅在接受所有前置未成功的后果时，才显式使用 on_dep_fail=continue 重派。"
-                            failed_row = db.execute(
-                                """UPDATE subtasks SET status='failed', error=?, finished_at=?, progress=NULL
+                            abort = _resolve_dependency_root(db, row_map.get(bad_id), bad_id, status_map[bad_id])
+                            if abort["root_title"]:
+                                err = i18n.ui_text(db, "subtask.dependency_paused", title=abort["root_title"])
+                            else:
+                                err = i18n.ui_text(db, "subtask.dependency_missing")
+                            meta = _json_object(candidate["runner_meta"])
+                            meta["dependency_abort"] = abort
+                            aborted = db.execute(
+                                """UPDATE subtasks SET status=?, error=?, runner_meta=?, finished_at=?, progress=NULL
                                    WHERE id=? AND status='queued' RETURNING *""",
-                                (err, now(), candidate["id"]),
+                                ("cancelled" if policy == "skip" else "failed",
+                                 err, json.dumps(meta, ensure_ascii=False), now(), candidate["id"]),
                             ).fetchone()
-                            if failed_row:
-                                notify_terminal_plugin_hooks(db, failed_row)
-                                _settle_without_callback(db, failed_row)
-                                settled.append(failed_row["id"])
+                            if aborted:
+                                if policy != "skip":
+                                    notify_terminal_plugin_hooks(
+                                        db, aborted, is_cascade_abort=True, root_subtask_id=abort["root_subtask_id"],
+                                    )
+                                _settle_without_callback(db, aborted)
+                                settled.append(aborted["id"])
                             continue
                 pipeline = budget_guard.pipeline_for_task(db, candidate)
                 tier = budget_guard.classify_billing_tier(candidate["target_provider"], candidate["target_model"])

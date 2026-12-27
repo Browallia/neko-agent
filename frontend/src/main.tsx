@@ -755,6 +755,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const liveStatus = liveChat.status;
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxApproval, setInboxApproval] = useState<string>();
   const [inboxTask, setInboxTask] = useState<number>();
   const decisionRequests = useRef(new Map<string, string>());
   const thinkingId = generatingId;
@@ -820,6 +821,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setFollowupDraft(undefined);
     looseEndRequests.current = new Set();
     setInboxOpen(false);
+    setInboxApproval(undefined);
     setInboxTask(undefined);
     decisionRequests.current.clear();
   }, [locked]);
@@ -3508,6 +3510,17 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           finishTodo={(id) => mutate("tasks/" + id, { done: true }, "PATCH", true)}
                           updateTopic={updateTopic}
                           dismissTopicAction={dismissTopicAction}
+                          openBriefingTarget={target => {
+                            switch (target.kind) {
+                              case "approval":
+                                setInboxApproval(target.approval_id);
+                                setInboxOpen(true);
+                                break;
+                              case "message": go("主会话", target.message_id); break;
+                              case "subtask": setInboxTask(target.subtask_id); break;
+                              case "todo": go("主会话", target.id); break;
+                            }
+                          }}
                           openSpace={(slug) => go(slug)}
                           openEcho={(id) => visit({ tab: "复盘", echo: id })}
                           openHistory={() => visit({ tab: "记忆", history: {
@@ -4876,7 +4889,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         items={inbox.items} receipts={inbox.receipts} proposalCount={inbox.proposal_count}
         clientId={nekoClientId()}
         pluginNames={Object.fromEntries((pluginDirectory.catalog?.items ?? []).map(({ manifest }) => [manifest.id, manifest.name]))}
-        onClose={() => setInboxOpen(false)}
+        focusApprovalId={inboxApproval}
+        onClose={() => { setInboxApproval(undefined); setInboxOpen(false); }}
         onSubmit={submitInboxDecision} onDismissDecision={dismissInboxDecision}
         onApproval={(item, payload) => item.kind === "approval" ? resolveApproval(item.approval.id, payload, item) : Promise.resolve()}
         onLocate={(item, task) => {

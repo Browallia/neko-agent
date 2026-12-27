@@ -47,7 +47,8 @@ _DISTILL_PROMPT = """把资料提炼为可复用的 Wiki 专页。输入是资�
 </wiki_body>
 仅在明确有长期纪律时填写 discipline_rule。as_of 是事实基准，review_after 可选 ISO 日期。
 有 existing_page 时语义融合全文，保留仍有价值的旧事实、依据、规则和 Wiki 链接，注明变化的时间。
-仅对实质反转或违反既有纪律填写 conflict_note。evolution_delta 用不超过 120 字说明相对于旧版的新事实或修正。
+仅对实质反转或违反既有纪律填写 conflict_note。evolution_delta 用一句普通读者能理解的话说明相对于旧版的新结论或变化，中文不超过 70 字，英文不超过 120 字符。
+不要在 evolution_delta 写 Git 分支名、提交哈希、工程计数（代码行数、文案或测试数量）、文件路径或脚本名；这些细节留在正文或溯源报告。
 若 existing_page 已受手工保护，只提取本次增量和冲突，无需重写正文。"""
 
 
@@ -74,7 +75,12 @@ def _brief(text, limit):
     if len(text) <= limit:
         return text
     prefix = text[:limit - 1]
-    end = max(prefix.rfind(mark) for mark in "。！？.!?") + 1
+    end = max(
+        (match.end() for match in re.finditer(r"[。！？!?]|\.(?=\s|$)", text) if match.end() < limit),
+        default=0,
+    )
+    if prefix.endswith(".") and text[len(prefix)].isdigit():
+        prefix = prefix[:-1]
     return prefix[:end] if end >= limit // 2 else prefix.rstrip() + "…"
 
 

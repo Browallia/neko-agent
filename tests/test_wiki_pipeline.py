@@ -344,3 +344,10 @@ def test_wiki_tool_bounds_detail_and_preserves_full_ui_page(client):  # noqa: F8
     for field in ("sources", "entities", "links", "backlinks", "raw_refs"):
         assert preview[field] == full[field]
     assert len(wiki.dump(preview).encode()) < len(wiki.dump(full).encode())
+
+
+def test_brief_keeps_decimal_and_version_periods_inside_sentences():
+    assert wiki_pipeline._brief("The file weighs 49.8 KB, which is small.", 23) == "The file weighs 49.8 K…"
+    assert wiki_pipeline._brief("The file weighs 49.8 KB, which is small.", 20) == "The file weighs 49…"
+    assert wiki_pipeline._brief("A long update to v1.24.5 changes several things.", 30) == "A long update to v1.24.5 chan…"
+    assert wiki_pipeline._brief("There is an update. Further details follow tomorrow.", 30) == "There is an update."

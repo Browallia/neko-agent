@@ -29,8 +29,6 @@
 .morning-briefing h2 > span { min-width: 0; overflow-wrap: anywhere; }
 .morning-briefing svg.lucide { width: 16px; height: 16px; flex: none; }
 .thread .morning-briefing time:not(:where(.stacked-bars *)) { display: inline; margin: 0; color: var(--text-secondary); font: inherit; white-space: nowrap; }
-.morning-night, [data-resolved-theme="dark"] .morning-day { display: none; }
-[data-resolved-theme="dark"] .morning-night { display: inline; }
 .morning-greeting, .morning-briefing.is-weekly h2 { font: 680 clamp(23px, 4cqi, 31px)/1.35 var(--font-serif); color: var(--text-primary); }
 .morning-briefing .morning-weekly-headline { color: var(--text-body); font-size: 14px; line-height: 1.65; }
 .morning-briefing .morning-jump { display: none; }
@@ -230,12 +228,14 @@
 .morning-wiki-section h3::before {
   content: "";
   flex: none;
-  width: 52px;
-  height: 52px;
-  background: var(--briefing-cat) center / contain no-repeat;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 50%;
+  background: var(--briefing-cat) center / 84% no-repeat, var(--dream-bg);
 }
 .morning-wiki-section h3 small { display: block; font-size: 12px; font-weight: 450; margin-top: 3px; color: var(--text-secondary); }
-.morning-briefing .morning-report-link { color: var(--accent-primary); white-space: nowrap; font-size: 12.5px; gap: 3px; }
+.morning-briefing .morning-report-link { color: var(--dream-accent); white-space: nowrap; font-size: 12.5px; gap: 3px; }
 .morning-columns > div > .morning-plugin-section + .morning-wiki-section { border: none; padding: 0; }
 .morning-wiki-pill {
   display: inline-flex;
@@ -417,37 +417,25 @@
   background: color-mix(in srgb, var(--accent-primary) 10%, transparent);
 }
 
-.morning-wiki-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  flex: none;
-  background: var(--accent-primary);
-}
-
 .morning-wiki-space-work {
   background: color-mix(in srgb, var(--domain-work) 13%, transparent);
   color: color-mix(in srgb, var(--domain-work) 65%, var(--text-primary));
 }
-.morning-wiki-space-work .morning-wiki-dot { background: var(--domain-work); }
 
 .morning-wiki-space-life {
   background: color-mix(in srgb, var(--domain-life) 14%, transparent);
   color: color-mix(in srgb, var(--domain-life) 55%, var(--text-primary));
 }
-.morning-wiki-space-life .morning-wiki-dot { background: var(--domain-life); }
 
 .morning-wiki-space-daily {
   background: color-mix(in srgb, var(--domain-daily) 13%, transparent);
   color: color-mix(in srgb, var(--domain-daily) 60%, var(--text-primary));
 }
-.morning-wiki-space-daily .morning-wiki-dot { background: var(--domain-daily); }
 
 .morning-wiki-space-stock {
   background: color-mix(in srgb, var(--domain-stock) 13%, transparent);
   color: color-mix(in srgb, var(--domain-stock) 65%, var(--text-primary));
 }
-.morning-wiki-space-stock .morning-wiki-dot { background: var(--domain-stock); }
 
 .morning-wiki-title {
   font-size: 14px;
@@ -471,26 +459,16 @@
   flex: none;
 }
 
-.morning-briefing .morning-wiki-delete-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.morning-wiki-actions:not([data-managing="true"]) { opacity: 0; }
+.morning-wiki-item:is(:hover, :focus-within) .morning-wiki-actions { opacity: 1; }
+
+.morning-briefing button.morning-wiki-menu {
+  display: grid;
+  place-items: center;
   width: 32px;
   height: 32px;
-  border-radius: 6px;
-  color: var(--text-tertiary, var(--text-secondary));
+  color: var(--text-secondary);
   cursor: pointer;
-}
-
-.morning-briefing .morning-wiki-delete-btn svg {
-  width: 13px;
-  height: 13px;
-}
-
-.morning-briefing .morning-wiki-delete-btn:hover {
-  background: var(--status-danger-surface);
-  color: var(--status-danger);
-  text-decoration: none;
 }
 
 .morning-briefing .morning-wiki-confirm-delete,
@@ -601,7 +579,7 @@
   .morning-briefing .morning-weekly-headline { font-size: 12px; }
   .morning-briefing .morning-footer { column-gap: 8px; }
   .morning-wiki-curation { padding: 5px 7px; }
-  .morning-wiki-section h3::before { width: 40px; height: 40px; }
+  .morning-wiki-section h3::before { width: 32px; height: 32px; }
   .morning-wiki-section h3 { font-size: 14px; }
   .morning-echoes h3 { gap: 6px; }
 }
@@ -845,3 +823,190 @@
 
 .app-drawer > .app-toast { position: absolute; top: 56px; max-width: calc(100% - 24px); }
 @media (max-width: 767px) { .app-drawer > .app-toast button { min-height: var(--touch); } }
+
+.morning-briefing:not(.is-weekly) {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-canvas);
+  box-shadow: var(--shadow-card);
+}
+
+.morning-briefing:not(.is-weekly) .morning-cover {
+  min-height: 144px;
+  padding: 24px 19% 24px 36px;
+  gap: 8px;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.morning-briefing:not(.is-weekly) .morning-cover::before {
+  opacity: .42;
+  mask-image: linear-gradient(90deg, transparent 15%, #0005 55%, black 100%);
+}
+
+[data-resolved-theme="dark"] .morning-briefing:not(.is-weekly) .morning-cover::before { opacity: .34; }
+.morning-cover h2 svg { color: var(--accent-primary); }
+.morning-briefing:not(.is-weekly) .morning-weekly-headline { color: var(--text-secondary); }
+.morning-briefing:not(.is-weekly) .morning-columns { margin: 0; padding: 27px clamp(16px, 4cqi, 36px); }
+.morning-briefing:not(.is-weekly) .morning-footer {
+  margin: 0;
+  padding: 8px clamp(16px, 4cqi, 36px);
+  background: color-mix(in srgb, var(--bg-sidebar) 55%, var(--bg-canvas));
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+}
+
+.morning-footer button { display: inline-flex; align-items: center; gap: 6px; }
+.morning-footer button:last-child { margin-inline-start: auto; }
+.morning-footer .morning-adjust { color: var(--accent-primary); }
+.morning-count { margin-inline-start: auto; color: var(--text-secondary); font-size: 12.5px; font-weight: 450; }
+.morning-action-list, .morning-watch-list {
+  display: grid;
+  gap: 10px;
+  list-style: none;
+  padding: 0;
+  margin: 12px 0 0;
+}
+.morning-section > :is(.morning-action-list, .morning-watch-list) { gap: 10px; }
+.morning-action-list li, .morning-watch-list li { min-width: 0; }
+
+.morning-briefing :is(button, div).morning-action-row,
+.morning-watch-list li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 66px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+.morning-briefing button.morning-action-row:hover {
+  text-decoration: none;
+  border-color: var(--accent-primary);
+}
+.morning-action-copy { flex: 1; min-width: 0; display: grid; gap: 3px; }
+.morning-action-title { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.morning-action-title strong, .morning-action-summary, .morning-overnight summary > span:first-of-type {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.morning-action-summary { color: var(--text-secondary); font-size: 13px; }
+
+.morning-badge, .morning-action-pill {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.morning-badge:is(.is-decision, .is-approval) { color: var(--status-warn); background: var(--status-warn-surface); }
+.morning-badge.is-subtask_failed { color: var(--status-danger); background: var(--status-danger-surface); }
+.morning-action-pill { border: 1px solid var(--border-default); padding: 4px 11px; }
+.morning-action-pill.is-primary { color: var(--accent-primary); background: var(--accent-soft); border-color: transparent; }
+
+.morning-all-clear {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 4px 15px;
+  border: 1px solid color-mix(in srgb, var(--status-ok) 22%, var(--border-subtle));
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--status-ok) 10%, var(--bg-surface));
+  color: var(--status-ok);
+  font-weight: 650;
+}
+.morning-all-clear > span {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--status-ok) 16%, transparent);
+}
+
+.morning-watch-list li { display: grid; align-content: center; gap: 6px; }
+.morning-watch-title, .morning-watch-meta { display: flex; align-items: center; gap: 8px; }
+.morning-watch-title strong { min-width: 0; overflow-wrap: anywhere; }
+.morning-watch-title a { margin-inline-start: auto; color: var(--text-secondary); }
+.morning-watch-list p, .morning-watch-meta, .morning-overnight, .morning-more {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.morning-watch-meta { font-size: 12px; }
+.morning-briefing .morning-watch-meta button { margin-inline-start: auto; color: var(--accent-primary); }
+.morning-briefing .morning-digest-overflow { margin-top: 8px; color: var(--text-secondary); font-size: 12px; }
+
+.morning-overnight { margin-top: 12px; }
+.morning-overnight summary, .morning-more summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  list-style: none;
+}
+.morning-overnight summary::-webkit-details-marker, .morning-more summary::-webkit-details-marker { display: none; }
+.morning-overnight summary {
+  min-height: 38px;
+  padding: 6px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-hover);
+  font-size: 13px;
+}
+.morning-overnight summary svg { width: 12px; height: 12px; transform: rotate(-90deg); }
+.morning-overnight[open] summary svg { transform: none; }
+.morning-overnight summary > span:last-child, .morning-fold-open { margin-inline-start: auto; white-space: nowrap; }
+.morning-overnight:not([open]) .morning-fold-close, .morning-overnight[open] .morning-fold-open { display: none; }
+.morning-overnight ul { display: grid; gap: 8px; padding-inline-start: 22px; }
+.morning-more { margin-top: 10px; font-size: 13px; }
+
+.morning-wiki-open > .morning-wiki-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.morning-wiki-more-mobile, .morning-summary-mobile { display: none; }
+
+@container (min-width: 501px) {
+  .morning-briefing .morning-wiki-more[data-mobile-only="true"] { display: none; }
+}
+
+@container (max-width: 699px) {
+  .morning-briefing:not(.is-weekly) .morning-columns { gap: 16px; padding-block: 16px 19px; }
+  .morning-briefing:not(.is-weekly) .morning-columns > div:not(:has(> *)) { display: none; }
+  .morning-briefing:not(.is-weekly) .morning-columns > div > * + .morning-section { margin-top: 16px; padding-top: 16px; }
+  .morning-watch[data-has-watches="false"] h3 { display: none; }
+  .morning-watch[data-has-watches="false"] .morning-overnight { margin-top: 0; }
+}
+
+@container (max-width: 500px) {
+  .morning-briefing:not(.is-weekly) .morning-cover { min-height: 108px; padding: 13px 23% 14px 17px; gap: 5px; }
+  .morning-briefing:not(.is-weekly) .morning-cover::after { width: 25%; right: 2%; }
+  .morning-briefing :is(button, div).morning-action-row, .morning-watch-list li { padding: 10px 12px; }
+  .morning-action-summary { font-size: 12.5px; }
+  .morning-action-title strong, .morning-action-summary {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .morning-summary-desktop { display: none; }
+  .morning-summary-mobile { display: inline; }
+  .morning-watch-meta, .morning-wiki-more-desktop,
+  .morning-wiki-list[data-expanded="false"] li:nth-child(n + 2) { display: none; }
+  .morning-wiki-more-mobile { display: inline; }
+}
+
+@media (pointer: coarse) {
+  .morning-wiki-actions { display: none; }
+}

@@ -85,3 +85,36 @@ describe("晨报", () => {
     expect(turns[2]).toBe(unrelated);
   });
 });
+
+describe("早报提醒", () => {
+  const props = { scheduledAt: null, editSchedule: noop, finishTodo: async () => true,
+    openSpace: noop, openEcho: noop, openDreaming: noop, openProposals: noop };
+
+  it("routes an open action and moves it to the folded receipt after reconciliation", () => {
+    const openBriefingTarget = vi.fn();
+    const target = { kind: "message", message_id: 42, subtask_id: 7 } as const;
+    function render(status: "open" | "resolved") {
+      act(() => root.render(<MorningBriefingCard {...props} openBriefingTarget={openBriefingTarget}
+        briefing={{ date: stamp.slice(0, 10), sections: [{
+          kind: "watch_digest", schema_version: 2, overflow_count: 0,
+          actionable: [{ id: 1, source_kind: "subtask", title: "[Needs review] Release (gpt-5)",
+            summary: "Ready to ship?", item_kind: "decision", target, live_status: status, affected_count: 2 }],
+          watches: [{ id: 2, source_kind: "custom_watch", title: "Coffee", occurrence_count: 2 }],
+          overnight: { completed_count: 4, recovered_count: 0, dismissed_stale_count: 0, items: [], overflow_count: 0 },
+        }] }} />));
+    }
+    render("open");
+    const action = container.querySelector<HTMLButtonElement>(".morning-action-row")!;
+    expect(action.textContent).toContain("待确认Release");
+    expect(action.textContent).toContain("已暂停 2 项后续步骤");
+    expect(action.textContent).not.toContain("gpt-5");
+    act(() => action.click());
+    expect(openBriefingTarget).toHaveBeenCalledWith(target);
+    expect(container.querySelector<HTMLDetailsElement>(".morning-overnight")?.open).toBe(false);
+    render("resolved");
+    expect(container.querySelector(".morning-action-row")).toBeNull();
+    expect(container.querySelector(".morning-all-clear")?.textContent).toContain("今早暂无需要立刻处理的事");
+    expect(container.querySelector(".morning-overnight")?.textContent).toContain("Release · 已处理");
+    expect(container.querySelector(".morning-watch-title")?.textContent).toContain("Coffee");
+  });
+});

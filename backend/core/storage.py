@@ -134,6 +134,8 @@ class Connection(sqlite3.Connection):
         if not isinstance(card, dict) or not card.get("status") or not card.get("questions"):
             return
         state = message_state(mid, card)
+        if state["status"] != "pending" or row["filed"]:
+            self.notify("briefing")
         self.decision_notifications[mid] = {
             **state,
             "message_id": mid,
@@ -991,6 +993,8 @@ def init():
         }.items():
             if name not in msg_cols:
                 db.execute(f"ALTER TABLE messages ADD COLUMN {name} {definition}")
+        db.execute("""CREATE INDEX IF NOT EXISTS idx_messages_callback_subtask
+                      ON messages(callback_subtask_id, id DESC) WHERE callback_subtask_id IS NOT NULL""")
         db.execute("""CREATE INDEX IF NOT EXISTS messages_pending_decision_idx
                       ON messages(id DESC) WHERE decision IS NOT NULL AND filed=0""")
         db.execute("""CREATE INDEX IF NOT EXISTS idx_messages_steer_queue
@@ -1552,6 +1556,7 @@ def hydrate_turns(db, rows):
     briefing_topics = []
     briefing_wikis = []
     briefing_proposals = []
+    briefing_digests = []
     for turn in turns:
         if raw_event := turn.get("delivery_event"):
             try:
@@ -1635,9 +1640,12 @@ def hydrate_turns(db, rows):
                         else:
                             section.pop("items", None)
                     case "watch_digest":
-                        if not isinstance(items, list):
+                        if section.get("schema_version") == 2:
+                            briefing_digests.append(section)
+                        elif isinstance(items, list):
+                            section["items"] = [item for item in items if isinstance(item, dict)][:8]
+                        else:
                             continue
-                        section["items"] = [item for item in items if isinstance(item, dict)][:8]
                     case "plugin_sections":
                         if not isinstance(items, list):
                             continue
@@ -1656,6 +1664,8 @@ def hydrate_turns(db, rows):
                         continue
                 briefing["sections"].append(section)
         turn["morning_briefing"] = briefing
+    if briefing_digests:
+        delivery_gate.reconcile_briefing_digests(db, briefing_digests)
     if briefing_loose_ends:
         from backend.knowledge import loose_ends
 
