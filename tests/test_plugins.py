@@ -1747,7 +1747,13 @@ def test_registry_preview_is_read_only_and_marks_installed(root, monkeypatch):
             enable, headers=HOST_AUTH, json={"fingerprint": plugin["fingerprint"]}
         ).json()["enabled"]
         response = client.post("/api/plugins/registry", headers=HOST_AUTH, json=body)
-        assert response.json() == [expected | {"installed": True}]
+        assert response.json() == [
+            expected | {
+                "installed": True,
+                "installed_version": "1.0.0",
+                "newer_version_available": False,
+            }
+        ]
         assert (
             client.delete(f"/api/plugins/{EXTERNAL}", headers=HOST_AUTH).status_code
             == 204
@@ -1835,6 +1841,89 @@ def test_remote_registry_preview_fetches_only_index_and_install_resolves_archive
                 installer.MAX_DOWNLOAD,
             ),
         ]
+
+
+def test_official_registry_import_pins_source_and_preview_digest(root, monkeypatch):
+    monkeypatch.setattr(web, "TOKEN", HOST_TOKEN)
+    monkeypatch.setenv("PERSONAL_AGENT_PLUGIN_REGISTRY", str(root / "ignored.json"))
+    source = external_source(root / "source")
+    tarball = archive(source)
+    digest = hashlib.sha256(tarball).hexdigest()
+    location = installer.DEFAULT_PLUGIN_REGISTRY_URL
+    archive_url = "https://raw.githubusercontent.com/Browallia/neko-plugins/main/dist/example.tar.gz"
+    metadata = {
+        "author": {"name": "Bazaar author"},
+        "permissions": [],
+        "capabilities": ["preview-only"],
+    }
+    entry = {
+        "id": EXTERNAL,
+        "latest_version": "1.0.0",
+        "download_url": "dist/example.tar.gz",
+        "sha256": digest,
+        **metadata,
+    }
+    calls = []
+    archive_bytes = tarball
+
+    def download(url, limit):
+        calls.append(url)
+        if url == location:
+            return json.dumps({"registry_version": "1.0", "plugins": [entry]}).encode()
+        assert url == archive_url
+        return archive_bytes
+
+    monkeypatch.setattr(installer, "download", download)
+    path = "/api/plugins/registry"
+    install = "/api/plugins/install"
+    body = {"source": "official", "plugin_id": EXTERNAL, "sha256": digest}
+    with TestClient(web.app) as client:
+        origin = {"Origin": "https://browallia.github.io"}
+        response = client.get(path, headers=origin)
+        assert response.status_code == 401
+        assert "access-control-allow-origin" not in response.headers
+        assert client.post(install, headers=origin, json=body).status_code == 401
+        for bad in (
+            body | {"source": "custom"}, body | {"location": str(root)},
+            body | {"kind": "archive"}, body | {"kind": "local"},
+            body | {"plugin_id": "../example"}, body | {"sha256": ""},
+        ):
+            assert client.post(install, headers=HOST_AUTH, json=bad).status_code == 422
+        assert calls == []
+
+        response = client.get(path, headers=HOST_AUTH)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        preview, = response.json()
+        assert {key: preview[key] for key in metadata} == metadata
+        assert not preview["installed"] and "download_url" not in preview
+        assert calls == [location]
+        assert not (root / "plugins" / EXTERNAL).exists()
+
+        entry["sha256"] = "0" * 64
+        response = client.post(install, headers=HOST_AUTH, json=body)
+        assert response.status_code == 400 and "SHA-256" in response.json()["detail"]
+        assert calls == [location, location]  # An index change needs a fresh preview, not a download.
+        entry["sha256"] = digest
+        archive_bytes = b"not the previewed archive"
+        response = client.post(install, headers=HOST_AUTH, json=body)
+        assert response.status_code == 400 and "SHA-256" in response.json()["detail"]
+        assert calls[-2:] == [location, archive_url]
+        assert not (root / "plugins" / EXTERNAL).exists()
+
+        archive_bytes = tarball
+        response = client.post(install, headers=HOST_AUTH, json=body)
+        assert response.status_code == 201, response.text
+        plugin = response.json()
+        assert plugin["requires_trust"] and not plugin["enabled"]
+        manifest = json.loads((source / "plugin.json").read_text())
+        assert plugin["manifest"]["permissions"] == manifest["permissions"]
+        assert plugin["manifest"]["capabilities"] == manifest["capabilities"]
+        assert client.post(f"/api/plugins/{EXTERNAL}/enable", headers=HOST_AUTH).status_code == 409
+
+        entry["latest_version"] = "1.1.0-rc.1"
+        preview, = client.get(path, headers=HOST_AUTH).json()
+        assert preview["installed"] and preview["installed_version"] == "1.0.0"
+        assert preview["newer_version_available"]
 
 
 def test_local_archive_install(root, monkeypatch):

@@ -1252,3 +1252,6 @@ dialog.plugin-trust > header {
   .plugin-dream-switch input[role="switch"] { appearance: auto; }
   .plugin-dream-switch input[role="switch"]::before { content: none; }
 }
+
+.plugin-bazaar-link { display: inline-flex; align-items: center; text-decoration: none; }
+.plugin-import .plugin-trust-body { overflow-wrap: anywhere; }
