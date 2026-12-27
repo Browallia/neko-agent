@@ -110,6 +110,7 @@ export type Plugin = {
     version: string;
     description: string;
     permissions: string[];
+    event_labels?: Record<string, string>;
     capabilities?: string[];
     briefing?: {
       daily?: { enabled_by_default?: boolean; title?: string; target_offset_days?: number; supports_history?: boolean };
@@ -339,7 +340,7 @@ function PluginTrustDialog({ item, confirm, dismiss }: { item: Plugin; confirm()
         : <p>{tr("插件的后台程序会在 Neko 中运行，不受页面隔离限制。")}</p>}
       <div><strong>{tr("插件申请的权限")}</strong>
         {item.manifest.permissions?.length ? <ul>{item.manifest.permissions.map(permission =>
-          <li key={permission}>{permissionLabel(permission)}</li>)}</ul> : <p>{tr("无")}</p>}
+          <li key={permission}>{permissionLabel(permission, item.manifest.event_labels)}</li>)}</ul> : <p>{tr("无")}</p>}
       </div>
       <div className="plugin-trust-fingerprint">
         <span>{tr("来源：")}{item.update_source ? sourceLabels[item.update_source] : item.trust_level === "official" ? tr("内置") : tr("本地")}</span>

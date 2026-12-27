@@ -100,7 +100,7 @@ TOOLS = [
                     },
                     "base_ref": {
                         "type": "string",
-                        "description": "Local branch or full commit for Git writes. Required when multiple branches exist.",
+                        "description": "Local branch or full commit for Git writes. Defaults to the checked-out branch or detached HEAD.",
                     },
                     "depends_on": {
                         "type": "array",

@@ -297,7 +297,7 @@ def _migrate_subtasks(db):
         with db:
             db.execute("BEGIN IMMEDIATE")
             original = db.execute(
-                "SELECT sql FROM sqlite_schema WHERE type='table' AND name='subtasks'"
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='subtasks'"
             ).fetchone()[0]
             # The oldest version also had a unique source and fewer valid states.
             definition = re.sub(
@@ -314,7 +314,7 @@ def _migrate_subtasks(db):
                 )
             if definition != original:
                 objects = db.execute(
-                    """SELECT sql FROM sqlite_schema WHERE tbl_name='subtasks'
+                    """SELECT sql FROM sqlite_master WHERE tbl_name='subtasks'
                        AND type IN ('index','trigger') AND sql IS NOT NULL"""
                 ).fetchall()
                 db.execute("CREATE TABLE subtasks_new(" + definition.partition("(")[2])
@@ -838,10 +838,11 @@ def init():
             BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS owned_calls(
                 owner TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
-                response TEXT NOT NULL, PRIMARY KEY(owner,request_id)
+                response TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(owner,request_id)
             );
             CREATE TABLE IF NOT EXISTS owned_outbox(
-                id INTEGER PRIMARY KEY, owner TEXT NOT NULL, delivery_id TEXT NOT NULL UNIQUE,
+                id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, delivery_id TEXT NOT NULL UNIQUE,
                 task_ids TEXT NOT NULL CHECK(json_valid(task_ids)),
                 instruction TEXT, trigger_mode TEXT, status TEXT NOT NULL DEFAULT 'pending',
                 payload TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -1200,6 +1201,15 @@ def init():
         if "builtin_digest" not in {r[1] for r in db.execute("PRAGMA table_info(plugins)")}:
             db.execute("ALTER TABLE plugins ADD COLUMN builtin_digest TEXT NOT NULL DEFAULT ''")
         wiki.export(db)
+        # Early v4 previews had no timestamp. Keep request keys even after
+        # discarding old responses, so retries cannot repeat a side effect.
+        if "created_at" not in {r[1] for r in db.execute("PRAGMA table_info(owned_calls)")}:
+            db.execute("ALTER TABLE owned_calls ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
+        db.execute("UPDATE owned_calls SET created_at=strftime('%s','now') WHERE created_at=0")
+        db.execute("UPDATE owned_calls SET response='' WHERE response!='' AND created_at<strftime('%s','now','-30 days')")
+        db.execute("""DELETE FROM owned_outbox
+                    WHERE status IN ('done','failed','archived','expired','absorbed','cancelled')
+                      AND julianday(updated_at)<julianday('now','-30 days')""")
         db.execute(f"PRAGMA user_version={DB_SCHEMA_VERSION}")
 
 
@@ -1494,7 +1504,12 @@ def _hydrate_continuations(db, turns, placeholders, ids):
                 "subtasks": [plan_items[tid] for tid in sorted(plan_items)],
             }
             if plan["wait_for_event"] and plan["dependency_context"]:
-                turn["continuation_meta"]["event_summary"] = json.loads(plan["dependency_context"])["summary"]
+                try:
+                    context = json.loads(plan["dependency_context"])
+                except (ValueError, TypeError):
+                    context = None
+                if isinstance(context, dict) and isinstance(context.get("summary"), str):
+                    turn["continuation_meta"]["event_summary"] = context["summary"]
 
 
 def hydrate_turns(db, rows):

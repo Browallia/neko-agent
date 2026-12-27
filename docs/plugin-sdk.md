@@ -181,3 +181,22 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 | 详情和文档 | 决策、过程、证据 | 复用完整 Markdown 渲染 |
 
 发布前用同一份样例对照提醒和概览。至少覆盖无数据、需处理、旧数据、长网址、行内代码和不可信输入。检查浅色桌面和 320 像素深色窄屏，确认没有横向溢出、隐藏的可聚焦链接或重复时间。交互测试验证链接去向及展开操作，截图复核信息层次和文案。
+
+## 1.7.0 独立会话与事件回执
+
+- 需要独立会话的插件同时申请 `runtime:invoke` 和 `runtime:owner`。在 `ctx.runtime.run_turn` 的任务中传入本插件内的 `owner_id` 和稳定的请求 UUID `request_id`。宿主按插件 ID 和会话 ID 分隔任务。执行中的子任务无法再委派。插件可通过 `ctx.runtime.list_tasks(owner_id)` 查询本会话任务。
+- 插件工具可声明 `"owner_binding": {"id": "note_id", "omit": ["folders"]}`。宿主从提供给该会话的参数中去掉这些字段，调用时注入当前会话 ID。仅限此类会话的工具再声明 `"scope": "owner"`。其他工具仍按原规则对主会话开放。
+- 结果经 `on_task_delivery(owner_id, payload)` 回传。按 `delivery_id` 去重，返回 `accepted: true` 和 `status`。处理中返回 `queued` 或 `running`，终态为 `done`、`failed` 或 `archived`。停用后暂停转发，重新启用后继续。初始化时清理超过 30 天的终态回执及调用响应，保留请求指纹避免重复执行。
+- 需要应答时，请求方在接收回执的 hook 上声明 `"receipt_for": ["alpha.request"]`。仅允许向直接请求方返回匹配的回执，沿用发布、订阅、过滤、跳数和限频检查。处理回执期间禁止继续发布领域事件。事件入队不代表业务已成功。插件可用清单 `event_labels` 为已授权的事件提供显示名称。
+- `continuation:signal`、会话任务、回执与事件名称都要求 `min_pa_version` 至少为 `1.7.0`。
+
+### 本机只读查询
+
+使用下列能力需要同时申请 `runtime:invoke`，宿主版本至少为 1.7.0。插件停用或重载后，旧实例不能再调用这些接口。
+
+| 权限 | 公开接口 | 范围 |
+| --- | --- | --- |
+| `runtime:repository` | `ctx.runtime.inspect_repository(path, branches=False, source=None)` | 在后台线程调用。检查本地 Git 分支、提交和修改状态。传入源仓库时核对工作树归属，只返回分支和不含凭据的远程主机名与路径。 |
+| `runtime:codex_history` | `ctx.runtime.codex_history_home()` | 返回本机历史目录。插件必须限制到用户指定的会话，只读打开索引，不得读取凭据。 |
+
+这两项是受信任的进程内插件权限。宿主检查当前授权和实例，插件仍需核对用户指定的目录与会话。授权历史查阅不代表可以向原会话发送消息。

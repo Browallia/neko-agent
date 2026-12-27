@@ -24,7 +24,7 @@ def _errors():
         raise ValueError(f"无法读写 Git 工作树或归属记录：{exc}") from exc
 
 
-def _git(cwd: Path, *args: str) -> str:
+def _git(cwd: Path, *args: str, timeout: int = 120) -> str:
     # Never inherit the caller's checkout, index, config overrides or object store.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
@@ -50,10 +50,12 @@ def _git(cwd: Path, *args: str) -> str:
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        timeout=120,
+        timeout=timeout,
     )
     if result.returncode:
-        reason = result.stderr.decode(errors="replace").strip()[:500]
+        from backend.safety.secret_detector import redact_secrets
+
+        reason = redact_secrets(result.stderr.decode(errors="replace").strip())[:500]
         raise ValueError(
             f"Git {args[0]} 失败：{reason or '请检查分支、提交和仓库状态'}"
         )
@@ -304,19 +306,43 @@ def resolve_base(repo: Path, base_ref: str | None) -> tuple[str, str, str]:
         root = repo.resolve(strict=True)
         _repository(root)
         if base_ref is None:
-            branches = _git(
-                root, "for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"
-            ).splitlines()
-            choices = [
-                b
-                for b in branches
-                if not b.startswith(("neko/subtask/", "neko/proj/", "neko/slot/"))
-            ]
-            if (
-                len(choices) != 1
-                or _git(root, "branch", "--show-current") != choices[0]
-            ):
-                raise ValueError("请明确指定起始分支或完整提交编号")
-            base_ref = choices[0]
+            base_ref = _git(root, "branch", "--show-current") or _git(root, "rev-parse", "HEAD")
         ref, sha = _base(root, base_ref)
         return str(root), ref, sha
+
+
+def inspect_repository(path, *, branches=False, source=None):
+    """Bounded local observations. Never expose the configured remote URL."""
+    root = Path(path)
+    if not root.is_absolute() or root.resolve(strict=True) != root or (root / ".git").is_symlink():
+        raise ValueError("请选择真实的仓库目录")
+    try:
+        if source is not None:
+            repo = Path(source)
+            if not (root / ".git").is_file() or _repository(root)[0] != _repository(repo)[0]:
+                raise ValueError
+            branch = _git(root, "symbolic-ref", "--short", "HEAD", timeout=3)
+            origin = _git(repo, "remote", "get-url", "origin", timeout=3)
+            match = re.fullmatch(
+                r"(?:(?:https?|ssh)://(?:[^/?#\s]*@)?([\w.-]+)(?::\d+)?/|(?:[\w.-]+@)?([\w.-]+):)"
+                r"([\w.-]+(?:/[\w.-]+)+)/?(?:[?#]\S*)?", origin,
+            )
+            if not match or any(p in ("", ".", "..") for p in match[3].removesuffix(".git").split("/")):
+                raise ValueError
+            return dict(branch=branch, host=(match[1] or match[2]).lower(), repo=match[3].removesuffix(".git"))
+        if _git(root, "rev-parse", "--show-toplevel", timeout=2) != str(root):
+            raise ValueError
+        rows = _git(root, "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+                    "--ignore-submodules=all", "--untracked-files=normal", timeout=2).splitlines()
+        fields = dict(row[2:].split(" ", 1) for row in rows if row.startswith("# "))
+        branch, sha = fields["branch.head"], fields["branch.oid"]
+        item = dict(branch=None if branch == "(detached)" else branch,
+                    head=None if sha == "(initial)" else sha,
+                    dirty=any(not r.startswith("# ") for r in rows))
+        if branches:
+            names = _git(root, "for-each-ref", "--count=21", "--sort=-committerdate",
+                         "--format=%(refname:strip=2)", "refs/heads/", timeout=2).splitlines()
+            item.update(branches=names[:20], more_branches=len(names) > 20)
+        return item
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+        raise ValueError("无法核实仓库状态，请检查目录和 Git 环境") from None

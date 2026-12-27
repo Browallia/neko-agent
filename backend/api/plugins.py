@@ -537,7 +537,7 @@ async def internal_mcp(request: Request):
             raise HTTPException(403, "工具授权已失效")
         if lead is not None:
             if (
-                operation != "project_tool" or not isinstance(body.get("name"), str)
+                operation != "owner_tool" or not isinstance(body.get("name"), str)
                 or not isinstance(body.get("arguments"), dict)
                 or not isinstance(body.get("call_id"), str)
                 or not lead.access.active() or lead.cancel.is_set() or lead.closed.is_set()

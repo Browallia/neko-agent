@@ -1,4 +1,4 @@
-"""Trusted project entry points; execution stays in the shared subtask queue.
+"""Trusted session entry points; execution stays in the shared subtask queue.
 
 An explicit wait is itself the future outbox row. It never gets a chat message
 or a main-chat continuation. Only the plugin can acknowledge its delivery id.
@@ -18,10 +18,11 @@ from pydantic import TypeAdapter
 
 from backend.core import storage
 from backend.knowledge.router import SECRET
+from backend.plugins.manifest import PLUGIN_ID
 from backend.runtime import continuations, subtask_workspaces, subtasks
 
 logger = logging.getLogger(__name__)
-_OWNER = re.compile(r"neko-plugin-dev-projects/[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}")
+_OWNER = re.compile(PLUGIN_ID.pattern + r"/[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}")
 _ID = TypeAdapter(continuations.TaskId)
 _IDS = TypeAdapter(list[continuations.TaskId])
 _FINAL = continuations.TERMINAL | {"paused_budget"}
@@ -36,7 +37,7 @@ _LEASE = 60
 
 def _validate_owner(owner):
     if not isinstance(owner, str) or not _OWNER.fullmatch(owner):
-        raise PermissionError("无效的项目来源")
+        raise PermissionError("无效的会话来源")
 
 
 def validate_origin(owner, request_id):
@@ -60,30 +61,42 @@ def _public(row):
     return item
 
 
-def find_dispatch(db, owner, request_id):
+def _fingerprint(name, args):
+    return sha256(json.dumps([name, args], sort_keys=True).encode()).hexdigest()
+
+
+def find_dispatch(db, owner, request_id, fingerprint):
+    previous = db.execute(
+        "SELECT fingerprint FROM owned_calls WHERE owner=? AND request_id=?", (owner, request_id)
+    ).fetchone()
+    if previous and previous["fingerprint"] != fingerprint:
+        raise ValueError("请求标识已用于其他操作")
     row = db.execute(
         "SELECT * FROM subtasks WHERE owner=? AND dispatch_key=? AND local_analysis=0",
         (owner, request_id),
     ).fetchone()
+    if previous and not row:
+        raise ValueError("原任务已删除，请重新发起请求")
     return dict(row) if row else None
 
 
 def dispatch(owner, request_id, args):
     """Replay a committed dispatch even if the route or checkout is now offline."""
     validate_origin(owner, request_id)
+    fingerprint = _fingerprint("dispatch_subtask", args)
     fields = dict(args)
     deps = _IDS.validate_python(fields.pop("depends_on", []))
     policy = fields.pop("on_dep_fail", "fail")
     mode = fields.pop("dependency_mode", "queue")
     body = subtasks.Dispatch.model_validate(fields)
     with storage.database() as db:
-        if existing := find_dispatch(db, owner, request_id):
+        if existing := find_dispatch(db, owner, request_id, fingerprint):
             return _public(existing)
     if body.target_provider != "auto" and subtasks.is_runner_quota_exhausted(body.target_provider):
         raise HTTPException(429, "指定执行器额度不足，未改派。")
     task = subtasks.enqueue_for_message(
         None, None, **body.model_dump(), depends_on=deps, on_dep_fail=policy, dependency_mode=mode,
-        _owner=owner, _dispatch_key=request_id,
+        _owner=owner, _dispatch_key=request_id, _dispatch_fingerprint=fingerprint,
     )
     return _public(task)
 
@@ -113,7 +126,7 @@ def _task_card(row):
 
 
 def list_tasks(owner):
-    """Return compact project cards. Verification requires delivery_status == 'done'."""
+    """Return compact task cards. Verification requires delivery_status == 'done'."""
     _validate_owner(owner)
     with storage.database() as db:
         db.execute("BEGIN")
@@ -126,7 +139,7 @@ def list_tasks(owner):
         subtask_workspaces.attach(db, tasks)
         for task in tasks:
             if workspace := task.get("workspace"):
-                # Forge checks the live checkout. File lists belong to task details.
+                # File lists belong to task details.
                 task["workspace"] = {k: workspace[k] for k in ("repo", "path", "branch")}
         return tasks
 
@@ -138,7 +151,7 @@ def _rows(db, owner, ids):
         (owner, json.dumps(ids)),
     ).fetchall()
     if len(rows) != len(ids):
-        raise HTTPException(404, "项目任务不存在")
+        raise HTTPException(404, "会话任务不存在")
     return rows
 
 
@@ -254,7 +267,7 @@ def _schedule(db, owner, args):
         if set(ids).intersection(json.loads(existing["task_ids"])):
             raise ValueError("任务已经在等待列表中")
     if len(active) >= continuations.MAX_PENDING_PLANS:
-        raise ValueError("项目等待计划已达上限")
+        raise ValueError("会话等待计划已达上限")
     # A fast task may finish between dispatch and scheduling. Absorb only
     # receipts that have never crossed the plugin boundary.
     for row in rows:
@@ -322,8 +335,8 @@ def invoke(owner, request_id, name, args):
         return _read(owner, name, args)
     if name not in ("cancel_subtask", "retry_subtask", "send_subtask_message",
                     "schedule_continuation", "cancel_continuation"):
-        raise ValueError("项目不支持此工具")
-    fingerprint = sha256(json.dumps([name, args], sort_keys=True).encode()).hexdigest()
+        raise ValueError("会话不支持此工具")
+    fingerprint = _fingerprint(name, args)
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
         prior = db.execute("SELECT * FROM owned_calls WHERE owner=? AND request_id=?",
@@ -331,6 +344,8 @@ def invoke(owner, request_id, name, args):
         if prior:
             if fingerprint != prior["fingerprint"]:
                 raise ValueError("请求标识已用于其他操作")
+            if not prior["response"]:
+                raise ValueError("历史请求结果已过期，请查看任务记录")
             return json.loads(prior["response"])
         if name == "schedule_continuation":
             result = {"ok": True, "plan": _schedule(db, owner, args)}
@@ -351,7 +366,7 @@ def invoke(owner, request_id, name, args):
                 row = sent["subtask"]
                 result.update(action=sent["action"], message_id=sent["message"]["id"])
             result.update(status=row["status"], attempt=row["attempt"])
-        db.execute("INSERT INTO owned_calls VALUES(?,?,?,?)",
+        db.execute("INSERT INTO owned_calls(owner,request_id,fingerprint,response,created_at) VALUES(?,?,?,?,strftime('%s','now'))",
                    (owner, request_id, fingerprint, json.dumps(result)))
     if name == "cancel_subtask":
         subtasks._signal_cancel(tid, row)
@@ -360,17 +375,21 @@ def invoke(owner, request_id, name, args):
     return result
 
 
-def _claim():
-    """Lease a frozen payload. A worker crash only delays the next attempt."""
+def _claim(plugin_id=None):
+    """Only compete for the write lock when the owner's queue has due work."""
+    pattern = f"{plugin_id}/*" if plugin_id else "*"
+    due = "status IN ('ready','queued','running') AND next_at<=? AND owner GLOB ?"
     with storage.database() as db:
-        db.execute("BEGIN IMMEDIATE")
         now = time.time()
+        if not db.execute(f"SELECT 1 FROM owned_outbox WHERE {due} LIMIT 1", (now, pattern)).fetchone():
+            return None
+        db.execute("BEGIN IMMEDIATE")
         while True:
             row = db.execute(
-                """UPDATE owned_outbox SET attempts=attempts+1,next_at=?
+                f"""UPDATE owned_outbox SET attempts=attempts+1,next_at=?
                    WHERE id=(SELECT id FROM owned_outbox
-                             WHERE status IN ('ready','queued','running') AND next_at<=?
-                             ORDER BY next_at,id LIMIT 1) RETURNING *""", (now + _LEASE, now),
+                             WHERE {due}
+                             ORDER BY next_at,id LIMIT 1) RETURNING *""", (now + _LEASE, now, pattern),
             ).fetchone()
             if not row:
                 return None
@@ -404,21 +423,21 @@ def _ack(row, receipt):
         )
 
 
-async def pump(deliver):
+async def pump(deliver, plugin_id):
     """Poll accepted work by the same id until the recipient reports a final state."""
     while True:
         try:
-            claim = await asyncio.to_thread(_claim)
+            claim = await asyncio.to_thread(_claim, plugin_id)
             if not claim:
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(_POLL)
                 continue
             row, payload = claim
             try:
                 receipt = await asyncio.wait_for(deliver(row["owner"], payload), timeout=_LEASE / 2)
             except Exception as exc:
-                logger.warning("项目回传未确认，将重试 (%s)", type(exc).__name__)
+                logger.warning("会话回传未确认，将重试 (%s)", type(exc).__name__)
                 receipt = None
             await asyncio.to_thread(_ack, row, receipt)
         except sqlite3.Error as exc:
-            logger.warning("读取项目回传队列失败 (%s)", type(exc).__name__)
+            logger.warning("读取会话回传队列失败 (%s)", type(exc).__name__)
             await asyncio.sleep(1)

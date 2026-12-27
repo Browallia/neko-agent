@@ -135,6 +135,20 @@ def test_sdk_helpers_use_shared_validation_and_atomic_secrets(tmp_path, monkeypa
     assert sdk.RuntimeExecutionPort().available_routes() == {"codex": ["default"]}
 
 
+def test_local_read_permissions_are_distinct_and_revocable(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    permissions = {"runtime:codex_history"}
+    port = sdk.RuntimeExecutionPort(_authorized=permissions.__contains__)
+    assert port.codex_history_home() == tmp_path.resolve()
+    with pytest.raises(PermissionError):
+        port.inspect_repository(tmp_path)
+    permissions.clear()
+    with pytest.raises(PermissionError):
+        port.codex_history_home()
+    with pytest.raises(PermissionError):
+        sdk.RuntimeExecutionPort().codex_history_home()
+
+
 def test_runtime_execution_port_provider_catalog_and_routing(root, monkeypatch):
     catalog = root / "catalog.json"
     catalog.write_text(
@@ -613,7 +627,7 @@ def test_plugin_events_are_scoped_durable_and_one_shot(root):
 
     mail, chat = "neko-mail", "neko-chat"
     for source in (mail, chat):
-        make_package(root, source, ["continuation:signal"])
+        make_package(root, source, ["continuation:signal"], version="1.7.0")
     make_package(root, "neko-unrelated")
     with storage.database() as db:
         mid = db.execute("""INSERT INTO messages(domain,content,reply,created_at,archived)

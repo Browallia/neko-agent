@@ -100,6 +100,35 @@ def test_upgrade_preserves_every_column_index_and_both_directions_of_foreign_key
     assert subtasks.detail(dispatch("升级后"))["message_id"] is None
 
 
+def test_idle_pump_is_read_only_and_dispatch_checks_arguments():
+    other = "example-notebook/note"
+    task = dispatch("first", other)
+    with pytest.raises(ValueError, match="其他操作"):
+        dispatch("first", other, title="changed")
+    with pytest.raises(ValueError, match="其他操作"):
+        owned_tasks.invoke(other, "first", "cancel_subtask", {"subtask_id": task})
+    with storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        assert owned_tasks._claim("example-notebook") is None
+    subtasks.cancel(task)
+    assert owned_tasks._claim("different-plugin") is None
+    assert owned_tasks._claim("example-notebook")[0]["owner"] == other
+
+
+def test_response_retention_does_not_enable_replay():
+    task = dispatch("dispatch")
+    args = {"subtask_id": task}
+    owned_tasks.invoke(A, "cancel", "cancel_subtask", args)
+    with storage.database() as db:
+        db.execute("UPDATE owned_calls SET created_at=1")
+        db.execute("UPDATE owned_outbox SET status='done', updated_at='2000-01-01'")
+    storage.init()
+    assert not outbox()
+    assert dispatch("dispatch") == task
+    with pytest.raises(ValueError, match="过期"):
+        owned_tasks.invoke(A, "cancel", "cancel_subtask", args)
+
+
 def test_parallel_dispatch_and_nullable_event_projections(monkeypatch):
     with ThreadPoolExecutor(max_workers=4) as pool:
         ids = list(pool.map(dispatch, ["同一请求"] * 4))
@@ -239,7 +268,7 @@ def test_context_missing_snapshot_and_mutual_authorization():
         subtasks.retry_for_turn(tid, mid)
     with pytest.raises(ValueError):
         owned_tasks.invoke(A, "forged", "dispatch_subtask", {"prompt": "项目", "owner": B})
-    for owner in ("main", "other/a", A + "/b", A + ".."):
+    for owner in ("main", "../a", A + "/b", A + ".."):
         with pytest.raises(PermissionError):
             dispatch("无效来源", owner)
     assert not outbox()
@@ -476,7 +505,7 @@ def test_pump_unavailable_recipient_does_not_ack_or_fallback():
             attempted.set()
             raise ConnectionError
 
-        worker = asyncio.create_task(owned_tasks.pump(unavailable))
+        worker = asyncio.create_task(owned_tasks.pump(unavailable, A.split("/")[0]))
         try:
             await asyncio.wait_for(attempted.wait(), 4)
         finally:

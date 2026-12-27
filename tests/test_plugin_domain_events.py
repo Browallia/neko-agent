@@ -106,8 +106,9 @@ def test_manifest_rejects_reserved_cross_plugin_and_low_version_publish(tmp_path
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("receipt", [False, True])
 async def test_domain_event_delivery_redaction_generation_queue_full_and_ping_pong(
-    host_root: Path, tmp_path: Path
+    host_root: Path, tmp_path: Path, receipt
 ):
     src_dir = tmp_path / "src"
     _write_plugin(
@@ -118,7 +119,9 @@ async def test_domain_event_delivery_redaction_generation_queue_full_and_ping_po
             "events:publish:alpha.ping",
             "events:subscribe:beta.pong",
         ],
-        hooks=[{"event": "beta.pong", "handler": "on_pong"}],
+        min_pa_version="1.7.0",
+        hooks=[{"event": "beta.pong", "handler": "on_pong",
+                **({"receipt_for": ["alpha.ping"]} if receipt else {})}],
         code=(
             "from neko_plugin_sdk import PluginBase\n"
             "class DemoPlugin(PluginBase):\n"
@@ -127,6 +130,7 @@ async def test_domain_event_delivery_redaction_generation_queue_full_and_ping_po
             "        self.pongs = []\n"
             "    async def on_pong(self, event, data):\n"
             "        self.pongs.append((event, data))\n"
+            "        self.bounce = self.ctx.emit_domain_event('alpha.ping', {'loop': True})\n"
         ),
     )
     _write_plugin(
@@ -194,9 +198,13 @@ async def test_domain_event_delivery_redaction_generation_queue_full_and_ping_po
         assert payload["items"][0] == "ok"
         assert "sk-1234567890" not in json.dumps(payload)
         assert "ghp_1234567890" not in json.dumps(payload)
-        # Ping-pong back to alpha in same causal chain is suppressed -> returns False
-        assert beta.instance.echo_result is False
-        assert alpha.instance.pongs == []
+        await alpha.queue.join()
+        assert beta.instance.echo_result is receipt
+        if receipt:
+            assert alpha.instance.pongs == [("beta.pong", {"ok": True})]
+            assert alpha.instance.bounce is False
+        else:
+            assert alpha.instance.pongs == []
 
         # Tripped subscriber (failures >= FAILURE_LIMIT) -> returns False
         beta.failures = FAILURE_LIMIT

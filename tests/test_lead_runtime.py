@@ -19,26 +19,28 @@ from backend.api.chat import ChatExecution
 from backend.api.plugins import router
 from backend.core import storage
 from backend.plugins import manager
-from backend.plugins.models import Package
+from backend.plugins.models import Package, PluginError
 from backend.plugins.modules import PluginGeneration
 from backend.plugins.sdk import PluginBase, RuntimeExecutionPort
 from backend.runtime import app_mcp, budget_guard, subtasks
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn
 from backend.runtime.adapters.codex import CodexAppServerAdapter, _thread_id
 from backend.runtime.lead import (
-    PROJECT_PLUGIN,
-    PROJECT_TOOLS,
     TASK_TOOLS,
     LeadTurn,
-    ProjectAccess,
+    OwnerAccess,
 )
 from backend.safety.broker import get_approval_broker
 from backend.safety.policy import SafetyContext, get_policy_engine, safety_context
 
 
-def access_for(host):
+PROJECT_PLUGIN = "neko-plugin-dev-projects"
+PROJECT_TOOLS = ("inspect_project", "update_project", "follow_git")
+
+
+def access_for(host, plugin_id=PROJECT_PLUGIN):
     package = Package(
-        {"id": PROJECT_PLUGIN, "permissions": ["runtime:invoke"]},
+        {"id": plugin_id, "permissions": ["runtime:invoke", "runtime:owner"]},
         host.root, False, {}, "digest", True, {}, {}, approved=True,
     )
     host.packages[package.id] = package
@@ -47,7 +49,25 @@ def access_for(host):
     )
     gen.loading = False
     gen.instance = package.instance = PluginBase(None)
-    return ProjectAccess(host, gen)
+    return OwnerAccess(host, gen)
+
+
+def test_owner_binding_uses_manifest_not_project_names(memory_trust_home):
+    async def run():
+        host = manager.PluginManager(memory_trust_home)
+        access = access_for(host, "example-notebook")
+        package = access.generation.package
+        tool = dict(name="read_note", description="查看笔记", risk_level="L1",
+                    owner_binding={"id": "note_id"}, scope="owner",
+                    parameters={"type": "object", "properties": {"note_id": {"type": "string"}}})
+        package.manifest.update(tools=[tool], runtime={})
+        host.rebuild_tools()
+        turn = LeadTurn(access, access.owner("note"), uuid4(), asyncio.Event(), None)
+        assert turn.owner == "example-notebook/note"
+        assert not turn.schemas["read_note"]["function"]["parameters"]["properties"]
+        assert not (await turn.invoke("read_note", {"note_id": "other"}, "spoof"))["ok"]
+
+    asyncio.run(run())
 
 
 def test_port_and_worker_cannot_supply_identity(memory_trust_home):
@@ -64,7 +84,7 @@ def test_port_and_worker_cannot_supply_identity(memory_trust_home):
         for key in ("", "p/2", "..", "main:p"):
             with pytest.raises(ValueError):
                 access.owner(key)
-        port = RuntimeExecutionPort(_projects=access)
+        port = RuntimeExecutionPort(_owners=access)
         with pytest.raises(ValueError):
             await port.run_turn({"owner_id": "p", "request_id": "missing"}, [], None, asyncio.Event())
         access.generation.package.approved = False
@@ -84,15 +104,15 @@ def test_port_and_worker_cannot_supply_identity(memory_trust_home):
 def test_project_resume_requires_the_original_codex_thread(memory_trust_home):
     sid = str(uuid4())
     response = {"thread": {"id": sid}}
-    assert _thread_id(response, RuntimeTurn(messages=[], project_tools=True)) == sid
-    resumed = RuntimeTurn(messages=[], project_tools=True, session_id=sid, require_session=True)
+    assert _thread_id(response, RuntimeTurn(messages=[], owner_tools=True)) == sid
+    resumed = RuntimeTurn(messages=[], owner_tools=True, session_id=sid, require_session=True)
     assert _thread_id(response, resumed) == sid
     for invalid in (None, {}, {"thread": {"id": "invalid"}}, {"thread": {"id": str(uuid4())}}):
         with pytest.raises(RuntimeFailure):
             _thread_id(invalid, resumed)
 
     async def run():
-        port = RuntimeExecutionPort(_projects=access_for(manager.PluginManager(memory_trust_home)))
+        port = RuntimeExecutionPort(_owners=access_for(manager.PluginManager(memory_trust_home)))
         task = dict(owner_id="p", request_id=str(uuid4()), target_provider="codex",
                     require_session=True, prompt="继续核对")
         for invalid in ("", "invalid"):
@@ -129,7 +149,7 @@ def test_installed_codex_reopens_project_thread(memory_trust_home, monkeypatch):
             self.send_error(400, "offline")
 
     async def run():
-        port = RuntimeExecutionPort(_projects=access_for(manager.PluginManager(memory_trust_home)))
+        port = RuntimeExecutionPort(_owners=access_for(manager.PluginManager(memory_trust_home)))
         task = dict(owner_id="p", target_provider="codex", target_model="sample",
                     workdir=str(memory_trust_home))
         sessions = []
@@ -252,7 +272,7 @@ def test_same_tool_name_is_bound_to_the_calling_session(memory_trust_home, monke
         project.official = True
         tool = dict(name="follow_git", description="关注", risk_level="L1",
                     parameters={"type": "object", "properties": {}, "additionalProperties": False})
-        scoped = dict(tool, scope="project", parameters={
+        scoped = dict(tool, scope="owner", owner_binding={"id": "project_id"}, parameters={
             **tool["parameters"], "properties": {"project_id": {"type": "string"}}, "required": ["project_id"],
         })
         project.manifest.update(tools=[scoped], runtime={})
@@ -273,6 +293,9 @@ def test_same_tool_name_is_bound_to_the_calling_session(memory_trust_home, monke
         monkeypatch.setattr(project.instance, "invoke_tool", invoke, raising=False)
         turn = LeadTurn(access, access.owner("p"), uuid4(), asyncio.Event(), memory_trust_home)
         params = turn.schemas["follow_git"]["function"]["parameters"]
+        canonical = f"plugin__{project.id}__follow_git"
+        with pytest.raises(PluginError, match="独立会话"):
+            await host.invoke(canonical, {"project_id": "p"}, host.binding(canonical))
         assert "project_id" not in params["properties"] and not params["required"]
         assert not (await turn.invoke("follow_git", {"project_id": "q"}, "foreign"))["ok"]
         assert (await turn.invoke("follow_git", {}, "local"))["ok"]
@@ -319,7 +342,7 @@ def test_lead_task_calls_and_scoped_mcp(memory_trust_home, monkeypatch):
         app = FastAPI()
         app.include_router(router)
         path = app_mcp.PLUGIN_BRIDGE_PATH
-        query = dict(operation="project_tool", name="get_subtask_result",
+        query = dict(operation="owner_tool", name="get_subtask_result",
                      call_id="tool-3", arguments={"subtask_id": tid})
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                      base_url="http://localhost") as client:
@@ -351,7 +374,7 @@ def test_lead_budget_and_approval_do_not_use_main(memory_trust_home, monkeypatch
 
     async def run():
         access = access_for(manager.PluginManager(memory_trust_home))
-        port = RuntimeExecutionPort(_projects=access)
+        port = RuntimeExecutionPort(_owners=access)
         task = dict(owner_id="p", request_id=str(uuid4()), target_provider="codex", prompt="检查")
         with storage.database() as db:
             budget_guard.record(db, "subtask", "codex", "cli_subscription", runs=10000)
@@ -392,7 +415,7 @@ def test_codex_mcp_isolated_and_usable(memory_trust_home, monkeypatch):
         access = access_for(manager.PluginManager(memory_trust_home))
         lead = LeadTurn(access, access.owner("p"), uuid4(), asyncio.Event(), workspace)
         ctx = memory_trust_home / "context.json"
-        ctx.write_text(json.dumps({"project_tools": lead.schemas}))
+        ctx.write_text(json.dumps({"owner_tools": lead.schemas}))
         app = FastAPI()
         app.include_router(router)
         server = uvicorn.Server(uvicorn.Config(app, log_config=None, lifespan="off", ws="none"))
@@ -474,16 +497,16 @@ def test_live_project_package_and_pump(memory_trust_home, monkeypatch):
         try:
             await host.enable(package.id, True, package.fingerprint, confirm=True)
             port = package.instance.ctx.runtime
-            pump = host._task_pump
+            pump = host._task_pumps[package.id]
             assert pump and not pump.done()
             # No remote model calls: the host has no configured Codex executable.
             name = f"plugin__{PROJECT_PLUGIN}__create_project"
             created = await host.invoke(name, {"goal": "核对实现"}, host.binding(name))
             assert created["ok"], created
             pid = created["id"]
-            turn = LeadTurn(port._projects, f"{PROJECT_PLUGIN}/{pid}", uuid4(),
+            turn = LeadTurn(port._owners, f"{PROJECT_PLUGIN}/{pid}", uuid4(),
                             asyncio.Event(), memory_trust_home)
-            names = {t.name for t in app_mcp.list_mcp_tools({"project_tools": turn.schemas})}
+            names = {t.name for t in app_mcp.list_mcp_tools({"owner_tools": turn.schemas})}
             assert names == {*TASK_TOOLS, *PROJECT_TOOLS}
             assert not (await turn.invoke("inspect_project", {"project_id": "other"}, "1"))["ok"]
             assert not (await turn.invoke("create_project", {}, "2"))["ok"]
@@ -510,6 +533,7 @@ def test_live_project_package_and_pump(memory_trust_home, monkeypatch):
                         break
                     await asyncio.sleep(0.05)
             await host.enable(package.id, False)
+            assert pump.done() and not host._task_pumps
             with pytest.raises(PermissionError):
                 port.list_tasks(pid)
             assert not (await host.deliver_task(turn.owner, {}))["accepted"]
@@ -536,6 +560,10 @@ def test_lead_dispatch_uses_only_selected_directories(memory_trust_home, monkeyp
         owner = access.owner("p")
         turn = LeadTurn(access, owner, uuid4(), asyncio.Event(), str(main), [str(main), str(extra)])
         args = {"prompt": "核对", "task_mode": "review", "target_provider": "ollama"}
+        alias = home / "alias"
+        alias.symlink_to(main, target_is_directory=True)
+        linked = LeadTurn(access, owner, uuid4(), asyncio.Event(), str(alias), [str(alias)])
+        assert (await linked.invoke("dispatch_subtask", {**args, "workdir": None}, "null"))["ok"]
         for index, path in enumerate((main, nested, extra)):
             params = {**args, "workdir": str(path)} if index else args
             res = await turn.invoke("dispatch_subtask", params, str(index))
@@ -550,7 +578,7 @@ def test_lead_dispatch_uses_only_selected_directories(memory_trust_home, monkeyp
             assert not rejected["ok"], bad
         forged = await turn.invoke("dispatch_subtask", {**args, "workdirs": [str(outside)]}, "roots")
         assert not forged["ok"]
-        assert len(access.list_tasks("p")) == 3
+        assert len(access.list_tasks("p")) == 4
         nested.rmdir()
         nested.symlink_to(outside, target_is_directory=True)
         with pytest.raises(ValueError):

@@ -36,7 +36,7 @@ _grants = {}
 
 @contextmanager
 def scoped_grant(turn, lead=None):
-    key = ("project:" if lead else "worker:") + secrets.token_urlsafe(32)
+    key = ("owner:" if lead else "worker:") + secrets.token_urlsafe(32)
     _grants[key] = (turn, lead)
     try:
         yield key
@@ -165,7 +165,7 @@ def _load_context() -> dict[str, Any]:
             key = _safety_secret()
             if key.startswith("worker:") or os.getenv("NEKO_SUBTASK_ID"):
                 return {"plugin_only": True, "turn": data.get("turn") or {}}
-            if key.startswith("project:") and "project_tools" not in data:
+            if key.startswith("owner:") and "owner_tools" not in data:
                 return {"unavailable": True}
             return data
     except (OSError, json.JSONDecodeError):
@@ -375,14 +375,11 @@ def _search_secondary_tools(
 
 def worker_tool(name):
     from backend.plugins import manager
-    from backend.runtime.lead import PROJECT_PLUGIN
+    from backend.runtime.lead import owns_tasks
 
     host = manager.host()
     binding = host.binding(name) if host else None
-    return not (
-        name.startswith(f"plugin__{PROJECT_PLUGIN}__")
-        or binding and binding[0].id == PROJECT_PLUGIN
-    )
+    return not (binding and owns_tasks(binding[0]))
 
 
 def execute_mcp_call(
@@ -401,13 +398,13 @@ def execute_mcp_call(
     args = arguments if isinstance(arguments, dict) else {}
     if ctx.get("unavailable"):
         return {"ok": False, "error": "当前工具授权不可用"}
-    if "project_tools" in ctx:
-        if request_id is None or name not in ctx["project_tools"]:
-            return {"ok": False, "error": "本项目不能使用此工具"}
+    if "owner_tools" in ctx:
+        if request_id is None or name not in ctx["owner_tools"]:
+            return {"ok": False, "error": "本会话不能使用此工具"}
         return _plugin_rpc({
-            "operation": "project_tool", "name": name, "arguments": args,
+            "operation": "owner_tool", "name": name, "arguments": args,
             "call_id": str(request_id),
-        }, timeout=660) or {"ok": False, "error": "项目工具授权已失效"}
+        }, timeout=660) or {"ok": False, "error": "会话工具授权已失效"}
     turn = ctx.setdefault("turn", {})
     if isinstance(turn.get("_known_tasks"), list):
         turn["_known_tasks"] = set(turn["_known_tasks"])
@@ -597,11 +594,11 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
     from backend.agent import tool_schemas
     if ctx.get("unavailable"):
         return []
-    if "project_tools" in ctx:
+    if "owner_tools" in ctx:
         return [
             types.Tool(name=name, description=schema["function"]["description"],
                        inputSchema=schema["function"]["parameters"])
-            for name, schema in ctx["project_tools"].items()
+            for name, schema in ctx["owner_tools"].items()
         ]
     if ctx.get("plugin_only"):
         exposed = {"search_tools"}
@@ -655,7 +652,7 @@ async def main() -> None:
     web = None
     web_names = frozenset()
     if (os.getenv("NEKO_APP_WEB_TOOLS") == "1" and not ctx.get("plugin_only")
-            and "project_tools" not in ctx and not ctx.get("unavailable")):
+            and "owner_tools" not in ctx and not ctx.get("unavailable")):
         from backend.runtime import web_mcp
         from backend.runtime.web_tools import WEB_TOOLS
 

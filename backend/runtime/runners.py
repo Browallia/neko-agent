@@ -706,7 +706,7 @@ async def run_codex(
 
     turn = RuntimeTurn(
         messages=[{"role": "user", "content": prompt}],
-        project_tools=bool(lead),
+        owner_tools=bool(lead),
         system_static=language_rule,
         provider_id=pid,
         metered_request=metered_request if pid == "codex" and model in codex_deepseek.MODELS
@@ -1482,7 +1482,7 @@ async def run_subtask(
                 app_mcp.scoped_grant(scope, lead) as grant,
             ):
                 path = Path(temp) / "context.json"
-                ctx = {"project_tools": lead.schemas} if lead else {"plugin_only": True, "turn": scope}
+                ctx = {"owner_tools": lead.schemas} if lead else {"plugin_only": True, "turn": scope}
                 path.write_text(json.dumps(ctx))
                 secret_path = Path(temp) / "safety.secret"
                 app_mcp.write_safety_secret_file(secret_path, grant)

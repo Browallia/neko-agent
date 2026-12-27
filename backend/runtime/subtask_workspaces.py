@@ -28,18 +28,14 @@ def request(workdir, base_ref, mode, kind):
         if base_ref is not None:
             raise HTTPException(422, "只有写入任务可以指定开发基线")
         return None
-    if workdir is None:
-        if kind == "code" or base_ref is not None:
-            raise HTTPException(422, "请先确认代码仓库，提供仓库根目录")
+    if kind != "code" and base_ref is None:
         return None
+    if workdir is None:
+        from backend.runtime import runners
+
+        workdir = runners._safe_workdir(None)
     try:
         path = Path(workdir).expanduser()
-        # A non-Git directory is still valid for general tasks. A nested Git
-        # directory must not silently grant write access to its parent.
-        if kind != "code" and base_ref is None:
-            real = path.resolve()
-            if not any((p / ".git").exists() for p in (real, *real.parents)):
-                return None
         if not path.is_absolute():
             raise ValueError("请提供仓库根目录的绝对路径")
         return git.resolve_base(path, base_ref)

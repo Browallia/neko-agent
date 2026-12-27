@@ -115,7 +115,7 @@ def test_pin_parallel_tasks_and_report_workspace(project):
 
 def test_resume_does_not_switch_or_recreate_checkout(project):
     repo, calls = project
-    tid = subtasks.enqueue(subtasks.Dispatch(prompt="A", workdir=str(repo)))["id"]
+    tid = subtasks.enqueue(subtasks.Dispatch(prompt="A", workdir=str(repo), task_kind="code"))["id"]
     assert execute(tid)["status"] == "done"
     path = calls[0][0]
     subtasks.send_message(tid, "继续")
@@ -130,12 +130,20 @@ def test_resume_does_not_switch_or_recreate_checkout(project):
     assert git(path, "branch", "--show-current") == "elsewhere"
 
 
-def test_reject_ambiguous_sources_and_keep_review_read_only(project):
+def test_default_workspace_and_keep_review_read_only(project, monkeypatch):
     repo, _ = project
     git(repo, "branch", "feature")
+    monkeypatch.setattr(config, "SUBTASK_WORKDIR", str(repo))
+    nested = repo / "nested"
+    nested.mkdir()
+    plain = subtasks.enqueue(subtasks.Dispatch(prompt="A", workdir=str(nested)))
+    task = subtasks.enqueue(subtasks.Dispatch(prompt="B", task_kind="code"))
+    with storage.database() as db:
+        rows = db.execute("SELECT * FROM subtask_workspaces").fetchall()
+        assert len(rows) == 1 and rows[0]["subtask_id"] == task["id"] != plain["id"]
+        assert rows[0]["base_ref"] == "main" and rows[0]["repo"] == str(repo)
     for args in (
-        {"task_kind": "code"},
-        {"workdir": str(repo)},
+        {"task_kind": "code", "workdir": str(nested)},
         {"workdir": str(repo), "base_ref": "missing"},
         {"workdir": str(repo), "task_mode": "review", "base_ref": "main"},
     ):

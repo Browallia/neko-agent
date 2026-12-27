@@ -471,6 +471,7 @@ def enqueue_for_message(
     *,
     _owner: str = "main",
     _dispatch_key: str | None = None,
+    _dispatch_fingerprint: str | None = None,
 ):
     """Share runner and workspace setup; the trusted caller supplies the origin."""
     project = _owner != "main"
@@ -526,7 +527,7 @@ def enqueue_for_message(
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         if project:
-            existing = owned_tasks.find_dispatch(db, _owner, _dispatch_key)
+            existing = owned_tasks.find_dispatch(db, _owner, _dispatch_key, _dispatch_fingerprint)
             if existing:
                 return existing
         else:
@@ -573,6 +574,11 @@ def enqueue_for_message(
                 _dispatch_key,
             ),
         ).fetchone()
+        if project:
+            db.execute(
+                "INSERT INTO owned_calls(owner,request_id,fingerprint,response,created_at) VALUES(?,?,?,?,strftime('%s','now'))",
+                (_owner, _dispatch_key, _dispatch_fingerprint, ""),
+            )
         subtask_workspaces.register(db, row["id"], workspace)
         chain = db.execute(
             "SELECT root_message_id FROM continuation_plans WHERE message_id=?", (message_id,),

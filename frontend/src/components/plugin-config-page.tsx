@@ -43,12 +43,6 @@ const statusLabels = {
 };
 
 const eventLabels: EnumLabels = {
-  get "dev_projects.delivery_settled"() { return tr("项目接收动态的结果"); },
-  get "dev_projects.branch_watch_requested"() { return tr("项目请求关注开发分支"); },
-  get "dev_projects.unwatch_requested"() { return tr("项目请求取消 Git 关注"); },
-  get "dev_projects.watch_requested"() { return tr("项目请求关注 Git 动态"); },
-  get "forge_collab.watches_updated"() { return tr("Git 关注状态更新"); },
-  get "forge_collab.batch_ready"() { return tr("Git 协作新动态"); },
   get "subtask.completed"() { return tr("后台子任务完成"); },
   get "subtask.failed"() { return tr("后台子任务失败"); },
   get "subtask.stalled"() { return tr("子任务卡住提醒"); },
@@ -86,6 +80,9 @@ const permissionLabels: EnumLabels = {
   get "network:private"() { return tr("可向局域网或私有 VPN 发起 HTTPS 请求"); },
   get "secrets:own"() { return tr("可读取和管理此插件自己的密钥与令牌"); },
   get "attention:publish"() { return tr("可向主会话发布提醒和待确认事项"); },
+  get "runtime:repository"() { return tr("可查看本机 Git 仓库的分支、提交和修改状态"); },
+  get "runtime:codex_history"() { return tr("可查阅本机 Codex 会话历史和工作目录"); },
+  get "runtime:owner"() { return tr("可在独立会话中派发任务、查看进度并接收结果"); },
   get "runtime:invoke"() { return tr("可使用已配置的 AI 模型执行任务"); },
   get "runtime:provider"() { return tr("可注册模型执行器"); },
   get "runtime:codex_profile"() { return tr("可使用隔离的 Codex 配置"); },
@@ -108,15 +105,16 @@ function optionLabel(field: Field, option: Scalar) {
   return getLabel(eventLabels, key) || getLabel(capabilityLabels, key) || key || tr("关闭");
 }
 
-export function permissionLabel(permission: string) {
+export function permissionLabel(permission: string, labels?: Record<string, string>) {
   const label = getLabel(permissionLabels, permission);
   if (label) return label;
   const [category, action, target] = permission.split(":");
+  const eventLabel = getLabel(eventLabels, target) || (labels && getLabel(labels, target));
   switch (`${category}:${action}`) {
     case "network:outbound": return tr("可向 {0} 发起网络请求", target);
-    case "events:subscribe": return tr("可订阅事件「{0}」", getLabel(eventLabels, target) || target);
+    case "events:subscribe": return tr("可订阅事件「{0}」", eventLabel || target);
     case "events:publish": {
-      const friendly = getLabel(eventLabels, target);
+      const friendly = eventLabel;
       if (friendly) return tr("可向其他插件发送联动通知「{0}」", friendly);
       if (target && target.endsWith(".*")) {
         return tr("可向其他插件发送联动通知（范围：{0} 的全部类型）", target.slice(0, -2));
@@ -1183,7 +1181,7 @@ export function PluginConfigPage({ plugin, api, busy, leave, toggle, initiallyOp
                 </li>)}
               </ul>}
               {permissions.length > 0 && <ul className="plugin-permissions" aria-label={tr("插件声明的权限")}>
-                {permissions.map((permission) => <li key={permission}>{permissionLabel(permission)}</li>)}
+                {permissions.map((permission) => <li key={permission}>{permissionLabel(permission, plugin.manifest.event_labels)}</li>)}
               </ul>}
             </section>}
             <section className="plugin-group plugin-danger-zone" data-neko-protected="plugin-controls">

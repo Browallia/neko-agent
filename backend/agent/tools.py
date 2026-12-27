@@ -384,7 +384,7 @@ def execute_tool(
     """Execute a registered tool safely. Returns (ok, payload, summary, created_subtask)."""
     from backend.plugins import manager as plugins
     from backend.plugins.secrets import redact_data
-    from backend.runtime.lead import PROJECT_PLUGIN, TASK_TOOLS
+    from backend.runtime.lead import TASK_TOOLS, owns_tasks
     from backend.safety.policy import (
         SafetyContext,
         bound_safety_context,
@@ -399,8 +399,8 @@ def execute_tool(
     # A default SafetyContext is suitable for policy, not a global access grant.
     main = caller is not None and caller.scope_type == "main_chat" and caller.subtask_id is None
     if caller is not None and not main:
-        if not binding or getattr(binding[0], "id", None) == PROJECT_PLUGIN:
-            return False, {"ok": False, "error": "执行任务不能再派发或管理项目"}, "工具不可用", None
+        if not binding or owns_tasks(binding[0]):
+            return False, {"ok": False, "error": "执行任务不能再次派发任务或管理其他会话"}, "工具不可用", None
     if (name in TASK_TOOLS or name in GLOBAL_TASK_TOOLS) and {
         "owner", "owner_id", "request_id", "dispatch_key",
     }.intersection(args):

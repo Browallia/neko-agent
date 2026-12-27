@@ -198,7 +198,7 @@ def _thread_id(result, turn: RuntimeTurn) -> str:
     value = thread.get("id") if isinstance(thread, dict) else None
     if not isinstance(value, str) or not value:
         raise RuntimeFailure("Codex 未返回有效 thread_id")
-    if turn.project_tools or turn.require_session:
+    if turn.owner_tools or turn.require_session:
         try:
             actual = str(uuid.UUID(value))
             expected = str(uuid.UUID(turn.session_id)) if turn.session_id else None
@@ -482,7 +482,7 @@ class CodexAppServerAdapter:
             # Do not inherit a user's broader network or extra write grants.
             argv.extend(["-c", "sandbox_workspace_write.network_access=false",
                          "-c", "sandbox_workspace_write.writable_roots=[]"])
-        if turn.project_tools:
+        if turn.owner_tools:
             if allow_native_tools or turn.web_mcp or not turn.app_mcp_context:
                 raise RuntimeFailure("项目工具配置不可用")
             argv.extend(self._project_overrides(turn.workdir))
@@ -504,7 +504,7 @@ class CodexAppServerAdapter:
         midloop = turn.midloop_steer if not control and not use_bridge else None
 
         async with (
-            codex_deepseek.bridge(model, argv, base_env, allow_tools=allow_native_tools or turn.project_tools,
+            codex_deepseek.bridge(model, argv, base_env, allow_tools=allow_native_tools or turn.owner_tools,
                                   metered_request=turn.metered_request)
             if use_bridge
             else nullcontext(base_env)
@@ -542,12 +542,12 @@ class CodexAppServerAdapter:
                         )
                         resumed = True
                     except (ValueError, RuntimeFailure):
-                        if turn.require_session or turn.project_tools:
+                        if turn.require_session or turn.owner_tools:
                             raise RuntimeFailure("无法安全续接已绑定的原生会话，已阻止新建独立会话") from None
                         thread_result = None
 
                 if thread_result is None:
-                    if turn.require_session or (turn.project_tools and turn.session_id):
+                    if turn.require_session or (turn.owner_tools and turn.session_id):
                         raise RuntimeFailure("缺少已绑定的 Codex 会话，已停止执行")
                     thread_result = await rpc.request(
                         "thread/start", thread_opts, cancel_event=cancel_event
