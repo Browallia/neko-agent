@@ -80,7 +80,7 @@ def find_dispatch(db, owner, request_id, fingerprint):
     return dict(row) if row else None
 
 
-def dispatch(owner, request_id, args):
+def dispatch(owner, request_id, args, *, instruction=None):
     """Replay a committed dispatch even if the route or checkout is now offline."""
     validate_origin(owner, request_id)
     fingerprint = _fingerprint("dispatch_subtask", args)
@@ -96,7 +96,7 @@ def dispatch(owner, request_id, args):
         raise HTTPException(429, "指定执行器额度不足，未改派。")
     task = subtasks.enqueue_for_message(
         None, None, **body.model_dump(), depends_on=deps, on_dep_fail=policy, dependency_mode=mode,
-        _owner=owner, _dispatch_key=request_id, _dispatch_fingerprint=fingerprint,
+        _owner=owner, _dispatch_key=request_id, _dispatch_fingerprint=fingerprint, _instruction=instruction,
     )
     return _public(task)
 
@@ -191,7 +191,7 @@ def _evaluate(db, plan, rows, *, downstream=()):
         text = row["error"] or (row["result"] if status != "cancelled" else "") or ""
         line = f"#{row['id']} {row['title']}（{_LABELS.get(status, status)}）"
         if text:
-            line += f"：{text[:600]}"
+            line += f"：{subtasks.safe_detail(text, row['workdir'])[:600]}"
         lines.append(subtasks.safe_detail(line, row["workdir"]))
     status = "ready" if paused or len(completed) == len(rows) else "pending"
     if status == "ready":
@@ -323,13 +323,13 @@ def _read(owner, name, args):
     return {"ok": True, "subtask": task}
 
 
-def invoke(owner, request_id, name, args):
+def invoke(owner, request_id, name, args, *, instruction=None):
     """The host binds owner and a stable *tool call* id, never model arguments."""
     validate_origin(owner, request_id)
     if not isinstance(args, dict) or args.keys() & {"owner", "owner_id", "dispatch_key", "request_id"}:
         raise ValueError("无效的任务参数")
     if name == "dispatch_subtask":
-        task = dispatch(owner, request_id, args)
+        task = dispatch(owner, request_id, args, instruction=instruction)
         return {"ok": True, "subtask_id": task["id"], **task}
     if name in ("list_subtasks", "get_subtask_result", "list_continuations"):
         return _read(owner, name, args)

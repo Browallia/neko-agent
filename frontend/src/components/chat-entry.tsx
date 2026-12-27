@@ -11,9 +11,10 @@ type Props = Omit<ComponentPropsWithoutRef<"textarea">, "value"> & {
   input: RefObject<HTMLTextAreaElement | null>;
   draft: string;
   submit: () => void;
+  composing?: RefObject<boolean>;
 };
 
-export function ChatInput({ input, draft, submit, onKeyDown, ...props }: Props) {
+export function ChatInput({ input, draft, submit, composing, onKeyDown, ...props }: Props) {
   const measure = useRef<HTMLTextAreaElement>(null);
   // Measure wrapping off-flow so typing never collapses the focused input.
   useLayoutEffect(() => {
@@ -32,7 +33,7 @@ export function ChatInput({ input, draft, submit, onKeyDown, ...props }: Props) 
 
   return <div className="composer-input">
     <textarea {...props} ref={input} rows={1} value={draft} onKeyDown={e => {
-      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+      if (composing?.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
       onKeyDown?.(e);
       if (!e.defaultPrevented && e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();

@@ -387,7 +387,11 @@ async def submit(mid, card, mode, text, guard, client_id):
             )
 
         try:
-            result = await host.perform(package, instance, resolve)
+            from backend.runtime import session_input
+
+            choice = answer.get("custom_text") or answer.get("label")
+            with session_input.incoming(package, {"choice": choice}, [key.rsplit(":", 1)[-1]]):
+                result = await host.perform(package, instance, resolve)
         except HTTPException as exc:
             raise HTTPException(exc.status_code, clean(exc.detail)) from None
         except manager.PluginError as exc:

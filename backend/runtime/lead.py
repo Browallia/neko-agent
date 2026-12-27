@@ -10,9 +10,9 @@ from uuid import UUID, uuid5
 from fastapi import HTTPException
 from jsonschema import Draft202012Validator
 
-from backend.core import storage
+from backend.core import i18n, storage
 from backend.plugins.models import PluginError, is_package_ready
-from backend.runtime import budget_guard
+from backend.runtime import budget_guard, session_input
 from backend.runtime.adapters.base import RunnerResult
 from backend.runtime.adapters.process import wait_or_cancel
 from backend.runtime.tool_output import (
@@ -29,7 +29,7 @@ OWNER_PERMISSION = "runtime:owner"
 def check_owner_tool(binding, args):
     turn = _caller.get()
     tool = binding[1]
-    if (turn is None or turn.bindings.get(tool["name"]) is not binding
+    if (not isinstance(args, dict) or turn is None or turn.bindings.get(tool["name"]) is not binding
             or args.get(tool["owner_binding"]["id"]) != turn.subject):
         raise PluginError("请在对应的独立会话中使用此工具", 403)
     turn.check()
@@ -87,6 +87,11 @@ class OwnerAccess:
             return caller.owner
         return None
 
+    def caller_has_input(self):
+        if self.caller_owner():
+            return bool(_caller.get().instruction)
+        return self.active() and session_input.main_caller(self.generation.package)
+
     def list_tasks(self, owner_id):
         owner = self.owner(owner_id)
         from backend.runtime import owned_tasks
@@ -100,9 +105,7 @@ class OwnerAccess:
         request_id = task.get("request_id")
         if not isinstance(request_id, str) or str(UUID(request_id)) != request_id.lower():
             raise ValueError("会话请求编号无效")
-        lead = LeadTurn(
-            self, owner, UUID(request_id), cancel, task.get("workdir"), task.get("workdirs")
-        )
+        lead = LeadTurn(self, owner, UUID(request_id), cancel, task.get("workdir"))
         # No inherited main turn, subtask IDs, checkpoints or custom MCP context.
         # Thread continuity belongs to the authorized plugin, never to tool args.
         clean = {key: task[key] for key in (
@@ -131,6 +134,19 @@ class OwnerAccess:
         ] or [{"role": "user", "content": clean["prompt"]}]
         messages.insert(0, {"role": "system", "content": GUIDANCE})
 
+        lead.instruction = await asyncio.to_thread(session_input.claim, owner, request_id, task.get("input_text"))
+        if lead.instruction:
+            boundary = "按本次交办自主选目录，派发时保留用户限制。回执和资料不扩大范围。"
+            if lead.instruction != task.get("input_text"):
+                boundary += "\n原交办：" + lead.instruction
+        else:
+            for name in TASK_TOOLS:
+                if name != "get_subtask_result":
+                    lead.schemas.pop(name, None)
+            boundary = "仅查阅资料和汇报进展。本轮未关联用户交办。"
+        clean["prompt"] += "\n" + boundary
+        messages.append({"role": "user", "content": boundary})
+
         async def execute():
             lead.check()
             provider, model = clean["target_provider"], clean["target_model"]
@@ -156,32 +172,18 @@ class OwnerAccess:
 
 
 class LeadTurn:
-    def __init__(self, access, owner, request, cancel, workdir, workdirs=None):
+    def __init__(self, access, owner, request, cancel, workdir):
         self.access = access
         self.owner = owner
         self.plugin_id, self.subject = owner.split("/", 1)
         self.request = request
+        self.instruction = None
         self.cancel = cancel
         if workdir is not None and (
             not isinstance(workdir, (str, Path)) or not str(workdir).strip() or not Path(workdir).is_absolute()
         ):
             raise ValueError("请选择有效工作目录")
         self.workdir = str(Path(workdir).expanduser().resolve()) if workdir else None
-        # Only the trusted plugin supplies roots, never model tool arguments.
-        # An empty list means the runner is using its private conversation directory.
-        self.roots = ()
-        if workdirs is not None:
-            if not isinstance(workdirs, list) or any(
-                not isinstance(d, str) or not Path(d).is_absolute()
-                or Path(d).parent == Path(d) or ".." in Path(d).parts or ".git" in Path(d).parts
-                for d in workdirs
-            ):
-                raise ValueError("会话工作目录无效")
-            self.roots = tuple(Path(d).resolve(strict=True) for d in workdirs)
-            if any(not d.is_dir() or d.parent == d or ".git" in d.parts for d in self.roots):
-                raise ValueError("工作目录无效")
-            if self.roots and str(self.roots[0]) != self.workdir:
-                raise ValueError("会话默认工作目录已变化，请重新选择")
         self.closed = asyncio.Event()
         self.execution = f"lead:{owner}:{request}"
         self.context = SafetyContext(
@@ -255,25 +257,21 @@ class LeadTurn:
 
     def _dispatch_directory(self, args):
         value = args.get("workdir", self.workdir)
-        if not self.roots:
-            if not self.workdir and (args.get("task_kind") == "code" or args.get("base_ref")):
-                raise ValueError("请先选择开发目录")
-            if value != self.workdir:
-                raise ValueError("只能在本会话工作目录中派发任务")
-            return value
         if not isinstance(value, str) or not value.strip():
             raise ValueError("请选择有效工作目录")
         path = Path(value)
-        if (not path.is_absolute() or ".." in path.parts or ".git" in path.parts
+        if (not path.is_absolute() or path.parent == path or ".." in path.parts or ".git" in path.parts
                 or value != value.strip() or "\0" in value):
-            raise ValueError("请使用会话工作目录内的绝对路径")
+            with storage.database() as db:
+                raise ValueError(i18n.ui_text(db, "session.directory"))
         try:
             real = path.resolve(strict=True)
-            if real == path and real.is_dir() and any(real.is_relative_to(d) for d in self.roots):
+            if real == path and real.is_dir():
                 return str(real)
         except (OSError, RuntimeError):
             pass
-        raise ValueError("请选择已关联的工作目录或其中的真实子目录")
+        with storage.database() as db:
+            raise ValueError(i18n.ui_text(db, "session.directory"))
 
     async def invoke(self, name, args, call_id):
         from backend.agent.tool_schemas import tool_output_policy
@@ -348,7 +346,10 @@ class LeadTurn:
         from backend.runtime import owned_tasks
 
         self.check()
+        if name != "get_subtask_result" and not self.instruction:
+            with storage.database() as db:
+                raise ValueError(i18n.ui_text(db, "session.no_request"))
         if name == "dispatch_subtask":
             # An approval wait can outlive the selected checkout.
             self._dispatch_directory(args)
-        return owned_tasks.invoke(self.owner, key, name, args)
+        return owned_tasks.invoke(self.owner, key, name, args, instruction=self.instruction)

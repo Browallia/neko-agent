@@ -398,6 +398,15 @@ def execute_tool(
     # A main message also carries subtask_id once it has dispatched its first task.
     # A default SafetyContext is suitable for policy, not a global access grant.
     main = caller is not None and caller.scope_type == "main_chat" and caller.subtask_id is None
+    from backend.plugins import continuation as signals
+
+    if binding and binding[1].get("scope") == "owner":
+        return False, {"ok": False, "error": "请在对应的独立会话中使用此工具"}, "工具不可用", None
+    if binding and signals.main_only(binding):
+        if not main or not turn.get("id") or turn.get("_background_app_mcp") or not signals.enabled(service, binding[0].id):
+            return False, {"ok": False, "error": "只有主会话可以管理此关注"}, "工具不可用", None
+        if args.get("continue_with") is None:
+            args = {k: v for k, v in args.items() if k != "continue_with"}
     if caller is not None and not main:
         if not binding or owns_tasks(binding[0]):
             return False, {"ok": False, "error": "执行任务不能再次派发任务或管理其他会话"}, "工具不可用", None
@@ -486,12 +495,9 @@ def execute_tool(
                     None,
                 )
         if binding:
-            from backend.plugins import continuation as signals
-
             package = binding[0]
-            resumable = signals.PERMISSION in getattr(package, "manifest", {}).get("permissions", ())
             plan = None
-            if resumable and "continue_with" in binding[1]["parameters"]["properties"]:
+            if signals.main_only(binding):
                 if not main or not mid or turn.get("_background_app_mcp") or not signals.enabled(service, package.id):
                     raise ValueError("只有主会话可以管理此关注")
                 if "continue_with" in args:
@@ -508,7 +514,14 @@ def execute_tool(
                 storage.mark_turn_tainted(turn.get("_trust_turn_id") or mid, f"plugin:{name}")
             accepted = False
             try:
-                result = service.invoke_sync(name, args, binding)
+                if main and caller.user_message_id and owns_tasks(package) and not turn.get("_background_app_mcp"):
+                    from backend.runtime import session_input
+
+                    subjects = [v for k, v in args.items() if k.endswith("_id") and k != "request_id"]
+                    with session_input.incoming(package, args, subjects, message_id=caller.user_message_id):
+                        result = service.invoke_sync(name, args, binding)
+                else:
+                    result = service.invoke_sync(name, args, binding)
                 accepted = bool(result.get("ok"))
                 if plan and accepted:
                     result["plan_id"] = plan["id"]

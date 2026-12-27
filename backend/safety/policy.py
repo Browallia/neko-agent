@@ -289,6 +289,7 @@ class SafetyContext:
     emit_event: Callable[[dict[str, Any]], None] | None = None
     cancel_event: Any = None
     cancel_token: Any = None
+    user_message_id: int | None = None
 
 
 _SAFETY_CTX_VAR: contextvars.ContextVar[SafetyContext | None] = contextvars.ContextVar(

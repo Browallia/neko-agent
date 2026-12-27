@@ -188,7 +188,7 @@ export function ChatComposer({
           ))}
         </div>
       )}
-      <ChatInput input={input} draft={draft} submit={submit}
+      <ChatInput input={input} draft={draft} submit={submit} composing={mention.composing}
           aria-label={tr("消息")}
           maxLength={1800}
           placeholder={voiceBusy ? tr("识别结果将填入这里…") : tr("说点什么，或随手记一笔…")}
@@ -196,6 +196,7 @@ export function ChatComposer({
           onChange={(e) => { onDraft(e.target.value); if (!voiceBusy) mention.sync(e.currentTarget); }}
           onSelect={(e) => { if (!voiceBusy) mention.sync(e.currentTarget); }}
           onBlur={(e) => {
+            mention.composing.current = false;
             if (!e.relatedTarget?.closest(`[id="${mention.id}"], .batch-mention-trigger`)) mention.close();
           }}
           onCompositionStart={() => { mention.composing.current = true; mention.close(); }}
@@ -207,7 +208,6 @@ export function ChatComposer({
             chooseAttachments(images);
           }}
           onKeyDown={(e) => {
-            if (mention.composing.current) { e.preventDefault(); return; }
             if (e.key === "Escape" && voiceBusy) { e.preventDefault(); voice.cancel(); return; }
             if (!voiceBusy && !e.shiftKey && !e.ctrlKey && !e.metaKey && mention.key(e.key)) e.preventDefault();
           }}

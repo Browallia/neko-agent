@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from backend.core.attention import AttentionInbox
 
 
-SDK_API_VERSION = "1.4"
+SDK_API_VERSION = "1.5"
 
 VIEW_DECLARATIVE_BLOCKS = frozenset(
     {
@@ -399,6 +399,20 @@ class RuntimeExecutionPort:
                 executor, task, context_messages, on_progress, cancel_event, *args, **kwargs
             )
         return await executor(task, context_messages, on_progress, cancel_event, *args, **kwargs)
+
+    def bind_session_input(self, owner_id: str, request_id: str, text: str) -> bool:
+        """Match one queued message to the current host request. No ambient grant."""
+        from backend.runtime import session_input
+
+        if not self._owners:
+            return False
+        return session_input.register(
+            self._owners.generation.package, self._owners.owner(owner_id), request_id, text,
+        )
+
+    def caller_has_input(self) -> bool:
+        """True only while the host is executing a tool for a verified session turn."""
+        return bool(self._owners and self._owners.caller_has_input())
 
     def list_tasks(self, owner_id: str) -> list[dict]:
         """Return the host's current tasks for one session owned by this plugin."""

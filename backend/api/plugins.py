@@ -628,6 +628,8 @@ async def internal_mcp(request: Request):
         ctx.turn_key = f"msg:{execution.root_message_id}"
         ctx.cancel_token = execution.cancel_token
         ctx.emit_event = execution.emit
+        if execution.safety and not execution.cancel_token.is_cancelled:
+            ctx.user_message_id = execution.safety.user_message_id
     if "continue_with" in args and not (
         execution and ctx.scope_type == "main_chat" and ctx.emit_event and not execution.cancel_token.is_cancelled
     ) and "continuation:signal" in service.binding(name)[0].manifest["permissions"]:

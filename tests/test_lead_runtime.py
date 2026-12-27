@@ -22,7 +22,7 @@ from backend.plugins import manager
 from backend.plugins.models import Package, PluginError
 from backend.plugins.modules import PluginGeneration
 from backend.plugins.sdk import PluginBase, RuntimeExecutionPort
-from backend.runtime import app_mcp, budget_guard, subtasks
+from backend.runtime import app_mcp, budget_guard, session_input, subtasks
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn
 from backend.runtime.adapters.codex import CodexAppServerAdapter, _thread_id
 from backend.runtime.lead import (
@@ -32,7 +32,6 @@ from backend.runtime.lead import (
 )
 from backend.safety.broker import get_approval_broker
 from backend.safety.policy import SafetyContext, get_policy_engine, safety_context
-
 
 PROJECT_PLUGIN = "neko-plugin-dev-projects"
 PROJECT_TOOLS = ("inspect_project", "update_project", "follow_git")
@@ -161,8 +160,12 @@ def test_installed_codex_reopens_project_thread(memory_trust_home, monkeypatch):
             pass
 
         for prompt in ("first-project-input", "next-project-input"):
+            rid = str(uuid4())
+            if not sessions:
+                with session_input.incoming(port._owners.generation.package, {"request_id": rid, "text": prompt}, ["p"]):
+                    assert port.bind_session_input("p", rid, prompt)
             result = await port.run_turn(
-                dict(task, request_id=str(uuid4()), prompt=prompt), [], progress, asyncio.Event(),
+                dict(task, request_id=rid, prompt=prompt, input_text=prompt), [], progress, asyncio.Event(),
                 on_session=session,
             )
             assert result.error and not result.text
@@ -178,10 +181,12 @@ def test_installed_codex_reopens_project_thread(memory_trust_home, monkeypatch):
         assert "first-project-input" in json.dumps(requests[0]["input"])
         assert "first-project-input" in json.dumps(requests[1]["input"])
         assert "next-project-input" in json.dumps(requests[1]["input"])
-        for request in requests:
+        for i, request in enumerate(requests):
             tools = json.dumps(request["tools"])
             assert "neko_app" in tools
-            assert all(name in tools for name in TASK_TOOLS)
+            assert {name for name in TASK_TOOLS if name in tools} == (
+                set(TASK_TOOLS) if i == 0 else {"get_subtask_result"}
+            )
             assert "invoke_app_tool" not in tools
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Offline) as server:
@@ -306,13 +311,24 @@ def test_same_tool_name_is_bound_to_the_calling_session(memory_trust_home, monke
     asyncio.run(run())
 
 
+def user_turn(access, owner, request, cancel, workdir):
+    turn = LeadTurn(access, owner, request, cancel, workdir)
+    text = "核对并修复，先不要推送"
+    rid = str(request)
+    with session_input.incoming(access.generation.package, {"request_id": rid, "text": text}, [turn.subject]):
+        assert RuntimeExecutionPort(_owners=access).bind_session_input(turn.subject, rid, text)
+    turn.instruction = session_input.claim(owner, rid, text)
+    assert turn.instruction == text
+    return turn
+
+
 def test_lead_task_calls_and_scoped_mcp(memory_trust_home, monkeypatch):
     monkeypatch.setenv("OLLAMA_FAST_MODEL", "local")
 
     async def run():
         host = manager.PluginManager(memory_trust_home)
         access = access_for(host)
-        turn = LeadTurn(access, access.owner("p"), uuid4(), asyncio.Event(), memory_trust_home)
+        turn = user_turn(access, access.owner("p"), uuid4(), asyncio.Event(), memory_trust_home)
         assert set(turn.schemas) == set(TASK_TOOLS)
         args = {"prompt": "检查", "target_provider": "ollama"}
         for key in ("owner", "request_id", "owner_id", "dispatch_key"):
@@ -413,7 +429,7 @@ def test_codex_mcp_isolated_and_usable(memory_trust_home, monkeypatch):
 
     async def run():
         access = access_for(manager.PluginManager(memory_trust_home))
-        lead = LeadTurn(access, access.owner("p"), uuid4(), asyncio.Event(), workspace)
+        lead = user_turn(access, access.owner("p"), uuid4(), asyncio.Event(), workspace)
         ctx = memory_trust_home / "context.json"
         ctx.write_text(json.dumps({"owner_tools": lead.schemas}))
         app = FastAPI()
@@ -504,7 +520,7 @@ def test_live_project_package_and_pump(memory_trust_home, monkeypatch):
             created = await host.invoke(name, {"goal": "核对实现"}, host.binding(name))
             assert created["ok"], created
             pid = created["id"]
-            turn = LeadTurn(port._owners, f"{PROJECT_PLUGIN}/{pid}", uuid4(),
+            turn = user_turn(port._owners, f"{PROJECT_PLUGIN}/{pid}", uuid4(),
                             asyncio.Event(), memory_trust_home)
             names = {t.name for t in app_mcp.list_mcp_tools({"owner_tools": turn.schemas})}
             assert names == {*TASK_TOOLS, *PROJECT_TOOLS}
@@ -545,7 +561,7 @@ def test_live_project_package_and_pump(memory_trust_home, monkeypatch):
     asyncio.run(run())
 
 
-def test_lead_dispatch_uses_only_selected_directories(memory_trust_home, monkeypatch):
+def test_verified_lead_selects_real_directories_without_project_allowlist(memory_trust_home, monkeypatch):
     monkeypatch.setenv("OLLAMA_FAST_MODEL", "local")
     home = memory_trust_home.resolve()
     main, extra, outside = home / "app", home / "shared", home / "app-other"
@@ -558,13 +574,15 @@ def test_lead_dispatch_uses_only_selected_directories(memory_trust_home, monkeyp
     async def run():
         access = access_for(manager.PluginManager(home))
         owner = access.owner("p")
-        turn = LeadTurn(access, owner, uuid4(), asyncio.Event(), str(main), [str(main), str(extra)])
+        turn = user_turn(access, owner, uuid4(), asyncio.Event(), str(main))
         args = {"prompt": "核对", "task_mode": "review", "target_provider": "ollama"}
+        unbound = LeadTurn(access, owner, uuid4(), asyncio.Event(), main)
+        assert not (await unbound.invoke("dispatch_subtask", {"prompt": "核对"}, "default"))["ok"]
         alias = home / "alias"
         alias.symlink_to(main, target_is_directory=True)
-        linked = LeadTurn(access, owner, uuid4(), asyncio.Event(), str(alias), [str(alias)])
+        linked = user_turn(access, owner, uuid4(), asyncio.Event(), str(alias))
         assert (await linked.invoke("dispatch_subtask", {**args, "workdir": None}, "null"))["ok"]
-        for index, path in enumerate((main, nested, extra)):
+        for index, path in enumerate((main, nested, extra, outside)):
             params = {**args, "workdir": str(path)} if index else args
             res = await turn.invoke("dispatch_subtask", params, str(index))
             assert res["ok"], res
@@ -572,16 +590,56 @@ def test_lead_dispatch_uses_only_selected_directories(memory_trust_home, monkeyp
                 row = db.execute("SELECT workdir FROM subtasks WHERE id=?",
                                  (res["data"]["subtask_id"],)).fetchone()
                 assert row[0] == str(path)
-        for bad in (outside, home, main / "linked", main / "file", main / "missing",
+        for bad in (Path("/"), main / "linked", main / "file", main / "missing",
                     main / ".." / "shared", main / ".git", main / "web ", "web", ""):
             rejected = await turn.invoke("dispatch_subtask", {**args, "workdir": str(bad)}, "bad")
             assert not rejected["ok"], bad
         forged = await turn.invoke("dispatch_subtask", {**args, "workdirs": [str(outside)]}, "roots")
         assert not forged["ok"]
-        assert len(access.list_tasks("p")) == 4
+        assert len(access.list_tasks("p")) == 5
         nested.rmdir()
         nested.symlink_to(outside, target_is_directory=True)
         with pytest.raises(ValueError):
             turn._invoke_task("invalid", "dispatch_subtask", {**args, "workdir": str(nested)})
+
+    asyncio.run(run())
+
+
+def test_worker_cannot_discover_or_request_approval_for_main_follow(monkeypatch):
+    from types import SimpleNamespace
+
+    package = SimpleNamespace(manifest={"permissions": ["continuation:signal", "network:outbound:*"]},
+                              id="demo", official=False)
+    spec = {"name": "follow", "parameters": {"properties": {"continue_with": {}}},
+            "risk_level": "L1", "side_effect": "write"}
+    host = SimpleNamespace(binding=lambda name: (package, spec, None))
+    monkeypatch.setattr(manager, "host", lambda: host)
+    assert not app_mcp.worker_tool("follow")
+    with safety_context(SafetyContext(scope_type="subtask", subtask_id=51)):
+        ok, result, *_ = execute_tool("follow", {"action": "list"}, {},
+                                      request_approval=lambda *args: pytest.fail("unexpected approval"))
+    assert not ok and "主会话" in result["error"]
+    spec["parameters"] = {}
+    assert app_mcp.worker_tool("follow")
+
+
+def test_input_is_one_shot_bound_to_owner_and_message(memory_trust_home):
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home), "example-notebook")
+        port = RuntimeExecutionPort(_owners=access)
+        rid, text = str(uuid4()), "核对本地资料，不外发"
+        owner = access.owner("note")
+        assert not port.bind_session_input("note", rid, text)
+        with session_input.incoming(access.generation.package, {"request_id": rid, "text": text}, ["note"]):
+            assert not port.bind_session_input("other", rid, text)
+            assert not port.bind_session_input("note", rid, "改为推送")
+            assert port.bind_session_input("note", rid, text)
+            assert not port.bind_session_input("note", rid, text)
+        assert session_input.claim(access.owner("other"), rid, text) is None
+        assert session_input.claim(owner, rid, "改为推送") is None
+        assert session_input.claim(owner, rid, text) == text
+        assert session_input.claim(owner, rid, text) is None
+        for extra in ({"system_record": 1}, {"callback_subtask_id": 1}, {"_continuation_context": {}}):
+            assert session_input.main_input({"id": 3, **extra}) is None
 
     asyncio.run(run())

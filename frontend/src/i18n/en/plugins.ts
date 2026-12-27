@@ -176,6 +176,7 @@ export default {
   "看板数据加载失败，请点击刷新重试。": "Couldn’t load dashboard. Select Refresh to retry.",
   "暂无可视化内容": "No visual content",
   "暂无可展示的数据": "No data to show",
+  "暂时无法更新，显示上次进展": "Could not refresh. Showing the last update.",
   "数据时间：": "Data as of: ",
   "插件请求失败": "Plugin request failed",
   "已安装 {0} · 启用 {1}": "Installed: {0} · Enabled: {1}",

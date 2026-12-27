@@ -375,11 +375,12 @@ def _search_secondary_tools(
 
 def worker_tool(name):
     from backend.plugins import manager
+    from backend.plugins.continuation import main_only
     from backend.runtime.lead import owns_tasks
 
     host = manager.host()
     binding = host.binding(name) if host else None
-    return not (binding and owns_tasks(binding[0]))
+    return not (binding and (owns_tasks(binding[0]) or main_only(binding) or binding[1].get("scope") == "owner"))
 
 
 def execute_mcp_call(

@@ -45,14 +45,14 @@ _CAUSAL_CHAIN: ContextVar[tuple[str, ...]] = ContextVar("plugin_event_chain", de
 
 # A receiver may opt into a final reply from its immediate peer. Retain
 # the full chain and never allow a receipt handler to publish another event.
-_INCOMING: ContextVar[tuple[str, str, bool] | None] = ContextVar("plugin_incoming", default=None)
+_INCOMING: ContextVar[tuple[str, str, str | None] | None] = ContextVar("plugin_incoming", default=None)
 
 
 @dataclass(frozen=True, slots=True)
 class _DomainEnvelope:
     data: dict
     chain: tuple[str, ...]
-    terminal: bool = False
+    receipt_source: str | None = None
 
 
 @dataclass(slots=True)
@@ -263,7 +263,7 @@ class EventBus:
                 for hook in hooks
             ):
                 continue
-            if self.enqueue(target, target.instance, event_name, _DomainEnvelope(redacted, next_chain, terminal)):
+            if self.enqueue(target, target.instance, event_name, _DomainEnvelope(redacted, next_chain, incoming[1] if terminal else None)):
                 delivered = True
         return delivered
 
@@ -276,7 +276,7 @@ class EventBus:
             else:
                 data, chain = raw, ()
             token = _CAUSAL_CHAIN.set(chain)
-            source = _INCOMING.set((package.id, event, raw.terminal) if isinstance(raw, _DomainEnvelope) else None)
+            source = _INCOMING.set((package.id, event, raw.receipt_source) if isinstance(raw, _DomainEnvelope) else None)
             try:
                 if package.failures < FAILURE_LIMIT:
                     await dispatch_hooks(package, event, secrets.redact_data(data))
@@ -289,7 +289,10 @@ class EventBus:
                 queue.task_done()
 
     async def dispatch_hooks(self, package, event, data, *, note_result):
+        incoming = _INCOMING.get()
         for hook in package.manifest["hooks"]:
+            if incoming and incoming[2] and incoming[2] not in hook.get("receipt_for", ()):
+                continue
             if hook["event"] != event or any(
                 data.get(k) != v for k, v in hook.get("filter", {}).items()
             ):

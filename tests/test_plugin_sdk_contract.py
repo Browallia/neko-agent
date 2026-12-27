@@ -63,7 +63,7 @@ def test_public_sdk_identity_surface_and_import_is_lightweight():
     assert sdk.PluginBase is PluginBase and sdk.PluginContext is PluginContext
     assert sdk.RunnerResult is runners.RunnerResult
     assert sdk.READ_ONLY_TASK_MODES is runners.READ_ONLY_TASK_MODES
-    assert sdk.SDK_API_VERSION == "1.4"
+    assert sdk.SDK_API_VERSION == "1.5"
     assert {"VIEW_DECLARATIVE_BLOCKS", "PROVIDER_ID_RE", "BUILTIN_PROVIDER_IDS"} <= set(
         sdk.__all__
     )

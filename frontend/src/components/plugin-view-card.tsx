@@ -970,7 +970,7 @@ export function PluginViewCard({
             setError("");
           }
         } catch {
-          if (!request.signal.aborted) setError("暂时无法更新，显示上次进展");
+          if (!request.signal.aborted) setError(tr("暂时无法更新，显示上次进展"));
         }
       }, 250);
     });
@@ -1003,7 +1003,7 @@ export function PluginViewCard({
         <div className="pvc-actions">
           {onOpen && (
             <button type="button" className="pvc-btn" onClick={onOpen}>
-              <LayoutDashboard /> 查看详情
+              <LayoutDashboard /> {tr("查看详情")}
             </button>
           )}
           {renderView && expanded && (

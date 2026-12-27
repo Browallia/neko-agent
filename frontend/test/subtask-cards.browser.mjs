@@ -17,8 +17,8 @@ const parallel = [
   task(2, 2, "一个很长的任务标题用于检查窄屏不被内容撑宽", "running", { depends_on: [1], progress: "正在核对进度" }),
 ];
 const workspace = {
-  path: `/Users/dev/独立工作树/${"worktree".repeat(12)}/task 2`,
-  repo: `/Users/dev/Projects/${"repository".repeat(10)}`,
+  path: `/workspace/独立工作树/${"worktree".repeat(12)}/task 2`,
+  repo: `/workspace/Projects/${"repository".repeat(10)}`,
   branch: `task/${"branch".repeat(16)}`, base_ref: "main", base_sha: "a".repeat(40),
 };
 const snapshot = { ...workspace, head_sha: "b".repeat(40), dirty: false,

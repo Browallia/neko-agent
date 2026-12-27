@@ -185,6 +185,8 @@ view_block = {"type": "stacked_bars", "title": "每日工时", **chart}
 ## 1.7.0 独立会话与事件回执
 
 - 需要独立会话的插件同时申请 `runtime:invoke` 和 `runtime:owner`。在 `ctx.runtime.run_turn` 的任务中传入本插件内的 `owner_id` 和稳定的请求 UUID `request_id`。宿主按插件 ID 和会话 ID 分隔任务。执行中的子任务无法再委派。插件可通过 `ctx.runtime.list_tasks(owner_id)` 查询本会话任务。
+- 用户在工作台发送消息或主会话转交要求时，入队前调用 `ctx.runtime.bind_session_input(owner_id, request_id, text)`。工作台用 JSON POST 提交 UUID 和正文。执行时在 `run_turn` 传入同一编号和 `input_text`。宿主核对本次调用、会话和正文，每条消息只处理一次。任务回执沿用 `delivery_id`，无需重新登记。普通事件可以汇报，不自动获得派发权。
+- `workdir` 是默认起点。负责人可在用户交办范围内选择其他真实目录，插件工具可用 `ctx.runtime.caller_has_input()` 检查本次调用是否关联交办。执行仍沿用宿主的工作树和审批策略。
 - 插件工具可声明 `"owner_binding": {"id": "note_id", "omit": ["folders"]}`。宿主从提供给该会话的参数中去掉这些字段，调用时注入当前会话 ID。仅限此类会话的工具再声明 `"scope": "owner"`。其他工具仍按原规则对主会话开放。
 - 结果经 `on_task_delivery(owner_id, payload)` 回传。按 `delivery_id` 去重，返回 `accepted: true` 和 `status`。处理中返回 `queued` 或 `running`，终态为 `done`、`failed` 或 `archived`。停用后暂停转发，重新启用后继续。初始化时清理超过 30 天的终态回执及调用响应，保留请求指纹避免重复执行。
 - 需要应答时，请求方在接收回执的 hook 上声明 `"receipt_for": ["alpha.request"]`。仅允许向直接请求方返回匹配的回执，沿用发布、订阅、过滤、跳数和限频检查。处理回执期间禁止继续发布领域事件。事件入队不代表业务已成功。插件可用清单 `event_labels` 为已授权的事件提供显示名称。

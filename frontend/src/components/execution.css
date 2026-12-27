@@ -223,12 +223,6 @@
 .subtask-workspace summary::-webkit-details-marker { display: none; }
 .subtask-workspace summary span:first-child { color: var(--text-primary); }
 .subtask-workspace svg.lucide { width: 13px; height: 13px; }
-.workspace-branch {
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .subtask-workspace dl {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);

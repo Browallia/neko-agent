@@ -116,6 +116,8 @@ MESSAGES = {
         "\n未能确认长期偏好更新成功。",
         "\nI couldn't verify the preference update.",
     ),
+    "session.no_request": ("本轮没有关联的用户请求。", "No user request is linked to this turn."),
+    "session.directory": ("请使用本机现有目录的完整路径。", "Use the full path to an existing local directory."),
     "chat.results": ("操作结果：{details}", "Results: {details}"),
     "chat.choice": (
         "已收到你的选择，未重复发卡。",

@@ -516,3 +516,21 @@ def test_pump_unavailable_recipient_does_not_ack_or_fallback():
     asyncio.run(run())
     assert outbox()[0]["status"] == "ready"
     assert_no_chat()
+
+
+def test_completed_worker_retires_pending_approval_before_late_click():
+    from backend.safety.broker import get_approval_broker
+    from backend.safety.policy import SafetyContext, get_policy_engine
+
+    tid = dispatch("审批后任务已结束")
+    task = subtasks.claim()
+    broker = get_approval_broker()
+    ctx = SafetyContext(scope_type="subtask", subtask_id=tid, subtask_attempt=task["attempt"],
+                        session_key=f"subtask:{tid}")
+    decision = get_policy_engine().evaluate("mcp_external_send", {}, source="mcp", risk_hint="L2")
+    approval = broker._create_pending_record(ctx, "mcp_external_send", decision, 600)
+    subtasks.finish(tid, task["attempt"], "done", result="已自行核对")
+    assert broker.get_approval(approval["id"])["status"] == "cancelled"
+    assert not broker.list_approvals(status="pending", subtask_id=tid)
+    with pytest.raises(ValueError, match="已结束"):
+        broker._create_pending_record(ctx, "mcp_external_send", decision, 600)

@@ -905,8 +905,7 @@ class PluginManager:
         self, generation: PluginGeneration, event_name: str, data
     ) -> bool:
         from concurrent.futures import Future
-
-        from backend.plugins.event_bus import _CAUSAL_CHAIN
+        from contextvars import copy_context
 
         try:
             running_loop = asyncio.get_running_loop()
@@ -918,7 +917,8 @@ class PluginManager:
             )
         if not self.loop.is_running():
             return False
-        chain = _CAUSAL_CHAIN.get()
+        # Keep the incoming event and causal chain together across worker threads.
+        context = copy_context()
         result: Future[bool] = Future()
 
         def _run():
@@ -930,7 +930,6 @@ class PluginManager:
                     event_name,
                     data,
                     packages=self.packages,
-                    chain=chain,
                 )
             except BaseException as exc:
                 result.set_exception(exc)
@@ -938,7 +937,7 @@ class PluginManager:
                 result.set_result(value)
 
         try:
-            self.loop.call_soon_threadsafe(_run)
+            self.loop.call_soon_threadsafe(_run, context=context)
         except RuntimeError:
             return False
         return bool(result.result(timeout=5.0))

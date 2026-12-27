@@ -16,7 +16,7 @@ from backend.core.auth_token import has_proxy_headers
 from backend.core.decision_state import DecisionGuard, request_client
 from backend.runtime.app_mcp import APP_MCP_ADAPTER, APP_MCP_NAME
 from backend.safety.broker import DecisionScope, get_approval_broker
-from backend.safety.policy import SafetyContext, get_policy_engine
+from backend.safety.policy import SafetyContext, get_policy_engine, safety_context
 
 router = APIRouter()
 
@@ -101,23 +101,6 @@ async def internal_pre_tool(request: Request, body: PreToolHookBody):
         source = "app_tool"
 
     policy = get_policy_engine()
-    decision = policy.evaluate(
-        tool_name,
-        body.tool_input,
-        cwd=body.cwd,
-        session_key=body.session_key,
-        adapter=body.adapter,
-        source=source,
-    )
-
-    if decision.level in ("L0", "L1"):
-        return {
-            "decision": "allow",
-            "risk_level": decision.level,
-            "rule_id": decision.rule_id,
-            "summary": decision.summary,
-        }
-
     ctx = SafetyContext(
         scope_type=body.scope_type,
         message_id=body.message_id,
@@ -128,6 +111,24 @@ async def internal_pre_tool(request: Request, body: PreToolHookBody):
         workdir=body.cwd,
         adapter=body.adapter,
     )
+
+    with safety_context(ctx):
+        decision = policy.evaluate(
+            tool_name,
+            body.tool_input,
+            cwd=body.cwd,
+            session_key=body.session_key,
+            adapter=body.adapter,
+            source=source,
+        )
+
+    if decision.level in ("L0", "L1"):
+        return {
+            "decision": "allow",
+            "risk_level": decision.level,
+            "rule_id": decision.rule_id,
+            "summary": decision.summary,
+        }
 
     if decision.level == "L3":
         broker.record_audit(

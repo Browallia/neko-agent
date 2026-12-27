@@ -7,8 +7,15 @@ from backend.core import storage
 from backend.plugins.models import is_package_ready
 from backend.plugins.secrets import redact
 from backend.runtime import continuations
+from backend.safety.secret_detector import redact_secrets
 
 PERMISSION = "continuation:signal"
+
+
+def main_only(binding):
+    package, tool, _ = binding
+    return (PERMISSION in getattr(package, "manifest", {}).get("permissions", ())
+            and "continue_with" in tool.get("parameters", {}).get("properties", {}))
 
 
 def enabled(host, plugin_id):
@@ -43,10 +50,14 @@ class Signals:
             if not plan:
                 return "inactive"
             if plan["status"] != "pending":
-                if plan["dependency_context"] and json.loads(plan["dependency_context"])["event_id"] == event_id:
+                try:
+                    previous = json.loads(plan["dependency_context"] or "null")
+                except (TypeError, ValueError, RecursionError):
+                    return "inactive"
+                if isinstance(previous, dict) and previous.get("event_id") == event_id:
                     return "duplicate"
                 return "inactive"
-            data = dict(source=self.generation.package.id, event_id=event_id, summary=redact(summary)[:500])
+            data = dict(source=self.generation.package.id, event_id=event_id, summary=redact_secrets(redact(summary))[:500])
             now = continuations._now()
             db.execute("""UPDATE continuation_plans SET status='triggered', triggered_at=?, updated_at=?,
                           hop_count=hop_count+1, dependency_context=? WHERE id=? AND status='pending'""",

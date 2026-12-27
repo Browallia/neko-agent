@@ -624,7 +624,6 @@ function TaskWorkspace({ workspace, defaultOpen = false }: { workspace: SubtaskW
   return <details className="subtask-workspace" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>
       <span>{tr("代码工作区")}</span>
-      {!open && <span className="workspace-branch" title={branch}>{branch}</span>}
       <span>{workspaceSummary(workspace)}</span>
       <ChevronDown aria-hidden="true" />
     </summary>

@@ -121,16 +121,17 @@ async def test_domain_event_delivery_redaction_generation_queue_full_and_ping_po
         ],
         min_pa_version="1.7.0",
         hooks=[{"event": "beta.pong", "handler": "on_pong",
-                **({"receipt_for": ["alpha.ping"]} if receipt else {})}],
+                **({"receipt_for": ["alpha.ping"]} if receipt else {})},
+               {"event": "beta.pong", "handler": "ordinary_pong"}],
         code=(
             "from neko_plugin_sdk import PluginBase\n"
             "class DemoPlugin(PluginBase):\n"
             "    def __init__(self, ctx):\n"
             "        super().__init__(ctx)\n"
             "        self.pongs = []\n"
-            "    async def on_pong(self, event, data):\n"
+            "    async def ordinary_pong(self, event, data):\n        self.pongs.append(None)\n    async def on_pong(self, event, data):\n"
             "        self.pongs.append((event, data))\n"
-            "        self.bounce = self.ctx.emit_domain_event('alpha.ping', {'loop': True})\n"
+            "        import asyncio\n        self.bounce = await asyncio.to_thread(self.ctx.emit_domain_event, 'alpha.ping', {'loop': True})\n"
         ),
     )
     _write_plugin(
@@ -152,7 +153,7 @@ async def test_domain_event_delivery_redaction_generation_queue_full_and_ping_po
             "    async def on_ping(self, event, data):\n"
             "        self.received.append((event, data))\n"
             "        # Attempting to bounce back to alpha in the same causal chain must be blocked.\n"
-            "        self.echo_result = self.ctx.emit_domain_event('beta.pong', {'ok': True})\n"
+            "        import asyncio\n        self.echo_result = await asyncio.to_thread(self.ctx.emit_domain_event, 'beta.pong', {'ok': True})\n"
         ),
     )
 
@@ -198,6 +199,7 @@ async def test_domain_event_delivery_redaction_generation_queue_full_and_ping_po
         assert payload["items"][0] == "ok"
         assert "sk-1234567890" not in json.dumps(payload)
         assert "ghp_1234567890" not in json.dumps(payload)
+        await beta.queue.join()
         await alpha.queue.join()
         assert beta.instance.echo_result is receipt
         if receipt:

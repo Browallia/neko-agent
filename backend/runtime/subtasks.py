@@ -473,6 +473,7 @@ def enqueue_for_message(
     _owner: str = "main",
     _dispatch_key: str | None = None,
     _dispatch_fingerprint: str | None = None,
+    _instruction: str | None = None,
 ):
     """Share runner and workspace setup; the trusted caller supplies the origin."""
     project = _owner != "main"
@@ -578,7 +579,8 @@ def enqueue_for_message(
         if project:
             db.execute(
                 "INSERT INTO owned_calls(owner,request_id,fingerprint,response,created_at) VALUES(?,?,?,?,strftime('%s','now'))",
-                (_owner, _dispatch_key, _dispatch_fingerprint, ""),
+                (_owner, _dispatch_key, _dispatch_fingerprint,
+                 json.dumps({"instruction": _instruction}, ensure_ascii=False) if _instruction else ""),
             )
         subtask_workspaces.register(db, row["id"], workspace)
         chain = db.execute(
@@ -2486,6 +2488,18 @@ def _requeue_followup(db, tid):
     event(db, requeued)
 
 
+@contextmanager
+def _finish_transaction(tid, attempt):
+    from backend.safety.broker import get_approval_broker
+
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        yield db
+    # Release waiters after commit, including early returns for owner deliveries
+    # and automatic retries. A failed transaction must leave approvals intact.
+    get_approval_broker().cancel_for_subtask(tid, "本次任务已结束", attempt=attempt)
+
+
 def finish(
     tid, attempt, status, result=None, error=None, reported=None, meta=None,
     *, auto_fallback=True, live_output="", workspace_snapshot=None,
@@ -2509,8 +2523,7 @@ def finish(
                 ).fetchall()
             images = list(_stage_closeout_images(staged, row, image_fields, steps))
 
-        db = staged.enter_context(database())
-        db.execute("BEGIN IMMEDIATE")
+        db = staged.enter_context(_finish_transaction(tid, attempt))
         row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         if not row or row["attempt"] != attempt or row["status"] not in ("running", "waiting_approval"):
             return
@@ -3846,6 +3859,20 @@ async def execute(task: dict):
                     task["_followup_prompt"] = pending_row["content"]
                     task["_history_messages"] = [dict(r) for r in prior_rows]
             msgs = task_messages(db, task)
+            if task["owner"] != "main":
+                origin = db.execute(
+                    "SELECT response FROM owned_calls WHERE owner=? AND request_id=?",
+                    (task["owner"], task["dispatch_key"]),
+                ).fetchone()
+                instruction = _json_object(origin[0]).get("instruction") if origin else None
+                if instruction and instruction != task["prompt"]:
+                    note = "原交办（仅完成分配给你的部分，保留原有限制）：" + instruction
+                    task["prompt"] = note + "\n" + task["prompt"]
+                    if task.get("_followup_prompt"):
+                        task["_followup_prompt"] = note + "\n" + task["_followup_prompt"]
+                    # Keep the original request with the current user message. CLI
+                    # runners already include task.prompt and skip the last message.
+                    msgs[-1] = {**msgs[-1], "content": note + "\n" + msgs[-1]["content"]}
             task["_on_idle"] = on_idle_watchdog
             if task.get("owner", "main") == "main":
                 task["_experience_digest"] = closeout.recall_experience_digest(
