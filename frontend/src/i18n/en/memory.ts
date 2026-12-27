@@ -261,4 +261,12 @@ export default {
   "定位到最近早报": "Go to the latest briefing",
   "为保护隐私，云端整理已跳过这些来源：{0}。": "For privacy, the cloud review skipped these sources: {0}.",
   "{0}（{1} – {2}）": "{0} ({1} – {2})",
+  "更新 {0} 篇笔记": "Notes updated: {0}",
+  "查看其余 {0} 篇": "Show {0} more notes",
+  "管理笔记「{0}」": "Manage “{0}”",
+  "{0} 项需要你处理": "Needs your attention: {0}",
+  "{0} 条盯梢有新动态": "Watch updates: {0}",
+  "昨夜整理了 {0} 篇笔记": "Notes updated overnight: {0}",
+  "今早很清爽，没有卡住你的事。": "All clear this morning.",
+  "调整": "Adjust",
 } satisfies Record<typeof keys[number], string>;

@@ -8,7 +8,8 @@ import uuid
 from fastapi.testclient import TestClient
 
 from backend import app as web
-from backend.core import config, storage
+from backend.core import config, delivery_gate, events, storage
+from backend.plugins.sdk import NotificationMessage
 from backend.runtime import adapters, step_summary, subtasks
 
 
@@ -20,6 +21,33 @@ def _init_env(monkeypatch, tmp_path, *, token: str = "followup-fix-token"):
     monkeypatch.setattr(web, "TOKEN", token)
     storage.init()
     return root
+
+
+def test_drawer_resume_refreshes_briefing_after_commit(monkeypatch, tmp_path):
+    _init_env(monkeypatch, tmp_path)
+    with storage.database() as db:
+        stamp = subtasks.now()
+        mid = db.execute(
+            "INSERT INTO messages(content,reply,created_at,archived) VALUES ('work','',?,0)", (stamp,),
+        ).lastrowid
+        tid = db.execute(
+            """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,created_at,status)
+               VALUES (?,'Work','Start','codex','test',?,'failed')""", (mid, stamp),
+        ).lastrowid
+    notice = delivery_gate.from_channel(NotificationMessage("Failed", ""), event="subtask.failed",
+                                        data={"subtask_id": tid, "attempt": 1})
+    seen = []
+
+    def publish(kind, _subject=None):
+        if kind == "briefing":
+            with storage.database() as db:
+                seen.append(tuple(db.execute("SELECT status,attempt FROM subtasks WHERE id=?", (tid,)).fetchone()))
+                assert delivery_gate._stale(db, "subtask", tid, event_type=notice.event_type,
+                                            subject_attempt=notice.subject_attempt)
+
+    monkeypatch.setattr(events, "publish", publish)
+    assert subtasks.send_message(tid, "Try again", source="drawer")["action"] == "resumed"
+    assert seen == [("queued", 2)]
 
 
 # ---------------------------------------------------------------------------

@@ -1198,3 +1198,57 @@ def test_finish_ignores_unrelated_or_invalid_restart_state(source, tmp_path, inv
         row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         assert "async_wrapup" not in json.loads(row["runner_meta"])
     assert get_plan(plan["id"])["status"] == "failed"
+
+
+def test_dependency_abort_collapses_to_root_without_repeating_reason(source, monkeypatch):
+    from backend.core import delivery_gate
+    from backend.plugins.sdk import NotificationMessage
+
+    root = task(source, status="failed")
+    child = task(source, status="queued", depends_on=[root])
+    grandchild = task(source, status="queued", depends_on=[child])
+    monkeypatch.setattr(events, "has_domain_listeners", lambda: True)
+    monkeypatch.setattr(subtasks, "_classify_terminal", lambda _: None)
+    captured = []
+    monkeypatch.setattr(storage.Connection, "notify_domain", lambda _db, event, data: captured.append((event, data)))
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET title='Backend rollout',error='Type check failed' WHERE id=?", (root,))
+    assert subtasks.claim() is None
+    with storage.database() as db:
+        rows = db.execute("SELECT id,error,runner_meta FROM subtasks WHERE id IN (?,?) ORDER BY id", (child, grandchild)).fetchall()
+        assert [r["error"] for r in rows] == [
+            f"前置子任务 #{root} 未成功（failed）：Type check failed，已中止下游任务",
+            "因前置任务「Backend rollout」未成功，已暂停此步骤。",
+        ]
+        for row, direct in zip(rows, (root, child), strict=True):
+            abort = json.loads(row["runner_meta"])["dependency_abort"]
+            assert abort["root_subtask_id"] == root and abort["direct_dep_id"] == direct
+            assert abort["root_reason"] == "Type check failed"
+        assert [payload["subtask_id"] for _, payload in captured] == [child, grandchild]
+        assert all(payload["is_cascade_abort"] for _, payload in captured)
+        now = delivery_gate.local_now().replace(hour=2)
+        root_candidate = delivery_gate.from_channel(NotificationMessage("[任务失败] Backend rollout (gpt-5)", "raw"),
+                                                    event="subtask.failed", data={"subtask_id": root, "attempt": 1,
+                                                    "title": "Backend rollout", "error": "Type check failed"})
+        for event, data in [*captured, captured[0]]:
+            candidate = delivery_gate.from_channel(NotificationMessage("[任务失败] Child (gpt-5)", "raw"),
+                                                   event=event, data=data)
+            assert delivery_gate.evaluate(db, candidate, now=now).reason == "dependency_chain"
+        delivery_gate.evaluate(db, root_candidate, now=now)
+        digest, live, stale = delivery_gate.watch_digest(db, now.date().isoformat(), now=now)
+        assert len(live) == 1 and not stale
+        item, = digest["actionable"]
+        assert (item["title"], item["summary"], item["affected_count"]) == ("Backend rollout", "Type check failed", 2)
+        row = db.execute("SELECT collapse_key,meta_json FROM delivery_deferred_items").fetchone()
+        assert row["collapse_key"] == f"subtask_chain:{root}"
+        assert json.loads(row["meta_json"])["affected_subtask_ids"] == [child, grandchild]
+
+
+def test_dependency_root_legacy_cycle_is_bounded(source):
+    first = task(source, status="failed")
+    second = task(source, status="failed", depends_on=[first])
+    with storage.database() as db:
+        start = db.execute("UPDATE subtasks SET depends_on_json=? WHERE id=? RETURNING *",
+                           (json.dumps([second]), first)).fetchone()
+        root = subtasks._resolve_dependency_root(db, start, first, "failed")
+    assert root["root_subtask_id"] == second

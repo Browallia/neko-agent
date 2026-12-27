@@ -4,12 +4,13 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import unicodedata
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Literal
 
-from backend.core import auth_token
+from backend.core import auth_token, i18n
 from backend.plugins import secrets
 from backend.safety.secret_detector import redact_secrets
 
@@ -46,11 +47,15 @@ class Candidate:
     target_space: str | None = None
     target_topic_id: int | None = None
     channel_id: str = ""
-    subject_id: int | None = None
+    subject_id: int | str | None = None
     expires_at: float | None = None
     deferrable: bool = True
     collapse_key: str = ""
     hard_bypass: bool = False  # Host-authorized, independent of the message category.
+    event_type: str = ""
+    subject_attempt: int | None = None
+    root_subtask_id: int | None = None
+    meta: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -86,31 +91,148 @@ def _fingerprint(c):
         _normalize(c.title),
         _normalize(c.summary),
     ]
+    if c.source_kind == "subtask" and c.subject_attempt is not None:
+        values.extend((c.source_id, c.subject_attempt, c.event_type))
     return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
 
 
-def _stale(db, kind, sid):
-    if sid is None:
+_BRIEFING_SOURCES = ("subtask", "approval", "decision", "todo", "echo", "custom_watch")
+_SUBTASK_ALERT_STATES = {"failed", "waiting_approval", "paused_budget"}
+_SUBTASK_ALERT_EVENTS = {"subtask.failed", "subtask.stalled"}
+
+
+def _integer_id(value):
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 19:
+        value = int(value)
+    return value if type(value) is int and 0 < value < 2**63 else None
+
+
+def _object(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _decision_id(item):
+    meta = _object(item.get("meta"))
+    target = _object(item.get("target"))
+    return _integer_id(meta.get("decision_message_id")) or (
+        _integer_id(target.get("message_id")) if target.get("kind") == "message" else None
+    )
+
+
+def _briefing_state(db, items, now):
+    """Read current source state for a batch of digest items using stable identifiers."""
+    from backend.core.storage import PENDING_DECISION_WHERE
+
+    ids = {kind: set() for kind in _BRIEFING_SOURCES}
+    for item in items:
+        kind, sid = item.get("source_kind"), item.get("source_id")
+        if kind in ids and sid:
+            ids[kind].add(str(sid))
+        if mid := _decision_id(item):
+            ids["decision"].add(str(mid))
+    queries = {
+        "approval": """SELECT id FROM approvals WHERE id IN (SELECT value FROM json_each(?))
+                       AND status='pending' AND julianday(expires_at)>julianday(?)""",
+        "decision": f"""SELECT id, decision IS NOT NULL AS has_decision,
+                               ({PENDING_DECISION_WHERE}) AS pending
+                        FROM messages WHERE id IN (SELECT value FROM json_each(?))""",
+        "todo": """SELECT source_msg_id AS id FROM tasks WHERE source_msg_id IN (SELECT value FROM json_each(?))
+                   AND status='todo'""",
+        "echo": """SELECT id FROM decision_echoes WHERE id IN (SELECT value FROM json_each(?))
+                   AND status='pending'""",
+        "custom_watch": """SELECT id FROM schedules WHERE id IN (SELECT value FROM json_each(?))
+                           AND enabled=1""",
+        "subtask": f"""SELECT s.id,s.status,s.attempt,s.runner_meta,
+                             m.id AS callback_id, m.decision IS NOT NULL AS has_decision,
+                             ({PENDING_DECISION_WHERE}) AS pending
+                      FROM subtasks s LEFT JOIN messages m ON m.id=coalesce(
+                          s.result_message_id,
+                          (SELECT id FROM messages WHERE callback_subtask_id=s.id ORDER BY id DESC LIMIT 1))
+                      WHERE s.id IN (SELECT value FROM json_each(?))""",
+    }
+    state = {}
+    for kind, source_ids in ids.items():
+        if not source_ids:
+            continue
+        # JSON arrays keep the SQLite bind count fixed even when hydrating many messages.
+        params = (json.dumps(list(source_ids)),)
+        if kind == "approval":
+            params += (now.isoformat(),)
+        state[kind] = {str(row["id"]): row for row in db.execute(queries[kind], params)}
+    return state
+
+
+def _item_stale(item, state, *, admit=False):
+    kind, sid = item["source_kind"], item.get("source_id")
+    if not sid or kind not in _BRIEFING_SOURCES:
         return False
-    if kind == "custom_watch":
-        return not db.execute(
-            "SELECT 1 FROM schedules WHERE id=? AND enabled=1", (sid,)
-        ).fetchone()
-    if kind == "todo":
-        return not db.execute(
-            "SELECT 1 FROM tasks WHERE source_msg_id=? AND status='todo'", (sid,)
-        ).fetchone()
-    if kind == "echo":
-        return not db.execute(
-            "SELECT 1 FROM decision_echoes WHERE id=? AND status='pending'", (sid,)
-        ).fetchone()
+    row = state.get(kind, {}).get(str(sid))
     if kind == "decision":
-        return not db.execute(
-            """SELECT 1 FROM messages WHERE id=? AND filed=0
-            AND CASE WHEN json_valid(decision) THEN json_extract(decision,'$.status')='pending' END""",
-            (sid,),
-        ).fetchone()
-    return False
+        return row is None or not row["pending"]
+    if kind != "subtask":
+        return row is None
+    if row is None or row["status"] == "cancelled":
+        return True
+    meta, event = _object(item.get("meta")), item.get("event_type", "")
+    attempt = item.get("subject_attempt")
+    if attempt is not None and attempt != row["attempt"]:
+        return True
+    runner_meta = _object(row["runner_meta"])
+    if runner_meta.get("dependency_abort") or meta.get("is_cascade_abort"):
+        return True
+    decision_id = _decision_id(item)
+    decision = state.get("decision", {}).get(str(decision_id)) if decision_id else row
+    pending = bool(decision and decision["pending"])
+    awaiting_card = (
+        admit and (decision_id or row["callback_id"]) and decision is not None
+        and not decision["has_decision"] and item.get("item_kind") != "decision"
+    )
+    if event == "subtask.completed":
+        # The callback commits before subtask_review attaches its decision card.
+        return row["status"] != "done" or (
+            bool(meta.get("needs_attention")) and not (pending or awaiting_card)
+        )
+    if not event and item.get("item_kind") == "decision":
+        return not pending or row["status"] not in (_SUBTASK_ALERT_STATES | {"done"})
+    if event == "subtask.stalled":
+        return row["status"] != "running" or (item.get("item_kind") == "decision" and not pending)
+    if event == "subtask.failed":
+        if decision_id and (item.get("item_kind") == "decision" or (decision and decision["has_decision"])) and not pending:
+            return True
+        # A root may have stopped its dependents after a partial callback.
+        return row["status"] not in _SUBTASK_ALERT_STATES and not (
+            (meta.get("affected_subtask_ids") or item.get("affected_count"))
+            and row["status"] == "done" and (pending or awaiting_card)
+        )
+    return row["status"] not in _SUBTASK_ALERT_STATES and not (row["status"] == "done" and pending)
+
+
+def _stale(db, kind, sid, *, event_type="", subject_attempt=None, meta=None, now=None, admit=False):
+    item = dict(source_kind=kind, source_id=sid, event_type=event_type,
+                subject_attempt=subject_attempt, meta=meta or {})
+    return _item_stale(item, _briefing_state(db, [item], now or local_now()), admit=admit)
+
+
+def clean_briefing_title(title):
+    # Clean known delivery prefixes for display only. Bucket selection uses the event fields.
+    title = re.sub(
+        r"^(?:\s*[\[【](?:需确认|待确认|任务失败|任务完成|任务停滞|待审批|"
+        r"needs review|task failed|task completed|task stalled|approval required)[\]】]\s*)+",
+        "", title, flags=re.IGNORECASE,
+    ).strip()
+    title = re.sub(r"(?:\s*[（(][^()（）]*(?:gpt|claude|gemini|codex|deepseek|qwen|sonnet|opus|haiku|dsh)[^()（）]*[）)])+$",
+                   "", title, flags=re.IGNORECASE)
+    return " ".join(re.sub(r"(?<![A-Za-z0-9_])#\d+(?![A-Za-z0-9_])", "", title).split())
+
+
+def _plain_summary(value):
+    value = re.sub(r"(?<![A-Za-z0-9_])#\d+(?![A-Za-z0-9_])", "", value)
+    return " ".join(value.split())[:500]
 
 
 def _recent_user(db, now):
@@ -189,35 +311,57 @@ def _feed(db, c, decision_id, now, reason):
 
 def _defer(db, c, did, reason, now):
     stamp = now.isoformat(timespec="seconds")
+    day = _target_day(db, now)
     collapse = c.collapse_key or f"{c.source_kind}:{c.source_id or _fingerprint(c)}"
+    meta = {
+        **c.meta,
+        "clean_title": clean_briefing_title(c.meta.get("clean_title", c.title)),
+        "plain_summary": _plain_summary(c.meta.get("plain_summary", c.summary)),
+    }
+    existing = db.execute(
+        """SELECT id,subject_attempt,meta_json FROM delivery_deferred_items
+           WHERE target_day=? AND collapse_key=? AND status='queued'""",
+        (day, collapse),
+    ).fetchone() if c.root_subtask_id else None
+    if c.meta.get("affected_subtask_ids") and not meta["clean_title"]:
+        root = db.execute("SELECT title FROM subtasks WHERE id=?", (c.root_subtask_id,)).fetchone()
+        if root:
+            meta["clean_title"] = clean_briefing_title(safe_text(root["title"], 120))
+    if existing:
+        old_attempt = existing["subject_attempt"]
+        if old_attempt is not None and (c.subject_attempt is None or c.subject_attempt < old_attempt):
+            return
+        if old_attempt == c.subject_attempt:
+            old_meta = _object(existing["meta_json"])
+            affected_ids = sorted(set(old_meta.get("affected_subtask_ids", ())) | set(meta.get("affected_subtask_ids", ())))
+            if c.meta.get("affected_subtask_ids"):
+                if affected_ids == old_meta.get("affected_subtask_ids"):
+                    return
+                meta = {**meta, **old_meta}
+            meta.update(affected_subtask_ids=affected_ids, affected_count=len(affected_ids))
+        else:
+            db.execute("UPDATE delivery_deferred_items SET status='dismissed',updated_at=? WHERE id=?",
+                       (stamp, existing["id"]))
     db.execute(
         """INSERT INTO delivery_deferred_items(
         target_day,source_kind,source_id,collapse_key,severity,urgency_rank,title,summary,url,
-        target_space,target_topic_id,reason,gate_decision_id,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        target_space,target_topic_id,reason,gate_decision_id,created_at,updated_at,
+        event_type,subject_attempt,root_subtask_id,meta_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(target_day,collapse_key) WHERE status='queued' DO UPDATE SET
         occurrence_count=occurrence_count+1, title=excluded.title, summary=excluded.summary,
-        url=excluded.url, target_space=excluded.target_space, target_topic_id=excluded.target_topic_id,
+        url=coalesce(nullif(excluded.url,''),url),
+        target_space=coalesce(excluded.target_space,target_space),
+        target_topic_id=coalesce(excluded.target_topic_id,target_topic_id),
         severity=CASE WHEN excluded.urgency_rank >= urgency_rank THEN excluded.severity ELSE severity END,
         urgency_rank=max(urgency_rank,excluded.urgency_rank), reason=excluded.reason,
-        gate_decision_id=excluded.gate_decision_id, updated_at=excluded.updated_at""",
-        (
-            _target_day(db, now),
-            c.source_kind,
-            c.source_id,
-            collapse,
-            c.severity,
-            RANK[c.severity],
-            c.title,
-            c.summary,
-            c.url,
-            c.target_space,
-            c.target_topic_id,
-            reason,
-            did,
-            stamp,
-            stamp,
-        ),
+        gate_decision_id=excluded.gate_decision_id, updated_at=excluded.updated_at,
+        event_type=excluded.event_type,subject_attempt=excluded.subject_attempt,
+        root_subtask_id=excluded.root_subtask_id,meta_json=excluded.meta_json""",
+        (day, c.source_kind, c.source_id, collapse, c.severity, RANK[c.severity],
+         meta["clean_title"], meta["plain_summary"], c.url, c.target_space, c.target_topic_id,
+         reason, did, stamp, stamp, c.event_type or "plugin.notify", c.subject_attempt,
+         c.root_subtask_id, json.dumps(meta, ensure_ascii=False)),
     )
     db.notify("briefing")
 
@@ -237,9 +381,12 @@ def _policy(db, c, now, web_online, digest):
     if c.hard_bypass:
         return "push_now", "hard_bypass", ""
     if (c.expires_at is not None and c.expires_at <= now.timestamp()) or _stale(
-        db, c.source_kind, c.subject_id
+        db, c.source_kind, c.subject_id, event_type=c.event_type,
+        subject_attempt=c.subject_attempt, meta=c.meta, now=now, admit=True,
     ):
         return "drop", "silence_veto:stale_or_resolved", ""
+    if c.meta.get("affected_subtask_ids"):
+        return "defer_morning", "dependency_chain", ""
     settings = storage.get_settings(db)
     enabled = settings["delivery_gate_enabled"] == "true"
     hours = int(settings["delivery_dedup_hours"]) if enabled else 0
@@ -446,48 +593,173 @@ def from_channel(message, *, event=None, data=None, channel_id=""):
     category = kind if kind != "plugin" else message.category
     if kind == "plugin" and category in ("approval", "manual", "todo"):
         category = "plugin"
+    title = safe_text(message.title, 120)
+    summary = safe_text(message.body, 4000)
+    meta = {}
+    attempt = root = None
+    collapse = ""
+    if kind == "subtask" and _integer_id(sid):
+        attempt = _integer_id(data.get("attempt"))
+        meta = {
+            "clean_title": safe_text(data.get("title") or title, 120),
+            "plain_summary": safe_text(
+                data.get("attention_reason") or data.get("error") or data.get("summary") or "", 500,
+            ),
+            "needs_attention": data.get("needs_attention") is True,
+            "provider": safe_text(data.get("provider") or "", 80),
+        }
+        if mid := _integer_id(data.get("decision_message_id")):
+            meta["decision_message_id"] = mid
+        if event in _SUBTASK_ALERT_EVENTS:
+            root = _integer_id(sid)
+            if data.get("is_cascade_abort") is True and (root_id := _integer_id(data.get("root_subtask_id"))):
+                abort = _object(data.get("dependency_abort"))
+                root = root_id
+                attempt = _integer_id(abort.get("root_attempt"))
+                meta = {
+                    "clean_title": safe_text(abort.get("root_title") or "", 120),
+                    "plain_summary": safe_text(abort.get("root_reason") or "", 500),
+                    "affected_subtask_ids": [int(sid)],
+                    "affected_count": 1,
+                }
+            collapse = f"subtask_chain:{root}" if event == "subtask.failed" else f"subtask:{sid}:stalled"
+    elif kind == "approval" and data.get("summary"):
+        meta["plain_summary"] = safe_text(data["summary"], 500)
     return Candidate(
         kind,
-        str(sid) if sid is not None else "",
+        str(root or sid) if sid is not None else "",
         category,
-        safe_text(message.title, 120),
-        safe_text(message.body, 4000),
+        title,
+        summary,
         message.severity if message.severity in RANK else "normal",
         safe_text(message.dedup_key, 256),
-        url=safe_text(message.url, 2048),
-        subject_id=sid,
+        url="" if meta.get("affected_subtask_ids") else safe_text(message.url, 2048),
+        subject_id=root or sid,
         channel_id=channel_id,
         hard_bypass=event == "approval.required",
+        event_type=event or "plugin.notify",
+        subject_attempt=attempt,
+        root_subtask_id=root,
+        collapse_key=collapse,
+        meta=meta,
     )
+
+
+def _actionable(item, state):
+    kind, event = item["source_kind"], item["event_type"]
+    sid = item["source_id"]
+    meta = item["meta"]
+    mid = _integer_id(meta.get("decision_message_id"))
+    if kind == "subtask":
+        if event == "subtask.stalled":
+            return "subtask_failed", {"kind": "subtask", "subtask_id": _integer_id(sid)}
+        if event == "subtask.completed" and not meta.get("needs_attention"):
+            return None
+        row = state.get("subtask", {}).get(str(sid))
+        decision = state.get("decision", {}).get(str(mid)) if mid else row
+        if decision and decision["pending"]:
+            mid = mid or row["callback_id"]
+            return "decision", {"kind": "message", "message_id": mid, "subtask_id": _integer_id(sid)}
+        if event != "subtask.completed":
+            return "subtask_failed", {"kind": "subtask", "subtask_id": _integer_id(sid)}
+    if kind == "approval":
+        return "approval", {"kind": "approval", "approval_id": sid}
+    if kind == "decision":
+        return "decision", {"kind": "message", "message_id": _integer_id(sid)}
+    if kind in ("todo", "echo"):
+        return kind, {"kind": kind, "id": _integer_id(sid)}
+    return None
 
 
 def watch_digest(db, day, *, now):
     cutoff = (now.date() - timedelta(days=7)).isoformat()
     rows = db.execute(
-        """SELECT id,source_kind,source_id,title,summary,url,severity,target_space,
-        target_topic_id,occurrence_count FROM delivery_deferred_items
-        WHERE status='queued' AND target_day BETWEEN ? AND ? ORDER BY urgency_rank DESC,updated_at DESC,id DESC""",
+        """SELECT id,source_kind,source_id,title,summary,url,severity,target_space,target_topic_id,
+                  occurrence_count,event_type,subject_attempt,root_subtask_id,meta_json
+           FROM delivery_deferred_items WHERE status='queued' AND target_day BETWEEN ? AND ?
+           ORDER BY urgency_rank DESC,updated_at DESC,id DESC""",
         (cutoff, day),
     )
-    live, stale, items = [], [], []
-    for row in rows:
-        if _stale(db, row["source_kind"], row["source_id"] or None):
-            stale.append(row["id"])
+    items = [dict(row) for row in rows]
+    for item in items:
+        item["meta"] = _object(item.pop("meta_json"))
+    state = _briefing_state(db, items, now)
+    live, stale, actionable, watches, overnight = [], [], [], [], []
+    completed = recovered = 0
+    actions_by_subtask = {}
+    for item in items:
+        kind, sid, event, meta = (item[key] for key in ("source_kind", "source_id", "event_type", "meta"))
+        if _item_stale(item, state):
+            stale.append(item["id"])
+            row = state.get("subtask", {}).get(str(sid)) if kind == "subtask" else None
+            if row and row["status"] == "done":
+                completed += int(event == "subtask.completed" and row["attempt"] == item["subject_attempt"])
+                recovered += int(event in _SUBTASK_ALERT_EVENTS and row["attempt"] != item["subject_attempt"])
+            continue
+        live.append(item["id"])
+        item["title"] = meta.get("clean_title") or clean_briefing_title(item["title"]) or i18n.ui_text(db, "morning.digest")
+        item["summary"] = meta.get("plain_summary", _plain_summary(item["summary"]))
+        affected = set(meta.get("affected_subtask_ids", ()))
+        if action := _actionable(item, state):
+            item["item_kind"], item["target"] = action
+            item["live_status"] = "open"
+            item["affected_count"] = len(affected)
+            if kind == "subtask":
+                if sid in actions_by_subtask:
+                    existing, ids = actions_by_subtask[sid]
+                    ids.update(affected)
+                    existing["affected_count"] = len(ids)
+                    continue
+                actions_by_subtask[sid] = (item, affected)
+            item["meta"] = {key: meta[key] for key in ("needs_attention", "decision_message_id") if key in meta}
+            if item["target"]["kind"] == "message":
+                item["meta"]["decision_message_id"] = item["target"]["message_id"]
+            actionable.append(item)
+        elif kind == "custom_watch" and event != "watch.paused":
+            item.pop("meta")
+            watches.append(item)
         else:
-            live.append(row["id"])
-            if len(items) < 8:
-                items.append({**dict(row), "summary": row["summary"][:500]})
-    section = (
-        {
+            item.pop("meta")
+            completed += int(event == "subtask.completed" or kind == "local_trigger")
+            overnight.append(item)
+    section = None
+    if live or completed or recovered or any(item["source_kind"] in ("subtask", "decision", "approval", "todo", "echo") for item in items):
+        section = {
             "kind": "watch_digest",
-            "title": "昨夜汇总与盯梢变化",
-            "items": items,
-            "overflow_count": len(live) - len(items),
+            "schema_version": 2,
+            "actionable": actionable[:8],
+            "watches": watches[:8],
+            "overnight": {
+                "completed_count": completed, "recovered_count": recovered,
+                "dismissed_stale_count": len(stale), "items": overnight[:5],
+                "overflow_count": max(0, len(overnight) - 5),
+            },
+            "overflow_count": max(0, len(actionable) - 8) + max(0, len(watches) - 8),
         }
-        if items
-        else None
-    )
     return section, live, stale
+
+
+def reconcile_briefing_digests(db, sections):
+    """Annotate v2 snapshots in memory, leaving the original message JSON intact."""
+    def valid_items(value, limit):
+        return [
+            item for item in value if isinstance(item, dict)
+            and all(isinstance(item.get(key), str) for key in ("source_kind", "title"))
+        ][:limit] if isinstance(value, list) else []
+
+    actionable = []
+    for section in sections:
+        section["actionable"] = valid_items(section.get("actionable"), 8)
+        section["watches"] = valid_items(section.get("watches"), 8)
+        overnight = _object(section.get("overnight"))
+        overnight["items"] = valid_items(overnight.get("items"), 5)
+        section["overnight"] = overnight
+        for item in section["actionable"]:
+            if item.get("live_status") != "resolved":
+                actionable.append(item)
+    state = _briefing_state(db, actionable, local_now())
+    for item in actionable:
+        item["live_status"] = "resolved" if _item_stale(item, state) else "open"
 
 
 def consume_digest(db, day, mid, now, live, stale):

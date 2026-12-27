@@ -253,7 +253,7 @@ def test_human_gate_allows_a_new_attempt_and_all_done_resets_it(source):
 @pytest.mark.parametrize(("terminal_path", "status", "receipt"), [
     pytest.param("finish", "failed", "本次验证受阻。", id="finish"),
     pytest.param("cancel", "cancelled", "已停止这项后台任务。", id="cancel"),
-    pytest.param("claim", "failed", "已中止下游任务", id="claim"),
+    pytest.param("claim", "failed", "因前置任务「准备材料」未成功，已暂停此步骤", id="claim"),
     pytest.param("recover", "failed", "服务重启，原待确认操作已取消", id="recover"),
 ])
 def test_inline_breaker_keeps_terminal_reply_on_original_message(source, tmp_path, terminal_path, status, receipt):

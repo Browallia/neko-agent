@@ -370,17 +370,27 @@ class CodexAppServerAdapter:
     async def probe_health(self) -> RuntimeHealth:
         if not self.is_configured():
             return RuntimeHealth(False, "not_installed", "未检测到 codex CLI")
+        proc = None
+        stage = "startup"
         try:
             async with (
                 asyncio.timeout(8),
-                managed_process(self._command(allow_native_tools=False, auxiliary=True), "/", self._env()) as proc,
+                managed_process(
+                    self._command(allow_native_tools=False, auxiliary=True),
+                    "/",
+                    self._env(),
+                    capture_stderr=True,
+                ) as proc,
             ):
+                stage = "initialize"
                 rpc = await self._initialize(proc)
+                stage = "account/read"
                 account = await rpc.request("account/read", {"refreshToken": False})
                 requires_auth = bool(account.get("requiresOpenaiAuth", True))
                 if self.profile and requires_auth:
                     # Some CLI versions recover from invalid config using their default provider.
                     # Never route an isolated profile through a personal OpenAI account.
+                    logger.warning("Codex health probe failed: isolated profile was not accepted")
                     return RuntimeHealth(False, "unavailable", "本机 Codex 未接受隔离配置，请检查 wire_api 与模型目录")
                 has_account = bool(account.get("account"))
                 ready = has_account or not requires_auth
@@ -397,7 +407,15 @@ class CodexAppServerAdapter:
                     "需要执行 codex login 登录",
                     auth_required=True,
                 )
-        except (OSError, ValueError, TimeoutError, RuntimeFailure):
+        except (OSError, ValueError, TimeoutError, RuntimeFailure) as exc:
+            # CLI output and exception text can contain arbitrary credentials.
+            logger.warning(
+                "Codex health probe failed: stage=%s timeout=%s returncode=%s stderr_present=%s",
+                stage,
+                isinstance(exc, TimeoutError),
+                proc.returncode if proc is not None else None,
+                bool(getattr(proc, "stderr_tail", b"")),
+            )
             return RuntimeHealth(False, "unavailable", "Codex app-server 暂不可用")
 
     async def rate_limits(self) -> dict[str, Any]:

@@ -634,6 +634,7 @@ def _finish(
                         notify_policy="morning_only",
                         subject_id=sid,
                         collapse_key=f"custom_watch:{sid}:noise",
+                        event_type="watch.paused",
                     ),
                     now=now,
                 )
@@ -849,6 +850,7 @@ async def _run_claimed(spec, rid, start):
         spec["target_space"],
         spec["target_topic_id"],
         subject_id=sid,
+        event_type="watch.changed",
     )
     data, decision = await finish(
         "",

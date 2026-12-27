@@ -110,3 +110,13 @@ def ensure_schema(db):
            ON delivery_deferred_items(status,target_day,urgency_rank DESC,updated_at DESC)""",
     ):
         db.execute(sql)
+
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(delivery_deferred_items)")}
+    for name, definition in (
+        ("event_type", "TEXT NOT NULL DEFAULT ''"),
+        ("subject_attempt", "INTEGER"),
+        ("root_subtask_id", "INTEGER"),
+        ("meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ):
+        if name not in columns:
+            db.execute(f"ALTER TABLE delivery_deferred_items ADD COLUMN {name} {definition}")

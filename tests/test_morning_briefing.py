@@ -7,8 +7,9 @@ from test_semantic_routing import client, env_home  # noqa: F401
 from test_topics_and_dreaming import add_turn
 
 from backend.agent import compaction
-from backend.core import events, storage, todos
+from backend.core import delivery_gate, events, storage, todos
 from backend.knowledge import dreaming, routines
+from backend.plugins.sdk import NotificationMessage
 
 NOW = datetime(2026, 12, 19, 8, tzinfo=UTC)
 
@@ -346,6 +347,51 @@ def test_morning_feed_sections_task_state_and_context(client):  # noqa: F811
     assert sections()["todos"]["items"][0] == {
         **feed["todos"]["items"][0], "done": True, "archived": True,
     }
+
+
+def test_morning_feed_cover_inputs_follow_live_actionable_totals(client, monkeypatch):  # noqa: F811
+    now = NOW.replace(hour=8)
+    day = now.date().isoformat()
+    monkeypatch.setattr(delivery_gate, "local_now", lambda: now)
+    with storage.database() as db:
+        todo_ids = [add_turn(db, now, title) for title in ("补写发布说明", "检查线上日志")]
+        db.executemany("INSERT INTO tasks(source_msg_id,status) VALUES (?,'todo')", [(mid,) for mid in todo_ids])
+        echo_id = db.execute(
+            "INSERT INTO decision_echoes(decision_quote,due_date,created_at) VALUES ('检查发布效果',?,?)",
+            (day, day),
+        ).lastrowid
+        task_ids = [
+            db.execute(
+                """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,created_at,status)
+                   VALUES (?,?,'','codex','test',?,'failed')""",
+                (todo_ids[0], title, now.isoformat()),
+            ).lastrowid
+            for title in ("复查部署", "复查构建")
+        ]
+        for tid in task_ids:
+            notice = delivery_gate.from_channel(NotificationMessage("Failed", ""), event="subtask.failed",
+                                                data={"subtask_id": tid, "attempt": 1})
+            assert delivery_gate.evaluate(db, notice, now=now.replace(hour=2)).disposition == "defer_morning"
+        mid = routines._publish_morning_message(db, now, day)
+
+    def visible_ids():
+        res = client.get(f"/api/messages/{mid}")
+        assert res.status_code == 200
+        sections = {s["kind"]: s for s in res.json()["morning_briefing"]["sections"]}
+        return (
+            {i["target"]["subtask_id"] for i in sections["watch_digest"]["actionable"] if i["live_status"] == "open"},
+            {i["id"] for i in sections["todos"]["items"] if not i["done"] and not i.get("archived")},
+            {i["id"] for i in sections["echoes"]["items"]},
+        )
+
+    visible = visible_ids()
+    assert visible == (set(task_ids), set(todo_ids), {echo_id})
+    assert sum(map(len, visible)) == 5
+    with storage.database() as db:
+        db.executemany("UPDATE subtasks SET status='queued',attempt=2 WHERE id=?", [(tid,) for tid in task_ids])
+    visible = visible_ids()
+    assert visible == (set(), set(todo_ids), {echo_id})
+    assert sum(map(len, visible)) == 3
 
 
 def test_briefing_proposals_reconcile_with_dreaming_after_resolution_and_expiry(client, monkeypatch):  # noqa: F811

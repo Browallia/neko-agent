@@ -77,13 +77,13 @@ test("briefing is rendered only within the main message feed", () => {
   assert.match(feed, /visible\.map[\s\S]+?if \(t\.morning_briefing\)[\s\S]+?data-turn-id=\{t\.id\}[\s\S]+?<MorningBriefingCard/);
 });
 
-test("an empty sections array shows the body placeholder", (t) => {
+test("an empty sections array shows the all-clear capsule", (t) => {
   const { container, render } = mount(t);
   render(createElement(MorningBriefingCard, { ...actions, briefing: empty }));
-  assert.equal(container.querySelector(".morning-empty")?.textContent, "今日暂无待办或跟进事项");
+  assert.equal(container.querySelector(".morning-all-clear")?.textContent, "今早暂无需要立刻处理的事");
 });
 
-test("filtered sections show the placeholder and the footer holds the only time adjustment", (t) => {
+test("filtered sections show the all-clear capsule and the footer holds the only time adjustment", (t) => {
   const { container, render } = mount(t);
   let opened = 0;
   render(createElement(MorningBriefingCard, {
@@ -100,10 +100,10 @@ test("filtered sections show the placeholder and the footer holds the only time 
   }));
   assert.match(container.querySelector("h2")!.textContent!, /晨间简报 · 12月19日 周六/);
   assert.equal(container.querySelector(".morning-section, .morning-reminder"), null);
-  assert.equal(container.querySelector(".morning-empty")?.textContent, "今日暂无待办或跟进事项");
+  assert.equal(container.querySelector(".morning-all-clear")?.textContent, "今早暂无需要立刻处理的事");
   const schedule = container.querySelectorAll<HTMLButtonElement>(".morning-footer button");
   assert.deepEqual(Array.from(schedule, (button) => button.textContent), [
-    "查看完整 Dreaming", "每日 08:30 推送 · 调整时间",
+    "查看完整 Dreaming", "每日 08:30 推送 · 调整",
   ]);
   assert.equal(container.querySelectorAll("button").length, 2);
   act(() => schedule[1].click());
@@ -130,9 +130,9 @@ test("populated briefing sections link to their destinations", (t) => {
   assert.equal(container.querySelector(".morning-empty"), null);
   assert.match(container.querySelector(".morning-echoes h3")?.textContent ?? "", /回看 Echo.*1 条到期/);
   const buttons = [...container.querySelectorAll<HTMLButtonElement>(".morning-topic, .morning-reminder")];
-  assert.deepEqual(buttons.map((button) => button.textContent?.trim()), ["去复盘", "工作 发布", "2 条提案待确认"]);
+  assert.deepEqual(buttons.map((button) => button.textContent?.trim()), ["去复盘", "2 条提案待确认", "工作 发布"]);
   act(() => buttons.forEach((button) => button.click()));
-  assert.deepEqual(calls, [7, "work", "proposals"]);
+  assert.deepEqual(calls, [7, "proposals", "work"]);
 });
 
 test("morning proposals show two previews, expand, and share Dreaming resolution actions", async (t) => {
@@ -404,7 +404,7 @@ test("wiki section shows the first two pages and expands or collapses the remain
   const titles = () => Array.from(list.querySelectorAll(".morning-wiki-title"), (item) => item.textContent);
 
   assert.deepEqual(titles(), ["Wiki 1", "Wiki 2"]);
-  assert.equal(toggle.textContent, "展开其余 2 篇");
+  assert.equal(toggle.querySelector(".morning-wiki-more-desktop")?.textContent, "查看其余 2 篇");
   assert.equal(toggle.getAttribute("aria-expanded"), "false");
   assert.equal(toggle.getAttribute("aria-controls"), list.id);
   act(() => toggle.click());
@@ -413,7 +413,7 @@ test("wiki section shows the first two pages and expands or collapses the remain
   assert.equal(toggle.getAttribute("aria-expanded"), "true");
   act(() => toggle.click());
   assert.deepEqual(titles(), ["Wiki 1", "Wiki 2"]);
-  assert.equal(toggle.textContent, "展开其余 2 篇");
+  assert.equal(toggle.querySelector(".morning-wiki-more-desktop")?.textContent, "查看其余 2 篇");
 });
 
 test("wiki section renders pages, opens page detail, deletes with two-step confirm, and supports Dreaming curation rollback", async (t) => {
@@ -474,7 +474,7 @@ test("wiki section renders pages, opens page detail, deletes with two-step confi
   }));
 
   // Header + pill + curation summary
-  assert.match(container.querySelector(".morning-wiki-header h3")!.textContent!, /昨夜 Dreaming\s*更新 2 篇 Wiki/);
+  assert.match(container.querySelector(".morning-wiki-header h3")!.textContent!, /昨夜 Dreaming\s*更新 2 篇笔记/);
   assert.match(
     container.querySelector(".morning-wiki-curation-text")!.textContent!,
     /昨夜 Dreaming 合并 2 篇 · 清理 3 篇/,
@@ -483,20 +483,21 @@ test("wiki section renders pages, opens page detail, deletes with two-step confi
   // Clicking a wiki item opens page detail
   const openButtons = container.querySelectorAll<HTMLButtonElement>(".morning-wiki-open");
   assert.equal(openButtons.length, 2);
-  assert.equal(container.querySelector(".morning-wiki-toggle"), null);
+  assert.equal(container.querySelector(".morning-wiki-more")?.getAttribute("data-mobile-only"), "true");
   act(() => openButtons[0].click());
   assert.deepEqual(openedPages, [11]);
 
   // Two-step delete confirmation removes the item smoothly without refreshing the whole page
-  const deleteButtons = container.querySelectorAll<HTMLButtonElement>(".morning-wiki-delete-btn");
+  const deleteButtons = container.querySelectorAll<HTMLButtonElement>(".morning-wiki-menu");
   assert.equal(deleteButtons.length, 2);
   act(() => deleteButtons[0].click());
+  act(() => container.querySelector<HTMLButtonElement>(".morning-wiki-confirm-delete")?.click());
   const confirmDel = container.querySelector<HTMLButtonElement>(".morning-wiki-confirm-delete");
   assert.equal(confirmDel?.textContent, "确认删除");
   await act(async () => { confirmDel!.click(); });
   assert.deepEqual(deletedPages, [11]);
   assert.equal(container.querySelectorAll(".morning-wiki-item").length, 1);
-  assert.match(container.querySelector(".morning-wiki-header h3")!.textContent!, /昨夜 Dreaming\s*更新 1 篇 Wiki/);
+  assert.match(container.querySelector(".morning-wiki-header h3")!.textContent!, /昨夜 Dreaming\s*更新 1 篇笔记/);
 
   // Two-step rollback confirmation invokes rollbackWiki with rollback_sha
   const rollbackBtn = container.querySelector<HTMLButtonElement>(".morning-wiki-rollback-btn");
@@ -690,7 +691,7 @@ test("the daily spread orders sections independent of API order and anchors the 
   ] };
   render(createElement(MorningBriefingCard, { ...actions, briefing, askPrompt: ask, openPluginDetail: detail }));
   assert.equal(container.querySelector(".morning-columns > div:first-child > :first-child blockquote")?.textContent, "晨跑一周");
-  const right = container.querySelector(".morning-columns > div:last-child > :first-child")!;
+  const right = container.querySelector(".morning-columns > div:last-child > .morning-plugin-section")!;
   assert.equal(right.querySelectorAll(".briefing-plugin-metric").length, 3);
   assert.equal(right.querySelectorAll(".briefing-trend circle").length, 7);
   assert.equal(right.querySelector(".briefing-trend-axis")?.textContent, "五六日一二三四");
@@ -703,7 +704,7 @@ test("the daily spread orders sections independent of API order and anchors the 
   assert.equal(ask.mock.calls[0].arguments[0], "看看睡眠");
 });
 
-test("deferred watches show merged counts and put extra rows behind a disclosure", (t) => {
+test("legacy watch digests retain safe links, merged counts and an overnight disclosure", (t) => {
   const { container, render } = mount(t);
   const prompts: string[] = [];
   render(createElement(MorningBriefingCard, {
@@ -715,12 +716,12 @@ test("deferred watches show merged counts and put extra rows behind a disclosure
       { id: 4, source_kind: "custom_watch", title: "第四条" },
     ] }] },
   }));
-  const section = container.querySelector(".watch-digest")!;
-  assert.equal(section.querySelector("h3")?.textContent, "昨夜汇总与盯梢变化");
+  const section = container.querySelector(".morning-watch")!;
+  assert.match(section.querySelector("h3")?.textContent ?? "", /盯梢与昨夜动态.*2 条新动态/);
   assert.match(section.textContent!, /合并 3 次/);
-  assert.match(section.textContent!, /还有 2 条延后提醒/);
+  assert.match(section.textContent!, /另有 2 条未列出/);
   assert.equal(section.querySelector("details")?.open, false);
-  assert.match(section.querySelector("details")?.textContent ?? "", /展开其余 1 条.*第四条/);
+  assert.match(section.querySelector("details")?.textContent ?? "", /昨夜后台完成 1 项.*本机记录/);
   assert.equal(section.querySelectorAll("a").length, 1);
   assert.equal(section.querySelector("a")?.href, "https://example.com/books");
   act(() => section.querySelector("button")?.click());
