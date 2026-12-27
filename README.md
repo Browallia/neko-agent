@@ -255,6 +255,8 @@ Common settings are listed below. For the full parameter list and precedence rul
 
 ### Development & Testing
 
+> Before opening a Pull Request, please read the **[Contributing Guide](CONTRIBUTING.md)** ([简体中文](CONTRIBUTING.zh-CN.md)) and run a self-review against the pre-PR checklist.
+
 ```bash
 # Install lint and test dependencies
 .venv/bin/python -m pip install ruff pytest
@@ -278,5 +280,5 @@ Common settings are listed below. For the full parameter list and precedence rul
 
 - **Deployment & Ops**: [Deployment & Operations Guide](docs/deployment-and-ops.md) (health probes, `systemd`/`launchd`/`runit` supervision, update/rollback troubleshooting, and maintainer [Release Process](docs/deployment-and-ops.md#版本发布流程维护者))
 - **Plugin Ecosystem**: [Official Plugin Repository (Browallia/neko-plugins)](https://github.com/Browallia/neko-plugins) (MIT), [Plugin SDK Guide](docs/plugin-sdk.md), [Runtime Provider Plugin Guide](docs/runtime-providers.md)
-- **Contributing**: Issues and Pull Requests are welcome. Before opening a PR, make sure backend `ruff check` / `pytest` and frontend `npm run build` / `npm test` pass, and never commit real secrets or local absolute paths in code, tests, or docs.
+- **Contributing**: Issues and Pull Requests are welcome. Please read the **[Contributing Guide](CONTRIBUTING.md)** ([简体中文](CONTRIBUTING.zh-CN.md)) and complete a self-review against the [PR checklist](.github/PULL_REQUEST_TEMPLATE.md) before opening a PR (including passing backend `ruff check` / `pytest`, frontend `tsc` / `npm run build` / `npm test`, and never committing real secrets or local absolute paths).
 - **License**: Open-sourced under the [Apache-2.0](LICENSE) license.
