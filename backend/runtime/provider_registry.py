@@ -540,13 +540,15 @@ class RuntimeProviderRegistry:
     async def remove_plugin(self, plugin_id):
         await self.close(self.detach(plugin_id))
 
-    async def close(self, retired):
+    async def close(self, retired, *, cleanup_profiles=True):
         async def drain(r):
             with self._lock:
                 tasks = self._draining.pop(id(r), ())
             await asyncio.gather(*tasks, return_exceptions=True)
 
             async def cleanup(entry=r):
+                if not cleanup_profiles:
+                    return
                 pid = entry.descriptor.provider_id
                 new = self.get(pid)
                 if (

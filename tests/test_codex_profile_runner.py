@@ -1,17 +1,20 @@
 import asyncio
 import json
 import secrets
+import shutil
 import stat
 import tomllib
 from dataclasses import replace
 
 import pytest
 
-from backend.core import config
+from backend.core import config, storage
+from backend.plugins.manager import PluginManager
 from backend.plugins.sdk import CodexProfileSpec, ModelDescriptor
 from backend.plugins.secrets import ScopedVault, SecretStore, redact
 from backend.runtime import runners
 from backend.runtime.codex_profiles import HostCodexProfileFactory
+from backend.runtime.provider_registry import registry
 
 
 @pytest.fixture
@@ -64,7 +67,8 @@ def test_catalog_and_symlink_guards(tmp_path, setup):
         factory.create_adapter(spec())
 
 
-def test_isolated_app_server(tmp_path, monkeypatch, setup):
+@pytest.mark.parametrize("missing", ["home", "config.toml", "models_catalog.json"])
+def test_isolated_app_server(tmp_path, monkeypatch, setup, missing):
     monkeypatch.setattr(config, "codex_provider", lambda: pytest.fail("profile read host provider"))
     factory, sentinel, vault = setup
     stamp = sentinel.stat().st_mtime_ns
@@ -101,8 +105,11 @@ def test_isolated_app_server(tmp_path, monkeypatch, setup):
     cli = tmp_path / "fake-codex"
     cli.write_text("""#!/usr/bin/env python3
 import json, os, sys
+from pathlib import Path
 assert 'OPENAI_API_KEY' not in os.environ and os.environ['NEKO_CODEX_PROFILE_KEY'] == os.environ['NEKO_CODEX_HDR_0']
 assert os.environ['CODEX_HOME'].endswith('/example-plugin/example-profile')
+home = Path(os.environ['CODEX_HOME'])
+assert (home / 'config.toml').is_file() and (home / 'models_catalog.json').is_file()
 for line in sys.stdin:
     m = json.loads(line)
     if 'id' not in m: continue
@@ -118,8 +125,24 @@ for line in sys.stdin:
     cli.chmod(0o700)
     monkeypatch.setattr(config, "CODEX_BIN", str(cli))
 
+    def delete_profile_files():
+        if missing == "home":
+            shutil.rmtree(home)
+        else:
+            (home / missing).unlink()
+
+    expected = {path.name: path.read_bytes() for path in home.iterdir()}
+
     async def run():
+        delete_profile_files()
+        assert (await adapter.probe_health()).status == "ready"
+        assert {name: (home / name).read_bytes() for name in expected} == expected
+
+        stamps = {name: (home / name).stat().st_mtime_ns for name in expected}
         assert (await adapter.probe_health()).available
+        assert {name: (home / name).stat().st_mtime_ns for name in expected} == stamps
+
+        delete_profile_files()
 
         async def progress(_):
             pass
@@ -284,10 +307,131 @@ def test_alias_ancestor_allowed_but_target_links_rejected(tmp_path, setup):
     data.write_text('[{"id":"sample"}]')
     assert catalog(data) == [{"id": "sample"}]
     factory = HostCodexProfileFactory(alias / factory.root.name, factory.plugin_id)
-    home = factory.create_adapter(spec(model_catalog_path=data))._codex_home()
+    adapter = factory.create_adapter(spec(model_catalog_path=data))
+    home = adapter._codex_home()
     assert stat.S_IMODE((home / "models_catalog.json").stat().st_mode) == 0o600
     (home / "config.toml").unlink()
     (home / "config.toml").symlink_to(data)
+    with pytest.raises(ValueError, match="unsafe profile files"):
+        adapter._env()
     with pytest.raises(ValueError):
         factory.create_adapter(spec())
     assert catalog(data) == [{"id": "sample"}]
+
+
+def test_probe_failure_warns_without_child_output(tmp_path, monkeypatch, setup, caplog):
+    factory, _, vault = setup
+    registered_credential = secrets.token_urlsafe(24)
+    unknown_credential = "arbitrary-unregistered-test-credential"
+    asyncio.run(vault.set("example", registered_credential))
+    adapter = factory.create_adapter(
+        spec(auth_mode="api_key", api_key_secret_name="example")
+    )
+    cli = tmp_path / "fake-codex"
+    cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        "print(os.environ['NEKO_CODEX_PROFILE_KEY'], file=sys.stderr)\n"
+        f"print({unknown_credential!r}, file=sys.stderr)\n"
+        "sys.exit(7)\n"
+    )
+    cli.chmod(0o700)
+    monkeypatch.setattr(config, "CODEX_BIN", str(cli))
+
+    health = asyncio.run(adapter.probe_health())
+
+    assert not health.available and health.status == "unavailable"
+    assert "stage=initialize" in caplog.text
+    assert "returncode=7 stderr_present=True" in caplog.text
+    assert registered_credential not in caplog.text + health.detail
+    assert unknown_credential not in caplog.text + health.detail
+
+
+@pytest.mark.parametrize("action", ["close", "disable", "uninstall"])
+def test_profile_directory_follows_plugin_lifecycle(tmp_path, monkeypatch, setup, action):
+    factory, _, _ = setup
+    monkeypatch.setattr(config, "ROOT", factory.root)
+    monkeypatch.setattr(storage, "ROOT", factory.root)
+    monkeypatch.setattr(storage, "MEM", factory.root / "memory")
+    storage.init()
+    source = tmp_path / factory.plugin_id
+    source.mkdir()
+    manifest = dict(
+        id=factory.plugin_id,
+        schema_version="1.0",
+        name="Example",
+        description="Example profile plugin",
+        version="0.1.0",
+        author={"name": "Example"},
+        license="MIT",
+        min_pa_version="1.1.0",
+        runtime={"type": "python_inproc", "entry": "plugin:Plugin"},
+        capabilities=["runtime_provider"],
+        permissions=["runtime:provider", "runtime:codex_profile"],
+        runtime_providers={"supports_codex_profile": True},
+    )
+    (source / "plugin.json").write_text(json.dumps(manifest))
+    (source / "plugin.py").write_text("""from backend.plugins.sdk import (
+    CodexProfileSpec, ModelDescriptor, PluginBase, ProviderCapabilities,
+    ProviderDescriptor, ProviderHealth,
+)
+
+class Provider:
+    def __init__(self, profiles):
+        self.runner = profiles.create_adapter(
+            CodexProfileSpec("example-profile", "Example", "https://example.com/v1")
+        )
+
+    def descriptor(self):
+        return ProviderDescriptor(
+            self.runner.name, "Example",
+            capabilities=ProviderCapabilities(execution_kind="codex_profile"),
+        )
+
+    async def list_models(self):
+        return [ModelDescriptor("sample")]
+
+    async def health_check(self):
+        return ProviderHealth(True, "ready")
+
+    def create_runner(self):
+        return self.runner
+
+    async def aclose(self):
+        pass
+
+class Plugin(PluginBase):
+    async def get_runtime_providers(self):
+        return [Provider(self.ctx.codex_profiles)]
+""")
+
+    async def run():
+        manager = PluginManager(factory.root, builtins=tmp_path / "empty")
+        await manager.start()
+        try:
+            state = await manager.external("local", str(source), factory.plugin_id)
+            await manager.enable(
+                factory.plugin_id, True, state["fingerprint"], confirm=True
+            )
+            entry = registry.get("example-profile")
+            home = entry.provider.runner.profile.codex_home
+            profile_config = home / "config.toml"
+            assert profile_config.is_file()
+            session = home / "test-session"
+            session.write_text("session data")
+
+            if action == "close":
+                await manager.close()
+                assert profile_config.is_file()
+                assert session.read_text() == "session data"
+            elif action == "disable":
+                await manager.enable(factory.plugin_id, False)
+                assert not home.exists()
+            else:
+                await manager.uninstall(factory.plugin_id)
+                assert not home.exists()
+            assert registry.get("example-profile") is None
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
