@@ -38,8 +38,14 @@ it("does not commit an outdated language import", async () => {
 
 it("has unique, complete domains and matching placeholders, without translating interpolated content", async () => {
   const { default: english } = await import("../src/i18n/en");
-  const domains = import.meta.glob<string[]>("../src/i18n/zh/*.ts", { eager: true, import: "default" });
-  const keys = Object.values(domains).flat();
+  const chineseDomains = import.meta.glob<string[]>("../src/i18n/zh/**/*.ts", { eager: true, import: "default" });
+  const englishDomains = import.meta.glob<Record<string, string>>("../src/i18n/en/**/*.ts", { eager: true, import: "default" });
+  const counterpart = (path: string) => path.replace("/zh/", "/en/");
+  expect(Object.keys(englishDomains).sort()).toEqual(Object.keys(chineseDomains).map(counterpart).sort());
+  for (const [path, keys] of Object.entries(chineseDomains)) {
+    expect(Object.keys(englishDomains[counterpart(path)]).sort(), path).toEqual([...keys].sort());
+  }
+  const keys = Object.values(chineseDomains).flat();
   expect(Object.keys(english).sort()).toEqual(keys.sort());
   const slots = (text: string) => text.match(/\{\d+\}/g)?.sort() ?? [];
   for (const [key, text] of Object.entries(english)) {
