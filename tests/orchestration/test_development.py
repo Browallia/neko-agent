@@ -1,7 +1,6 @@
 """Worker trust follows the task, never tool arguments or a retry anchor."""
 
 import asyncio
-import json
 import os
 import subprocess
 import sys
@@ -10,10 +9,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from backend.core import storage
+from backend.core import config
 from backend.runtime import development
 from backend.runtime.adapters import agy, codex, dsh_config
-from backend.runtime.adapters.base import RuntimeFailure, RuntimeTurn
+from backend.runtime.adapters.base import RuntimeTurn
 from backend.runtime.local_tools import LocalTools
 from backend.safety import broker, policy
 
@@ -26,7 +25,6 @@ def repo(harness, monkeypatch):
     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
                     "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "base"],
                    cwd=path, check=True)
-    monkeypatch.setenv("NEKO_SUBTASK_DEV_ROOTS", str(path))
     return path
 
 
@@ -44,41 +42,18 @@ def test_direct_code_task(harness, repo, provider):
         assert turn.workdir == task["workdir"]
 
 
-def test_system_input_and_later_user_anchor_cannot_grant(harness, repo):
-    with storage.database() as db:
-        db.execute("UPDATE messages SET system_record=1 WHERE id=?", (harness.source,))
-    tid = harness.dispatch(workdir=str(repo), task_kind="code")
-    mid = harness.new_source()
-    with storage.database() as db:
-        db.execute("UPDATE subtasks SET anchor_message_id=? WHERE id=?", (mid, tid))
+def test_existing_read_only_setting_wins(harness, repo, monkeypatch):
+    monkeypatch.setattr(config, "CODEX_SANDBOX", "read-only")
+    harness.dispatch(workdir=str(repo), task_kind="code")
     asyncio.run(harness.step_subtask())
     turn = harness.adapters["codex"].turns[-1]
     assert not turn.development and turn.sandbox == "read-only"
 
 
-def test_revalidate_every_attempt(harness, repo, monkeypatch):
-    tid = harness.dispatch(workdir=str(repo), task_kind="code")
-    task = harness.row(tid)
-    context = json.loads(task["retry_context"])
-    task.update(attempt=2, target_provider="claude")
-    development.prepare(task, context)
-    assert task["_development"]
-    other = repo.with_name("another")
-    other.mkdir()
-    task["workdir"] = str(other)
-    with pytest.raises(RuntimeFailure):
-        development.prepare(task.copy(), context)
-    task["_isolated_checkout"] = True
-    development.prepare(task, context)
-    assert task["workdir"] == str(other)
-    monkeypatch.delenv("NEKO_SUBTASK_DEV_ROOTS")
-    with pytest.raises(RuntimeFailure):
-        development.prepare(task, context)
-    monkeypatch.setenv("NEKO_SUBTASK_DEV_ROOTS", str(repo))
-    repo.rename(repo.with_name("old"))
-    repo.mkdir()
-    with pytest.raises(RuntimeFailure):
-        development.prepare(task, context)
+def test_other_workers_keep_their_environment(harness, repo):
+    harness.dispatch(workdir=str(repo), task_kind="simple")
+    asyncio.run(harness.step_subtask())
+    assert not harness.adapters["codex"].turns[-1].development
 
 
 @pytest.mark.parametrize("mode", ["design", "review", "research"])
@@ -90,14 +65,15 @@ def test_non_execution_never_gains_development_tools(harness, repo, mode):
 
 
 def test_environment_is_additive_and_adapter_specific(monkeypatch, repo):
-    monkeypatch.setenv("NEKO_SUBTASK_PATH", os.pathsep.join([".", str(repo)]))
+    (repo / "bin").mkdir()
+    monkeypatch.setenv("JAVA_HOME", str(repo))
     monkeypatch.setenv("UNRELATED_SECRET", "should-not-leak")
     monkeypatch.setenv("GH_TOKEN", "no-write-token")
     monkeypatch.setattr(dsh_config, "credentials", lambda: ("provider-only", "", "custom"))
     turn = RuntimeTurn(messages=[], development=True, subtask_id=11, allow_native_tools=True,
                        sandbox="workspace-write")
     for env in (agy._turn_env(turn), dsh_config.env(turn)):
-        assert str(repo) in env["PATH"].split(os.pathsep)
+        assert str(repo / "bin") in env["PATH"].split(os.pathsep)
         assert "." not in env["PATH"].split(os.pathsep)
         assert "GH_TOKEN" not in env and "UNRELATED_SECRET" not in env
     assert dsh_config.env(turn)["DEEPSEEK_API_KEY"] == "provider-only"
@@ -106,8 +82,12 @@ def test_environment_is_additive_and_adapter_specific(monkeypatch, repo):
 
 
 def test_native_approval_scoped_to_live_command(harness, repo, monkeypatch):
-    ask = AsyncMock(return_value=SimpleNamespace(approved=True))
-    monkeypatch.setattr(broker, "get_approval_broker", lambda: SimpleNamespace(request_and_wait=ask))
+    ask = AsyncMock(return_value=SimpleNamespace(approved=True, token="once"))
+    tokens = ["once"]
+    def consume(token, fingerprint):
+        return bool(fingerprint and tokens and tokens.pop() == token)
+    monkeypatch.setattr(broker, "get_approval_broker", lambda: SimpleNamespace(
+        request_and_wait=ask, verify_and_consume_token=consume))
     turn = RuntimeTurn(messages=[], workdir=str(repo), subtask_id=24, development=True)
     ctx = policy.SafetyContext(scope_type="subtask", subtask_id=24, subtask_attempt=2, workdir=str(repo))
     params = dict(command="npm test", itemId="i", threadId="t", turnId="u", cwd=str(repo))
@@ -122,6 +102,7 @@ def test_native_approval_scoped_to_live_command(harness, repo, monkeypatch):
         assert not check(command="rm -rf /")
         assert check()
         assert ask.await_count == 1
+        assert not check()  # a consumed grant cannot authorize a second command
         ask.return_value.approved = False
         assert not check()
 
@@ -150,7 +131,7 @@ def test_native_command_protocol(repo, monkeypatch):
     cli = repo.parent / "fake-codex"
     cli.write_text("""#!/usr/bin/env python3
 import json, os, sys
-assert 'sandbox_workspace_write.network_access=true' in sys.argv
+assert 'sandbox_workspace_write.network_access=true' not in sys.argv
 assert os.environ['NEKO_SUBTASK_ID'] == '7'
 assert 'GH_TOKEN' not in os.environ
 for line in sys.stdin:
@@ -178,8 +159,12 @@ for line in sys.stdin:
     monkeypatch.setattr(config, "CODEX_BIN", str(cli))
     monkeypatch.setattr(config, "CODEX_HOME", repo.parent / "account", raising=False)
     monkeypatch.setattr(config, "codex_provider", lambda: None)
-    ask = AsyncMock(return_value=SimpleNamespace(approved=True))
-    monkeypatch.setattr(broker, "get_approval_broker", lambda: SimpleNamespace(request_and_wait=ask))
+    ask = AsyncMock(return_value=SimpleNamespace(approved=True, token="once"))
+    tokens = ["once"]
+    def consume(token, fingerprint):
+        return bool(fingerprint and tokens and tokens.pop() == token)
+    monkeypatch.setattr(broker, "get_approval_broker", lambda: SimpleNamespace(
+        request_and_wait=ask, verify_and_consume_token=consume))
     turn = RuntimeTurn(messages=[{"role": "user", "content": "test"}], workdir=str(repo),
                        sandbox="workspace-write", development=True, subtask_id=7,
                        allow_native_tools=True, timeout=8)
@@ -191,3 +176,14 @@ for line in sys.stdin:
 
     assert any(event.value == "verified" for event in asyncio.run(run()))
     ask.assert_awaited_once()
+
+
+def test_direct_runtime_cannot_opt_in(harness, repo, monkeypatch):
+    from backend.runtime import runners
+
+    run = AsyncMock()
+    monkeypatch.setattr(runners, "run_agy", run)
+    task = dict(id=10, attempt=1, target_provider="agy", workdir=str(repo),
+                task_kind="code", task_mode="execute", _development=True)
+    asyncio.run(runners.run_subtask(task, [], None, asyncio.Event()))
+    assert not run.await_args.args[0]["_development"]

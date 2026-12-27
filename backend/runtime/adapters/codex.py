@@ -480,9 +480,6 @@ class CodexAppServerAdapter:
             )
         development = bool(turn.development and turn.subtask_id and allow_native_tools
                            and turn.sandbox == "workspace-write")
-        if development:
-            argv.extend(["-c", "sandbox_workspace_write.network_access=true",
-                         "-c", "sandbox_workspace_write.writable_roots=[]"])
         base_env = environment({**self._env(), **subtask_env(turn.subtask_id)}, development)
         workdir = await asyncio.to_thread(os.path.abspath, turn.workdir or "/")
         control = turn.control
@@ -992,7 +989,9 @@ async def _approve_command(params, turn, thread_id, turn_id, cancel_event):
         level="L2", category=policy.category, rule_id="l2.native_command", summary=summary,
         preview=command, fingerprint=compute_fingerprint("native_command", f"{ctx.workdir}\0{command}"),
     )
-    grant = await get_approval_broker().request_and_wait(
+    broker = get_approval_broker()
+    grant = await broker.request_and_wait(
         "native_command", decision, ctx=ctx, cancel_event=cancel_event,
     )
-    return grant.approved and not (cancel_event and cancel_event.is_set())
+    return (grant.approved and not (cancel_event and cancel_event.is_set())
+            and broker.verify_and_consume_token(grant.token, decision.fingerprint))

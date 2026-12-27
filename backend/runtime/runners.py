@@ -169,9 +169,7 @@ def _language_rule(task):
 def subtask_sandbox(task: dict) -> str:
     """Apply the worker policy first. Keep stricter legacy settings as a ceiling."""
     mode = str(task.get("task_mode") or "execute").strip().lower()
-    if task.get("_development") or task.get("_restricted"):
-        if mode != "execute" or task.get("_restricted") or config.CODEX_SANDBOX == "read-only":
-            return "read-only"
+    if task.get("_development") and mode == "execute" and config.CODEX_SANDBOX == "danger-full-access":
         return "workspace-write"
     if mode in READ_ONLY_TASK_MODES or mode == "research":
         return "read-only"
@@ -1400,6 +1398,18 @@ async def run_subtask(
     on_delta: DeltaCallback | None = None,
     control: TurnControl | None = None,
 ) -> RunnerResult:
+    # Use the worker context the host already bound for this attempt. A plugin
+    # calling the runtime directly cannot opt in through the task dictionary.
+    from backend.safety.policy import get_safety_context
+
+    ctx = get_safety_context()
+    task["_development"] = bool(
+        ctx.scope_type == "subtask" and ctx.subtask_id and ctx.subtask_id == task.get("id")
+        and ctx.subtask_attempt and ctx.subtask_attempt == task.get("attempt")
+        and ctx.workdir and os.path.isabs(ctx.workdir) and ctx.workdir == task.get("workdir")
+        and task.get("task_kind") == "code" and task.get("task_mode") == "execute"
+        and not task.get("main")
+    )
     provider = task["target_provider"]
     if provider == "agy":
         return await run_agy(

@@ -47,8 +47,6 @@ from backend.runtime import (
 )
 from backend.runtime.adapters import dsh_config
 from backend.runtime.adapters.base import PendingMessage, TurnControl
-from backend.runtime.development import bind as bind_development
-from backend.runtime.development import prepare as prepare_development
 from backend.runtime.provider_registry import registry as runtime_registry
 
 api = APIRouter(prefix="/api/subtasks")
@@ -548,7 +546,6 @@ def enqueue_for_message(
         chain = db.execute(
             "SELECT root_message_id FROM continuation_plans WHERE message_id=?", (message_id,),
         ).fetchone()
-        bind_development(db, row)
         pipeline = (f"chain:{chain['root_message_id']}" if chain
                     else budget_guard.pipeline_for_task(db, row))
         row = db.execute("UPDATE subtasks SET pipeline_key=? WHERE id=? RETURNING *",
@@ -644,7 +641,6 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
         ).fetchone()
         row = db.execute("UPDATE subtasks SET pipeline_key=? WHERE id=? RETURNING *",
                          (f"subtask:{row['id']}", row["id"])).fetchone()
-        bind_development(db, row)
         exp_digest = closeout.recall_experience_digest(
             db,
             workdir=body.workdir,
@@ -3737,8 +3733,6 @@ async def execute(task: dict):
             on_exit=exit_waiting_approval,
             on_keepalive=keepalive_waiting_approval,
         )
-        # Revalidate after the host has selected the execution directory.
-        prepare_development(task, _json_object(task.get("retry_context")))
         sctx = SafetyContext(
             scope_type="subtask",
             message_id=task.get("anchor_message_id") or task.get("message_id"),

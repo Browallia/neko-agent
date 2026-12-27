@@ -842,7 +842,6 @@ class LocalTools:
   (subpath "/opt/homebrew/bin") (subpath "/usr/local/Cellar")
   (subpath "/private/etc/ssl") (literal "/dev/urandom") (literal "/dev/random"))
 (allow file-read* file-write* (subpath (param "WORK")) (subpath (param "TEMP")) (literal "/dev/null"))
-(allow network-outbound (remote tcp))
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")
                    (global-name "com.apple.dnssd.service"))
 (deny file-read* file-write* (regex #"/(\.git|\.env[^/]*|\.ssh|\.npmrc|\.netrc|\.aws)(/|$)"))
