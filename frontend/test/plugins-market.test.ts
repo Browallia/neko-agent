@@ -5,7 +5,7 @@ import test, { type TestContext } from "node:test";
 import { Window } from "happy-dom";
 import { act, createElement, useRef, useState } from "react";
 import { setLanguages } from "../src/i18n/index.ts";
-import { isPluginHash, usePluginHistory } from "../src/hooks/use-plugin-history.ts";
+import { initialView, useAppHistory } from "../src/hooks/use-plugin-history.ts";
 import ts from "typescript";
 
 const window = new Window({ url: "https://neko.example/" });
@@ -52,30 +52,23 @@ type NavigationGuard = { current: ((hash: string) => boolean) | null };
 
 async function render(t: TestContext, api: (path: string, options?: RequestInit) => Promise<Response>,
   subscribeEvents: SubscribeEvents = () => () => {}, navigationGuard: NavigationGuard = { current: null },
-  initialHash = "#plugins") {
-  type View = "主会话" | "历史" | "插件";
+  initialUrl = "/#plugins", initiallyReady = true) {
   function TestView() {
-    const [view, setView] = useState<View>(() => isPluginHash(window.location.hash) ? "插件" : "主会话");
-    const directory = usePluginCatalog(true, api, subscribeEvents);
-    function navigate(next: View, hash: string) {
-      if (view === "插件" && navigationGuard.current?.(hash) === false) return false;
-      setView(next);
-      return true;
-    }
-    const write = usePluginHistory(view, "插件", "主会话", navigate);
+    const [view, setView] = useState(() => initialView(window.location.hash));
+    const [ready, setReady] = useState(initiallyReady);
+    const directory = usePluginCatalog(ready, api, subscribeEvents);
+    const { go, writePluginHash } = useAppHistory(view, navigationGuard, setView, directory.workspaceNav);
     return createElement("div", null,
+      !ready && createElement("button", { type: "button", id: "login", onClick: () => setReady(true) }, "进入"),
       ...(["主会话", "历史", "插件"] as const).map((next) => createElement("button", {
-        key: next, type: "button", "data-view": next, onClick() {
-          const hash = next === "插件" ? "#plugins" : "";
-          if (navigate(next, hash)) write(next, hash, view !== "插件" && next !== "插件");
-        },
+        key: next, type: "button", "data-view": next, onClick: () => go(next),
       }, next)),
-      createElement("main", null, view === "插件" ? createElement(PluginsView, {
-        api, directory, navigationGuard, writeHash: (hash, replace) => write("插件", hash, replace),
+      createElement("main", null, view === "插件" && ready ? createElement(PluginsView, {
+        api, directory, navigationGuard, writeHash: writePluginHash,
       }) : createElement("p", { "data-active-view": view }, view)));
   }
   const { container, root } = mount(t);
-  window.history.replaceState(null, "", initialHash || "/");
+  window.history.replaceState(null, "", initialUrl || "/");
   await act(async () => root.render(createElement(TestView)));
   await tick(t);
   return container;
@@ -320,6 +313,30 @@ for (const approve of [true, false]) {
 const importHash = `#plugins/import?source=official&id=${id}`;
 const officialEntry = { ...entry, author: { name: "Bazaar author" }, permissions: ["storage:own"], sha256: fingerprint };
 
+test("the Bazaar theme URL opens its preview after login even if the installed catalog fails", async (t) => {
+  const theme = { ...officialEntry, id: "neko-plugin-custom-theme", name: "自定义主题引擎", runtime_type: "static_theme" };
+  const hash = `#plugins/import?source=official&id=${theme.id}`;
+  const requests: string[] = [];
+  const container = await render(t, async (path, options) => {
+    assert.equal(options?.method ?? "GET", "GET");
+    requests.push(path);
+    if (path === "plugins/registry") return Response.json([theme]);
+    assert.equal(path, "plugins");
+    throw Error("安装列表加载失败");
+  }, undefined, undefined, "https://neko.example/base/" + hash, false);
+  assert.deepEqual(requests, []);
+  assert.ok(!container.querySelector(".plugin-import"));
+  await click(container, "#login");
+  const card = container.querySelector<HTMLDialogElement>(".plugin-import");
+  assert.ok(card?.open);
+  assert.match(card.textContent, /自定义主题引擎/);
+  await tick(t);
+  assert.match(container.querySelector(".plugin-feedback")?.textContent ?? "", /安装列表加载失败/);
+  assert.ok(card.open);
+  assert.equal(window.location.hash, hash);
+  assert.deepEqual(requests, ["plugins/registry", "plugins"]);
+});
+
 test("Bazaar only reads until confirmed, then clears the hash and installs without enabling", async (t) => {
   const requests: { path: string; method: string; body?: unknown }[] = [];
   let items: unknown[] = [];
@@ -358,14 +375,17 @@ test("Bazaar links arriving in an open tab show newer-version status without a w
     requests.push(path);
     if (path === "plugins") return Response.json({ items: [plugin], available: [] });
     return Response.json([{ ...officialEntry, installed: true, installed_version: "1.0.0", latest_version: "1.1.0", newer_version_available: true }]);
-  }, undefined, undefined, "");
-  assert.ok(!container.querySelector(".plugins-view"));
+  });
+  assert.ok(container.querySelector(".plugin-hub"));
   await act(async () => {
     window.history.replaceState(null, "", importHash);
     window.dispatchEvent(new window.Event("hashchange"));
   });
   assert.match(container.querySelector(".plugin-import [role=status]")?.textContent ?? "", /已安装版本：1\.0\.0。.*有更新版本/);
   assert.ok(!container.querySelector(".plugin-import .primary"));
+  await click(container, '[data-view="插件"]');
+  assert.equal(window.location.hash, importHash);
+  assert.ok(container.querySelector(".plugin-import[open]"));
   await click(container, ".plugin-import footer .pill");
   assert.equal(window.location.hash, "#plugins");
   assert.ok(!container.querySelector(".plugin-import"));
@@ -374,20 +394,20 @@ test("Bazaar links arriving in an open tab show newer-version status without a w
   assert.equal(link?.href, "https://browallia.github.io/plugins/");
   assert.equal(link?.target, "_blank");
   assert.equal(link?.rel, "noopener noreferrer");
-  assert.deepEqual(requests, ["plugins", "plugins/registry"]);
+    assert.deepEqual(requests, ["plugins", "plugins/registry"]);
 });
 
 for (const query of [
-  "", `source=registry&id=${id}`, "source=official&id=../etc", "source=official&id=abc%0A",
+  null, "", `source=registry&id=${id}`, "source=official&id=../etc", "source=official&id=abc%0A",
   `source=official&id=${id}&kind=local`, `source=official&id=${id}&kind=archive`,
   `?source=official&id=${id}`, `source=official&id=${id}&url=https://example.org`, `source=official&id=${id}&id=another`,
 ]) {
-  test(`Bazaar rejects invalid import query (${query || "empty"}) without a registry or install call`, async (t) => {
+  test(`Bazaar rejects invalid import query (${query ?? "missing"}) without a registry or install call`, async (t) => {
     const requests: string[] = [];
     const container = await render(t, async (path) => {
       requests.push(path);
       return Response.json({ items: [], available: [] });
-    }, undefined, undefined, `#plugins/import?${query}`);
+    }, undefined, undefined, query === null ? "#plugins/import" : `#plugins/import?${query}`);
     assert.match(container.querySelector('.plugin-import [role="alert"]')?.textContent ?? "", /导入链接无效/);
     assert.ok(!container.querySelector(".plugin-import .primary"));
     assert.deepEqual(requests, ["plugins"]);
@@ -402,7 +422,7 @@ test("Bazaar reports a missing official entry without offering installation", as
   }, undefined, undefined, importHash);
   assert.match(container.querySelector('.plugin-import [role="alert"]')?.textContent ?? "", /没有找到此插件/);
   assert.ok(!container.querySelector(".plugin-import .primary"));
-  assert.deepEqual(requests, ["plugins", "plugins/registry"]);
+  assert.deepEqual(requests, ["plugins/registry", "plugins"]);
 });
 
 test("Bazaar copy is localized and installation errors leave the consumed hash clear", async (t) => {

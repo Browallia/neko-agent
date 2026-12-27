@@ -5,6 +5,12 @@ export function isPluginHash(hash: string) {
   return hash === "#plugins" || hash.startsWith("#plugins/");
 }
 
+export const pluginImportRoute = "#plugins/import";
+
+export function isPluginImportHash(hash: string) {
+  return hash === pluginImportRoute || hash.startsWith(pluginImportRoute + "?");
+}
+
 type Routes = readonly { route_hash: string }[];
 
 // Use the route prefix as a stable view key. Display labels can change or
@@ -152,7 +158,9 @@ export function useAppHistory(view: string, guard: RefObject<((hash: string) => 
     const route = parseTopicHash(next) ? next : workspaceRoute(next, routes);
     if (next.startsWith("#") && !route) return false;
     const leavingRoute = view === "插件" || view === "Wiki" || view.startsWith("#");
-    const hash = next === "插件" ? "#plugins" : route ? next : "";
+    const currentHash = window.location.hash;
+    const pluginHash = view === "插件" && isPluginImportHash(currentHash) ? currentHash : "#plugins";
+    const hash = next === "插件" ? pluginHash : route ? next : "";
     if (!allow(hash)) return false;
     write(route ?? next, hash, !leavingRoute && !hash, id);
     if (route) setWorkspaceHash(hash);
