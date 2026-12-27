@@ -24,7 +24,7 @@ from backend.safety.broker import get_approval_broker
 from backend.safety.policy import SafetyContext, get_policy_engine, safety_context
 
 PROJECT_PLUGIN = "neko-plugin-dev-projects"
-PROJECT_TOOLS = ("inspect_project", "update_project", "manage_project_watch")
+PROJECT_TOOLS = ("inspect_project", "update_project", "follow_git")
 TASK_TOOLS = (
     "dispatch_subtask", "send_subtask_message", "get_subtask_result", "schedule_continuation",
 )
@@ -220,7 +220,11 @@ class LeadTurn:
         for fn in functions:
             name = fn["name"]
             params = {**fn["parameters"], "additionalProperties": False}
-            if name in self.bindings:
+            if fn.get("scope") == "project":
+                # The current lead supplies the identity through caller_owner().
+                params["properties"] = {k: v for k, v in params["properties"].items() if k != "project_id"}
+                params["required"] = [k for k in params["required"] if k != "project_id"]
+            elif name in self.bindings:
                 # Bind the project even if a provider omits optional arguments.
                 params["properties"] = {**params["properties"], "project_id": {
                     "type": "string", "enum": [self.project],
@@ -260,13 +264,15 @@ class LeadTurn:
             return {"ok": False, "error": "本项目不能使用此工具"}
         args = dict(args)
         binding = self.bindings.get(name)
-        if binding:
+        if binding and binding[1].get("scope") != "project":
             if args.get("project_id", self.project) != self.project:
                 return {"ok": False, "error": "不能访问其他项目"}
             args["project_id"] = self.project
         params = self.schemas[name]["function"]["parameters"]
         if not Draft202012Validator(params).is_valid(args):
             return {"ok": False, "error": "工具参数无效"}
+        if binding and binding[1].get("scope") == "project":
+            args["project_id"] = self.project
         if name == "dispatch_subtask":
             try:
                 directory = self._dispatch_directory(args)

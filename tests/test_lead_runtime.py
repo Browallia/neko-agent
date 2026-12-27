@@ -244,6 +244,45 @@ def test_global_task_interventions_preserve_project_delivery(memory_trust_home, 
         assert db.execute("SELECT DISTINCT owner FROM owned_outbox").fetchone()[0] == owner
 
 
+def test_same_tool_name_is_bound_to_the_calling_session(memory_trust_home, monkeypatch):
+    async def run():
+        host = manager.PluginManager(memory_trust_home)
+        access = access_for(host)
+        project = host.packages[PROJECT_PLUGIN]
+        project.official = True
+        tool = dict(name="follow_git", description="关注", risk_level="L1",
+                    parameters={"type": "object", "properties": {}, "additionalProperties": False})
+        scoped = dict(tool, scope="project", parameters={
+            **tool["parameters"], "properties": {"project_id": {"type": "string"}}, "required": ["project_id"],
+        })
+        project.manifest.update(tools=[scoped], runtime={})
+        git = Package(
+            {"id": "git", "permissions": [], "tools": [tool]}, memory_trust_home,
+            True, {}, "digest", True, {}, {}, instance=PluginBase(None),
+        )
+        host.packages[git.id] = git
+        host.rebuild_tools()
+        assert [s["function"]["name"] for s in host.schemas()] == ["follow_git"]
+        assert host.binding("follow_git")[0] is git
+        calls = []
+
+        async def invoke(name, args):
+            calls.append((name, args, access.caller_owner()))
+            return {"ok": True}
+
+        monkeypatch.setattr(project.instance, "invoke_tool", invoke, raising=False)
+        turn = LeadTurn(access, access.owner("p"), uuid4(), asyncio.Event(), memory_trust_home)
+        params = turn.schemas["follow_git"]["function"]["parameters"]
+        assert "project_id" not in params["properties"] and not params["required"]
+        assert not (await turn.invoke("follow_git", {"project_id": "q"}, "foreign"))["ok"]
+        assert (await turn.invoke("follow_git", {}, "local"))["ok"]
+        assert calls == [("follow_git", {"project_id": "p"}, access.owner("p"))]
+        assert access.caller_owner() is None
+        assert scoped["parameters"]["required"] == ["project_id"]
+
+    asyncio.run(run())
+
+
 def test_lead_task_calls_and_scoped_mcp(memory_trust_home, monkeypatch):
     monkeypatch.setenv("OLLAMA_FAST_MODEL", "local")
 

@@ -1078,6 +1078,7 @@ def load_manifest(package: Path):
             and isinstance(tool.get("description"), str)
             and tool["description"].strip()
             and tool.get("risk_level") in ("L0", "L1", "L2")
+            and tool.get("scope", "main") in ("main", "project")
             and tool.get("exposure") == "secondary",
             "无效的二级工具声明",
         )

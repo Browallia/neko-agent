@@ -62,14 +62,14 @@ class ToolBridge:
                 # API providers accept letters, digits, underscores and hyphens in tool names.
                 canonical = f"plugin__{package.id}__{name}"
                 tools[canonical] = (package, tool, package.instance)
-                if package.official and name not in reserved and name not in tools:
+                if tool.get("scope") != "project" and package.official and name not in reserved and name not in tools:
                     tools[name] = (package, tool, package.instance)
         self.tools = tools
 
     def schemas(self):
         found = []
         for name, (package, tool, instance) in self.tools.items():
-            if package.failures >= FAILURE_LIMIT:
+            if tool.get("scope") == "project" or package.failures >= FAILURE_LIMIT:
                 continue
             if name.startswith("plugin__") and self.tools.get(tool["name"]) == (
                 package,
