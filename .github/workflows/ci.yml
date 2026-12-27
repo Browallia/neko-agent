@@ -20,6 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -29,6 +30,10 @@ jobs:
 
       - name: Install dependencies
         run: python -m pip install -r requirements.txt ruff pytest
+      - name: Check backend guardrails
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python -m scripts.check_guardrails --base-ref "$PR_BASE_SHA"
       - name: Lint
         run: ruff check backend tests scripts
       - name: Test
@@ -54,11 +59,13 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+      - name: Check frontend plugin IDs
+        run: node scripts/check-plugin-ids.mjs
       - name: Type check
         run: npx tsc --noEmit
       - name: Test with Node.js
         run: npm test
-      - name: Test with Vitest
+      - name: Test with Vitest (including i18n key parity)
         run: npx vitest run
       - name: Build
         run: npm run build
