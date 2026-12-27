@@ -342,7 +342,10 @@ export type PluginViewCardData = {
   rendered?: boolean;
 };
 
-export type AttentionCard = { title: string; summary: string; receipts: string[]; deep_link?: string };
+export type AttentionCard = {
+  title: string; summary: string; receipts: string[]; deep_link?: string;
+  source_label?: string; status_label?: string;
+};
 
 export type Turn = {
   mentions?: MentionRef[];

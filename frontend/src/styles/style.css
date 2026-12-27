@@ -4508,25 +4508,39 @@ svg.lucide.mp-acc-chevron {
   }
 }
 
-.attention-cards { display: grid; gap: 10px; margin-block: 12px; }
+.md-compact { overflow-wrap: anywhere; white-space: pre-line; }
+.md-compact a { color: var(--accent-primary); font-weight: 550; text-underline-offset: .18em; }
+.md-compact code { font-size: .89em; white-space: normal; background: var(--bg-canvas); padding: .08em .28em; border-radius: 4px; }
+.attention-cards { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin-block: 12px; }
 .attention-card {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
-  padding: 14px 18px;
+  padding: clamp(15px, 3vw, 22px);
   overflow-wrap: anywhere;
   box-shadow: var(--shadow-card);
 }
-.attention-card header, .attention-card a {
+.attention-card header, .attention-card footer, .attention-card footer a {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   font-size: 13px;
   color: var(--accent-primary);
 }
-.attention-card header { margin-bottom: 6px; }
-.attention-card p { white-space: pre-wrap; margin: 6px 0; line-height: 1.6; }
-.attention-card a { width: fit-content; margin-top: 10px; }
+.attention-card header { margin-bottom: 12px; font-weight: 550; }
+.attention-card header svg, .attention-card time { flex: none; }
+.attention-card time { margin-inline-start: auto; font-weight: 400; color: var(--text-secondary); }
+.attention-title { display: block; color: var(--text-primary); font-size: 18px; line-height: 1.45; }
+.attention-card p { margin: 8px 0 0; color: var(--text-secondary); white-space: pre-wrap; line-height: 1.7; }
+.attention-card footer {
+  color: var(--text-secondary);
+  flex-wrap: wrap;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+.attention-card footer a { margin-inline-start: auto; font-size: 14px; text-decoration: none; font-weight: 600; }
+.attention-card footer a:hover { text-decoration: underline; }
 .attention-card details { margin-top: 10px; font-size: 14px; color: var(--text-secondary); }
 .attention-card summary { cursor: pointer; }
 

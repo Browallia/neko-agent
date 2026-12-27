@@ -3648,9 +3648,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         (isCallback ? "callback-turn" : "")
                       }
                     >
-                      {show && <time>{timestamp}</time>}
+                      {show && !t.attention_cards?.length && <time>{timestamp}</time>}
                       {isContinuation && <ContinuationBanner turn={t} />}
-                      {t.attention_cards && <AttentionCards cards={t.attention_cards} />}
+                      {t.attention_cards && <AttentionCards cards={t.attention_cards} timestamp={timestamp} />}
                       {!isContinuation && !isCallback && !isUiCardOnly && (
                         <div className="mine-row">
                           <div className="actions">
