@@ -167,9 +167,13 @@ def _language_rule(task):
 
 
 def subtask_sandbox(task: dict) -> str:
-    """Enforce physical read-only sandbox for design/review subtasks; otherwise use configured sandbox."""
+    """Apply the worker policy first. Keep stricter legacy settings as a ceiling."""
     mode = str(task.get("task_mode") or "execute").strip().lower()
-    if mode in READ_ONLY_TASK_MODES:
+    if task.get("_development") or task.get("_restricted"):
+        if mode != "execute" or task.get("_restricted") or config.CODEX_SANDBOX == "read-only":
+            return "read-only"
+        return "workspace-write"
+    if mode in READ_ONLY_TASK_MODES or mode == "research":
         return "read-only"
     return config.CODEX_SANDBOX
 
@@ -478,6 +482,7 @@ async def run_agy(
             sandbox=sandbox,
             allow_native_tools=not task.get("main"),
             subtask_id=None if task.get("main") else task.get("id"),
+            development=bool(task.get("_development") and sandbox == "workspace-write"),
             timeout=config.SUBTASK_TIMEOUT,
             idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
             on_idle=task.get("_on_idle"),
@@ -683,6 +688,7 @@ async def run_codex(
         sandbox=sandbox,
         allow_native_tools=not task.get("main"),
         subtask_id=None if task.get("main") else task.get("id"),
+        development=bool(task.get("_development") and sandbox == "workspace-write"),
         require_session=bool(task.get("require_session")),
         timeout=timeout,
         idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
@@ -847,6 +853,7 @@ async def run_claude(
         sandbox=sandbox,
         allow_native_tools=not task.get("main"),
         subtask_id=None if task.get("main") else task.get("id"),
+        development=bool(task.get("_development") and sandbox == "workspace-write"),
         require_session=bool(task.get("require_session")),
         timeout=config.SUBTASK_TIMEOUT,
         idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
@@ -1049,10 +1056,15 @@ async def run_api_model(
     use_plugin_tools = not auxiliary and not task.get("main") and (not entry or custom_tools) and bool(plugins.schemas())
     calls_tools = use_local_tools or use_web_tools or use_plugin_tools
     attach_mcp = use_local_tools and registry is None
+    read_only = not task.get("main") and meta["sandbox"] == "read-only"
     if attach_mcp:
         registry = create_local_tool_registry(
-            workdir, {**_cli_env(), **subtask_env(None if task.get("main") else task.get("id"))}
+            workdir, {**_cli_env(), **subtask_env(None if task.get("main") else task.get("id"))},
+            development=bool(task.get("_development") and not read_only),
         )
+        if read_only:
+            for name in ("run_command", "write_file", "edit_file"):
+                registry.unregister(name)
     if use_plugin_tools:
         registry = registry or ToolRegistry(workdir=workdir)
     from backend.agent.compaction import context_window
@@ -1108,7 +1120,7 @@ async def run_api_model(
 
     async def complete():
         nonlocal reported
-        if attach_mcp:
+        if attach_mcp and not read_only:
             await mcp_tools.mount(registry)
         if use_plugin_tools:
             mount_plugin_tools(registry)

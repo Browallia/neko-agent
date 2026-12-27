@@ -1,7 +1,7 @@
 """Provider-agnostic local tools, security guardrails, and extensible ToolRegistry.
 
 Designed for OpenAI-compatible API subtask loops and future thin MCP client adapters.
-Commands run inside a bubblewrap workspace sandbox.
+Commands run inside a workspace sandbox.
 """
 
 import asyncio
@@ -13,6 +13,8 @@ import re
 import shutil
 import signal
 import stat
+import sys
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import contextmanager
@@ -21,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.core import config
+from backend.runtime.development import environment
 from backend.runtime.tool_output import (
     ARTIFACT_TTL,
     MAX_ARTIFACT_BYTES,
@@ -446,7 +449,8 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
 class LocalTools:
     """High-leverage local primitives with secret-file and dangerous-command guardrails."""
 
-    def __init__(self, workdir: str | Path, env: dict[str, str] | None = None):
+    def __init__(self, workdir: str | Path, env: dict[str, str] | None = None, *, development=False):
+        self.development = development
         self.base = Path(workdir).expanduser().resolve()
         home = Path.home()
         raw_env = dict(os.environ if env is None else env)
@@ -530,6 +534,8 @@ class LocalTools:
             and self.clean(v) == v
             and not SECRET.search(f"{k}={v}")
         }
+
+        self.env = environment(self.env, development)
 
     def _candidate_env_files(self, directory: Path | None = None) -> list[Path]:
         dirs = [config.PROJECT_ROOT, config.ROOT, self.base]
@@ -808,20 +814,53 @@ class LocalTools:
         if not directory.is_dir():
             raise ValueError("工作目录不存在")
         self._validate_command(command, directory)
+        shell = ["/bin/bash", "--noprofile", "--norc", "-c", command]
+        if self.development and sys.platform == "darwin":
+            with tempfile.TemporaryDirectory(prefix="neko-command-") as tmp:
+                scratch = str(await asyncio.to_thread(Path(tmp).resolve))
+                argv = await asyncio.to_thread(self._mac_sandbox, scratch)
+                child = {k: self.env[k] for k in ("PATH", "LANG", "LC_ALL", "GIT_TERMINAL_PROMPT",
+                         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
+                         if k in self.env}
+                child.update(HOME=scratch, TMPDIR=scratch)
+                return await self._spawn([*argv, *shell], directory, child, timeout, cancel_event)
         argv = await asyncio.to_thread(self._command_sandbox)
+        return await self._spawn([*argv, "--chdir", str(directory), "--", *shell],
+                                 directory, self.env, timeout, cancel_event)
+
+    def _mac_sandbox(self, scratch):
+        # Never interpolate paths into Scheme. No fallback to an unrestricted shell.
+        argv = ["/usr/bin/sandbox-exec", "-D", f"WORK={self.base}", "-D", f"TEMP={scratch}"]
+        profile = r"""
+(version 1)
+(deny default)
+(allow process-exec process-fork sysctl-read)
+(allow file-read-metadata)
+(allow file-read* (literal "/") (subpath "/System") (subpath "/bin")
+  (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/libexec")
+  (subpath "/Library/Developer") (subpath "/opt/homebrew/Cellar")
+  (subpath "/opt/homebrew/bin") (subpath "/usr/local/Cellar")
+  (subpath "/private/etc/ssl") (literal "/dev/urandom") (literal "/dev/random"))
+(allow file-read* file-write* (subpath (param "WORK")) (subpath (param "TEMP")) (literal "/dev/null"))
+(allow network-outbound (remote tcp))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")
+                   (global-name "com.apple.dnssd.service"))
+(deny file-read* file-write* (regex #"/(\.git|\.env[^/]*|\.ssh|\.npmrc|\.netrc|\.aws)(/|$)"))
+"""
+        for n, path in enumerate(sorted(self.sensitive_paths)):
+            target = path.resolve()
+            if target.is_relative_to(self.base):
+                argv.extend(["-D", f"PRIVATE{n}={target}"])
+                profile += f'(deny file-read* file-write* (subpath (param "PRIVATE{n}")))\n'
+        return [*argv, "-p", profile]
+
+    async def _spawn(self, argv, directory, env, limit, cancel_event):
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("subtask cancelled")
-
         proc = await asyncio.create_subprocess_exec(
             *argv,
-            "--chdir",
-            str(directory),
-            "--",
-            "/bin/bash",
-            "-c",
-            command,
             cwd=directory,
-            env=self.env,
+            env=env,
             start_new_session=True,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
@@ -856,7 +895,7 @@ class LocalTools:
                 wait_tasks.append(cancel_task)
             done, _ = await asyncio.wait(
                 wait_tasks,
-                timeout=timeout,
+                timeout=limit,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if cancel_task is not None and (
@@ -947,10 +986,10 @@ class LocalTools:
 
 
 def create_local_tool_registry(
-    workdir: str | Path, env: dict[str, str] | None = None
+    workdir: str | Path, env: dict[str, str] | None = None, *, development=False
 ) -> ToolRegistry:
     """Create a ToolRegistry preloaded with the default local primitives."""
-    local = LocalTools(workdir, env)
+    local = LocalTools(workdir, env, development=development)
     return local.register_into(ToolRegistry())
 
 

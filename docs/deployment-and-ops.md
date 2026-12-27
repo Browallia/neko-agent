@@ -203,6 +203,8 @@ bash install.sh --service runit
 | `DSH_API_KEY` | 空 | DeepSeek Harness 的专用 API Key，可覆盖共用的 `DEEPSEEK_API_KEY` |
 | `PERSONAL_AGENT_CODEX_HOME` | 自动解析 | 指定 Codex 配置目录，优先于 `config.toml` 与 `CODEX_HOME` |
 | `CODEX_SANDBOX` | `danger-full-access` | Codex 子任务沙箱权限，可选收紧为 `workspace-write` 或 `read-only` |
+| `NEKO_SUBTASK_DEV_ROOTS` | 空 | 启用本机开发环境的目录，填写真实绝对路径。多个目录在 macOS 和 Linux 上用冒号分隔 |
+| `NEKO_SUBTASK_PATH` | 空 | 为上述任务追加可信工具目录。填写可执行文件所在目录，格式同上 |
 | `SUBTASK_CONCURRENCY` | `3` | 可同时运行的后台任务上限 |
 | `PERSONAL_AGENT_PLUGIN_REGISTRY` | 官方 `neko-plugins` 索引 | 自定义插件市场 HTTPS 索引地址或本地索引路径 |
 | `GRACEFUL_SHUTDOWN_TIMEOUT` | `15` | HTTP 优雅关机等待上限（秒） |
@@ -212,6 +214,16 @@ bash install.sh --service runit
 | `NEKO_UPDATE_ENABLED` | `1` | 设为 `0` 关闭版本发现与更新 |
 | `NEKO_UPDATE_READONLY` | 自动（`systemd` 默认 `1`） | 设为 `1` 仅允许检查版本，禁用网页应用与取消；设为 `0` 显式开启网页更新 |
 | `NEKO_UPDATE_MANIFEST_URL` | 官方 GitHub Release 清单 | 自定义可信 HTTPS 发布清单地址 |
+
+### 让子任务使用本机开发工具
+
+如果在终端能运行构建命令，但 Neko 找不到相同的工具，可在仓库目录执行 `pwd -P`，把输出填入 `NEKO_SUBTASK_DEV_ROOTS`。用 `command -v` 查看缺失工具的位置，将其所在目录填入 `NEKO_SUBTASK_PATH`。保存后重启 Neko，重新派发任务。请只选择可信的仓库和工具目录，不要填写主目录、磁盘根目录或令牌。
+
+- 只有从用户消息直接派发的代码执行任务（`task_kind=code`、`task_mode=execute`），明确指定已登记目录时才启用。目录逐个匹配，不自动包含子目录。重试会重新核对原目录，替换目录或撤销登记会阻止继续执行。系统消息、外部事件和新的自动续跑任务不能获取这项授权。
+- 任务使用已有工具路径、代理和各执行器自己的登录配置，不读取交互式终端启动脚本。执行器自定义配置仍可限制代理和工具。不要把账号令牌放在任务描述里。登录模型服务不代表已登录代码托管服务。
+- 启用后 Codex 的工作区写入模式允许联网。需要在沙箱外执行命令时，Neko 会显示本次命令供你确认。只有确认后才允许执行这一次。原有只读设置仍然有效。其他命令行执行器使用各自的权限机制。
+- 使用 API 模型时，Linux 命令继续使用 bubblewrap，macOS 使用系统沙箱和独立临时目录。只有沙箱内可见的工具和依赖才能运行。在沙箱外安装工具不一定能让任务使用它们。
+- 这项配置不负责创建 Git 工作树，也不限制未登记目录的原有权限。允许联网意味着任务可能访问本机已登录的服务。若要从系统层面限制远程写入，请使用只读账号并隔离有写权限的凭据。仅设置工作目录无法提供这种保证。
 
 ### 会话图片存储
 

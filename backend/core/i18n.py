@@ -89,6 +89,14 @@ def reply_instruction(
 
 
 MESSAGES = {
+    "subtask.directory_changed": (
+        "工作目录已更换或不再受信任，请核对后重新派发。",
+        "The working directory changed or is no longer trusted. Check it before dispatching again.",
+    ),
+    "subtask.command_permission": (
+        "需要在沙箱外执行本机命令，可能访问其他文件和账号。请确认本次操作。",
+        "This command would run outside the sandbox and may access other files and accounts. Confirm this operation.",
+    ),
     "todo.added": ("已加入待办。", "Added to your to-do list."),
     "note.saved": ("已写入记录。", "Note saved."),
     "write.unconfirmed": (

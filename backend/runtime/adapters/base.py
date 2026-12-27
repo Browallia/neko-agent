@@ -101,6 +101,7 @@ class RuntimeTurn:
     effort: str = ""
     session_id: str = ""
     sandbox: str = "read-only"
+    development: bool = False
     json_mode: bool = False
     allow_native_tools: bool = False
     auxiliary: bool = False

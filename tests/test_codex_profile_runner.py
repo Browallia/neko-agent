@@ -168,8 +168,8 @@ for line in sys.stdin:
     assert sentinel.stat().st_mtime_ns == stamp and sentinel.read_text() == "unchanged"
 
 
-@pytest.mark.parametrize("mode", ["design", "execute"])
-def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("mode,development", [("design", False), ("execute", False), ("execute", True)])
+def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch, mode, development):
     """Optional interoperability smoke; neither account login nor a cloud model is used."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -246,6 +246,8 @@ def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch
                         "prompt": "test",
                         "workdir": str(tmp_path),
                         "task_mode": mode,
+                        "id": 33 if development else None,
+                        "_development": development,
                         "target_provider": adapter.name,
                         "target_model": "sample",
                     },
