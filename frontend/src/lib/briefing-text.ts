@@ -5,6 +5,7 @@ export function briefingTitle(value: string): string {
     .replace(/^(?:\s*[\[【](?:需确认|待确认|任务失败|任务完成|任务停滞|待审批|needs review|task failed|task completed|task stalled|approval required)[\]】]\s*)+/i, "")
     .replace(/(?:\s*[（(][^()（）]*(?:gpt|claude|gemini|codex|deepseek|qwen|sonnet|opus|haiku|dsh)[^()（）]*[）)])+(?=\s*$)/i, "")
     .replace(/(^|[^a-z0-9_])#\d+(?![a-z0-9_])/gi, "$1")
+    .replace(/\s+/g, " ")
     .trim();
 }
 

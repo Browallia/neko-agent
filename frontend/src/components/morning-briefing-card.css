@@ -976,7 +976,7 @@
 }
 .morning-wiki-more-mobile, .morning-summary-mobile { display: none; }
 
-@container (min-width: 501px) {
+@container (width > 500px) {
   .morning-briefing .morning-wiki-more[data-mobile-only="true"] { display: none; }
 }
 

@@ -8,7 +8,7 @@ import { todoDisplayDetail, todoDisplaySummary } from "../lib/todo-display";
 import { proposalLabels, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
 import { TopicFollowups, TopicWait } from "./topic-followups";
 import { BriefingPluginSections } from "./briefing-plugin-sections";
-import { BriefingActions, WatchDigest } from "./watch-notices";
+import { BriefingActions, hasWatchUpdates, WatchDigest } from "./watch-notices";
 import { briefingDigest, briefingSummary } from "../lib/briefing-text";
 import { ProposalActions } from "./proposal-actions";
 import "./morning-briefing-card.css";
@@ -82,7 +82,8 @@ export function MorningBriefingCard({
   const todos = sections.find(section => section.kind === "todos")?.items ?? [];
   const plugins = sections.find(section => section.kind === "plugin_sections")?.items ?? [];
   const echoes = sections.find(section => section.kind === "echoes")?.items ?? [];
-  const proposalCount = sections.find(section => section.kind === "proposals")?.count ?? 0;
+  const proposals = sections.find(section => section.kind === "proposals");
+  const proposalCount = proposals?.items?.length ?? proposals?.count ?? 0;
   const currentTodos = todos.filter(todo => !todo.archived);
   const pending = currentTodos.filter(todo => !todo.done && !saving.has(todo.id)).length;
   const digest = briefingDigest(sections.find(section => section.kind === "watch_digest"));
@@ -337,18 +338,27 @@ export function MorningBriefingCard({
                                   type="button"
                                   className="morning-wiki-cancel-btn"
                                   disabled={deleting}
-                                  onClick={() => setConfirmDeleteId(null)}
+                                  onClick={() => {
+                                    setConfirmDeleteId(null);
+                                    setManageWikiId(null);
+                                  }}
                                 >
                                   {tr("取消")}
                                 </button>
                               </>
-                            ) : managing ? (
-                              <button type="button" className="morning-wiki-confirm-delete"
-                                onClick={() => setConfirmDeleteId(item.id)}>{tr("删除 {0}", item.title)}</button>
                             ) : (
-                              <button type="button" className="morning-wiki-menu"
-                                aria-label={tr("管理笔记「{0}」", item.title)}
-                                onClick={() => setManageWikiId(item.id)}>⋯</button>
+                              <>
+                                {managing && <button type="button" className="morning-wiki-confirm-delete"
+                                  aria-label={tr("删除 {0}", item.title)}
+                                  onClick={() => setConfirmDeleteId(item.id)}>{tr("删除")}</button>}
+                                <button type="button" className="morning-wiki-menu"
+                                  aria-label={tr("管理笔记「{0}」", item.title)}
+                                  aria-expanded={managing}
+                                  onClick={() => {
+                                    setConfirmDeleteId(null);
+                                    setManageWikiId(managing ? null : item.id);
+                                  }}>⋯</button>
+                              </>
                             )}
                           </div>
                         )}
@@ -437,7 +447,7 @@ export function MorningBriefingCard({
         );
       }
       case "watch_digest":
-        return <WatchDigest key={section.kind} {...digest} ask={askWatch ?? askPrompt} />;
+        return hasWatchUpdates(digest) ? <WatchDigest key={section.kind} {...digest} ask={askWatch ?? askPrompt} /> : null;
       case "plugin_sections":
         if (!section.items.length) return null;
         return (
@@ -478,12 +488,12 @@ export function MorningBriefingCard({
   }
   const wikiCount = wiki?.items.filter(item => !removedWikiIds.has(item.id)).length ?? 0;
   const summary = actionCount ? [
-    tr("{0} 项需要你处理", digest.actionable.length || actionCount),
+    tr("{0} 项需要你处理", actionCount),
     digest.watches.length > 0 && tr("{0} 条盯梢有新动态", digest.watches.length),
     wikiCount > 0 && tr("昨夜整理了 {0} 篇笔记", wikiCount),
   ].filter(Boolean).join(" · ") : tr("今早很清爽，没有卡住你的事。");
   const mobileSummary = actionCount ? [
-    tr("{0} 项待处理", digest.actionable.length || actionCount),
+    tr("{0} 项待处理", actionCount),
     digest.watches.length > 0 && tr("{0} 条盯梢", digest.watches.length),
     wikiCount > 0 && tr("{0} 篇笔记", wikiCount),
   ].filter(Boolean).join(" · ") : summary;

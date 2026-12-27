@@ -138,8 +138,9 @@ def _briefing_state(db, items, now):
     queries = {
         "approval": """SELECT id FROM approvals WHERE id IN (SELECT value FROM json_each(?))
                        AND status='pending' AND julianday(expires_at)>julianday(?)""",
-        "decision": f"""SELECT id FROM messages WHERE id IN (SELECT value FROM json_each(?))
-                        AND {PENDING_DECISION_WHERE}""",
+        "decision": f"""SELECT id, decision IS NOT NULL AS has_decision,
+                               ({PENDING_DECISION_WHERE}) AS pending
+                        FROM messages WHERE id IN (SELECT value FROM json_each(?))""",
         "todo": """SELECT source_msg_id AS id FROM tasks WHERE source_msg_id IN (SELECT value FROM json_each(?))
                    AND status='todo'""",
         "echo": """SELECT id FROM decision_echoes WHERE id IN (SELECT value FROM json_each(?))
@@ -171,6 +172,8 @@ def _item_stale(item, state, *, admit=False):
     if not sid or kind not in _BRIEFING_SOURCES:
         return False
     row = state.get(kind, {}).get(str(sid))
+    if kind == "decision":
+        return row is None or not row["pending"]
     if kind != "subtask":
         return row is None
     if row is None or row["status"] == "cancelled":
@@ -182,22 +185,29 @@ def _item_stale(item, state, *, admit=False):
     runner_meta = _object(row["runner_meta"])
     if runner_meta.get("dependency_abort") or meta.get("is_cascade_abort"):
         return True
-    pending = bool(row["pending"])
     decision_id = _decision_id(item)
-    if decision_id:
-        pending = str(decision_id) in state.get("decision", {})
+    decision = state.get("decision", {}).get(str(decision_id)) if decision_id else row
+    pending = bool(decision and decision["pending"])
+    awaiting_card = (
+        admit and (decision_id or row["callback_id"]) and decision is not None
+        and not decision["has_decision"] and item.get("item_kind") != "decision"
+    )
     if event == "subtask.completed":
-        return row["status"] != "done" or (bool(meta.get("needs_attention")) and not pending)
+        # The callback commits before subtask_review attaches its decision card.
+        return row["status"] != "done" or (
+            bool(meta.get("needs_attention")) and not (pending or awaiting_card)
+        )
     if not event and item.get("item_kind") == "decision":
         return not pending or row["status"] not in (_SUBTASK_ALERT_STATES | {"done"})
-    if event in _SUBTASK_ALERT_EVENTS:
-        if decision_id and (item.get("item_kind") == "decision" or row["has_decision"]) and not pending:
+    if event == "subtask.stalled":
+        return row["status"] != "running" or (item.get("item_kind") == "decision" and not pending)
+    if event == "subtask.failed":
+        if decision_id and (item.get("item_kind") == "decision" or (decision and decision["has_decision"])) and not pending:
             return True
-        if admit and event == "subtask.stalled":
-            return row["status"] != "running"
         # A root may have stopped its dependents after a partial callback.
         return row["status"] not in _SUBTASK_ALERT_STATES and not (
-            (meta.get("affected_subtask_ids") or item.get("affected_count")) and row["status"] == "done" and pending
+            (meta.get("affected_subtask_ids") or item.get("affected_count"))
+            and row["status"] == "done" and (pending or awaiting_card)
         )
     return row["status"] not in _SUBTASK_ALERT_STATES and not (row["status"] == "done" and pending)
 
@@ -217,7 +227,7 @@ def clean_briefing_title(title):
     ).strip()
     title = re.sub(r"(?:\s*[（(][^()（）]*(?:gpt|claude|gemini|codex|deepseek|qwen|sonnet|opus|haiku|dsh)[^()（）]*[）)])+$",
                    "", title, flags=re.IGNORECASE)
-    return re.sub(r"(?<![A-Za-z0-9_])#\d+(?![A-Za-z0-9_])", "", title).strip()
+    return " ".join(re.sub(r"(?<![A-Za-z0-9_])#\d+(?![A-Za-z0-9_])", "", title).split())
 
 
 def _plain_summary(value):
@@ -370,13 +380,13 @@ def _policy(db, c, now, web_online, digest):
 
     if c.hard_bypass:
         return "push_now", "hard_bypass", ""
-    if c.meta.get("affected_subtask_ids"):
-        return "defer_morning", "dependency_chain", ""
     if (c.expires_at is not None and c.expires_at <= now.timestamp()) or _stale(
         db, c.source_kind, c.subject_id, event_type=c.event_type,
         subject_attempt=c.subject_attempt, meta=c.meta, now=now, admit=True,
     ):
         return "drop", "silence_veto:stale_or_resolved", ""
+    if c.meta.get("affected_subtask_ids"):
+        return "defer_morning", "dependency_chain", ""
     settings = storage.get_settings(db)
     enabled = settings["delivery_gate_enabled"] == "true"
     hours = int(settings["delivery_dedup_hours"]) if enabled else 0
@@ -641,12 +651,14 @@ def _actionable(item, state):
     meta = item["meta"]
     mid = _integer_id(meta.get("decision_message_id"))
     if kind == "subtask":
+        if event == "subtask.stalled":
+            return "subtask_failed", {"kind": "subtask", "subtask_id": _integer_id(sid)}
         if event == "subtask.completed" and not meta.get("needs_attention"):
             return None
         row = state.get("subtask", {}).get(str(sid))
-        if not mid and row and row["pending"]:
-            mid = row["callback_id"]
-        if mid and (str(mid) in state.get("decision", {}) or (row and row["callback_id"] == mid and row["pending"])):
+        decision = state.get("decision", {}).get(str(mid)) if mid else row
+        if decision and decision["pending"]:
+            mid = mid or row["callback_id"]
             return "decision", {"kind": "message", "message_id": mid, "subtask_id": _integer_id(sid)}
         if event != "subtask.completed":
             return "subtask_failed", {"kind": "subtask", "subtask_id": _integer_id(sid)}

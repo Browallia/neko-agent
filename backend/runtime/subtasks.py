@@ -1145,6 +1145,7 @@ def send_message(
             if not updated:
                 conflict(db, tid)
             event(db, updated)
+            db.notify("briefing")
             subtask_dict = dict(updated)
 
     if action in ("steered", "queued_live"):

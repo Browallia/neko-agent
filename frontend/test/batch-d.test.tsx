@@ -5,7 +5,7 @@ import { ChatCoalescingSettings } from "../src/components/chat-coalescing";
 import { MorningBriefingCard } from "../src/components/morning-briefing-card";
 import type { LooseEnd } from "../src/lib/batch-d";
 import { updateLooseEndInBriefings } from "../src/lib/message-update";
-import type { Turn } from "../src/lib/chat-types";
+import type { BriefingAction, MorningBriefing, Turn } from "../src/lib/chat-types";
 
 const noop = () => {};
 const stamp = "2026-12-26T08:00:00+08:00";
@@ -54,6 +54,59 @@ describe("连发消息", () => {
 describe("晨报", () => {
   const props = { scheduledAt: null, editSchedule: noop, finishTodo: async () => true, openSpace: noop,
     openEcho: noop, openDreaming: noop, openProposals: noop };
+
+  it("counts visible pending items across both covers as digest entries are resolved", () => {
+    const actionable: BriefingAction[] = [
+      { id: 1, source_kind: "subtask", title: "修复 #766 早报回归", item_kind: "subtask_failed", live_status: "open" },
+      { id: 2, source_kind: "approval", title: "审批任务", item_kind: "approval", live_status: "open" },
+    ];
+    const render = (resolved: number, mixed = true) => {
+      const sections: MorningBriefing["sections"] = [{
+        kind: "watch_digest", schema_version: 2, watches: [], overflow_count: 0,
+        actionable: actionable.map((item, i) => ({ ...item, live_status: i < resolved ? "resolved" : "open" })),
+        overnight: { completed_count: 0, recovered_count: 0, dismissed_stale_count: 0, items: [], overflow_count: 0 },
+      }];
+      if (mixed) sections.push(
+        { kind: "todos", items: [{ id: 3, content: "检查日志" }, { id: 4, content: "整理笔记" },
+          { id: 5, content: "已完成事项", done: true }, { id: 6, content: "旧待办", archived: true }] },
+        { kind: "echoes", items: [{ id: 7, decision_quote: "跟进发布" }] },
+      );
+      act(() => root.render(<MorningBriefingCard {...props} briefing={{ date: stamp.slice(0, 10), sections }} />));
+    };
+    render(0, false);
+    expect(container.querySelectorAll(".morning-columns > div")).toHaveLength(1);
+    expect(container.querySelector(".morning-action-title strong")?.textContent).toBe("修复 早报回归");
+    for (const [resolved, total] of [[0, 5], [1, 4], [2, 3]]) {
+      render(resolved);
+      const actual = container.querySelectorAll(".morning-action-row, input[type=checkbox]:not(:checked), .morning-echoes blockquote").length;
+      expect(actual).toBe(total);
+      expect(container.querySelector(".morning-summary-desktop")?.textContent).toBe(`${total} 项需要你处理`);
+      expect(container.querySelector(".morning-summary-mobile")?.textContent).toBe(`${total} 项待处理`);
+      expect(container.querySelectorAll(".morning-overnight li")).toHaveLength(resolved);
+    }
+  });
+
+  it("closes wiki management from either step and keeps the long title in the delete label", () => {
+    const title = "用于验证 Dreaming 管理按钮不会被完整笔记标题撑宽的长笔记标题".repeat(4);
+    const remove = vi.fn(async () => true);
+    act(() => root.render(<MorningBriefingCard {...props} deleteWiki={remove} briefing={{
+      date: stamp.slice(0, 10), sections: [{ kind: "wiki", items: [{ id: 8, title, space_slug: "work" }] }],
+    }} />));
+    const menu = () => container.querySelector<HTMLButtonElement>(".morning-wiki-menu")!;
+    act(() => menu().click());
+    const deleteButton = button("删除");
+    expect(deleteButton.getAttribute("aria-label")).toBe(`删除 ${title}`);
+    expect(menu().getAttribute("aria-expanded")).toBe("true");
+    act(() => menu().click());
+    expect(menu().getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".morning-wiki-confirm-delete")).toBeNull();
+    act(() => menu().click());
+    act(() => button("删除").click());
+    expect(button("确认删除")).toBeTruthy();
+    act(() => button("取消").click());
+    expect(menu().getAttribute("aria-expanded")).toBe("false");
+    expect(remove).not.toHaveBeenCalled();
+  });
 
   it("omits an empty section and shows source location and all open actions when available", async () => {
     const locate = vi.fn(), perform = vi.fn(async () => {});

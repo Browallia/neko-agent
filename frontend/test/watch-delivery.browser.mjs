@@ -29,7 +29,7 @@ before(async () => {
 });
 after(async () => { await browser?.close(); await server?.close(); });
 
-async function open(t, { width, height, colorScheme, existingWatch = false, briefing, locale = "zh-CN" }) {
+async function open(t, { width, height, colorScheme, existingWatch = false, briefing, approvals = [], locale = "zh-CN" }) {
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1,
     colorScheme, reducedMotion: "reduce", hasTouch: width === 390 });
   page.setDefaultTimeout(8000);
@@ -127,6 +127,7 @@ async function open(t, { width, height, colorScheme, existingWatch = false, brie
       "/api/messages": { messages, models: {}, settings }, "/api/chat/stats": { models: {}, settings, usage: {} },
       "/api/spaces": [], "/api/tasks": [], "/api/quotas": {}, "/api/instructions": { content: "" },
       "/api/briefing": { cards: [], morning_enabled: true, morning_briefing: { scheduled_at: "09:00" } },
+      "/api/pending-decisions": { items: approvals, count: approvals.length, proposal_count: 0 },
       "/api/plugins": { items: [], available: [] }, "/api/subtasks": { items: [], cursor: 0, routes: {} }, "/api/subtasks/events": [],
     };
     return pathname in responses ? route.fulfill({ json: responses[pathname] }) : route.fulfill({ status: 404, json: {} });
@@ -365,6 +366,10 @@ for (const width of [1280, 390]) {
       const card = page.locator(".morning-briefing");
       await card.locator(".morning-action-row").last().waitFor();
       assert.equal(await card.locator(".morning-action-row").count(), 2);
+      const summary = card.locator(".morning-weekly-headline span:visible");
+      assert.match(await summary.textContent(), width === 390
+        ? (english ? /^2 to review/ : /^2 项待处理/)
+        : (english ? /^Needs your attention: 5/ : /^5 项需要你处理/));
       assert.doesNotMatch(await card.textContent(), /gpt-5/);
       assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
       const columns = await card.locator(".morning-columns").evaluate(el => getComputedStyle(el).gridTemplateColumns.split(" ").length);
@@ -389,9 +394,38 @@ for (const width of [1280, 390]) {
         if (process.env.NEKO_BRIEFING_SHOTS) {
           await card.screenshot({ path: `${process.env.NEKO_BRIEFING_SHOTS}/${width}-${colorScheme}-clear.png` });
         }
+      } else {
+        assert.match(await summary.textContent(), english ? /^Needs your attention: 3/ : /^3 项需要你处理/);
       }
       await overnight.locator("summary").click();
       await overnight.getByText(english ? "Language rollout" : "多语言版本复核", { exact: true }).waitFor();
     });
   }
 }
+
+test("a briefing approval focuses and scrolls to the matching inbox card", async t => {
+  const stamp = new Date().toISOString();
+  const approvals = ["other", "target"].map(id => ({
+    kind: "approval", item_uid: `approval:${id}`, state_version: 1, message_id: 2, created_at: stamp,
+    approval: { id, version: 1, scope_type: "main_chat", message_id: 2, risk_level: "L2",
+      action_summary: id === "target" ? "目标审批" : "其他审批", category: "destructive_delete", status: "pending",
+      expires_at: new Date(Date.now() + 120_000).toISOString() },
+  }));
+  const briefing = { date: stamp.slice(0, 10), sections: [{
+    kind: "watch_digest", schema_version: 2, overflow_count: 0, watches: [],
+    overnight: { completed_count: 0, recovered_count: 0, dismissed_stale_count: 0, items: [], overflow_count: 0 },
+    actionable: [{ id: 11, source_kind: "approval", title: "目标审批", item_kind: "approval", live_status: "open",
+      target: { kind: "approval", approval_id: "target" } }],
+  }] };
+  const { page } = await open(t, { width: 1280, height: 980, colorScheme: "light", briefing, approvals });
+  await page.evaluate(() => {
+    const scrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (options) {
+      if (this.matches(".decision-inbox-card")) this.dataset.scrollBlock = options?.block;
+      scrollIntoView.call(this, options);
+    };
+  });
+  await page.locator(".morning-action-row").filter({ hasText: "目标审批" }).click();
+  const drawer = page.getByRole("dialog", { name: "待我拍板" });
+  await drawer.locator('[data-inbox-row="approval:target"] .decision-inbox-card[data-scroll-block="nearest"]:focus').waitFor();
+});

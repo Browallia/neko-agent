@@ -74,10 +74,17 @@ export function BriefingActions({ items, count, open, ask }: {
   </section> : null;
 }
 
-export function WatchDigest({ watches, overnight, resolved, overflowCount, ask }: {
+type WatchDigestProps = {
   watches: WatchNotice[]; overnight: BriefingOvernight; resolved: BriefingAction[];
   overflowCount: number; ask?: (prompt: string) => void;
-}) {
+};
+
+export function hasWatchUpdates({ watches, overnight, resolved, overflowCount }: WatchDigestProps) {
+  return Boolean(watches.length || resolved.length || overflowCount || overnight.items.length
+    || overnight.completed_count || overnight.recovered_count || overnight.dismissed_stale_count || overnight.overflow_count);
+}
+
+export function WatchDigest({ watches, overnight, resolved, overflowCount, ask }: WatchDigestProps) {
   function watchRows(items: WatchNotice[]) {
     return <ul className="morning-watch-list">{items.map((item, index) => {
       const url = safeWebLink(item.url);
@@ -105,7 +112,6 @@ export function WatchDigest({ watches, overnight, resolved, overflowCount, ask }
   ].filter(Boolean).join(tr("、"));
   const hasOvernight = !!(summary || overnight.items.length || overnight.overflow_count);
   const foldSummary = summary || tr("昨夜动态");
-  if (!watches.length && !hasOvernight && !overflowCount) return null;
 
   return <section className="morning-section morning-watch" data-has-watches={watches.length > 0}>
     <h3><Eye aria-hidden="true" />{tr("盯梢与昨夜动态")}
