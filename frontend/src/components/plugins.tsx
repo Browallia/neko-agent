@@ -159,6 +159,17 @@ type AvailablePlugin = Pick<Plugin["manifest"], "id" | "name" | "version" | "des
 type SourceKind = "github" | "registry" | "local" | "archive";
 type MarketSource = SourceKind | "official";
 type RegistryEntry = AvailablePlugin & { latest_version?: string; min_pa_version?: string | null; runtime_type?: "static_theme" };
+type OfficialRegistryEntry = RegistryEntry & {
+  author?: string | { name?: string };
+  permissions?: string[];
+  capabilities?: string[];
+  sha256: string;
+  installed: boolean;
+  installed_version?: string;
+  newer_version_available?: boolean;
+};
+type InstallSource = { kind: SourceKind; location: string; plugin_id: string | null }
+  | { source: "official"; plugin_id: string; sha256: string };
 type Catalog = { items: Plugin[]; available: AvailablePlugin[]; default_registry_url?: string };
 export type Api = (path: string, options?: RequestInit) => Promise<Response>;
 export type Patch = { config: Record<string, Value>; clear_secrets: string[] };
@@ -499,7 +510,79 @@ function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installEx
   );
 }
 
+const importPrefix = "#plugins/import?";
+
+function importId(hash: string) {
+  const query = hash.slice(importPrefix.length);
+  if (query.startsWith("?") || query.split("&").length !== 2) return;
+  const params = new URLSearchParams(query);
+  const id = params.get("id");
+  if (params.size === 2 && params.get("source") === "official" && id && /^[a-z0-9][a-z0-9-]{2,47}$/.test(id)) return id;
+}
+
+function PluginImportDialog({ hash, api, busy, installedIds, install, dismiss }: {
+  hash: string; api: Api; busy: boolean; installedIds: Set<string>;
+  install: (entry: OfficialRegistryEntry) => Promise<void>; dismiss: () => void;
+}) {
+  const heading = useId();
+  const id = importId(hash);
+  const [preview, setPreview] = useState<OfficialRegistryEntry | "missing" | "failed">();
+  const [installFailed, setInstallFailed] = useState(false);
+  useEffect(() => {
+    if (!id) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void api("plugins/registry", { signal })
+      .then(response => response.json() as Promise<OfficialRegistryEntry[]>)
+      .then(items => {
+        const entry = items.find(item => item.id === id);
+        if (signal.aborted) return;
+        if (!entry) setPreview("missing");
+        else setPreview(/^[a-f0-9]{64}$/.test(entry.sha256) ? entry : "failed");
+      }).catch(() => { if (!signal.aborted) setPreview("failed"); });
+    return () => controller.abort();
+  }, [api, id]);
+  const entry = typeof preview === "object" ? preview : undefined;
+  const author = typeof entry?.author === "string" ? entry.author : entry?.author?.name;
+  const installed = entry && (entry.installed || installedIds.has(entry.id));
+  const error = !id ? tr("插件导入链接无效。请从喵喵当铺重新打开。")
+    : preview === "missing" ? tr("官方插件市场中没有找到此插件。")
+      : preview === "failed" ? tr("无法读取官方插件预览，请稍后重新打开链接。") : "";
+  return <ModalDialog className="plugin-trust plugin-import" data-neko-protected="plugin-import-dialog" sheet
+    aria-labelledby={heading} onDismiss={dismiss} onCancel={event => { if (busy) event.preventDefault(); }}>
+    <header data-sheet-header><SheetHandle /><Puzzle size={22} aria-hidden="true" />
+      <h2 id={heading}>{tr("插件导入确认")}</h2>
+    </header>
+    <div className="plugin-trust-body">
+      {error ? <p role="alert">{error}</p> : entry ? <>
+        <p><strong>{entry.name}</strong> · v{entry.latest_version ?? entry.version}</p>
+        <p>{tr("作者：{0}", typeof author === "string" && author ? author : tr("未提供"))}</p>
+        {entry.description && <p>{entry.description}</p>}
+        <div><strong>{tr("声明权限（预览）")}</strong>
+          {entry.permissions?.length ? <ul>{Array.from(new Set(entry.permissions), permission =>
+            <li key={permission}>{permissionLabel(permission)} <code>{permission}</code></li>)}</ul>
+            : <p>{entry.permissions ? tr("无") : tr("目录未提供权限信息")}</p>}
+        </div>
+        <div className="plugin-trust-fingerprint">
+          <span>{tr("Neko 通过 HTTPS 下载，并核对以下 SHA-256。实际权限以安装包清单为准；安装后默认停用。")}</span>
+          <code>{entry.sha256}</code>
+        </div>
+        {installed && <p role="status">{entry.installed_version
+          ? tr("已安装版本：{0}。", entry.installed_version) : tr("此插件已安装。")}{" "}
+          {entry.newer_version_available && tr("官方市场有更新版本。此链接不会覆盖已安装的插件。")}</p>}
+        {installFailed && <p role="alert">{tr("安装未完成，请关闭此卡片并重新打开链接以刷新预览。")}</p>}
+      </> : <p role="status">{tr("正在读取官方插件预览…")}</p>}
+    </div>
+    <footer>
+      <button type="button" className="pill" disabled={busy} onClick={dismiss}>{tr("关闭")}</button>
+      {entry && !installed && <button type="button" className="primary" disabled={busy || installFailed}
+        onClick={() => void install(entry).catch(() => setInstallFailed(true))}>{busy ? tr("正在安装…") : tr("确认安装")}</button>}
+    </footer>
+  </ModalDialog>;
+}
+
 function pluginFromHash(hash: string) {
+  if (hash.startsWith(importPrefix)) return "";
   if (!hash.startsWith("#plugins/")) return "";
   try {
     return decodeURIComponent(hash.slice("#plugins/".length));
@@ -602,10 +685,15 @@ function PluginHub({ catalog, busy, api, open, toggle, install, installExternal,
       <PluginTabs label={tr("插件中心分区")} prefix={prefix} active={tab} setActive={changeTab} tabs={[
         { id: "installed", label: tr("已安装 ({0})", catalog.items.length) }, { id: "market", label: tr("插件市场") },
       ]} />
-      {tab === "installed" && <div className="plugin-hub-controls">
-        {catalog.items.length > 0 && <small>{enabled} {tr("个已启用 ·")} {themeCount ? tr("{0} 个外观主题", themeCount) : tr("{0} 个待配置", needsConfig)}</small>}
-        <button type="button" className="pill" disabled={busy} onClick={() => changeTab("market")}>{tr("+ 安装插件")}</button>
-      </div>}
+      <div className="plugin-hub-controls">
+        {tab === "installed" && <>
+          {catalog.items.length > 0 && <small>{enabled} {tr("个已启用 ·")} {themeCount ? tr("{0} 个外观主题", themeCount) : tr("{0} 个待配置", needsConfig)}</small>}
+          <button type="button" className="pill" disabled={busy} onClick={() => changeTab("market")}>{tr("+ 安装插件")}</button>
+        </>}
+        <a className="pill plugin-bazaar-link" href="https://browallia.github.io/plugins/" target="_blank" rel="noopener noreferrer">
+          {tr("逛喵喵当铺 ↗")}
+        </a>
+      </div>
     </header>
     <div role="tabpanel" id={prefix + tab + "-panel"} aria-labelledby={prefix + tab}>
       {tab === "installed" ? (catalog.items.length === 0 ?
@@ -726,6 +814,7 @@ export function PluginsView({ api, themeApi = api, themeUploadsApi = api, baseli
   // Apply each navigation once, even if the catalog or a detail page currently hides the hub.
   useLayoutEffect(() => setFilters(hubFilters(hubNavigation)), [hubNavigation]);
   const [selected, setSelected] = useState(() => pluginFromHash(window.location.hash));
+  const [importHash, setImportHash] = useState(() => window.location.hash.startsWith(importPrefix) ? window.location.hash : "");
   const [trustCandidate, setTrustCandidate] = useState<Plugin>();
   const [activateAfterTrust, setActivateAfterTrust] = useState<string>();
   const [themeDirty, setThemeDirty] = useState(false);
@@ -767,6 +856,7 @@ export function PluginsView({ api, themeApi = api, themeUploadsApi = api, baseli
     setBusy(false);
     focusHub.current = !id;
     setSelected(id);
+    setImportHash("");
     setTrustCandidate(undefined);
     setActivateAfterTrust(undefined);
     setThemeDirty(false);
@@ -794,13 +884,15 @@ export function PluginsView({ api, themeApi = api, themeUploadsApi = api, baseli
   useLayoutEffect(() => {
     navigationGuard.current = (hash) => {
       const next = pluginFromHash(hash);
-      if (isPluginHash(hash) && next === selected) return true;
+      const nextImport = hash.startsWith(importPrefix) ? hash : "";
+      if (isPluginHash(hash) && next === selected && nextImport === importHash) return true;
       if (request.current || !confirmLeave()) return false;
       select(next);
+      setImportHash(nextImport);
       return true;
     };
     return () => { navigationGuard.current = null; };
-  }, [confirmLeave, navigationGuard, select, selected]);
+  }, [confirmLeave, importHash, navigationGuard, select, selected]);
 
   useLayoutEffect(() => {
     if (catalog && selected && !plugin) {
@@ -902,8 +994,13 @@ export function PluginsView({ api, themeApi = api, themeUploadsApi = api, baseli
   }
 
   function installExternal(kind: SourceKind, location: string, pluginId: string | null) {
+    return installPackage({ kind, location, plugin_id: pluginId });
+  }
+
+  function installPackage(source: InstallSource) {
+    const fromImport = "source" in source;
     return mutate(async (signal) => {
-      const response = await api("plugins/install", { ...jsonPost({ kind, location, plugin_id: pluginId }), signal });
+      const response = await api("plugins/install", { ...jsonPost(source), signal });
       const item: Plugin = await response.json();
       if (signal.aborted) return;
       setCatalog((previous) => previous && {
@@ -911,8 +1008,13 @@ export function PluginsView({ api, themeApi = api, themeUploadsApi = api, baseli
         items: [...previous.items.filter((existing) => existing.manifest.id !== item.manifest.id), item],
         available: previous.available.filter((available) => available.id !== item.manifest.id),
       });
-      open(item.manifest.id);
-      if (kind === "registry" && (item.requires_trust || trustTier(item) === "trusted_esm")) setTrustCandidate(item);
+      if (fromImport) {
+        writeHash(pluginHash(item.manifest.id), true);
+        select(item.manifest.id);
+      } else {
+        open(item.manifest.id);
+      }
+      if ((fromImport || source.kind === "registry") && (item.requires_trust || trustTier(item) === "trusted_esm")) setTrustCandidate(item);
       setStatus(item.enabled ? tr("插件已安装并启用") : tr("插件已安装，可在配置页启用"));
       refresh();
     }, false);
@@ -976,6 +1078,13 @@ export function PluginsView({ api, themeApi = api, themeUploadsApi = api, baseli
 
   return (
     <section className="plugins-view" aria-label={tr("插件工作台")}>
+      {importHash && catalog && <PluginImportDialog key={importHash} hash={importHash} api={api} busy={busy}
+        installedIds={new Set(catalog.items.map(item => item.manifest.id))}
+        dismiss={returnToHub} install={entry => {
+          if (request.current || window.location.hash !== importHash) return Promise.resolve();
+          writeHash(pluginHash(""), true);
+          return installPackage({ source: "official", plugin_id: entry.id, sha256: entry.sha256 });
+        }} />}
       {trustCandidate && <PluginTrustDialog key={trustCandidate.manifest.id + trustCandidate.fingerprint}
         item={trustCandidate} dismiss={() => { setTrustCandidate(undefined); setActivateAfterTrust(undefined); }} confirm={() => {
           const { manifest, fingerprint } = trustCandidate;

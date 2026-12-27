@@ -19,6 +19,7 @@ from backend.plugins.manifest import (
     PLUGIN_ID,
     load_manifest,
     markdown_path,
+    version_key,
     workbench_asset_limit,
     workbench_asset_path,
     workspace_nav_spec,
@@ -112,8 +113,11 @@ async def install_builtin(
 
 async def registry(location, *, packages):
     _, _, entries = await asyncio.to_thread(installer.read_registry, location)
-    return [
-        {
+    items = []
+    for plugin_id, entry in entries.items():
+        installed = packages.get(plugin_id)
+        author = entry.get("author")
+        item = {
             "id": plugin_id,
             "version": entry["latest_version"],
             "latest_version": entry["latest_version"],
@@ -125,11 +129,24 @@ async def registry(location, *, packages):
             if isinstance(entry.get("min_pa_version"), str)
             else None,
             "sha256": entry["sha256"].lower(),
-            "installed": plugin_id in packages,
+            "installed": installed is not None,
             **({"runtime_type": "static_theme"} if entry.get("runtime_type") == "static_theme" else {}),
         }
-        for plugin_id, entry in entries.items()
-    ]
+        # Catalog declarations are preview metadata only. read_package still uses plugin.json.
+        if isinstance(author, (str, dict)):
+            item["author"] = author
+        for key in ("permissions", "capabilities"):
+            values = entry.get(key)
+            if isinstance(values, list) and all(isinstance(value, str) for value in values):
+                item[key] = values
+        if installed is not None:
+            version = installed.manifest["version"]
+            item["installed_version"] = version
+            item["newer_version_available"] = (
+                version_key(entry["latest_version"]) > version_key(version)
+            )
+        items.append(item)
+    return items
 
 
 async def external(
@@ -138,6 +155,7 @@ async def external(
     plugin_id=None,
     *,
     update=False,
+    expected_sha256=None,
     get,
     directory,
     lock,
@@ -163,6 +181,7 @@ async def external(
                 kind,
                 location,
                 plugin_id,
+                expected_sha256=expected_sha256,
             )
         )
         try:

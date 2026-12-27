@@ -16,7 +16,11 @@ from starlette.requests import ClientDisconnect
 from backend.core.auth_token import has_proxy_headers
 from backend.plugins import http as plugin_http
 from backend.plugins import installer, manager, theme_uploads, theme_validator
-from backend.plugins.manifest import WEBHOOK_DEFAULT_BODY_BYTES, WEBHOOK_DEFAULT_RATE
+from backend.plugins.manifest import (
+    PLUGIN_ID,
+    WEBHOOK_DEFAULT_BODY_BYTES,
+    WEBHOOK_DEFAULT_RATE,
+)
 from backend.plugins.sdk import WebhookRequest
 from backend.plugins.secrets import redact_data
 from backend.plugins.theme_customization import MAX_HAND_BYTES, HandStyleError
@@ -81,6 +85,14 @@ class ExternalSource(BaseModel):
 
 class RegistrySource(BaseModel):
     location: str = Field(min_length=1, max_length=2048)
+
+
+class OfficialSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["official"]
+    plugin_id: str = Field(pattern=f"^{PLUGIN_ID.pattern}$")
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class TrustConfirmation(BaseModel):
@@ -220,6 +232,12 @@ def validate_theme_styles(plugin_id: str, body: ThemeStyleDraft, response: Respo
     return {"ok": True, **{key: result[key] for key in ("package_preview", "hand_preview", "assets")}}
 
 
+@router.get("/api/plugins/registry")
+async def official_registry(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return await run(get_host().registry, installer.DEFAULT_PLUGIN_REGISTRY_URL)
+
+
 @router.post("/api/plugins/registry")
 async def registry(body: RegistrySource, response: Response):
     response.headers["Cache-Control"] = "no-store"
@@ -227,7 +245,15 @@ async def registry(body: RegistrySource, response: Response):
 
 
 @router.post("/api/plugins/install", status_code=201)
-async def install_external(body: ExternalSource):
+async def install_external(body: ExternalSource | OfficialSource):
+    if isinstance(body, OfficialSource):
+        return await run(
+            get_host().external,
+            "registry",
+            installer.DEFAULT_PLUGIN_REGISTRY_URL,
+            body.plugin_id,
+            expected_sha256=body.sha256,
+        )
     return await run(
         get_host().external, body.kind, body.location.strip(), body.plugin_id
     )
