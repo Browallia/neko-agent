@@ -311,4 +311,11 @@ export default {
   "工作台已关闭": "The workspace is closed",
   "无效的工作台握手参数": "Invalid workspace handshake parameters",
   "待填写：{0}": "Still needed: {0}",
+  "当关注的条件满足时，可通知 Neko 继续你事先安排的操作": "Can notify Neko to continue actions you already requested when a condition is met",
+  "Git 协作新动态": "New Git activity",
+  "Git 关注状态更新": "Git tracking status updated",
+  "项目请求关注 Git 动态": "Project requests Git updates",
+  "项目请求取消 Git 关注": "Project requests to stop tracking Git updates",
+  "项目请求关注开发分支": "Project requests branch updates",
+  "项目接收动态的结果": "Project delivery receipt",
 } satisfies Record<typeof keys[number], string>;

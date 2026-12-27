@@ -436,7 +436,9 @@ test("plugin details explain manifest capabilities and permission scopes in Chin
     "events:subscribe:subtask.*": "可订阅事件「所有子任务事件」",
     "events:subscribe:echo.due": "可订阅事件「复盘(Echo)到期」",
     "events:publish:forge_collab.*": "可向其他插件发送联动通知（范围：forge_collab 的全部类型）",
-    "events:publish:forge_collab.batch_ready": "可向其他插件发送联动通知（范围：forge_collab）",
+    "events:publish:forge_collab.batch_ready": "可向其他插件发送联动通知「Git 协作新动态」",
+    "events:subscribe:dev_projects.watch_requested": "可订阅事件「项目请求关注 Git 动态」",
+    "continuation:signal": "当关注的条件满足时，可通知 Neko 继续你事先安排的操作",
     "process:spawn:cloudflared": "可启动 cloudflared 程序",
   };
   const item = {

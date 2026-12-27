@@ -43,6 +43,12 @@ const statusLabels = {
 };
 
 const eventLabels: EnumLabels = {
+  get "dev_projects.delivery_settled"() { return tr("项目接收动态的结果"); },
+  get "dev_projects.branch_watch_requested"() { return tr("项目请求关注开发分支"); },
+  get "dev_projects.unwatch_requested"() { return tr("项目请求取消 Git 关注"); },
+  get "dev_projects.watch_requested"() { return tr("项目请求关注 Git 动态"); },
+  get "forge_collab.watches_updated"() { return tr("Git 关注状态更新"); },
+  get "forge_collab.batch_ready"() { return tr("Git 协作新动态"); },
   get "subtask.completed"() { return tr("后台子任务完成"); },
   get "subtask.failed"() { return tr("后台子任务失败"); },
   get "subtask.stalled"() { return tr("子任务卡住提醒"); },
@@ -73,6 +79,7 @@ const capabilityLabels: EnumLabels = {
 };
 
 const permissionLabels: EnumLabels = {
+  get "continuation:signal"() { return tr("当关注的条件满足时，可通知 Neko 继续你事先安排的操作"); },
   get "network:outbound"() { return tr("可向外部服务发起网络请求"); },
   get "network:outbound:*"() { return tr("可向任意域名发起网络请求"); },
   get "network:loopback"() { return tr("可连接与 Neko 在同一台设备上运行的服务"); },
