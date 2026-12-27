@@ -480,3 +480,41 @@ def test_live_project_package_and_pump(memory_trust_home, monkeypatch):
         assert pump.done()
 
     asyncio.run(run())
+
+
+def test_lead_dispatch_uses_only_selected_directories(memory_trust_home, monkeypatch):
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "local")
+    home = memory_trust_home.resolve()
+    main, extra, outside = home / "app", home / "shared", home / "app-other"
+    nested = main / "web"
+    for path in (nested, extra, outside, main / ".git", main / "web "):
+        path.mkdir(parents=True)
+    (main / "linked").symlink_to(outside, target_is_directory=True)
+    (main / "file").touch()
+
+    async def run():
+        access = access_for(manager.PluginManager(home))
+        owner = access.owner("p")
+        turn = LeadTurn(access, owner, uuid4(), asyncio.Event(), str(main), [str(main), str(extra)])
+        args = {"prompt": "核对", "task_mode": "review", "target_provider": "ollama"}
+        for index, path in enumerate((main, nested, extra)):
+            params = {**args, "workdir": str(path)} if index else args
+            res = await turn.invoke("dispatch_subtask", params, str(index))
+            assert res["ok"], res
+            with storage.database() as db:
+                row = db.execute("SELECT workdir FROM subtasks WHERE id=?",
+                                 (res["data"]["subtask_id"],)).fetchone()
+                assert row[0] == str(path)
+        for bad in (outside, home, main / "linked", main / "file", main / "missing",
+                    main / ".." / "shared", main / ".git", main / "web ", "web", ""):
+            rejected = await turn.invoke("dispatch_subtask", {**args, "workdir": str(bad)}, "bad")
+            assert not rejected["ok"], bad
+        forged = await turn.invoke("dispatch_subtask", {**args, "workdirs": [str(outside)]}, "roots")
+        assert not forged["ok"]
+        assert len(access.list_tasks("p")) == 3
+        nested.rmdir()
+        nested.symlink_to(outside, target_is_directory=True)
+        with pytest.raises(ValueError):
+            turn._invoke_task("invalid", "dispatch_subtask", {**args, "workdir": str(nested)})
+
+    asyncio.run(run())

@@ -85,7 +85,9 @@ class ProjectAccess:
         request_id = task.get("request_id")
         if not isinstance(request_id, str) or str(UUID(request_id)) != request_id.lower():
             raise ValueError("项目请求编号无效")
-        lead = LeadTurn(self, owner, UUID(request_id), cancel, task.get("workdir"))
+        lead = LeadTurn(
+            self, owner, UUID(request_id), cancel, task.get("workdir"), task.get("workdirs")
+        )
         # No inherited main turn, subtask IDs, checkpoints or custom MCP context.
         # Thread continuity belongs to the authorized plugin, never to tool args.
         clean = {key: task[key] for key in (
@@ -139,13 +141,26 @@ class ProjectAccess:
 
 
 class LeadTurn:
-    def __init__(self, access, owner, request, cancel, workdir):
+    def __init__(self, access, owner, request, cancel, workdir, workdirs=None):
         self.access = access
         self.owner = owner
         self.project = owner.split("/", 1)[1]
         self.request = request
         self.cancel = cancel
         self.workdir = str(Path(workdir).expanduser().resolve()) if workdir else None
+        # Only the trusted plugin supplies roots, never model tool arguments.
+        # An empty list means the runner is using its private conversation directory.
+        self.roots = ()
+        if workdirs is not None:
+            if not isinstance(workdirs, list) or any(
+                not isinstance(d, str) or not Path(d).is_absolute()
+                or Path(d).parent == Path(d) or ".." in Path(d).parts or ".git" in Path(d).parts
+                for d in workdirs
+            ):
+                raise ValueError("项目工作目录无效")
+            self.roots = tuple(Path(d) for d in workdirs)
+            if self.roots and str(self.roots[0]) != self.workdir:
+                raise ValueError("项目默认工作目录已变化，请重新选择")
         self.closed = asyncio.Event()
         self.execution = f"lead:{owner}:{request}"
         self.context = SafetyContext(
@@ -210,11 +225,31 @@ class LeadTurn:
                 params["properties"] = {**params["properties"], "project_id": {
                     "type": "string", "enum": [self.project],
                 }}
+                if name == "update_project":
+                    params["properties"].pop("workdirs", None)
             description = fn["description"].replace("主会话", "本项目负责人")
             schemas[name] = {"type": "function", "function": {
                 "name": name, "description": description, "parameters": params,
             }}
         return schemas
+
+    def _dispatch_directory(self, args):
+        value = args.get("workdir", self.workdir)
+        if not self.roots:
+            if value != self.workdir:
+                raise ValueError("只能在本项目工作目录中派发任务")
+            return value
+        path = Path(value)
+        if (not path.is_absolute() or ".." in path.parts or ".git" in path.parts
+                or value != value.strip() or "\0" in value):
+            raise ValueError("请使用项目工作目录内的绝对路径")
+        try:
+            real = path.resolve(strict=True)
+            if real == path and real.is_dir() and any(real.is_relative_to(d) for d in self.roots):
+                return str(real)
+        except (OSError, RuntimeError):
+            pass
+        raise ValueError("请选择已关联的工作目录或其中的真实子目录")
 
     async def invoke(self, name, args, call_id):
         from backend.agent.tool_schemas import tool_output_policy
@@ -233,10 +268,12 @@ class LeadTurn:
         if not Draft202012Validator(params).is_valid(args):
             return {"ok": False, "error": "工具参数无效"}
         if name == "dispatch_subtask":
-            if "workdir" in args and args["workdir"] != self.workdir:
-                return {"ok": False, "error": "只能在本项目工作目录中派发任务"}
-            if self.workdir:
-                args["workdir"] = self.workdir
+            try:
+                directory = self._dispatch_directory(args)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            if directory:
+                args["workdir"] = directory
         if self.step_limit is not None and self.steps >= self.step_limit:
             return {"ok": False, "error": "项目已达到本轮工具调用上限"}
         self.steps += 1
@@ -284,4 +321,7 @@ class LeadTurn:
         from backend.runtime import owned_tasks
 
         self.check()
+        if name == "dispatch_subtask":
+            # An approval wait can outlive the selected checkout.
+            self._dispatch_directory(args)
         return owned_tasks.invoke(self.owner, key, name, args)
