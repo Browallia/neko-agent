@@ -178,12 +178,13 @@ for line in sys.stdin:
     ask.assert_awaited_once()
 
 
-def test_direct_runtime_cannot_opt_in(harness, repo, monkeypatch):
+def test_direct_runtime_cannot_opt_in(harness, repo):
     from backend.runtime import runners
 
-    run = AsyncMock()
-    monkeypatch.setattr(runners, "run_agy", run)
     task = dict(id=10, attempt=1, target_provider="agy", workdir=str(repo),
                 task_kind="code", task_mode="execute", _development=True)
-    asyncio.run(runners.run_subtask(task, [], None, asyncio.Event()))
-    assert not run.await_args.args[0]["_development"]
+    assert not runners._code_worker(task)
+    for wrong in (dict(subtask_id=11), dict(subtask_attempt=2), dict(workdir=str(repo.parent))):
+        ctx = dict(scope_type="subtask", subtask_id=10, subtask_attempt=1, workdir=str(repo))
+        with policy.safety_context(policy.SafetyContext(**{**ctx, **wrong})):
+            assert not runners._code_worker(task)

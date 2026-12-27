@@ -166,10 +166,25 @@ def _language_rule(task):
     return task.get("_language_rule") or i18n.reply_instruction({})
 
 
+def _code_worker(task: dict) -> bool:
+    # Use the worker context the host already bound for this attempt. A plugin
+    # calling the runtime directly cannot opt in through the task dictionary.
+    from backend.safety.policy import get_safety_context
+
+    ctx = get_safety_context()
+    return bool(
+        ctx.scope_type == "subtask" and ctx.subtask_id and ctx.subtask_id == task.get("id")
+        and ctx.subtask_attempt and ctx.subtask_attempt == task.get("attempt")
+        and ctx.workdir and os.path.isabs(ctx.workdir) and ctx.workdir == task.get("workdir")
+        and task.get("task_kind") == "code" and task.get("task_mode") == "execute"
+        and not task.get("main")
+    )
+
+
 def subtask_sandbox(task: dict) -> str:
     """Apply the worker policy first. Keep stricter legacy settings as a ceiling."""
     mode = str(task.get("task_mode") or "execute").strip().lower()
-    if task.get("_development") and mode == "execute" and config.CODEX_SANDBOX == "danger-full-access":
+    if _code_worker(task) and mode == "execute" and config.CODEX_SANDBOX == "danger-full-access":
         return "workspace-write"
     if mode in READ_ONLY_TASK_MODES or mode == "research":
         return "read-only"
@@ -480,7 +495,7 @@ async def run_agy(
             sandbox=sandbox,
             allow_native_tools=not task.get("main"),
             subtask_id=None if task.get("main") else task.get("id"),
-            development=bool(task.get("_development") and sandbox == "workspace-write"),
+            development=bool(_code_worker(task) and sandbox == "workspace-write"),
             timeout=config.SUBTASK_TIMEOUT,
             idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
             on_idle=task.get("_on_idle"),
@@ -686,7 +701,7 @@ async def run_codex(
         sandbox=sandbox,
         allow_native_tools=not task.get("main"),
         subtask_id=None if task.get("main") else task.get("id"),
-        development=bool(task.get("_development") and sandbox == "workspace-write"),
+        development=bool(_code_worker(task) and sandbox == "workspace-write"),
         require_session=bool(task.get("require_session")),
         timeout=timeout,
         idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
@@ -851,7 +866,7 @@ async def run_claude(
         sandbox=sandbox,
         allow_native_tools=not task.get("main"),
         subtask_id=None if task.get("main") else task.get("id"),
-        development=bool(task.get("_development") and sandbox == "workspace-write"),
+        development=bool(_code_worker(task) and sandbox == "workspace-write"),
         require_session=bool(task.get("require_session")),
         timeout=config.SUBTASK_TIMEOUT,
         idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
@@ -1058,7 +1073,7 @@ async def run_api_model(
     if attach_mcp:
         registry = create_local_tool_registry(
             workdir, {**_cli_env(), **subtask_env(None if task.get("main") else task.get("id"))},
-            development=bool(task.get("_development") and not read_only),
+            development=bool(_code_worker(task) and not read_only),
         )
         if read_only:
             for name in ("run_command", "write_file", "edit_file"):
@@ -1398,18 +1413,6 @@ async def run_subtask(
     on_delta: DeltaCallback | None = None,
     control: TurnControl | None = None,
 ) -> RunnerResult:
-    # Use the worker context the host already bound for this attempt. A plugin
-    # calling the runtime directly cannot opt in through the task dictionary.
-    from backend.safety.policy import get_safety_context
-
-    ctx = get_safety_context()
-    task["_development"] = bool(
-        ctx.scope_type == "subtask" and ctx.subtask_id and ctx.subtask_id == task.get("id")
-        and ctx.subtask_attempt and ctx.subtask_attempt == task.get("attempt")
-        and ctx.workdir and os.path.isabs(ctx.workdir) and ctx.workdir == task.get("workdir")
-        and task.get("task_kind") == "code" and task.get("task_mode") == "execute"
-        and not task.get("main")
-    )
     provider = task["target_provider"]
     if provider == "agy":
         return await run_agy(
