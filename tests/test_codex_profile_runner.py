@@ -247,7 +247,8 @@ def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch
                         "workdir": str(tmp_path),
                         "task_mode": mode,
                         "id": 33 if development else None,
-                        "_development": development,
+                        "task_kind": "code",
+                        "attempt": 1,
                         "target_provider": adapter.name,
                         "target_model": "sample",
                     },
@@ -257,8 +258,17 @@ def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch
                     adapter=adapter,
                 )
                 assert result.text == "verified", result.error
+                if development:
+                    assert result.meta["sandbox"] == "workspace-write"
 
-            asyncio.run(asyncio.wait_for(run(), 30))
+            if development:
+                from backend.safety.policy import SafetyContext, safety_context
+
+                ctx = SafetyContext(scope_type="subtask", subtask_id=33, subtask_attempt=1, workdir=str(tmp_path))
+                with safety_context(ctx):
+                    asyncio.run(asyncio.wait_for(run(), 30))
+            else:
+                asyncio.run(asyncio.wait_for(run(), 30))
             assert (
                 "/v1/responses",
                 "sample",
