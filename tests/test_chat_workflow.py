@@ -369,6 +369,7 @@ def test_dismiss_decision_only_updates_the_existing_message(agent_home, monkeypa
     assert notifications[0] == ("message", mid)
     assert notifications[1][:2] == ("decision_updated", mid)
     assert notifications[1][2]["status"] == "resolved"
+    assert notifications[2:] == [("briefing", None)]
 
 
 @pytest.mark.parametrize("close_mode", ["dismiss", "cancel"])

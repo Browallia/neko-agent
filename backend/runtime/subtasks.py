@@ -2980,6 +2980,35 @@ def _resolve_dependency_root(db, row, direct_id, dep_status):
     }
 
 
+def _dependency_abort_receipt(abort, language):
+    if title := abort["root_title"]:
+        return i18n.t("subtask.dependency_paused", language, title=title)
+    return i18n.t("subtask.dependency_missing", language)
+
+
+def _dependency_abort_error(abort, policy, language):
+    # Keep full diagnostics next to the failing prerequisite, not on every hop.
+    if abort["root_subtask_id"] != abort["direct_dep_id"]:
+        return _dependency_abort_receipt(abort, language)
+
+    status = abort["dep_status"]
+    blocker = abort["root_blocker_kind"]
+    state = f"{status} / {blocker}" if blocker not in (None, "none") else status
+    detail = i18n.t(
+        "subtask.dependency_failure", language, id=abort["direct_dep_id"], state=state,
+    )
+    if reason := abort["root_reason"]:
+        detail = i18n.t(
+            "subtask.dependency_failure_reason", language, detail=detail, reason=reason,
+        )
+    if policy == "skip":
+        return i18n.t("subtask.dependency_skip", language, detail=detail)
+    error = i18n.t("subtask.dependency_abort", language, detail=detail)
+    if status == "partial":
+        error += i18n.t("subtask.dependency_partial_hint", language)
+    return error
+
+
 def next_fallback_provider(current_provider: str) -> str | None:
     """Resolve next configured fallback provider from ROOT/config.toml [subtasks].fallback_chain."""
     toml_cfg = config.read_toml_config()
@@ -3122,10 +3151,8 @@ def _claim(exclude_ids, settled):
                         bad_id = bad_deps[0]
                         if policy != "continue":
                             abort = _resolve_dependency_root(db, row_map.get(bad_id), bad_id, status_map[bad_id])
-                            if abort["root_title"]:
-                                err = i18n.ui_text(db, "subtask.dependency_paused", title=abort["root_title"])
-                            else:
-                                err = i18n.ui_text(db, "subtask.dependency_missing")
+                            language = i18n.ui_locale(db)
+                            err = _dependency_abort_error(abort, policy, language)
                             meta = _json_object(candidate["runner_meta"])
                             meta["dependency_abort"] = abort
                             aborted = db.execute(
@@ -3139,7 +3166,10 @@ def _claim(exclude_ids, settled):
                                     notify_terminal_plugin_hooks(
                                         db, aborted, is_cascade_abort=True, root_subtask_id=abort["root_subtask_id"],
                                     )
-                                _settle_without_callback(db, aborted)
+                                # The main chat gets a short receipt, not the task diagnostic.
+                                _settle_without_callback(
+                                    db, aborted, reply=_dependency_abort_receipt(abort, language),
+                                )
                                 settled.append(aborted["id"])
                             continue
                 pipeline = budget_guard.pipeline_for_task(db, candidate)

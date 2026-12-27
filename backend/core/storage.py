@@ -201,10 +201,15 @@ def database():
                 logger.exception("Wiki 数据已提交，Markdown 镜像发布失败，下次导出将重建镜像")
             finally:
                 db.rollback()
-        for kind, subject in db.notifications:
-            events.publish(kind, subject)
+        briefing = ("briefing", None)
+        for notification in db.notifications:
+            if notification != briefing:
+                events.publish(*notification)
         for mid, payload in db.decision_notifications.items():
             events.publish("decision_updated", mid, payload)
+        # Refresh the briefing only after publishing any decision state changes.
+        if briefing in db.notifications:
+            events.publish(*briefing)
         for event, data in db.domain_notifications:
             events.emit_domain_event(event, data)
 

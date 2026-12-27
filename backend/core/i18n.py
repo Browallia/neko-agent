@@ -235,6 +235,24 @@ MESSAGES = {
         "Let's revisit this: {title}",
     ),
     "schedule.missing": ("任务不存在", "Schedule not found"),
+    "subtask.dependency_failure": (
+        "前置子任务 #{id} 未成功（{state}）",
+        "Prerequisite task #{id} did not succeed ({state})",
+    ),
+    "subtask.dependency_failure_reason": ("{detail}：{reason}", "{detail}: {reason}"),
+    "subtask.dependency_skip": (
+        "{detail}，已跳过下游任务",
+        "{detail}; the downstream task was skipped",
+    ),
+    "subtask.dependency_abort": (
+        "{detail}，已中止下游任务",
+        "{detail}; the downstream task was stopped",
+    ),
+    "subtask.dependency_partial_hint": (
+        "。请补齐前置交付；仅在接受所有前置未成功的后果时，才显式使用 on_dep_fail=continue 重派。",
+        ". Complete the prerequisite delivery. Only redispatch with on_dep_fail=continue "
+        "if you accept the consequences of every unsuccessful prerequisite.",
+    ),
     "subtask.dependency_paused": (
         "因前置任务「{title}」未成功，已暂停此步骤。",
         "Paused because prerequisite “{title}” did not succeed.",

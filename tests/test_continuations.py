@@ -1216,7 +1216,10 @@ def test_dependency_abort_collapses_to_root_without_repeating_reason(source, mon
     assert subtasks.claim() is None
     with storage.database() as db:
         rows = db.execute("SELECT id,error,runner_meta FROM subtasks WHERE id IN (?,?) ORDER BY id", (child, grandchild)).fetchall()
-        assert [r["error"] for r in rows] == ["因前置任务「Backend rollout」未成功，已暂停此步骤。"] * 2
+        assert [r["error"] for r in rows] == [
+            f"前置子任务 #{root} 未成功（failed）：Type check failed，已中止下游任务",
+            "因前置任务「Backend rollout」未成功，已暂停此步骤。",
+        ]
         for row, direct in zip(rows, (root, child), strict=True):
             abort = json.loads(row["runner_meta"])["dependency_abort"]
             assert abort["root_subtask_id"] == root and abort["direct_dep_id"] == direct
