@@ -41,7 +41,7 @@ def main(argv=None):
         parser.error("当前进程的存储配置与 --home 不一致；请用独立 CLI 进程")
     now = datetime.now().astimezone()
     if not args.apply:
-        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro")) as db:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
             db.execute("BEGIN")
             result = {"mode": "dry-run", "days": args.days, "eligible_upper_bound": topic_backfill.counts(db, days=args.days, now=now)}
     else:

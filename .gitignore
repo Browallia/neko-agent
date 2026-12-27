@@ -157,6 +157,7 @@ tests/*
 !tests/test_dreaming_plugin_digest.py
 
 !tests/test_theme_css_sanitizer.py
+!tests/test_workspace_dispatch.py
 
 !tests/test_custom_watches.py
 !tests/test_delivery_gate.py
@@ -171,3 +172,8 @@ tests/*
 !tests/test_memory_poisoning_guard.py
 !tests/test_memory_refs_attribution.py
 !tests/test_read_wiki_outline_as_of.py
+!tests/test_lead_runtime.py
+!tests/test_owned_tasks.py
+!tests/test_project_context.py
+!tests/test_strict_task_workdir.py
+!tests/test_task_workspace.py

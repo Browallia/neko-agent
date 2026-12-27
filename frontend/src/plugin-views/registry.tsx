@@ -31,6 +31,8 @@ export type WorkbenchHostSdk = {
   React: typeof import("react");
   jsxRuntime: typeof import("react/jsx-runtime");
   ui: {
+    ChatInput: typeof import("../components/chat-entry").ChatInput;
+    SendButton: typeof import("../components/chat-entry").SendButton;
     CatThinking: typeof import("../components/cat-thinking").CatThinking;
     QuoteBlock: typeof import("../components/chat-blocks").QuoteBlock;
     QuoteButton: typeof import("../components/chat-blocks").QuoteButton;
@@ -73,11 +75,14 @@ function getHostSdk(): Promise<WorkbenchHostSdk> {
     import("../components/decision-card"),
     import("../components/markdown"),
     import("../components/modal-dialog"),
-  ]).then(([React, jsxRuntime, catThinking, chatBlocks, decisionCard, markdown, modalDialog]) =>
+    import("../components/chat-entry"),
+  ]).then(([React, jsxRuntime, catThinking, chatBlocks, decisionCard, markdown, modalDialog, entry]) =>
     Object.freeze({
       React,
       jsxRuntime,
       ui: Object.freeze({
+        ChatInput: entry.ChatInput,
+        SendButton: entry.SendButton,
         CatThinking: catThinking.CatThinking,
         QuoteBlock: chatBlocks.QuoteBlock,
         QuoteButton: chatBlocks.QuoteButton,
@@ -222,6 +227,8 @@ function ScopedWorkbench({ slot, plugin, api, subscribeEvents, authSignal, hash,
         onUnauthorized: () => controller.abort() }),
       viewIds: (plugin.manifest.views ?? []).map(view => view.id),
       actions: {
+        renderSubtasks: slot.isolation === "trusted_esm" && current.current.actions.renderSubtasks
+          ? (...args) => current.current.actions.renderSubtasks!(...args) : undefined,
         compose: value => current.current.actions.compose(value),
         writeHash: value => current.current.actions.writeHash(value),
         openHostRoute: value => current.current.actions.openHostRoute(value),

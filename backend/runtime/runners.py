@@ -39,6 +39,7 @@ from backend.runtime.adapters.base import READ_ONLY_TASK_MODES as READ_ONLY_TASK
 from backend.runtime.adapters.base import RunnerResult as RunnerResult
 from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
 from backend.runtime.adapters.process import subtask_env, wait_or_cancel
+from backend.runtime.lead import GUIDANCE, LeadTurn
 from backend.runtime.local_tools import (
     TOOL_ERROR_PREFIX,
     TOOL_ERROR_PREFIXES,
@@ -112,14 +113,35 @@ def _builtin_routes() -> dict[str, list[str]]:
 
 
 def _safe_workdir(requested: str | None) -> str:
-    candidate = Path((requested or config.SUBTASK_WORKDIR).strip()).expanduser()
-    if candidate.is_dir():
-        return str(candidate.resolve())
-    fallback = Path(config.SUBTASK_WORKDIR).expanduser()
-    if fallback.is_dir():
-        return str(fallback.resolve())
-    return str(config.PROJECT_ROOT)
+    """Only an omitted workdir may select the configured default or project root."""
+    if requested is None:
+        default = Path(config.SUBTASK_WORKDIR).expanduser()
+        return str(default.resolve() if default.is_dir() else config.PROJECT_ROOT)
 
+    # This is an environment failure, not a model failure eligible for failover.
+    failure = "执行环境无法使用指定的工作目录（workdir），已停止执行"
+    if not isinstance(requested, str) or not requested.strip():
+        raise RuntimeFailure(f"{failure}：路径必须是非空字符串")
+    try:
+        # Whitespace can be part of a filename; stripping it could select a different repo.
+        candidate = Path(requested).expanduser()
+        if not candidate.is_dir():
+            raise NotADirectoryError
+        resolved = candidate.resolve(strict=True)
+        if not os.access(resolved, os.R_OK | os.X_OK):
+            raise PermissionError
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise RuntimeFailure(f"{failure}：路径不存在或不是目录") from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RuntimeFailure(f"{failure}：请检查路径及访问权限") from exc
+    return str(resolved)
+
+
+def _runner_workdir(task: dict) -> str | RunnerResult:
+    try:
+        return _safe_workdir(task.get("workdir"))
+    except RuntimeFailure as exc:
+        return RunnerResult(text=None, error=str(exc))
 
 
 _DEFAULT_EXECUTE_BOUNDARY = (
@@ -171,6 +193,8 @@ def subtask_sandbox(task: dict) -> str:
     mode = str(task.get("task_mode") or "execute").strip().lower()
     if mode in READ_ONLY_TASK_MODES:
         return "read-only"
+    if task.get("_isolated_checkout") and config.CODEX_SANDBOX == "danger-full-access":
+        return "workspace-write"
     return config.CODEX_SANDBOX
 
 
@@ -440,7 +464,9 @@ async def run_agy(
     control: TurnControl | None = None,
 ) -> RunnerResult:
     started = time.monotonic()
-    workdir = _safe_workdir(task.get("workdir"))
+    workdir = _runner_workdir(task)
+    if isinstance(workdir, RunnerResult):
+        return workdir
     adapter = adapters.get_adapter("agy")
     assert adapter is not None
 
@@ -643,12 +669,19 @@ async def run_codex(
     is_idle_paused: Callable[[], bool] | None = None,
     adapter=None,
 ) -> RunnerResult:
+    workdir = _runner_workdir(task)
+    if isinstance(workdir, RunnerResult):
+        return workdir
     if not config.CODEX_BIN:
         return RunnerResult(text=None, error="未检测到本地 codex CLI")
     started = time.monotonic()
-    workdir = _safe_workdir(task.get("workdir"))
     timeout = config.SUBTASK_TIMEOUT
-    prompt, fallback_prompt, language_rule = _native_worker_prompt(task, context_messages)
+    lead = task.get("_lead")
+    if lead:
+        prompt, fallback_prompt = task["prompt"], ""
+        language_rule = GUIDANCE + "\n" + _language_rule(task)
+    else:
+        prompt, fallback_prompt, language_rule = _native_worker_prompt(task, context_messages)
 
     model = (task.get("target_model") or "").strip() or "default"
     raw_effort = (task.get("target_effort") or "").strip()
@@ -665,13 +698,15 @@ async def run_codex(
         return RunnerResult(text=None, error="执行器已停用")
     async def metered_request(messages):
         return await asyncio.to_thread(
-            budget_guard.reserve_api_call, "subtask", pid, model, messages,
-            pipeline=task["pipeline_key"], execution=f"subtask:{task['id']}:{task['attempt']}",
-            task=task, checkpoint=[],
+            budget_guard.reserve_api_call, "lead" if lead else "subtask", pid, model, messages,
+            pipeline=task["pipeline_key"],
+            execution=lead.execution if lead else f"subtask:{task['id']}:{task['attempt']}",
+            task=None if lead else task, checkpoint=[],
         )
 
     turn = RuntimeTurn(
         messages=[{"role": "user", "content": prompt}],
+        owner_tools=bool(lead),
         system_static=language_rule,
         provider_id=pid,
         metered_request=metered_request if pid == "codex" and model in codex_deepseek.MODELS
@@ -680,6 +715,7 @@ async def run_codex(
         model=model,
         workdir=workdir,
         effort=effort,
+        isolated_checkout=bool(task.get("_isolated_checkout")),
         sandbox=sandbox,
         allow_native_tools=not task.get("main"),
         subtask_id=None if task.get("main") else task.get("id"),
@@ -727,7 +763,7 @@ async def run_codex(
     await on_progress("正在准备 Codex 分析环境…")
     try:
         async for evt in stream_with_web(
-            adapter, turn, storage.web_search_settings(), cancel_event
+            adapter, turn, WebSearchConfig(mode="off") if lead else storage.web_search_settings(), cancel_event
         ):
             if on_activity is not None:
                 await on_activity()
@@ -821,6 +857,9 @@ async def run_claude(
     control: TurnControl | None = None,
     is_idle_paused: Callable[[], bool] | None = None,
 ) -> RunnerResult:
+    workdir = _runner_workdir(task)
+    if isinstance(workdir, RunnerResult):
+        return workdir
     provider = task.get("target_provider", "claude")
     adapter = adapters.get_adapter(provider)
     is_dsh = provider == "dsh"
@@ -828,7 +867,6 @@ async def run_claude(
     if adapter is None or (not is_dsh and not adapter.is_configured()):
         return RunnerResult(text=None, error=f"未配置 {label}")
     started = time.monotonic()
-    workdir = _safe_workdir(task.get("workdir"))
     prompt, fallback_prompt, language_rule = _native_worker_prompt(task, context_messages)
 
     model = (task.get("target_model") or "").strip() or (dsh_catalog.choices()[0] if is_dsh else config.CLAUDE_DEFAULT_MODEL)
@@ -1019,6 +1057,9 @@ async def run_api_model(
     control: TurnControl | None = None,
     is_idle_paused: Callable[[], bool] | None = None,
 ) -> RunnerResult:
+    workdir = _runner_workdir(task)
+    if isinstance(workdir, RunnerResult):
+        return workdir
     provider = task["target_provider"]
     resolver = _OPENAI_COMPAT_RESOLVERS.get(provider)
     compat = endpoint
@@ -1034,20 +1075,22 @@ async def run_api_model(
         return RunnerResult(text=None, error=f"不支持的执行器：{provider}")
 
     started = time.monotonic()
-    workdir = _safe_workdir(task.get("workdir"))
     reported = None
     meta: dict[str, Any] = {"sandbox": subtask_sandbox(task), **_provider_meta(provider, task["target_model"])}
     auxiliary = bool(task.get("auxiliary"))
+    lead = task.get("_lead")
     search_settings = (
-        WebSearchConfig(mode="off") if auxiliary
+        WebSearchConfig(mode="off") if auxiliary or lead
         else storage.web_search_settings()
     )
     entry = runtime_registry.get(provider)
     custom_tools = bool(entry and entry.descriptor.capabilities.supports_tools)
-    use_local_tools = (compat is not None or custom_tools and task.get('task_mode', 'execute') == 'execute') and not auxiliary
+    if lead and entry and not custom_tools:
+        return RunnerResult(text=None, error="所选模型不支持项目工具")
+    use_local_tools = (compat is not None or custom_tools and task.get('task_mode', 'execute') == 'execute') and not auxiliary and not lead
     use_web_tools = search_settings.mode in ("auto", "builtin") and (not entry or custom_tools)
     use_plugin_tools = not auxiliary and not task.get("main") and (not entry or custom_tools) and bool(plugins.schemas())
-    calls_tools = use_local_tools or use_web_tools or use_plugin_tools
+    calls_tools = bool(lead) or use_local_tools or use_web_tools or use_plugin_tools
     attach_mcp = use_local_tools and registry is None
     if attach_mcp:
         registry = create_local_tool_registry(
@@ -1069,10 +1112,13 @@ async def run_api_model(
         else dict(msg)
         for msg in (task.get("_budget_checkpoint") or context_messages)
     ]
-    rounds = max(0, int(compat.max_rounds)) if compat and calls_tools else (4 if calls_tools else 0)
+    rounds = max(0, int(compat.max_rounds)) if compat and calls_tools else (
+        DEFAULT_MAX_TOOL_ROUNDS if lead else (4 if calls_tools else 0)
+    )
     turn = RuntimeTurn(
         messages=messages,
         model=task["target_model"],
+        workdir=workdir,
         json_mode=bool(task.get("json_mode")),
         auxiliary=bool(task.get("auxiliary")),
         stream_response=bool(runtime_registry.get(provider)),
@@ -1115,6 +1161,8 @@ async def run_api_model(
         local_schemas = registry.schemas() if registry and (use_local_tools or use_plugin_tools) else []
         schemas = [s for s in local_schemas if s["function"]["name"] not in WEB_TOOLS]
         schemas += web_registry.schemas()
+        if lead:
+            schemas = list(lead.schemas.values())
         if compat is None:
             await on_progress("正在使用本机模型分析…")
 
@@ -1147,8 +1195,10 @@ async def run_api_model(
                 if task.get("pipeline_key") and not auxiliary:
                     reservation = await asyncio.to_thread(
                         budget_guard.reserve_api_call,
-                        "subtask", provider, turn.model, prepared.messages, pipeline=task["pipeline_key"],
-                        execution=f"subtask:{task['id']}:{task['attempt']}", task=task, adapter=adapter,
+                        "lead" if lead else "subtask", provider, turn.model, prepared.messages,
+                        pipeline=task["pipeline_key"],
+                        execution=lead.execution if lead else f"subtask:{task['id']}:{task['attempt']}",
+                        task=None if lead else task, adapter=adapter,
                         checkpoint=messages,
                     )
                 round_tokens = None
@@ -1269,14 +1319,21 @@ async def run_api_model(
                     )
                 result = f"{TOOL_ERROR_PREFIX}：本轮工具不可用"
                 dispatcher = web_registry if tool_name in WEB_TOOLS else registry
-                if tool_name in allowed and dispatcher is not None:
+                failed_tool = False
+                if lead and tool_name in allowed:
+                    # Ollama may number calls from zero again on every round.
+                    key = f"{turns_completed}:{index}:{item_id}" if provider == "ollama" else item_id
+                    receipt = await lead.invoke(tool_name, tool_args, key)
+                    failed_tool = not receipt.get("ok")
+                    result = encode(receipt)
+                elif tool_name in allowed and dispatcher is not None:
                     result = await dispatcher.execute(
                         call,
                         on_progress=None if on_step is not None else on_progress,
                         cancel_event=cancel_event,
                     )
                 dur_ms = int((time.monotonic() - t_start) * 1000)
-                failed_tool = isinstance(result, str) and (
+                failed_tool = failed_tool or isinstance(result, str) and (
                     result.startswith(TOOL_ERROR_PREFIXES)
                 )
                 if on_step is not None:
@@ -1357,8 +1414,10 @@ def mount_plugin_tools(registry):
         return {"ok": True, "tools": found, "hint": "使用 invoke_app_tool 调用插件工具。"}
 
     async def invoke(name, arguments=None):
+        if not isinstance(name, str) or not app_mcp.worker_tool(name):
+            return {"ok": False, "error": "执行任务不能使用此工具"}
         result = (await asyncio.to_thread(execute_tool, name, arguments or {}, {},
-                                          plugin_only=True))[1]
+                                          plugin_only=True, model_facing=True))[1]
         return ToolOutput(result, result.pop("_output_policy", None))
 
     registry.register(ToolSpec("search_tools", "搜索可用的应用插件工具。", search["parameters"], discover))
@@ -1388,7 +1447,15 @@ async def run_subtask(
     on_delta: DeltaCallback | None = None,
     control: TurnControl | None = None,
 ) -> RunnerResult:
+    # Reject invalid requests before plugin/MCP setup. Direct runners also check at launch.
+    if task.get("workdir") is not None:
+        workdir = _runner_workdir(task)
+        if isinstance(workdir, RunnerResult):
+            return workdir
     provider = task["target_provider"]
+    lead: LeadTurn | None = task.get("_lead")
+    if lead and provider in ("agy", "claude", "dsh"):
+        return RunnerResult(text=None, error="项目负责人需要支持工具的 API 模型或 Codex")
     if provider == "agy":
         return await run_agy(
             task,
@@ -1405,17 +1472,20 @@ async def run_subtask(
         dsh_readonly = provider == "dsh" and str(task.get("task_mode") or "").strip().lower() in (
             *READ_ONLY_TASK_MODES, "research"
         )
-        if not task.get("main") and not dsh_readonly and plugins.schemas():
-            from backend.safety.broker import get_approval_broker
-
-            with tempfile.TemporaryDirectory(prefix="neko-plugin-mcp-") as temp:
+        if lead or (not task.get("main") and not dsh_readonly and plugins.schemas()):
+            scope = {
+                "id": task.get("anchor_message_id") or task.get("message_id"),
+                "subtask_id": task.get("id"), "attempt": task.get("attempt"),
+            }
+            with (
+                tempfile.TemporaryDirectory(prefix="neko-plugin-mcp-") as temp,
+                app_mcp.scoped_grant(scope, lead) as grant,
+            ):
                 path = Path(temp) / "context.json"
-                path.write_text(json.dumps({"plugin_only": True, "turn": {
-                    "id": task.get("anchor_message_id") or task.get("message_id"),
-                    "subtask_id": task.get("id"), "attempt": task.get("attempt"),
-                }}))
+                ctx = {"owner_tools": lead.schemas} if lead else {"plugin_only": True, "turn": scope}
+                path.write_text(json.dumps(ctx))
                 secret_path = Path(temp) / "safety.secret"
-                app_mcp.write_safety_secret_file(secret_path, get_approval_broker().hook_secret)
+                app_mcp.write_safety_secret_file(secret_path, grant)
                 turn = {**task, "_plugin_mcp": {
                     "app_mcp_context": str(path), "safety_hook_url": app_mcp.safety_hook_url(),
                     "safety_secret_file": str(secret_path),

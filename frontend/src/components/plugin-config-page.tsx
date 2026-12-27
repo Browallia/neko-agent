@@ -73,12 +73,16 @@ const capabilityLabels: EnumLabels = {
 };
 
 const permissionLabels: EnumLabels = {
+  get "continuation:signal"() { return tr("当关注的条件满足时，可通知 Neko 继续你事先安排的操作"); },
   get "network:outbound"() { return tr("可向外部服务发起网络请求"); },
   get "network:outbound:*"() { return tr("可向任意域名发起网络请求"); },
   get "network:loopback"() { return tr("可连接与 Neko 在同一台设备上运行的服务"); },
   get "network:private"() { return tr("可向局域网或私有 VPN 发起 HTTPS 请求"); },
   get "secrets:own"() { return tr("可读取和管理此插件自己的密钥与令牌"); },
   get "attention:publish"() { return tr("可向主会话发布提醒和待确认事项"); },
+  get "runtime:repository"() { return tr("可查看本机 Git 仓库的分支、提交和修改状态"); },
+  get "runtime:codex_history"() { return tr("可查阅本机 Codex 会话历史和工作目录"); },
+  get "runtime:owner"() { return tr("可在独立会话中派发任务、查看进度并接收结果"); },
   get "runtime:invoke"() { return tr("可使用已配置的 AI 模型执行任务"); },
   get "runtime:provider"() { return tr("可注册模型执行器"); },
   get "runtime:codex_profile"() { return tr("可使用隔离的 Codex 配置"); },
@@ -101,15 +105,16 @@ function optionLabel(field: Field, option: Scalar) {
   return getLabel(eventLabels, key) || getLabel(capabilityLabels, key) || key || tr("关闭");
 }
 
-export function permissionLabel(permission: string) {
+export function permissionLabel(permission: string, labels?: Record<string, string>) {
   const label = getLabel(permissionLabels, permission);
   if (label) return label;
   const [category, action, target] = permission.split(":");
+  const eventLabel = getLabel(eventLabels, target) || (labels && getLabel(labels, target));
   switch (`${category}:${action}`) {
     case "network:outbound": return tr("可向 {0} 发起网络请求", target);
-    case "events:subscribe": return tr("可订阅事件「{0}」", getLabel(eventLabels, target) || target);
+    case "events:subscribe": return tr("可订阅事件「{0}」", eventLabel || target);
     case "events:publish": {
-      const friendly = getLabel(eventLabels, target);
+      const friendly = eventLabel;
       if (friendly) return tr("可向其他插件发送联动通知「{0}」", friendly);
       if (target && target.endsWith(".*")) {
         return tr("可向其他插件发送联动通知（范围：{0} 的全部类型）", target.slice(0, -2));
@@ -1176,7 +1181,7 @@ export function PluginConfigPage({ plugin, api, busy, leave, toggle, initiallyOp
                 </li>)}
               </ul>}
               {permissions.length > 0 && <ul className="plugin-permissions" aria-label={tr("插件声明的权限")}>
-                {permissions.map((permission) => <li key={permission}>{permissionLabel(permission)}</li>)}
+                {permissions.map((permission) => <li key={permission}>{permissionLabel(permission, plugin.manifest.event_labels)}</li>)}
               </ul>}
             </section>}
             <section className="plugin-group plugin-danger-zone" data-neko-protected="plugin-controls">

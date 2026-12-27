@@ -63,6 +63,12 @@ def display_cards(text: str) -> list[dict]:
             summary=summary if isinstance(summary, str) else "",
             receipts=[r for r in receipts if isinstance(r, str) and r] if isinstance(receipts, list) else [],
         )
+        # Only bounded display labels may cross from plugin facts into the card.
+        if isinstance(facts, dict):
+            for name, limit in (("source_label", 80), ("status_label", 40)):
+                label = facts.get(name)
+                if isinstance(label, str) and label.strip():
+                    card[name] = " ".join(label.split())[:limit]
         link = item.get("deep_link")
         if isinstance(link, str) and re.fullmatch(r"#[a-zA-Z0-9][a-zA-Z0-9/_-]{0,127}", link):
             card["deep_link"] = link
@@ -381,7 +387,11 @@ async def submit(mid, card, mode, text, guard, client_id):
             )
 
         try:
-            result = await host.perform(package, instance, resolve)
+            from backend.runtime import session_input
+
+            choice = answer.get("custom_text") or answer.get("label")
+            with session_input.incoming(package, {"choice": choice}, [key.rsplit(":", 1)[-1]]):
+                result = await host.perform(package, instance, resolve)
         except HTTPException as exc:
             raise HTTPException(exc.status_code, clean(exc.detail)) from None
         except manager.PluginError as exc:

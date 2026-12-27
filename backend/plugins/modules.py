@@ -252,6 +252,8 @@ class PluginGeneration:
         badge,
         invalidate_digest_cache,
         emit_domain_event=None,
+        continuations=None,
+        owners=None,
     ):
         from backend.core.attention import AttentionInbox
         from backend.runtime.codex_profiles import HostCodexProfileFactory
@@ -280,7 +282,10 @@ class PluginGeneration:
             MappingProxyType(package.config),
             MappingProxyType(package.secrets),
             self.deliver,
-            runtime=RuntimeExecutionPort(runtime_executor)
+            runtime=RuntimeExecutionPort(
+                runtime_executor, _owners=owners,
+                _authorized=lambda key: key in self.permissions and self.current() and not self.loading,
+            )
             if "runtime:invoke" in permissions
             else None,
             attention=AttentionInbox(package.id)
@@ -300,6 +305,7 @@ class PluginGeneration:
             services=package.services,
             http=package.http_client,
             _invalidate_digest_cache=invalidate_digest_cache,
+            continuations=continuations,
             _emit_domain_event=emit_domain_event if has_publish else None,
             notify_state_changed=changed,
             spawn_allowed=package.services.allowed if package.services else frozenset(),

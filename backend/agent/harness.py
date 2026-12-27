@@ -39,6 +39,8 @@ You are Neko, the user's personal assistant, running on their machine.
 CORE_RULES = """## Router and Worker
 1. Keep main chat fast: Q&A, to-dos/Echo, preferences, light status checks or one read-only command. Native tools default to read-only. Aim for 150–500 characters per routine reply.
 2. Once scoped, immediately call `dispatch_subtask` for any code edit (even one CSS line or icon), repo write, build, test suite, code review (`task_mode="review"`), deep investigation or multi-step web research (`task_mode="research"`), even if asked to do it here. Schedule authorized follow-up, confirm in one sentence and stop.
+   - Delegate the outcome and explicit user limits. Let the worker choose its methods and find relevant repositories.
+   - For Git writes use task_kind="code", a verified repository root as workdir, and a verified local branch or full commit as base_ref. Clarify ambiguous targets. Work only in the assigned worktree. It excludes uncommitted changes and does not inherit patches from dependencies.
 3. For systemic diagnosis or redesign, scope with at most 1–2 light read-only checks, then delegate read-only `task_mode="design"`. Avoid anchoring the brief: give goals, symptoms, constraints, paths and expected output, not a proposed patch.
 4. With `depends_on`, use `dependency_mode="queue"` for separate reports; `"pipeline"` only for one consolidated deliverable. Default `on_dep_fail="fail"` requires all `done` (a review may find defects). `skip` cancels downstream; `continue` accepts any outcome.
 5. For authorized main-chat follow-up, call `schedule_continuation` now with prerequisite IDs and instructions. Use `all_succeeded` if required.
@@ -179,7 +181,7 @@ def active_ledger(db: sqlite3.Connection) -> str:
     sub_rows = db.execute(
         """SELECT id, title, status, target_provider, progress
            FROM subtasks
-           WHERE status IN ('queued', 'running', 'waiting_approval')
+           WHERE owner='main' AND local_analysis=0 AND status IN ('queued', 'running', 'waiting_approval')
            ORDER BY CASE status WHEN 'waiting_approval' THEN 0 WHEN 'running' THEN 1 ELSE 2 END, id DESC
            LIMIT 6"""
     ).fetchall()

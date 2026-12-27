@@ -116,9 +116,14 @@ export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEven
           ? { ...item, reply_media: mergeReplyMedia(item.reply_media, [reply_media]) } : item;
       }
       if (item.steer_status === "merged") return item;
-      const cards = ui_card ? [...(item.ui_cards ?? []).filter(
-        (card) => card.plugin_id !== ui_card.plugin_id || card.view_id !== ui_card.view_id,
-      ), ui_card].slice(0, 2) : item.ui_cards;
+      let cards = item.ui_cards;
+      if (ui_card) {
+        cards = [...(cards ?? [])];
+        const index = cards.findIndex(card => card.plugin_id === ui_card.plugin_id &&
+          card.view_id === ui_card.view_id && card.deep_link === ui_card.deep_link);
+        if (index >= 0) cards[index] = ui_card;
+        else if (cards.length < 2) cards.push(ui_card);
+      }
       const subtasks = subtask ? [
         ...(item.subtasks ?? []).filter((task) => task.id !== subtask.id), subtask,
       ] : item.subtasks;

@@ -182,16 +182,16 @@
 .task-track .subtask-capsule > .subtask-report-footer { margin-inline: -6px; }
 .task-track .subtask-report-footer { padding-inline-start: 29px; }
 
-/* Keep the timeline gap centered on the drawer button when a footer adds a row. */
-.task-track .subtask-capsule:has(> .subtask-report-footer):not(:first-child)::before { grid-row: 1 / 2; }
-.task-track .subtask-capsule:has(> .subtask-report-footer):not(:last-child)::after {
+/* Keep the timeline gap centered on the drawer button when details add rows. */
+.task-track .subtask-capsule:has(> :is(.subtask-report-footer, .subtask-workspace)):not(:first-child)::before { grid-row: 1 / 2; }
+.task-track .subtask-capsule:has(> :is(.subtask-report-footer, .subtask-workspace)):not(:last-child)::after {
   grid-row-start: 2;
   top: 0;
 }
-.task-track .subtask-capsule:has(> .subtask-report-footer):not(:last-child) > .subtask-bar {
+.task-track .subtask-capsule:has(> :is(.subtask-report-footer, .subtask-workspace)):not(:last-child) > .subtask-bar {
   position: relative;
 }
-.task-track .subtask-capsule:has(> .subtask-report-footer):not(:last-child) > .subtask-bar::after {
+.task-track .subtask-capsule:has(> :is(.subtask-report-footer, .subtask-workspace)):not(:last-child) > .subtask-bar::after {
   content: "";
   position: absolute;
   left: calc(var(--track-rail-x) - 6px);
@@ -201,6 +201,55 @@
   pointer-events: none;
 }
 .chat-subtask-stack > .task-track .subtask-bar::after { border-color: var(--meter); }
+
+.subtask-workspace {
+  min-width: 0;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.subtask-capsule > .subtask-workspace {
+  grid-column: 1 / -1;
+  margin-inline: 29px 6px;
+}
+.subtask-workspace summary {
+  min-height: var(--control-md);
+  gap: 6px;
+  border-radius: var(--radius-xs);
+  white-space: nowrap;
+}
+.subtask-workspace summary::-webkit-details-marker { display: none; }
+.subtask-workspace summary span:first-child { color: var(--text-primary); }
+.subtask-workspace svg.lucide { width: 13px; height: 13px; }
+.subtask-workspace dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 10px;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  background: var(--bg-hover);
+  border-radius: var(--radius-sm);
+}
+.subtask-workspace dt:has(+ .workspace-path) { align-self: center; }
+.subtask-workspace dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.workspace-path {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 4px;
+}
+.workspace-path small { grid-column: 1 / -1; color: var(--text-secondary); }
+.workspace-files { max-height: 12em; overflow: auto; }
+.workspace-files > div + div { margin-top: 4px; }
 
 @media (min-width: 769px) {
   .task-track .subtask-capsule > .subtask-report-footer {
@@ -221,6 +270,8 @@
   .subtask-meta { justify-content: start; }
 }
 @media (max-width: 768px) {
+  .subtask-workspace :is(summary, button) { min-height: var(--touch); }
+  .workspace-path button { min-width: var(--touch); }
   .track-heading { padding: 5px 8px; gap: 5px; min-height: var(--touch); }
   .track-meter { width: 26px; flex-shrink: 2; }
   .subtask-capsule { grid-template-columns: minmax(0, 1fr) auto; }

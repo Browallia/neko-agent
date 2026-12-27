@@ -289,6 +289,7 @@ class SafetyContext:
     emit_event: Callable[[dict[str, Any]], None] | None = None
     cancel_event: Any = None
     cancel_token: Any = None
+    user_message_id: int | None = None
 
 
 _SAFETY_CTX_VAR: contextvars.ContextVar[SafetyContext | None] = contextvars.ContextVar(
@@ -297,7 +298,8 @@ _SAFETY_CTX_VAR: contextvars.ContextVar[SafetyContext | None] = contextvars.Cont
 _SAFETY_CTX_LOCAL = threading.local()
 
 
-def get_safety_context() -> SafetyContext:
+def bound_safety_context() -> SafetyContext | None:
+    """Return only an installed caller identity, never policy's default values."""
     ctx = _SAFETY_CTX_VAR.get()
     if ctx is not None:
         return ctx
@@ -305,13 +307,12 @@ def get_safety_context() -> SafetyContext:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        pass
-    else:
-        return SafetyContext()
-    local_ctx = getattr(_SAFETY_CTX_LOCAL, "ctx", None)
-    if local_ctx is not None:
-        return local_ctx
-    return SafetyContext()
+        return getattr(_SAFETY_CTX_LOCAL, "ctx", None)
+    return None
+
+
+def get_safety_context() -> SafetyContext:
+    return bound_safety_context() or SafetyContext()
 
 
 @contextmanager
@@ -1074,7 +1075,7 @@ class PolicyEngine:
             decision = self._evaluate_mcp(norm_tool, args, adapter=adapter, risk_hint=risk_hint)
             if decision.level == "L2" and (
                 self.is_session_allowed(session_key, decision, norm_tool)
-                or self._matches_persistent_rule(decision, norm_tool)
+                or (adapter != "project" and self._matches_persistent_rule(decision, norm_tool))
             ):
                 return PolicyDecision(
                     level="L0",
@@ -1092,7 +1093,7 @@ class PolicyEngine:
         decision = self._evaluate_app_tool(norm_tool, args, adapter=adapter)
         if decision.level == "L2" and (
             self.is_session_allowed(session_key, decision, norm_tool)
-            or self._matches_persistent_rule(decision, norm_tool)
+            or (adapter != "project" and self._matches_persistent_rule(decision, norm_tool))
         ):
             return PolicyDecision(
                 level="L0",
@@ -1489,9 +1490,14 @@ class PolicyEngine:
                 suggested_rule=None,
             )
 
-        # `git` evaluation (normal commit/status/diff/add/push are L0; reset --hard / clean -fd / push --force are L2)
+        # `git` evaluation (local reads and commits differ from publishing changes)
         if cmd_name == "git" and len(tokens) >= 2:
-            sub = tokens[1].lower()
+            # Global options may precede the subcommand (git -C path push).
+            idx = 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                idx += 2 if tokens[idx] in {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"} else 1
+            sub = tokens[idx].lower() if idx < len(tokens) else ""
+            tokens = [tokens[0], *tokens[idx:]]
             rest_set = set(tokens[2:])
             if sub == "reset" and "--hard" in rest_set:
                 return PolicyDecision(
@@ -1539,6 +1545,18 @@ class PolicyEngine:
                     category="prod_deploy",
                     rule_id="l2.git_force_push",
                     summary="强制推送到远端 Git 仓库（可能覆盖远端提交历史）",
+                    preview=full_preview,
+                    impact_scope={"paths": [cwd or ""], "reversible": False, "adapter": adapter},
+                    fingerprint=fp,
+                    suggested_rule=None,
+                )
+
+            if sub in {"push", "send-pack"} and (ctx := bound_safety_context()) and ctx.subtask_id:
+                return PolicyDecision(
+                    level="L2",
+                    category="prod_deploy",
+                    rule_id="l2.subtask_git_push",
+                    summary="子任务将修改远程 Git 仓库，请核对仓库和目标分支",
                     preview=full_preview,
                     impact_scope={"paths": [cwd or ""], "reversible": False, "adapter": adapter},
                     fingerprint=fp,

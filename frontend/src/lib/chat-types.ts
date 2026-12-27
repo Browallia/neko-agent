@@ -239,6 +239,7 @@ export type CallbackMeta = {
 };
 
 export type ContinuationMeta = {
+  event_summary?: string;
   plan_id: number;
   trigger_mode: "all_done" | "all_succeeded";
   hop_count: number;
@@ -361,13 +362,17 @@ export type PluginViewCardData = {
   params?: Record<string, unknown>;
   interactive_params?: Record<string, unknown>;
   as_of?: string;
+  deep_link?: string;
   fallback_markdown?: string;
   ask_prompt?: string;
   live_render?: boolean;
   rendered?: boolean;
 };
 
-export type AttentionCard = { title: string; summary: string; receipts: string[]; deep_link?: string };
+export type AttentionCard = {
+  title: string; summary: string; receipts: string[]; deep_link?: string;
+  source_label?: string; status_label?: string;
+};
 
 export type Turn = {
   mentions?: MentionRef[];

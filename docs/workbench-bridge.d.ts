@@ -27,6 +27,8 @@ export type PluginRequest = Pick<RequestInit, "method" | "signal"> & {
 };
 
 export interface HostBridge {
+  /** Trusted workbenches only. Mount host task cards and release them when the view changes. */
+  renderSubtasks?(element: HTMLElement, tasks: unknown[]): () => void;
   readonly bridgeVersion: "1.0";
   api: {
     fetch(path: string, init?: PluginRequest): Promise<Response>;

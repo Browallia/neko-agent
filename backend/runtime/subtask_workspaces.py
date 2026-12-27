@@ -1,0 +1,155 @@
+"""Bind ordinary code tasks to an isolated checkout across attempts.
+
+Git runs outside the SQLite write lock. The private ownership record is never
+part of the public task, a model response, or replaceable runner metadata.
+"""
+
+import json
+from pathlib import Path
+
+from fastapi import HTTPException
+
+from backend.core import storage
+from backend.runtime import task_workspace as git
+from backend.runtime.adapters.base import RuntimeFailure
+from backend.runtime.step_summary import redact_sensitive
+
+
+class WorkspaceFailure(RuntimeFailure):
+    """Switching model cannot repair an invalid checkout."""
+
+
+def request(workdir, base_ref, mode, kind):
+    if workdir is not None and (
+        not isinstance(workdir, str) or not workdir.strip() or "\0" in workdir
+    ):
+        raise HTTPException(422, "请填写有效的工作目录")
+    if mode != "execute":
+        if base_ref is not None:
+            raise HTTPException(422, "只有写入任务可以指定开发基线")
+        return None
+    if kind != "code" and base_ref is None:
+        return None
+    if workdir is None:
+        from backend.runtime import runners
+
+        workdir = runners._safe_workdir(None)
+    try:
+        path = Path(workdir).expanduser()
+        if not path.is_absolute():
+            raise ValueError("请提供仓库根目录的绝对路径")
+        return git.resolve_base(path, base_ref)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise HTTPException(
+            422, f"无法确认开发基线。{redact_sensitive(str(exc), None)}"
+        ) from exc
+
+
+def register(db, task_id, spec):
+    if spec:
+        db.execute(
+            "INSERT INTO subtask_workspaces(subtask_id,repo,base_ref,base_sha) VALUES (?,?,?,?)",
+            (task_id, *spec),
+        )
+
+
+def activate(task, on_ready):
+    """Create only on first use, revalidate on every subsequent attempt."""
+    tid, attempt = task["id"], task["attempt"]
+    with storage.database() as db:
+        spec = db.execute(
+            "SELECT * FROM subtask_workspaces WHERE subtask_id=?", (tid,)
+        ).fetchone()
+    if not spec:
+        # Old records remain readable. An explicit code write must never
+        # resume in the source checkout when its isolation record is missing.
+        if (task.get("task_mode") or "execute") == "execute" and task.get("task_kind") == "code":
+            raise WorkspaceFailure("缺少原代码任务的独立工作区记录。请核对原有修改后重新派发。")
+        return None
+    try:
+        if spec["binding"] is None:
+            binding = git.prepare(spec["repo"], tid, spec["base_sha"])
+        else:
+            binding = json.loads(spec["binding"])
+        if not isinstance(binding, dict) or (
+            binding.get("task_id"),
+            binding.get("repo"),
+            binding.get("base_sha"),
+        ) != (tid, spec["repo"], spec["base_sha"]):
+            raise ValueError("工作树与原任务不匹配")
+        path = git.validate(binding)
+    except (ValueError, OSError) as exc:
+        raise WorkspaceFailure(f"无法使用此任务的工作树，已停止执行。{exc}") from exc
+
+    with storage.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        # Retain a newly allocated checkout even if the user cancelled during
+        # Git preparation. Only a live attempt can start the runner.
+        if spec["binding"] is None:
+            saved = db.execute(
+                """UPDATE subtask_workspaces SET binding=? WHERE subtask_id=? AND binding IS NULL
+                   AND repo=? AND base_sha=?""",
+                (json.dumps(binding), tid, spec["repo"], spec["base_sha"]),
+            )
+            if saved.rowcount != 1:
+                raise WorkspaceFailure("任务的工作树归属已变化，请检查后重试")
+        running = db.execute(
+            """UPDATE subtasks SET workdir=? WHERE id=? AND attempt=? AND status='running' RETURNING id""",
+            (path, tid, attempt),
+        ).fetchone()
+        if running:
+            db.execute(
+                "UPDATE subtask_workspaces SET snapshot=NULL WHERE subtask_id=?", (tid,)
+            )
+            on_ready(db, task)
+    if not running:
+        raise WorkspaceFailure("任务已停止或已重新派发")
+    task["workdir"] = path
+    return binding
+
+
+def capture(binding):
+    try:
+        return git.snapshot(binding)
+    except (ValueError, OSError) as exc:
+        raise WorkspaceFailure(f"无法核验任务工作树，暂不能确认交付。{exc}") from exc
+
+
+def attach(db, items):
+    ids = [item["id"] for item in items]
+    rows = db.execute(
+        """SELECT * FROM subtask_workspaces WHERE binding IS NOT NULL
+           AND subtask_id IN (SELECT value FROM json_each(?))""",
+        (json.dumps(ids),),
+    )
+    by_id = {r["subtask_id"]: r for r in rows}
+    for item in items:
+        row = by_id.get(item["id"])
+        if not row:
+            continue
+        try:
+            binding = json.loads(row["binding"])
+        except ValueError:
+            continue
+        if not isinstance(binding, dict) or not all(
+            isinstance(binding.get(k), str) for k in ("repo", "path", "branch")
+        ):
+            continue
+        view = {
+            key: redact_sensitive(binding[key], None)
+            for key in ("repo", "path", "branch")
+        }
+        view.update(
+            base_ref=redact_sensitive(row["base_ref"], None), base_sha=row["base_sha"]
+        )
+        if row["snapshot"] and row["snapshot_attempt"] == item["attempt"]:
+            snapshot = json.loads(row["snapshot"])
+            view.update(
+                head_sha=snapshot["head_sha"],
+                dirty=snapshot["dirty"],
+                changed_file_count=snapshot["changed_file_count"],
+                changed_files=[
+                    redact_sensitive(f, None) for f in snapshot["changed_files"]
+                ],
+            )
+        item["workspace"] = view

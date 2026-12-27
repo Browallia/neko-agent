@@ -1,6 +1,7 @@
 import { tr } from "../i18n/index.ts";
 import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
-import { ArrowUp, ArrowUpRight, AtSign, CircleAlert, Mic, Paperclip, Puzzle, ShieldCheck, X } from "lucide-react";
+import { ChatInput, SendButton } from "./chat-entry";
+import { ArrowUpRight, AtSign, CircleAlert, Mic, Paperclip, Puzzle, ShieldCheck, X } from "lucide-react";
 import { clipboardImages } from "../lib/chat-input";
 import { DraftAttachment } from "./chat-attachment";
 import type { ChatSubmission, Quote } from "../lib/chat-types";
@@ -40,11 +41,6 @@ type Props = {
   onReturnWorkbench?: () => void;
 };
 
-function fitInput(input: HTMLTextAreaElement, measure: HTMLTextAreaElement) {
-  const height = `${Math.max(44, measure.scrollHeight + measure.offsetHeight - measure.clientHeight)}px`;
-  if (input.style.height !== height) input.style.height = height;
-}
-
 export function ChatComposer({
   api, mentions, onMentions, voiceConfigured, voiceDraftBusy, onVoiceConnection, quote, quotePreview, files, draft, disabled, input, failedChat,
   onQuote, onFiles, onDraft, chooseAttachments, removeFailed, send,
@@ -53,7 +49,6 @@ export function ChatComposer({
   const { reference, pending } = pluginDraft ?? {};
   const hasPayload = !!draft.trim() || files.length > 0 || !!reference;
   const picker = useRef<HTMLInputElement>(null);
-  const measure = useRef<HTMLTextAreaElement>(null);
 
   const mention = useMentionPicker(api, draft, mentions, input, onDraft, onMentions);
   const voiceSelection = useRef<{ draft: string; start: number; end: number }>(null);
@@ -92,21 +87,6 @@ export function ChatComposer({
     mention.close();
     send();
   }
-
-  // Measure wrapping off-flow so typing never collapses the focused input.
-  useLayoutEffect(() => {
-    if (input.current && measure.current) fitInput(input.current, measure.current);
-  }, [draft, input]);
-
-  useLayoutEffect(() => {
-    const field = input.current;
-    const mirror = measure.current;
-    const Observer = field?.ownerDocument.defaultView?.ResizeObserver;
-    if (!field || !mirror || !Observer) return;
-    const observer = new Observer(() => fitInput(field, mirror));
-    observer.observe(mirror);
-    return () => observer.disconnect();
-  }, [input]);
 
   return (
     <div className="composer" data-neko-part="composer" data-voice-active={voiceBusy || undefined}>
@@ -208,18 +188,15 @@ export function ChatComposer({
           ))}
         </div>
       )}
-      <div className="composer-input">
-        <textarea
-          ref={input}
-          rows={1}
+      <ChatInput input={input} draft={draft} submit={submit} composing={mention.composing}
           aria-label={tr("消息")}
           maxLength={1800}
-          value={draft}
           placeholder={voiceBusy ? tr("识别结果将填入这里…") : tr("说点什么，或随手记一笔…")}
           aria-controls={mention.open && !voiceBusy ? mention.id : undefined}
           onChange={(e) => { onDraft(e.target.value); if (!voiceBusy) mention.sync(e.currentTarget); }}
           onSelect={(e) => { if (!voiceBusy) mention.sync(e.currentTarget); }}
           onBlur={(e) => {
+            mention.composing.current = false;
             if (!e.relatedTarget?.closest(`[id="${mention.id}"], .batch-mention-trigger`)) mention.close();
           }}
           onCompositionStart={() => { mention.composing.current = true; mention.close(); }}
@@ -231,25 +208,10 @@ export function ChatComposer({
             chooseAttachments(images);
           }}
           onKeyDown={(e) => {
-            if (mention.composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === "Escape" && voiceBusy) { e.preventDefault(); voice.cancel(); return; }
-            if (!voiceBusy && !e.shiftKey && !e.ctrlKey && !e.metaKey && mention.key(e.key)) { e.preventDefault(); return; }
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              submit();
-            }
+            if (!voiceBusy && !e.shiftKey && !e.ctrlKey && !e.metaKey && mention.key(e.key)) e.preventDefault();
           }}
-        />
-        <textarea
-          ref={measure}
-          className="composer-measure"
-          aria-hidden="true"
-          tabIndex={-1}
-          rows={1}
-          readOnly
-          value={draft}
-        />
-      </div>
+      />
       <div className="tools">
         <input
           hidden
@@ -283,10 +245,7 @@ export function ChatComposer({
           }}><Mic aria-hidden="true" /></button>}
         {reference && <span className="workbench-quote-hint"><ShieldCheck aria-hidden="true" />{tr("仅回填草稿 · 永不自动发送")}</span>}
         <div className="spacer" />
-        <button type="button" className="send" aria-label={tr("发送")} title={tr("发送")}
-          disabled={disabled || voiceBusy || !hasPayload || pluginTextTooLong} onClick={submit}>
-          <ArrowUp aria-hidden="true" />
-        </button>
+        <SendButton disabled={disabled || voiceBusy || !hasPayload || pluginTextTooLong} onClick={submit} />
       </div>
     </div>
   );

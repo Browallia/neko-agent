@@ -111,6 +111,9 @@ artifacts: reports/check.md
     prompts = []
 
     def run_turn(turn, prompt, provider, model, **kwargs):
+        from backend.safety.policy import bound_safety_context
+
+        assert bound_safety_context().user_message_id == source
         prompts.append(prompt)
         yield {"finish": {"reply": "续跑已交付。", "tool_calls": []}}
 
