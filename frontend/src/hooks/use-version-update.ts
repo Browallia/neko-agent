@@ -20,7 +20,11 @@ type VersionInfo = {
   restart_required?: boolean;
   build_drift?: boolean;
   disk_build_id?: string;
+  disk_schema_version?: number | null;
+  schema_drift?: boolean;
   can_restart?: boolean;
+  can_cancel_restart?: boolean;
+  restart_block_reason?: "auth" | "readonly" | "requires_policy" | null;
   restart_status?: { id: string; status: string; active_subtasks?: number } | null;
   update_available: boolean;
   can_check: boolean;
@@ -60,6 +64,14 @@ const active = new Set([
 ]);
 const unsuccessful = new Set(["failed", "rolled_back", "cancelled", "interrupted"]);
 const dismissedKey = "neko_dismissed_update_version";
+
+export function canPrepareUpdate(info: VersionInfo | undefined, latest: string | null) {
+  const release = info?.latest_release;
+  return Boolean(info?.restart_required && info.disk_version === latest && latest && info.can_apply
+    && !info.build_drift && !info.schema_drift
+    && (!info.restart_status || ["cancelled", "verified"].includes(info.restart_status.status))
+    && !(release?.version === latest && (release.breaking || release.requires_manual_upgrade)));
+}
 
 export function useVersionUpdate(
   enabled: boolean, api: Api, subscribe: SubscribeEvents, onManualUpdate: (active: boolean) => void,
@@ -173,7 +185,8 @@ export function useVersionUpdate(
       } catch (error) {
         if (lifecycle.signal.aborted) return;
         if (kind === "apply") onManualUpdate(false);
-        const message = kind === "restart" ? tr("暂时无法发起重启，请稍后再试。")
+        const message = kind === "restart" ? (error as { status?: number })?.status === 429
+          ? tr("刚刚已安排过重启，请等一分钟再试。") : tr("暂时无法发起重启，请稍后再试。")
           : kind === "cancelRestart" ? tr("暂时无法取消重启，请稍后再试。") : (error as Error).message;
         setActionError({ kind, message });
       } finally {
@@ -211,7 +224,9 @@ export function useVersionUpdate(
     || restart?.status === "verifying" || restart?.status === "rolling_back";
   const restartFailed = restart?.status === "failed" || restart?.status === "rolled_back";
   const timedOut = restart?.status === "deferred_busy";
-  const restartKey = JSON.stringify([restart?.id, restart?.status, info?.disk_build_id]);
+  const restartNeeded = Boolean(info?.restart_required || info?.build_drift || info?.schema_drift || timedOut || restartFailed);
+  const prepareUpdate = canPrepareUpdate(info, latest);
+  const restartKey = JSON.stringify([restart?.id, restart?.status, info?.disk_build_id, info?.disk_version, info?.disk_schema_version]);
   const restartNotice = busy === "restart" ? tr("正在安排重启…")
     : switching ? tr("正在重启，连接恢复后会自动继续。")
     : waiting ? tr("正在等待当前工作完成后重启")
@@ -220,16 +235,19 @@ export function useVersionUpdate(
     : restartKey === dismissedRestart ? ""
     : timedOut ? tr("等了太久，服务暂未重启。你可以稍后再试。")
     : restartFailed ? tr("服务重启未成功，可以再试一次。")
-    : info?.build_drift && !updating ? tr("界面已有新改动，重启后生效。") : "";
+    : updating ? ""
+    : prepareUpdate ? ""
+    : info?.restart_required || info?.schema_drift ? tr("更新已就绪，重启后生效。")
+    : info?.build_drift ? tr("界面已有新改动，重启后生效。") : "";
   const restartError = actionError?.kind === "restart" || actionError?.kind === "cancelRestart"
     ? actionError.message : undefined;
 
   return {
     info, latest, busy, checked,
-    restartNotice,
+    restartNotice, restartNeeded,
     restartError,
-    canCancelRestart: Boolean(info?.can_restart && waiting && !switching),
-    restartLabel: info?.can_restart && !waiting && !switching && !updating
+    canCancelRestart: Boolean((info?.can_cancel_restart ?? info?.can_restart) && waiting && !switching),
+    restartLabel: restartNeeded && info?.can_restart && !waiting && !switching && !updating && !prepareUpdate
       ? timedOut ? tr("重新平滑重启") : restartFailed ? tr("重试重启") : tr("平滑重启") : "",
     canDismissRestart: !waiting && !switching && busy !== "restart",
     dismissRestart: () => setDismissedRestart(restartKey),

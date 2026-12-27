@@ -1,4 +1,11 @@
-export function buildDrift(loaded: string, observed?: string | null): string {
+export function buildDrift(loaded: string, observed?: string | null, info?: {
+  build_drift?: boolean;
+  restart_required?: boolean;
+  disk_build_id?: string;
+}): string {
+  if (observed !== "reload" && (info?.build_drift || info?.restart_required) && loaded === info.disk_build_id) {
+    return "";
+  }
   return observed && observed !== loaded ? observed : "";
 }
 

@@ -8,6 +8,15 @@ test("build changes across API or SSE and clears when the browser build is serve
   assert.equal(buildDrift("0.9.0+old", "0.9.0+new"), "0.9.0+new");
 });
 
+test("the interface on disk needs no refresh while the server still needs to restart", () => {
+  const loaded = "0.9.1+new";
+  const observed = "0.9.0+old";
+  assert.equal(buildDrift(loaded, observed, { build_drift: true, disk_build_id: loaded }), "");
+  assert.equal(buildDrift(loaded, observed, { restart_required: true, disk_build_id: loaded }), "");
+  assert.equal(buildDrift(loaded, "reload", { build_drift: true, disk_build_id: loaded }), "reload");
+  assert.equal(buildDrift(observed, loaded, { build_drift: false, disk_build_id: loaded }), loaded);
+});
+
 test("text, attachments, quotes and open dialogs each protect the current page", () => {
   assert.equal(refreshProtected("", 0, false, false), false);
   assert.equal(refreshProtected("draft", 0, false, false), true);
