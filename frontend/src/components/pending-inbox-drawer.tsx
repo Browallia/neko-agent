@@ -16,6 +16,7 @@ type ApprovalPayload = { decision: ApprovalDecisionScope; reason: string };
 
 type Props = {
   items: PendingItem[];
+  focusApprovalId?: string;
   receipts: Record<string, DecisionUpdate>;
   proposalCount: number;
   clientId: string;
@@ -128,11 +129,11 @@ function DecisionRowActions({ item, onSubmit, onDismiss }: {
 }
 
 export function PendingInboxDrawer(props: Props) {
-  const { items, receipts, proposalCount, clientId, onClose } = props;
+  const { items, receipts, proposalCount, clientId, onClose, focusApprovalId } = props;
   const dialog = useRef<HTMLDialogElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const [rows, setRows] = useState(() => sortInbox(items));
-  const [olderOpen, setOlderOpen] = useState(false);
+  const [olderOpen, setOlderOpen] = useState(Boolean(focusApprovalId));
   const [hoveredUid, setHoveredUid] = useState<string>();
   const [held, setHeld] = useState(false);
   const pressedPointers = useRef(new Set<number>());
@@ -180,6 +181,19 @@ export function PendingInboxDrawer(props: Props) {
     };
   }, []);
 
+  const focusedUid = items.find(item => item.kind === "approval" && item.approval.id === focusApprovalId)?.item_uid;
+  useEffect(() => {
+    if (!focusedUid) return;
+    const frame = requestAnimationFrame(() => {
+      const row = Array.from(scroller.current?.querySelectorAll<HTMLElement>("[data-inbox-row]") ?? [])
+        .find(element => element.dataset.inboxRow === focusedUid);
+      const card = row?.querySelector<HTMLElement>(".decision-inbox-card");
+      card?.focus({ preventScroll: true });
+      card?.scrollIntoView({ block: "nearest" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusedUid]);
+
   const older = rows.filter(row => isOlder(row) && (olderOpen || live.has(row.item_uid)));
   const recent = rows.filter(row => !isOlder(row));
   const visibleRows = olderOpen ? [...recent, ...older] : recent;
@@ -204,7 +218,8 @@ export function PendingInboxDrawer(props: Props) {
     return (
       <InboxRow key={row.item_uid} item={item} live={Boolean(current)} receipt={receipt}
         clientId={clientId} held={held} hoverBlocked={hoverBlocked} onCollapse={trackCollapse} onRemove={remove}>
-        <article className={`decision-inbox-card${approval ? " high-risk" : ""}`}>
+        <article tabIndex={item.item_uid === focusedUid ? -1 : undefined}
+          className={`decision-inbox-card${approval ? " high-risk" : ""}`}>
           <div className="decision-inbox-meta">
             {card && <strong className={card.attention_source ? "plugin" : ""}>{label}</strong>}
             {!card?.attention_source && <span>{item.subtask_id ? tr("子任务 #{0}", item.subtask_id) : tr("主会话")}</span>}

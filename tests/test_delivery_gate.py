@@ -1,5 +1,7 @@
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -182,12 +184,14 @@ def test_digest_collapse_preview_atomic_publish_and_overflow(db_root, monkeypatc
         section = storage.fetch_turn(db, preview)["morning_briefing"]["sections"][-1]
         assert (
             section["kind"] == "watch_digest"
-            and len(section["items"]) == 8
-            and section["overflow_count"] == 2
+            and section["schema_version"] == 2
+            and len(section["overnight"]["items"]) == 5
+            and section["overnight"]["overflow_count"] == 5
+            and section["overnight"]["completed_count"] == 10
         )
         assert (
-            section["items"][0]["occurrence_count"] == 2
-            and section["items"][0]["summary"] == "latest"
+            section["overnight"]["items"][0]["occurrence_count"] == 2
+            and section["overnight"]["items"][0]["summary"] == "latest"
         )
     published = routines.run(morning["id"], now=at(8))
     with storage.database() as db:
@@ -448,3 +452,201 @@ def test_restart_recovers_unsettled_quota_without_replaying_push(db_root):
             == "interrupted"
         )
     assert gate.admit(candidate()).reason == "dedup_24h"
+
+
+def _insert_briefing(db, *sections):
+    return db.execute(
+        "INSERT INTO messages(content,reply,created_at,morning_briefing,archived) VALUES ('','',?,?,0)",
+        (at(8).isoformat(), json.dumps({"date": "2026-01-02", "sections": sections})),
+    ).lastrowid
+
+
+def _approval(db, sid, *, status="pending", expires=None):
+    db.execute(
+        """INSERT INTO approvals(id,scope_type,adapter,risk_level,category,tool_name,action_summary,
+           rule_id,fingerprint,session_key,status,created_at,expires_at)
+           VALUES (?,'main_chat','codex','L3','fixture','test','Review action','r','f','s',?,?,?)""",
+        (sid, status, at(1).isoformat(), (expires or at(9)).isoformat()),
+    )
+
+
+@pytest.mark.parametrize("status", ["approved", "denied", "expired", "cancelled"])
+def test_terminal_approval_and_clock_expiry_are_stale(db_root, status):
+    with storage.database() as db:
+        _approval(db, "active")
+        _approval(db, "terminal", status=status)
+        _approval(db, "just-expired", expires=at(8))
+        assert not gate._stale(db, "approval", "active", now=at(8))
+        for sid in ("terminal", "just-expired", "missing"):
+            assert gate._stale(db, "approval", sid, now=at(8))
+
+
+def _subtask_callback(db, *, status="done"):
+    msg = db.execute(
+        "INSERT INTO messages(content,reply,created_at,archived) VALUES ('work','',?,0)",
+        (at(1).isoformat(),),
+    ).lastrowid
+    tid = db.execute(
+        """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,created_at,status)
+           VALUES (?,'Review rollout','','codex','gpt',?,?)""",
+        (msg, at(1).isoformat(), status),
+    ).lastrowid
+    mid = db.execute(
+        "INSERT INTO messages(content,reply,created_at,callback_subtask_id,archived) VALUES ('','',?,?,0)",
+        (at(2).isoformat(), tid),
+    ).lastrowid
+    db.execute("UPDATE subtasks SET result_message_id=? WHERE id=?", (mid, tid))
+    return tid, mid
+
+
+def test_async_subtask_decision_attachment_reconciles_assembly_and_history(db_root, monkeypatch):
+    monkeypatch.setattr(gate, "local_now", lambda: at(8))
+    with storage.database() as db:
+        tid, mid = _subtask_callback(db)
+    c = gate.from_channel(
+        NotificationMessage("[Needs review] Review rollout (gpt-5)", "Plugin body"),
+        event="subtask.completed",
+        data={"subtask_id": tid, "attempt": 1, "title": "Review rollout",
+              "needs_attention": True, "attention_reason": "Ready to ship?", "decision_message_id": mid},
+    )
+    assert gate.admit(c, now=at(2)).disposition == "defer_morning"
+    with storage.database() as db:
+        assert db.execute("SELECT decision FROM messages WHERE id=?", (mid,)).fetchone()[0] is None
+        assert db.execute("SELECT status FROM delivery_deferred_items").fetchone()[0] == "queued"
+        unreviewed, _, _ = gate.watch_digest(db, "2026-01-02", now=at(8))
+        assert not unreviewed["actionable"]
+        card = {"status": "pending", "questions": [{"prompt": "Ready?"}]}
+        db.execute("UPDATE messages SET decision=? WHERE id=?", (json.dumps(card), mid))
+        _approval(db, "pending")
+        _approval(db, "expired", expires=at(3))
+        for sid in ("pending", "expired"):
+            gate.evaluate(db, candidate(sid, source_kind="approval", subject_id=sid, event_type="approval.required"),
+                          now=at(2))
+        section, live, stale = gate.watch_digest(db, "2026-01-02", now=at(8))
+        assert len(live) == 2 and len(stale) == 1
+        task_item = next(item for item in section["actionable"] if item["source_kind"] == "subtask")
+        assert task_item["target"] == {"kind": "message", "message_id": mid, "subtask_id": tid}
+        assert task_item["title"] == "Review rollout" and task_item["summary"] == "Ready to ship?"
+        legacy = {"kind": "watch_digest", "items": [{"source_kind": "plugin", "title": "Old notice"}]}
+        plugin = {"kind": "plugin_sections", "items": [{"plugin_id": "fixture", "section_id": "test", "title": "Plugin"}]}
+        briefing = _insert_briefing(db, section, legacy, plugin)
+        assert all(item["live_status"] == "open" for item in
+                   storage.fetch_turn(db, briefing)["morning_briefing"]["sections"][0]["actionable"])
+
+        card["status"] = "resolved"
+        db.execute("UPDATE messages SET decision=? WHERE id=?", (json.dumps(card), mid))
+        db.notify_decision(mid)
+        assert ("briefing", None) in db.notifications
+        assert gate.evaluate(db, c, now=at(2)).reason == "silence_veto:stale_or_resolved"
+        db.execute("UPDATE approvals SET status='approved' WHERE id='pending'")
+        v2, v1, plugin_snapshot = storage.fetch_turn(db, briefing)["morning_briefing"]["sections"]
+        assert [item["live_status"] for item in v2["actionable"]] == ["resolved", "resolved"]
+        assert v1 == legacy and plugin_snapshot == plugin
+        assert json.loads(db.execute("SELECT morning_briefing FROM messages WHERE id=?", (briefing,)).fetchone()[0]
+                          )["sections"][0]["actionable"][0]["live_status"] == "open"
+        section, live, stale = gate.watch_digest(db, "2026-01-02", now=at(8))
+        assert not section["actionable"] and not live and len(stale) == 3
+        assert section["overnight"]["completed_count"] == 1
+
+
+@pytest.mark.parametrize(("status", "attempt", "expired"), [
+    ("cancelled", 1, False), ("failed", 2, False), ("failed", 1, True),
+])
+def test_stale_dependency_chain_is_dropped_without_briefing_notification(db_root, status, attempt, expired):
+    with storage.database() as db:
+        root, _ = _subtask_callback(db, status=status)
+        db.execute("UPDATE subtasks SET attempt=? WHERE id=?", (attempt, root))
+        c = gate.from_channel(
+            NotificationMessage("Child", ""),
+            event="subtask.failed",
+            data={"subtask_id": root + 1, "is_cascade_abort": True, "root_subtask_id": root,
+                  "dependency_abort": {"root_attempt": 1}},
+        )
+        if expired:
+            c = replace(c, expires_at=at(2).timestamp())
+        assert gate.evaluate(db, c, now=at(2)).reason == "silence_veto:stale_or_resolved"
+        assert not db.execute("SELECT 1 FROM delivery_deferred_items").fetchone()
+        assert ("briefing", None) not in db.notifications
+
+
+def test_partial_completion_dependency_chain_waits_for_async_decision(db_root):
+    with storage.database() as db:
+        root, mid = _subtask_callback(db)
+        db.execute("UPDATE subtasks SET runner_meta=? WHERE id=?",
+                   (json.dumps({"closeout": {"status": "partial"}}), root))
+    for child in (root + 1, root + 2):
+        c = gate.from_channel(
+            NotificationMessage("Child", ""),
+            event="subtask.failed",
+            data={"subtask_id": child, "is_cascade_abort": True, "root_subtask_id": root,
+                  "dependency_abort": {"root_attempt": 1}},
+        )
+        assert gate.admit(c, now=at(2)).reason == "dependency_chain"
+    with storage.database() as db:
+        card = {"status": "pending", "questions": [{"prompt": "Ready?"}]}
+        db.execute("UPDATE messages SET decision=? WHERE id=?", (json.dumps(card), mid))
+        section, live, stale = gate.watch_digest(db, "2026-01-02", now=at(8))
+        item, = section["actionable"]
+        assert len(live) == 1 and not stale
+        assert item["affected_count"] == 2
+        assert item["target"] == {"kind": "message", "message_id": mid, "subtask_id": root}
+        db.execute("UPDATE messages SET filed=1 WHERE id=?", (mid,))
+        assert gate.evaluate(db, c, now=at(2)).reason == "silence_veto:stale_or_resolved"
+        gate.reconcile_briefing_digests(db, [section])
+        assert item["live_status"] == "resolved"
+
+
+def test_running_stall_remains_actionable_until_task_leaves_running(db_root):
+    with storage.database() as db:
+        tid, _ = _subtask_callback(db, status="running")
+        c = gate.from_channel(NotificationMessage("Stalled", ""), event="subtask.stalled",
+                              data={"subtask_id": tid, "attempt": 1})
+        assert gate.evaluate(db, c, now=at(2)).disposition == "defer_morning"
+        section, live, stale = gate.watch_digest(db, "2026-01-02", now=at(8))
+        assert len(live) == 1 and not stale
+        item, = section["actionable"]
+        assert item["target"] == {"kind": "subtask", "subtask_id": tid}
+        db.execute("UPDATE subtasks SET status='failed' WHERE id=?", (tid,))
+        gate.reconcile_briefing_digests(db, [section])
+        assert item["live_status"] == "resolved"
+
+
+def test_briefing_title_collapses_spaces_after_removing_task_reference():
+    assert gate.clean_briefing_title("修复 #766 早报回归") == "修复 早报回归"
+
+
+def test_failed_attempt_stales_on_retry_cancel_and_cascade(db_root):
+    with storage.database() as db:
+        mid = db.execute("INSERT INTO messages(content,reply,created_at,archived) VALUES ('work','',?,0)",
+                         (at(1).isoformat(),)).lastrowid
+        tid = db.execute(
+            """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,created_at,status)
+               VALUES (?,'Task','','codex','test',?,'failed')""",
+            (mid, at(1).isoformat()),
+        ).lastrowid
+        opts = {"event_type": "subtask.failed", "subject_attempt": 1}
+        assert not gate._stale(db, "subtask", tid, **opts)
+        assert not gate._stale(db, "subtask", tid)
+        db.execute("UPDATE subtasks SET runner_meta='{\"dependency_abort\":{\"root_subtask_id\":99}}' WHERE id=?", (tid,))
+        assert gate._stale(db, "subtask", tid, **opts)
+        db.execute("UPDATE subtasks SET runner_meta=NULL,status='cancelled' WHERE id=?", (tid,))
+        assert gate._stale(db, "subtask", tid, **opts)
+        for status in ("queued", "running", "done", "failed"):
+            db.execute("UPDATE subtasks SET attempt=2,status=? WHERE id=?", (status, tid))
+            assert gate._stale(db, "subtask", tid, **opts)
+        assert not gate._stale(db, "subtask", tid, event_type="subtask.failed", subject_attempt=2)
+
+
+def test_deferred_migration_preserves_existing_queue_and_can_repeat(db_root):
+    gate.admit(candidate(), now=at(2))
+    with storage.database() as db:
+        for column in ("event_type", "subject_attempt", "root_subtask_id", "meta_json"):
+            db.execute(f"ALTER TABLE delivery_deferred_items DROP COLUMN {column}")
+    storage.init()
+    storage.init()
+    with storage.database() as db:
+        row = db.execute("SELECT event_type,subject_attempt,root_subtask_id,meta_json FROM delivery_deferred_items").fetchone()
+        assert tuple(row) == ("", None, None, "{}")
+        section, live, stale = gate.watch_digest(db, "2026-01-02", now=at(8))
+        assert len(live) == 1 and not stale
+        assert section["overnight"]["items"][0]["title"] == "标题 1"

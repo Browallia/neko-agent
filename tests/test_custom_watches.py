@@ -412,7 +412,8 @@ def test_noise_notice_does_not_replace_deferred_change(db_root, monkeypatch):
         digest, live, stale = delivery_gate.watch_digest(
             db, "2026-01-03", now=local_time
         )
-        assert len(digest["items"]) == len(live) == 2 and stale == []
+        assert len(digest["watches"]) == len(digest["overnight"]["items"]) == 1
+        assert len(live) == 2 and stale == []
     routines.update_schedule(sid, routines.SchedulePatch(enabled=False))
     with storage.database() as db:
         assert delivery_gate.watch_digest(db, "2026-01-03", now=local_time) == (

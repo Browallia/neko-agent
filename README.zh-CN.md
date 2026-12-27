@@ -249,6 +249,8 @@ Neko 默认监听 `0.0.0.0:8000` 并自动生成主令牌（本机回环免密�
 
 ### 开发与测试
 
+> 提交 Pull Request 前，请先阅读 **[开发与贡献规范](CONTRIBUTING.zh-CN.md)**（[English](CONTRIBUTING.md)），并对照自审清单完成一次自我评审。
+
 ```bash
 # 安装代码检查与测试依赖
 .venv/bin/python -m pip install ruff pytest
@@ -272,5 +274,5 @@ Neko 默认监听 `0.0.0.0:8000` 并自动生成主令牌（本机回环免密�
 
 - **部署与运维**：[部署与运维进阶指南](docs/deployment-and-ops.md)（健康探针、`systemd`/`launchd`/`runit` 托管、更新回滚排障与维护者 [版本发布流程](docs/deployment-and-ops.md#版本发布流程维护者)）
 - **插件生态与开发**：[官方插件仓库（Browallia/neko-plugins）](https://github.com/Browallia/neko-plugins)（MIT 协议）、[插件 SDK 文档](docs/plugin-sdk.md)、[运行时模型插件指南](docs/runtime-providers.md)
-- **参与贡献**：欢迎提交 Issue 或发起 Pull Request。提交前请确认后端 `ruff check` / `pytest` 与前端 `npm run build` / `npm test` 全部通过，且不要在代码、测试或文档中引入真实密钥与本机绝对路径。
+- **参与贡献**：欢迎提交 Issue 或发起 Pull Request。提交 PR 前请先阅读 **[开发与贡献规范](CONTRIBUTING.zh-CN.md)**（[English](CONTRIBUTING.md)），并对照 [PR 自审模板](.github/PULL_REQUEST_TEMPLATE.md) 完成一次自我评审（确保后端 `ruff check` / `pytest` 与前端 `tsc` / `npm run build` / `npm test` 全部通过，且不引入真实密钥与本机绝对路径）。
 - **开源协议**：本项目基于 [Apache-2.0](LICENSE) 协议开源。

@@ -140,6 +140,7 @@ def _admit(body, master, online, route):
             body.delivery,
             target_space=space,
             target_topic_id=body.topic,
+            event_type="trigger.fired",
         )
         decision = delivery_gate.evaluate(db, candidate, web_online=online)
         tid = None

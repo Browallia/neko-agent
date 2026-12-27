@@ -22,7 +22,7 @@ Learns your preferences and working rules from everyday conversations. Keeps a f
 
 <br />
 
-<img src="assets/screenshots/hero-showcase.webp" alt="Neko dual-device view: desktop main chat on the left, dark full-screen iPhone PWA on the right" width="100%" />
+<img src="assets/screenshots/hero-showcase-en.webp" alt="Neko dual-device view: desktop main chat on the left, dark full-screen iPhone PWA on the right" width="100%" />
 
 <sub>Desktop main chat and iPhone PWA side by side · Captured from a local v1.5.0 build with fictional demo data.</sub>
 
@@ -48,7 +48,7 @@ Neko is not a stateless chat wrapper. It is a **Personal Agent** that adapts to 
 - **Interactive confirmations & safety boundaries**: When a background job needs a decision or touches a high-risk operation, it surfaces an inline confirmation or risk-approval card in the main chat—confirmable directly in-card with cross-device duplicate-submission protection. Host-side checks handle sensitive text on return and gate actions by risk tier (you should still avoid putting secrets in prompts, logs, or reports).
 
 <p align="center">
-  <img src="assets/screenshots/tide-subtask-board.webp" alt="Sub-task orchestration board showing dependency pipelines, concurrent dispatch, multi-model routing, and execution reports" width="100%" />
+  <img src="assets/screenshots/tide-subtask-board-en.webp" alt="Sub-task orchestration board showing dependency pipelines, concurrent dispatch, multi-model routing, and execution reports" width="100%" />
 </p>
 
 ### Layered Memory & Living Wiki
@@ -67,7 +67,7 @@ To keep main-chat latency low while preserving continuity across weeks and topic
 - **Local-first by design**: Message history, compacted summaries, and attachment indexes live in local SQLite under `$AGENT_HOME`; profiles, rules, and Wiki pages are plain Markdown you can inspect or edit anytime. When you explicitly call external cloud models or third-party plugins, sent context remains subject to those providers' data policies.
 
 <p align="center">
-  <img src="assets/screenshots/tide-wiki-graph.webp" alt="Full-screen Wiki workbench displaying a global interactive knowledge graph with cross-topic nodes and links" width="100%" />
+  <img src="assets/screenshots/tide-wiki-graph-en.webp" alt="Full-screen Wiki workbench displaying a global interactive knowledge graph with cross-topic nodes and links" width="100%" />
 </p>
 
 ### Multi-Model Collaboration
@@ -255,6 +255,8 @@ Common settings are listed below. For the full parameter list and precedence rul
 
 ### Development & Testing
 
+> Before opening a Pull Request, please read the **[Contributing Guide](CONTRIBUTING.md)** ([简体中文](CONTRIBUTING.zh-CN.md)) and run a self-review against the pre-PR checklist.
+
 ```bash
 # Install lint and test dependencies
 .venv/bin/python -m pip install ruff pytest
@@ -278,5 +280,5 @@ Common settings are listed below. For the full parameter list and precedence rul
 
 - **Deployment & Ops**: [Deployment & Operations Guide](docs/deployment-and-ops.md) (health probes, `systemd`/`launchd`/`runit` supervision, update/rollback troubleshooting, and maintainer [Release Process](docs/deployment-and-ops.md#版本发布流程维护者))
 - **Plugin Ecosystem**: [Official Plugin Repository (Browallia/neko-plugins)](https://github.com/Browallia/neko-plugins) (MIT), [Plugin SDK Guide](docs/plugin-sdk.md), [Runtime Provider Plugin Guide](docs/runtime-providers.md)
-- **Contributing**: Issues and Pull Requests are welcome. Before opening a PR, make sure backend `ruff check` / `pytest` and frontend `npm run build` / `npm test` pass, and never commit real secrets or local absolute paths in code, tests, or docs.
+- **Contributing**: Issues and Pull Requests are welcome. Please read the **[Contributing Guide](CONTRIBUTING.md)** ([简体中文](CONTRIBUTING.zh-CN.md)) and complete a self-review against the [PR checklist](.github/PULL_REQUEST_TEMPLATE.md) before opening a PR (including passing backend `ruff check` / `pytest`, frontend `tsc` / `npm run build` / `npm test`, and never committing real secrets or local absolute paths).
 - **License**: Open-sourced under the [Apache-2.0](LICENSE) license.

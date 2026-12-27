@@ -526,7 +526,7 @@ class PluginManager:
         except Exception:
             logger.warning("插件 %s 卸载失败", package.id)
 
-    async def unload(self, package):
+    async def unload(self, package, *, shutdown=False):
         if package.is_static_theme:
             return
         package.generation = None
@@ -543,7 +543,7 @@ class PluginManager:
                         "DELETE FROM settings WHERE key GLOB ?",
                         (f"provider_thread:{r.descriptor.provider_id}:*",),
                     )
-        await runtime_registry.close(retired)
+        await runtime_registry.close(retired, cleanup_profiles=not shutdown)
         await asyncio.gather(*package.provider_drains)
         for remove in package.unsubscribe:
             remove()
@@ -646,7 +646,7 @@ class PluginManager:
     async def close(self):
         async with self.lock:
             for package in self.packages.values():
-                await self.unload(package)
+                await self.unload(package, shutdown=True)
 
     enqueue = staticmethod(EventBus.enqueue)
 

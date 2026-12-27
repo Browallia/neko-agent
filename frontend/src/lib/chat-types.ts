@@ -165,11 +165,38 @@ export type BriefingPluginSection = {
 export type WatchNotice = {
   id?: number;
   source_kind: string;
+  source_id?: string;
   title: string;
   summary?: string;
   url?: string;
   occurrence_count?: number;
 };
+
+export type BriefingTarget =
+  | { kind: "message"; message_id: number; subtask_id?: number }
+  | { kind: "subtask"; subtask_id: number }
+  | { kind: "approval"; approval_id: string }
+  | { kind: "todo" | "echo"; id: number };
+
+export type BriefingAction = WatchNotice & {
+  item_kind: "decision" | "approval" | "subtask_failed" | "todo" | "echo";
+  target?: BriefingTarget;
+  affected_count?: number;
+  live_status?: "open" | "resolved";
+};
+
+export type BriefingOvernight = {
+  completed_count: number;
+  recovered_count: number;
+  dismissed_stale_count: number;
+  items: WatchNotice[];
+  overflow_count: number;
+};
+
+export type WatchDigestSection =
+  | { kind: "watch_digest"; schema_version?: 1; items: WatchNotice[]; overflow_count: number }
+  | { kind: "watch_digest"; schema_version: 2; actionable: BriefingAction[]; watches: WatchNotice[];
+      overnight: BriefingOvernight; overflow_count: number };
 
 export type MorningBriefing = {
   date: string;
@@ -186,7 +213,7 @@ export type MorningBriefing = {
     | { kind: "wiki"; items: BriefingWikiItem[]; curation?: BriefingWikiCuration }
     | { kind: "proposals"; count: number; items?: (Pick<DreamProposalItem, "id" | "kind" | "text"> & { title?: string })[] }
     | { kind: "plugin_sections"; items: BriefingPluginSection[] }
-    | { kind: "watch_digest"; items: WatchNotice[]; overflow_count: number }
+    | WatchDigestSection
   )[];
 };
 

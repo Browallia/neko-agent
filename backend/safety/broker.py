@@ -433,6 +433,7 @@ class ApprovalBroker:
                      guard.idempotency_key, client_id, approval_id, existing["version"]),
                 ).fetchone()
                 record = _row_to_dict(updated)
+                db.notify("briefing")
                 suggested = existing.get("suggested_rule") or {}
                 if decision_scope == "rule":
                     self._policy.add_persistent_rule(existing.get("suggested_rule"))
@@ -480,6 +481,8 @@ class ApprovalBroker:
                RETURNING *""",
             (status, reason, resolved_at, approval_id),
         ).fetchone()
+        if row:
+            db.notify("briefing")
         return _row_to_dict(row) if row else None
 
     def _finalize_terminal(

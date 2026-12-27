@@ -25,11 +25,11 @@ before(async () => {
   });
   await server.listen();
   url = `http://127.0.0.1:${server.httpServer.address().port}`;
-  browser = await chromium.launch();
+  browser = await chromium.launch({ executablePath: process.env.NEKO_TEST_CHROMIUM });
 });
 after(async () => { await browser?.close(); await server?.close(); });
 
-async function open(t, { width, height, colorScheme, existingWatch = false }) {
+async function open(t, { width, height, colorScheme, existingWatch = false, briefing, approvals = [], locale = "zh-CN" }) {
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1,
     colorScheme, reducedMotion: "reduce", hasTouch: width === 390 });
   page.setDefaultTimeout(8000);
@@ -39,18 +39,29 @@ async function open(t, { width, height, colorScheme, existingWatch = false }) {
     if (message.type() === "error" && message.text().includes('unique "key" prop')) errors.push(message.text());
   });
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
-  await page.addInitScript(() => { localStorage.agentToken = "browser-test"; localStorage.theme = "system"; });
+  await page.addInitScript(locale => {
+    localStorage.agentToken = "browser-test";
+    localStorage.theme = "system";
+    localStorage.setItem("neko.ui_locale", locale);
+  }, locale);
   const now = new Date().toISOString();
-  const messages = [{ id: 1, content: "", reply: "", created_at: now, morning_briefing: { date: now.slice(0, 10), sections: [{
+  const messages = [{ id: 1, content: "", reply: "", created_at: now, morning_briefing: briefing ?? { date: now.slice(0, 10), sections: [{
     kind: "watch_digest", overflow_count: 0, items: [{ source_kind: "custom_watch", title: "咖啡豆补货", summary: "浅烘焙重新到货", occurrence_count: 2 }],
   }] } }, { id: 2, content: "", reply: "新书到馆", created_at: now,
     delivery_event: { source_kind: "custom_watch", title: "新书到馆", summary: "新增两本书" } }];
   const routines = [{ id: 1, kind: "morning", at: "09:00", enabled: 1, last_run: null, result: "" }];
-  const settings = { delivery_gate_enabled: "true", delivery_quiet_enabled: "true", delivery_quiet_start: "23:00", delivery_quiet_end: "08:00",
+  const settings = { ui_locale: locale, delivery_gate_enabled: "true", delivery_quiet_enabled: "true", delivery_quiet_start: "23:00", delivery_quiet_end: "08:00",
     delivery_daily_preset: "balanced", delivery_daily_limit: "10", delivery_dedup_hours: "24", delivery_urgent_reserve: "3",
     delivery_suppress_when_web_active: "true" };
   const calls = { create: [], patch: [], delete: [], run: 0, history: 0, settings: [], messages: [] };
   const liveMessages = new Map();
+  function resolveBriefing() {
+    const updated = structuredClone(messages[0]);
+    const digest = updated.morning_briefing.sections.find(section => section.kind === "watch_digest");
+    digest.actionable.forEach(item => { item.live_status = "resolved"; });
+    liveMessages.set("/api/messages/1", updated);
+    publish({ type: "briefing" });
+  }
   function sendNotice(id, source_kind, title, summary) {
     // New notices are only available from the detail endpoint, never the initial message list.
     liveMessages.set(`/api/messages/${id}`, { id, content: "", reply: title, created_at: now, archived: 0,
@@ -116,13 +127,14 @@ async function open(t, { width, height, colorScheme, existingWatch = false }) {
       "/api/messages": { messages, models: {}, settings }, "/api/chat/stats": { models: {}, settings, usage: {} },
       "/api/spaces": [], "/api/tasks": [], "/api/quotas": {}, "/api/instructions": { content: "" },
       "/api/briefing": { cards: [], morning_enabled: true, morning_briefing: { scheduled_at: "09:00" } },
+      "/api/pending-decisions": { items: approvals, count: approvals.length, proposal_count: 0 },
       "/api/plugins": { items: [], available: [] }, "/api/subtasks": { items: [], cursor: 0, routes: {} }, "/api/subtasks/events": [],
     };
     return pathname in responses ? route.fulfill({ json: responses[pathname] }) : route.fulfill({ status: 404, json: {} });
   });
   await Promise.all([page.waitForResponse("**/api/events"), page.goto(url)]);
   await page.locator(`html[data-resolved-theme="${colorScheme}"]`).waitFor();
-  return { page, calls, sendNotice, removeExternally };
+  return { page, calls, sendNotice, removeExternally, resolveBriefing };
 }
 
 async function openPanel(page, name) {
@@ -195,7 +207,7 @@ test("an external deletion unlocks the watch panel, and retry clears the old loa
 for (const [width, height, colorScheme] of [[1440, 1000, "light"], [390, 844, "dark"]]) {
   test(`watch and notification flows on ${width}px ${colorScheme}`, async t => {
     const { page, calls } = await open(t, { width, height, colorScheme });
-    await page.getByRole("heading", { name: "昨夜汇总与盯梢变化" }).waitFor();
+    await page.getByRole("heading", { name: /盯梢与昨夜动态/ }).waitFor();
     await page.locator(".watch-event").getByText("新增两本书").waitFor();
     let dialog = await openPanel(page, "定时任务");
     await dialog.getByText(/还没有定时盯梢/).waitFor();
@@ -314,7 +326,106 @@ for (const [width, height, colorScheme] of [[1440, 1000, "light"], [390, 844, "d
     await dialog.getByRole("status").getByText("盯梢已删除。").waitFor();
     assert.deepEqual(calls.delete, ["/api/schedules/7", "/api/schedules/7"]);
     await dialog.getByRole("button", { name: width === 390 ? "关闭抽屉" : "关闭", exact: true }).click();
-    await page.getByRole("button", { name: /调整时间/ }).click();
+    await page.locator(".morning-footer").getByRole("button", { name: /调整/ }).click();
     await page.waitForFunction(() => document.activeElement?.labels?.[0]?.textContent === "每日早报执行时间");
   });
 }
+
+for (const width of [1280, 390]) {
+  for (const colorScheme of ["light", "dark"]) {
+    test(`briefing reconciles in place at ${width}px ${colorScheme}`, async t => {
+      const english = colorScheme === "dark";
+      const briefing = { date: "2026-12-27", sections: [
+        { kind: "watch_digest", schema_version: 2, overflow_count: 0, actionable: [
+          { id: 11, source_kind: "subtask", title: english ? "[Needs review] Language rollout (gpt-5)" : "[需确认] 多语言版本复核（gpt-5）",
+            summary: english ? "Review the proposed changes." : "确认是否将第一阶段双语界面改动合入主线",
+            item_kind: "decision", live_status: "open", target: { kind: "message", message_id: 2 } },
+          { id: 12, source_kind: "subtask", title: english ? "Language support" : "后端多语言基础改造",
+            summary: english ? "Type check failed." : "类型检查未通过", affected_count: 2,
+            item_kind: "subtask_failed", live_status: "open", target: { kind: "subtask", subtask_id: 9 } },
+        ], watches: [{ id: 13, source_kind: "custom_watch", title: english ? "Coffee back in stock" : "浅烘咖啡豆补货",
+          summary: english ? "The Yirgacheffe is available again." : "耶加雪菲日晒批次已重新上架，当前库存充足。", occurrence_count: 2,
+          url: "https://example.com/coffee" }],
+        overnight: { completed_count: 4, recovered_count: 0, dismissed_stale_count: 2,
+          items: [{ id: 14, source_kind: "local_trigger", title: english ? "Backup finished" : "本机备份已完成" }], overflow_count: 0 } },
+        { kind: "wiki", items: Array.from({ length: 6 }, (_, i) => ({
+          id: 20 + i, title: (english ? ["Neko localization", "Plugin discovery"] : ["Neko 国际化整体设计", "开源插件市场与一键导入方案"])[i % 2],
+          space_slug: i % 2 ? "work" : "daily", space_name: english ? "Notes" : i % 2 ? "工作" : "日常",
+          evolution_delta: english ? "The English interface is available, with room to add more languages as needed."
+            : "已完成前端双语切换与英文核心界面，后续可按需扩展更多语言。",
+        })) },
+      ] };
+      if (width > 390) briefing.sections.push(
+        { kind: "todos", items: [
+          { id: 81, content: english ? "Check the palette" : "确认英文版首页截图配色", due_at: "2026-12-27T14:00" },
+          { id: 82, content: english ? "Review subscriptions" : "整理年底订阅续费清单" },
+        ] },
+        { kind: "echoes", items: [{ id: 83, decision_quote: english ? "Keep the first screen focused." : "控制首屏密度，只展示当前需要行动的事。" }] },
+      );
+      const { page, resolveBriefing } = await open(t, { width, height: 980, colorScheme, briefing, locale: english ? "en" : "zh-CN" });
+      const card = page.locator(".morning-briefing");
+      await card.locator(".morning-action-row").last().waitFor();
+      assert.equal(await card.locator(".morning-action-row").count(), 2);
+      const summary = card.locator(".morning-weekly-headline span:visible");
+      assert.match(await summary.textContent(), width === 390
+        ? (english ? /^2 to review/ : /^2 项待处理/)
+        : (english ? /^Needs your attention: 5/ : /^5 项需要你处理/));
+      assert.doesNotMatch(await card.textContent(), /gpt-5/);
+      assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      const columns = await card.locator(".morning-columns").evaluate(el => getComputedStyle(el).gridTemplateColumns.split(" ").length);
+      const measuredWidth = (await card.boundingBox()).width;
+      assert.equal(columns, measuredWidth >= 702 ? 2 : 1);
+      assert.equal(await card.locator(".morning-wiki-item:visible").count(), width === 390 ? 1 : 2);
+      const overnight = card.locator(".morning-overnight");
+      assert.equal(await overnight.evaluate(el => el.open), false);
+      if (process.env.NEKO_BRIEFING_SHOTS) {
+        await card.screenshot({ path: `${process.env.NEKO_BRIEFING_SHOTS}/${width}-${colorScheme}.png` });
+      }
+      await overnight.locator("summary").click();
+      await overnight.getByText(english ? "Backup finished" : "本机备份已完成").waitFor();
+      await overnight.locator("summary").click();
+      resolveBriefing();
+      await card.locator(".morning-action-row").first().waitFor({ state: "detached" });
+      assert.equal(await card.locator(".morning-watch-list li").count(), 1);
+      if (width === 390) {
+        const clear = card.locator(".morning-all-clear");
+        await clear.waitFor();
+        assert.equal((await clear.boundingBox()).height, 44);
+        if (process.env.NEKO_BRIEFING_SHOTS) {
+          await card.screenshot({ path: `${process.env.NEKO_BRIEFING_SHOTS}/${width}-${colorScheme}-clear.png` });
+        }
+      } else {
+        assert.match(await summary.textContent(), english ? /^Needs your attention: 3/ : /^3 项需要你处理/);
+      }
+      await overnight.locator("summary").click();
+      await overnight.getByText(english ? "Language rollout" : "多语言版本复核", { exact: true }).waitFor();
+    });
+  }
+}
+
+test("a briefing approval focuses and scrolls to the matching inbox card", async t => {
+  const stamp = new Date().toISOString();
+  const approvals = ["other", "target"].map(id => ({
+    kind: "approval", item_uid: `approval:${id}`, state_version: 1, message_id: 2, created_at: stamp,
+    approval: { id, version: 1, scope_type: "main_chat", message_id: 2, risk_level: "L2",
+      action_summary: id === "target" ? "目标审批" : "其他审批", category: "destructive_delete", status: "pending",
+      expires_at: new Date(Date.now() + 120_000).toISOString() },
+  }));
+  const briefing = { date: stamp.slice(0, 10), sections: [{
+    kind: "watch_digest", schema_version: 2, overflow_count: 0, watches: [],
+    overnight: { completed_count: 0, recovered_count: 0, dismissed_stale_count: 0, items: [], overflow_count: 0 },
+    actionable: [{ id: 11, source_kind: "approval", title: "目标审批", item_kind: "approval", live_status: "open",
+      target: { kind: "approval", approval_id: "target" } }],
+  }] };
+  const { page } = await open(t, { width: 1280, height: 980, colorScheme: "light", briefing, approvals });
+  await page.evaluate(() => {
+    const scrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (options) {
+      if (this.matches(".decision-inbox-card")) this.dataset.scrollBlock = options?.block;
+      scrollIntoView.call(this, options);
+    };
+  });
+  await page.locator(".morning-action-row").filter({ hasText: "目标审批" }).click();
+  const drawer = page.getByRole("dialog", { name: "待我拍板" });
+  await drawer.locator('[data-inbox-row="approval:target"] .decision-inbox-card[data-scroll-block="nearest"]:focus').waitFor();
+});
