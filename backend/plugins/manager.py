@@ -150,12 +150,15 @@ class PluginManager:
     async def registry(self, location):
         return await package_store.registry(location, packages=self.packages)
 
-    async def external(self, kind, location, plugin_id=None, *, update=False):
+    async def external(
+        self, kind, location, plugin_id=None, *, update=False, expected_sha256=None
+    ):
         return await package_store.external(
             kind,
             location,
             plugin_id,
             update=update,
+            expected_sha256=expected_sha256,
             get=self.get,
             directory=self.directory,
             lock=self.lock,

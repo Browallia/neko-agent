@@ -4,6 +4,7 @@ import { registerHooks } from "node:module";
 import test, { type TestContext } from "node:test";
 import { Window } from "happy-dom";
 import { act, createElement, useRef, useState } from "react";
+import { setLanguages } from "../src/i18n/index.ts";
 import { isPluginHash, usePluginHistory } from "../src/hooks/use-plugin-history.ts";
 import ts from "typescript";
 
@@ -315,6 +316,116 @@ for (const approve of [true, false]) {
     assert.equal(container.querySelector('[role="switch"]')?.getAttribute("aria-checked"), String(approve));
   });
 }
+
+const importHash = `#plugins/import?source=official&id=${id}`;
+const officialEntry = { ...entry, author: { name: "Bazaar author" }, permissions: ["storage:own"], sha256: fingerprint };
+
+test("Bazaar only reads until confirmed, then clears the hash and installs without enabling", async (t) => {
+  const requests: { path: string; method: string; body?: unknown }[] = [];
+  let items: unknown[] = [];
+  const container = await render(t, async (path, options) => {
+    if (path === "plugins") return Response.json({ items, available: [], default_registry_url: source });
+    requests.push({ path, method: options?.method ?? "GET", body: options?.body && JSON.parse(String(options.body)) });
+    if (path === "plugins/registry") return Response.json([officialEntry]);
+    assert.equal(path, "plugins/install");
+    assert.equal(window.location.hash, "#plugins");
+    items = [plugin];
+    return Response.json(plugin);
+  }, undefined, undefined, importHash);
+  const card = container.querySelector<HTMLDialogElement>(".plugin-import");
+  assert.ok(card?.open);
+  assert.match(card.textContent, /插件导入确认.*示例插件.*1\.0\.0.*Bazaar author.*示例简介/);
+  assert.match(card.textContent, /声明权限（预览）.*可读写此插件自己的本地数据/);
+  assert.match(card.textContent, /HTTPS.*SHA-256.*安装后默认停用/);
+  assert.equal(card.querySelector(".plugin-trust-fingerprint code")?.textContent, fingerprint);
+  assert.deepEqual(requests, [{ path: "plugins/registry", method: "GET", body: undefined }]);
+  await click(container, ".plugin-import .primary");
+  assert.deepEqual(requests[1], { path: "plugins/install", method: "POST", body: {
+    source: "official", plugin_id: id, sha256: fingerprint,
+  } });
+  assert.equal(window.location.hash, `#plugins/${id}`);
+  assert.ok(!container.querySelector(".plugin-import"));
+  assert.ok(container.querySelector('[data-neko-protected="plugin-trust-dialog"]'));
+  await click(container, ".plugin-trust footer .pill");
+  assert.equal(requests.length, 2);
+  assert.equal(container.querySelector('[role="switch"]')?.getAttribute("aria-checked"), "false");
+});
+
+test("Bazaar links arriving in an open tab show newer-version status without a write action", async (t) => {
+  const requests: string[] = [];
+  const container = await render(t, async (path, options) => {
+    assert.notEqual(options?.method, "POST");
+    requests.push(path);
+    if (path === "plugins") return Response.json({ items: [plugin], available: [] });
+    return Response.json([{ ...officialEntry, installed: true, installed_version: "1.0.0", latest_version: "1.1.0", newer_version_available: true }]);
+  }, undefined, undefined, "");
+  assert.ok(!container.querySelector(".plugins-view"));
+  await act(async () => {
+    window.history.replaceState(null, "", importHash);
+    window.dispatchEvent(new window.Event("hashchange"));
+  });
+  assert.match(container.querySelector(".plugin-import [role=status]")?.textContent ?? "", /已安装版本：1\.0\.0。.*有更新版本/);
+  assert.ok(!container.querySelector(".plugin-import .primary"));
+  await click(container, ".plugin-import footer .pill");
+  assert.equal(window.location.hash, "#plugins");
+  assert.ok(!container.querySelector(".plugin-import"));
+  const link = container.querySelector<HTMLAnchorElement>(".plugin-bazaar-link");
+  assert.equal(link?.textContent?.trim(), "逛喵喵当铺 ↗");
+  assert.equal(link?.href, "https://browallia.github.io/plugins/");
+  assert.equal(link?.target, "_blank");
+  assert.equal(link?.rel, "noopener noreferrer");
+  assert.deepEqual(requests, ["plugins", "plugins/registry"]);
+});
+
+for (const query of [
+  "", `source=registry&id=${id}`, "source=official&id=../etc", "source=official&id=abc%0A",
+  `source=official&id=${id}&kind=local`, `source=official&id=${id}&kind=archive`,
+  `?source=official&id=${id}`, `source=official&id=${id}&url=https://example.org`, `source=official&id=${id}&id=another`,
+]) {
+  test(`Bazaar rejects invalid import query (${query || "empty"}) without a registry or install call`, async (t) => {
+    const requests: string[] = [];
+    const container = await render(t, async (path) => {
+      requests.push(path);
+      return Response.json({ items: [], available: [] });
+    }, undefined, undefined, `#plugins/import?${query}`);
+    assert.match(container.querySelector('.plugin-import [role="alert"]')?.textContent ?? "", /导入链接无效/);
+    assert.ok(!container.querySelector(".plugin-import .primary"));
+    assert.deepEqual(requests, ["plugins"]);
+  });
+}
+
+test("Bazaar reports a missing official entry without offering installation", async (t) => {
+  const requests: string[] = [];
+  const container = await render(t, async path => {
+    requests.push(path);
+    return Response.json(path === "plugins" ? { items: [], available: [] } : []);
+  }, undefined, undefined, importHash);
+  assert.match(container.querySelector('.plugin-import [role="alert"]')?.textContent ?? "", /没有找到此插件/);
+  assert.ok(!container.querySelector(".plugin-import .primary"));
+  assert.deepEqual(requests, ["plugins", "plugins/registry"]);
+});
+
+test("Bazaar copy is localized and installation errors leave the consumed hash clear", async (t) => {
+  await setLanguages({ ui_locale: "en", reply_language: "en" }, false);
+  t.after(() => setLanguages({ ui_locale: "zh-CN", reply_language: "zh-CN" }, false));
+  const requests: string[] = [];
+  const { author, permissions, ...legacy } = officialEntry;
+  const container = await render(t, async path => {
+    if (path === "plugins") return Response.json({ items: [], available: [] });
+    requests.push(path);
+    if (path === "plugins/registry") return Response.json([legacy]);
+    throw Error("internal detail");
+  }, undefined, undefined, importHash);
+  const card = container.querySelector(".plugin-import");
+  assert.match(card?.textContent ?? "", /Confirm plugin import.*Author: Not provided.*No permission information provided by the registry.*Confirm installation/);
+  await click(container, ".plugin-import .primary");
+  assert.match(card?.querySelector('[role="alert"]')?.textContent ?? "", /Installation did not complete/);
+  assert.equal(window.location.hash, "#plugins");
+  assert.ok(card?.querySelector(".primary[disabled]"));
+  await click(container, ".plugin-import footer .pill");
+  assert.equal(container.querySelector(".plugin-bazaar-link")?.textContent?.trim(), "Browse Neko Bazaar ↗");
+  assert.deepEqual(requests, ["plugins/registry", "plugins/install"]);
+});
 
 test("an unavailable official index keeps installed plugins visible and permits a local index", async (t) => {
   let selectedLocation = "";
