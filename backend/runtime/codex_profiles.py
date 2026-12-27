@@ -52,6 +52,20 @@ class HostCodexProfileFactory:
             raise ValueError("unsafe profile directory")
         return path
 
+    def _materialize(self, profile_id, files, *, missing_only=False):
+        home = self._home(profile_id)
+        for name in ("config.toml", "models_catalog.json"):
+            path = home / name
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError("unsafe profile files")
+        if missing_only and all((home / name).is_file() for name in files):
+            return
+        self._home(profile_id, create=True)
+        for name, contents in files.items():
+            path = home / name
+            if not missing_only or not path.is_file():
+                atomic_text(path, contents)
+
     def create_adapter(self, spec: CodexProfileSpec):
         from backend.runtime.adapters.codex import CodexAppServerAdapter
 
@@ -120,15 +134,12 @@ class HostCodexProfileFactory:
             secrets.register(
                 self.plugin_id + ":profile:" + spec.profile_id, env.values()
             )
-            if self._home(spec.profile_id) != home or any(
-                (home / name).is_symlink()
-                for name in ("config.toml", "models_catalog.json")
-            ):
-                raise ValueError("unsafe profile files")
+            self._materialize(spec.profile_id, files, missing_only=True)
             return env
 
         data = catalog(spec.model_catalog_path) if spec.model_catalog_path else None
-        home = self._home(spec.profile_id, True)
+        home = self._home(spec.profile_id)
+        files = {}
 
         def q(s):
             return json.dumps(s, ensure_ascii=False)
@@ -177,9 +188,8 @@ class HostCodexProfileFactory:
                 items.append(item)
             data = {"models": items}
         if data is not None:
-            path = home / "models_catalog.json"
-            atomic_text(path, q(data))
-            lines.append("model_catalog_json = " + q(str(path)))
+            files["models_catalog.json"] = q(data)
+            lines.append("model_catalog_json = " + q(str(home / "models_catalog.json")))
         lines += [
             "[analytics]",
             "enabled = false",
@@ -204,7 +214,9 @@ class HostCodexProfileFactory:
             if fields:
                 lines.append("[model_providers.custom." + group + "]")
                 lines.extend(q(k) + " = " + q(v) for k, v in fields.items())
-        atomic_text(home / "config.toml", "\n".join(lines) + "\n")
+        # Publish the catalog before the config that references it.
+        files["config.toml"] = "\n".join(lines) + "\n"
+        self._materialize(spec.profile_id, files)
         return CodexAppServerAdapter(
             profile=CodexProfileRuntimeConfig(
                 home,
