@@ -86,7 +86,7 @@ def test_upgrade_preserves_every_column_index_and_both_directions_of_foreign_key
     assert storage.schema_version() == previous_schema
     for _ in range(2):
         storage.init()
-        assert storage.schema_version() == DB_SCHEMA_VERSION == 4
+        assert storage.schema_version() == DB_SCHEMA_VERSION == 5
         with storage.database() as db:
             assert dict(db.execute("SELECT * FROM subtasks").fetchone()) == {
                 **old, "owner": "main", "dispatch_key": None,

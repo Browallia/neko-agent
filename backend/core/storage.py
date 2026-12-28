@@ -564,6 +564,32 @@ def _backfill_context_kinds(db):
     ))
 
 
+def _init_dag(db):
+    # Keep legacy rows unbound; no rewriting of message history or task prompts.
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS continuation_chain ON continuation_plans(chain_key)")
+    db.execute("""CREATE TABLE IF NOT EXISTS plan_edges(
+        plan_id INTEGER NOT NULL, upstream_node_id TEXT NOT NULL, downstream_node_id TEXT NOT NULL,
+        policy TEXT NOT NULL, PRIMARY KEY(plan_id,upstream_node_id,downstream_node_id))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS delivery_outbox(
+        id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, attempt INTEGER NOT NULL,
+        terminal_revision INTEGER NOT NULL, kind TEXT NOT NULL, dedupe_key TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'pending', message_id INTEGER, created_at TEXT NOT NULL,
+        emitted_at TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS resource_locks(
+        resource_key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER)""")
+    for table, prefix, condition in (
+        ("messages", "chat", "NEW.steer_status='done'"),
+        ("subtasks", "task", "NEW.status NOT IN ('running','waiting_approval')"),
+        ("continuation_plans", "wake", "NEW.status!='triggered' OR NEW.completed_at IS NOT NULL"),
+    ):
+        column = "steer_status" if table == "messages" else "status"
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS unlock_{prefix} AFTER UPDATE ON {table}
+            WHEN ({condition}) AND (OLD.{column} IS NOT NEW.{column} OR '{prefix}'='wake')
+            BEGIN DELETE FROM resource_locks WHERE owner='{prefix}:' || NEW.id; END""")
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS drop_lock_{prefix} AFTER DELETE ON {table}
+            BEGIN DELETE FROM resource_locks WHERE owner='{prefix}:' || OLD.id; END""")
+
+
 def init():
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     for folder in ("topics", "archive", "dreams", "raw", "wiki"):
@@ -985,6 +1011,8 @@ def init():
                 )
             """)
         for name, definition in {
+            "chain_key": "TEXT", "root_plan_id": "INTEGER", "resource_key": "TEXT",
+            "desired_base_sha": "TEXT", "superseded_by": "INTEGER", "cancelled_at": "TEXT",
             "no_progress_streak": "INTEGER NOT NULL DEFAULT 0",
             "progress_snapshot": "TEXT",
             "halt_reason": "TEXT",
@@ -1038,6 +1066,7 @@ def init():
             "ui_cards": "TEXT",
             "mentions_json": "TEXT",
             "memory_refs": "TEXT",
+            "turn_outcome": "TEXT CHECK(turn_outcome IN ('answered','needs_decision','dispatched','blocked'))",
             "steer_status": "TEXT",
             "merged_into_id": "INTEGER REFERENCES messages(id) ON DELETE SET NULL",
         }.items():
@@ -1129,6 +1158,8 @@ def init():
             "depends_on_json": "TEXT",
             "on_dep_fail": "TEXT NOT NULL DEFAULT 'fail'",
             "dependency_mode": "TEXT NOT NULL DEFAULT 'queue'",
+            "plan_id": "INTEGER", "node_key": "TEXT", "resource_key": "TEXT", "base_sha": "TEXT",
+            "recovery_mode": "TEXT",
             "pipeline_key": "TEXT",
         }.items():
             if name not in sub_cols:
@@ -1261,6 +1292,7 @@ def init():
         db.execute("""DELETE FROM owned_outbox
                     WHERE status IN ('done','failed','archived','expired','absorbed','cancelled')
                       AND julianday(updated_at)<julianday('now','-30 days')""")
+        _init_dag(db)
         db.execute(f"PRAGMA user_version={DB_SCHEMA_VERSION}")
 
 
