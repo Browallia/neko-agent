@@ -302,7 +302,9 @@ class EventBus:
                 context = _NotificationHook(event, data)
                 token = _hook_event.set(context)
                 try:
-                    outcome = await handler(event, dict(data))
+                    from backend.plugins.quotas import call
+
+                    outcome = await call(handler, event, dict(data))
                 finally:
                     # Child tasks inherit the context but cannot retain host privileges.
                     context.active = False

@@ -22,6 +22,7 @@ from backend.plugins import (
     digest_bus,
     package_store,
     preferences,
+    quotas,
     secrets,
     theme_uploads,
     view_runtime,
@@ -119,9 +120,7 @@ class PluginManager:
 
     async def start(self):
         await asyncio.to_thread(theme_uploads.clean, self.root)
-        package_store.prepare_directory(
-            self.directory, self.builtins, self.copy_builtin
-        )
+        await asyncio.to_thread(package_store.prepare_directory, self.directory, self.builtins, self.copy_builtin)
         for package in sorted(self.directory.iterdir()):
             if PLUGIN_ID.fullmatch(package.name):
                 await self.discover(package.name)
@@ -382,7 +381,7 @@ class PluginManager:
         secrets.register(package.id, package.secrets.values())
         try:
             if not package.audit_complete:
-                package.audit_warnings = audit_package_imports(package.files)
+                package.audit_warnings = await asyncio.to_thread(audit_package_imports, package.files)
                 package.audit_complete = True
                 if package.audit_warnings:
                     logger.warning(
@@ -431,9 +430,9 @@ class PluginManager:
                     ),
                 )
             )
-            validate_entry(package, instance, self.channel)
             async with asyncio.timeout(package.timeout):
-                await instance.on_load()
+                await asyncio.to_thread(validate_entry, package, instance, self.channel)
+                await quotas.call(instance.on_load)
                 if "api" in package.manifest["capabilities"]:
                     package.router = instance.get_api_router()
                     if package.router is not None and not isinstance(
@@ -525,7 +524,7 @@ class PluginManager:
             instance.ctx.attention.close()
         try:
             async with asyncio.timeout(package.timeout):
-                await instance.on_unload()
+                await quotas.call(instance.on_unload)
         except Exception:
             logger.warning("插件 %s 卸载失败", package.id)
 
@@ -756,11 +755,16 @@ class PluginManager:
     async def perform(self, package, instance, operation, *args):
         if package.instance is not instance:
             raise PluginError("插件已停用或重载", 409)
-        task = asyncio.create_task(operation(*args))
+        if len(package.calls) + len(package.active_streams) >= package.manifest["runtime"].get("max_concurrency", 4):
+            raise PluginError("插件并发调用已满", 429)
+        task = asyncio.create_task(quotas.call(operation, *args))
         with self.track_call(package, task):
             try:
                 async with asyncio.timeout(package.timeout):
-                    return await task
+                    result = await task
+                    if isinstance(result, (dict, list, str)):
+                        await asyncio.to_thread(quotas.check_size, result)
+                    return result
             except (HTTPException, ClientDisconnect):
                 raise
             except Exception:
