@@ -435,6 +435,9 @@ class JsonRpcChannel:
             await asyncio.gather(self._pending_read, return_exceptions=True)
             self._pending_read = None
 
+    async def respond(self, packet, result):
+        await send_jsonl(self.proc, {**self.version, "id": packet["id"], "result": result})
+
     async def reject(self, packet: dict[str, Any]) -> None:
         await send_jsonl(
             self.proc,

@@ -39,6 +39,7 @@ from backend.runtime.adapters.base import READ_ONLY_TASK_MODES as READ_ONLY_TASK
 from backend.runtime.adapters.base import RunnerResult as RunnerResult
 from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
 from backend.runtime.adapters.process import subtask_env, wait_or_cancel
+from backend.runtime.development import effective_workdir as _safe_workdir
 from backend.runtime.lead import GUIDANCE, LeadTurn
 from backend.runtime.local_tools import (
     TOOL_ERROR_PREFIX,
@@ -112,31 +113,6 @@ def _builtin_routes() -> dict[str, list[str]]:
     return models
 
 
-def _safe_workdir(requested: str | None) -> str:
-    """Only an omitted workdir may select the configured default or project root."""
-    if requested is None:
-        default = Path(config.SUBTASK_WORKDIR).expanduser()
-        return str(default.resolve() if default.is_dir() else config.PROJECT_ROOT)
-
-    # This is an environment failure, not a model failure eligible for failover.
-    failure = "执行环境无法使用指定的工作目录（workdir），已停止执行"
-    if not isinstance(requested, str) or not requested.strip():
-        raise RuntimeFailure(f"{failure}：路径必须是非空字符串")
-    try:
-        # Whitespace can be part of a filename; stripping it could select a different repo.
-        candidate = Path(requested).expanduser()
-        if not candidate.is_dir():
-            raise NotADirectoryError
-        resolved = candidate.resolve(strict=True)
-        if not os.access(resolved, os.R_OK | os.X_OK):
-            raise PermissionError
-    except (FileNotFoundError, NotADirectoryError) as exc:
-        raise RuntimeFailure(f"{failure}：路径不存在或不是目录") from exc
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise RuntimeFailure(f"{failure}：请检查路径及访问权限") from exc
-    return str(resolved)
-
-
 def _runner_workdir(task: dict) -> str | RunnerResult:
     try:
         return _safe_workdir(task.get("workdir"))
@@ -188,10 +164,25 @@ def _language_rule(task):
     return task.get("_language_rule") or i18n.reply_instruction({})
 
 
+def _code_worker(task: dict) -> bool:
+    # Use the worker context the host already bound for this attempt. A plugin
+    # calling the runtime directly cannot opt in through the task dictionary.
+    from backend.safety.policy import get_safety_context
+
+    ctx = get_safety_context()
+    return bool(
+        ctx.scope_type == "subtask" and ctx.subtask_id and ctx.subtask_id == task.get("id")
+        and ctx.subtask_attempt and ctx.subtask_attempt == task.get("attempt")
+        and _safe_workdir(ctx.workdir) == _safe_workdir(task.get("workdir"))
+        and task.get("task_kind") == "code" and task.get("task_mode") == "execute"
+        and not task.get("main")
+    )
+
+
 def subtask_sandbox(task: dict) -> str:
-    """Enforce physical read-only sandbox for design/review subtasks; otherwise use configured sandbox."""
+    """Apply the worker policy first. Keep stricter legacy settings as a ceiling."""
     mode = str(task.get("task_mode") or "execute").strip().lower()
-    if mode in READ_ONLY_TASK_MODES:
+    if mode in READ_ONLY_TASK_MODES or mode == "research":
         return "read-only"
     if task.get("_isolated_checkout") and config.CODEX_SANDBOX == "danger-full-access":
         return "workspace-write"
@@ -504,6 +495,7 @@ async def run_agy(
             sandbox=sandbox,
             allow_native_tools=not task.get("main"),
             subtask_id=None if task.get("main") else task.get("id"),
+            development=bool(_code_worker(task) and sandbox == "workspace-write"),
             timeout=config.SUBTASK_TIMEOUT,
             idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
             on_idle=task.get("_on_idle"),
@@ -719,6 +711,7 @@ async def run_codex(
         sandbox=sandbox,
         allow_native_tools=not task.get("main"),
         subtask_id=None if task.get("main") else task.get("id"),
+        development=bool(_code_worker(task) and sandbox == "workspace-write"),
         require_session=bool(task.get("require_session")),
         timeout=timeout,
         idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
@@ -885,6 +878,7 @@ async def run_claude(
         sandbox=sandbox,
         allow_native_tools=not task.get("main"),
         subtask_id=None if task.get("main") else task.get("id"),
+        development=bool(_code_worker(task) and sandbox == "workspace-write"),
         require_session=bool(task.get("require_session")),
         timeout=config.SUBTASK_TIMEOUT,
         idle_timeout=config.SUBTASK_IDLE_TIMEOUT if not task.get("main") else None,
@@ -1092,10 +1086,17 @@ async def run_api_model(
     use_plugin_tools = not auxiliary and not task.get("main") and (not entry or custom_tools) and bool(plugins.schemas())
     calls_tools = bool(lead) or use_local_tools or use_web_tools or use_plugin_tools
     attach_mcp = use_local_tools and registry is None
+    read_only = not task.get("main") and meta["sandbox"] == "read-only"
     if attach_mcp:
+        development = not read_only and _code_worker(task)
         registry = create_local_tool_registry(
-            workdir, {**_cli_env(), **subtask_env(None if task.get("main") else task.get("id"))}
+            workdir, {**_cli_env(), **subtask_env(None if task.get("main") else task.get("id"))},
+            development=development,
+            git_dir=task.get("_checkout_git_dir") if development else None,
         )
+        if read_only:
+            for name in ("run_command", "write_file", "edit_file"):
+                registry.unregister(name)
     if use_plugin_tools:
         registry = registry or ToolRegistry(workdir=workdir)
     from backend.agent.compaction import context_window
@@ -1154,7 +1155,7 @@ async def run_api_model(
 
     async def complete():
         nonlocal reported
-        if attach_mcp:
+        if attach_mcp and not read_only:
             await mcp_tools.mount(registry)
         if use_plugin_tools:
             mount_plugin_tools(registry)
