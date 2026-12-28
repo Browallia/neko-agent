@@ -1,6 +1,20 @@
-# 插件 SDK 1.3
+# 插件 SDK 1.5
 
-插件通过 `from neko_plugin_sdk import PluginBase, …` 引用公共契约；`__all__` 列出所有公共符号。旧的 `backend.plugins.sdk` 入口仍指向同一实现。清单继续用 `schema_version: "1.0"`；使用新 SDK 接口时，将 `min_pa_version` 设为 `"1.3.0"`。工具仍只通过二级工具发现，不加入主会话的首屏工具列表。
+插件通过 `from neko_plugin_sdk import PluginBase, …` 引用公共契约；`__all__` 列出所有公共符号。旧的 `backend.plugins.sdk` 入口仍指向同一实现。宿主接受 `schema_version: "1.0"` 和 `"2.0"`，按使用的能力声明最低宿主版本。工具仍只通过二级工具发现，不加入主会话的首屏工具列表。
+
+## 权限变更与隔离执行（宿主 1.8.1）
+
+安装包按已校验的快照加载。宿主返回 `permission_diff`，对比的是上一次批准的授权，不是更新源的预览或尚未启用的版本。新增工具、事件、域名、进程、运行时或宿主接口授权后，插件保持停用，必须重新确认当前指纹。降权后再次启用会收窄基准。`external_write` 工具需要单次强确认。
+
+```json
+{"runtime":{"type":"python_process","entry":"plugin:Plugin","timeout_sec":15,"max_concurrency":4}}
+```
+
+- `python_inproc` 只用于受信代码。同步调用由工作线程执行；超时不会强制终止线程，异步代码仍须主动让出事件循环。需要硬超时或崩溃隔离时选择 `python_process`，不能把不受信任的旧插件直接当作进程插件加载。
+- 进程模式不回退到进程内执行。Linux 上可使用支持用户和网络命名空间的 Bubblewrap。其他平台可设置 `NEKO_PLUGIN_SANDBOX_IMAGE` 指向本机 Podman 或 Docker 中预先准备的受信 Linux 镜像（提供 `python`，版本符合宿主最低要求）；宿主不自动拉取镜像。镜像不得内置凭据。
+- 进程只接收快照、公共 SDK、非密配置与调用参数，不挂载宿主工作区或数据库，不继承宿主令牌。通过标准输入输出传输换行分帧的 JSON-RPC 2.0，`initialize` 协商协议版本 1。每代进程串行执行，超时或协议异常会终止该代并撤下工具，手动重载建立新进程，不重放原请求。
+- v1 支持工具、事件钩子、设置动作与 API 型 provider。`ctx.http` 代理缓冲的公网请求，仍由宿主校验网络权限（响应上限 1 MiB）。不传输原生 CLI profile、服务句柄、宿主密钥或任意宿主方法；依赖这些对象、路由器、存储或私有导入的插件需要适配，不能只改类型。不要将访问令牌放入普通配置。
+- `max_concurrency` 默认 4、范围 1–16，超额拒绝；`timeout_sec` 范围 1–120 秒。工具结果和单个 RPC 帧上限 2 MiB，插件 HTTP 接口响应上限 16 MiB。进程内 `ctx.http` 的出站限制见下文。
 
 ## `ctx.http`：受管出站请求
 

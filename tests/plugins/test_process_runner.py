@@ -1,0 +1,217 @@
+import asyncio
+import json
+import shutil
+import time
+
+import pytest
+
+from backend.plugins.manager import PluginError, PluginManager
+from backend.plugins.manifest import permission_diff, permission_surface
+
+SOURCE = """
+import os
+from neko_plugin_sdk import PluginBase
+
+class Plugin(PluginBase):
+    async def invoke_tool(self, name, args):
+        if name == 'spin':
+            while True: pass
+        if name == 'crash': os._exit(3)
+        if name == 'large': return {'text':'x' * (3 << 20)}
+        try:
+            import backend.core.storage
+        except ImportError:
+            return {'ok': not os.getenv('HOST_TEST') and not os.path.exists(args['path']), 'echo': args['data']}
+        return {'ok': False}
+"""
+
+
+def test_permission_delta():
+    grants = [
+        "network:outbound:example.org",
+        "process:spawn:echo",
+        "runtime:invoke",
+        "host:info",
+        "events:subscribe:test",
+    ]
+    old = permission_surface({"permissions": ["host:info"]})
+    delta = permission_diff(
+        old, {"permissions": grants, "tools": [{"name": "example"}]}
+    )
+    assert set(delta) == (set(grants) - {"host:info"}) | {"tool:example::"}
+
+
+@pytest.mark.skipif(not shutil.which("bwrap"), reason="OS sandbox not installed")
+def test_process_lifecycle(memory_trust_home, monkeypatch):
+    root = memory_trust_home
+    monkeypatch.setenv("HOST_TEST", "private")
+    marker = root / "private"
+    marker.touch()
+    package = root / "plugins" / "example-process"
+    package.mkdir(parents=True, exist_ok=True)
+    manifest = dict(
+        id=package.name,
+        name="Example",
+        schema_version="1.0",
+        description="Example",
+        version="1.0.0",
+        author={"name": "Tester"},
+        license="MIT",
+        min_pa_version="1.1.0",
+        runtime={"type": "python_process", "entry": "plugin:Plugin", "timeout_sec": 1},
+        capabilities=["tools"],
+        permissions=[],
+        tools=[
+            dict(
+                name="echo",
+                description="Echo",
+                risk_level="L0",
+                exposure="secondary",
+                parameters={"type": "object", "properties": {}},
+            )
+        ],
+    )
+    (package / "plugin.json").write_text(json.dumps(manifest))
+    (package / "plugin.py").write_text(SOURCE)
+
+    async def run():
+        manager = PluginManager(root)
+        await manager.start()
+        p = manager.get(package.name)
+        await manager.enable(p.id, True, p.fingerprint)
+
+        async def invoke(name):
+            return await manager.perform(
+                p,
+                p.instance,
+                p.instance.invoke_tool,
+                name,
+                {"path": str(marker), "data": 42},
+            )
+
+        try:
+            assert p.instance
+            assert await invoke("echo") == {"ok": True, "echo": 42}
+            with pytest.raises(PluginError):
+                await invoke("large")
+            for name in ("crash", "spin"):
+                proc = p.instance.proc
+                started = time.monotonic()
+                task = asyncio.create_task(invoke(name))
+                await asyncio.sleep(0.03)
+                assert time.monotonic() - started < 0.5
+                with pytest.raises(PluginError):
+                    await task
+                assert proc.returncode is not None and p.broken and not p.instance
+                await manager.reload(p.id)
+                p = manager.get(package.name)
+                assert (await invoke("echo"))["ok"]
+            manifest["permissions"] = ["host:info"]
+            (package / "plugin.json").write_text(json.dumps(manifest))
+            await manager.reload(p.id)
+            p = manager.get(package.name)
+            assert p.added_grants == ["host:info"] and not p.enabled
+            with pytest.raises(PluginError):
+                await manager.enable(p.id, True)
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(not shutil.which("bwrap"), reason="OS sandbox not installed")
+def test_process_runtime_provider(memory_trust_home):
+    from backend.plugins.sdk import RuntimeTurn
+    from backend.runtime.provider_registry import registry
+
+    root = memory_trust_home
+    package = root / "plugins" / "sample-engine"
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "plugin.json").write_text(
+        json.dumps(
+            dict(
+                id=package.name,
+                name="Example",
+                schema_version="1.0",
+                description="Example",
+                version="1.0.0",
+                author={"name": "Tester"},
+                license="MIT",
+                min_pa_version="1.1.0",
+                runtime=dict(
+                    type="python_process", entry="plugin:Plugin", timeout_sec=3
+                ),
+                capabilities=["runtime_provider"],
+                permissions=["runtime:provider"],
+            )
+        )
+    )
+    (package / "plugin.py").write_text("""
+import neko_plugin_sdk as sdk
+class Plugin(sdk.PluginBase):
+    async def get_runtime_providers(self): return [self]
+    def descriptor(self): return sdk.ProviderDescriptor('test-process', 'Test')
+    async def health_check(self): return sdk.ProviderHealth(True, 'ready')
+    async def list_models(self): return [sdk.ModelDescriptor('fixture')]
+    def create_runner(self): return self
+    async def stream(self, turn, cancel):
+        assert not turn.safety_hook_url and not turn.safety_secret_file
+        yield sdk.RuntimeEvent('delta', turn.model)
+        yield sdk.RuntimeEvent('done')
+    async def aclose(self): pass
+""")
+
+    async def run():
+        manager = PluginManager(root)
+        await manager.start()
+        try:
+            p = manager.get(package.name)
+            await manager.enable(p.id, True, p.fingerprint)
+            assert registry.plugin_routes()["test-process"] == ["fixture"]
+            assert "test-process" not in registry.auxiliary_routes()
+            turn = RuntimeTurn(
+                [],
+                model="fixture",
+                safety_hook_url="private",
+                safety_secret_file="private",
+            )
+            stream = registry.get_adapter("test-process").stream(turn)
+            assert [(event.kind, event.value) async for event in stream] == [
+                ("delta", "fixture"),
+                ("done", None),
+            ]
+        finally:
+            await manager.close()
+        assert not registry.get("test-process")
+
+    asyncio.run(run())
+
+
+def test_sync_handler_quota(memory_trust_home):
+    from backend.plugins.models import Package
+
+    async def run():
+        manager = PluginManager(memory_trust_home)
+        instance = object()
+        p = Package(
+            {"id": "fixture", "runtime": {"max_concurrency": 1}},
+            memory_trust_home,
+            False,
+            {},
+            "test",
+            True,
+            {},
+            {},
+            instance=instance,
+        )
+        first = asyncio.create_task(manager.perform(p, instance, time.sleep, 0.15))
+        await asyncio.sleep(0.02)
+        assert not first.done()
+        with pytest.raises(PluginError) as exceeded:
+            await manager.perform(p, instance, dict)
+        assert exceeded.value.status == 429
+        await first
+        with pytest.raises(PluginError):
+            await manager.perform(p, instance, lambda: {"value": "x" * (3 << 20)})
+
+    asyncio.run(run())

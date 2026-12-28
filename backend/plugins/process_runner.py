@@ -1,0 +1,346 @@
+"""Version 1: one serialized JSON-RPC stream per isolated plugin generation."""
+
+import asyncio
+import base64
+import json
+import os
+import shutil
+import sys
+import sysconfig
+import tempfile
+import uuid
+from contextlib import aclosing, suppress
+from pathlib import Path
+
+from backend.plugins import sdk
+from backend.plugins.quotas import MAX_FRAME
+
+
+def _stage(root, files):
+    here = Path(__file__).resolve().parent
+    shutil.copyfile(here / "_process_worker.py", root / "worker.py")
+    shutil.copyfile(here.parent / "runtime/adapters/base.py", root / "_contracts.py")
+    # Package only the public SDK and transport-neutral types, not host modules.
+    source = (here / "sdk.py").read_text(encoding="utf8")
+    (root / "neko_plugin_sdk.py").write_text(
+        source.replace(
+            "from backend.runtime.adapters.base import", "from _contracts import"
+        ),
+        encoding="utf8",
+    )
+    package = root / "extension"
+    package.mkdir()
+    for name, content in files.items():
+        path = (package / name).resolve()
+        if not path.is_relative_to(package):
+            raise ValueError("Invalid plugin snapshot")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+
+def _command(root, name):
+    # A process alone is not an access boundary. Never fall back to plain Python.
+    image = os.environ.get("NEKO_PLUGIN_SANDBOX_IMAGE")
+    if image:
+        engine = shutil.which("podman") or shutil.which("docker")
+        if not engine or image.startswith("-"):
+            raise RuntimeError("No configured sandbox engine")
+        return [
+            engine,
+            "run",
+            "--pull=never",
+            "--name",
+            name,
+            "--rm",
+            "-i",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=8",
+            "--memory=384m",
+            "-v",
+            f"{root}:/app:ro",
+            "--entrypoint",
+            "python",
+            image,
+            "-ISB",
+            "/app/worker.py",
+        ], [engine, "rm", "-f", name]
+    sandbox = shutil.which("bwrap") if sys.platform == "linux" else None
+    if not sandbox:
+        raise RuntimeError("Process plugins require a filesystem sandbox")
+    python = Path(sys.executable).resolve()
+    cmd = [
+        sandbox,
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--dev",
+        "/dev",
+    ]
+    # Only runtime libraries, never the interpreter's project/venv or user data.
+    for directory in (
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        sysconfig.get_path("stdlib"),
+    ):
+        if Path(directory).is_dir():
+            cmd.extend(["--ro-bind", directory, directory])
+    cmd.extend(
+        [
+            "--ro-bind",
+            str(python),
+            str(python),
+            "--ro-bind",
+            str(root),
+            "/app",
+            "--chdir",
+            "/app",
+            "--clearenv",
+            "--setenv",
+            "LC_ALL",
+            "C.UTF-8",
+            "--",
+            str(python),
+            "-ISB",
+            "/app/worker.py",
+        ]
+    )
+    return cmd, None
+
+
+class ProcessPlugin(sdk.PluginBase):
+    def __init__(self, ctx, package, on_crash):
+        super().__init__(ctx)
+        self.package = package
+        self.on_crash = on_crash
+        self.lock = asyncio.Lock()
+        self.proc = self.monitor = self.cleanup = None
+        self.staging = tempfile.TemporaryDirectory()
+        self.closed = False
+        self.shutdown = None
+        self.handlers = {h["handler"] for h in package.manifest.get("hooks", [])} | set(
+            package.actions()
+        )
+
+        if any(
+            name.startswith("_") or name in vars(self) or hasattr(type(self), name)
+            for name in self.handlers
+        ):
+            raise ValueError("Reserved RPC handler")
+
+    def __getattr__(self, name):
+        if name not in self.handlers:
+            raise AttributeError(name)
+
+        async def route(*args):
+            return await self.rpc(name, *args)
+
+        return route
+
+    async def on_load(self):
+        root = await asyncio.to_thread(Path(self.staging.name).resolve)
+        await asyncio.to_thread(_stage, root, self.package.files)
+        command, self.cleanup = await asyncio.to_thread(
+            _command, root, "neko-" + uuid.uuid4().hex
+        )
+        self.proc = await asyncio.create_subprocess_exec(
+            *command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            limit=MAX_FRAME,
+        )
+        self.monitor = asyncio.create_task(self._watch())
+        if (
+            await self.rpc(
+                "initialize",
+                1,
+                self.package.id,
+                self.package.manifest["runtime"]["entry"],
+                dict(self.ctx.config),
+                self.ctx.http is not None,
+            )
+            != 1
+        ):
+            raise RuntimeError("Unsupported SDK RPC version")
+
+    async def _watch(self):
+        await self.proc.wait()
+        # The active exchange owns stdout until it finishes or sees EOF.
+        async with self.lock:
+            if not self.closed:
+                await self.stop(crash=True)
+
+    async def stop(self, *, crash=False):
+        if not self.shutdown:
+            self.closed = True
+            if crash:
+                self.on_crash(self)
+            self.shutdown = asyncio.create_task(self._cleanup())
+        await asyncio.shield(self.shutdown)
+
+    async def _cleanup(self):
+        try:
+            if self.proc:
+                with suppress(ProcessLookupError):
+                    self.proc.kill()
+                # A paused reader after an oversized frame must be drained before wait().
+                await self.proc.communicate()
+            if self.cleanup:
+                remove = await asyncio.create_subprocess_exec(
+                    *self.cleanup,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    await asyncio.wait_for(remove.wait(), 5)
+                except TimeoutError:
+                    remove.kill()
+                    await remove.wait()
+        finally:
+            await asyncio.to_thread(self.staging.cleanup)
+
+    async def on_unload(self):
+        try:
+            if self.proc and not self.closed:
+                await self.rpc("on_unload")
+        finally:
+            await self.stop()
+
+    async def _http(self, rid, params):
+        # Never proxy arbitrary host methods or inherit host credentials. DNS and
+        # permission checks stay in the same PluginHttpClient used by the SDK.
+        reply = dict(jsonrpc="2.0", id=rid)
+        try:
+            method, url, options = params
+            if not self.ctx.http or not options.keys() <= {
+                "params",
+                "headers",
+                "content",
+                "json",
+                "timeout",
+            }:
+                raise ValueError
+            response = await self.ctx.http.request(
+                method, url, max_response_bytes=MAX_FRAME // 2, **options
+            )
+            reply["result"] = dict(
+                status_code=response.status_code,
+                headers=dict(response.headers),
+                content=base64.b64encode(response.content).decode(),
+                url=str(response.url),
+            )
+        except Exception:
+            reply["error"] = {"code": -32001, "message": "HTTP request failed"}
+        self.proc.stdin.write(json.dumps(reply).encode() + b"\n")
+        await self.proc.stdin.drain()
+
+    async def _exchange(self, method, *args):
+        rid = uuid.uuid4().hex
+        packet = (
+            await asyncio.to_thread(
+                json.dumps,
+                dict(jsonrpc="2.0", id=rid, method=method, params=args),
+                allow_nan=False,
+            )
+        ).encode()
+        if len(packet) > MAX_FRAME:
+            raise ValueError("Plugin request too large")
+        async with self.lock:
+            if self.closed:
+                raise RuntimeError("Plugin offline")
+            try:
+                async with asyncio.timeout(self.package.timeout):
+                    self.proc.stdin.write(packet + b"\n")
+                    await self.proc.stdin.drain()
+                    while True:
+                        reply = await asyncio.to_thread(
+                            json.loads, await self.proc.stdout.readline()
+                        )
+                        if reply["jsonrpc"] != "2.0" or reply["id"] != rid:
+                            raise ValueError("Invalid plugin response")
+                        if reply.get("method") == "http.request":
+                            await self._http(rid, reply["params"])
+                            continue
+                        if method == "infer" and reply.get("method") == "event":
+                            yield sdk.RuntimeEvent(**reply["params"])
+                            continue
+                        break
+            except BaseException:
+                await self.stop(crash=True)
+                raise
+            if "error" in reply:
+                raise RuntimeError("Plugin call failed")
+            yield reply["result"]
+
+    async def rpc(self, method, *args):
+        async with aclosing(self._exchange(method, *args)) as stream:
+            return await anext(stream)
+
+    async def on_config_changed(self, old, new):
+        await self.rpc("on_config_changed", dict(old), dict(new))
+
+    async def invoke_tool(self, name, args):
+        return await self.rpc("invoke_tool", name, args)
+
+    async def get_runtime_providers(self):
+        return [RemoteProvider(self, desc) for desc in await self.rpc("providers")]
+
+
+class RemoteProvider:
+    def __init__(self, plugin, descriptor):
+        self.plugin = plugin
+        caps = sdk.ProviderCapabilities(**descriptor.pop("capabilities"))
+        if caps.execution_kind != "api":
+            raise ValueError("Process provider cannot construct native profiles")
+        self.desc = sdk.ProviderDescriptor(**descriptor, capabilities=caps)
+        self.name = self.desc.provider_id
+
+    def descriptor(self):
+        return self.desc
+
+    async def health_check(self):
+        return sdk.ProviderHealth(
+            **await self.plugin.rpc("provider", self.name, "health_check")
+        )
+
+    async def list_models(self):
+        return [
+            sdk.ModelDescriptor(**m)
+            for m in await self.plugin.rpc("provider", self.name, "list_models")
+        ]
+
+    def create_runner(self):
+        return sdk.FunctionRuntimeAdapter(self.name, self.stream, self.health_check)
+
+    async def stream(self, turn, cancel):
+        # Do not serialize the entire turn: it contains host paths, hooks and credentials.
+        fields = (
+            "messages",
+            "model",
+            "system_static",
+            "system_dynamic",
+            "tools",
+            "effort",
+            "auxiliary",
+            "json_mode",
+            "stream_response",
+            "max_output_tokens",
+        )
+        payload = {key: getattr(turn, key) for key in fields}
+        async with aclosing(
+            self.plugin._exchange("infer", self.name, payload)
+        ) as replies:
+            async for event in replies:
+                if event is not None:
+                    yield event
+
+    async def aclose(self):
+        if not self.plugin.closed:
+            await self.plugin.rpc("provider", self.name, "aclose")

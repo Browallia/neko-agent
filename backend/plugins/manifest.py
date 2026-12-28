@@ -896,11 +896,13 @@ def load_manifest(package: Path):
         )
         return manifest
     require(
-        isinstance(runtime, dict) and runtime.get("type") == "python_inproc",
-        "当前宿主仅支持 python_inproc",
+        isinstance(runtime, dict) and runtime.get("type") in ("python_inproc", "python_process"),
+        "invalid Python runtime",
     )
     entry = runtime.get("entry", "")
     require(isinstance(entry, str) and ENTRY.fullmatch(entry), "无效的 Python 入口")
+    concurrency = runtime.get("max_concurrency", 4)
+    require(type(concurrency) is int and 1 <= concurrency <= 16, "invalid max_concurrency")
     timeout = runtime.get("timeout_sec", 15)
     require(
         type(timeout) in (int, float) and 1 <= timeout <= 120, "插件超时须为 1–120 秒"
@@ -926,6 +928,9 @@ def load_manifest(package: Path):
         "service", "briefing", "digest", "runtime_provider", "api", "attention",
     }
     require(set(capabilities) <= known_capabilities, "未知的插件能力")
+    if runtime["type"] == "python_process":
+        require(set(capabilities) <= {"tools", "hooks", "runtime_provider", "ui_slots"},
+                "unsupported process RPC capability")
     optional = manifest.get("optional_capabilities", [])
     require(isinstance(optional, list) and all(isinstance(cap, str) for cap in optional)
             and len(set(optional)) == len(optional) and set(optional) <= known_capabilities

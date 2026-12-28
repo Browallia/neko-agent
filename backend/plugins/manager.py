@@ -363,6 +363,16 @@ class PluginManager:
     def changed(self, plugin_id):
         events.publish("plugins", plugin_id)
 
+    def _crashed(self, package, instance):
+        if package.instance is not instance:
+            return
+        package.broken = True
+        package.failures = FAILURE_LIMIT - 1
+        self.note_result(package, False)
+        # Keep the enabled preference for explicit reload, but revoke all live bindings.
+        package.instance = None
+        self.rebuild_tools()
+
     async def load(self, package):
         if package.is_static_theme:
             package.broken = False
@@ -391,8 +401,13 @@ class PluginManager:
                     )
             if package.audit_warnings and os.getenv("NEKO_STRICT_PLUGIN_SDK") == "1":
                 raise PluginError("插件不符合 SDK 导入边界")
-            package.modules = PackageModules(module_name, package.source, package.files)
-            plugin_class = package.modules.load_entry(module, cls)
+            if package.manifest["runtime"]["type"] == "python_process":
+                from backend.plugins.process_runner import ProcessPlugin
+
+                plugin_class = partial(ProcessPlugin, package=package, on_crash=partial(self._crashed, package))
+            else:
+                package.modules = PackageModules(module_name, package.source, package.files)
+                plugin_class = package.modules.load_entry(module, cls)
 
             permissions = package.manifest["permissions"]
             data_dir = self.config_path(package.id).parent
@@ -592,6 +607,8 @@ class PluginManager:
                 package, enabled, fingerprint, confirm=confirm or package.is_static_theme
             )
             if enabled:
+                if package.broken and package.generation:
+                    await self.unload(package)
                 if not package.instance:
                     await self.load(package)
                 if package.instance:
