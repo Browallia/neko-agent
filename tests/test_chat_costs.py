@@ -22,3 +22,34 @@ def test_costs_are_numeric_not_prompt_or_arguments(memory_trust_home):
     assert by_name["initial"]["input_tokens"]["p50"] == 480
     assert by_name["main"]["input_tokens"]["p50"] == 1000
     assert by_name["search_tools"]["duration_ms"]["p50"] == 13
+
+
+def test_non_cli_delta_precedes_provider_completion(memory_trust_home, monkeypatch):
+    import asyncio
+    import threading
+
+    from backend.agent import runtime_chat
+    from backend.runtime.adapters.base import RuntimeEvent
+
+    release = threading.Event()
+
+    class Adapter:
+        async def stream(self, turn, cancel):
+            assert turn.stream_response
+            yield RuntimeEvent("delta", "private", {"phase": "analysis"})
+            yield RuntimeEvent("delta", "First")
+            assert await asyncio.to_thread(release.wait, 2)
+            yield RuntimeEvent("delta", " second")
+            yield RuntimeEvent("usage", 8, {"input_tokens": 6, "output_tokens": 2})
+            yield RuntimeEvent("done", meta={"finish_reason": "stop"})
+
+    monkeypatch.setattr(runtime_chat, "get_adapter", lambda _: Adapter())
+    stream = runtime_chat.stream_round(
+        "deepseek", "example", [{"role": "user", "content": "hi"}], None
+    )
+    assert next(stream) == {"delta": "First", "live": True}
+    release.set()
+    second, end = list(stream)
+    assert second == {"delta": " second", "live": True}
+    assert end["round_end"]["content"] == "First second"
+    assert end["round_end"]["streamed"]
