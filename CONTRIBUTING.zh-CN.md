@@ -29,7 +29,7 @@
 
 ## 3. 版本、Schema 与国际化纪律
 
-- **不兼容变更必须同步递增 `VERSION`**：凡升级 `DB_SCHEMA_VERSION`（`backend/version.py`）或新增不兼容的插件宿主能力（`backend/plugins/sdk.py` 中的 `SDK_API_VERSION`），必须同步递增 `VERSION`（发版时保持 `pyproject.toml` 与 `frontend/package.json` 一致）。**绝对不允许同一个 `VERSION` 下并存两套不兼容的数据库结构。**
+- **不兼容变更必须同步递增 `VERSION`**：凡升级 `DB_SCHEMA_VERSION`（`backend/version.py`）或新增不兼容的插件宿主能力（`backend/plugins/sdk.py` 中的 `SDK_API_VERSION`），必须同步递增 `VERSION`（发版时保持 `pyproject.toml`、`frontend/package.json` 和 `frontend/package-lock.json` 一致）。**绝对不允许同一个 `VERSION` 下并存两套不兼容的数据库结构。**
 - **SQL 增量迁移必须幂等且兼容老库**：`backend/core/storage.py` 中的增量加列、建索引或表结构演进必须可重复执行（幂等），且能直接兼容老版本数据库平滑启动，不要求用户清库。
 - **后端逻辑与 SQL 严禁匹配文案字面量**：后端分支判断、状态机流转、过滤条件与 SQL 查询必须基于稳定枚举值、ID 或结构化错误码，严禁匹配中文（或英文）界面文案字面量。
 - **双语 i18n 键同步补齐**：任何面向用户的文案新增或修改，都必须同步更新 `zh` 与 `en` 双语词典（`frontend/src/i18n/zh/`、`frontend/src/i18n/en/` 及必要的 `backend/core/i18n.py`），避免漏键或中英混杂回退。
@@ -53,13 +53,14 @@
 ```bash
 # 后端静态检查
 .venv/bin/ruff check backend neko_plugin_sdk tests scripts
+.venv/bin/python -m scripts.check_guardrails
 
 # 后端定向测试（迭代期）与全量测试（提 PR 前）
 .venv/bin/python -m pytest -q tests/<target_test>.py
 .venv/bin/python -m pytest -q
 
 # 前端类型检查、生产构建与单元测试
-(cd frontend && npx tsc --noEmit && npm run build && npm test)
+(cd frontend && npm ci && node scripts/check-plugin-ids.mjs && npx tsc --noEmit && npm test && npx vitest run && npm run build)
 ```
 
 如涉及浏览器交互、上传或主题流程，请补充运行 `(cd frontend && npm run test:browser)`。

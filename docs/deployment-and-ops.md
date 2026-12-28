@@ -1,6 +1,6 @@
 # 部署与运维进阶指南
 
-本指南面向需要接入系统服务托管、反向代理、自定义重启/回滚策略、或排查更新事务的运维与进阶用户。常规安装与日常启动请直接查看主文档 [`README.md`](../README.md)。
+本指南面向需要接入系统服务托管、反向代理、自定义重启/回滚策略、或排查更新事务的运维与进阶用户。常规安装与日常启动请直接查看主文档 [`README.zh-CN.md`](../README.zh-CN.md)。
 
 ---
 
@@ -10,6 +10,8 @@
 - [托管模式与重启策略](#托管模式与重启策略)
 - [检查、无感更新与回滚机制](#检查无感更新与回滚机制)
 - [环境变量与配置加载优先级](#环境变量与配置加载优先级)
+- [后台每日额度与夜间整理预算](#后台每日额度与夜间整理预算)
+- [声明式盯梢与本机事件](#声明式盯梢与本机事件)
 - [常见更新问题排查](#常见更新问题排查)
 - [版本发布流程（维护者）](#版本发布流程维护者)
 
@@ -153,6 +155,8 @@ bash install.sh --service runit
 - 更新事务状态与日志存放在数据目录的 `runtime/` 下（重启状态在 `runtime/restart_status.json`、`runtime/restart.log`，更新日志在 `runtime/update.log`）。
 - 若更新过程意外中断，先用 `updater status` 查看当前事务状态，再执行 `updater rollback` 恢复切换。
 - 从 1.6.0 升级至 1.7.0 前，停止服务并备份整个 `$AGENT_HOME`（包括数据库、插件与配置）。首次启动会自动将数据库 v3 迁至 v4，现有任务仍可读取。原版 1.6.0 无法打开 v4 数据库。
+- **从 1.7.0 / 1.8.0 升级到 1.8.1（v4 → v5）**：先排空任务、停服并备份整个 `$AGENT_HOME`，同时记录旧程序版本和插件版本。首次启动自动迁移，增加 DAG 依赖、提案状态与回执、后台整理阶段日志。核对会话、Wiki、待处理计划和插件授权后再恢复任务。1.7.0 / 1.8.0 不能直接打开 v5 库；回滚须使用迁移前的 v4 快照和匹配的旧程序、插件。
+- **升级保留已存设置**：`context_rotate_max_tokens` 不会自动清空。在「上下文管理」中恢复自动后，默认按模型窗口的 70% 轮转；同时检查环境变量和原生 CLI 限制。`delivery_urgent_reserve` 也保留旧值（如 3），若想采用新默认值 9，请在通知设置中调整。
 - 手动回滚时，先停止服务并另存升级后数据，移走新版目录，使用原版程序恢复升级前的完整备份。不要手改 `user_version` 或混用两个版本的 SQLite 日志。重新启动后核对版本、会话、任务和插件状态。回滚后新增数据不会自动合入旧库。
 - 当回滚涉及已升级的数据库 schema 时，系统会先将当前数据库快照备份到 `$AGENT_HOME/backups/pre-rollback-*.sqlite3`，再恢复升级前的数据库快照，避免升级后产生的新数据丢失。
 - 如果更新前 Git 已在目标提交，更新器没有旧版源码可自动回退。新版验证失败后会恢复原前端产物和升级前的数据库快照，解除更新门禁，并提示管理员手动切回旧提交、准备前端产物和依赖后按部署方式重启。原地切换成功后执行 `updater rollback` 会在停止服务前拒绝操作。
@@ -211,12 +215,18 @@ bash install.sh --service runit
 | `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` | 空 | Claude Code `--bare` 使用的 API Key 与可选自定义 API 地址 |
 | `DSH_BIN` / `DSH_DEFAULT_MODEL` | `dsh` / `deepseek-chat` | DeepSeek Harness 可执行文件与默认模型 |
 | `DSH_API_KEY` | 空 | DeepSeek Harness 的专用 API Key，可覆盖共用的 `DEEPSEEK_API_KEY` |
+| `NEKO_LIGHT_CHAT` | `0` | 设为 `1` 缩小日常问答的首轮工具清单，不改变模型、推理强度或权限 |
+| `NEKO_CONTEXT_ROTATE_MAX_TOKENS` | 空 | 正整数额外限制轮转阈值，优先于同名设置；原生 CLI 若配置自动压缩窗口，仍受其 90% 上限约束 |
 | `NEKO_CLAUDE_RESIDENT` | `1` | 只读 Claude Code 主聊单槽常驻；设为 `0` 恢复逐轮冷启 |
 | `NEKO_AGY_RESIDENT` | `1` | AGY ACP 主聊单槽常驻；设为 `0` 恢复原有逐轮执行 |
 | `PERSONAL_AGENT_CODEX_HOME` | 自动解析 | 指定 Codex 配置目录，优先于 `config.toml` 与 `CODEX_HOME` |
 | `CODEX_SANDBOX` | `danger-full-access` | 普通执行任务的 Codex 沙箱设置，另可选 `workspace-write` 或 `read-only`。只读任务与独立工作树的限制见下文 |
 | `SUBTASK_CONCURRENCY` | `3` | 可同时运行的后台任务上限 |
 | `PERSONAL_AGENT_PLUGIN_REGISTRY` | 官方 `neko-plugins` 索引 | 自定义插件市场 HTTPS 索引地址或本地索引路径 |
+| `NEKO_PLUGIN_SANDBOX_IMAGE` | 空 | `python_process` 默认使用 Linux bubblewrap；指定本地可信 Python 镜像后用 Podman 或 Docker 隔离，不自动拉取。隔离不可用时不会退回普通 Python |
+| `NEKO_PLUGIN_ALLOW_ENV_PROXY` | `0` | 设为 `1` 允许插件 HTTP 客户端使用环境代理；也可对单个插件授权，不授予额外网络权限 |
+| `NEKO_STRICT_PLUGIN_SDK` | `0` | 设为 `1` 时，存在 SDK 导入边界审计警告的插件不能加载 |
+| `NEKO_PAIRED_DEVICE_RESTART` | `when_pending` | 已配对设备默认仅可处理待重启状态；`never` 禁止、`always` 允许主动重启。该项不授予更新权限，优先于 `server.paired_device_restart` |
 | `GRACEFUL_SHUTDOWN_TIMEOUT` | `15` | HTTP 优雅关机等待上限（秒） |
 | `NEKO_RESTART_CMD` | 空 | 外部重启 Hook 命令（优先于 `config.toml` 的 `server.restart_cmd`） |
 | `NEKO_RESTART_MODE` | `auto` | 可选 `auto` / `supervised` / `standalone` |
@@ -232,8 +242,8 @@ bash install.sh --service runit
 任务使用本轮分配的目录。重试时不会自行切回原仓库。
 
 - 各执行器沿用自己的登录方式和代理设置。不会加载终端启动脚本或复制整份本机环境。登录模型服务不代表已登录代码托管服务。
-- 在「联网搜索」设置中选择执行权限。默认 `standard` 对隔离工作树最多给予 `workspace-write`，L1 可轻确认并记住相同参数，L2 只批准一次，L3 拒绝。`full_access` 仅限可信设备，由宿主管理员启用；主聊与执行任务可使用执行器支持的本机工具权限。它不把调研或评审变成写入任务，也不扩大插件授权、转发宿主密钥或取消宿主 L3 检查。外部 CLI 自己执行的操作仍受其原生权限实现约束。
-- 聊天和任务默认联网。内置网页工具的 `intranet_access` 可选 `off`、`allowlist` 或 `allow_all`；未设置时标准模式默认关闭，完全访问默认允许。`intranet_allowlist` 接受精确域名或 IP 地址，逗号分隔。每次重定向会重新校验并固定解析结果。支持代理 Fake-IP 地址；元数据、链路本地地址始终禁止。此设置不改变定时网页盯梢或插件的网络权限，也不是对外部 CLI 的系统防火墙。
+- 在「联网搜索」设置中选择执行权限（`execution_permission_mode`）。默认 `standard` 对隔离工作树最多给予 `workspace-write`，L1 可轻确认并记住相同参数，L2 只批准一次，L3 拒绝。`full_access` 仅限可信设备，由宿主管理员启用；主聊与执行任务可使用执行器支持的本机工具权限。它不把调研或评审变成写入任务，也不扩大插件授权、转发宿主密钥或取消宿主 L3 检查。外部 CLI 自己执行的操作仍受其原生权限实现约束。
+- 聊天和任务默认联网。内置网页工具的 `intranet_access` 可选 `off`、`allowlist` 或 `allow_all`；未设置时标准模式默认关闭，完全访问默认允许。`intranet_allowlist` 接受精确域名或 IP 地址，逗号分隔。每次重定向会重新校验并固定解析结果。支持代理 Fake-IP 网段 `198.18.0.0/15`；元数据、链路本地地址始终禁止。此设置不改变定时网页盯梢或插件的网络权限，也不是对外部 CLI 的系统防火墙。
 - 使用 API 模型时，Linux 命令使用 bubblewrap，macOS 代码任务使用系统沙箱和独立临时目录。沙箱内可用的依赖可能少于终端。隔离工作目录不能保证远端账号只读。
 - 调研、设计和评审任务按只读模式运行。API 模型在这些任务中无法调用内置命令和文件写入工具。
 
@@ -309,7 +319,7 @@ sudo apt update && sudo apt install -y python3-venv
 
 ## 版本发布流程（维护者）
 
-1. 同步更新 `backend/version.py`、`pyproject.toml`、`frontend/package.json` 和 `frontend/package-lock.json` 的版本号，并在 `CHANGELOG.md` 添加变更记录。
+1. 同步更新 `backend/version.py`、`pyproject.toml`、`frontend/package.json` 和 `frontend/package-lock.json` 的版本号，并在 `CHANGELOG.md` 对应的 `## [X.Y.Z]` 标题下添加变更记录。`Unreleased` 不会被提取。应用内清单最多展示 5 条更新要点，每条最多 140 个字符。
 2. 执行 `python -m scripts.build_release --check --tag vX.Y.Z` 校验版本号与构建清单。
 3. 推送对应的 annotated tag 后，GitHub Actions Release 工作流会自动运行前后端检查、打包预构建归档，从 `CHANGELOG.md` 提取当版正文用作 Release 说明，并发布 `SHA256SUMS.txt`、含更新要点的 `release-manifest.json` 与 `install.sh`。
 4. 如需提前演练，可在 GitHub Actions 页面手动触发工作流并下载构建制品验证。

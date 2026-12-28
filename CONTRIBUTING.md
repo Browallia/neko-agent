@@ -29,7 +29,7 @@ Neko's main repository is intentionally a **lightweight, single-stack general pe
 
 ## 3. Version, Schema & Internationalization Discipline
 
-- **Bump `VERSION` on incompatible changes**: Whenever you increment `DB_SCHEMA_VERSION` (`backend/version.py`) or introduce incompatible plugin/host capabilities (`SDK_API_VERSION` in `backend/plugins/sdk.py`), you must bump `VERSION` in lockstep. Never allow two incompatible database schemas to coexist under the same `VERSION`.
+- **Bump `VERSION` on incompatible changes**: Whenever you increment `DB_SCHEMA_VERSION` (`backend/version.py`) or introduce incompatible plugin/host capabilities (`SDK_API_VERSION` in `backend/plugins/sdk.py`), you must bump `VERSION` in lockstep with `pyproject.toml`, `frontend/package.json` and `frontend/package-lock.json`. Never allow two incompatible database schemas to coexist under the same `VERSION`.
 - **Idempotent, backward-compatible SQL migrations**: Incremental schema updates (such as adding columns or indexes in `backend/core/storage.py`) must be idempotent and compatible with older databases without forcing a destructive reset.
 - **Never match localized copy in backend logic or SQL**: Backend control flow, filtering, and SQL queries must depend on stable enums, IDs, or structured codes—never match Chinese or English UI text literals.
 - **Keep bilingual i18n keys in sync**: Every user-facing string added or modified must update both `zh` and `en` dictionaries (`frontend/src/i18n/zh/`, `frontend/src/i18n/en/`, and `backend/core/i18n.py` as applicable). Do not leave missing keys or mixed-language fallbacks.
@@ -53,13 +53,14 @@ Neko's main repository is intentionally a **lightweight, single-stack general pe
 ```bash
 # Backend lint
 .venv/bin/ruff check backend neko_plugin_sdk tests scripts
+.venv/bin/python -m scripts.check_guardrails
 
 # Backend targeted tests (while iterating) & full test suite (before PR)
 .venv/bin/python -m pytest -q tests/<target_test>.py
 .venv/bin/python -m pytest -q
 
 # Frontend type-check, production build, and unit tests
-(cd frontend && npx tsc --noEmit && npm run build && npm test)
+(cd frontend && npm ci && node scripts/check-plugin-ids.mjs && npx tsc --noEmit && npm test && npx vitest run && npm run build)
 ```
 
 If your change affects browser interactions, uploads, or theme flows, also run `(cd frontend && npm run test:browser)`.
