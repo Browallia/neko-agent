@@ -341,7 +341,7 @@ def patch(
     mode = permission_mode(turn)
     # Session permission events are persisted. Keep different sandbox modes in
     # different stores so an ACP resume cannot restore a broader grant.
-    store = home() / mode
+    store = Path(workdir) if turn.isolated_auxiliary else home() / mode
     disabled = _DISABLED + (_READ_ONLY_DISABLED if read_only else ())
     rows = [{"id": plugin, "disabled": True} for plugin in disabled]
     rows.extend(

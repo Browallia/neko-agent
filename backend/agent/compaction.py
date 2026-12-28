@@ -839,6 +839,7 @@ def maybe_schedule_precompute(provider, model, epoch, mid):
     if not repair and (not above_soft or count < _prewrite_interval(state, staged)):
         return False
     if not aux_llm.routes():
+        logger.debug("上下文摘要预写跳过：没有可用的 HTTP 辅助模型")
         return False
     key = (storage.ROOT, epoch)
     with _precompute_lock:

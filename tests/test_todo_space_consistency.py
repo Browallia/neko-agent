@@ -407,6 +407,7 @@ def test_aux_llm_uses_low_effort_for_codex_and_relaxed_timeout(monkeypatch, tmp_
 
     class CaptureCodexAdapter:
         name = "codex"
+        supports_auxiliary_cli = True
 
         async def stream(self, turn, cancel_event=None):
             captured["effort"] = turn.effort
@@ -415,11 +416,11 @@ def test_aux_llm_uses_low_effort_for_codex_and_relaxed_timeout(monkeypatch, tmp_
             yield RuntimeEvent("delta", '{"ok": true}')
             yield RuntimeEvent("done")
 
-    monkeypatch.setattr(aux_llm, "routes", lambda: [("codex", "gpt-5.4")])
+    monkeypatch.setattr(aux_llm, "internal_routes", lambda: [("codex", "gpt-5.4")])
     monkeypatch.setattr(codex_catalog, "supports", lambda p, m, e: p == "codex" and e == "low")
     monkeypatch.setattr(adapters, "get_adapter", lambda p: CaptureCodexAdapter())
 
-    res = aux_llm.complete([{"role": "user", "content": "hi"}], structured=True)
+    res = aux_llm.complete([{"role": "user", "content": "hi"}], structured=True, internal=True)
     assert res == {"ok": True}
     assert captured["effort"] == "low"
     assert captured["timeout"] >= 35

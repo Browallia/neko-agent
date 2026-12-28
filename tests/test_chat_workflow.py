@@ -1524,7 +1524,7 @@ def test_agy_text_permissions(monkeypatch, auxiliary, web, expected):
      {"input_tokens": 120, "output_tokens": 0, "context_tokens": 120}),
     ("", {}, None, {"context_tokens": 210}),
 ])
-def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary, text, usage_data, total, meta):
+def test_agy_image_reply_emits_session_and_usage(monkeypatch, tmp_path, auxiliary, text, usage_data, total, meta):
     from base64 import b64encode
     from contextlib import asynccontextmanager
 
@@ -1536,11 +1536,15 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary, text, u
     @asynccontextmanager
     async def fake_proc(*args, **kwargs):
         cmd = args[0]
-        assert cmd[-2:] == ["acp", "--sandbox"]
         if auxiliary:
             assert cmd[1] == "--settings"
             assert set(json.loads(cmd[2])["permissions"]["deny"]) == AGY_DENY
+            assert cmd[3:] == [
+                "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false",
+                "--log-file", str(tmp_path / "acp.log"), "--cli-log-file", str(tmp_path / "cli.log"),
+            ]
         else:
+            assert cmd[-2:] == ["acp", "--sandbox"]
             assert "--settings" not in cmd
         yield object()
 
@@ -1562,6 +1566,7 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary, text, u
             if method == "initialize":
                 return {"agentCapabilities": {"promptCapabilities": {"image": True}}}
             if method == "session/new":
+                assert params["mcpServers"] == []
                 return {
                     "sessionId": "acp-sess-123",
                     "modes": {"currentModeId": "plan", "availableModes": [{"id": "plan"}]},
@@ -1588,7 +1593,8 @@ def test_agy_image_reply_emits_session_and_usage(monkeypatch, auxiliary, text, u
     async def verify():
         turn = RuntimeTurn(
             messages=[{"role": "user", "content": text}],
-            auxiliary=auxiliary, allow_native_tools=False,
+            auxiliary=auxiliary, isolated_auxiliary=auxiliary, allow_native_tools=False,
+            workdir=str(tmp_path),
             images=[("image/png", PNG), ("image/jpeg", JPEG)],
         )
         events = [e async for e in agy.AgyAdapter().stream(turn)]

@@ -159,6 +159,7 @@ def classify_turn_semantic(
     timeout: float = 35,
     adapter: RuntimeAdapter | None = None,
     max_attempts: int | None = None,
+    internal: bool = False,
 ) -> SemanticDecision:
     """Classify a single turn (optionally with subtask summary) via unified RuntimeAdapter."""
     if not spaces:
@@ -190,7 +191,7 @@ def classify_turn_semantic(
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
     options = {"max_attempts": max_attempts} if max_attempts is not None else {}
-    raw = aux_llm.complete(messages, structured=True, timeout=timeout, adapter=adapter, **options)
+    raw = aux_llm.complete(messages, structured=True, timeout=timeout, adapter=adapter, internal=internal, **options)
     if not isinstance(raw, dict) or not raw:
         return SemanticDecision(None, "low", "no model response")
     valid_slugs = {s["slug"] for s in spaces}
@@ -270,7 +271,7 @@ def match_subtask_wiki_space(title, summary, spaces):
     """One tool-free semantic attempt with a conservative keyword fallback."""
     decision = classify_turn_semantic(
         "", "", [_space_prompt_fields(s) for s in spaces],
-        subtask_title=title, subtask_summary=summary, timeout=15, max_attempts=1,
+        subtask_title=title, subtask_summary=summary, timeout=15, max_attempts=1, internal=True,
     )
     if decision.domain and decision.confidence in ("high", "medium"):
         return decision.domain

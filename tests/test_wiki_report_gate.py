@@ -18,7 +18,7 @@ def test_long_reports_require_reusable_delta_and_merge_by_stable_title(
                 ),
             )
 
-    def generate(prompt, payload, *, structured, timeout):
+    def generate(prompt, payload, *, structured, timeout, internal):
         if structured:
             return {
                 "should_save": True,

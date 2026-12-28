@@ -197,11 +197,11 @@ def _target(db, space, title, page_id):
     return (wiki.unpack(row) if row else None), slug
 
 
-def _complete(prompt, payload, *, structured, timeout):
+def _complete(prompt, payload, *, structured, timeout, internal=False):
     serialized = wiki.dump(redact_secret_fields(payload))
     return aux_llm.complete(
         [{"role": "system", "content": prompt}, {"role": "user", "content": serialized}],
-        structured=structured, timeout=timeout, max_attempts=1,
+        structured=structured, timeout=timeout, max_attempts=1, internal=internal,
     )
 
 
@@ -412,7 +412,7 @@ def _ingest(db, event: WikiIngestRequest, *, reroute: bool):
                 )
             gate = _complete(
                 prompt, {**payload, "existing_pages": existing_pages, "result_preview": preview[:1500]},
-                structured=True, timeout=20,
+                structured=True, timeout=20, internal=automatic,
             )
             if automatic and (not isinstance(gate, dict) or gate.get("should_save") is not True):
                 return None
@@ -441,7 +441,9 @@ def _ingest(db, event: WikiIngestRequest, *, reroute: bool):
         old_fields = ("summary", "conclusions", "discipline_rule", "as_of", "edit_lock")
         if existing:
             payload["existing_page"] = {key: existing[key] for key in old_fields}
-        distillation = _parse_distillation(_complete(_distill_prompt(language), payload, structured=False, timeout=75))
+        distillation = _parse_distillation(_complete(
+            _distill_prompt(language), payload, structured=False, timeout=75, internal=automatic,
+        ))
         if SECRET.search(wiki.dump(distillation)):
             distillation = {}
         has_body = any(_text(distillation, key) for key in ("conclusions", "body", "conclusion"))

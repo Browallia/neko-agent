@@ -544,7 +544,12 @@ def review_subtask(
 
     review_reply = ""
     model_data = {}
-    if use_llm and aux_llm.routes():
+    # A worker receipt can embed external data and this model can propose actions.
+    # Keep the review path HTTP-only; the deterministic receipt still works offline.
+    review_routes = aux_llm.routes() if use_llm else []
+    if use_llm and not review_routes:
+        logger.info("子任务 #%s Router 润色跳过：没有可用的 HTTP 辅助模型", tid)
+    if review_routes:
         payload = _review_payload(tid, message, delivery, data, body)
         serialized = json.dumps(payload, ensure_ascii=False)
         if not SECRET.search(serialized):

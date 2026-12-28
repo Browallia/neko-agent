@@ -123,6 +123,7 @@ class ClaudeBareAdapter:
     native_web_search = True
     supports_mcp = True
     binds_native_session_before_tools = True
+    supports_auxiliary_cli = True
 
     def web_capability_key(self):
         return (config.ANTHROPIC_BASE_URL or os.getenv("ANTHROPIC_BASE_URL", "")).strip().rstrip("/")
@@ -194,6 +195,8 @@ class ClaudeBareAdapter:
             "",
         ]
         argv.extend(self._permission_args(turn))
+        if turn.isolated_auxiliary:
+            argv.append("--no-session-persistence")
         allowed_tools: list[str] = []
         if turn.allow_native_tools and turn.web_backend in ("builtin", "off"):
             argv.extend(["--disallowedTools", "WebSearch,WebFetch"])
@@ -237,8 +240,10 @@ class ClaudeBareAdapter:
             if aligned_effort:
                 argv.extend(["--effort", aligned_effort])
 
-        claude_dir = config.ROOT / "native" / "claude"
-        claude_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        claude_dir = turn.workdir
+        if not turn.isolated_auxiliary:
+            claude_dir = config.ROOT / "native" / "claude"
+            claude_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         extra_env = {
             "ANTHROPIC_API_KEY": self._api_key(),
             "CLAUDE_CONFIG_DIR": str(claude_dir),

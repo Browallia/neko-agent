@@ -571,10 +571,12 @@ def test_key_unbind_retires_acp_connection(monkeypatch, tmp_path):
 
 def test_aux_dsh_uses_isolated_workdir_and_replace_text(monkeypatch):
     class Adapter:
+        supports_auxiliary_cli = True
+
         async def stream(self, turn, cancel):
             assert turn.workdir != "/"
             assert await asyncio.to_thread(Path(turn.workdir).is_dir)
-            assert turn.sandbox == "read-only" and not turn.allow_native_tools
+            assert turn.sandbox == "read-only" and not turn.allow_native_tools and turn.isolated_auxiliary
             assert "user" in turn.user_text
             yield RuntimeEvent("delta", "draft")
             yield RuntimeEvent("replace_text", "final")

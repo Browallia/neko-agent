@@ -227,8 +227,8 @@ def test_subtask_wiki_passes_answer_risk_and_result_preview_for_research_report(
 
     assert len(seen_messages) == 2
     assert seen_kwargs[:2] == [
-        {"structured": True, "timeout": 20, "max_attempts": 1},
-        {"structured": False, "timeout": 75, "max_attempts": 1},
+        {"structured": True, "timeout": 20, "max_attempts": 1, "internal": True},
+        {"structured": False, "timeout": 75, "max_attempts": 1, "internal": True},
     ]
     system_prompt = seen_messages[0][0]["content"]
     assert "财报/行业分析" in system_prompt
@@ -589,7 +589,7 @@ def test_subtask_wiki_records_failed_distillation_and_retries(env_home, monkeypa
         "work", "缓存架构调研", "status: done\nanswer: 负载分层降低回源延迟。",
     )
 
-    def complete(messages, *, structured, timeout, max_attempts):
+    def complete(messages, *, structured, timeout, max_attempts, internal=False):
         if structured:
             return {"should_save": True}
         return '<wiki_meta>{"title":"缓存架构调研"}</wiki_meta><wiki_body>### 未写完'

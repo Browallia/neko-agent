@@ -64,8 +64,8 @@ class Summary(BaseModel):
 
 
 def submit(turn):
-    if not aux_llm.routes():
-        logger.debug("回合 #%s 整理跳过：未配置辅助模型", turn["id"])
+    if not aux_llm.internal_routes():
+        logger.info("回合 #%s 整理跳过：没有可用的 HTTP 或隔离 CLI 辅助模型", turn["id"])
     elif not _submit(_pool, _capacity, organize, turn["id"]):
         logger.warning("回合 #%s 整理延后：后台队列不可用", turn["id"])
 
@@ -237,8 +237,12 @@ def _submit_wiki(fn, *args):
 
 def submit_subtask_wiki(tid: int, *, force: bool = False) -> None:
     """Schedule detached subtask compilation via the configured auxiliary provider."""
-    if (force or not os.getenv("PYTEST_CURRENT_TEST")) and aux_llm.routes():
-        _submit_wiki(_compile_subtask_wiki_safe, tid)
+    if not force and os.getenv("PYTEST_CURRENT_TEST"):
+        return
+    if not aux_llm.internal_routes():
+        logger.info("子任务 #%s Wiki 沉淀跳过：没有可用的 HTTP 或隔离 CLI 辅助模型", tid)
+        return
+    _submit_wiki(_compile_subtask_wiki_safe, tid)
 
 
 def _compile_subtask_wiki_safe(tid: int) -> None:

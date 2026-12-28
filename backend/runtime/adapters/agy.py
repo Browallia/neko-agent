@@ -36,8 +36,9 @@ from backend.runtime.web_routing import (
 
 def _turn_env(turn):
     # Preserve the CLI's local account, never forward unrelated provider secrets to a worker.
-    env = cli_env() if turn.subtask_id is not None else agy_env()
-    if turn.subtask_id is not None and os.environ.get("AGY_HOME"):
+    isolated = turn.subtask_id is not None or turn.isolated_auxiliary
+    env = cli_env() if isolated else agy_env()
+    if isolated and os.environ.get("AGY_HOME"):
         env["AGY_HOME"] = os.environ["AGY_HOME"]
     return environment({**env, **subtask_env(turn.subtask_id)}, turn.development)
 
@@ -205,6 +206,7 @@ class AgyAdapter:
     name = "agy"
     native_web_search = True
     supports_mcp = False
+    supports_auxiliary_cli = True
 
     binds_native_session_before_tools = True
 
@@ -225,9 +227,15 @@ class AgyAdapter:
             return RuntimeHealth(True, "ready", "AGY CLI 已配置")
         return RuntimeHealth(False, "not_installed", "未检测到本地 agy CLI")
 
-    async def _image_reply(self, turn, cancel_event):
+    async def _isolated_acp_reply(self, turn, cancel_event):
         # --settings is a global flag, not an acp subcommand flag.
         cmd = [config.AGY_BIN, *_permission_args(turn, acp=True), "acp", "--sandbox"]
+        if turn.isolated_auxiliary:
+            cmd.extend([
+                "--disable-telemetry", "--include-default-customizations=false",
+                "--log-file", str(Path(turn.workdir) / "acp.log"),
+                "--cli-log-file", str(Path(turn.workdir) / "cli.log"),
+            ])
         async with (
             turn.timeout_context(),
             managed_process(cmd, turn.workdir,
@@ -238,7 +246,7 @@ class AgyAdapter:
                 "initialize", {"protocolVersion": 1, "clientCapabilities": {}},
                 cancel_event=cancel_event,
             )
-            if not response.get("agentCapabilities", {}).get("promptCapabilities", {}).get("image"):
+            if turn.images and not response.get("agentCapabilities", {}).get("promptCapabilities", {}).get("image"):
                 raise RuntimeFailure("当前 AGY CLI 不支持图片输入")
             session = await rpc.request(
                 "session/new", {"cwd": turn.workdir, "mcpServers": []}, cancel_event=cancel_event,
@@ -335,7 +343,7 @@ class AgyAdapter:
             raise RuntimeFailure("未检测到本地 agy CLI")
         main = agy_resident.main_turn(turn)
         async with (resident_common.main_slot("agy") if main else nullcontext()):
-            if pool := agy_resident.eligible_host(turn):
+            if not turn.isolated_auxiliary and (pool := agy_resident.eligible_host(turn)):
                 env = environment(cli_env({"AGY_HOME": os.environ["AGY_HOME"]} if os.environ.get("AGY_HOME") else None),
                                   turn.development)
                 cmd = [config.AGY_BIN, "acp", "--sandbox", "--disable-telemetry", "--include-default-customizations=false"]
@@ -346,7 +354,7 @@ class AgyAdapter:
             if turn.require_session:
                 raise RuntimeFailure("AGY 非常驻路径不能恢复必须的 ACP 会话")
             async with agy_resident.cold_writer(turn, all_slots=main):
-                source = self._image_reply if turn.images else self._print_reply
+                source = self._isolated_acp_reply if turn.images or turn.isolated_auxiliary else self._print_reply
                 async with aclosing(source(turn, cancel_event)) as events:
                     async for event in events:
                         yield event

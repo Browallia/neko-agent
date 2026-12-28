@@ -118,6 +118,7 @@ class RuntimeTurn:
     json_mode: bool = False
     allow_native_tools: bool = False
     auxiliary: bool = False
+    isolated_auxiliary: bool = False  # Dedicated scratch cwd, not a tool-disabled chat turn.
     main_session: bool = False
     web_backend: str = ""
     web_mcp: bool = False

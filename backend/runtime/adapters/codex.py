@@ -287,6 +287,7 @@ class CodexAppServerAdapter:
     name = "codex"
     native_web_search = True
     supports_mcp = True
+    supports_auxiliary_cli = True
 
     def __init__(self, *, name="codex", profile=None):
         self.profile = profile
@@ -346,12 +347,15 @@ class CodexAppServerAdapter:
             resident_common.digest(configs),
         )
 
-    def _project_overrides(self, workdir):
+    def _project_overrides(self, workdir, *, auxiliary=False):
         # Codex merges TOML tables: `mcp_servers={}` does not clear lower layers.
         argv = ["-c", "features.apps=false", "-c", "features.plugins=false",
                 "-c", "features.code_mode=false"]
+        if auxiliary:
+            argv.extend(["-c", "features.skill_mcp_dependency_install=false",
+                         "-c", "features.in_app_browser=false"])
         for name, _ in self._mcp_configs(workdir):
-            if name == APP_MCP_NAME or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            if (not auxiliary and name == APP_MCP_NAME) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
                 raise RuntimeFailure("本机 MCP 配置与项目工具冲突，无法隔离运行")
             argv.extend(["-c", f"mcp_servers.{name}.enabled=false"])
         return argv
@@ -605,6 +609,8 @@ class CodexAppServerAdapter:
                            and turn.sandbox == "workspace-write")
         base_env = environment({**self._env(), **subtask_env(turn.subtask_id)}, development)
         workdir = await asyncio.to_thread(os.path.abspath, turn.workdir or "/")
+        if turn.isolated_auxiliary:
+            argv.extend(await asyncio.to_thread(self._project_overrides, workdir, auxiliary=True))
         c1 = bool(
             turn.app_mcp_list_subtasks and turn.app_mcp_context and not use_bridge
             and not (turn.owner_tools or turn.auxiliary or turn.subtask_id is not None)
@@ -771,6 +777,8 @@ class CodexAppServerAdapter:
         }
         if self.profile:
             thread_opts["modelProvider"] = "custom"
+        if turn.isolated_auxiliary:
+            thread_opts["ephemeral"] = True
         if dev_instructions:
             thread_opts["developerInstructions"] = dev_instructions
         if model and model != "default" and not use_bridge:

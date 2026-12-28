@@ -148,6 +148,7 @@ class DshAdapter:
     supports_mcp = True
     native_web_search = False
     probe_health = staticmethod(dsh_config.probe_health)
+    supports_auxiliary_cli = True
 
     def is_configured(self) -> bool:
         # Routing is synchronous and hot. The full probe runs when a turn starts
@@ -163,7 +164,7 @@ class DshAdapter:
         worker_profile = dsh_config.dsh_catalog.options().get(
             "worker_profile", "headless"
         )
-        use_acp = turn.main_session or worker_profile == "acp"
+        use_acp = not turn.isolated_auxiliary and (turn.main_session or worker_profile == "acp")
         current = turn
         async with turn.timeout_context():
             while True:
