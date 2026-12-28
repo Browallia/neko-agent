@@ -180,7 +180,7 @@ def recover_chat_state():
     with database() as db:
         attention.settle_pending_followups(db)
         rows = db.execute(
-            """UPDATE messages SET steer_status='done',
+            """UPDATE messages SET steer_status='done', turn_outcome=coalesce(turn_outcome,'blocked'),
                context_kind=CASE WHEN reply='' AND decision IS NULL THEN 'interrupted' ELSE context_kind END,
                reply=CASE WHEN reply='' AND decision IS NULL THEN ? ELSE reply END
                WHERE steer_status='running' RETURNING id""",

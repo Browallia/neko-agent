@@ -1386,6 +1386,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         tool_calls_trace: list[dict] = []
         pending_tools = {}
         decision_card: dict | None = None
+        outcome_hint = None
         completed = False
         runtime_trace = telemetry.Trace()
         prompt = ""
@@ -1500,6 +1501,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                     elif "finish" in ev:
                         completed = True
                         outcome = "ok"
+                        outcome_hint = ev["finish"].get("turn_outcome")
                         tool_calls_trace = ev["finish"]["tool_calls"]
                         if ev["finish"].get("decision") is not None:
                             decision_card = ev["finish"]["decision"]
@@ -1598,11 +1600,11 @@ def generate_events(turn, cloud, provider, *, images=()):
             answer += suffix
             if streamed_live:
                 streamed_tail += suffix
-        expects_card = not choice and (delivery.expects_card(request_text, answer) or any(
+        expects_card = not choice and (outcome_hint == "needs_decision" or delivery.expects_card(request_text, answer) or any(
             call.get("name") == "present_options" for call in tool_calls_trace
         ))
         expects_card = bool(decision_card or expects_card or (not choice and re.search(
-            r"请你?选择|需要你确认|你选哪|请确认是否|please (?:choose|confirm whether)", answer, re.IGNORECASE)))
+            r"请你?选择|(?<!不)(?<!无)需要你确认|你选哪|请确认是否|please (?:choose|confirm whether)", answer, re.IGNORECASE)))
         if decision_card is None and answer:
             cleaned, extracted = decisions.extract_from_text(answer)
             if choice and extracted:
@@ -1693,7 +1695,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                                           "\n".join((request, *(execution.steered_requests if execution else ()))),
                                           answer, tool_calls_trace, choice=choice),
                     context_kind,
-                    proposals.outcome(expects_card, tool_calls_trace, not completed),
+                    proposals.outcome(expects_card, tool_calls_trace, not completed or outcome_hint == "blocked"),
                     reply_id(),
                 ),
             )

@@ -46,8 +46,8 @@ def deliver(mid, card, body, *, write_event=None, recovered=False):
                 from backend.runtime.resource_locks import supersede
 
                 supersede(db, card)
-            db.execute("UPDATE messages SET decision=?, reply=? WHERE id=?", (
-                json.dumps(card, ensure_ascii=False) if card else None, body, row["id"],
+            db.execute("UPDATE messages SET decision=?, reply=?, turn_outcome=? WHERE id=?", (
+                json.dumps(card, ensure_ascii=False) if card else None, body, "needs_decision" if card else "answered", row["id"],
             ))
             storage.sync_message_fts(db, row["id"])
             if write_event is not None:

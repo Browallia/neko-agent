@@ -111,7 +111,7 @@ export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEven
     const { decision, decision_resolved, ui_card, reply_media, subtask, tool_call, tool_result } = event;
     const mediaTarget = reply_media ? turns.find(item => item.id === id)?.merged_into_id ?? id : id;
     const updated = turns.map((item) => {
-      if (item.id === decision_resolved?.id) return { ...item, decision: decision_resolved.decision };
+      if (item.id === decision_resolved?.id) return mergeTurn(item, { ...item, decision: decision_resolved.decision });
       if (item.id !== id) {
         return reply_media && item.id === mediaTarget
           ? { ...item, reply_media: mergeReplyMedia(item.reply_media, [reply_media]) } : item;
@@ -140,7 +140,8 @@ export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEven
         } : call);
       }
       return {
-        ...item, decision: decision ?? item.decision, ui_cards: cards, subtasks, tool_calls,
+        ...item, decision: decision ? mergeTurn(item, { ...item, decision }).decision : item.decision,
+        ui_cards: cards, subtasks, tool_calls,
         reply_media: reply_media ? mergeReplyMedia(item.reply_media, [reply_media]) : item.reply_media,
       };
     });
