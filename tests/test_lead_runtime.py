@@ -864,3 +864,33 @@ def test_native_rules_refresh_only_after_success(memory_trust_home, monkeypatch)
         assert "behavior.md" in prompts[-2] and "behavior.md" not in prompts[-1]
 
     asyncio.run(run())
+
+
+def test_receipt_matching_original_text_is_not_new_user_input(memory_trust_home, monkeypatch):
+    from backend.runtime import owned_tasks, runners
+
+    monkeypatch.setenv("OLLAMA_FAST_MODEL", "local")
+
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        owner = access.owner("p")
+        text = "核对结果"
+        tid = owned_tasks.dispatch(owner, "one", {"target_provider": "ollama", "prompt": text}, instruction=text)["id"]
+        subtasks.claim()
+        subtasks.finish(tid, 1, "done", "结果已核实")
+        row, body = owned_tasks._claim()
+        owned_tasks._ack(row, {"accepted": True, "status": "queued"})
+        seen = []
+
+        async def execute(task, *args):
+            lead = task["_lead"]
+            seen.append((lead.instruction, lead.direct_input, runners._search_settings(lead).mode))
+            return runners.RunnerResult(text="ok")
+
+        port = RuntimeExecutionPort(executor=execute, _owners=access)
+        task = dict(owner_id="p", request_id=body["delivery_id"], target_provider="ollama",
+                    target_model="local", input_text=text, prompt=text)
+        await port.run_turn(task, [], None, asyncio.Event())
+        assert seen == [(text, False, "off")]
+
+    asyncio.run(run())
