@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 from fastapi import HTTPException
 
 from backend.core import config, i18n, storage
-from backend.knowledge import wiki, wiki_engine
+from backend.knowledge import semantic_router, topics, wiki, wiki_engine
 from backend.knowledge.router import SECRET
 from backend.runtime import aux_llm
 from backend.safety.secret_detector import redact_secret_fields, redact_secrets
@@ -170,6 +170,21 @@ def _same_source(db, space, path, page_id):
     ).fetchone()
 
 
+def _same_subtask_source(db, tid, path):
+    # A retry may run after the anchor was classified (or after a page was moved).
+    # Match both task and path: unrelated tasks can cite the same report file.
+    if tid:
+        return db.execute(
+            """SELECT w.id FROM wiki_pages w JOIN spaces s ON s.slug=w.space_slug
+               WHERE NOT s.archived AND EXISTS (
+                 SELECT 1 FROM json_each(w.sources_json)
+                 WHERE value ->> 'subtask_id' = ? AND value ->> 'path' = ?
+               ) ORDER BY w.id LIMIT 1""",
+            (tid, path),
+        ).fetchone()
+    return None
+
+
 def _target(db, space, title, page_id):
     slug = re.sub("[^a-z0-9]+", "-", title.lower()).strip("-") if title.isascii() else ""
     slug = slug[:64] or "p-" + wiki.digest(title)
@@ -238,6 +253,10 @@ def structured_merge(target, source, *, language=i18n.DEFAULT_LANGUAGE):
 
 
 def ingest_to_wiki(db, event: WikiIngestRequest):
+    return _ingest(db, event, reroute=True)
+
+
+def _ingest(db, event: WikiIngestRequest, *, reroute: bool):
     automatic = event.kind in ("turn", "subtask")
     if event.kind == "offline" and event.require_offline_intent and not (
         wiki.IMPORTANT.search(event.content) or OFFLINE_INTENT.search(event.content)
@@ -245,6 +264,9 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
         return None
     content, original = event.content.strip(), ""
     space = event.space_slug
+    turn = None
+    infer_space = event.kind == "subtask" and not (space or event.wiki_page_id)
+    subtask_content = content
     if event.message_id:
         turn = storage.fetch_turn(db, event.message_id)
         if not turn:
@@ -255,7 +277,8 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
             original += "\n附件：" + turn["attachment"] + " · " + turn["mime"]
         content = content or (turn["reply"] if event.role == "assistant" else "") or original
     report_path, report = _report(event.report_path)
-    content = report or content or str(event.closeout.get("answer") or "") or event.conclusions
+    closeout_answer = str(event.closeout.get("answer") or "")
+    content = report or content or closeout_answer or event.conclusions
     if automatic:
         original, content = redact_secrets(original), redact_secrets(content)
         event = replace(
@@ -275,8 +298,6 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
         raise HTTPException(400, "内容为空或含敏感信息")
     if event.wiki_page_id:
         space = wiki.page(db, event.wiki_page_id)["space_slug"]
-    space = space or storage.redirect(db, "daily")
-    wiki.require_space(db, space, active=automatic)
     basis = original.strip() or content
     if event.kind == "offline" and (intent := OFFLINE_INTENT.search(basis)):
         basis = basis[intent.end():].strip(" ：:，,。") or basis
@@ -284,6 +305,44 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
     raw = f"{original}\n\n{content}" if original and original.strip() != content else content
     prefix = f"subtask-{event.subtask_id}" if event.subtask_id else str(event.message_id or "note")
     source_path = report_path or f"memory/raw/{prefix}-{wiki.digest(raw)}.md"
+
+    def prior_subtask_source():
+        if infer_space:
+            return _same_subtask_source(db, event.subtask_id, source_path)
+        return None
+
+    if prior := prior_subtask_source():
+        return wiki.page(db, prior["id"])
+
+    def context_domain(slugs):
+        return semantic_router.subtask_wiki_context_domain(db, event.message_id, event.subtask_id, slugs)
+
+    durable_space = None
+    active_slugs = set()
+    if infer_space:
+        spaces = semantic_router.active_spaces(db)
+        if not spaces:
+            return None
+        active_slugs = {item["slug"] for item in spaces}
+        durable_space = context_domain(active_slugs)
+        semantic_space = None
+        if (not durable_space and len(spaces) > 1 and event.use_model and not db.in_transaction
+                and (not turn or not topics.private_turn(turn))):
+            summary = redact_secrets("\n".join(filter(None, (
+                event.summary or closeout_answer or str(event.closeout.get("did") or ""),
+                sample_markdown(report or subtask_content or event.conclusions),
+            ))))
+            semantic_space = semantic_router.match_subtask_wiki_space(title, summary, spaces)
+            # The detached main-turn organizer can finish while the matcher is running.
+            spaces = semantic_router.active_spaces(db)
+            if not spaces:
+                return None
+            active_slugs = {item["slug"] for item in spaces}
+            durable_space = context_domain(active_slugs)
+        space = durable_space or (semantic_space if semantic_space in active_slugs else spaces[0]["slug"])
+    else:
+        space = space or storage.redirect(db, "daily")
+    wiki.require_space(db, space, active=automatic)
     duplicate = _same_source(db, space, source_path, event.wiki_page_id)
     if duplicate:
         return wiki.page(db, duplicate["id"])
@@ -297,6 +356,7 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
         and (automatic or (event.kind == "manual" and (len(content) >= 600 or existing)))
     )
     payload = {}
+    aligned_cross_space = False
     if model and (automatic or not (event.summary and event.conclusions)):
         closeout = {
             key: str(event.closeout[key])[:limit]
@@ -312,31 +372,53 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
             "result_preview": (original + "\n\n" + preview if event.kind == "turn" else preview)[:8000],
         }
         if automatic or target_id is None:
-            candidates = wiki_engine.search_wiki(
-                db, title + " " + str(closeout.get("answer") or preview[:200])[:500],
-                space=space, limit=8, semantic=False,
-            )
+            query = title + " " + str(closeout.get("answer") or preview[:200])[:500]
+            candidates = wiki_engine.search_wiki(db, query, space=space, limit=8, semantic=False)
+            cross_space = infer_space and not durable_space
+            if cross_space:
+                # A provisional space must not hide an existing page covering this topic.
+                global_hits = wiki_engine.search_wiki(db, query, limit=16, semantic=False)
+                candidates = list({
+                    row["id"]: row for row in [*global_hits, *candidates]
+                    if row["space_slug"] in active_slugs
+                }.values())[:8]
             if existing:
                 candidates = [existing, *(row for row in candidates if row["id"] != existing["id"])][:8]
+            fields = ("id", "title", "summary", "entities") + (("space_slug",) if cross_space else ())
             existing_pages = [
-                {key: page[key] for key in ("id", "title", "summary", "entities")}
+                {key: page[key] for key in fields}
                 for page in (wiki.unpack(row) for row in candidates)
             ]
+            prompt = _GATE_PROMPT
+            if cross_space:
+                prompt += (
+                    "\n本次空间仅为暂定。仅当专页覆盖同一主题（而非仅关键词相近）时，"
+                    "可以返回另一活跃空间的 target_page_id，以免重复建页。"
+                )
             gate = _complete(
-                _GATE_PROMPT, {**payload, "existing_pages": existing_pages, "result_preview": preview[:1500]},
+                prompt, {**payload, "existing_pages": existing_pages, "result_preview": preview[:1500]},
                 structured=True, timeout=20,
             )
             if automatic and (not isinstance(gate, dict) or gate.get("should_save") is not True):
                 return None
             if isinstance(gate, dict):
                 match = gate.get("target_page_id")
-                if not target_id and type(match) is int and any(p["id"] == match for p in existing_pages):
-                    target_id = match
+                if not target_id and type(match) is int:
+                    for page in existing_pages:
+                        if page["id"] == match:
+                            target_id = match
+                            target_space = page.get("space_slug", space)
+                            aligned_cross_space = target_space != space
+                            space = payload["space"] = target_space
+                            break
             payload["existing_pages"] = existing_pages
 
     baseline, _ = _target(db, space, title, target_id)
+    if aligned_cross_space and (not baseline or baseline["id"] != target_id):
+        return None  # The page was moved/deleted after admission; don't create in its old space.
     existing = baseline
     distillation = {}
+    failed_subtask = False
     if payload:
         old_fields = ("summary", "conclusions", "discipline_rule", "as_of", "edit_lock")
         if existing:
@@ -348,18 +430,7 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
         has_delta = bool(_text(distillation, "evolution_delta"))
         if not has_body and not (existing and existing["edit_lock"] == "manual_body" and has_delta):
             logger.warning("Wiki 提炼未返回完整结果 (%s #%s)", event.kind, event.subtask_id or event.message_id)
-            if event.kind == "subtask" and event.subtask_id:
-                db.execute("BEGIN IMMEDIATE")
-                duplicate = _same_source(db, space, source_path, event.wiki_page_id)
-                if duplicate:
-                    return wiki.page(db, duplicate["id"])
-                db.execute(
-                    """UPDATE subtasks SET runner_meta=json_set(
-                       CASE WHEN json_valid(runner_meta) THEN runner_meta ELSE '{}' END,
-                       '$.wiki_status','failed') WHERE id=?""",
-                    (event.subtask_id,),
-                )
-                return None
+            failed_subtask = event.kind == "subtask" and bool(event.subtask_id)
             distillation = {}
     model_title = _text(distillation, "title")[:160]
     if model_title and not model_title.isdecimal() and not event.wiki_page_id and (automatic or not event.title):
@@ -367,13 +438,31 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
 
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
-    stamp = wiki.now()
+        if infer_space:
+            live_slugs = {item["slug"] for item in semantic_router.active_spaces(db)}
+            live_space = context_domain(live_slugs)
+            if space not in live_slugs or (live_space != durable_space and live_space != space):
+                # No writes yet. Re-run once in the new space, without holding a write lock during inference.
+                db.rollback()
+                return _ingest(db, event, reroute=False) if reroute else None
     # Recheck after inference. A concurrent edit or merge makes a generated replacement stale.
+    if prior := prior_subtask_source():
+        return wiki.page(db, prior["id"])
     duplicate = _same_source(db, space, source_path, event.wiki_page_id)
     if duplicate:
         return wiki.page(db, duplicate["id"])
+    if failed_subtask:
+        db.execute(
+            """UPDATE subtasks SET runner_meta=json_set(
+               CASE WHEN json_valid(runner_meta) THEN runner_meta ELSE '{}' END,
+               '$.wiki_status','failed') WHERE id=?""",
+            (event.subtask_id,),
+        )
+        return None
     target_id = existing["id"] if existing else target_id
     existing, slug = _target(db, space, title, target_id)
+    if aligned_cross_space and (not existing or existing["id"] != target_id):
+        return None
     if automatic:
         wiki.require_space(db, space, active=True)
     if (baseline or existing) and (
@@ -388,7 +477,7 @@ def ingest_to_wiki(db, event: WikiIngestRequest):
     if event.wiki_page_id and (not existing or existing["id"] != event.wiki_page_id):
         raise HTTPException(404, "Wiki 页面不存在")
 
-    result = _persist(db, event, existing, space, slug, title, stamp, content, raw, source_path, distillation, language)
+    result = _persist(db, event, existing, space, slug, title, wiki.now(), content, raw, source_path, distillation, language)
     if event.subtask_id:
         db.execute(
             """UPDATE subtasks SET runner_meta=json_remove(runner_meta,'$.wiki_status')
