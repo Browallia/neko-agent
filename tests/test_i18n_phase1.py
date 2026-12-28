@@ -505,12 +505,8 @@ def test_probe_status_uses_exit_code_not_display_text():
 
 def test_english_chat_host_receipts_and_approval_status(batch_a_client, monkeypatch):
     from backend import app as web
-    from backend.api import chat
+    from backend.core import events
 
-    statuses = []
-    monkeypatch.setattr(
-        chat.ChatLiveBuffer, "set_status", lambda self, status: statuses.append(status)
-    )
     monkeypatch.setattr(web, "offline", lambda provider: False)
     monkeypatch.setattr(web, "_effective_auto_provider", lambda: "ollama")
     storage.set_settings({"ui_locale": "auto", "reply_language": "en"})
@@ -529,21 +525,29 @@ def test_english_chat_host_receipts_and_approval_status(batch_a_client, monkeypa
 
     async def check():
         async with batch_a_client() as client:
-            for text, expected in (
-                ("go", "Results: One; 二"),
-                ("fail", i18n.t("chat.error", "en")),
-            ):
-                response = await client.post(
-                    "/api/chat/send",
-                    json={"text": text},
-                    headers={"Accept": "text/event-stream", "Accept-Language": "en"},
-                )
-                assert (
-                    expected in response.text and "private error" not in response.text
-                )
+            subscriber = events.subscribe()
+            try:
+                for text, expected in (
+                    ("go", "Results: One; 二"),
+                    ("fail", i18n.t("chat.error", "en")),
+                ):
+                    response = await client.post(
+                        "/api/chat/send",
+                        json={"text": text},
+                        headers={"Accept": "text/event-stream", "Accept-Language": "en"},
+                    )
+                    assert expected in response.text
+                    assert "private error" not in response.text
+                queue = subscriber[1]
+                frames = [queue.get_nowait() for _ in range(queue.qsize())]
+                statuses = [f["status"] for f in frames if f["type"] == "chat_status"]
+                assert statuses == [
+                    "Waiting for approval: 确认 {0}", "Approved. Continuing…"
+                ] * 2
+            finally:
+                events.unsubscribe(subscriber)
 
     asyncio.run(check())
-    assert statuses == ["Waiting for approval: 确认 {0}", "Approved. Continuing…"] * 2
 
 
 def test_english_preference_failure_and_readback(batch_a_home):

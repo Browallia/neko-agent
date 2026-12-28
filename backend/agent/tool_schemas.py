@@ -77,9 +77,8 @@ TOOLS = [
                         "type": "string",
                         "enum": ["execute", "design", "review", "research"],
                         "description": (
-                            "Default execute. Keep the previous mode for a same-role continuation. "
-                            "Under full_access, design, review and research already allow temporary files "
-                            "and browser use (subject to web settings), but not repository changes."
+                            "Default execute; otherwise no repo edits. "
+                            "full_access: temp files; browser use if enabled."
                         ),
                     },
                     "task_kind": {
@@ -102,9 +101,8 @@ TOOLS = [
                     "workdir": {
                         "type": "string",
                         "description": (
-                            "CLI cwd; absolute repo root for isolated Git worktree. For continuation, "
-                            "keep the previous directory or omit if it was omitted; do not set /tmp just for temporary files. "
-                            "If the default cwd changed since an omitted-workdir task, set fresh_session=true."
+                            "CLI cwd (absolute repo root for worktrees); "
+                            "reuse prior cwd or omit if it was omitted."
                         ),
                     },
                     "base_ref": {
@@ -114,18 +112,14 @@ TOOLS = [
                     "fresh_session": {
                         "type": "boolean",
                         "description": (
-                            "Omit for same-role continuations. Set true only to deliberately start "
-                            "a new native session while keeping the checkout and handoff."
+                            "Omit for same-role continuations unless implicit cwd changed; "
+                            "true starts a new session."
                         ),
                     },
                     "depends_on": {
                         "type": "array",
                         "items": {"type": "integer"},
-                        "description": (
-                            "Include the completed task ID when continuing it. Wait for these IDs, inherit a "
-                            "unique compatible checkout and inject closeouts. Native resume requires matching "
-                            "provider, model, task_mode and directory."
-                        ),
+                        "description": "Await task IDs; inherit compatible checkout and closeouts.",
                     },
                     "dependency_mode": {
                         "type": "string",
