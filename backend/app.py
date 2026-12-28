@@ -1239,6 +1239,10 @@ def guarded_stream(run, prompt, *, steered_texts=None, memory_requests=None, on_
             if "finish" in event:
                 finish = event["finish"]
                 trace.extend(finish["tool_calls"])
+            elif event.get("round_reset"):
+                if streamed_live:
+                    yield event
+                streamed_live = False
             elif "delta" in event:
                 if event.get("live") and not requests:
                     streamed_live = True
@@ -1466,7 +1470,11 @@ def generate_events(turn, cloud, provider, *, images=()):
                     memory_requests=memory_requests, on_memory_retry=lambda: turn.update(_memory_delivery_retry=True),
                     lookup_card=lookup_card, language=language,
                 ):
-                    if "delta" in ev and ev.get("live"):
+                    if ev.get("round_reset"):
+                        streamed_live = False
+                        live_chunks.clear()
+                        yield {"replace": True, "delta": ""}
+                    elif "delta" in ev and ev.get("live"):
                         streamed_live = True
                         live_chunks.append(ev["delta"])
                         runtime_trace.delta()

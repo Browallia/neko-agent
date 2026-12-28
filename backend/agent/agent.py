@@ -471,6 +471,11 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                         yield {"decision": decision_card}
                     if item.get("body"):
                         mcp_body_fallback = str(item["body"])
+                elif ev.get("round_reset"):
+                    if round_streamed:
+                        yield {"round_reset": True}
+                    round_streamed = False
+                    round_content = ""
                 elif "delta" in ev:
                     round_content += ev["delta"]
                     if ev.get("live") and not guard_answer:
@@ -506,6 +511,9 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                             )
                             propose_memory(db, turn["domain"])
 
+        if round_streamed and (round_tool_calls or round_tool_errors):
+            yield {"round_reset": True}
+            round_streamed = False
         if not round_tool_calls and round_tool_errors and round_idx < round_limit - 1:
             errors_text = "；".join(
                 err.get("error") or "Invalid tool request" for err in round_tool_errors

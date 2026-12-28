@@ -87,6 +87,13 @@ class ChatLiveBuffer:
             self.seq = 0
             self.status = ""
 
+    def replace(self, text):
+        with self.lock:
+            self.pending.clear()
+            self.seq += 1
+            self.text = text
+            events.publish("chat_delta", self.mid, {"seq": self.seq, "delta": text, "replace": True})
+
     def append(self, delta):
         with self.lock:
             self.pending.append(delta)
@@ -609,7 +616,9 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
     def emit(payload):
         with execution.association_lock:
             mid = execution.reply_message_id
-            if "delta" in payload and payload["delta"]:
+            if payload.get("replace"):
+                execution.live_buffer.replace(payload["delta"])
+            elif "delta" in payload and payload["delta"]:
                 execution.live_buffer.append(payload["delta"])
             status = payload.get("status")
             if payload.get("approval_required") or payload.get("approval_resolved"):

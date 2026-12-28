@@ -75,6 +75,7 @@ export type AppEvent = (GatewayEvent | PluginEvent | PluginNavEvent) & Partial<D
   merged_ids?: number[];
   seq?: number;
   delta?: string;
+  replace?: boolean;
   status?: string;
   decision?: Turn["decision"];
   decision_resolved?: Turn;

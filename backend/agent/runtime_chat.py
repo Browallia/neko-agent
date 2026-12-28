@@ -1,6 +1,7 @@
 """Translate RuntimeAdapter events to the main conversation's round protocol."""
 
 import asyncio
+import re
 from contextlib import aclosing, closing
 from dataclasses import replace
 
@@ -97,6 +98,8 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
         return stream_with_web(adapter, turn, web_settings, cancel, prepare=prepare, run=run)
 
     chunks = []
+    buffered = []
+    prefix_size = 0
     streamed = False
     held = False
     calls = []
@@ -112,14 +115,23 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
                     if not chunk:
                         continue
                     chunks.append(chunk)
-                    # Native tool/usage events are separate from text. Keep the
-                    # authoritative final reply for cleanup and accounting, but
-                    # deliver normal text before requesting the next event.
-                    if not streamed and not held:
-                        held = reply_sanitizer.sanitize_reply(chunk) != chunk.strip()
-                    if not held and not calls:
-                        streamed = True
-                        yield {"delta": chunk, "live": True}
+                    if held or calls:
+                        continue
+                    # Do not commit to live output based on whitespace or a partial marker.
+                    if "<" in chunk or "`" in chunk:
+                        held = True
+                        continue
+                    if not streamed:
+                        buffered.append(chunk)
+                        prefix_size += len(chunk.strip())
+                        if prefix_size < 40:
+                            continue
+                        chunk = "".join(buffered)
+                        if reply_sanitizer.sanitize_reply(chunk) != chunk.strip():
+                            held = True
+                            continue
+                    streamed = True
+                    yield {"delta": chunk, "live": True}
                 elif event.kind == "replace_text":
                     chunks[:] = [event.value]
                     held = True
@@ -168,9 +180,17 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
                 )
         calls = valid_calls
     content = "".join(chunks)
+    if streamed and held:
+        yield {"round_reset": True}
+        streamed = False
     if not calls and not tool_errors:
+        from backend.runtime.closeout import extract_closeout
+
+        content = re.sub(r"(?is)<think(?:\s[^>]*)?>.*?(?:</think>|$)", "", content)
+        closeout, visible = extract_closeout(content)
+        content = visible or (closeout or {}).get("answer", "")
         content = reply_sanitizer.sanitize_reply(content)
-        if content and not streamed:
+        if content and not streamed and not re.search(r"```\s*(?:decision|options)", content, re.IGNORECASE):
             yield {"delta": content}
     yield {
         "round_end": {

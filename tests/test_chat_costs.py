@@ -32,12 +32,13 @@ def test_non_cli_delta_precedes_provider_completion(memory_trust_home, monkeypat
     from backend.runtime.adapters.base import RuntimeEvent
 
     release = threading.Event()
+    prefix = "A normal reply that is long enough to stream immediately."
 
     class Adapter:
         async def stream(self, turn, cancel):
             assert turn.stream_response
             yield RuntimeEvent("delta", "private", {"phase": "analysis"})
-            yield RuntimeEvent("delta", "First")
+            yield RuntimeEvent("delta", prefix)
             assert await asyncio.to_thread(release.wait, 2)
             yield RuntimeEvent("delta", " second")
             yield RuntimeEvent("usage", 8, {"input_tokens": 6, "output_tokens": 2})
@@ -47,11 +48,11 @@ def test_non_cli_delta_precedes_provider_completion(memory_trust_home, monkeypat
     stream = runtime_chat.stream_round(
         "deepseek", "example", [{"role": "user", "content": "hi"}], None
     )
-    assert next(stream) == {"delta": "First", "live": True}
+    assert next(stream) == {"delta": prefix, "live": True}
     release.set()
     second, end = list(stream)
     assert second == {"delta": " second", "live": True}
-    assert end["round_end"]["content"] == "First second"
+    assert end["round_end"]["content"] == prefix + " second"
     assert end["round_end"]["streamed"]
 
 
@@ -89,3 +90,30 @@ def test_light_path_preserves_provider_model_and_effort(memory_trust_home, monke
     assert "dispatch_subtask" in {
         t["name"] for t in app_mcp._search_secondary_tools("dispatch_subtask", set())
     }
+
+
+def test_fragmented_protocol_is_not_streamed(memory_trust_home, monkeypatch):
+    from backend.agent import runtime_chat
+    from backend.runtime.adapters.base import RuntimeEvent
+
+    class Adapter:
+        async def stream(self, turn, cancel):
+            for piece in ('\n','<','think>hidden','</think>','visible','```','decision\n{}\n```'):
+                yield RuntimeEvent('delta', piece)
+
+    monkeypatch.setattr(runtime_chat, 'get_adapter', lambda _: Adapter())
+    result = list(runtime_chat.stream_round('example', 'sample', [], None))
+    assert not any(event.get('live') for event in result)
+    assert 'hidden' not in result[-1]['round_end']['content']
+
+
+def test_guarded_stream_resets_live_round():
+    from backend.app import guarded_stream
+
+    def run(_):
+        yield {'delta':'intro', 'live':True}
+        yield {'round_reset':True}
+        yield {'finish':{'reply':'final', 'tool_calls':[]}}
+    events=list(guarded_stream(run,''))
+    assert events[1]=={'round_reset':True}
+    assert not events[-1]['finish']['streamed_live']

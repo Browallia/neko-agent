@@ -105,7 +105,7 @@ export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEven
       type === "chat_steered" ? { ...turn, reply_media: replyMedia } : turn) : updated;
   }
   if (type === "chat_delta" && id === cursor.id && seq !== undefined && seq > cursor.seq) {
-    return turns.map((item) => item.id === id && showsReply(item) ? { ...item, reply: item.reply + delta } : item);
+    return turns.map((item) => item.id === id && showsReply(item) ? { ...item, reply: (event.replace ? "" : item.reply) + (delta ?? "") } : item);
   }
   if (type === "chat_meta") {
     const { decision, decision_resolved, ui_card, reply_media, subtask, tool_call, tool_result } = event;

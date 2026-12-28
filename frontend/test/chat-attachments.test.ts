@@ -248,6 +248,7 @@ test("snapshot sequence deduplicates old delta frames", () => {
   const turns = snapshotTurns([], page);
   assert.equal(applyChatEvent(turns, cursor, { type: "chat_delta", id: 11, seq: 2, delta: "重播" }), turns);
   assert.equal(applyChatEvent(turns, cursor, { type: "chat_delta", id: 11, seq: 4, delta: "世界" })[0].reply, "你好世界");
+  assert.equal(applyChatEvent(turns, cursor, { type: "chat_delta", id: 11, seq: 4, delta: "", replace: true })[0].reply, "");
 });
 
 test("a second tab builds its timeline from global SSE alone", async (t) => {
