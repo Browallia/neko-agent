@@ -126,6 +126,7 @@ async function open(t, { width, height, colorScheme, existingWatch = false, brie
     const responses = {
       "/api/messages": { messages, models: {}, settings }, "/api/chat/stats": { models: {}, settings, usage: {} },
       "/api/spaces": [], "/api/tasks": [], "/api/quotas": {}, "/api/instructions": { content: "" },
+      "/api/version": { current_version: "1.7.0", update_available: false, pending_update: {} },
       "/api/briefing": { cards: [], morning_enabled: true, morning_briefing: { scheduled_at: "09:00" } },
       "/api/pending-decisions": { items: approvals, count: approvals.length, proposal_count: 0 },
       "/api/plugins": { items: [], available: [] }, "/api/subtasks": { items: [], cursor: 0, routes: {} }, "/api/subtasks/events": [],
@@ -156,6 +157,79 @@ async function checkFit(page, dialog, locator) {
 async function shot(page, name) {
   if (process.env.NEKO_WATCH_SHOTS) await page.screenshot({ path: `${process.env.NEKO_WATCH_SHOTS}/${name}.png` });
 }
+
+test("models and limits fits search, budget and delivery controls across drawer widths", async t => {
+  for (const { width, height, colorScheme } of [
+    { width: 1440, height: 900, colorScheme: "light" },
+    { width: 390, height: 844, colorScheme: "dark" },
+  ]) {
+    const { page } = await open(t, { width, height, colorScheme });
+    const scheduled = await openPanel(page, "定时任务");
+    assert.equal((await scheduled.boundingBox()).width, width === 390 ? 390 : 380);
+    await page.keyboard.press("Escape");
+    await scheduled.waitFor({ state: "hidden" });
+    const dialog = await openPanel(page, "模型与额度");
+    assert.ok(await dialog.evaluate(el => el.classList.contains("settings-drawer")));
+    const delivery = dialog.locator(".delivery-settings");
+    await delivery.waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    const selects = dialog.locator(".web-search-settings select");
+
+    async function checkLayout(viewportWidth, drawerWidth, columns) {
+      assert.equal((await dialog.boundingBox()).width, drawerWidth);
+      await checkFit(page, dialog, delivery);
+      assert.equal(await dialog.locator(".app-drawer-body").evaluate(el => el.scrollWidth - el.clientWidth), 0);
+      assert.equal(await delivery.locator(".delivery-presets").evaluate(el =>
+        getComputedStyle(el).gridTemplateColumns.split(" ").length), columns);
+      assert.equal(await dialog.locator(".web-search-settings input[type=checkbox], .privacy-check-row input")
+        .evaluateAll(inputs => inputs.filter(input => input.offsetWidth === 18 && input.offsetHeight === 18).length), 3);
+      const fields = await selects.evaluateAll(controls => {
+        const canvas = document.createElement("canvas").getContext("2d");
+        return controls.map(control => {
+          const style = getComputedStyle(control);
+          const label = control.previousElementSibling;
+          const range = document.createRange();
+          range.selectNodeContents(label);
+          const lines = new Set([...range.getClientRects()].map(rect => rect.top)).size;
+          canvas.font = `${style.fontSize} ${style.fontFamily}`;
+          const text = control.selectedOptions[0].text;
+          const textWidth = canvas.measureText(text).width;
+          // Reserve space for the native arrow as well as the field padding.
+          const usableWidth = control.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - 24;
+          const fieldRect = control.getBoundingClientRect();
+          const labelRect = label.getBoundingClientRect();
+          return { text, textWidth, usableWidth, lines, margin: style.margin, height: fieldRect.height,
+            stacked: fieldRect.top >= labelRect.bottom && fieldRect.left === labelRect.left };
+        });
+      });
+      assert.deepEqual(fields.map(field => field.text), ["省心默认（推荐）", "优先用模型自带搜索", "DuckDuckGo · 无需密钥"]);
+      for (const field of fields) {
+        assert.equal(field.margin, "0px");
+        assert.ok(field.usableWidth >= field.textWidth, JSON.stringify(field));
+        assert.equal(field.stacked, viewportWidth <= 767, JSON.stringify(field));
+        if (viewportWidth >= 1024) assert.equal(field.lines, 1);
+        if (viewportWidth <= 767) assert.ok(field.height >= 44);
+      }
+    }
+
+    await checkLayout(width, width === 1440 ? 700 : 390, width === 1440 ? 4 : 2);
+    if (width === 390) {
+      await dialog.getByRole("button", { name: "关闭抽屉", exact: true }).waitFor();
+      await dialog.getByRole("button", { name: "推送防刷屏", exact: true }).click();
+      await shot(page, "settings-delivery-390-dark");
+      await dialog.getByRole("button", { name: "联网搜索", exact: true }).click();
+    } else {
+      await dialog.getByRole("button", { name: "推送防刷屏", exact: true }).click();
+    }
+    await shot(page, `settings-drawer-${width}-${colorScheme}`);
+    if (width === 1440) {
+      for (const [viewportWidth, drawerWidth, columns] of [[1024, 700, 4], [1023, 600, 2], [768, 600, 2], [767, 767, 2]]) {
+        await page.setViewportSize({ width: viewportWidth, height });
+        await checkLayout(viewportWidth, drawerWidth, columns);
+      }
+    }
+  }
+});
 
 test("scheduled watch and local trigger notices appear from SSE without a page refresh", async t => {
   const { page, calls, sendNotice } = await open(t, { width: 1440, height: 1000, colorScheme: "light" });

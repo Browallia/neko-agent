@@ -4484,15 +4484,38 @@ svg.lucide.mp-acc-chevron {
 
 .web-search-settings label {
   display: grid;
-  grid-template-columns: minmax(6rem, 0.6fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   align-items: center;
-  gap: 0.6rem;
+  gap: 5px;
 }
 
-.web-search-settings label > :is(input, select) {
+.web-search-settings label > :is(input:not([type="checkbox"]), select) {
   width: 100%;
   min-width: 0;
-  font: inherit;
+  min-height: 38px;
+  margin: 0;
+  padding: 8px 12px;
+}
+
+.web-search-settings label:has(> input[type="checkbox"]) {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  min-height: 36px;
+  cursor: pointer;
+}
+
+.settings-drawer .privacy-check-row {
+  min-height: 36px;
+  cursor: pointer;
+}
+
+.web-search-settings label > input[type="checkbox"],
+.settings-drawer .privacy-check-row > input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  margin: 0;
+  padding: 0;
 }
 
 .web-search-actions {
@@ -4501,10 +4524,69 @@ svg.lucide.mp-acc-chevron {
   flex-wrap: wrap;
 }
 
-@media (max-width: 480px) {
-  .web-search-settings label {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0.3rem;
+.settings-drawer > .app-drawer-body {
+  container: settings / inline-size;
+}
+
+.settings-drawer .quota-nav { gap: 8px; }
+.settings-drawer .web-search-settings p { max-width: 62ch; margin: 0; }
+
+@media (max-width: 767px) {
+  /* Width, drag handle and safe-area bottom padding come from the native sheet. */
+  .settings-drawer > .app-drawer-body { padding-inline: 14px; }
+  .settings-drawer .web-search-settings { padding: 13px 14px; }
+  .web-search-settings label > :is(input:not([type="checkbox"]), select),
+  .web-search-settings label:has(> input[type="checkbox"]),
+  .web-search-actions > button,
+  .settings-drawer .privacy-check-row { min-height: var(--touch); }
+  .web-search-actions > .primary { flex: 1 0 100%; }
+}
+
+@media (min-width: 768px) {
+  dialog.settings-drawer { width: min(600px, calc(100vw - 32px)); }
+  .settings-drawer > header { padding-inline: 22px; }
+  .settings-drawer > .app-drawer-body { padding: 14px 22px 28px; }
+
+  @container settings (min-width: 520px) {
+    .settings-drawer .web-search-settings { padding: 15px 18px; }
+    .settings-drawer .web-search-settings label:not(:has(> input[type="checkbox"])) {
+      grid-template-columns: minmax(11rem, 14rem) minmax(0, 1fr);
+      gap: 10px 16px;
+    }
+  }
+}
+
+@media (min-width: 1024px) {
+  dialog.settings-drawer { width: min(700px, calc(100vw - 48px)); }
+  .settings-drawer > header { padding-inline: 28px; }
+  .settings-drawer > .app-drawer-body { padding: 16px 28px 32px; }
+
+  @container settings (min-width: 520px) {
+    .settings-drawer .web-search-settings { padding: 16px 20px; }
+    .settings-drawer .web-search-settings label:not(:has(> input[type="checkbox"])) {
+      grid-template-columns: minmax(12rem, 15.5rem) minmax(0, 1fr);
+    }
+  }
+}
+
+@container settings (min-width: 540px) {
+  .settings-drawer .language-picker.card,
+  .settings-drawer .card:has(> .choice:nth-child(2)) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 16px;
+  }
+  .settings-drawer .language-picker > [role="alert"] { grid-column: 1 / -1; }
+}
+
+@container settings (min-width: 560px) {
+  .settings-drawer .buckets:has(> .bucket:nth-child(2)) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px 24px;
+  }
+  .settings-drawer .usage-provider dl {
+    grid-template-columns: repeat(2, auto minmax(0, 1fr));
+    gap: 6px 18px;
   }
 }
 
