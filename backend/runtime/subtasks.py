@@ -40,8 +40,10 @@ from backend.runtime import (
     codex_catalog,
     codex_deepseek,
     continuations,
+    dag,
     owned_tasks,
     quotas,
+    resource_locks,
     runners,
     step_summary,
     subtask_fallback,
@@ -584,6 +586,7 @@ def enqueue_for_message(
                 (_owner, _dispatch_key, _dispatch_fingerprint,
                  json.dumps({"instruction": _instruction}, ensure_ascii=False) if _instruction else ""),
             )
+        dag.bind_task(db, row, workspace, dep_ids)
         subtask_workspaces.register(db, row["id"], workspace)
         chain = db.execute(
             "SELECT root_message_id FROM continuation_plans WHERE message_id=?", (message_id,),
@@ -697,6 +700,7 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
                 norm_mode, dispatch_key,
             ),
         ).fetchone()
+        dag.bind_task(db, row, workspace)
         subtask_workspaces.register(db, row["id"], workspace)
         row = db.execute("UPDATE subtasks SET pipeline_key=? WHERE id=? RETURNING *",
                          (f"subtask:{row['id']}", row["id"])).fetchone()
@@ -1937,6 +1941,9 @@ def _json_object(raw: str | dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _write_callback(db, row, meta, status, reply, report_path=None, report_chars=None, decision=None, *, review=False):
+    receipt, previous = dag.reserve_callback(db, row, now())
+    if previous is not None:
+        return previous, db.execute("SELECT * FROM subtasks WHERE id=?", (row["id"],)).fetchone()
     anchor = row["anchor_message_id"] or row["message_id"]
     src = db.execute("SELECT domain FROM messages WHERE id=?", (anchor,)).fetchone()
     domain = src["domain"] if src else None
@@ -1954,6 +1961,8 @@ def _write_callback(db, row, meta, status, reply, report_path=None, report_chars
          json.dumps(decision, ensure_ascii=False) if decision else None),
     ).fetchone()
     mid = callback["id"]
+    db.execute("""UPDATE delivery_outbox SET status='emitted',message_id=?,emitted_at=?,terminal_revision=?
+                  WHERE id=?""", (mid, now(), callback["callback_revision"], receipt))
     storage.sync_message_fts(db, mid, "", reply)
     media.move(db, media.pending_images(db, [row["id"]]), mid)
     db.notify("message", mid)
@@ -2811,7 +2820,10 @@ def finish(
         deferred = taken_over or (waiting and status == "done" and cb_status in ("done", "partial"))
         delivered = False
         tripped = bool(claims.tripped_plan_ids)
-        if tripped and updated["delivery_mode"] == "callback":
+        if error == dag.BASE_CHANGED and updated["owner"] == "main":
+            _, updated = _write_callback(db, updated, merged_meta, "failed", error,
+                                         decision=dag.replan_card(updated["resource_key"]))
+        elif tripped and updated["delivery_mode"] == "callback":
             updated = _complete_deferred(db, updated, merged_meta)
             event(db, updated)
         elif coordinated_requeue:
@@ -3261,6 +3273,10 @@ def claim(exclude_ids: tuple[int, ...] = ()):
     claimed = _claim(exclude_ids, settled)
     for tid in settled:
         _classify_terminal(tid)
+    # Git probes never run under the scheduler write transaction.
+    if claimed and not dag.current_base(claimed):
+        finish(claimed["id"], claimed["attempt"], "failed", error=dag.BASE_CHANGED, auto_fallback=False)
+        return None
     return claimed
 
 
@@ -3344,6 +3360,9 @@ def _claim(exclude_ids, settled):
                 if hit:
                     budget_guard.pause_task(db, candidate, hit)
                     continue
+                if resource_locks.acquire(db, f"task:{last_id}", candidate["resource_key"]):
+                    db.execute("UPDATE subtasks SET progress='等待资源' WHERE id=?", (last_id,))
+                    continue
                 row = db.execute(
                     """UPDATE subtasks SET status='running', pipeline_key=?, started_at=?, last_activity_at=?,
                        progress='正在准备开始…'
@@ -3414,6 +3433,17 @@ def recover():
                 handled_by_continuation=tripped or deferred,
                 delivery_deferred=tripped or deferred or waiting,
             )
+        for interrupted in db.execute("SELECT * FROM subtasks WHERE status='running'").fetchall():
+            mode = ("resume" if interrupted["native_session_id"] else
+                    "safe_replay" if interrupted["task_mode"] in runners.READ_ONLY_TASK_MODES
+                    or interrupted["local_analysis"] or not interrupted["node_key"]
+                    or _json_object(interrupted["retry_context"]).get("handoff_prompt") else "unknown")
+            db.execute("UPDATE subtasks SET recovery_mode=? WHERE id=?", (mode, interrupted["id"]))
+            if mode == "unknown":
+                row = db.execute("""UPDATE subtasks SET status='failed',progress=NULL,finished_at=?,
+                    error='执行结果未知，请先核验外部操作再决定是否重试' WHERE id=? RETURNING *""",
+                    (now(), interrupted["id"])).fetchone()
+                _settle_without_callback(db, row, reply=row["error"])
         rows = db.execute("""UPDATE subtasks SET status='queued',started_at=NULL,progress=NULL,
            last_activity_at=NULL,attempt=attempt+1
            WHERE status='running' RETURNING *""").fetchall()

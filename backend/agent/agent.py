@@ -97,6 +97,10 @@ def recover_decision(answer: str, *, explicit=False, route=None) -> dict | None:
     ):
         return None
     try:
+        if route and not any(p == route[0] for p, _ in aux_llm.routes(
+            selection=route, allow_cli=True, purpose="decision_recovery",
+        )):
+            return None
         data = aux_llm.complete(
             [
                 {"role": "system", "content": _EXTRACT_DECISION},

@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from backend.agent import decisions
 from backend.core import i18n, media, storage
 from backend.knowledge.router import SECRET
-from backend.runtime import budget_guard, closeout
+from backend.runtime import budget_guard, closeout, dag, resource_locks
 
 TERMINAL = {"done", "failed", "cancelled"}
 DEFAULT_MAX_HOPS = 5
@@ -43,6 +43,9 @@ class TerminalClaimResult:
 
 
 class _Instruction(BaseModel):
+    normalized_action: Literal["report", "verify", "review", "replan", "wake"] | None = None
+    resource_key: str | None = Field(default=None, pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,31}(:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}){1,3}$")
+    desired_base_sha: str | None = Field(default=None, pattern=r"^([a-f0-9]{40}|[a-f0-9]{64})$")
     instruction: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8000)
     ]
@@ -107,7 +110,7 @@ def schedule(source_message_id: int, body: Schedule | EventSchedule):
         if source is None:
             raise ValueError("需要在有效的主聊消息中安排续跑")
         parent = db.execute(
-            """SELECT max_hops,hop_count,root_message_id,progress_snapshot
+            """SELECT root_plan_id,id,max_hops,hop_count,root_message_id,progress_snapshot
                FROM continuation_plans WHERE message_id=?""",
             (source_message_id,),
         ).fetchone()
@@ -125,9 +128,12 @@ def schedule(source_message_id: int, body: Schedule | EventSchedule):
             and blocker_kind(row, db=db) == "human_gate" for row in rows
         ):
             raise ValueError("前置子任务仍在等待人工处理，请用 present_options 请用户确认后再继续")
+        chain, resource, base = dag.chain_key(root if body.normalized_action else source_message_id, body, rows, event)
+        if prior := db.execute("SELECT * FROM continuation_plans WHERE chain_key=?", (chain,)).fetchone():
+            return _public(prior)
         previous = db.execute(
             """SELECT * FROM continuation_plans
-               WHERE source_message_id=? AND wait_for_subtask_ids=? AND trigger_mode=? AND next_instruction=?""",
+               WHERE source_message_id=? AND wait_for_subtask_ids=? AND trigger_mode=? AND next_instruction=? AND chain_key IS NULL""",
             (source_message_id, serialized, body.trigger_mode, instruction),
         ).fetchone()
         if previous:
@@ -174,6 +180,14 @@ def schedule(source_message_id: int, body: Schedule | EventSchedule):
                 event,
             ),
         ).fetchone()
+        pid = plan["id"]
+        root_pid = (parent["root_plan_id"] or parent["id"]) if parent else pid
+        db.execute("""UPDATE continuation_plans SET chain_key=?, root_plan_id=?, resource_key=?,
+                   desired_base_sha=? WHERE id=?""", (chain, root_pid, resource, base, pid))
+        dag.edges(db, pid, f"wake:{pid}", ids, body.trigger_mode)
+        for tid in ids:
+            db.execute("UPDATE subtasks SET plan_id=? WHERE id=? AND (plan_id IS NULL OR plan_id<0)", (pid, tid))
+            db.execute("UPDATE plan_edges SET plan_id=? WHERE plan_id=?", (pid, -tid))
         budget_guard.join_continuation(db, root, rows)
         _evaluate(db, plan["id"])
         return _public(
@@ -189,7 +203,7 @@ def cancel(plan_id: int):
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
-            """UPDATE continuation_plans SET status='cancelled',updated_at=?
+            """UPDATE continuation_plans SET status='cancelled',cancelled_at=?1,updated_at=?1
                WHERE id=? AND (status='pending' OR (wait_for_event IS NOT NULL
                    AND message_id IS NULL AND status IN ('triggered','paused_budget'))) RETURNING *""",
             (_now(), plan_id),
@@ -618,6 +632,11 @@ def _evaluate(db, plan_id, *, terminal_task_id=None):
     ids = plan_task_ids(plan)
     if not ids:
         return _fail_pending(db, plan, "前置子任务编号列表损坏。")
+    if plan["chain_key"]:
+        edges = db.execute("SELECT upstream_node_id,policy FROM plan_edges WHERE plan_id=? AND downstream_node_id=?",
+                           (plan_id, f"wake:{plan_id}")).fetchall()
+        if {(f"task:{tid}", plan["trigger_mode"]) for tid in ids} != set(map(tuple, edges)):
+            return _fail_pending(db, plan, "前置依赖不一致。")
     rows = _dependencies(db, plan["wait_for_subtask_ids"])
     if len(rows) != len(ids):
         return _fail_pending(db, plan, "部分前置子任务已不存在。")
@@ -765,6 +784,8 @@ def next_turn(*, source_enabled=None):
             hit = budget_guard.check(db, tier, pipeline=pipeline)
             if hit:
                 budget_guard.pause_plan(db, plan, hit)
+                continue
+            if resource_locks.acquire(db, f"wake:{plan['id']}", plan["resource_key"], f"plan:{plan['id']}"):
                 continue
             if mid is None:
                 content = f"【自动续跑 #{plan['id']}】\n{plan['next_instruction']}"
