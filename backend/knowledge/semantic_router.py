@@ -22,7 +22,13 @@ from typing import Any
 
 from backend.core import storage
 from backend.knowledge import topic_context, topics
-from backend.knowledge.router import SECRET, matches_keyword, record, space_keywords
+from backend.knowledge.router import (
+    LABELS,
+    SECRET,
+    matches_keyword,
+    record,
+    space_keywords,
+)
 from backend.runtime import aux_llm
 from backend.runtime.adapters import RuntimeAdapter
 
@@ -98,16 +104,17 @@ def is_pure_chitchat(text: str | None) -> bool:
     return bool(_CHITCHAT_RE.fullmatch(cleaned))
 
 
+def _space_prompt_fields(space) -> dict[str, str]:
+    return {
+        "slug": space["slug"],
+        "name": space["name"],
+        "description": (space.get("description") or "").strip(),
+        "keywords": (space.get("keywords") or "").strip(),
+    }
+
+
 def active_spaces(db) -> list[dict[str, str]]:
-    return [
-        {
-            "slug": s["slug"],
-            "name": s["name"],
-            "description": (s.get("description") or "").strip(),
-            "keywords": (s.get("keywords") or "").strip(),
-        }
-        for s in storage.spaces(db, active=True)
-    ]
+    return [_space_prompt_fields(s) for s in storage.spaces(db, active=True)]
 
 
 def format_spaces_for_prompt(spaces: list[dict[str, str]]) -> str:
@@ -252,9 +259,8 @@ def subtask_wiki_context_domain(db, mid, tid, active_slugs):
         for key in ("reply_to", "topic_parent"):
             if slug := domain(turn(anchor[key])):
                 return slug
-        context = topic_context.routing_context(db, anchor)
-        refs = [context.get("decision_source"), *context["continuation"]]
-        context_slugs = {slug for ref in refs if ref and (slug := domain(turn(ref["id"])))}
+        refs = (topic_context.decision_source(db, mid), *topic_context.continuation_sources(db, mid))
+        context_slugs = {slug for row in refs if (slug := domain(row))}
         if len(context_slugs) == 1:
             return context_slugs.pop()
     return None
@@ -263,16 +269,25 @@ def subtask_wiki_context_domain(db, mid, tid, active_slugs):
 def match_subtask_wiki_space(title, summary, spaces):
     """One tool-free semantic attempt with a conservative keyword fallback."""
     decision = classify_turn_semantic(
-        "", "", spaces, subtask_title=title, subtask_summary=summary, timeout=15, max_attempts=1,
+        "", "", [_space_prompt_fields(s) for s in spaces],
+        subtask_title=title, subtask_summary=summary, timeout=15, max_attempts=1,
     )
     if decision.domain and decision.confidence in ("high", "medium"):
         return decision.domain
+    if decision.confidence == "high":
+        return None  # An explicit high-confidence abstention is not a model failure.
     text = title + "\n" + summary
     if SECRET.search(text):
         return None
+
+    def terms(space):
+        name = space["name"]
+        if name and not (space.get("builtin") and name == LABELS.get(space["slug"])):
+            yield name
+        yield from space_keywords(space)
+
     matches = {
-        space["slug"] for space in spaces
-        if any(matches_keyword(text, term) for term in [space["name"], *space_keywords(space)] if term)
+        space["slug"] for space in spaces if any(matches_keyword(text, term) for term in terms(space))
     }
     return matches.pop() if len(matches) == 1 else None
 

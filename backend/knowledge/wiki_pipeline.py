@@ -320,7 +320,7 @@ def _ingest(db, event: WikiIngestRequest, *, reroute: bool):
     durable_space = None
     active_slugs = set()
     if infer_space:
-        spaces = semantic_router.active_spaces(db)
+        spaces = storage.spaces(db, active=True)
         if not spaces:
             return None
         active_slugs = {item["slug"] for item in spaces}
@@ -328,13 +328,14 @@ def _ingest(db, event: WikiIngestRequest, *, reroute: bool):
         semantic_space = None
         if (not durable_space and len(spaces) > 1 and event.use_model and not db.in_transaction
                 and (not turn or not topics.private_turn(turn))):
-            summary = redact_secrets("\n".join(filter(None, (
-                event.summary or closeout_answer or str(event.closeout.get("did") or ""),
-                sample_markdown(report or subtask_content or event.conclusions),
-            ))))
+            # Reuse fully redacted text: sampling can split credential markers from their bodies.
+            summary = "\n".join(filter(None, (
+                event.summary or str(event.closeout.get("answer") or "") or str(event.closeout.get("did") or ""),
+                sample_markdown(content if report or subtask_content else event.conclusions),
+            )))
             semantic_space = semantic_router.match_subtask_wiki_space(title, summary, spaces)
             # The detached main-turn organizer can finish while the matcher is running.
-            spaces = semantic_router.active_spaces(db)
+            spaces = storage.spaces(db, active=True)
             if not spaces:
                 return None
             active_slugs = {item["slug"] for item in spaces}
@@ -439,7 +440,7 @@ def _ingest(db, event: WikiIngestRequest, *, reroute: bool):
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
         if infer_space:
-            live_slugs = {item["slug"] for item in semantic_router.active_spaces(db)}
+            live_slugs = {item["slug"] for item in storage.spaces(db, active=True)}
             live_space = context_domain(live_slugs)
             if space not in live_slugs or (live_space != durable_space and live_space != space):
                 # No writes yet. Re-run once in the new space, without holding a write lock during inference.
