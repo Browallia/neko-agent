@@ -283,6 +283,49 @@ def test_mac_bound_tree_reads_only_its_git_metadata(repo):
     assert "private-data" not in output and binding["owner"] not in output and "real_secret" not in output
 
 
+def test_mac_bound_tree_blocks_shared_git_config_credentials(repo):
+    from backend.runtime import task_workspace
+
+    token = "fixture-token-do-not-expose"
+    subprocess.run(
+        ["git", "config", "remote.origin.url", f"https://user:{token}@example.org/repo.git"],
+        cwd=repo, check=True,
+    )
+    binding = task_workspace.prepare(str(repo.resolve()), 402)
+    tools = LocalTools(
+        binding["path"], {"PATH": "/usr/bin:/bin"}, development=True,
+        git_dir=binding["git_dir"],
+    )
+    shared_config = repo / ".git" / "config"
+    assert shared_config in tools.sensitive_paths
+    assert tools._is_sensitive(shared_config, shared_config.resolve())
+    argv = tools._mac_sandbox(str(repo.parent / "scratch"), tools.base)
+    definitions = [arg for arg in argv if arg.startswith(("GIT", "PRIVATE")) and "=" in arg]
+    assert not any(arg.startswith("GIT") and arg.endswith(f"={shared_config}") for arg in definitions)
+    private = next(arg.split("=", 1)[0] for arg in definitions if arg.endswith(f"={shared_config}"))
+    profile = argv[argv.index("-p") + 1]
+    assert f'(deny file-read* file-write* (subpath (param "{private}")))' in profile
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox")
+def test_mac_bound_tree_cannot_read_tokenized_git_config(repo):
+    from backend.runtime import task_workspace
+
+    token = "fixture-token-do-not-expose"
+    subprocess.run(
+        ["git", "config", "remote.origin.url", f"https://user:{token}@example.org/repo.git"],
+        cwd=repo, check=True,
+    )
+    binding = task_workspace.prepare(str(repo.resolve()), 403)
+    tools = LocalTools(
+        binding["path"], {"PATH": "/usr/bin:/bin"}, development=True,
+        git_dir=binding["git_dir"],
+    )
+    code, output = asyncio.run(tools.run_command_result(f'cat "{repo}/.git/config"'))
+    assert code != 0
+    assert token not in output
+
+
 def test_explicit_worker_sandbox_respects_existing_checkout_policy(repo, monkeypatch):
     from backend.runtime import runners
 

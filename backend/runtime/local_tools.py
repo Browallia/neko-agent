@@ -494,6 +494,10 @@ class LocalTools:
                 home / ".personal-agent/audit",
             }
         )
+        if self.git_dir:
+            # A linked worktree shares this file with its source checkout. It
+            # may contain credential-bearing remote URLs or Git helpers.
+            self.sensitive_paths.add(self.git_dir.parent.parent / "config")
         for source in (os.environ, raw_env):
             for name in _CREDENTIAL_LOCATIONS:
                 for value in source.get(name, "").split(os.pathsep):
@@ -862,7 +866,7 @@ class LocalTools:
             common = self.git_dir.parent.parent
             roots.extend([common / "objects", common / "refs", common / "info"])
             for n, file in enumerate([
-                common, common / "HEAD", common / "config", common / "packed-refs",
+                common, common / "HEAD", common / "packed-refs",
                 self.git_dir, *(self.git_dir / f for f in ("HEAD", "index", "commondir", "gitdir")),
             ]):
                 argv.extend(["-D", f"GIT{n}={file}"])
@@ -889,7 +893,11 @@ class LocalTools:
         profile += r'(deny file-write* (regex #"/\.env[^/]*(/|$)"))' + '\n'
         for n, path in enumerate(sorted(self.sensitive_paths)):
             target = path.resolve()
-            if target.is_relative_to(self.base) or any(target.is_relative_to(root) for root in roots):
+            if (
+                target.is_relative_to(self.base)
+                or (self.git_dir and path == self.git_dir.parent.parent / "config")
+                or any(target.is_relative_to(root) for root in roots)
+            ):
                 argv.extend(["-D", f"PRIVATE{n}={target}"])
                 profile += f'(deny file-read* file-write* (subpath (param "PRIVATE{n}")))\n'
         return [*argv, "-p", profile]
