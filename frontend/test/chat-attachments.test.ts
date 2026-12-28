@@ -363,3 +363,21 @@ test("large image resizing preserves proportions and releases the decoded bitmap
     assert.ok(released);
   } finally { create.mock.restore(); }
 });
+
+test("compression retains the smallest valid result when no pass reaches 4 MiB", async t => {
+  const original = globalThis.createImageBitmap;
+  Object.assign(globalThis, { createImageBitmap: async () => ({ width: 4000, height: 2000, close() {} }) });
+  t.after(() => { Object.assign(globalThis, { createImageBitmap: original }); });
+  const sizes = [31, 6, 8];
+  const canvas = document.createElement("canvas");
+  Object.assign(canvas, {
+    getContext: () => ({ drawImage() {} }),
+    toBlob: (cb: BlobCallback) => cb(new Blob([new Uint8Array(sizes.shift()! << 20)], { type: "image/jpeg" })),
+  });
+  const create = t.mock.method(document, "createElement", () => canvas);
+  try {
+    const saved = await prepareImage({ name: "large.jpg", size: 35 << 20, type: "image/jpeg" } as File);
+    assert.equal(saved.size, 6 << 20);
+    assert.deepEqual(appendAttachments([], [saved]).files, [saved]);
+  } finally { create.mock.restore(); }
+});

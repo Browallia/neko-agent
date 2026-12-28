@@ -309,3 +309,34 @@ for (const [engine, mobile] of [[chromium, false], [chromium, true], [webkit, tr
     }
   });
 }
+
+test("removing an attachment while another image decodes does not restore it", async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(10000);
+  await page.addInitScript(() => {
+    window.createImageBitmap = () => new Promise((_, reject) => {
+      window.finishDecode = () => reject(new Error("unsupported image"));
+    });
+  });
+  await page.route("**/api/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/events") return route.fulfill({ contentType: "text/event-stream", body: ": ready\n\n" });
+    const state = { messages: [], model: "test", models: {}, usage: {} };
+    const fixtures = { "/api/messages": state, "/api/chat/stats": state, "/api/tasks": [], "/api/spaces": [],
+      "/api/briefing": { cards: [] }, "/api/subtasks": { items: [], routes: {} } };
+    return route.fulfill({ json: fixtures[path] ?? { items: [] } });
+  });
+  await page.goto(base);
+  const picker = page.locator('.tools input[type="file"]');
+  await picker.setInputFiles({ name: "first.txt", mimeType: "text/plain", buffer: Buffer.from("draft") });
+  const files = page.locator(".draft-attachments .file");
+  await files.first().waitFor();
+  await picker.setInputFiles({ name: "second.png", mimeType: "image/png", buffer: Buffer.alloc(5 << 20) });
+  await page.waitForFunction(() => !!window.finishDecode);
+  await files.first().click();
+  await page.evaluate(() => window.finishDecode());
+  await files.filter({ hasText: "second.png" }).waitFor();
+  assert.deepEqual(await files.allTextContents(), ["second.png"]);
+});

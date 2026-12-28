@@ -692,7 +692,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
   const [schedulesFailed, setSchedulesFailed] = useState(false);
   const [preparingImages, setPreparingImages] = useState(false);
-  const [files, setFiles] = useState<File[]>([]);
+  const [selection, setFiles] = useState<{ files: File[]; warning?: string }>({ files: [] });
+  const { files } = selection;
+  function replaceFiles(files: File[]) { setFiles({ files }); }
 
   const model = provider === "auto" ? stats?.model : stats?.models[provider];
   const cloud = provider === "auto" ? stats?.cloud : provider === "deepseek";
@@ -712,6 +714,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const proposalPending = useRef(false);
   const [resolvingProposal, setResolvingProposal] = useState<ProposalResolution | null>(null);
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (selection.warning !== undefined) setError(selection.warning);
+  }, [selection]);
   const input = useRef<HTMLTextAreaElement>(null);
   const feed = useRef<HTMLElement>(null);
   const sidebar = useRef<HTMLElement>(null);
@@ -2257,7 +2262,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     dismissDialog(drawer.current);
     composeOccupied.current = true;
     if (replace) {
-      setFiles([]);
+      replaceFiles([]);
       setMentions([]);
       setPluginDraft({});
     }
@@ -2474,9 +2479,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         if (file !== next) compressed++;
       }
       if (generation !== authGeneration.current) return;
-      const result = appendAttachments(files, prepared);
-      setFiles(result.files);
-      setError(result.warning);
+      setFiles(prev => appendAttachments(prev.files, prepared));
       if (compressed) setToast({ message: tr("已自动压缩 {0} 张大图", compressed) });
     } finally {
       setPreparingImages(false);
@@ -2501,7 +2504,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     if (!override) {
       chatScroll.current?.scrollToBottom("instant");
       setDraft("");
-      setFiles([]);
+      replaceFiles([]);
       setQuote(undefined);
       setMentions([]);
       setPluginDraft({});
@@ -4111,7 +4114,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               pluginTextTooLong={!!pluginDraft.reference && Array.from(withPluginQuote(draft.trim(), pluginDraft.reference, dispatchPrefix)).length > CHAT_TEXT_LIMIT}
               disabled={preparingImages || changing || versionUpdate.switchingNow || !model || Boolean(exhausted && !canFallback)}
               input={input} failedChat={failedChat}
-              onQuote={setQuote} onFiles={setFiles} onDraft={setDraft}
+              onQuote={setQuote} onFiles={replaceFiles} onDraft={setDraft}
               chooseAttachments={chooseAttachments}
               removeFailed={(index) => setFailedChat((current) => current.filter((_, i) => i !== index))}
               send={send}

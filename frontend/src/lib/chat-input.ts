@@ -10,6 +10,7 @@ export async function prepareImage(file: File): Promise<File> {
   if (file.size <= 4 * 1024 * 1024 || !/^image\/(jpeg|png)$/.test(file.type) ||
       typeof createImageBitmap !== "function") return file;
   let bitmap: ImageBitmap | undefined;
+  let best = file;
   try {
     bitmap = await createImageBitmap(file);
     const canvas = document.createElement("canvas");
@@ -22,14 +23,15 @@ export async function prepareImage(file: File): Promise<File> {
       context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
       const blob = await new Promise<Blob | null>(resolve =>
         canvas.toBlob(resolve, file.type === "image/png" ? "image/webp" : "image/jpeg", quality));
-      if (blob && blob.size > 0 && blob.size < file.size && blob.size <= 4 * 1024 * 1024) {
+      if (blob && blob.size > 0 && blob.size < best.size && blob.size <= MAX_ATTACHMENT_BYTES) {
         const extension = blob.type === "image/webp" ? "webp" : blob.type === "image/png" ? "png" : "jpg";
-        return new File([blob], file.name.replace(/\.[^.]+$/, "") + "." + extension, { type: blob.type });
+        best = new File([blob], file.name.replace(/\.[^.]+$/, "") + "." + extension, { type: blob.type });
+        if (best.size <= 4 * 1024 * 1024) break;
       }
     }
   } catch { /* Unsupported or malformed images still go through the normal size checks. */ }
   finally { bitmap?.close(); }
-  return file;
+  return best;
 }
 
 export function clipboardImages(data: Pick<DataTransfer, "items" | "files">): File[] {
