@@ -87,7 +87,7 @@ def markdown_artifact(
     except OSError as exc:
         if exc.errno == errno.ENAMETOOLONG:
             raise HTTPException(400, "Markdown 路径过长") from exc
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.ENXIO):
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.ENXIO, errno.EINVAL):
             raise HTTPException(403, "只能预览可访问的普通 Markdown 文件") from exc
         raise
 

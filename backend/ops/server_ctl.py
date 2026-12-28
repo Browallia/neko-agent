@@ -377,9 +377,12 @@ async def schedule(path, server, policy, options, *, app=None):
                     "close_fds": True,
                     "pass_fds": (fd,),
                 }
-            await asyncio.create_subprocess_exec(
-                server["python_executable"], "-m", "backend.ops.server_ctl",
-                "_helper", helper_arg, json.dumps(options),
+            await asyncio.to_thread(
+                subprocess.Popen,
+                [
+                    server["python_executable"], "-m", "backend.ops.server_ctl",
+                    "_helper", helper_arg, json.dumps(options),
+                ],
                 cwd=server["cwd"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                 env={**os.environ, "_NEKO_RESTART_POLICY": json.dumps(policy)},
                 **spawn_kwargs,

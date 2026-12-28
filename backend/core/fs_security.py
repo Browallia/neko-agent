@@ -386,7 +386,7 @@ def is_owned_by_current_user(
                 info = path.lstat()
             else:
                 return False
-        return info.st_uid == os.geteuid()
+        return info.st_uid == os.getuid()
     try:
         owner_sid, _ = _inspect_windows_acl(path, fd)
     except OSError:
