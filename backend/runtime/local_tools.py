@@ -10,9 +10,11 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -101,6 +103,63 @@ _COMMAND_RUNTIME = (
     "/etc/pki",
 )
 _VIRTUAL_PATHS = (Path("/dev"), Path("/proc"), Path("/sys"))
+
+# Only on-disk format settings, with closed value sets as well as exact keys.
+# In particular, never copy an arbitrary extensions.* value (e.g. a remote name).
+_GIT_BOOLEANS = frozenset({"true", "false"})
+_GIT_BOOLEAN_ALIASES = dict.fromkeys(("yes", "on", "1"), "true") | dict.fromkeys(("no", "off", "0", ""), "false")
+_GIT_PROXY_CONFIG = {
+    "core.repositoryformatversion": {"0", "1"},
+    "core.filemode": _GIT_BOOLEANS,
+    "core.bare": _GIT_BOOLEANS,
+    "core.ignorecase": _GIT_BOOLEANS,
+    "core.precomposeunicode": _GIT_BOOLEANS,
+    "extensions.objectformat": {"sha1", "sha256"},
+    "extensions.refstorage": {"files", "reftable"},
+    "extensions.preciousobjects": _GIT_BOOLEANS,
+}
+_GIT_PROXY_DIRS = ("objects", "refs", "info", "reftable")
+_GIT_PROXY_COMMON_FILES = ("packed-refs", "shallow")
+_GIT_PROXY_ADMIN_FILES = ("index",)
+
+# Set the overrides for Git, not the shell: a command may cd, chain commands,
+# or initialize a separate repository. This shim is for discovery, not security;
+# Seatbelt still protects the originals if the shim or its overrides are bypassed.
+_GIT_PROXY_SHIM = r'''
+real_git=/usr/bin/git
+args=("$@")
+if [[ -n ${GIT_DIR+x}${GIT_COMMON_DIR+x}${GIT_WORK_TREE+x} ]]; then
+    exec "$real_git" "${args[@]}"
+fi
+export GIT_CONFIG_NOSYSTEM=1
+original=$(pwd -P) || exit 1
+while (( $# )); do
+    case "$1" in
+        -C) dir=${2-}; [[ $# -ge 2 ]] || break
+            if [[ -n $dir ]]; then
+                if [[ $dir != /* ]]; then dir=./$dir; fi
+                CDPATH= cd -P -- "$dir" || exit 1
+            fi
+            shift 2 ;;
+        -c|--config-env) [[ $# -ge 2 ]] || break; shift 2 ;;
+        --config-env=*|--no-pager|-P|--paginate|-p|--no-optional-locks|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs) shift ;;
+        --git-dir*|--work-tree*|--bare|init|clone) break ;;
+        -*) break ;;
+        *) probe=$(pwd -P) || exit 1
+           while [[ $probe == "$base" || $probe == "$base/"* ]]; do
+               if [[ $probe == "$base" ]]; then
+                   export GIT_DIR="$admin" GIT_COMMON_DIR="$common" GIT_WORK_TREE="$base"
+                   break
+               fi
+               if [[ -e $probe/.git || -L $probe/.git ]]; then break; fi
+               probe=${probe%/*}
+           done
+           break ;;
+    esac
+done
+cd -- "$original" || exit 1
+exec "$real_git" "${args[@]}"
+'''
 
 _DANGER = re.compile(
     r"\b(?:mkfs(?:\.\w+)?|shutdown|reboot|poweroff|halt|init\s+[06]|telinit\s+[06]|wipefs)\b"
@@ -450,9 +509,18 @@ class LocalTools:
     """High-leverage local primitives with secret-file and dangerous-command guardrails."""
 
     def __init__(self, workdir: str | Path, env: dict[str, str] | None = None, *, development=False, git_dir=None):
-        self.git_dir = Path(git_dir) if git_dir else None
         self.development = development
         self.base = Path(workdir).expanduser().resolve()
+        self.git_dir = (self.base / Path(git_dir).expanduser()).resolve() if git_dir else None
+        self._git_admin, self._git_common = self._git_metadata()
+        self._git_private: set[Path] = set()
+        if self._git_common is not None:
+            self._git_private.add(self._git_common / "config")
+            if self._git_admin == self._git_common:
+                self._git_private.add(self.base / ".git" / "config")
+            assert self._git_admin is not None
+            self._git_private.add(self._git_admin / "config.worktree")
+        self._git_private.update(path.resolve() for path in tuple(self._git_private))
         home = Path.home()
         raw_env = dict(os.environ if env is None else env)
         self.secret_paths = {
@@ -494,10 +562,7 @@ class LocalTools:
                 home / ".personal-agent/audit",
             }
         )
-        if self.git_dir:
-            # A linked worktree shares this file with its source checkout. It
-            # may contain credential-bearing remote URLs or Git helpers.
-            self.sensitive_paths.add(self.git_dir.parent.parent / "config")
+        self.sensitive_paths.update(self._git_private)
         for source in (os.environ, raw_env):
             for name in _CREDENTIAL_LOCATIONS:
                 for value in source.get(name, "").split(os.pathsep):
@@ -541,6 +606,41 @@ class LocalTools:
         }
 
         self.env = environment(self.env, development)
+
+    def _git_metadata(self) -> tuple[Path | None, Path | None]:
+        dotgit = self.base / ".git"
+        if self.git_dir is None:
+            if dotgit.is_dir():
+                admin = dotgit.resolve()
+                return admin, admin
+            return None, None
+        admin = self.git_dir
+        error = "无效的 Git 工作树元数据目录"
+        if not admin.is_dir():
+            raise ValueError(error)
+        if dotgit.is_dir() and admin == dotgit.resolve():
+            return admin, admin
+        if admin.parent.name != "worktrees":
+            raise ValueError(error)
+        common = admin.parent.parent
+        try:
+            marker = admin / "commondir"
+            if (
+                marker.is_symlink()
+                or not marker.is_file()
+                or (admin / os.fsdecode(marker.read_bytes()).rstrip("\r\n")).resolve(strict=True) != common
+            ):
+                raise ValueError(error)
+            backlink = admin / "gitdir"
+            if (
+                backlink.is_symlink()
+                or not backlink.is_file()
+                or (admin / os.fsdecode(backlink.read_bytes()).rstrip("\r\n")).resolve(strict=True) != dotgit
+            ):
+                raise ValueError(error)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(error) from exc
+        return admin, common
 
     def _candidate_env_files(self, directory: Path | None = None) -> list[Path]:
         dirs = [config.PROJECT_ROOT, config.ROOT, self.base]
@@ -822,18 +922,106 @@ class LocalTools:
         shell = ["/bin/bash", "--noprofile", "--norc", "-c", command]
         if self.development and sys.platform == "darwin":
             with tempfile.TemporaryDirectory(prefix="neko-command-") as tmp:
-                scratch = str(await asyncio.to_thread(Path(tmp).resolve))
-                argv = await asyncio.to_thread(self._mac_sandbox, scratch, directory)
-                child = {k: self.env[k] for k in (*TOOL_ROOTS, "PATH", "LANG", "LC_ALL", "GIT_TERMINAL_PROMPT",
-                         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
-                         if k in self.env}
-                child.update(HOME=scratch, TMPDIR=scratch, GIT_OPTIONAL_LOCKS="0")
+                argv, child = await asyncio.to_thread(self._mac_command, Path(tmp), directory)
                 return await self._spawn([*argv, *shell], directory, child, timeout, cancel_event)
         argv = await asyncio.to_thread(self._command_sandbox)
         return await self._spawn([*argv, "--chdir", str(directory), "--", *shell],
                                  directory, self.env, timeout, cancel_event)
 
-    def _mac_sandbox(self, scratch, directory):
+    def _git_proxy_entries(self):
+        common, admin = self._git_common, self._git_admin
+        if common is None or admin is None:
+            return
+        for folder, names, is_dir in (
+            (common, _GIT_PROXY_DIRS, True),
+            (common, _GIT_PROXY_COMMON_FILES, False),
+            (admin, _GIT_PROXY_ADMIN_FILES, False),
+        ):
+            for name in names:
+                path = folder / name
+                if not path.is_symlink() and (path.is_dir() if is_dir else path.is_file()):
+                    yield path, is_dir
+
+    def _write_git_proxy_config(self, target: Path, scratch: Path) -> None:
+        assert self._git_common is not None
+        source = self._git_common / "config"
+        sections: dict[str, dict[str, str]] = {}
+        if source.is_file():
+            # Use Git's parser without loading includes, templates or helpers.
+            # Never include Git's diagnostics or original values in errors/output.
+            try:
+                result = subprocess.run(
+                    ["/usr/bin/git", "config", "--file", str(source),
+                     "--no-includes", "--null", "--list"],
+                    cwd=scratch, env={"HOME": str(scratch), "PATH": "/usr/bin:/bin"},
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=5, check=True,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ValueError("无法净化 Git 仓库配置") from exc
+            for entry in result.stdout.decode("utf-8", errors="replace").split("\0"):
+                key, separator, value = entry.partition("\n")
+                allowed = _GIT_PROXY_CONFIG.get(key)
+                if allowed is None:
+                    continue
+                # Git also recognizes implicit booleans and these spellings.
+                if allowed is _GIT_BOOLEANS:
+                    value = value.lower() if separator else "true"
+                    value = _GIT_BOOLEAN_ALIASES.get(value, value)
+                if value in allowed:
+                    section, name = key.split(".")
+                    sections.setdefault(section, {})[name] = value
+        target.write_text("".join(
+            f"[{section}]\n" + "".join(f"\t{name} = {value}\n" for name, value in values.items())
+            for section, values in sections.items()
+        ), encoding="utf-8")
+        target.chmod(0o444)
+
+    def _make_git_proxy(self, scratch: Path) -> Path | None:
+        if self._git_common is None or self._git_admin is None:
+            return None
+        proxy = scratch / "git-proxy"
+        common = proxy / "common"
+        common.mkdir(parents=True)
+        admin = common
+        if self._git_admin != self._git_common:
+            admin = proxy / "admin"
+            admin.mkdir()
+            (admin / "commondir").write_text("../common\n", encoding="utf-8")
+        for source, is_dir in self._git_proxy_entries():
+            folder = admin if source.parent != self._git_common else common
+            (folder / source.name).symlink_to(source, target_is_directory=is_dir)
+        # Git interprets a symlinked HEAD itself as a symbolic ref. An
+        # absolute symlink to the original HEAD would fail repository discovery.
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(self._git_admin / "HEAD", flags), "rb") as head:
+            if not stat.S_ISREG(os.fstat(head.fileno()).st_mode):
+                raise ValueError("无效的 Git HEAD")
+            data = head.read(4097)
+        if len(data) > 4096:
+            raise ValueError("无效的 Git HEAD")
+        (admin / "HEAD").write_bytes(data)
+        self._write_git_proxy_config(common / "config", scratch)
+        shim = proxy / "git"
+        settings = {"base": self.base, "admin": admin, "common": common}
+        shim.write_text("#!/bin/bash\n" + "".join(
+            f"{key}={shlex.quote(str(value))}\n" for key, value in settings.items()
+        ) + _GIT_PROXY_SHIM, encoding="utf-8")
+        shim.chmod(0o555)
+        return proxy
+
+    def _mac_command(self, scratch: Path, directory: Path):
+        scratch = scratch.resolve()
+        proxy = self._make_git_proxy(scratch)
+        child = {k: self.env[k] for k in (*TOOL_ROOTS, "PATH", "LANG", "LC_ALL", "GIT_TERMINAL_PROMPT",
+                 "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
+                 if k in self.env}
+        child.update(HOME=str(scratch), TMPDIR=str(scratch), GIT_OPTIONAL_LOCKS="0")
+        if proxy is not None:
+            child["PATH"] = str(proxy) + os.pathsep + child["PATH"]
+        return self._mac_sandbox(scratch, directory, proxy), child
+
+    def _mac_sandbox(self, scratch, directory, proxy: Path | None = None):
         # Never interpolate paths into Scheme. No fallback to an unrestricted shell.
         argv = ["/usr/bin/sandbox-exec", "-D", f"WORK={self.base}", "-D", f"TEMP={scratch}"]
         profile = r"""
@@ -850,11 +1038,8 @@ class LocalTools:
 (allow file-read* file-write* (subpath (param "WORK")) (subpath (param "TEMP")) (literal "/dev/null"))
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")
                    (global-name "com.apple.dnssd.service"))
-(deny file-write* (regex #"/\.git(/|$)"))
 (deny file-read* file-write* (regex #"/(\.ssh|\.npmrc|\.netrc|\.aws)(/|$)"))
 """
-        # Grant only host-selected toolchains and the validated checkout's Git metadata.
-        # Never follow a .git pointer supplied by a command or read other worktrees.
         # Cargo keeps registry credentials next to bin. Expose the executables only.
         roots = [Path(self.env[k]).resolve() for k in ("JAVA_HOME", "GOROOT") if k in self.env]
         for name in ("CARGO_HOME", "VOLTA_HOME"):
@@ -862,20 +1047,27 @@ class LocalTools:
                 roots.append(Path(self.env[name]).resolve() / "bin")
         if "VOLTA_HOME" in self.env:
             roots.append(Path(self.env["VOLTA_HOME"]).resolve() / "tools")
-        if self.git_dir:
-            common = self.git_dir.parent.parent
-            roots.extend([common / "objects", common / "refs", common / "info"])
-            for n, file in enumerate([
-                common, common / "HEAD", common / "packed-refs",
-                self.git_dir, *(self.git_dir / f for f in ("HEAD", "index", "commondir", "gitdir")),
-            ]):
-                argv.extend(["-D", f"GIT{n}={file}"])
-                profile += f'(allow file-read* (literal (param "GIT{n}")))\n'
         for n, root in enumerate(roots):
             if root == Path("/") or root == Path.home() or self._is_sensitive(root, root):
                 continue
             argv.extend(["-D", f"READ{n}={root}"])
             profile += f'(allow file-read* (subpath (param "READ{n}")))\n'
+
+        if self._git_common is not None:
+            argv.extend(["-D", f"GIT_ORIGINAL={self._git_common}", "-D", f"GIT_ENTRY={self.base / '.git'}"])
+            profile += '(deny file-write* (subpath (param "GIT_ORIGINAL")) (subpath (param "GIT_ENTRY")))\n'
+            if self._git_admin != self._git_common:
+                # Allow only the bound metadata, even if a broader allow above
+                # happens to cover the source checkout's Git directory.
+                profile += '(deny file-read-data (subpath (param "GIT_ORIGINAL")))\n'
+            for n, (path, is_dir) in enumerate(self._git_proxy_entries()):
+                argv.extend(["-D", f"GIT{n}={path}"])
+                profile += f'(allow file-read* ({"subpath" if is_dir else "literal"} (param "GIT{n}")))\n'
+        else:
+            profile += r'(deny file-write* (regex #"/\.git(/|$)"))' + '\n'
+        if proxy is not None:
+            argv.extend(["-D", f"GIT_PROXY={proxy}"])
+            profile += '(deny file-write* (subpath (param "GIT_PROXY")))\n'
 
         # Deny env files by default, including newly created ones. Only a verified,
         # non-secret template gets a read exception for its exact path.
@@ -891,15 +1083,18 @@ class LocalTools:
                 exceptions.append(f'(require-not (literal (param "{key}")))')
         profile += r'(deny file-read* (require-all (regex #"/\.env[^/]*(/|$)") ' + " ".join(exceptions) + '))\n'
         profile += r'(deny file-write* (regex #"/\.env[^/]*(/|$)"))' + '\n'
-        for n, path in enumerate(sorted(self.sensitive_paths)):
+        private = set(self._git_private)
+        private.update(path.resolve() for path in self._git_private)
+        for path in self.sensitive_paths:
             target = path.resolve()
             if (
                 target.is_relative_to(self.base)
-                or (self.git_dir and path == self.git_dir.parent.parent / "config")
                 or any(target.is_relative_to(root) for root in roots)
             ):
-                argv.extend(["-D", f"PRIVATE{n}={target}"])
-                profile += f'(deny file-read* file-write* (subpath (param "PRIVATE{n}")))\n'
+                private.add(target)
+        for n, path in enumerate(sorted(private)):
+            argv.extend(["-D", f"PRIVATE{n}={path}"])
+            profile += f'(deny file-read* file-write* (subpath (param "PRIVATE{n}")))\n'
         return [*argv, "-p", profile]
 
     async def _spawn(self, argv, directory, env, limit, cancel_event):

@@ -4,7 +4,7 @@ name: CI
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, fix/macos-sandbox-sanitized-git-config]
 
 permissions:
   contents: read
@@ -40,6 +40,30 @@ jobs:
         run: |
           test_home=$(mktemp -d "$RUNNER_TEMP/neko-tests.XXXXXX")
           PERSONAL_AGENT_HOME="$test_home" python -m pytest -q
+
+  macos-sandbox:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install sandbox test dependencies
+        run: >-
+          python -m pip install -c requirements.txt pytest fastapi httpx
+          python-dotenv python-multipart mcp beautifulsoup4 jsonschema PyYAML tinycss2
+      - name: Test macOS Seatbelt
+        run: |
+          test "$(uname -s)" = Darwin
+          test -x /usr/bin/sandbox-exec
+          test_home=$(mktemp -d "$RUNNER_TEMP/neko-tests.XXXXXX")
+          PERSONAL_AGENT_HOME="$test_home" python -m pytest -v tests/orchestration/test_development.py
 
   frontend:
     runs-on: ubuntu-latest

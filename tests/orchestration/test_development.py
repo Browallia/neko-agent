@@ -2,8 +2,10 @@
 
 import asyncio
 import os
+import shlex
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -269,18 +271,24 @@ def test_mac_developer_reads(repo, monkeypatch):
 def test_mac_bound_tree_reads_only_its_git_metadata(repo):
     from backend.runtime import task_workspace
 
+    token = "fixture-token-do-not-expose"
+    subprocess.run(["git", "config", "remote.origin.url", f"https://user:{token}@example.org/repo.git"],
+                   cwd=repo, check=True)
     binding = task_workspace.prepare(str(repo.resolve()), 401)
+    original = shlex.quote(str(repo / ".git" / "config"))
     tools = LocalTools(binding["path"], {"PATH": "/usr/bin:/bin"}, development=True, git_dir=binding["git_dir"])
     (repo / "private").write_text("private-data")
     (tools.base / ".env.example").write_text("API_TOKEN=real_secret")
     code, output = asyncio.run(tools.run_command_result(
-        'git status --short && git diff && git rev-parse HEAD && '
+        'git status --short && git diff && git rev-parse HEAD && git config --list && '
+        f'! cat {original} && ! git config --file {original} --list && '
         '! cat .env.example && '
         f'! cat "{repo}/private" && ! touch "{repo}/.git/forbidden" && '
         f'! cat "{binding["git_dir"]}/neko-task.json"'
     ))
     assert code == 0 and binding["base_sha"] in output, output
     assert "private-data" not in output and binding["owner"] not in output and "real_secret" not in output
+    assert token not in output and "remote.origin.url" not in output
 
 
 def test_mac_bound_tree_blocks_shared_git_config_credentials(repo):
@@ -296,7 +304,7 @@ def test_mac_bound_tree_blocks_shared_git_config_credentials(repo):
         binding["path"], {"PATH": "/usr/bin:/bin"}, development=True,
         git_dir=binding["git_dir"],
     )
-    shared_config = repo / ".git" / "config"
+    shared_config = (repo / ".git" / "config").resolve()
     assert shared_config in tools.sensitive_paths
     assert tools._is_sensitive(shared_config, shared_config.resolve())
     argv = tools._mac_sandbox(str(repo.parent / "scratch"), tools.base)
@@ -307,23 +315,173 @@ def test_mac_bound_tree_blocks_shared_git_config_credentials(repo):
     assert f'(deny file-read* file-write* (subpath (param "{private}")))' in profile
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox")
-def test_mac_bound_tree_cannot_read_tokenized_git_config(repo):
+@pytest.fixture(params=["linked", "ordinary"])
+def git_proxy_checkout(repo, request):
     from backend.runtime import task_workspace
 
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+    (repo / "tracked.txt").write_text("original\n")
+    git("add", "tracked.txt")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "tracked")
+    head = git("rev-parse", "HEAD")
+    if request.param == "linked":
+        binding = task_workspace.prepare(str(repo.resolve()), 403)
+        work, admin = binding["path"], binding["git_dir"]
+    else:
+        work, admin = repo, None
+    base = Path(work).resolve()
+    # Apple's Git may set this by default; the fixture supplies its own value.
+    result = subprocess.run(["git", "config", "--local", "--unset-all", "core.precomposeunicode"], cwd=repo)
+    assert result.returncode in (0, 5)
     token = "fixture-token-do-not-expose"
-    subprocess.run(
-        ["git", "config", "remote.origin.url", f"https://user:{token}@example.org/repo.git"],
-        cwd=repo, check=True,
+    original = repo.resolve() / ".git" / "config"
+    # Place the real content in WORK, where Seatbelt would otherwise allow reads.
+    target = base / "secret-settings"
+    original.rename(target)
+    original.symlink_to(target)
+    (base / "git-config-alias").symlink_to(original)
+    include = base / "outside-config"
+    include.write_text("[core]\nprecomposeunicode=true\n")
+    with target.open("a") as file:
+        file.write(f"""
+[core]
+    ignoreCase
+    precomposeUnicode = {token}
+    sshCommand = {token}
+    askPass = {token}
+    hooksPath = {token}
+    fsmonitor = {token}
+[extensions]
+    worktreeConfig = true
+    preciousObjects = true
+    partialClone = {token}
+[remote "origin"]
+    url = https://user:{token}@example.org/repo.git
+[url "https://user:{token}@example.org/repo.git"]
+    insteadOf = example
+[http]
+    extraHeader = Authorization: {token}
+[credential]
+    helper = {token}
+[include]
+    path = {include}
+[includeIf "gitdir:/**"]
+    path = {include}
+""")
+    worktree_config = (Path(admin) if admin else original.parent) / "config.worktree"
+    worktree_config.write_text(f"[remote \"origin\"]\nurl={token}\n")
+    (base / "tracked.txt").write_text("changed-in-worktree\n")
+    (base / "sub").mkdir()
+    tools = LocalTools(work, {"PATH": "/usr/bin:/bin", "GIT_DIR": "/ignored"},
+                       development=True, git_dir=admin)
+    return SimpleNamespace(tools=tools, head=head, token=token, original=original, target=target,
+                           worktree_config=worktree_config)
+
+
+_GIT_PROXY_READS = (
+    'git status --short && git -C sub rev-parse --show-prefix && '
+    'git diff && git rev-parse HEAD && git config --list && '
+    'git rev-parse --absolute-git-dir && git rev-parse --git-common-dir && '
+    'git rev-parse --show-toplevel'
+)
+_GIT_PROXY_CHILD_REPO = (
+    'git init -q child && cd child && git config demo.scope child && '
+    'test "$(git config demo.scope)" = child && test "$(git rev-parse --git-dir)" = .git'
+)
+
+
+def _assert_git_proxy_reads(checkout, output):
+    assert " M tracked.txt" in output
+    assert "sub/" in output.splitlines()
+    assert "+changed-in-worktree" in output
+    assert checkout.head in output.splitlines()
+    assert "core.ignorecase=true" in output
+    assert "core.repositoryformatversion=0" in output
+    assert "extensions.preciousobjects=true" in output
+    for forbidden in (checkout.token, "remote.", "url.", "http.", "credential.", "include",
+                      "core.sshcommand", "core.askpass", "core.hookspath", "core.fsmonitor",
+                      "core.precomposeunicode", "extensions.partialclone", "extensions.worktreeconfig"):
+        assert forbidden not in output
+
+
+def test_mac_git_proxy_config_and_environment(git_proxy_checkout, tmp_path):
+    checkout = git_proxy_checkout
+    tools = checkout.tools
+    scratch = (tmp_path / "scratch").resolve()
+    scratch.mkdir()
+    argv, env = tools._mac_command(scratch, tools.base)
+    proxy = scratch / "git-proxy"
+    common = proxy / "common"
+    admin = proxy / "admin" if tools.git_dir else common
+    assert not {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"} & env.keys()
+    assert env["GIT_OPTIONAL_LOCKS"] == "0"
+    assert env["PATH"].split(os.pathsep)[0] == str(proxy)
+    assert (common / "objects").resolve() == checkout.original.parent / "objects"
+    original_admin = tools.git_dir or checkout.original.parent
+    assert (admin / "index").resolve() == original_admin / "index"
+    assert (admin / "HEAD").read_bytes() == (original_admin / "HEAD").read_bytes()
+    assert not (admin / "HEAD").is_symlink()
+    assert not (admin / "gitdir").exists()
+    config_text = (common / "config").read_text()
+    assert checkout.token not in config_text and not (common / "config").is_symlink()
+    assert not (common / "config").stat().st_mode & 0o222
+    definitions = dict(arg.split("=", 1) for arg in argv if "=" in arg and not arg.startswith("("))
+    profile = argv[argv.index("-p") + 1]
+    assert definitions["GIT_PROXY"] == str(proxy)
+    assert '(deny file-write* (subpath (param "GIT_PROXY")))' in profile
+    for path in (checkout.original, checkout.target, checkout.worktree_config):
+        key = next(key for key, value in definitions.items() if key.startswith("PRIVATE") and value == str(path))
+        assert f'(deny file-read* file-write* (subpath (param "{key}")))' in profile
+        assert path in tools.sensitive_paths
+        assert tools._is_sensitive(path, path.resolve())
+    assert tools._is_sensitive(tools.base / "git-config-alias", checkout.target)
+    output = subprocess.check_output(
+        ["/bin/bash", "--noprofile", "--norc", "-c", _GIT_PROXY_READS + " && " + _GIT_PROXY_CHILD_REPO],
+        cwd=tools.base, env=env, text=True,
     )
-    binding = task_workspace.prepare(str(repo.resolve()), 403)
-    tools = LocalTools(
-        binding["path"], {"PATH": "/usr/bin:/bin"}, development=True,
-        git_dir=binding["git_dir"],
-    )
-    code, output = asyncio.run(tools.run_command_result(f'cat "{repo}/.git/config"'))
-    assert code != 0
-    assert token not in output
+    _assert_git_proxy_reads(checkout, output)
+    assert output.splitlines()[-3:] == [str(admin), str(common), str(tools.base)]
+
+
+def test_mac_git_metadata_normalizes_relative_admin_and_validates_common(repo):
+    from backend.runtime import task_workspace
+
+    binding = task_workspace.prepare(str(repo.resolve()), 404)
+    base = Path(binding["path"])
+    admin = Path(binding["git_dir"])
+    alias = repo.parent / "admin-alias"
+    alias.symlink_to(admin)
+    supplied = "./" + os.path.relpath(alias, base)
+    tools = LocalTools(base, development=True, git_dir=supplied)
+    assert tools.git_dir == admin.resolve()
+    argv = tools._mac_sandbox(repo.parent.resolve() / "scratch", base)
+    assert f"GIT_ORIGINAL={(repo / '.git').resolve()}" in argv
+    assert any(arg.startswith("GIT") and arg.endswith(f"={admin / 'index'}") for arg in argv)
+    (admin / "commondir").write_text(str(repo.parent.resolve()) + "\n")
+    with pytest.raises(ValueError, match="无效的 Git"):
+        LocalTools(base, development=True, git_dir=supplied)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox")
+def test_mac_bound_tree_cannot_read_tokenized_git_config(git_proxy_checkout):
+    checkout = git_proxy_checkout
+    run = checkout.tools.run_command_result
+    code, output = asyncio.run(run(_GIT_PROXY_READS + " && " + _GIT_PROXY_CHILD_REPO))
+    assert code == 0, output
+    _assert_git_proxy_reads(checkout, output)
+    for path in (checkout.original, checkout.target, checkout.tools.base / "git-config-alias",
+                 checkout.worktree_config):
+        quoted = shlex.quote(str(path))
+        for command in (f"cat {quoted}", f"git config --file {quoted} --list"):
+            code, output = asyncio.run(run(command))
+            assert code != 0 and checkout.token not in output
+    code, output = asyncio.run(run("git config --local demo.forbidden true"))
+    assert code != 0 and checkout.token not in output
+    code, output = asyncio.run(run('touch "$(git rev-parse --absolute-git-dir)/forbidden"'))
+    assert code != 0, output
 
 
 def test_explicit_worker_sandbox_respects_existing_checkout_policy(repo, monkeypatch):
