@@ -24,7 +24,7 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
             )
         return None
 
-    if provider in ("agy", "codex", "claude", "dsh") or runtime_registry.is_profile(provider):
+    if provider in ("agy", "codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider):
         async def reserve_bridge(prepared_messages):
             return await reserve(prepared_messages, [])
 

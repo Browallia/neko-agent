@@ -57,7 +57,7 @@ LEGACY_CHAT_DOMAIN = "仅聊天"
 CALLBACK_PREFIX = "【后台子任务回传"
 SUMMARY_HEADING = "## Conversation summary"
 
-NATIVE_PROVIDERS = ("codex", "claude", "dsh")
+NATIVE_PROVIDERS = ("codex", "claude", "copilot", "dsh")
 NATIVE_SESSION_FIELDS = (
     "id", "key", "last_mid", "cb_revs", "ledger_hash", "seen_wikis", "last_active_at", "scope",
     "behavior_hash", "skills_hash",
@@ -89,6 +89,7 @@ DEFAULT_SETTINGS = {
     "agy_model": "",
     "codex_model": "",
     "claude_model": "",
+    "copilot_model": "",
     "dsh_model": "",
     "main_effort": "",
     "codex_effort": "",

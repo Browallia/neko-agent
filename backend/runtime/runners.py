@@ -25,6 +25,7 @@ from backend.runtime import (
     closeout,
     codex_catalog,
     codex_deepseek,
+    copilot_catalog,
     dsh_catalog,
     mcp_tools,
 )
@@ -93,6 +94,9 @@ def _builtin_routes() -> dict[str, list[str]]:
     if claude_adapter is not None and claude_adapter.is_configured():
         claude_models = [config.CLAUDE_DEFAULT_MODEL, "claude-sonnet-4-6", "claude-opus-4-6"]
         models["claude"] = list(dict.fromkeys(filter(None, claude_models)))
+    copilot_adapter = adapters.get_adapter("copilot")
+    if copilot_adapter is not None and copilot_adapter.is_configured():
+        models["copilot"] = copilot_catalog.choices()
     if (dsh := adapters.get_adapter("dsh")) is not None and dsh.is_configured():
         models["dsh"] = dsh_catalog.choices()
     ollama = [
@@ -824,14 +828,28 @@ async def run_claude(
     provider = task.get("target_provider", "claude")
     adapter = adapters.get_adapter(provider)
     is_dsh = provider == "dsh"
-    label = "DeepSeek DSH" if is_dsh else "Claude Code"
+    is_copilot = provider == "copilot"
+    label = (
+        "DeepSeek DSH"
+        if is_dsh
+        else "GitHub Copilot"
+        if is_copilot
+        else "Claude Code"
+    )
     if adapter is None or (not is_dsh and not adapter.is_configured()):
         return RunnerResult(text=None, error=f"未配置 {label}")
     started = time.monotonic()
     workdir = _safe_workdir(task.get("workdir"))
     prompt, fallback_prompt, language_rule = _native_worker_prompt(task, context_messages)
 
-    model = (task.get("target_model") or "").strip() or (dsh_catalog.choices()[0] if is_dsh else config.CLAUDE_DEFAULT_MODEL)
+    default_model = (
+        dsh_catalog.choices()[0]
+        if is_dsh
+        else copilot_catalog.choices()[0]
+        if is_copilot
+        else config.CLAUDE_DEFAULT_MODEL
+    )
+    model = (task.get("target_model") or "").strip() or default_model
     raw_effort = (task.get("target_effort") or "").strip()
     effort = ""
     if raw_effort:
@@ -874,7 +892,11 @@ async def run_claude(
             )
         ),
     )
-    meta: dict[str, Any] = {"workdir": workdir, "sandbox": sandbox, "adapter": "dsh" if is_dsh else "claude-bare"}
+    meta: dict[str, Any] = {
+        "workdir": workdir,
+        "sandbox": sandbox,
+        "adapter": "dsh" if is_dsh else "copilot-acp" if is_copilot else "claude-bare",
+    }
     completed_turns: list[str] = []
     chunks: list[str] = []
     tokens: int | None = None
@@ -1399,7 +1421,7 @@ async def run_subtask(
             on_delta=on_delta,
             control=control,
         )
-    if provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider):
+    if provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider):
         runner = run_codex if provider == "codex" or runtime_registry.is_profile(provider) else run_claude
         options = dict(on_step=on_step, on_delta=on_delta, control=control)
         dsh_readonly = provider == "dsh" and str(task.get("task_mode") or "").strip().lower() in (

@@ -374,7 +374,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         if round_idx < round_limit - 1 and not (provider == "ollama" and images):
             round_tools = (round_tools or []) + web_registry.schemas()
         mcp_ctx = None
-        if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) and round_tools is not None:
+        if (provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider)) and round_tools is not None:
             turn_serial = {
                 "id": turn.get("id"),
                 "domain": turn.get("domain"),
@@ -416,7 +416,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 mid=turn["id"], turn_start=turn_start, **cold_background,
             )}
                if native else {}),
-            **({"steer_hook": steer_hook} if (provider in ("codex", "dsh") or runtime_registry.is_profile(provider)) and steer_hook else {}),
+            **({"steer_hook": steer_hook} if (provider in ("codex", "copilot", "dsh") or runtime_registry.is_profile(provider)) and steer_hook else {}),
         )
         with closing(stream):
             for ev in stream:

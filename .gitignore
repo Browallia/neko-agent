@@ -172,3 +172,4 @@ tests/*
 !tests/test_memory_refs_attribution.py
 !tests/test_read_wiki_outline_as_of.py
 !tests/test_windows_platform.py
+!tests/test_copilot_adapter.py

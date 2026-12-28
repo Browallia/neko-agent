@@ -36,6 +36,7 @@ from backend.knowledge.router import SECRET
 from backend.knowledge.skills import SKILLS_HEADING
 from backend.runtime import runners
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, dsh_acp, get_adapter
+from backend.runtime.adapters import copilot as copilot_acp
 from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.web_routing import prepare_turn, stream_with_web
@@ -104,10 +105,12 @@ _thread_key = storage.native_thread_key
 
 def clear_native_session(provider: str = "codex") -> None:
     """Invalidate persisted native CLI thread continuity (e.g. on compaction or model switch)."""
-    if provider not in ("codex", "claude", "dsh") and not runtime_registry.is_profile(provider):
+    if provider not in ("codex", "claude", "copilot", "dsh") and not runtime_registry.is_profile(provider):
         return
     if provider == "dsh":
         dsh_acp.retire_main_session()
+    elif provider == "copilot":
+        copilot_acp.retire_main_session()
     try:
         storage.set_settings({_thread_key(provider, field): "" for field in storage.NATIVE_SESSION_FIELDS})
     except (OSError, sqlite3.Error):
@@ -824,7 +827,7 @@ def stream(
         base_session_key += "|profile=" + hashlib.sha256(identity).hexdigest()[:24]
     session_key = base_session_key
     memory_retry = memory_retry or bool((mcp_turn_ctx or {}).get("memory_delivery_retry"))
-    allow_native_tools = allow_tools and not memory_retry and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider))
+    allow_native_tools = allow_tools and not memory_retry and (provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider))
 
     active_tools = tools
     full_system = user_payload = ""
@@ -878,7 +881,7 @@ def stream(
             and (in_turn_key == session_key or (not in_turn_key and web_settings is None))
         )
         loaded_session, last_mid, seen_cb_revs = "", 0, {}
-        if prefix_hash and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
+        if prefix_hash and (provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider)):
             loaded_session, last_mid, seen_cb_revs = _load_native_session_meta(
                 provider, session_key
             )
@@ -999,7 +1002,7 @@ def stream(
                 ref_payloads=ref_payloads if ref_context else None,
             )
             context_snapshots = (incremental_snapshot, full_snapshot)
-        if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) and sys_dynamic:
+        if (provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider)) and sys_dynamic:
             payload = _wrap_turn_context(payload, sys_dynamic)
             fallback = _wrap_turn_context(fallback, sys_dynamic)
             turn = replace(turn, system_static=sys_static, system_dynamic="")
@@ -1075,11 +1078,11 @@ def stream(
                 web_backend="" if allow_tools else "off",
                 images=images,
                 timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
-                idle_timeout=180.0 if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) else None,
+                idle_timeout=180.0 if (provider in ("codex", "claude", "copilot", "dsh") or runtime_registry.is_profile(provider)) else None,
                 is_idle_paused=is_idle_paused,
-                main_session=allow_tools and provider == "dsh",
+                main_session=allow_tools and provider in ("dsh", "copilot"),
                 trust_turn_id=trust_turn_id,
-                midloop_steer=steer_hook if provider == "dsh" or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
+                midloop_steer=steer_hook if provider in ("dsh", "copilot") or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
             )
             stream_it = (
                 stream_with_web(
@@ -1156,7 +1159,10 @@ def stream(
 
         runtime_events = (
             run_async_stream(factory, event_loop=dsh_acp.main_loop())
-            if provider == "dsh" else run_async_stream(factory)
+            if provider == "dsh"
+            else run_async_stream(factory, event_loop=copilot_acp.main_loop())
+            if provider == "copilot"
+            else run_async_stream(factory)
         )
         for evt, event_session_key, event_cb_revs, snapshots in runtime_events:
             if cancel_token is not None and cancel_token.is_cancelled:

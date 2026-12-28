@@ -233,7 +233,7 @@ class ViewPayload:
 
 PROVIDER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
 BUILTIN_PROVIDER_IDS = frozenset(
-    {"auto", "local", "agy", "codex", "claude", "dsh", "deepseek", "ollama"}
+    {"auto", "local", "agy", "codex", "claude", "copilot", "dsh", "deepseek", "ollama"}
 )
 
 

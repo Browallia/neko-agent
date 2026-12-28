@@ -141,6 +141,7 @@ from backend.runtime import (
     quotas,
     subtasks,
 )
+from backend.runtime.adapters import copilot as copilot_acp
 from backend.runtime.adapters import dsh_acp, dsh_config
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.safety.broker import get_approval_broker
@@ -210,6 +211,7 @@ async def lifespan(app):
     if registered is None:
         events.reset_shutdown()
     dsh_acp.bind_main_loop()
+    copilot_acp.bind_main_loop()
     app.state.started_at = server_runtime.timestamp()
     state_cfg = getattr(app.state, "auth_token", None)
     if state_cfg is None:
@@ -303,6 +305,7 @@ async def lifespan(app):
             if scheduler.task is not None:
                 await asyncio.gather(scheduler.task, return_exceptions=True)
             await dsh_acp.shutdown()
+            await copilot_acp.shutdown()
             plugin_manager.set_host(None)
             await plugin_host.close()
             await providers.shutdown()
@@ -805,7 +808,7 @@ def chat_stats():
                     )
                     if k in routes
                     else None
-                    for k in ("agy", "codex", "claude", "dsh")
+                    for k in ("agy", "codex", "claude", "copilot", "dsh")
                 },
                 "deepseek": current_ds_model if config.DEEPSEEK_API_KEY else None,
                 "ollama": FAST or STRONG,
@@ -1319,7 +1322,7 @@ def generate_events(turn, cloud, provider, *, images=()):
         turn["_continuation_error"] = notice
         yield {"delta": notice}
         return
-    can_see_image = effective_provider in ("agy", "codex", "claude", "dsh", "ollama")
+    can_see_image = effective_provider in ("agy", "codex", "claude", "copilot", "dsh", "ollama")
     if custom := runtime_registry.get(effective_provider):
         can_see_image = custom.descriptor.capabilities.supports_vision
     if images and effective_provider == "codex":
@@ -1346,7 +1349,7 @@ def generate_events(turn, cloud, provider, *, images=()):
     local_model = bool(
         (text or images) and not offline(provider) and effective_provider == "ollama"
     )
-    if cloud or custom or effective_provider in ("agy", "codex", "claude", "dsh") or local_model:
+    if cloud or custom or effective_provider in ("agy", "codex", "claude", "copilot", "dsh") or local_model:
         answer = ""
         tool_calls_trace: list[dict] = []
         pending_tools = {}
@@ -1971,10 +1974,10 @@ def respond(
         raise HTTPException(400, '未知或不可用的主聊执行器')
     if provider == "dsh" and not (health := dsh_config.health()).available:
         raise HTTPException(400, health.detail)
-    if provider in ("agy", "codex", "claude", "dsh") and provider == selection()[0]:
+    if provider in ("agy", "codex", "claude", "copilot", "dsh") and provider == selection()[0]:
         validate_rules({"main": selection()})
     if (
-        provider in ("agy", "codex", "claude", "dsh")
+        provider in ("agy", "codex", "claude", "copilot", "dsh")
         and provider not in subtasks.routes()
         or provider == "deepseek"
         and not config.DEEPSEEK_API_KEY

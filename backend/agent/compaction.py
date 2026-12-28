@@ -29,6 +29,7 @@ PROVIDER_LABELS = {
     "agy": "AGY",
     "codex": "Codex",
     "claude": "Claude Code",
+    "copilot": "GitHub Copilot",
     "dsh": "DSH",
     "deepseek": "DeepSeek",
     "ollama": "Ollama",
@@ -118,7 +119,7 @@ def context_window(provider: str, model: str) -> int:
             return window
     return {
         "ollama": 8192, "agy": 128_000, "codex": 128_000,
-        "claude": 200_000, "dsh": 128_000, "deepseek": 128_000,
+        "claude": 200_000, "copilot": 128_000, "dsh": 128_000, "deepseek": 128_000,
     }.get(provider, 128_000 if runtime_registry.get(provider) else 8192)
 
 
@@ -605,9 +606,11 @@ def compact_session(
         comp = _insert_summary(db, epoch + 1, _metadata(prev, rows), summary, mode=mode, quality=quality, reason=mode)
         _advance_epoch(db, epoch)
     _refresh_summary_mirror()
+    from backend.runtime.adapters import copilot as copilot_acp
     from backend.runtime.adapters import dsh_acp
 
     dsh_acp.retire_main_session()
+    copilot_acp.retire_main_session()
     return {
         "compacted": True,
         "message": f"已压缩 {len(rows)} 轮对话（累计覆盖 {comp['source_count']} 轮）",
@@ -736,9 +739,11 @@ def prepare_turn_rotation(
         telemetry.record_event(f"context_rotated_{reason}", db)
     if result:
         _refresh_summary_mirror()
+    from backend.runtime.adapters import copilot as copilot_acp
     from backend.runtime.adapters import dsh_acp
 
     dsh_acp.retire_main_session()
+    copilot_acp.retire_main_session()
     return {"compacted": bool(result), "compaction": result}
 
 
@@ -923,9 +928,11 @@ def prepare_handoff(from_provider, from_model, to_provider, to_model, db=None) -
 
 
 def finish_handoff():
+    from backend.runtime.adapters import copilot as copilot_acp
     from backend.runtime.adapters import dsh_acp
 
     dsh_acp.retire_main_session()
+    copilot_acp.retire_main_session()
     _refresh_summary_mirror()
 
 

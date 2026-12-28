@@ -109,9 +109,11 @@ CODEX_BIN = _detect_binary(
     ),
 )
 CLAUDE_BIN = _detect_binary("CLAUDE_BIN", ("~/.local/bin/claude", "claude"))
+COPILOT_BIN = _detect_binary("COPILOT_BIN", ("~/.local/bin/copilot", "copilot"))
 DSH_DEFAULT_MODEL = os.getenv("DSH_DEFAULT_MODEL", "deepseek-chat").strip() or "deepseek-chat"
 AGY_DEFAULT_MODEL = os.getenv("AGY_DEFAULT_MODEL", "default").strip() or "default"
 CODEX_DEFAULT_MODEL = os.getenv("CODEX_DEFAULT_MODEL", "default").strip() or "default"
+COPILOT_DEFAULT_MODEL = os.getenv("COPILOT_DEFAULT_MODEL", "auto").strip() or "auto"
 CODEX_SANDBOX = os.getenv("CODEX_SANDBOX", "danger-full-access").strip() or "danger-full-access"
 if CODEX_SANDBOX not in {"read-only", "workspace-write", "danger-full-access"}:
     CODEX_SANDBOX = "read-only"
@@ -137,6 +139,22 @@ def resolve_codex_home() -> Path:
     if local_native.is_dir():
         return local_native.resolve()
     return Path("~/.codex").expanduser().resolve()
+
+
+def resolve_copilot_home() -> Path:
+    """Resolve an isolated Copilot runtime home that never writes to ~/.copilot/session-state."""
+    explicit = os.getenv("PERSONAL_AGENT_COPILOT_HOME", "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    toml_cfg = read_toml_config()
+    toml_home = (
+        (toml_cfg.get("runtimes") or {}).get("copilot", {}).get("copilot_home", "")
+        if isinstance(toml_cfg.get("runtimes"), dict)
+        else ""
+    )
+    if isinstance(toml_home, str) and toml_home.strip():
+        return Path(toml_home.strip()).expanduser().resolve()
+    return (ROOT / "native" / "copilot").resolve()
 
 
 SUBTASK_WORKDIR = os.getenv("SUBTASK_WORKDIR", str(PROJECT_ROOT)).strip() or str(

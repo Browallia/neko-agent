@@ -174,10 +174,30 @@ def custom_codex_quotas() -> dict[str, dict]:
     return cards
 
 
+def copilot():
+    from backend.runtime import copilot_catalog
+    from backend.runtime.adapters import copilot as copilot_adapter
+
+    if not copilot_adapter.copilot_binary():
+        return {}
+    stats = copilot_catalog.read_usage_stats()
+    rings = []
+    if (credits := stats.get("ai_credits")) and credits > 0:
+        rings.append({"label": "AI Credits", "amount": f"{credits:g}"})
+    if (premium := stats.get("premium_requests")) and premium > 0:
+        rings.append({"label": "Premium", "amount": f"{premium:g}"})
+    return {
+        "source": "GitHub Copilot · ACP 本地订阅",
+        "rings": rings,
+        "usage": stats,
+    }
+
+
 def fetch(key):
     fn, configured = {
         "agy": (agy, config.AGY_BIN),
         "codex": (codex, config.CODEX_BIN),
+        "copilot": (copilot, config.COPILOT_BIN),
         "deepseek": (deepseek, config.DEEPSEEK_API_KEY),
     }[key]
     if not configured:
@@ -222,7 +242,7 @@ def snapshots():
                 if time.monotonic() < _cache.get("until", 0):
                     return _cache["data"]
                 version = _generation
-            keys = ["agy", "codex", "deepseek"]
+            keys = ["agy", "codex", "copilot", "deepseek"]
             with ThreadPoolExecutor(4) as pool:
                 extras = pool.submit(custom_codex_quotas)
                 data = dict(zip(keys, pool.map(fetch, keys), strict=True))

@@ -420,7 +420,7 @@ class ChatScheduler:
                 meta.key != expected.key or meta.decision or expected.decision
                 or (selected and meta.legacy is not None)
                 or image_count + count > MAX_ATTACHMENTS
-                or (count and execution is not None and meta.provider not in ("codex", "dsh")
+                or (count and execution is not None and meta.provider not in ("codex", "copilot", "dsh")
                     and not (runtime_registry.is_profile(meta.provider)
                              and (desc := runtime_registry.get_descriptor(meta.provider))
                              and desc.capabilities.supports_vision))
@@ -562,7 +562,7 @@ class ChatScheduler:
                     self.queued_meta.pop(mid, None)
                 execution = ChatExecution(ids[0], ids[-1], meta, idle_boundary_id=boundary)
                 if not meta.decision and (
-                    runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "dsh")
+                    runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "copilot", "dsh")
                     or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))
                 ):
                     execution.steer_hook = MidLoopSteerHook(
