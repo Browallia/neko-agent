@@ -360,6 +360,10 @@ GLOBAL_TASK_TOOLS = TASK_INTERVENTIONS | {"list_subtasks", "get_subtask_result"}
 def plugin_tool_risk(binding):
     package, tool, _ = binding
     risk = tool["risk_level"]
+    if tool.get("side_effect") == "external_write":
+        from backend.safety.policy import permission_level
+
+        return permission_level("plugin", "outbound")
     if risk in ("L0", "L1") and not package.official and any(
         p == "network:private" or p.startswith("network:outbound")
         for p in package.manifest["permissions"]
@@ -461,7 +465,7 @@ def execute_tool(
                 f"已禁止：{decision.summary}",
                 None,
             )
-        if decision.level == "L2":
+        if decision.level in ("L1", "L2"):
             if request_approval is not None:
                 reason = request_approval(name, args, turn)
             else:
@@ -475,7 +479,7 @@ def execute_tool(
                 reason = ""
                 if not grant.approved:
                     reason = grant.reason or "未获批准"
-                elif not broker.verify_and_consume_token(grant.token, decision.fingerprint):
+                elif not broker.verify_and_consume_token(grant.token, decision.fingerprint, payload=args):
                     return (
                         False,
                         {"ok": False, "error": "审批一次性令牌校验失败或已过期"},

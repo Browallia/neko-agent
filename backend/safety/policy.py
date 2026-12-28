@@ -21,11 +21,12 @@ import tomllib
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
 from backend.core import config
+from backend.safety.action_tokens import digest
 from backend.safety.secret_detector import redact_secrets
 
 RiskLevel = Literal["L0", "L1", "L2", "L3"]
@@ -261,6 +262,8 @@ class PolicyDecision:
     preview: str
     impact_scope: dict[str, Any] = field(default_factory=dict)
     fingerprint: str = ""
+    canonical_resource: str = ""
+    payload_sha256: str = ""
     suggested_rule: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -290,6 +293,7 @@ class SafetyContext:
     cancel_event: Any = None
     cancel_token: Any = None
     user_message_id: int | None = None
+    task_mode: str = "execute"
 
 
 _SAFETY_CTX_VAR: contextvars.ContextVar[SafetyContext | None] = contextvars.ContextVar(
@@ -776,6 +780,26 @@ def _pick_higher(a: PolicyDecision, b: PolicyDecision) -> PolicyDecision:
     return a
 
 
+# L3 is a refusal, not a fourth grant level. Plugin entries presuppose a manifest grant.
+_MATRIX = {
+    #              main  review code plugin
+    "read":       ("L0", "L0", "L0", "L3"),
+    "write":      ("L3", "L3", "L0", "L3"),
+    "commit":     ("L1", "L3", "L0", "L3"),
+    "install":    ("L1", "L3", "L1", "L3"),
+    "new_domain": ("L1", "L3", "L1", "L1"),
+    "push":       ("L2", "L3", "L2", "L3"),
+    "outbound":   ("L2", "L3", "L3", "L2"),
+    "deploy":     ("L2", "L3", "L3", "L3"),
+    "storage":    ("L0", "L0", "L0", "L0"),
+}
+
+
+def permission_level(actor, operation):
+    actors = ("main", "review", "code", "plugin")
+    return _MATRIX[operation][actors.index(actor)] if operation in _MATRIX and actor in actors else "L3"
+
+
 class PolicyEngine:
     """Deterministic safety evaluator with session allow cache and narrow policy.toml rules."""
 
@@ -1009,7 +1033,87 @@ class PolicyEngine:
 
     # --- Core Evaluation Entry Point ---
 
-    def evaluate(
+    def evaluate(self, tool_name, arguments=None, *, cwd=None, session_key="main", adapter="local",
+                 source="local", risk_hint=None):
+        args = arguments if isinstance(arguments, dict) else {}
+        ctx = bound_safety_context()
+        worker = ctx and ctx.scope_type == "subtask"
+        actor = ("review" if ctx.task_mode in ("research", "design", "review") else "code") if worker else "main"
+        name = tool_name.strip().lower()
+        shell = name in ("run_command", "bash", "shell", "exec_command", "command_execution", "terminal")
+        read = name in ("read_file", "read", "view_file", "cat")
+        write = name in ("write_file", "edit_file", "write", "edit", "multi_edit", "apply_patch", "patch")
+        if not cwd and ctx:
+            cwd = ctx.workdir
+        base = _normalize_path(str(args.get("cwd") or ".") if shell else ".", cwd)
+        paths = []
+        if read or write:
+            raw = args.get("path") or args.get("file_path")
+            paths = ([raw] if raw else []) + self._extract_patch_paths(str(args.get("patch") or args.get("input") or ""))
+        if shell and worker and ctx.workdir:
+            try:
+                words = shlex.split(str(args.get("command") or args.get("cmd") or ""))
+            except ValueError:
+                words = []
+            paths.extend(_extract_redirection_targets(str(args.get("command") or args.get("cmd") or "")))
+            for word in words:
+                operand = word.partition("=")[2] if "=" in word else word
+                if (operand.startswith(("/", "~", "../", "$HOME")) or "/../" in operand or operand == ".."
+                        or "/" in operand and "://" not in operand and not operand.startswith("-")):
+                    paths.append(operand)
+        targets = [_normalize_path(path, str(base)) for path in paths]
+        resource = json.dumps([str(base), *map(str, targets)], separators=(",", ":")) if shell or read or write else (
+            tool_name + ":" + str(args.get("resource_key") or args.get("slug") or args.get("schedule_id") or ""))
+        decision = self._evaluate(tool_name, args, cwd=cwd, session_key=session_key, adapter=adapter,
+                                  source=source, risk_hint=risk_hint)
+        payload = digest(args)
+        result = replace(decision, canonical_resource=resource, payload_sha256=payload,
+                         fingerprint=digest([tool_name, resource, payload]))
+        if not ctx or decision.level == "L3":
+            return result
+        operation = None
+        if worker and ctx.workdir and (read or write or shell):
+            root = _normalize_path(ctx.workdir)
+            if not root or any(not p or not _is_under(p, root) for p in [base, *targets]) or ((read or write) and not targets):
+                operation = "escape"
+        if any(p and _is_credential_config_path(p) for p in targets):
+            operation = "credential"
+        if not operation and write:
+            operation = "write"
+        if not operation and shell:
+            cmd = str(args.get("command") or args.get("cmd") or "").strip()
+            if actor == "review" and (not re.fullmatch(r"(?:git (?:status|diff|log|show)|ls|pwd)(?: [\w./-]+)*", cmd)
+                                      or ".." in cmd or " /" in cmd):
+                operation = "write"
+            elif re.search(r"\b(?:systemctl|launchctl|deploy|reboot)\b", cmd):
+                operation = "deploy"
+            elif re.search(r"\b(?:curl|wget)\b", cmd):
+                operation = "outbound" if decision.level == "L2" else "new_domain"
+            elif re.search(r"\bgit\s+(?:push|send-pack)\b", cmd):
+                operation = "push"
+            elif re.search(r"\bgit\s+merge\b|\b(?:pip|npm|yarn|pnpm|uv|cargo)\s+(?:install|add)\b", cmd):
+                operation = "install"
+            elif re.search(r"\bgit\s+commit\b", cmd):
+                operation = "commit"
+            elif re.match(r"(?:pytest|make|npm (?:test|run)|cargo (?:build|test))\b", cmd):
+                operation = "write"
+        if worker and (decision.category in ("space_delete", "schedule_change") or
+                       source == "mcp" and decision.level == "L2"):
+            operation = "outbound"
+        if worker and decision.category in ("system_modify", "credential", "secret_access"):
+            operation = "deploy"
+        if worker and decision.category == "outbound" and operation != "push":
+            operation = "outbound"
+        if operation:
+            level = permission_level(actor, operation)
+            if _LEVEL_RANK[level] > _LEVEL_RANK[result.level]:
+                result = replace(result, level=level, rule_id=f"matrix.{actor}.{operation}", suggested_rule=None,
+                                 summary=f"{actor}: {operation} — {decision.preview[:160]}")
+        if result.level == "L1" and self.is_session_allowed(session_key, result, tool_name):
+            return replace(result, level="L0")
+        return result
+
+    def _evaluate(
         self,
         tool_name: str,
         arguments: dict[str, Any] | None = None,
@@ -1144,7 +1248,7 @@ class PolicyEngine:
     def _extract_patch_paths(patch_text: str) -> list[str]:
         paths: list[str] = []
         for line in patch_text.splitlines():
-            for prefix in ("*** Update File: ", "*** Add File: ", "*** Delete File: ", "+++ b/", "--- a/"):
+            for prefix in ("*** Move to: ", "*** Update File: ", "*** Add File: ", "*** Delete File: ", "+++ b/", "--- a/"):
                 if line.startswith(prefix):
                     p = line[len(prefix) :].strip()
                     if p and p != "/dev/null":

@@ -146,6 +146,9 @@ class Connection(sqlite3.Connection):
             return
         state = message_state(mid, card)
         if state["status"] != "pending" or row["filed"]:
+            from backend.safety.broker import get_approval_broker
+
+            get_approval_broker().revoke_message(self, mid)
             self.notify("briefing")
         self.decision_notifications[mid] = {
             **state,
@@ -895,6 +898,17 @@ def init():
           resolved_at TEXT,
           consumed_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS action_tokens(
+          token_id TEXT PRIMARY KEY REFERENCES approvals(id) ON DELETE CASCADE,
+          nonce TEXT, action TEXT NOT NULL, canonical_resource TEXT NOT NULL,
+          scope TEXT NOT NULL CHECK(scope IN ('main','worker','plugin')), attempt INTEGER,
+          payload_sha256 TEXT NOT NULL, expiry REAL NOT NULL, max_uses INTEGER DEFAULT 1 CHECK(max_uses=1),
+          state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','active','in_flight','used','revoked'))
+        );
+        CREATE TRIGGER IF NOT EXISTS revoke_action AFTER UPDATE OF status ON approvals
+        WHEN NEW.status IN ('cancelled','denied','expired') BEGIN
+          UPDATE action_tokens SET state='revoked',nonce=NULL WHERE token_id=NEW.id AND state!='used';
+        END;
         CREATE INDEX IF NOT EXISTS approvals_status_idx ON approvals(status, created_at DESC);
         CREATE INDEX IF NOT EXISTS approvals_subtask_idx ON approvals(subtask_id, status);
         CREATE INDEX IF NOT EXISTS approvals_message_idx ON approvals(message_id, status);

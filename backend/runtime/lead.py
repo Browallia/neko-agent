@@ -309,14 +309,14 @@ class LeadTurn:
             source="mcp" if binding else "app_tool",
             risk_hint=plugin_tool_risk(binding) if binding else None,
         )
-        if decision.level in ("L2", "L3"):
+        if decision.level in ("L1", "L2", "L3"):
             broker = get_approval_broker()
             decision = replace(decision, summary=f"会话 {self.subject}：{decision.summary}",
                                suggested_rule=None)
             grant = await broker.request_and_wait(
                 tool, decision, ctx=self.context, cancel_event=self.cancel,
             )
-            if not grant.approved or not broker.verify_and_consume_token(grant.token, decision.fingerprint):
+            if not grant.approved or not broker.verify_and_consume_token(grant.token, decision.fingerprint, payload=args):
                 return {"ok": False, "error": "操作未获批准", "safety_denied": True}
         self.check()
         try:

@@ -554,8 +554,8 @@ async def health(request: Request):
         busy = list(events.activity_reasons())
         if not events.is_quiesced() and "active_request" in busy:
             busy.remove("active_request")
-        if get_approval_broker().has_waiters():
-            busy.append("waiting_approval")
+        execution = getattr(request.app.state, "chat_execution", None)
+        waiting = execution and get_approval_broker().is_waiting_for_message(execution.reply_message_id)
         body.update(
             build_id=request.app.state.build_id,
             db_schema_version=DB_SCHEMA_VERSION,
@@ -564,7 +564,7 @@ async def health(request: Request):
             pid=os.getpid(),
             started_at=request.app.state.started_at,
             version=server_runtime.VERSION,
-            active_chat=bool(
+            active_chat=not waiting and bool(
                 getattr(request.app.state, "chat_execution", None)
                 or (lock and lock.locked())
                 or (scheduler and scheduler.task and not scheduler.task.done())

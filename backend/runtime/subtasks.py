@@ -3977,6 +3977,7 @@ async def execute(task: dict):
             on_keepalive=keepalive_waiting_approval,
         )
         sctx = SafetyContext(
+            task_mode=task.get("task_mode", "execute"),
             scope_type="subtask",
             message_id=task.get("anchor_message_id") or task.get("message_id"),
             subtask_id=tid,

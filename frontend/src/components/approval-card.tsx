@@ -43,7 +43,8 @@ export function ApprovalCard({
   const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState("");
   const ruleHintId = useId();
-  const onceOnly = item.tool_name === "native_command";
+  const native = item.tool_name === "native_command";
+  const onceOnly = native || item.risk_level !== "L1";
   const ruleLabel = onceOnly ? undefined : item.suggested_rule?.label;
 
   const isPending = item.status === "pending";
@@ -110,9 +111,9 @@ export function ApprovalCard({
         <div className="ac-badges">
           <span className="ac-level-badge">
             <ShieldAlert aria-hidden="true" />
-            {inbox ? tr("高危操作确认") : item.risk_level === "L3" ? tr("高风险确认") : tr("需要确认")}
+            {inbox && onceOnly ? tr("高危操作确认") : item.risk_level === "L3" ? tr("高风险确认") : tr("需要确认")}
           </span>
-          <span className="ac-cat-badge">{tr("操作：")}{onceOnly ? tr("沙箱外执行命令") : categoryLabel(item.category)}</span>
+          <span className="ac-cat-badge">{tr("操作：")}{native ? tr("沙箱外执行命令") : categoryLabel(item.category)}</span>
           {item.scope_type === "subtask" && item.subtask_id && (
             <span className="ac-cat-badge">{tr("子任务 #")}{item.subtask_id}</span>
           )}
@@ -142,8 +143,8 @@ export function ApprovalCard({
         </div>
       )}
 
-      {(!onceOnly || paths.length > 0) && <div className="ac-scope-row">
-        {!onceOnly && <span className={"ac-scope-chip" + (scope.reversible === false ? " warn" : "")}>
+      {(!native || paths.length > 0) && <div className="ac-scope-row">
+        {!native && <span className={"ac-scope-chip" + (scope.reversible === false ? " warn" : "")}>
           {tr("可撤销：")}{scope.reversible === false ? tr("否") : tr("是")}
         </span>}
         {paths.slice(0, 2).map((p) => (

@@ -286,7 +286,7 @@ class ToolRegistry:
                         reason=decision.summary,
                     )
                     return self.sanitize(f"安全策略禁止执行：{decision.summary}")
-                if decision.level == "L2":
+                if decision.level in ("L1", "L2"):
                     broker = get_approval_broker()
                     eff_ctx = SafetyContext(
                         scope_type=ctx.scope_type,
@@ -312,7 +312,10 @@ class ToolRegistry:
                             f"用户拒绝执行该操作：{grant.reason or '未获批准'}"
                         )
                     if not broker.verify_and_consume_token(
-                        grant.token, decision.fingerprint
+                        grant.token, decision.fingerprint, action=name, payload=args, attempt=ctx.subtask_attempt,
+                        resource=policy.evaluate(name, args, cwd=eff_cwd, session_key=ctx.session_key,
+                                                 adapter=eff_adapter, source=spec.source,
+                                                 risk_hint=spec.risk_hint).canonical_resource,
                     ):
                         return self.sanitize(f"{TOOL_ERROR_PREFIX}：审批一次性令牌无效或已过期")
 

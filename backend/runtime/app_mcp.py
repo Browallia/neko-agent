@@ -232,7 +232,7 @@ def _remote_safety_check(tool_name: str, tool_input: dict[str, Any], turn: dict[
         {
             "tool_name": f"mcp_{APP_MCP_NAME}_{tool_name}",
             "tool_input": tool_input,
-            "cwd": str(config.router_workspace()),
+            "cwd": str(config.router_workspace().resolve()),
             "adapter": APP_MCP_ADAPTER,
             "scope_type": "main_chat",
             "message_id": turn.get("id"),

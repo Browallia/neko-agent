@@ -304,7 +304,16 @@ def test_same_tool_name_is_bound_to_the_calling_session(memory_trust_home, monke
             await host.invoke(canonical, {"project_id": "p"}, host.binding(canonical))
         assert "project_id" not in params["properties"] and not params["required"]
         assert not (await turn.invoke("follow_git", {"project_id": "q"}, "foreign"))["ok"]
-        assert (await turn.invoke("follow_git", {}, "local"))["ok"]
+        invocation = asyncio.create_task(turn.invoke("follow_git", {}, "local"))
+        broker = get_approval_broker()
+        async with asyncio.timeout(3):
+            while not (pending := broker.list_approvals(status="pending")):  # noqa: ASYNC110 - cross-thread publication
+                await asyncio.sleep(0.01)
+        (card,) = pending
+        assert card["risk_level"] == "L1" and card["tool_name"] == canonical
+        assert not calls
+        broker.resolve(card["id"], "once")
+        assert (await invocation)["ok"]
         assert calls == [("follow_git", {"project_id": "p"}, access.owner("p"))]
         assert access.caller_owner() is None
         assert scoped["parameters"]["required"] == ["project_id"]

@@ -2,12 +2,13 @@
 
 import json
 from hashlib import sha256
+from pathlib import Path
 
 from fastapi import HTTPException
 
 
 def repo_key(repo, branch):
-    identity = sha256(str(repo).encode()).hexdigest()[:20]
+    identity = sha256(str(Path(repo).expanduser().resolve()).encode()).hexdigest()[:20]
     branch = branch.removeprefix("refs/heads/")
     if (
         not branch[:1].isalnum()
@@ -58,8 +59,6 @@ def admit(db, card, mid):
 
 
 def supersede(db, card):
-    from backend.safety.broker import get_approval_broker
-
     target = card.get("supersedes")
     if not target:
         return
@@ -90,5 +89,4 @@ def supersede(db, card):
         "UPDATE messages SET decision=? WHERE id=?",
         (json.dumps(old, ensure_ascii=False), mid),
     )
-    get_approval_broker().revoke_message(db, mid)
     db.notify_decision(mid)

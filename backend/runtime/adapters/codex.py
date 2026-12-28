@@ -1313,6 +1313,7 @@ async def _approve_command(params, turn, thread_id, turn_id, cancel_event):
     decision = PolicyDecision(
         level="L2", category=policy.category, rule_id="l2.native_command", summary=summary,
         preview=preview,
+        canonical_resource=cwd, payload_sha256=policy.payload_sha256,
         fingerprint=compute_fingerprint("native_command", f"{cwd}\0{command}"),
     )
     grant = await broker.request_and_wait(
