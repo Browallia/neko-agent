@@ -325,6 +325,7 @@ test("390px dark: historical citation, outline, date fallback, comparison and si
   await page.getByRole("button", { name: "返回主会话" }).tap();
   await page.locator("header .brand").tap();
   await page.locator(".sidebar-settings").tap();
+  await page.locator("#settings-routing > summary").tap();
   const routing = page.getByRole("region", { name: "模型分配偏好" });
   await routing.getByRole("button", { name: "历史", exact: true }).tap();
   const routingHistory = page.getByRole("dialog", { name: "模型分配偏好 · 历史版本" });

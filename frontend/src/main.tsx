@@ -1,6 +1,8 @@
 import { DecisionList, useDecisionList } from "./chat/DecisionList";
 import { aggregatePlans, drawerDeliveries, livePipelines, PlanChain } from "./chat/PlanChain";
 import { spaceLabel } from "./i18n/format.ts";
+import { SettingsSection, enabledText, revealSetting } from "./components/settings-section";
+import { RotationSettings } from "./components/rotation-settings";
 import { LanguagePicker } from "./components/language-picker";
 import { tr, getLocale, getLanguages, listenLanguages, setLanguages, subscribeLanguage, type LanguageSettings } from "./i18n/index.ts";
 import { AppearancePicker } from "./components/appearance-picker";
@@ -655,6 +657,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [newTaskPrompt, setNewTaskPrompt] = useState("");
   const [newJobKind, setNewJobKind] = useState<JobKind>("morning");
   const [newJobWeekday, setNewJobWeekday] = useState<number>(0);
+  const [routingConfigured, setRoutingConfigured] = useState(false);
   const [quotasLoading, setQuotasLoading] = useState(false);
   const [compactOpen, setCompactOpen] = useState(false);
   const [compacting, setCompacting] = useState(false);
@@ -2033,7 +2036,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     setDevicesOpen(false);
     if (area === "models") {
       open("模型与额度");
-      requestAnimationFrame(() => document.getElementById("limits")?.scrollIntoView());
+      requestAnimationFrame(() => revealSetting("limits"));
     } else if (area === "memory") open("Dreaming 记忆");
     else if (area === "plugins") {
       dismissDialog(drawer.current);
@@ -3162,7 +3165,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           onOpenDrawer={() => {
             open("模型与额度");
             requestAnimationFrame(() =>
-              document.getElementById("limits")?.scrollIntoView(),
+              revealSetting("limits"),
             );
           }}
           onRefresh={() => refreshQuotas(false)}
@@ -3176,7 +3179,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         <button type="button" className="sidebar-settings" title={tr("模型与额度")} aria-label={tr("模型与额度")} aria-haspopup="dialog"
           onClick={() => {
             open("模型与额度");
-            requestAnimationFrame(() => document.getElementById("main-model")?.scrollIntoView());
           }}><Settings aria-hidden="true" /></button>
       </div>
     </>
@@ -4347,151 +4349,164 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 await setLanguages(updated);
               }} />
               <nav className="quota-nav" aria-label={tr("模型与额度快捷入口")}>
-                <button type="button" onClick={() => document.getElementById("usage")?.scrollIntoView()}>{tr("运行统计")}</button>
-                <button type="button" onClick={() => document.getElementById("main-model")?.scrollIntoView()}>{tr("主会话模型")}</button>
-                <button type="button" onClick={() => document.getElementById("routing")?.scrollIntoView()}>{tr("模型分配偏好")}</button>
+                <button type="button" onClick={() => revealSetting("usage")}>{tr("运行统计")}</button>
+                <button type="button" onClick={() => revealSetting("main-model")}>{tr("主会话模型")}</button>
+                <button type="button" onClick={() => revealSetting("routing")}>{tr("模型分配偏好")}</button>
                 {stats.settings?.delivery_gate_enabled != null && <button type="button"
-                  onClick={() => document.getElementById("delivery-settings")?.scrollIntoView()}>{tr("推送防刷屏")}</button>}
+                  onClick={() => revealSetting("delivery-settings")}>{tr("推送防刷屏")}</button>}
                 {stats.settings && <button type="button"
-                  onClick={() => document.getElementById("web-search")?.scrollIntoView()}>{tr("联网搜索")}</button>}
+                  onClick={() => revealSetting("web-search")}>{tr("联网搜索")}</button>}
               </nav>
-              <div className="row section-head-row" id="limits">
-                <h3>{tr("账号与额度")}</h3>
-                <button
-                  type="button"
-                  className="pill refresh-pill"
-                  disabled={quotasLoading || accounts.checking}
-                  onClick={() => { setUsageRefreshKey((key) => key + 1); void accounts.check(); }}
-                >
-                  <RefreshCw className={quotasLoading ? "spin" : ""} />
-                  {tr("刷新")}
-                </button>
-              </div>
-              {accounts.error && <p role="alert">{accounts.error}</p>}
-              {!window.isSecureContext && (
-                <p>
-                  {tr("当前连接未加密。请在服务器本机或 HTTPS 页面输入密钥和授权码。")}
-                </p>
-              )}
-              <Gauges
-                accounts={accounts}
-                providers={stats.providers} models={stats.models} routes={allSubtaskRoutes}
-                ollama={stats.models.ollama}
-                data={quotas}
-                usage={stats.usage}
-              />
+              <SettingsSection id="limits" label={tr("账号与额度")} value={accounts.error ? tr("查询异常")
+                : quotasLoading || accounts.checking ? tr("正在加载…")
+                : tr("{0} 个可用模型服务", Object.values(allSubtaskRoutes).filter(routes => routes.length).length)}>
+                <div className="row section-head-row" id="limits">
+                  <h3>{tr("账号与额度")}</h3>
+                  <button
+                    type="button"
+                    className="pill refresh-pill"
+                    disabled={quotasLoading || accounts.checking}
+                    onClick={() => { setUsageRefreshKey((key) => key + 1); void accounts.check(); }}
+                  >
+                    <RefreshCw className={quotasLoading ? "spin" : ""} />
+                    {tr("刷新")}
+                  </button>
+                </div>
+                {accounts.error && <p role="alert">{accounts.error}</p>}
+                {!window.isSecureContext && (
+                  <p>
+                    {tr("当前连接未加密。请在服务器本机或 HTTPS 页面输入密钥和授权码。")}
+                  </p>
+                )}
+                <Gauges
+                  accounts={accounts}
+                  providers={stats.providers} models={stats.models} routes={allSubtaskRoutes}
+                  ollama={stats.models.ollama}
+                  data={quotas}
+                  usage={stats.usage}
+                />
+              </SettingsSection>
               <RuntimeUsage api={api} refreshKey={usageRefreshKey} providers={stats.providers} />
-              <div className="row model-nav" id="main-model">
-                <h3>{tr("主会话模型")}</h3>
-                <button type="button"
-                  className="pill"
-                  onClick={() =>
-                    document.getElementById("limits")?.scrollIntoView()
-                  }
-                >
-                  {tr("账号与额度")}
-                </button>
-                <button type="button"
-                  className="pill"
-                  onClick={() =>
-                    document.getElementById("routing")?.scrollIntoView()
-                  }
-                >
-                  {tr("模型分配偏好")}
-                </button>
-              </div>
-              <div className="card">{models()}</div>
+              <SettingsSection id="main-model" label={tr("主会话模型")}
+                value={model ? displayModel(provider, model).title : tr("未配置")}>
+                <div className="row model-nav" id="main-model">
+                  <h3>{tr("主会话模型")}</h3>
+                  <button type="button"
+                    className="pill"
+                    onClick={() =>
+                      revealSetting("limits")
+                    }
+                  >
+                    {tr("账号与额度")}
+                  </button>
+                  <button type="button"
+                    className="pill"
+                    onClick={() =>
+                      revealSetting("routing")
+                    }
+                  >
+                    {tr("模型分配偏好")}
+                  </button>
+                </div>
+                <div className="card">{models()}</div>
+                {resolveProviderMeta(provider, stats?.providers)?.multiModel &&
+                  stats.models[provider] && (
+                    <div className="card drawer-field-card">
+                      <div className="drawer-field-head">
+                        <span
+                          className="ui-dot"
+                          style={{
+                            background:
+                              resolveProviderMeta(provider, stats?.providers)?.color,
+                          }}
+                        />
+                        <b>{resolveProviderMeta(provider, stats.providers).name} {tr("主模型")}</b>
+                      </div>
+                      <CustomSelect
+                        ariaLabel={tr("主模型")}
+                        disabled={blocked}
+                        value={stats.models[provider] || ""}
+                        options={(selectableModels[provider] || []).map((m) => modelOption(provider, m))}
+                        onChange={(val) => choose(provider as ProviderKey, val)}
+                      />
+                    </div>
+                  )}
+                <div className="card drawer-field-card">
+                  <MainEffortControl {...mainEffort} />
+                </div>
+              </SettingsSection>
               <VoiceSettings api={api} configured={stats.settings?.stt_configured === true} onChange={stt_configured => {
                 setStats(current => current?.settings ? { ...current, settings: { ...current.settings, stt_configured } } : current);
               }} />
-              {resolveProviderMeta(provider, stats?.providers)?.multiModel &&
-                stats.models[provider] && (
-                  <div className="card drawer-field-card">
-                    <div className="drawer-field-head">
-                      <span
-                        className="ui-dot"
-                        style={{
-                          background:
-                            resolveProviderMeta(provider, stats?.providers)?.color,
-                        }}
-                      />
-                      <b>{resolveProviderMeta(provider, stats.providers).name} {tr("主模型")}</b>
-                    </div>
-                    <CustomSelect
-                      ariaLabel={tr("主模型")}
-                      disabled={blocked}
-                      value={stats.models[provider] || ""}
-                      options={(selectableModels[provider] || []).map((m) => modelOption(provider, m))}
-                      onChange={(val) => choose(provider as ProviderKey, val)}
-                    />
-                  </div>
-                )}
-              <div className="card drawer-field-card">
-                <MainEffortControl {...mainEffort} />
-              </div>
-              <h3 id="routing">{tr("模型分配偏好")}</h3>
-              <div className="card">
-                <b>{tr("告诉 Neko 哪类任务用哪个模型")}</b>
-                <p>
-                  {tr("Neko 会参考这里的偏好自动分配任务。你也可以在对话里为某个任务指定模型。")}
-                </p>
-                <MemorySetting kind="instructions" api={api} disabled={blocked} notify={setToast}
-                  openConversation={(id) => go("主会话", id)} changed={() => {
-                    memoryChanged();
-                    const signal = workbenchSession.current.signal;
-                    void json("chat/stats").then((next) => { if (!signal.aborted) setStats(next); }).catch(() => {});
-                  }} />
-              </div>
-              <h3>{tr("后台任务用的模型")}</h3>
-              <div className="card drawer-field-card">
-                <b>{tr("子任务默认使用")}</b>
-                <p>{tr("没有匹配到偏好时使用。为单个任务指定模型后，以该任务的选择为准。")}</p>
-                <CustomSelect
-                  ariaLabel={tr("子任务默认使用")}
-                  disabled={blocked}
-                  value={stats.settings?.default_subtask_provider || "auto"}
-                  options={[
-                    {
-                      value: "auto",
-                      label: tr("自动 · 从可用模型中选"),
-                      badge: tr("默认"),
-                      badgeTone: "default",
-                    },
-                    ...Object.keys(allSubtaskRoutes).map((k) => {
-                      const meta = resolveProviderMeta(k, stats?.providers);
-                      return {
-                        value: k,
-                        label: meta.name,
-                        dotColor: meta?.color,
-                        description: allSubtaskRoutes[k]?.[0]
-                          ? tr("默认：{0}", allSubtaskRoutes[k][0])
-                          : undefined,
-                      };
-                    }),
-                  ]}
-                  onChange={(val) =>
-                    mutate("settings", { default_subtask_provider: val }, "PUT")
-                  }
-                />
-                <div className="engine-list">
-                  {subtaskProviders(stats.providers).map(
-                    (k) => {
-                      const avail = Boolean(allSubtaskRoutes[k]?.length);
-                      return (
-                        <div key={k} className="row engine-row">
-                          <span className={"dot " + (avail ? "ok" : "off")} />
-                          <span>{resolveProviderMeta(k, stats.providers).name}</span>
-                          <small style={{ marginLeft: "auto" }}>
-                            {avail
-                              ? tr("已就绪 · {0}", allSubtaskRoutes[k][0])
-                              : stats?.provider_notices?.[k] || tr("未配置")}
-                          </small>
-                        </div>
-                      );
-                    },
-                  )}
+              <SettingsSection id="routing" label={tr("模型分配偏好")}
+                value={routingConfigured ? tr("已配置") : tr("智能自动")}>
+                <div className="card">
+                  <b>{tr("告诉 Neko 哪类任务用哪个模型")}</b>
+                  <p>
+                    {tr("Neko 会参考这里的偏好自动分配任务。你也可以在对话里为某个任务指定模型。")}
+                  </p>
+                  <MemorySetting kind="instructions" onConfigured={setRoutingConfigured} api={api} disabled={blocked} notify={setToast}
+                    openConversation={(id) => go("主会话", id)} changed={() => {
+                      memoryChanged();
+                      const signal = workbenchSession.current.signal;
+                      void json("chat/stats").then((next) => { if (!signal.aborted) setStats(next); }).catch(() => {});
+                    }} />
                 </div>
-              </div>
+              </SettingsSection>
+              <SettingsSection id="workers" label={tr("后台任务用的模型")}
+                value={resolveProviderMeta(stats.settings?.default_subtask_provider || "auto", stats.providers).name}>
+                <div className="card drawer-field-card">
+                  <b>{tr("子任务默认使用")}</b>
+                  <p>{tr("没有匹配到偏好时使用。为单个任务指定模型后，以该任务的选择为准。")}</p>
+                  <CustomSelect
+                    ariaLabel={tr("子任务默认使用")}
+                    disabled={blocked}
+                    value={stats.settings?.default_subtask_provider || "auto"}
+                    options={[
+                      {
+                        value: "auto",
+                        label: tr("自动 · 从可用模型中选"),
+                        badge: tr("默认"),
+                        badgeTone: "default",
+                      },
+                      ...Object.keys(allSubtaskRoutes).map((k) => {
+                        const meta = resolveProviderMeta(k, stats?.providers);
+                        return {
+                          value: k,
+                          label: meta.name,
+                          dotColor: meta?.color,
+                          description: allSubtaskRoutes[k]?.[0]
+                            ? tr("默认：{0}", allSubtaskRoutes[k][0])
+                            : undefined,
+                        };
+                      }),
+                    ]}
+                    onChange={(val) =>
+                      mutate("settings", { default_subtask_provider: val }, "PUT")
+                    }
+                  />
+                  <div className="engine-list">
+                    {subtaskProviders(stats.providers).map(
+                      (k) => {
+                        const avail = Boolean(allSubtaskRoutes[k]?.length);
+                        return (
+                          <div key={k} className="row engine-row">
+                            <span className={"dot " + (avail ? "ok" : "off")} />
+                            <span>{resolveProviderMeta(k, stats.providers).name}</span>
+                            <small style={{ marginLeft: "auto" }}>
+                              {avail
+                                ? tr("已就绪 · {0}", allSubtaskRoutes[k][0])
+                                : stats?.provider_notices?.[k] || tr("未配置")}
+                            </small>
+                          </div>
+                        );
+                      },
+                    )}
+                  </div>
+                </div>
+              </SettingsSection>
+              {stats.settings?.context_idle_rotate_hours != null && <RotationSettings
+                settings={stats.settings} busy={busy || changing} save={saveContextSettings} />}
               {stats.settings && <BudgetSettings
                 settings={stats.settings}
                 busy={changing}
@@ -4499,35 +4514,36 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               />}
               {stats.settings?.delivery_gate_enabled != null && <DeliveryGateSettings settings={stats.settings}
                 morningEnabled={hasMorningSchedule} busy={changing} save={saveDeliverySettings} />}
-              <h3 id="web-search">{tr("联网搜索")}</h3>
               {stats.settings && <WebSearchSettings
                 settings={stats.settings}
                 busy={changing}
                 save={(patch) => mutate("settings", patch, "PUT")}
               />}
-              <h3>{tr("对话内容与隐私")}</h3>
-              <div className="card">
-                <p>
-                  {tr("AGY、Codex 和 DeepSeek 会接收最近多轮对话、核心记忆摘要及最近子任务状态，并通过工具调用执行你的指令。")}
-                </p>
-                <label className="row privacy-check-row">
-                  <input
-                    type="checkbox"
-                    checked={
-                      stats.settings?.include_profile_in_cloud === "true"
-                    }
-                    onChange={(e) =>
-                      mutate(
-                        "settings",
-                        { include_profile_in_cloud: e.target.checked },
-                        "PUT",
-                      )
-                    }
-                  />
-                  {tr("允许云端模型读取「关于我」")}
-                </label>
-              </div>
-              {remaining != null && (
+              <SettingsSection id="privacy" label={tr("对话内容与隐私")}
+                value={stats.settings?.include_profile_in_cloud === "true" ? tr("云端资料已开启") : tr("云端资料已关闭")}>
+                <div className="card">
+                  <p>
+                    {tr("AGY、Codex 和 DeepSeek 会接收最近多轮对话、核心记忆摘要及最近子任务状态，并通过工具调用执行你的指令。")}
+                  </p>
+                  <label className="row privacy-check-row">
+                    <input
+                      type="checkbox"
+                      checked={
+                        stats.settings?.include_profile_in_cloud === "true"
+                      }
+                      onChange={(e) =>
+                        mutate(
+                          "settings",
+                          { include_profile_in_cloud: e.target.checked },
+                          "PUT",
+                        )
+                      }
+                    />
+                    {tr("允许云端模型读取「关于我」")}
+                  </label>
+                </div>
+              </SettingsSection>
+              {remaining != null && <SettingsSection id="fallback" label={tr("DeepSeek 本地预算策略")} value={enabledText(fallback)}>
                 <div className="card">
                   <b>{tr("DeepSeek 本地预算策略")}</b>
                   <label className="row">
@@ -4542,10 +4558,13 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     {tr("用完时自动切回本机模型")}
                   </label>
                 </div>
-              )}
+              </SettingsSection>}
             </>
           )}
-          {panel === "模型与额度" && <VersionPanel update={versionUpdate} />}
+          {panel === "模型与额度" && <SettingsSection id="version" label={tr("应用版本")}
+            value={versionUpdate.latest ? tr("有新版本") : versionUpdate.info?.current_version || tr("正在加载…")}>
+            <VersionPanel update={versionUpdate} />
+          </SettingsSection>}
           {panel === "定时任务" && (
             <>
               <div className="schedule-tabs" role="group" aria-label={tr("定时任务分类")}>

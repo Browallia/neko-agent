@@ -1,3 +1,4 @@
+import { SettingsSection } from "./settings-section";
 import { getLocale, tr } from "../i18n/index.ts";
 import { useEffect, useState } from "react";
 
@@ -30,7 +31,9 @@ export function BudgetSettings({ settings, busy, save }: {
   const preset = settings.budget_preset ?? "balanced";
   useEffect(() => setValues(settings), [settings]);
 
-  return (
+  const label = { strict: tr("轻量省用"), balanced: tr("日常默认"), relaxed: tr("重度开发"), custom: tr("自定义") };
+  return <SettingsSection id="budget" label={tr("Token 消耗保护")}
+    value={settings.budget_enabled === "false" ? tr("已关闭") : label[preset]}>
     <form className="card web-search-settings" onSubmit={(event) => {
       event.preventDefault();
       save({
@@ -38,7 +41,6 @@ export function BudgetSettings({ settings, busy, save }: {
         ...Object.fromEntries(fields.map(({ key }) => [key, Number(values[key])])),
       });
     }}>
-      <b>{tr("Token 消耗保护")}</b>
       <label>
         <span>{tr("达到上限时暂停后台任务")}</span>
         <input type="checkbox" checked={settings.budget_enabled !== "false"} disabled={busy}
@@ -81,5 +83,5 @@ export function BudgetSettings({ settings, busy, save }: {
       </label>
       <p>{tr("夜间整理达到上限后，早报照常生成。云端与订阅模型均计入 Token 保护（缓存上下文按 1 折折算），本机模型只在运行太久时暂停。")}</p>
     </form>
-  );
+  </SettingsSection>;
 }

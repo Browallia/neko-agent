@@ -1,0 +1,37 @@
+.settings-section {
+  min-width: 0;
+  margin-block-end: 8px;
+  scroll-margin-block-start: 8px;
+  background: var(--bg-surface);
+  border: var(--hairline);
+  border-radius: var(--radius-md);
+}
+.settings-section > summary {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr) 16px;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 14px;
+  min-height: 48px;
+  cursor: pointer;
+  list-style: none;
+  border-radius: inherit;
+  color: var(--text-primary);
+  font-size: 14px;
+}
+.settings-section > summary::-webkit-details-marker { display: none; }
+.settings-section > summary :is(b, span) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.settings-section > summary span { font-size: 12px; text-align: end; color: var(--text-secondary); }
+.settings-section > summary svg { width: 16px; height: 16px; color: var(--text-secondary); }
+.settings-section[open] > summary { color: var(--accent-primary); background: var(--accent-soft); }
+.settings-section[open] > summary svg { transform: rotate(180deg); color: inherit; }
+.settings-section:has([role="alert"]:not(:empty)) > summary span { color: var(--status-danger); }
+.settings-content { min-width: 0; padding: 6px; overflow-wrap: anywhere; }
+.settings-content > .card { margin: 0; border: none; box-shadow: none; background: transparent; }
+.settings-content > .row { margin: 4px 10px; }
+.settings-content > .card + .card { border-block-start: var(--hairline); border-radius: 0; }
+.settings-content > :last-child { margin-block-end: 0; }
+@container settings (max-width: 410px) {
+  .settings-section > summary { padding-inline: 11px; gap: 7px; font-size: 13px; }
+  .settings-content { padding: 2px; }
+}

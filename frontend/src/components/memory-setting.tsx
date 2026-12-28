@@ -18,13 +18,15 @@ const placeholders = {
 const sourceNames: Record<string, string> = { get user_chat() { return tr("来自对话"); }, get user_edit() { return tr("手动编辑"); }, get dreaming() { return tr("夜间整理"); }, get legacy() { return tr("早期记录"); } };
 const actorNames: Record<string, string> = { get assistant() { return tr("对话更新"); }, get user() { return tr("你手动修改"); }, get dreaming() { return tr("夜间整理"); }, get rollback() { return tr("恢复旧版本"); }, get baseline() { return tr("原有版本"); } };
 
-export function MemorySetting({ kind, api, disabled, notify, openConversation, changed, onEntryUndo = changed, sessionSignal, refreshRevision = 0 }: {
+export function MemorySetting({ kind, onConfigured, api, disabled, notify, openConversation, changed, onEntryUndo = changed, sessionSignal, refreshRevision = 0 }: {
+  onConfigured?: (configured: boolean) => void;
   kind: MemoryKind; api: MemoryApi; disabled?: boolean; notify: (notice: MemoryNotice) => void;
   openConversation: (id: number) => void; changed: () => void; onEntryUndo?: () => void; sessionSignal?: AbortSignal; refreshRevision?: number;
 }) {
   const label = memoryLabels[kind];
   const path = `memory/${kind}`;
   const [view, setView] = useState<MemoryView>();
+  useEffect(() => { if (view) onConfigured?.(!!view.content.trim()); }, [view, onConfigured]);
   const [text, setText] = useState("");
   const [editing, setEditing] = useState(false);
   const [expanded, setExpanded] = useState<string>();

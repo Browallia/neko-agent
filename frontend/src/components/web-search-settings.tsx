@@ -1,3 +1,4 @@
+import { SettingsSection } from "./settings-section";
 import { tr } from "../i18n/index.ts";
 import { useEffect, useState } from "react";
 
@@ -64,7 +65,11 @@ export function WebSearchSettings({
     if (await save(patch)) setKey("");
   }
 
-  return (
+  const savedMode = settings?.web_search_mode;
+  const network = savedMode === "off" ? tr("离线") : savedMode === "native" ? tr("原生搜索")
+    : savedMode === "builtin" ? tr("内置搜索") : tr("自动联网");
+  const permission = initialAccess === "full_access" ? tr("完全访问") : tr("标准模式");
+  return <SettingsSection id="web-search" label={tr("访问权限与联网")} value={`${permission} · ${network}`}>
     <form className="card web-search-settings" onSubmit={(event) => {
       event.preventDefault();
       void submit();
@@ -82,7 +87,7 @@ export function WebSearchSettings({
       </label>
       <p>{access === "full_access" ? tr("仅在可信环境启用。主会话和子任务可执行本机命令，减少操作确认。调研、设计和评审也可用 Playwright 并写入 /tmp；不改仓库靠任务约定，而非只读沙箱。") : tr("代码任务在隔离工作树中执行，敏感操作需确认。主会话与子任务默认可以联网。")}</p>
       <label>
-        <span>{tr("内置网页工具：内网与本机回环访问")}</span>
+        <span>{tr("内置工具：内网与回环访问")}</span>
         <select value={local} onChange={event => setLocal(event.target.value)}>
           <option value="off">{tr("关闭")}</option>
           <option value="allowlist">{tr("仅允许可信地址")}</option>
@@ -138,5 +143,5 @@ export function WebSearchSettings({
           <button type="button" disabled={busy} onClick={() => void submit(true)}>{tr("清除密钥")}</button>}
       </div>
     </form>
-  );
+  </SettingsSection>;
 }

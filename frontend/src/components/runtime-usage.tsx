@@ -1,3 +1,4 @@
+import { SettingsSection } from "./settings-section";
 import { metric } from "../i18n/format.ts";
 import { tr } from "../i18n/index.ts";
 import { useEffect, useState } from "react";
@@ -44,9 +45,10 @@ export function RuntimeUsage({
     };
   }, [api, refreshKey]);
 
-  return (
+  const summary = failed ? tr("暂无法加载统计") : !rows ? tr("正在加载…") : !rows.length ? tr("暂无运行记录")
+    : tr("{0} 次运行", rows.reduce((total, row) => total + row.runs, 0));
+  return <SettingsSection id="usage" label={tr("近 30 天运行统计")} value={summary}>
     <section className="card runtime-usage" id="usage">
-      <h3>{tr("近 30 天运行统计")}</h3>
       {failed ? <p>{tr("暂无法加载统计")}</p> : !rows ? <p>{tr("正在加载…")}</p> : !rows.length && <p>{tr("暂无运行记录")}</p>}
       {rows?.map(row => (
         <div className="usage-provider" key={row.provider}>
@@ -68,5 +70,5 @@ export function RuntimeUsage({
         </div>
       ))}
     </section>
-  );
+  </SettingsSection>;
 }

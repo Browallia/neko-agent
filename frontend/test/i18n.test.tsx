@@ -116,6 +116,7 @@ it("switches open settings, approvals and watches without replacing a draft or c
     act(() => start.click());
     const draft = host.querySelector(".watch-editor textarea") as HTMLTextAreaElement;
     expect(draft.value).toBe(watchInstruction());
+    act(() => host.querySelector<HTMLElement>("#settings-languages > summary")!.click());
     await act(async () => { host.querySelector<HTMLButtonElement>('.language-picker button:has([lang="en"]:only-child)')!.click(); });
     expect(save).toHaveBeenCalledWith({ ui_locale: "en" });
     expect(getLanguages()).toEqual(en);
@@ -309,6 +310,10 @@ it("renders Token usage protection in both languages and permits the relaxed pre
   } as const;
   try {
     await act(() => root.render(<BudgetSettings settings={settings} busy={false} save={save} />));
+    const section = node.querySelector("details")!;
+    expect(section.open).toBe(false);
+    expect(section.querySelector("summary")?.textContent).toContain("自定义");
+    act(() => section.querySelector("summary")!.click());
     expect(node.querySelector("b")?.textContent).toBe("Token 消耗保护");
     await act(async () => { await setLanguages(en); });
     // The global language subscription normally re-renders the settings page.
@@ -318,6 +323,8 @@ it("renders Token usage protection in both languages and permits the relaxed pre
       "Light", "Balanced (recommended)", "Heavy use", "Custom",
     ]);
     await act(() => root.render(<BudgetSettings settings={{ ...settings, budget_preset: "relaxed" }} busy={false} save={save} />));
+    expect(section.open).toBe(true);
+    expect(section.querySelector("summary")?.textContent).toContain("Heavy use");
     expect(node.textContent).toContain("Daily background work: 360,000,000 tokens, up to 2,400 runs.");
     expect(node.textContent).toContain("Per Dreaming run: 15,000,000 tokens, up to 180 calls.");
     await act(() => root.render(<BudgetSettings settings={settings} busy={false} save={save} />));
