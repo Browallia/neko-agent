@@ -400,6 +400,7 @@ class JsonRpcChannel:
         *,
         cancel_event: asyncio.Event | None = None,
         on_notification: Callable[[dict[str, Any]], None] | None = None,
+        on_server_request: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         self._seq += 1
         seq = self._seq
@@ -411,6 +412,9 @@ class JsonRpcChannel:
             packet = await self._read(cancel_event)
             if "method" in packet:
                 if "id" in packet:
+                    if on_server_request is not None:
+                        await on_server_request(packet)
+                        continue
                     if not self.defer_server_requests:
                         await self.reject(packet)
                         continue

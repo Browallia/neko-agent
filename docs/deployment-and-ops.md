@@ -36,6 +36,8 @@
 
 常驻要求 CLI 支持 `stream-json` SDK 控制与动态 HTTP MCP。握手不通过时，在提交用户请求前自动退回原有 stdio 冷启；提交后失去响应时不自动重放。需要排障或回退时可设置 `NEKO_CLAUDE_RESIDENT=0`。
 
+AGY 主聊默认在只读规划模式下复用一个 ACP 进程。每轮重新挂载宿主管理的环回 HTTP MCP，恢复或新建会话后显式设置 `plan`；只允许当前挂载的宿主工具，自动联网使用宿主内置工具。授权在轮次结束或中止时由宿主撤销，不依赖客户端 `session/close`。需要支持 ACP v1、HTTP MCP、会话恢复与 `systemPrompt.append` 的已登录 AGY CLI；不兼容时设置 `NEKO_AGY_RESIDENT=0` 后重启，恢复原有逐轮执行路径。后台与辅助轮不使用此槽。
+
 ### 常用控制命令
 
 ```sh
@@ -210,6 +212,7 @@ bash install.sh --service runit
 | `DSH_BIN` / `DSH_DEFAULT_MODEL` | `dsh` / `deepseek-chat` | DeepSeek Harness 可执行文件与默认模型 |
 | `DSH_API_KEY` | 空 | DeepSeek Harness 的专用 API Key，可覆盖共用的 `DEEPSEEK_API_KEY` |
 | `NEKO_CLAUDE_RESIDENT` | `1` | 只读 Claude Code 主聊单槽常驻；设为 `0` 恢复逐轮冷启 |
+| `NEKO_AGY_RESIDENT` | `1` | AGY ACP 主聊单槽常驻；设为 `0` 恢复原有逐轮执行 |
 | `PERSONAL_AGENT_CODEX_HOME` | 自动解析 | 指定 Codex 配置目录，优先于 `config.toml` 与 `CODEX_HOME` |
 | `CODEX_SANDBOX` | `danger-full-access` | 普通执行任务的 Codex 沙箱设置，另可选 `workspace-write` 或 `read-only`。只读任务与独立工作树的限制见下文 |
 | `SUBTASK_CONCURRENCY` | `3` | 可同时运行的后台任务上限 |

@@ -39,11 +39,11 @@ from backend.runtime import app_mcp, runners
 from backend.runtime.adapters import (
     RuntimeFailure,
     RuntimeTurn,
+    agy_resident,
     claude_resident,
     codex_resident,
     dsh_acp,
     get_adapter,
-    resident_common,
 )
 from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
 from backend.runtime.provider_registry import registry as runtime_registry
@@ -113,9 +113,11 @@ _thread_key = storage.native_thread_key
 
 def clear_native_session(provider: str = "codex") -> None:
     """Invalidate persisted native CLI thread continuity (e.g. on compaction or model switch)."""
-    if provider not in ("codex", "claude", "dsh") and not runtime_registry.is_profile(provider):
+    if provider not in storage.NATIVE_PROVIDERS and not runtime_registry.is_profile(provider):
         return
-    if provider == "dsh":
+    if provider == "agy":
+        agy_resident.retire_main_session()
+    elif provider == "dsh":
         dsh_acp.retire_main_session()
     elif provider == "claude":
         claude_resident.retire_main_session()
@@ -842,7 +844,16 @@ def stream(
         steer_hook = None
         prefix_hash = ""
     is_codex = provider == "codex" or runtime_registry.is_profile(provider)
-    supports_mcp = getattr(adapter, "supports_mcp", False)
+    memory_retry = memory_retry or bool((mcp_turn_ctx or {}).get("memory_delivery_retry"))
+    agy_acp = (provider == "agy" and allow_tools and not memory_retry and mcp_turn_ctx is not None
+               and agy_resident.selected())
+    if provider == "agy" and allow_tools and not memory_retry and not agy_acp:
+        # The legacy path doesn't advance an ACP thread. Don't resume across
+        # a gap after rolling back and later enabling ACP again.
+        settings = storage.get_settings()
+        if settings.get(_thread_key("agy", "id")):
+            clear_native_session("agy")
+    supports_mcp = agy_acp or getattr(adapter, "supports_mcp", False)
     use_app_mcp = bool(supports_mcp and mcp_turn_ctx is not None)
     in_turn_session = (session_state or {}).get("session_id", "")
     in_turn_key = (session_state or {}).get("session_key", "")
@@ -854,8 +865,9 @@ def stream(
         identity = repr(adapter.web_capability_key()).encode()
         base_session_key += "|profile=" + hashlib.sha256(identity).hexdigest()[:24]
     session_key = base_session_key
-    memory_retry = memory_retry or bool((mcp_turn_ctx or {}).get("memory_delivery_retry"))
-    allow_native_tools = allow_tools and not memory_retry and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider))
+    allow_native_tools = allow_tools and not memory_retry and (
+        agy_acp or provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)
+    )
 
     active_tools = tools
     full_system = user_payload = ""
@@ -899,7 +911,7 @@ def stream(
             # Same thread identity; this internal round exposes neither web channel.
             backend, web_mcp = "off", False
         if trust_turn_id and not memory_retry and (backend in ("native", "hybrid") or
-                not backend and allow_native_tools and getattr(adapter, "native_web_search", False)):
+                not backend and allow_native_tools and not agy_acp and getattr(adapter, "native_web_search", False)):
             storage.mark_turn_tainted(trust_turn_id, "native:web_available")
         external_mcp_configured = getattr(adapter, "external_mcp_configured", None)
         mcp_snapshot = getattr(adapter, "mcp_snapshot", None) if is_codex else None
@@ -917,7 +929,7 @@ def stream(
         )
         settings = storage.get_settings() if native_prompt is not None else None
         loaded_session, last_mid, seen_cb_revs = "", 0, {}
-        if prefix_hash and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
+        if prefix_hash and (agy_acp or provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
             loaded_session, last_mid, seen_cb_revs = _load_native_session_meta(
                 provider, session_key, settings=settings
             )
@@ -1094,6 +1106,7 @@ def stream(
                 if (
                     allow_tools and trust_turn_id and evt.kind == "session"
                     and isinstance(evt.value, str) and evt.value != turn.session_id
+                    and not (agy_acp and evt.meta.get("bound_before_tools"))
                     and not (provider == "claude" and "resident_reused" in evt.meta)
                 ):
                     # Bind the real ID before allowing more tool events, including
@@ -1106,10 +1119,6 @@ def stream(
 
     def factory(cancel_event: asyncio.Event):
         async def _gen():
-            if provider == "agy" and allow_tools and not memory_retry:
-                # AGY has no resident slot yet, but a switch still retires it.
-                async with resident_common.main_slot("agy"):
-                    pass
             desc = runtime_registry.get_descriptor(provider)
             turn_req = RuntimeTurn(
                 provider_id=provider, provider_protocol=desc.protocol if desc else "",
@@ -1124,9 +1133,9 @@ def stream(
                 web_backend="" if allow_tools else "off",
                 images=images,
                 timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
-                idle_timeout=180.0 if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) else None,
+                idle_timeout=180.0 if (agy_acp or provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) else None,
                 is_idle_paused=is_idle_paused,
-                main_session=allow_tools and (provider == "dsh" or is_codex or (provider == "claude" and not memory_retry)),
+                main_session=allow_tools and (provider == "dsh" or is_codex or (provider in ("agy", "claude") and not memory_retry)),
                 trust_turn_id=trust_turn_id,
                 midloop_steer=steer_hook if provider == "dsh" or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
             )
@@ -1206,7 +1215,9 @@ def stream(
                 safety_hook_url = ""
 
         loop = None
-        if provider == "dsh":
+        if provider == "agy" and (agy_acp or agy_resident.has_slot()):
+            loop = agy_resident.main_loop()
+        elif provider == "dsh":
             loop = dsh_acp.main_loop()
         elif is_codex and allow_tools and (codex_resident.enabled() or codex_resident.has_slot()):
             loop = codex_resident.main_loop()
@@ -1355,7 +1366,7 @@ def stream(
                         last_status = _ACTIVE_STATUS
                         yield {"status": last_status}
                 elif use_app_mcp and not explicit_reply_body and (
-                    phase == "final_answer" or (phase is None and provider in ("claude", "codex", "dsh"))
+                    phase == "final_answer" or (phase is None and provider in ("agy", "claude", "codex", "dsh"))
                 ):
                     # True streaming: in MCP mode text is never JSON tool calls, so forward live.
                     streamed_live = True

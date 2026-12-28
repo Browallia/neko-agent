@@ -156,9 +156,12 @@ def test_health_is_read_only_and_redacted(monkeypatch):
                     assert health.json().keys() == {
                         "status", "pid", "version", "started_at", "active_chat", "active_subtasks",
                         "build_id", "db_schema_version", "busy_reasons", "draining_for_restart",
-                        "codex_resident", "claude_resident",
+                        "codex_resident", "claude_resident", "agy_resident",
                     }
                     assert health.json()["pid"] == os.getpid()
+                    assert health.json()["agy_resident"].keys() == {
+                        "enabled", "state", "pid", "turns_served", "rss_mb",
+                    }
                     assert health.json()["claude_resident"].keys() == {
                         "enabled", "state", "pid", "turns_served", "rss_mb",
                     }

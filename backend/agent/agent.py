@@ -43,6 +43,7 @@ from backend.knowledge.router import SECRET
 from backend.plugins import manager as plugins
 from backend.plugins.secrets import redact_data
 from backend.runtime import aux_llm, codex_catalog, mcp_tools, subtasks
+from backend.runtime.adapters import agy_resident
 from backend.runtime.adapters.process import run_async_stream
 from backend.runtime.local_tools import TOOL_ERROR_PREFIXES, ToolRegistry
 from backend.runtime.provider_registry import registry as runtime_registry
@@ -374,7 +375,10 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         if round_idx < round_limit - 1 and not (provider == "ollama" and images):
             round_tools = (round_tools or []) + web_registry.schemas()
         mcp_ctx = None
-        if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) and round_tools is not None:
+        if round_tools is not None and (
+            provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)
+            or provider == "agy" and agy_resident.selected() and not memory_retry
+        ):
             turn_serial = {
                 "id": turn.get("id"),
                 "domain": turn.get("domain"),
