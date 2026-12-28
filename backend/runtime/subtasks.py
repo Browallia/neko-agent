@@ -14,7 +14,7 @@ from pathlib import Path as FilePath
 from typing import Annotated, Any, Literal
 
 import httpx
-from fastapi import APIRouter, HTTPException, Path, Query
+from fastapi import APIRouter, Header, HTTPException, Path, Query
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from backend.agent import decisions, preferences, reply_sanitizer
@@ -533,6 +533,8 @@ def enqueue_for_message(
             if existing:
                 return existing
         else:
+            if existing := main_dispatch(_dispatch_key, db):
+                return existing
             message_id = storage.reply_anchor(db, message_id)
         initial_progress = None
         if dep_ids:
@@ -617,7 +619,20 @@ def enqueue_for_message(
         return dict(row)
 
 
-def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, *, mentions_json=None, reference_context=""):
+def main_dispatch(key, db=None):
+    """Read before route selection; repeat inside BEGIN IMMEDIATE to serialize inserts."""
+    if key and db is None:
+        with database() as conn:
+            return main_dispatch(key, conn)
+    if key:
+        row = db.execute("SELECT * FROM subtasks WHERE owner='main' AND dispatch_key=?", (key,)).fetchone()
+        if row:
+            return dict(row)
+
+
+def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, *, mentions_json=None, reference_context="", dispatch_key=None):
+    if existing := main_dispatch(dispatch_key):
+        return existing
     norm_mode = normalize_task_mode(body.task_mode)
     norm_kind = normalize_task_kind(body.task_kind)
     workspace = subtask_workspaces.request(body.workdir, body.base_ref, norm_mode, norm_kind)
@@ -642,6 +657,8 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
     stamp = now()
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
+        if existing := main_dispatch(dispatch_key, db):
+            return existing
         domain = keyword_match(body.prompt, storage.spaces(db))
         receipt = i18n.ui_text(db, "subtask.queued")
         mid = db.execute(
@@ -663,8 +680,8 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
             """INSERT INTO subtasks(
                  message_id,title,prompt,target_provider,target_model,
                  created_at,delivery_mode,workdir,quota_fallback_from,target_effort,
-                 task_kind,task_mode
-               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+                 task_kind,task_mode,dispatch_key
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *""",
             (
                 mid,
                 title,
@@ -677,7 +694,7 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
                 fallback or body._fallback,
                 resolved_effort,
                 norm_kind,
-                norm_mode,
+                norm_mode, dispatch_key,
             ),
         ).fetchone()
         subtask_workspaces.register(db, row["id"], workspace)
@@ -788,8 +805,8 @@ async def _execute_local_analysis(task):
 
 
 @api.post("", status_code=201)
-def create(body: Dispatch):
-    return enqueue(body)
+def create(body: Dispatch, idempotency_key: Annotated[str | None, Header(max_length=256)] = None):
+    return enqueue(body, dispatch_key=f"http:{idempotency_key}" if idempotency_key else None)
 
 
 @api.get("")

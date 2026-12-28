@@ -696,7 +696,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 tool_options = {"emit_reply_media": False} if fn_name == "attach_reply_image" else {}
                 if service and service.binding(fn_name):
                     tool_options["model_facing"] = True
-                ok, result_obj, summary, subtask_row = execute_tool(fn_name, parsed_args, turn, **tool_options)
+                context = dict(turn, _tool_call_id=tc_id, _trust_turn_id=trust_turn_id) if fn_name == "dispatch_subtask" else turn
+                ok, result_obj, summary, subtask_row = execute_tool(fn_name, parsed_args, context, **tool_options)
             card_receipt = None
             if fn_name == "present_options":
                 if ok:

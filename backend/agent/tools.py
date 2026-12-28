@@ -717,48 +717,54 @@ def execute_tool(
             return True, {"ok": True, "plans": plans}, f"已查看 {len(plans)} 项自动续跑", None
 
         if name == "dispatch_subtask":
-            prompt = str(args.get("prompt") or "").strip()
-            title = args.get("title")
-            provider = str(args.get("target_provider") or "auto").strip().lower()
-            model = args.get("target_model")
-            if not prompt:
-                raise ValueError("任务内容不能为空")
-            if provider not in (runtime_registry.known_provider_ids() - {"local"}):
-                raise ValueError("未知执行器")
-            # An explicit Hub selection already reflects the current turn and memory.
-            # Only auto should fall back to legacy routing rules.
-            if provider != "auto" and subtasks.is_runner_quota_exhausted(provider):
-                raise HTTPException(
-                    429, "指定执行器额度不足，未改派。请确认是否更换执行器。"
+            call_id = turn.get("_tool_call_id")
+            root_id = turn.get("_trust_turn_id") or turn["id"]
+            dispatch_key = f"main:{root_id}:{call_id}" if call_id else None
+            task = subtasks.main_dispatch(dispatch_key)
+            if task is None:
+                prompt = str(args.get("prompt") or "").strip()
+                title = args.get("title")
+                provider = str(args.get("target_provider") or "auto").strip().lower()
+                model = args.get("target_model")
+                if not prompt:
+                    raise ValueError("任务内容不能为空")
+                if provider not in (runtime_registry.known_provider_ids() - {"local"}):
+                    raise ValueError("未知执行器")
+                # An explicit Hub selection already reflects the current turn and memory.
+                # Only auto should fall back to legacy routing rules.
+                if provider != "auto" and subtasks.is_runner_quota_exhausted(provider):
+                    raise HTTPException(
+                        429, "指定执行器额度不足，未改派。请确认是否更换执行器。"
+                    )
+                workdir = args.get("workdir")
+                raw_deps = args.get("depends_on")
+                depends_on = (
+                    [int(d) for d in raw_deps]
+                    if isinstance(raw_deps, list) and raw_deps
+                    else None
                 )
-            workdir = args.get("workdir")
-            raw_deps = args.get("depends_on")
-            depends_on = (
-                [int(d) for d in raw_deps]
-                if isinstance(raw_deps, list) and raw_deps
-                else None
-            )
-            on_dep_fail = str(args.get("on_dep_fail") or "fail").strip().lower()
-            raw_mode = str(args.get("task_mode") or "execute").strip().lower()
-            if raw_mode not in {"execute", "design", "review", "research"}:
-                raise ValueError("task_mode 仅支持 execute / design / review / research")
-            task = subtasks.enqueue_for_message(
-                message_id=turn["id"],
-                domain=turn.get("domain"),
-                prompt=prompt,
-                title=str(title).strip() if title else None,
-                target_provider=provider,
-                target_model=str(model).strip() if model else None,
-                workdir=workdir,
-                base_ref=args.get("base_ref"),
-                delivery_mode="callback",
-                task_kind=args.get("task_kind"),
-                task_mode=raw_mode,
-                target_effort=str(args.get("target_effort") or "").strip(),
-                depends_on=depends_on,
-                on_dep_fail=on_dep_fail,
-                dependency_mode=args.get("dependency_mode"),
-            )
+                on_dep_fail = str(args.get("on_dep_fail") or "fail").strip().lower()
+                raw_mode = str(args.get("task_mode") or "execute").strip().lower()
+                if raw_mode not in {"execute", "design", "review", "research"}:
+                    raise ValueError("task_mode 仅支持 execute / design / review / research")
+                task = subtasks.enqueue_for_message(
+                    _dispatch_key=dispatch_key,
+                    message_id=turn["id"],
+                    domain=turn.get("domain"),
+                    prompt=prompt,
+                    title=str(title).strip() if title else None,
+                    target_provider=provider,
+                    target_model=str(model).strip() if model else None,
+                    workdir=workdir,
+                    base_ref=args.get("base_ref"),
+                    delivery_mode="callback",
+                    task_kind=args.get("task_kind"),
+                    task_mode=raw_mode,
+                    target_effort=str(args.get("target_effort") or "").strip(),
+                    depends_on=depends_on,
+                    on_dep_fail=on_dep_fail,
+                    dependency_mode=args.get("dependency_mode"),
+                )
             payload = {
                 "ok": True,
                 "subtask_id": task["id"],

@@ -245,3 +245,17 @@ def test_native_core_catalog_is_fixed_across_unrelated_tool_intents(memory_trust
     fields = card["inputSchema"]["properties"]
     assert {"body", "questions", "options", "preference_conflict", "selection_mode"} <= fields.keys()
     assert fields["questions"]["items"]["properties"]["options"] == fields["options"]
+
+
+def test_remote_dispatch_replays_original_request_even_if_provider_goes_offline(bridge):
+    host, _, ctx = bridge
+    args = {"prompt": "verify", "target_provider": "example-worker"}
+    first = app_mcp.execute_mcp_call("dispatch_subtask", args, ctx, request_id=42)
+    assert first["ok"]
+    tid = first["subtask_id"]
+    with storage.database() as db:
+        row = db.execute("UPDATE subtasks SET status='done' WHERE id=? RETURNING dispatch_key", (tid,)).fetchone()
+        assert row[0] == f"main:{ctx['turn']['id']}:42"
+    host._entries.clear()
+    replay = app_mcp.execute_mcp_call("dispatch_subtask", args, ctx, request_id=42)
+    assert (replay["subtask_id"], replay["status"]) == (tid, "done")

@@ -451,7 +451,7 @@ def execute_mcp_call(
     plugin_only = ctx.get("plugin_only") is True
     memory_retry = bool(ctx.get("memory_delivery_retry"))
     events_file = str(ctx.get("events_file") or "")
-    call_id = f"mcp_{uuid.uuid4().hex[:10]}"
+    call_id = str(request_id) if request_id is not None else f"mcp_{uuid.uuid4().hex[:10]}"
 
     # Accept legacy calls without advertising a second option-card tool.
     if name == "reply_user" and not plugin_only and not memory_retry:
@@ -556,6 +556,7 @@ def execute_mcp_call(
         # Never fall back to local execution if the host rejected the request.
         reply = _plugin_rpc({
             "operation": "main_task", "name": name, "arguments": args,
+            "call_id": call_id,
             "message_id": turn.get("id"), "known_tasks": sorted(turn.get("_known_tasks", ())),
         }, timeout=660)
         if not isinstance(reply.get("result"), dict):
@@ -579,7 +580,7 @@ def execute_mcp_call(
             )
         with routes:
             ok, result_obj, summary, subtask_row = execute_tool(
-                name, args, turn, request_approval=_remote_safety_check
+                name, args, dict(turn, _tool_call_id=call_id) if name == "dispatch_subtask" else turn, request_approval=_remote_safety_check
             )
     if name == "list_subtasks" and ok and isinstance(turn.get("_known_tasks"), set):
         turn["_known_tasks"].update(item["id"] for item in result_obj.get("subtasks", []))

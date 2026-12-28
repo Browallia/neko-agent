@@ -2095,15 +2095,19 @@ def respond(
             turn = fetch_turn(db, mid)
         cloud, provider = False, "local"
     elif dispatch:
+        request_key = request.headers.get("Idempotency-Key")
+        if request_key and len(request_key) > 256:
+            raise HTTPException(400, "Idempotency-Key too long")
+        dispatch_key = f"chat:{request_key}" if request_key else None
         quoted = read_quote(reply_to, quoted_role) if reply_to else None
         if mentions_json:
             with storage.readonly_database() as db:
                 db.execute("BEGIN")
                 references = mentions.Budget().render(db, mentions.stored_refs(mentions_json))
             task = subtasks.enqueue(dispatch, text, reply_to, quoted_role, quoted,
-                                    mentions_json=mentions_json, reference_context=references)
+                                    mentions_json=mentions_json, reference_context=references, dispatch_key=dispatch_key)
         else:
-            task = subtasks.enqueue(dispatch, text, reply_to, quoted_role, quoted)
+            task = subtasks.enqueue(dispatch, text, reply_to, quoted_role, quoted, dispatch_key=dispatch_key)
         with database() as db:
             turn = fetch_turn(db, task["message_id"])
         turn["subtask"] = {**task, "prompt": dispatch.prompt} if mentions_json else task
