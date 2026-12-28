@@ -42,6 +42,10 @@ def deliver(mid, card, body, *, write_event=None, recovered=False):
                 raise ValueError("本轮已有选项卡，请勿重复发卡")
             if card is not None and not valid_card(card):
                 raise ValueError("未生成有效的待选卡片")
+            if card and card.get("supersedes"):
+                from backend.runtime.resource_locks import supersede
+
+                supersede(db, card)
             db.execute("UPDATE messages SET decision=?, reply=? WHERE id=?", (
                 json.dumps(card, ensure_ascii=False) if card else None, body, row["id"],
             ))

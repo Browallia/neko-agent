@@ -530,6 +530,16 @@ class ApprovalBroker:
                 count += 1
         return count
 
+    def revoke_message(self, db, message_id):
+        reason = "提案已被替代"
+        rows = db.execute("SELECT id FROM approvals WHERE message_id=? AND status='pending'",
+                          (message_id,)).fetchall()
+        for (aid,) in rows:
+            record = self._write_terminal(db, aid, "cancelled", reason, _now_iso())
+            if record:
+                grant = ApprovalGrant(approved=False, status="cancelled", approval_id=aid, reason=reason)
+                db.after_commit(lambda r=record, g=grant: self._release_waiter(r, g))
+
     def cancel_for_message(self, message_id: int, reason: str = "用户停止了当前回复") -> int:
         with database() as db:
             rows = db.execute(

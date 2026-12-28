@@ -140,6 +140,7 @@ from backend.runtime import (
     continuations,
     providers,
     quotas,
+    resource_locks,
     subtasks,
 )
 from backend.runtime.adapters import (
@@ -1928,6 +1929,7 @@ def _commit_decision_reply(db, decision_reply, reply_message_id, client_id) -> t
     original = db.execute("SELECT decision FROM messages WHERE id=?", (mid,)).fetchone()[0]
     current = source["decision"]
     updated = _validate_decision_reply(current, decision_reply, reply_message_id)
+    resource_locks.admit(db, current, reply_message_id)
     updated = decision_state.set_resolution(current, updated["resolution"], decision_reply, client_id)
     db.execute(
         "UPDATE messages SET decision=? WHERE id=?",
