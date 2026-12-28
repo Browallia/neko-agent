@@ -289,7 +289,10 @@ def _update_settings(body, db):
                 raise HTTPException(400, '未知或不可用的模型')
         selected.update(body.provider_models)
         patch.update({'provider_model:' + pid: value for pid, value in body.provider_models.items()})
-    for key in (*i18n.DEFAULT_SETTINGS, "context_rotate_max_tokens", "context_idle_rotate_hours", "chat_coalesce_window_ms"):
+    # Omission preserves the saved cap; explicit null restores automatic rotation.
+    if "context_rotate_max_tokens" in body.model_fields_set:
+        patch["context_rotate_max_tokens"] = body.context_rotate_max_tokens or ""
+    for key in (*i18n.DEFAULT_SETTINGS, "context_idle_rotate_hours", "chat_coalesce_window_ms"):
         if (value := getattr(body, key)) is not None:
             patch[key] = value
     for key in web_search_config.DEFAULTS:

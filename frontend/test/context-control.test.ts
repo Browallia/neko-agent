@@ -163,3 +163,22 @@ test("sparse context uses placeholders without losing real zeroes or settings", 
   assert.match(document.querySelector(".cc-meter-hint")!.textContent!, /— \/ — tokens/);
   assert.equal(document.querySelectorAll(".cc-settings input").length, 2);
 });
+
+test("clearing the cap restores automatic rotation and permits idle-only changes", async (t) => {
+  const { render } = mount(t);
+  const writes: unknown[] = [];
+  const onSaveSettings = async (patch: unknown) => { writes.push(patch); };
+  render({ onSaveSettings });
+  const [limit, idle] = document.querySelectorAll<HTMLInputElement>(".cc-settings input");
+  const save = document.querySelector<HTMLButtonElement>(".cc-save")!;
+  edit(limit, "");
+  await act(async () => save.click());
+  render({ onSaveSettings, settings: { ...initialSettings, context_rotate_max_tokens: "" } });
+  assert.equal(save.disabled, true);
+  edit(idle, "6");
+  await act(async () => save.click());
+  assert.deepEqual(writes, [
+    { context_rotate_max_tokens: null, context_idle_rotate_hours: 4 },
+    { context_rotate_max_tokens: null, context_idle_rotate_hours: 6 },
+  ]);
+});

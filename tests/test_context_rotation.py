@@ -20,6 +20,8 @@ def home(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "MEM", tmp_path / "memory")
+    monkeypatch.delenv("NEKO_CONTEXT_ROTATE_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("CODEX_CODE_AUTO_COMPACT_WINDOW", raising=False)
     monkeypatch.delenv("NEKO_CONTEXT_V2", raising=False)
     monkeypatch.delenv("NEKO_ASYNC_PRECOMPUTE", raising=False)
     storage.init()
@@ -188,13 +190,38 @@ def test_claude_multi_step_result_keeps_last_assistant_depth(home, monkeypatch):
 
 @pytest.mark.parametrize("window,expected", [
     (8192, 5734), (32000, 22400), (128000, 89600),
-    (200000, 96000), (983000, 96000), (1000000, 96000),
+    (200000, 140000), (272000, 190400), (983000, 688100), (1000000, 700000),
 ])
 def test_shared_waterline_scales_and_caps(home, monkeypatch, window, expected):
     monkeypatch.setenv("CODEX_CONTEXT_WINDOW", str(window))
     assert compaction.effective_rotate_tokens("codex", "default", storage.get_settings()) == expected
     monkeypatch.setenv("CODEX_CODE_AUTO_COMPACT_WINDOW", "10000")
     assert compaction.effective_rotate_tokens("codex", "default", storage.get_settings()) == min(expected, 9000)
+
+
+@pytest.mark.parametrize("saved,override,expected", [
+    (None, "", 190400), ("0", "-1", 190400), ("bad", "0", 190400),
+    (125000, "invalid", 125000), ("125000", "150000", 150000),
+    (None, "80000", 80000), ("300000", "", 190400),
+])
+def test_explicit_rotation_caps(monkeypatch, saved, override, expected):
+    monkeypatch.setattr(compaction, "context_window", lambda *_: 272000)
+    monkeypatch.setenv("NEKO_CONTEXT_ROTATE_MAX_TOKENS", override)
+    settings = {"context_rotate_max_tokens": saved}
+    assert compaction.effective_rotate_tokens("example", "sample", settings) == expected
+
+
+def test_rotation_cap_can_be_cleared_without_resetting_other_settings(home, monkeypatch):
+    from backend.api import settings
+
+    monkeypatch.setattr(compaction, "context_window", lambda *_: 1000000)
+    settings.update_settings(settings.SettingsPatch(context_rotate_max_tokens=125000))
+    settings.update_settings(settings.SettingsPatch(context_idle_rotate_hours=7))
+    assert compaction.effective_rotate_tokens("example", "sample", storage.get_settings()) == 125000
+    settings.update_settings(settings.SettingsPatch(context_rotate_max_tokens=None))
+    saved = storage.get_settings()
+    assert saved["context_idle_rotate_hours"] == "7"
+    assert compaction.effective_rotate_tokens("example", "sample", saved) == 700000
 
 
 def test_stateless_turn_limit_covers_every_dropped_turn(home):
@@ -695,7 +722,7 @@ def test_repair_is_not_a_backoff_bypass(home, monkeypatch):
             work(*args)
 
 
-def test_96k_rollover_rehydrates_pending_and_decisions(home, monkeypatch):
+def test_window_rollover_rehydrates_pending_and_decisions(home, monkeypatch):
     monkeypatch.setenv("CODEX_CONTEXT_WINDOW", "200000")
     ids = _turns(10)
     with storage.database() as db:
@@ -713,7 +740,10 @@ def test_96k_rollover_rehydrates_pending_and_decisions(home, monkeypatch):
             VALUES('approval-one','main_chat','test','L2','schedule_change','manage_schedule',
             'operation','test','test','main',CURRENT_TIMESTAMP,datetime('now','+1 hour'))""")
     _native(ids[-1])
-    _trace(ids[-1], 112000)
+    # A pending approval still defers rotation until 115% of the new threshold.
+    _trace(ids[-1], 140001)
+    assert compaction.prepare_turn_rotation(ids[-1] + 1, provider="codex", model="default") is None
+    _trace(ids[-1], 161000)
     result = compaction.prepare_turn_rotation(
         ids[-1] + 1, provider="codex", model="default"
     )
@@ -726,7 +756,7 @@ def test_96k_rollover_rehydrates_pending_and_decisions(home, monkeypatch):
             compaction.effective_rotate_tokens(
                 "codex", "default", storage.get_settings(db)
             )
-            == 96000
+            == 140000
         )
         assert (
             compaction.effective_rotate_tokens(

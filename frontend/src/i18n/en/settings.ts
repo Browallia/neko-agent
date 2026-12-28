@@ -131,7 +131,7 @@ export default {
   "暂无摘要。整理会提炼对话要点，之后聊天时会沿用这些要点。": "No summary yet. Summarizing keeps key points available for future chats.",
   "Token 上限": "Token limit",
   "无对话多久后整理（小时）": "Summarize after this many idle hours",
-  "填 0 表示不按闲置时间自动整理。整理容量也受模型能记住的内容量限制。": "Use 0 to turn off idle summaries. The model’s memory capacity also limits summary size.",
+  "Token 上限留空时按模型窗口的 70% 自动整理。闲置时间填 0 表示关闭闲置整理。": "Leave the token limit blank to summarize at 70% of the model window. Set idle hours to 0 to turn off idle summaries.",
   "保存设置": "Save settings",
   "正在提炼摘要…": "Summarizing…",
   "现在整理对话": "Summarize now",

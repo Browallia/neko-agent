@@ -99,7 +99,7 @@ DEFAULT_SETTINGS = {
     "codex_effort": "",
     "codex_effort_model": "",
     "post_subtask_review": "auto",
-    "context_rotate_max_tokens": "96000",
+    "context_rotate_max_tokens": "",
     "main_context_trace_floor": "0",
     "main_context_epoch": "0",
     "context_idle_rotate_hours": "4",

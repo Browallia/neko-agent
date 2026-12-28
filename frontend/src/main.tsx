@@ -2300,7 +2300,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
   };
 
-  async function saveContextSettings(patch: { context_rotate_max_tokens: number; context_idle_rotate_hours: number }) {
+  async function saveContextSettings(patch: { context_rotate_max_tokens: number | null; context_idle_rotate_hours: number }) {
     const generation = authGeneration.current;
     const write = ++contextWriteRequest.current;
     const settingsRequest = ++contextSettingsRequest.current;

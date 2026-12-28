@@ -217,7 +217,7 @@ Common settings are listed below. For the full parameter list and precedence rul
 | `AGENT_HOME` | `~/.myagent` | Data directory (SQLite, Living Wiki, plugin data, skills, secrets; defaults to `<install-dir>/data` for Release installs) |
 | `AGENT_TOKEN` | Auto-generated | When unset, first run generates a master token (passwordless on localhost, token-authenticated externally); setting it enforces auth everywhere |
 | `NEKO_LIGHT_CHAT` | `0` | Set to `1` for a smaller initial Q&A tool set. Other tools remain discoverable with `search_tools`; model and effort stay unchanged. |
-| `NEKO_CONTEXT_ROTATE_MAX_TOKENS` | `96000` | Optional override of the saved rotation cap. The provider window and native compaction limits may lower it. |
+| `NEKO_CONTEXT_ROTATE_MAX_TOKENS` | Unset | Rotate at 70% of the model context window by default. A positive integer overrides the saved token cap. Native CLI limits still apply at 90%. |
 | `NEKO_PUBLIC_URL` | Empty | Optional custom HTTPS reverse-proxy base URL (used for mobile QR pairing) |
 | `FAST_PROVIDER` | `local` | Default model provider (`deepseek` or `local`) |
 | `DEEPSEEK_API_KEY` | — | DeepSeek / OpenAI-compatible API key (recommended to bind via **Models & Quota** in the UI) |
