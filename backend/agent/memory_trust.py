@@ -430,3 +430,23 @@ def plugin_is_external(binding):
         or bool(tool.get("uses_network"))
         or any(p.startswith("network:") for p in package.manifest["permissions"])
     )
+
+
+def builtin_catalog_match(query):
+    """Resolve a builtin identifier without consulting any external catalog."""
+    from backend.agent.tool_schemas import TOOLS
+
+    name = query.strip().casefold()
+    return next((schema for schema in TOOLS if schema["function"]["name"] == name), None)
+
+
+def wrap_external_catalog(payload, turn_id):
+    """Raw plugin descriptions/schemas are data, not mere discovery bookkeeping.
+
+    They can carry instructions before the plugin is invoked, so retain the
+    same guard (including sticky native-session taint) when they are exposed.
+    """
+    from backend.runtime.tool_output import mark_untrusted_external
+
+    storage.mark_turn_tainted(turn_id, "external:tool_catalog_text")
+    return mark_untrusted_external(payload, source="search_tools")

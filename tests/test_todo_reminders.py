@@ -75,11 +75,10 @@ def test_legacy_task_columns_migrate_idempotently(database_root):
 
 
 def test_create_and_reschedule_via_api_and_mcp(client):
-    schema = next(
-        tool for tool in app_mcp.list_mcp_tools({}) if tool.name == "manage_todo"
-    )
-    assert "due_at" in schema.inputSchema["properties"]
-    assert "resolve relative dates" in schema.description
+    assert "manage_todo" not in {tool.name for tool in app_mcp.list_mcp_tools({})}
+    schema, = app_mcp._search_secondary_tools("manage_todo", set(), plugin_schemas=[])
+    assert "due_at" in schema["parameters"]
+    assert "resolve relative dates" in schema["description"]
     title = "拍板苹果健康同步方案"
     created = client.post("/api/tasks", json={"title": title}).json()
     assert created["due_at"] is None

@@ -114,6 +114,7 @@ class RuntimeTurn:
     subtask_id: int | None = None
     isolated_checkout: bool = False
     app_mcp_context: str = ""
+    app_mcp_list_subtasks: bool = False  # Main chat only; eligible for the Codex fast path.
     safety_hook_url: str = ""
     safety_secret_file: str = ""
     require_session: bool = False

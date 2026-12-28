@@ -26,6 +26,7 @@ from backend.runtime.adapters.base import (
 )
 from backend.runtime.adapters.process import (
     JsonRpcChannel,
+    JsonRpcError,
     RuntimeOutputTooLarge,
     cli_env,
     managed_process,
@@ -81,6 +82,58 @@ _CODEX_ITEM_KINDS = {
     "todo_list": "plan",
     "plan": "plan",
 }
+
+
+def _list_subtasks_dynamic_tools():
+    from backend.agent.tool_schemas import TOOLS
+
+    fn = next(schema["function"] for schema in TOOLS if schema["function"]["name"] == "list_subtasks")
+    return [{
+        "type": "namespace", "name": APP_MCP_NAME, "description": "Neko read-only task lookup.",
+        "tools": [{
+            "type": "function", "name": fn["name"], "description": fn["description"],
+            "inputSchema": fn["parameters"], "deferLoading": False,
+        }],
+    }]
+
+
+async def _forward_list_subtasks(rpc, packet, thread_id, turn_id, cancel_event):
+    """The only dynamic tool allowed here. MCP still owns execution and audit."""
+    if packet.get("method") != "item/tool/call":
+        return False
+    params = packet.get("params")
+    if not (isinstance(params, dict) and turn_id
+            and params.get("threadId") == thread_id and params.get("turnId") == turn_id
+            and params.get("namespace") == APP_MCP_NAME and params.get("tool") == "list_subtasks"
+            and isinstance(params.get("arguments"), dict)):
+        return False
+    if cancel_event is not None and cancel_event.is_set():
+        raise asyncio.CancelledError("runtime cancelled")
+    try:
+        result = await rpc.request(
+            "mcpServer/tool/call",
+            {"threadId": thread_id, "server": APP_MCP_NAME, "tool": "list_subtasks",
+             "arguments": params["arguments"]},
+            cancel_event=cancel_event,
+        )
+        content = [
+            {"type": "inputText", "text": item["text"]}
+            for item in (result.get("content") or [])
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
+        ]
+        structured = result.get("structuredContent")
+        success = bool(content and not result.get("isError") and isinstance(structured, dict)
+                       and structured.get("ok") is True)
+    except JsonRpcError:
+        # No local fallback or alternate authority. The original MCP tool is
+        # still advertised and can be selected through normal discovery.
+        content, success = [], False
+    if not content:
+        content = [{"type": "inputText", "text": "Fast path unavailable; use the regular MCP list_subtasks."}]
+    if cancel_event is not None and cancel_event.is_set():
+        raise asyncio.CancelledError("runtime cancelled")
+    await rpc.respond(packet, {"success": success, "contentItems": content})
+    return True
 
 
 def command_label(command: Any) -> str:
@@ -384,6 +437,7 @@ class CodexAppServerAdapter:
         idle_timeout: float | None = None,
         on_idle=None,
         is_idle_paused=None,
+        experimental=False,
     ) -> JsonRpcChannel:
         rpc = JsonRpcChannel(
             proc,
@@ -391,11 +445,16 @@ class CodexAppServerAdapter:
             on_idle=on_idle,
             is_idle_paused=is_idle_paused,
         )
-        await rpc.request(
-            "initialize",
-            {"clientInfo": {"name": "neko-agent", "version": "2.0"}},
-            cancel_event=cancel_event,
-        )
+        params: dict[str, Any] = {"clientInfo": {"name": "neko-agent", "version": "2.0"}}
+        if experimental:
+            params["capabilities"] = {"experimentalApi": True}
+        try:
+            await rpc.request("initialize", params, cancel_event=cancel_event)
+        except JsonRpcError as exc:
+            if not experimental or exc.code != -32602:
+                raise
+            params.pop("capabilities")
+            await rpc.request("initialize", params, cancel_event=cancel_event)
         await rpc.notify("initialized")
         return rpc
 
@@ -519,6 +578,11 @@ class CodexAppServerAdapter:
             )
         base_env = {**self._env(), **subtask_env(turn.subtask_id)}
         workdir = await asyncio.to_thread(os.path.abspath, turn.workdir or "/")
+        c1 = bool(
+            turn.app_mcp_list_subtasks and turn.app_mcp_context and not use_bridge
+            and not (turn.owner_tools or turn.auxiliary or turn.subtask_id is not None)
+            and os.getenv("NEKO_CODEX_LIST_SUBTASKS_C1") != "0"
+        )
         control = turn.control
         midloop = turn.midloop_steer if not control and not use_bridge else None
 
@@ -533,7 +597,8 @@ class CodexAppServerAdapter:
                 managed_process(argv, workdir, child_env, capture_stderr=not self.profile) as proc,
             ):
                 rpc = await self._initialize(
-                    proc, cancel_event, turn.idle_timeout, turn.on_idle, turn.is_idle_paused
+                    proc, cancel_event, turn.idle_timeout, turn.on_idle, turn.is_idle_paused,
+                    c1,
                 )
                 thread_opts: dict[str, Any] = {
                     "cwd": workdir,
@@ -570,9 +635,18 @@ class CodexAppServerAdapter:
                 if thread_result is None:
                     if turn.require_session or (turn.owner_tools and turn.session_id):
                         raise RuntimeFailure("缺少已绑定的 Codex 会话，已停止执行")
-                    thread_result = await rpc.request(
-                        "thread/start", thread_opts, cancel_event=cancel_event
-                    )
+                    if c1:
+                        thread_opts["dynamicTools"] = _list_subtasks_dynamic_tools()
+                    try:
+                        thread_result = await rpc.request("thread/start", thread_opts, cancel_event=cancel_event)
+                    except JsonRpcError as exc:
+                        if not c1 or exc.code not in (-32600, -32601, -32602):
+                            raise
+                        # Older app-servers may reject dynamicTools. Retry only
+                        # registration, before any model turn or tool execution.
+                        thread_opts.pop("dynamicTools")
+                        c1 = False
+                        thread_result = await rpc.request("thread/start", thread_opts, cancel_event=cancel_event)
 
                 thread_id = _thread_id(thread_result, turn)
                 yield RuntimeEvent("session", thread_id, {"resumed": resumed})
@@ -701,6 +775,10 @@ class CodexAppServerAdapter:
                                 continue
                             assert packet is not None
                             if "method" in packet and "id" in packet:
+                                if c1 and await _forward_list_subtasks(rpc, packet, thread_id, turn_id, cancel_event):
+                                    turn_action_boundary = len(turn_segments)
+                                    turn_current_seg = None
+                                    continue
                                 logger.warning("Codex 收到未桥接服务端请求：%s", packet.get("method"))
                                 await rpc.reject(packet)
                                 continue

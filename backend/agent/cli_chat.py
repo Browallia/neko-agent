@@ -34,7 +34,7 @@ from backend.core.storage import count_tokens
 from backend.knowledge import memory_review
 from backend.knowledge.router import SECRET
 from backend.knowledge.skills import SKILLS_HEADING
-from backend.runtime import runners
+from backend.runtime import app_mcp, runners
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, dsh_acp, get_adapter
 from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
 from backend.runtime.provider_registry import registry as runtime_registry
@@ -946,6 +946,7 @@ def stream(
                 web_mcp=web_mcp,
                 app_mcp_web=web_mcp,
                 app_mcp_context=str(ctx_path) if ctx_path else "",
+                app_mcp_list_subtasks=bool(ctx_path and app_mcp.advertises_list_subtasks(mcp_turn_ctx)),
                 trust_turn_id=trust_turn_id,
                 safety_hook_url=safety_hook_url,
                 safety_secret_file=str(safety_secret_path) if safety_secret_path else "",
@@ -1138,7 +1139,6 @@ def stream(
         if use_app_mcp and mcp_turn_ctx is not None:
             ctx_path, events_path = _write_mcp_context(mcp_turn_ctx)
             try:
-                from backend.runtime import app_mcp
                 from backend.safety.broker import get_approval_broker
 
                 broker = get_approval_broker()

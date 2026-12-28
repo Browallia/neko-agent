@@ -184,8 +184,8 @@ def test_mcp_advertises_only_the_configured_front_page_and_discovers_cold_tools(
     from backend.agent import tool_schemas
 
     names = {tool.name for tool in app_mcp.list_mcp_tools({})}
-    assert len(names) == 14
-    assert {"attach_reply_image", "read_skill", "search_tools", "invoke_app_tool"} <= names
+    assert len(names) == 11
+    assert {"search_memory", "read_wiki", "read_skill", "search_tools", "invoke_app_tool"} <= names
     assert names.isdisjoint(tool_schemas.MCP_DISCOVERY_TOOLS)
     assert {tool.name for tool in app_mcp.list_mcp_tools({"core_tools": []})} == {"invoke_app_tool"}
 
@@ -194,3 +194,37 @@ def test_mcp_advertises_only_the_configured_front_page_and_discovers_cold_tools(
         assert found[0]["name"] == name
         blocked = app_mcp._search_secondary_tools(name, {name}, plugin_schemas=[])
         assert name not in {tool["name"] for tool in blocked}
+
+
+def test_native_core_catalog_is_fixed_across_unrelated_tool_intents(memory_trust_home, monkeypatch):
+    from backend.agent import agent
+    from backend.runtime.tool_output import encode
+
+    advertised = []
+
+    def stream(*args, mcp_turn_ctx=None, **kwargs):
+        advertised.append([
+            tool.model_dump(mode="json", by_alias=True, exclude_none=True)
+            for tool in app_mcp.list_mcp_tools(mcp_turn_ctx)
+        ])
+        yield {"round_end": {"content": "好。", "tool_calls": []}}
+
+    monkeypatch.setattr(agent.runtime_chat, "stream_round", stream)
+    for text in ("你好", "提醒我看预览图，然后记住我的格式偏好"):
+        with storage.database() as db:
+            mid = db.execute(
+                "INSERT INTO messages(content,reply,created_at,archived) VALUES (?,'',CURRENT_TIMESTAMP,0)",
+                (text,),
+            ).lastrowid
+            turn = storage.fetch_turn(db, mid)
+        list(agent.run_turn(turn, text, "codex", "test"))
+
+    first, second = advertised
+    assert first == second
+    assert {"list_subtasks", "search_memory", "read_wiki"} <= {tool["name"] for tool in first}
+    assert len(encode(first)) < 8100
+    card = next(tool for tool in first if tool["name"] == "present_options")
+    assert len(encode(card)) < 3400
+    fields = card["inputSchema"]["properties"]
+    assert {"body", "questions", "options", "preference_conflict", "selection_mode"} <= fields.keys()
+    assert fields["questions"]["items"]["properties"]["options"] == fields["options"]

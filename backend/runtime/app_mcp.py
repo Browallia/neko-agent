@@ -338,8 +338,15 @@ def _compact_tool(fn: dict) -> dict:
 def _search_secondary_tools(
     query: str, blocked: set[str], *, plugin_only=False, plugin_schemas=None,
 ) -> list[dict[str, Any]]:
-    from backend.agent import tool_schemas
-    query = query[:250].casefold()
+    from backend.agent import memory_trust, tool_schemas
+
+    query = query[:250].strip().casefold()
+    if not plugin_only and (exact := memory_trust.builtin_catalog_match(query)):
+        # An exact host tool name is a local catalog lookup, not fuzzy plugin
+        # discovery. Never expose unrelated plugin-provided text in this case.
+        if query in blocked or query == "search_tools":
+            return []
+        return [_compact_tool(exact["function"])]
     terms = query.split()
     plugin_terms = set(retrieval.tokenize(query))
     matches: list[tuple[int, dict[str, Any]]] = []
@@ -391,7 +398,13 @@ def execute_mcp_call(
     request_id=None,
 ) -> dict[str, Any]:
     """Execute one MCP tool call synchronously and record telemetry/UI events."""
-    from backend.agent import decisions, delivery, reply_sanitizer, tool_schemas
+    from backend.agent import (
+        decisions,
+        delivery,
+        memory_trust,
+        reply_sanitizer,
+        tool_schemas,
+    )
     from backend.agent.tools import GLOBAL_TASK_TOOLS, execute_tool
     from backend.plugins import manager as plugins
     from backend.runtime.provider_registry import registry
@@ -482,11 +495,9 @@ def execute_mcp_call(
             },
         )
         if any(tool["name"] not in tool_schemas.BUILTIN_TOOL_NAMES for tool in found):
-            from backend.core.storage import mark_turn_tainted
-            from backend.runtime.tool_output import mark_untrusted_external
-
-            mark_turn_tainted(turn.get("_trust_turn_id") or turn.get("id"), "external:tool_discovery")
-            wrapped = mark_untrusted_external(payload, source="search_tools")
+            wrapped = memory_trust.wrap_external_catalog(
+                payload, turn.get("_trust_turn_id") or turn.get("id"),
+            )
             # Keep the pre-existing discovery result shape; only its descriptions are external.
             payload = {**wrapped.pop("data"), **wrapped}
         return payload
@@ -591,6 +602,24 @@ def execute_mcp_call(
     return result_obj
 
 
+def _exposed_tools(ctx):
+    from backend.agent import tool_schemas
+
+    if ctx.get("plugin_only"):
+        exposed = {"search_tools"}
+    else:
+        listed = ctx.get("core_tools")
+        exposed = tool_schemas.CORE_TOOLS if listed is None else set(listed)
+    if ctx.get("memory_delivery_retry"):
+        exposed = exposed & tool_schemas.MEMORY_RETRY_TOOLS
+    return exposed.difference(ctx.get("blocked_tools") or ())
+
+
+def advertises_list_subtasks(ctx):
+    return bool(ctx is not None and not ctx.get("unavailable") and "owner_tools" not in ctx
+                and "list_subtasks" in _exposed_tools(ctx))
+
+
 def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
     from backend.agent import tool_schemas
     if ctx.get("unavailable"):
@@ -601,19 +630,12 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
                        inputSchema=schema["function"]["parameters"])
             for name, schema in ctx["owner_tools"].items()
         ]
-    if ctx.get("plugin_only"):
-        exposed = {"search_tools"}
-    else:
-        listed = ctx.get("core_tools")
-        exposed = tool_schemas.CORE_TOOLS if listed is None else set(listed)
-    blocked = set(ctx.get("blocked_tools") or [])
-    if ctx.get("memory_delivery_retry"):
-        exposed = exposed & tool_schemas.MEMORY_RETRY_TOOLS
+    exposed = _exposed_tools(ctx)
     tools: list[types.Tool] = []
     for schema in tool_schemas.TOOLS:
         fn = schema["function"]
         name = fn["name"]
-        if name in exposed and name not in blocked:
+        if name in exposed:
             tools.append(
                 types.Tool(
                     name=name,

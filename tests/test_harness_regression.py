@@ -92,10 +92,11 @@ def test_app_mcp_lists_present_options_and_delivers_body_and_card(isolated_env, 
             names = {tool.name for tool in listed.tools}
             assert {"present_options", "invoke_app_tool", "dispatch_subtask"} <= names
             assert {"reply_user", "assign_space"}.isdisjoint(names)
-            description = next(tool.description for tool in listed.tools if tool.name == "present_options")
-            assert "question + options" in description and "questions" in description
-            assert "selection_mode: multiple" in description
-            assert "接下来你希望" not in description
+            present_options = next(tool for tool in listed.tools if tool.name == "present_options")
+            assert "question + options" in present_options.description and "questions" in present_options.description
+            assert "checklist" in present_options.description
+            assert present_options.inputSchema["properties"]["selection_mode"]["enum"] == ["single", "multiple"]
+            assert "接下来你希望" not in present_options.description
             result = await session.call_tool("present_options", card_args)
             assert not result.isError
             receipt = result.structuredContent
@@ -312,10 +313,10 @@ def test_cli_chat_mcp_mode_delivers_card_and_uses_tool_body(isolated_env, monkey
 
 def test_main_chat_requires_present_options_for_next_step_choices():
     rules = harness.CORE_RULES
-    assert "2–3 next steps, confirmations, or branching choices" in rules
-    assert "call `present_options`. Never offer them solely as a numbered text list" in rules
-    assert "Keep duplicate options out of the body" in rules
-    assert "Reply directly in casual chat or when there is no next-step choice" in rules
+    assert "2–3 next steps, branching choices, confirmation or clarification" in rules
+    assert "use `present_options`, not text-only choices" in rules
+    assert "Send body and options together without duplication" in rules
+    assert "Otherwise reply directly" in rules
     assert "`recommended: true`" in rules
     assert "reply_user" not in rules
     assert cli_chat._MCP_PROTOCOL.count("\n") == 0
@@ -325,7 +326,7 @@ def test_main_chat_requires_present_options_for_next_step_choices():
 
 def test_p0_1_main_chat_nonblocking_code_build_test_rule_and_id37_sanitizer(isolated_env):
     static = harness.build_static_prefix()
-    assert "any code edit (even one CSS line or icon), repo write, build, test suite" in static
+    assert "any code edit, repo write, build, test suite" in static
     assert "immediately call `dispatch_subtask`" in static
 
     leaked = "构建已通过，无需重启后端。现在简洁回复用户即可。按钮样式已经修好了。"
