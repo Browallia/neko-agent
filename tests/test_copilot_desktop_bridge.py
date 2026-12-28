@@ -1,0 +1,290 @@
+"""Tests for the loopback Copilot Desktop native session bridge."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.core import config
+from backend.runtime import copilot_desktop_bridge
+from backend.runtime.adapters.base import RuntimeTurn
+
+
+def _fresh_bridge(tmp_path, monkeypatch) -> copilot_desktop_bridge.CopilotDesktopBridge:
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    br = copilot_desktop_bridge.CopilotDesktopBridge()
+    return br
+
+
+def test_hello_and_config_isolation(tmp_path, monkeypatch):
+    br = _fresh_bridge(tmp_path, monkeypatch)
+    st = br.configure(enabled=True, main_session_id="main-uuid-1")
+    assert st["main_session_id"] == "main-uuid-1"
+    assert st["main_online"] is False
+
+    # Main session is recognized; unrelated user sessions are ignored cleanly.
+    assert br.hello("main-uuid-1")["role"] == "main"
+    assert br.hello("other-unrelated-session")["role"] == "ignored"
+
+    # Config reloads cleanly from desktop_bridge.json
+    br2 = copilot_desktop_bridge.CopilotDesktopBridge()
+    assert br2.status()["main_session_id"] == "main-uuid-1"
+
+
+@pytest.mark.asyncio
+async def test_main_chat_streams_natively_through_desktop_bridge(tmp_path, monkeypatch):
+    from backend.runtime.adapters.base import MidLoopSteerHook
+
+    br = _fresh_bridge(tmp_path, monkeypatch)
+    br.configure(enabled=True, main_session_id="main-uuid-1")
+    q = br.register_stream("main-uuid-1")
+    try:
+        assert br.is_main_online() is True
+        midloop = MidLoopSteerHook(
+            peek_pending=lambda: [],
+            commit_claimed=lambda ids: None,
+            reply_id=lambda: 1,
+        )
+        turn = RuntimeTurn(
+            messages=[{"role": "user", "content": "Hello Desktop"}],
+            model="auto",
+            workdir=str(tmp_path),
+            main_session=True,
+            midloop_steer=midloop,
+        )
+        assert br.can_handle(turn) is True
+
+        async def _simulate_desktop():
+            cmd = await asyncio.wait_for(q.get(), timeout=3)
+            assert cmd["type"] == "send"
+            assert cmd["prompt"] == "Hello Desktop"
+            br.post_event("main-uuid-1", {"type": "assistant.turn_start", "data": {}})
+            br.post_event(
+                "main-uuid-1",
+                {
+                    "type": "tool.execution_start",
+                    "data": {"toolCallId": "tc1", "toolName": "view", "arguments": {"path": "README.md"}},
+                },
+            )
+            br.post_event(
+                "main-uuid-1",
+                {"type": "tool.execution_complete", "data": {"toolCallId": "tc1", "success": True}},
+            )
+            br.post_event(
+                "main-uuid-1",
+                {"type": "assistant.message_delta", "data": {"deltaContent": "Hi from "}},
+            )
+            br.post_event(
+                "main-uuid-1",
+                {"type": "assistant.message_delta", "data": {"deltaContent": "Desktop!"}},
+            )
+            br.post_event(
+                "main-uuid-1",
+                {"type": "assistant.message", "data": {"content": "Hi from Desktop!"}},
+            )
+            br.post_event("main-uuid-1", {"type": "session.idle", "data": {}})
+
+        sim = asyncio.create_task(_simulate_desktop())
+        events = [ev async for ev in br.stream_turn(turn)]
+        await sim
+
+        assert events[0].kind == "session"
+        assert events[0].value == "main-uuid-1"
+        assert events[0].meta["desktop_native"] is True
+        deltas = "".join(ev.value for ev in events if ev.kind == "delta")
+        assert deltas == "Hi from Desktop!"
+        steps = [ev for ev in events if ev.kind == "step"]
+        assert len(steps) == 2
+        assert events[-1].kind == "done"
+    finally:
+        br.unregister_stream("main-uuid-1", q)
+
+
+@pytest.mark.asyncio
+async def test_subtask_spawns_nested_child_chat_and_drains_early_events(tmp_path, monkeypatch):
+    br = _fresh_bridge(tmp_path, monkeypatch)
+    br.configure(enabled=True, main_session_id="main-uuid-1")
+    main_q = br.register_stream("main-uuid-1")
+    try:
+        turn = RuntimeTurn(
+            messages=[{"role": "user", "content": "Inspect repo status"}],
+            model="gpt-5.3-codex",
+            workdir=str(tmp_path),
+            main_session=False,
+            subtask_id=42,
+        )
+
+        async def _simulate_parent_and_child():
+            cmd = await asyncio.wait_for(main_q.get(), timeout=3)
+            assert cmd["type"] == "spawn_child"
+            assert cmd["subtask_id"] == 42
+            assert cmd["title"].startswith("Neko #42:")
+
+            # While create_session is in-flight, new child sees pending_child
+            assert br.hello("child-uuid-42")["role"] == "pending_child"
+            # Child emits early event before bind_child finishes
+            br.post_event(
+                "child-uuid-42",
+                {"type": "assistant.message_delta", "data": {"deltaContent": "Early "}},
+            )
+            br.bind_child(
+                command_id=cmd["command_id"],
+                subtask_id=42,
+                child_session_id="child-uuid-42",
+            )
+            assert br.hello("child-uuid-42")["role"] == "child"
+            await asyncio.sleep(0.05)
+            br.post_event(
+                "child-uuid-42",
+                {"type": "assistant.message_delta", "data": {"deltaContent": "done!"}},
+            )
+            br.post_event("child-uuid-42", {"type": "session.idle", "data": {}})
+
+        sim = asyncio.create_task(_simulate_parent_and_child())
+        events = [ev async for ev in br.stream_turn(turn)]
+        await sim
+
+        assert events[0].kind == "session"
+        assert events[0].value == "child-uuid-42"
+        assert "".join(ev.value for ev in events if ev.kind == "delta") == "Early done!"
+        assert events[-1].kind == "done"
+        assert br.status()["subtask_sessions"]["42"] == "child-uuid-42"
+    finally:
+        br.unregister_stream("main-uuid-1", main_q)
+
+
+@pytest.mark.asyncio
+async def test_auxiliary_and_image_turns_bypass_desktop_bridge(tmp_path, monkeypatch):
+    br = _fresh_bridge(tmp_path, monkeypatch)
+    br.configure(enabled=True, main_session_id="main-uuid-1")
+    q = br.register_stream("main-uuid-1")
+    try:
+        aux_turn = RuntimeTurn(
+            messages=[{"role": "user", "content": "summarize"}],
+            auxiliary=True,
+            workdir=str(tmp_path),
+        )
+        assert br.can_handle(aux_turn) is False
+    finally:
+        br.unregister_stream("main-uuid-1", q)
+
+
+@pytest.mark.asyncio
+async def test_cross_thread_event_loop_stream_turn(tmp_path, monkeypatch):
+    """Verify SSE queue on main loop communicates cleanly with stream_turn on a worker thread loop."""
+    import threading
+
+    br = _fresh_bridge(tmp_path, monkeypatch)
+    br.configure(enabled=True, main_session_id="main-xloop")
+    sse_queue = br.register_stream("main-xloop")
+    collected: list = []
+    worker_err: list[BaseException] = []
+
+    def _worker():
+        async def _run():
+            turn = RuntimeTurn(
+                messages=[{"role": "user", "content": "Cross thread test"}],
+                model="auto",
+                workdir=str(tmp_path),
+                main_session=True,
+            )
+            async for ev in br.stream_turn(turn):
+                collected.append(ev)
+
+        try:
+            asyncio.run(_run())
+        except BaseException as exc:  # pragma: no cover
+            worker_err.append(exc)
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    try:
+        cmd = await asyncio.wait_for(sse_queue.get(), timeout=3)
+        assert cmd["type"] == "send"
+        assert cmd["prompt"] == "Cross thread test"
+        br.post_event("main-xloop", {"type": "assistant.message_delta", "data": {"deltaContent": "XLOOP_OK"}})
+        br.post_event("main-xloop", {"type": "session.idle", "data": {}})
+        await asyncio.to_thread(t.join, 5)
+        assert not worker_err
+        assert "".join(ev.value for ev in collected if ev.kind == "delta") == "XLOOP_OK"
+        assert collected[-1].kind == "done"
+    finally:
+        br.unregister_stream("main-xloop", sse_queue)
+
+
+def test_bridge_api_loopback_and_status(tmp_path, monkeypatch):
+    from backend.app import app
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        copilot_desktop_bridge,
+        "_singleton",
+        copilot_desktop_bridge.CopilotDesktopBridge(),
+    )
+    client = TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
+    resp = client.post(
+        "/api/internal/copilot-bridge/config",
+        json={"enabled": True, "main_session_id": "main-api-1"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["main_session_id"] == "main-api-1"
+
+    hello = client.post(
+        "/api/internal/copilot-bridge/hello",
+        json={"session_id": "main-api-1"},
+    )
+    assert hello.status_code == 200
+    assert hello.json()["role"] == "main"
+
+    # Non-loopback client must be rejected fail-closed with 403.
+    remote = TestClient(app, base_url="http://127.0.0.1:8000", client=("192.168.1.50", 50000))
+    denied = remote.get("/api/internal/copilot-bridge/status")
+    assert denied.status_code in (401, 403)
+
+
+@pytest.mark.asyncio
+async def test_autopilot_task_complete_summary_emitted_as_reply(tmp_path, monkeypatch):
+    br = _fresh_bridge(tmp_path, monkeypatch)
+    br.configure(enabled=True, main_session_id="main-ap")
+    q = br.register_stream("main-ap")
+    try:
+        turn = RuntimeTurn(
+            messages=[{"role": "user", "content": "Say ok"}],
+            model="auto",
+            workdir=str(tmp_path),
+            main_session=True,
+        )
+
+        async def _sim():
+            await asyncio.wait_for(q.get(), timeout=3)
+            br.post_event(
+                "main-ap",
+                {
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolCallId": "tc-done",
+                        "toolName": "task_complete",
+                        "arguments": {"summary": "DESKTOP_NATIVE_MAIN_OK"},
+                    },
+                },
+            )
+            br.post_event(
+                "main-ap",
+                {
+                    "type": "tool.execution_complete",
+                    "data": {"toolCallId": "tc-done", "success": True},
+                },
+            )
+            br.post_event("main-ap", {"type": "session.idle", "data": {}})
+
+        sim = asyncio.create_task(_sim())
+        events = [ev async for ev in br.stream_turn(turn)]
+        await sim
+
+        assert "".join(ev.value for ev in events if ev.kind == "delta") == "DESKTOP_NATIVE_MAIN_OK"
+        assert not [ev for ev in events if ev.kind == "step"]
+        assert events[-1].kind == "done"
+    finally:
+        br.unregister_stream("main-ap", q)

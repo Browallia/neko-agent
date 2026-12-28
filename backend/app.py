@@ -39,6 +39,7 @@ from backend.agent import (
 )
 from backend.api import approvals as approvals_api
 from backend.api import artifacts as artifacts_api
+from backend.api import copilot_bridge as copilot_bridge_api
 from backend.api import devices as devices_api
 from backend.api import doctor as doctor_api
 from backend.api import events as events_api
@@ -555,6 +556,7 @@ async def health(request: Request):
 
 app.include_router(approvals_api.router)
 app.include_router(artifacts_api.router)
+app.include_router(copilot_bridge_api.router)
 app.include_router(media_api.router)
 app.include_router(mentions_api.router)
 app.include_router(search_api.router)

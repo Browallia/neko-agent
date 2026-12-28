@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.core import config, fs_security, process_control
-from backend.runtime import app_mcp, copilot_catalog
+from backend.runtime import app_mcp, copilot_catalog, copilot_desktop_bridge
 from backend.runtime.adapters.base import (
     RuntimeEvent,
     RuntimeFailure,
@@ -1541,6 +1541,22 @@ class CopilotAcpAdapter:
     async def stream(
         self, turn: RuntimeTurn, cancel_event: asyncio.Event | None = None
     ) -> AsyncIterator[RuntimeEvent]:
+        desktop_bridge = copilot_desktop_bridge.bridge()
+        if desktop_bridge.can_handle(turn):
+            emitted_output = False
+            try:
+                async with aclosing(desktop_bridge.stream_turn(turn, cancel_event)) as stream:
+                    async for ev in stream:
+                        if ev.kind in ("delta", "step"):
+                            emitted_output = True
+                        yield ev
+                return
+            except RuntimeFailure as exc:
+                if emitted_output:
+                    raise
+                logger.warning(
+                    "Copilot Desktop 桥接不可用，自动回落到隔离 copilot --acp：%s", exc
+                )
         try:
             async with _connection(turn, cancel_event) as current:
                 resumed = False
