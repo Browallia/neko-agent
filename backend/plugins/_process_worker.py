@@ -28,12 +28,14 @@ def restrict():
 def frame(request_id, **fields):
     payload = json.dumps(
         dict(jsonrpc="2.0", id=request_id, **fields),
+        ensure_ascii=False,
         allow_nan=False,
         default=lambda obj: asdict(obj) if is_dataclass(obj) else dict(obj),
     )
-    if len(payload) > 2 << 20:
+    raw = payload.encode("utf-8")
+    if len(raw) + 1 > 2 << 20:
         raise OverflowError
-    output.write(payload + "\n")
+    output.write(raw + b"\n")
     output.flush()
 
 
@@ -45,10 +47,34 @@ async def call(fn, *args):
 async def serve():
     import neko_plugin_sdk as sdk
 
+    reader = asyncio.StreamReader(limit=2 << 20)
+    await asyncio.get_running_loop().connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
+    )
+    incoming = asyncio.Queue(maxsize=1)
+    responses = asyncio.Queue(maxsize=1)
+    active = {}
+
+    async def pump():
+        try:
+            while line := await reader.readline():
+                packet = json.loads(line)
+                if packet.get("method") == "cancel":
+                    if token := active.get(packet["id"]):
+                        token.set()
+                elif "method" not in packet:
+                    await responses.put(packet)
+                else:
+                    await incoming.put(packet)
+        finally:
+            await incoming.put(None)
+
+    task = asyncio.create_task(pump())
+
     class HTTP:
         async def request(self, method, url, **kwargs):
             frame(rid, method="http.request", params=[method, url, kwargs])
-            reply = json.loads(sys.stdin.readline())
+            reply = await responses.get()
             if "error" in reply:
                 raise sdk.PluginHttpError("HTTP request failed")
             data = reply["result"]
@@ -65,8 +91,7 @@ async def serve():
             return await self.request("HEAD", url, **kwargs)
 
     providers = {}
-    for line in sys.stdin:
-        packet = json.loads(line)
+    while packet := await incoming.get():
         rid, method, args = packet["id"], packet["method"], packet["params"]
         try:
             if method == "initialize":
@@ -85,6 +110,8 @@ async def serve():
                 instance.validate_config(config)
                 await call(instance.on_load)
                 result = 1
+            elif method == "validate_config":
+                result = await call(instance.validate_config, *args)
             elif method == "providers":
                 providers = {
                     p.descriptor().provider_id: p
@@ -94,10 +121,17 @@ async def serve():
             elif method == "infer":
                 pid, turn = args
                 runner = providers[pid].create_runner()
-                async for event in runner.stream(
-                    sdk.RuntimeTurn(**turn), asyncio.Event()
-                ):
-                    frame(rid, method="event", params=event)
+                token = active[rid] = asyncio.Event()
+                try:
+                    async for event in runner.stream(sdk.RuntimeTurn(**turn), token):
+                        if token.is_set():
+                            break
+                        frame(rid, method="event", params=event)
+                except asyncio.CancelledError:
+                    if not token.is_set():
+                        raise
+                finally:
+                    active.pop(rid, None)
                 result = None
             elif method == "provider":
                 pid, operation = args
@@ -111,11 +145,12 @@ async def serve():
         except Exception:
             frame(rid, error={"code": -32000, "message": "Plugin call failed"})
         if method == "on_unload":
+            task.cancel()
             return
 
 
 if __name__ == "__main__":
     restrict()
-    output, sys.stdout = sys.stdout, sys.stderr
+    output, sys.stdout = sys.stdout.buffer, sys.stderr
     sys.path.insert(0, str(Path(__file__).parent))
     asyncio.run(serve())

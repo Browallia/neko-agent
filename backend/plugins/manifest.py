@@ -1266,4 +1266,15 @@ def permission_surface(manifest):
 
 
 def permission_diff(approved, manifest):
-    return sorted(set(permission_surface(manifest)) - set(approved))
+    def covers(old, new):
+        domain, target = outbound_pattern(old), outbound_pattern(new)
+        if domain and target:
+            return (domain == "*" or domain == target or
+                    domain.startswith("*.") and target.endswith(domain[1:]))
+        prefix = "events:subscribe:"
+        if old.startswith(prefix) and new.startswith(prefix):
+            return old == prefix + "*" or old.endswith(".*") and new.startswith(old[:-1])
+        return False
+
+    return sorted(grant for grant in set(permission_surface(manifest)) - set(approved)
+                  if not any(covers(old, grant) for old in approved))

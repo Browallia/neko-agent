@@ -157,6 +157,7 @@ class Plugin(sdk.PluginBase):
     async def stream(self, turn, cancel):
         assert not turn.safety_hook_url and not turn.safety_secret_file
         yield sdk.RuntimeEvent('delta', turn.model)
+        if turn.model == 'wait': await cancel.wait()
         yield sdk.RuntimeEvent('done')
     async def aclose(self): pass
 """)
@@ -175,6 +176,22 @@ class Plugin(sdk.PluginBase):
                 safety_hook_url="private",
                 safety_secret_file="private",
             )
+            remote = (await p.instance.get_runtime_providers())[0]
+            cancel = asyncio.Event()
+            pending = remote.stream(RuntimeTurn([], model="wait"), cancel)
+            assert (await anext(pending)).value == "wait"
+            cancel.set()
+            with pytest.raises(asyncio.CancelledError):
+                await anext(pending)
+            early = remote.stream(RuntimeTurn([], model="wait"), asyncio.Event())
+            await anext(early)
+            await early.aclose()
+            p.manifest["runtime"]["timeout_sec"] = 0.3
+            timed = remote.stream(RuntimeTurn([], model="wait"), asyncio.Event())
+            await anext(timed)
+            with pytest.raises(TimeoutError):
+                await anext(timed)
+            assert not p.broken
             stream = registry.get_adapter("test-process").stream(turn)
             assert [(event.kind, event.value) async for event in stream] == [
                 ("delta", "fixture"),
@@ -215,3 +232,47 @@ def test_sync_handler_quota(memory_trust_home):
             await manager.perform(p, instance, lambda: {"value": "x" * (3 << 20)})
 
     asyncio.run(run())
+
+
+def test_narrowing_is_not_escalation():
+    for broad in (
+        "network:outbound",
+        "network:outbound:*",
+        "network:outbound:*.example.org",
+    ):
+        assert not permission_diff(
+            [broad, "events:subscribe:task.*"],
+            {
+                "permissions": [
+                    "network:outbound:api.example.org",
+                    "events:subscribe:task.done",
+                ]
+            },
+        )
+    assert permission_diff(
+        ["network:outbound:*.example.org"],
+        {"permissions": ["network:outbound:example.org"]},
+    )
+    assert permission_diff(
+        ["events:subscribe:task.done"], {"permissions": ["events:subscribe:task.*"]}
+    )
+
+
+def test_initialization_error_cleans_sdk_snapshot(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from backend.plugins import process_runner
+
+    package = SimpleNamespace(files={}, manifest={}, actions=lambda: {})
+    plugin = process_runner.ProcessPlugin(None, package, lambda _: None)
+    root = Path(plugin.staging.name)
+
+    def reject(*args):
+        assert "from backend." not in (root / "neko_plugin_sdk.py").read_text()
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(process_runner, "_command", reject)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        asyncio.run(plugin.on_load())
+    assert not root.exists() and plugin.closed

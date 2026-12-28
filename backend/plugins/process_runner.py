@@ -1,5 +1,6 @@
 """Version 1: one serialized JSON-RPC stream per isolated plugin generation."""
 
+import ast
 import asyncio
 import base64
 import json
@@ -21,13 +22,22 @@ def _stage(root, files):
     shutil.copyfile(here / "_process_worker.py", root / "worker.py")
     shutil.copyfile(here.parent / "runtime/adapters/base.py", root / "_contracts.py")
     # Package only the public SDK and transport-neutral types, not host modules.
-    source = (here / "sdk.py").read_text(encoding="utf8")
-    (root / "neko_plugin_sdk.py").write_text(
-        source.replace(
-            "from backend.runtime.adapters.base import", "from _contracts import"
-        ),
-        encoding="utf8",
-    )
+    source = ast.parse((here / "sdk.py").read_text(encoding="utf8"))
+    for node in ast.walk(source):
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "backend.runtime.adapters.base"
+        ):
+            node.module = "_contracts"
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.If)) and any(
+            isinstance(stmt, ast.ImportFrom)
+            and (stmt.module or "").startswith("backend.")
+            for stmt in node.body
+        ):
+            node.body = ast.parse(
+                'raise NotImplementedError("Not available in isolated SDK")'
+            ).body
+    (root / "neko_plugin_sdk.py").write_text(ast.unparse(source), encoding="utf8")
     package = root / "extension"
     package.mkdir()
     for name, content in files.items():
@@ -91,6 +101,12 @@ def _command(root, name):
     ):
         if Path(directory).is_dir():
             cmd.extend(["--ro-bind", directory, directory])
+    lib = sysconfig.get_config_var("LDLIBRARY")
+    if lib and (libdir := sysconfig.get_config_var("LIBDIR")):
+        library = Path(libdir) / lib
+        if library.is_file():
+            path = str(library.resolve())
+            cmd.extend(["--ro-bind", path, path])
     cmd.extend(
         [
             "--ro-bind",
@@ -144,6 +160,13 @@ class ProcessPlugin(sdk.PluginBase):
         return route
 
     async def on_load(self):
+        try:
+            await self._start()
+        except BaseException:
+            await self.stop()
+            raise
+
+    async def _start(self):
         root = await asyncio.to_thread(Path(self.staging.name).resolve)
         await asyncio.to_thread(_stage, root, self.package.files)
         command, self.cleanup = await asyncio.to_thread(
@@ -241,7 +264,28 @@ class ProcessPlugin(sdk.PluginBase):
         self.proc.stdin.write(json.dumps(reply).encode() + b"\n")
         await self.proc.stdin.drain()
 
-    async def _exchange(self, method, *args):
+    async def _cancel_inference(self, rid):
+        # Drain the old request before another request can acquire the stream.
+        try:
+            async with asyncio.timeout(1):
+                self.proc.stdin.write(
+                    json.dumps(dict(id=rid, method="cancel", jsonrpc="2.0")).encode()
+                    + b"\n"
+                )
+                await self.proc.stdin.drain()
+                while True:
+                    packet = json.loads(await self.proc.stdout.readline())
+                    if packet["id"] != rid:
+                        raise ValueError("Invalid reply")
+                    if packet.get("method") == "http.request":
+                        self.proc.stdin.write(b'{"error":"cancelled"}\n')
+                        await self.proc.stdin.drain()
+                    elif "method" not in packet:
+                        break
+        except Exception:
+            await self.stop(crash=True)
+
+    async def _exchange(self, method, *args, cancel=None):
         rid = uuid.uuid4().hex
         packet = (
             await asyncio.to_thread(
@@ -255,14 +299,33 @@ class ProcessPlugin(sdk.PluginBase):
         async with self.lock:
             if self.closed:
                 raise RuntimeError("Plugin offline")
+            if cancel and cancel.is_set():
+                return
             try:
                 async with asyncio.timeout(self.package.timeout):
                     self.proc.stdin.write(packet + b"\n")
                     await self.proc.stdin.drain()
                     while True:
-                        reply = await asyncio.to_thread(
-                            json.loads, await self.proc.stdout.readline()
-                        )
+                        if cancel is None:
+                            line = await self.proc.stdout.readline()
+                        else:
+                            read = asyncio.create_task(self.proc.stdout.readline())
+                            interrupted = asyncio.create_task(cancel.wait())
+                            try:
+                                await asyncio.wait(
+                                    (read, interrupted),
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                if not read.done():
+                                    raise asyncio.CancelledError
+                                line = read.result()
+                            finally:
+                                read.cancel()
+                                interrupted.cancel()
+                                await asyncio.gather(
+                                    read, interrupted, return_exceptions=True
+                                )
+                        reply = await asyncio.to_thread(json.loads, line)
                         if reply["jsonrpc"] != "2.0" or reply["id"] != rid:
                             raise ValueError("Invalid plugin response")
                         if reply.get("method") == "http.request":
@@ -272,6 +335,12 @@ class ProcessPlugin(sdk.PluginBase):
                             yield sdk.RuntimeEvent(**reply["params"])
                             continue
                         break
+            except (GeneratorExit, asyncio.CancelledError, TimeoutError):
+                if method == "infer":
+                    await self._cancel_inference(rid)
+                else:
+                    await self.stop(crash=True)
+                raise
             except BaseException:
                 await self.stop(crash=True)
                 raise
@@ -335,7 +404,7 @@ class RemoteProvider:
         )
         payload = {key: getattr(turn, key) for key in fields}
         async with aclosing(
-            self.plugin._exchange("infer", self.name, payload)
+            self.plugin._exchange("infer", self.name, payload, cancel=cancel)
         ) as replies:
             async for event in replies:
                 if event is not None:

@@ -317,6 +317,8 @@ class PluginManager:
                 cfg, encoded, values = package_store.prepare_config(
                     package, patch, clear, self.validate_values
                 )
+            if package.instance and package.manifest["runtime"]["type"] == "python_process":
+                await self.perform(package, package.instance, package.instance.rpc, "validate_config", cfg)
             await asyncio.to_thread(self.save_config, package, cfg, encoded, values)
             try:
                 old_config, old_values = package.config, package.secrets
@@ -367,6 +369,16 @@ class PluginManager:
         if package.instance is not instance:
             return
         package.broken = True
+        for remove in package.unsubscribe:
+            remove()
+        package.unsubscribe.clear()
+        if package.worker:
+            package.worker.cancel()
+        if package.http_client:
+            client, package.http_client = package.http_client, None
+            cleanup = asyncio.create_task(client.aclose())
+            package.provider_drains.add(cleanup)
+            cleanup.add_done_callback(package.provider_drains.discard)
         package.failures = FAILURE_LIMIT - 1
         self.note_result(package, False)
         # Keep the enabled preference for explicit reload, but revoke all live bindings.
