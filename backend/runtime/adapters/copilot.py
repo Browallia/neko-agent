@@ -404,9 +404,9 @@ class _CopilotRpcChannel(JsonRpcChannel):
                         for cb in list(self._notif_callbacks):
                             cb(packet)
                     else:
-                        if len(self._notifications) >= self.max_queued:
-                            self._notifications.pop(0)
-                        self._notifications.append(packet)
+                        if len(self._queued_packets) >= self.max_queued:
+                            self._queued_packets.pop(0)
+                        self._queued_packets.append(packet)
         except BaseException as exc:
             self._reader_error = exc
             for fut in list(self._pending.values()):
@@ -463,6 +463,63 @@ class _CopilotRpcChannel(JsonRpcChannel):
         await super().close()
 
 
+def _resolve_windows_npm_loader(exe: str) -> list[str] | None:
+    """Bypass Windows `.cmd`/`.bat` shims by resolving to `[node.exe, npm-loader.js]`.
+
+    Launching `copilot.cmd` through `cmd.exe` breaks arguments containing shell metacharacters
+    such as parentheses in `--deny-tool shell(rm:*)` and injects wrapper stderr noise.
+    Only unwraps real `@github/copilot` shims (never hijacks custom/test `.cmd` scripts).
+    """
+    if not process_control.IS_WINDOWS:
+        return None
+    exe_path = Path(exe)
+    if exe_path.suffix.lower() not in {".cmd", ".bat"} or not exe_path.is_file():
+        return None
+    env_path = cli_env().get("PATH", "")
+
+    def _loader_in(base: Path) -> list[str] | None:
+        loader = base / "node_modules" / "@github" / "copilot" / "npm-loader.js"
+        if not loader.is_file():
+            return None
+        sibling_node = base / "node.exe"
+        node_exe = str(sibling_node) if sibling_node.is_file() else (shutil.which("node", path=env_path) or "")
+        return [node_exe, str(loader)] if node_exe else None
+
+    if resolved := _loader_in(exe_path.parent):
+        return resolved
+
+    try:
+        shim_text = exe_path.read_text(encoding="utf-8", errors="ignore")[:8192]
+    except OSError:
+        return None
+    # Follow wrapper shims (e.g. Copilot enhancements wrapper) that forward to an official npm shim
+    if "copilot-target.txt" not in shim_text and "@github\\copilot\\npm-loader.js" not in shim_text:
+        return None
+
+    extra_bases: list[Path] = []
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        target_file = Path(local_app) / "GitHubCopilotEnhancements" / "copilot-target.txt"
+        if target_file.is_file():
+            try:
+                target_path = Path(target_file.read_text(encoding="utf-8", errors="ignore").strip())
+                if target_path.parent.is_dir():
+                    extra_bases.append(target_path.parent)
+            except OSError:
+                pass
+    appdata = os.environ.get("APPDATA", "")
+    if appdata:
+        extra_bases.append(Path(appdata) / "npm")
+    for base in extra_bases:
+        if resolved := _loader_in(base):
+            return resolved
+    return None
+
+
+def _copilot_launch_prefix(exe: str) -> list[str]:
+    return _resolve_windows_npm_loader(exe) or [exe]
+
+
 def _build_acp_argv(
     exe: str,
     turn: RuntimeTurn,
@@ -470,7 +527,7 @@ def _build_acp_argv(
     mcp_config_path: Path | None,
     usage_output_path: Path | None,
 ) -> list[str]:
-    argv = [exe, "--acp"]
+    argv = [*_copilot_launch_prefix(exe), "--acp"]
     if turn.main_session or turn.auxiliary:
         argv.append("--disable-builtin-mcps")
 
@@ -1361,7 +1418,7 @@ async def _headless_resume_fallback(
     if not exe:
         raise RuntimeFailure("未找到 copilot CLI")
     prompt = turn.fallback_prompt or turn.user_text
-    argv = [exe, "-p", prompt, "--output-format", "json"]
+    argv = [*_copilot_launch_prefix(exe), "-p", prompt, "--output-format", "json"]
     if turn.session_id:
         argv.extend(["--resume", turn.session_id])
     if turn.model and turn.model != "default":
@@ -1432,7 +1489,7 @@ async def probe_isolated_health(*, timeout: float = 12.0) -> RuntimeHealth:  # n
         try:
             env = copilot_env(home=probe_home)
             proc = subprocess.Popen(
-                [exe, "--acp", "--disable-builtin-mcps"],
+                [*_copilot_launch_prefix(exe), "--acp", "--disable-builtin-mcps"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1564,7 +1621,7 @@ class CopilotAcpAdapter:
                 logger.warning(
                     "Copilot Desktop 桥接不可用，自动回落到同 UUID 无头 copilot --acp：%s", exc
                 )
-        iso_home = config.resolve_copilot_home()
+        iso_home = ensure_isolated_home(config.resolve_copilot_home())
         turn, mirrored_sid = desktop_bridge.prepare_headless_unified_session(turn, iso_home)
         try:
             async with _connection(turn, cancel_event, allow_pool=not mirrored_sid) as current:

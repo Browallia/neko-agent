@@ -395,3 +395,44 @@ def test_copilot_acp_session_load_and_stale_fallback(tmp_path, monkeypatch):
     assert "Full fallback prompt" in "".join(e.value for e in ev_stale if e.kind == "delta")
     rec = json.loads(record_file.read_text(encoding="utf-8"))
     assert "--sandbox" in rec["argv"]
+
+
+def test_windows_npm_loader_unwraps_official_shim_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(copilot_mod.process_control, "IS_WINDOWS", True)
+    npm_dir = tmp_path / "npm"
+    loader = npm_dir / "node_modules" / "@github" / "copilot" / "npm-loader.js"
+    loader.parent.mkdir(parents=True)
+    loader.write_text("// stub loader\n", encoding="utf-8")
+    node_exe = npm_dir / "node.exe"
+    node_exe.write_bytes(b"")
+    official_cmd = npm_dir / "copilot.cmd"
+    official_cmd.write_text("@echo off\n", encoding="utf-8")
+
+    # Official npm shim unwraps directly to [node.exe, npm-loader.js]
+    assert copilot_mod._copilot_launch_prefix(str(official_cmd)) == [str(node_exe), str(loader)]
+
+    # Custom/test .cmd without sibling loader or known wrapper markers is NOT hijacked
+    custom_dir = tmp_path / "custom"
+    custom_dir.mkdir()
+    custom_cmd = custom_dir / "fake_copilot.cmd"
+    custom_cmd.write_text("@echo off\npython fake.py %*\n", encoding="utf-8")
+    assert copilot_mod._copilot_launch_prefix(str(custom_cmd)) == [str(custom_cmd)]
+
+
+def test_copilot_rpc_channel_buffers_unsolicited_notifications_in_queued_packets():
+    async def scenario():
+        reader = asyncio.StreamReader()
+        proc = type("FakeProc", (), {"stdout": reader, "stdin": None, "returncode": None})()
+        chan = copilot_mod._CopilotRpcChannel(proc)
+        chan._ensure_reader()
+        reader.feed_data(b'{"jsonrpc":"2.0","method":"session/update","params":{"ok":true}}\n')
+        reader.feed_eof()
+        await asyncio.sleep(0.05)
+        assert len(chan._queued_packets) == 1
+        assert chan._queued_packets[0]["method"] == "session/update"
+        chan.drain_notifications()
+        assert chan._queued_packets == []
+        await chan.close()
+
+    asyncio.run(scenario())
+

@@ -550,6 +550,7 @@ class CopilotDesktopBridge:
                 "Copilot 桌面端正在占用该会话文件锁但桥接未连接，请点开桌面端「Neko 主会话」恢复连接，避免双写冲突。"
             )
 
+        fs_security.ensure_private_dir(isolated_home)
         iso_dir = isolated_home / "session-state" / canonical_sid
         _sync_session_dir(desktop_dir, iso_dir)
         ws_cwd = _read_workspace_cwd(desktop_dir)

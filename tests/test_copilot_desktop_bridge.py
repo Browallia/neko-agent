@@ -433,6 +433,9 @@ def test_unified_single_session_headless_mirror_and_strict_subtask_guard(tmp_pat
     assert updated.session_id == "canonical-main-uuid"
     assert updated.require_session is True
     assert updated.workdir == str(ws_dir)
+    # Must pass strict NTFS ACL / 0700 private-dir verification on first headless fallback.
+    copilot_mod_sec = __import__("backend.core.fs_security", fromlist=["verify_private_path"])
+    copilot_mod_sec.verify_private_path(iso_home, secret=True, is_dir=True)
 
     # Simulate headless CLI appending a new event on the exact same UUID and committing back.
     iso_events = iso_home / "session-state" / "canonical-main-uuid" / "events.jsonl"
