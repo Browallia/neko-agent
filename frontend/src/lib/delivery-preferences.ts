@@ -3,8 +3,8 @@ import { validClock, wholeBetween } from "./watch-schedules.ts";
 
 export const DELIVERY_PRESETS = [
   { value: "strict", get label() { return tr("克制"); }, limit: 5 },
-  { value: "balanced", get label() { return tr("省心（推荐）"); }, limit: 10 },
-  { value: "relaxed", get label() { return tr("宽松"); }, limit: 20 },
+  { value: "balanced", get label() { return tr("省心（推荐）"); }, limit: 30 },
+  { value: "relaxed", get label() { return tr("宽松"); }, limit: 60 },
   { value: "custom", get label() { return tr("自定义上限"); }, limit: null },
 ] as const;
 
@@ -12,8 +12,8 @@ type Preset = typeof DELIVERY_PRESETS[number]["value"];
 const defaults = {
   delivery_gate_enabled: "true", delivery_quiet_enabled: "true",
   delivery_quiet_start: "23:00", delivery_quiet_end: "08:00",
-  delivery_daily_preset: "balanced" as Preset, delivery_daily_limit: "10",
-  delivery_urgent_reserve: "3", delivery_dedup_hours: "24", delivery_suppress_when_web_active: "true",
+  delivery_daily_preset: "balanced" as Preset, delivery_daily_limit: "30",
+  delivery_urgent_reserve: "9", delivery_dedup_hours: "24", delivery_suppress_when_web_active: "true",
 };
 export type DeliveryPreferences = Partial<typeof defaults>;
 type IntegerKey = "delivery_daily_limit" | "delivery_dedup_hours" | "delivery_urgent_reserve";

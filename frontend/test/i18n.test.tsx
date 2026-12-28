@@ -307,8 +307,8 @@ it("renders Token usage protection in both languages and permits the relaxed pre
   const settings = {
     budget_preset: "custom",
     budget_pipeline_tokens: "25000000", budget_pipeline_runs: "150", budget_task_steps: "1000",
-    budget_daily_tokens: "120000000", budget_daily_runs: "800",
-    budget_dreaming_tokens: "5000000", budget_dreaming_calls: "60",
+    budget_daily_tokens: "360000000", budget_daily_runs: "2400",
+    budget_dreaming_tokens: "15000000", budget_dreaming_calls: "180",
   } as const;
   try {
     await act(() => root.render(<BudgetSettings settings={settings} busy={false} save={save} />));
@@ -320,11 +320,15 @@ it("renders Token usage protection in both languages and permits the relaxed pre
     expect([...node.querySelectorAll("option")].map(option => option.textContent)).toEqual([
       "Light", "Balanced (recommended)", "Heavy use", "Custom",
     ]);
+    await act(() => root.render(<BudgetSettings settings={{ ...settings, budget_preset: "relaxed" }} busy={false} save={save} />));
+    expect(node.textContent).toContain("Daily background work: 360,000,000 tokens, up to 2,400 runs.");
+    expect(node.textContent).toContain("Per Dreaming run: 15,000,000 tokens, up to 180 calls.");
+    await act(() => root.render(<BudgetSettings settings={settings} busy={false} save={save} />));
     const fields = [...node.querySelectorAll<HTMLInputElement>('input[type="number"]')];
     expect([fields[0].max, fields[3].max, fields[5].max]).toEqual(["500000000", "1000000000", "100000000"]);
-    expect(fields[3].valueAsNumber).toBe(120_000_000);
+    expect(fields[3].valueAsNumber).toBe(360_000_000);
     await act(() => { node.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
-    expect(save).toHaveBeenCalledWith(expect.objectContaining({ budget_preset: "custom", budget_daily_tokens: 120_000_000 }));
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ budget_preset: "custom", budget_daily_tokens: 360_000_000 }));
   } finally {
     await act(() => root.unmount());
   }

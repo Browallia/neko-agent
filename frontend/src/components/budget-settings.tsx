@@ -1,4 +1,4 @@
-import { tr } from "../i18n/index.ts";
+import { getLocale, tr } from "../i18n/index.ts";
 import { useEffect, useState } from "react";
 
 const fields = [
@@ -26,6 +26,7 @@ export function BudgetSettings({ settings, busy, save }: {
   save: (patch: Record<string, string | number | boolean>) => void;
 }) {
   const [values, setValues] = useState<BudgetPreferences>(settings);
+  const format = (value: string) => Number(value).toLocaleString(getLocale());
   const preset = settings.budget_preset ?? "balanced";
   useEffect(() => setValues(settings), [settings]);
 
@@ -55,6 +56,12 @@ export function BudgetSettings({ settings, busy, save }: {
         </select>
       </label>
       <p>{tr("以 Token 消耗为主保护，运行次数和步数用于防卡死。同一任务的自动续跑合并计算，每日额度午夜重置，主聊天随时可用。")}</p>
+      {preset !== "custom" && settings.budget_daily_tokens && settings.budget_daily_runs && (
+        <p>{tr("每日后台：{0} Token，最多运行 {1} 次。", format(settings.budget_daily_tokens), format(settings.budget_daily_runs))}</p>
+      )}
+      {preset !== "custom" && settings.budget_dreaming_tokens && settings.budget_dreaming_calls && (
+        <p>{tr("每次夜间整理：{0} Token，最多调用 {1} 次。", format(settings.budget_dreaming_tokens), format(settings.budget_dreaming_calls))}</p>
+      )}
       {preset === "custom" && (
         <>
           {fields.map(({ key, label, max }) => (
