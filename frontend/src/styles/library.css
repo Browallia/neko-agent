@@ -452,3 +452,24 @@ dialog.space-management-dialog[open] {
   .turn-primary-actions .turn-topic-entry { position: static; }
   .turn-toolbar .turn-actions .turn-topic-picker button { min-height: var(--touch); }
 }
+.guard-wiki {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  box-sizing: border-box;
+}
+.guard-wiki button {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: inherit;
+}
+.guard-wiki button:first-child {
+  flex: 1 1 14rem;
+  text-align: start;
+  padding-inline: 0;
+  background: transparent;
+  color: inherit;
+}

@@ -393,7 +393,10 @@ export type Turn = {
   delivery_event?: WatchNotice | null;
   ui_cards?: PluginViewCardData[];
   reply_media?: ReplyMedia[];
-  guardian?: { message: string; title: string; wiki_page_id?: number };
+  guardian?: {
+    message: string; title: string; wiki_page_id?: number | null;
+    fingerprint?: string; kind?: "rule" | "conflict";
+  } | null;
   topic?: { title?: string; progress?: string; conclusion?: string };
   topic_parent?: number;
   topic_id?: number | null;

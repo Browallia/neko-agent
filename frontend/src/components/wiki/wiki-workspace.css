@@ -549,3 +549,5 @@ dialog.wiki-dialog > header { margin: 0; flex: none; gap: 10px; justify-content:
   .wiki-version-actions button { min-height: 36px; }
   .wiki-page-history-list button { min-height: 46px; }
 }
+.wiki-conflict-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; justify-content: space-between; }
+.wiki-conflict-heading button { max-width: 100%; white-space: normal; font-size: .85rem; }
