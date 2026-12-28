@@ -107,6 +107,10 @@ def _list_subtasks_dynamic_tools():
     }]
 
 
+# Two maximum-size images may be echoed inline (80 MiB of base64 plus framing).
+CODEX_LINE_LIMIT = 96 << 20
+
+
 async def _forward_list_subtasks(rpc, packet, thread_id, turn_id, cancel_event):
     """The only dynamic tool allowed here. MCP still owns execution and audit."""
     if packet.get("method") != "item/tool/call":
@@ -649,7 +653,7 @@ class CodexAppServerAdapter:
                             await conn.open_mcp(turn, workdir, web_tools=app_web)
                         resident_env = resident_common.with_loopback_no_proxy(base_env) if context is not None else base_env
                         proc = await conn.stack.enter_async_context(managed_process(
-                            argv, workdir, resident_env, capture_stderr=not self.profile,
+                            argv, workdir, resident_env, limit=CODEX_LINE_LIMIT, capture_stderr=not self.profile,
                         ))
                         conn.rpc, conn.experimental = await self._initialize(
                             proc, cancel_event, turn.idle_timeout, turn.on_idle, turn.is_idle_paused, c1,
@@ -665,7 +669,7 @@ class CodexAppServerAdapter:
             selection = (resident_common.main_slot("codex")
                          if resident_common.main_turn(turn) else nullcontext())
             async with selection, codex_resident.cold_writer(turn), bridge as child_env:
-                async with managed_process(cold_argv, workdir, child_env, capture_stderr=not self.profile) as proc:
+                async with managed_process(cold_argv, workdir, child_env, limit=CODEX_LINE_LIMIT, capture_stderr=not self.profile) as proc:
                     rpc, experimental = await self._initialize(
                         proc, cancel_event, turn.idle_timeout, turn.on_idle, turn.is_idle_paused, c1,
                     )

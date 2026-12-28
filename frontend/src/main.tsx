@@ -103,7 +103,7 @@ import type { ChatSubmission, MessageAttachment, Quote, Turn , BriefingPluginSec
 import { useChatEvents } from "./chat/useChatEvents";
 import { guardFor, guardKey } from "./lib/proposal-ui";
 import { reconcile, applyChatEvent, chatCursorAfter, mergeHistoryTurns, showsReply, snapshotCursor, snapshotTurns, upsertChatTurn, type ChatCursor, type ChatPage } from "./lib/chat-timeline";
-import { appendAttachments, postChat } from "./lib/chat-input";
+import { appendAttachments, postChat, prepareImage } from "./lib/chat-input";
 import { RuntimeUsage } from "./components/runtime-usage";
 import { useConnections } from "./components/connections";
 import {
@@ -691,6 +691,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [scheduleView, setScheduleView] = useState<"watches" | "routines">("watches");
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
   const [schedulesFailed, setSchedulesFailed] = useState(false);
+  const [preparingImages, setPreparingImages] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
 
   const model = provider === "auto" ? stats?.model : stats?.models[provider];
@@ -2460,13 +2461,30 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
   }
 
-  function chooseAttachments(chosen: File[]) {
-    const result = appendAttachments(files, chosen);
-    setFiles(result.files);
-    setError(result.warning);
+  async function chooseAttachments(chosen: File[]) {
+    if (preparingImages) return;
+    const generation = authGeneration.current;
+    setPreparingImages(true);
+    try {
+      const prepared: File[] = [];
+      let compressed = 0;
+      for (const file of chosen) {
+        const next = prepared.length < 5 ? await prepareImage(file) : file;
+        prepared.push(next);
+        if (file !== next) compressed++;
+      }
+      if (generation !== authGeneration.current) return;
+      const result = appendAttachments(files, prepared);
+      setFiles(result.files);
+      setError(result.warning);
+      if (compressed) setToast({ message: tr("已自动压缩 {0} 张大图", compressed) });
+    } finally {
+      setPreparingImages(false);
+    }
   }
 
   function send(override?: { text: string; decision_reply?: DecisionReplyPayload }) {
+    if (preparingImages && !override) return;
     const text = override ? override.text.trim() : withPluginQuote(draft.trim(), pluginDraft.reference, dispatchPrefix);
     const attachments = override ? [] : files;
     const draftReply = override?.decision_reply;
@@ -4088,7 +4106,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               onReturnWorkbench={pluginDraft.reference && workbenchLink(pluginDraft.reference.pluginId, pluginDraft.reference.returnHash) ?
                 () => openWorkbenchLink(pluginDraft.reference!.pluginId, pluginDraft.reference!.returnHash) : undefined}
               pluginTextTooLong={!!pluginDraft.reference && Array.from(withPluginQuote(draft.trim(), pluginDraft.reference, dispatchPrefix)).length > CHAT_TEXT_LIMIT}
-              disabled={changing || versionUpdate.switchingNow || !model || Boolean(exhausted && !canFallback)}
+              disabled={preparingImages || changing || versionUpdate.switchingNow || !model || Boolean(exhausted && !canFallback)}
               input={input} failedChat={failedChat}
               onQuote={setQuote} onFiles={setFiles} onDraft={setDraft}
               chooseAttachments={chooseAttachments}

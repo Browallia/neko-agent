@@ -125,7 +125,7 @@ def test_import_blocks_unsafe_sources_and_invalid_bitmaps(house, monkeypatch):
             import_image(good, mid)
     with good.open("wb") as f:
         f.truncate(media.MAX_IMAGE_BYTES + 1)
-    with pytest.raises(media.MediaError, match="10 MiB"):
+    with pytest.raises(media.MediaError, match="30 MiB"):
         import_image(good, mid)
     good.write_bytes(PNG)
     with monkeypatch.context() as patch:

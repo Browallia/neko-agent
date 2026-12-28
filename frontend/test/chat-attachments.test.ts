@@ -8,7 +8,7 @@ import { Window } from "happy-dom";
 import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import ts from "typescript";
-import { appendAttachments, postChat } from "../src/lib/chat-input.ts";
+import { appendAttachments, postChat, prepareImage } from "../src/lib/chat-input.ts";
 
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -333,4 +333,33 @@ test("a live plugin reminder inserts a card without taking over the active reply
   assert.equal(showsReply(turns[1]), false);
   assert.equal(showsReply({ ...reminder, reply: "旧提醒的回复" }), true);
   assert.deepEqual(mergeMessageUpdate([active], reminder, active.id, false), [active]);
+});
+
+test("attachment ceiling is inclusive at 30 MiB", () => {
+  const limit = 30 * 1024 * 1024;
+  const chosen = [limit, limit + 1].map(size => ({ name: "file", size } as File));
+  const { files, warning } = appendAttachments([], chosen);
+  assert.deepEqual(files, [chosen[0]]);
+  assert.match(warning, /30 MiB/);
+});
+
+test("large image resizing preserves proportions and releases the decoded bitmap", async t => {
+  let released = false;
+  const fake = { width: 6000, height: 4000, close: () => { released = true; } };
+  const original = globalThis.createImageBitmap;
+  Object.assign(globalThis, { createImageBitmap: async () => fake });
+  t.after(() => { Object.assign(globalThis, { createImageBitmap: original }); });
+  const canvas = document.createElement("canvas");
+  Object.assign(canvas, {
+    getContext: () => ({ drawImage() {} }),
+    toBlob: (cb: BlobCallback) => cb(new Blob(["compressed"], { type: "image/webp" })),
+  });
+  const create = t.mock.method(document, "createElement", () => canvas);
+  try {
+    const file = await prepareImage({ name: "photo.png", size: 32 << 20, type: "image/png" } as File);
+    assert.equal(file.name, "photo.webp");
+    assert.equal(canvas.width, 3072);
+    assert.equal(canvas.height, 2048);
+    assert.ok(released);
+  } finally { create.mock.restore(); }
 });

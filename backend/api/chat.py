@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL_SEC = 12.0
 CHAT_WAIT_TTL = 8.0
 MAX_ATTACHMENTS = 5
-MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+MAX_ATTACHMENT_BYTES = media.MAX_ATTACHMENT_BYTES
 
 
 def attachment_mime(data: bytes) -> str:

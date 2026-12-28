@@ -2168,3 +2168,19 @@ def test_pending_inbox_reaches_old_cards_and_replays_one_reply(agent_home, monke
     asyncio.run(verify())
     with storage.database() as db:
         assert db.execute("SELECT count(*) FROM messages WHERE content='选择复核'").fetchone()[0] == 1
+
+
+def test_large_attachment_and_codex_frame(agent_home, monkeypatch):
+    from backend.core import media
+    from backend.runtime.adapters.codex import CODEX_LINE_LIMIT
+
+    limit = 30 << 20
+    assert media.MAX_IMAGE_BYTES == media.MAX_ATTACHMENT_BYTES == limit
+    assert CODEX_LINE_LIMIT > 2 * (limit * 4 // 3)
+    monkeypatch.setattr(web, 'respond', lambda *args, **kw: {'sizes': [len(item[2]) for item in args[5]]})
+
+    async def verify():
+        async with _client() as client:
+            response = await client.post('/api/chat/upload', files={'file': ('image.png', PNG.ljust(limit, b'x'), 'image/png')})
+            assert response.json() == {'sizes': [limit]}
+    asyncio.run(verify())

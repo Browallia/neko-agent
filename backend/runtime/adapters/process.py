@@ -18,7 +18,7 @@ from typing import Any, TypeVar
 from backend.runtime.adapters.base import RuntimeFailure, RuntimeIdleTimeout
 
 # Image inputs can be echoed as Base64 in a single JSONL event. Leave room
-# for five 10 MiB attachments plus JSON framing without unbounded buffering.
+# for a large image plus JSON framing without unbounded buffering.
 STDOUT_LINE_LIMIT = 80 * 1024 * 1024
 
 

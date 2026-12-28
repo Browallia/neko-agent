@@ -1854,7 +1854,7 @@ def upload(
             raise HTTPException(400, "请检查附件名")
         data = uploaded.file.read(MAX_ATTACHMENT_BYTES + 1)
         if not data or len(data) > MAX_ATTACHMENT_BYTES:
-            raise HTTPException(413, "请选择非空且不超过 10 MiB 的文件")
+            raise HTTPException(413, f"请选择非空且不超过 {media.MAX_ATTACHMENT_MIB} MiB 的文件")
         attachments.append((name, attachment_mime(data), data))
     return respond(request, text.strip(), provider, reply_to, quoted_role, attachments, mention_inputs=mention_inputs)
 
