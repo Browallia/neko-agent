@@ -84,6 +84,13 @@ def test_readonly_patch_blocks_native_writes_and_shell(monkeypatch, tmp_path):
     assert by_id["tool-subagent"]["disabled"] is True
     assert by_id["session-persistence-jsonl"]["config"]["root"].startswith(str(tmp_path / "read-only"))
     assert "danger-full-access" not in json.dumps(rows)
+    full = _turn(sandbox="danger-full-access", allow_native_tools=True)
+    assert not dsh_config.readonly(full)
+    assert dsh_config.env(full)["DSH_PERMISSION_MODE"] == full.sandbox
+    policy = {row.get("id"): row for row in dsh_config.patch(full, "headless")}
+    assert policy["sandbox-policy"]["config"]["mode"] == full.sandbox
+    assert policy["permission"]["config"]["defaultPreset"] == full.sandbox
+    assert dsh_config.readonly(_turn(sandbox="danger-full-access", allow_native_tools=False))
     no_native = dsh_config.patch(_turn(sandbox="workspace-write", allow_native_tools=False, app_mcp_context="/tmp/context"), "headless")
     assert next(row for row in no_native if row.get("id") == "sandbox-policy")["config"]["mode"] == "read-only"
     assert not any(row.get("insert") for row in no_native)

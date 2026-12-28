@@ -1047,14 +1047,20 @@ class PolicyEngine:
                                       fingerprint=digest([tool_name, args]))
             if worker:
                 ambiguous |= bool(re.search(r"`|\$[('\"]|(?:^|[\s;/])(?:bash|dash|sh|zsh|ksh)\s+-\w*c", command))
+                ambiguous |= any(word in ("eval", "source") for word in words)
                 for word in words:
                     operand = word.partition("=")[2] if "=" in word else word
-                    operand = re.sub(r"^-[A-Za-z](?=[/~$]|\.\.)", "", operand).lstrip("@")
+                    operand = re.sub(r"^-[A-Za-z]+(?=[/~$]|\.\.)", "", operand).lstrip("@")
                     if "://" in operand:
                         continue
-                    if operand.startswith(("/", "~", "$HOME", "${HOME}")) or "/" in operand or operand == "..":
-                        if re.search(r"\s[/~$]", operand):
-                            ambiguous = True
+                    # Quoted prose may contain a slash without naming an absolute path.
+                    # Known directory variables are resolved by _normalize_path; never
+                    # treat an unresolved expansion as a safe workspace-relative file.
+                    known = re.match(r"^\$(?:\{(?:PERSONAL_AGENT_HOME|AGENT_HOME|HOME)\}|(?:PERSONAL_AGENT_HOME|AGENT_HOME|HOME))(?=/|$)", operand)
+                    rest = operand[known.end():] if known else operand
+                    if re.search(r"\$[a-zA-Z_{0-9@*]", rest):
+                        ambiguous = True
+                    if known or operand.startswith(("/", "~")) or "/" in operand or operand == "..":
                         paths.append(operand)
         targets = [_normalize_path(path, str(base)) for path in paths]
         resource = json.dumps([str(base), *map(str, targets)], separators=(",", ":")) if shell or read or write else (

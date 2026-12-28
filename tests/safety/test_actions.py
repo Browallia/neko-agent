@@ -54,6 +54,7 @@ def test_action_binding_and_revoke(memory_trust_home):
         dict(attempt=2),
         dict(resource="other"),
         dict(payload={}),
+        dict(payload={"value": float("nan")}),
         dict(action="new"),
     ]:
         assert not consume(token, decision.fingerprint, **change)
@@ -132,6 +133,13 @@ def test_worker_path_boundaries(tmp_path):
             "cat </etc/passwd",
             "cat ${HOME}/data",
             "git -C/etc status",
+            "grep -rn/etc word",
+            "tar -xf/etc/passwd",
+            "cat $PERSONAL_AGENT_HOME",
+            "cat ${PERSONAL_AGENT_HOME}/token",
+            "cat $AGENT_HOME",
+            "cat ${AGENT_HOME}/token",
+            "cat $UNKNOWN_DIR/file",
             "bash -c 'cat /etc/passwd'",
             'cat $"/etc/passwd"',
         ):
@@ -249,3 +257,19 @@ def test_pretool_rejects_missing_or_terminal_worker(batch_a_client):
                 assert response.json()["decision"] == "deny"
 
     asyncio.run(run())
+
+
+def test_worker_quoted_prose_not_a_path(tmp_path):
+    with safety_context(SafetyContext(scope_type="subtask", workdir=str(tmp_path))):
+        for command in ('git commit -m "fix /api/chat bug"', 'grep -n "foo /bar" src/app.py'):
+            assert get_policy_engine().evaluate("bash", {"command": command}).level != "L3"
+
+
+def test_action_payload_digest_requires_finite_json():
+    import pytest
+
+    from backend.safety.action_tokens import digest
+
+    for value in (float("nan"), float("inf"), -float("inf")):
+        with pytest.raises(ValueError):
+            digest({"nested": [value]})

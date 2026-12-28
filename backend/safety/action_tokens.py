@@ -102,12 +102,16 @@ def consume(
         row["nonce"], _proof(row, nonce, row["expiry"])
     ):
         return False
+    try:
+        payload_hash = digest(payload) if payload is not None else None
+    except (TypeError, ValueError):
+        return False
     expected = dict(
         action=action,
         canonical_resource=resource,
         scope=scope,
         attempt=attempt,
-        payload_sha256=digest(payload) if payload is not None else None,
+        payload_sha256=payload_hash,
     )
     if any(value is not None and row[k] != value for k, value in expected.items()):
         return False

@@ -201,7 +201,7 @@ async def _stream_headless(turn: RuntimeTurn, cancel):
     control = turn.control
     sid, prompt = turn.session_id, turn.user_text
     message_id = control.initial_message_id if control else None
-    mode = "read-only" if dsh_config.readonly(turn) else "workspace-write"
+    mode = dsh_config.permission_mode(turn)
     total_tokens = 0
     steered_restart = False
     with dsh_config.temporary_patch(dsh_config.patch(turn, "headless")) as path:

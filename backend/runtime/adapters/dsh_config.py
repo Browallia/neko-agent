@@ -118,6 +118,7 @@ def verify_profile(profile: str) -> None:
         directory / "sessions",
         directory / "read-only",
         directory / "workspace-write",
+        directory / "danger-full-access",
     ):
         if path.is_symlink():
             raise RuntimeFailure("DSH 自动化目录含符号链接，请检查 native/dsh-local")
@@ -152,7 +153,11 @@ def verify_profile(profile: str) -> None:
 
 
 def readonly(turn: RuntimeTurn) -> bool:
-    return turn.sandbox != "workspace-write" or not turn.allow_native_tools
+    return turn.sandbox not in ("workspace-write", "danger-full-access") or not turn.allow_native_tools
+
+
+def permission_mode(turn: RuntimeTurn) -> str:
+    return "read-only" if readonly(turn) else turn.sandbox
 
 
 def env(turn: RuntimeTurn) -> dict[str, str]:
@@ -166,7 +171,7 @@ def env(turn: RuntimeTurn) -> dict[str, str]:
         {
             **subtask_env(turn.subtask_id),
             "DSH_HOME": str(home()),
-            "DSH_PERMISSION_MODE": "read-only" if readonly(turn) else "workspace-write",
+            "DSH_PERMISSION_MODE": permission_mode(turn),
             "DEEPSEEK_API_KEY": key,
         }
     )
@@ -333,7 +338,7 @@ def patch(
 ) -> list[dict]:
     workdir = str(Path(turn.workdir).resolve())
     read_only = readonly(turn)
-    mode = "read-only" if read_only else "workspace-write"
+    mode = permission_mode(turn)
     # Session permission events are persisted. Keep different sandbox modes in
     # different stores so an ACP resume cannot restore a broader grant.
     store = home() / mode
