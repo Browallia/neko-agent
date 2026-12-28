@@ -288,7 +288,7 @@ def test_codex_web_arguments_and_failed_item(monkeypatch, backend, reuse):
             return next(frames)
 
     async def initialize(*_args):
-        return Rpc()
+        return Rpc(), False
 
     notifications = []
     if backend in ("native", "hybrid"):

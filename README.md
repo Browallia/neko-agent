@@ -22,7 +22,7 @@ Learns your preferences and working rules from everyday conversations. Keeps a f
 
 <br />
 
-<img src="assets/screenshots/hero-showcase.webp" alt="Neko dual-device view: desktop main chat on the left, dark full-screen iPhone PWA on the right" width="100%" />
+<img src="assets/screenshots/hero-showcase-en.webp" alt="Neko dual-device view: desktop main chat on the left, dark full-screen iPhone PWA on the right" width="100%" />
 
 <sub>Desktop main chat and iPhone PWA side by side · Captured from a local v1.5.0 build with fictional demo data.</sub>
 
@@ -48,7 +48,7 @@ Neko is not a stateless chat wrapper. It is a **Personal Agent** that adapts to 
 - **Interactive confirmations & safety boundaries**: When a background job needs a decision or touches a high-risk operation, it surfaces an inline confirmation or risk-approval card in the main chat—confirmable directly in-card with cross-device duplicate-submission protection. Host-side checks handle sensitive text on return and gate actions by risk tier (you should still avoid putting secrets in prompts, logs, or reports).
 
 <p align="center">
-  <img src="assets/screenshots/tide-subtask-board.webp" alt="Sub-task orchestration board showing dependency pipelines, concurrent dispatch, multi-model routing, and execution reports" width="100%" />
+  <img src="assets/screenshots/tide-subtask-board-en.webp" alt="Sub-task orchestration board showing dependency pipelines, concurrent dispatch, multi-model routing, and execution reports" width="100%" />
 </p>
 
 ### Layered Memory & Living Wiki
@@ -67,7 +67,7 @@ To keep main-chat latency low while preserving continuity across weeks and topic
 - **Local-first by design**: Message history, compacted summaries, and attachment indexes live in local SQLite under `$AGENT_HOME`; profiles, rules, and Wiki pages are plain Markdown you can inspect or edit anytime. When you explicitly call external cloud models or third-party plugins, sent context remains subject to those providers' data policies.
 
 <p align="center">
-  <img src="assets/screenshots/tide-wiki-graph.webp" alt="Full-screen Wiki workbench displaying a global interactive knowledge graph with cross-topic nodes and links" width="100%" />
+  <img src="assets/screenshots/tide-wiki-graph-en.webp" alt="Full-screen Wiki workbench displaying a global interactive knowledge graph with cross-topic nodes and links" width="100%" />
 </p>
 
 ### Multi-Model Collaboration

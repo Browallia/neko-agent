@@ -485,6 +485,8 @@ def test_upgrade_preserves_existing_tasks_messages_and_plans(source):
         # Recreate the previous table definitions with their data and dependent references intact.
         db.execute("PRAGMA foreign_keys=OFF")
         db.execute("BEGIN IMMEDIATE")
+        db.execute("DROP INDEX continuation_event")
+        db.execute("ALTER TABLE continuation_plans DROP COLUMN wait_for_event")
         for name, new_column in (("subtasks", "pipeline_key"), ("continuation_plans", "budget_checkpoint")):
             definition = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()[0]
             definition = definition.replace(f"CREATE TABLE {name}", f"CREATE TABLE {name}_old", 1)

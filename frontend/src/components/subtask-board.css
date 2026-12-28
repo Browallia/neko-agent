@@ -83,6 +83,17 @@ dialog.subtask-board-drawer { width: min(100%, 620px); }
 }
 .board-track .board-row:first-of-type::before { top: 50%; }
 .board-track .board-row:last-of-type::before { bottom: 50%; }
+.board-track .board-row:has(> .subtask-workspace):is(:first-of-type, :last-of-type)::before {
+  grid-row: 1 / 2;
+}
+.board-track .board-row:first-of-type:not(:last-of-type):has(> .subtask-workspace)::after {
+  content: "";
+  position: absolute;
+  grid-row-start: 2;
+  inset: 0 auto 0 16.5px;
+  border-inline-start: 1px solid var(--border-default);
+  pointer-events: none;
+}
 .board-track .subtask-indicator {
   z-index: 0;
   height: 20px;

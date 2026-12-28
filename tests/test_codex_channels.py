@@ -1,10 +1,16 @@
+import asyncio
 import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from backend.core import config
-from backend.runtime import codex_catalog, codex_deepseek, quotas
+from backend.runtime import app_mcp, codex_catalog, codex_deepseek, quotas
+from backend.runtime.adapters import RuntimeTurn, codex
+from backend.runtime.adapters.process import JsonRpcError
 
 
 @pytest.mark.parametrize(("name", "label"), [
@@ -99,3 +105,352 @@ def test_missing_or_legacy_bridge(monkeypatch):
     monkeypatch.setattr(config, "codex_provider", lambda: {"base_url": "http://localhost:9000"})
     monkeypatch.setattr(httpx, "get", lambda *a, **kw: httpx.Response(404))
     assert quotas.custom_codex_quotas() == {}
+
+
+_THREAD = "e212012d-c0be-475c-993c-527a847f5e09"
+_TOOL_CALL = {"id": "call", "method": "item/tool/call", "params": {
+    "threadId": _THREAD, "turnId": "t1", "namespace": "neko_app", "tool": "list_subtasks",
+    "arguments": {"limit": 1},
+}}
+
+
+@pytest.mark.parametrize("mode", ["fresh", "resume", "old_cli", "disabled", "blocked"])
+def test_c1_registration_and_dispatch(mode, memory_trust_home, monkeypatch, tmp_path):
+    seen = []
+    responses = []
+    issues = [
+        {**_TOOL_CALL, "id": "wrong_turn", "params": {**_TOOL_CALL["params"], "turnId": "old"}},
+        {**_TOOL_CALL, "id": "write", "params": {**_TOOL_CALL["params"], "tool": "manage_behavior"}},
+        _TOOL_CALL,
+        {"method": "item/agentMessage/delta", "params": {"itemId": "m1", "delta": "完成", "phase": "final_answer"}},
+        {"method": "turn/completed", "params": {"turn": {"status": "completed"}}},
+    ]
+    events_file = tmp_path / "events.jsonl"
+    ctx = {"events_file": str(events_file)}
+    if mode == "blocked":
+        ctx["blocked_tools"] = ["list_subtasks"]
+    forwarded = mode in ("fresh", "resume")
+    monkeypatch.setattr(config, "CODEX_BIN", "codex-fake")
+    monkeypatch.setenv("NEKO_CODEX_LIST_SUBTASKS_C1", "0" if mode == "disabled" else "1")
+
+    @asynccontextmanager
+    async def process(*args, **kwargs):
+        yield object()
+
+    class Rpc:
+        async def request(self, method, params, *, cancel_event):
+            assert cancel_event is cancel
+            seen.append((method, dict(params)))
+            if method in ("thread/start", "thread/resume"):
+                if mode == "old_cli" and "dynamicTools" in params:
+                    raise JsonRpcError("unsupported dynamicTools", -32602, None)
+                return {"thread": {"id": _THREAD}}
+            if method == "turn/start":
+                return {"turn": {"id": "t1"}}
+            assert method == "mcpServer/tool/call"
+            assert params == {"threadId": _THREAD, "server": "neko_app", "tool": "list_subtasks",
+                              "arguments": {"limit": 1}}
+            result = await asyncio.to_thread(app_mcp.execute_mcp_call, params["tool"], params["arguments"], ctx)
+            return {"structuredContent": result, "content": [{"type": "text", "text": json.dumps(result)}]}
+
+        async def next_notification(self, cancel_event):
+            return issues.pop(0)
+
+        async def reject(self, packet):
+            responses.append((packet["id"], None))
+
+        async def respond(self, packet, result):
+            responses.append((packet["id"], result))
+
+    async def initialize(*args):
+        assert args[-1] is (mode not in ("disabled", "blocked"))
+        return Rpc(), args[-1]
+
+    adapter = codex.CodexAppServerAdapter()
+    monkeypatch.setattr(adapter, "is_configured", lambda: True)
+    monkeypatch.setattr(adapter, "_initialize", initialize)
+    monkeypatch.setattr(adapter, "_env", dict)
+    monkeypatch.setattr(codex, "managed_process", process)
+
+    async def run():
+        nonlocal cancel
+        cancel = asyncio.Event()
+        turn = RuntimeTurn(
+            messages=[{"role": "user", "content": "看最近的任务"}],
+            app_mcp_context=str(tmp_path / "ctx.json"),
+            app_mcp_list_subtasks=app_mcp.advertises_list_subtasks(ctx),
+            session_id=_THREAD if mode == "resume" else "",
+        )
+        return [event async for event in adapter.stream(turn, cancel)]
+
+    cancel = None
+    asyncio.run(run())
+    assert responses[:2] == [("wrong_turn", None), ("write", None)]
+    assert (responses[2][1] or {}).get("success", False) is forwarded
+    assert events_file.exists() is forwarded
+    if forwarded:
+        audit = json.loads(events_file.read_text())
+        assert audit["name"] == "list_subtasks" and audit["ok"]
+    start = [params for method, params in seen if method in ("thread/start", "thread/resume")]
+    if mode in ("fresh", "old_cli"):
+        namespace, = start[0]["dynamicTools"]
+        tool, = namespace["tools"]
+        assert tool["name"] == "list_subtasks" and tool["deferLoading"] is False
+        assert tool["inputSchema"] == next(
+            tool.inputSchema for tool in app_mcp.list_mcp_tools({}) if tool.name == "list_subtasks"
+        )
+    if mode != "fresh":
+        assert "dynamicTools" not in start[-1]
+    assert sum(method == "turn/start" for method, _ in seen) == 1
+
+
+def test_c1_cancels_without_forwarding():
+    async def run():
+        cancel = asyncio.Event()
+        cancel.set()
+        with pytest.raises(asyncio.CancelledError):
+            await codex._forward_list_subtasks(None, _TOOL_CALL, _THREAD, "t1", cancel)
+
+    asyncio.run(run())
+
+
+_TURN_END = {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}
+_MCP_RESULT = {"structuredContent": {"ok": True}, "content": [{"type": "text", "text": "任务列表"}]}
+
+
+@pytest.fixture
+def codex_wire(monkeypatch, tmp_path):
+    """Fake only the app-server transport; use real JSON-RPC reads and dispatch."""
+    from backend.runtime.adapters import process
+
+    runtime = codex.CodexAppServerAdapter()
+    monkeypatch.setattr(config, "CODEX_BIN", "codex-fake")
+    monkeypatch.setenv("NEKO_CODEX_LIST_SUBTASKS_C1", "1")
+    monkeypatch.setattr(runtime, "is_configured", lambda: True)
+    monkeypatch.setattr(runtime, "_env", dict)
+    packets = []
+
+    def setup(handle):
+        @asynccontextmanager
+        async def managed(*args, **kwargs):
+            yield SimpleNamespace(stdout=asyncio.StreamReader(), returncode=None)
+
+        async def send(proc, packet):
+            packets.append(json.loads(json.dumps(packet)))
+
+            def feed(*frames):
+                for frame in frames:
+                    proc.stdout.feed_data(json.dumps(frame).encode() + b"\n")
+
+            def reply(result):
+                feed({"id": packet["id"], "result": result})
+
+            if not handle(packet, feed, reply):
+                match packet.get("method"):
+                    case "initialize":
+                        reply({})
+                    case "initialized":
+                        pass
+                    case "thread/start":
+                        reply({"thread": {"id": _THREAD}})
+                    case "turn/start":
+                        reply({"turn": {"id": "t1"}})
+                    case "mcpServer/tool/call":
+                        reply(_MCP_RESULT)
+                    case _:
+                        pytest.fail(f"unexpected packet: {packet}")
+
+        monkeypatch.setattr(codex, "managed_process", managed)
+        monkeypatch.setattr(process, "send_jsonl", send)
+        return runtime, packets
+
+    async def run(runtime, **kwargs):
+        turn = RuntimeTurn(
+            messages=[], timeout=5, app_mcp_context=str(tmp_path / "ctx.json"),
+            app_mcp_list_subtasks=True, **kwargs,
+        )
+        return [event async for event in runtime.stream(turn)]
+
+    return setup, run
+
+
+@pytest.mark.parametrize("timing", ["parallel", "steer", "timeout_then_parallel"])
+def test_c1_dispatches_server_calls_received_while_waiting(codex_wire, monkeypatch, timing):
+    setup, run = codex_wire
+    forwarded = []
+    second_id = None
+    late_reply = None
+
+    def handle(packet, feed, reply):
+        nonlocal second_id, late_reply
+        method = packet.get("method")
+        if method == "turn/start":
+            reply({"turn": {"id": "t1"}})
+            if timing != "steer":
+                feed(_TOOL_CALL)
+        elif method == "turn/steer":
+            assert packet["params"]["expectedTurnId"] == "t1"
+            feed(_TOOL_CALL)
+            reply({"turnId": "t1"})
+        elif method == "mcpServer/tool/call":
+            forwarded.append(packet["params"]["arguments"])
+            if timing != "steer" and len(forwarded) == 1:
+                # Server and client IDs have independent scopes on the same wire.
+                second_id = packet["id"]
+                feed({**_TOOL_CALL, "id": second_id,
+                      "params": {**_TOOL_CALL["params"], "arguments": {"limit": 2}}})
+                if timing == "timeout_then_parallel":
+                    late_reply = reply
+                    return True
+            reply(_MCP_RESULT)
+            if late_reply is not None:
+                late_reply(_MCP_RESULT)
+        elif method is None:
+            if timing == "steer" or packet["id"] == second_id:
+                feed(_TURN_END)
+        else:
+            return False
+        return True
+
+    runtime, packets = setup(handle)
+    if timing == "timeout_then_parallel":
+        monkeypatch.setattr(codex, "_LIST_SUBTASKS_TIMEOUT", 0.1)
+
+    async def scenario():
+        wake = asyncio.Event()
+        pending = [SimpleNamespace(id=8, text="补充", images=[])]
+        wake.set()
+
+        def commit(ids):
+            assert ids == [8]
+            pending.clear()
+
+        steer = SimpleNamespace(wake_event=lambda: wake, peek_pending=lambda: pending, commit_claimed=commit)
+        return await run(runtime, midloop_steer=steer if timing == "steer" else None)
+
+    events = asyncio.run(scenario())
+    assert events[-1].kind == "done"
+    assert any(evt.kind == "steered" for evt in events) is (timing == "steer")
+    assert forwarded == ([{"limit": 1}] if timing == "steer" else [{"limit": 1}, {"limit": 2}])
+    responses = [packet for packet in packets if "method" not in packet]
+    assert [packet["id"] for packet in responses] == (["call"] if timing == "steer" else ["call", second_id])
+    for index, packet in enumerate(responses):
+        assert "error" not in packet
+        assert packet["result"]["success"] is (index > 0 or timing != "timeout_then_parallel")
+    if timing == "timeout_then_parallel":
+        assert "regular MCP list_subtasks" in responses[0]["result"]["contentItems"][0]["text"]
+
+
+@pytest.mark.parametrize("code", [-32600, -32601, -32602])
+def test_c1_initialize_downgrade_disables_registration_and_dispatch(codex_wire, code):
+    setup, run = codex_wire
+
+    def handle(packet, feed, reply):
+        if packet.get("method") == "initialize" and "capabilities" in packet["params"]:
+            feed({"id": packet["id"], "error": {"code": code, "message": "unsupported"}})
+        elif packet.get("method") == "turn/start":
+            reply({"turn": {"id": "t1"}})
+            feed(_TOOL_CALL, _TURN_END)
+        elif "method" not in packet:
+            assert packet["id"] == "call" and packet["error"]["code"] == -32601
+        else:
+            return False
+        return True
+
+    runtime, packets = setup(handle)
+    asyncio.run(run(runtime))
+    init = [p["params"] for p in packets if p.get("method") == "initialize"]
+    assert len(init) == 2
+    assert init[0]["capabilities"] == {"experimentalApi": True}
+    assert init[1] == {"clientInfo": init[0]["clientInfo"]}
+    start, = [p["params"] for p in packets if p.get("method") == "thread/start"]
+    assert "dynamicTools" not in start
+    assert not any(p.get("method") == "mcpServer/tool/call" for p in packets)
+    assert sum(p.get("id") == "call" for p in packets) == 1
+
+
+@pytest.mark.parametrize("outcome", [
+    JsonRpcError("unsupported", -32601, None),
+    {**_MCP_RESULT, "isError": True},
+    {**_MCP_RESULT, "structuredContent": {"ok": False}},
+])
+def test_c1_forwarding_failures_return_fallback_hint(outcome):
+    async def request(*args, **kwargs):
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    async def respond(packet, result):
+        assert packet == _TOOL_CALL
+        assert result == {
+            "success": False,
+            "contentItems": [{"type": "inputText", "text": "Fast path unavailable; use the regular MCP list_subtasks."}],
+        }
+
+    async def scenario():
+        rpc = SimpleNamespace(request=request, respond=respond)
+        assert await codex._forward_list_subtasks(rpc, _TOOL_CALL, _THREAD, "t1", None)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("item_type", ["dynamicToolCall", "dynamic_tool_call"])
+def test_c1_dynamic_step_drives_main_chat_boundary_and_audit(
+    codex_wire, memory_trust_home, monkeypatch, item_type,
+):
+    from backend.agent import cli_chat
+    from backend.core import storage
+    from backend.core.web_search_config import WebSearchConfig
+
+    setup, _ = codex_wire
+    item = {"id": "tool-1", "type": item_type, "namespace": "neko_app", "tool": "list_subtasks"}
+    ctx = {}
+    steps = []
+    with storage.database() as db:
+        mid = db.execute("INSERT INTO messages(content,reply,created_at,archived) VALUES ('查任务','',CURRENT_TIMESTAMP,0)").lastrowid
+
+    def handle(packet, feed, reply):
+        if packet.get("method") == "turn/start":
+            reply({"turn": {"id": "t1"}})
+            feed(
+                {"method": "item/agentMessage/delta", "params": {"itemId": "draft", "delta": "执行前草稿"}},
+                {"method": "item/started", "params": {"item": item}},
+                _TOOL_CALL,
+            )
+        elif packet.get("method") == "mcpServer/tool/call":
+            result = app_mcp.execute_mcp_call("list_subtasks", {"limit": 1}, ctx)
+            assert result["ok"]
+            reply({"structuredContent": result, "content": [{"type": "text", "text": json.dumps(result)}]})
+        elif packet.get("id") == "call":
+            assert packet["result"]["success"]
+            feed({"method": "item/completed", "params": {"item": {**item, "arguments": {"limit": 1}}}}, _TURN_END)
+        else:
+            return False
+        return True
+
+    runtime, _ = setup(handle)
+    original = runtime.stream
+
+    async def capture(turn, cancel):
+        ctx.update(json.loads(await asyncio.to_thread(Path(turn.app_mcp_context).read_text)))
+        async for evt in original(turn, cancel):
+            if evt.kind == "step":
+                steps.append(evt)
+            yield evt
+
+    monkeypatch.setattr(runtime, "stream", capture)
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda _: runtime)
+    out = list(cli_chat.stream(
+        "codex", "default", [{"role": "user", "content": "查任务"}], [],
+        mcp_turn_ctx={"turn": {"id": mid}}, web_settings=WebSearchConfig(mode="off"),
+    ))
+    assert [(evt.value["kind"], evt.value["status"], evt.meta["mcp_server"]) for evt in steps] == [
+        ("mcp", "running", "neko_app"), ("mcp", "done", "neko_app"),
+    ]
+    assert all("neko_app.list_subtasks" in evt.value["title"] for evt in steps)
+    progress = [i for i, row in enumerate(out) if "neko_app.list_subtasks" in row.get("status", "")]
+    audit, = [i for i, row in enumerate(out) if row.get("mcp_tool_event", {}).get("name") == "list_subtasks"]
+    assert len(progress) == 2 and progress[0] < audit < progress[1]
+    assert out[-1]["round_end"]["content"] == ""  # Pre-tool draft must not become the final reply.
+    with storage.database() as db:
+        assert not storage.turn_taint_sources(db, mid)

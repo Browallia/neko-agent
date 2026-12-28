@@ -126,7 +126,7 @@ def test_p0_04_followup_and_resume_fallback_keep_digest(harness):
 def test_p0_05_task_mode_sandbox_persisted(harness, provider):
     for mode, expected in [
         ("execute", "danger-full-access"), ("design", "read-only"),
-        ("review", "read-only"), ("research", "danger-full-access"),
+        ("review", "read-only"), ("research", "read-only"),
     ]:
         tid = harness.dispatch(target_provider=provider, task_mode=mode)
         asyncio.run(harness.step_subtask())
@@ -241,7 +241,7 @@ def test_p1_01_cli_readonly_argument_mapping(monkeypatch, tmp_path):
         yield object()
 
     async def initialize(*_args):
-        return Rpc()
+        return Rpc(), False
 
     codex_adapter = codex.CodexAppServerAdapter()
     monkeypatch.setattr(codex_adapter, "is_configured", lambda: True)
@@ -267,6 +267,7 @@ def test_p1_01_cli_readonly_argument_mapping(monkeypatch, tmp_path):
     requests.clear()
     asyncio.run(_consume_codex_resume(codex_adapter, resume_turn, requests))
     assert [method for method, _ in requests[:2]] == ["thread/resume", "thread/start"]
+    assert requests[0][1]["excludeTurns"] is True
     assert all(payload["sandbox"] == "read-only" for _, payload in requests[:2])
 
     captured = []

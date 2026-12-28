@@ -606,6 +606,8 @@ def compact_session(
         comp = _insert_summary(db, epoch + 1, _metadata(prev, rows), summary, mode=mode, quality=quality, reason=mode)
         _advance_epoch(db, epoch)
     _refresh_summary_mirror()
+    # Codex rotates the thread in the same process: _advance_epoch clears
+    # persisted native IDs. ACP still requires a full retirement.
     from backend.runtime.adapters import copilot as copilot_acp
     from backend.runtime.adapters import dsh_acp
 
@@ -739,6 +741,8 @@ def prepare_turn_rotation(
         telemetry.record_event(f"context_rotated_{reason}", db)
     if result:
         _refresh_summary_mirror()
+    # Codex rotates the thread in the same process: _advance_epoch clears
+    # persisted native IDs. ACP still requires a full retirement.
     from backend.runtime.adapters import copilot as copilot_acp
     from backend.runtime.adapters import dsh_acp
 
@@ -928,11 +932,12 @@ def prepare_handoff(from_provider, from_model, to_provider, to_model, db=None) -
 
 
 def finish_handoff():
+    from backend.runtime.adapters import codex_resident, dsh_acp
     from backend.runtime.adapters import copilot as copilot_acp
-    from backend.runtime.adapters import dsh_acp
 
     dsh_acp.retire_main_session()
     copilot_acp.retire_main_session()
+    codex_resident.retire_main_session()
     _refresh_summary_mirror()
 
 

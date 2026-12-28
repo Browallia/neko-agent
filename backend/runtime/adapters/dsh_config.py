@@ -19,6 +19,7 @@ from backend.core import config
 from backend.runtime import app_mcp, dsh_catalog
 from backend.runtime.adapters.base import RuntimeFailure, RuntimeHealth, RuntimeTurn
 from backend.runtime.adapters.process import cli_env, subtask_env
+from backend.runtime.development import environment
 from backend.runtime.web_cli import MCP_NAME
 
 INSTALL = "npm i -g @deepseek-ai/dsh"
@@ -171,7 +172,7 @@ def env(turn: RuntimeTurn) -> dict[str, str]:
     )
     if endpoint:
         child["DEEPSEEK_BASE_URL"] = endpoint
-    return child
+    return environment(child, turn.development)
 
 
 def _check(argv: list[str], *, timeout=4) -> str:

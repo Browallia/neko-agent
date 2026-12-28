@@ -43,10 +43,16 @@ _DOMAIN_MAX_NODES = 1024
 _CAUSAL_CHAIN: ContextVar[tuple[str, ...]] = ContextVar("plugin_event_chain", default=())
 
 
+# A receiver may opt into a final reply from its immediate peer. Retain
+# the full chain and never allow a receipt handler to publish another event.
+_INCOMING: ContextVar[tuple[str, str, str | None] | None] = ContextVar("plugin_incoming", default=None)
+
+
 @dataclass(frozen=True, slots=True)
 class _DomainEnvelope:
     data: dict
     chain: tuple[str, ...]
+    receipt_source: str | None = None
 
 
 @dataclass(slots=True)
@@ -218,6 +224,9 @@ class EventBus:
         )
         if not any(fnmatchcase(event_name, pat) for pat in publish_patterns):
             return False
+        incoming = _INCOMING.get()
+        if incoming and incoming[2]:
+            return False
         active_chain = _CAUSAL_CHAIN.get() if chain is None else chain
         if len(active_chain) >= _DOMAIN_MAX_HOPS:
             logger.warning("插件 %s 事件 %s 超过因果跳数上限，已拦截", package.id, event_name)
@@ -237,21 +246,24 @@ class EventBus:
         for target in tuple(packages.values()):
             if (
                 target.id == package.id  # Prevent self-trigger loops.
-                or target.id in active_chain  # Prevent A -> B -> A ping-pong cycles.
                 or packages.get(target.id) is not target
                 or not is_package_ready(target)
             ):
                 continue
+            terminal = target.id in active_chain
+            if terminal and (target.id != active_chain[-1] or not incoming or incoming[0] != package.id):
+                continue
             hooks = target.manifest.get("hooks") or ()
             if not any(
                 hook["event"] == event_name
+                and (not terminal or incoming[1] in hook.get("receipt_for", ()))
                 and all(
                     redacted.get(k) == v for k, v in hook.get("filter", {}).items()
                 )
                 for hook in hooks
             ):
                 continue
-            if self.enqueue(target, target.instance, event_name, _DomainEnvelope(redacted, next_chain)):
+            if self.enqueue(target, target.instance, event_name, _DomainEnvelope(redacted, next_chain, incoming[1] if terminal else None)):
                 delivered = True
         return delivered
 
@@ -264,6 +276,7 @@ class EventBus:
             else:
                 data, chain = raw, ()
             token = _CAUSAL_CHAIN.set(chain)
+            source = _INCOMING.set((package.id, event, raw.receipt_source) if isinstance(raw, _DomainEnvelope) else None)
             try:
                 if package.failures < FAILURE_LIMIT:
                     await dispatch_hooks(package, event, secrets.redact_data(data))
@@ -271,11 +284,15 @@ class EventBus:
                 logger.warning("插件 %s Hook 执行失败", package.id)
                 note_result(package, False)
             finally:
+                _INCOMING.reset(source)
                 _CAUSAL_CHAIN.reset(token)
                 queue.task_done()
 
     async def dispatch_hooks(self, package, event, data, *, note_result):
+        incoming = _INCOMING.get()
         for hook in package.manifest["hooks"]:
+            if incoming and incoming[2] and incoming[2] not in hook.get("receipt_for", ()):
+                continue
             if hook["event"] != event or any(
                 data.get(k) != v for k, v in hook.get("filter", {}).items()
             ):

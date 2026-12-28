@@ -89,6 +89,10 @@ def reply_instruction(
 
 
 MESSAGES = {
+    "subtask.command_permission": (
+        "需要在沙箱外执行本机命令，可能访问其他文件和账号。请确认本次操作。",
+        "This command would run outside the sandbox and may access other files and accounts. Confirm this operation.",
+    ),
     "todo.added": ("已加入待办。", "Added to your to-do list."),
     "note.saved": ("已写入记录。", "Note saved."),
     "write.unconfirmed": (
@@ -116,6 +120,8 @@ MESSAGES = {
         "\n未能确认长期偏好更新成功。",
         "\nI couldn't verify the preference update.",
     ),
+    "session.no_request": ("本轮没有关联的用户请求。", "No user request is linked to this turn."),
+    "session.directory": ("请使用本机现有目录的完整路径。", "Use the full path to an existing local directory."),
     "chat.results": ("操作结果：{details}", "Results: {details}"),
     "chat.choice": (
         "已收到你的选择，未重复发卡。",

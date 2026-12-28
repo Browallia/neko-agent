@@ -202,3 +202,27 @@ def test_final_message_persists_refs_and_hydrates_without_model_changes(
         and "我用 Python 部署脚本" not in seen[0]
         and "memory_refs" not in seen[0]
     )
+
+
+def test_deferred_native_fallback_matches_eager_prompt_checkpoint_and_refs(monkeypatch):
+    envelope = harness.PromptEnvelope("static", "", "prefix", wiki_hits=(("7", "- page_id=7 · 部署"),))
+    prompt = cli_chat.NativePrompt(envelope, "旧摘要", profile="用户个人画像（仅作参考）：\n- Python")
+    messages = [{"role": "system", "content": "static"}, {"role": "user", "content": "继续"}]
+    args = (messages, prompt, {}, "codex", [], "[ctx: 1k/160k]")
+    eager_refs, lazy_refs = [], []
+    eager = cli_chat._native_payloads(*args, resumed=True, ref_payloads=eager_refs)
+    build = cli_chat._native_bootstrap
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(cli_chat, "_native_bootstrap", counted)
+    payload, fallback, incremental, full = cli_chat._native_payloads(
+        *args, resumed=True, ref_payloads=lazy_refs, defer_full=True,
+    )
+    assert (payload, incremental, lazy_refs[0]) == (eager[0], eager[2], eager_refs[0])
+    assert not calls
+    assert (fallback(), full(), lazy_refs[1]()) == (eager[1], eager[3], eager_refs[1])
+    assert len(calls) == 1

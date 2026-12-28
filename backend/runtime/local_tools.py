@@ -1,7 +1,7 @@
 """Provider-agnostic local tools, security guardrails, and extensible ToolRegistry.
 
 Designed for OpenAI-compatible API subtask loops and future thin MCP client adapters.
-Commands run inside a bubblewrap workspace sandbox.
+Commands run inside a workspace sandbox.
 """
 
 import asyncio
@@ -13,6 +13,8 @@ import re
 import shutil
 import signal
 import stat
+import sys
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import contextmanager
@@ -21,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.core import config, fs_security, process_control
+from backend.runtime.development import TOOL_ROOTS, environment
 from backend.runtime.tool_output import (
     ARTIFACT_TTL,
     MAX_ARTIFACT_BYTES,
@@ -458,7 +461,9 @@ async def _kill_process_group(
 class LocalTools:
     """High-leverage local primitives with secret-file and dangerous-command guardrails."""
 
-    def __init__(self, workdir: str | Path, env: dict[str, str] | None = None):
+    def __init__(self, workdir: str | Path, env: dict[str, str] | None = None, *, development=False, git_dir=None):
+        self.git_dir = Path(git_dir) if git_dir else None
+        self.development = development
         self.base = Path(workdir).expanduser().resolve()
         home = Path.home()
         raw_env = dict(os.environ if env is None else env)
@@ -501,6 +506,10 @@ class LocalTools:
                 home / ".personal-agent/audit",
             }
         )
+        if self.git_dir:
+            # A linked worktree shares this file with its source checkout. It
+            # may contain credential-bearing remote URLs or Git helpers.
+            self.sensitive_paths.add(self.git_dir.parent.parent / "config")
         for source in (os.environ, raw_env):
             for name in _CREDENTIAL_LOCATIONS:
                 for value in source.get(name, "").split(os.pathsep):
@@ -542,6 +551,8 @@ class LocalTools:
             and self.clean(v) == v
             and not SECRET.search(f"{k}={v}")
         }
+
+        self.env = environment(self.env, development)
 
     def _candidate_env_files(self, directory: Path | None = None) -> list[Path]:
         dirs = [config.PROJECT_ROOT, config.ROOT, self.base]
@@ -798,21 +809,98 @@ class LocalTools:
         if not directory.is_dir():
             raise ValueError("工作目录不存在")
         self._validate_command(command, directory)
+        shell = ["/bin/bash", "--noprofile", "--norc", "-c", command]
+        if self.development and sys.platform == "darwin":
+            with tempfile.TemporaryDirectory(prefix="neko-command-") as tmp:
+                scratch = str(await asyncio.to_thread(Path(tmp).resolve))
+                argv = await asyncio.to_thread(self._mac_sandbox, scratch, directory)
+                child = {k: self.env[k] for k in (*TOOL_ROOTS, "PATH", "LANG", "LC_ALL", "GIT_TERMINAL_PROMPT",
+                         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
+                         if k in self.env}
+                child.update(HOME=scratch, TMPDIR=scratch, GIT_OPTIONAL_LOCKS="0")
+                return await self._spawn([*argv, *shell], directory, child, timeout, cancel_event)
         argv = await asyncio.to_thread(self._command_sandbox)
+        return await self._spawn([*argv, "--chdir", str(directory), "--", *shell],
+                                 directory, self.env, timeout, cancel_event)
+
+    def _mac_sandbox(self, scratch, directory):
+        # Never interpolate paths into Scheme. No fallback to an unrestricted shell.
+        argv = ["/usr/bin/sandbox-exec", "-D", f"WORK={self.base}", "-D", f"TEMP={scratch}"]
+        profile = r"""
+(version 1)
+(deny default)
+(allow process-exec process-fork sysctl-read)
+(allow file-read-metadata)
+(allow file-read* (literal "/") (subpath "/System") (subpath "/bin")
+  (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/libexec")
+  (subpath "/Library/Developer") (subpath "/opt/homebrew/Cellar")
+  (subpath "/opt/homebrew/bin") (subpath "/usr/local/Cellar") (subpath "/usr/local/bin")
+  (subpath "/opt/homebrew/opt") (subpath "/opt/homebrew/lib") (subpath "/opt/homebrew/share")
+  (subpath "/private/etc/ssl") (literal "/dev/urandom") (literal "/dev/random"))
+(allow file-read* file-write* (subpath (param "WORK")) (subpath (param "TEMP")) (literal "/dev/null"))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")
+                   (global-name "com.apple.dnssd.service"))
+(deny file-write* (regex #"/\.git(/|$)"))
+(deny file-read* file-write* (regex #"/(\.ssh|\.npmrc|\.netrc|\.aws)(/|$)"))
+"""
+        # Grant only host-selected toolchains and the validated checkout's Git metadata.
+        # Never follow a .git pointer supplied by a command or read other worktrees.
+        # Cargo keeps registry credentials next to bin. Expose the executables only.
+        roots = [Path(self.env[k]).resolve() for k in ("JAVA_HOME", "GOROOT") if k in self.env]
+        for name in ("CARGO_HOME", "VOLTA_HOME"):
+            if name in self.env:
+                roots.append(Path(self.env[name]).resolve() / "bin")
+        if "VOLTA_HOME" in self.env:
+            roots.append(Path(self.env["VOLTA_HOME"]).resolve() / "tools")
+        if self.git_dir:
+            common = self.git_dir.parent.parent
+            roots.extend([common / "objects", common / "refs", common / "info"])
+            for n, file in enumerate([
+                common, common / "HEAD", common / "packed-refs",
+                self.git_dir, *(self.git_dir / f for f in ("HEAD", "index", "commondir", "gitdir")),
+            ]):
+                argv.extend(["-D", f"GIT{n}={file}"])
+                profile += f'(allow file-read* (literal (param "GIT{n}")))\n'
+        for n, root in enumerate(roots):
+            if root == Path("/") or root == Path.home() or self._is_sensitive(root, root):
+                continue
+            argv.extend(["-D", f"READ{n}={root}"])
+            profile += f'(allow file-read* (subpath (param "READ{n}")))\n'
+
+        # Deny env files by default, including newly created ones. Only a verified,
+        # non-secret template gets a read exception for its exact path.
+        exceptions = []
+        # Avoid a recursive repository scan on every command.
+        for folder in {self.base, directory}:
+            for name in _ENV_SAFE_NAMES:
+                template = folder / name
+                if template.is_symlink() or not template.is_file() or _file_has_env_secrets(template):
+                    continue
+                key = f"TEMPLATE{len(exceptions)}"
+                argv.extend(["-D", f"{key}={template}"])
+                exceptions.append(f'(require-not (literal (param "{key}")))')
+        profile += r'(deny file-read* (require-all (regex #"/\.env[^/]*(/|$)") ' + " ".join(exceptions) + '))\n'
+        profile += r'(deny file-write* (regex #"/\.env[^/]*(/|$)"))' + '\n'
+        for n, path in enumerate(sorted(self.sensitive_paths)):
+            target = path.resolve()
+            if (
+                target.is_relative_to(self.base)
+                or (self.git_dir and path == self.git_dir.parent.parent / "config")
+                or any(target.is_relative_to(root) for root in roots)
+            ):
+                argv.extend(["-D", f"PRIVATE{n}={target}"])
+                profile += f'(deny file-read* file-write* (subpath (param "PRIVATE{n}")))\n'
+        return [*argv, "-p", profile]
+
+    async def _spawn(self, argv, directory, env, limit, cancel_event):
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("subtask cancelled")
 
         job = process_control.ProcessJob() if process_control.IS_WINDOWS else None
         proc = await asyncio.create_subprocess_exec(
             *argv,
-            "--chdir",
-            str(directory),
-            "--",
-            "/bin/bash",
-            "-c",
-            command,
             cwd=directory,
-            env=self.env,
+            env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -849,7 +937,7 @@ class LocalTools:
                 wait_tasks.append(cancel_task)
             done, _ = await asyncio.wait(
                 wait_tasks,
-                timeout=timeout,
+                timeout=limit,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if cancel_task is not None and (
@@ -934,10 +1022,10 @@ class LocalTools:
 
 
 def create_local_tool_registry(
-    workdir: str | Path, env: dict[str, str] | None = None
+    workdir: str | Path, env: dict[str, str] | None = None, *, development=False, git_dir=None
 ) -> ToolRegistry:
     """Create a ToolRegistry preloaded with the default local primitives."""
-    local = LocalTools(workdir, env)
+    local = LocalTools(workdir, env, development=development, git_dir=git_dir)
     return local.register_into(ToolRegistry())
 
 

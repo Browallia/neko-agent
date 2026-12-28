@@ -136,6 +136,7 @@ tests/*
 !tests/test_harness_p0_p1_upgrade.py
 !tests/test_agy_catalog.py
 !tests/test_codex_channels.py
+!tests/test_codex_resident.py
 !tests/test_agy_adapter.py
 !tests/test_plugin_platform_p1.py
 
@@ -157,6 +158,7 @@ tests/*
 !tests/test_dreaming_plugin_digest.py
 
 !tests/test_theme_css_sanitizer.py
+!tests/test_workspace_dispatch.py
 
 !tests/test_custom_watches.py
 !tests/test_delivery_gate.py
@@ -171,6 +173,11 @@ tests/*
 !tests/test_memory_poisoning_guard.py
 !tests/test_memory_refs_attribution.py
 !tests/test_read_wiki_outline_as_of.py
+!tests/test_lead_runtime.py
+!tests/test_owned_tasks.py
+!tests/test_project_context.py
+!tests/test_strict_task_workdir.py
+!tests/test_task_workspace.py
 !tests/test_windows_platform.py
 !tests/test_copilot_adapter.py
 !tests/test_copilot_desktop_bridge.py

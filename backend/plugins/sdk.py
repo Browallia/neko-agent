@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from backend.core.attention import AttentionInbox
 
 
-SDK_API_VERSION = "1.4"
+SDK_API_VERSION = "1.5"
 
 VIEW_DECLARATIVE_BLOCKS = frozenset(
     {
@@ -229,6 +229,7 @@ class ViewPayload:
     fallback_markdown: str = ""
     status: Literal["ok", "empty", "error"] = "ok"
     ask_prompt: str = ""
+    deep_link: str = ""
 
 
 PROVIDER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
@@ -362,14 +363,66 @@ async def _noop():
     pass
 
 
-@dataclass
+@dataclass(frozen=True)
 class RuntimeExecutionPort:
     executor: Callable | None = None
+    _owners: Any = field(default=None, repr=False, kw_only=True)
+    _authorized: Callable[[str], bool] | None = field(default=None, repr=False, kw_only=True)
 
-    async def run_turn(self, *args, **kwargs):
+    def codex_history_home(self) -> Path:
+        """Resolve the history directory only for a currently authorized reader."""
+        import os
+
+        if not self._authorized or not self._authorized("runtime:codex_history"):
+            raise PermissionError("未授权查阅本机 Codex 会话")
+        return Path(os.getenv("CODEX_HOME") or "~/.codex").expanduser().resolve()
+
+    def inspect_repository(self, path, *, branches=False, source=None):
+        """Read local checkout facts. No arbitrary Git arguments or remote access."""
+        from backend.runtime.task_workspace import inspect_repository
+
+        if not self._authorized or not self._authorized("runtime:repository"):
+            raise PermissionError("未授权查看本机 Git 仓库")
+        return redact_secret_fields(inspect_repository(path, branches=branches, source=source))
+
+    async def run_turn(self, task, context_messages, on_progress, cancel_event, *args, **kwargs):
         from backend.runtime import runners
 
-        return await (self.executor or runners.run_subtask)(*args, **kwargs)
+        task = dict(task)
+        if {"owner", "_lead", "_plugin_mcp"}.intersection(task):
+            raise PermissionError("运行身份和工具由宿主指定")
+        executor = self.executor or runners.run_subtask
+        if "owner_id" in task:
+            if self._owners is None:
+                raise PermissionError("插件没有独立会话权限")
+            return await self._owners.run(
+                executor, task, context_messages, on_progress, cancel_event, *args, **kwargs
+            )
+        return await executor(task, context_messages, on_progress, cancel_event, *args, **kwargs)
+
+    def bind_session_input(self, owner_id: str, request_id: str, text: str) -> bool:
+        """Match one queued message to the current host request. No ambient grant."""
+        from backend.runtime import session_input
+
+        if not self._owners:
+            return False
+        return session_input.register(
+            self._owners.generation.package, self._owners.owner(owner_id), request_id, text,
+        )
+
+    def caller_has_input(self) -> bool:
+        """True only while the host is executing a tool for a verified session turn."""
+        return bool(self._owners and self._owners.caller_has_input())
+
+    def list_tasks(self, owner_id: str) -> list[dict]:
+        """Return the host's current tasks for one session owned by this plugin."""
+        if self._owners is None:
+            raise PermissionError("插件没有会话任务访问权限")
+        return self._owners.list_tasks(owner_id)
+
+    def caller_owner(self) -> str | None:
+        """Only set during a host-authorized owner tool invocation."""
+        return self._owners.caller_owner() if self._owners else None
 
     def resolve_route(
         self,
@@ -452,6 +505,11 @@ class RemoteEndpoint:
     ephemeral: bool = False
 
 
+class ContinuationPort(Protocol):
+    def signal(self, ref: str, *, event_id: str, summary: str) -> Literal["accepted", "duplicate", "inactive", "retry"]: ...
+    def cancel(self, ref: str) -> bool: ...
+
+
 @dataclass
 class PluginContext:
     plugin_id: str
@@ -477,6 +535,7 @@ class PluginContext:
     _invalidate_digest_cache: Callable[[], None] | None = field(
         default=None, repr=False, compare=False, kw_only=True
     )
+    continuations: ContinuationPort | None = field(default=None, repr=False, kw_only=True)
     _emit_domain_event: Callable[[str, Mapping[str, Any]], bool] | None = field(
         default=None, repr=False, compare=False, kw_only=True
     )
@@ -868,6 +927,7 @@ __all__ = [
     "VIEW_DECLARATIVE_BLOCKS",
     "ViewPayload",
     "ViewRenderContext",
+    "ContinuationPort",
     "WebhookRequest",
     "atomic_write_text",
     "extract_closeout",

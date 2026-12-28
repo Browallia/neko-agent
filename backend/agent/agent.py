@@ -19,10 +19,10 @@ from backend.agent import (
     runtime_chat,
 )
 from backend.agent.tool_schemas import (
+    API_CORE_TOOLS,
     BUILTIN_TOOL_NAMES,
     CORE_TOOLS,
     LOCAL_TOOLS,
-    MCP_DISCOVERY_TOOLS,
     MEMORY_RETRY_TOOLS,
     PREFERENCE_TOOLS,
     TOOL_HINTS,
@@ -165,7 +165,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         prefix_hash = "" if local_model else envelope.prefix_hash
         recent_tasks = db.execute(
             """SELECT id, status, result, error, report_path FROM subtasks
-               WHERE message_id < ? OR status IN ('queued', 'running')
+               WHERE owner='main' AND local_analysis=0 AND (message_id < ? OR status IN ('queued', 'running'))
                ORDER BY CASE WHEN status IN ('queued', 'running') THEN 0 ELSE 1 END, id DESC
                LIMIT 8""",
             (turn["id"],),
@@ -296,7 +296,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     hinted_tools = {
         name for name, cues in TOOL_HINTS.items() if any(cue in request_lower for cue in cues)
     }
-    selected_tools = CORE_TOOLS | hinted_tools
+    selected_tools = set(API_CORE_TOOLS) | hinted_tools
     if provider == "deepseek" and steer_hook and not any(cue in request_lower for cue in TOOL_HINTS["manage_todo"]):
         selected_tools.discard("manage_todo")
     if approved:
@@ -388,13 +388,10 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 "_checks": [list(c) for c in approved],
                 "_known_tasks": sorted(known_tasks),
             }
-            mcp_tools_selected = selected_tools - MCP_DISCOVERY_TOOLS
-            if choice:
-                mcp_tools_selected |= selected_tools & PREFERENCE_TOOLS
             mcp_ctx = {
                 "turn": turn_serial,
                 "context_window": window,
-                "core_tools": sorted(mcp_tools_selected),
+                "core_tools": sorted(CORE_TOOLS),
                 "blocked_tools": sorted(blocked | ({"present_options"} if choice else set())),
                 "memory_delivery_retry": bool(memory_retry),
             }
@@ -623,7 +620,9 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             }
             started_tool = time.monotonic()
             if fn_name == "search_tools":
-                if not external_loaded and not local_model and not memory_retry:
+                query = str(parsed_args.get("query", ""))[:250]
+                exact = memory_trust.builtin_catalog_match(query) if not local_model else None
+                if not exact and not external_loaded and not local_model and not memory_retry:
                     async def discover(cancel):
                         from backend.runtime.adapters.process import wait_or_cancel
 
@@ -633,19 +632,27 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                         for _ in stream:
                             pass
                     external_loaded = True
-                query = str(parsed_args.get("query", ""))[:250]
                 terms = set(retrieval.tokenize(query))
                 candidates = []
-                plugin_tools = plugins.schemas()
-                search_pool = plugin_tools if local_model else TOOLS + external_tools.schemas() + plugin_tools
+                if exact:
+                    search_pool = [exact]
+                elif local_model:
+                    search_pool = plugins.schemas()
+                else:
+                    search_pool = TOOLS + external_tools.schemas() + plugins.schemas()
                 for schema in search_pool:
                     fn = schema["function"]
                     name = fn["name"]
-                    if name in blocked or name in selected_tools or (choice and name == "present_options") or (memory_retry and name not in MEMORY_RETRY_TOOLS):
+                    if (
+                        name == "search_tools" or name in blocked
+                        or (not exact and name in selected_tools)
+                        or (choice and name == "present_options")
+                        or (memory_retry and name not in MEMORY_RETRY_TOOLS)
+                    ):
                         continue
                     hints = " ".join(TOOL_HINTS.get(name, ()))
                     score = len(terms.intersection(retrieval.tokenize(f"{name} {fn['description']} {hints}")))
-                    if score:
+                    if score or exact:
                         candidates.append((score, name, fn["description"]))
                 found = sorted(candidates, reverse=True)[:5]
                 selected_tools.update(name for _, name, _ in found)
@@ -653,8 +660,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                     {"name": name, "description": description} for _, name, description in found
                 ]}
                 if any(external_tools.get(name) or name not in BUILTIN_TOOL_NAMES for _, name, _ in found):
-                    storage.mark_turn_tainted(trust_turn_id, "external:tool_discovery")
-                    result_obj = {"ok": True, **mark_untrusted_external(result_obj, source="search_tools")}
+                    result_obj = {"ok": True, **memory_trust.wrap_external_catalog(result_obj, trust_turn_id)}
                 ok, summary, subtask_row = True, f"找到 {len(found)} 项工具", None
             elif fn_name in WEB_TOOLS:
                 if web_registry.get(fn_name):

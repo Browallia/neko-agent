@@ -150,7 +150,14 @@ test("ApprovalCard shows the permanent rule scope before approval and while savi
   });
   const saving = Promise.withResolvers<void>();
   const onResolve = t.mock.fn((_id: string, _payload: ReturnType<typeof buildResolvePayload>) => saving.promise);
+  const native = { ...item, tool_name: "native_command" };
+  await act(async () => root.render(createElement(ApprovalCard, { item: native, onResolve })));
+  assert.match(container.textContent, /批准一次/);
+  assert.match(container.textContent, /拒绝/);
+  assert.match(container.textContent, /沙箱外执行命令/);
+  assert.doesNotMatch(container.textContent, /本会话放行|以后同类操作不再询问|记住后|可撤销/);
   await act(async () => root.render(createElement(ApprovalCard, { item, onResolve })));
+  assert.match(container.textContent, /本会话放行/);
 
   const hint = container.querySelector<HTMLParagraphElement>(".ac-rule-hint");
   assert.ok(hint);

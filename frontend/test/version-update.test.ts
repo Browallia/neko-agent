@@ -7,6 +7,7 @@ import { act, createElement, useState } from "react";
 import ts from "typescript";
 import type { SubscribeEvents } from "../src/hooks/use-events.ts";
 import { useVersionUpdate } from "../src/hooks/use-version-update.ts";
+import { buildDrift } from "../src/lib/update-client.ts";
 
 const window = new Window({ url: "http://localhost/" });
 Object.assign(globalThis, {
@@ -39,7 +40,7 @@ const dismissedKey = "neko_dismissed_update_version";
 
 type Info = NonNullable<ReturnType<typeof useVersionUpdate>["info"]>;
 
-function mount(t: TestContext, settings: { latest?: string; canApply?: boolean } = {}) {
+function mount(t: TestContext, settings: { latest?: string; canApply?: boolean; loadedBuild?: string } = {}) {
   const container = window.document.createElement("div");
   window.document.body.append(container);
   const root = createRoot(container);
@@ -55,6 +56,7 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean }
     update_available: Boolean(settings.latest),
     can_check: true,
     can_apply: settings.canApply ?? true,
+    can_restart: settings.canApply ?? true,
     deploy_mode: "git",
     pending_update: {} as { status?: string; target_version?: string; error?: string },
     last_error: null,
@@ -70,16 +72,17 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean }
     return Response.json(info.pending_update);
   };
   let restartBody: unknown;
+  let restart: () => Promise<Response> = async () => {
+    info.restart_status = { id: "next-restart", status: "scheduled" };
+    return Response.json(info.restart_status);
+  };
   const api = async (path: string, options?: RequestInit) => {
     requests.push((options?.method || "GET") + " " + path);
     assert.ok(options?.signal);
     signals.push(options.signal);
     if (path === "system/update/apply") return apply();
     if (path === "system/update/check") return check();
-    if (path === "system/restart") {
-      info.restart_status = { id: "next-restart", status: "scheduled" };
-      return Response.json(info.restart_status);
-    }
+    if (path === "system/restart") return restart();
     if (path === "system/restart/cancel") {
       restartBody = JSON.parse(String(options?.body));
       info.restart_status = { id: info.restart_status!.id, status: "cancelled" };
@@ -88,8 +91,9 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean }
     return read();
   };
   let refreshes = 0;
-  function App({ build, settingsOpen, enabled }: { build: string; settingsOpen: boolean; enabled: boolean }) {
+  function App({ observed, settingsOpen, enabled }: { observed: string; settingsOpen: boolean; enabled: boolean }) {
     const update = useVersionUpdate(enabled, api, subscribe, onManualUpdate);
+    const build = buildDrift(settings.loadedBuild ?? "0.9.0+loaded", observed, update.info);
     const [open, setOpen] = useState(false);
     const onOpen = () => setOpen(true);
     const onRefresh = () => { refreshes++; };
@@ -111,10 +115,11 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean }
     setApply: (handler: typeof apply) => { apply = handler; },
     setRead: (handler: typeof read) => { read = handler; },
     setCheck: (handler: typeof check) => { check = handler; },
+    setRestart: (handler: typeof restart) => { restart = handler; },
     restartBody: () => restartBody,
     publish: (type: "sync" | "update_status" | "server_restarting" = "update_status") => act(async () => listener?.({ type })),
     render: (build = "", settingsOpen = false, enabled = true) => act(async () => {
-      root.render(createElement(App, { build, settingsOpen, enabled }));
+      root.render(createElement(App, { observed: build, settingsOpen, enabled }));
     }),
     click: (label: string, selector = "", times = 1) => act(async () => {
       const surface = selector ? container.querySelector(selector) : container;
@@ -421,14 +426,87 @@ for (const flag of ["breaking", "requires_manual_upgrade"] as const) {
 
 test("a newer disk version without a release shows source restart guidance", async (t) => {
   const app = mount(t);
+  app.info.can_restart = false;
   app.info.restart_required = true;
   app.info.disk_version = "0.9.3";
+  app.info.restart_block_reason = "readonly";
   await app.render();
   await app.click("v0.9.0 · 检查更新");
   const dialog = app.container.querySelector("dialog[open]")!;
   assert.match(dialog.querySelector(".version-drift")!.textContent, /本机已下载 v0.9.3，当前运行 v0.9.0/);
-  assert.match(dialog.querySelector("details:not([open])")?.textContent ?? "", /管理员.*重新启动 Neko/);
+  assert.match(dialog.textContent, /请让管理员在网页之外重启 Neko/);
   assert.doesNotMatch(dialog.textContent, /已是最新版本|一键平滑更新/);
+});
+
+test("a paired phone on the updated interface can retry from the notice and the version panel", async (t) => {
+  const app = mount(t, { canApply: false, loadedBuild: "0.9.3+new" });
+  Object.assign(app.info, {
+    can_check: false, can_restart: true, build_drift: true, restart_required: true,
+    disk_build_id: "0.9.3+new", disk_version: "0.9.3", restart_status: { id: "earlier", status: "deferred_busy" },
+  });
+  await app.render("0.9.0+old");
+  assert.equal(app.container.querySelector(".restart-notice .update-primary")?.textContent, "重新平滑重启");
+  assert.doesNotMatch(app.container.textContent, /刷新界面/);
+  await app.click("v0.9.0 · 查看详情");
+  const dialog = app.container.querySelector("dialog[open]")!;
+  assert.match(dialog.querySelector(".version-drift")!.textContent, /本机已下载 v0.9.3，当前运行 v0.9.0。重启后生效/);
+  assert.doesNotMatch(dialog.textContent, /管理员|刷新界面/);
+  await app.click("重新平滑重启", ".version-panel");
+  assert.ok(app.requests.includes("POST system/restart"));
+});
+
+test("an administrator with a downloaded release keeps the prepared update path", async (t) => {
+  const app = mount(t, { latest: "0.9.2", canApply: true });
+  Object.assign(app.info, { restart_required: true, disk_version: "0.9.2", can_restart: true });
+  await app.render("", true);
+  assert.equal(app.container.querySelector(".restart-notice"), null);
+  assert.match(app.container.querySelector(".version-drift")!.textContent, /自动检查界面和所需组件/);
+  assert.equal(app.container.querySelector(".version-panel .version-apply")?.textContent, "一键平滑更新");
+  await app.click("一键平滑更新", ".version-panel");
+  assert.ok(app.requests.includes("POST system/update/apply"));
+  assert.ok(!app.requests.includes("POST system/restart"));
+  app.info.pending_update = {};
+  app.info.restart_status = { id: "cancelled", status: "cancelled" };
+  await app.publish();
+  assert.equal(app.container.querySelector(".version-panel .version-apply")?.textContent, "一键平滑更新");
+});
+
+test("build or schema drift and failed restarts keep the restart path", async (t) => {
+  const app = mount(t, { latest: "0.9.2" });
+  Object.assign(app.info, { restart_required: true, disk_version: "0.9.2" });
+  await app.render("", true);
+  for (const change of [
+    { build_drift: true }, { schema_drift: true },
+    { restart_status: { id: "failed", status: "failed" } },
+    { restart_status: { id: "timed-out", status: "deferred_busy" } },
+  ]) {
+    Object.assign(app.info, { build_drift: false, schema_drift: false, restart_status: null }, change);
+    await app.publish();
+    assert.match(app.container.querySelector(".restart-notice")!.textContent, /重启|未成功|等了太久/);
+    assert.doesNotMatch(app.container.querySelector(".version-drift")!.textContent, /自动检查界面和所需组件/);
+  }
+});
+
+test("restart rate limit shows its specific hint", async (t) => {
+  const app = mount(t, { canApply: false });
+  app.info.can_restart = true;
+  app.info.schema_drift = true;
+  app.setRestart(async () => { throw Object.assign(new Error("rate limited"), { status: 429 }); });
+  await app.render();
+  assert.match(app.container.querySelector(".restart-notice")!.textContent, /更新已就绪，重启后生效/);
+  await app.click("平滑重启", ".restart-notice");
+  assert.match(app.container.querySelector(".restart-notice [role=alert]")!.textContent, /刚刚已安排过重启，请等一分钟再试/);
+});
+
+test("refresh and restart can coexist when a different interface is loaded", async (t) => {
+  const app = mount(t, { loadedBuild: "0.8.0+older" });
+  Object.assign(app.info, { can_restart: true, build_drift: true, disk_build_id: "0.9.3+new" });
+  await app.render("0.9.0+old");
+  assert.equal(app.container.querySelector(".restart-notice .update-primary")?.textContent, "平滑重启");
+  await app.click("v0.9.0 · 检查更新");
+  const dialog = app.container.querySelector("dialog[open]")!;
+  assert.match(dialog.textContent, /平滑重启/);
+  assert.match(dialog.textContent, /刷新界面/);
 });
 
 

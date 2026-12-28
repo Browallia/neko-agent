@@ -890,14 +890,18 @@ export type ViewRenderFetcher = (
 export function PluginViewCard({
   card,
   renderView,
+  subscribeEvents,
   onAsk,
+  onOpen,
   surface = "chat_card",
   compact = false,
   allowDisabled = false,
 }: {
   card: PluginViewCardData;
   renderView?: ViewRenderFetcher;
+  subscribeEvents?: import("../hooks/use-events").SubscribeEvents;
   onAsk?: (prompt: string) => void;
+  onOpen?: () => void;
   surface?: "chat_card" | "briefing_card" | "briefing_drawer" | "plugin_preview";
   compact?: boolean;
   allowDisabled?: boolean;
@@ -946,6 +950,33 @@ export function PluginViewCard({
     [allowDisabled, current.params, current.plugin_id, current.view_id, renderView, surface],
   );
 
+  // Live cards read the canonical view. Events cannot supply HTML or change the target.
+  useEffect(() => {
+    if (!subscribeEvents || !renderView || !expanded || card.live_render === false) return;
+    let timer: number | undefined;
+    let controller: AbortController | undefined;
+    const unsubscribe = subscribeEvents(event => {
+      if (event.type !== "plugin_event" || event.plugin_id !== card.plugin_id ||
+          event.event !== "view_invalidated" || event.payload.view_id !== card.view_id ||
+          JSON.stringify(event.payload.params) !== JSON.stringify(card.params)) return;
+      window.clearTimeout(timer);
+      controller?.abort();
+      timer = window.setTimeout(async () => {
+        const request = controller = new AbortController();
+        try {
+          const next = await renderView(card.plugin_id, card.view_id, card.params, { surface, signal: request.signal });
+          if (!request.signal.aborted) {
+            setCurrent(next);
+            setError("");
+          }
+        } catch {
+          if (!request.signal.aborted) setError(tr("暂时无法更新，显示上次进展"));
+        }
+      }, 250);
+    });
+    return () => { unsubscribe(); window.clearTimeout(timer); controller?.abort(); };
+  }, [card, expanded, renderView, subscribeEvents, surface]);
+
   const hasContent =
     current.mode === "sandbox_html"
       ? Boolean(current.html && current.html.trim())
@@ -970,6 +1001,11 @@ export function PluginViewCard({
           {current.subtitle && <p className="pvc-subtitle">{current.subtitle}</p>}
         </div>
         <div className="pvc-actions">
+          {onOpen && (
+            <button type="button" className="pvc-btn" onClick={onOpen}>
+              <LayoutDashboard /> {tr("查看详情")}
+            </button>
+          )}
           {renderView && expanded && (
             <button
               type="button"

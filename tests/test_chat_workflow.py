@@ -274,7 +274,7 @@ def test_chat_passes_main_effort_to_cli_adapter(effort_routes, monkeypatch, prov
         assert provider == effective
         return FakeAdapter()
 
-    def load_session(provider, key):
+    def load_session(provider, key, *, settings=None):
         keys.append(key)
         return "", 0, {}
 
@@ -1049,8 +1049,6 @@ def test_core_tools_and_unknown_tool_recovery_across_cli_and_ollama(agent_home, 
     from backend.runtime.adapters.base import RuntimeEvent
 
     for expected in (
-        "manage_behavior",
-        "attach_reply_image",
         "read_skill",
         "dispatch_subtask",
         "present_options",
@@ -1059,6 +1057,7 @@ def test_core_tools_and_unknown_tool_recovery_across_cli_and_ollama(agent_home, 
     for hint_only in (
         "assign_space", "manage_routing_rule", "cancel_subtask", "retry_subtask",
         "list_todos", "manage_profile", "manage_echo", "save_to_wiki",
+        "attach_reply_image", "manage_todo",
     ):
         assert hint_only not in tool_schemas.CORE_TOOLS
         assert hint_only in tool_schemas.TOOL_HINTS
@@ -1757,7 +1756,7 @@ def test_codex_app_server_sends_two_images_in_the_same_turn(monkeypatch):
             return {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}
 
     async def initialize(*args):
-        return Rpc()
+        return Rpc(), False
 
     adapter = codex.CodexAppServerAdapter()
     monkeypatch.setattr(config, "CODEX_BIN", "codex")

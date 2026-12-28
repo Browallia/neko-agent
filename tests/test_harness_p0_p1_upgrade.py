@@ -323,7 +323,7 @@ def test_p0_1_codex_and_claude_adapters_lock_system_prompt_to_system_static(isol
     monkeypatch.setattr(codex, "managed_process", fake_proc)
 
     async def fake_init(*a, **kw):
-        return FakeRpc()
+        return FakeRpc(), False
 
     monkeypatch.setattr(adapter, "_initialize", fake_init)
 
@@ -720,7 +720,8 @@ def test_p0_2_tool_schemas_and_harness_remove_anti_effort_wording(isolated_env, 
     dispatch = next(t for t in tool_schemas.TOOLS if t["function"]["name"] == "dispatch_subtask")
     props = dispatch["function"]["parameters"]["properties"]
     assert "only when requested" not in props["target_effort"]["description"]
-    assert "automatic selection by task" in props["target_effort"]["description"]
+    assert "omit for auto" in props["target_effort"]["description"]
+    assert "target_effort" not in dispatch["function"]["parameters"]["required"]
     assert props["task_mode"]["enum"] == ["execute", "design", "review", "research"]
 
     monkeypatch.setattr(subtasks, "routes", lambda: {"codex": ["default"], "claude": ["default"]})
@@ -795,7 +796,7 @@ def test_p0_2_agy_adapter_passes_effort_when_supported_and_read_only_when_sandbo
 
 def test_p0_3_core_rules_and_task_mode_read_only_sandbox(isolated_env, monkeypatch):
     assert 'task_mode="design"' in harness.CORE_RULES
-    assert "Avoid anchoring the brief" in harness.CORE_RULES
+    assert "without proposing a patch" in harness.CORE_RULES
     assert "read-only" in harness.CORE_RULES
 
     assert runners.subtask_sandbox({"task_mode": "design"}) == "read-only"

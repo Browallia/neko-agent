@@ -82,3 +82,14 @@ test("indexing places an SSE-updated historical decision in order and keeps its 
   assert.deepEqual(merged.map(item => item.id), [1, 3, 4, 99, 100, 101]);
   assert.equal(merged[2], resolved);
 });
+
+test("two projects keep their own cards when a progress update arrives", () => {
+  let timeline = [turn(1, "running")];
+  for (const [id, title] of [["a", "first"], ["b", "second"], ["a", "updated"]]) {
+    timeline = applyChatEvent(timeline, { id: 1, seq: 0, status: "" }, {
+      type: "chat_meta", id: 1,
+      ui_card: { plugin_id: "demo", view_id: "progress", mode: "declarative", title, deep_link: "#projects/" + id },
+    });
+  }
+  assert.deepEqual(timeline[0].ui_cards?.map(card => card.title), ["updated", "second"]);
+});

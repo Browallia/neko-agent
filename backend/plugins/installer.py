@@ -268,7 +268,7 @@ def read_registry(location):
     return location, remote, registry_entries(raw)
 
 
-def stage(directory, kind, location, plugin_id):
+def stage(directory, kind, location, plugin_id, *, expected_sha256=None):
     require(not plugin_id or PLUGIN_ID.fullmatch(plugin_id), "无效的插件 ID")
     index_version = None
     if kind == "local":
@@ -301,6 +301,9 @@ def stage(directory, kind, location, plugin_id):
         location, remote, entries = read_registry(location)
         require(plugin_id in entries, "请选择索引中要安装的插件")
         entry = entries[plugin_id]
+        digest = entry["sha256"].lower()
+        if expected_sha256 is not None:
+            require(digest == expected_sha256, "索引中的 SHA-256 已变更，请重新预览")
         url = (
             urljoin(location, entry["download_url"])
             if remote
@@ -311,7 +314,7 @@ def stage(directory, kind, location, plugin_id):
         else:
             archive = local_registry_archive(Path(location).parent, url)
         require(
-            hashlib.sha256(archive).hexdigest() == entry["sha256"].lower(),
+            hashlib.sha256(archive).hexdigest() == digest,
             "插件包 SHA-256 校验失败",
         )
         index_version = entry["latest_version"]

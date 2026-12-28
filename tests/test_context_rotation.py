@@ -132,7 +132,7 @@ def test_codex_multi_step_bill_does_not_inflate_depth(home, monkeypatch):
             return next(self.frames)
 
     async def initialize(*args, **kwargs):
-        return Rpc()
+        return Rpc(), False
 
     monkeypatch.setattr(codex, "managed_process", process)
     monkeypatch.setattr(adapter, "_initialize", initialize)

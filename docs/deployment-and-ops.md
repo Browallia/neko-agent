@@ -144,6 +144,8 @@ bash install.sh --service runit
 
 - 更新事务状态与日志存放在数据目录的 `runtime/` 下（重启状态在 `runtime/restart_status.json`、`runtime/restart.log`，更新日志在 `runtime/update.log`）。
 - 若更新过程意外中断，先用 `updater status` 查看当前事务状态，再执行 `updater rollback` 恢复切换。
+- 从 1.6.0 升级至 1.7.0 前，停止服务并备份整个 `$AGENT_HOME`（包括数据库、插件与配置）。首次启动会自动将数据库 v3 迁至 v4，现有任务仍可读取。原版 1.6.0 无法打开 v4 数据库。
+- 手动回滚时，先停止服务并另存升级后数据，移走新版目录，使用原版程序恢复升级前的完整备份。不要手改 `user_version` 或混用两个版本的 SQLite 日志。重新启动后核对版本、会话、任务和插件状态。回滚后新增数据不会自动合入旧库。
 - 当回滚涉及已升级的数据库 schema 时，系统会先将当前数据库快照备份到 `$AGENT_HOME/backups/pre-rollback-*.sqlite3`，再恢复升级前的数据库快照，避免升级后产生的新数据丢失。
 - 如果更新前 Git 已在目标提交，更新器没有旧版源码可自动回退。新版验证失败后会恢复原前端产物和升级前的数据库快照，解除更新门禁，并提示管理员手动切回旧提交、准备前端产物和依赖后按部署方式重启。原地切换成功后执行 `updater rollback` 会在停止服务前拒绝操作。
 
@@ -202,7 +204,7 @@ bash install.sh --service runit
 | `DSH_BIN` / `DSH_DEFAULT_MODEL` | `dsh` / `deepseek-chat` | DeepSeek Harness 可执行文件与默认模型 |
 | `DSH_API_KEY` | 空 | DeepSeek Harness 的专用 API Key，可覆盖共用的 `DEEPSEEK_API_KEY` |
 | `PERSONAL_AGENT_CODEX_HOME` | 自动解析 | 指定 Codex 配置目录，优先于 `config.toml` 与 `CODEX_HOME` |
-| `CODEX_SANDBOX` | `danger-full-access` | Codex 子任务沙箱权限，可选收紧为 `workspace-write` 或 `read-only` |
+| `CODEX_SANDBOX` | `danger-full-access` | 普通执行任务的 Codex 沙箱设置，另可选 `workspace-write` 或 `read-only`。只读任务与独立工作树的限制见下文 |
 | `SUBTASK_CONCURRENCY` | `3` | 可同时运行的后台任务上限 |
 | `PERSONAL_AGENT_PLUGIN_REGISTRY` | 官方 `neko-plugins` 索引 | 自定义插件市场 HTTPS 索引地址或本地索引路径 |
 | `GRACEFUL_SHUTDOWN_TIMEOUT` | `15` | HTTP 优雅关机等待上限（秒） |
@@ -212,6 +214,17 @@ bash install.sh --service runit
 | `NEKO_UPDATE_ENABLED` | `1` | 设为 `0` 关闭版本发现与更新 |
 | `NEKO_UPDATE_READONLY` | 自动（`systemd` 默认 `1`） | 设为 `1` 仅允许检查版本，禁用网页应用与取消；设为 `0` 显式开启网页更新 |
 | `NEKO_UPDATE_MANIFEST_URL` | 官方 GitHub Release 清单 | 自定义可信 HTTPS 发布清单地址 |
+
+### 让子任务使用本机开发工具
+
+只有写代码的子任务（`code` + `execute`）会优先使用本机已配置的 Java、Go、Cargo 和 Volta 工具目录。普通任务（`simple`、`complex`）沿用原有环境。调研、设计和评审任务保持只读。
+
+任务使用本轮分配的目录。重试时不会自行切回原仓库。
+
+- 各执行器沿用自己的登录方式和代理设置。不会加载终端启动脚本或复制整份本机环境。登录模型服务不代表已登录代码托管服务。
+- Codex 执行任务沿用 `CODEX_SANDBOX` 设置。独立工作树沿用宿主已有的隔离规则，即使设置为 `danger-full-access` 也最多使用 `workspace-write`。显式 `read-only` 始终生效。保留已有联网限制。需要在沙箱外执行命令时，请核对命令、账号和影响范围，确认仅对本次命令生效。其他命令行执行器使用各自的权限机制。
+- 使用 API 模型时，Linux 命令使用 bubblewrap，macOS 代码任务使用系统沙箱和独立临时目录。沙箱内可用的依赖可能少于终端。隔离工作目录不能保证远端账号只读。
+- 调研、设计和评审任务按只读模式运行。API 模型在这些任务中无法调用内置命令和文件写入工具。
 
 ### 会话图片存储
 

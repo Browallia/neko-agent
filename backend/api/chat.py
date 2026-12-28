@@ -15,6 +15,7 @@ from fastapi.responses import StreamingResponse
 from backend.core import attention, config, events, i18n, media, storage
 from backend.core.storage import database, fetch_turn
 from backend.knowledge import mentions, organizer
+from backend.runtime import session_input
 from backend.runtime.adapters.base import MidLoopSteerHook, SteerMessage
 from backend.runtime.adapters.process import StreamCancelToken, set_current_cancel_token
 from backend.runtime.provider_registry import registry as runtime_registry
@@ -518,6 +519,7 @@ class ChatScheduler:
             execution.steered_requests.extend(message["content"] for message in steered)
             execution.steered_texts.extend(steered_texts)
             execution.safety.message_id = target
+            execution.safety.user_message_id = session_input.main_input(turn)
             execution.reply_message_id = target
             execution.live_buffer.reset(target)
             events.publish("chat_steered", target, {
@@ -637,6 +639,7 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
         set_current_cancel_token(cancel_token)
         sctx = execution.safety = SafetyContext(
             scope_type="main_chat",
+            user_message_id=session_input.main_input(turn),
             message_id=execution.reply_message_id,
             session_key="main",
             turn_key=f"msg:{execution.root_message_id}",

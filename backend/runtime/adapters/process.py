@@ -10,11 +10,25 @@ import signal
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import aclosing, asynccontextmanager, suppress
+from contextvars import Context
 from pathlib import Path
 from typing import Any, TypeVar
 
 from backend.core import process_control
 from backend.runtime.adapters.base import RuntimeFailure, RuntimeIdleTimeout
+
+# Image inputs can be echoed as Base64 in a single JSONL event. Leave room
+# for five 10 MiB attachments plus JSON framing without unbounded buffering.
+STDOUT_LINE_LIMIT = 80 * 1024 * 1024
+
+
+class RuntimeTransportClosed(RuntimeFailure):
+    """The stdio peer has exited or closed its pipe."""
+
+
+class RuntimeOutputTooLarge(RuntimeFailure):
+    """The CLI transport cannot continue after an oversized stdout frame."""
+
 
 _SAFE_ENV_KEYS = {
     "HOME",
@@ -162,6 +176,9 @@ async def terminate_process_group(
             with suppress(OSError, RuntimeError):
                 while await pipe.read(65536):
                     pass
+    # A full pipe can keep an already exiting subprocess from finishing wait().
+    with suppress(OSError):
+        await proc.wait()
 
 
 @asynccontextmanager
@@ -170,9 +187,11 @@ async def managed_process(
     cwd: str,
     env: dict[str, str] | None = None,
     *,
+    stdout: int = asyncio.subprocess.PIPE,
     stderr: int = asyncio.subprocess.DEVNULL,
     capture_stderr: bool = False,
-    limit: int = 4 * 1024 * 1024,
+    limit: int = STDOUT_LINE_LIMIT,
+    pass_fds: tuple[int, ...] = (),
 ) -> AsyncIterator[asyncio.subprocess.Process]:
     job = process_control.ProcessJob() if process_control.IS_WINDOWS else None
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
@@ -180,10 +199,11 @@ async def managed_process(
         cwd=cwd,
         env=env,
         stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
+        stdout=stdout,
         stderr=asyncio.subprocess.PIPE if capture_stderr else stderr,
         limit=limit,
         **process_control.subprocess_isolation_kwargs(),
+        **({"pass_fds": pass_fds} if pass_fds and not process_control.IS_WINDOWS else {}),
     ))
     try:
         proc = await asyncio.shield(spawn)
@@ -207,7 +227,7 @@ async def managed_process(
                 proc.stderr_tail.extend(chunk)
                 del proc.stderr_tail[:-2048]
 
-        stderr_task = asyncio.create_task(drain_stderr())
+        stderr_task = asyncio.create_task(drain_stderr(), context=Context())
     try:
         yield proc
     finally:
@@ -290,13 +310,20 @@ async def read_stdout_line(
             if cancel_task and (cancel_task in done or cancel_event.is_set()):
                 raise asyncio.CancelledError("runtime cancelled")
             if read_task in done:
-                line = read_task.result()
+                try:
+                    line = read_task.result()
+                except ValueError as exc:
+                    if not isinstance(exc.__context__, asyncio.LimitOverrunError):
+                        raise
+                    raise RuntimeOutputTooLarge(
+                        "模型进程单条输出超过安全上限，已停止本轮。请减少或压缩附件后重试。"
+                    ) from None
                 break
             if not allow_eof and (
                 (exit_task is not None and exit_task in done)
                 or getattr(proc, "returncode", None) is not None
             ):
-                raise RuntimeFailure(
+                raise RuntimeTransportClosed(
                     f"模型进程意外退出（退出码 {proc.returncode}）" + _stderr_suffix(proc)
                 )
             paused_now = bool(is_idle_paused()) if is_idle_paused is not None else False
@@ -316,7 +343,7 @@ async def read_stdout_line(
     if not line and not allow_eof:
         if exit_task is not None:
             await proc.wait()
-        raise RuntimeFailure(
+        raise RuntimeTransportClosed(
             f"模型进程已结束（退出码 {getattr(proc, 'returncode', '?')}）" + _stderr_suffix(proc)
         )
     return line
@@ -362,13 +389,18 @@ class JsonRpcError(RuntimeFailure):
 
 
 class JsonRpcChannel:
-    """Minimal newline-delimited JSON-RPC client over local stdio."""
+    """Minimal newline-delimited JSON-RPC client over local stdio.
+
+    Set defer_server_requests only when the caller dispatches incoming requests
+    via next_notification(); other clients reject them while waiting for replies.
+    """
 
     def __init__(
         self,
         proc: asyncio.subprocess.Process,
         *,
         version: bool = False,
+        defer_server_requests: bool = False,
         max_queued: int = 2000,
         idle_timeout: float | None = None,
         on_idle: Callable[[float], Awaitable[None]] | None = None,
@@ -376,16 +408,18 @@ class JsonRpcChannel:
     ):
         self.proc = proc
         self.version = {"jsonrpc": "2.0"} if version else {}
+        self.defer_server_requests = defer_server_requests
         self.max_queued = max_queued
         self.idle_timeout = idle_timeout
         self.on_idle = on_idle
         self.is_idle_paused = is_idle_paused
+        self.recycle_after_turn = False
         self._seq = 0
-        self._notifications: list[dict[str, Any]] = []
+        self._queued_packets: list[dict[str, Any]] = []
         self._pending_read: asyncio.Task | None = None
 
     def has_ready_notification(self) -> bool:
-        return bool(self._notifications or (self._pending_read and self._pending_read.done()))
+        return bool(self._queued_packets or (self._pending_read and self._pending_read.done()))
 
     async def _read(self, cancel_event: asyncio.Event | None) -> dict[str, Any]:
         # A steer wake can cancel the notification waiter while stdout is delivering
@@ -430,8 +464,27 @@ class JsonRpcChannel:
         )
         while True:
             packet = await self._read(cancel_event)
-            if "method" in packet and "id" in packet:
-                await self.reject(packet)
+            if "method" in packet:
+                if "id" in packet:
+                    if not self.defer_server_requests:
+                        await self.reject(packet)
+                        continue
+                    # The turn loop owns server request dispatch. Keep these in
+                    # wire order with notifications, even if the IDs overlap.
+                elif on_notification is not None:
+                    on_notification(packet)
+                    continue
+                if len(self._queued_packets) >= self.max_queued:
+                    # Never evict an unanswered server request silently.
+                    for index, queued in enumerate(self._queued_packets):
+                        if "id" not in queued:
+                            self._queued_packets.pop(index)
+                            break
+                    else:
+                        if "id" in packet:
+                            raise RuntimeFailure("JSON-RPC 服务端请求积压")
+                        continue
+                self._queued_packets.append(packet)
             elif packet.get("id") == seq:
                 if "error" in packet:
                     err = packet["error"]
@@ -440,13 +493,6 @@ class JsonRpcChannel:
                     raise JsonRpcError(f"{method} failed: {msg}", code, err)
                 result = packet.get("result")
                 return result if isinstance(result, dict) else {}
-            elif "method" in packet:
-                if on_notification is not None:
-                    on_notification(packet)
-                    continue
-                if len(self._notifications) >= self.max_queued:
-                    self._notifications.pop(0)
-                self._notifications.append(packet)
 
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         await send_jsonl(
@@ -455,21 +501,42 @@ class JsonRpcChannel:
         )
 
     def drain_notifications(self) -> list[dict[str, Any]]:
-        queued, self._notifications = self._notifications, []
+        queued, self._queued_packets = self._queued_packets, []
         return queued
 
     async def next_notification(
         self, cancel_event: asyncio.Event | None = None
     ) -> dict[str, Any]:
-        if self._notifications:
-            return self._notifications.pop(0)
+        if self._queued_packets:
+            return self._queued_packets.pop(0)
         return await self._read(cancel_event)
+
+    def set_turn_hooks(self, idle_timeout, on_idle, is_idle_paused):
+        self.idle_timeout, self.on_idle, self.is_idle_paused = idle_timeout, on_idle, is_idle_paused
+
+    async def reset_turn_hooks(self) -> bool:
+        clean = self._pending_read is None and not self.recycle_after_turn
+        await self.close()
+        self.set_turn_hooks(None, None, None)
+        self.defer_server_requests = False
+        for packet in self.drain_notifications():
+            if "method" in packet and "id" in packet:
+                clean = False
+                try:
+                    async with asyncio.timeout(.4):
+                        await self.reject(packet)
+                except (OSError, RuntimeError, TimeoutError):
+                    pass
+        return clean
 
     async def close(self) -> None:
         if self._pending_read is not None:
             self._pending_read.cancel()
             await asyncio.gather(self._pending_read, return_exceptions=True)
             self._pending_read = None
+
+    async def respond(self, packet: dict[str, Any], result: dict[str, Any]) -> None:
+        await send_jsonl(self.proc, {**self.version, "id": packet["id"], "result": result})
 
     async def reject(self, packet: dict[str, Any]) -> None:
         await send_jsonl(

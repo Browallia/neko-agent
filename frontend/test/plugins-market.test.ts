@@ -4,7 +4,8 @@ import { registerHooks } from "node:module";
 import test, { type TestContext } from "node:test";
 import { Window } from "happy-dom";
 import { act, createElement, useRef, useState } from "react";
-import { isPluginHash, usePluginHistory } from "../src/hooks/use-plugin-history.ts";
+import { setLanguages } from "../src/i18n/index.ts";
+import { initialView, useAppHistory } from "../src/hooks/use-plugin-history.ts";
 import ts from "typescript";
 
 const window = new Window({ url: "https://neko.example/" });
@@ -51,30 +52,23 @@ type NavigationGuard = { current: ((hash: string) => boolean) | null };
 
 async function render(t: TestContext, api: (path: string, options?: RequestInit) => Promise<Response>,
   subscribeEvents: SubscribeEvents = () => () => {}, navigationGuard: NavigationGuard = { current: null },
-  initialHash = "#plugins") {
-  type View = "主会话" | "历史" | "插件";
+  initialUrl = "/#plugins", initiallyReady = true) {
   function TestView() {
-    const [view, setView] = useState<View>(() => isPluginHash(window.location.hash) ? "插件" : "主会话");
-    const directory = usePluginCatalog(true, api, subscribeEvents);
-    function navigate(next: View, hash: string) {
-      if (view === "插件" && navigationGuard.current?.(hash) === false) return false;
-      setView(next);
-      return true;
-    }
-    const write = usePluginHistory(view, "插件", "主会话", navigate);
+    const [view, setView] = useState(() => initialView(window.location.hash));
+    const [ready, setReady] = useState(initiallyReady);
+    const directory = usePluginCatalog(ready, api, subscribeEvents);
+    const { go, writePluginHash } = useAppHistory(view, navigationGuard, setView, directory.workspaceNav);
     return createElement("div", null,
+      !ready && createElement("button", { type: "button", id: "login", onClick: () => setReady(true) }, "进入"),
       ...(["主会话", "历史", "插件"] as const).map((next) => createElement("button", {
-        key: next, type: "button", "data-view": next, onClick() {
-          const hash = next === "插件" ? "#plugins" : "";
-          if (navigate(next, hash)) write(next, hash, view !== "插件" && next !== "插件");
-        },
+        key: next, type: "button", "data-view": next, onClick: () => go(next),
       }, next)),
-      createElement("main", null, view === "插件" ? createElement(PluginsView, {
-        api, directory, navigationGuard, writeHash: (hash, replace) => write("插件", hash, replace),
+      createElement("main", null, view === "插件" && ready ? createElement(PluginsView, {
+        api, directory, navigationGuard, writeHash: writePluginHash,
       }) : createElement("p", { "data-active-view": view }, view)));
   }
   const { container, root } = mount(t);
-  window.history.replaceState(null, "", initialHash || "/");
+  window.history.replaceState(null, "", initialUrl || "/");
   await act(async () => root.render(createElement(TestView)));
   await tick(t);
   return container;
@@ -316,6 +310,143 @@ for (const approve of [true, false]) {
   });
 }
 
+const importHash = `#plugins/import?source=official&id=${id}`;
+const officialEntry = { ...entry, author: { name: "Bazaar author" }, permissions: ["storage:own"], sha256: fingerprint };
+
+test("the Bazaar theme URL opens its preview after login even if the installed catalog fails", async (t) => {
+  const theme = { ...officialEntry, id: "neko-plugin-custom-theme", name: "自定义主题引擎", runtime_type: "static_theme" };
+  const hash = `#plugins/import?source=official&id=${theme.id}`;
+  const requests: string[] = [];
+  const container = await render(t, async (path, options) => {
+    assert.equal(options?.method ?? "GET", "GET");
+    requests.push(path);
+    if (path === "plugins/registry") return Response.json([theme]);
+    assert.equal(path, "plugins");
+    throw Error("安装列表加载失败");
+  }, undefined, undefined, "https://neko.example/base/" + hash, false);
+  assert.deepEqual(requests, []);
+  assert.ok(!container.querySelector(".plugin-import"));
+  await click(container, "#login");
+  const card = container.querySelector<HTMLDialogElement>(".plugin-import");
+  assert.ok(card?.open);
+  assert.match(card.textContent, /自定义主题引擎/);
+  await tick(t);
+  assert.match(container.querySelector(".plugin-feedback")?.textContent ?? "", /安装列表加载失败/);
+  assert.ok(card.open);
+  assert.equal(window.location.hash, hash);
+  assert.deepEqual(requests, ["plugins/registry", "plugins"]);
+});
+
+test("Bazaar only reads until confirmed, then clears the hash and installs without enabling", async (t) => {
+  const requests: { path: string; method: string; body?: unknown }[] = [];
+  let items: unknown[] = [];
+  const container = await render(t, async (path, options) => {
+    if (path === "plugins") return Response.json({ items, available: [], default_registry_url: source });
+    requests.push({ path, method: options?.method ?? "GET", body: options?.body && JSON.parse(String(options.body)) });
+    if (path === "plugins/registry") return Response.json([officialEntry]);
+    assert.equal(path, "plugins/install");
+    assert.equal(window.location.hash, "#plugins");
+    items = [plugin];
+    return Response.json(plugin);
+  }, undefined, undefined, importHash);
+  const card = container.querySelector<HTMLDialogElement>(".plugin-import");
+  assert.ok(card?.open);
+  assert.match(card.textContent, /插件导入确认.*示例插件.*1\.0\.0.*Bazaar author.*示例简介/);
+  assert.match(card.textContent, /声明权限（预览）.*可读写此插件自己的本地数据/);
+  assert.match(card.textContent, /HTTPS.*SHA-256.*安装后默认停用/);
+  assert.equal(card.querySelector(".plugin-trust-fingerprint code")?.textContent, fingerprint);
+  assert.deepEqual(requests, [{ path: "plugins/registry", method: "GET", body: undefined }]);
+  await click(container, ".plugin-import .primary");
+  assert.deepEqual(requests[1], { path: "plugins/install", method: "POST", body: {
+    source: "official", plugin_id: id, sha256: fingerprint,
+  } });
+  assert.equal(window.location.hash, `#plugins/${id}`);
+  assert.ok(!container.querySelector(".plugin-import"));
+  assert.ok(container.querySelector('[data-neko-protected="plugin-trust-dialog"]'));
+  await click(container, ".plugin-trust footer .pill");
+  assert.equal(requests.length, 2);
+  assert.equal(container.querySelector('[role="switch"]')?.getAttribute("aria-checked"), "false");
+});
+
+test("Bazaar links arriving in an open tab show newer-version status without a write action", async (t) => {
+  const requests: string[] = [];
+  const container = await render(t, async (path, options) => {
+    assert.notEqual(options?.method, "POST");
+    requests.push(path);
+    if (path === "plugins") return Response.json({ items: [plugin], available: [] });
+    return Response.json([{ ...officialEntry, installed: true, installed_version: "1.0.0", latest_version: "1.1.0", newer_version_available: true }]);
+  });
+  assert.ok(container.querySelector(".plugin-hub"));
+  await act(async () => {
+    window.history.replaceState(null, "", importHash);
+    window.dispatchEvent(new window.Event("hashchange"));
+  });
+  assert.match(container.querySelector(".plugin-import [role=status]")?.textContent ?? "", /已安装版本：1\.0\.0。.*有更新版本/);
+  assert.ok(!container.querySelector(".plugin-import .primary"));
+  await click(container, '[data-view="插件"]');
+  assert.equal(window.location.hash, importHash);
+  assert.ok(container.querySelector(".plugin-import[open]"));
+  await click(container, ".plugin-import footer .pill");
+  assert.equal(window.location.hash, "#plugins");
+  assert.ok(!container.querySelector(".plugin-import"));
+  const link = container.querySelector<HTMLAnchorElement>(".plugin-bazaar-link");
+  assert.equal(link?.textContent?.trim(), "逛喵喵当铺 ↗");
+  assert.equal(link?.href, "https://browallia.github.io/plugins/");
+  assert.equal(link?.target, "_blank");
+  assert.equal(link?.rel, "noopener noreferrer");
+    assert.deepEqual(requests, ["plugins", "plugins/registry"]);
+});
+
+for (const query of [
+  null, "", `source=registry&id=${id}`, "source=official&id=../etc", "source=official&id=abc%0A",
+  `source=official&id=${id}&kind=local`, `source=official&id=${id}&kind=archive`,
+  `?source=official&id=${id}`, `source=official&id=${id}&url=https://example.org`, `source=official&id=${id}&id=another`,
+]) {
+  test(`Bazaar rejects invalid import query (${query ?? "missing"}) without a registry or install call`, async (t) => {
+    const requests: string[] = [];
+    const container = await render(t, async (path) => {
+      requests.push(path);
+      return Response.json({ items: [], available: [] });
+    }, undefined, undefined, query === null ? "#plugins/import" : `#plugins/import?${query}`);
+    assert.match(container.querySelector('.plugin-import [role="alert"]')?.textContent ?? "", /导入链接无效/);
+    assert.ok(!container.querySelector(".plugin-import .primary"));
+    assert.deepEqual(requests, ["plugins"]);
+  });
+}
+
+test("Bazaar reports a missing official entry without offering installation", async (t) => {
+  const requests: string[] = [];
+  const container = await render(t, async path => {
+    requests.push(path);
+    return Response.json(path === "plugins" ? { items: [], available: [] } : []);
+  }, undefined, undefined, importHash);
+  assert.match(container.querySelector('.plugin-import [role="alert"]')?.textContent ?? "", /没有找到此插件/);
+  assert.ok(!container.querySelector(".plugin-import .primary"));
+  assert.deepEqual(requests, ["plugins/registry", "plugins"]);
+});
+
+test("Bazaar copy is localized and installation errors leave the consumed hash clear", async (t) => {
+  await setLanguages({ ui_locale: "en", reply_language: "en" }, false);
+  t.after(() => setLanguages({ ui_locale: "zh-CN", reply_language: "zh-CN" }, false));
+  const requests: string[] = [];
+  const { author, permissions, ...legacy } = officialEntry;
+  const container = await render(t, async path => {
+    if (path === "plugins") return Response.json({ items: [], available: [] });
+    requests.push(path);
+    if (path === "plugins/registry") return Response.json([legacy]);
+    throw Error("internal detail");
+  }, undefined, undefined, importHash);
+  const card = container.querySelector(".plugin-import");
+  assert.match(card?.textContent ?? "", /Confirm plugin import.*Author: Not provided.*No permission information provided by the registry.*Confirm installation/);
+  await click(container, ".plugin-import .primary");
+  assert.match(card?.querySelector('[role="alert"]')?.textContent ?? "", /Installation did not complete/);
+  assert.equal(window.location.hash, "#plugins");
+  assert.ok(card?.querySelector(".primary[disabled]"));
+  await click(container, ".plugin-import footer .pill");
+  assert.equal(container.querySelector(".plugin-bazaar-link")?.textContent?.trim(), "Browse Neko Bazaar ↗");
+  assert.deepEqual(requests, ["plugins/registry", "plugins/install"]);
+});
+
 test("an unavailable official index keeps installed plugins visible and permits a local index", async (t) => {
   let selectedLocation = "";
   const container = await render(t, async (path, options) => {
@@ -429,14 +560,19 @@ test("plugin details explain manifest capabilities and permission scopes in Chin
     "secrets:own": "可读取和管理此插件自己的密钥与令牌",
     "attention:publish": "可向主会话发布提醒和待确认事项",
     "runtime:invoke": "可使用已配置的 AI 模型执行任务",
+    "runtime:repository": "可查看本机 Git 仓库的分支、提交和修改状态",
+    "runtime:codex_history": "可查阅本机 Codex 会话历史和工作目录",
+    "runtime:owner": "可在独立会话中派发任务、查看进度并接收结果",
     "storage:own": "可读写此插件自己的本地数据",
     "host:info": "可查看 Neko 的运行信息",
     "http:webhook": "可通过专用回调地址接收外部请求",
     "webhooks:ingress": "可通过专用回调地址接收外部请求",
     "events:subscribe:subtask.*": "可订阅事件「所有子任务事件」",
     "events:subscribe:echo.due": "可订阅事件「复盘(Echo)到期」",
-    "events:publish:forge_collab.*": "可向其他插件发送联动通知（范围：forge_collab 的全部类型）",
-    "events:publish:forge_collab.batch_ready": "可向其他插件发送联动通知（范围：forge_collab）",
+    "events:publish:notes.*": "可向其他插件发送联动通知（范围：notes 的全部类型）",
+    "events:publish:notes.batch_ready": "可向其他插件发送联动通知「笔记更新」",
+    "events:subscribe:inbox.requested": "可订阅事件「收件请求」",
+    "continuation:signal": "当关注的条件满足时，可通知 Neko 继续你事先安排的操作",
     "process:spawn:cloudflared": "可启动 cloudflared 程序",
   };
   const item = {
@@ -444,6 +580,7 @@ test("plugin details explain manifest capabilities and permission scopes in Chin
     manifest: {
       ...plugin.manifest,
       permissions: Object.keys(descriptions),
+      event_labels: { "notes.batch_ready": "笔记更新", "inbox.requested": "收件请求" },
       capabilities: ["api", "attention", "channel", "hooks", "tools", "ui_slots", "webhooks", "service", "skills"],
     },
     status_panel: { badge: { label: "" }, phase: "reconnecting", checklist: [{ label: "连通性", status: "pending" }] },

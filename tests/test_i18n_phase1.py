@@ -334,7 +334,11 @@ def test_prompt_and_first_tool_batch_stay_small(batch_a_home, monkeypatch):
         for tool in tool_schemas.TOOLS
         if tool["function"]["name"] in tool_schemas.CORE_TOOLS
     ]
-    assert len(core) == len(tool_schemas.CORE_TOOLS) == 13
+    assert len(core) == len(tool_schemas.CORE_TOOLS) == 10
+    moved_to_discovery = {"attach_reply_image", "manage_behavior", "manage_todo"}
+    assert tool_schemas.CORE_TOOLS.isdisjoint(tool_schemas.MCP_DISCOVERY_TOOLS)
+    assert moved_to_discovery <= tool_schemas.MCP_DISCOVERY_TOOLS
+    assert tool_schemas.API_CORE_TOOLS == tool_schemas.CORE_TOOLS | moved_to_discovery
     schemas = json.dumps(core, ensure_ascii=False)
     assert len(schemas.encode()) < 11500
     assert not re.search(

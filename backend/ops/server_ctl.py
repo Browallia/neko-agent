@@ -346,6 +346,8 @@ async def schedule(path, server, policy, options, *, app=None):
         ).isoformat(),
         "triggered_by_subtask_id": options.get("triggered_by_subtask_id"),
     }
+    if "triggered_by" in options:
+        state["triggered_by"] = options["triggered_by"]
     drain_acquired = launched = False
     try:
         update(path, state, "scheduled")

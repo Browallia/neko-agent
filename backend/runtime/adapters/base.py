@@ -89,6 +89,15 @@ class MidLoopSteerHook:
 
 
 @dataclass(frozen=True)
+class CodexMcpSnapshot:
+    """Single-attempt config scan shared by taint detection and slot identity."""
+
+    external_enabled: bool
+    reserved_name: bool
+    fingerprint: str
+
+
+@dataclass(frozen=True)
 class RuntimeTurn:
     """Unified execution request across API and native CLI runtimes."""
 
@@ -101,6 +110,7 @@ class RuntimeTurn:
     effort: str = ""
     session_id: str = ""
     sandbox: str = "read-only"
+    development: bool = False
     json_mode: bool = False
     allow_native_tools: bool = False
     auxiliary: bool = False
@@ -109,9 +119,12 @@ class RuntimeTurn:
     web_mcp: bool = False
     # Main chat can reuse its app MCP; plugin-only subprocesses use a separate server.
     app_mcp_web: bool = False
+    owner_tools: bool = False
     trust_turn_id: int | None = None
     subtask_id: int | None = None
+    isolated_checkout: bool = False
     app_mcp_context: str = ""
+    app_mcp_list_subtasks: bool = False  # Main chat only; eligible for the Codex fast path.
     safety_hook_url: str = ""
     safety_secret_file: str = ""
     require_session: bool = False
@@ -125,6 +138,8 @@ class RuntimeTurn:
     midloop_steer: MidLoopSteerHook | None = field(default=None, repr=False)
     control: TurnControl | None = field(default=None, repr=False)
     fallback_prompt: str = field(default="", repr=False)
+    fallback_prompt_factory: Callable[[], str] | None = field(default=None, repr=False)
+    codex_mcp_snapshot: CodexMcpSnapshot | None = field(default=None, repr=False)
 
     provider_id: str = ""
     provider_protocol: str = ""

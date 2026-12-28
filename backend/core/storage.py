@@ -297,82 +297,52 @@ def previous_interrupted_images(db, before_id: int) -> list[tuple[str, bytes]]:
     return images
 
 
-def _migrate_subtasks_drop_unique(db):
-    row = db.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='subtasks'"
-    ).fetchone()
-    if not row or not row["sql"]:
-        return
-    sql_upper = row["sql"].upper()
-    if "UNIQUE" not in sql_upper and "PAUSED_BUDGET" in sql_upper:
-        return
-    # Existing databases created before multi-subtask tool calling had UNIQUE on message_id.
-    db.execute("COMMIT")
+def _migrate_subtasks(db):
+    """Relax the message FK without losing columns added by previous ALTERs."""
+    db.commit()
     db.execute("PRAGMA foreign_keys=OFF")
     try:
         with db:
             db.execute("BEGIN IMMEDIATE")
-            cols = [r["name"] for r in db.execute("PRAGMA table_info(subtasks)")]
-            db.execute("""
-                CREATE TABLE subtasks_new(
-                  id INTEGER PRIMARY KEY,
-                  message_id INTEGER NOT NULL REFERENCES messages(id),
-                  anchor_message_id INTEGER REFERENCES messages(id),
-                  title TEXT NOT NULL,
-                  prompt TEXT NOT NULL,
-                  target_provider TEXT NOT NULL,
-                  target_model TEXT NOT NULL,
-                  target_effort TEXT NOT NULL DEFAULT '',
-                  task_kind TEXT NOT NULL DEFAULT '',
-                  task_mode TEXT NOT NULL DEFAULT 'execute',
-                  status TEXT NOT NULL DEFAULT 'queued'
-                    CHECK(status IN ('queued','running','waiting_approval','paused_budget','done','failed','cancelled')),
-                  result TEXT,
-                  error TEXT,
-                  created_at TEXT NOT NULL,
-                  started_at TEXT,
-                  finished_at TEXT,
-                  attempt INTEGER NOT NULL DEFAULT 1,
-                  tokens INTEGER NOT NULL DEFAULT 0,
-                  estimated INTEGER NOT NULL DEFAULT 0,
-                  delivery_mode TEXT NOT NULL DEFAULT 'inline',
-                  workdir TEXT,
-                  progress TEXT,
-                  runner_meta TEXT,
-                  report_path TEXT,
-                  report_chars INTEGER,
-                  result_message_id INTEGER REFERENCES messages(id),
-                  quota_fallback_from TEXT,
-                  last_activity_at TEXT,
-                  native_session_id TEXT,
-                  retry_context TEXT,
-                  depends_on_json TEXT,
-                  on_dep_fail TEXT NOT NULL DEFAULT 'fail',
-                  dependency_mode TEXT NOT NULL DEFAULT 'queue',
-                  pipeline_key TEXT
+            original = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='subtasks'"
+            ).fetchone()[0]
+            # The oldest version also had a unique source and fewer valid states.
+            definition = re.sub(
+                r'(?i)(\bmessage_id"?\s+INTEGER)\b([^,]*)',
+                lambda m: m[1] + re.sub(r"(?i)\s+(?:NOT\s+NULL|UNIQUE)\b", "", m[2]),
+                original,
+            )
+            definition = re.sub(r"(?i),\s*UNIQUE\s*\(\s*message_id\s*\)", "", definition)
+            if "paused_budget" not in definition.lower():
+                definition = re.sub(
+                    r"(?i)CHECK\s*\(\s*status\s+IN\s*\([^)]*\)\s*\)",
+                    "CHECK(status IN ('queued','running','waiting_approval','paused_budget','done','failed','cancelled'))",
+                    definition,
                 )
-            """)
-            new_cols = {
-                r["name"] for r in db.execute("PRAGMA table_info(subtasks_new)")
-            }
-            col_list = ", ".join(name for name in cols if name in new_cols)
-            db.execute(
-                f"INSERT INTO subtasks_new({col_list}) SELECT {col_list} FROM subtasks"
-            )
-            db.execute("DROP TABLE subtasks")
-            db.execute("ALTER TABLE subtasks_new RENAME TO subtasks")
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS subtask_queue ON subtasks(status,id)"
-            )
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS subtask_by_msg ON subtasks(message_id,id)"
-            )
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS subtask_by_anchor ON subtasks(anchor_message_id,id)"
-            )
+            if definition != original:
+                objects = db.execute(
+                    """SELECT sql FROM sqlite_master WHERE tbl_name='subtasks'
+                       AND type IN ('index','trigger') AND sql IS NOT NULL"""
+                ).fetchall()
+                db.execute("CREATE TABLE subtasks_new(" + definition.partition("(")[2])
+                db.execute("INSERT INTO subtasks_new SELECT * FROM subtasks")
+                db.execute("DROP TABLE subtasks")
+                db.execute("ALTER TABLE subtasks_new RENAME TO subtasks")
+                for obj in objects:
+                    db.execute(obj["sql"])
+            cols = {r["name"]: r for r in db.execute("PRAGMA table_info(subtasks)")}
+            if cols["message_id"]["notnull"]:
+                raise RuntimeError("无法升级子任务的来源字段")
+            if "owner" not in cols:
+                db.execute("ALTER TABLE subtasks ADD COLUMN owner TEXT NOT NULL DEFAULT 'main'")
+            if "dispatch_key" not in cols:
+                db.execute("ALTER TABLE subtasks ADD COLUMN dispatch_key TEXT")
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS subtask_dispatch
+                          ON subtasks(owner,dispatch_key) WHERE dispatch_key IS NOT NULL""")
+            db.execute("CREATE INDEX IF NOT EXISTS subtask_owner ON subtasks(owner,id)")
     finally:
         db.execute("PRAGMA foreign_keys=ON")
-    db.execute("BEGIN IMMEDIATE")
 
 
 def _migrate_continuation_budget_state(db):
@@ -632,7 +602,9 @@ def init():
           reply TEXT NOT NULL, created_at TEXT NOT NULL, archived INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS subtasks(
           id INTEGER PRIMARY KEY,
-          message_id INTEGER NOT NULL REFERENCES messages(id),
+          message_id INTEGER REFERENCES messages(id),
+          owner TEXT NOT NULL DEFAULT 'main',
+          dispatch_key TEXT,
           anchor_message_id INTEGER REFERENCES messages(id),
           title TEXT NOT NULL,
           prompt TEXT NOT NULL,
@@ -671,6 +643,7 @@ def init():
           source_message_id INTEGER NOT NULL REFERENCES messages(id),
           root_message_id INTEGER NOT NULL,
           space_id TEXT,
+          wait_for_event TEXT,
           wait_for_subtask_ids TEXT NOT NULL CHECK(json_valid(wait_for_subtask_ids)),
           trigger_mode TEXT NOT NULL CHECK(trigger_mode IN ('all_done','all_succeeded')),
           next_instruction TEXT NOT NULL,
@@ -866,9 +839,33 @@ def init():
             row["name"] == "morning_briefing" for row in db.execute("PRAGMA table_info(messages)")
         )
         _migrate_messages_nullable_domain(db)
-        _migrate_subtasks_drop_unique(db)
+        _migrate_subtasks(db)
         db.executescript("""
             BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS owned_calls(
+                owner TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                response TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(owner,request_id)
+            );
+            CREATE TABLE IF NOT EXISTS owned_outbox(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, delivery_id TEXT NOT NULL UNIQUE,
+                task_ids TEXT NOT NULL CHECK(json_valid(task_ids)),
+                instruction TEXT, trigger_mode TEXT, status TEXT NOT NULL DEFAULT 'pending',
+                payload TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS owned_by_owner ON owned_outbox(owner,status,id);
+            CREATE INDEX IF NOT EXISTS owned_due ON owned_outbox(next_at,id)
+                WHERE status IN ('ready','queued','running');
+            CREATE TABLE IF NOT EXISTS subtask_workspaces (
+                subtask_id INTEGER PRIMARY KEY REFERENCES subtasks(id) ON DELETE CASCADE,
+                repo TEXT NOT NULL,
+                base_ref TEXT NOT NULL,
+                base_sha TEXT NOT NULL,
+                binding TEXT,
+                snapshot TEXT,
+                snapshot_attempt INTEGER
+            );
             CREATE TABLE IF NOT EXISTS loose_ends (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 source_message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
@@ -949,11 +946,17 @@ def init():
             "progress_snapshot": "TEXT",
             "halt_reason": "TEXT",
             "budget_checkpoint": "TEXT",
+            "wait_for_event": "TEXT",
         }.items():
             if name not in plan_cols:
                 db.execute(f"ALTER TABLE continuation_plans ADD COLUMN {name} {definition}")
         db.execute(
             "CREATE INDEX IF NOT EXISTS continuation_plans_root ON continuation_plans(root_message_id)"
+        )
+
+        db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS continuation_event ON continuation_plans(wait_for_event)"
+            " WHERE wait_for_event IS NOT NULL"
         )
 
         approval_cols = {r["name"] for r in db.execute("PRAGMA table_info(approvals)")}
@@ -1083,6 +1086,7 @@ def init():
             "depends_on_json": "TEXT",
             "on_dep_fail": "TEXT NOT NULL DEFAULT 'fail'",
             "dependency_mode": "TEXT NOT NULL DEFAULT 'queue'",
+            "pipeline_key": "TEXT",
         }.items():
             if name not in sub_cols:
                 db.execute(f"ALTER TABLE subtasks ADD COLUMN {name} {definition}")
@@ -1205,6 +1209,15 @@ def init():
         if "builtin_digest" not in {r[1] for r in db.execute("PRAGMA table_info(plugins)")}:
             db.execute("ALTER TABLE plugins ADD COLUMN builtin_digest TEXT NOT NULL DEFAULT ''")
         wiki.export(db)
+        # Early v4 previews had no timestamp. Keep request keys even after
+        # discarding old responses, so retries cannot repeat a side effect.
+        if "created_at" not in {r[1] for r in db.execute("PRAGMA table_info(owned_calls)")}:
+            db.execute("ALTER TABLE owned_calls ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
+        db.execute("UPDATE owned_calls SET created_at=strftime('%s','now') WHERE created_at=0")
+        db.execute("UPDATE owned_calls SET response='' WHERE response!='' AND created_at<strftime('%s','now','-30 days')")
+        db.execute("""DELETE FROM owned_outbox
+                    WHERE status IN ('done','failed','archived','expired','absorbed','cancelled')
+                      AND julianday(updated_at)<julianday('now','-30 days')""")
         db.execute(f"PRAGMA user_version={DB_SCHEMA_VERSION}")
 
 
@@ -1462,7 +1475,7 @@ def _hydrate_callbacks(db, turns):
 def _hydrate_continuations(db, turns, placeholders, ids):
     plans = db.execute(
         f"""SELECT id,message_id,wait_for_subtask_ids,trigger_mode,hop_count,max_hops,status,completed_at,
-                   dependency_context,no_progress_streak,halt_reason
+                   dependency_context,no_progress_streak,halt_reason,wait_for_event
             FROM continuation_plans WHERE message_id IN ({placeholders})""",
         ids,
     ).fetchall()
@@ -1476,7 +1489,7 @@ def _hydrate_continuations(db, turns, placeholders, ids):
     items = {
         row["id"]: subtasks.continuation_task_item(row)
         for row in db.execute(
-            "SELECT * FROM subtasks WHERE id IN (SELECT value FROM json_each(?))",
+            "SELECT * FROM subtasks WHERE owner='main' AND local_analysis=0 AND id IN (SELECT value FROM json_each(?))",
             (json.dumps(task_ids),),
         )
     }
@@ -1498,6 +1511,13 @@ def _hydrate_continuations(db, turns, placeholders, ids):
                 "no_progress_streak": plan["no_progress_streak"], "halt_reason": plan["halt_reason"],
                 "subtasks": [plan_items[tid] for tid in sorted(plan_items)],
             }
+            if plan["wait_for_event"] and plan["dependency_context"]:
+                try:
+                    context = json.loads(plan["dependency_context"])
+                except (ValueError, TypeError):
+                    context = None
+                if isinstance(context, dict) and isinstance(context.get("summary"), str):
+                    turn["continuation_meta"]["event_summary"] = context["summary"]
 
 
 def hydrate_turns(db, rows):
@@ -1531,7 +1551,8 @@ def hydrate_turns(db, rows):
     mentioned_requests = {t["id"]: t["content"] for t in turns if t.get("mentions")}
     for s in db.execute(
         f"""SELECT * FROM subtasks
-            WHERE message_id IN ({placeholders}) OR anchor_message_id IN ({placeholders})
+            WHERE owner='main' AND local_analysis=0
+              AND (message_id IN ({placeholders}) OR anchor_message_id IN ({placeholders}))
             ORDER BY id""",
         tuple(ids) * 2,
     ):
@@ -1849,11 +1870,11 @@ def append_message_ui_card(mid: int, card: dict, *, max_cards: int = 2) -> list[
                     existing = [c for c in parsed if isinstance(c, dict)]
             except json.JSONDecodeError:
                 existing = []
-        # Replace same (plugin_id, view_id) card in-place or append up to max_cards
-        key = (card.get("plugin_id"), card.get("view_id"))
+        # Two resources may use the same view within one reply.
+        key = (card.get("plugin_id"), card.get("view_id"), card.get("deep_link"))
         replaced = False
         for idx, item in enumerate(existing):
-            if (item.get("plugin_id"), item.get("view_id")) == key and key[0] and key[1]:
+            if (item.get("plugin_id"), item.get("view_id"), item.get("deep_link")) == key and key[0] and key[1]:
                 existing[idx] = card
                 replaced = True
                 break
@@ -1989,7 +2010,7 @@ def context_messages(
         subs = db.execute(
             """SELECT id, title, target_provider, target_model, status, progress, result, error
                FROM subtasks
-               WHERE message_id < ? OR status IN ('queued', 'running')
+               WHERE owner='main' AND local_analysis=0 AND (message_id < ? OR status IN ('queued', 'running'))
                ORDER BY CASE WHEN status IN ('queued', 'running') THEN 0 ELSE 1 END, id DESC
                LIMIT 8""",
             (before,),

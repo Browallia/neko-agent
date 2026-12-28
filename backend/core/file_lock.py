@@ -54,11 +54,11 @@ else:
     import fcntl
 
 
-def lock_fd(fd: int, *, blocking: bool = True) -> None:
-    """Acquire an exclusive lock on an open file descriptor."""
+def lock_fd(fd: int, *, blocking: bool = True, shared: bool = False) -> None:
+    """Acquire an exclusive (or shared) lock on an open file descriptor."""
     if sys.platform == "win32":
         handle = msvcrt.get_osfhandle(fd)
-        flags = _LOCKFILE_EXCLUSIVE_LOCK
+        flags = 0 if shared else _LOCKFILE_EXCLUSIVE_LOCK
         if not blocking:
             flags |= _LOCKFILE_FAIL_IMMEDIATELY
         overlapped = _OVERLAPPED()
@@ -76,7 +76,7 @@ def lock_fd(fd: int, *, blocking: bool = True) -> None:
                 raise BlockingIOError(err, "Resource temporarily unavailable")
             raise ctypes.WinError(err)
         return
-    flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+    flags = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | (0 if blocking else fcntl.LOCK_NB)
     fcntl.flock(fd, flags)
 
 
@@ -97,9 +97,9 @@ def unlock_fd(fd: int) -> None:
 
 
 @contextmanager
-def locked_fd(fd: int, *, blocking: bool = True):
-    """Context manager acquiring and releasing an exclusive lock on `fd`."""
-    lock_fd(fd, blocking=blocking)
+def locked_fd(fd: int, *, blocking: bool = True, shared: bool = False):
+    """Context manager acquiring and releasing a lock on `fd`."""
+    lock_fd(fd, blocking=blocking, shared=shared)
     try:
         yield fd
     finally:

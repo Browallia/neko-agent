@@ -451,7 +451,7 @@ def test_codex_thread_permissions(monkeypatch, auxiliary):
             return {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}
 
     async def fake_initialize(*_args):
-        return FakeRpc()
+        return FakeRpc(), False
 
     adapter = codex.CodexAppServerAdapter()
     monkeypatch.setattr(config, "CODEX_BIN", "codex")

@@ -8,31 +8,31 @@ _DECISION_QUESTION_FIELDS = {
     "selection_mode": {
         "type": "string",
         "enum": ["single", "multiple"],
-        "description": "Single by default; multiple for checklists.",
+        "description": "Default single",
     },
     "min_select": {"type": "integer", "minimum": 0, "description": "Default 1"},
     "max_select": {
         "type": ["integer", "null"],
         "minimum": 0,
-        "description": "Omit or null for all.",
+        "description": "Omit/null: all",
     },
-    "submit_label": {"type": "string", "description": "Checklist button, max 20 chars"},
-    "detail_display": {**_DECISION_DETAIL_DISPLAY, "description": "Collapsed by default"},
+    "submit_label": {"type": "string", "description": "Checklist button (≤20 chars)"},
+    "detail_display": _DECISION_DETAIL_DISPLAY,
 }
 _DECISION_OPTION_FIELDS = {
-    "id": {"type": "string", "description": "Stable option ID"},
-    "label": {"type": "string", "description": "Short title, ideally <=12 chars"},
-    "description": {"type": "string", "description": "Option details"},
-    "recommended": {"type": "boolean", "description": "At most one for single choice."},
+    "id": {"type": "string"},
+    "label": {"type": "string", "description": "Short title (ideally ≤12 chars)"},
+    "description": {"type": "string"},
+    "recommended": {"type": "boolean", "description": "One per single choice"},
     "action": {
         "type": "string",
         "enum": ["dismiss", "cancel"],
-        "description": "Single choice: close without sending a message.",
+        "description": "Single only; close silently",
     },
-    "default_selected": {"type": "boolean", "description": "Prechecked for multiple choice"},
-    "group": {"type": "string", "description": "Checklist group, max 24 chars"},
-    "detail_display": {**_DECISION_DETAIL_DISPLAY, "description": "Override display for this option"},
-    "detail_meta": {"type": "string", "description": "Detail footer, max 40 chars"},
+    "default_selected": {"type": "boolean", "description": "Prechecked (multiple)"},
+    "group": {"type": "string", "description": "Checklist group (≤24 chars)"},
+    "detail_display": _DECISION_DETAIL_DISPLAY,
+    "detail_meta": {"type": "string", "description": "Footer (≤40 chars)"},
 }
 _DECISION_OPTIONS = {
     "type": "array",
@@ -92,11 +92,15 @@ TOOLS = [
                     },
                     "target_effort": {
                         "type": "string",
-                        "description": "Model-aware effort (low/medium/high/xhigh); omit for automatic selection by task.",
+                        "description": "low/medium/high/xhigh; omit for auto.",
                     },
                     "workdir": {
                         "type": "string",
-                        "description": "Local CLI only",
+                        "description": "CLI cwd; absolute repo root for isolated Git worktree.",
+                    },
+                    "base_ref": {
+                        "type": "string",
+                        "description": "Git base: local branch or full SHA; default current branch/HEAD.",
                     },
                     "depends_on": {
                         "type": "array",
@@ -112,7 +116,7 @@ TOOLS = [
                     "on_dep_fail": {
                         "type": "string",
                         "enum": ["fail", "skip", "continue"],
-                        "description": "fail (default) requires all done; skip cancels; continue accepts partial, blocked, failed or waiting_auth. A review with findings can be done.",
+                        "description": "fail: all done (review findings allowed); skip: cancel; continue: any outcome.",
                     },
                 },
                 "required": ["prompt"],
@@ -370,14 +374,14 @@ TOOLS = [
         "function": {
             "name": "present_options",
             "description": (
-                "Use question + options or questions. Use selection_mode: multiple for checklists. The host provides custom reply and delegation."
+                "Send a choice card: question + options or questions. Multiple mode is a checklist."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "preference_conflict": {
                         "type": "string",
-                        "description": "Submit only a brief difference, no private details.",
+                        "description": "Brief difference; no private details",
                     },
                     "title": {
                         "type": "string",
@@ -389,7 +393,7 @@ TOOLS = [
                     },
                     "lead": {
                         "type": "string",
-                        "description": "Brief intro if no body",
+                        "description": "Intro if no body",
                     },
                     "question": {
                         "type": "string",
@@ -404,7 +408,7 @@ TOOLS = [
                             "type": "object",
                             "properties": {
                                 "id": {"type": "string"},
-                                "prompt": {"type": "string", "description": "Question text"},
+                                "prompt": {"type": "string"},
                                 **_DECISION_QUESTION_FIELDS,
                                 "options": _DECISION_OPTIONS,
                             },
@@ -413,11 +417,11 @@ TOOLS = [
                     },
                     "allow_custom": {
                         "type": "boolean",
-                        "description": "Allow free text (default true)",
+                        "description": "Free text; default true",
                     },
                     "allow_delegate": {
                         "type": "boolean",
-                        "description": "Offer delegation (default true)",
+                        "description": "Delegation; default true",
                     },
                 },
             },
@@ -603,26 +607,27 @@ register(
     caption={"type": "string", "description": "Max 200 chars"},
 )
 
-CORE_TOOLS = {
+CORE_TOOLS = frozenset({
     "search_tools",
     "search_memory",
     "read_wiki",
     "read_skill",
-    "attach_reply_image",
-    "manage_todo",
     "schedule_continuation",
     "dispatch_subtask",
     "list_subtasks",
     "get_subtask_result",
     "send_subtask_message",
     "present_options",
-    "manage_behavior",
-}
+})
+
+# The API keeps its existing intent-based, per-round tool selection.
+API_CORE_TOOLS = CORE_TOOLS | {"attach_reply_image", "manage_behavior", "manage_todo"}
 
 # Keep these tools discoverable in native MCP while routing explicit API intents.
 MCP_DISCOVERY_TOOLS = {
     "list_todos", "manage_echo", "manage_profile", "save_to_wiki",
     "cancel_continuation", "list_continuations",
+    "manage_behavior", "manage_todo", "attach_reply_image",
 }
 
 TOOL_HINTS = {

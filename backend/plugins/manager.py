@@ -18,6 +18,7 @@ from starlette.requests import ClientDisconnect
 
 from backend.core import auth_token, events, storage
 from backend.plugins import (
+    continuation,
     digest_bus,
     package_store,
     preferences,
@@ -51,6 +52,7 @@ from backend.plugins.sdk import (
 from backend.plugins.skill_bridge import SkillBridge
 from backend.plugins.tool_bridge import ToolBridge
 from backend.runtime.codex_profiles import HostCodexProfileFactory
+from backend.runtime.lead import OwnerAccess, owns_tasks
 from backend.runtime.provider_registry import registry as runtime_registry
 
 logger = logging.getLogger(__name__)
@@ -70,6 +72,7 @@ class PluginManager:
         bind_port: int | None = None,
     ):
         self.runtime_executor = runtime_executor
+        self._task_pumps = {}
         self.root = root
         self.builtins = BUILTINS if builtins is None else builtins
         self.directory = root / "plugins"
@@ -150,12 +153,15 @@ class PluginManager:
     async def registry(self, location):
         return await package_store.registry(location, packages=self.packages)
 
-    async def external(self, kind, location, plugin_id=None, *, update=False):
+    async def external(
+        self, kind, location, plugin_id=None, *, update=False, expected_sha256=None
+    ):
         return await package_store.external(
             kind,
             location,
             plugin_id,
             update=update,
+            expected_sha256=expected_sha256,
             get=self.get,
             directory=self.directory,
             lock=self.lock,
@@ -372,6 +378,7 @@ class PluginManager:
             perform=self.perform,
             note_result=self.note_result,
         )
+        owners = OwnerAccess(self, generation) if owns_tasks(package) else None
         secrets.register(package.id, package.secrets.values())
         try:
             if not package.audit_complete:
@@ -409,6 +416,8 @@ class PluginManager:
                     data_dir=data_dir,
                     secret_store=self.vault,
                     runtime_executor=self.runtime_executor,
+                    owners=owners,
+                    continuations=continuation.Signals(self, generation) if continuation.PERMISSION in permissions else None,
                     host_info=self.runtime_info,
                     host_credentials=self._service_credentials,
                     changed=partial(self.changed, package.id),
@@ -463,6 +472,36 @@ class PluginManager:
             ]
         self.rebuild_tools()
         self.rebuild_skills()
+        if owners and owners.active() and package.id not in self._task_pumps:
+            from backend.runtime import owned_tasks
+
+            self._task_pumps[package.id] = asyncio.create_task(owned_tasks.pump(self.deliver_task, package.id))
+
+    async def deliver_task(self, owner, payload):
+        """A receipt is valid only for the currently authorized plugin generation."""
+        refused = {"accepted": False, "status": "failed"}
+        if not isinstance(owner, str):
+            return refused
+        plugin_id, _, owner_id = owner.partition("/")
+        package = self.packages.get(plugin_id)
+        if not package or not package.generation or not owns_tasks(package):
+            return refused
+        access = OwnerAccess(self, package.generation)
+        try:
+            access.owner(owner_id)
+            handler = getattr(package.instance, "on_task_delivery", None)
+            if not callable(handler):
+                return refused
+            receipt = await self.perform(package, package.instance, handler, owner_id, payload)
+            if (
+                access.active() and isinstance(receipt, dict)
+                and type(receipt.get("accepted")) is bool
+                and receipt.get("status") in ("queued", "running", "done", "failed", "archived")
+            ):
+                return receipt
+        except (PermissionError, ValueError, PluginError, HTTPException, ClientDisconnect):
+            pass
+        return refused
 
     def _service_credentials(self):
         return tuple(
@@ -494,6 +533,10 @@ class PluginManager:
         if package.is_static_theme:
             return
         package.generation = None
+        pump = self._task_pumps.pop(package.id, None)
+        if pump:
+            pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)
         instance, package.instance = package.instance, None
         retired = runtime_registry.detach(package.id)
         if retired:
@@ -865,8 +908,7 @@ class PluginManager:
         self, generation: PluginGeneration, event_name: str, data
     ) -> bool:
         from concurrent.futures import Future
-
-        from backend.plugins.event_bus import _CAUSAL_CHAIN
+        from contextvars import copy_context
 
         try:
             running_loop = asyncio.get_running_loop()
@@ -878,7 +920,8 @@ class PluginManager:
             )
         if not self.loop.is_running():
             return False
-        chain = _CAUSAL_CHAIN.get()
+        # Keep the incoming event and causal chain together across worker threads.
+        context = copy_context()
         result: Future[bool] = Future()
 
         def _run():
@@ -890,7 +933,6 @@ class PluginManager:
                     event_name,
                     data,
                     packages=self.packages,
-                    chain=chain,
                 )
             except BaseException as exc:
                 result.set_exception(exc)
@@ -898,7 +940,7 @@ class PluginManager:
                 result.set_result(value)
 
         try:
-            self.loop.call_soon_threadsafe(_run)
+            self.loop.call_soon_threadsafe(_run, context=context)
         except RuntimeError:
             return False
         return bool(result.result(timeout=5.0))

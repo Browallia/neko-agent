@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
+import secrets
+import socket
 import sys
 import urllib.error
 import urllib.request
 import uuid
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -19,13 +26,32 @@ import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
-from backend.core import config, fs_security, retrieval, telemetry
+from backend.core import config, file_lock, fs_security, retrieval, telemetry
 from backend.knowledge.router import SECRET
 from backend.runtime.tool_output import POLICIES, encode, format_tool_output
 
 APP_MCP_NAME = "neko_app"
 APP_MCP_ADAPTER = "app_mcp"
 PLUGIN_BRIDGE_PATH = "/internal/plugins/mcp"
+
+# Native workers never receive the host-wide hook secret. These grants only
+# exist in the web process, for the lifetime of the subprocess that needs one.
+_grants = {}
+
+
+@contextmanager
+def scoped_grant(turn, lead=None):
+    key = ("owner:" if lead else "worker:") + secrets.token_urlsafe(32)
+    _grants[key] = (turn, lead)
+    try:
+        yield key
+    finally:
+        _grants.pop(key, None)
+
+
+def lookup_grant(key):
+    return _grants.get(key)
+
 
 _INVOKE_APP_TOOL = types.Tool(
     name="invoke_app_tool",
@@ -47,10 +73,12 @@ def app_mcp_server(
     safety_hook_url: str = "",
     safety_secret_file: str = "",
     web_tools: bool = False,
+    reload_context: bool = False,
 ) -> dict[str, Any]:
     """Build stdio MCP server definition for Claude/Codex CLI processes."""
     env: dict[str, str] = {
         "PYTHONPATH": str(config.PROJECT_ROOT),
+        "PYTHONSAFEPATH": "1",
         "PERSONAL_AGENT_HOME": str(config.ROOT),
         "NEKO_APP_CONTEXT_FILE": str(context_file),
     }
@@ -59,6 +87,8 @@ def app_mcp_server(
         env["PA_SAFETY_SECRET_FILE"] = safety_secret_file
     if os.getenv("NEKO_MCP_COMPACT_RESULT") == "0":
         env["NEKO_MCP_COMPACT_RESULT"] = "0"
+    if reload_context:
+        env["NEKO_APP_RELOAD_CONTEXT"] = "1"
     if web_tools:
         env["NEKO_APP_WEB_TOOLS"] = "1"
     return {
@@ -74,6 +104,7 @@ def codex_app_mcp_args(
     safety_hook_url: str = "",
     safety_secret_file: str = "",
     web_tools: bool = False,
+    reload_context: bool = False,
 ) -> list[str]:
     """Build Codex CLI -c mcp_servers.neko_app.* override flags."""
     server = app_mcp_server(
@@ -81,6 +112,7 @@ def codex_app_mcp_args(
         safety_hook_url=safety_hook_url,
         safety_secret_file=safety_secret_file,
         web_tools=web_tools,
+        reload_context=reload_context,
     )
     env_items = ", ".join(
         f"{key} = {json.dumps(value)}" for key, value in server["env"].items()
@@ -114,37 +146,50 @@ def write_safety_secret_file(path: Path, secret: str) -> None:
         raise
 
 
+def _read_secure_file(path: str | Path) -> bytes:
+    target = Path(path)
+    fd = fs_security.open_regular_nofollow(target, os.O_RDONLY)
+    try:
+        info = os.fstat(fd)
+        fs_security.verify_private_path(target, info=info, fd=fd, secret=True, is_dir=False)
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read()
+    except ValueError as exc:
+        raise PermissionError(str(exc)) from None
+    finally:
+        os.close(fd)
+
+
+def write_private_atomic(path: Path, data: bytes) -> None:
+    fs_security.atomic_write_bytes(path, data, private=True)
+
+
 def _safety_secret() -> str:
     path = os.getenv("PA_SAFETY_SECRET_FILE", "")
     if not path:
         return os.getenv("PA_SAFETY_SECRET", "").strip()
     try:
-        secret_path = Path(path)
-        fd = fs_security.open_regular_nofollow(secret_path, os.O_RDONLY)
-        try:
-            info = os.fstat(fd)
-            fs_security.verify_private_path(secret_path, info=info, fd=fd, secret=True, is_dir=False)
-            with os.fdopen(fd, encoding="utf-8", closefd=False) as f:
-                return f.read().strip()
-        finally:
-            os.close(fd)
-    except (OSError, ValueError, UnicodeError):
-        pass
-    return ""
+        return _read_secure_file(path).decode().strip()
+    except (OSError, UnicodeError):
+        return ""
 
 
 def _load_context() -> dict[str, Any]:
-    from backend.agent import tool_schemas
     ctx_path = os.getenv("NEKO_APP_CONTEXT_FILE", "").strip()
     if not ctx_path:
-        return {"turn": {}, "core_tools": sorted(tool_schemas.CORE_TOOLS), "blocked_tools": []}
+        return {"unavailable": True}
     try:
         data = json.loads(Path(ctx_path).read_text(encoding="utf-8"))
         if isinstance(data, dict):
+            key = _safety_secret()
+            if key.startswith("worker:") or os.getenv("NEKO_SUBTASK_ID"):
+                return {"plugin_only": True, "turn": data.get("turn") or {}}
+            if key.startswith("owner:") and "owner_tools" not in data:
+                return {"unavailable": True}
             return data
     except (OSError, json.JSONDecodeError):
         pass
-    return {"turn": {}, "core_tools": sorted(tool_schemas.CORE_TOOLS), "blocked_tools": []}
+    return {"unavailable": True}
 
 
 def _append_event(events_file: str, record: dict[str, Any]) -> bool:
@@ -312,8 +357,15 @@ def _compact_tool(fn: dict) -> dict:
 def _search_secondary_tools(
     query: str, blocked: set[str], *, plugin_only=False, plugin_schemas=None,
 ) -> list[dict[str, Any]]:
-    from backend.agent import tool_schemas
-    query = query[:250].casefold()
+    from backend.agent import memory_trust, tool_schemas
+
+    query = query[:250].strip().casefold()
+    if not plugin_only and (exact := memory_trust.builtin_catalog_match(query)):
+        # An exact host tool name is a local catalog lookup, not fuzzy plugin
+        # discovery. Never expose unrelated plugin-provided text in this case.
+        if query in blocked or query == "search_tools":
+            return []
+        return [_compact_tool(exact["function"])]
     terms = query.split()
     plugin_terms = set(retrieval.tokenize(query))
     matches: list[tuple[int, dict[str, Any]]] = []
@@ -323,6 +375,8 @@ def _search_secondary_tools(
     for index, schema in enumerate(builtin_schemas + plugin_schemas):
         fn = schema["function"]
         name = fn["name"]
+        if plugin_only and not worker_tool(name):
+            continue
         if name in blocked or name == "search_tools":
             continue
         hay = f"{name} {fn.get('description', '')}".lower()
@@ -345,18 +399,45 @@ def _search_secondary_tools(
     return found
 
 
+def worker_tool(name):
+    from backend.plugins import manager
+    from backend.plugins.continuation import main_only
+    from backend.runtime.lead import owns_tasks
+
+    host = manager.host()
+    binding = host.binding(name) if host else None
+    return not (binding and (owns_tasks(binding[0]) or main_only(binding) or binding[1].get("scope") == "owner"))
+
+
 def execute_mcp_call(
     name: str,
     arguments: dict[str, Any] | None,
     ctx: dict[str, Any],
+    *,
+    request_id=None,
 ) -> dict[str, Any]:
     """Execute one MCP tool call synchronously and record telemetry/UI events."""
-    from backend.agent import decisions, delivery, reply_sanitizer, tool_schemas
-    from backend.agent.tools import execute_tool
+    from backend.agent import (
+        decisions,
+        delivery,
+        memory_trust,
+        reply_sanitizer,
+        tool_schemas,
+    )
+    from backend.agent.tools import GLOBAL_TASK_TOOLS, execute_tool
     from backend.plugins import manager as plugins
     from backend.runtime.provider_registry import registry
 
     args = arguments if isinstance(arguments, dict) else {}
+    if ctx.get("unavailable"):
+        return {"ok": False, "error": "当前工具授权不可用"}
+    if "owner_tools" in ctx:
+        if request_id is None or name not in ctx["owner_tools"]:
+            return {"ok": False, "error": "本会话不能使用此工具"}
+        return _plugin_rpc({
+            "operation": "owner_tool", "name": name, "arguments": args,
+            "call_id": str(request_id),
+        }, timeout=660) or {"ok": False, "error": "会话工具授权已失效"}
     turn = ctx.setdefault("turn", {})
     if isinstance(turn.get("_known_tasks"), list):
         turn["_known_tasks"] = set(turn["_known_tasks"])
@@ -433,22 +514,22 @@ def execute_mcp_call(
             },
         )
         if any(tool["name"] not in tool_schemas.BUILTIN_TOOL_NAMES for tool in found):
-            from backend.core.storage import mark_turn_tainted
-            from backend.runtime.tool_output import mark_untrusted_external
-
-            mark_turn_tainted(turn.get("_trust_turn_id") or turn.get("id"), "external:tool_discovery")
-            wrapped = mark_untrusted_external(payload, source="search_tools")
+            wrapped = memory_trust.wrap_external_catalog(
+                payload, turn.get("_trust_turn_id") or turn.get("id"),
+            )
             # Keep the pre-existing discovery result shape; only its descriptions are external.
             payload = {**wrapped.pop("data"), **wrapped}
         return payload
 
     valid_names = {s["function"]["name"] for s in tool_schemas.TOOLS} | {"update_profile"}
+    if plugin_only and (name in valid_names or not worker_tool(name)):
+        return {"ok": False, "error": "执行任务不能使用此工具"}
     if name not in valid_names or plugin_only:
         if plugins.host():
             return execute_tool(name, args, turn, plugin_only=True, model_facing=True)[1]
         result = _plugin_rpc({
             "operation": "invoke", "name": name, "arguments": args,
-            "message_id": turn.get("id"), "subtask_id": turn.get("subtask_id"),
+            "message_id": turn.get("id"), "subtask_id": turn.get("subtask_id") if plugin_only else None,
             "trust_turn_id": turn.get("_trust_turn_id"),
             "attempt": turn.get("attempt"),
         }, timeout=660)
@@ -462,10 +543,22 @@ def execute_mcp_call(
 
     if name == "attach_reply_image":
         turn["_app_mcp"] = True
-        turn["_background_app_mcp"] = bool(turn.get("subtask_id"))
+        turn["_background_app_mcp"] = plugin_only or bool(turn.get("subtask_id"))
 
     subtask_row = None
-    if skill_response.get("ok") is True:
+    if (name in GLOBAL_TASK_TOOLS and plugins.host() is None
+            and (os.getenv("PA_SAFETY_SECRET_FILE") or os.getenv("PA_SAFETY_SECRET"))):
+        # Only the live host can confirm a main turn and signal running workers.
+        # Never fall back to local execution if the host rejected the request.
+        reply = _plugin_rpc({
+            "operation": "main_task", "name": name, "arguments": args,
+            "message_id": turn.get("id"), "known_tasks": sorted(turn.get("_known_tasks", ())),
+        }, timeout=660)
+        if not isinstance(reply.get("result"), dict):
+            return {"ok": False, "error": "当前主会话无法操作后台任务"}
+        result_obj = reply["result"]
+        ok, summary, subtask_row = result_obj.get("ok") is True, reply["summary"], reply.get("subtask")
+    elif skill_response.get("ok") is True:
         item = skill_response["skill"]
         ok = True
         result_obj = {"ok": True, **item}
@@ -528,21 +621,40 @@ def execute_mcp_call(
     return result_obj
 
 
-def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
+def _exposed_tools(ctx):
     from backend.agent import tool_schemas
+
     if ctx.get("plugin_only"):
         exposed = {"search_tools"}
     else:
         listed = ctx.get("core_tools")
         exposed = tool_schemas.CORE_TOOLS if listed is None else set(listed)
-    blocked = set(ctx.get("blocked_tools") or [])
     if ctx.get("memory_delivery_retry"):
         exposed = exposed & tool_schemas.MEMORY_RETRY_TOOLS
+    return exposed.difference(ctx.get("blocked_tools") or ())
+
+
+def advertises_list_subtasks(ctx):
+    return bool(ctx is not None and not ctx.get("unavailable") and "owner_tools" not in ctx
+                and "list_subtasks" in _exposed_tools(ctx))
+
+
+def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
+    from backend.agent import tool_schemas
+    if ctx.get("unavailable"):
+        return []
+    if "owner_tools" in ctx:
+        return [
+            types.Tool(name=name, description=schema["function"]["description"],
+                       inputSchema=schema["function"]["parameters"])
+            for name, schema in ctx["owner_tools"].items()
+        ]
+    exposed = _exposed_tools(ctx)
     tools: list[types.Tool] = []
     for schema in tool_schemas.TOOLS:
         fn = schema["function"]
         name = fn["name"]
-        if name in exposed and name not in blocked:
+        if name in exposed:
             tools.append(
                 types.Tool(
                     name=name,
@@ -554,34 +666,156 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
     return tools
 
 
-async def main() -> None:
-    reload_path = (
-        os.getenv("NEKO_APP_CONTEXT_FILE", "")
-        if os.getenv("NEKO_APP_RELOAD_CONTEXT") == "1"
-        else ""
-    )
-    ctx = _load_context()
-    cached_context = None
+@dataclass
+class TurnRuntimeState:
+    nonce: str
+    steer_seq: int
+    ctx: dict[str, Any]
+    known_tasks: set = field(default_factory=set)
+    lock: Any = field(default_factory=Lock)
 
-    def active_context():
-        nonlocal ctx, cached_context
-        if not reload_path:
-            return ctx
+
+class ReloadingContext:
+    """Unlink is revocation; never fall back to a cached grant."""
+
+    def __init__(self, path):
+        self.path = path
+        self.state = None
+        self.raw = None
+        self.lock = Lock()
+
+    def active(self):
+        with self.lock:
+            try:
+                raw = _read_secure_file(self.path)
+                secret_file = os.getenv("PA_SAFETY_SECRET_FILE")
+                key = _safety_secret()
+                if (os.getenv("NEKO_SUBTASK_ID") or (secret_file and not key)
+                        or key.startswith(("worker:", "owner:"))):
+                    raise ValueError
+                if raw == self.raw:
+                    return self.state
+                ctx = json.loads(raw)
+                if (not isinstance(ctx, dict) or ctx.get("active") is not True
+                        or ctx.get("plugin_only") or "owner_tools" in ctx or ctx.get("unavailable")):
+                    raise ValueError
+                turn, nonce, seq = ctx["turn"], ctx["turn_nonce"], ctx["steer_seq"]
+                if (not isinstance(turn, dict) or turn.get("subtask_id") or not isinstance(nonce, str)
+                        or not nonce or type(seq) is not int or seq < 0):
+                    raise ValueError
+                if self.state is None or self.state.nonce != nonce:
+                    self.state = TurnRuntimeState(nonce, seq, ctx, set(turn.get("_known_tasks") or ()))
+                elif seq > self.state.steer_seq:
+                    # Preserve routing/audit for the nonce and never mutate a
+                    # snapshot already borrowed by an in-flight call.
+                    previous = self.state.ctx
+                    self.state.ctx = {**previous, "turn": {**previous["turn"],
+                                      "id": turn.get("id"), "content": turn.get("content")}}
+                    self.state.steer_seq = seq
+                else:
+                    raise ValueError
+                self.raw = raw
+                return self.state
+            except (OSError, ValueError, KeyError, TypeError):
+                self.state = self.raw = None
+                return None
+
+    @contextmanager
+    def borrow(self):
+        """Fence admitted requests (including to_thread calls after cancellation)."""
+        lock_path = os.getenv("NEKO_APP_REQUEST_LOCK")
+        if not lock_path:
+            yield
+            return
+        with open(lock_path, "rb") as lock, file_lock.locked_fd(lock.fileno(), shared=True):
+            yield
+
+    def call(self, state, name, arguments, *, request_id):
+        with self.borrow():
+            return self._call(state, name, arguments, request_id=request_id)
+
+    def _call(self, state, name, arguments, *, request_id):
+        # An approval can take minutes. Lock only the shared visibility set,
+        # not tool execution, so independent same-turn calls can proceed.
+        with state.lock:
+            if self.active() is not state:
+                return _INACTIVE_TURN.copy()
+            ctx = deepcopy(state.ctx)
+            ctx["turn"]["_known_tasks"] = set(state.known_tasks)
+        result = execute_mcp_call(name, arguments, ctx, request_id=request_id)
+        with state.lock:
+            state.known_tasks.update(ctx["turn"]["_known_tasks"])
+        return result
+
+
+_http_turn = ContextVar("resident_mcp_http_turn", default=None)
+
+_INACTIVE_TURN = {"ok": False, "error": "当前没有运行中的主会话轮次"}
+
+
+async def _serve_resident_http(server, reloader, fd):
+    """Serve only the current native thread on a private inherited loopback listener."""
+    import uvicorn
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+    from starlette.responses import Response
+
+    with socket.socket(fileno=fd) as listener:
+        host = f"127.0.0.1:{listener.getsockname()[1]}".encode()
+        manager = StreamableHTTPSessionManager(server, stateless=True, json_response=True)
+
+        async def app(scope, receive, send):
+            with reloader.borrow():
+                headers = dict(scope.get("headers", ()))
+                active = reloader.active() if reloader else None
+                token = active.ctx.get("transport_token", "") if active else ""
+                if (scope.get("path") != "/mcp" or headers.get(b"host") != host
+                        or b"origin" in headers or not token or not hmac.compare_digest(
+                            headers.get(b"authorization", b""), b"Bearer " + token.encode())):
+                    await Response(status_code=403)(scope, receive, send)
+                    return
+                # Freeze authority at HTTP entry. A delayed MCP request admitted
+                # just before unlink must not borrow the next turn's context.
+                grant = _http_turn.set(active)
+                try:
+                    await manager.handle_request(scope, receive, send)
+                finally:
+                    _http_turn.reset(grant)
+
+        server = uvicorn.Server(uvicorn.Config(
+            app, lifespan="off", ws="none", log_level="warning", access_log=False,
+        ))
+        loop = asyncio.get_running_loop()
+        # The parent never writes: EOF means it exited, even on SIGKILL.
+        stdin_fd = sys.stdin.fileno()
+
+        def parent_exited():
+            loop.remove_reader(stdin_fd)
+            server.should_exit = True
+
+        loop.add_reader(stdin_fd, parent_exited)
         try:
-            raw = Path(reload_path).read_bytes()
-            if raw != cached_context:
-                value = json.loads(raw)
-                if not isinstance(value, dict) or not isinstance(value.get("turn"), dict):
-                    return None
-                ctx, cached_context = value, raw
-            return ctx
-        except (OSError, ValueError):
-            return None
+            async with manager.run():
+                await server.serve(sockets=[listener])
+        finally:
+            loop.remove_reader(stdin_fd)
+
+
+async def main() -> None:
+    reload_path = os.getenv("NEKO_APP_CONTEXT_FILE", "")
+    reloader = ReloadingContext(reload_path) if os.getenv("NEKO_APP_RELOAD_CONTEXT") == "1" else None
+    ctx = _load_context() if reloader is None else {}
+    listener_fd = os.getenv("NEKO_APP_LISTENER_FD")
+
+    def active_state():
+        state = reloader.active() if reloader else None
+        grant = _http_turn.get()
+        return state if listener_fd is None or state is grant else None
 
     server = Server(APP_MCP_NAME)
     web = None
     web_names = frozenset()
-    if os.getenv("NEKO_APP_WEB_TOOLS") == "1" and not ctx.get("plugin_only"):
+    if (os.getenv("NEKO_APP_WEB_TOOLS") == "1" and not ctx.get("plugin_only")
+            and "owner_tools" not in ctx and not ctx.get("unavailable")):
         from backend.runtime import web_mcp
         from backend.runtime.web_tools import WEB_TOOLS
 
@@ -590,9 +824,10 @@ async def main() -> None:
 
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
-        active = active_context()
-        if active is None:
+        state = active_state()
+        if reloader and state is None:
             return []
+        active = state.ctx if state else ctx
         tools = list_mcp_tools(active)
         if web is not None and not active.get("memory_delivery_retry"):
             allowed = web_names.difference(active.get("blocked_tools") or ())
@@ -603,9 +838,10 @@ async def main() -> None:
     async def call_tool(name: str, arguments: dict):
         from backend.agent.tool_schemas import BUILTIN_TOOL_NAMES, tool_output_policy
 
-        active = active_context()
-        if active is None:
-            return _mcp_result(name, {"ok": False, "error": "当前没有运行中的主会话轮次"})
+        state = active_state()
+        if reloader and state is None:
+            return _mcp_result(name, _INACTIVE_TURN)
+        active = state.ctx if state else ctx
         window = active.get("context_window", 128_000)
         if (web is not None and not active.get("memory_delivery_retry")
                 and name in web_names and name not in (active.get("blocked_tools") or ())):
@@ -614,7 +850,11 @@ async def main() -> None:
                                              turn_id=turn.get("_trust_turn_id") or turn.get("id"))
             return _mcp_result(name, result)
 
-        result = await asyncio.to_thread(execute_mcp_call, name, arguments, active)
+        request_id = server.request_context.request_id
+        if reloader:
+            result = await asyncio.to_thread(reloader.call, state, name, arguments, request_id=request_id)
+        else:
+            result = await asyncio.to_thread(execute_mcp_call, name, arguments, active, request_id=request_id)
         target = arguments.get("name") if name == "invoke_app_tool" else name
         args = arguments.get("arguments") if name == "invoke_app_tool" else arguments
         target = target if isinstance(target, str) else name
@@ -625,8 +865,11 @@ async def main() -> None:
         result = format_tool_output(result, policy, context_window=window)
         return _mcp_result(target, result, policy=policy)
 
-    async with stdio_server() as (read, write):
-        await server.run(read, write, server.create_initialization_options())
+    if listener_fd is not None and reloader is not None:
+        await _serve_resident_http(server, reloader, int(listener_fd))
+    else:
+        async with stdio_server() as (read, write):
+            await server.run(read, write, server.create_initialization_options())
 
 
 if __name__ == "__main__":

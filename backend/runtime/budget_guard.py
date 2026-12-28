@@ -160,7 +160,8 @@ def pipeline_for_task(db, task):
         tid = pending.pop()
         if tid in rows:
             continue
-        row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        row = db.execute("SELECT * FROM subtasks WHERE id=? AND owner=? AND local_analysis=0",
+                         (tid, task["owner"])).fetchone()
         if row is not None:
             rows[tid] = row
             pending.extend(_parse_depends_on(row["depends_on_json"]))
@@ -337,7 +338,7 @@ def _publish_pause(db, hit, kind, work_id):
     summary = f"已用 {hit.used:,} {unit}，达到上限 {hit.limit:,}。已有进度和文件已保留。"
     if hit.pipeline:
         completed = db.execute(
-            """SELECT id,title FROM subtasks WHERE status='done'
+            """SELECT id,title FROM subtasks WHERE status='done' AND owner='main' AND local_analysis=0
                AND pipeline_key IN (SELECT value FROM json_each(?)) ORDER BY id DESC LIMIT 5""",
             (json.dumps(related_pipelines(db, hit.pipeline)),),
         ).fetchall()
@@ -385,7 +386,7 @@ def _publish_pause(db, hit, kind, work_id):
 
 
 def pause_task(db, task, hit, *, retry_context=None):
-    from backend.runtime import subtasks
+    from backend.runtime import owned_tasks, subtasks
 
     row = db.execute(
         """UPDATE subtasks SET status='paused_budget',progress='已达到后台运行上限，等待你确认',
@@ -398,8 +399,16 @@ def pause_task(db, task, hit, *, retry_context=None):
             """UPDATE subtask_messages SET status='pending'
                WHERE subtask_id=? AND role='user' AND status='processing'""", (row["id"],),
         )
+        if row["local_analysis"]:
+            row = db.execute(
+                """UPDATE subtasks SET status='failed',progress=NULL,error='已达到后台运行上限',
+                   finished_at=? WHERE id=? RETURNING *""", (subtasks.now(), row["id"]),
+            ).fetchone()
+        elif row["owner"] != "main":
+            owned_tasks.on_result(db, row)
+        else:
+            _publish_pause(db, hit, "subtask", row["id"])
         subtasks.event(db, row)
-        _publish_pause(db, hit, "subtask", row["id"])
 
 
 def pause_plan(db, plan, hit, *, context=None, progress=None):
@@ -442,7 +451,7 @@ def resolve_budget_pause(db, mid, card, choice):
     elif choice == "stop":
         receipt = "已停下后续步骤。已经完成的工作、文件和报告都已保留。"
         # Cancel queued descendants as well, including tasks configured to run after a failed dependency.
-        queued = db.execute("SELECT * FROM subtasks WHERE status='queued'").fetchall()
+        queued = db.execute("SELECT * FROM subtasks WHERE status='queued' AND owner='main' AND local_analysis=0").fetchall()
         stopped = set(task_ids)
         if pause["scope"] == "pipeline":
             stopped.update(row["id"] for row in queued

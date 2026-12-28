@@ -18,17 +18,27 @@ from backend.runtime.adapters.base import (
 from backend.runtime.adapters.process import (
     JsonRpcChannel,
     _stderr_suffix,
+    cli_env,
     managed_process,
     read_stdout_line,
     subtask_env,
     wait_or_cancel,
 )
+from backend.runtime.development import environment
 from backend.runtime.step_summary import redact_sensitive, summarize_step
 from backend.runtime.web_routing import (
     NativeCapability,
     NativeSearchFailure,
     search_rejected,
 )
+
+
+def _turn_env(turn):
+    # Preserve the CLI's local account, never forward unrelated provider secrets to a worker.
+    env = cli_env() if turn.subtask_id is not None else agy_env()
+    if turn.subtask_id is not None and os.environ.get("AGY_HOME"):
+        env["AGY_HOME"] = os.environ["AGY_HOME"]
+    return environment({**env, **subtask_env(turn.subtask_id)}, turn.development)
 
 
 def agy_env() -> dict[str, str]:
@@ -212,7 +222,7 @@ class AgyAdapter:
         async with (
             turn.timeout_context(),
             managed_process(cmd, turn.workdir,
-                            {**agy_env(), **subtask_env(turn.subtask_id)}, capture_stderr=True) as proc,
+                            _turn_env(turn), capture_stderr=True) as proc,
         ):
             rpc = JsonRpcChannel(proc, version=True)
             response = await rpc.request(
@@ -339,6 +349,8 @@ class AgyAdapter:
                 cmd.extend(["--effort", aligned_effort])
         if read_only:
             cmd.extend(["--disable-slash-commands", "--sandbox"])
+        elif turn.development:
+            cmd.append("--sandbox")
         cmd.extend(_permission_args(turn))
         prompt = turn.user_text
         if turn.system_static and turn.system_prompt:
@@ -360,7 +372,7 @@ class AgyAdapter:
         timeout = turn.timeout_seconds
         async with (
             asyncio.timeout(timeout + 15) if timeout is not None else nullcontext(),
-            managed_process(cmd, turn.workdir, {**agy_env(), **subtask_env(turn.subtask_id)}, capture_stderr=True) as proc,
+            managed_process(cmd, turn.workdir, _turn_env(turn), capture_stderr=True) as proc,
         ):
             assert proc.stdout is not None
             assert proc.stdin is not None

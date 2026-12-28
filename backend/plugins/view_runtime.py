@@ -206,7 +206,8 @@ def resolve_tool_ui_view_sync(
         params = raw_params if isinstance(raw_params, dict) else {}
         merged_params = {**(spec.get("default_params") or {}), **params}
         if not vpref["live_render"]:
-            return plugin_views.make_deferred_view_card(
+            link = secrets.redact_data(raw_ui_view.get("deep_link"), extra=tuple(package.secrets.values()))
+            return plugin_views.view_link(link) | plugin_views.make_deferred_view_card(
                 plugin_id=package.id,
                 plugin_name=package.manifest.get("name", package.id),
                 view_spec=spec,

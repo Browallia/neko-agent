@@ -783,3 +783,15 @@ def test_headless_steer_resume_rejection_starts_fresh(monkeypatch, tmp_path):
         assert "--session-id" not in calls[2]
 
     asyncio.run(verify())
+
+
+def test_acp_activation_without_secret_clears_previous_grant(tmp_path):
+    from backend.runtime.adapters.dsh_acp import Connection
+
+    context, secret = tmp_path / "context.json", tmp_path / "old.secret"
+    context.write_text('{}')
+    secret.write_text('old-grant')
+    conn = Connection(_turn(), {}, [])
+    conn.context, conn.secret = tmp_path / "active.json", secret
+    conn.activate(_turn(app_mcp_context=str(context)))
+    assert conn.context.exists() and not secret.exists()

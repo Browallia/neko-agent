@@ -231,6 +231,20 @@ def test_approval_token_one_time_anti_replay_and_deny_reason_and_short_circuit(s
         assert len(pending) == 1
         return pending[0]["id"]
 
+    async def native_once():
+        pending = asyncio.create_task(
+            broker.request_and_wait("native_command", decision, ctx=ctx, ttl_override=5.0)
+        )
+        aid = await wait_for_pending_id()
+        for scope in ("session", "rule"):
+            with pytest.raises(ValueError):
+                broker.resolve(aid, scope)
+        broker.resolve(aid, "once")
+        return await pending
+
+    native = asyncio.run(native_once())
+    assert native.approved and broker.verify_and_consume_token(native.token, decision.fingerprint)
+
     # 1. Approve once -> one-time HMAC token succeeds ONCE, replay & mutated fingerprint fail
     async def run_once():
         waiter_task = asyncio.create_task(
@@ -436,6 +450,26 @@ def test_internal_mcp_endpoints_reject_proxy_headers(safety_env, proxy_header):
         response = client.post(endpoint, headers={**headers, proxy_header: "proxy"}, json=payload)
         assert response.status_code == 403
         assert response.json() == {"detail": "仅允许本机回环调用"}
+
+
+@pytest.mark.parametrize("command", ["git push origin HEAD", "git send-pack origin HEAD"])
+def test_subtask_push_requires_hook_approval(safety_env, monkeypatch, command):
+    from backend.safety.broker import ApprovalGrant
+
+    broker = safety_env["broker"]
+    async def deny(name, decision, *, ctx, ttl_override):
+        assert ctx.subtask_id == 51
+        return ApprovalGrant(approved=False, status="denied", approval_id="test", reason="denied")
+
+    monkeypatch.setattr(web, "TOKEN", "")
+    monkeypatch.setattr(broker, "request_and_wait", deny)
+    client = TestClient(web.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000))
+    response = client.post("/internal/safety/pre-tool", headers={"X-PA-Safety-Secret": broker.hook_secret},
+                           json={"tool_name": "Bash", "tool_input": {"command": command},
+                                 "scope_type": "subtask", "subtask_id": 51, "session_key": "subtask:51"})
+    assert response.status_code == 200
+    assert response.json()["risk_level"] == "L2"
+    assert response.json()["decision"] == "deny"
 
 
 def test_approvals_api_and_internal_pre_tool_hook(safety_env, monkeypatch):
@@ -795,3 +829,12 @@ def test_inline_python_checks_resolved_cache_target(safety_env):
     command = """python3 -c 'from pathlib import Path; Path("build/data").unlink()'"""
     result = safety_env["policy"].evaluate("run_command", {"command": command}, cwd=str(workspace))
     assert result.level == "L2"
+
+
+def test_subtask_publish_needs_approval(safety_env):
+    from backend.safety.policy import SafetyContext, safety_context
+
+    with safety_context(SafetyContext(scope_type="subtask", subtask_id=42)):
+        for cmd in ("git push", "git -C . push origin HEAD:develop", "git -c push.default=current push"):
+            decision = safety_env["policy"].evaluate("run_command", {"command": cmd}, cwd=str(safety_env["workspace"]))
+            assert decision.level == "L2", decision.rule_id

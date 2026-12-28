@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -13,8 +14,57 @@ from backend.runtime.adapters.base import (
     RuntimeIdleTimeout,
 )
 from backend.runtime.adapters.codex import CodexAppServerAdapter
-from backend.runtime.adapters.process import read_jsonl
+from backend.runtime.adapters.process import (
+    STDOUT_LINE_LIMIT,
+    RuntimeOutputTooLarge,
+    managed_process,
+    read_jsonl,
+)
 from backend.runtime.web_routing import stream_with_web
+
+
+def test_managed_process_reads_a_ten_mib_json_event(tmp_path):
+    async def scenario():
+        size = 10 * 1024 * 1024
+        script = r"""
+import sys
+
+sys.stdout.buffer.write(b'{"image":"' + b'A' * int(sys.argv[1]) + b'"}\n')
+sys.stdout.buffer.write(b'{"done":true}\n')
+"""
+        async with (
+            asyncio.timeout(10),
+            managed_process([sys.executable, "-c", script, str(size)], str(tmp_path)) as proc,
+        ):
+            assert (await read_jsonl(proc, allow_eof=True)) == {"image": "A" * size}
+            assert await read_jsonl(proc, allow_eof=True) == {"done": True}
+            assert await read_jsonl(proc, allow_eof=True) is None
+
+    asyncio.run(scenario())
+
+
+def test_managed_process_reaps_a_child_after_an_oversized_json_event(tmp_path):
+    async def scenario():
+        script = """
+import signal
+import sys
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+chunk = b'A' * (1024 * 1024)
+while True:
+    sys.stdout.buffer.write(chunk)
+"""
+        with pytest.raises(RuntimeOutputTooLarge, match="单条输出超过安全上限"):
+            async with (
+                asyncio.timeout(10),
+                managed_process([sys.executable, "-c", script], str(tmp_path)) as proc,
+            ):
+                await read_jsonl(proc)
+        assert proc.returncode is not None
+        assert proc.stdout.at_eof()
+        assert 10 * 1024 * 1024 < STDOUT_LINE_LIMIT <= 80 * 1024 * 1024
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("cancel_by", ["task", "event", "timeout"])
@@ -114,7 +164,7 @@ def test_codex_interrupt_error_preserves_cancellation(monkeypatch, expired):
             yield object()
 
         async def initialize(*args):
-            return Rpc()
+            return Rpc(), False
 
         monkeypatch.setattr(config, "CODEX_BIN", "codex")
         monkeypatch.setattr("backend.runtime.adapters.codex.managed_process", process)

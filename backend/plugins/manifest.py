@@ -837,7 +837,7 @@ def load_manifest(package: Path):
     require(schema_version in ("1.0", "2.0"), "不支持的清单版本")
     legacy = schema_version == "1.0"
     if not legacy:
-        extra = (extra - {"i18n"}) | {"optional_capabilities"}
+        extra = (extra - {"i18n"}) | {"optional_capabilities", "event_labels"}
         require(not {"digest", "briefing"} <= manifest.keys(), "digest 与 briefing 不可混写")
     runtime = manifest.get("runtime")
     static_theme = isinstance(runtime, dict) and runtime.get("type") == "static_theme"
@@ -987,7 +987,11 @@ def load_manifest(package: Path):
                     "host:info",
                     "http:webhook",
                     "runtime:invoke",
+                    "runtime:owner",
+                    "runtime:repository",
+                    "runtime:codex_history",
                     "attention:publish",
+                    "continuation:signal",
                 }
                 or (
                     "service" in capabilities
@@ -1050,6 +1054,16 @@ def load_manifest(package: Path):
         == len(manifest.get("channels", [])),
         "通道 ID 重复",
     )
+    runtime_access = {"runtime:owner", "runtime:repository", "runtime:codex_history"}
+    if (runtime_access | {"continuation:signal"}) & set(permissions) or "event_labels" in manifest:
+        require(min_version >= version_key("1.7.0"), "会话任务、事件接续和事件名称需要 1.7.0 以上宿主")
+    if runtime_access.intersection(permissions):
+        require("runtime:invoke" in permissions, "扩展运行权限需要 runtime:invoke")
+    labels = manifest.get("event_labels", {})
+    require(isinstance(labels, dict) and all(
+        isinstance(label, str) and 0 < len(label.strip()) <= 64
+        and any(f"events:{kind}:{event}" in permissions for kind in ("subscribe", "publish"))
+        for event, label in labels.items()), "事件名称必须对应已声明的事件权限")
     for hook in manifest.get("hooks", []):
         event = hook.get("event")
         require(
@@ -1062,6 +1076,13 @@ def load_manifest(package: Path):
             and isinstance(hook.get("filter", {}), dict),
             "无效或未授权的 Hook",
         )
+        if "receipt_for" in hook:
+            origins = hook["receipt_for"]
+            require(version_key(manifest["min_pa_version"]) >= version_key("1.7.0")
+                    and isinstance(origins, list) and bool(origins)
+                    and all(isinstance(name, str) and "*" not in name
+                            and f"events:publish:{name}" in permissions for name in origins),
+                    "回执必须对应本插件明确发布的事件，且需要 1.7.0 以上宿主")
     names = set()
     for tool in manifest.get("tools", []):
         name = tool.get("name")
@@ -1077,6 +1098,7 @@ def load_manifest(package: Path):
             and isinstance(tool.get("description"), str)
             and tool["description"].strip()
             and tool.get("risk_level") in ("L0", "L1", "L2")
+            and tool.get("scope", "main") in ("main", "owner")
             and tool.get("exposure") == "secondary",
             "无效的二级工具声明",
         )
@@ -1088,6 +1110,16 @@ def load_manifest(package: Path):
         require(tool.get("output_policy", "compact") in ("exact", "compact", "passthrough"),
                 "无效的工具输出规则")
         validate_schema(tool.get("parameters"))
+        if "owner_binding" in tool or tool.get("scope") == "owner":
+            binding = tool.get("owner_binding")
+            properties = tool["parameters"].get("properties", {})
+            require("runtime:owner" in permissions and isinstance(binding, dict)
+                    and binding.keys() <= {"id", "omit"} and isinstance(binding.get("id"), str)
+                    and properties.get(binding["id"], {}).get("type") == "string"
+                    and isinstance(binding.get("omit", []), list)
+                    and binding["id"] not in binding.get("omit", [])
+                    and all(isinstance(k, str) and k in properties for k in binding.get("omit", [])),
+                    "无效的会话工具绑定")
         names.add(name)
     action_ids = set()
     for slot in manifest.get("ui_slots", []):

@@ -242,6 +242,7 @@ function observeTheme(listener: (theme: ThemeSnapshot) => void) {
 }
 
 export type WorkbenchActions = {
+  renderSubtasks?: HostBridge["renderSubtasks"];
   compose(value: PluginCompose): void;
   writeHash(hash: string): void;
   openHostRoute(target: HostRoute): void;
@@ -300,6 +301,16 @@ export function createHostBridge(options: {
   }
   const bridge: HostBridge = {
     bridgeVersion: "1.0",
+    ...(actions.renderSubtasks && { renderSubtasks(element: HTMLElement, tasks: unknown[]) {
+      signal.throwIfAborted();
+      const unmount = actions.renderSubtasks!(element, tasks);
+      const release = () => {
+        signal.removeEventListener("abort", release);
+        unmount();
+      };
+      signal.addEventListener("abort", release, { once: true });
+      return release;
+    } }),
     api: { fetch: options.api, stream: async (path, init, cb) => consumeResponse(await options.api(path, init), cb) },
     events: { subscribe: scopedEvents },
     chat: { async compose(payload) {

@@ -196,8 +196,17 @@ class ServiceSupervisor:
                             process.pid, job=job, force=True
                         )
                     else:
-                        with suppress(ProcessLookupError):
+                        try:
                             os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        except PermissionError:
+                            # macOS can return EPERM while the child is exiting.
+                            # Never ignore failure to stop a still-running probe.
+                            try:
+                                await asyncio.wait_for(process.wait(), 0.2)
+                            except TimeoutError:
+                                raise PermissionError("无法停止探测进程") from None
                     # Drain the pipe after kill to allow asyncio's transport to reap.
                     while await process.stdout.read(65536):
                         pass
