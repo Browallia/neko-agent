@@ -89,6 +89,15 @@ class MidLoopSteerHook:
 
 
 @dataclass(frozen=True)
+class CodexMcpSnapshot:
+    """Single-attempt config scan shared by taint detection and slot identity."""
+
+    external_enabled: bool
+    reserved_name: bool
+    fingerprint: str
+
+
+@dataclass(frozen=True)
 class RuntimeTurn:
     """Unified execution request across API and native CLI runtimes."""
 
@@ -129,6 +138,8 @@ class RuntimeTurn:
     midloop_steer: MidLoopSteerHook | None = field(default=None, repr=False)
     control: TurnControl | None = field(default=None, repr=False)
     fallback_prompt: str = field(default="", repr=False)
+    fallback_prompt_factory: Callable[[], str] | None = field(default=None, repr=False)
+    codex_mcp_snapshot: CodexMcpSnapshot | None = field(default=None, repr=False)
 
     provider_id: str = ""
     provider_protocol: str = ""

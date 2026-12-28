@@ -20,6 +20,7 @@ from backend.core import config, telemetry
 from backend.runtime import codex_catalog, codex_deepseek
 from backend.runtime.adapters import codex_resident
 from backend.runtime.adapters.base import (
+    CodexMcpSnapshot,
     RuntimeEvent,
     RuntimeFailure,
     RuntimeHealth,
@@ -317,16 +318,28 @@ class CodexAppServerAdapter:
         # User and workspace config can expose server tools that call app_mcp
         # before the CLI streams a notification. Be conservative about merges.
         workspace = Path(workdir).resolve()
-        for home in (Path("/etc/codex"), self._codex_home(), *(p / ".codex" for p in (workspace, *workspace.parents))):
+        homes = (Path("/etc/codex"), self._codex_home(), *(p / ".codex" for p in (workspace, *workspace.parents)))
+        for home in dict.fromkeys(homes):
             settings = codex_catalog._read_codex_toml(home)
             servers = settings.get("mcp_servers", {})
             if isinstance(servers, dict):
                 yield from servers.items()
 
-    def external_mcp_configured(self, workdir):
+    @staticmethod
+    def _has_external_mcp(configs):
         return any(
             name not in (APP_MCP_NAME, MCP_NAME) and isinstance(value, dict) and value.get("enabled", True)
-            for name, value in self._mcp_configs(workdir)
+            for name, value in configs
+        )
+
+    def external_mcp_configured(self, workdir):
+        return self._has_external_mcp(self._mcp_configs(workdir))
+
+    def mcp_snapshot(self, workdir):
+        configs = list(self._mcp_configs(workdir))
+        return CodexMcpSnapshot(
+            self._has_external_mcp(configs), any(name == APP_MCP_NAME for name, _ in configs),
+            codex_resident.digest(configs),
         )
 
     def _project_overrides(self, workdir):
@@ -598,10 +611,12 @@ class CodexAppServerAdapter:
         if context is not None and context.get("memory_delivery_retry"):
             pool = None
         pid = None
-        mcp_configs = await asyncio.to_thread(lambda: list(self._mcp_configs(workdir))) if pool else []
+        mcp_snapshot = turn.codex_mcp_snapshot
+        if pool and mcp_snapshot is None:
+            mcp_snapshot = await asyncio.to_thread(self.mcp_snapshot, workdir)
         # A user-supplied transport for the reserved server name can merge with
         # our per-thread transport. Let the established cold overrides handle it.
-        if any(name == APP_MCP_NAME for name, _ in mcp_configs):
+        if mcp_snapshot and mcp_snapshot.reserved_name:
             pool = None
         dev_instructions = (turn.system_static or "").strip() or (turn.system_prompt or "").strip()
         if pool:
@@ -612,7 +627,7 @@ class CodexAppServerAdapter:
                 digest((bool(turn.app_mcp_context), bool(turn.safety_secret_file),
                         (context or {}).get("core_tools"), (context or {}).get("blocked_tools"))),
                 turn.safety_hook_url, os.getenv("NEKO_MCP_COMPACT_RESULT", "1"),
-                digest(mcp_configs),
+                mcp_snapshot.fingerprint,
             )
         tid = (codex_resident.ThreadIdentity(
             codex_resident.rollout_key(turn.session_id), codex_resident.digest(dev_instructions), model, turn.sandbox,
@@ -796,11 +811,10 @@ class CodexAppServerAdapter:
                            workdir, development, cancel_event, conn, start_turn):
         control = turn.control
         midloop = turn.midloop_steer if not control and not use_bridge else None
-        current_text = (
-            turn.fallback_prompt
-            if (not resumed and turn.fallback_prompt)
-            else turn.user_text
-        )
+        current_text = turn.user_text
+        if not resumed:
+            fallback = turn.fallback_prompt_factory() if turn.fallback_prompt_factory else turn.fallback_prompt
+            current_text = fallback or current_text
         current_msg_id = control.initial_message_id if control else None
         include_image = bool(turn.images)
         turns_completed = 0

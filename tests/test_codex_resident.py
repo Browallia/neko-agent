@@ -1,12 +1,14 @@
 """Test the real lifecycle and wire protocol; only the model CLI is simulated."""
 
 import asyncio
+import fcntl
 import json
 import sys
 import textwrap
 from contextlib import aclosing
 from dataclasses import replace
 from threading import Barrier
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -89,6 +91,7 @@ def fake(monkeypatch, tmp_path):
     script.chmod(0o700)
     monkeypatch.setattr(config, "CODEX_BIN", str(script))
     monkeypatch.setenv("NEKO_CODEX_RESIDENT", "1")
+    monkeypatch.delenv("NEKO_SUBTASK_ID", raising=False)
     monkeypatch.setattr(telemetry, "record_event", lambda *args: None)
     adapter = CodexAppServerAdapter()
     turn = RuntimeTurn(messages=[], main_session=True, allow_native_tools=True, workdir=str(tmp_path), timeout=5)
@@ -320,10 +323,20 @@ def test_c1_parallel_queue_is_green_on_hot_resident(fake):
     assert sum(r['method'] == 'mcpServer/tool/call' for r in wire(path)) == 4
 
 
-def test_real_mcp_process_reused_across_rotation_and_thread_grant_revoked(fake):
+def test_real_mcp_process_reused_across_rotation_and_thread_grant_revoked(fake, monkeypatch):
     adapter, turn, path = fake
     ctx, _ = context_file(path.parent, 1)
     req = replace(turn, app_mcp_context=str(ctx))
+    monkeypatch.setenv("NO_PROXY", "example.test")
+    monkeypatch.setenv("no_proxy", "internal.test")
+    child_envs = []
+    start = resident.managed_process
+
+    def capture_start(argv, cwd, env, **kwargs):
+        child_envs.append(env)
+        return start(argv, cwd, env, **kwargs)
+
+    monkeypatch.setattr(resident, "managed_process", capture_start)
 
     async def listing(client, url, headers):
         return await client.post(url, headers={**headers, 'Accept': 'application/json, text/event-stream'},
@@ -335,13 +348,22 @@ def test_real_mcp_process_reused_across_rotation_and_thread_grant_revoked(fake):
                 assert (await anext(first)).kind == "session"
                 conn = resident.host().current
                 mcp = conn.mcp_proc
+                assert mcp.stdout is None
+                assert child_envs[0]["NO_PROXY"] == child_envs[0]["no_proxy"] == "example.test,internal.test,127.0.0.1"
                 cfg = conn.thread_config()['config']['mcp_servers']['neko_app']
                 url, headers = cfg['url'], cfg['http_headers']
                 async with asyncio.timeout(4):
                     result = await listing(client, url, headers)
                 assert result.status_code == 200
                 assert any(tool['name'] == 'list_subtasks' for tool in result.json()['result']['tools'])
-                assert (await listing(client, url, {})).status_code == 403
+                for bad_url, bad_headers in (
+                    (url, {}),
+                    (url, {**headers, "Host": "forged.invalid"}),
+                    (url, {**headers, "Origin": "http://" + url.split("/")[2]}),
+                    (url + "/extra", headers),
+                    (url, {"Authorization": "Bearer incorrect"}),
+                ):
+                    assert (await listing(client, bad_url, bad_headers)).status_code == 403
                 assert [evt async for evt in first][-1].kind == "done"
             assert (await listing(client, url, headers)).status_code == 403
             async with aclosing(adapter.stream(replace(req, system_static="new"))) as rotated:
@@ -465,15 +487,39 @@ def test_ready_metrics_reach_sync_chat_trace(fake, memory_trust_home, monkeypatc
     adapter, _, _ = fake
     monkeypatch.setattr(cli_chat, "get_adapter", lambda _: adapter)
     state = {}
+    prompt = cli_chat.NativePrompt(cli_chat.PromptEnvelope("static", "", "hash"), "prior summary", epoch=0)
+    bootstrap = cli_chat._native_bootstrap
+    scan = adapter._mcp_configs
+    settings = storage.get_settings
+    calls = []
+
+    def count(method, name):
+        def wrapper(*args, **kwargs):
+            calls.append(name)
+            return method(*args, **kwargs)
+        return wrapper
+
+    monkeypatch.setattr(cli_chat, "_native_bootstrap", count(bootstrap, "bootstrap"))
+    monkeypatch.setattr(adapter, "_mcp_configs", count(scan, "scan"))
+    def count_standalone_settings(db=None):
+        if db is None:
+            calls.append("settings")
+        return settings(db)
+
+    monkeypatch.setattr(storage, "get_settings", count_standalone_settings)
 
     def chat(mode):
+        calls.clear()
         with telemetry.track(trace := telemetry.Trace()):
             events = list(cli_chat.stream(
                 "codex", "default", [{"role": "user", "content": "test"}], [], session_state=state,
                 web_settings=WebSearchConfig(mode="off"), mcp_turn_ctx={"turn": {"id": 1}},
+                native_prompt=prompt, prefix_hash="hash",
             ))
             assert any(evt.get("round_end") for evt in events)
             assert trace.local_ready_ms is not None and trace.resident_reused == mode
+            assert calls.count("scan") == calls.count("settings") == 1
+            assert calls.count("bootstrap") == (mode == 0)
             with storage.database() as db:
                 trace.save(db, "codex", "default", "ok")
                 row = db.execute("SELECT local_ready_ms,resident_reused FROM runtime_traces ORDER BY id DESC LIMIT 1").fetchone()
@@ -485,3 +531,172 @@ def test_ready_metrics_reach_sync_chat_trace(fake, memory_trust_home, monkeypatc
             await asyncio.to_thread(chat, 1)
 
     asyncio.run(scenario())
+
+
+def test_cold_writer_cannot_bypass_lease_before_pending_id(monkeypatch):
+    sid = str(uuid4())
+    turn = RuntimeTurn(messages=[], session_id=sid)
+    thread = resident.ThreadIdentity(sid, "", "", "")
+
+    async def scenario():
+        async with resident.resident_scope(), asyncio.timeout(3):
+            pool = resident.host()
+            preparing, ready, finish, cold_entered = (asyncio.Event() for _ in range(4))
+            stop_watcher = pool._stop_watcher
+
+            async def pause_lease():
+                if not preparing.is_set():
+                    preparing.set()
+                    await ready.wait()
+                await stop_watcher()
+
+            async def hot():
+                async with pool.lease(None, thread):
+                    assert not cold_entered.is_set()
+                    await finish.wait()
+
+            async def cold():
+                async with resident.cold_writer(turn):
+                    cold_entered.set()
+                    assert pool.current is None
+
+            monkeypatch.setattr(pool, "_stop_watcher", pause_lease)
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(hot())
+                await preparing.wait()
+                assert pool.current is None
+                tasks.create_task(cold())
+                await asyncio.sleep(0)  # Cold admission runs before lease sets pending_id.
+                assert not cold_entered.is_set()
+                ready.set()
+                await asyncio.sleep(0)
+                assert pool.current.pending_id == sid and not cold_entered.is_set()
+                finish.set()
+            assert cold_entered.is_set() and not pool.cold_writers
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_wakes_waiting_cold_writer_without_busy_loop():
+    turn = RuntimeTurn(messages=[], session_id=str(uuid4()))
+
+    class CheckedEvent(asyncio.Event):
+        async def wait(self):
+            # Fail the old loop deterministically instead of hanging pytest.
+            assert not self.is_set(), "cold writer waited again on a signaled event"
+            return await super().wait()
+
+    async def scenario():
+        async with resident.resident_scope(), asyncio.timeout(3):
+            pool = resident.host()
+            pool.cold_changed = CheckedEvent()
+
+            async def waiting():
+                with pytest.raises(RuntimeFailure, match="正在停止"):
+                    async with resident.cold_writer(turn):
+                        pytest.fail("admitted a new writer during shutdown")
+
+            async with resident.cold_writer(turn):
+                waiter = asyncio.create_task(waiting())
+                await asyncio.sleep(0)
+                assert not waiter.done()
+                await resident.shutdown()
+                await waiter
+                assert len(pool.cold_writers) == 1
+            assert not pool.cold_writers
+
+    asyncio.run(scenario())
+
+
+def test_cross_loop_cold_writer_cancel_during_retirement(monkeypatch):
+    turn = RuntimeTurn(messages=[], session_id=str(uuid4()))
+
+    async def scenario():
+        async with resident.resident_scope(), asyncio.timeout(3):
+            pool = resident.host()
+            entering, retired = asyncio.Event(), asyncio.Event()
+
+            async def pause_retire(*args, **kwargs):
+                entering.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    retired.set()
+
+            def worker():
+                async def run_worker():
+                    async def writer():
+                        async with resident.cold_writer(turn):
+                            pytest.fail("cancelled writer entered")
+
+                    task = asyncio.create_task(writer())
+                    await resident._on_host(pool, entering.wait())
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                asyncio.run(run_worker())
+
+            with monkeypatch.context() as patch:
+                patch.setattr(pool, "_retire_if_holding", pause_retire)
+                await asyncio.to_thread(worker)
+                await retired.wait()
+            assert not pool.cold_writers
+            async with resident.cold_writer(turn):
+                assert turn.session_id in pool.cold_writers
+
+    asyncio.run(scenario())
+
+
+def test_non_quiescent_request_reaps_both_processes(fake):
+    adapter, turn, path = fake
+    ctx, _ = context_file(path.parent, 1)
+
+    async def scenario():
+        async with resident.resident_scope():
+            async with aclosing(adapter.stream(replace(turn, app_mcp_context=str(ctx)))) as stream:
+                await anext(stream)
+                conn = resident.host().current
+                with conn.request_lock.open("rb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_SH)
+                    assert not conn.mcp_quiescent()
+                    assert [event async for event in stream][-1].kind == "done"
+                    assert conn.mcp_proc.returncode is not None
+                    assert conn.rpc.proc.returncode is not None
+                    assert resident.host().current is None and not conn.directory.exists()
+
+    asyncio.run(scenario())
+
+
+def test_idle_mcp_child_death_reaps_live_codex_and_rebuilds(fake):
+    adapter, turn, path = fake
+    ctx, _ = context_file(path.parent, 1)
+    req = replace(turn, app_mcp_context=str(ctx))
+
+    async def scenario():
+        async with resident.resident_scope(), asyncio.timeout(5):
+            pool = resident.host()
+            sid = (await run(adapter, req))[0].value
+            old = pool.current
+            assert old.rpc.proc.returncode is None
+            watcher = pool.watcher
+            old.mcp_proc.kill()
+            await watcher
+            await asyncio.gather(*pool.retire_tasks)
+            assert old.mcp_proc.returncode is not None and old.rpc.proc.returncode is not None
+            assert pool.current is None and not old.directory.exists()
+            resumed = (await run(adapter, replace(req, session_id=sid)))[0]
+            assert resumed.value == sid and resumed.meta == {"resumed": True, "resident_reused": 0}
+            assert pool.current.mcp_proc is not old.mcp_proc and pool.current.alive
+
+    asyncio.run(scenario())
+
+
+def test_darwin_resources_sum_only_selected_process_groups(monkeypatch):
+    proc = AsyncMock()
+    proc.communicate.return_value = (b"   12   400\n 90 1000\n12 50\n42 80\nignored\n", b"")
+    proc.returncode = 0
+    spawn = AsyncMock(return_value=proc)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    assert asyncio.run(resident._resources({12, 42})) == (530, 0)
+    spawn.assert_awaited_once_with("/bin/ps", "-axo", "pgid=,rss=", stdout=asyncio.subprocess.PIPE)

@@ -791,12 +791,18 @@ async def _serve_resident_http(server, reloader, fd):
         ))
         loop = asyncio.get_running_loop()
         # The parent never writes: EOF means it exited, even on SIGKILL.
-        loop.add_reader(sys.stdin.fileno(), setattr, server, "should_exit", True)
+        stdin_fd = sys.stdin.fileno()
+
+        def parent_exited():
+            loop.remove_reader(stdin_fd)
+            server.should_exit = True
+
+        loop.add_reader(stdin_fd, parent_exited)
         try:
             async with manager.run():
                 await server.serve(sockets=[listener])
         finally:
-            loop.remove_reader(sys.stdin.fileno())
+            loop.remove_reader(stdin_fd)
 
 
 async def main() -> None:

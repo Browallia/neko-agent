@@ -274,7 +274,7 @@ def test_chat_passes_main_effort_to_cli_adapter(effort_routes, monkeypatch, prov
         assert provider == effective
         return FakeAdapter()
 
-    def load_session(provider, key):
+    def load_session(provider, key, *, settings=None):
         keys.append(key)
         return "", 0, {}
 

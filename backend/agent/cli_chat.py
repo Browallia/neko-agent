@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -137,9 +138,10 @@ def _parse_cb_revs(raw: str) -> CallbackSeen:
     return {}
 
 
-def _load_native_session_meta(provider: str, key: str) -> tuple[str, int, CallbackSeen]:
+def _load_native_session_meta(provider: str, key: str, *, settings=None) -> tuple[str, int, CallbackSeen]:
     try:
-        settings = storage.get_settings()
+        if settings is None:
+            settings = storage.get_settings()
         if settings.get(_thread_key(provider, "key")) == key:
             sid = settings.get(_thread_key(provider, "id"), "")
             raw_mid = str(settings.get(_thread_key(provider, "last_mid"), "") or "").strip()
@@ -504,7 +506,8 @@ def _native_bootstrap(prompt, history, ledger, *, handoff=False, ref_profile=Non
     return _tagged("session_bootstrap", "\n".join(sections)), overflow, seen
 
 
-def _native_payloads(messages, prompt, settings, provider, callbacks, header, *, resumed, bridge_payloads=None, handoff=False, ref_payloads=None):
+def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
+                     resumed, bridge_payloads=None, handoff=False, ref_payloads=None, defer_full=False):
     env = prompt.envelope
     key = _thread_key(provider, "")
     ledger = env.ledger or LEDGER_HEADING + "\nNone"
@@ -528,12 +531,7 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
     wiki_delta = "\n".join(wiki_delta)[:600]
     user = str(messages[-1].get("content") or "") if len(messages) > 1 else ""
     resumed_user, full_user = bridge_payloads if bridge_payloads is not None else (user, user)
-    history = messages[1:prompt.current_start(messages)]
-    full_profile = set() if ref_payloads is not None else None
-    bootstrap, overflow, seen_full = _native_bootstrap(prompt, history, ledger, handoff=handoff, ref_profile=full_profile)
     directives = "\n".join(filter(None, (env.directives, prompt.directives)))
-    full_delta = _tagged("turn_delta", "\n".join(filter(None, (header, directives, *overflow))))
-    full = bootstrap + full_delta + full_user
     delta = _tagged("turn_delta", "\n".join(filter(None, (
         header, scoped, directives,
         ledger if settings.get(key + "ledger_hash") != ledger_hash else "",
@@ -542,16 +540,34 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
     ))))
     seen_delta = [wiki_id for wiki_id, line in env.wiki_hits if wiki_id in new_ids and line in wiki_delta]
 
-    if ref_payloads is not None:
-        ref_payloads.extend([(set(), set(seen_delta)), (full_profile, set(seen_full))])
-
     static_components = _static_component_hashes(env.static_prefix)
 
     def snapshot(ids):
         return {"scope": env.scope, "ledger_hash": ledger_hash, **static_components,
                 "seen_wikis": json.dumps(list(dict.fromkeys(ids))[-256:])}
 
-    return delta + resumed_user if resumed else full, full, snapshot(seen + seen_delta), snapshot(seen_full)
+    @cache
+    def build_full():
+        history = messages[1:prompt.current_start(messages)]
+        full_profile = set() if ref_payloads is not None else None
+        bootstrap, overflow, seen_full = _native_bootstrap(
+            prompt, history, ledger, handoff=handoff, ref_profile=full_profile,
+        )
+        full_delta = _tagged("turn_delta", "\n".join(filter(None, (header, directives, *overflow))))
+        return bootstrap + full_delta + full_user, snapshot(seen_full), (full_profile, set(seen_full))
+
+    incremental_snapshot = snapshot(seen + seen_delta)
+    if resumed and defer_full:
+        # A fresh thread needs the full payload and its matching metadata.
+        # No bootstrap work is needed until the adapter actually selects one.
+        if ref_payloads is not None:
+            ref_payloads.extend([(set(), set(seen_delta)), lambda: build_full()[2]])
+        return delta + resumed_user, lambda: build_full()[0], incremental_snapshot, lambda: build_full()[1]
+
+    full, full_snapshot, full_refs = build_full()
+    if ref_payloads is not None:
+        ref_payloads.extend([(set(), set(seen_delta)), full_refs])
+    return delta + resumed_user if resumed else full, full, incremental_snapshot, full_snapshot
 
 
 def _strip_fence(text: str) -> str:
@@ -880,16 +896,24 @@ def stream(
                 not backend and allow_native_tools and getattr(adapter, "native_web_search", False)):
             storage.mark_turn_tainted(trust_turn_id, "native:web_available")
         external_mcp_configured = getattr(adapter, "external_mcp_configured", None)
-        if trust_turn_id and external_mcp_configured and external_mcp_configured(turn.workdir):
+        mcp_snapshot = getattr(adapter, "mcp_snapshot", None) if is_codex else None
+        if trust_turn_id and mcp_snapshot and codex_resident.eligible(turn):
+            snapshot = mcp_snapshot(turn.workdir)
+            turn = replace(turn, codex_mcp_snapshot=snapshot)
+            external_mcp = snapshot.external_enabled
+        else:
+            external_mcp = bool(trust_turn_id and external_mcp_configured and external_mcp_configured(turn.workdir))
+        if external_mcp:
             storage.mark_turn_tainted(trust_turn_id, "native:external_mcp_available")
         is_followup_round = bool(
             in_turn_session
             and (in_turn_key == session_key or (not in_turn_key and web_settings is None))
         )
+        settings = storage.get_settings() if native_prompt is not None else None
         loaded_session, last_mid, seen_cb_revs = "", 0, {}
         if prefix_hash and (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)):
             loaded_session, last_mid, seen_cb_revs = _load_native_session_meta(
-                provider, session_key
+                provider, session_key, settings=settings
             )
         if is_followup_round and loaded_session != in_turn_session:
             loaded_session, last_mid, seen_cb_revs = "", 0, {}
@@ -909,7 +933,6 @@ def stream(
                 if loaded_session and last_mid > 0:
                     pending_callbacks = callbacks
         if native_prompt is not None:
-            settings = storage.get_settings()
             prior_key = in_turn_key or settings.get(_thread_key(provider, "key"), "")
             fresh_reason = _thread_change_reason(prior_key, session_key) if prior_key and prior_key != session_key else (
                 "model_handoff" if native_prompt.handoff_note else "epoch" if native_prompt.epoch else "cold_start"
@@ -935,6 +958,7 @@ def stream(
                 payload, fallback, incremental_snapshot, full_snapshot = _native_payloads(
                     messages, native_prompt, settings, provider, pending_callbacks or [], cold_header,
                     resumed=bool(turn.session_id), handoff=True, ref_payloads=ref_payloads if ref_context else None,
+                    defer_full=mcp_snapshot is not None,
                 )
                 sys_static = "\n\n".join((native_prompt.envelope.static_prefix, _MCP_PROTOCOL))
                 context_snapshots = (incremental_snapshot, full_snapshot)
@@ -951,7 +975,8 @@ def stream(
             return replace(
                 turn,
                 messages=[{"role": "user", "content": payload}],
-                fallback_prompt=fallback,
+                fallback_prompt=fallback if isinstance(fallback, str) else "",
+                fallback_prompt_factory=fallback if callable(fallback) else None,
                 web_mcp=web_mcp,
                 app_mcp_web=web_mcp,
                 app_mcp_context=str(ctx_path) if ctx_path else "",
@@ -1099,14 +1124,17 @@ def stream(
                 if web_settings is not None
                 else stream_bound(prepare(turn_req, ""), cancel_event)
             )
+            reported_refs = None
             async with aclosing(stream_it) as events:
                 async for evt in events:
                     if ref_context and ref_payloads and evt.kind in ("session", "done"):
                         index = (0 if evt.meta.get("resumed") else 1) if evt.kind == "session" else attribution_primary
-                        profile_ids, wiki_ids = ref_payloads[index]
-                        ref_context.injected_profile.update(profile_ids)
-                        ref_context.injected_wiki.update(wiki_ids)
-                        ref_payloads.clear()
+                        if evt.kind == "session" or reported_refs is not ref_payloads[0]:
+                            refs = ref_payloads[index]
+                            profile_ids, wiki_ids = refs() if callable(refs) else refs
+                            ref_context.injected_profile.update(profile_ids)
+                            ref_context.injected_wiki.update(wiki_ids)
+                            reported_refs = ref_payloads[0]
                     if trust_turn_id and evt.kind == "step" and isinstance(evt.value, dict):
                         from backend.runtime.app_mcp import APP_MCP_NAME
 
@@ -1234,6 +1262,8 @@ def stream(
                 native_event_key = event_session_key
                 native_resumed = bool(evt.meta.get("resumed"))
                 native_context = snapshots[0 if native_resumed else 1] if snapshots else None
+                if callable(native_context):
+                    native_context = native_context()
                 native_cb_revs = event_cb_revs
                 if prefix_hash and evt.value != retired_session and native_prompt is None:
                     _save_native_session(

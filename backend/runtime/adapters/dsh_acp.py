@@ -69,6 +69,8 @@ class Connection:
         ctx.update(active=True, turn_nonce=uuid.uuid4().hex, steer_seq=0)
         if turn.safety_secret_file:
             write_private_atomic(self.secret, Path(turn.safety_secret_file).read_bytes())
+        else:
+            self.secret.unlink(missing_ok=True)
         write_private_atomic(self.context, json.dumps(ctx, ensure_ascii=False).encode())
 
     def set_steered_context(self, turn_id, text):

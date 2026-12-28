@@ -17,6 +17,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import Context
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 
 from backend.core import telemetry
 from backend.runtime import app_mcp
@@ -166,10 +167,11 @@ class CodexConnection:
             listener.listen(64)
             fd = listener.fileno()
             self.mcp_port = listener.getsockname()[1]
-            env = cli_env({**server["env"], "NEKO_APP_LISTENER_FD": str(fd),
-                           "NEKO_APP_REQUEST_LOCK": str(self.request_lock)})
+            env = with_loopback_no_proxy(cli_env({**server["env"], "NEKO_APP_LISTENER_FD": str(fd),
+                                                  "NEKO_APP_REQUEST_LOCK": str(self.request_lock)}))
             self.mcp_proc = await self.stack.enter_async_context(managed_process(
-                [server["command"], *server["args"]], workdir, env, pass_fds=(fd,), capture_stderr=True,
+                [server["command"], *server["args"]], workdir, env, pass_fds=(fd,),
+                stdout=asyncio.subprocess.DEVNULL, capture_stderr=True,
             ))
 
     def thread_config(self):
@@ -268,7 +270,7 @@ class CodexMainHost:
         self.generation = 0
         self.watcher = None
         self.stopping = False
-        self.cold_writers = {}
+        self.cold_writers: dict[str, Event] = {}
         self.cold_changed = asyncio.Event()
         self.retire_tasks = set()
 
@@ -350,7 +352,7 @@ class CodexMainHost:
     async def lease(self, identity, thread):
         while True:
             await self.lock.acquire()
-            if thread.requested_id not in self.cold_writers or self.stopping:
+            if self.stopping or not ({thread.requested_id, ""} & self.cold_writers.keys()):
                 break
             changed = self.cold_changed
             self.lock.release()
@@ -410,18 +412,50 @@ class CodexMainHost:
             self.watcher = asyncio.create_task(self._watch(conn), context=Context())
 
     async def retire_if_holding(self, thread_id, *, all_slots=False):
-        # Already serialized callers register a cold writer *before* checking
-        # the slot so a new lease cannot resume this ID during cold execution.
-        def holds(conn):
-            return conn and (all_slots or (thread_id and (
-                thread_id == conn.pending_id or thread_id in conn.held_ids
-            )))
-
-        if not holds(self.current):
-            return
         async with self.lock:
-            if holds(self.current):
-                await self.close("rebuild_cold_path")
+            await self._retire_if_holding(thread_id, all_slots=all_slots)
+
+    async def _retire_if_holding(self, thread_id, *, all_slots):
+        conn = self.current
+        if conn and (all_slots or (thread_id and (
+            thread_id == conn.pending_id or thread_id in conn.held_ids
+        ))):
+            await self.close("rebuild_cold_path")
+
+    async def claim_cold(self, sid, *, all_slots, claim):
+        # Empty key is a slot-wide fence for main chat with reuse disabled.
+        keys = {sid} if sid else set()
+        if all_slots:
+            keys.add("")
+        while True:
+            if self.stopping:
+                raise RuntimeFailure("Codex 主聊进程正在停止")
+            async with self.lock:
+                if self.stopping:
+                    raise RuntimeFailure("Codex 主聊进程正在停止")
+                if not (keys & self.cold_writers.keys()):
+                    await self._retire_if_holding(sid, all_slots=all_slots)
+                    if self.stopping:
+                        raise RuntimeFailure("Codex 主聊进程正在停止")
+                    # Cross-loop cancellation can race with completion of
+                    # retirement. Never publish a claim the caller abandoned.
+                    if claim.is_set():
+                        raise asyncio.CancelledError
+                    self.cold_writers.update(dict.fromkeys(keys, claim))
+                    return
+                changed = self.cold_changed
+            await changed.wait()
+
+    def release_cold(self, claim):
+        keys = [sid for sid, owner in self.cold_writers.items() if owner is claim]
+        if keys:
+            for sid in keys:
+                del self.cold_writers[sid]
+            self.notify_cold_changed()
+
+    def notify_cold_changed(self):
+        changed, self.cold_changed = self.cold_changed, asyncio.Event()
+        changed.set()
 
 
 _host: CodexMainHost | None = None
@@ -471,33 +505,25 @@ async def cold_writer(turn):
         yield
         return
 
-    claim = object()
-
-    async def enter():
-        if sid:
-            while sid in pool.cold_writers:
-                await pool.cold_changed.wait()
-            pool.cold_writers[sid] = claim
-        await pool.retire_if_holding(sid, all_slots=all_slots)
-
-    async def leave():
-        if sid and pool.cold_writers.get(sid) is claim:
-            del pool.cold_writers[sid]
-            pool.cold_changed.set()
-            pool.cold_changed = asyncio.Event()
-
+    claim = Event()
     try:
-        await _on_host(pool, enter())
+        await _on_host(pool, pool.claim_cold(sid, all_slots=all_slots, claim=claim))
         yield
     finally:
-        await _on_host(pool, leave())
+        claim.set()
+        if asyncio.get_running_loop() is pool.loop:
+            pool.release_cold(claim)
+        else:
+            # The release itself must not be cancellable by the caller.
+            with suppress(RuntimeError):
+                pool.loop.call_soon_threadsafe(pool.release_cold, claim)
 
 
 async def shutdown():
     global _host
     if (pool := _host) is not None:
         pool.stopping = True
-        pool.cold_changed.set()
+        pool.notify_cold_changed()
         async with pool.lock:
             await pool.close()
         await asyncio.gather(*pool.retire_tasks, return_exceptions=True)
