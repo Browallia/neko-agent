@@ -126,7 +126,6 @@ _GIT_PROXY_ADMIN_FILES = ("index",)
 # or initialize a separate repository. This shim is for discovery, not security;
 # Seatbelt still protects the originals if the shim or its overrides are bypassed.
 _GIT_PROXY_SHIM = r'''
-real_git=/usr/bin/git
 args=("$@")
 if [[ -n ${GIT_DIR+x}${GIT_COMMON_DIR+x}${GIT_WORK_TREE+x} ]]; then
     exec "$real_git" "${args[@]}"
@@ -160,6 +159,31 @@ done
 cd -- "$original" || exit 1
 exec "$real_git" "${args[@]}"
 '''
+
+_MAC_SYSTEM_GIT = Path("/usr/bin/git")
+
+
+def _mac_git_executable(scratch: Path) -> tuple[Path, Path | None]:
+    """Resolve Apple's Git outside Seatbelt, without a worker-selected toolchain."""
+    if sys.platform != "darwin":
+        return _MAC_SYSTEM_GIT, None
+    try:
+        result = subprocess.run(
+            ["/usr/bin/xcrun", "--find", "git"], cwd=scratch,
+            env={"HOME": str(scratch), "PATH": "/usr/bin:/bin"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=5, check=True,
+        )
+        git = Path(os.fsdecode(result.stdout).rstrip("\n")).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return _MAC_SYSTEM_GIT, None
+    if git == Path("/Library/Developer/CommandLineTools/usr/bin/git"):
+        return git, None  # already readable under /Library/Developer
+    if re.fullmatch(r"/Applications/Xcode[^/]*\.app/Contents/Developer/usr/bin/git", str(git)):
+        # Git's executable, dylibs, helpers and templates live under Developer/usr.
+        return git, git.parent.parent
+    return _MAC_SYSTEM_GIT, None
+
 
 _DANGER = re.compile(
     r"\b(?:mkfs(?:\.\w+)?|shutdown|reboot|poweroff|halt|init\s+[06]|telinit\s+[06]|wipefs)\b"
@@ -977,7 +1001,7 @@ class LocalTools:
         ), encoding="utf-8")
         target.chmod(0o444)
 
-    def _make_git_proxy(self, scratch: Path) -> Path | None:
+    def _make_git_proxy(self, scratch: Path, git: Path) -> Path | None:
         if self._git_common is None or self._git_admin is None:
             return None
         proxy = scratch / "git-proxy"
@@ -1003,7 +1027,7 @@ class LocalTools:
         (admin / "HEAD").write_bytes(data)
         self._write_git_proxy_config(common / "config", scratch)
         shim = proxy / "git"
-        settings = {"base": self.base, "admin": admin, "common": common}
+        settings = {"base": self.base, "admin": admin, "common": common, "real_git": git}
         shim.write_text("#!/bin/bash\n" + "".join(
             f"{key}={shlex.quote(str(value))}\n" for key, value in settings.items()
         ) + _GIT_PROXY_SHIM, encoding="utf-8")
@@ -1012,16 +1036,17 @@ class LocalTools:
 
     def _mac_command(self, scratch: Path, directory: Path):
         scratch = scratch.resolve()
-        proxy = self._make_git_proxy(scratch)
+        git, git_runtime = _mac_git_executable(scratch) if self._git_common else (_MAC_SYSTEM_GIT, None)
+        proxy = self._make_git_proxy(scratch, git)
         child = {k: self.env[k] for k in (*TOOL_ROOTS, "PATH", "LANG", "LC_ALL", "GIT_TERMINAL_PROMPT",
                  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
                  if k in self.env}
         child.update(HOME=str(scratch), TMPDIR=str(scratch), GIT_OPTIONAL_LOCKS="0")
         if proxy is not None:
             child["PATH"] = str(proxy) + os.pathsep + child["PATH"]
-        return self._mac_sandbox(scratch, directory, proxy), child
+        return self._mac_sandbox(scratch, directory, proxy, git_runtime), child
 
-    def _mac_sandbox(self, scratch, directory, proxy: Path | None = None):
+    def _mac_sandbox(self, scratch, directory, proxy: Path | None = None, git_runtime: Path | None = None):
         # Never interpolate paths into Scheme. No fallback to an unrestricted shell.
         argv = ["/usr/bin/sandbox-exec", "-D", f"WORK={self.base}", "-D", f"TEMP={scratch}"]
         profile = r"""
@@ -1047,6 +1072,8 @@ class LocalTools:
                 roots.append(Path(self.env[name]).resolve() / "bin")
         if "VOLTA_HOME" in self.env:
             roots.append(Path(self.env["VOLTA_HOME"]).resolve() / "tools")
+        if git_runtime is not None:
+            roots.append(git_runtime)
         for n, root in enumerate(roots):
             if root == Path("/") or root == Path.home() or self._is_sensitive(root, root):
                 continue
