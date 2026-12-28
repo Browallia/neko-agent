@@ -746,7 +746,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const active = useMemo(() => turns.filter((t) => !t.filed), [turns]);
   const takeovers = useMemo(() => continuationTakeovers(turns), [turns]);
   const decisions = useDecisionList();
-  const { visible: chainTurns, covered } = useMemo(() => aggregatePlans(active), [active]);
+  const { visible: chainTurns, covered, timelines } = useMemo(() => aggregatePlans(active), [active]);
   const visible = chainTurns.slice(-limit);
   const [indexing, setIndexing] = useState(false);
   const [stoppingId, setStoppingId] = useState<number>();
@@ -3757,9 +3757,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               act={(action, body) => mutate(`subtasks/${t.callback_subtask_id}/${action}`, body ?? {}, "POST")}
                             />
                           )}
-                          <PlanChain turn={t}>
+                          <PlanChain turn={t} nodes={timelines.get(t.id)} onDraft={text => {
+                            setDraft(prev => prev ? `${prev}\n${text}` : text);
+                            input.current?.focus();
+                          }}>
                             <ContinuationBanner turn={t} />
-                          {t.continuation_meta?.subtasks.map(task => (
+                          {(timelines.get(t.id) ?? t.continuation_meta?.subtasks)?.map(task => (
                             <CallbackDelivery key={task.id} id={task.id} meta={task.callback_meta}
                               executionLabel={tr("查看 #{0} 执行轨迹", task.id)}
                               reportPath={task.report_path} reportChars={task.report_chars}

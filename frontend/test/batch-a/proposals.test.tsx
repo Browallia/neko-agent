@@ -42,3 +42,35 @@ test("one chain summary retains pending gates and hides historical callbacks", (
   expect(container.querySelector("details")!.open).toBe(false);
   act(() => root.unmount());
 });
+
+test("relay groups plan hops once, keeps role sessions separate and drafts actions", () => {
+  const tasks = [1, 2, 3, 4].map(id => ({
+    id, status: "done", task_mode: id % 2 ? "execute" : "review", target_provider: "provider",
+    target_model: id % 2 ? "model-a" : "model-b", resume_from_subtask_id: id > 2 ? id - 2 : null,
+    handoff: `delivery-${id}`,
+  }));
+  const turns = [0, 1].map(i => ({ id: i + 5, continuation_meta: {
+    plan_id: i + 1, root_plan_id: 1, completed_at: "now", subtasks: tasks.slice(i * 2, i * 2 + 2).reverse(),
+  } } as Turn));
+  const { timelines } = aggregatePlans(turns);
+  expect([...timelines.keys()]).toEqual([6]);
+  const drafts: string[] = [];
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  act(() => root.render(<PlanChain turn={turns[1]} nodes={timelines.get(6)} onDraft={text => drafts.push(text)}>
+    details
+  </PlanChain>));
+  const items = [...container.querySelectorAll("li")].map(li => li.textContent);
+  expect(items).toHaveLength(4);
+  expect(items[0]).toContain("model-a");
+  expect(items[1]).toContain("评审");
+  expect(items[1]).toContain("独立会话");
+  expect(items[2]).toContain("续接 #1");
+  expect(items[3]).toContain("续接 #2");
+  expect(items[3]).toContain("delivery-4");
+  act(() => container.querySelectorAll("button").forEach(button => button.click()));
+  expect(drafts[0]).toContain("#3");
+  expect(drafts[1]).toContain("#4");
+  expect(drafts[1]).toContain("fresh_session=true");
+  act(() => root.unmount());
+});

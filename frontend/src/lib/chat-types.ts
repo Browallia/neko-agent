@@ -239,6 +239,7 @@ export type CallbackMeta = {
 };
 
 export type ContinuationMeta = {
+  root_plan_id?: number;
   event_summary?: string;
   plan_id: number;
   trigger_mode: "all_done" | "all_succeeded";
@@ -257,6 +258,10 @@ export type ContinuationMeta = {
     delivery_status?: CallbackStatus;
     blocker_kind?: BlockerKind | null;
     closeout?: { status?: string | null; risk?: string | null };
+    target_provider?: string;
+    target_model?: string;
+    resume_from_subtask_id?: number | null;
+    handoff?: string;
     task_mode?: string;
     sandbox?: string | null;
     callback_status: CallbackStatus;
@@ -382,6 +387,7 @@ export type Turn = {
   attention_cards?: AttentionCard[];
   steer_status?: "queued" | "running" | "merged" | "done" | null;
   merged_into_id?: number | null;
+  pipeline_nodes?: Record<number, ContinuationMeta["subtasks"][number]>;
   continuation_meta?: ContinuationMeta | null;
   morning_briefing?: MorningBriefing | null;
   delivery_event?: WatchNotice | null;

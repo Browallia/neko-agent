@@ -13,3 +13,11 @@
   .restart-notice .pill, .proposal-row button { white-space: normal; max-width: 100%; }
   .proposal-row .dc-option-row { min-width: 0; flex-wrap: wrap; }
 }
+.relay-flow { list-style: none; margin: .9rem .4rem; padding: 0; font-size: .88rem; }
+.relay-flow li { position: relative; padding: 0 0 .9rem 1rem; border-inline-start: 1px solid currentColor; }
+.relay-flow li:last-child { border-color: transparent; padding-bottom: 0; }
+.relay-flow li::before { content: ""; position: absolute; inset: .38rem auto auto -.24rem; width: .44rem; height: .44rem; border-radius: 50%; background: currentColor; }
+.relay-flow small { display: inline-block; margin-inline-start: .5rem; opacity: .8; }
+.relay-flow p { margin: .25rem 0 0; opacity: .85; }
+.relay-actions { display: flex; gap: .5rem; flex-wrap: wrap; margin-bottom: .75rem; }
+.relay-actions button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
