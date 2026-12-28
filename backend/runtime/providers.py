@@ -2,13 +2,10 @@
 
 import asyncio
 import json
-import os
 import re
 import secrets
 import subprocess
-import tempfile
 from dataclasses import dataclass
-from pathlib import Path
 from threading import Lock
 from typing import Literal
 
@@ -16,7 +13,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, SecretStr
 
-from backend.core import config
+from backend.core import config, fs_security, process_control
 from backend.runtime import quotas, runners
 from backend.runtime.adapters import dsh_acp, dsh_config
 
@@ -71,22 +68,7 @@ def persist(value: str):
             else:
                 data.pop(KEY, None)
             if data:
-                with tempfile.NamedTemporaryFile(
-                    dir=root,
-                    mode="w",
-                    encoding="utf8",
-                    prefix=".secrets.",
-                    delete=False,
-                ) as f:
-                    temp = Path(f.name)
-                    try:
-                        os.chmod(temp, 0o600)
-                        json.dump(data, f)
-                        f.flush()
-                        os.fsync(f.fileno())
-                        temp.replace(path)
-                    finally:
-                        temp.unlink(missing_ok=True)
+                fs_security.atomic_write_text(path, json.dumps(data), private=True)
             else:
                 path.unlink(missing_ok=True)
         except (ValueError, OSError):
@@ -344,7 +326,7 @@ async def login(provider: Provider, body: Login, response: Response):
                     stdout=subprocess.PIPE if manual else subprocess.DEVNULL,
                     stderr=subprocess.STDOUT,
                     env=cli_env(),
-                    start_new_session=True,
+                    **process_control.subprocess_isolation_kwargs(),
                 )
             except OSError:
                 raise HTTPException(502, "无法启动登录，请检查 CLI") from None

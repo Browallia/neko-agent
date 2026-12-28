@@ -90,15 +90,13 @@ def git_target(root, old, manifest, metadata, *, allow_current_commit=False):
 
 
 def replace_link(link, destination):
+    from backend.core import fs_security
+
     with tempfile.TemporaryDirectory(dir=link.parent) as scratch:
         candidate = Path(scratch) / "link"
         candidate.symlink_to(os.path.relpath(destination, link.parent), target_is_directory=True)
         candidate.replace(link)
-        parent = os.open(link.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(parent)
-        finally:
-            os.close(parent)
+        fs_security.fsync_dir(link.parent)
 
 
 def preflight(project, python, manifest, home):

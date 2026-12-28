@@ -273,7 +273,7 @@ def read_package(source, *, builtins, config_path, vault, validate_values):
     if palettes is not None:
         saved = theme_uploads.read_config(config_path.parents[2], plugin_id)
     else:
-        saved = json.loads(config_path.read_text()) if config_path.exists() else {}
+        saved = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
     if not isinstance(saved, dict):
         raise ValueError("无效的插件配置")
     fields = manifest.get("config_schema", EMPTY_SCHEMA).get("properties", {})
@@ -479,19 +479,19 @@ def save_config(package, cfg, encoded, values, *, vault, config_path):
         mode="w", encoding="utf-8", dir=path.parent, delete=False
     ) as file:
         temporary = Path(file.name)
+        file.write(encoded)
+        file.flush()
+    try:
+        if values != package.secrets:
+            vault.write_fields(package.id, values)
         try:
-            file.write(encoded)
-            file.flush()
+            temporary.replace(path)
+        except OSError:
             if values != package.secrets:
-                vault.write_fields(package.id, values)
-            try:
-                temporary.replace(path)
-            except OSError:
-                if values != package.secrets:
-                    vault.write_fields(package.id, package.secrets)
-                raise
-        finally:
-            temporary.unlink(missing_ok=True)
+                vault.write_fields(package.id, package.secrets)
+            raise
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def prepare_directory(directory, builtins, copy_builtin):

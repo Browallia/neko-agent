@@ -13,7 +13,9 @@ import uuid
 import zlib
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 
+from backend.core import fs_security
 from backend.core.media import MediaError, bitmap_info
 
 from .manifest import PLUGIN_ID
@@ -29,7 +31,7 @@ MAX_BYTES = 32 * SLOT_BYTES
 GLOBAL_BYTES = 128 * SLOT_BYTES
 ASSET_ID = re.compile(r"usr_[a-f0-9]{24}\.(?:png|jpg|webp)")
 TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
-DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
 def user_id(ref):
@@ -154,6 +156,24 @@ def _jpeg_container(data):
 
 @contextmanager
 def directory(root, parts, *, create=False):
+    if fs_security.IS_WINDOWS:
+        cursor = Path(root).resolve()
+        if fs_security.is_symlink_or_reparse(Path(root)):
+            raise PermissionError("图片目录不可用")
+        for part in parts:
+            cursor = cursor / part
+            if fs_security.is_symlink_or_reparse(cursor):
+                raise PermissionError("图片目录不可用")
+            if create:
+                cursor.mkdir(mode=0o700, exist_ok=True)
+            elif not cursor.exists():
+                raise FileNotFoundError(str(cursor))
+            elif not cursor.is_dir():
+                raise NotADirectoryError(str(cursor))
+            if not fs_security.is_owned_by_current_user(cursor):
+                raise PermissionError("图片目录不可用")
+        yield cursor
+        return
     fd = os.open(root, DIR_FLAGS)
     try:
         for part in parts:
@@ -180,6 +200,17 @@ def _parts(plugin_id):
 
 @contextmanager
 def _regular(fd, name, limit, size=None):
+    if isinstance(fd, Path):
+        target = fd / name
+        entry = fs_security.open_regular_nofollow(target, os.O_RDONLY)
+        with os.fdopen(entry, "rb") as file:
+            meta = os.fstat(file.fileno())
+            if (not stat.S_ISREG(meta.st_mode)
+                    or not fs_security.is_owned_by_current_user(fd=file.fileno(), info=meta)
+                    or not 0 < meta.st_size <= limit or (size is not None and meta.st_size != size)):
+                raise OSError("图片文件不可用")
+            yield file
+        return
     entry = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
     with os.fdopen(entry, "rb") as file:
         meta = os.fstat(file.fileno())
@@ -190,6 +221,9 @@ def _regular(fd, name, limit, size=None):
 
 
 def _atomic(fd, name, data):
+    if isinstance(fd, Path):
+        fs_security.atomic_write_bytes(fd / name, data, private=True)
+        return
     temp = f".tmp-{uuid.uuid4().hex}"
     entry = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
     try:
@@ -204,6 +238,9 @@ def _atomic(fd, name, data):
 
 
 def _unlink(fd, name):
+    if isinstance(fd, Path):
+        fs_security.unlink_force(fd / name)
+        return
     try:
         os.unlink(name, dir_fd=fd)
     except FileNotFoundError:
@@ -330,18 +367,28 @@ def delete(root, plugin_id, key):
         items.pop(key, None)
         _atomic(fd, "index.json", json.dumps(items, ensure_ascii=False).encode())
         _unlink(blobs, key)
-        os.fsync(blobs)
+        if not isinstance(blobs, Path):
+            os.fsync(blobs)
         return _available(blobs, items)
 
 
 def purge(root, plugin_id):
     try:
         with directory(root, _parts(plugin_id)[:-1]) as fd:
-            if stat.S_ISDIR(os.stat("theme_uploads", dir_fd=fd, follow_symlinks=False).st_mode):
-                shutil.rmtree("theme_uploads", dir_fd=fd)
+            if isinstance(fd, Path):
+                target = fd / "theme_uploads"
+                if not target.exists() and not target.is_symlink():
+                    raise FileNotFoundError(str(target))
+                if not fs_security.is_symlink_or_reparse(target) and target.is_dir():
+                    shutil.rmtree(target)
+                else:
+                    fs_security.unlink_force(target)
             else:
-                os.unlink("theme_uploads", dir_fd=fd)
-            os.fsync(fd)
+                if stat.S_ISDIR(os.stat("theme_uploads", dir_fd=fd, follow_symlinks=False).st_mode):
+                    shutil.rmtree("theme_uploads", dir_fd=fd)
+                else:
+                    os.unlink("theme_uploads", dir_fd=fd)
+                os.fsync(fd)
     except FileNotFoundError:
         pass
 
@@ -366,7 +413,12 @@ def clean(root):
                     for entry in os.listdir(fd):
                         if (re.fullmatch(r"\.tmp-[a-f0-9]{32}", entry)
                                 or path[-1] == "blobs" and ASSET_ID.fullmatch(entry) and entry not in indexed):
-                            if os.stat(entry, dir_fd=fd, follow_symlinks=False).st_mtime < time.time() - 300:
+                            st = (
+                                (fd / entry).lstat()
+                                if isinstance(fd, Path)
+                                else os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                            )
+                            if st.st_mtime < time.time() - 300:
                                 _unlink(fd, entry)
             except (OSError, ValueError):
                 continue

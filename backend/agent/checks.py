@@ -48,6 +48,8 @@ def configured():
         spec = json.loads(os.getenv("HUB_CLI_CHECKS", "{}"))
     except ValueError:
         return {}
+    from backend.core import fs_security
+
     approved = {}
     if isinstance(spec, dict):
         for raw, names in spec.items():
@@ -57,9 +59,12 @@ def configured():
                 or not isinstance(names, list)
                 or not path.is_file()
                 or not os.access(path, os.X_OK)
-                or path.is_symlink()
-                or path.stat().st_mode & 0o022
+                or fs_security.is_symlink_or_reparse(path)
             ):
+                continue
+            try:
+                fs_security.verify_private_path(path, secret=False, is_dir=False)
+            except (OSError, ValueError):
                 continue
             if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]{0,79}", path.name):
                 continue

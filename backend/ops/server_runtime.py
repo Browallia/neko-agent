@@ -1,12 +1,9 @@
 """Private runtime files shared by the launcher and the restart controller."""
 
-import fcntl
 import json
 import os
 import shlex
 import stat
-import subprocess
-import tempfile
 import tomllib
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -14,6 +11,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from backend.core import file_lock, fs_security, process_control
 from backend.version import VERSION as VERSION
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -46,42 +44,37 @@ def load_environment():
 @contextmanager
 def private_config(path, *, secret=True):
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = fs_security.open_regular_nofollow(path, os.O_RDONLY)
     except FileNotFoundError:
         yield None
         return
     with os.fdopen(fd, encoding="utf-8") as source:
         info = os.fstat(source.fileno())
-        forbidden = 0o077 if secret else 0o022
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & forbidden:
-            raise ValueError(f"{path.name} requires an owner-controlled regular file")
+        try:
+            fs_security.verify_private_path(
+                Path(path), info=info, fd=source.fileno(), secret=secret, is_dir=False
+            )
+        except ValueError as exc:
+            raise ValueError(f"{Path(path).name} requires an owner-controlled regular file") from exc
         yield source
 
 
 def runtime_dir(root):
-    path = root / "runtime"
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise ValueError("runtime directory must be private and owned by the current user")
-    return path
+    path = Path(root) / "runtime"
+    try:
+        return fs_security.ensure_private_dir(path)
+    except ValueError as exc:
+        raise ValueError("runtime directory must be private and owned by the current user") from exc
 
 
 def lock_file(path):
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError(f"{path.name} requires an owner-controlled regular file")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
+    return file_lock.open_exclusive_lock_file(Path(path), blocking=False)
 
 
 def append_log(path):
-    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    fd = fs_security.open_regular_nofollow(
+        Path(path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600
+    )
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         os.close(fd)
         raise ValueError("server log requires a regular file")
@@ -93,21 +86,9 @@ def read_json(path):
 
 
 def write_json(path, value):
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
-        temp = Path(out.name)
-        try:
-            json.dump(value, out, ensure_ascii=True)
-            out.write("\n")
-            out.flush()
-            os.fsync(out.fileno())
-            temp.replace(path)
-            parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(parent)
-            finally:
-                os.close(parent)
-        finally:
-            temp.unlink(missing_ok=True)
+    fs_security.atomic_write_text(
+        Path(path), json.dumps(value, ensure_ascii=True) + "\n", private=True
+    )
 
 
 @contextmanager
@@ -193,19 +174,12 @@ def launch_policy(root):
         raise ValueError("NEKO_RESTART_MODE must be auto, supervised or standalone")
     if setting == "standalone":
         return setting, []
-    try:
-        parent = subprocess.run(
-            ["ps", "-o", "comm=", "-p", str(os.getppid())],
-            capture_output=True, text=True, check=False,
-        ).stdout.strip()
-    except FileNotFoundError:
-        parent = ""
-    manager = Path(parent).name
+    manager = process_control.parent_process_name()
     if manager == "runsv":
         return "supervised", []
     supervised = (
         os.getpid() == 1
-        or manager in {"supervisord", "containerd-shim", "tini", "dumb-init"}
+        or manager in {"supervisord", "containerd-shim", "tini", "dumb-init", "winsw.exe", "nssm.exe", "services.exe"}
         or (manager == "systemd" and os.getppid() != 1)
         or any(os.getenv(key) for key in ("INVOCATION_ID", "SUPERVISOR_ENABLED", "KUBERNETES_SERVICE_HOST"))
         or os.getenv("XPC_SERVICE_NAME", "0") not in {"", "0"}

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import logging
 import os
+import secrets
 import signal
 import sys
 import tempfile
@@ -12,7 +13,7 @@ from pathlib import Path
 
 import uvicorn
 
-from backend.core import auth_token, devices, events, network_addresses
+from backend.core import auth_token, devices, events, fs_security, network_addresses
 from backend.ops import server_ctl, update_gate
 from backend.ops import server_runtime as runtime
 from backend.ops.terminal_qr import render_terminal_qr
@@ -109,14 +110,29 @@ def emit_startup_output(app_obj, *, host: str, port: int, token_cfg: auth_token.
 
 
 class Server(uvicorn.Server):
-    def __init__(self, config, control_path, runtime_path, policy, *, on_started=None, app_obj=None):
+    def __init__(
+        self,
+        config,
+        control_path,
+        runtime_path,
+        policy,
+        *,
+        on_started=None,
+        app_obj=None,
+        control_secret: str | None = None,
+    ):
         super().__init__(config)
         self.control_path = control_path
         self.runtime_path = runtime_path
         self.policy = policy
         self.on_started = on_started
         self.app_obj = app_obj
+        self.control_secret = control_secret
         self.loop: asyncio.AbstractEventLoop | None = None
+
+    def request_graceful_stop(self) -> None:
+        events.begin_shutdown()
+        self.should_exit = True
 
     async def serve(self, sockets=None):
         self.loop = asyncio.get_running_loop()
@@ -124,10 +140,11 @@ class Server(uvicorn.Server):
 
     @contextmanager
     def capture_signals(self):
-        # Let the launcher finish cleaning up its Unix socket before process exit.
-        handlers = {
-            sig: signal.signal(sig, self.handle_exit) for sig in (signal.SIGTERM, signal.SIGINT)
-        }
+        # Let the launcher finish cleaning up its control endpoint before process exit.
+        sigs = [signal.SIGTERM, signal.SIGINT]
+        if hasattr(signal, "SIGBREAK"):
+            sigs.append(signal.SIGBREAK)
+        handlers = {sig: signal.signal(sig, self.handle_exit) for sig in sigs}
         try:
             yield
         finally:
@@ -146,17 +163,41 @@ class Server(uvicorn.Server):
         super().handle_exit(sig, frame)
 
     async def startup(self, sockets=None):
-        await super().startup(sockets)
-        if self.started:
+        use_tcp_control = self.control_path is None or fs_security.IS_WINDOWS
+        if use_tcp_control:
+            self.control = await asyncio.start_server(
+                self.handle_control, host="127.0.0.1", port=0, limit=4096,
+            )
+            port = self.control.sockets[0].getsockname()[1]
+            if self.app_obj is not None and isinstance(
+                getattr(self.app_obj.state, "server_launch", None), dict
+            ):
+                self.app_obj.state.server_launch["control_port"] = port
+            try:
+                await super().startup(sockets)
+            except BaseException:
+                self.control.close()
+                await self.control.wait_closed()
+                self.control = None
+                raise
+            if not self.started:
+                self.control.close()
+                await self.control.wait_closed()
+                self.control = None
+                return
+        else:
+            await super().startup(sockets)
+            if not self.started:
+                return
             self.control = await asyncio.start_unix_server(
                 self.handle_control, path=self.control_path, limit=4096,
             )
-            await server_ctl.resume_external(self.runtime_path)
-            if self.on_started is not None:
-                try:
-                    self.on_started()
-                except Exception:
-                    logger.warning("启动横幅输出失败，将继续运行服务", exc_info=True)
+        await server_ctl.resume_external(self.runtime_path)
+        if self.on_started is not None:
+            try:
+                self.on_started()
+            except Exception:
+                logger.warning("启动横幅输出失败，将继续运行服务", exc_info=True)
 
     async def shutdown(self, sockets=None):
         events.begin_shutdown()
@@ -167,7 +208,15 @@ class Server(uvicorn.Server):
         await super().shutdown(sockets)
 
     async def handle_control(self, reader, writer):
-        await server_ctl.handle_control(self.runtime_path, self.policy, reader, writer, app=self.app_obj)
+        await server_ctl.handle_control(
+            self.runtime_path,
+            self.policy,
+            reader,
+            writer,
+            app=self.app_obj,
+            control_secret=self.control_secret,
+            on_stop=self.request_graceful_stop,
+        )
 
 
 def main():
@@ -195,11 +244,25 @@ def main():
                 break
             os.close(fd)
         stack.callback(os.close, fd)
-        control = path / "control.sock"
-        if len(os.fsencode(control)) >= 100:
-            control = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="neko-"))) / "ctl"
-        control.unlink(missing_ok=True)
-        stack.callback(control.unlink, missing_ok=True)
+        control_secret: str | None = None
+        control_launch: dict[str, object]
+        if fs_security.IS_WINDOWS:
+            control = None
+            control_secret = secrets.token_hex(32)
+            secret_path = path / "control.secret"
+            fs_security.atomic_write_text(secret_path, control_secret + "\n", private=True)
+            stack.callback(fs_security.unlink_force, secret_path)
+            control_launch = {
+                "control_host": "127.0.0.1",
+                "control_secret_file": str(secret_path),
+            }
+        else:
+            control = path / "control.sock"
+            if len(os.fsencode(control)) >= 100:
+                control = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="neko-"))) / "ctl"
+            control.unlink(missing_ok=True)
+            stack.callback(control.unlink, missing_ok=True)
+            control_launch = {"control_socket": str(control)}
         policy = runtime.launch_policy(root)
         import backend.app as app_module
 
@@ -227,13 +290,14 @@ def main():
             ],
             "log_file": str(root / "server.log"),
             "managed_by": "standalone" if policy[0] == "standalone" else "external",
-            "control_socket": str(control),
+            **control_launch,
         }
         server = Server(uvicorn.Config(
             app, host=args.host, port=args.port, proxy_headers=False, workers=1,
             timeout_graceful_shutdown=args.timeout_graceful_shutdown, lifespan="on",
         ), control, path, policy,
             app_obj=app,
+            control_secret=control_secret,
             on_started=lambda: emit_startup_output(
                 app, host=args.host, port=args.port, token_cfg=token_cfg, lan=lan,
             ),

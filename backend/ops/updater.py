@@ -16,7 +16,7 @@ from threading import Thread
 
 import httpx
 
-from backend.core import storage
+from backend.core import fs_security, process_control, storage
 from backend.core.public_network import PublicNetworkError
 from backend.ops import release, server_ctl, update_deploy, update_gate
 from backend.ops import server_runtime as runtime
@@ -101,11 +101,10 @@ def release_admission(path, tx, old):
 
 
 def snapshot(path, tx, name):
-    backups = path.parent / "backups"
-    backups.mkdir(mode=0o700, exist_ok=True)
-    info = backups.lstat()
-    if backups.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise UpdateError("upgrade backups require a private directory")
+    try:
+        backups = fs_security.ensure_private_dir(path.parent / "backups")
+    except ValueError as exc:
+        raise UpdateError("upgrade backups require a private directory") from exc
     dst = backups / f'{name}-{tx["id"]}.sqlite3'
     storage.backup_database(dst)
     return str(dst)
@@ -128,7 +127,7 @@ def stop_for_cutover(path, old, policy, state, *, launch):
     try:
         hook = subprocess.Popen(
             policy[1], cwd=launch["cwd"], stdin=subprocess.DEVNULL,
-            start_new_session=True,
+            **process_control.subprocess_isolation_kwargs(),
         )
     except OSError:
         raise UpdateError("could not execute configured restart hook") from None
@@ -448,10 +447,23 @@ def launch(path, root, command, *, expected=None, wait=False):
             if command == "apply" or tx is not previous:
                 save(path, tx, tx["status"])
             try:
+                if process_control.IS_WINDOWS:
+                    fd_arg = "reacquire"
+                    spawn_kwargs = {
+                        **process_control.subprocess_isolation_kwargs(detached=True),
+                        "close_fds": True,
+                    }
+                else:
+                    fd_arg = str(fd)
+                    spawn_kwargs = {
+                        "start_new_session": True,
+                        "pass_fds": (fd,),
+                        "close_fds": True,
+                    }
                 child = subprocess.Popen(
-                    [interpreter, "-m", "backend.ops.updater", "_worker", str(fd), command, expected or ""],
+                    [interpreter, "-m", "backend.ops.updater", "_worker", fd_arg, command, expected or ""],
                     cwd=root, env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-                    start_new_session=True, pass_fds=(fd,), close_fds=True,
+                    **spawn_kwargs,
                 )
             except OSError:
                 if command == "apply":
@@ -487,11 +499,15 @@ def status(path):
 
 def main():
     if sys.argv[1:2] == ["_worker"]:
-        fd, command, expected = sys.argv[2:]
+        fd_arg, command, expected = sys.argv[2:]
+        rt = runtime.runtime_dir(runtime.agent_home())
+        if fd_arg == "reacquire":
+            with lock(rt, "update.lock", timeout=2):
+                return worker(rt, Path.cwd(), command, expected)
         try:
-            return worker(runtime.runtime_dir(runtime.agent_home()), Path.cwd(), command, expected)
+            return worker(rt, Path.cwd(), command, expected)
         finally:
-            os.close(int(fd))
+            os.close(int(fd_arg))
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("check", "apply", "rollback", "status"))

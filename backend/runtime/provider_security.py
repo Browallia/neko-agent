@@ -4,7 +4,6 @@ import json
 import os
 import re
 import stat
-from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -73,27 +72,15 @@ def credential_env(name):
 
 
 def catalog(path):
+    from backend.core import fs_security
+
     path = Path(path)
-    if not path.is_absolute() or ".." in path.parts or path.is_symlink():
+    if not path.is_absolute() or ".." in path.parts or fs_security.is_symlink_or_reparse(path):
         raise ValueError("catalog must be an absolute regular file")
     path = path.parent.resolve(strict=True) / path.name
     limit = 2 * 1024 * 1024
-    with ExitStack() as stack:
-        # Traverse components by directory descriptor to reject symlink swaps before open().
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        fd = os.open(path.anchor, flags)
-        stack.callback(os.close, fd)
-        for part in path.parts[1:-1]:
-            fd = os.open(part, flags, dir_fd=fd)
-            stack.callback(os.close, fd)
-        f = stack.enter_context(
-            os.fdopen(
-                os.open(
-                    path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd
-                ),
-                "rb",
-            )
-        )
+    relative = Path(*path.parts[1:])
+    with fs_security.open_confined_regular(Path(path.anchor), relative, writing=False) as f:
         info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise ValueError("invalid catalog file")

@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 
+from backend.core import fs_security
 from backend.plugins.manifest import PLUGIN_ID
 
 _lock = RLock()
@@ -77,6 +78,13 @@ class SecretStore:
 
     @contextmanager
     def directory(self):
+        if fs_security.IS_WINDOWS:
+            if fs_security.is_symlink_or_reparse(self.path):
+                raise ValueError("无效的插件凭证目录")
+            self.path.mkdir(mode=0o700, exist_ok=True)
+            fs_security.protect_private_path(self.path, is_dir=True)
+            yield self.path
+            return
         self.path.mkdir(mode=0o700, exist_ok=True)
         fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -93,15 +101,25 @@ class SecretStore:
 
     @staticmethod
     def read_file(directory, name):
-        fd = os.open(
-            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-        )
-        with os.fdopen(fd, encoding="utf-8") as file:
-            info = os.fstat(file.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError("无效的插件凭证文件")
-            os.fchmod(file.fileno(), 0o600)
-            data = json.load(file)
+        if isinstance(directory, Path):
+            target = directory / name
+            fd = fs_security.open_regular_nofollow(target, os.O_RDONLY)
+            with os.fdopen(fd, encoding="utf-8") as file:
+                info = os.fstat(file.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("无效的插件凭证文件")
+                fs_security.protect_private_fd(file.fileno(), target, is_dir=False)
+                data = json.load(file)
+        else:
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+            )
+            with os.fdopen(fd, encoding="utf-8") as file:
+                info = os.fstat(file.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("无效的插件凭证文件")
+                os.fchmod(file.fileno(), 0o600)
+                data = json.load(file)
         if not isinstance(data, dict) or any(
             not isinstance(v, str) or not v for v in data.values()
         ):
@@ -142,6 +160,15 @@ class SecretStore:
                 self.read_file(directory, name)
             except FileNotFoundError:
                 pass
+            if isinstance(directory, Path):
+                target = directory / name
+                if not values:
+                    fs_security.unlink_force(target)
+                    return
+                fs_security.atomic_write_text(
+                    target, json.dumps(values, ensure_ascii=False), private=True
+                )
+                return
             if not values:
                 try:
                     os.unlink(name, dir_fd=directory)

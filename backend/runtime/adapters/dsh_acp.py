@@ -77,7 +77,7 @@ class Connection:
 
     def set_steered_context(self, turn_id, text):
         if self.context is not None:
-            data = json.loads(self.context.read_text())
+            data = json.loads(self.context.read_text(encoding="utf-8"))
             data["turn"]["id"] = turn_id
             data["turn"]["content"] = text
             path = self.context.with_suffix(".new")

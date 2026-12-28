@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import logging
 import os
@@ -12,13 +11,13 @@ import secrets
 import stat
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
 
-from backend.core import config
+from backend.core import config, file_lock, fs_security
 from backend.knowledge.router import SECRET
 from backend.runtime.step_summary import redact_sensitive
 
@@ -31,7 +30,7 @@ MEDIA_ID = re.compile(r"img_[0-9a-f]{32}")
 _STORED_PATH = re.compile(r"[0-9]{8}/img_[0-9a-f]{32}\.(?:png|jpg|webp|gif)")
 _PRIVATE_PARTS = {"secrets", "credentials", "plugin_secrets"}
 _PRIVATE_SUFFIXES = {".sqlite", ".sqlite3", ".db", ".env", ".pem", ".key"}
-_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 logger = logging.getLogger(__name__)
 
 
@@ -72,7 +71,10 @@ def source_roots(*workdirs: Path) -> dict[Path, Path]:
     if isinstance(extra, list):
         roots.extend(
             Path(entry).expanduser() for entry in extra
-            if isinstance(entry, str) and entry.startswith(("/", "~/"))
+            if isinstance(entry, str) and (
+                entry.startswith(("/", "~/"))
+                or (fs_security.IS_WINDOWS and Path(entry).is_absolute())
+            )
         )
     roots.extend(workdirs)
     home_alias = Path.home()
@@ -120,7 +122,9 @@ def source_roots(*workdirs: Path) -> dict[Path, Path]:
 
 
 def parse_source_path(raw: str, workdir: Path) -> Path:
-    if not isinstance(raw, str) or not raw or len(raw) > 4096 or "\x00" in raw or re.match(r"^[a-zA-Z][\w+.-]*:", raw):
+    if not isinstance(raw, str) or not raw or len(raw) > 4096 or "\x00" in raw or re.match(r"^[a-zA-Z][\w+.-]+:", raw):
+        raise MediaError("图片路径无效")
+    if re.match(r"^[a-zA-Z]:", raw) and not (fs_security.IS_WINDOWS and Path(raw).is_absolute()):
         raise MediaError("图片路径无效")
     path = Path(raw)
     if ".." in path.parts or (raw.startswith("~") and not raw.startswith("~/")):
@@ -147,7 +151,20 @@ def _source_location(path, allowed_roots):
     return root, relative
 
 
-def _open_directory(trusted_root: Path, parts=()) -> int:
+def _open_directory(trusted_root: Path, parts=()) -> int | Path:
+    if fs_security.IS_WINDOWS:
+        cursor = trusted_root.resolve()
+        if fs_security.is_symlink_or_reparse(trusted_root):
+            raise OSError("directory must not be a symlink")
+        for part in parts:
+            cursor = cursor / part
+            if fs_security.is_symlink_or_reparse(cursor):
+                raise OSError("directory must not be a symlink")
+            if not cursor.exists():
+                raise FileNotFoundError(str(cursor))
+            if not cursor.is_dir():
+                raise NotADirectoryError(str(cursor))
+        return cursor
     fd = os.open(trusted_root, _DIRECTORY_FLAGS)
     try:
         for part in parts:
@@ -161,6 +178,20 @@ def _open_directory(trusted_root: Path, parts=()) -> int:
 
 
 def _open_regular(root: Path, relative: Path) -> tuple[BinaryIO, os.stat_result]:
+    if fs_security.IS_WINDOWS:
+        root_real = root.resolve()
+        target = fs_security._check_confined_components(root_real, relative, create_parents=False)
+        fd = fs_security.open_regular_nofollow(target, os.O_RDONLY)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise MediaError("只能导入普通图片文件")
+            if not fs_security._final_path_for_fd(fd).is_relative_to(root_real):
+                raise MediaError("图片路径不在允许的目录内")
+            return os.fdopen(fd, "rb"), info
+        except BaseException:
+            os.close(fd)
+            raise
     with _directory(root, relative.parts[:-1]) as directory:
         fd = os.open(relative.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
         try:
@@ -303,7 +334,7 @@ def open_stored(row):
     if not _STORED_PATH.fullmatch(path) or not extension or not path.endswith("." + extension):
         raise MediaError("图片存储记录无效")
     file, info = _open_regular(config.ROOT.resolve(), Path("media") / path)
-    if info.st_uid != os.getuid() or info.st_size != row["size_bytes"]:
+    if not fs_security.is_owned_by_current_user(fd=file.fileno(), info=info) or info.st_size != row["size_bytes"]:
         file.close()
         raise MediaError("图片存储记录无效")
     return file
@@ -314,7 +345,7 @@ class StagedImage:
     id: str
     relative: Path
     temporary: str
-    directory: int
+    directory: int | Path
     name: str
     caption: str
     mime: str
@@ -335,7 +366,9 @@ def stage_image(source_path, *, allowed_roots, workdir, caption="", fresh_since=
     except OSError as exc:
         raise MediaError("无法安全打开图片文件") from exc
     with file:
-        if (require_owner or is_shared_tmp(root / relative)) and info.st_uid != os.getuid():
+        if (require_owner or is_shared_tmp(root / relative)) and not fs_security.is_owned_by_current_user(
+            fd=file.fileno(), info=info
+        ):
             raise MediaError("图片文件必须属于当前用户")
         if fresh_since is not None and info.st_mtime < fresh_since:
             raise MediaError("图片文件早于本次任务")
@@ -361,6 +394,30 @@ def stage_image(source_path, *, allowed_roots, workdir, caption="", fresh_since=
         caption = "[已隐藏]"
     relative = Path(stamp.strftime("%Y%m%d")) / f"{media_id}.{extension}"
     trusted_home = config.ROOT.resolve()
+    temporary = ".import-" + media_id.removeprefix("img_")
+    if fs_security.IS_WINDOWS:
+        media_dir = trusted_home / "media"
+        day_dir = media_dir / relative.parent.name
+        for d in (media_dir, day_dir):
+            if fs_security.is_symlink_or_reparse(d):
+                raise MediaError("媒体目录不能是符号链接")
+            d.mkdir(mode=0o700, exist_ok=True)
+        temp_path = day_dir / temporary
+        fd = fs_security.open_regular_nofollow(
+            temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+        )
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            fs_security.protect_private_path(temp_path, is_dir=False)
+            del data
+            yield StagedImage(media_id, relative, temporary, day_dir, name, caption,
+                              mime, size, width, height, digest, stamp.isoformat())
+        finally:
+            fs_security.unlink_force(temp_path)
+        return
     with _directory(trusted_home) as home:
         try:
             os.mkdir("media", mode=0o700, dir_fd=home)
@@ -372,12 +429,10 @@ def stage_image(source_path, *, allowed_roots, workdir, caption="", fresh_since=
         except FileExistsError:
             pass
     with _directory(trusted_home, ("media", relative.parent.name)) as directory:
-        temporary = ".import-" + media_id.removeprefix("img_")
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
         with os.fdopen(fd, "wb") as file:
             try:
-                flock = fcntl.LOCK_EX | fcntl.LOCK_NB
-                fcntl.flock(file, flock)
+                file_lock.lock_fd(file.fileno(), blocking=False)
                 file.write(data)
                 file.flush()
                 os.fsync(file.fileno())
@@ -401,10 +456,13 @@ def commit_image(db, image: StagedImage, *, message_id=None, subtask_id=None):
         "SELECT * FROM reply_media WHERE sha256=? GROUP BY rel_path ORDER BY created_at DESC", (image.digest,),
     )
     match = next((row for row in matches if _available(row)), None)
-    relative = str(image.relative)
+    relative = str(image.relative).replace("\\", "/")
     if match is None:
         try:
-            os.replace(image.temporary, image.relative.name, src_dir_fd=image.directory, dst_dir_fd=image.directory)
+            if isinstance(image.directory, Path):
+                os.replace(image.directory / image.temporary, image.directory / image.relative.name)
+            else:
+                os.replace(image.temporary, image.relative.name, src_dir_fd=image.directory, dst_dir_fd=image.directory)
         except OSError as exc:
             raise MediaError("图片无法写入媒体库") from exc
         db.media_paths.append(_root() / relative)
@@ -478,11 +536,12 @@ def attach_pending(db, media_id, mid, tids):
 
 @contextmanager
 def _directory(root, parts=()):
-    fd = _open_directory(root, parts)
+    handle = _open_directory(root, parts)
     try:
-        yield fd
+        yield handle
     finally:
-        os.close(fd)
+        if isinstance(handle, int):
+            os.close(handle)
 
 
 _IMPORT_NAME = re.compile(r"\.import-[0-9a-f]{32}")
@@ -491,9 +550,27 @@ _PENDING_GRACE_SECONDS = 3600
 
 
 def _remove_abandoned_stage(directory, name, cutoff):
+    if isinstance(directory, Path):
+        target = directory / name
+        try:
+            fd = fs_security.open_regular_nofollow(target, os.O_RDONLY)
+        except OSError:
+            return
+        should_unlink = False
+        with os.fdopen(fd, "rb") as file:
+            try:
+                file_lock.lock_fd(file.fileno(), blocking=False)
+            except BlockingIOError:
+                return
+            info = os.fstat(file.fileno())
+            should_unlink = stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff
+        if should_unlink:
+            with suppress(OSError):
+                fs_security.unlink_force(target)
+        return
     with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory), "rb") as file:
         try:
-            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock.lock_fd(file.fileno(), blocking=False)
         except BlockingIOError:
             return
         info = os.fstat(file.fileno())
@@ -589,7 +666,10 @@ def cleanup():
                     db.execute("BEGIN IMMEDIATE")
                     if _references(db, relative).get(relative) != ref:
                         continue
-                    os.unlink(name, dir_fd=directory)
+                    if isinstance(directory, Path):
+                        fs_security.unlink_force(directory / name)
+                    else:
+                        os.unlink(name, dir_fd=directory)
                 if ref is not None:
                     used -= files[relative].st_size
             except FileNotFoundError:

@@ -512,4 +512,6 @@ def _save_raw(db, name, content):
                 return
             db.wiki_raw_paths.append(dest)
         finally:
-            temp.unlink(missing_ok=True)
+            from backend.core import fs_security
+
+            fs_security.unlink_force(temp)

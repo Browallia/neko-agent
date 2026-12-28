@@ -1,0 +1,653 @@
+"""Cross-platform fail-closed file ownership, NTFS ACLs, and confined file access."""
+
+from __future__ import annotations
+
+import errno
+import os
+import stat
+import sys
+import tempfile
+from contextlib import contextmanager
+from functools import lru_cache
+from pathlib import Path
+from typing import BinaryIO
+
+IS_WINDOWS = sys.platform == "win32"
+
+if IS_WINDOWS:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+    _INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+    _TOKEN_QUERY = 0x0008
+    _TokenUser = 1
+    _TokenOwner = 4
+    _SE_FILE_OBJECT = 1
+    _OWNER_SECURITY_INFORMATION = 0x00000001
+    _DACL_SECURITY_INFORMATION = 0x00000004
+    _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+    _ACL_REVISION = 2
+    _ACCESS_ALLOWED_ACE_TYPE = 0
+    _OBJECT_INHERIT_ACE = 0x01
+    _CONTAINER_INHERIT_ACE = 0x02
+    _FILE_ALL_ACCESS = 0x001F01FF
+    _WRITE_ACCESS_MASK = (
+        0x00000002  # FILE_WRITE_DATA / FILE_ADD_FILE
+        | 0x00000004  # FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+        | 0x00000010  # FILE_WRITE_EA
+        | 0x00000040  # FILE_DELETE_CHILD
+        | 0x00000100  # FILE_WRITE_ATTRIBUTES
+        | 0x00010000  # DELETE
+        | 0x00040000  # WRITE_DAC
+        | 0x00080000  # WRITE_OWNER
+        | 0x10000000  # GENERIC_ALL
+        | 0x40000000  # GENERIC_WRITE
+    )
+    _SYSTEM_SID = "S-1-5-18"
+    _ADMINS_SID = "S-1-5-32-544"
+
+    class _SID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+    class _ACL_SIZE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("AceCount", wintypes.DWORD),
+            ("AclBytesInUse", wintypes.DWORD),
+            ("AclBytesFree", wintypes.DWORD),
+        ]
+
+    class _ACE_HEADER(ctypes.Structure):
+        _fields_ = [
+            ("AceType", ctypes.c_ubyte),
+            ("AceFlags", ctypes.c_ubyte),
+            ("AceSize", ctypes.c_ushort),
+        ]
+
+    class _ACCESS_ALLOWED_ACE(ctypes.Structure):
+        _fields_ = [
+            ("Header", _ACE_HEADER),
+            ("Mask", wintypes.DWORD),
+            ("SidStart", wintypes.DWORD),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    _kernel32.LocalFree.restype = ctypes.c_void_p
+    _kernel32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+    _kernel32.GetFileAttributesW.restype = wintypes.DWORD
+    _kernel32.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    _kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+
+    _advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    _advapi32.OpenProcessToken.restype = wintypes.BOOL
+    _advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _advapi32.GetTokenInformation.restype = wintypes.BOOL
+    _advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.LPWSTR),
+    ]
+    _advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    _advapi32.GetLengthSid.argtypes = [ctypes.c_void_p]
+    _advapi32.GetLengthSid.restype = wintypes.DWORD
+    _advapi32.InitializeAcl.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
+    _advapi32.InitializeAcl.restype = wintypes.BOOL
+    _advapi32.AddAccessAllowedAceEx.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    _advapi32.AddAccessAllowedAceEx.restype = wintypes.BOOL
+    _advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    _advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    _advapi32.SetSecurityInfo.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    _advapi32.SetSecurityInfo.restype = wintypes.DWORD
+    _advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    _advapi32.GetSecurityInfo.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _advapi32.GetSecurityInfo.restype = wintypes.DWORD
+    _advapi32.GetAclInformation.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_int,
+    ]
+    _advapi32.GetAclInformation.restype = wintypes.BOOL
+    _advapi32.GetAce.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _advapi32.GetAce.restype = wintypes.BOOL
+
+    def _sid_to_string(psid: int | ctypes.c_void_p) -> str:
+        ptr = wintypes.LPWSTR()
+        if not _advapi32.ConvertSidToStringSidW(psid, ctypes.byref(ptr)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return str(ptr.value)
+        finally:
+            _kernel32.LocalFree(ptr)
+
+    @lru_cache(maxsize=1)
+    def _current_token_sids() -> tuple[bytes, str, str]:
+        """Return (user_sid_bytes, user_sid_str, owner_sid_str) for the process token."""
+        token = wintypes.HANDLE()
+        if not _advapi32.OpenProcessToken(
+            _kernel32.GetCurrentProcess(), _TOKEN_QUERY, ctypes.byref(token)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            def _read_info(info_class: int) -> ctypes.Array:
+                needed = wintypes.DWORD(0)
+                _advapi32.GetTokenInformation(
+                    token, info_class, None, 0, ctypes.byref(needed)
+                )
+                buf = ctypes.create_string_buffer(needed.value)
+                if not _advapi32.GetTokenInformation(
+                    token, info_class, buf, needed.value, ctypes.byref(needed)
+                ):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                return buf
+
+            user_buf = _read_info(_TokenUser)
+            user_struct = ctypes.cast(user_buf, ctypes.POINTER(_SID_AND_ATTRIBUTES)).contents
+            sid_len = _advapi32.GetLengthSid(user_struct.Sid)
+            user_sid_bytes = ctypes.string_at(user_struct.Sid, sid_len)
+            user_sid_str = _sid_to_string(user_struct.Sid)
+
+            owner_buf = _read_info(_TokenOwner)
+            owner_ptr = ctypes.cast(owner_buf, ctypes.POINTER(ctypes.c_void_p)).contents.value
+            owner_sid_str = _sid_to_string(owner_ptr) if owner_ptr else user_sid_str
+            return user_sid_bytes, user_sid_str, owner_sid_str
+        finally:
+            _kernel32.CloseHandle(token)
+
+    def _build_owner_only_dacl(is_dir: bool) -> ctypes.Array:
+        user_sid_bytes, _, _ = _current_token_sids()
+        sid_buf = ctypes.create_string_buffer(user_sid_bytes, len(user_sid_bytes))
+        acl_size = 8 + ctypes.sizeof(_ACCESS_ALLOWED_ACE) - 4 + len(user_sid_bytes) + 16
+        acl_buf = ctypes.create_string_buffer(acl_size)
+        if not _advapi32.InitializeAcl(acl_buf, acl_size, _ACL_REVISION):
+            raise ctypes.WinError(ctypes.get_last_error())
+        ace_flags = (_OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE) if is_dir else 0
+        if not _advapi32.AddAccessAllowedAceEx(
+            acl_buf, _ACL_REVISION, ace_flags, _FILE_ALL_ACCESS, sid_buf
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return acl_buf
+
+    def _inspect_windows_acl(
+        path: Path | None, fd: int | None
+    ) -> tuple[str, list[tuple[str, int]] | None]:
+        """Return (owner_sid, allow_aces) where allow_aces is None if DACL is NULL."""
+        owner_ptr = ctypes.c_void_p()
+        dacl_ptr = ctypes.c_void_p()
+        sd_ptr = ctypes.c_void_p()
+        flags = _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION
+        if fd is not None:
+            handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+            rc = _advapi32.GetSecurityInfo(
+                handle,
+                _SE_FILE_OBJECT,
+                flags,
+                ctypes.byref(owner_ptr),
+                None,
+                ctypes.byref(dacl_ptr),
+                None,
+                ctypes.byref(sd_ptr),
+            )
+        elif path is not None:
+            rc = _advapi32.GetNamedSecurityInfoW(
+                str(path),
+                _SE_FILE_OBJECT,
+                flags,
+                ctypes.byref(owner_ptr),
+                None,
+                ctypes.byref(dacl_ptr),
+                None,
+                ctypes.byref(sd_ptr),
+            )
+        else:
+            raise ValueError("path or fd is required")
+        if rc != 0:
+            raise ctypes.WinError(rc)
+        try:
+            owner_sid = _sid_to_string(owner_ptr.value) if owner_ptr.value else ""
+            if not dacl_ptr.value:
+                return owner_sid, None
+            acl_info = _ACL_SIZE_INFORMATION()
+            if not _advapi32.GetAclInformation(
+                dacl_ptr.value,
+                ctypes.byref(acl_info),
+                ctypes.sizeof(acl_info),
+                2,  # AclSizeInformation
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            allow_aces: list[tuple[str, int]] = []
+            for idx in range(acl_info.AceCount):
+                ace_ptr = ctypes.c_void_p()
+                if not _advapi32.GetAce(dacl_ptr.value, idx, ctypes.byref(ace_ptr)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                header = ctypes.cast(ace_ptr.value, ctypes.POINTER(_ACE_HEADER)).contents
+                if header.AceType == _ACCESS_ALLOWED_ACE_TYPE:
+                    ace = ctypes.cast(
+                        ace_ptr.value, ctypes.POINTER(_ACCESS_ALLOWED_ACE)
+                    ).contents
+                    sid_addr = ace_ptr.value + _ACCESS_ALLOWED_ACE.SidStart.offset
+                    allow_aces.append((_sid_to_string(sid_addr), int(ace.Mask)))
+            return owner_sid, allow_aces
+        finally:
+            if sd_ptr.value:
+                _kernel32.LocalFree(sd_ptr.value)
+
+    def _final_path_for_fd(fd: int) -> Path:
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+        needed = _kernel32.GetFinalPathNameByHandleW(handle, None, 0, 0)
+        if needed == 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        buf = ctypes.create_unicode_buffer(needed + 1)
+        written = _kernel32.GetFinalPathNameByHandleW(handle, buf, needed + 1, 0)
+        if written == 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        raw = buf.value
+        if raw.startswith("\\\\?\\UNC\\"):
+            raw = "\\\\" + raw[8:]
+        elif raw.startswith("\\\\?\\"):
+            raw = raw[4:]
+        return Path(raw).resolve()
+
+
+def is_symlink_or_reparse(path: Path) -> bool:
+    """Return True when `path` is a symlink or Windows NTFS reparse point/junction."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return False
+    if IS_WINDOWS:
+        attrs = _kernel32.GetFileAttributesW(str(path))
+        if attrs != _INVALID_FILE_ATTRIBUTES and (attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
+            return True
+    return False
+
+
+def protect_private_path(path: Path, *, is_dir: bool = False) -> None:
+    """Restrict `path` to owner-only access (0600/0700 on POSIX, protected DACL on Windows)."""
+    if IS_WINDOWS:
+        acl_buf = _build_owner_only_dacl(is_dir=is_dir)
+        rc = _advapi32.SetNamedSecurityInfoW(
+            str(path),
+            _SE_FILE_OBJECT,
+            _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            acl_buf,
+            None,
+        )
+        if rc != 0:
+            raise ctypes.WinError(rc)
+        return
+    os.chmod(path, 0o700 if is_dir else 0o600)
+
+
+def protect_private_fd(fd: int, path: Path | None = None, *, is_dir: bool = False) -> None:
+    """Restrict an open descriptor to owner-only access."""
+    if IS_WINDOWS:
+        acl_buf = _build_owner_only_dacl(is_dir=is_dir)
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+        rc = _advapi32.SetSecurityInfo(
+            handle,
+            _SE_FILE_OBJECT,
+            _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            acl_buf,
+            None,
+        )
+        if rc != 0:
+            if path is not None:
+                protect_private_path(path, is_dir=is_dir)
+                return
+            raise ctypes.WinError(rc)
+        return
+    os.fchmod(fd, 0o700 if is_dir else 0o600)
+
+
+def is_owned_by_current_user(
+    path: Path | None = None,
+    *,
+    info: os.stat_result | None = None,
+    fd: int | None = None,
+) -> bool:
+    """Return True if the file or descriptor is owned by the current user."""
+    if not IS_WINDOWS:
+        if info is None:
+            if fd is not None:
+                info = os.fstat(fd)
+            elif path is not None:
+                info = path.lstat()
+            else:
+                return False
+        return info.st_uid == os.geteuid()
+    try:
+        owner_sid, _ = _inspect_windows_acl(path, fd)
+    except OSError:
+        return False
+    _, user_sid, token_owner_sid = _current_token_sids()
+    return owner_sid in {user_sid, token_owner_sid}
+
+
+def verify_private_path(
+    path: Path,
+    *,
+    info: os.stat_result | None = None,
+    fd: int | None = None,
+    secret: bool = True,
+    is_dir: bool = False,
+) -> None:
+    """Fail-closed check that `path` is not a link, has expected type, owner, and strict permissions."""
+    if is_symlink_or_reparse(path):
+        raise ValueError(f"{path} must not be a symbolic link")
+    if info is None:
+        info = os.fstat(fd) if fd is not None else path.lstat()
+    if is_dir:
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"{path} must be a regular directory (not a symlink)")
+    elif not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{path} must be a regular file (not a symlink or special file)")
+
+    if not IS_WINDOWS:
+        uid = os.getuid()
+        if info.st_uid != uid:
+            raise ValueError(f"{path} must be owned by the current user (uid {uid})")
+        forbidden = 0o077 if secret else 0o022
+        if info.st_mode & forbidden:
+            target_mode = "700" if is_dir else ("600" if secret else "644")
+            raise ValueError(
+                f"{path} has overly permissive permissions ({oct(stat.S_IMODE(info.st_mode))}); "
+                f"run `chmod {target_mode} {path}`"
+            )
+        return
+
+    try:
+        owner_sid, allow_aces = _inspect_windows_acl(path, fd)
+    except OSError as exc:
+        raise ValueError(f"{path} NTFS ACL could not be verified") from exc
+    _, user_sid, token_owner_sid = _current_token_sids()
+    if owner_sid not in {user_sid, token_owner_sid}:
+        raise ValueError(f"{path} must be owned by the current user ({user_sid})")
+    if allow_aces is None:
+        raise ValueError(
+            f"{path} has overly permissive permissions (NULL DACL); "
+            f'run `icacls "{path}" /inheritance:r /grant:r "*{user_sid}:F"`'
+        )
+    if secret:
+        allowed_sids = {user_sid}
+        for trustee_sid, mask in allow_aces:
+            if mask and trustee_sid not in allowed_sids:
+                raise ValueError(
+                    f"{path} has overly permissive permissions (ACE for {trustee_sid}); "
+                    f'run `icacls "{path}" /inheritance:r /grant:r "*{user_sid}:F"`'
+                )
+    else:
+        privileged_sids = {user_sid, token_owner_sid, _SYSTEM_SID, _ADMINS_SID}
+        for trustee_sid, mask in allow_aces:
+            if trustee_sid not in privileged_sids and (mask & _WRITE_ACCESS_MASK):
+                raise ValueError(
+                    f"{path} has overly permissive permissions (writable by {trustee_sid}); "
+                    f'run `icacls "{path}" /inheritance:r /grant:r "*{user_sid}:F"`'
+                )
+
+
+def ensure_private_dir(path: Path) -> Path:
+    """Create `path` if missing with private owner-only permissions and verify it."""
+    if is_symlink_or_reparse(path):
+        raise ValueError(f"{path} must not be a symbolic link")
+    existed = path.exists()
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not existed:
+        protect_private_path(path, is_dir=True)
+    verify_private_path(path, secret=True, is_dir=True)
+    return path
+
+
+def fsync_dir(directory: Path) -> None:
+    """Flush directory entry metadata where supported by the OS."""
+    if IS_WINDOWS:
+        return
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    try:
+        dir_fd = os.open(directory, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def unlink_force(path: Path) -> None:
+    """Remove a file, clearing Windows read-only bit if needed."""
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        if IS_WINDOWS and path.exists():
+            os.chmod(path, 0o600)
+            path.unlink(missing_ok=True)
+        else:
+            raise
+
+
+def open_regular_nofollow(
+    path: Path,
+    flags: int = os.O_RDONLY,
+    mode: int = 0o600,
+) -> int:
+    """Open a regular file without following symlinks/reparse points."""
+    path = Path(path)
+    if not IS_WINDOWS:
+        open_flags = flags
+        if hasattr(os, "O_NOFOLLOW"):
+            open_flags |= os.O_NOFOLLOW
+        if (flags & (os.O_WRONLY | os.O_RDWR)) == 0 and hasattr(os, "O_NONBLOCK"):
+            open_flags |= os.O_NONBLOCK
+        return os.open(path, open_flags, mode)
+
+    if is_symlink_or_reparse(path):
+        raise OSError(errno.ELOOP, "Too many levels of symbolic links", str(path))
+    open_flags = flags | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, open_flags, mode)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EISDIR if stat.S_ISDIR(info.st_mode) else errno.EINVAL, "Not a regular file", str(path))
+        expected = path.parent.resolve() / path.name
+        actual = _final_path_for_fd(fd)
+        if os.path.normcase(str(actual)) != os.path.normcase(str(expected)):
+            raise OSError(errno.ELOOP, "Path redirected across link", str(path))
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _check_confined_components(root: Path, relative: Path, *, create_parents: bool = False) -> Path:
+    """Verify `root` and every relative segment has no symlinks or reparse points."""
+    root_real = root.resolve()
+    if is_symlink_or_reparse(root):
+        raise OSError(errno.ELOOP, "Root directory must not be a link", str(root))
+    cursor = root_real
+    parts = relative.parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ValueError("Invalid relative path")
+    for part in parts[:-1]:
+        cursor = cursor / part
+        if is_symlink_or_reparse(cursor):
+            raise OSError(errno.ELOOP, "Directory component must not be a link", str(cursor))
+        if create_parents:
+            cursor.mkdir(mode=0o700, exist_ok=True)
+        elif not cursor.is_dir():
+            if cursor.exists():
+                raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(cursor))
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(cursor))
+    target = cursor / parts[-1]
+    if is_symlink_or_reparse(target):
+        raise OSError(errno.ELOOP, "Target must not be a link", str(target))
+    return target
+
+
+@contextmanager
+def open_confined_regular(
+    root: Path,
+    relative: Path,
+    *,
+    writing: bool = False,
+    create_parents: bool = False,
+    mode: int = 0o600,
+) -> BinaryIO:
+    """Open a regular file confined under `root` without following any symlink/junction."""
+    root = Path(root)
+    relative = Path(relative)
+    if not IS_WINDOWS:
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        dir_fd = os.open(root, dir_flags)
+        try:
+            for part in relative.parts[:-1]:
+                if writing and create_parents:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=dir_fd)
+                    except FileExistsError:
+                        pass
+                child = os.open(part, dir_flags, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = child
+            flags = (os.O_WRONLY | os.O_CREAT) if writing else os.O_RDONLY
+            file_fd = os.open(
+                relative.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode, dir_fd=dir_fd
+            )
+            with os.fdopen(file_fd, "wb" if writing else "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise OSError(errno.EINVAL, "Not a regular file", str(root / relative))
+                if writing:
+                    stream.truncate()
+                yield stream
+        finally:
+            os.close(dir_fd)
+        return
+
+    root_real = root.resolve()
+    target = _check_confined_components(root_real, relative, create_parents=writing and create_parents)
+    flags = (os.O_WRONLY | os.O_CREAT) if writing else os.O_RDONLY
+    fd = open_regular_nofollow(target, flags, mode)
+    try:
+        actual = _final_path_for_fd(fd)
+        if not actual.is_relative_to(root_real):
+            raise OSError(errno.ELOOP, "File escaped confined root", str(target))
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "wb" if writing else "rb") as stream:
+        if writing:
+            stream.truncate()
+        yield stream
+
+
+def atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    private: bool = False,
+    mode: int = 0o600,
+) -> None:
+    """Atomically write bytes to `path`, closing handle before replace for Windows compatibility."""
+    path = Path(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    temp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            if not IS_WINDOWS:
+                os.fchmod(handle.fileno(), 0o600 if private else mode)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if private:
+            protect_private_path(temp, is_dir=False)
+        elif not IS_WINDOWS:
+            os.chmod(temp, mode)
+        temp.replace(path)
+        fsync_dir(path.parent)
+    finally:
+        unlink_force(temp)
+
+
+def atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    private: bool = False,
+    mode: int = 0o600,
+) -> None:
+    """Atomically write UTF-8 text to `path`."""
+    atomic_write_bytes(path, text.encode("utf-8"), private=private, mode=mode)

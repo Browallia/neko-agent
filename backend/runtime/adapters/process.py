@@ -13,6 +13,7 @@ from contextlib import aclosing, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, TypeVar
 
+from backend.core import process_control
 from backend.runtime.adapters.base import RuntimeFailure, RuntimeIdleTimeout
 
 _SAFE_ENV_KEYS = {
@@ -39,16 +40,44 @@ _SAFE_ENV_KEYS = {
     "http_proxy",
     "https_proxy",
     "no_proxy",
+    # Windows runtime essentials (never secrets)
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "COMPUTERNAME",
 }
+_SAFE_ENV_KEYS_UPPER = {k.upper() for k in _SAFE_ENV_KEYS}
 
 
 def cli_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Return a sanitized child environment that never leaks host secrets."""
-    env = {k: v for k, v in os.environ.items() if k in _SAFE_ENV_KEYS}
+    if process_control.IS_WINDOWS:
+        env = {k: v for k, v in os.environ.items() if k.upper() in _SAFE_ENV_KEYS_UPPER}
+        path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
+    else:
+        env = {k: v for k, v in os.environ.items() if k in _SAFE_ENV_KEYS}
+        path_key = "PATH"
     local_bin = str(Path.home() / ".local" / "bin")
-    path = env.get("PATH", "")
-    if local_bin not in path.split(":"):
-        env["PATH"] = f"{local_bin}:{path}" if path else local_bin
+    path = env.get(path_key, "")
+    if local_bin not in path.split(os.pathsep):
+        env[path_key] = f"{local_bin}{os.pathsep}{path}" if path else local_bin
+    if path_key != "PATH":
+        env["PATH"] = env.pop(path_key)
     env.setdefault("NO_COLOR", "1")
     if extra:
         env.update(extra)
@@ -85,33 +114,49 @@ async def wait_or_cancel(operation: Awaitable[T], cancel_event: asyncio.Event | 
 async def terminate_process_group(
     proc: asyncio.subprocess.Process, *, grace: float = 0.8
 ) -> None:
-    """Reclaim a child process and its entire process group without leaving zombies."""
+    """Reclaim a child process and its entire process group/Job Object without leaving zombies."""
+    job: process_control.ProcessJob | None = getattr(proc, "_neko_job", None)
     if proc.stdin is not None:
         with suppress(OSError, RuntimeError):
             proc.stdin.close()
     if proc.returncode is None:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            with suppress(ProcessLookupError):
-                proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=grace)
-        except TimeoutError:
+        if process_control.IS_WINDOWS:
+            process_control.terminate_process_tree(proc.pid, job=job, force=False)
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                await asyncio.wait_for(proc.wait(), timeout=grace)
+            except TimeoutError:
+                process_control.terminate_process_tree(proc.pid, job=job, force=True)
+                with suppress(OSError):
+                    await proc.wait()
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
             except PermissionError:
                 with suppress(ProcessLookupError):
-                    proc.kill()
-            with suppress(OSError):
-                await proc.wait()
+                    proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=grace)
+            except TimeoutError:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    with suppress(ProcessLookupError):
+                        proc.kill()
+                with suppress(OSError):
+                    await proc.wait()
     # The leader may exit on TERM while a descendant ignores it.
-    with suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
+    if process_control.IS_WINDOWS:
+        if job is not None:
+            job.terminate(1)
+            job.close()
+            proc._neko_job = None  # type: ignore[attr-defined]
+    else:
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
     for pipe in (proc.stdout, None if hasattr(proc, "stderr_tail") else proc.stderr):
         if pipe is not None:
             with suppress(OSError, RuntimeError):
@@ -129,22 +174,30 @@ async def managed_process(
     capture_stderr: bool = False,
     limit: int = 4 * 1024 * 1024,
 ) -> AsyncIterator[asyncio.subprocess.Process]:
+    job = process_control.ProcessJob() if process_control.IS_WINDOWS else None
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv,
         cwd=cwd,
         env=env,
-        start_new_session=True,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE if capture_stderr else stderr,
         limit=limit,
+        **process_control.subprocess_isolation_kwargs(),
     ))
     try:
         proc = await asyncio.shield(spawn)
     except asyncio.CancelledError:
         # The OS may already have spawned the leader before asyncio returns its handle.
-        await terminate_process_group(await spawn)
+        proc_cancelled = await spawn
+        if job is not None:
+            job.assign(proc_cancelled.pid)
+            proc_cancelled._neko_job = job  # type: ignore[attr-defined]
+        await terminate_process_group(proc_cancelled)
         raise
+    if job is not None:
+        job.assign(proc.pid)
+        proc._neko_job = job  # type: ignore[attr-defined]
     stderr_task = None
     if capture_stderr and proc.stderr is not None:
         proc.stderr_tail = bytearray()

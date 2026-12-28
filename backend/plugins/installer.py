@@ -12,7 +12,7 @@ import zlib
 from pathlib import Path, PurePosixPath
 from urllib.parse import urljoin, urlsplit
 
-from backend.core import public_network
+from backend.core import fs_security, public_network
 from backend.plugins import docs
 from backend.plugins.manifest import (
     PLUGIN_ID,
@@ -57,9 +57,12 @@ def download(url, limit):
 
 
 def safe_file(path, limit, *, dir_fd=None):
-    descriptor = os.open(
-        path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd
-    )
+    if dir_fd is None:
+        descriptor = fs_security.open_regular_nofollow(Path(path), os.O_RDONLY)
+    else:
+        descriptor = os.open(
+            path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd
+        )
     with os.fdopen(descriptor, "rb") as file:
         require(stat.S_ISREG(os.fstat(file.fileno()).st_mode), "插件只支持普通文件")
         data = file.read(limit + 1)
@@ -88,26 +91,37 @@ def local_registry_archive(base, url):
             and parent.is_relative_to(base),
             error,
         )
-        # Anchor each open to its parent so a directory swap cannot redirect the read.
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        descriptor = os.open(base, flags)
-        try:
-            for part in parent.relative_to(base).parts:
-                child = os.open(part, flags, dir_fd=descriptor)
-                os.close(descriptor)
-                descriptor = child
-            return safe_file(target.name, MAX_DOWNLOAD, dir_fd=descriptor)
-        finally:
-            os.close(descriptor)
+        with fs_security.open_confined_regular(base, resolved.relative_to(base), writing=False) as file:
+            require(stat.S_ISREG(os.fstat(file.fileno()).st_mode), "插件只支持普通文件")
+            data = file.read(MAX_DOWNLOAD + 1)
+            require(len(data) <= MAX_DOWNLOAD, "插件包超过大小限制")
+            return data
     except (OSError, RuntimeError) as exc:
         raise SourceError(error) from exc
 
 
 def package_files(root):
-    require(root.is_dir() and not root.is_symlink(), "无效的插件目录")
+    require(root.is_dir() and not fs_security.is_symlink_or_reparse(root), "无效的插件目录")
     files = {}
     remaining = MAX_PACKAGE
     entries = 0
+    if fs_security.IS_WINDOWS or not hasattr(os, "fwalk"):
+        for directory, dirs, names in os.walk(root, onerror=_raise, followlinks=False):
+            dirs[:] = [name for name in dirs if name not in IGNORED]
+            parent = Path(directory)
+            require(
+                not any(fs_security.is_symlink_or_reparse(parent / name) for name in dirs),
+                "插件目录禁止符号链接",
+            )
+            entries += len(dirs) + len(names)
+            require(entries <= MAX_FILES, "插件包包含过多文件")
+            for name in sorted(set(names) - IGNORED):
+                path = parent / name
+                require(not fs_security.is_symlink_or_reparse(path), "插件只支持普通文件")
+                data = safe_file(path, remaining)
+                remaining -= len(data)
+                files[path.relative_to(root).as_posix()] = data
+        return files
     for directory, dirs, names, dir_fd in os.fwalk(root, onerror=_raise, follow_symlinks=False):
         dirs[:] = [name for name in dirs if name not in IGNORED]
         parent = Path(directory)
@@ -235,8 +249,14 @@ def registry_entries(raw):
     return entries
 
 
+def _is_remote_url(value: str) -> bool:
+    if len(value) >= 2 and value[0].isalpha() and value[1] == ":":
+        return False
+    return bool(urlsplit(value).scheme)
+
+
 def read_registry(location):
-    remote = bool(urlsplit(location).scheme)
+    remote = _is_remote_url(location)
     if remote:
         require(not https_url(location).query, "索引地址禁止携带查询参数")
         raw = download(location, 1024 * 1024)
@@ -286,7 +306,7 @@ def stage(directory, kind, location, plugin_id):
             if remote
             else entry["download_url"]
         )
-        if remote or urlsplit(url).scheme:
+        if remote or _is_remote_url(url):
             archive = download(url, MAX_DOWNLOAD)
         else:
             archive = local_registry_archive(Path(location).parent, url)

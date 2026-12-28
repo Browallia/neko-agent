@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import stat
 import sys
 import urllib.error
 import urllib.request
@@ -20,7 +19,7 @@ import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
-from backend.core import config, retrieval, telemetry
+from backend.core import config, fs_security, retrieval, telemetry
 from backend.knowledge.router import SECRET
 from backend.runtime.tool_output import POLICIES, encode, format_tool_output
 
@@ -102,13 +101,16 @@ def codex_app_mcp_args(
 
 
 def write_safety_secret_file(path: Path, secret: str) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            os.fchmod(f.fileno(), 0o600)
+            fs_security.protect_private_fd(f.fileno(), path, is_dir=False)
             f.write(secret)
     except BaseException:
-        path.unlink(missing_ok=True)
+        fs_security.unlink_force(path)
         raise
 
 
@@ -117,19 +119,16 @@ def _safety_secret() -> str:
     if not path:
         return os.getenv("PA_SAFETY_SECRET", "").strip()
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        secret_path = Path(path)
+        fd = fs_security.open_regular_nofollow(secret_path, os.O_RDONLY)
         try:
             info = os.fstat(fd)
-            if (
-                stat.S_ISREG(info.st_mode)
-                and info.st_uid == os.geteuid()
-                and stat.S_IMODE(info.st_mode) == 0o600
-            ):
-                with os.fdopen(fd, encoding="utf-8", closefd=False) as f:
-                    return f.read().strip()
+            fs_security.verify_private_path(secret_path, info=info, fd=fd, secret=True, is_dir=False)
+            with os.fdopen(fd, encoding="utf-8", closefd=False) as f:
+                return f.read().strip()
         finally:
             os.close(fd)
-    except (OSError, UnicodeError):
+    except (OSError, ValueError, UnicodeError):
         pass
     return ""
 

@@ -5,9 +5,8 @@ import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from fcntl import LOCK_EX, LOCK_NB, flock
 
-from backend.core import storage
+from backend.core import file_lock, storage
 
 logger = logging.getLogger(__name__)
 PREFIX = "internal:topic-backfill:"
@@ -109,7 +108,7 @@ def exclusive():
     """One coordinated sweep at a time, including CLI vs. scheduler processes."""
     with (storage.ROOT / ".topic-backfill.lock").open("a") as lock:
         try:
-            flock(lock, LOCK_EX | LOCK_NB)
+            file_lock.lock_fd(lock.fileno(), blocking=False)
         except BlockingIOError:
             logger.info("主题回填跳过：已有任务运行")
             yield False

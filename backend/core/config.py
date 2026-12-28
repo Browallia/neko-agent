@@ -3,7 +3,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -265,22 +264,17 @@ def validate_codex_provider(raw: object) -> dict | None:
 
 
 def runtime_codex_provider() -> dict | None:
+    from backend.core import fs_security
+
     directory = ROOT / "runtime"
     try:
-        if directory.is_symlink():
+        if fs_security.is_symlink_or_reparse(directory):
             return None
-        fd = os.open(
-            directory / "codex_provider.json",
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-        )
+        path = directory / "codex_provider.json"
+        fd = fs_security.open_regular_nofollow(path, os.O_RDONLY)
         with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or stat.S_IMODE(info.st_mode) != 0o600
-                or info.st_uid != os.getuid()
-            ):
-                return None
+            info = os.fstat(stream.fileno())
+            fs_security.verify_private_path(path, info=info, fd=stream.fileno(), secret=True, is_dir=False)
             raw = json.load(stream)
             # Registrations left by a crashed plugin host must not outlive it.
             if (

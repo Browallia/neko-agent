@@ -20,7 +20,14 @@ from urllib.parse import urlsplit
 import httpx
 
 from backend.api import settings
-from backend.core import auth_token, config, network_addresses, storage
+from backend.core import (
+    auth_token,
+    config,
+    fs_security,
+    network_addresses,
+    process_control,
+    storage,
+)
 from backend.knowledge import dreaming
 from backend.ops import server_runtime as runtime
 from backend.plugins import manager
@@ -56,10 +63,12 @@ class ServerView:
 
 
 def _open_local(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = fs_security.open_regular_nofollow(Path(path), os.O_RDONLY)
     handle = os.fdopen(fd, "rb")
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+    info = os.fstat(handle.fileno())
+    if not stat.S_ISREG(info.st_mode) or not fs_security.is_owned_by_current_user(
+        fd=handle.fileno(), info=info
+    ):
         handle.close()
         raise ValueError("not a local regular file")
     return handle
@@ -69,8 +78,7 @@ def _read_registration(root):
     try:
         with _open_local(root / "runtime/server.json") as stream:
             record = json.loads(stream.read(16384))
-        if runtime.has_identity(record):
-            os.kill(record["pid"], 0)
+        if runtime.has_identity(record) and process_control.process_alive(record["pid"]):
             return record
     except (OSError, ValueError, OverflowError, RecursionError):
         pass

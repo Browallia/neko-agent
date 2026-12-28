@@ -1,0 +1,21 @@
+<service>
+  <id>neko-agent</id>
+  <name>Neko Agent</name>
+  <description>Neko Personal Agent single-process local backend (FastAPI + SQLite + PWA)</description>
+  <executable>%NEKO_REPO%\.venv\Scripts\python.exe</executable>
+  <arguments>-m backend.ops.server_runner --host 0.0.0.0 --port 8000</arguments>
+  <workingdirectory>%NEKO_REPO%</workingdirectory>
+  <env name="PERSONAL_AGENT_HOME" value="%NEKO_DATA%" />
+  <env name="NEKO_RESTART_MODE" value="supervised" />
+  <env name="NEKO_NO_BANNER" value="1" />
+  <startmode>Automatic</startmode>
+  <stoptimeout>20 sec</stoptimeout>
+  <onfailure action="restart" delay="3 sec" />
+  <onfailure action="restart" delay="10 sec" />
+  <resetfailure>1 hour</resetfailure>
+  <logpath>%NEKO_DATA%\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+</service>

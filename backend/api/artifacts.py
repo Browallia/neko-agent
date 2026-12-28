@@ -27,24 +27,13 @@ def _public_parts(path: Path) -> bool:
 
 
 def _read_markdown(root: Path, relative: Path) -> tuple[bytes, os.stat_result]:
-    # Open the resolved path without following links introduced after validation.
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    directory = os.open(root, directory_flags)
-    try:
-        for part in relative.parts[:-1]:
-            child = os.open(part, directory_flags, dir_fd=directory)
-            os.close(directory)
-            directory = child
-        fd = os.open(
-            relative.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory
-        )
-        with os.fdopen(fd, "rb") as file:
-            info = os.fstat(file.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise HTTPException(403, "只能预览普通 Markdown 文件")
-            return file.read(MAX_MARKDOWN_BYTES + 1), info
-    finally:
-        os.close(directory)
+    from backend.core import fs_security
+
+    with fs_security.open_confined_regular(root, relative, writing=False) as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise HTTPException(403, "只能预览普通 Markdown 文件")
+        return file.read(MAX_MARKDOWN_BYTES + 1), info
 
 
 @router.get("/markdown")

@@ -522,24 +522,16 @@ def save_main_report(mid: int, text: str) -> str:
 
 def read_main_report(mid: int, filename: str) -> tuple[Path, str] | None:
     """Safely read a persisted main-chat Markdown report, blocking traversal and symlinks."""
+    from backend.core import fs_security
+
     if not filename or not re.fullmatch(rf"message-{mid}-report\.md", filename):
         return None
     relative = Path("memory", "reports", filename)
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        directory = os.open(config.ROOT, directory_flags)
-        try:
-            for part in relative.parts[:-1]:
-                child = os.open(part, directory_flags, dir_fd=directory)
-                os.close(directory)
-                directory = child
-            fd = os.open(filename, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
-            with os.fdopen(fd, "rb") as file:
-                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                    return None
-                data = file.read(MAX_MAIN_REPORT_BYTES + 1)
-        finally:
-            os.close(directory)
+        with fs_security.open_confined_regular(config.ROOT, relative, writing=False) as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                return None
+            data = file.read(MAX_MAIN_REPORT_BYTES + 1)
         if len(data) > MAX_MAIN_REPORT_BYTES:
             return None
         content = data.decode("utf-8")
