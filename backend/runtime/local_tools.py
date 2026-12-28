@@ -851,7 +851,13 @@ class LocalTools:
 """
         # Grant only host-selected toolchains and the validated checkout's Git metadata.
         # Never follow a .git pointer supplied by a command or read other worktrees.
-        roots = [Path(self.env[k]).resolve() for k in TOOL_ROOTS if k in self.env]
+        # Cargo keeps registry credentials next to bin. Expose the executables only.
+        roots = [Path(self.env[k]).resolve() for k in ("JAVA_HOME", "GOROOT") if k in self.env]
+        for name in ("CARGO_HOME", "VOLTA_HOME"):
+            if name in self.env:
+                roots.append(Path(self.env[name]).resolve() / "bin")
+        if "VOLTA_HOME" in self.env:
+            roots.append(Path(self.env["VOLTA_HOME"]).resolve() / "tools")
         if self.git_dir:
             common = self.git_dir.parent.parent
             roots.extend([common / "objects", common / "refs", common / "info"])

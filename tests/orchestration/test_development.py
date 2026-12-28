@@ -247,14 +247,21 @@ def test_mac_developer_reads(repo, monkeypatch):
     tool.write_text('#!/bin/bash\necho java-ok\n')
     tool.chmod(0o755)
     monkeypatch.setenv("JAVA_HOME", str(java))
+    cargo = repo.parent / "cargo"
+    (cargo / "bin").mkdir(parents=True)
+    (cargo / "bin" / "probe").write_text("cargo-ok")
+    (cargo / "credentials.toml").write_text("private-registry")
+    monkeypatch.setenv("CARGO_HOME", str(cargo))
     (repo / ".env.example").write_text("PORT=8080")
     (repo / ".env.local").write_text("API_TOKEN=secret")
     tools = LocalTools(repo, {"PATH": "/usr/bin:/bin"}, development=True)
     code, output = asyncio.run(tools.run_command_result(
         'git status --short && git diff && cat .env.example && java -version && '
+        'cat "$CARGO_HOME/bin/probe" && ! cat "$CARGO_HOME/credentials.toml" && '
         'test -n "$JAVA_HOME" && ! touch .git/forbidden && ! cat .e?v.local'
     ))
     assert code == 0 and "java-ok" in output and "PORT=8080" in output, output
+    assert "cargo-ok" in output and "private-registry" not in output
     assert "secret" not in output and not (repo / ".git/forbidden").exists()
 
 
