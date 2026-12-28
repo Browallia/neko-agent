@@ -853,7 +853,7 @@ async def main() -> None:
         from backend.agent.tool_schemas import BUILTIN_TOOL_NAMES, tool_output_policy
 
         state = active_state()
-        if reloader and state is None:
+        if reloader and (state is None or state.ctx.get("discovery_only")):
             return _mcp_result(name, _INACTIVE_TURN)
         active = state.ctx if state else ctx
         window = active.get("context_window", 128_000)

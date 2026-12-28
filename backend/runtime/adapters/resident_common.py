@@ -74,13 +74,13 @@ class ResidentMcpHandle:
     def headers(self):
         return {"Authorization": f"Bearer {self.transport_token}"}
 
-    def activate(self, turn, ctx):
+    def activate(self, turn, ctx, *, discovery_only=False):
         """Issue a new grant, even on same-session reuse. No old bearer can re-enter."""
         self.revoke()
         if not self.mcp_quiescent():
             raise RuntimeFailure("上一轮 MCP 请求尚未结束")
         self.epoch += 1
-        self._activate(turn, ctx, rotate=True, epoch=self.epoch)
+        self._activate(turn, ctx, rotate=True, epoch=self.epoch, discovery_only=discovery_only)
 
     def revoke(self):
         """Host-side revocation; does NOT depend on peer session/close or socket EOF."""
@@ -132,19 +132,26 @@ class ResidentMcpHandle:
                 stdout=asyncio.subprocess.DEVNULL, capture_stderr=True,
             ))
 
-    def _activate(self, turn, ctx, *, rotate, epoch):
+    def _activate(self, turn, ctx, *, rotate, epoch, discovery_only=False):
         if ctx is None:
             return
         if rotate or not self.transport_token:
             self.transport_token = secrets.token_urlsafe(32)
         self.context = {**ctx, "transport_token": self.transport_token, "turn": dict(ctx["turn"]), "active": True,
-                        "turn_nonce": uuid.uuid4().hex, "turn_epoch": epoch, "steer_seq": 0}
+                        "turn_nonce": uuid.uuid4().hex, "turn_epoch": epoch, "steer_seq": 0,
+                        "discovery_only": discovery_only}
         if turn.safety_secret_file:
             secret = app_mcp._read_secure_file(turn.safety_secret_file)
             if not secret.strip() or secret.strip().startswith((b"owner:", b"worker:")):
                 raise RuntimeFailure("主聊 MCP 授权不可用")
             app_mcp.write_private_atomic(self.secret_path, secret)
         self._publish()
+
+    def enable_tools(self):
+        if self.context is not None and self.context["discovery_only"]:
+            # A request admitted during discovery must not inherit execution rights.
+            self.context.update(discovery_only=False, turn_nonce=uuid.uuid4().hex)
+            self._publish()
 
     def _publish(self):
         app_mcp.write_private_atomic(self.context_path, json.dumps(self.context, ensure_ascii=False).encode())
@@ -277,6 +284,13 @@ class ResidentHost:
             await asyncio.gather(*waits, return_exceptions=True)
         # Do not wait for lock inside a task the lock owner may be joining.
         self.schedule_retire(reason, conn.generation, exact=True)
+
+    def invalidate_active_grant(self, generation):
+        """Optional provider hook: fence an active grant before waiting for the lease lock."""
+
+    def invalidate(self, generation):
+        self.invalidate_active_grant(generation)
+        self.schedule_retire("rebuild_invalidated", generation)
 
     def schedule_retire(self, reason, generation, *, exact=False):
         async def retire():
@@ -456,7 +470,7 @@ class ResidentBinding:
         if pool is not None:
             generation = pool.generation
             with suppress(RuntimeError):
-                pool.loop.call_soon_threadsafe(pool.schedule_retire, "rebuild_invalidated", generation)
+                pool.loop.call_soon_threadsafe(pool.invalidate, generation)
 
 
     async def retire_all(self):
@@ -517,6 +531,7 @@ class ResidentBinding:
             raise RuntimeError("Resident shutdown must run on its owner loop")
         if pool.shutdown_task is None:
             pool.stopping = True
+            pool.invalidate_active_grant(pool.generation)
             pool.notify_cold_changed()
             pool.shutdown_task = asyncio.create_task(self._close_host(pool))
         try:

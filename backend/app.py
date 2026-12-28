@@ -142,6 +142,7 @@ from backend.runtime import (
     subtasks,
 )
 from backend.runtime.adapters import (
+    agy_resident,
     claude_resident,
     codex_resident,
     dsh_acp,
@@ -278,7 +279,10 @@ async def lifespan(app):
         ]
 
     try:
-        async with codex_resident.resident_scope(), claude_resident.resident_scope(), dsh_acp.resident_scope():
+        async with (
+            codex_resident.resident_scope(), claude_resident.resident_scope(),
+            dsh_acp.resident_scope(), agy_resident.resident_scope(),
+        ):
             workers = []
             try:
                 if registered is not None and update_gate.withheld(config.ROOT / "runtime"):
@@ -565,6 +569,7 @@ async def health(request: Request):
             active_subtasks=subtasks.active_count(),
             codex_resident=codex_resident.diagnostic(),
             claude_resident=claude_resident.diagnostic(),
+            agy_resident=agy_resident.diagnostic(),
         )
         if body["active_chat"]:
             busy.append("chat")

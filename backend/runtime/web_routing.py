@@ -131,10 +131,12 @@ async def stream_with_web(
         )
     elif settings.mode == "native":
         # Preserve explicit native mode as an override for adapters that can request it.
-        supported = bool(getattr(adapter, "native_web_search", False))
+        native_for = getattr(adapter, "native_web_search_for", None)
+        supported = native_for(turn) if native_for else bool(getattr(adapter, "native_web_search", False))
+    mcp_for = getattr(adapter, "supports_mcp_for", None)
     backend = backend_for(
         settings.mode, supported,
-        supports_mcp=getattr(adapter, "supports_mcp", False),
+        supports_mcp=mcp_for(turn) if mcp_for else getattr(adapter, "supports_mcp", False),
         rejected=bool(key) and _cached(key),
     )
     retry = retry_native and settings.mode == "auto" and backend in ("native", "hybrid")
