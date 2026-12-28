@@ -1,5 +1,7 @@
 """Function schemas for the main agent."""
 
+import os
+
 from backend.agent import checks, preferences
 from backend.knowledge import echoes, wiki
 
@@ -622,6 +624,14 @@ CORE_TOOLS = frozenset({
 
 # The API keeps its existing intent-based, per-round tool selection.
 API_CORE_TOOLS = CORE_TOOLS | {"attach_reply_image", "manage_behavior", "manage_todo"}
+
+LIGHT_TOOLS = frozenset({"search_tools", "search_memory", "read_wiki", "list_subtasks", "present_options"})
+
+
+def light_chat():
+    """Opt-in daily Q&A: change discovery breadth, never model, effort or permissions."""
+    return os.getenv("NEKO_LIGHT_CHAT") == "1"
+
 
 # Keep these tools discoverable in native MCP while routing explicit API intents.
 MCP_DISCOVERY_TOOLS = {

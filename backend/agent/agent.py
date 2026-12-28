@@ -22,11 +22,13 @@ from backend.agent.tool_schemas import (
     API_CORE_TOOLS,
     BUILTIN_TOOL_NAMES,
     CORE_TOOLS,
+    LIGHT_TOOLS,
     LOCAL_TOOLS,
     MEMORY_RETRY_TOOLS,
     PREFERENCE_TOOLS,
     TOOL_HINTS,
     TOOLS,
+    light_chat,
     tool_output_policy,
 )
 from backend.agent.tools import TOOL_LABELS, execute_tool
@@ -297,7 +299,8 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
     hinted_tools = {
         name for name, cues in TOOL_HINTS.items() if any(cue in request_lower for cue in cues)
     }
-    selected_tools = set(API_CORE_TOOLS) | hinted_tools
+    light = light_chat() and not (explicit_dispatch or choice or non_user_turn)
+    selected_tools = set(LIGHT_TOOLS if light else API_CORE_TOOLS) | hinted_tools
     if provider == "deepseek" and steer_hook and not any(cue in request_lower for cue in TOOL_HINTS["manage_todo"]):
         selected_tools.discard("manage_todo")
     if approved:
@@ -334,7 +337,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         # On the final round, omit tools to force a final natural-language answer.
         if round_idx < round_limit - 1:
             round_tools = [
-                schema for schema in TOOLS + external_tools.schemas() + plugins.schemas()
+                schema for schema in TOOLS + external_tools.schemas() + (plugins.schemas() if round_idx or turn.get("_budget_checkpoint") else [])
                 if schema["function"]["name"] in selected_tools
                 and (not choice or schema["function"]["name"] != "present_options")
             ]
@@ -395,7 +398,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
             mcp_ctx = {
                 "turn": turn_serial,
                 "context_window": window,
-                "core_tools": sorted(CORE_TOOLS),
+                "core_tools": sorted(LIGHT_TOOLS if light else CORE_TOOLS),
                 "blocked_tools": sorted(blocked | ({"present_options"} if choice else set())),
                 "memory_delivery_retry": bool(memory_retry),
             }

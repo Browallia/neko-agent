@@ -188,7 +188,7 @@ def test_claude_multi_step_result_keeps_last_assistant_depth(home, monkeypatch):
 
 @pytest.mark.parametrize("window,expected", [
     (8192, 5734), (32000, 22400), (128000, 89600),
-    (200000, 140000), (983000, 160000), (1000000, 160000),
+    (200000, 96000), (983000, 96000), (1000000, 96000),
 ])
 def test_shared_waterline_scales_and_caps(home, monkeypatch, window, expected):
     monkeypatch.setenv("CODEX_CONTEXT_WINDOW", str(window))
@@ -693,3 +693,44 @@ def test_repair_is_not_a_backoff_bypass(home, monkeypatch):
             work, args = jobs.pop()
             assert args[-1] is True
             work(*args)
+
+
+def test_96k_rollover_rehydrates_pending_and_decisions(home, monkeypatch):
+    monkeypatch.setenv("CODEX_CONTEXT_WINDOW", "200000")
+    ids = _turns(10)
+    with storage.database() as db:
+        db.execute(
+            """UPDATE messages SET decision='{"status":"resolved","resolution":{"summary":"retain backups"}}' WHERE id=?""",
+            (ids[0],),
+        )
+        db.execute(
+            """INSERT INTO continuation_plans(source_message_id,root_message_id,wait_for_subtask_ids,
+            trigger_mode,next_instruction,created_at,updated_at) VALUES(?,?, '[]','all_done','review rollout',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
+            (ids[1], ids[1]),
+        )
+        db.execute("""INSERT INTO approvals(id,scope_type,adapter,risk_level,category,tool_name,
+            action_summary,rule_id,fingerprint,session_key,created_at,expires_at)
+            VALUES('approval-one','main_chat','test','L2','schedule_change','manage_schedule',
+            'operation','test','test','main',CURRENT_TIMESTAMP,datetime('now','+1 hour'))""")
+    _native(ids[-1])
+    _trace(ids[-1], 112000)
+    result = compaction.prepare_turn_rotation(
+        ids[-1] + 1, provider="codex", model="default"
+    )
+    assert result["compaction"]["upto_message_id"] == ids[-5]
+    with storage.database() as db:
+        ledger = harness.active_ledger(db)
+        for item in ("approval-one", "review rollout", "retain backups"):
+            assert item in ledger
+        assert (
+            compaction.effective_rotate_tokens(
+                "codex", "default", storage.get_settings(db)
+            )
+            == 96000
+        )
+        assert (
+            compaction.effective_rotate_tokens(
+                "codex", "default", {"context_rotate_max_tokens": "125000"}
+            )
+            == 125000
+        )

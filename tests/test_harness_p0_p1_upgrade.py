@@ -594,7 +594,7 @@ def test_p0_1_compaction_triggers_on_real_input_tokens_and_rotates_native_thread
     )
 
     assert compaction.effective_rotate_tokens("codex", "default", {}) == 89_600
-    assert compaction.effective_rotate_tokens("claude", "default", {}) == 140_000
+    assert compaction.effective_rotate_tokens("claude", "default", {}) == 96_000
 
     res = compaction.maybe_auto_compact(before_id=m3, provider="codex", model="default")
     assert res is not None

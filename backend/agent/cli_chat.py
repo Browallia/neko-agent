@@ -367,7 +367,7 @@ def _collect_pending_callbacks(
         candidates.append((abnormal or bool(prior) or bool(card_hint), mid, tid, text, old))
 
     # Defer normal new deliveries on a burst; never hide a failure or a decision.
-    remaining = 3200 if compact else 4800
+    remaining = 2400 if compact else 4800
     deferred = []
     for priority, mid, tid, text, old in sorted(candidates, key=lambda item: (not item[0], item[1])):
         if not priority and len(text) > remaining and callbacks:
@@ -607,7 +607,7 @@ def _native_payloads(messages, prompt, settings, provider, callbacks, header, *,
         header, scoped, directives,
         ledger if settings.get(key + "ledger_hash") != ledger_hash else "",
         _WIKI_HEADING + "\n" + wiki_delta if wiki_delta else "",
-        *(str(item["content"]) for item in callbacks),
+        *dict.fromkeys(str(item["content"]) for item in callbacks),
     ))))
     seen_delta = [wiki_id for wiki_id, line in env.wiki_hits if wiki_id in new_ids and line in wiki_delta]
 

@@ -396,7 +396,8 @@ def _search_secondary_tools(
             matches.append((score, fn))
     matches.sort(key=lambda item: (-item[0], item[1]["name"]))
     found = []
-    for _, fn in matches[:10]:
+    limit = 10 if plugin_only else 5
+    for _, fn in matches[:limit]:
         summary = _compact_tool(fn)
         if _json_size([*found, summary]) > _SEARCH_RESULT_BYTES:
             break
