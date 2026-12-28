@@ -200,15 +200,15 @@ class AgyConnection(common.ResidentMcpHandle):
         queue = asyncio.Queue(256)
         changed = asyncio.Event()
 
-        def notify(packet):
+        async def notify(packet):
             params = _dict(packet.get("params"))
             if packet.get("method") == "session/update" and params.get("sessionId") == sid:
                 update = _dict(params.get("update"))
                 if update.get("sessionUpdate") == "current_mode_update" and update.get("currentModeId") != "plan":
                     raise RuntimeFailure("AGY ACP 离开规划模式")
-                if queue.full():
-                    raise RuntimeFailure("AGY ACP 流事件积压")
-                queue.put_nowait(update)
+                # No stdout read (or idle clock) while downstream is full.
+                # During that wait, the RPC read's cancel hook isn't running.
+                await wait_or_cancel(queue.put(update), cancel if queue.full() else None)
                 changed.set()
 
         async def permission(packet):
@@ -253,11 +253,15 @@ class AgyConnection(common.ResidentMcpHandle):
         task = asyncio.create_task(prompt())
         try:
             while True:
+                if task.done():
+                    # Surface failures without first draining the backlog;
+                    # successful results still follow all queued updates.
+                    result = task.result()
+                    if queue.empty():
+                        yield None, result
+                        return
                 if not queue.empty():
                     yield queue.get_nowait(), None
-                elif task.done():
-                    yield None, task.result()
-                    return
                 else:
                     await changed.wait()
                     changed.clear()

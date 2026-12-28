@@ -19,6 +19,7 @@ from backend.runtime.adapters import resident_common as common
 from backend.runtime.adapters.agy import AgyAdapter
 from backend.runtime.adapters.base import (
     RuntimeFailure,
+    RuntimeIdleTimeout,
     RuntimeIndeterminateTurn,
     RuntimeTurn,
 )
@@ -123,7 +124,13 @@ for raw in sys.stdin:
                 record('permission', outcome=json.loads(sys.stdin.readline())['result']['outcome'])
         text('wrong-session', 'wrong session')
         text(sid, 'first ')
-        if params['prompt'][0]['text'] == 'stall':
+        prompt = params['prompt'][0]['text']
+        if prompt.startswith('burst'):
+            for i in range(257 if prompt == 'burst-mode' else 640):
+                text(sid, f'chunk-{i}')
+        if prompt == 'burst-mode':
+            update(sid, 'current_mode_update', currentModeId='auto')
+        if prompt in ('stall', 'burst-idle'):
             while not pathlib.Path(RELEASE).exists():
                 time.sleep(.01)
         text(sid, 'second')
@@ -276,6 +283,101 @@ def test_streams_before_result_then_revokes_before_teardown(fake, exit_kind):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("exit_kind", ["finish", "cancel", "close", "timeout", "idle", "mode"])
+def test_full_notification_queue_backpressures_and_releases(fake, monkeypatch, exit_kind):
+    adapter, turn, log, _ = fake
+
+    async def scenario():
+        blocked = asyncio.Event()
+        put = asyncio.Queue.put
+
+        async def observe_put(queue, update):
+            if queue.maxsize == 256 and queue.full():
+                blocked.set()
+            await put(queue, update)
+
+        monkeypatch.setattr(asyncio.Queue, "put", observe_put)
+
+        # Keep startup out of the deadline race; expire the real turn timer
+        # only once the producer is provably blocked on put().
+        deadline = turn.timeout_context()
+        monkeypatch.setattr(RuntimeTurn, "timeout_context", lambda _: deadline)
+        prompt = {"mode": "burst-mode", "idle": "burst-idle"}.get(exit_kind, "burst")
+        request = replace(turn, fallback_prompt=prompt, idle_timeout=1 if exit_kind == "idle" else None)
+        cancel = asyncio.Event()
+        statuses = []
+
+        async with httpx.AsyncClient(trust_env=False) as client, resident.resident_scope():
+            async def consume():
+                async with aclosing(adapter.stream(request, cancel)) as events:
+                    assert (await anext(events)).kind == "session"
+                    conn = resident.host().current
+                    url, headers = conn.url, conn.headers
+                    revoked = asyncio.Event()
+                    revoke = conn.revoke
+
+                    def observe_revoke():
+                        revoke()
+                        revoked.set()
+
+                    monkeypatch.setattr(conn, "revoke", observe_revoke)
+
+                    async def check_before_teardown():
+                        statuses.append(await listing(client, url, headers))
+
+                    async def wait_for_revoke():
+                        await revoked.wait()
+                        assert await listing(client, url, headers) == 403
+
+                    conn.stack.push_async_callback(check_before_teardown)
+                    assert (await anext(events)).value == "first "
+                    await blocked.wait()
+                    assert await listing(client, url, headers) == 200
+                    if exit_kind == "finish":
+                        tail = [event async for event in events]
+                        assert [e.value for e in tail if e.kind == "delta"] == [
+                            *(f"chunk-{i}" for i in range(640)), "second",
+                        ]
+                        assert tail[-1].kind == "done"
+                        assert resident.host().current is conn
+                        assert await listing(client, url, headers) == 403
+                    elif exit_kind == "cancel":
+                        cancel.set()
+                        await wait_for_revoke()  # No downstream reads to free the queue.
+                        with pytest.raises(asyncio.CancelledError):
+                            await anext(events)
+                    elif exit_kind == "timeout":
+                        deadline.reschedule(asyncio.get_running_loop().time())
+                        with pytest.raises(asyncio.CancelledError):
+                            # The timeout fires in the consumer (e.g. a blocked
+                            # bridge emit), not inside the generator's next read.
+                            await asyncio.Future()
+                        assert deadline.expired()
+                    elif exit_kind == "mode":
+                        # Free exactly one slot so stdout reaches the mode
+                        # update with the queue full again.
+                        assert (await anext(events)).value == "chunk-0"
+                        await wait_for_revoke()
+                        with pytest.raises(RuntimeIndeterminateTurn, match="未自动重试"):
+                            await anext(events)
+                    elif exit_kind == "idle":
+                        with pytest.raises(RuntimeIdleTimeout, match="已撤销授权"):
+                            async for _ in events:
+                                pass
+                return conn
+
+            conn = await asyncio.wait_for(consume(), 10)
+            if exit_kind == "finish":
+                assert [r["status"] for r in records(log, "close_http")] == [403]
+            else:
+                assert resident.host().current is None
+                assert records(log, "session/close") == []
+        assert statuses == [403]
+        assert_reaped(conn)
+
+    asyncio.run(scenario())
+
+
 def test_missing_resume_rebuild_and_lost_ack_not_replayed(fake):
     adapter, turn, log, _ = fake
 
@@ -324,15 +426,17 @@ def test_plan_failure_revokes_before_prompt_then_applies_model_and_effort(fake):
     asyncio.run(scenario())
 
 
-def test_cli_chat_persists_resume_live_stream_and_cold_rollback(fake, monkeypatch, tmp_path):
+@pytest.mark.parametrize("legacy_reason", ["rollback", "memory_retry"])
+def test_cli_chat_persists_resume_live_stream_and_clears_on_legacy(fake, monkeypatch, tmp_path, legacy_reason):
     _, _, log, _ = fake
     monkeypatch.setattr(config, "router_workspace", lambda: tmp_path)
 
-    def run(text):
+    def run(text, *, memory_retry=False):
         return list(cli_chat.stream(
             "agy", "default", [{"role": "system", "content": "Static"}, {"role":"user", "content":text}], [],
-            prefix_hash="prefix", mcp_turn_ctx={"turn": {"id": 11}, "core_tools": ["search_tools"]},
-            web_settings=WebSearchConfig(mode="auto"),
+            prefix_hash="prefix",
+            mcp_turn_ctx=None if memory_retry else {"turn": {"id": 11}, "core_tools": ["search_tools"]},
+            web_settings=WebSearchConfig(mode="auto"), memory_retry=memory_retry,
         ))
 
     async def scenario():
@@ -344,12 +448,20 @@ def test_cli_chat_persists_resume_live_stream_and_cold_rollback(fake, monkeypatc
             await asyncio.to_thread(run, "second user")
             assert len(records(log, "session/resume")) == 1
             conn = resident.host().current
-            monkeypatch.setenv("NEKO_AGY_RESIDENT", "0")
-            rows = await asyncio.to_thread(run, "third user")
+            if legacy_reason == "rollback":
+                monkeypatch.setenv("NEKO_AGY_RESIDENT", "0")
+            rows = await asyncio.to_thread(run, "third user", memory_retry=legacy_reason == "memory_retry")
             assert [r["delta"] for r in rows if "delta" in r] == ["legacy"]
             assert storage.get_settings()["agy_main_thread_id"] == ""
             assert "--output-format" in records(log, "start")[-1]["argv"]
             assert len(records(log, "session/prompt")) == 2
+            # Invalidation is asynchronous on the owner loop for memory retry.
+            async with asyncio.timeout(5), resident.host().lock:
+                assert resident.host().current is None
             assert_reaped(conn)
+            if legacy_reason == "memory_retry":
+                await asyncio.to_thread(run, "fourth user")
+                assert len(records(log, "session/resume")) == 1
+                assert len(records(log, "session/new")) == 2
 
     asyncio.run(scenario())

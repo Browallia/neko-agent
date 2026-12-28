@@ -11,6 +11,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import aclosing, asynccontextmanager, suppress
 from contextvars import Context
+from inspect import isawaitable
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -399,7 +400,7 @@ class JsonRpcChannel:
         params: dict[str, Any] | None = None,
         *,
         cancel_event: asyncio.Event | None = None,
-        on_notification: Callable[[dict[str, Any]], None] | None = None,
+        on_notification: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
         on_server_request: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         self._seq += 1
@@ -421,7 +422,9 @@ class JsonRpcChannel:
                     # The turn loop owns server request dispatch. Keep these in
                     # wire order with notifications, even if the IDs overlap.
                 elif on_notification is not None:
-                    on_notification(packet)
+                    handled = on_notification(packet)
+                    if isawaitable(handled):
+                        await handled
                     continue
                 if len(self._queued_packets) >= self.max_queued:
                     # Never evict an unanswered server request silently.

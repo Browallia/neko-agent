@@ -847,9 +847,9 @@ def stream(
     memory_retry = memory_retry or bool((mcp_turn_ctx or {}).get("memory_delivery_retry"))
     agy_acp = (provider == "agy" and allow_tools and not memory_retry and mcp_turn_ctx is not None
                and agy_resident.selected())
-    if provider == "agy" and allow_tools and not memory_retry and not agy_acp:
+    if provider == "agy" and allow_tools and not agy_acp:
         # The legacy path doesn't advance an ACP thread. Don't resume across
-        # a gap after rolling back and later enabling ACP again.
+        # a gap after a memory retry or a rollback to the legacy path.
         settings = storage.get_settings()
         if settings.get(_thread_key("agy", "id")):
             clear_native_session("agy")
@@ -1215,7 +1215,7 @@ def stream(
                 safety_hook_url = ""
 
         loop = None
-        if provider == "agy" and (agy_acp or agy_resident.has_slot()):
+        if provider == "agy" and allow_tools and (agy_acp or agy_resident.has_slot()):
             loop = agy_resident.main_loop()
         elif provider == "dsh":
             loop = dsh_acp.main_loop()
