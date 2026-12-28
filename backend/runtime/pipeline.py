@@ -2,6 +2,7 @@
 
 import json
 import re
+from pathlib import Path
 
 # Batch traversal keeps drawer hydration independent of chain depth. A budget
 # key or shared directory alone is not proof of a handoff.
@@ -63,6 +64,8 @@ def ancestors(db, task):
         _CHAIN
         + """
         SELECT s.id,s.task_mode,s.target_provider,s.target_model,s.native_session_id,
+               CASE WHEN json_valid(s.runner_meta) THEN coalesce(json_extract(s.runner_meta,'$.resolved_model'),
+                   json_extract(s.runner_meta,'$.model')) END AS resolved_model,
                s.resource_key,s.workdir,s.workspace_owner_id,w.repo,w.base_ref,w.base_sha,w.binding
         FROM chain c JOIN subtasks s ON c.id=s.id
         LEFT JOIN subtask_workspaces w ON w.subtask_id=s.id
@@ -105,6 +108,36 @@ def hydrate(db, turns):
             turn.setdefault("pipeline_nodes", {})[tid] = items[tid]
 
 
+def _canonical(path):
+    if path is None:
+        return None
+    try:
+        return str(Path(path).expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def effective_model(provider, model):
+    """Unknown defaults must never match solely because they share an alias."""
+    if model != "default":
+        return model
+    from backend.core import config
+    from backend.runtime import codex_catalog, dsh_catalog
+    from backend.runtime.provider_registry import registry
+
+    if provider == "codex":
+        model = codex_catalog.resolve_default(model)
+    elif provider == "claude":
+        model = config.CLAUDE_DEFAULT_MODEL
+    elif provider == "dsh":
+        model = dsh_catalog.choices()[0]
+    elif provider == "agy":
+        model = config.AGY_DEFAULT_MODEL
+    elif descriptor := registry.get_descriptor(provider):
+        model = descriptor.default_model
+    return model if model and model != "default" else None
+
+
 def checkout(db, task, history):
     if task["workspace_owner_id"]:
         return None
@@ -113,11 +146,12 @@ def checkout(db, task, history):
     ).fetchone()
     if spec and spec["binding"]:
         return None
+    workdir = _canonical(task["workdir"])
     matches = {}
     for row in history:
         if not row["binding"] or not row["resource_key"]:
             continue
-        if task["workdir"] not in (None, row["repo"], row["workdir"]):
+        if workdir not in (None, row["repo"], row["workdir"]):
             continue
         if (
             spec
@@ -160,14 +194,23 @@ def inherit(db, task, source):
 def resume(db, task, history):
     if task["fresh_session"] or task["native_session_id"] or not task["target_model"]:
         return
+    model = effective_model(task["target_provider"], task["target_model"])
+    workdir = _canonical(task["workdir"])
+    if not model or workdir is False:
+        return
     for row in history:
+        prior = (
+            row["resolved_model"]
+            if row["target_model"] == "default"
+            else row["target_model"]
+        )
+        if prior != model or _canonical(row["workdir"]) != workdir:
+            continue
         if any(
             row[key] != task[key]
             for key in (
                 "target_provider",
-                "target_model",
                 "task_mode",
-                "workdir",
                 "base_sha",
             )
         ):

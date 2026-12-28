@@ -3925,6 +3925,7 @@ async def execute(task: dict):
                 task_kind=task.get("task_kind", ""),
                 task_mode=task.get("task_mode", "execute"),
             )
+        resolved_model = await asyncio.to_thread(relay.effective_model, *route[:2])
         initial_msg_id: int | None = None
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -3932,6 +3933,18 @@ async def execute(task: dict):
             if updated is None:
                 return
             task = dict(updated)
+            if task.get("resume_from_subtask_id"):
+                parent = db.execute("SELECT target_model,runner_meta FROM subtasks WHERE id=?",
+                                    (task["resume_from_subtask_id"],)).fetchone()
+                previous = parent["target_model"] if parent else None
+                if previous == "default":
+                    info = _json_object(parent["runner_meta"])
+                    previous = info.get("resolved_model") or info.get("model")
+                if not resolved_model or previous != resolved_model:
+                    db.execute("UPDATE subtasks SET native_session_id=NULL,resume_from_subtask_id=NULL WHERE id=?", (tid,))
+                    task.update(native_session_id=None, resume_from_subtask_id=None)
+            if task["target_model"] == "default" and resolved_model:
+                task["target_model"] = resolved_model
             if route[2]:
                 hit = budget_guard.check(
                     db, budget_guard.classify_billing_tier(*route[:2]),
@@ -4062,6 +4075,8 @@ async def execute(task: dict):
         reported = res.tokens
         error = res.error
         meta = res.meta
+        if session_seen and resolved_model:
+            meta = {**(meta or {}), "resolved_model": resolved_model}
         if task.get("resume_from_subtask_id") and not session_seen and not error:
             # Completion without any session event means the adapter ran stateless.
             with database() as db:

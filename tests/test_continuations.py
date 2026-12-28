@@ -1471,7 +1471,7 @@ def test_pipeline_role_relay_with_shared_checkout(source, tmp_path, monkeypatch)
     for mode, model in [("execute", "a"), ("review", "b")] * 2:
         node = subtasks.enqueue_for_message(
             source, "work", "handoff", target_provider="codex", target_model=model,
-            task_kind="code", task_mode=mode, workdir=None if ids else str(repo),
+            task_kind="code", task_mode=mode, workdir=(str(repo) + "/." if mode == "review" else None if ids else str(repo)),
             dependency_mode="pipeline", depends_on=ids[-1:],
         )
         ids.append(node["id"])
@@ -1587,3 +1587,15 @@ def test_relay_adapter_replaces_expired_session_before_execution(source, monkeyp
     assert result["status"] == "done"
     assert result["native_session_id"] == "replacement"
     assert result["resume_from_subtask_id"] is None
+
+
+@pytest.mark.parametrize("previous", ["a", "b", None])
+def test_relay_matches_concrete_not_default_alias(source, monkeypatch, previous):
+    monkeypatch.setattr(subtasks.codex_catalog, "resolve_default", lambda _: "a")
+    parent = task(source, status="done")
+    child = task(source, status="queued", depends_on=[parent])
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET target_model='default' WHERE id IN (?,?)", (parent, child))
+        db.execute("UPDATE subtasks SET native_session_id='sid',runner_meta=? WHERE id=?",
+                   (json.dumps({"resolved_model": previous}), parent))
+    assert subtasks.claim()["native_session_id"] == ("sid" if previous == "a" else None)
