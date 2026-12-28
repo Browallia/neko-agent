@@ -486,6 +486,15 @@ def test_live_auxiliary_consent_and_hints():
         await local.refresh_provider(provider.pid)
         await local.refresh_provider(provider.pid)
         assert not local.auxiliary_routes() and local.main_selectable(provider.pid)
+        provider.fail = False
+        await local.refresh_provider(provider.pid, force=True)
+        assert local.auxiliary_routes()
+        for _ in range(2):
+            local.auxiliary_result(local.get(provider.pid), False)
+        await local.refresh_provider(provider.pid)
+        assert not local.auxiliary_routes()
+        await local.refresh_provider(provider.pid, force=True)
+        assert local.auxiliary_routes()
         await local.remove_plugin(package.id)
 
     asyncio.run(run())

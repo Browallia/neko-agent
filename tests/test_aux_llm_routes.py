@@ -39,3 +39,28 @@ def test_new_transport_is_selected_by_capability(monkeypatch):
     assert aux_llm.routes(available={'example-transport': ['sample']}, selection=('auto', ''), settings={}) == [
         ('example-transport', 'sample')
     ]
+
+
+def test_plugin_selection_uses_saved_model_and_profile_scratch(monkeypatch):
+    import asyncio
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from backend.runtime.provider_registry import registry
+
+    routes = {'sample': ['first','default','chosen']}
+    monkeypatch.setattr(registry,'auxiliary_routes',lambda **kw:routes)
+    monkeypatch.setattr(registry,'get_descriptor',lambda name:SimpleNamespace(default_model='default'))
+    for settings, expected in [({},'default'),({'provider_model:sample':'chosen'},'chosen')]:
+        assert aux_llm.routes(available=routes, selection=('sample',''),settings=settings)==[('sample',expected)]
+    paths=[]
+    async def collect(adapter, turn, **kwargs):
+        directory = Path(turn.workdir)
+        assert directory.parent != directory and await asyncio.to_thread(lambda: not list(directory.iterdir()))
+        paths.append(directory)
+        return 'ok',1,{}
+    monkeypatch.setattr(registry,'is_profile',lambda name:True)
+    monkeypatch.setattr(aux_llm.adapters,'get_adapter',lambda _:object())
+    monkeypatch.setattr(aux_llm,'_collect_adapter',collect)
+    asyncio.run(aux_llm._invoke('sample','chosen',[],False,deadline=1))
+    assert not paths[0].exists()

@@ -391,6 +391,6 @@ def custom_providers():
 async def refresh_custom_provider(provider_id: str):
     from backend.runtime.provider_registry import registry
     try:
-        return await registry.refresh_provider(provider_id)
+        return await registry.refresh_provider(provider_id, force=True)
     except KeyError as exc:
         raise HTTPException(404, '未知执行器') from exc

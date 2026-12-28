@@ -162,6 +162,8 @@ class RegisteredProvider:
     models: tuple[ModelDescriptor, ...] = ()
     health: ProviderHealth = ProviderHealth(False, "unconfigured")
     refreshed_at: float = 0
+    aux_failures: int = 0
+    aux_retry_at: float = 0
     failures: int = 0
     retry_at: float = 0
     profiles: Any = None
@@ -244,7 +246,7 @@ class RuntimeProviderRegistry:
                 "available": entry.health.available,
                 "supports_main_chat": caps.supports_main_chat,
                 "supports_subtasks": caps.supports_subtasks,
-                "supports_auxiliary": caps.supports_auxiliary is True and entry.retry_at <= time.monotonic(),
+                "supports_auxiliary": caps.supports_auxiliary is True and max(entry.retry_at, entry.aux_retry_at) <= time.monotonic(),
                 **({k: getattr(caps, k) for k in ("aux_priority", "aux_timeout_sec", "cost_class", "latency_class")}
                    if caps.supports_auxiliary else {}),
                 "execution_kind": caps.execution_kind,
@@ -312,7 +314,7 @@ class RuntimeProviderRegistry:
         return {
             pid: [m.id for m in r.models]
             for pid, r in sorted(self.snapshot().items(), key=order)
-            if r.health.available and r.models and r.retry_at <= time.monotonic()
+            if r.health.available and r.models and max(r.retry_at, r.aux_retry_at) <= time.monotonic()
             and getattr(r.descriptor.capabilities, "supports_auxiliary", False) is True
             and (allow_cli or r.descriptor.capabilities.execution_kind == "api")
         }
@@ -452,7 +454,7 @@ class RuntimeProviderRegistry:
         await self.close(retired)
         # A config-only change (including a rotated vault key) may reuse a provider.
         await asyncio.gather(
-            *(self.refresh_provider(pid) for pid in entries if self.get(pid))
+            *(self.refresh_provider(pid, force=True) for pid in entries if self.get(pid))
         )
         events.publish("providers", package.id)
 
@@ -462,13 +464,22 @@ class RuntimeProviderRegistry:
             await asyncio.sleep(max(1, min(3600, ttl)) if type(ttl) is int else 60)
             await self.refresh_provider(pid)
 
-    async def refresh_provider(self, pid):
+    def auxiliary_result(self, entry, ok):
+        # A static catalog may report healthy even when inference is down.
+        with self._lock:
+            current = self._entries.get(entry.provider_id)
+            if current and current.adapter is entry.adapter:
+                failures = 0 if ok else current.aux_failures + 1
+                self._entries[entry.provider_id] = replace(current, aux_failures=failures,
+                    aux_retry_at=time.monotonic() + 600 if failures >= 2 else 0)
+
+    async def refresh_provider(self, pid, *, force=False):
         entry = self.get(pid)
         if not entry:
             raise KeyError(pid)
         owner = entry.adapter.owner_loop
         if asyncio.get_running_loop() is not owner:
-            request = self.refresh_provider(pid)
+            request = self.refresh_provider(pid, force=force)
             try:
                 future = asyncio.run_coroutine_threadsafe(request, owner)
             except RuntimeError:
@@ -482,6 +493,8 @@ class RuntimeProviderRegistry:
                     raise KeyError(pid)
                 task = self._refreshes.get(pid)
                 if not task:
+                    if force:
+                        r = self._entries[pid] = replace(r, retry_at=0, failures=0, aux_failures=0, aux_retry_at=0)
                     task = self._refreshes[pid] = asyncio.create_task(
                         self._refresh(pid, r)
                     )
@@ -547,7 +560,9 @@ class RuntimeProviderRegistry:
                 bool(models and r.health.available), "degraded", "刷新失败"
             )
         with self._lock:
-            if self._entries.get(pid) is r:
+            current = self._entries.get(pid)
+            if current and current.adapter is r.adapter and current.descriptor == r.descriptor:
+                r = current
                 failures = 0 if health.available and health.status != "degraded" else r.failures + 1
                 self._entries[pid] = replace(
                     r,
