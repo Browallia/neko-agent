@@ -195,7 +195,8 @@ def test_dreaming_two_stage_lint_structural_and_semantic(env_home, client):
 
         notes = dreaming.review(db, date(2026, 12, 16))
         assert "Wiki 与待办巡检" in notes
-        assert dreaming.meta().get("last_snapshot")
+        assert not dreaming.meta().get("last_snapshot")
+    assert dreaming.meta().get("last_snapshot")
 
 
 def test_wiki_structural_issues_are_only_shown_in_wiki_catalog(env_home, client):

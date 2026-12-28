@@ -41,6 +41,7 @@ PLUGIN_BRIDGE_PATH = "/internal/plugins/mcp"
 # Native workers never receive the host-wide hook secret. These grants only
 # exist in the web process, for the lifetime of the subprocess that needs one.
 _grants = {}
+_DISPATCH_PROCESS = uuid.uuid4().hex
 
 
 @contextmanager
@@ -454,7 +455,9 @@ def execute_mcp_call(
     plugin_only = ctx.get("plugin_only") is True
     memory_retry = bool(ctx.get("memory_delivery_retry"))
     events_file = str(ctx.get("events_file") or "")
-    call_id = str(request_id) if request_id is not None else f"mcp_{uuid.uuid4().hex[:10]}"
+    # Request IDs are unique only within one MCP connection.
+    epoch = ctx.setdefault("_dispatch_epoch", uuid.uuid4().hex)
+    call_id = str(request_id) if request_id is not None else uuid.uuid4().hex
 
     # Accept legacy calls without advertising a second option-card tool.
     if name == "reply_user" and not plugin_only and not memory_retry:
@@ -584,7 +587,7 @@ def execute_mcp_call(
             )
         with routes:
             ok, result_obj, summary, subtask_row = execute_tool(
-                name, args, dict(turn, _tool_call_id=call_id) if name == "dispatch_subtask" else turn, request_approval=_remote_safety_check
+                name, args, dict(turn, _tool_call_id=f"{_DISPATCH_PROCESS}:{epoch}:{call_id}") if name == "dispatch_subtask" else turn, request_approval=_remote_safety_check
             )
     if name == "list_subtasks" and ok and isinstance(turn.get("_known_tasks"), set):
         turn["_known_tasks"].update(item["id"] for item in result_obj.get("subtasks", []))
@@ -762,6 +765,7 @@ class ReloadingContext:
             if self.active() is not state:
                 return _INACTIVE_TURN.copy()
             ctx = deepcopy(state.ctx)
+            ctx["_dispatch_epoch"] = state.nonce
             ctx["turn"]["_known_tasks"] = set(state.known_tasks)
         result = execute_mcp_call(name, arguments, ctx, request_id=request_id)
         with state.lock:

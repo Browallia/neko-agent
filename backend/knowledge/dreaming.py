@@ -589,7 +589,7 @@ def collect_review_delta(db, today):
     signals = learn(db, state)
     issues = state["lint_findings"] = [*findings, *memory_review.stale(db, today)]
     state["last_review"] = wiki.now()
-    save(state)
+    db.after_commit(lambda: save(state))
     return {
         "new_turns": len(rows),
         "corrections": len(signals),

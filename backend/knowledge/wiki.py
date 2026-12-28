@@ -533,7 +533,7 @@ def restore_page(page_id: int, body: RollbackBody):
 
     if not wiki_engine._SHA_RE.fullmatch(body.sha.lower()):
         raise HTTPException(400, "无效的快照版本编号")
-    with database() as db:
+    with database() as db, mirror_lock():
         expected = revision(db)
         page(db, page_id)  # Only restore an existing page, never claim a deleted ID.
         old = _historical_page(db, page_id, body.sha)
