@@ -398,12 +398,17 @@ def test_cli_chat_filters_analysis_phase_and_sanitizes_final_delta(monkeypatch, 
 def test_harness_prompt_enforces_router_worker_layering_and_purity(monkeypatch, tmp_path):
     _init_env(monkeypatch, tmp_path)
     static = harness.build_static_prefix()
-    assert "## Router and Worker" in static
-    assert "150–500 characters" in static
-    assert "Never expose drafts, self-talk, or process narration" in static
-    assert "Start with the user-facing conclusion or answer" in static
-    assert "after research, mechanism checks, or feature inventories" in static
-    assert "call `present_options`. Never offer them solely as a numbered text list" in static
+    routing = static.split("## Routing\n", 1)[1].split("\n## ", 1)[0]
+    assert "150–500 chars for routine replies" in routing
+    assert "Native tools are read-only by default" in routing
+    assert "immediately call `dispatch_subtask` for any code edit, repo write, build, test suite" in routing
+    assert "assigned isolated worktree" in routing
+
+    replies = static.split("## Tools and replies\n", 1)[1].split("\n## ", 1)[0]
+    assert "Never expose drafts, self-talk, or process narration" in replies
+    assert "Lead with the answer" in replies
+    assert "after research, mechanism checks, or feature inventories" in replies
+    assert "use `present_options`, not text-only choices" in replies
 
 
 @pytest.mark.parametrize("with_decision", [False, True])

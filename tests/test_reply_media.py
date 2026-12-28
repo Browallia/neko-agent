@@ -207,13 +207,18 @@ def test_attach_tool_mcp_event_and_steer_migration(house, monkeypatch):
     source = (root / "outputs") / "preview.png"
     source.parent.mkdir()
     source.write_bytes(PNG)
-    assert "attach_reply_image" in tool_schemas.CORE_TOOLS
+    assert "attach_reply_image" in tool_schemas.MCP_DISCOVERY_TOOLS
+    assert "attach_reply_image" in tool_schemas.API_CORE_TOOLS
     assert "示意图" in tool_schemas.TOOL_HINTS["attach_reply_image"]
-    assert "attach_reply_image" in {tool.name for tool in app_mcp.list_mcp_tools({})}
+    assert "attach_reply_image" not in {tool.name for tool in app_mcp.list_mcp_tools({})}
     assert "attach_reply_image" in {tool.name for tool in app_mcp.list_mcp_tools({"core_tools": ["attach_reply_image"]})}
     log = root / "events.jsonl"
     context = root / "context.json"
     context.write_text(json.dumps({"events_file": str(log), "turn": {"id": current}}))
+    # Model a main-chat MCP process, even when pytest itself is run by a subtask.
+    env = {**os.environ, "PERSONAL_AGENT_HOME": str(root), "NEKO_APP_CONTEXT_FILE": str(context)}
+    for key in ("NEKO_SUBTASK_ID", "PA_SAFETY_SECRET", "PA_SAFETY_SECRET_FILE", "PA_SAFETY_HOOK_URL"):
+        env.pop(key, None)
     worker = subprocess.run(
         [sys.executable, "-c", """
 import fcntl
@@ -226,7 +231,7 @@ print(json.dumps(app_mcp.execute_mcp_call('invoke_app_tool', {
     'name': 'attach_reply_image', 'arguments': {'path': __import__('sys').argv[1]},
 }, ctx)))
 """, str(source)],
-        env={**os.environ, "PERSONAL_AGENT_HOME": str(root), "NEKO_APP_CONTEXT_FILE": str(context)},
+        env=env,
         check=True, capture_output=True, text=True,
     )
     attached = json.loads(worker.stdout)
