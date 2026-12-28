@@ -9,3 +9,11 @@ The host refreshes model/health snapshots asynchronously. Synchronous settings, 
 `GET /api/providers/custom` returns public metadata and `POST /api/providers/{provider_id}/refresh` refreshes a registered provider. Use `PUT /api/settings` with `main_provider` and `provider_models: {"my-gateway": "sample"}` to remember a selection. Subtasks use `target_provider` and `target_model` as before.
 
 For cross-repository integration tests set `NEKO_TEST_PLUGIN_REPO` to a companion plugin registry checkout. Set `NEKO_TEST_CODEX_BIN` to opt into tests of a real installed CLI against a temporary loopback Responses server. No production credentials or services are needed.
+
+To check native Codex instruction and skill discovery, run this from the host checkout with the test environment activated.
+
+```sh
+NEKO_TEST_CODEX_BIN="$(command -v codex)" python -m pytest -q tests/test_codex_profile_runner.py -k installed_codex
+```
+
+The tests inspect the request received by the local server. A read-only task sees the source checkout's current instructions. An isolated write task sees the committed version. Both discover the repository skill and selected profile context without importing the separate personal `AGENTS.md`. See [configuration and scope](deployment-and-ops.md#codex-子任务的项目约定与技能).

@@ -14,6 +14,18 @@ from backend.knowledge.router import SECRET
 from backend.runtime import step_summary
 
 ANALYSIS_TASK_MODES = frozenset({"review", "design", "research"})
+# Independent sessions consume the same receipt fields without the main chat's presentation rules.
+OWNED_CLOSEOUT_CONTRACT = (
+    "向负责会话报告结果和证据，末尾附以下结项信息。status 表示本次任务的交付程度。"
+    "关键资料缺失或必要验证受阻时说明缺口。块内可按需补充 did、artifacts、images、pitfalls、next。\n"
+    "<closeout>\n"
+    "status: done | partial | blocked\n"
+    "blocker_kind: none | code | human_gate | env_sandbox\n"
+    "answer: 结论\n"
+    "verified: 验证结果或未验证项\n"
+    "risk: 影响本次交付的阻塞（无则省略）\n"
+    "</closeout>"
+)
 ASYNC_ACCEPTANCE_NOTE = (
     "若任务只要求提交脱离式异步操作（如延迟平滑重启），确认已受理（退出码 0、状态 scheduled/draining）后，"
     "填 status: done / blocker_kind: none；异步待确认项写 pitfalls，不写 risk。"

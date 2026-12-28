@@ -300,7 +300,10 @@ def codex_provider() -> dict | None:
         if not isinstance(current, dict) or key not in current:
             return runtime_codex_provider()
         current = current[key]
-    return validate_codex_provider(current)
+    provider = validate_codex_provider(current)
+    if provider and current.get("separate_models") is True:
+        provider["separate_models"] = True
+    return provider
 
 
 STT_DEFAULTS = {"stt_base_url": "", "stt_model": "whisper-1"}

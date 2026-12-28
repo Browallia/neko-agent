@@ -176,11 +176,36 @@ def provider_models(provider: dict) -> dict[str, tuple[str, ...]]:
     return _provider_catalog(provider)[0]
 
 
+def _selection_catalog(provider):
+    """Keep the plugin/CLI catalog raw. Only Neko selections carry the channel."""
+    if not provider:
+        return {}, {}
+    models, channels = _provider_catalog(provider)
+    if not provider.get("separate_models"):
+        return models, channels
+    prefix = f"provider/{provider['name']}/"
+    return (
+        {prefix + key: levels for key, levels in models.items()},
+        {prefix + key: {**info, "base_model": info.get("base_model") or key}
+         for key, info in channels.items()},
+    )
+
+
+def upstream_model(model: str, provider: dict | None) -> str:
+    if not model.startswith("provider/"):
+        return model
+    if provider and provider.get("separate_models"):
+        prefix = f"provider/{provider['name']}/"
+        if model.startswith(prefix) and model[len(prefix):] in provider_models(provider):
+            return model[len(prefix):]
+    raise ValueError("所选模型来源已不可用，请重新选择模型")
+
+
 def channel_meta() -> dict[str, dict[str, str]]:
     channels = {key: {"channel": "原生", "kind": "native"} for key in _native_visible()}
     provider = config.codex_provider()
     if provider:
-        channels.update(_provider_catalog(provider)[1])
+        channels.update(_selection_catalog(provider)[1])
     for key in codex_deepseek.MODELS:
         channels[key] = {"channel": "DeepSeek", "kind": "deepseek"}
     return channels
@@ -199,7 +224,7 @@ def provider_for(model: str) -> dict | None:
     if not provider:
         return None
     effective = resolve_default(model)
-    return provider if effective and effective in provider_models(provider) else None
+    return provider if effective and effective in _selection_catalog(provider)[0] else None
 
 
 def visible(codex_home: Path | None = None) -> dict[str, tuple[str, ...]]:
@@ -207,7 +232,7 @@ def visible(codex_home: Path | None = None) -> dict[str, tuple[str, ...]]:
         return _native_visible(codex_home)
     models = _native_visible()
     provider = config.codex_provider()
-    return {**models, **provider_models(provider)} if provider else models
+    return {**models, **_selection_catalog(provider)[0]} if provider else models
 
 
 def _native_visible(codex_home: Path | None = None) -> dict[str, tuple[str, ...]]:
@@ -259,7 +284,7 @@ def choices() -> dict[str, tuple[str, ...]]:
         return {}
     native = _native_visible()
     provider = config.codex_provider()
-    custom, channels = _provider_catalog(provider) if provider else ({}, {})
+    custom, channels = _selection_catalog(provider)
     # Display order must not change the CLI default's effort capabilities.
     default_levels = next(iter({**native, **custom}.values()), ())
     models = {"default": default_levels}
@@ -518,9 +543,11 @@ def context_window(model: str) -> int | None:
     if not path:
         return None
     try:
+        # The channel prefix belongs to the selection, not the upstream catalog.
+        slug = upstream_model(resolve_default(model), provider)
         data = json.loads(path.read_text(encoding="utf-8"))
         for item in data.get("models", []):
-            if isinstance(item, dict) and item.get("slug") == model:
+            if isinstance(item, dict) and item.get("slug") == slug:
                 limit = item.get("context_window")
                 return limit if type(limit) is int and limit >= 4096 else None
     except (OSError, ValueError, AttributeError):

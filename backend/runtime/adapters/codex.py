@@ -330,7 +330,7 @@ class CodexAppServerAdapter:
         argv = ["-c", "features.apps=false", "-c", "features.plugins=false",
                 "-c", "features.code_mode=false"]
         for name, _ in self._mcp_configs(workdir):
-            if name == APP_MCP_NAME or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            if name in (APP_MCP_NAME, MCP_NAME) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
                 raise RuntimeFailure("本机 MCP 配置与项目工具冲突，无法隔离运行")
             argv.extend(["-c", f"mcp_servers.{name}.enabled=false"])
         return argv
@@ -352,7 +352,7 @@ class CodexAppServerAdapter:
             model = model.strip()
         provider = codex_catalog.provider_for(model)
         if provider:
-            return "yes" if codex_catalog.supports_web_search(home, provider, model) else "no"
+            return "yes" if codex_catalog.supports_web_search(home, provider, codex_catalog.upstream_model(model, provider)) else "no"
         supported = codex_catalog.supports_web_search(home, settings, model)
         if supported is False:
             return "no"
@@ -393,6 +393,8 @@ class CodexAppServerAdapter:
         if not self.profile:
             active_provider = config.codex_provider()
             selected_provider = codex_catalog.provider_for(model or "default")
+            if model.startswith("provider/") and not selected_provider:
+                raise RuntimeFailure("所选模型来源已不可用，请重新选择模型")
             reg_provider = selected_provider or (
                 active_provider
                 if active_provider and codex_catalog.provider_models(active_provider)
@@ -564,6 +566,11 @@ class CodexAppServerAdapter:
             model=model, allow_native_tools=allow_native_tools, auxiliary=turn.auxiliary,
             web_search=turn.web_backend in ("", "native", "hybrid")
         )
+        if not self.profile and model.startswith("provider/"):
+            try:
+                model = codex_catalog.upstream_model(model, codex_catalog.provider_for(model))
+            except ValueError as exc:
+                raise RuntimeFailure(str(exc)) from exc
         if turn.web_backend and not allow_native_tools and not turn.auxiliary:
             search_mode = "live" if turn.web_backend in ("native", "hybrid") else "disabled"
             argv.extend(["-c", f'web_search="{search_mode}"'])
@@ -571,8 +578,16 @@ class CodexAppServerAdapter:
             # Do not inherit a user's broader network or extra write grants.
             argv.extend(["-c", "sandbox_workspace_write.network_access=false",
                          "-c", "sandbox_workspace_write.writable_roots=[]"])
+        # Direct chats share a read-only shell with network access. Do not
+        # widen workers, unattended events or auxiliary model calls.
+        chat_shell = (turn.main_session and allow_native_tools and turn.sandbox == "read-only"
+                      and turn.subtask_id is None)
         if turn.owner_tools:
-            if allow_native_tools or turn.web_mcp or not turn.app_mcp_context:
+            if allow_native_tools and not (chat_shell and turn.owner_web):
+                raise RuntimeFailure("项目工具配置不可用")
+            if not turn.app_mcp_context or turn.app_mcp_web:
+                raise RuntimeFailure("项目工具配置不可用")
+            if not turn.owner_web and (turn.web_mcp or turn.web_backend != "off"):
                 raise RuntimeFailure("项目工具配置不可用")
             argv.extend(self._project_overrides(turn.workdir))
         app_web = bool(turn.web_mcp and turn.app_mcp_context and turn.app_mcp_web)
@@ -687,6 +702,8 @@ class CodexAppServerAdapter:
                             }
                         ],
                     }
+                    if chat_shell:
+                        turn_params["sandboxPolicy"] = {"type": "readOnly", "networkAccess": True}
                     if include_image:
                         turn_params["input"].extend(
                             {"type": "image", "url": f"data:{mime};base64,{data}"}

@@ -14,6 +14,7 @@ from backend.runtime import (
     budget_guard,
     continuations,
     owned_tasks,
+    runners,
     subtask_workspaces,
     subtasks,
 )
@@ -231,6 +232,69 @@ def test_task_card_execution_state_wins_over_previous_attempt():
     assert_no_chat()
 
 
+@pytest.mark.parametrize("mode", ["execute", "research", "review", "design"])
+def test_owned_worker_contract_is_shared_by_cli_api_and_fresh_followup(mode):
+    tid = dispatch("核实范围", task_mode=mode)
+    with storage.database() as db:
+        task = dict(db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone())
+        messages = subtasks.task_messages(db, task)
+    cli = runners.build_cli_prompt(task, messages)
+    followup = runners.build_followup_prompt(task, [], "继续")
+    for text in [messages[0]["content"], cli, followup]:
+        assert text.count("<closeout>") == 1
+        assert "blocker_kind:" in text and "answer:" in text and "verified:" in text
+        assert "向用户汇报" not in text and "Executive summary" not in text and "平滑重启" not in text
+        assert ("只读" in text) == (mode != "execute")
+        assert "未经授权" in text
+    assert "核实范围" in followup and "继续" in followup
+    assert "向用户汇报" in runners.build_cli_prompt({**task, "owner": "main"}, [])
+
+
+def test_owned_resume_with_no_completed_reply_keeps_assignment_and_user_limits():
+    task = dict(owner=A, title="核查", prompt="核对本地变更", task_mode="review",
+                native_session_id="started", _followup_prompt="继续")
+    prompt, _, _ = runners._native_worker_prompt(task, [])
+    assert "核对本地变更" in prompt and "继续" in prompt and "只读评审" in prompt
+    task["_history_messages"] = [
+        {"role": "assistant", "content": "结果" * 400 + "旧结果结尾"},
+        {"role": "user", "content": "范围" * 400 + "不要提交"},
+    ]
+    prompt, fallback, _ = runners._native_worker_prompt(task, [])
+    assert prompt == "继续"
+    assert "不要提交" in fallback and "旧结果结尾" not in fallback
+
+
+def test_owned_followup_restores_scope_once_on_fresh_session(monkeypatch):
+    original = "不要向远端提交"
+    assignment = "核实本地差异"
+    extra = "补充复现步骤"
+    task = owned_tasks.dispatch(A, "test", {
+        "target_provider": "ollama", "title": "核查", "prompt": assignment, "task_mode": "review",
+    }, instruction=original)
+    seen = []
+
+    async def run(current, context, *args, **kwargs):
+        prompt, fallback, _ = runners._native_worker_prompt(current, context)
+        seen.append((prompt, fallback, context))
+        return runners.RunnerResult(
+            text="找到一处冲突\n<closeout>\nstatus: done\nblocker_kind: none\nanswer: 找到一处冲突\n</closeout>"
+        )
+
+    monkeypatch.setattr(runners, "run_subtask", run)
+    asyncio.run(subtasks.execute(subtasks.claim()))
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET native_session_id='prior' WHERE id=?", (task["id"],))
+    owned_tasks.invoke(A, "more", "send_subtask_message", {"subtask_id": task["id"], "message": extra})
+    asyncio.run(subtasks.execute(subtasks.claim()))
+    first, resumed = seen
+    assert resumed[0] == extra
+    for text in (first[0], resumed[1], str(first[2]), str(resumed[2])):
+        assert text.count(original) == text.count(assignment) == 1
+        assert "只读评审" in text
+    assert resumed[1].count(extra) == 1 and resumed[2][-1]["content"] == extra
+    assert owned_tasks.list_tasks(A)[0]["delivery_status"] == "done"
+
+
 def test_context_missing_snapshot_and_mutual_authorization():
     with storage.database() as db:
         mid = db.execute("INSERT INTO messages(content,reply,created_at,archived) VALUES('私人记录','答复','old',0)").lastrowid
@@ -349,10 +413,16 @@ def test_claim_rechecks_owner_and_ignores_expired_ack():
     assert_no_chat()
 
 
-def test_retry_after_failure_invalidates_old_delivery_and_keeps_owner():
+@pytest.mark.parametrize("queued_before_retry", [False, True])
+def test_retry_after_failure_invalidates_old_delivery_and_keeps_owner(queued_before_retry):
     tid = dispatch("重试")
     subtasks.claim()
     subtasks.finish(tid, 1, "failed", error="失败", auto_fallback=False)
+    previous = outbox()[0]["delivery_id"]
+    if queued_before_retry:
+        first, _ = owned_tasks._claim()
+        owned_tasks._ack(first, {"accepted": True, "status": "queued"})
+    assert not owned_tasks.result_seen(A, previous)
     args = {"subtask_id": tid, "fresh": True}
     queued = owned_tasks.invoke(A, "再试", "retry_subtask", args)
     assert owned_tasks.invoke(A, "再试", "retry_subtask", args) == queued
@@ -363,6 +433,9 @@ def test_retry_after_failure_invalidates_old_delivery_and_keeps_owner():
     subtasks.finish(tid, 2, "done", "完成")
     claim, payload = owned_tasks._claim()
     assert claim["owner"] == A and payload["items"][0]["attempt"] == 2
+    assert owned_tasks.result_seen(A, previous)
+    assert not owned_tasks.result_seen(B, previous)
+    assert not owned_tasks.result_seen(A, payload["delivery_id"])
     owned_tasks._ack(claim, {"accepted": True, "status": "done"})
     assert_no_chat()
 

@@ -80,7 +80,7 @@ TOOLS = [
                     "task_kind": {
                         "type": "string",
                         "enum": ["simple", "complex", "code"],
-                        "description": "simple for lookup or writing, complex for analysis, code for development.",
+                        "description": "simple for lookup or writing, complex for analysis, code for development including Git writes.",
                     },
                     "target_provider": {
                         "type": "string",
@@ -96,7 +96,7 @@ TOOLS = [
                     },
                     "workdir": {
                         "type": "string",
-                        "description": "CLI cwd; absolute repo root for isolated Git worktree.",
+                        "description": "Absolute cwd. Start in the repo for local instructions. Git writes require its root and task_kind=code.",
                     },
                     "base_ref": {
                         "type": "string",
@@ -105,7 +105,7 @@ TOOLS = [
                     "depends_on": {
                         "type": "array",
                         "items": {"type": "integer"},
-                        "description": "Wait for these IDs, then inject closeouts.",
+                        "description": "Wait for these IDs and receive their reports. Changes are not applied to the worktree.",
                     },
                     "dependency_mode": {
                         "type": "string",

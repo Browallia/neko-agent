@@ -3399,8 +3399,12 @@ def recover():
 
 
 def _isolated_messages(task):
+    if "owner" in task.keys() and task["owner"] != "main":
+        system = runners.owned_task_contract(normalize_task_mode(task["task_mode"]))
+    else:
+        system = SYSTEM + "\n\n" + runners.task_mode_contract(task["task_mode"])
     return [
-        {"role": "system", "content": SYSTEM + "\n\n" + runners.task_mode_contract(task["task_mode"])},
+        {"role": "system", "content": system},
         {"role": "user", "content": task["prompt"]},
     ]
 
@@ -3860,19 +3864,21 @@ async def execute(task: dict):
                     task["_history_messages"] = [dict(r) for r in prior_rows]
             msgs = task_messages(db, task)
             if task["owner"] != "main":
+                # Fresh CLI continuations already include the full assignment before the history slice.
+                history = task.get("_history_messages")
+                if history and history[0]["role"] == "user" and history[0]["content"] == task["prompt"]:
+                    history.pop(0)
                 origin = db.execute(
                     "SELECT response FROM owned_calls WHERE owner=? AND request_id=?",
                     (task["owner"], task["dispatch_key"]),
                 ).fetchone()
                 instruction = _json_object(origin[0]).get("instruction") if origin else None
                 if instruction and instruction != task["prompt"]:
-                    note = "原交办（仅完成分配给你的部分，保留原有限制）：" + instruction
-                    task["prompt"] = note + "\n" + task["prompt"]
-                    if task.get("_followup_prompt"):
-                        task["_followup_prompt"] = note + "\n" + task["_followup_prompt"]
-                    # Keep the original request with the current user message. CLI
-                    # runners already include task.prompt and skip the last message.
-                    msgs[-1] = {**msgs[-1], "content": note + "\n" + msgs[-1]["content"]}
+                    # Native resumes already have the original request. Rebuild it once for
+                    # API history and for a new CLI session, including failed resume fallback.
+                    note = "原交办背景：" + instruction + "\n本次分工："
+                    task["prompt"] = note + task["prompt"]
+                    msgs[1] = {**msgs[1], "content": note + msgs[1]["content"]}
             task["_on_idle"] = on_idle_watchdog
             if task.get("owner", "main") == "main":
                 task["_experience_digest"] = closeout.recall_experience_digest(

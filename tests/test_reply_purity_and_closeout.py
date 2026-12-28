@@ -402,7 +402,8 @@ def test_harness_prompt_enforces_router_worker_layering_and_purity(monkeypatch, 
     assert "150–500 chars for routine replies" in routing
     assert "Native tools are read-only by default" in routing
     assert "immediately call `dispatch_subtask` for any code edit, repo write, build, test suite" in routing
-    assert "assigned isolated worktree" in routing
+    shared = harness.build_shared_rules(can_delegate=True)
+    assert shared in static and "assigned isolated worktree" in shared
 
     replies = static.split("## Tools and replies\n", 1)[1].split("\n## ", 1)[0]
     assert "Never expose drafts, self-talk, or process narration" in replies
