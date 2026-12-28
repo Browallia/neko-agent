@@ -6,6 +6,7 @@ import re
 import threading
 import unicodedata
 from collections import Counter, deque
+from contextvars import ContextVar
 from datetime import UTC, date, datetime, time, timedelta
 from datetime import date as _date
 from html import unescape
@@ -553,12 +554,16 @@ def discover_spaces(briefing_day=None, *, now=None):
 def collect_review_delta(db, today):
     from backend.knowledge import memory_review
 
+    # Git and full-corpus FTS comparisons must not hold the writer lock.
     snap = None
-    if not db.in_transaction:
+    standalone = not db.in_transaction
+    if standalone:
         with wiki.mirror_lock():
             snap = wiki_engine.WikiGitRepo().snapshot(
                 f"Dreaming 整理前快照 · {today.isoformat()}"
             )
+    findings = lint(db, today)
+    if standalone:
         storage.check_stage_deadline()
         db.execute("BEGIN IMMEDIATE")
     state = meta()
@@ -568,10 +573,7 @@ def collect_review_delta(db, today):
     if rows:
         state["last_dreamed_message_id"] = rows[-1]["id"]
     signals = learn(db, state)
-    issues = state["lint_findings"] = [
-        *lint(db, today),
-        *memory_review.stale(db, today),
-    ]
+    issues = state["lint_findings"] = [*findings, *memory_review.stale(db, today)]
     state["last_review"] = wiki.now()
     save(state)
     return {
@@ -681,6 +683,11 @@ def _recent_wiki_page(page: dict, cutoff_utc: datetime) -> bool:
     return stamp >= cutoff_utc
 
 
+# Direct maintenance callers can review a broad plan. Scheduled and manual
+# Dreaming always use the conservative unattended policy.
+unattended_curation = ContextVar("unattended_curation", default=False)
+
+
 def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
     """Dreaming phase: prune low-value auto wiki pages and merge duplicates with strict safety guardrails."""
     if db.in_transaction:
@@ -764,6 +771,10 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
     raw_merges = plan.get("merges") if isinstance(plan.get("merges"), list) else []
     raw_prunes = plan.get("prunes") if isinstance(plan.get("prunes"), list) else []
 
+    unattended = unattended_curation.get()
+    if unattended:
+        raw_prunes = []
+
     # Validate merges first (same space, source must be in editable_by_id and unprotected, target exists & != source)
     valid_merges: list[dict] = []
     consumed_sources: set[int] = set()
@@ -782,6 +793,12 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
         src_page = editable_by_id[src_id]
         dst_page = all_by_id[dst_id]
         if _is_protected_wiki_page(src_page) or _is_protected_wiki_page(dst_page):
+            continue
+        if unattended and (not src_page["conclusions"].strip() or any(
+            src_page[k] != dst_page[k] for k in (
+                "conclusions", "summary", "discipline_rule", "as_of", "review_after", "page_type"
+            )
+        )):
             continue
         if src_page["space_slug"] != dst_page["space_slug"]:
             continue
@@ -848,7 +865,11 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
             draft = working_targets.get(target["id"], target)
             if _is_protected_wiki_page(draft):
                 continue
-            merged = wiki_pipeline.structured_merge(draft, source, language=language)
+            if unattended:
+                merged = {k: draft[k] for k in ("conclusions", "summary", "discipline_rule", "as_of", "review_after")}
+                merged.update(evolution_delta="", conflict_note="")
+            else:
+                merged = wiki_pipeline.structured_merge(draft, source, language=language)
             if merged is not None:
                 proposals.append((m, merged))
                 working_targets[target["id"]] = {
@@ -861,6 +882,7 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
         result["kept_count"] = len(editable_batch)
         return result
 
+    storage.check_stage_deadline()
     expected = wiki.revision(db)
     result["rollback_sha"] = wiki.reconcile_mirror(db, [("", "dreaming: pre-wiki-curation")])
     if not result["rollback_sha"]:
@@ -870,9 +892,11 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
     if expected != wiki.revision(db):
         result["kept_count"] = len(editable_batch)
         return result
-    current = {
-        page["id"]: page for page in map(wiki.unpack, db.execute("SELECT * FROM wiki_pages"))
-    }
+    touched = {m[k] for m, _ in proposals for k in ("source_id", "target_id")}
+    touched.update(pr["page_id"] for pr in valid_prunes)
+    rows = db.execute("SELECT * FROM wiki_pages WHERE id IN (SELECT value FROM json_each(?))",
+                      (json.dumps(sorted(touched)),))
+    current = {row["id"]: wiki.unpack(row) for row in rows}
     # Each target's later proposals build on earlier ones, so invalidate the whole chain on a stale input.
     stale_targets = {
         m["target_id"] for m, _ in proposals

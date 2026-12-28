@@ -267,6 +267,7 @@ def _dream_with_budget(now, at, manual, budget):
     verified = stage("lint", dreaming.verify_lint, [])
 
     def curate():
+        dreaming.unattended_curation.set(True)  # isolated stage context
         with database() as db:
             dreaming.curate_wiki(db, today=now, scope="recent")
 
