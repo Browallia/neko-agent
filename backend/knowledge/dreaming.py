@@ -223,6 +223,7 @@ def meta():
 
 
 def save(state):
+    storage.check_stage_deadline()
     storage.write(
         storage.MEM / "dreams/meta.json",
         json.dumps(state, ensure_ascii=False, indent=2),
@@ -552,9 +553,14 @@ def discover_spaces(briefing_day=None, *, now=None):
 def collect_review_delta(db, today):
     from backend.knowledge import memory_review
 
-    snap = wiki_engine.WikiGitRepo().snapshot(
-        f"Dreaming 整理前快照 · {today.isoformat()}"
-    )
+    snap = None
+    if not db.in_transaction:
+        with wiki.mirror_lock():
+            snap = wiki_engine.WikiGitRepo().snapshot(
+                f"Dreaming 整理前快照 · {today.isoformat()}"
+            )
+        storage.check_stage_deadline()
+        db.execute("BEGIN IMMEDIATE")
     state = meta()
     if snap:
         state["last_snapshot"] = snap
@@ -2721,7 +2727,7 @@ def _add_plugin_signals(report, sources, evidence):
 
 
 def build_dream_report(
-    db, now, *, review_data, reclassified, verified_lint, conflicts_text, adapter=None, plugin_facts=(),
+    db, now, *, review_data, reclassified, verified_lint, conflicts_text, adapter=None, plugin_facts=(), local_only=False,
 ):
     day = now.date().isoformat()
     since = (now.date() - timedelta(days=6)).isoformat()
@@ -2861,6 +2867,8 @@ def build_dream_report(
         for key, value in list(decision_evidence.items())[:4]
     ]
     report["headline"] = _report_headline(report)
+    if local_only:
+        return report
     _add_plugin_signals(report, plugin_facts, evidence)
     if not (evidence or report["todos"]):
         return report
