@@ -60,8 +60,10 @@ async def serve():
             while line := await reader.readline():
                 packet = json.loads(line)
                 if packet.get("method") == "cancel":
-                    if token := active.get(packet["id"]):
+                    if current := active.get(packet["id"]):
+                        token, inference = current
                         token.set()
+                        inference.cancel()
                 elif "method" not in packet:
                     await responses.put(packet)
                 else:
@@ -75,6 +77,8 @@ async def serve():
         async def request(self, method, url, **kwargs):
             frame(rid, method="http.request", params=[method, url, kwargs])
             reply = await responses.get()
+            while reply.get("id") != rid:
+                reply = await responses.get()
             if "error" in reply:
                 raise sdk.PluginHttpError("HTTP request failed")
             data = reply["result"]
@@ -89,6 +93,12 @@ async def serve():
 
         async def head(self, url, **kwargs):
             return await self.request("HEAD", url, **kwargs)
+
+    async def infer(runner, turn, token, rid):
+        async for event in runner.stream(sdk.RuntimeTurn(**turn), token):
+            if token.is_set():
+                break
+            frame(rid, method="event", params=event)
 
     providers = {}
     while packet := await incoming.get():
@@ -121,12 +131,12 @@ async def serve():
             elif method == "infer":
                 pid, turn = args
                 runner = providers[pid].create_runner()
-                token = active[rid] = asyncio.Event()
+                token = asyncio.Event()
+
+                inference = asyncio.create_task(infer(runner, turn, token, rid))
+                active[rid] = token, inference
                 try:
-                    async for event in runner.stream(sdk.RuntimeTurn(**turn), token):
-                        if token.is_set():
-                            break
-                        frame(rid, method="event", params=event)
+                    await inference
                 except asyncio.CancelledError:
                     if not token.is_set():
                         raise

@@ -794,7 +794,7 @@ class PluginManager:
                     if isinstance(result, (dict, list, str)):
                         await asyncio.to_thread(quotas.check_size, result)
                     return result
-            except (HTTPException, ClientDisconnect):
+            except (HTTPException, ClientDisconnect, PluginError):
                 raise
             except Exception:
                 self.note_result(package, False)

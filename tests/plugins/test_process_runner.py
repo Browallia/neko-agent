@@ -12,6 +12,8 @@ import os
 from neko_plugin_sdk import PluginBase
 
 class Plugin(PluginBase):
+    def validate_config(self, config):
+        if config.get('invalid'): raise ValueError('bad config')
     async def invoke_tool(self, name, args):
         if name == 'spin':
             while True: pass
@@ -91,6 +93,11 @@ def test_process_lifecycle(memory_trust_home, monkeypatch):
         try:
             assert p.instance
             assert await invoke("echo") == {"ok": True, "echo": 42}
+            with pytest.raises(PluginError) as invalid:
+                await manager.perform(
+                    p, p.instance, p.instance.rpc, "validate_config", {"invalid": True}
+                )
+            assert invalid.value.status == 400 and not p.failures
             with pytest.raises(PluginError):
                 await invoke("large")
             for name in ("crash", "spin"):
@@ -141,7 +148,7 @@ def test_process_runtime_provider(memory_trust_home):
                     type="python_process", entry="plugin:Plugin", timeout_sec=3
                 ),
                 capabilities=["runtime_provider"],
-                permissions=["runtime:provider"],
+                permissions=["runtime:provider", "network:outbound:example.org"],
             )
         )
     )
@@ -157,6 +164,13 @@ class Plugin(sdk.PluginBase):
         assert not turn.safety_hook_url and not turn.safety_secret_file
         yield sdk.RuntimeEvent('delta', turn.model)
         if turn.model == 'wait': await cancel.wait()
+        if turn.model == 'long':
+            import asyncio
+            for i in range(5):
+                await asyncio.sleep(.1)
+                yield sdk.RuntimeEvent('delta', str(i))
+        if turn.model == 'http': await self.ctx.http.get('https://example.org')
+        assert str(sdk.PluginHttpStatusError(403, 'private')) == 'HTTP 403'
         yield sdk.RuntimeEvent('done')
     async def aclose(self): pass
 """)
@@ -190,7 +204,28 @@ class Plugin(sdk.PluginBase):
             await anext(timed)
             with pytest.raises(TimeoutError):
                 await anext(timed)
-            assert not p.broken
+            long = remote.stream(RuntimeTurn([], model="long"), asyncio.Event())
+            assert len([event async for event in long]) == 7
+            for interrupt in (True, False):
+                started = asyncio.Event()
+
+                async def blocked(*args, started=started, **kwargs):
+                    started.set()
+                    await asyncio.Event().wait()
+
+                p.instance.ctx.http.request = blocked
+                cancel = asyncio.Event()
+                stream = remote.stream(RuntimeTurn([], model="http"), cancel)
+                await anext(stream)
+                next_packet = asyncio.create_task(anext(stream))
+                await asyncio.wait_for(started.wait(), 1)
+                if interrupt:
+                    cancel.set()
+                with pytest.raises(
+                    asyncio.CancelledError if interrupt else TimeoutError
+                ):
+                    await next_packet
+                assert not p.broken and not p.instance.closed
             stream = registry.get_adapter("test-process").stream(turn)
             assert [(event.kind, event.value) async for event in stream] == [
                 ("delta", "fixture"),

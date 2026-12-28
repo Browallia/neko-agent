@@ -796,9 +796,11 @@ class PluginHttpLimitError(PluginHttpError):
 class PluginHttpStatusError(PluginHttpError):
     def __init__(self, status_code: int, message: str = ""):
         self.status_code = status_code
-        super().__init__(
-            redact(redact_secrets(message)) if message else f"HTTP {status_code}"
-        )
+        try:
+            detail = redact(redact_secrets(message)) if message else ""
+        except NotImplementedError:  # Isolated SDK has no host redaction service.
+            detail = ""
+        super().__init__(detail or f"HTTP {status_code}")
 
 
 @dataclass(frozen=True)

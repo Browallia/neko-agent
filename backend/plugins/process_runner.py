@@ -14,6 +14,7 @@ from contextlib import aclosing, suppress
 from pathlib import Path
 
 from backend.plugins import sdk
+from backend.plugins.models import PluginError
 from backend.plugins.quotas import MAX_FRAME
 
 
@@ -55,6 +56,9 @@ def _command(root, name):
         engine = shutil.which("podman") or shutil.which("docker")
         if not engine or image.startswith("-"):
             raise RuntimeError("No configured sandbox engine")
+        root.chmod(
+            0o755
+        )  # Staging contains code only; container users may have a different UID.
         return [
             engine,
             "run",
@@ -92,12 +96,15 @@ def _command(root, name):
         "/dev",
     ]
     # Only runtime libraries, never the interpreter's project/venv or user data.
-    for directory in (
-        "/lib",
-        "/lib64",
-        "/usr/lib",
-        "/usr/lib64",
-        sysconfig.get_path("stdlib"),
+    for directory in dict.fromkeys(
+        (
+            "/lib",
+            "/lib64",
+            "/usr/lib",
+            "/usr/lib64",
+            sysconfig.get_path("stdlib"),
+            sysconfig.get_path("platstdlib"),
+        )
     ):
         if Path(directory).is_dir():
             cmd.extend(["--ro-bind", directory, directory])
@@ -236,6 +243,27 @@ class ProcessPlugin(sdk.PluginBase):
         finally:
             await self.stop()
 
+    async def _wait(self, operation, cancel):
+        if cancel is None:
+            return await operation
+        work = asyncio.create_task(operation)
+        interrupted = asyncio.create_task(cancel.wait())
+        try:
+            await asyncio.wait((work, interrupted), return_when=asyncio.FIRST_COMPLETED)
+            if not work.done():
+                raise asyncio.CancelledError
+            return work.result()
+        finally:
+            work.cancel()
+            interrupted.cancel()
+            await asyncio.gather(work, interrupted, return_exceptions=True)
+
+    def _http_cancelled(self, rid):
+        error = dict(code=-32800, message="Cancelled")
+        self.proc.stdin.write(
+            json.dumps(dict(jsonrpc="2.0", id=rid, error=error)).encode() + b"\n"
+        )
+
     async def _http(self, rid, params):
         # Never proxy arbitrary host methods or inherit host credentials. DNS and
         # permission checks stay in the same PluginHttpClient used by the SDK.
@@ -259,6 +287,9 @@ class ProcessPlugin(sdk.PluginBase):
                 content=base64.b64encode(response.content).decode(),
                 url=str(response.url),
             )
+        except asyncio.CancelledError:
+            self._http_cancelled(rid)
+            raise
         except Exception:
             reply["error"] = {"code": -32001, "message": "HTTP request failed"}
         self.proc.stdin.write(json.dumps(reply).encode() + b"\n")
@@ -278,12 +309,13 @@ class ProcessPlugin(sdk.PluginBase):
                     if packet["id"] != rid:
                         raise ValueError("Invalid reply")
                     if packet.get("method") == "http.request":
-                        self.proc.stdin.write(b'{"error":"cancelled"}\n')
+                        self._http_cancelled(rid)
                         await self.proc.stdin.drain()
                     elif "method" not in packet:
                         break
-        except Exception:
-            await self.stop(crash=True)
+        except BaseException:
+            # Never reuse a desynchronized stream. Only a real child exit is a crash.
+            await self.stop(crash=self.proc.returncode is not None)
 
     async def _exchange(self, method, *args, cancel=None):
         rid = uuid.uuid4().hex
@@ -302,38 +334,32 @@ class ProcessPlugin(sdk.PluginBase):
             if cancel and cancel.is_set():
                 return
             try:
-                async with asyncio.timeout(self.package.timeout):
+                infer = method == "infer"
+                idle = self.package.timeout if infer else None
+                # Inference is bounded by idle time, not total generation or consumer time.
+                async with asyncio.timeout(None if infer else self.package.timeout):
                     self.proc.stdin.write(packet + b"\n")
-                    await self.proc.stdin.drain()
+                    async with asyncio.timeout(idle):
+                        await self.proc.stdin.drain()
                     while True:
-                        if cancel is None:
-                            line = await self.proc.stdout.readline()
-                        else:
-                            read = asyncio.create_task(self.proc.stdout.readline())
-                            interrupted = asyncio.create_task(cancel.wait())
-                            try:
-                                await asyncio.wait(
-                                    (read, interrupted),
-                                    return_when=asyncio.FIRST_COMPLETED,
-                                )
-                                if not read.done():
-                                    raise asyncio.CancelledError
-                                line = read.result()
-                            finally:
-                                read.cancel()
-                                interrupted.cancel()
-                                await asyncio.gather(
-                                    read, interrupted, return_exceptions=True
-                                )
+                        async with asyncio.timeout(idle):
+                            line = await self._wait(self.proc.stdout.readline(), cancel)
                         reply = await asyncio.to_thread(json.loads, line)
                         if reply["jsonrpc"] != "2.0" or reply["id"] != rid:
                             raise ValueError("Invalid plugin response")
                         if reply.get("method") == "http.request":
-                            await self._http(rid, reply["params"])
+                            async with asyncio.timeout(idle):
+                                await self._wait(
+                                    self._http(rid, reply["params"]), cancel
+                                )
                             continue
-                        if method == "infer" and reply.get("method") == "event":
+                        if infer and reply.get("method") == "event":
                             yield sdk.RuntimeEvent(**reply["params"])
                             continue
+                        if "method" in reply or ("result" in reply) == (
+                            "error" in reply
+                        ):
+                            raise ValueError("Invalid plugin response")
                         break
             except (GeneratorExit, asyncio.CancelledError, TimeoutError):
                 if method == "infer":
@@ -345,6 +371,8 @@ class ProcessPlugin(sdk.PluginBase):
                 await self.stop(crash=True)
                 raise
             if "error" in reply:
+                if method == "validate_config":
+                    raise PluginError("插件配置无效", 400)
                 raise RuntimeError("Plugin call failed")
             yield reply["result"]
 
