@@ -24,6 +24,10 @@ class RuntimeFailure(ValueError):
     """Raised when a runtime adapter fails to complete a turn."""
 
 
+class RuntimeIndeterminateTurn(RuntimeFailure):
+    """The turn may have executed; callers must not automatically replay it."""
+
+
 class RuntimeIdleTimeout(RuntimeFailure):
     """Raised when the native runtime stops emitting stdout frames."""
 
@@ -127,6 +131,7 @@ class RuntimeTurn:
     app_mcp_list_subtasks: bool = False  # Main chat only; eligible for the Codex fast path.
     safety_hook_url: str = ""
     safety_secret_file: str = ""
+    on_native_session: Callable[[str, bool], Awaitable[None]] | None = field(default=None, repr=False)
     require_session: bool = False
     stream_response: bool = True
     max_output_tokens: int | None = None

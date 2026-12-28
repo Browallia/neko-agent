@@ -14,6 +14,7 @@ from backend.runtime.adapters.base import (
     RuntimeEvent,
     RuntimeFailure,
     RuntimeIdleTimeout,
+    RuntimeIndeterminateTurn,
     RuntimeTurn,
 )
 from backend.runtime.web_tools import WEB_GUIDANCE
@@ -189,6 +190,8 @@ async def stream_with_web(
         if pending_session is not None:
             yield pending_session
         return
+    except RuntimeIndeterminateTurn:
+        raise
     except (RuntimeFailure, TimeoutError) as exc:
         stalled_search = bool(active_searches) and isinstance(
             exc, (TimeoutError, RuntimeIdleTimeout)

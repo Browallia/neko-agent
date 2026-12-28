@@ -153,7 +153,7 @@ def record_harness(
         )
 
 
-def record_codex_ready(milliseconds, mode):
+def record_runtime_ready(milliseconds, mode):
     if trace := _trace.get():
         trace.local_ready_ms = milliseconds
         trace.resident_reused = mode

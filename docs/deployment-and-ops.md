@@ -27,8 +27,14 @@
 - **正常状态**：返回 HTTP `200` 与 `{"status":"ok"}`。
 - **等待平滑重启**：健康探针继续返回 HTTP `200`，详细信息包含 `draining_for_restart: true`。正在执行的工作可以收尾，审批与取消操作仍可用，新工作留在队列。
 - **优雅关机中**：仍可接收的探针返回 HTTP `503` 与 `{"status":"draining"}`。
-- **详细信息**：本机回环直连或携带有效令牌的请求还会返回版本、PID、启动时间、主聊活跃状态与在途子任务数。
-- **反向代理提示**：经由反代转发请求时请透传 `Host` 以及 `Forwarded` 或 `X-Forwarded-For`，便于服务端区分代理请求与本机回环直连。
+- **详细信息**：持有效主令牌的请求，或符合 `local_bypass_allowed` 的本机回环直连探针（例如无主令牌，或自动令牌模式下 `NEKO_LOCAL_NO_AUTH=0`），会返回版本、PID、主聊/子任务活动与 `codex_resident` / `claude_resident` 槽位状态；更新验证未放行时不发送 `X-Neko-Build`，其余时候详情与该响应头一起返回。不符合条件的请求只返回 `status`，不发送该响应头。
+- **反向代理提示**：经由反代转发请求时请透传 `Host` 以及 `Forwarded` 或 `X-Forwarded-For`，以免被误判为本机回环直连。
+
+### Claude Code 主聊常驻
+
+同一会话、同一配置下复用 CLI 与本机 HTTP MCP 进程。每轮发放独立的回环 Bearer，轮尾由宿主撤销；静态指令或偏好变化会开启新会话，切换会话或工具配置会重启 CLI。后台子任务、Lead 与辅助轮次不占用主聊槽位。
+
+常驻要求 CLI 支持 `stream-json` SDK 控制与动态 HTTP MCP。握手不通过时，在提交用户请求前自动退回原有 stdio 冷启；提交后失去响应时不自动重放。需要排障或回退时可设置 `NEKO_CLAUDE_RESIDENT=0`。
 
 ### 常用控制命令
 
@@ -203,6 +209,7 @@ bash install.sh --service runit
 | `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` | 空 | Claude Code `--bare` 使用的 API Key 与可选自定义 API 地址 |
 | `DSH_BIN` / `DSH_DEFAULT_MODEL` | `dsh` / `deepseek-chat` | DeepSeek Harness 可执行文件与默认模型 |
 | `DSH_API_KEY` | 空 | DeepSeek Harness 的专用 API Key，可覆盖共用的 `DEEPSEEK_API_KEY` |
+| `NEKO_CLAUDE_RESIDENT` | `1` | 只读 Claude Code 主聊单槽常驻；设为 `0` 恢复逐轮冷启 |
 | `PERSONAL_AGENT_CODEX_HOME` | 自动解析 | 指定 Codex 配置目录，优先于 `config.toml` 与 `CODEX_HOME` |
 | `CODEX_SANDBOX` | `danger-full-access` | 普通执行任务的 Codex 沙箱设置，另可选 `workspace-write` 或 `read-only`。只读任务与独立工作树的限制见下文 |
 | `SUBTASK_CONCURRENCY` | `3` | 可同时运行的后台任务上限 |

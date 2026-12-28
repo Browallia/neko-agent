@@ -553,6 +553,7 @@ def test_key_unbind_retires_acp_connection(monkeypatch, tmp_path):
 
     retired = []
     monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(config, "PROJECT_ROOT", tmp_path / "checkout")
     monkeypatch.setattr(config, "read_secrets", lambda: {providers.KEY: "old-key"})
     monkeypatch.setattr(config, "activate_deepseek", lambda value: setattr(config, "DEEPSEEK_API_KEY", value))
     monkeypatch.setattr(providers.quotas, "invalidate", lambda: None)
@@ -675,8 +676,7 @@ def test_main_connection_idle_expiry_and_shutdown(monkeypatch):
         monkeypatch.setattr(dsh_acp.dsh_config, "binary", lambda: "dsh")
         monkeypatch.setattr(dsh_acp, "Connection", FakeConnection)
         monkeypatch.setattr(dsh_acp, "IDLE_SECONDS", 0.01)
-        dsh_acp.bind_main_loop()
-        pool = dsh_acp._main_connection
+        pool = dsh_acp.bind_main_loop()
         async with pool.lease(_turn(main_session=True), None):
             pass
         await asyncio.wait_for(closed.wait(), 1)

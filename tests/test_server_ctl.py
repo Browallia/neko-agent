@@ -152,18 +152,23 @@ def test_health_is_read_only_and_redacted(monkeypatch):
                 assert health.headers["cache-control"] == "no-store"
                 assert health.json()["status"] == "ok"
                 if full:
+                    assert health.headers["x-neko-build"] == health.json()["build_id"]
                     assert health.json().keys() == {
                         "status", "pid", "version", "started_at", "active_chat", "active_subtasks",
                         "build_id", "db_schema_version", "busy_reasons", "draining_for_restart",
-                        "codex_resident",
+                        "codex_resident", "claude_resident",
                     }
                     assert health.json()["pid"] == os.getpid()
+                    assert health.json()["claude_resident"].keys() == {
+                        "enabled", "state", "pid", "turns_served", "rss_mb",
+                    }
                     assert health.json()["codex_resident"].keys() == {
                         "enabled", "state", "pid", "thread_id_prefix", "turns_served",
                         "threads_created", "idle_seconds", "rss_mb",
                     }
                 else:
                     assert health.json() == {"status": "ok"}
+                    assert "x-neko-build" not in health.headers
                 if not full:
                     assert (await http.get("/api/context", headers=headers)).status_code == 401
         events.begin_shutdown()
@@ -173,6 +178,29 @@ def test_health_is_read_only_and_redacted(monkeypatch):
             health = await http.get("/api/health")
             assert health.status_code == 503
             assert health.json() == {"status": "draining"}
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("withheld", [False, True])
+def test_health_without_master_token_only_trusts_direct_loopback(monkeypatch, withheld):
+    monkeypatch.setattr(web, "current_auth_token", lambda app: web.auth_token.TokenConfig("", "none", None))
+    monkeypatch.setattr(events, "shutdown_event", type(events.shutdown_event)())
+    monkeypatch.setattr(web.app.state, "update_withheld", withheld, raising=False)
+
+    async def check():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=web.app, client=("127.0.0.1", 1234)),
+            base_url="http://localhost",
+        ) as http:
+            direct = await http.get("/api/health")
+            assert direct.json()["pid"] == os.getpid()
+            assert {"active_chat", "active_subtasks", "busy_reasons"} <= direct.json().keys()
+            assert direct.headers.get("x-neko-build") == (None if withheld else direct.json()["build_id"])
+
+            proxied = await http.get("/api/health", headers={"X-Forwarded-For": "198.51.100.1"})
+            assert proxied.json() == {"status": "ok"}
+            assert "x-neko-build" not in proxied.headers
 
     asyncio.run(check())
 

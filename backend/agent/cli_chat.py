@@ -39,9 +39,11 @@ from backend.runtime import app_mcp, runners
 from backend.runtime.adapters import (
     RuntimeFailure,
     RuntimeTurn,
+    claude_resident,
     codex_resident,
     dsh_acp,
     get_adapter,
+    resident_common,
 )
 from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
 from backend.runtime.provider_registry import registry as runtime_registry
@@ -115,6 +117,8 @@ def clear_native_session(provider: str = "codex") -> None:
         return
     if provider == "dsh":
         dsh_acp.retire_main_session()
+    elif provider == "claude":
+        claude_resident.retire_main_session()
     elif provider == "codex" or runtime_registry.is_profile(provider):
         codex_resident.retire_main_session()
     try:
@@ -844,6 +848,8 @@ def stream(
     in_turn_key = (session_state or {}).get("session_key", "")
     retired_session = (session_state or {}).get("retired_session", "")
     base_session_key = f"{provider}|{model}|{effort}|{prefix_hash}|mcp={int(use_app_mcp)}"
+    if provider == "claude" and allow_tools and claude_resident.enabled():
+        base_session_key += "|preferences=" + claude_resident.preferences()
     if runtime_registry.is_profile(provider):
         identity = repr(adapter.web_capability_key()).encode()
         base_session_key += "|profile=" + hashlib.sha256(identity).hexdigest()[:24]
@@ -1075,16 +1081,20 @@ def stream(
 
     workdir = str(config.router_workspace())
 
+    async def bind_session(sid, resumed):
+        await asyncio.to_thread(storage.bind_native_session_turn, provider, sid, trust_turn_id, resuming=resumed)
+
     async def stream_bound(turn, cancel_event):
-        if turn.session_id and trust_turn_id:
-            await asyncio.to_thread(
-                storage.bind_native_session_turn, provider, turn.session_id, trust_turn_id, resuming=True,
-            )
+        if trust_turn_id and getattr(adapter, "binds_native_session_before_tools", False):
+            turn = replace(turn, on_native_session=bind_session)
+        elif turn.session_id and trust_turn_id:
+            await bind_session(turn.session_id, True)
         async with aclosing(adapter.stream(turn, cancel_event)) as events:
             async for evt in events:
                 if (
                     allow_tools and trust_turn_id and evt.kind == "session"
                     and isinstance(evt.value, str) and evt.value != turn.session_id
+                    and not (provider == "claude" and "resident_reused" in evt.meta)
                 ):
                     # Bind the real ID before allowing more tool events, including
                     # when stream_with_web buffers the public session event.
@@ -1096,6 +1106,10 @@ def stream(
 
     def factory(cancel_event: asyncio.Event):
         async def _gen():
+            if provider == "agy" and allow_tools and not memory_retry:
+                # AGY has no resident slot yet, but a switch still retires it.
+                async with resident_common.main_slot("agy"):
+                    pass
             desc = runtime_registry.get_descriptor(provider)
             turn_req = RuntimeTurn(
                 provider_id=provider, provider_protocol=desc.protocol if desc else "",
@@ -1112,7 +1126,7 @@ def stream(
                 timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
                 idle_timeout=180.0 if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) else None,
                 is_idle_paused=is_idle_paused,
-                main_session=allow_tools and (provider == "dsh" or is_codex),
+                main_session=allow_tools and (provider == "dsh" or is_codex or (provider == "claude" and not memory_retry)),
                 trust_turn_id=trust_turn_id,
                 midloop_steer=steer_hook if provider == "dsh" or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
             )
@@ -1196,6 +1210,8 @@ def stream(
             loop = dsh_acp.main_loop()
         elif is_codex and allow_tools and (codex_resident.enabled() or codex_resident.has_slot()):
             loop = codex_resident.main_loop()
+        elif provider == "claude" and allow_tools and (claude_resident.enabled() or claude_resident.has_slot()):
+            loop = claude_resident.main_loop()
         runtime_events = run_async_stream(factory, event_loop=loop) if loop else run_async_stream(factory)
         for evt, event_session_key, event_cb_revs, snapshots in runtime_events:
             if cancel_token is not None and cancel_token.is_cancelled:
@@ -1281,10 +1297,10 @@ def stream(
                     telemetry.record_event(f"thread_rebuilt_{reason}")
             elif evt.kind == "done":
                 native_done = True
-            elif evt.kind == "meta" and (ready := evt.meta.get("codex_ready")):
+            elif evt.kind == "meta" and (ready := evt.meta.get("runtime_ready") or evt.meta.get("codex_ready")):
                 # The async bridge runs on a different thread/loop; record
                 # here, where the current chat Trace is in scope.
-                telemetry.record_codex_ready(*ready)
+                telemetry.record_runtime_ready(*ready)
             elif evt.kind == "usage":
                 if isinstance(evt.value, int):
                     reported_tokens = evt.value

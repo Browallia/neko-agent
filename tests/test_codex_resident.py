@@ -155,7 +155,7 @@ def test_consecutive_lifespans_reap_and_rebind(batch_a_home, fake):
 
 
 def test_replaces_empty_binding_from_closed_loop(monkeypatch):
-    monkeypatch.setattr(resident, "_host", None)
+    monkeypatch.setattr(resident._binding, "current", None)
 
     async def leave_binding():
         return resident.bind_main_loop()
@@ -703,7 +703,7 @@ def test_cross_loop_cold_writer_cancel_during_retirement(monkeypatch):
                             pytest.fail("cancelled writer entered")
 
                     task = asyncio.create_task(writer())
-                    await resident._on_host(pool, entering.wait())
+                    await resident.resident_common.on_owner_loop(pool, entering.wait())
                     task.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await task
@@ -771,5 +771,5 @@ def test_darwin_resources_sum_only_selected_process_groups(monkeypatch):
     spawn = AsyncMock(return_value=proc)
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    assert asyncio.run(resident._resources({12, 42})) == (530, 0)
+    assert asyncio.run(resident.resident_common.resources({12, 42})) == (530, 0)
     spawn.assert_awaited_once_with("/bin/ps", "-axo", "pgid=,rss=", stdout=asyncio.subprocess.PIPE)
