@@ -271,7 +271,7 @@ def test_disabled_plugin_skill_is_not_suggested_or_accepted(
 def test_database_migration_preserves_old_turns(batch_a_home):
     with storage.database() as db:
         mid = message(db, "老消息")
-        queued = message(db, "旧合帧消息")
+        queued = message(db, "旧排队消息")
         db.execute("UPDATE messages SET capture_source='drop' WHERE id=?", (mid,))
         db.execute("UPDATE messages SET steer_status='queued' WHERE id=?", (queued,))
         db.execute("ALTER TABLE messages DROP COLUMN mentions_json")

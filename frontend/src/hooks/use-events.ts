@@ -30,7 +30,6 @@ type GatewayEvent = {
     | "providers"
     | "skills"
     | "message"
-    | "chat_coalescing"
     | "chat_user_message"
     | "chat_steered"
     | "chat_delta"
@@ -62,7 +61,6 @@ export type PluginNavEvent = {
 };
 
 export type AppEvent = (GatewayEvent | PluginEvent | PluginNavEvent) & Partial<DecisionUpdate> & {
-  flush_at_ms?: number | null;
   build_id?: string;
   online_count?: number;
   pair_changed?: boolean;

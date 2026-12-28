@@ -1818,6 +1818,7 @@ details a {
 }
 
 /* ─── Tool Call Micro-Capsule & Subtask Callbacks ─── */
+.long-reply > summary { cursor: pointer; overflow-wrap: anywhere; }
 .reply-body {
   position: relative;
   flex: 1;

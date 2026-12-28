@@ -334,7 +334,6 @@ export default {
   "记录{0}的进展": "Track progress on {0}",
   "{0} 个字符": "{0} characters",
   "1 个字符": "1 character",
-  "关闭合并": "Off",
   "搜索{0}记录": "Search {0}",
   "暂无{0}记录": "No entries in {0} yet",
   "已归入「{0}」": "Moved to “{0}”",

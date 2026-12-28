@@ -268,7 +268,7 @@ async def lifespan(app):
     )
 
     def start_workers():
-        scheduler.kick(flush=True)
+        scheduler.kick()
         return [
             asyncio.create_task(routines.scheduler()),
             asyncio.create_task(watches.watch_scheduler()),
@@ -795,9 +795,6 @@ def messages(
             (before, before),
         ).fetchall()
         turns = hydrate_turns(db, rows[::-1])
-        coalescing = scheduler.coalescing_snapshot()
-    if coalescing:
-        live["chat_coalescing"] = coalescing
     return {"messages": turns, **live, **chat_stats()}
 
 
@@ -1812,16 +1809,9 @@ def send(body: Chat, request: Request):
     )
 
 
-@app.post("/api/chat/flush")
-async def flush_chat(request: Request):
-    return {"flushed": get_chat_scheduler(request.app).flush()}
-
-
 @app.post("/api/chat/{message_id}/cancel")
 async def cancel_chat(message_id: int, request: Request):
     execution = getattr(request.app.state, "chat_execution", None)
-    if execution is None and get_chat_scheduler(request.app).cancel_queued(message_id):
-        return {"ok": True}
     if execution is None or message_id not in (execution.root_message_id, execution.reply_message_id):
         raise HTTPException(404, "当前回复已结束")
     await asyncio.to_thread(execution.cancel_token.cancel)
@@ -2066,7 +2056,7 @@ def respond(
     from backend.api.chat import defer_restart
 
     if defer_restart(request.app) and (scheduler := getattr(request.app.state, "chat_scheduler", None)):
-        from_thread.run_sync(lambda: scheduler.kick(flush=True))
+        from_thread.run_sync(scheduler.kick)
     will_use_cloud_agent = not offline(provider)
     # Explicit /dispatch always fast-tracks; regex DEEP fallback is used when cloud tool-calling agent is off.
     dispatch = (
@@ -2168,7 +2158,6 @@ def respond(
                 meta = chat_meta(provider, cloud=cloud, decision=resolved)
                 meta.accept_language = request.headers.get("accept-language", "")
                 meta.legacy = legacy if not busy else None
-                meta.legacy_request = legacy is not None
                 scheduler.queued_meta[turn["id"]] = meta
                 events.publish("chat_user_message", turn["id"], {"turn": turn})
                 if resolved:
@@ -2248,13 +2237,13 @@ def accept_chat(scheduler, turn, legacy, busy):
             if meta is not None:
                 meta.legacy = None
                 busy = True
-    scheduler.kick(turn["id"])
+    scheduler.kick()
     if legacy is not None:
         if busy:
             legacy.start(turn)
             legacy.queue.put_nowait({"queued": True, "turn": turn})
         return legacy.response()
-    return {"turn": turn, "status": "queued" if busy or turn["id"] in scheduler.waiting_ids else "started"}
+    return {"turn": turn, "status": "queued" if busy else "started"}
 
 
 def queued_chat_reply(turn, execution, inputs):

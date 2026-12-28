@@ -14,7 +14,6 @@ export default {
   "恢复自动轮转（窗口的 70%）": "Restore automatic rotation (70% of window)",
   "运行统计": "Usage",
   "主会话模型": "Chat model",
-  "回复节奏": "Reply timing",
   "账号与额度": "Accounts & limits",
   "当前连接未加密。请在服务器本机或 HTTPS 页面输入密钥和授权码。": "This connection isn’t private. Only enter keys or authorization codes on the host device or over HTTPS.",
   "主模型": "Main model",

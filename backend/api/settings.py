@@ -1,9 +1,8 @@
 import os
 from typing import Literal
 
-from anyio import from_thread
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.agent import compaction, preferences
 from backend.core import config, delivery_gate, i18n, storage, web_search_config
@@ -151,7 +150,6 @@ class SettingsPatch(BaseModel):
     codex_model: str | None = None
     claude_model: str | None = None
     dsh_model: str | None = None
-    chat_coalesce_window_ms: Literal[0, 2500, 4000] | None = None
     context_rotate_max_tokens: int | None = Field(None, ge=4096)
     context_idle_rotate_hours: int | None = Field(None, ge=0, le=8760)
     main_effort: str | None = Field(None, max_length=32)
@@ -191,13 +189,13 @@ class SettingsPatch(BaseModel):
     deepseek_model: str | None = Field(None, max_length=80)
     post_subtask_review: Literal["off", "auto", "always"] | None = None
 
-
-    @field_validator("chat_coalesce_window_ms", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def _coalesce_milliseconds(cls, value):
-        if value is not None and type(value) is not int:
-            raise ValueError("请选择 0、2500 或 4000 毫秒")
-        return value
+    def ignore_retired_setting(cls, data):
+        # Older clients may still submit this key. Keep extra="forbid" for all others.
+        if isinstance(data, dict) and storage.RETIRED_CHAT_SETTING in data:
+            return {key: value for key, value in data.items() if key != storage.RETIRED_CHAT_SETTING}
+        return data
 
 
 def _effective_auto_provider() -> str:
@@ -242,9 +240,6 @@ def update_settings(body: SettingsPatch, request: Request = None):
             "handoff": handoff,
             "context_state": compaction.context_state(),
         }
-    if request is not None and body.chat_coalesce_window_ms is not None:
-        if scheduler := getattr(request.app.state, "chat_scheduler", None):
-            from_thread.run_sync(scheduler.reconfigure)
     return result
 
 
@@ -296,7 +291,7 @@ def _update_settings(body, db):
     # Omission preserves the saved cap; explicit null restores automatic rotation.
     if "context_rotate_max_tokens" in body.model_fields_set:
         patch["context_rotate_max_tokens"] = body.context_rotate_max_tokens or ""
-    for key in (*i18n.DEFAULT_SETTINGS, "context_idle_rotate_hours", "chat_coalesce_window_ms"):
+    for key in (*i18n.DEFAULT_SETTINGS, "context_idle_rotate_hours"):
         if (value := getattr(body, key)) is not None:
             patch[key] = value
     for key in web_search_config.DEFAULTS:

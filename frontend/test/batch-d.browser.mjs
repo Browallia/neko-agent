@@ -18,7 +18,7 @@ const loose = [
   status: "open", space_name: "生活", space_slug: "life", todo_message_id: null, created_at: "2026-12-23T08:00:00+08:00" }));
 
 async function setup(t) {
-  const state = { items: structuredClone(loose), writes: [], window: "0", streams: new Set() };
+  const state = { items: structuredClone(loose), writes: [], streams: new Set() };
   const publish = payload => {
     for (const stream of state.streams) stream.write(`data: ${JSON.stringify(payload)}\n\n`);
   };
@@ -31,7 +31,7 @@ async function setup(t) {
   ] } });
   const context = { active_turns: 4, uncompacted_turns: 4, context_tokens: 1000, usage_pct: 14 };
   const stats = () => ({ model: "测试模型", models: { codex: "测试模型" }, usage: {}, context_state: context,
-    settings: { main_provider: "codex", effective_effort: "high", chat_coalesce_window_ms: state.window } });
+    settings: { main_provider: "codex", effective_effort: "high" } });
   const fixture = {
     name: "batch-d-fixtures",
     configurePreviewServer(server) {
@@ -55,14 +55,6 @@ async function setup(t) {
           for await (const chunk of req) data.push(chunk);
           const body = Buffer.concat(data).toString();
           state.writes.push({ path, method: req.method, body });
-          if (path === "/api/chat/flush") {
-            publish({ type: "chat_coalescing", ids: [], flush_at_ms: null });
-            return send({ flushed: true });
-          }
-          if (path === "/api/settings") {
-            state.window = String(JSON.parse(body).chat_coalesce_window_ms);
-            return send(stats().settings);
-          }
           const match = /^\/api\/loose-ends\/(\d+)\/action$/.exec(path);
           if (match) {
             const { action } = JSON.parse(body);
@@ -153,35 +145,15 @@ test("Tide layout fits 390px and 1440px in both themes", async t => {
     if (phone) await touches(page.locator(".morning-loose-actions button, .morning-loose-quote button"));
     await item(page, 0).scrollIntoViewIfNeeded();
     await shot(page, `briefing-${name}`);
-    if (phone) {
-      await page.getByRole("button", { name: "打开侧边栏" }).click();
-      await page.locator(".sidebar-settings").click();
-      await page.getByRole("button", { name: "回复节奏", exact: true }).click();
-      const settings = page.getByRole("region", { name: "连发短消息合并" });
-      await settings.getByRole("button", { name: /2.5 秒/ }).click();
-      await page.waitForFunction(() => document.querySelector(".chat-wait-switch")?.getAttribute("aria-checked") === "true");
-      await fits(settings);
-      await touches(settings.locator("button"));
-      await shot(page, `settings-${name}`);
-    }
     await page.close();
   }
   assert.deepEqual(errors, []);
 });
 
-test("reply timing and follow-ups reconcile across two tabs without sending a draft", async t => {
+test("follow-ups reconcile across two tabs without sending a draft", async t => {
   const { state, errors, open } = await setup(t);
-  state.window = "2500";
   const a = await open(true, "light");
   const b = await open(false, "dark");
-  await b.locator(".sidebar-settings").click();
-  await b.getByRole("button", { name: "回复节奏", exact: true }).click();
-  const settings = b.getByRole("region", { name: "连发短消息合并" });
-  await settings.getByRole("button", { name: /4 秒/ }).click();
-  await settings.locator('button[aria-pressed="true"]').getByText("4 秒").waitFor();
-  assert.deepEqual(JSON.parse(state.writes.find(write => write.path === "/api/settings").body), { chat_coalesce_window_ms: 4000 });
-  await shot(b, "settings-1440-dark");
-  await b.keyboard.press("Escape");
   await item(a, 0).getByRole("button", { name: "看原话" }).click();
   await a.locator("#turn11.flash").waitFor();
   const located = await a.locator("#turn11").boundingBox();
@@ -241,20 +213,10 @@ test("morning follow-ups do not replace references or active dictation without c
   assert.deepEqual(errors, []);
 });
 
-test("optional wait can flush and chat defers pending restart", async t => {
-  const { state, open, publish, errors } = await setup(t);
-  state.window = "4000";
+test("chat defers pending restart", async t => {
+  const { open, publish, errors } = await setup(t);
   for (const phone of [true, false]) for (const theme of ["light", "dark"]) {
     const page = await open(phone, theme);
-    publish({ type: "chat_coalescing", ids: [40], flush_at_ms: Date.now() + 4000 });
-    const button = page.getByRole("button", { name: "立即发送" });
-    await button.waitFor();
-    await fits(page.locator(".chat-wait"));
-    await touches(button);
-    await shot(page, `waiting-${phone ? "390" : "1440"}-${theme}`);
-    await button.click();
-    await button.waitFor({ state: "hidden" });
-    assert.equal(state.writes.at(-1).path, "/api/chat/flush");
     publish({ type: "restart_deferred" });
     await page.getByText("已推迟重启，继续聊天").waitFor();
     await page.close();

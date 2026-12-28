@@ -86,6 +86,7 @@ CONTEXT_TURN_FILTER = f"""
     AND NOT (filed=1 AND context_kind='filing_receipt')
 """
 
+RETIRED_CHAT_SETTING = "chat_coalesce_window_ms"
 DEFAULT_SETTINGS = {
     **i18n.DEFAULT_SETTINGS,
     "default_subtask_provider": "auto",
@@ -103,7 +104,6 @@ DEFAULT_SETTINGS = {
     "main_context_trace_floor": "0",
     "main_context_epoch": "0",
     "context_idle_rotate_hours": "4",
-    "chat_coalesce_window_ms": "0",
     **{
         f"{provider}_main_thread_{field}": ""
         for provider in NATIVE_PROVIDERS for field in NATIVE_SESSION_FIELDS
@@ -1517,7 +1517,8 @@ def get_settings(db=None):
         rows = {
             r["key"]: r["value"]
             for r in conn.execute(
-                "SELECT key,value FROM settings WHERE key!=? AND key NOT GLOB 'internal:topic-backfill:*'", (MORNING_MANUAL_DAY_KEY,)
+                "SELECT key,value FROM settings WHERE key NOT IN (?, ?) AND key NOT GLOB 'internal:topic-backfill:*'",
+                (MORNING_MANUAL_DAY_KEY, RETIRED_CHAT_SETTING),
             )
         }
         settings = {**DEFAULT_SETTINGS, **web_search_config.configured_defaults(), **rows}

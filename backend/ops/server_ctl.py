@@ -87,11 +87,6 @@ def drain_wake(app):
     return lambda: loop.call_soon_threadsafe(scheduler.kick)
 
 
-def clear_chat_wait(app):
-    if app is not None and (scheduler := getattr(app.state, "chat_scheduler", None)) is not None:
-        scheduler.clear_wait()
-
-
 def set_control_drain(path, payload, app):
     drain_id = payload.get("id")
     if not isinstance(drain_id, str) or not drain_id:
@@ -125,7 +120,6 @@ def set_control_drain(path, payload, app):
             raise RestartCancelled("restart cancelled")
         # Expiration also runs if there is no polling traffic at all.
         asyncio.get_running_loop().call_later(ttl + 0.01, events.drain_info)
-    clear_chat_wait(app)
 
 
 def cancel_restart(path, server, restart_id, reason=None):

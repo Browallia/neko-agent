@@ -13,7 +13,6 @@ import type { WikiPage } from "../src/lib/wiki/wiki-types";
 import { connectWorkbenchPort, createHostBridge, sandboxWorkbenchDocument } from "../src/plugin-views/host-bridge";
 import { LanguagePicker } from "../src/components/language-picker";
 import { BudgetSettings } from "../src/components/budget-settings";
-import { ChatCoalescingSettings } from "../src/components/chat-coalescing";
 import { WatchSchedulePanel } from "../src/components/watch-schedule-panel";
 import { ApprovalCard } from "../src/components/approval-card";
 import type { ApprovalItem } from "../src/lib/approval-types";
@@ -106,7 +105,6 @@ it("switches open settings, approvals and watches without replacing a draft or c
   function Panel() {
     useSyncExternalStore(subscribeLanguage, getLocale);
     return <><LanguagePicker save={save} />
-      <ChatCoalescingSettings value={0} busy={false} save={async () => true} />
       <ApprovalCard item={approval} onResolve={async () => {}} />
       <WatchSchedulePanel jobs={[]} loading={false} loadFailed={false} disabled={false} refresh={vi.fn()}
         save={vi.fn()} run={vi.fn()} toggle={vi.fn()} remove={vi.fn()} history={vi.fn()} /></>;
@@ -121,7 +119,6 @@ it("switches open settings, approvals and watches without replacing a draft or c
     await act(async () => { host.querySelector<HTMLButtonElement>('.language-picker button:has([lang="en"]:only-child)')!.click(); });
     expect(save).toHaveBeenCalledWith({ ui_locale: "en" });
     expect(getLanguages()).toEqual(en);
-    expect(host.textContent).toContain("Group short messages");
     expect(host.textContent).toContain("Allow once");
     expect(host.textContent).toContain("我的空间");
     expect(draft.value).toBe(watchInstruction());

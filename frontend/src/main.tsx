@@ -60,8 +60,7 @@ import { PluginWorkbench } from "./plugin-views/registry";
 import { CHAT_TEXT_LIMIT, offerPluginCompose, ownWorkbenchHash, resolvePluginCompose, withPluginQuote,
   type ComposeChoice, type PluginDraft } from "./plugin-views/workbench-context";
 import type { WorkbenchActions } from "./plugin-views/host-bridge";
-import { ChatCoalescingSettings, ChatWait } from "./components/chat-coalescing";
-import { coalesceWindow, type ActOnLooseEnd, type CoalesceWindow, type LooseEndResult } from "./lib/batch-d";
+import type { ActOnLooseEnd, LooseEndResult } from "./lib/batch-d";
 import { ChatComposer } from "./components/chat-composer";
 import { QuickSearchDialog } from "./components/quick-search-dialog";
 import { SearchDetailDialog, type SearchDetail } from "./components/search-detail-dialog";
@@ -245,7 +244,6 @@ type DreamStatus = {
 type Settings = LanguageSettings & WebSearchPreferences & BudgetPreferences & DeliveryPreferences & {
   context_rotate_max_tokens: string;
   context_idle_rotate_hours: string;
-  chat_coalesce_window_ms?: string;
   main_effort?: string;
   codex_effort?: string;
   effective_effort?: string;
@@ -757,9 +755,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [stoppingId, setStoppingId] = useState<number>();
   const [eventsOffline, setEventsOffline] = useState(false);
   const chatRevision = useRef(0);
-  const [flushAt, setFlushAt] = useState<number | null>(null);
-  const waitRevision = useRef(0);
-  const coalesceSettingsRevision = useRef(0);
   const liveStatus = liveChat.status;
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [inboxOpen, setInboxOpen] = useState(false);
@@ -1583,18 +1578,12 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     chatRefresh.current?.abort();
     const request = new AbortController();
     chatRefresh.current = request;
-    const waitingRevision = waitRevision.current;
-    const settingsRevision = coalesceSettingsRevision.current;
     const journal: AppEvent[] = [];
     chatJournal.current = journal;
     try {
-      const page: ChatPage & { settings?: Settings; chat_coalescing?: { flush_at_ms: number } } = await (await api("messages?view=history", { signal: request.signal })).json();
+      const page: ChatPage = await (await api("messages?view=history", { signal: request.signal })).json();
       if (request.signal.aborted) return;
-      if (waitingRevision === waitRevision.current) setFlushAt(page.chat_coalescing?.flush_at_ms ?? null);
       let cursor = snapshotCursor(page);
-      if (page.settings) setStats(current => current?.settings && settingsRevision === coalesceSettingsRevision.current ? {
-        ...current, settings: { ...current.settings, chat_coalesce_window_ms: page.settings!.chat_coalesce_window_ms },
-      } : current);
       for (const turn of page.messages) {
         if (turn.steer_status === "done" || turn.steer_status === "merged") settledChatIds.current.add(turn.id);
       }
@@ -1736,7 +1725,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     const unsubscribe = subscribeEvents((event) => {
       const { type, id, turn } = event;
       if (type === "restart_deferred") setToast({ message: tr("已推迟重启，继续聊天") });
-      if (type === "chat_coalescing") { waitRevision.current++; setFlushAt(event.flush_at_ms ?? null); return; }
       if (type.startsWith("chat_")) {
         const target = event.to_id ?? id;
         if ((type === "chat_started" || type === "chat_steered") &&
@@ -2231,25 +2219,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       else void refreshContext().catch(() => {});
     } finally {
       setCompacting(false);
-    }
-  }
-
-  async function saveChatWait(value: CoalesceWindow) {
-    const generation = authGeneration.current;
-    coalesceSettingsRevision.current++;
-    try {
-      const result: Settings = await (await api("settings", {
-        method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chat_coalesce_window_ms: value }),
-      })).json();
-      if (generation !== authGeneration.current) return false;
-      coalesceSettingsRevision.current++;
-      setStats(current => current?.settings ? {
-        ...current, settings: { ...current.settings, chat_coalesce_window_ms: result.chat_coalesce_window_ms ?? String(value) },
-      } : current);
-      return true;
-    } catch {
-      return false;
     }
   }
 
@@ -4097,7 +4066,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 </button>
               </div>
             )}
-            {flushAt && <ChatWait key={flushAt} until={flushAt} flush={() => void api("chat/flush", { method: "POST" }).catch(() => setToast({ message: tr("请求失败，请检查服务并重试") }))} />}
             <ChatComposer
               api={api} mentions={mentions} onMentions={setMentions}
               voiceConfigured={stats?.settings?.stt_configured === true} onVoiceConnection={() => setDevicesOpen(true)}
@@ -4375,7 +4343,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               <nav className="quota-nav" aria-label={tr("模型与额度快捷入口")}>
                 <button type="button" onClick={() => document.getElementById("usage")?.scrollIntoView()}>{tr("运行统计")}</button>
                 <button type="button" onClick={() => document.getElementById("main-model")?.scrollIntoView()}>{tr("主会话模型")}</button>
-                <button type="button" onClick={() => document.getElementById("reply-timing")?.scrollIntoView()}>{tr("回复节奏")}</button>
                 <button type="button" onClick={() => document.getElementById("routing")?.scrollIntoView()}>{tr("模型分配偏好")}</button>
                 {stats.settings?.delivery_gate_enabled != null && <button type="button"
                   onClick={() => document.getElementById("delivery-settings")?.scrollIntoView()}>{tr("推送防刷屏")}</button>}
@@ -4518,10 +4485,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     },
                   )}
                 </div>
-              </div>
-              <div id="reply-timing">
-                <h3>{tr("回复节奏")}</h3>
-                <ChatCoalescingSettings value={coalesceWindow(stats.settings?.chat_coalesce_window_ms)} busy={changing} save={saveChatWait} />
               </div>
               {stats.settings && <BudgetSettings
                 settings={stats.settings}

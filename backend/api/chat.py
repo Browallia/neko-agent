@@ -9,7 +9,6 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import closing
 from dataclasses import dataclass, field
 from threading import Event, Lock, RLock, Timer
-from time import time
 
 from fastapi.responses import StreamingResponse
 
@@ -25,7 +24,6 @@ from backend.safety.policy import SafetyContext, safety_context
 
 logger = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL_SEC = 12.0
-CHAT_WAIT_TTL = 8.0
 MAX_ATTACHMENTS = 5
 MAX_ATTACHMENT_BYTES = media.MAX_ATTACHMENT_BYTES
 
@@ -149,7 +147,6 @@ class QueuedMeta:
     cloud: bool
     decision: tuple[dict, str] | None = None
     legacy: object = None
-    legacy_request: bool = False
     accept_language: str = ""
 
     @property
@@ -167,7 +164,6 @@ class ChatExecution:
     safety: SafetyContext | None = None
     emit: Callable[[dict], None] | None = None
     steer_hook: MidLoopSteerHook | None = None
-    idle_boundary_id: int | None = None
     steered_texts: list[str] = field(default_factory=list)
     steered_requests: list[str] = field(default_factory=list)
     association_lock: RLock = field(default_factory=RLock)
@@ -239,20 +235,6 @@ def _claim(db, ids, previous=None):
     storage.sync_message_fts(db, previous)
 
 
-def _coalesce_window(db):
-    row = db.execute("SELECT value FROM settings WHERE key='chat_coalesce_window_ms'").fetchone()
-    return int(row[0]) if row and row[0] in ("2500", "4000") else 0
-
-
-def _should_coalesce(row, meta):
-    text = row["content"]
-    return not (
-        meta.decision or meta.legacy is not None or meta.legacy_request or meta.provider == "local"
-        or row["reply_to"] is not None or len(text) >= 120 or "\n\n" in text or "```" in text
-        or (meta.provider == "ollama" and row["image_count"])
-    )
-
-
 class ChatScheduler:
     def __init__(self, app, reply_events, default_meta, model_text: Callable[[dict], str] | None,
                  *, render_mentions=False):
@@ -266,173 +248,40 @@ class ChatScheduler:
         self.task = None
         self.stopping = False
 
-        self.timer = None
-        self.wait_expiry = None
-        self.waiting_ids = []
-        self.flush_at_ms = None
-        self.first_queued_at = self.last_queued_at = 0.0
-
-    def _clear_wait(self):
-        if self.wait_expiry is not None:
-            self.wait_expiry.cancel()
-            self.wait_expiry = None
-        if self.timer is not None:
-            self.timer.cancel()
-            self.timer = None
-        if self.waiting_ids:
-            self.waiting_ids = []
-            self.flush_at_ms = None
-            events.publish("chat_coalescing", payload={"ids": [], "flush_at_ms": None})
-
-    def clear_wait(self):
-        with self.admission:
-            self._clear_wait()
-
     def stop(self):
         with self.admission:
             self.stopping = True
-            self._clear_wait()
 
-    def _start(self, *, idle=False):
-        self._clear_wait()
-        if self.task is None or self.task.done():
-            self.task = asyncio.create_task(self._schedule(idle=idle))
-
-    def _arm(self, ids, window_ms):
-        loop = asyncio.get_running_loop()
-        window = window_ms / 1000
-        deadline = min(self.last_queued_at + window, self.first_queued_at + min(2.5 * window, CHAT_WAIT_TTL))
-        # Independent hard stop: rearming or losing the sliding timer cannot strand a batch.
-        if self.wait_expiry is None:
-            self.wait_expiry = loop.call_at(self.first_queued_at + CHAT_WAIT_TTL, self.flush)
-        if self.timer is not None:
-            self.timer.cancel()
-
-        def release():
-            with self.admission:
-                if self.timer is handle:
-                    self.flush()
-
-        handle = self.timer = loop.call_at(deadline, release)
-        self.waiting_ids = ids
-        self.flush_at_ms = round((time() + max(0, deadline - loop.time())) * 1000)
-        events.publish("chat_coalescing", ids[-1], self.coalescing_snapshot())
-
-    def coalescing_snapshot(self):
-        if self.timer is not None:
-            return {"ids": self.waiting_ids, "flush_at_ms": self.flush_at_ms}
-        return None
-
-    def kick(self, message_id=None, *, flush=False):
-        """Idle arrivals wait; recovery, queue continuation and mid-loop steering don't."""
+    def kick(self):
+        """Notify a running turn or schedule the queue immediately."""
         with self.admission, events.activity("chat_admission", start_work=True) as admitted:
             if not admitted or self.stopping or events.is_shutting_down():
-                self._clear_wait()
                 return
             execution = getattr(self.app.state, "chat_execution", None)
             if execution is not None:
                 if execution.steer_hook is not None:
                     execution.steer_hook.notify()
                 return
-            if self.task is not None and not self.task.done():
-                return
-            if flush:
-                self._start()
-                return
-            with database() as db:
-                window = _coalesce_window(db)
-                if window and message_id is not None:
-                    rows = self._queue(db).fetchall()
-                    if not rows:
-                        return
-                    prefix = self._prefix(db, idle=True, rows=rows)
-                    if len(prefix) == len(rows) and _should_coalesce(rows[0], prefix[0][1]):
-                        # Worker callbacks can arrive out of order. Observe the
-                        # durable queue, and don't extend the same batch twice.
-                        ids = [mid for mid, _ in prefix]
-                        if ids != self.waiting_ids:
-                            now = asyncio.get_running_loop().time()
-                            if not self.waiting_ids:
-                                self.first_queued_at = now
-                            self.last_queued_at = now
-                            self._arm(ids, window)
-                        return
-            self._start(idle=bool(window))
-
-    def reconfigure(self):
-        with self.admission:
-            if not self.waiting_ids:
-                return
-            with database() as db:
-                window = _coalesce_window(db)
-            if window:
-                self._arm(self.waiting_ids, window)
-            else:
-                self.flush()
-
-    def flush(self):
-        with self.admission, events.activity("chat_admission", start_work=True) as admitted:
-            if not self.waiting_ids:
-                return False
-            if not admitted or self.stopping or events.is_shutting_down():
-                self._clear_wait()
-                return False
-            with database() as db:
-                window = _coalesce_window(db)
-            self._start(idle=bool(window))
-            return True
-
-    def cancel_queued(self, mid):
-        with self.admission:
-            if mid not in self.waiting_ids:
-                return False
-            with database() as db:
-                db.execute("BEGIN IMMEDIATE")
-                changed = db.execute(
-                    """UPDATE messages SET steer_status='done', reply=?, context_kind='cancelled'
-                       WHERE id=? AND steer_status='queued'""",
-                    (i18n.ui_text(db, "chat.cancelled"), mid),
-                ).rowcount
-                if not changed:
-                    return False
-                storage.sync_message_fts(db, mid)
-                turn = fetch_turn(db, mid)
-                window = _coalesce_window(db)
-            self.queued_meta.pop(mid, None)
-            remaining = [item for item in self.waiting_ids if item != mid]
-            if remaining and window and not events.is_draining():
-                self._arm(remaining, window)
-            elif remaining:
-                self.flush()
-            else:
-                self._clear_wait()
-            events.publish("chat_done", mid, {"turn": turn})
-            return True
+            if self.task is None or self.task.done():
+                self.task = asyncio.create_task(self._schedule())
 
     @staticmethod
     def _queue(db):
         return db.execute(
-            """SELECT m.id, m.content, m.reply_to, (SELECT count(*) FROM attachments a
+            """SELECT m.id, (SELECT count(*) FROM attachments a
                        WHERE a.message_id=m.id AND a.mime LIKE 'image/%') AS image_count
                FROM messages m WHERE m.steer_status='queued' ORDER BY m.id"""
         )
 
-    def _prefix(self, db, execution=None, *, idle=False, rows=None):
-        if rows is None:
-            rows = self._queue(db)
+    def _prefix(self, db, execution=None):
         selected = []
         image_count = 0
         expected = execution.meta if execution else None
-        for row in rows:
+        for row in self._queue(db):
             mid = row["id"]
             meta = self.queued_meta.get(mid)
             if meta is None:
                 meta = self.default_meta(db, mid)
-            if execution and execution.idle_boundary_id is not None and mid >= execution.idle_boundary_id:
-                break
-            bypass = idle and not _should_coalesce(row, meta)
-            if selected and bypass:
-                break
             count = row["image_count"]
             if expected is not None and (
                 meta.key != expected.key or meta.decision or expected.decision
@@ -451,7 +300,7 @@ class ChatScheduler:
             selected.append((mid, meta))
             image_count += count
             expected = meta
-            if bypass or meta.decision or meta.legacy is not None:
+            if meta.decision or meta.legacy is not None:
                 break
         return selected
 
@@ -545,7 +394,7 @@ class ChatScheduler:
                 **({"reply_media_omitted": omitted_media} if omitted_media else {}),
             })
 
-    async def _schedule(self, *, idle=False):
+    async def _schedule(self):
         lock = chat_lock(self.app)
         await lock.acquire()
         started = False
@@ -566,7 +415,7 @@ class ChatScheduler:
             with self.admission:
                 with database() as db:
                     db.execute("BEGIN IMMEDIATE")
-                    prefix = self._prefix(db, idle=idle)
+                    prefix = self._prefix(db)
                     if not prefix:
                         return
                     ids = [mid for mid, _ in prefix]
@@ -574,12 +423,9 @@ class ChatScheduler:
                     meta.accept_language = prefix[-1][1].accept_language
                     _claim(db, ids)
                     turn = fetch_turn(db, ids[-1])
-                    boundary = db.execute(
-                        "SELECT min(id) FROM messages WHERE steer_status='queued'"
-                    ).fetchone()[0] if idle else None
                 for mid in ids:
                     self.queued_meta.pop(mid, None)
-                execution = ChatExecution(ids[0], ids[-1], meta, idle_boundary_id=boundary)
+                execution = ChatExecution(ids[0], ids[-1], meta)
                 if not meta.decision and (
                     runtime_registry.get(meta.provider) or meta.provider in ("deepseek", "ollama", "dsh")
                     or (meta.provider == "codex" and not meta.model.lower().startswith("deepseek"))

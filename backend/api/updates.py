@@ -322,7 +322,7 @@ async def cancel_restart(request: Request):
             "pid": os.getpid(), "started_at": request.app.state.started_at,
         }, data["id"], "new_chat" if data.get("defer") else None)
         if scheduler := getattr(request.app.state, "chat_scheduler", None):
-            scheduler.kick(flush=True)
+            scheduler.kick()
     except updater.ERRORS:
         raise HTTPException(409, "这次重启已结束或正在进行，无法取消") from None
     device_id = getattr(request.state, "device_id", None)
