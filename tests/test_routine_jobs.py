@@ -72,3 +72,73 @@ def test_dream_timeout_independent_of_morning(memory_trust_home, monkeypatch):
             )
     finally:
         release.set()
+
+
+def test_digest_deadline_and_late_update_same_message(memory_trust_home, monkeypatch):
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    from test_plugin_digest_bus import _package
+
+    import neko_plugin_sdk as sdk
+    from backend.knowledge import dreaming
+    from backend.plugins import digest_bus, manager
+
+    class Delayed(sdk.PluginBase):
+        async def collect_digest(self, request):
+            await ready.wait()
+            return sdk.DigestItem("first", "New data")
+
+    class Fast(sdk.PluginBase):
+        async def collect_digest(self, request):
+            return sdk.DigestItem("ready", "Available now")
+
+    async def scenario():
+        pkg = _package(Delayed(None))
+        fast = _package(Fast(None), id="fast-source")
+        bus = digest_bus.DigestAggregator({pkg.id: pkg, fast.id: fast})
+        monkeypatch.setattr(
+            manager,
+            "_host",
+            SimpleNamespace(loop=asyncio.get_running_loop(), digest_bus=bus),
+        )
+        sid = routines.create(routines.Schedule(kind="morning", at="09:00"))["id"]
+
+        def section(mid, pid=pkg.id):
+            with storage.database() as db:
+                payload = db.execute(
+                    "SELECT morning_briefing FROM messages WHERE id=?", (mid,)
+                ).fetchone()[0]
+                return next(
+                    card
+                    for s in json.loads(payload)["sections"]
+                    if s["kind"] == "plugin_sections"
+                    for card in s["items"]
+                    if card["plugin_id"] == pid
+                )
+
+        started = monotonic()
+        mid = (await asyncio.to_thread(routines.run, sid, True))["message_id"]
+        assert dreaming.BRIEFING_TIMEOUT == 3.0 and monotonic() - started < 3.6
+        assert section(mid)["freshness"] == "unavailable"
+        assert section(mid, fast.id)["freshness"] == "fresh"
+        updated = threading.Event()
+        original = routines._refresh_card
+
+        def refreshed(*args):
+            original(*args)
+            updated.set()
+
+        monkeypatch.setattr(routines, "_refresh_card", refreshed)
+        ready.set()
+        assert await asyncio.to_thread(updated.wait, 2)
+        assert section(mid)["freshness"] == "fresh"
+        assert section(mid)["data_as_of"]
+        monkeypatch.setattr(manager, "_host", None)
+        cached = (await asyncio.to_thread(routines.run, sid, True))["message_id"]
+        assert section(cached)["freshness"] == "cached"
+        assert section(cached)["data_as_of"] == section(mid)["data_as_of"]
+
+    ready = asyncio.Event()
+    asyncio.run(scenario())

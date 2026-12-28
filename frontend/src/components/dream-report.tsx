@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { tr } from "../i18n/index.ts";
 import { ArrowUpRight, BookOpen, ChevronDown, Download, History, ListTodo, LockKeyhole, MoonStar, NotebookPen, ShieldCheck, Sparkles } from "lucide-react";
 import { digestSensitivityLabels, dreamDetailsAvailable, dreamMetrics, filterDreamReport, proposalLabels, shortDay, spaceTone, topicFollowupTexts, type UpdateTopic, type DismissTopicAction, type DreamEntry, type DreamReport, type ProposalResolution, type ResolveProposal } from "../lib/dream-types";
@@ -64,10 +65,15 @@ export function DreamReportView({
   resolving: ProposalResolution | null;
   updateTopic: UpdateTopic; dismissTopicAction: DismissTopicAction;
 }) {
+  const [expandedDay, setExpandedDay] = useState("");
   const entry = entries.find((item) => item.day === day) || entries[0];
   if (!entry) return null;
   const report = entry.report?.version === 2 ? filterDreamReport(entry.report, space) : null;
   const pending = report?.proposals.filter((item) => item.status === "pending") ?? [];
+  const showAll = expandedDay === entry.day;
+  const visiblePending = showAll ? pending : pending.slice(0, 5);
+  const todoLimit = showAll ? undefined : 5 - visiblePending.length;
+  const hidden = pending.length + (report?.todos.length ?? 0) - 5;
   const review = report?.proposals.filter((item) => item.status === "review") ?? [];
   const history = report?.proposals.filter((item) => item.status !== "pending" && item.status !== "review") ?? [];
   const hasDetails = report ? dreamDetailsAvailable(report) : !space && Boolean(entry.memory.trim());
@@ -114,9 +120,13 @@ export function DreamReportView({
           {hasDetails && (!report ? <div className="dream-section"><Markdown text={entry.memory} /></div> : <div className="dream-columns">
             <div>
               <CrossDomainSignals report={report} />
-              {report.todos.length > 0 && <section className="dream-section">
+              {hidden > 0 && <button type="button" className="pill" aria-expanded={showAll}
+                onClick={() => setExpandedDay(showAll ? "" : entry.day)}>
+                {showAll ? tr("收起") : tr("展开其余 {0} 条", hidden)} <ChevronDown aria-hidden="true" />
+              </button>}
+              {todoLimit !== 0 && report.todos.length > 0 && <section className="dream-section">
                 <h3><ListTodo aria-hidden="true" />{tr("待办与提醒")}</h3>
-                {report.todos.map((item) => <TopicTodoRow key={item.message_id} item={item}
+                {report.todos.slice(0, todoLimit).map((item) => <TopicTodoRow key={item.message_id} item={item}
                   done={item.archived || (todoStates.get(item.message_id) ?? (item.status === "done"))} toggle={toggle}
                   context={[item.space_name, item.topic_title].filter(Boolean).join(" · ")} />)}
               </section>}
@@ -146,7 +156,7 @@ export function DreamReportView({
             <div>
               {pending.length > 0 && <section className="dream-section">
                 <h3><Sparkles aria-hidden="true" />{tr("待确认提案")}</h3>
-                <ul className="dream-proposals">{pending.map((item) => <li key={item.id}>
+                <ul className="dream-proposals">{visiblePending.map((item) => <li key={item.id}>
                   {item.kind === "skill" ? <SkillProposalCard skill={item.skill} text={item.text}
                     id={item.id} resolving={resolving} locate={locate}
                     onResolve={(action) => void resolveProposal(item.id, action)} /> : <>

@@ -21,6 +21,7 @@ from backend.plugins.manifest import (
     digest_scope_config,
 )
 from backend.plugins.models import (
+    BRIEFING_REFRESH_TIMEOUT,
     BRIEFING_TIMEOUT,
     Package,
     PluginError,
@@ -720,7 +721,7 @@ class DigestAggregator:
         if not instance:
             return None
         timeout = (
-            DREAMING_TIMEOUT if request.scope == "dreaming" else self._section_timeout
+            DREAMING_TIMEOUT if request.scope == "dreaming" else cfg.get("refresh_timeout", self._section_timeout)
         )
         bounds = {}
         if request.scope == "daily" and base_date:
@@ -849,6 +850,94 @@ class DigestAggregator:
         )
         # Pull already has a per-plugin quota; push has its own source-side limit.
         return [_public(card) for card in _limit_cards(pull + push, max_items=None)]
+
+    async def scheduled_sections(
+        self, request, now, base_date, persist, progress, deadline
+    ):
+        """Deliver ready providers independently. Cache writers still obey invalidation."""
+        scope, key = request.scope, request.period_key
+        stamp = now.isoformat(timespec="seconds")
+        providers = self.providers(scope)
+        completed = {}
+
+        def snapshot():
+            live = {pkg.id: pkg for pkg, _ in self.providers(scope)}
+            cached = self.cached(scope, key, current=True) if persist else []
+            cards = (
+                cached
+                if persist
+                else [
+                    c for pid, batch in completed.items() if pid in live for c in batch
+                ]
+            )
+            missing = set(live) - {card["plugin_id"] for card in cards}
+            for pid in sorted(missing):
+                if pid not in completed or getattr(
+                    self._failures.get(pid), "failures", 0
+                ):
+                    cards.append(
+                        dict(
+                            plugin_id=pid,
+                            section_id="unavailable",
+                            status="error",
+                            title=_text(
+                                live[pid].manifest.get("name", pid), 80, live[pid]
+                            ),
+                        )
+                    )
+            with storage.database() as db:
+                result = self.merge(db, scope, cards, is_current_period=True)
+            for card in result:
+                pid = card["plugin_id"]
+                if card["section_id"] == "unavailable" and pid in missing:
+                    card.update(freshness="unavailable", data_as_of="")
+                    continue
+                fresh = bool(completed.get(pid)) or "attention_items" in card
+                if card.get("status") == "error":
+                    card["freshness"] = "unavailable"
+                else:
+                    card["freshness"] = (
+                        "fresh" if fresh and card.get("status") != "stale" else "cached"
+                    )
+                card["data_as_of"] = (
+                    card.get("data_as_of") or card.get("generated_at") or stamp
+                )
+            progress[:] = result
+            return result
+
+        async def refresh(pkg, cfg):
+            timeout = (
+                BRIEFING_REFRESH_TIMEOUT
+                if self._section_timeout == BRIEFING_TIMEOUT
+                else self._section_timeout
+            )
+            completed[pkg.id] = await self.collect(
+                request,
+                providers=[(pkg, dict(cfg, refresh_timeout=timeout))],
+                base_date=base_date,
+                persist=persist,
+                generated_at=stamp,
+            )
+
+        # Avoid recomputing every preference, cache row and live reminder after
+        # each provider. Publish a partial view shortly before the sync deadline.
+        snapshot()
+        if not providers:
+            return progress.copy()
+        work = asyncio.gather(
+            *(refresh(pkg, cfg) for pkg, cfg in providers), return_exceptions=True
+        )
+        try:
+            _, pending = await asyncio.wait(
+                [work], timeout=max(0, deadline - monotonic() - 0.1)
+            )
+            if pending:
+                snapshot()
+            await work
+            return snapshot()
+        finally:
+            if not work.done():
+                work.cancel()
 
     async def briefing_sections(
         self,

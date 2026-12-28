@@ -3,6 +3,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from datetime import date as Date
 from datetime import datetime, timedelta
 from typing import Annotated, Literal
@@ -386,6 +387,27 @@ def run(sid, manual=False, now=None):
             return _run(sid, manual, now, probe, is_dream, is_weekly)
 
 
+def _refresh_card(mid, future):
+    sections = future.result()
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT morning_briefing FROM messages WHERE id=?", (mid,)).fetchone()
+        if not row or not row[0]:
+            return
+        card = json.loads(row[0])
+        card["sections"] = [s for s in card["sections"] if s["kind"] != "plugin_sections"]
+        if sections:
+            card["sections"].append({"kind": "plugin_sections", "items": sections})
+        db.execute("UPDATE messages SET morning_briefing=? WHERE id=?", (json.dumps(card, ensure_ascii=False), mid))
+        db.notify("message", mid)
+        db.notify("briefing")
+
+
+def _attach_refresh(mid, late):
+    if mid and late:
+        late[0].add_done_callback(lambda future: _dispatch(f"digest-{mid}", _refresh_card, mid, future))
+
+
 def _run(sid, manual, now, probe, is_dream, is_weekly):
     if is_dream and not dreaming.begin_run(
         sid,
@@ -399,6 +421,8 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
     domain_events = []
     message_id = None
     plugin_sections = []
+    late = []
+    started = time.monotonic()
     tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
     try:
         if is_dream:
@@ -415,6 +439,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
             week_key = dreaming.previous_completed_week_key(now.date())
             week_key, start_date, end_date = dreaming._iso_week_bounds(week_key)
             plugin_sections = dreaming._collect_plugin_sections_sync(
+                late=late,
                 now=now,
                 period_type="weekly",
                 period_key=week_key,
@@ -426,6 +451,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
             day = now.date().isoformat()
             yesterday = (now.date() - timedelta(days=1)).isoformat()
             plugin_sections = dreaming._collect_plugin_sections_sync(
+                late=late,
                 now=now,
                 period_type="daily",
                 period_key=day,
@@ -434,6 +460,12 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                 timezone_name=tz_name,
                 base_date=day,
             )
+        if not is_dream:
+            run_state = job_runs.current()
+            if late:
+                run_state.failures += 1
+                run_state.error = "TimeoutError"
+            run_state.log("digest", "timeout" if late else "success", started)
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
             job = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
@@ -519,6 +551,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                     sid,
                 ),
             ).fetchone()
+        _attach_refresh(message_id, late)
         data = dict(row)
         if message_id is not None:
             data["message_id"] = message_id
@@ -577,7 +610,9 @@ def run_now(sid: int, feed_only: bool = False):
     day = now_local.date().isoformat()
     yesterday = (now_local.date() - timedelta(days=1)).isoformat()
     tz_name = getattr(now_local.tzinfo, "key", None) or now_local.tzname() or "UTC"
+    late = []
     feed_plugins = dreaming._collect_plugin_sections_sync(
+        late=late,
         now=now_local,
         persist=False,
         period_type="daily",
@@ -593,6 +628,7 @@ def run_now(sid: int, feed_only: bool = False):
         message_id = _publish_morning_message(
             db, now_local, plugin_sections=feed_plugins,
         )
+    _attach_refresh(message_id, late)
     return {"message_id": message_id}
 
 

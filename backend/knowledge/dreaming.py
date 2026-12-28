@@ -1,5 +1,6 @@
 """Incremental night review. Only explicit confirmation changes lasting preferences."""
 
+import asyncio
 import json
 import logging
 import re
@@ -10,6 +11,7 @@ from contextvars import ContextVar
 from datetime import UTC, date, datetime, time, timedelta
 from datetime import date as _date
 from html import unescape
+from time import monotonic
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
@@ -1487,6 +1489,9 @@ def _offline_briefing_sections(request, now, *, cached=True):
     cards = (
         bus.cached(request.scope, request.period_key, current=False) if cached else []
     )
+    for card in cards:
+        card["freshness"] = "cached"
+        card["data_as_of"] = card.get("data_as_of") or card.get("generated_at", "")
     with storage.database() as db:
         return bus.merge(
             db,
@@ -1510,6 +1515,7 @@ def _collect_plugin_sections_sync(
     timezone_name,
     base_date=None,
     persist=True,
+    late=None,
 ):
     from backend.plugins import manager as plugin_manager
 
@@ -1519,19 +1525,22 @@ def _collect_plugin_sections_sync(
     host = plugin_manager.host()
     if not host:
         return _offline_briefing_sections(request, now, cached=persist)
+    progress = []
+    deadline = monotonic() + BRIEFING_TIMEOUT
+    future = None
     try:
-        return collect_sync(
-            loop=host.loop,
-            timeout=BRIEFING_TIMEOUT,
-            collect=host.digest_bus.briefing_sections,
-            request=request,
-            now=now,
-            base_date=base_date,
-            read_cache=False,
-            persist=persist,
+        future = asyncio.run_coroutine_threadsafe(
+            host.digest_bus.scheduled_sections(request, now, base_date, persist, progress, deadline), host.loop
         )
+        return future.result(timeout=max(0, deadline - monotonic()))
+    except TimeoutError:
+        if late is not None and future is not None and not future.done():
+            late.append(future)
+        elif future and future.done() and not future.cancelled() and not future.exception():
+            return future.result()
+        return progress.copy()
     except Exception:
-        logger.warning("同步收集插件摘要失败", exc_info=True)
+        logger.warning("同步收集插件摘要失败")
         return _offline_briefing_sections(request, now, cached=persist)
 
 
@@ -1724,6 +1733,7 @@ def reconcile_briefing_proposals(sections):
             and (item.get("title") is None or isinstance(item["title"], str))
             and item["id"] in pending_ids
         ]
+        section["items"] = list({p["id"]: p for p in section["items"]}.values())
         section["count"] = len(section["items"])
 
 
@@ -3176,6 +3186,7 @@ def read_report(path, state, active, now, *, live=None):
             if "id" in p
         )
         resolved.update(dict.fromkeys(state.get("accepted", []), "accepted"))
+        report["proposals"] = list({p["id"]: p for p in report["proposals"]}.values())
         for item in report["proposals"]:
             if item["kind"] == "lint":
                 item["status"] = "review"

@@ -30,6 +30,7 @@ LEASE = 180
 FAILURE_LIMIT = 5
 WEBHOOK_WINDOW = 60
 BRIEFING_TIMEOUT = 3.0
+BRIEFING_REFRESH_TIMEOUT = 12.0  # bounded late fill; never on the publication path
 PLUGIN_HOST_PREFS_PREFIX = "plugin_host_prefs:"
 
 
