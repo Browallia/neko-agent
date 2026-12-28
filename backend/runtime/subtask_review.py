@@ -491,31 +491,41 @@ def review_subtask(
         message = db.execute(
             """SELECT cb.reply, cb.decision, cb.callback_revision,
                       parent.content AS user_question, parent.reply AS dispatch_reply,
-                      task.workdir, task.result_message_id, task.task_mode, task.runner_meta
+                      task.workdir, task.result_message_id, task.task_mode, task.runner_meta,
+                      task.status, task.attempt
                FROM messages cb LEFT JOIN messages parent ON parent.id=cb.reply_to
                JOIN subtasks task ON task.id=cb.callback_subtask_id
                WHERE cb.id=? AND task.id=?""",
             (cb_message_id, tid),
         ).fetchone()
-    if not message:
+    if (not message or message["status"] not in continuations.TERMINAL
+            or message["result_message_id"] != cb_message_id):
         return None
+    attempt = message["attempt"]
+    revision = message["callback_revision"]
     meta = None
     if delivery is None:
-        if message["result_message_id"] != cb_message_id:
+        meta = subtasks._json_object(message["runner_meta"])
+        published = (meta.get("callback_deliveries") or {}).get(str(cb_message_id), {})
+        if published.get("attempt", attempt) != attempt:
             return None
         try:
             delivery = subtasks.execution(tid)
-            meta = subtasks._json_object(message["runner_meta"])
         except subtasks.HTTPException:
             return None
+    # Loading execution details may have raced a follow-up as well. For queued
+    # reviews, also discard snapshots superseded before the worker even started.
+    if (delivery.get("status") != message["status"] or delivery.get("attempt", attempt) != attempt
+            or delivery.get("callback_revision", revision) != revision):
+        return None
 
-    if "task_mode" not in delivery and "task_mode" in message.keys():
+    if "task_mode" not in delivery:
         delivery = {**delivery, "task_mode": message["task_mode"]}
     raw_closeout = delivery.get("closeout")
     data = raw_closeout if isinstance(raw_closeout, dict) else {}
     if "blocker_kind" not in delivery:
         delivery = {**delivery, "blocker_kind": subtasks.blocker_kind(delivery, data=data)}
-    status = delivery.get("status") or "done"
+    status = message["status"]
     waiting_auth = delivery.get("waiting_auth")
     allow_options = _allow_options(delivery, data, meta=meta, waiting_auth=waiting_auth) and not message["decision"]
     options = _default_options(delivery, data) if allow_options else None
@@ -584,10 +594,13 @@ def review_subtask(
         if subtasks.is_delivery_claimed(db, tid) or continuations.has_claimed_callback(db, tid, cb_message_id):
             return None
         row = db.execute(
-            "SELECT decision, callback_revision FROM messages WHERE id=? AND callback_subtask_id=?",
+            """SELECT cb.decision, cb.callback_revision, task.status, task.attempt, task.result_message_id
+               FROM messages cb JOIN subtasks task ON task.id=cb.callback_subtask_id
+               WHERE cb.id=? AND task.id=?""",
             (cb_message_id, tid),
         ).fetchone()
-        if not row or row["callback_revision"] != message["callback_revision"]:
+        if (not row or row["callback_revision"] != revision or row["attempt"] != attempt
+                or row["result_message_id"] != cb_message_id or row["status"] != status):
             return None
         new_decision = row["decision"]
         if decision_card and not new_decision:

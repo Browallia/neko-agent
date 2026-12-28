@@ -1919,7 +1919,7 @@ def _json_object(raw: str | dict[str, Any] | None) -> dict[str, Any]:
     return {}
 
 
-def _write_callback(db, row, meta, status, reply, report_path=None, report_chars=None, decision=None):
+def _write_callback(db, row, meta, status, reply, report_path=None, report_chars=None, decision=None, *, review=False):
     anchor = row["anchor_message_id"] or row["message_id"]
     src = db.execute("SELECT domain FROM messages WHERE id=?", (anchor,)).fetchone()
     domain = src["domain"] if src else None
@@ -1927,21 +1927,22 @@ def _write_callback(db, row, meta, status, reply, report_path=None, report_chars
     key = "pending_wrapup" if status == "partial" and cb_meta["pending_wrapup"] else status
     state = i18n.ui_text(db, "callback." + key)
     archived = int(row["status"] == "done" and not SECRET.search(row["result"] or reply))
-    mid = db.execute(
+    callback = db.execute(
         """INSERT INTO messages(
              domain,content,reply,created_at,archived,reply_to,quoted_role,quoted_text,
              callback_subtask_id,report_path,report_chars,decision
-           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id, callback_revision""",
         (domain, "", reply, now(), archived, anchor, "user", f"{state} · {cb_meta['title']}",
          row["id"], report_path or "", report_chars,
          json.dumps(decision, ensure_ascii=False) if decision else None),
-    ).lastrowid
+    ).fetchone()
+    mid = callback["id"]
     storage.sync_message_fts(db, mid, "", reply)
     media.move(db, media.pending_images(db, [row["id"]]), mid)
     db.notify("message", mid)
     if decision:
         db.notify_decision(mid)
-    meta.setdefault("callback_deliveries", {})[str(mid)] = {"status": status, "meta": cb_meta}
+    meta.setdefault("callback_deliveries", {})[str(mid)] = {"status": status, "meta": cb_meta, "attempt": row["attempt"]}
     updated = db.execute(
         "UPDATE subtasks SET result_message_id=?, runner_meta=? WHERE id=? RETURNING *",
         (mid, json.dumps(meta, ensure_ascii=False), row["id"]),
@@ -1949,7 +1950,34 @@ def _write_callback(db, row, meta, status, reply, report_path=None, report_chars
     if archived and domain:
         propose_memory(db, domain)
     event(db, updated)
-    return mid, cb_meta, updated
+    if review:
+        from backend.runtime import subtask_review
+
+        tid = row["id"]
+        workdir = row["workdir"]
+        delivery = {
+            "attempt": row["attempt"],
+            "callback_revision": callback["callback_revision"],
+            "title": cb_meta["title"],
+            "status": row["status"],
+            "delivery_status": status,
+            "blocker_kind": cb_meta["blocker_kind"],
+            "task_mode": cb_meta["task_mode"],
+            "sandbox": cb_meta["sandbox"],
+            "runner_meta": {
+                "sandbox": cb_meta["sandbox"],
+                "blocker_override": meta.get("blocker_override"),
+                "async_wrapup": meta.get("async_wrapup"),
+            },
+            "waiting_auth": status == "waiting_auth",
+            "error": safe_detail(row["error"], workdir),
+            "closeout": meta.get("closeout"),
+            "report_path": meta.get("delivery_report_path", report_path),
+            "result": safe_detail((row["result"] or "")[:1600], workdir),
+            "model_fallback": _json_object(row["retry_context"]).get("fallback"),
+        }
+        db.after_commit(lambda: subtask_review.submit(tid, mid, delivery=delivery))
+    return mid, updated
 
 
 def _active_scheduled_downstream_ids(db, tid, delivered_status, *, pipeline_only=False, task=None):
@@ -2132,7 +2160,7 @@ def has_live_deferred_delivery(db, row):
     return row["delivery_mode"] == "callback" and has_deferred_delivery(meta) and _has_live_delivery_owner(db, row, meta)
 
 
-def _write_deferred_callback(db, row, meta):
+def _write_deferred_callback(db, row, meta, *, review=False):
     _clear_deferred(meta)
     data = meta.get("closeout") or {}
     result = row["result"] or f"子任务未完成：{row['error'] or row['status']}"
@@ -2149,26 +2177,26 @@ def _write_deferred_callback(db, row, meta):
     reply = safe_detail(reply, row["workdir"]) or reply
     status = callback_status(row, data)
     reply, decision = _failure_receipt(db, row, status, reply)
-    mid, _, _ = _write_callback(
+    mid, _ = _write_callback(
         db, row, meta, status, reply, row["report_path"], row["report_chars"], decision,
+        review=review and row["status"] == "done" and status != "waiting_auth" and decision is None,
     )
-    return mid, row["status"] == "done" and status != "waiting_auth" and decision is None
+    return mid
 
 
 def emit_deferred_callback(db, tid):
     """Flush the previous attempt before resuming or retrying the task."""
     row, meta = _deferred_row(db, tid)
     if row is not None:
-        mid, _ = _write_deferred_callback(db, row, meta)
+        mid = _write_deferred_callback(db, row, meta)
         _settle_upstream_delivery(db, row, delivered=False)
         return mid
 
 
 def release_deferred_callbacks(db, ids, *, inline=False):
-    """Return inline receipts or (task, callback) pairs to review after commit."""
+    """Return inline receipts, or publish callbacks and queue reviews on commit."""
     if inline:
         return _collect_deferred_delivery(db, ids, unclaimed_only=True)
-    reviews = []
     pending = list(reversed(ids))
     visited = set()
     while pending:
@@ -2179,11 +2207,8 @@ def release_deferred_callbacks(db, ids, *, inline=False):
         if row is not None and not _has_live_delivery_owner(db, row, meta):
             # A task with a live owner may be revisited once that owner is released.
             visited.add(tid)
-            mid, review = _write_deferred_callback(db, row, meta)
-            if review:
-                reviews.append((tid, mid))
+            _write_deferred_callback(db, row, meta, review=True)
             pending.extend(_deferred_upstream_ids(db, row))
-    return reviews
 
 
 def continuation_delivery_attempts(db, ids):
@@ -2231,7 +2256,7 @@ def recover_deferred_callbacks(db):
                OR instr(runner_meta, '"delivery_deferred_by_downstream"') > 0
              ) ORDER BY id DESC"""
     ).fetchall()
-    return release_deferred_callbacks(db, [row["id"] for row in rows])
+    release_deferred_callbacks(db, [row["id"] for row in rows])
 
 
 def continuation_task_item(row):
@@ -2785,9 +2810,9 @@ def finish(
                     delivery_reply, failure_decision = _failure_receipt(
                         db, updated, cb_status, delivery_reply, review_callback=True,
                     )
-                cb_mid, cb_meta, updated = _write_callback(
+                cb_mid, updated = _write_callback(
                     db, updated, merged_meta, cb_status, delivery_reply,
-                    new_report_path, new_report_chars, failure_decision,
+                    new_report_path, new_report_chars, failure_decision, review=review_callback,
                 )
                 delivered = cb_status in ("done", "partial")
         else:
@@ -2813,32 +2838,6 @@ def finish(
                 delivery_deferred=tripped or deferred or waiting,
             )
 
-    if review_callback:
-        try:
-            from backend.runtime import subtask_review
-
-            subtask_review.submit(tid, cb_mid, delivery={
-                "attempt": attempt,
-                "title": cb_meta["title"],
-                "status": status,
-                "delivery_status": cb_status,
-                "blocker_kind": cb_meta["blocker_kind"],
-                "task_mode": updated["task_mode"] or "execute",
-                "sandbox": cb_meta["sandbox"],
-                "runner_meta": {
-                    "sandbox": cb_meta["sandbox"],
-                    "blocker_override": merged_meta.get("blocker_override"),
-                    "async_wrapup": merged_meta.get("async_wrapup"),
-                },
-                "waiting_auth": cb_status == "waiting_auth",
-                "error": safe_detail(error, workdir),
-                "closeout": parsed_closeout,
-                "report_path": new_report_path,
-                "result": safe_detail((result or "")[:1600], workdir),
-                "model_fallback": fallback,
-            })
-        except Exception as exc:
-            logger.debug("子任务 #%s Router 验收调度跳过 (%s)", tid, type(exc).__name__)
     if should_classify:
         _classify_terminal(tid)
     if status == "done" and not has_pending:
@@ -3385,7 +3384,7 @@ def recover():
                 else:
                     if not waiting:
                         reply, decision = _failure_receipt(db, row, "failed", reply)
-                    _, _, row = _write_callback(db, row, meta, "failed", reply, decision=decision)
+                    _, row = _write_callback(db, row, meta, "failed", reply, decision=decision)
             else:
                 publish(db, row, "服务重启，原待确认操作已取消，可点击重试续接。")
             if not deferred and not tripped:

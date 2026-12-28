@@ -14,7 +14,13 @@ from backend.api import events as event_api
 from backend.api import messages
 from backend.core import config, events, storage
 from backend.knowledge import organizer
-from backend.runtime import app_mcp, continuations, subtask_review, subtasks
+from backend.runtime import (
+    app_mcp,
+    budget_guard,
+    continuations,
+    subtask_review,
+    subtasks,
+)
 from backend.runtime.adapters.process import get_current_cancel_token
 
 
@@ -677,12 +683,18 @@ def test_single_dependency_has_one_owner_and_no_review(source, monkeypatch):
 def _record_released_reviews(monkeypatch):
     reviews = []
 
-    def submit(tid, mid):
+    def submit(tid, mid, *, delivery):
         # Independent connection: the callback and its task link must already be committed.
-        assert [item["id"] for item in callbacks(tid)] == [mid]
-        assert subtasks.detail(tid)["result_message_id"] == mid
+        with storage.database() as db:
+            turn = storage.fetch_turn(db, mid)
+        assert turn["callback_subtask_id"] == tid
+        detail = subtasks.detail(tid)
+        assert detail["result_message_id"] == mid
+        assert delivery["attempt"] == detail["attempt"]
+        assert delivery["callback_revision"] == turn["callback_revision"] == 0
+        assert delivery["delivery_status"] == turn["callback_status"]
         reviews.append((tid, mid))
-        subtask_review.review_subtask(tid, mid, use_llm=False)
+        subtask_review.review_subtask(tid, mid, delivery=delivery, use_llm=False)
 
     monkeypatch.setattr(subtask_review, "submit", submit)
     return reviews
@@ -741,20 +753,28 @@ def test_failed_plan_folds_earlier_deliveries_into_notice(source, block):
     assert len(callbacks(second)) == 1
 
 
-@pytest.mark.parametrize("outcome", ["error", "stop", "missing"])
-def test_triggered_delivery_fallback_survives_retries(source, outcome):
+@pytest.mark.parametrize("outcome", ["error", "stop", "next_turn", "finish_delivery"])
+def test_triggered_delivery_fallback_survives_retries(source, monkeypatch, outcome):
+    reviews = _record_released_reviews(monkeypatch)
     tid = task(source)
     plan = schedule(source, tid)
-    finish(tid, result="必须看到的子任务结果")
+    finish(tid, result=(
+        "<closeout>\nstatus: partial\nanswer: 必须看到的子任务结果\nnext: 开发常驻适配器\n</closeout>"
+    ))
     _, turn = continuations.next_turn()
     mid = turn["id"]
-    if outcome == "missing":
+    if outcome in ("next_turn", "finish_delivery"):
         with storage.database() as db:
             db.execute("PRAGMA foreign_keys=OFF")
             db.execute("DELETE FROM messages WHERE id=?", (mid,))
-        continuations.recover()
-        assert len(callbacks(tid)) == 1
-        assert "必须看到的子任务结果" in callbacks(tid)[0]["reply"]
+        if outcome == "next_turn":
+            assert continuations.next_turn() is None
+        else:
+            assert continuations.finish_delivery(plan["id"], mid) is None
+        [callback] = callbacks(tid)
+        assert "必须看到的子任务结果" in callback["reply"]
+        assert "开发常驻适配器" in callback["decision"]
+        assert reviews == [(tid, callback["id"])]
     else:
         reply = continuations.finish_delivery(
             plan["id"], mid, "模型断线" if outcome == "error" else None, stopped=outcome == "stop",
@@ -762,9 +782,11 @@ def test_triggered_delivery_fallback_survives_retries(source, outcome):
         assert "必须看到的子任务结果" in reply
         assert ("模型断线" if outcome == "error" else "已停止回复") in reply
         assert continuations.finish_delivery(plan["id"], mid)["reply"] == reply
-        assert not callbacks(tid)
+        assert not callbacks(tid) and not reviews
+    before_recovery = reviews[:]
     continuations.recover()
     assert not continuations.has_ready()
+    assert reviews == before_recovery
 
 
 @pytest.mark.parametrize(("stopped", "expected"), [
@@ -795,7 +817,8 @@ def test_successful_plan_clears_deferred_debt_before_another_plan_cancels(source
 
 
 @pytest.mark.parametrize("outcome", ["success", "cancel", "failed_dep", "skipped_dep", "restart"])
-def test_depends_on_chain_releases_or_delivers_upstream(source, outcome):
+def test_depends_on_chain_releases_or_delivers_upstream(source, monkeypatch, outcome):
+    reviews = _record_released_reviews(monkeypatch)
     first = task(source)
     middle = task(source, depends_on=[first], status="queued", dependency_mode="pipeline")
     other_deps = []
@@ -808,7 +831,7 @@ def test_depends_on_chain_releases_or_delivers_upstream(source, outcome):
     finish(first, result="第一阶段结论")
     assert subtasks.claim()["id"] == middle
     finish(middle, result="第二阶段结论")
-    assert not callbacks(first) and not callbacks(middle)
+    assert not callbacks(first) and not callbacks(middle) and not reviews
     if outcome == "success":
         claimed = subtasks.claim()
         assert claimed["id"] == last
@@ -827,12 +850,17 @@ def test_depends_on_chain_releases_or_delivers_upstream(source, outcome):
         assert "服务重启" in callbacks(last)[0]["reply"]
     else:
         assert subtasks.claim() is None
-    continuations.recover()
     if outcome == "success":
         assert not callbacks(first) and not callbacks(middle)
+        assert reviews == [(last, callbacks(last)[0]["id"])]
     else:
-        assert [item["reply"] for item in callbacks(first)] == ["第一阶段结论"]
-        assert [item["reply"] for item in callbacks(middle)] == ["第二阶段结论"]
+        [first_callback], [middle_callback] = callbacks(first), callbacks(middle)
+        assert first_callback["reply"] == "第一阶段结论"
+        assert middle_callback["reply"] == "第二阶段结论"
+        assert reviews == [(middle, middle_callback["id"]), (first, first_callback["id"])]
+    before_recovery = reviews[:]
+    continuations.recover()
+    assert reviews == before_recovery
 
 
 @pytest.mark.parametrize("orphan", ["persisted_claim", "missing_turn"])
@@ -871,6 +899,128 @@ def test_followup_flushes_deferred_callback_without_review(source, monkeypatch):
     [callback] = callbacks(first)
     assert callback["decision"] is None
     assert not reviews
+
+
+@pytest.mark.parametrize("use_snapshot", [False, True])
+@pytest.mark.parametrize("followup_at", ["queued", "running", "done_in_drawer", "during_polish"])
+def test_cancel_then_followup_drops_stale_review(source, monkeypatch, use_snapshot, followup_at):
+    pending = []
+    monkeypatch.setattr(subtask_review, "submit", lambda tid, mid, *, delivery: pending.append((tid, mid, delivery)))
+    first, second = task(source), task(source)
+    plan = schedule(source, first, second)
+    finish(first, result=(
+        "<closeout>\nstatus: done\nanswer: 冒烟验证通过。\nnext: 开发常驻适配器\n</closeout>"
+    ))
+    continuations.cancel(plan["id"])
+    [(tid, mid, delivery)] = pending
+    assert tid == first
+    with storage.database() as db:
+        initial = storage.fetch_turn(db, mid)
+    assert initial["callback_status"] == "done" and initial["decision"] is None
+
+    def follow_up():
+        receipt = subtasks.send_message(first, "追加核查", source="drawer")
+        assert receipt["subtask"]["status"] == "queued"
+        if followup_at in ("running", "done_in_drawer"):
+            assert subtasks.claim()["id"] == first
+        if followup_at == "done_in_drawer":
+            with storage.database() as db:
+                db.execute(
+                    "UPDATE subtask_messages SET status='processing',attempt=2 WHERE subtask_id=? AND status='pending'",
+                    (first,),
+                )
+            subtasks.finish(first, 2, "done", "抽屉追问已完成")
+        assert subtasks.detail(first)["result_message_id"] == mid
+
+    if followup_at == "during_polish":
+        monkeypatch.setattr(subtask_review.aux_llm, "routes", lambda: ["test"])
+
+        def polish(*_, **__):
+            follow_up()
+            return {"reply": "冒烟验证全部通过，接下来可以开发常驻适配器。"}
+
+        monkeypatch.setattr(subtask_review.aux_llm, "complete", polish)
+    else:
+        follow_up()
+        monkeypatch.setattr(subtask_review.aux_llm, "routes", lambda: pytest.fail("过期回执不应请求润色"))
+
+    assert subtask_review.review_subtask(tid, mid, delivery=delivery if use_snapshot else None) is None
+    detail = subtasks.detail(first)
+    assert detail["attempt"] == 2
+    assert detail["status"] == {"done_in_drawer": "done", "during_polish": "queued"}.get(followup_at, followup_at)
+    with storage.database() as db:
+        persisted = storage.fetch_turn(db, mid)
+    assert persisted == initial
+
+
+@pytest.mark.parametrize("changed_during_polish", [False, True])
+def test_released_review_does_not_overwrite_new_callback_revision(source, monkeypatch, changed_during_polish):
+    pending = []
+    monkeypatch.setattr(subtask_review, "submit", lambda tid, mid, *, delivery: pending.append((tid, mid, delivery)))
+    first, second = task(source), task(source)
+    plan = schedule(source, first, second)
+    finish(first, result=(
+        "<closeout>\nstatus: done\nanswer: 冒烟验证通过。\nnext: 开发常驻适配器\n</closeout>"
+    ))
+    continuations.cancel(plan["id"])
+    [(tid, mid, delivery)] = pending
+    assert delivery["callback_revision"] == 0
+    newer_reply = "新版回执：全部冒烟用例通过。"
+
+    def update_callback():
+        with storage.database() as db:
+            db.execute("UPDATE messages SET reply=? WHERE id=?", (newer_reply, mid))
+
+    if changed_during_polish:
+        monkeypatch.setattr(subtask_review.aux_llm, "routes", lambda: ["test"])
+
+        def polish(*_, **__):
+            update_callback()
+            return {"reply": "冒烟验证全部通过，接下来可以开发常驻适配器。"}
+
+        monkeypatch.setattr(subtask_review.aux_llm, "complete", polish)
+    else:
+        update_callback()
+        monkeypatch.setattr(subtask_review.aux_llm, "routes", lambda: pytest.fail("过期回执不应请求润色"))
+
+    assert subtask_review.review_subtask(tid, mid, delivery=delivery) is None
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, mid)
+    assert turn["reply"] == newer_reply
+    assert turn["callback_revision"] == 1 and turn["decision"] is None
+
+
+def test_budget_stop_reviews_released_callbacks_only_after_commit(source, monkeypatch):
+    reviews = _record_released_reviews(monkeypatch)
+    tid = task(source)
+    plan = schedule(source, tid)
+    finish(tid, result=(
+        "<closeout>\nstatus: done\nanswer: 冒烟验证通过。\nnext: 开发常驻适配器\n</closeout>"
+    ))
+    with storage.database() as db:
+        row = db.execute("SELECT * FROM continuation_plans WHERE id=?", (plan["id"],)).fetchone()
+        budget_guard.pause_plan(db, row, budget_guard.LimitHit("pipeline", f"chain:{source}", "tokens", 100, 100))
+        mid = db.execute("SELECT message_id FROM budget_pauses").fetchone()[0]
+    assert not callbacks(tid) and not reviews
+
+    def stop(db):
+        db.execute("BEGIN IMMEDIATE")
+        card = storage.fetch_turn(db, mid)["decision"]
+        card["resolution"] = {}
+        budget_guard.resolve_budget_pause(db, mid, card, "stop")
+        assert not reviews
+
+    with pytest.raises(RuntimeError, match="rollback"), storage.database() as db:
+        stop(db)
+        raise RuntimeError("rollback")
+    assert not callbacks(tid) and not reviews
+    with storage.database() as db:
+        stop(db)
+    [callback] = callbacks(tid)
+    assert reviews == [(tid, callback["id"])]
+    assert "开发常驻适配器" in callback["decision"]
+    continuations.recover()
+    assert reviews == [(tid, callback["id"])]
 
 
 @pytest.mark.parametrize("outcome", ["success", "cancel", "orphan"])

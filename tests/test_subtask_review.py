@@ -325,6 +325,20 @@ def test_empty_model_options_preserves_deterministic_default_card(
     assert payload["has_explicit_next"] is has_next
 
 
+@pytest.mark.parametrize(("mode", "fields", "expected"), [
+    ("design", "", ["按推荐方案派发实现", "调整方案范围", "暂不改动"]),
+    ("execute", "next: 补测缓存过期路径", ["补测缓存过期路径"]),
+])
+def test_weak_polish_discards_model_options_but_keeps_default_card(task, monkeypatch, mode, fields, expected):
+    initial = _finish_in_mode(task, mode, fields=fields)
+    calls = _stub_review(monkeypatch, "配置已完成。", "扩大缓存压测")
+    subtask_review.review_subtask(task, initial["id"])
+    assert len(calls) == 1
+    final = _fetch(task)
+    assert final["reply"] == initial["reply"]
+    assert _card_labels(final) == expected
+
+
 def test_execute_stage_gate_smoke_test_surfaces_executable_options(task, monkeypatch):
     initial = _finish_in_mode(task, "execute", "冒烟测试已通过，可以开始开发 AGY 常驻适配器。", "verified: pytest 12 passed")
     calls = _stub_review(
