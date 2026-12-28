@@ -76,12 +76,18 @@ _CODEX_ITEM_KINDS = {
     "file_read": "file_read",
     "mcpToolCall": "mcp",
     "mcp_tool_call": "mcp",
+    "dynamicToolCall": "mcp",
+    "dynamic_tool_call": "mcp",
     "webSearch": "web",
     "web_search": "web",
     "todoList": "plan",
     "todo_list": "plan",
     "plan": "plan",
 }
+
+
+_UNSUPPORTED_PARAMS = (-32600, -32601, -32602)
+_LIST_SUBTASKS_TIMEOUT = 20.0
 
 
 def _list_subtasks_dynamic_tools():
@@ -110,12 +116,13 @@ async def _forward_list_subtasks(rpc, packet, thread_id, turn_id, cancel_event):
     if cancel_event is not None and cancel_event.is_set():
         raise asyncio.CancelledError("runtime cancelled")
     try:
-        result = await rpc.request(
-            "mcpServer/tool/call",
-            {"threadId": thread_id, "server": APP_MCP_NAME, "tool": "list_subtasks",
-             "arguments": params["arguments"]},
-            cancel_event=cancel_event,
-        )
+        async with asyncio.timeout(_LIST_SUBTASKS_TIMEOUT):
+            result = await rpc.request(
+                "mcpServer/tool/call",
+                {"threadId": thread_id, "server": APP_MCP_NAME, "tool": "list_subtasks",
+                 "arguments": params["arguments"]},
+                cancel_event=cancel_event,
+            )
         content = [
             {"type": "inputText", "text": item["text"]}
             for item in (result.get("content") or [])
@@ -124,11 +131,11 @@ async def _forward_list_subtasks(rpc, packet, thread_id, turn_id, cancel_event):
         structured = result.get("structuredContent")
         success = bool(content and not result.get("isError") and isinstance(structured, dict)
                        and structured.get("ok") is True)
-    except JsonRpcError:
+    except (JsonRpcError, TimeoutError):
         # No local fallback or alternate authority. The original MCP tool is
         # still advertised and can be selected through normal discovery.
         content, success = [], False
-    if not content:
+    if not success:
         content = [{"type": "inputText", "text": "Fast path unavailable; use the regular MCP list_subtasks."}]
     if cancel_event is not None and cancel_event.is_set():
         raise asyncio.CancelledError("runtime cancelled")
@@ -438,9 +445,11 @@ class CodexAppServerAdapter:
         on_idle=None,
         is_idle_paused=None,
         experimental=False,
-    ) -> JsonRpcChannel:
+    ) -> tuple[JsonRpcChannel, bool]:
+        """Return the channel and whether experimentalApi was accepted."""
         rpc = JsonRpcChannel(
             proc,
+            defer_server_requests=experimental,
             idle_timeout=idle_timeout,
             on_idle=on_idle,
             is_idle_paused=is_idle_paused,
@@ -451,12 +460,13 @@ class CodexAppServerAdapter:
         try:
             await rpc.request("initialize", params, cancel_event=cancel_event)
         except JsonRpcError as exc:
-            if not experimental or exc.code != -32602:
+            if not experimental or exc.code not in _UNSUPPORTED_PARAMS:
                 raise
+            experimental = False
             params.pop("capabilities")
             await rpc.request("initialize", params, cancel_event=cancel_event)
         await rpc.notify("initialized")
-        return rpc
+        return rpc, experimental
 
     async def probe_health(self) -> RuntimeHealth:
         if not self.is_configured():
@@ -474,7 +484,7 @@ class CodexAppServerAdapter:
                 ) as proc,
             ):
                 stage = "initialize"
-                rpc = await self._initialize(proc)
+                rpc, _ = await self._initialize(proc)
                 stage = "account/read"
                 account = await rpc.request("account/read", {"refreshToken": False})
                 requires_auth = bool(account.get("requiresOpenaiAuth", True))
@@ -517,7 +527,7 @@ class CodexAppServerAdapter:
             asyncio.timeout(10),
             managed_process(self._command(allow_native_tools=False, auxiliary=True), "/", self._env()) as proc,
         ):
-            rpc = await self._initialize(proc)
+            rpc, _ = await self._initialize(proc)
             account = await rpc.request("account/read", {"refreshToken": False})
             try:
                 result = await rpc.request("account/rateLimits/read", {})
@@ -596,7 +606,7 @@ class CodexAppServerAdapter:
                 turn.timeout_context(),
                 managed_process(argv, workdir, child_env, capture_stderr=not self.profile) as proc,
             ):
-                rpc = await self._initialize(
+                rpc, c1 = await self._initialize(
                     proc, cancel_event, turn.idle_timeout, turn.on_idle, turn.is_idle_paused,
                     c1,
                 )
@@ -640,7 +650,7 @@ class CodexAppServerAdapter:
                     try:
                         thread_result = await rpc.request("thread/start", thread_opts, cancel_event=cancel_event)
                     except JsonRpcError as exc:
-                        if not c1 or exc.code not in (-32600, -32601, -32602):
+                        if not c1 or exc.code not in _UNSUPPORTED_PARAMS:
                             raise
                         # Older app-servers may reject dynamicTools. Retry only
                         # registration, before any model turn or tool execution.
@@ -783,6 +793,8 @@ class CodexAppServerAdapter:
                                 await rpc.reject(packet)
                                 continue
                             method = packet.get("method")
+                            if not method:
+                                continue  # A timed-out RPC can still receive a late reply.
                             params = packet.get("params") or {}
                             pkt_thread = params.get("threadId")
                             if pkt_thread and pkt_thread != thread_id:
@@ -862,7 +874,10 @@ class CodexAppServerAdapter:
                                     step = summarize_step(
                                         kind, item, workdir=workdir, status="running"
                                     )
-                                    yield RuntimeEvent("step", step, {"builtin_web": builtin_web, "mcp_server": item.get("server")})
+                                    yield RuntimeEvent("step", step, {
+                                        "builtin_web": builtin_web,
+                                        "mcp_server": item.get("server") or item.get("namespace"),
+                                    })
                             elif method == "item/completed":
                                 item = params.get("item") or {}
                                 itype = item.get("type", "")
@@ -940,7 +955,10 @@ class CodexAppServerAdapter:
                                             status=st,
                                             duration_ms=dur_ms,
                                         )
-                                        yield RuntimeEvent("step", step, {"builtin_web": builtin_web, "mcp_server": item.get("server")})
+                                        yield RuntimeEvent("step", step, {
+                                            "builtin_web": builtin_web,
+                                            "mcp_server": item.get("server") or item.get("namespace"),
+                                        })
                                         # Hybrid can switch to built-in tools in the same turn
                                         # after an item fails. Turn-level rejection is handled separately.
                                         if (

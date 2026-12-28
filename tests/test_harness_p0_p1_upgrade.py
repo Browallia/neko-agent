@@ -323,7 +323,7 @@ def test_p0_1_codex_and_claude_adapters_lock_system_prompt_to_system_static(isol
     monkeypatch.setattr(codex, "managed_process", fake_proc)
 
     async def fake_init(*a, **kw):
-        return FakeRpc()
+        return FakeRpc(), False
 
     monkeypatch.setattr(adapter, "_initialize", fake_init)
 

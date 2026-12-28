@@ -643,7 +643,12 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                 for schema in search_pool:
                     fn = schema["function"]
                     name = fn["name"]
-                    if name in blocked or (not exact and name in selected_tools) or (choice and name == "present_options") or (memory_retry and name not in MEMORY_RETRY_TOOLS):
+                    if (
+                        name == "search_tools" or name in blocked
+                        or (not exact and name in selected_tools)
+                        or (choice and name == "present_options")
+                        or (memory_retry and name not in MEMORY_RETRY_TOOLS)
+                    ):
                         continue
                     hints = " ".join(TOOL_HINTS.get(name, ()))
                     score = len(terms.intersection(retrieval.tokenize(f"{name} {fn['description']} {hints}")))

@@ -499,7 +499,7 @@ def summarize_step(
             output_preview = tail_output(raw_out, None, 0 if norm_status == "done" else 1, workdir=workdir)
 
     elif norm_kind == "mcp":
-        server = item.get("server") or ""
+        server = item.get("server") or item.get("namespace") or ""
         tool_name = item.get("tool") or item.get("name") or inp.get("tool") or "MCP 工具"
         label = f"{server}.{tool_name}" if server and server not in str(tool_name) else str(tool_name)
         args = item.get("arguments") if isinstance(item.get("arguments"), dict) else inp

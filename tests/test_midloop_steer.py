@@ -235,7 +235,7 @@ def test_native_codex_steer_and_fallback(home, monkeypatch, mode):
     runtime = codex.CodexAppServerAdapter()
 
     async def initialize(*args):
-        return Rpc()
+        return Rpc(), False
 
     monkeypatch.setattr(config, "CODEX_BIN", "codex-fake")
     monkeypatch.setattr(runtime, "is_configured", lambda: True)

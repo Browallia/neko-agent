@@ -326,13 +326,18 @@ class JsonRpcError(RuntimeFailure):
 
 
 class JsonRpcChannel:
-    """Minimal newline-delimited JSON-RPC client over local stdio."""
+    """Minimal newline-delimited JSON-RPC client over local stdio.
+
+    Set defer_server_requests only when the caller dispatches incoming requests
+    via next_notification(); other clients reject them while waiting for replies.
+    """
 
     def __init__(
         self,
         proc: asyncio.subprocess.Process,
         *,
         version: bool = False,
+        defer_server_requests: bool = False,
         max_queued: int = 2000,
         idle_timeout: float | None = None,
         on_idle: Callable[[float], Awaitable[None]] | None = None,
@@ -340,16 +345,17 @@ class JsonRpcChannel:
     ):
         self.proc = proc
         self.version = {"jsonrpc": "2.0"} if version else {}
+        self.defer_server_requests = defer_server_requests
         self.max_queued = max_queued
         self.idle_timeout = idle_timeout
         self.on_idle = on_idle
         self.is_idle_paused = is_idle_paused
         self._seq = 0
-        self._notifications: list[dict[str, Any]] = []
+        self._queued_packets: list[dict[str, Any]] = []
         self._pending_read: asyncio.Task | None = None
 
     def has_ready_notification(self) -> bool:
-        return bool(self._notifications or (self._pending_read and self._pending_read.done()))
+        return bool(self._queued_packets or (self._pending_read and self._pending_read.done()))
 
     async def _read(self, cancel_event: asyncio.Event | None) -> dict[str, Any]:
         # A steer wake can cancel the notification waiter while stdout is delivering
@@ -394,8 +400,27 @@ class JsonRpcChannel:
         )
         while True:
             packet = await self._read(cancel_event)
-            if "method" in packet and "id" in packet:
-                await self.reject(packet)
+            if "method" in packet:
+                if "id" in packet:
+                    if not self.defer_server_requests:
+                        await self.reject(packet)
+                        continue
+                    # The turn loop owns server request dispatch. Keep these in
+                    # wire order with notifications, even if the IDs overlap.
+                elif on_notification is not None:
+                    on_notification(packet)
+                    continue
+                if len(self._queued_packets) >= self.max_queued:
+                    # Never evict an unanswered server request silently.
+                    for index, queued in enumerate(self._queued_packets):
+                        if "id" not in queued:
+                            self._queued_packets.pop(index)
+                            break
+                    else:
+                        if "id" in packet:
+                            raise RuntimeFailure("JSON-RPC 服务端请求积压")
+                        continue
+                self._queued_packets.append(packet)
             elif packet.get("id") == seq:
                 if "error" in packet:
                     err = packet["error"]
@@ -404,13 +429,6 @@ class JsonRpcChannel:
                     raise JsonRpcError(f"{method} failed: {msg}", code, err)
                 result = packet.get("result")
                 return result if isinstance(result, dict) else {}
-            elif "method" in packet:
-                if on_notification is not None:
-                    on_notification(packet)
-                    continue
-                if len(self._notifications) >= self.max_queued:
-                    self._notifications.pop(0)
-                self._notifications.append(packet)
 
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         await send_jsonl(
@@ -419,14 +437,14 @@ class JsonRpcChannel:
         )
 
     def drain_notifications(self) -> list[dict[str, Any]]:
-        queued, self._notifications = self._notifications, []
+        queued, self._queued_packets = self._queued_packets, []
         return queued
 
     async def next_notification(
         self, cancel_event: asyncio.Event | None = None
     ) -> dict[str, Any]:
-        if self._notifications:
-            return self._notifications.pop(0)
+        if self._queued_packets:
+            return self._queued_packets.pop(0)
         return await self._read(cancel_event)
 
     async def close(self) -> None:

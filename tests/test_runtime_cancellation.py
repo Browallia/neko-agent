@@ -164,7 +164,7 @@ def test_codex_interrupt_error_preserves_cancellation(monkeypatch, expired):
             yield object()
 
         async def initialize(*args):
-            return Rpc()
+            return Rpc(), False
 
         monkeypatch.setattr(config, "CODEX_BIN", "codex")
         monkeypatch.setattr("backend.runtime.adapters.codex.managed_process", process)

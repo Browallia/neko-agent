@@ -241,7 +241,7 @@ def test_p1_01_cli_readonly_argument_mapping(monkeypatch, tmp_path):
         yield object()
 
     async def initialize(*_args):
-        return Rpc()
+        return Rpc(), False
 
     codex_adapter = codex.CodexAppServerAdapter()
     monkeypatch.setattr(codex_adapter, "is_configured", lambda: True)

@@ -196,13 +196,17 @@ def test_mcp_advertises_only_the_configured_front_page_and_discovers_cold_tools(
         assert name not in {tool["name"] for tool in blocked}
 
 
-def test_native_core_catalog_is_fixed_across_unrelated_tool_intents(memory_trust_home, monkeypatch):
+@pytest.mark.parametrize("has_task", [False, True])
+def test_native_core_catalog_is_fixed_across_unrelated_tool_intents(memory_trust_home, monkeypatch, has_task):
     from backend.agent import agent
+    from backend.agent.tool_schemas import CORE_TOOLS
     from backend.runtime.tool_output import encode
 
     advertised = []
 
     def stream(*args, mcp_turn_ctx=None, **kwargs):
+        assert mcp_turn_ctx["core_tools"] == sorted(CORE_TOOLS)
+        assert bool(mcp_turn_ctx["turn"]["_known_tasks"]) is has_task
         advertised.append([
             tool.model_dump(mode="json", by_alias=True, exclude_none=True)
             for tool in app_mcp.list_mcp_tools(mcp_turn_ctx)
@@ -210,7 +214,16 @@ def test_native_core_catalog_is_fixed_across_unrelated_tool_intents(memory_trust
         yield {"round_end": {"content": "好。", "tool_calls": []}}
 
     monkeypatch.setattr(agent.runtime_chat, "stream_round", stream)
-    for text in ("你好", "提醒我看预览图，然后记住我的格式偏好"):
+    if has_task:
+        with storage.database() as db:
+            anchor = db.execute(
+                "INSERT INTO messages(content,reply,created_at,archived) VALUES ('之前的任务','',CURRENT_TIMESTAMP,0)"
+            ).lastrowid
+            db.execute(
+                """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,created_at,status)
+                   VALUES (?,'历史任务','测试','codex','default',CURRENT_TIMESTAMP,'done')""", (anchor,),
+            )
+    for text in ("你好", "提醒我看预览图，然后记住我的格式偏好", "把对话归类到新空间，设置定时早报，再取消任务"):
         with storage.database() as db:
             mid = db.execute(
                 "INSERT INTO messages(content,reply,created_at,archived) VALUES (?,'',CURRENT_TIMESTAMP,0)",
@@ -219,10 +232,13 @@ def test_native_core_catalog_is_fixed_across_unrelated_tool_intents(memory_trust
             turn = storage.fetch_turn(db, mid)
         list(agent.run_turn(turn, text, "codex", "test"))
 
-    first, second = advertised
-    assert first == second
-    assert {"list_subtasks", "search_memory", "read_wiki"} <= {tool["name"] for tool in first}
-    assert len(encode(first)) < 8100
+    first, *others = advertised
+    assert all(first == current for current in others)
+    names = {tool["name"] for tool in first}
+    assert {"list_subtasks", "search_memory", "read_wiki"} <= names
+    assert ("get_subtask_result" in names) is has_task
+    assert len(first) == (11 if has_task else 10)
+    assert len(encode(first)) < (8300 if has_task else 8100)
     card = next(tool for tool in first if tool["name"] == "present_options")
     assert len(encode(card)) < 3400
     fields = card["inputSchema"]["properties"]

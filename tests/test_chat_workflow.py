@@ -1756,7 +1756,7 @@ def test_codex_app_server_sends_two_images_in_the_same_turn(monkeypatch):
             return {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}
 
     async def initialize(*args):
-        return Rpc()
+        return Rpc(), False
 
     adapter = codex.CodexAppServerAdapter()
     monkeypatch.setattr(config, "CODEX_BIN", "codex")
