@@ -97,6 +97,11 @@ def _builtin_routes() -> dict[str, list[str]]:
         models["claude"] = list(dict.fromkeys(filter(None, claude_models)))
     if (dsh := adapters.get_adapter("dsh")) is not None and dsh.is_configured():
         models["dsh"] = dsh_catalog.choices()
+    return models | http_routes()
+
+
+def http_routes():
+    models = {}
     ollama = [
         os.getenv(k, "").strip() for k in ("OLLAMA_STRONG_MODEL", "OLLAMA_FAST_MODEL")
     ]

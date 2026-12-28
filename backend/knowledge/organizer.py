@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 # Serialize follow-ups so recent() can see the preceding turn. Never wait for capacity.
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="turn-organizer")
 _capacity = BoundedSemaphore(32)
+_summary_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="summary-prewrite")
+_summary_capacity = BoundedSemaphore(4)
 _pending_lock = Lock()
 _pending = 0
 _wiki_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wiki-ingest")
@@ -64,7 +66,7 @@ class Summary(BaseModel):
 def submit(turn):
     if not aux_llm.routes():
         logger.debug("回合 #%s 整理跳过：未配置辅助模型", turn["id"])
-    elif not submit_context(organize, turn["id"]):
+    elif not _submit(_pool, _capacity, organize, turn["id"]):
         logger.warning("回合 #%s 整理延后：后台队列不可用", turn["id"])
 
 
@@ -73,26 +75,29 @@ def idle():
         return _pending == 0
 
 
-def _release_context(_job=None):
+def _release_context(capacity):
     global _pending
     with _pending_lock:
         _pending -= 1
-        _capacity.release()
+        capacity.release()
 
 
 def submit_context(work, *args) -> bool:
-    """Use the existing bounded post-turn worker for context summaries."""
+    return _submit(_summary_pool, _summary_capacity, work, *args)
+
+
+def _submit(pool, capacity, work, *args):
     global _pending
     with _pending_lock:
-        if not _capacity.acquire(blocking=False):
+        if not capacity.acquire(blocking=False):
             return False
         _pending += 1
     try:
-        job = _pool.submit(work, *args)
+        job = pool.submit(work, *args)
     except RuntimeError:  # shutting down
-        _release_context()
+        _release_context(capacity)
         return False
-    job.add_done_callback(_release_context)
+    job.add_done_callback(lambda _: _release_context(capacity))
     return True
 
 

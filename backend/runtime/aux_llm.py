@@ -11,7 +11,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from ipaddress import ip_address
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from backend.agent import preferences
@@ -23,8 +23,22 @@ from backend.runtime.adapters.openai_compat import OllamaAdapter, OpenAICompatAd
 logger = logging.getLogger(__name__)
 
 
-def routes(*, available=None, selection=None, settings=None) -> list[tuple[str, str]]:
-    available = runners.available_routes() if available is None else available
+def routes(*, available=None, selection=None, settings=None, allow_cli=False,
+           purpose: Literal["general", "summary", "decision_recovery"] = "general") -> list[tuple[str, str]]:
+    from backend.runtime.provider_registry import registry
+
+    plugins = registry.auxiliary_routes(allow_cli=allow_cli)
+    if available is None:
+        available = (runners._builtin_routes() if allow_cli else runners.http_routes()) | plugins
+    else:
+        from backend.runtime.adapters.registry import _ADAPTERS
+
+        available = {
+            name: models for name, models in available.items()
+            if models and (name in plugins or name in _ADAPTERS and (
+                allow_cli or isinstance(_ADAPTERS[name], (OllamaAdapter, OpenAICompatAdapter))
+            ))
+        }
     if not available:
         return []
     try:
@@ -32,13 +46,13 @@ def routes(*, available=None, selection=None, settings=None) -> list[tuple[str, 
         settings = storage.get_settings() if settings is None else settings
     except (OSError, sqlite3.Error):
         return []
-    if provider == "auto":
+    if provider == "auto" and allow_cli:
         provider = adapters.resolve_auto_provider()
     defaults = {
         "deepseek": config.DEEPSEEK_MODEL,
         "ollama": os.getenv("OLLAMA_FAST_MODEL", "").strip(),
     }
-    if provider == "codex":
+    if provider == "codex" and allow_cli:
         selected = override or settings.get("codex_model") or config.CODEX_DEFAULT_MODEL
         if selected.lower().startswith("deepseek"):
             return (

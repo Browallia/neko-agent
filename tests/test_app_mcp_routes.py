@@ -121,6 +121,7 @@ def test_snapshot_isolation_and_fallback(bridge, monkeypatch):
     assert snapshot["providers"]["example-worker"] == {
         "available": True,
         "supports_main_chat": False,
+        "supports_auxiliary": False,
         "supports_subtasks": True,
         "execution_kind": "api",
         "default_model": "sample",

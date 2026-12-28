@@ -345,7 +345,9 @@ def test_failed_prewrite_falls_back_then_repairs_in_background(home, monkeypatch
     assert compaction.maybe_schedule_precompute("codex", "default", 1, new_id)
     assert len(submitted) == 2
     work, args = submitted[1]
+    compaction._failures[(home, 1)] = (1, 0)
     work(*args)
+    assert (home, 1) not in compaction._failures
     with storage.database() as db:
         assert db.execute("SELECT quality FROM session_compactions WHERE status='active'").fetchone()[0] == "llm"
     assert not compaction.maybe_schedule_precompute("codex", "default", 1, new_id)
@@ -672,3 +674,22 @@ def test_staged_refresh_waits_for_window_slack_and_rotates_without_rule_fallback
     with storage.database() as db:
         counts = telemetry.event_summary(db)
     assert counts["summary_staged_adopted"] == 1 and not counts.get("summary_rule_fallback")
+
+
+def test_repair_is_not_a_backoff_bypass(home, monkeypatch):
+    ids = _turns(8)
+    _native(ids[-1])
+    _trace(ids[-1], 70000)
+    jobs = _stage(monkeypatch, ids)
+    monkeypatch.setattr(compaction.deepseek, "summarize_context", lambda *a, **k: "")
+    work, args = jobs.pop()
+    work(*args)
+    _trace(ids[-1], 95000)
+    compaction.prepare_turn_rotation(before_id=ids[-1] + 1, provider="codex", model="default")
+    for stamp, eligible in [(1, True), (2, False), (40, True), (5000, False)]:
+        monkeypatch.setattr(compaction, "monotonic", lambda now=stamp: now)
+        assert compaction.maybe_schedule_precompute("codex", "default", 1, _turns(1)[0]) is eligible
+        if eligible:
+            work, args = jobs.pop()
+            assert args[-1] is True
+            work(*args)

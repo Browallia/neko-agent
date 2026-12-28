@@ -7,6 +7,7 @@ import re
 import sqlite3
 from datetime import datetime, timedelta
 from threading import Lock
+from time import monotonic
 
 import httpx
 
@@ -773,6 +774,23 @@ def _legacy_auto_compact(before_id, *, provider, model, input_chars):
 
 
 _precompute_lock = Lock()
+_failures = {}
+
+
+def _prewrite_failed(key):
+    with _precompute_lock:
+        count = _failures.get(key, (0, 0))[0] + 1
+        _failures[key] = (count, monotonic() + min(900, 30 * 2 ** min(count - 1, 5)))
+    telemetry.record_event("summary_prewrite_failed")
+    if count == 2:
+        telemetry.record_event("summary_prewrite_circuit_open")
+
+
+def _blocked(key, repair):
+    count, deadline = _failures.get(key, (0, 0))
+    return monotonic() < deadline or (repair and count >= 2)
+
+
 _precomputing = set()
 _last_attempt = {}
 
@@ -819,7 +837,9 @@ def maybe_schedule_precompute(provider, model, epoch, mid):
         return False
     key = (storage.ROOT, epoch)
     with _precompute_lock:
-        if key in _precomputing or _last_attempt.get(storage.ROOT) == (epoch, mid):
+        for stale in [k for k in _failures if k[0] == key[0] and k[1] < epoch]:
+            del _failures[stale]
+        if _blocked(key, repair) or key in _precomputing or _last_attempt.get(storage.ROOT) == (epoch, mid):
             return False
         _precomputing.add(key)
         _last_attempt[storage.ROOT] = (epoch, mid)
@@ -857,7 +877,7 @@ def _precompute(key, mid, repair):
             rows = _summary_input(db, rows)
         summary = _llm_summary(prev["summary"] if prev else "", rows, staged=True)
         if not summary:
-            telemetry.record_event("summary_prewrite_failed")
+            _prewrite_failed(key)
             return
         with storage.database() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -871,10 +891,12 @@ def _precompute(key, mid, repair):
                     db, epoch, _metadata(prev, rows), summary, mode="auto", quality="llm", reason="soft_limit", status="staged",
                 )
                 telemetry.record_event("summary_staged_ready", db)
+        with _precompute_lock:
+            _failures.pop(key, None)
         if repair:
             _refresh_summary_mirror()
     except Exception:
-        telemetry.record_event("summary_prewrite_failed")
+        _prewrite_failed(key)
         logger.exception("后台上下文摘要预写失败")
     finally:
         with _precompute_lock:

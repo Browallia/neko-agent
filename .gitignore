@@ -180,3 +180,5 @@ tests/*
 !tests/test_project_context.py
 !tests/test_strict_task_workdir.py
 !tests/test_task_workspace.py
+!tests/test_aux_llm_routes.py
+!tests/test_context_precompute_backoff.py

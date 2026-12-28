@@ -177,6 +177,7 @@ class _Route(BaseModel):
     available: bool
     supports_main_chat: bool
     supports_subtasks: bool
+    supports_auxiliary: bool = False
     execution_kind: str
     default_model: str
     models: dict[str, list[str]]  # model ID -> reasoning efforts
@@ -185,6 +186,7 @@ class _Route(BaseModel):
         capabilities = ProviderCapabilities(
             supports_main_chat=self.supports_main_chat,
             supports_subtasks=self.supports_subtasks,
+            supports_auxiliary=self.supports_auxiliary,
             execution_kind=self.execution_kind,
         )
         models = {
@@ -233,6 +235,7 @@ class RuntimeProviderRegistry:
                 "available": entry.health.available,
                 "supports_main_chat": caps.supports_main_chat,
                 "supports_subtasks": caps.supports_subtasks,
+                "supports_auxiliary": getattr(caps, "supports_auxiliary", False) is True,
                 "execution_kind": caps.execution_kind,
                 "default_model": entry.descriptor.default_model,
                 "models": {m.id: list(m.reasoning_efforts) for m in entry.models},
@@ -287,6 +290,15 @@ class RuntimeProviderRegistry:
         from backend.runtime.runners import _builtin_routes
 
         return _builtin_routes() | self.plugin_routes()
+
+    def auxiliary_routes(self, *, allow_cli=False):
+        return {
+            pid: [m.id for m in r.models]
+            for pid, r in self.snapshot().items()
+            if r.health.available and r.models
+            and getattr(r.descriptor.capabilities, "supports_auxiliary", False) is True
+            and (allow_cli or r.descriptor.capabilities.execution_kind == "api")
+        }
 
     def plugin_routes(self, *, main=False):
         return {

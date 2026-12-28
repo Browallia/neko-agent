@@ -250,6 +250,7 @@ class ProviderCapabilities:
     supports_reasoning_effort: bool = False
     supports_session_resume: bool = False
     supports_web_search: bool = False
+    supports_auxiliary: bool = False
 
 
 @dataclass(frozen=True)
