@@ -11,7 +11,7 @@ import pytest
 from backend import app as web
 from backend.agent import cli_chat, compaction, decisions, delivery, harness, tools
 from backend.core import config, storage, telemetry
-from backend.runtime import app_mcp, web_routing
+from backend.runtime import app_mcp, budget_guard, web_routing
 from backend.runtime.adapters.base import RuntimeEvent
 
 CARD_ARGS = {"body": "请选择下一步。", "question": "接下来做什么？", "options": ["继续验证", "先暂停"]}
@@ -530,3 +530,145 @@ def test_native_tool_followup_keeps_deferred_callback_checkpoint(home, monkeypat
     ))
     assert seen[0].session_id == "thread-1" and "queued-callback" not in seen[0].user_text
     assert cli_chat._load_native_session_meta("codex", key)[2] == revisions
+
+
+def system_notice(kind, *, marker="chat", hidden=False, briefing=None, content="", title="后台提示"):
+    card, _ = decisions.normalize_decision({"title": title, "question": "接下来怎么做？", "options": [
+        {"id": "stop", "label": "停下"}, {"id": "resume", "label": "继续"},
+    ]})
+    card[kind] = {"revision": 0}
+    with storage.database() as db:
+        return db.execute(
+            """INSERT INTO messages(content,reply,created_at,context_kind,decision,system_record,morning_briefing,archived)
+               VALUES(?,?,datetime('now'),?,?,?,?,0)""",
+            (content, f"通知正文:{kind}", marker, json.dumps(card, ensure_ascii=False), int(hidden), briefing),
+        ).lastrowid
+
+
+@pytest.mark.parametrize(("choice", "receipt"), [("grant_once", "已追加本次额度"), ("stop", "已停下后续步骤")])
+def test_hot_session_syncs_budget_pause_and_resolution_update(home, monkeypatch, choice, receipt):
+    seen = fake_native(monkeypatch)
+    chat_events(new_message("开始会话"))
+    key_field = storage.native_thread_key("codex", "key")
+    session_key = storage.get_settings()[key_field]
+    hit = budget_guard.LimitHit("daily", budget_guard.local_day(), "tokens", 40_000_000, 40_000_000)
+    with storage.database() as db:
+        pause_mid = budget_guard._publish_pause(db, hit, "subtask", 101)
+    hot = new_message("有什么进展？")
+    chat_events(hot)
+    delta = seen[-1].user_text.split("<turn_delta>", 1)[1].split("</turn_delta>", 1)[0]
+    assert "【系统通知 · 今日后台任务已暂停】" in delta and "等待确认：1 项子任务" in delta
+    with storage.database() as db:
+        assert "system:callback_context" in storage.turn_taint_sources(db, hot)
+    chat_events(new_message("还在吗？"))
+    assert "【系统通知" not in seen[-1].user_text
+
+    with storage.database() as db:
+        assert budget_guard._publish_pause(db, hit, "subtask", 102) == pause_mid
+        card = storage.fetch_turn(db, pause_mid)["decision"]
+    chat_events(new_message("还有其他任务吗？"))
+    assert "【系统通知更新" in seen[-1].user_text and "等待确认：2 项子任务" in seen[-1].user_text
+    assert web.respond(SimpleNamespace(headers={}), "选择", "auto", None, None, decision_reply=web.DecisionReply(
+        message_id=pause_mid, mode="option", revision=card["budget_pause"]["revision"],
+        answers=[web.DecisionAnswer(question_id="q1", option_id=choice)],
+    ))["turn"]["decision"]["status"] == "resolved"
+    chat_events(new_message("确认结果是什么？"))
+    assert "【系统通知更新 · 今日后台任务已暂停】" in seen[-1].user_text
+    assert receipt in seen[-1].user_text and "用户已确认：" in seen[-1].user_text
+    chat_events(new_message("明白了"))
+    assert "【系统通知" not in seen[-1].user_text
+    assert storage.get_settings()[key_field] == session_key
+    assert all(turn.system_static == seen[0].system_static for turn in seen)
+    assert all(turn.session_id == "thread-1" for turn in seen[1:])
+
+
+def test_hot_session_syncs_circuit_break_and_keeps_priority_on_burst(home, monkeypatch):
+    anchor = new_message("开始会话")
+    seen = fake_native(monkeypatch)
+    chat_events(anchor)
+    latest = breaker = None
+
+    async def steer_stream(turn, cancel):
+        nonlocal latest, breaker
+        yield RuntimeEvent("session", turn.session_id, {"resumed": True})
+        breaker = system_notice("circuit_break", title="自动续跑已熔断")
+        for start in range(100, 140, 10):
+            add_callback_burst(anchor, start, "crossed-callback")
+        latest = new_message("调整执行方向")
+        yield RuntimeEvent("steered")
+        yield RuntimeEvent("delta", "收到。", {"phase": "final_answer"})
+        yield RuntimeEvent("done")
+
+    mid = new_message("开始另一轮")
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, mid)
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda _: SimpleNamespace(
+        name="codex", supports_mcp=True, native_web_capability=lambda _: "yes", stream=steer_stream,
+    ))
+    events = list(web.agent.run_turn(
+        turn, turn["content"], "codex", seen[0].model, steer_hook=SimpleNamespace(reply_id=lambda: latest),
+    ))
+    assert any("调整执行方向" in event.get("status", "") for event in events)
+    key = storage.get_settings()[storage.native_thread_key("codex", "key")]
+    _, watermark, tracked = cli_chat._load_native_session_meta("codex", key)
+    assert watermark == latest and tracked[breaker]["pending"] == 1 and tracked[breaker]["deferred"]
+    assert len(tracked) == 33
+    seen = fake_native(monkeypatch)
+    chat_events(new_message("刚才收到什么通知？"))
+    assert "【系统通知 · 自动续跑已熔断】" in seen[0].user_text
+    assert "普通回传待展开" in seen[0].user_text
+    _, _, tracked = cli_chat._load_native_session_meta("codex", key)
+    assert tracked[breaker]["pending"] == 1 and "deferred" not in tracked[breaker]
+
+
+def test_hot_session_excludes_system_records_and_attachment_only_turns(home):
+    first = new_message("原始轮次")
+    for kind in ("attention_source", "delivery_event", "morning_briefing", "ui_cards", "budget_pause"):
+        system_notice(kind, marker="system_notice", hidden=True)
+    system_notice("briefing", marker="system_notice", briefing="{}")
+    system_notice("circuit_break", content="用户正文")
+    attachment = new_message("", reply="普通附件轮次")
+    with storage.database() as db:
+        db.execute("INSERT INTO attachments(message_id,name,mime,data) VALUES(?, 'note.txt', 'text/plain', X'31')",
+                   (attachment,))
+        db.execute("UPDATE messages SET decision='invalid-legacy-json' WHERE id=?", (attachment,))
+    notice = system_notice("other", marker="system_notice", title="显式系统通知")
+    latest = new_message("下一轮")
+    callbacks, tracked = cli_chat._collect_pending_callbacks(last_mid=first, current_mid=latest, seen_cb_revs={})
+    assert set(tracked) == {notice}
+    assert len(callbacks) == 1 and "【系统通知 · 显式系统通知】" in callbacks[0]["content"]
+
+
+def test_cold_bootstrap_renders_budget_pause_as_assistant_not_attachment(home, monkeypatch):
+    seen = fake_native(monkeypatch)
+    pause = system_notice("budget_pause", title="旧版暂停卡")
+    first = new_message("新会话")
+    with storage.database() as db:
+        messages = storage.context_messages(db, "system", "新会话", None, before=first)
+    assert [msg["role"] for msg in messages] == ["system", "assistant", "user"]
+    assert "【系统通知 · 旧版暂停卡】" in messages[1]["content"]
+    assert all("［附件］" not in msg["content"] for msg in messages)
+    chat_events(first)
+    key = storage.get_settings()[storage.native_thread_key("codex", "key")]
+    _, watermark, tracked = cli_chat._load_native_session_meta("codex", key)
+    assert watermark == first and tracked[pause]["kind"] == "notice"
+    assert "【系统通知 · 旧版暂停卡】" in seen[0].user_text
+    chat_events(new_message("继续会话"))
+    assert seen[1].session_id == "thread-1" and "【系统通知" not in seen[1].user_text
+
+
+def test_native_checkpoint_keeps_latest_32_plus_four_pending_notices(home):
+    def state(fields):
+        return dict.fromkeys(fields, "ffeeddccbbaa0123")
+
+    base = 10**14
+    revisions = {base + i: {"kind": "notice", "pending": int(i < 6), **state(cli_chat._NOTICE_SIGNATURES)}
+                 for i in range(7)}
+    revisions.update({base + i: {"rev": 3, **state(cli_chat._CALLBACK_SIGNATURES)} for i in range(7, 39)})
+    cli_chat._save_native_session("codex", "test-key", "thread", cb_revs=revisions)
+    saved = storage.get_settings()[storage.native_thread_key("codex", "cb_revs")]
+    assert len(saved.encode()) < 4500
+    expected = {mid: state for mid, state in revisions.items() if 2 <= mid - base <= 5 or mid - base >= 7}
+    assert len(expected) == 36 and cli_chat._parse_cb_revs(saved) == expected
+    legacy = {1: 4, 2: {"rev": 5, **state(cli_chat._CALLBACK_SIGNATURES)}}
+    assert cli_chat._parse_cb_revs(json.dumps(legacy)) == legacy

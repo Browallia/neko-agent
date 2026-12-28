@@ -15,7 +15,12 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 
 from backend.core import config, fs_security, process_control
 from backend.runtime import quotas, runners
-from backend.runtime.adapters import codex_resident, dsh_acp, dsh_config
+from backend.runtime.adapters import (
+    claude_resident,
+    codex_resident,
+    dsh_acp,
+    dsh_config,
+)
 from backend.runtime.adapters import copilot as copilot_adapter
 
 api = APIRouter(prefix="/api/providers")
@@ -78,6 +83,7 @@ def persist(value: str):
         quotas.invalidate()
         dsh_acp.retire_main_session()
         codex_resident.retire_main_session()
+        claude_resident.retire_main_session()
         return key_status()
 
 

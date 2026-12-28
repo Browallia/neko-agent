@@ -142,7 +142,13 @@ from backend.runtime import (
     quotas,
     subtasks,
 )
-from backend.runtime.adapters import codex_resident, dsh_acp, dsh_config
+from backend.runtime.adapters import (
+    agy_resident,
+    claude_resident,
+    codex_resident,
+    dsh_acp,
+    dsh_config,
+)
 from backend.runtime.adapters import copilot as copilot_acp
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.safety.broker import get_approval_broker
@@ -211,7 +217,6 @@ async def lifespan(app):
     registered = getattr(app.state, "server_launch", None)
     if registered is None:
         events.reset_shutdown()
-    dsh_acp.bind_main_loop()
     copilot_acp.bind_main_loop()
     app.state.started_at = server_runtime.timestamp()
     state_cfg = getattr(app.state, "auth_token", None)
@@ -277,7 +282,10 @@ async def lifespan(app):
         ]
 
     try:
-        async with codex_resident.resident_scope():
+        async with (
+            codex_resident.resident_scope(), claude_resident.resident_scope(),
+            dsh_acp.resident_scope(), agy_resident.resident_scope(),
+        ):
             workers = []
             try:
                 if registered is not None and update_gate.withheld(config.ROOT / "runtime"):
@@ -306,7 +314,6 @@ async def lifespan(app):
                     await asyncio.gather(asyncio.shield(execution.worker), return_exceptions=True)
                 if scheduler.task is not None:
                     await asyncio.gather(scheduler.task, return_exceptions=True)
-                await dsh_acp.shutdown()
                 await copilot_acp.shutdown()
                 plugin_manager.set_host(None)
                 await plugin_host.close()
@@ -520,7 +527,7 @@ async def update_admission(request, call_next):
                 response = await call_next(request)
             else:
                 response = JSONResponse({"detail": "正在切换版本"}, status_code=503)
-    if verified and (path != "/api/health" or local_bypass_allowed(request) or _valid_token(request)):
+    if verified and path != "/api/health":
         response.headers["X-Neko-Build"] = app.state.build_id
     return response
 
@@ -539,7 +546,10 @@ async def local_theme_token(request: Request):
 async def health(request: Request):
     draining = events.is_shutting_down()
     body = {"status": "draining" if draining else "ok"}
+    headers = {"Cache-Control": "no-store"}
     if local_bypass_allowed(request) or _valid_token(request):
+        if not getattr(request.app.state, "update_withheld", False):
+            headers["X-Neko-Build"] = request.app.state.build_id
         lock = getattr(request.app.state, "chat_lock", None)
         scheduler = getattr(request.app.state, "chat_scheduler", None)
         busy = list(events.activity_reasons())
@@ -562,12 +572,14 @@ async def health(request: Request):
             ),
             active_subtasks=subtasks.active_count(),
             codex_resident=codex_resident.diagnostic(),
+            claude_resident=claude_resident.diagnostic(),
+            agy_resident=agy_resident.diagnostic(),
         )
         if body["active_chat"]:
             busy.append("chat")
         if body["active_subtasks"]:
             busy.append("subtasks")
-    return JSONResponse(body, status_code=503 if draining else 200, headers={"Cache-Control": "no-store"})
+    return JSONResponse(body, status_code=503 if draining else 200, headers=headers)
 
 
 app.include_router(approvals_api.router)
@@ -1554,6 +1566,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                         budget_guard.record(
                             db, "main", effective_provider, budget_guard.classify_billing_tier(effective_provider, model),
                             reported=telemetry.tokens_from_usage(runtime_trace.usage),
+                            usage=runtime_trace.usage,
                             estimated=budget_guard.estimate(prompt, answer or "".join(live_chunks)),
                         )
             except sqlite3.Error:

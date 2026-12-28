@@ -194,14 +194,14 @@ def cancel(plan_id: int):
                    AND message_id IS NULL AND status IN ('triggered','paused_budget'))) RETURNING *""",
             (_now(), plan_id),
         ).fetchone()
-        if row:
-            subtasks.release_deferred_callbacks(db, plan_task_ids(row))
-            return _public(row)
-        if db.execute(
-            "SELECT 1 FROM continuation_plans WHERE id=?", (plan_id,)
-        ).fetchone():
-            raise HTTPException(409, "只有待触发的延续计划可以取消")
-        raise HTTPException(404, "延续计划不存在")
+        if row is None:
+            if db.execute(
+                "SELECT 1 FROM continuation_plans WHERE id=?", (plan_id,)
+            ).fetchone():
+                raise HTTPException(409, "只有待触发的延续计划可以取消")
+            raise HTTPException(404, "延续计划不存在")
+        subtasks.release_deferred_callbacks(db, plan_task_ids(row))
+    return _public(row)
 
 
 def listing():
@@ -541,8 +541,8 @@ def _trip_circuit_breaker(db, plan, rows, snapshot, progress, *, terminal_task_i
     card["circuit_break"] = {"plan_id": plan["id"], "root_message_id": root, "blocker_kind": kind, "streak": streak}
     domain = storage.redirect(db, plan["space_id"]) if plan["space_id"] else None
     mid = db.execute(
-        """INSERT INTO messages(domain,content,reply,decision,created_at,archived,system_record)
-           VALUES(?,'',?,?,?,0,0)""",
+        """INSERT INTO messages(domain,content,reply,decision,created_at,archived,system_record,context_kind)
+           VALUES(?,'',?,?,?,0,0,'system_notice')""",
         (domain, reply, json.dumps(card, ensure_ascii=False), stamp),
     ).lastrowid
     storage.sync_message_fts(db, mid, "", reply)

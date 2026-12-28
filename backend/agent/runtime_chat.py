@@ -68,19 +68,25 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
 
     async def stream_metered(prepared, cancel):
         reservation = await reserve(prepared.messages, messages)
-        reported = None
+        round_tokens = None
+        round_usage = {}
         output = []
         try:
             async with aclosing(adapter.stream(prepared, cancel)) as events:
                 async for event in events:
                     if event.kind == "usage":
-                        reported = event.value
+                        round_tokens = (round_tokens or 0) + event.value
+                        for key in ("input_tokens", "output_tokens", "cached_input_tokens"):
+                            if type(value := event.meta.get(key)) is int:
+                                round_usage[key] = round_usage.get(key, 0) + value
                     elif event.kind == "delta":
                         output.append(event.value)
                     yield event
         finally:
             if reservation is not None:
-                await asyncio.to_thread(budget_guard.settle_call, reservation, reported, "".join(output))
+                await asyncio.to_thread(
+                    budget_guard.settle_call, reservation, round_tokens, "".join(output), usage=round_usage,
+                )
 
     def stream(cancel):
         run = stream_metered if budget_pipeline else adapter.stream

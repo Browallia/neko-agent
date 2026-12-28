@@ -51,6 +51,28 @@ def test_bearer_credentials_stay_redacted(phrase):
     assert "[已隐藏]" in step_summary.redact_sensitive(phrase)
 
 
+@pytest.mark.parametrize("alias", ["actions", "next_actions", "action", "后续动作", "可执行动作"])
+def test_closeout_aliases_actions_and_next_actions_to_next(alias):
+    actions = "开发常驻适配器；补测缓存过期路径"
+    data, _ = closeout.extract_closeout(f"<closeout>\n{alias}: {actions}\n</closeout>")
+    assert data == {"next": actions}
+    assert subtask_review._extract_actions(data) == ["开发常驻适配器", "补测缓存过期路径"]
+
+
+@pytest.mark.parametrize(("mode", "guidance"), [
+    ("execute", "阶段性验证/冒烟/PoC/试跑"),
+    ("research", "纯知识检索或已完成问答"),
+    ("review", "可合入或存在明确的 P0/P1 待修项"),
+])
+def test_worker_mode_contract_describes_stage_gate_next(mode, guidance):
+    contract = runners.task_mode_contract(mode)
+    assert guidance in contract and "省略 next" in contract
+    if mode in ("research", "review"):
+        assert "描述本任务报告是否交付完整" in contract
+    assert "需用户拍板推进" in closeout.CLOSEOUT_PROMPT_CONTRACT
+    assert "任务已完全闭环则省略" in closeout.CLOSEOUT_PROMPT_CONTRACT
+
+
 @pytest.mark.parametrize("next_step", ["", "无", "[已隐藏]", "查看完整报告与改动细节", "继续推进"])
 def test_successful_review_without_action_has_no_options(next_step):
     assert subtask_review._default_options({"status": "done"}, {"next": next_step}) is None

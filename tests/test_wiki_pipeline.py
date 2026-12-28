@@ -351,3 +351,372 @@ def test_brief_keeps_decimal_and_version_periods_inside_sentences():
     assert wiki_pipeline._brief("The file weighs 49.8 KB, which is small.", 20) == "The file weighs 49…"
     assert wiki_pipeline._brief("A long update to v1.24.5 changes several things.", 30) == "A long update to v1.24.5 chan…"
     assert wiki_pipeline._brief("There is an update. Further details follow tomorrow.", 30) == "There is an update."
+
+
+_STAMP = "2026-12-28T10:00:00"
+
+
+def _routing_spaces(db):
+    db.executemany(
+        "INSERT INTO spaces(slug,name,description,keywords,sort_order,created_at) VALUES(?,?,?,?,?,?)",
+        [
+            ("general-notes", "通用笔记", "未归入专题的资料", "", -30, _STAMP),
+            ("ocean", "海洋观测", "潮位长期变化与观测基准", "潮位站,验潮", -20, _STAMP),
+            ("energy", "能源系统", "储能与能源系统设计", "负荷,储能", -10, _STAMP),
+        ],
+    )
+
+
+def _routing_turn(db, domain=None, *, topic_id=None, reply_to=None):
+    return db.execute(
+        "INSERT INTO messages(domain,topic_id,reply_to,content,reply,created_at,archived) VALUES (?,?,?,'请继续','已委派',?,?)",
+        (domain, topic_id, reply_to, _STAMP, bool(domain)),
+    ).lastrowid
+
+
+def _routing_task(db, mid, *, title="长期观测方法", deps=(), report_path=None, answer="整理测量基准"):
+    return db.execute(
+        """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,status,created_at,
+                                depends_on_json,report_path,result)
+           VALUES (?,?,'执行调研','mock','default','done',?,?,?,?)""",
+        (mid, title, _STAMP, json.dumps(deps), report_path, f"<closeout>\nstatus: done\nanswer: {answer}\n</closeout>"),
+    ).lastrowid
+
+
+@pytest.mark.parametrize("signal", [
+    "anchor", "topic", "dependency", "quote", "redirect", "topic_parent", "decision_source", "continuation",
+])
+def test_subtask_wiki_inherits_persisted_context_before_using_the_model(env_home, monkeypatch, signal):  # noqa: F811
+    with storage.database() as db:
+        _routing_spaces(db)
+        topic_id = db.execute(
+            """INSERT INTO space_topics(space_slug,slug,title,created_at,updated_at,last_activity_at)
+               VALUES ('energy','grid','电网',?,?,?)""",
+            (_STAMP, _STAMP, _STAMP),
+        ).lastrowid
+        dep_mid = _routing_turn(db, "ocean" if signal == "topic" else "energy")
+        dep = _routing_task(db, dep_mid)
+        if signal == "redirect":
+            db.execute("INSERT INTO space_redirects VALUES('old-energy','energy')")
+        domain = {"anchor": "ocean", "redirect": "old-energy", "dependency": "unknown"}.get(signal)
+        mid = _routing_turn(
+            db, domain, topic_id=topic_id if signal in ("anchor", "topic") else None,
+            reply_to=dep_mid if signal == "quote" else None,
+        )
+        tid = _routing_task(db, mid, deps=(dep,) if signal == "dependency" else ())
+        if signal == "topic_parent":
+            db.execute("UPDATE messages SET topic_parent=? WHERE id=?", (dep_mid, mid))
+        if signal == "decision_source":
+            db.execute("UPDATE messages SET decision=? WHERE id=?", (
+                json.dumps({"resolution": {"reply_message_id": mid}}), dep_mid,
+            ))
+        if signal == "continuation":
+            db.execute(
+                """INSERT INTO continuation_plans(source_message_id,root_message_id,message_id,
+                                                  wait_for_subtask_ids,trigger_mode,next_instruction,created_at,updated_at)
+                   VALUES(?,?,?,?,'all_done','继续复核',?,?)""",
+                (dep_mid, dep_mid, mid, json.dumps([dep]), _STAMP, _STAMP),
+            )
+        if signal == "redirect":
+            db.execute("UPDATE subtasks SET depends_on_json='malformed' WHERE id=?", (tid,))
+
+    expected = "ocean" if signal == "anchor" else "energy"
+
+    def complete(messages, *, structured, timeout, max_attempts):
+        data = json.loads(messages[1]["content"])
+        assert data["space"] == expected  # No separate classification request.
+        return {"should_save": True} if structured else {"body": "### 原则\n\n保留基线。"}
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    assert organizer.compile_subtask_closeout_to_wiki(tid)["space_slug"] == expected
+    with storage.database() as db:
+        assert db.execute("SELECT domain FROM messages WHERE id=?", (mid,)).fetchone()[0] == domain
+
+
+@pytest.mark.parametrize(
+    ("decision", "body", "expected"),
+    [
+        ({"domain": "ocean", "confidence": "medium"}, "以长期水位波动重估观测基准", "ocean"),
+        (None, "根据潮位站校准结果重估水位基准", "ocean"),
+        ({"domain": "energy", "confidence": "low"}, "以长期水位波动重估观测基准", "general-notes"),
+        ({"domain": "invented", "confidence": "high"}, "以长期水位波动重估观测基准", "general-notes"),
+    ],
+)
+def test_subtask_wiki_matches_report_before_defaulting(env_home, monkeypatch, decision, body, expected):  # noqa: F811
+    reports = env_home / "reports"
+    reports.mkdir(exist_ok=True)
+    (reports / "observations.md").write_text(body)
+    with storage.database() as db:
+        _routing_spaces(db)
+        _routing_turn(db, "energy")  # Unrelated recent turn, not a routing signal.
+        mid = _routing_turn(db)
+        tid = _routing_task(db, mid, report_path="observations.md")
+    calls = []
+
+    def complete(messages, *, structured, timeout, max_attempts, adapter=None):
+        calls.append(timeout)
+        data = json.loads(messages[1]["content"])
+        if "spaces" in data:
+            assert data["subtask"]["title"] == "长期观测方法"
+            assert "整理测量基准" in data["subtask"]["summary"]
+            assert body in data["subtask"]["summary"]
+            assert any(s["description"] and s["keywords"] for s in data["spaces"])
+            assert structured and max_attempts == 1
+            return decision
+        assert data["space"] == expected
+        return {"should_save": True} if structured else {"body": "### 原则\n\n保留基线。"}
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    page = organizer.compile_subtask_closeout_to_wiki(tid)
+    assert calls == [15, 20, 75]
+    assert page["space_slug"] == expected
+    assert page["sources"][0]["path"] == "reports/observations.md"
+    with storage.database() as db:
+        assert db.execute("SELECT domain FROM messages WHERE id=?", (mid,)).fetchone()[0] is None
+
+
+@pytest.mark.parametrize("classified_during", [15, 75])
+def test_subtask_wiki_rechecks_anchor_when_classified_during_inference(env_home, monkeypatch, classified_during):  # noqa: F811
+    with storage.database() as db:
+        _routing_spaces(db)
+        mid = _routing_turn(db)
+        tid = _routing_task(db, mid)
+    calls = []
+
+    def complete(messages, *, structured, timeout, max_attempts, adapter=None):
+        data = json.loads(messages[1]["content"])
+        calls.append((timeout, data.get("space")))
+        if timeout == classified_during and len(calls) == (1 if timeout == 15 else 3):
+            with storage.database() as db:
+                db.execute("UPDATE messages SET domain='energy' WHERE id=?", (mid,))
+        if timeout == 15:
+            return {"domain": "ocean", "confidence": "high"}
+        return {"should_save": True} if structured else {"body": "### 原则\n\n保留基线。"}
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    assert organizer.compile_subtask_closeout_to_wiki(tid)["space_slug"] == "energy"
+    provisional = [(20, "ocean"), (75, "ocean")] if classified_during == 75 else []
+    assert calls == [(15, None), *provisional, (20, "energy"), (75, "energy")]
+    with storage.database() as db:
+        assert [r[0] for r in db.execute("SELECT space_slug FROM wiki_pages")] == ["energy"]
+
+
+def test_subtask_wiki_aligns_cross_space_and_dedupes_after_anchor_is_classified(env_home, monkeypatch):  # noqa: F811
+    with storage.database() as db:
+        _routing_spaces(db)
+        existing = wiki.compile_to_wiki(
+            db, space_slug="ocean", title="水位基准及验潮", content="结论：保留验潮与水位基准。", source="manual",
+        )
+        mid = _routing_turn(db)
+        tid = _routing_task(db, mid, title="更新验潮方法", answer="复核水位基准")
+    calls = []
+
+    def complete(messages, *, structured, timeout, max_attempts, adapter=None):
+        data = json.loads(messages[1]["content"])
+        calls.append(timeout)
+        if timeout == 15:
+            return {"domain": "energy", "confidence": "medium"}
+        if structured:
+            assert data["space"] == "energy"
+            assert any(p["id"] == existing["id"] and p["space_slug"] == "ocean" for p in data["existing_pages"])
+            return {"should_save": True, "target_page_id": existing["id"]}
+        assert data["space"] == "ocean"
+        assert data["existing_page"]["conclusions"] == existing["conclusions"]
+        return {"body": "### 复核\n\n验潮数据需保留观测时段。"}
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    page = organizer.compile_subtask_closeout_to_wiki(tid)
+    assert page["id"] == existing["id"]
+    assert "验潮数据" in page["conclusions"]
+    assert page["sources"][-1]["subtask_id"] == tid
+    with storage.database() as db:
+        db.execute("UPDATE messages SET domain='energy' WHERE id=?", (mid,))
+    assert organizer.compile_subtask_closeout_to_wiki(tid) == page
+    assert calls == [15, 20, 75]
+    with storage.database() as db:
+        assert db.execute("SELECT count(*) FROM wiki_pages").fetchone()[0] == 1
+    assert f"../wiki/ocean/{page['slug']}.md" in (storage.MEM / "notes" / "index.md").read_text()
+
+
+def test_subtask_wiki_does_not_override_assigned_space_with_cross_space_candidate(env_home, monkeypatch):  # noqa: F811
+    with storage.database() as db:
+        _routing_spaces(db)
+        existing = wiki.compile_to_wiki(
+            db, space_slug="ocean", title="水位基准及验潮", content="结论：保留验潮与水位基准。", source="manual",
+        )
+        mid = _routing_turn(db, "energy")
+        tid = _routing_task(db, mid, title="更新验潮方法", answer="复核水位基准")
+
+    def complete(messages, *, structured, timeout, max_attempts):
+        data = json.loads(messages[1]["content"])
+        assert data["space"] == "energy"
+        assert all(p["id"] != existing["id"] for p in data["existing_pages"])
+        if structured:
+            return {"should_save": True, "target_page_id": existing["id"]}
+        assert "existing_page" not in data
+        return {"body": "### 原则\n\n保留基线。"}
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    page = organizer.compile_subtask_closeout_to_wiki(tid)
+    assert page["space_slug"] == "energy" and page["id"] != existing["id"]
+
+
+def test_subtask_wiki_skips_ingest_without_active_spaces(env_home, monkeypatch):  # noqa: F811
+    with storage.database() as db:
+        db.execute("UPDATE spaces SET archived=1")
+        tid = _routing_task(db, _routing_turn(db, "work"))
+    monkeypatch.setattr(aux_llm, "complete", lambda *args, **kwargs: pytest.fail("no active space"))
+    assert organizer.compile_subtask_closeout_to_wiki(tid) is None
+    with storage.database() as db:
+        assert db.execute("SELECT count(*) FROM wiki_pages").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("source", ["report", "inline"])
+def test_subtask_wiki_redacts_long_pem_before_sampling(env_home, monkeypatch, source):  # noqa: F811
+    # A synthetic PEM starts before the last-1500 window; its body and footer straddle that cut.
+    fake_line = "SyntheticPemFixtureNotARealKey0123456789"
+    fake_pem = "-----BEGIN PRIVATE KEY-----\n" + (fake_line + "\n") * 20 + "-----END PRIVATE KEY-----"
+    body = "# 观测基准\n\n" + "观测记录\n" * 1100 + fake_pem + "\n" + "保留校准结论\n" * 150
+    assert len(body) > 6000
+    assert fake_line in wiki_pipeline.redact_secrets(wiki_pipeline.sample_markdown(body))
+    report_path = None
+    if source == "report":
+        (env_home / "reports").mkdir(exist_ok=True)
+        report_path = "long.md"
+        (env_home / "reports" / report_path).write_text(body)
+
+    sampled = []
+    sample_markdown = wiki_pipeline.sample_markdown
+
+    def sample(text):
+        sampled.append(text)
+        return sample_markdown(text)
+
+    seen = []
+
+    def complete(messages, *, structured, timeout, max_attempts, adapter=None):
+        payload = json.loads(messages[1]["content"])
+        seen.append(timeout)
+        assert fake_line not in messages[1]["content"]
+        if timeout == 15:
+            assert payload["subtask"]["summary"].startswith("复核结果\n[已脱敏]\n# 观测基准")
+            return {"domain": "ocean", "confidence": "high"}
+        return {"should_save": True} if structured else {"body": "保留校准结论。"}
+
+    monkeypatch.setattr(wiki_pipeline, "sample_markdown", sample)
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    with storage.database() as db:
+        _routing_spaces(db)
+    with storage.database() as db:
+        page = wiki_pipeline.ingest_to_wiki(db, wiki_pipeline.WikiIngestRequest(
+            kind="subtask", title="校准基准", report_path=report_path,
+            content=body if source == "inline" else "", closeout={"answer": "复核结果\n" + fake_pem},
+        ))
+    assert page["space_slug"] == "ocean"
+    assert seen == [15, 20, 75]
+    assert len(sampled) == 2
+    assert all("[已脱敏]" in text and fake_line not in text for text in sampled)
+
+
+@pytest.mark.parametrize(("text", "decision", "expected"), [
+    ("在独立工作树复核", None, None),
+    ("完成日常巡检", None, None),
+    ("核对生活资料", None, None),
+    ("核对股票资料", None, None),
+    ("工作树记录：分布式调度", None, "work"),
+    ("调度笔记", None, "work"),
+    ("复核海洋观测基准", None, "ocean"),
+    ("潮位站与储能同步验收", None, None),
+    ("潮位站复核", {"domain": None, "confidence": "high"}, None),
+])
+def test_subtask_keyword_fallback_requires_specific_unambiguous_evidence(env_home, monkeypatch, text, decision, expected):  # noqa: F811
+    with storage.database() as db:
+        _routing_spaces(db)
+        db.execute("UPDATE spaces SET keywords='分布式调度' WHERE slug='work'")
+        if text == "调度笔记":
+            db.execute("UPDATE spaces SET name=? WHERE slug='work'", (text,))
+        spaces = storage.spaces(db, active=True)
+    monkeypatch.setattr(aux_llm, "complete", lambda *args, **kwargs: decision)
+    assert semantic_router.match_subtask_wiki_space(text, "", spaces) == expected
+
+
+def test_subtask_wiki_conflicting_dependencies_do_not_inherit_or_scan_recent_turns(env_home):  # noqa: F811
+    with storage.database() as db:
+        _routing_spaces(db)
+        unrelated = _routing_turn(db, "energy")
+        deps = [_routing_task(db, _routing_turn(db, slug)) for slug in ("ocean", "energy")]
+        quote = _routing_turn(db)
+        mid = _routing_turn(db, reply_to=quote)
+        tid = _routing_task(db, mid, deps=deps)
+    with storage.database() as db:
+        trace = []
+        db.set_trace_callback(trace.append)
+        page = wiki_pipeline.ingest_to_wiki(db, wiki_pipeline.WikiIngestRequest(
+            kind="subtask", message_id=mid, subtask_id=tid, content="校准记录", use_model=False,
+        ))
+        locked = trace[trace.index("BEGIN IMMEDIATE") + 1:]
+    assert page["space_slug"] == "general-notes"
+    assert not any("-30 minutes" in sql for sql in locked)
+    assert locked.count(f"SELECT * FROM messages WHERE id={quote}") == 1
+    assert f"SELECT * FROM messages WHERE id={unrelated}" not in locked
+
+
+@pytest.mark.parametrize("change", ["delete", "move"])
+@pytest.mark.parametrize("change_at", [20, 75])
+def test_subtask_wiki_does_not_replace_cross_space_target_that_disappears(env_home, monkeypatch, change, change_at):  # noqa: F811
+    with storage.database() as db:
+        _routing_spaces(db)
+        existing = wiki.compile_to_wiki(
+            db, space_slug="ocean", title="验潮基准", content="结论：保留原基线。", source="manual",
+        )
+        tid = _routing_task(db, _routing_turn(db), title="验潮基准", answer="复核验潮基准")
+    calls = []
+
+    def complete(messages, *, structured, timeout, max_attempts, adapter=None):
+        data = json.loads(messages[1]["content"])
+        calls.append(timeout)
+        if timeout == 15:
+            return {"domain": "energy", "confidence": "high"}
+        if timeout == 20:
+            assert data["space"] == "energy"
+            assert any(p["id"] == existing["id"] and p["space_slug"] == "ocean" for p in data["existing_pages"])
+        if timeout == change_at:
+            with storage.database() as db:
+                if change == "delete":
+                    db.execute("DELETE FROM wiki_pages WHERE id=?", (existing["id"],))
+                else:
+                    db.execute("UPDATE wiki_pages SET space_slug='general-notes' WHERE id=?", (existing["id"],))
+        if structured:
+            return {"should_save": True, "target_page_id": existing["id"]}
+        assert data["space"] == "ocean"
+        return {"body": "本次新增的结论。"}
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    assert organizer.compile_subtask_closeout_to_wiki(tid) is None
+    assert calls == ([15, 20] if change_at == 20 else [15, 20, 75])
+    with storage.database() as db:
+        pages = [tuple(row) for row in db.execute("SELECT id,space_slug,conclusions FROM wiki_pages")]
+    assert pages == ([] if change == "delete" else [(existing["id"], "general-notes", existing["conclusions"])])
+
+
+def test_subtask_wiki_stops_after_one_reroute(env_home, monkeypatch):  # noqa: F811
+    with storage.database() as db:
+        _routing_spaces(db)
+        mid = _routing_turn(db, "general-notes")
+        tid = _routing_task(db, mid)
+    calls = []
+
+    def complete(messages, *, structured, timeout, max_attempts):
+        space = json.loads(messages[1]["content"])["space"]
+        calls.append((timeout, space))
+        if structured:
+            return {"should_save": True}
+        with storage.database() as db:
+            db.execute("UPDATE messages SET domain=? WHERE id=?", ({"general-notes": "ocean", "ocean": "energy"}[space], mid))
+        return {"body": "保留校准结论。"}
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    assert organizer.compile_subtask_closeout_to_wiki(tid) is None
+    assert calls == [(20, "general-notes"), (75, "general-notes"), (20, "ocean"), (75, "ocean")]
+    with storage.database() as db:
+        assert db.execute("SELECT count(*) FROM wiki_pages").fetchone()[0] == 0

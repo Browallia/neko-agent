@@ -584,7 +584,7 @@ register(
 
 register(
     "schedule_continuation",
-    "Run only user-authorized instructions in main chat after dependencies finish. Nested plans inherit the hop limit.",
+    "After dependencies finish, run authorized follow-up or summarize and call present_options in main chat. Never exceed scope. Nested plans inherit hop limits.",
     required=("wait_for_subtask_ids", "instruction"),
     wait_for_subtask_ids={"type": "array", "items": integer, "minItems": 1, "maxItems": 32},
     instruction=string,

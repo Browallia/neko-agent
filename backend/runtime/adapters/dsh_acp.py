@@ -8,8 +8,9 @@ from base64 import b64encode
 from collections import deque
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
 from pathlib import Path
+from threading import Lock
 
-from backend.runtime.adapters import dsh_config
+from backend.runtime.adapters import dsh_config, resident_common
 from backend.runtime.adapters.base import (
     RuntimeEvent,
     RuntimeFailure,
@@ -209,6 +210,8 @@ class Connection:
 
 class MainConnection:
     def __init__(self):
+        self.loop = asyncio.get_running_loop()
+        self.stopping = False
         self.lock = asyncio.Lock()
         self.current = None
         self.expiry = None
@@ -247,6 +250,8 @@ class MainConnection:
             )
         identity = (dsh_config.binary(), cwd, env, rows, schemas)
         async with self.lock:
+            if self.stopping:
+                raise RuntimeFailure("DSH 主聊进程正在停止")
             if self.expiry:
                 self.expiry.cancel()
                 await asyncio.gather(self.expiry, return_exceptions=True)
@@ -282,47 +287,81 @@ class MainConnection:
                         self.expiry = asyncio.create_task(self.expire(current))
 
 
-_main_loop = None
-_main_connection = None
+_main_pool = None
+_binding_lock = Lock()
 
 
 def bind_main_loop():
-    global _main_loop, _main_connection
-    _main_loop = asyncio.get_running_loop()
-    _main_connection = MainConnection()
+    global _main_pool
+    with _binding_lock:
+        if _main_pool is not None and not _main_pool.loop.is_closed():
+            return None
+        if _main_pool is not None and _main_pool.current is not None:
+            raise RuntimeError("Closed DSH loop still owns resources")
+        _main_pool = MainConnection()
+        return _main_pool
 
 
 def main_loop():
-    return _main_loop
+    pool = _main_pool
+    return pool.loop if pool and not pool.stopping and not pool.loop.is_closed() else None
+
+
+async def _retire(pool):
+    async with pool.lock:
+        await pool.close()
+
+
+async def _retire_all():
+    if (pool := _main_pool) is not None and not pool.loop.is_closed():
+        await resident_common.on_owner_loop(pool, _retire(pool))
 
 
 def retire_main_session():
-    loop, pool = _main_loop, _main_connection
-    if loop is None or pool is None:
+    if (pool := _main_pool) is not None:
+        with suppress(RuntimeError):
+            pool.loop.call_soon_threadsafe(lambda: asyncio.create_task(_retire(pool)))
+
+
+async def shutdown(pool=None):
+    global _main_pool
+    pool = _main_pool if pool is None else pool
+    if pool is None or pool is not _main_pool or asyncio.get_running_loop() is not pool.loop:
         return
+    pool.stopping = True
+    reap = asyncio.create_task(_retire(pool))
+    try:
+        await asyncio.shield(reap)
+    finally:
+        await reap
+        with _binding_lock:
+            if _main_pool is pool:
+                _main_pool = None
 
-    async def retire():
-        async with pool.lock:
-            await pool.close()
 
-    with suppress(RuntimeError):
-        loop.call_soon_threadsafe(lambda: asyncio.create_task(retire()))
+@asynccontextmanager
+async def resident_scope():
+    pool = bind_main_loop()
+    try:
+        yield
+    finally:
+        if pool is not None:
+            await shutdown(pool)
 
 
-async def shutdown():
-    global _main_loop, _main_connection
-    if _main_connection is not None:
-        async with _main_connection.lock:
-            await _main_connection.close()
-    _main_loop = _main_connection = None
+resident_common.register_provider("dsh", _retire_all)
 
 
 @asynccontextmanager
 async def _connection(turn, cancel):
-    if turn.main_session and asyncio.get_running_loop() is _main_loop:
-        async with _main_connection.lease(turn, cancel) as current:
-            yield current
-        return
+    pool = _main_pool
+    if (resident_common.main_turn(turn) and pool is not None
+            and asyncio.get_running_loop() is main_loop()):
+        async with resident_common.main_slot("dsh"):
+            if not pool.stopping:
+                async with pool.lease(turn, cancel) as current:
+                    yield current
+                return
     current = Connection(turn, dsh_config.env(turn), dsh_config.patch(turn, "acp"))
     try:
         current.activate(turn)

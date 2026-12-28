@@ -132,6 +132,10 @@ def _legacy_native_limit(window: int) -> int:
 
 
 def is_native(provider):
+    if provider == "agy":
+        from backend.runtime.adapters import agy_resident
+
+        return agy_resident.selected()
     return provider in storage.NATIVE_PROVIDERS or runtime_registry.is_profile(provider)
 
 
@@ -608,11 +612,13 @@ def compact_session(
     _refresh_summary_mirror()
     # Codex rotates the thread in the same process: _advance_epoch clears
     # persisted native IDs. ACP still requires a full retirement.
+    from backend.runtime.adapters import agy_resident, claude_resident, dsh_acp
     from backend.runtime.adapters import copilot as copilot_acp
-    from backend.runtime.adapters import dsh_acp
 
     dsh_acp.retire_main_session()
     copilot_acp.retire_main_session()
+    claude_resident.retire_main_session()
+    agy_resident.retire_main_session()
     return {
         "compacted": True,
         "message": f"已压缩 {len(rows)} 轮对话（累计覆盖 {comp['source_count']} 轮）",
@@ -743,11 +749,13 @@ def prepare_turn_rotation(
         _refresh_summary_mirror()
     # Codex rotates the thread in the same process: _advance_epoch clears
     # persisted native IDs. ACP still requires a full retirement.
+    from backend.runtime.adapters import agy_resident, claude_resident, dsh_acp
     from backend.runtime.adapters import copilot as copilot_acp
-    from backend.runtime.adapters import dsh_acp
 
     dsh_acp.retire_main_session()
     copilot_acp.retire_main_session()
+    claude_resident.retire_main_session()
+    agy_resident.retire_main_session()
     return {"compacted": bool(result), "compaction": result}
 
 
@@ -932,12 +940,19 @@ def prepare_handoff(from_provider, from_model, to_provider, to_model, db=None) -
 
 
 def finish_handoff():
-    from backend.runtime.adapters import codex_resident, dsh_acp
+    from backend.runtime.adapters import (
+        agy_resident,
+        claude_resident,
+        codex_resident,
+        dsh_acp,
+    )
     from backend.runtime.adapters import copilot as copilot_acp
 
     dsh_acp.retire_main_session()
     copilot_acp.retire_main_session()
     codex_resident.retire_main_session()
+    claude_resident.retire_main_session()
+    agy_resident.retire_main_session()
     _refresh_summary_mirror()
 
 

@@ -364,7 +364,7 @@ def test_harness_prompt_purity_and_delegation_principles(monkeypatch, tmp_path):
     assert "Routine replies need no `assign_space`" in full
     assert "status or one read-only command" in full
     assert "immediately call `dispatch_subtask` for any code edit" in full
-    assert "acknowledge delegation in one sentence and stop" in full
+    assert "Acknowledge in one sentence and stop." in full
 
 
 def test_cli_chat_handles_late_phase_update_to_drop_commentary(monkeypatch, tmp_path):

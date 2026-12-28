@@ -128,6 +128,8 @@ _DEFAULT_EXECUTE_BOUNDARY = (
     "默认交付边界：仅做本地修改与本地验证；未明确要求时禁止 `git push`、部署/重启线上服务、对外发送消息或擅自落盘独立总结文件。"
     "复用指定 workdir 或单一 git worktree 持续迭代；禁止在 /tmp 或仓库外反复全量复制包含 node_modules、.venv 等依赖目录的整仓。"
     f"\n{closeout.ASYNC_ACCEPTANCE_NOTE}"
+    "\n若本任务属于阶段性验证/冒烟/PoC/试跑且已达成预期、存在明确下一阶段，"
+    "请在 <closeout> 的 next 字段列出 1–2 个具体可执行短动作；一次性终态交付则省略 next。"
 )
 _ANALYSIS_CLOSEOUT_NOTE = (
     "status / blocker_kind 描述本任务报告是否交付完整，不描述评审对象能否合入。"
@@ -155,7 +157,15 @@ _REVIEW_CONTRACT = (
     "Linux 受限沙箱可能无法绑定端口或访问外部受限服务。验证受此限制时，如实标注环境受限及证据，不得误报为代码 Bug。"
     "\n4. 初审可检查本轮范围内的完整风险；修复后的增量门禁复审应围绕本轮 diff、关联路径与回归证据收敛。"
     "不得把无法在只读沙箱内自证的外部条件无限拔高为代码 P1 阻断。"
-    "\n5. " + _ANALYSIS_CLOSEOUT_NOTE
+    f"\n5. {_ANALYSIS_CLOSEOUT_NOTE}"
+    "\n6. 若评审结论为可合入或存在明确的 P0/P1 待修项，请在 next 字段给出直接可执行短动作"
+    "（如“修复 2 项 P1 后复审”或“合入目标分支”）；无后续动作则省略 next。"
+)
+_RESEARCH_CONTRACT = (
+    "研究边界：仅做只读检索、核验与归纳，未明确要求时勿改动仓库代码、禁止外发或擅自落盘独立总结文件。"
+    f"\n{_ANALYSIS_CLOSEOUT_NOTE}"
+    "\n若调研已产出明确推荐方向或待拍板方案，请在 <closeout> 的 next 字段列出 1–3 个具体可执行短动作；"
+    "纯知识检索或已完成问答则省略 next。"
 )
 _OUTPUT_FORMAT_NOTE = (
     "Give verifiable conclusions directly. For long analysis, design or review reports, "
@@ -208,7 +218,7 @@ def task_mode_contract(task_mode: str | None) -> str:
     if mode == "review":
         return _REVIEW_CONTRACT
     if mode == "research":
-        return "研究边界：仅做只读检索、核验与归纳，未明确要求时勿改动仓库代码、禁止外发或擅自落盘独立总结文件。"
+        return _RESEARCH_CONTRACT
     return _DEFAULT_EXECUTE_BOUNDARY
 
 
@@ -1225,19 +1235,23 @@ async def run_api_model(
                         checkpoint=messages,
                     )
                 round_tokens = None
+                round_usage = {}
                 round_text = []
                 try:
                     async with aclosing(adapter.stream(prepared, cancel)) as source:
                         async for event in source:
                             if event.kind == "usage":
                                 round_tokens = (round_tokens or 0) + event.value
+                                for key in ("input_tokens", "output_tokens", "cached_input_tokens"):
+                                    if type(value := event.meta.get(key)) is int:
+                                        round_usage[key] = round_usage.get(key, 0) + value
                             if event.kind == "delta":
                                 round_text.append(event.value)
                             yield event
                 finally:
                     if reservation is not None:
                         await asyncio.to_thread(budget_guard.settle_call, reservation, round_tokens,
-                                                "".join(round_text))
+                                                "".join(round_text), usage=round_usage)
 
             try:
                 stream = (

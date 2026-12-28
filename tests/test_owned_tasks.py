@@ -376,7 +376,7 @@ def test_blocked_budget_no_chat_and_cancellation():
         assert not db.execute("SELECT 1 FROM budget_pauses").fetchone()
     card, = owned_tasks.list_tasks(A)
     assert card["status"] == card["execution_status"] == card["delivery_status"] == "paused_budget"
-    assert card["progress"] == "已达到后台运行上限"
+    assert card["progress"] == "已达到 Token 消耗保护上限"
     claim, body = owned_tasks._claim()
     assert body["kind"] == "blocked" and "instruction" not in body
     owned_tasks._ack(claim, {"accepted": True, "status": "done"})

@@ -52,6 +52,7 @@ def public_settings(settings, provider, override, *, routes=None, auto_provider=
     public.pop("codex_effort_model", None)
     public.pop("main_context_trace_floor", None)
     public.pop("main_context_epoch", None)
+    public.pop("budget_limits_version", None)
     for provider_key in storage.NATIVE_PROVIDERS:
         for field in storage.NATIVE_SESSION_FIELDS:
             public.pop(f"{provider_key}_main_thread_{field}", None)
@@ -167,10 +168,10 @@ class SettingsPatch(BaseModel):
     delivery_suppress_when_web_active: bool | None = None
     budget_enabled: bool | None = None
     budget_preset: Literal["strict", "balanced", "relaxed", "custom"] | None = None
-    budget_pipeline_tokens: int | None = Field(None, ge=1, le=100_000_000)
+    budget_pipeline_tokens: int | None = Field(None, ge=1, le=500_000_000)
     budget_pipeline_runs: int | None = Field(None, ge=1, le=10_000)
     budget_task_steps: int | None = Field(None, ge=1, le=10_000)
-    budget_daily_tokens: int | None = Field(None, ge=1, le=100_000_000)
+    budget_daily_tokens: int | None = Field(None, ge=1, le=1_000_000_000)
     budget_daily_runs: int | None = Field(None, ge=1, le=10_000)
     budget_dreaming_tokens: int | None = Field(None, ge=1, le=100_000_000)
     budget_dreaming_calls: int | None = Field(None, ge=1, le=10_000)

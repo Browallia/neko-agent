@@ -8,15 +8,18 @@ import os
 import time
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any
 
 from backend.core import config
 from backend.runtime import codex_catalog
+from backend.runtime.adapters import claude_resident, resident_common
 from backend.runtime.adapters.base import (
     RuntimeEvent,
     RuntimeFailure,
     RuntimeHealth,
     RuntimeIdleTimeout,
+    RuntimeIndeterminateTurn,
     RuntimeTurn,
 )
 from backend.runtime.adapters.process import (
@@ -119,6 +122,7 @@ class ClaudeBareAdapter:
     name = "claude"
     native_web_search = True
     supports_mcp = True
+    binds_native_session_before_tools = True
 
     def web_capability_key(self):
         return (config.ANTHROPIC_BASE_URL or os.getenv("ANTHROPIC_BASE_URL", "")).strip().rstrip("/")
@@ -172,6 +176,7 @@ class ClaudeBareAdapter:
         if not self.is_configured():
             raise RuntimeFailure("Claude Code --bare 需要安装 claude CLI 并配置 ANTHROPIC_API_KEY")
 
+        started = time.monotonic()
         argv = [
             config.CLAUDE_BIN,
             "--print",
@@ -207,9 +212,7 @@ class ClaudeBareAdapter:
                 web_tools=app_web,
             )
             allowed_tools.append(f"mcp__{APP_MCP_NAME}__*")
-        if mcp_servers:
-            config_arg = argv.index("--mcp-config") + 1
-            argv[config_arg] = json.dumps({"mcpServers": mcp_servers})
+        config_arg = argv.index("--mcp-config") + 1
         if allowed_tools:
             argv.extend(["--allowedTools", ",".join(allowed_tools)])
         # KV Cache protection: lock --system-prompt to static instructions when system_static is provided.
@@ -250,6 +253,51 @@ class ClaudeBareAdapter:
             if turn.timeout_seconds is not None
             else None
         )
+        env = environment(cli_env({**extra_env, **subtask_env(turn.subtask_id)}), turn.development)
+        pool = claude_resident.eligible_host(turn)
+        force_fresh = False
+        cold_argv = argv.copy()
+        cold_argv[config_arg] = json.dumps({"mcpServers": mcp_servers})
+
+        @asynccontextmanager
+        async def connection(session_id):
+            nonlocal force_fresh
+            selection = (resident_common.main_slot("claude")
+                         if claude_resident.main_turn(turn) else nullcontext())
+            async with selection:
+                if pool is None:
+                    sid = "" if force_fresh else session_id
+                    async with claude_resident.cold_writer(turn, all_slots=claude_resident.main_turn(turn)):
+                        async with managed_process(
+                            cold_argv + (["--resume", sid] if sid else []), workdir, env, capture_stderr=True,
+                        ) as proc:
+                            yield proc, None, sid, False
+                    return
+                context = resident_common.load_context(turn)
+                thread = claude_resident.ThreadIdentity(
+                    session_id, resident_common.digest(sys_prompt), await asyncio.to_thread(claude_resident.preferences),
+                )
+                previous = pool.current
+                if previous and previous.thread_id == session_id and (
+                    previous.thread_identity.prefix, previous.thread_identity.preferences
+                ) != (thread.prefix, thread.preferences):
+                    if turn.require_session:
+                        raise RuntimeIndeterminateTurn("Claude Code 上下文已变更，不能继续旧会话")
+                    force_fresh = True
+                    thread = claude_resident.ThreadIdentity("", thread.prefix, thread.preferences)
+                identity = resident_common.digest((
+                    await asyncio.to_thread(claude_resident.executable_identity, argv[0]),
+                    argv, workdir, env, turn.provider_id, turn.web_backend, app_web,
+                    bool(turn.app_mcp_context), turn.safety_hook_url, bool(turn.safety_secret_file),
+                    os.getenv("NEKO_MCP_COMPACT_RESULT", "1"),
+                    claude_resident.mcp_schema(context),
+                ))
+                async with pool.lease(identity, thread) as conn:
+                    reused = conn.proc is not None
+                    await conn.prepare(turn, context, argv, workdir, env, thread,
+                                       web_tools=app_web, cancel_event=cancel_event)
+                    yield conn.proc, conn, thread.requested_id, reused
+
         control = turn.control
         current_text = turn.user_text
         current_msg_id = control.initial_message_id if control else None
@@ -268,21 +316,19 @@ class ClaudeBareAdapter:
             saw_session = False
             sent_images = include_image
             steered_restart = False
-            prompt_for_start = (
-                turn.fallback_prompt
-                if (not session_id and turn_num == 0 and turn.fallback_prompt)
-                else current_text
-            )
+            submitted_resident = False
+            received_resident_result = False
             try:
                 async with (
                     asyncio.timeout_at(deadline) if deadline is not None else turn.timeout_context(),
-                    managed_process(
-                        argv + (["--resume", session_id] if session_id else []),
-                        workdir,
-                        environment(cli_env({**extra_env, **subtask_env(turn.subtask_id)}), turn.development),
-                        capture_stderr=True,
-                    ) as proc,
+                    connection(session_id) as (proc, conn, session_id, reused),
                 ):
+                    prompt_for_start = current_text
+                    if not session_id and turn_num == 0:
+                        if turn.fallback_prompt_factory:
+                            prompt_for_start = turn.fallback_prompt_factory()
+                        elif turn.fallback_prompt:
+                            prompt_for_start = turn.fallback_prompt
                     content: Any = prompt_for_start
                     if include_image:
                         content = [
@@ -296,6 +342,20 @@ class ClaudeBareAdapter:
                             ],
                         ]
                         include_image = False
+                    if conn and (not conn.alive or proc.stdin.is_closing()):
+                        raise claude_resident.ResidentUnavailable("Claude Code 在提交前退出")
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError
+                    if conn:
+                        active_session_id = conn.thread_id
+                    if turn.on_native_session and not conn and session_id:
+                        await turn.on_native_session(session_id, True)
+                    if conn:
+                        mode = int(reused)
+                        # Mark BEFORE the write: even a broken pipe/drain can
+                        # mean the peer already consumed the user frame.
+                        submitted_resident = True
+                        ready_ms = int((time.monotonic() - started) * 1000)
                     await send_jsonl(
                         proc,
                         {
@@ -304,6 +364,11 @@ class ClaudeBareAdapter:
                         },
                     )
 
+                    if conn:
+                        yield RuntimeEvent("session", active_session_id, {
+                            "resumed": bool(session_id), "resident_reused": mode,
+                        })
+                        yield RuntimeEvent("meta", None, {"runtime_ready": (ready_ms, mode)})
                     streamed = False
                     message_id = 0
                     turn_chunks: list[str] = []
@@ -341,12 +406,16 @@ class ClaudeBareAdapter:
 
                         assert frame is not None
                         kind = frame.get("type")
+                        if conn and kind != "system" and frame.get("session_id", active_session_id) != active_session_id:
+                            raise RuntimeFailure("Claude Code 返回了其他会话的帧")
                         if (
                             kind == "system"
                             and frame.get("subtype") == "init"
                             and isinstance(frame.get("session_id"), str)
                         ):
                             saw_session = True
+                            if conn and frame["session_id"] != active_session_id:
+                                raise RuntimeFailure("Claude Code 会话标识与请求不符")
                             active_session_id = frame["session_id"]
                             tools = frame.get("tools")
                             if (
@@ -354,7 +423,8 @@ class ClaudeBareAdapter:
                                 and "WebSearch" not in tools
                             ):
                                 raise NativeSearchFailure("Claude 当前通道未提供原生 WebSearch")
-                            yield RuntimeEvent("session", active_session_id, {"resumed": bool(session_id)})
+                            if not conn:
+                                yield RuntimeEvent("session", active_session_id, {"resumed": bool(session_id)})
                         elif kind == "stream_event":
                             event = frame.get("event") or {}
                             etype = event.get("type")
@@ -541,6 +611,11 @@ class ClaudeBareAdapter:
                                     ):
                                         raise NativeSearchFailure("Claude 原生搜索失败")
                         elif kind == "result":
+                            if conn:
+                                conn.revoke()  # Before emitting any result/usage to the caller.
+                                if frame.get("session_id") != active_session_id:
+                                    raise RuntimeFailure("Claude Code 结果缺少有效会话标识")
+                                received_resident_result = True
                             if frame.get("is_error") or frame.get("subtype") != "success":
                                 details = frame.get("errors") or frame.get("result") or ""
                                 if turn.web_backend in ("native", "hybrid") and search_rejected(
@@ -597,6 +672,7 @@ class ClaudeBareAdapter:
                                         next_msg.id,
                                         {"mode": next_msg.mode},
                                     )
+                                    received_resident_result = False
                                     await send_jsonl(
                                         proc,
                                         {
@@ -605,6 +681,9 @@ class ClaudeBareAdapter:
                                         },
                                     )
                                     continue
+                            if conn:
+                                conn.turns += 1
+                                conn.keep = True
                             yield RuntimeEvent("done", None, {"num_turns": turn_num})
                             return
                 if steered_restart:
@@ -612,9 +691,28 @@ class ClaudeBareAdapter:
                     candidate_idx = 0
                     continue
                 return
-            except RuntimeFailure as exc:
+            except claude_resident.ResidentUnavailable:
+                if submitted_resident:
+                    raise RuntimeIndeterminateTurn("Claude Code 已提交请求，未能确认结果；未自动重试") from None
+                pool = None
+                include_image = sent_images
+                if force_fresh:
+                    session_candidates, candidate_idx = [""], 0
+                continue
+            except (RuntimeFailure, OSError, TimeoutError) as exc:
+                if submitted_resident:
+                    # Do not fall through to the cold resume retry. Web routing
+                    # owns any retry for a native-search rejection or stall.
+                    if received_resident_result or isinstance(exc, (
+                        NativeSearchFailure, RuntimeIdleTimeout, RuntimeOutputTooLarge,
+                        RuntimeIndeterminateTurn, TimeoutError,
+                    )):
+                        raise
+                    raise RuntimeIndeterminateTurn("Claude Code 已提交请求，未能确认结果；未自动重试") from exc
+                if not isinstance(exc, RuntimeFailure):
+                    raise
                 if turn.require_session or not session_id or saw_session or isinstance(
-                    exc, (RuntimeIdleTimeout, RuntimeOutputTooLarge)
+                    exc, (RuntimeIdleTimeout, RuntimeOutputTooLarge, RuntimeIndeterminateTurn)
                 ):
                     raise
                 include_image = sent_images
