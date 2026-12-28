@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from backend.agent import decisions
 from backend.core import i18n, media, storage
 from backend.knowledge.router import SECRET
-from backend.runtime import budget_guard, closeout, dag, resource_locks
+from backend.runtime import budget_guard, closeout, dag
 
 TERMINAL = {"done", "failed", "cancelled"}
 DEFAULT_MAX_HOPS = 5
@@ -128,7 +128,8 @@ def schedule(source_message_id: int, body: Schedule | EventSchedule):
             and blocker_kind(row, db=db) == "human_gate" for row in rows
         ):
             raise ValueError("前置子任务仍在等待人工处理，请用 present_options 请用户确认后再继续")
-        chain, resource, base = dag.chain_key(root if body.normalized_action else source_message_id, body, rows, event)
+        scope = root if body.normalized_action or body.resource_key else source_message_id
+        chain, resource, base = dag.chain_key(scope, body, rows, event)
         if prior := db.execute("SELECT * FROM continuation_plans WHERE chain_key=?", (chain,)).fetchone():
             return _public(prior)
         previous = db.execute(
@@ -789,7 +790,7 @@ def next_turn(*, source_enabled=None):
             if hit:
                 budget_guard.pause_plan(db, plan, hit)
                 continue
-            if resource_locks.acquire(db, f"wake:{plan['id']}", plan["resource_key"], f"plan:{plan['id']}"):
+            if dag.claim_node(db, f"wake:{plan['id']}", plan["resource_key"], f"plan:{plan['id']}") != "running":
                 continue
             if mid is None:
                 content = f"【自动续跑 #{plan['id']}】\n{plan['next_instruction']}"
@@ -804,6 +805,9 @@ def next_turn(*, source_enabled=None):
             turn["_budget_pipeline"] = pipeline
             turn["_budget_execution"] = execution
             turn["_budget_plan"] = plan["id"]
+            if plan["desired_base_sha"]:
+                turn["_wake_base"] = {key: plan[key] for key in
+                                      ("desired_base_sha", "resource_key", "wait_for_subtask_ids")}
             if plan["budget_checkpoint"]:
                 turn["_budget_checkpoint"] = json.loads(plan["budget_checkpoint"])
             if event:

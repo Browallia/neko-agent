@@ -43,7 +43,6 @@ from backend.runtime import (
     dag,
     owned_tasks,
     quotas,
-    resource_locks,
     runners,
     step_summary,
     subtask_fallback,
@@ -3362,8 +3361,10 @@ def _claim(exclude_ids, settled):
                 if hit:
                     budget_guard.pause_task(db, candidate, hit)
                     continue
-                if resource_locks.acquire(db, f"task:{last_id}", candidate["resource_key"]):
-                    db.execute("UPDATE subtasks SET progress='等待资源' WHERE id=?", (last_id,))
+                state = dag.claim_node(db, f"task:{last_id}", candidate["resource_key"])
+                if state != "running":
+                    if state == "waiting_resource" and candidate["progress"] != "等待资源":
+                        db.execute("UPDATE subtasks SET progress='等待资源' WHERE id=?", (last_id,))
                     continue
                 row = db.execute(
                     """UPDATE subtasks SET status='running', pipeline_key=?, started_at=?, last_activity_at=?,

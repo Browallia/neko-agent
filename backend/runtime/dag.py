@@ -13,7 +13,7 @@ BASE_CHANGED = "基线变化，是否重新规划？"
 
 def chain_key(root, body, rows, event):
     # Structured action wins; legacy free text retains distinct numbered plans.
-    action = body.normalized_action
+    action = body.normalized_action or ("wake" if body.resource_key else None)
     if not action:
         action = re.sub(
             r"[\s，。！、,.!]|请|继续|然后|完成后", "", body.instruction.casefold()
@@ -29,7 +29,7 @@ def chain_key(root, body, rows, event):
     base = body.desired_base_sha or (next(iter(bases)) if len(bases) == 1 else None)
     scope = event or (
         None
-        if body.normalized_action and key
+        if body.normalized_action or body.resource_key
         else [(r["id"], r["attempt"]) for r in rows]
     )
     digest = sha256(
@@ -65,6 +65,26 @@ def bind_task(db, row, workspace, ids=()):
         ids,
         "all_done" if row["on_dep_fail"] == "continue" else "all_succeeded",
     )
+
+
+def claim_node(db, owner, *resources):
+    """Apply the same readiness fence to worker and main-chat nodes.
+
+    Legacy JSON still supplies failure handling and delivery semantics; v5
+    edges also catch dependencies retried after the plan became ready.
+    """
+    waiting = db.execute(
+        """SELECT 1 FROM plan_edges e JOIN subtasks t
+        ON t.id=CAST(substr(e.upstream_node_id,6) AS INTEGER)
+        WHERE e.downstream_node_id=? AND t.status IN
+        ('running','queued','waiting_approval','paused_budget') LIMIT 1""",
+        (owner,),
+    ).fetchone()
+    if waiting:
+        return "waiting_deps"
+    if resource_locks.acquire(db, owner, *resources):
+        return "waiting_resource"
+    return "running"
 
 
 def recovery_mode(row):
@@ -103,6 +123,24 @@ def current_base(task):
         )
     except (OSError, ValueError, RuntimeError):
         return False
+
+
+def wake_base_current(plan):
+    from backend.core import storage
+
+    if not plan["desired_base_sha"]:
+        return True
+    with storage.database() as db:
+        tasks = db.execute(
+            """SELECT id,base_sha FROM subtasks WHERE id IN
+            (SELECT value FROM json_each(?)) AND base_sha IS NOT NULL
+            AND (? IS NULL OR resource_key=?)""",
+            (plan["wait_for_subtask_ids"], plan["resource_key"], plan["resource_key"]),
+        ).fetchall()
+    return bool(tasks) and all(
+        t["base_sha"] == plan["desired_base_sha"] and current_base(dict(t))
+        for t in tasks
+    )
 
 
 def replan_card(key):

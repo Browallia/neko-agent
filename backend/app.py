@@ -138,6 +138,7 @@ from backend.runtime import (
     budget_guard,
     codex_catalog,
     continuations,
+    dag,
     providers,
     quotas,
     resource_locks,
@@ -1727,6 +1728,12 @@ def generate_events(turn, cloud, provider, *, images=()):
 
 
 def continuation_reply(turn):
+    if (spec := turn.get("_wake_base")) and not dag.wake_base_current(spec):
+        card = dag.replan_card(spec["resource_key"])
+        turn["_continuation_error"] = dag.BASE_CHANGED
+        if delivery.deliver(turn["id"], card, dag.BASE_CHANGED)["ok"]:
+            yield {"decision": card}
+        return
     provider = selection()[0]
     effective_provider = _effective_auto_provider() if provider == "auto" else provider
     if not runtime_registry.main_selectable(effective_provider):

@@ -249,7 +249,12 @@ def test_checkpoint_faults(batch_a_home, reason, idle):
     state = {"id": "r", "old_pid": 1, "old_started_at": "s"}
     server_ctl.update(path, state, "restart_pending", busy_reasons=[reason])
     assert state["phase"] == "CHANGE_PENDING"
-    assert server_ctl.is_idle({"busy_reasons": [reason], "active_subtasks": 0, "active_chat": False}) == idle
+    assert (
+        server_ctl.is_idle(
+            {"busy_reasons": [reason], "active_subtasks": 0, "active_chat": False}
+        )
+        == idle
+    )
     update_gate.pause_at_checkpoint(path, "r")
     assert update_gate.paused(path)
     server_ctl.cancel_restart(path, {"pid": 1, "started_at": "s"}, "r", "new_chat")
@@ -258,3 +263,71 @@ def test_checkpoint_faults(batch_a_home, reason, idle):
         server_ctl.leave_cancellable_phase(path, state, "stopping")
     server_ctl.reconcile_status(path)
     assert server_ctl.restart_status(path)["phase"] == "IDLE"
+
+
+def test_different_resources_allow_identical_text(batch_a_home):
+    with storage.database() as db:
+        mid = message(db)
+        tid = task(db, mid)
+
+    def schedule(key, text):
+        return continuations.schedule(
+            mid,
+            continuations.Schedule(
+                instruction=text, resource_key=key, wait_for_subtask_ids=[tid]
+            ),
+        )["id"]
+
+    assert schedule("repo:a:main", "汇报") == schedule(
+        "repo:a:main", "换一种措辞汇总进度"
+    )
+    assert schedule("repo:b:main", "汇报") != schedule("repo:a:main", "汇报")
+
+
+def test_unverifiable_wake_base_stops_before_model(batch_a_home, monkeypatch):
+    with storage.database() as db:
+        mid = message(db)
+        tid = task(db, mid)
+        db.execute("UPDATE subtasks SET status='done' WHERE id=?", (tid,))
+    continuations.schedule(
+        mid,
+        continuations.Schedule(
+            instruction="检查",
+            wait_for_subtask_ids=[tid],
+            normalized_action="verify",
+            resource_key="repo:a:main",
+            desired_base_sha="0" * 40,
+        ),
+    )
+    pid, turn = continuations.next_turn()
+    monkeypatch.setattr(
+        web, "generate_events", lambda *args: pytest.fail("unexpected model run")
+    )
+    [event] = list(web.continuation_reply(turn))
+    assert event["decision"]["intent"] == "replan"
+    continuations.finish_delivery(pid, turn["id"], turn["_continuation_error"])
+    with storage.database() as db:
+        assert not db.execute("SELECT * FROM resource_locks").fetchall()
+
+
+def test_idle_chitchat_does_not_request_proposal(batch_a_home, monkeypatch):
+    monkeypatch.setattr(
+        web.agent,
+        "recover_decision",
+        lambda *a, **k: pytest.fail("unexpected proposal repair"),
+    )
+    monkeypatch.setattr(
+        web.agent,
+        "run_turn",
+        lambda *a, **k: iter(
+            [{"finish": {"reply": "你好，今天过得怎么样？", "tool_calls": []}}]
+        ),
+    )
+    with storage.database() as db:
+        mid = message(db)
+        db.execute("UPDATE messages SET content='你好！' WHERE id=?", (mid,))
+        turn = storage.fetch_turn(db, mid)
+    list(web.generate_events(turn, False, "codex"))
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, mid)
+        assert turn["turn_outcome"] == "answered" and not turn.get("decision")

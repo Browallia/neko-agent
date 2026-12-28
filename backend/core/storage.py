@@ -385,18 +385,23 @@ def _migrate_continuation_budget_state(db):
     definition = db.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='continuation_plans'"
     ).fetchone()[0]
-    if "'paused_budget'" in definition:
+    # The old text-only constraint rejects the same instruction on distinct
+    # resources/bases. Under BEGIN IMMEDIATE the v5 chain key replaces it.
+    legacy = r"(?i),\s*UNIQUE\s*\(\s*source_message_id,\s*wait_for_subtask_ids,\s*trigger_mode,\s*next_instruction\s*\)"
+    definition, removed = re.subn(legacy, "", definition)
+    if "'paused_budget'" in definition and not removed:
         return
     indexes = db.execute(
         "SELECT sql FROM sqlite_master WHERE tbl_name='continuation_plans' AND type='index' AND sql IS NOT NULL"
     ).fetchall()
     definition = "CREATE TABLE continuation_plans_new(" + definition.partition("(")[2]
-    definition = re.sub(
-        r"(?i)(CHECK\s*\(\s*status\s+IN\s*\()",
-        r"\1'paused_budget',",
-        definition,
-        count=1,
-    )
+    if "'paused_budget'" not in definition:
+        definition = re.sub(
+            r"(?i)(CHECK\s*\(\s*status\s+IN\s*\()",
+            r"\1'paused_budget',",
+            definition,
+            count=1,
+        )
     db.execute(definition)
     db.execute("INSERT INTO continuation_plans_new SELECT * FROM continuation_plans")
     db.execute("DROP TABLE continuation_plans")
@@ -570,6 +575,7 @@ def _init_dag(db):
     db.execute("""CREATE TABLE IF NOT EXISTS plan_edges(
         plan_id INTEGER NOT NULL, upstream_node_id TEXT NOT NULL, downstream_node_id TEXT NOT NULL,
         policy TEXT NOT NULL, PRIMARY KEY(plan_id,upstream_node_id,downstream_node_id))""")
+    db.execute("CREATE INDEX IF NOT EXISTS plan_downstream ON plan_edges(downstream_node_id)")
     db.execute("""CREATE TABLE IF NOT EXISTS delivery_outbox(
         id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, attempt INTEGER NOT NULL,
         terminal_revision INTEGER NOT NULL, kind TEXT NOT NULL, dedupe_key TEXT NOT NULL UNIQUE,
@@ -577,6 +583,10 @@ def _init_dag(db):
         emitted_at TEXT)""")
     db.execute("""CREATE TABLE IF NOT EXISTS resource_locks(
         resource_key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER)""")
+    db.execute("CREATE INDEX IF NOT EXISTS resource_owner ON resource_locks(owner)")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS forget_task_receipts AFTER DELETE ON subtasks
+        BEGIN DELETE FROM delivery_outbox WHERE task_id=OLD.id;
+        DELETE FROM plan_edges WHERE downstream_node_id='task:' || OLD.id; END""")
     db.execute("""CREATE TABLE IF NOT EXISTS approved_changes(
         proposal_id TEXT PRIMARY KEY, task_id INTEGER NOT NULL, expires_at INTEGER NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS message_revisions(
@@ -733,8 +743,7 @@ def init():
           no_progress_streak INTEGER NOT NULL DEFAULT 0,
           progress_snapshot TEXT,
           halt_reason TEXT,
-          budget_checkpoint TEXT,
-          UNIQUE(source_message_id,wait_for_subtask_ids,trigger_mode,next_instruction)
+          budget_checkpoint TEXT
         );
         CREATE INDEX IF NOT EXISTS continuation_plans_status
           ON continuation_plans(status,completed_at,id);

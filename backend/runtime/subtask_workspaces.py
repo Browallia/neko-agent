@@ -68,6 +68,11 @@ def activate(task, on_ready):
         return None
     try:
         if spec["binding"] is None:
+            # Close the claim -> executor gap without holding a SQLite write lock.
+            from backend.runtime import dag
+
+            if not dag.current_base(task):
+                raise WorkspaceFailure(dag.BASE_CHANGED)
             binding = git.prepare(spec["repo"], tid, spec["base_sha"])
         else:
             binding = json.loads(spec["binding"])
