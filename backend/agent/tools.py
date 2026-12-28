@@ -765,6 +765,7 @@ def execute_tool(
                     task_kind=args.get("task_kind"),
                     task_mode=raw_mode,
                     target_effort=str(args.get("target_effort") or "").strip(),
+                    fresh_session=args.get("fresh_session") is True,
                     depends_on=depends_on,
                     on_dep_fail=on_dep_fail,
                     dependency_mode=args.get("dependency_mode"),

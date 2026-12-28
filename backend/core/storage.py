@@ -1222,6 +1222,9 @@ def init():
             "result_message_id": "INTEGER REFERENCES messages(id)",
             "last_activity_at": "TEXT",
             "native_session_id": "TEXT",
+            "fresh_session": "INTEGER NOT NULL DEFAULT 0",
+            "resume_from_subtask_id": "INTEGER",
+            "workspace_owner_id": "INTEGER",
             "retry_context": "TEXT",
             "depends_on_json": "TEXT",
             "on_dep_fail": "TEXT NOT NULL DEFAULT 'fail'",
@@ -1232,6 +1235,8 @@ def init():
         }.items():
             if name not in sub_cols:
                 db.execute(f"ALTER TABLE subtasks ADD COLUMN {name} {definition}")
+        db.execute("""CREATE INDEX IF NOT EXISTS subtask_native_session
+                      ON subtasks(target_provider,native_session_id) WHERE native_session_id IS NOT NULL""")
         db.execute("CREATE INDEX IF NOT EXISTS subtask_by_anchor ON subtasks(anchor_message_id,id)")
         if db.execute("PRAGMA user_version").fetchone()[0] < 3:
             _backfill_context_kinds(db)
@@ -1620,7 +1625,7 @@ def _hydrate_callbacks(db, turns):
 
 def _hydrate_continuations(db, turns, placeholders, ids):
     plans = db.execute(
-        f"""SELECT id,message_id,wait_for_subtask_ids,trigger_mode,hop_count,max_hops,status,completed_at,
+        f"""SELECT id,root_plan_id,message_id,wait_for_subtask_ids,trigger_mode,hop_count,max_hops,status,completed_at,
                    dependency_context,no_progress_streak,halt_reason,wait_for_event
             FROM continuation_plans WHERE message_id IN ({placeholders})""",
         ids,
@@ -1651,6 +1656,7 @@ def _hydrate_continuations(db, turns, placeholders, ids):
             for item in continuations.delivery_items(plan):
                 plan_items[item["id"]] = item
             turn["continuation_meta"] = {
+                "root_plan_id": plan["root_plan_id"] or plan["id"],
                 "plan_id": plan["id"], "trigger_mode": plan["trigger_mode"],
                 "hop_count": plan["hop_count"], "max_hops": plan["max_hops"],
                 "status": plan["status"], "completed_at": plan["completed_at"],
@@ -1669,6 +1675,7 @@ def _hydrate_continuations(db, turns, placeholders, ids):
 def hydrate_turns(db, rows):
     from backend.core import attention
     from backend.knowledge.mentions import stored_refs
+    from backend.runtime import pipeline
 
     turns = [dict(r) for r in rows]
     if not turns:
@@ -1683,6 +1690,7 @@ def hydrate_turns(db, rows):
     _hydrate_callbacks(db, turns)
     placeholders = ",".join("?" for _ in ids)
     _hydrate_continuations(db, turns, placeholders, ids)
+    pipeline.hydrate(db, turns)
     attachments_by_msg: dict[int, list[dict]] = {}
     for row in db.execute(
         f"SELECT message_id,id,name,mime FROM attachments WHERE message_id IN ({placeholders}) ORDER BY id",

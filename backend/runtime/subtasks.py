@@ -48,6 +48,7 @@ from backend.runtime import (
     subtask_fallback,
     subtask_workspaces,
 )
+from backend.runtime import pipeline as relay
 from backend.runtime.adapters import dsh_config
 from backend.runtime.adapters.base import PendingMessage, TurnControl
 from backend.runtime.provider_registry import registry as runtime_registry
@@ -294,6 +295,7 @@ class Dispatch(BaseModel):
     target_model: str | None = Field(None, min_length=1, max_length=160)
     task_kind: Literal["simple", "complex", "code"] | None = None
     task_mode: Literal["execute", "design", "review", "research"] = "execute"
+    fresh_session: bool = False
     workdir: str | None = Field(None, min_length=1, max_length=400)
     base_ref: str | None = Field(None, min_length=1, max_length=255)
 
@@ -471,6 +473,7 @@ def enqueue_for_message(
     dependency_mode: str | None = "queue",
     base_ref: str | None = None,
     *,
+    fresh_session: bool = False,
     _owner: str = "main",
     _dispatch_key: str | None = None,
     _dispatch_fingerprint: str | None = None,
@@ -524,8 +527,16 @@ def enqueue_for_message(
         raise HTTPException(400, "dependency_mode 仅支持 queue / pipeline")
     if not dep_ids:
         dep_mode = "queue"
+        if not project:
+            with database() as db:
+                dep_ids = relay.prior_in_plan(db, message_id)
     depends_on_json = json.dumps(dep_ids) if dep_ids else None
-    workspace = subtask_workspaces.request(workdir, base_ref, norm_mode, norm_kind)
+    workspace = None
+    if not project and workdir is None and base_ref is None and norm_kind == "code" and norm_mode == "execute":
+        with database() as db:
+            workspace = relay.requested_workspace(db, message_id, dep_ids)
+    if not workspace:
+        workspace = subtask_workspaces.request(workdir, base_ref, norm_mode, norm_kind)
     stamp = now()
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -592,8 +603,8 @@ def enqueue_for_message(
         ).fetchone()
         pipeline = (f"chain:{chain['root_message_id']}" if chain
                     else budget_guard.pipeline_for_task(db, row))
-        row = db.execute("UPDATE subtasks SET pipeline_key=? WHERE id=? RETURNING *",
-                         (pipeline, row["id"])).fetchone()
+        row = db.execute("UPDATE subtasks SET pipeline_key=?,fresh_session=? WHERE id=? RETURNING *",
+                         (pipeline, fresh_session, row["id"])).fetchone()
         if project:
             messages = _isolated_messages(row)
         else:
@@ -701,8 +712,8 @@ def enqueue(body: Dispatch, content=None, reply_to=None, role=None, quote=None, 
         ).fetchone()
         dag.bind_task(db, row, workspace)
         subtask_workspaces.register(db, row["id"], workspace)
-        row = db.execute("UPDATE subtasks SET pipeline_key=? WHERE id=? RETURNING *",
-                         (f"subtask:{row['id']}", row["id"])).fetchone()
+        row = db.execute("UPDATE subtasks SET pipeline_key=?,fresh_session=? WHERE id=? RETURNING *",
+                         (f"subtask:{row['id']}", body.fresh_session, row["id"])).fetchone()
         exp_digest = closeout.recall_experience_digest(
             db,
             workdir=body.workdir,
@@ -1882,7 +1893,7 @@ def update_activity(tid: int, attempt: int):
 def save_native_session(tid: int, attempt: int, session_id: str):
     with database() as db:
         db.execute(
-            """UPDATE subtasks SET native_session_id=?
+            """UPDATE subtasks SET resume_from_subtask_id=NULL,native_session_id=?
                WHERE id=? AND attempt=? AND status IN ('running','waiting_approval')""",
             (session_id, tid, attempt),
         )
@@ -2291,6 +2302,9 @@ def continuation_task_item(row):
     return {
         "id": row["id"], "title": safe_detail(row["title"], row["workdir"]),
         "status": row["status"], "report_path": row["report_path"], "report_chars": row["report_chars"],
+        "target_provider": row["target_provider"], "target_model": safe_detail(row["target_model"]),
+        "resume_from_subtask_id": row["resume_from_subtask_id"],
+        "handoff": (safe_detail(row["result"], row["workdir"]) or "")[:240],
         "delivery_status": status, "task_mode": row["task_mode"] or "execute",
         "blocker_kind": blocker_kind(row, data=data if isinstance(data, dict) else {}),
         "sandbox": safe_detail(meta.get("sandbox"), row["workdir"]),
@@ -2438,12 +2452,13 @@ def _queue_retry(
            report_chars=CASE WHEN ? THEN report_chars ELSE NULL END,
            result_message_id=CASE WHEN ? THEN result_message_id ELSE NULL END,
            anchor_message_id=coalesce(?, anchor_message_id), last_activity_at=NULL,
+           resume_from_subtask_id=CASE WHEN ? THEN NULL ELSE resume_from_subtask_id END,
            native_session_id=CASE WHEN ? THEN NULL ELSE native_session_id END, retry_context=?
            WHERE id=? RETURNING *""",
         (
             next_attempt, provider, model, next_effort, changed, label,
             json.dumps(retained_meta, ensure_ascii=False) if retained_meta else None,
-            handoff, handoff, trigger == "automatic", anchor_message_id, changed or fresh,
+            handoff, handoff, trigger == "automatic", anchor_message_id, changed or fresh, changed or fresh,
             json.dumps(context, ensure_ascii=False), row["id"],
         ),
     ).fetchone()
@@ -3072,9 +3087,9 @@ def reroute(db, row, route, effort):
         return row
     return db.execute(
         """UPDATE subtasks SET target_provider=?,target_model=?,target_effort=?,quota_fallback_from=?,
-        native_session_id=CASE WHEN target_provider=? THEN native_session_id ELSE NULL END
+        resume_from_subtask_id=NULL, native_session_id=CASE WHEN target_provider=? AND target_model=? THEN native_session_id ELSE NULL END
         WHERE id=? AND attempt=? AND status=? RETURNING *""",
-        (provider, model, effort, fallback, provider, row["id"], row["attempt"], row["status"]),
+        (provider, model, effort, fallback, provider, model, row["id"], row["attempt"], row["status"]),
     ).fetchone()
 
 
@@ -3219,7 +3234,7 @@ def dependency_delivery_rows(db, dep_ids: list[int], *, owner="main"):
     ).fetchall()
 
 
-def dependency_digest(rows, *, include_error=False):
+def dependency_digest(rows, *, include_error=False, shared_path=None):
     if not rows:
         return ""
     lines = ["## 前置依赖子任务交付摘要"]
@@ -3233,7 +3248,7 @@ def dependency_digest(rows, *, include_error=False):
             dirty = "有未提交修改" if r["workspace_dirty"] else "工作树干净"
             lines.append(
                 f"- 独立工作树 {safe_detail(workdir)}，{r['workspace_base']} → {r['workspace_head']}，"
-                f"{dirty}。下游不会自动包含这些改动。"
+                f"{dirty}。" + ("沿用此工作树，先核验当前状态。" if shared_path == workdir and workdir else "下游不会自动包含这些改动。")
             )
         if (bk := blocker_kind(r)) not in (None, "none"):
             lines.append(f"- 阻塞分类（blocker_kind）：{bk}")
@@ -3361,11 +3376,29 @@ def _claim(exclude_ids, settled):
                 if hit:
                     budget_guard.pause_task(db, candidate, hit)
                     continue
-                state = dag.claim_node(db, f"task:{last_id}", candidate["resource_key"])
+                if candidate["native_session_id"] and db.execute(
+                    """SELECT 1 FROM subtasks WHERE target_provider=? AND native_session_id=?
+                       AND status IN ('running','waiting_approval') AND id<>?
+                       AND (resume_from_subtask_id IS NOT NULL OR ? IS NOT NULL)""",
+                    (candidate["target_provider"], candidate["native_session_id"], last_id,
+                     candidate["resume_from_subtask_id"]),
+                ).fetchone():
+                    continue
+                history = []
+                if candidate["owner"] == "main" and not candidate["local_analysis"] and candidate["attempt"] == 1 and (
+                    dep_ids or (candidate["plan_id"] or 0) > 0
+                ):
+                    history = relay.ancestors(db, candidate)
+                source = relay.checkout(db, candidate, history) if history else None
+                state = dag.claim_node(db, f"task:{last_id}", (source or candidate)["resource_key"])
                 if state != "running":
                     if state == "waiting_resource" and candidate["progress"] != "等待资源":
                         db.execute("UPDATE subtasks SET progress='等待资源' WHERE id=?", (last_id,))
                     continue
+                if source:
+                    candidate = relay.inherit(db, candidate, source)
+                if history:
+                    relay.resume(db, candidate, history)
                 row = db.execute(
                     """UPDATE subtasks SET status='running', pipeline_key=?, started_at=?, last_activity_at=?,
                        progress='正在准备开始…', recovery_mode='claimed'
@@ -3503,9 +3536,19 @@ def task_messages(db, task):
         if row["role"] in ("user", "assistant") and row["content"]:
             base.append({"role": row["role"], "content": row["content"]})
     dep_ids = _parse_depends_on(task["depends_on_json"] if "depends_on_json" in task.keys() else None)
+    if owner == "main" and "plan_id" in task.keys() and (task["plan_id"] or 0) > 0:
+        wake = db.execute("SELECT wait_for_subtask_ids FROM continuation_plans WHERE message_id=?",
+                          (task["message_id"],)).fetchone()
+        if wake:
+            dep_ids = list(dict.fromkeys([*dep_ids, *_parse_depends_on(wake[0])]))
     dep_digest = ""
     if dep_ids:
-        dep_digest = dependency_digest(dependency_delivery_rows(db, dep_ids, owner=owner))
+        shared = "workspace_owner_id" in task.keys() and task["workspace_owner_id"]
+        dep_digest = dependency_digest(
+            dependency_delivery_rows(db, dep_ids, owner=owner),
+            include_error=bool(shared or ("resume_from_subtask_id" in task.keys() and task["resume_from_subtask_id"])),
+            shared_path=task["workdir"] if shared else None,
+        )
         if dep_digest:
             if base and base[0].get("role") == "system":
                 base[0] = {**base[0], "content": base[0]["content"] + "\n\n" + dep_digest}
@@ -3761,8 +3804,11 @@ async def execute(task: dict):
             return
         await on_progress(f"等待模型深度思考中（已等待 {max(1, int(elapsed // 60))} 分钟）…")
 
+    session_seen = False
+
     async def on_session(session_id: str):
-        nonlocal current_session
+        nonlocal current_session, session_seen
+        session_seen = session_seen or bool(session_id)
         if not session_id or session_id == current_session:
             return
         await asyncio.to_thread(save_native_session, tid, attempt, session_id)
@@ -3961,6 +4007,8 @@ async def execute(task: dict):
                 "只在分配的工作树内修改和验证，不切换分支，不修改共享 Git 配置。"
                 "只做本地交付，不推送或发布。若提交受限，保留修改并说明。"
             )
+            if task.get("task_mode") != "execute":
+                note = "本轮只读核验交接工作树，不修改文件、分支或共享 Git 配置。"
             task["prompt"] = note + "\n" + task["prompt"]
             if msgs and msgs[0]["role"] == "system":
                 msgs[0] = {**msgs[0], "content": msgs[0]["content"] + "\n" + note}
@@ -4014,6 +4062,11 @@ async def execute(task: dict):
         reported = res.tokens
         error = res.error
         meta = res.meta
+        if task.get("resume_from_subtask_id") and not session_seen and not error:
+            # Completion without any session event means the adapter ran stateless.
+            with database() as db:
+                db.execute("""UPDATE subtasks SET resume_from_subtask_id=NULL, native_session_id=NULL
+                              WHERE id=? AND attempt=? AND status='running'""", (tid, attempt))
         if binding:
             workspace_snapshot = await asyncio.to_thread(subtask_workspaces.capture, binding)
         if not error and (not isinstance(result, str) or not result.strip()):

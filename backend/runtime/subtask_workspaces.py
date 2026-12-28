@@ -76,11 +76,19 @@ def activate(task, on_ready):
             binding = git.prepare(spec["repo"], tid, spec["base_sha"])
         else:
             binding = json.loads(spec["binding"])
+        owner = task.get("workspace_owner_id") or tid
+        if owner != tid:
+            with storage.database() as db:
+                original = db.execute("""SELECT w.binding FROM subtask_workspaces w JOIN subtasks s
+                    ON s.id=w.subtask_id WHERE s.id=? AND s.owner=? AND s.resource_key=?""",
+                    (owner, task["owner"], task["resource_key"])).fetchone()
+            if not original or original[0] != spec["binding"]:
+                raise ValueError("原工作树归属已变化")
         if not isinstance(binding, dict) or (
             binding.get("task_id"),
             binding.get("repo"),
             binding.get("base_sha"),
-        ) != (tid, spec["repo"], spec["base_sha"]):
+        ) != (owner, spec["repo"], spec["base_sha"]):
             raise ValueError("工作树与原任务不匹配")
         path = git.validate(binding)
     except (ValueError, OSError) as exc:

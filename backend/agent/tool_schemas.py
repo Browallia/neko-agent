@@ -105,10 +105,14 @@ TOOLS = [
                         "type": "string",
                         "description": "Git base: local branch or full SHA; default current branch/HEAD.",
                     },
+                    "fresh_session": {
+                        "type": "boolean",
+                        "description": "Skip automatic same-role/model resume; keep the checkout and handoff.",
+                    },
                     "depends_on": {
                         "type": "array",
                         "items": {"type": "integer"},
-                        "description": "Wait for these IDs, then inject closeouts.",
+                        "description": "Wait for these IDs; inherit a unique compatible checkout and inject closeouts. Same provider/model/role resumes by default.",
                     },
                     "dependency_mode": {
                         "type": "string",

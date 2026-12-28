@@ -1453,3 +1453,137 @@ def test_dependency_root_legacy_cycle_is_bounded(source):
                            (json.dumps([second]), first)).fetchone()
         root = subtasks._resolve_dependency_root(db, start, first, "failed")
     assert root["root_subtask_id"] == second
+
+
+def test_pipeline_role_relay_with_shared_checkout(source, tmp_path, monkeypatch):
+    import subprocess
+
+    from backend.runtime import subtask_workspaces
+
+    repo = tmp_path / "source"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "base", "--allow-empty"], cwd=repo, check=True)
+    monkeypatch.setattr(subtasks, "resolve_route", lambda provider, model, *_: (provider, model, None))
+    monkeypatch.setattr(subtasks.codex_catalog, "resolve_effort", lambda *_a, **_kw: "")
+    ids = []
+    for mode, model in [("execute", "a"), ("review", "b")] * 2:
+        node = subtasks.enqueue_for_message(
+            source, "work", "handoff", target_provider="codex", target_model=model,
+            task_kind="code", task_mode=mode, workdir=None if ids else str(repo),
+            dependency_mode="pipeline", depends_on=ids[-1:],
+        )
+        ids.append(node["id"])
+    paths = set()
+    for index, tid in enumerate(ids):
+        node = subtasks.claim()
+        assert node["id"] == tid
+        binding = subtask_workspaces.activate(node, subtasks.event)
+        paths.add(node["workdir"])
+        assert binding["task_id"] == ids[0]
+        sid = f"session-{index % 2}"
+        assert node["native_session_id"] == (sid if index >= 2 else None)
+        assert node["resume_from_subtask_id"] == (ids[index-2] if index >= 2 else None)
+        if index:
+            with storage.database() as db:
+                subtasks.task_messages(db, node)
+            assert f"report-{index-1}" in node["_dependency_digest"]
+        if index < 2:
+            subtasks.save_native_session(tid, 1, sid)
+        with storage.database() as db:
+            db.execute("UPDATE subtask_messages SET status='done' WHERE subtask_id=?", (tid,))
+        finish(tid, result=f"report-{index}")
+    assert len(paths) == 1 and str(repo) not in paths
+    with storage.database() as db:
+        turn = {"callback_subtask_id": ids[-1]}
+        subtasks.relay.hydrate(db, [turn])
+    assert list(turn["pipeline_nodes"]) == ids
+    assert turn["pipeline_nodes"][ids[-1]]["resume_from_subtask_id"] == ids[1]
+    assert "session-1" not in json.dumps(turn)
+
+
+@pytest.mark.parametrize("change", ["model", "provider", "mode", "workdir", "fresh", "invalid", "expired", "unrelated"])
+def test_relay_boundaries_and_cold_fallback(source, change):
+    parent = task(source)
+    subtasks.save_native_session(parent, 1, "invalid session" if change == "invalid" else "old")
+    finish(parent)
+    tid = task(source, status="queued", depends_on=[] if change == "unrelated" else [parent])
+    with storage.database() as db:
+        db.execute("""UPDATE subtasks SET target_model=?,target_provider=?,task_mode=?,workdir=?,fresh_session=?
+                      WHERE id=?""", ("other" if change == "model" else "test",
+                                       "other" if change == "provider" else "codex",
+                                       "review" if change == "mode" else "execute",
+                                       str(config.ROOT) if change == "workdir" else None, change == "fresh", tid))
+    node = subtasks.claim()
+    if change == "expired":
+        assert node["resume_from_subtask_id"] == parent
+        # Adapter rejected the expired session before input and started cold.
+        subtasks.save_native_session(tid, 1, "replacement")
+        with storage.database() as db:
+            node = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        assert node["native_session_id"] == "replacement"
+    else:
+        assert node["native_session_id"] is None
+    assert node["resume_from_subtask_id"] is None
+
+
+def test_relay_through_continuation_wake(source, monkeypatch):
+    parent = task(source)
+    subtasks.save_native_session(parent, 1, "session-a")
+    schedule(source, parent)
+    finish(parent, result="first delivery")
+    pid, turn = continuations.next_turn()
+    assert turn["continuation_meta"]["root_plan_id"] == pid
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *_: ("codex", "test", None))
+    monkeypatch.setattr(subtasks.codex_catalog, "resolve_effort", lambda *_a, **_kw: "")
+    subtasks.enqueue_for_message(turn["id"], "work", "continue")
+    node = subtasks.claim()
+    assert node["resume_from_subtask_id"] == parent
+    with storage.database() as db:
+        subtasks.task_messages(db, node)
+    assert "first delivery" in node["_dependency_digest"]
+    with storage.database() as db:
+        db.execute("UPDATE subtask_messages SET status='done' WHERE subtask_id=?", (node["id"],))
+    finish(node["id"], result="second delivery")
+    subtasks.enqueue_for_message(turn["id"], "work", "continue again")
+    assert subtasks.claim()["resume_from_subtask_id"] == node["id"]
+
+
+def test_relay_fanout_never_borrows_active_session(source):
+    parent = task(source)
+    subtasks.save_native_session(parent, 1, "original")
+    finish(parent)
+    for _ in range(2):
+        task(source, status="queued", depends_on=[parent])
+    assert subtasks.claim()["native_session_id"] == "original"
+    assert subtasks.claim()["native_session_id"] is None
+
+
+def test_relay_adapter_replaces_expired_session_before_execution(source, monkeypatch):
+    from backend.runtime.adapters import RuntimeEvent
+
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *_a, **_kw: ("codex", "test", None))
+    monkeypatch.setattr(config, "CODEX_BIN", "codex")
+    sessions = []
+
+    class Adapter:
+        async def stream(self, turn, cancel_event):
+            sessions.append(turn.session_id)
+            assert not turn.require_session
+            assert "prior review" in turn.user_text
+            yield RuntimeEvent("session", "replacement", {"resumed": False})
+            yield RuntimeEvent("delta", "done")
+            yield RuntimeEvent("done")
+
+    monkeypatch.setattr("backend.runtime.adapters.get_adapter", lambda name: Adapter())
+    parent = task(source)
+    subtasks.save_native_session(parent, 1, "expired")
+    finish(parent, result="prior review")
+    tid = task(source, status="queued", depends_on=[parent])
+    asyncio.run(subtasks.execute(subtasks.claim()))
+    assert sessions == ["expired"], subtasks.detail(tid)["error"]
+    result = subtasks.detail(tid)
+    assert result["status"] == "done"
+    assert result["native_session_id"] == "replacement"
+    assert result["resume_from_subtask_id"] is None
