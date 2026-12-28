@@ -137,6 +137,7 @@ tests/*
 !tests/test_agy_catalog.py
 !tests/test_codex_channels.py
 !tests/test_codex_resident.py
+!tests/test_claude_resident.py
 !tests/test_agy_adapter.py
 !tests/test_plugin_platform_p1.py
 

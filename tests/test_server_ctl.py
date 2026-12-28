@@ -155,9 +155,12 @@ def test_health_is_read_only_and_redacted(monkeypatch):
                     assert health.json().keys() == {
                         "status", "pid", "version", "started_at", "active_chat", "active_subtasks",
                         "build_id", "db_schema_version", "busy_reasons", "draining_for_restart",
-                        "codex_resident",
+                        "codex_resident", "claude_resident",
                     }
                     assert health.json()["pid"] == os.getpid()
+                    assert health.json()["claude_resident"].keys() == {
+                        "enabled", "state", "pid", "turns_served", "rss_mb",
+                    }
                     assert health.json()["codex_resident"].keys() == {
                         "enabled", "state", "pid", "thread_id_prefix", "turns_served",
                         "threads_created", "idle_seconds", "rss_mb",
@@ -173,6 +176,20 @@ def test_health_is_read_only_and_redacted(monkeypatch):
             health = await http.get("/api/health")
             assert health.status_code == 503
             assert health.json() == {"status": "draining"}
+
+    asyncio.run(check())
+
+
+def test_anonymous_loopback_health_is_redacted_without_master_token(monkeypatch):
+    monkeypatch.setattr(web, "current_auth_token", lambda app: web.auth_token.TokenConfig("", "none", None))
+    monkeypatch.setattr(events, "shutdown_event", type(events.shutdown_event)())
+
+    async def check():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=web.app, client=("127.0.0.1", 1234)),
+            base_url="http://localhost",
+        ) as http:
+            assert (await http.get("/api/health")).json() == {"status": "ok"}
 
     asyncio.run(check())
 

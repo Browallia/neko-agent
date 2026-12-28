@@ -141,7 +141,12 @@ from backend.runtime import (
     quotas,
     subtasks,
 )
-from backend.runtime.adapters import codex_resident, dsh_acp, dsh_config
+from backend.runtime.adapters import (
+    claude_resident,
+    codex_resident,
+    dsh_acp,
+    dsh_config,
+)
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.safety.broker import get_approval_broker
 from backend.version import DB_SCHEMA_VERSION, build_id
@@ -209,7 +214,6 @@ async def lifespan(app):
     registered = getattr(app.state, "server_launch", None)
     if registered is None:
         events.reset_shutdown()
-    dsh_acp.bind_main_loop()
     app.state.started_at = server_runtime.timestamp()
     state_cfg = getattr(app.state, "auth_token", None)
     if state_cfg is None:
@@ -274,7 +278,7 @@ async def lifespan(app):
         ]
 
     try:
-        async with codex_resident.resident_scope():
+        async with codex_resident.resident_scope(), claude_resident.resident_scope(), dsh_acp.resident_scope():
             workers = []
             try:
                 if registered is not None and update_gate.withheld(config.ROOT / "runtime"):
@@ -303,7 +307,6 @@ async def lifespan(app):
                     await asyncio.gather(asyncio.shield(execution.worker), return_exceptions=True)
                 if scheduler.task is not None:
                     await asyncio.gather(scheduler.task, return_exceptions=True)
-                await dsh_acp.shutdown()
                 plugin_manager.set_host(None)
                 await plugin_host.close()
                 await providers.shutdown()
@@ -535,7 +538,7 @@ async def local_theme_token(request: Request):
 async def health(request: Request):
     draining = events.is_shutting_down()
     body = {"status": "draining" if draining else "ok"}
-    if local_bypass_allowed(request) or _valid_token(request):
+    if _valid_token(request):
         lock = getattr(request.app.state, "chat_lock", None)
         scheduler = getattr(request.app.state, "chat_scheduler", None)
         busy = list(events.activity_reasons())
@@ -558,6 +561,7 @@ async def health(request: Request):
             ),
             active_subtasks=subtasks.active_count(),
             codex_resident=codex_resident.diagnostic(),
+            claude_resident=claude_resident.diagnostic(),
         )
         if body["active_chat"]:
             busy.append("chat")

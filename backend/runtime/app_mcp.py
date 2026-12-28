@@ -767,16 +767,25 @@ async def _serve_resident_http(server, reloader, fd):
     with socket.socket(fileno=fd) as listener:
         host = f"127.0.0.1:{listener.getsockname()[1]}".encode()
         manager = StreamableHTTPSessionManager(server, stateless=True, json_response=True)
+        post_only = os.getenv("NEKO_APP_HTTP_POST_ONLY") == "1"
 
         async def app(scope, receive, send):
             with reloader.borrow():
-                headers = dict(scope.get("headers", ()))
+                raw_headers = scope.get("headers", ())
+                headers = dict(raw_headers)
+                ambiguous = any(sum(key == name for key, _ in raw_headers) != 1
+                                for name in (b"host", b"authorization"))
                 active = reloader.active() if reloader else None
                 token = active.ctx.get("transport_token", "") if active else ""
-                if (scope.get("path") != "/mcp" or headers.get(b"host") != host
+                if (ambiguous or scope.get("path") != "/mcp" or headers.get(b"host") != host
                         or b"origin" in headers or not token or not hmac.compare_digest(
                             headers.get(b"authorization", b""), b"Bearer " + token.encode())):
                     await Response(status_code=403)(scope, receive, send)
+                    return
+                # MCP allows a stateless server to decline the optional SSE
+                # subscription. It must not indefinitely hold the turn fence.
+                if post_only and scope.get("method") != "POST":
+                    await Response(status_code=405, headers={"Allow": "POST"})(scope, receive, send)
                     return
                 # Freeze authority at HTTP entry. A delayed MCP request admitted
                 # just before unlink must not borrow the next turn's context.
