@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import json
 import os
 import re
 import subprocess
@@ -101,6 +102,15 @@ def check_versions(root, base_ref=None):
             f"{VERSION_FILE}: VERSION {version!r} must match "
             f"pyproject.toml [project].version {project_version!r}"
         )
+    package = json.loads((root / "frontend/package.json").read_text(encoding="utf-8"))
+    lock = json.loads((root / "frontend/package-lock.json").read_text(encoding="utf-8"))
+    for label, metadata in (
+        ("frontend/package.json", package),
+        ("frontend/package-lock.json", lock),
+        ("frontend/package-lock.json root package", lock.get("packages", {}).get("", {})),
+    ):
+        if metadata.get("version") != version:
+            yield f"{VERSION_FILE}: VERSION {version!r} must match {label} version {metadata.get('version')!r}"
     if base_ref:
         commit = git(root, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}").strip()
         label = f"{base_ref}:{VERSION_FILE}"

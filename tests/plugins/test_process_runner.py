@@ -1,6 +1,5 @@
 import asyncio
 import json
-import shutil
 import time
 
 import pytest
@@ -41,7 +40,7 @@ def test_permission_delta():
     assert set(delta) == (set(grants) - {"host:info"}) | {"tool:example::"}
 
 
-@pytest.mark.skipif(not shutil.which("bwrap"), reason="OS sandbox not installed")
+@pytest.mark.usefixtures("require_bwrap")
 def test_process_lifecycle(memory_trust_home, monkeypatch):
     root = memory_trust_home
     monkeypatch.setenv("HOST_TEST", "private")
@@ -119,7 +118,7 @@ def test_process_lifecycle(memory_trust_home, monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.skipif(not shutil.which("bwrap"), reason="OS sandbox not installed")
+@pytest.mark.usefixtures("require_bwrap")
 def test_process_runtime_provider(memory_trust_home):
     from backend.plugins.sdk import RuntimeTurn
     from backend.runtime.provider_registry import registry

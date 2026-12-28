@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from scripts import check_guardrails
@@ -13,6 +15,9 @@ def write_versions(root, version, schema, project_version=None):
     write(
         root, "backend/version.py", f"VERSION = {version!r}\nDB_SCHEMA_VERSION = {schema}\n"
     )
+    metadata = {"version": version}
+    write(root, "frontend/package.json", json.dumps(metadata))
+    write(root, "frontend/package-lock.json", json.dumps({**metadata, "packages": {"": metadata}}))
     write(root, "pyproject.toml", f"[project]\nversion = {(project_version or version)!r}\n")
 
 
@@ -114,3 +119,15 @@ def test_cli_prefers_explicit_base_commit(repo, monkeypatch):
     monkeypatch.setenv("GITHUB_BASE_REF", "missing")
     monkeypatch.setattr("sys.argv", ["check_guardrails.py", "--base-ref", commit])
     assert check_guardrails.main() == 0
+
+
+@pytest.mark.parametrize("filename,nested", [("package.json", False), ("package-lock.json", False), ("package-lock.json", True)])
+def test_frontend_versions_must_match_host(repo, filename, nested):
+    path = repo / "frontend" / filename
+    metadata = json.loads(path.read_text())
+    target = metadata["packages"][""] if nested else metadata
+    target["version"] = "0.1.0"
+    path.write_text(json.dumps(metadata))
+    error, = check_guardrails.check_versions(repo)
+    assert filename in error and "0.1.0" in error
+    assert ("root package" in error) == nested

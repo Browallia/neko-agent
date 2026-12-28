@@ -339,14 +339,13 @@ def test_explicit_worker_sandbox_respects_existing_checkout_policy(repo, monkeyp
             assert runners.subtask_sandbox(dict(task, _isolated_checkout=True)) == expected
 
 
-def test_linked_git_commit_isolated(repo):
-    import shutil
+def test_linked_git_commit_isolated(repo, request):
     from pathlib import Path
 
     from backend.runtime import task_workspace
 
-    if sys.platform != "darwin" and not shutil.which("bwrap"):
-        pytest.skip("bwrap unavailable")
+    if sys.platform != "darwin":
+        request.getfixturevalue("require_bwrap")
     binding = task_workspace.prepare(str(repo.resolve()), 407)
     admin = Path(binding["git_dir"])
     tools = LocalTools(binding["path"], {"PATH": "/usr/bin:/bin"}, development=True, git_dir=admin)

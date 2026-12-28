@@ -28,6 +28,12 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
+      - name: Install Linux sandbox for integration tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          bwrap --version
+
       - name: Install dependencies
         run: python -m pip install -r requirements.txt ruff pytest
       - name: Check backend guardrails
@@ -35,11 +41,11 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python -m scripts.check_guardrails --base-ref "$PR_BASE_SHA"
       - name: Lint
-        run: ruff check backend tests scripts
+        run: ruff check backend neko_plugin_sdk tests scripts
       - name: Test
         run: |
           test_home=$(mktemp -d "$RUNNER_TEMP/neko-tests.XXXXXX")
-          PERSONAL_AGENT_HOME="$test_home" python -m pytest -q
+          PERSONAL_AGENT_HOME="$test_home" python -m pytest -q -rs
 
   frontend:
     runs-on: ubuntu-latest
