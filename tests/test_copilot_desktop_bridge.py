@@ -445,3 +445,51 @@ def test_unified_single_session_headless_mirror_and_strict_subtask_guard(tmp_pat
     (canon_dir / f"inuse.{os.getpid()}.lock").write_text("", encoding="utf-8")
     with pytest.raises(RuntimeFailure, match="文件锁"):
         br.prepare_headless_unified_session(main_turn, iso_home)
+
+
+@pytest.mark.asyncio
+async def test_lazy_main_session_spawned_on_first_real_phone_message(tmp_path, monkeypatch):
+    home = tmp_path / "lazy_home"
+    br = _fresh_bridge(home, monkeypatch)
+    br.configure(enabled=True, main_session_id="")
+
+    # Before any main session exists, an open Desktop session registers as a silent spawner.
+    assert br.hello("unrelated-desktop-chat")["role"] == "spawner"
+    spawner_q = br.register_stream("unrelated-desktop-chat", role="spawner")
+    try:
+        assert br.status()["lazy_main_ready"] is True
+        turn = RuntimeTurn(
+            messages=[{"role": "user", "content": "我的第一条手机真实消息"}],
+            workdir=str(tmp_path),
+            main_session=True,
+        )
+        assert br.can_handle(turn) is True
+
+        async def _sim_spawner_and_new_main():
+            cmd = await asyncio.wait_for(spawner_q.get(), timeout=3)
+            assert cmd["type"] == "spawn_main"
+            assert cmd["title"] == "Neko 主会话"
+            assert cmd["prompt"] == "我的第一条手机真实消息"
+            assert br.hello("newborn-main-uuid")["role"] == "pending_main"
+            br.post_event(
+                "newborn-main-uuid",
+                {"type": "assistant.message_delta", "data": {"deltaContent": "你好！首条已就绪"}},
+            )
+            br.bind_main(command_id=cmd["command_id"], main_session_id="newborn-main-uuid")
+            retire = await asyncio.wait_for(spawner_q.get(), timeout=3)
+            assert retire["type"] == "retire_spawner"
+            assert br.hello("newborn-main-uuid")["role"] == "main"
+            assert br.hello("unrelated-desktop-chat")["role"] == "ignored"
+            await asyncio.sleep(0.05)
+            br.post_event("newborn-main-uuid", {"type": "session.idle", "data": {}})
+
+        sim = asyncio.create_task(_sim_spawner_and_new_main())
+        events = [ev async for ev in br.stream_turn(turn)]
+        await sim
+
+        assert events[0].kind == "session"
+        assert events[0].value == "newborn-main-uuid"
+        assert "".join(ev.value for ev in events if ev.kind == "delta") == "你好！首条已就绪"
+        assert br.status()["main_session_id"] == "newborn-main-uuid"
+    finally:
+        br.unregister_stream("unrelated-desktop-chat", spawner_q, role="spawner")

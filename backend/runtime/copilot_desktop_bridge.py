@@ -76,7 +76,7 @@ def _desktop_session_locked_by_live_process(session_dir: Path) -> bool:
             if not m:
                 continue
             pid = int(m.group(1))
-            if process_control.pid_exists(pid):
+            if process_control.process_alive(pid):
                 return True
     except OSError:
         return True
@@ -362,10 +362,13 @@ class CopilotDesktopBridge:
         self._subtask_sessions: dict[str, str] = {}
         self._session_to_subtask: dict[str, str] = {}
         self._streams: dict[str, list[_StreamEntry]] = {}
+        self._spawner_streams: dict[str, list[_StreamEntry]] = {}
         self._active_turns: dict[str, _ActiveTurn] = {}
         self._early_events: dict[str, deque[dict[str, Any]]] = {}
         self._pending_spawns: dict[str, _PendingSpawn] = {}
+        self._pending_main_spawn: _PendingSpawn | None = None
         self._child_bootstrap: dict[str, dict[str, Any]] = {}
+        self._main_bootstrap: dict[str, Any] = {}
         self._loaded_root: Path | None = None
 
     def _ensure_loaded(self) -> None:
@@ -448,16 +451,24 @@ class CopilotDesktopBridge:
         with self._lock:
             self._ensure_loaded()
             connected = sorted(sid for sid, qs in self._streams.items() if qs)
+            spawners = sorted(sid for sid, qs in self._spawner_streams.items() if qs)
             return {
                 "enabled": self._enabled,
                 "auto_wake_desktop": self._auto_wake_desktop,
                 "strict_single_session": self._strict_single_session,
                 "main_session_id": self._main_session_id,
                 "main_online": self.is_main_online(),
+                "spawner_online": bool(spawners),
+                "lazy_main_ready": bool(self._enabled and not self._main_session_id and spawners),
                 "connected_sessions": connected,
                 "subtask_sessions": dict(self._subtask_sessions),
                 "active_turns": sorted(self._active_turns.keys()),
             }
+
+    def has_spawner_online(self) -> bool:
+        with self._lock:
+            self._ensure_loaded()
+            return self._enabled and any(bool(qs) for qs in self._spawner_streams.values())
 
     def is_configured(self) -> bool:
         with self._lock:
@@ -582,7 +593,16 @@ class CopilotDesktopBridge:
     def can_handle(self, turn: RuntimeTurn) -> bool:
         if turn.auxiliary:
             return False
-        return self.is_main_online()
+        if self.is_main_online():
+            return True
+        with self._lock:
+            self._ensure_loaded()
+            return bool(
+                self._enabled
+                and turn.main_session
+                and not self._main_session_id
+                and self.has_spawner_online()
+            )
 
     def _prune_stale_spawns(self) -> None:
         now = time.monotonic()
@@ -593,6 +613,11 @@ class CopilotDesktopBridge:
         ]
         for cid in stale:
             self._pending_spawns.pop(cid, None)
+        if self._pending_main_spawn is not None and (
+            self._pending_main_spawn.future.done()
+            or (now - self._pending_main_spawn.created_at) > _SPAWN_WINDOW_SECONDS
+        ):
+            self._pending_main_spawn = None
 
     def hello(self, session_id: str, *, title: str = "") -> dict[str, Any]:
         with self._lock:
@@ -600,11 +625,19 @@ class CopilotDesktopBridge:
             sid = session_id.strip()
             if not sid or not self._enabled:
                 return {"role": "ignored"}
+            self._prune_stale_spawns()
+            if not self._main_session_id:
+                if self._pending_main_spawn is not None and sid not in self._spawner_streams:
+                    return {"role": "pending_main", "retry_ms": 250}
+                return {"role": "spawner", "session_id": sid}
             if sid == self._main_session_id:
+                boot = self._main_bootstrap
+                self._main_bootstrap = {}
                 return {
                     "role": "main",
                     "session_id": sid,
                     "main_session_id": self._main_session_id,
+                    **boot,
                 }
             if sid in self._session_to_subtask:
                 boot = self._child_bootstrap.pop(sid, None) or {}
@@ -615,30 +648,38 @@ class CopilotDesktopBridge:
                     "main_session_id": self._main_session_id,
                     **boot,
                 }
-            self._prune_stale_spawns()
             if self._pending_spawns:
                 return {"role": "pending_child", "retry_ms": 250}
             return {"role": "ignored"}
 
-    def register_stream(self, session_id: str) -> asyncio.Queue[dict[str, Any]]:
+    def register_stream(
+        self, session_id: str, *, role: str = "session"
+    ) -> asyncio.Queue[dict[str, Any]]:
         loop = asyncio.get_running_loop()
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         entry = _StreamEntry(loop=loop, queue=q)
         with self._lock:
             self._ensure_loaded()
-            self._streams.setdefault(session_id, []).append(entry)
-        logger.info("Copilot Desktop bridge connected: session=%s", session_id)
+            if role == "spawner":
+                self._spawner_streams.setdefault(session_id, []).append(entry)
+                logger.info("Copilot Desktop lazy spawner ready: session=%s", session_id)
+            else:
+                self._streams.setdefault(session_id, []).append(entry)
+                logger.info("Copilot Desktop bridge connected: session=%s", session_id)
         return q
 
-    def unregister_stream(self, session_id: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
+    def unregister_stream(
+        self, session_id: str, queue: asyncio.Queue[dict[str, Any]], *, role: str = "session"
+    ) -> None:
         with self._lock:
-            lst = self._streams.get(session_id)
+            bucket = self._spawner_streams if role == "spawner" else self._streams
+            lst = bucket.get(session_id)
             if not lst:
                 return
             lst[:] = [e for e in lst if e.queue is not queue]
             if not lst:
-                self._streams.pop(session_id, None)
-                logger.info("Copilot Desktop bridge disconnected: session=%s", session_id)
+                bucket.pop(session_id, None)
+                logger.info("Copilot Desktop %s disconnected: session=%s", role, session_id)
 
     def _enqueue_command(self, session_id: str, cmd: dict[str, Any]) -> bool:
         with self._lock:
@@ -651,6 +692,61 @@ class CopilotDesktopBridge:
             return True
         except RuntimeError:
             return False
+
+    def _enqueue_spawner_command(self, cmd: dict[str, Any]) -> bool:
+        with self._lock:
+            candidates = [entries[-1] for entries in self._spawner_streams.values() if entries]
+            if not candidates:
+                return False
+            entry = candidates[-1]
+        try:
+            entry.loop.call_soon_threadsafe(_safe_queue_put, entry.queue, cmd)
+            return True
+        except RuntimeError:
+            return False
+
+    def _retire_all_spawners(self) -> None:
+        with self._lock:
+            entries = [e for lst in self._spawner_streams.values() for e in lst]
+        for entry in entries:
+            try:
+                entry.loop.call_soon_threadsafe(_safe_queue_put, entry.queue, {"type": "retire_spawner"})
+            except RuntimeError:
+                pass
+
+    def bind_main(
+        self,
+        *,
+        command_id: str = "",
+        main_session_id: str = "",
+        error: str = "",
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._ensure_loaded()
+            new_sid = main_session_id.strip()
+            sp = self._pending_main_spawn
+            if sp is not None and (not command_id or sp.command_id == command_id):
+                self._pending_main_spawn = None
+            else:
+                sp = None
+            if new_sid:
+                self._main_session_id = new_sid
+                if sp is not None:
+                    self._main_bootstrap = {
+                        "sandbox": sp.sandbox,
+                        "tools": sp.tools,
+                        "tools_digest": sp.tools_digest,
+                    }
+                self._save_config()
+
+        if new_sid:
+            self._retire_all_spawners()
+        if sp is not None:
+            try:
+                sp.loop.call_soon_threadsafe(_resolve_spawn_future, sp.future, new_sid, error)
+            except RuntimeError:
+                pass
+        return {"ok": True, "main_session_id": new_sid}
 
     def bind_child(
         self,
@@ -690,7 +786,8 @@ class CopilotDesktopBridge:
         with self._lock:
             active = self._active_turns.get(sid)
             if active is None:
-                if sid != self._main_session_id:
+                # Buffer early events for freshly spawned child sessions AND freshly spawned main session.
+                if sid != self._main_session_id or self._pending_main_spawn is not None or self._main_bootstrap:
                     buf = self._early_events.setdefault(sid, deque(maxlen=_MAX_BUFFERED_EVENTS))
                     buf.append(event)
                     return {"accepted": True, "routed": "buffered"}
@@ -911,13 +1008,79 @@ class CopilotDesktopBridge:
             if cancel_task is not None and not cancel_task.done():
                 cancel_task.cancel()
 
+    async def _spawn_main_session(
+        self,
+        turn: RuntimeTurn,
+        cancel_event: asyncio.Event | None,
+        *,
+        tools: list[dict[str, Any]],
+        tools_digest: str,
+        additional_context: str,
+        attachments: list[dict[str, str]],
+    ) -> str:
+        command_id = secrets.token_hex(12)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[str] = loop.create_future()
+        with self._lock:
+            self._pending_main_spawn = _PendingSpawn(
+                command_id=command_id,
+                subtask_id=None,
+                loop=loop,
+                future=fut,
+                tools=tools,
+                tools_digest=tools_digest,
+                additional_context=additional_context,
+                sandbox=turn.sandbox,
+            )
+        cmd = {
+            "type": "spawn_main",
+            "command_id": command_id,
+            "title": "Neko 主会话",
+            "prompt": turn.user_text,
+            "model": turn.model or "",
+            "effort": turn.effort or "",
+            "context_tier": copilot_catalog.default_context_tier(),
+            "attachments": attachments,
+        }
+        if not self._enqueue_spawner_command(cmd):
+            with self._lock:
+                self._pending_main_spawn = None
+            raise RuntimeFailure("没有可用的 Copilot Desktop 扩展用于按需创建主会话")
+
+        wait_tasks: list[asyncio.Task[Any]] = [asyncio.ensure_future(fut)]
+        cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event else None
+        if cancel_task is not None:
+            wait_tasks.append(cancel_task)
+        try:
+            done, pending = await asyncio.wait(
+                wait_tasks,
+                timeout=_SPAWN_TIMEOUT_SECONDS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if cancel_task is not None and cancel_task in done:
+                raise asyncio.CancelledError
+            if not done:
+                raise RuntimeFailure("等待 Copilot Desktop 创建「Neko 主会话」超时")
+            return fut.result()
+        finally:
+            with self._lock:
+                if self._pending_main_spawn and self._pending_main_spawn.command_id == command_id:
+                    self._pending_main_spawn = None
+            if cancel_task is not None and not cancel_task.done():
+                cancel_task.cancel()
+
     async def stream_turn(
         self,
         turn: RuntimeTurn,
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[RuntimeEvent]:
         self._ensure_loaded()
-        if not self.is_main_online():
+        can_lazy_spawn = bool(
+            turn.main_session and not self._main_session_id and self.has_spawner_online()
+        )
+        if not self.is_main_online() and not can_lazy_spawn:
             raise RuntimeFailure("Copilot Desktop 桥接未在线")
 
         loop = asyncio.get_running_loop()
@@ -935,8 +1098,9 @@ class CopilotDesktopBridge:
             with self._lock:
                 main_sid = self._main_session_id
                 if turn.main_session:
-                    target_sid = main_sid
-                    resumed = True
+                    if main_sid:
+                        target_sid = main_sid
+                        resumed = True
                 else:
                     existing_sid = ""
                     if turn.session_id and turn.session_id in self._session_to_subtask:
@@ -948,14 +1112,25 @@ class CopilotDesktopBridge:
                         resumed = True
 
             if not target_sid:
-                target_sid = await self._spawn_child_session(
-                    turn,
-                    cancel_event,
-                    tools=tools_defs,
-                    tools_digest=tools_digest,
-                    additional_context=additional_context,
-                    attachments=attachments,
-                )
+                if turn.main_session:
+                    target_sid = await self._spawn_main_session(
+                        turn,
+                        cancel_event,
+                        tools=tools_defs,
+                        tools_digest=tools_digest,
+                        additional_context=additional_context,
+                        attachments=attachments,
+                    )
+                    main_sid = target_sid
+                else:
+                    target_sid = await self._spawn_child_session(
+                        turn,
+                        cancel_event,
+                        tools=tools_defs,
+                        tools_digest=tools_digest,
+                        additional_context=additional_context,
+                        attachments=attachments,
+                    )
                 resumed = False
                 already_kicked_off = True
 

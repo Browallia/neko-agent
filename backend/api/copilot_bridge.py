@@ -48,6 +48,12 @@ class BridgeBindChildBody(BaseModel):
     error: str = Field(default="", max_length=500)
 
 
+class BridgeBindMainBody(BaseModel):
+    command_id: str = Field(default="", max_length=64)
+    main_session_id: str = Field(default="", max_length=128)
+    error: str = Field(default="", max_length=500)
+
+
 class BridgeEventBody(BaseModel):
     session_id: str = Field(min_length=1, max_length=128)
     event: dict[str, Any] = Field(default_factory=dict)
@@ -101,6 +107,16 @@ def bridge_bind_child(body: BridgeBindChildBody, request: Request):
         command_id=body.command_id,
         subtask_id=body.subtask_id,
         child_session_id=body.child_session_id,
+        error=body.error,
+    )
+
+
+@router.post("/bind-main")
+def bridge_bind_main(body: BridgeBindMainBody, request: Request):
+    _require_loopback(request)
+    return copilot_desktop_bridge.bridge().bind_main(
+        command_id=body.command_id,
+        main_session_id=body.main_session_id,
         error=body.error,
     )
 
@@ -159,24 +175,27 @@ def bridge_sync_turn(body: BridgeSyncTurnBody, request: Request):
 async def bridge_command_stream(
     request: Request,
     session_id: str = Query(min_length=1, max_length=128),
+    role: str = Query(default="session", pattern="^(session|spawner)$"),
 ):
     _require_loopback(request)
     br = copilot_desktop_bridge.bridge()
-    queue = br.register_stream(session_id)
+    queue = br.register_stream(session_id, role=role)
 
     async def _gen():
         try:
-            yield f"event: ready\ndata: {json.dumps({'session_id': session_id})}\n\n"
+            yield f"event: ready\ndata: {json.dumps({'session_id': session_id, 'role': role})}\n\n"
             while True:
                 if await request.is_disconnected():
                     break
                 try:
                     cmd = await asyncio.wait_for(queue.get(), timeout=20.0)
                     yield f"event: command\ndata: {json.dumps(cmd, ensure_ascii=False)}\n\n"
+                    if cmd.get("type") == "retire_spawner":
+                        break
                 except TimeoutError:
                     yield ": keepalive\n\n"
         finally:
-            br.unregister_stream(session_id, queue)
+            br.unregister_stream(session_id, queue, role=role)
 
     return StreamingResponse(
         _gen(),

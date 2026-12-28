@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from backend.core import config
-from backend.runtime import adapters, copilot_catalog
+from backend.runtime import adapters, copilot_catalog, copilot_desktop_bridge
 from backend.runtime.adapters import copilot as copilot_mod
 from backend.runtime.adapters.base import (
     MidLoopSteerHook,
@@ -19,6 +19,16 @@ from backend.runtime.adapters.base import (
     SteerMessage,
     TurnControl,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_desktop_bridge(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path / "agent_root")
+    monkeypatch.setattr(
+        copilot_desktop_bridge,
+        "_singleton",
+        copilot_desktop_bridge.CopilotDesktopBridge(),
+    )
 
 
 def _write_fake_copilot(tmp_path: Path, mode: str, record_file: Path) -> str:
