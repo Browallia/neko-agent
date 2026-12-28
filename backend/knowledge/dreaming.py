@@ -225,6 +225,18 @@ def meta():
     )
 
 
+def pending_proposals(state=None, now=None):
+    """Fingerprint is the identity across Inbox, saved briefings and nightly reports."""
+    state = meta() if state is None else state
+    now = now or datetime.now().astimezone()
+    resolved = set(state.get("accepted", ())) | set(state.get("ignored_tombstones", ()))
+    resolved.update(p["id"] for p in state.get("rejected_skill_fingerprints", ()) if "id" in p)
+    return {
+        p["id"]: p for p in state.get("pending_proposals", ())
+        if p.get("id") and p["id"] not in resolved and not skill_discovery.expired(p, now)
+    }
+
+
 def save(state):
     storage.check_stage_deadline()
     storage.write(
@@ -1092,10 +1104,9 @@ def cards(db, today, *, all_proposals=False, now=None):
         for batch in json.loads(row["skills"])
         for key in batch
     }
-    for p in meta()["pending_proposals"]:
+    for p in pending_proposals(now=now).values():
         if (
             p.get("kind") == "space"
-            or skill_discovery.expired(p, now)
             or p.get("id") in reserved
             or (p.get("briefing_day") or "") >= today.isoformat()
         ):
@@ -1190,7 +1201,7 @@ def hub_cards(db, now, *, ready=None):
     day = now.date().isoformat()
     result.extend(
         {**p, "kind": "proposal", "proposal_kind": "space"}
-        for p in state["pending_proposals"]
+        for p in pending_proposals(state, now).values()
         if p.get("kind") == "space"
         and (
             (p.get("briefing_day") or "") < day
@@ -1249,9 +1260,8 @@ def hub_cards(db, now, *, ready=None):
     ids = {key for batch in json.loads(row["skills"]) for key in batch}
     pending = [
         {**p, **skill_discovery.skill_preview(p)}
-        for p in state["pending_proposals"]
+        for p in pending_proposals(state, now).values()
         if p.get("kind") == "skill"
-        and not skill_discovery.expired(p, now)
         and (p["id"] in ids or p.get("briefing_day") == row["day"])
     ]
     if pending:
@@ -1722,9 +1732,7 @@ def morning_message(db, now, *, plugin_sections: list[dict] | None = None, watch
 
 def reconcile_briefing_proposals(sections):
     now = datetime.now().astimezone()
-    pending_ids = {
-        p["id"] for p in meta()["pending_proposals"] if not skill_discovery.expired(p, now)
-    }
+    pending_ids = pending_proposals(now=now)
     for section in sections:
         section["items"] = [
             item for item in section["items"]
@@ -2111,7 +2119,7 @@ def resolve(proposal_id: str, body: Resolve):
                     storage.read_profile().rstrip() + "\n- " + p["text"] + "\n", db=db, actor="dreaming"
                 )
             state["accepted"] = list(dict.fromkeys([*accepted, proposal_id]))
-        state["pending_proposals"].remove(p)
+        state["pending_proposals"] = [item for item in state["pending_proposals"] if item["id"] != proposal_id]
         save(state)
         db.notify("briefing")
         return result
@@ -3176,10 +3184,7 @@ def read_report(path, state, active, now, *, live=None):
         if any(type(item.get("message_id")) is not int for item in report["todos"]):
             raise ValueError
         report = filter_report_topics(report, active, now, live=live)
-        pending = {
-            p["id"]: p for p in state.get("pending_proposals", [])
-            if not skill_discovery.expired(p, now)
-        }
+        pending = pending_proposals(state, now)
         resolved = dict.fromkeys(state.get("ignored_tombstones", []), "rejected")
         resolved.update(
             (p["id"], "rejected") for p in state.get("rejected_skill_fingerprints", [])

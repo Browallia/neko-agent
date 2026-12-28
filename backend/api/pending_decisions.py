@@ -32,9 +32,11 @@ def pending_decisions(limit: int = Query(100, ge=1, le=100), offset: int = Query
                 (limit - len(approvals), max(0, offset - approval_count)),
             )
         ]
+    proposal_ids = list(dreaming.pending_proposals())
     return {
         "items": approvals + decisions,
         "count": approval_count + decision_count,
         "high_risk_count": approval_count,
-        "proposal_count": len(dreaming.meta()["pending_proposals"]),
+        "proposal_count": len(proposal_ids),
+        "proposal_ids": proposal_ids,
     }
