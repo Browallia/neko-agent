@@ -172,12 +172,15 @@ def test_compat_native_rejects_then_resends_with_builtin_schemas(monkeypatch):
         ("brave", "api.search.brave.com"),
     ],
 )
-def test_provider_adapters(provider, host):
+def test_provider_adapters(provider, host, monkeypatch):
+    async def resolve(*args, **kwargs):
+        return [(None, None, None, None, ("1.1.1.1", 443))]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", resolve)
     url = "https://example.org/result"
     row = {"title": "A <b>result</b>", "url": url, "content": "A snippet"}
 
     def respond(request):
-        assert request.url.host == host
+        assert request.headers["host"] == host
         assert request.headers["Accept-Encoding"] == "identity"
         if provider == "duckduckgo":
             assert request.url.params["q"] == "test"
@@ -324,3 +327,41 @@ def test_duckduckgo_lite_fallback_after_html_challenge():
     assert results["results"] == [
         {"title": "Example", "url": "https://example.org", "snippet": "A snippet"}
     ]
+
+
+def test_private_network_policy_and_redirect(monkeypatch):
+    from backend.runtime.web_tools import _permitted
+
+    public = WebSearchConfig()
+    full = WebSearchConfig.parse({'execution_permission_mode':'full_access'})
+    assert full.full_access and full.intranet_access == 'allow_all'
+    for address in ('169.254.169.254','fd00:ec2::254','::ffff:169.254.169.254','100.100.100.200'):
+        assert not _permitted(address,'trusted.example',443,full)
+    for ip in ('198.18.0.1','198.19.255.254'):
+        assert _permitted(ip,'public.example',443,public)
+    assert not _permitted('127.0.0.1','localhost',None,public)
+    assert _permitted('::1','localhost',None,full)
+    trusted = WebSearchConfig.parse({'intranet_access':'allowlist','intranet_allowlist':'Trusted.Example.'})
+    async def resolve(*a,**kw):
+        return [(None,None,None,None,('10.0.0.1',443))]
+    monkeypatch.setattr(asyncio.BaseEventLoop,'getaddrinfo',resolve)
+    seen=[]
+    def respond(request):
+        seen.append(request.headers['Host'])
+        return httpx.Response(302,headers={'location':'https://other.example/'})
+    tools=WebTools(trusted,transport=httpx.MockTransport(respond))
+    with pytest.raises(WebToolError):
+        asyncio.run(tools.fetch('https://trusted.example/'))
+    assert seen==['trusted.example']
+
+
+def test_execution_mode_persists_across_roles(memory_trust_home):
+    from backend.api.settings import update_settings
+    from backend.runtime.runners import subtask_sandbox
+    update_settings(SettingsPatch(execution_permission_mode='full_access'))
+    assert storage.web_search_settings().full_access
+    for role in ('design','review','research'):
+        assert subtask_sandbox({'task_mode':role})=='read-only'
+    assert subtask_sandbox({'task_mode':'execute','_isolated_checkout':True})=='danger-full-access'
+    update_settings(SettingsPatch(execution_permission_mode='standard'))
+    assert subtask_sandbox({'task_mode':'execute','_isolated_checkout':True})!='danger-full-access'

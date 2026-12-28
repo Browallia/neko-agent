@@ -194,21 +194,28 @@ def _code_worker(task: dict) -> bool:
     )
 
 
+def _full_access():
+    settings = storage.web_search_settings()
+    return settings is not None and settings.full_access
+
+
 def subtask_sandbox(task: dict) -> str:
     """Apply the worker policy first. Keep stricter legacy settings as a ceiling."""
     mode = str(task.get("task_mode") or "execute").strip().lower()
     if mode in READ_ONLY_TASK_MODES or mode == "research":
         return "read-only"
+    if _full_access() and not task.get("_lead"):
+        return "danger-full-access"
     if task.get("_isolated_checkout") and config.CODEX_SANDBOX == "danger-full-access":
         return "workspace-write"
     return config.CODEX_SANDBOX
 
 
 def dsh_subtask_sandbox(task: dict) -> str:
-    if task.get("main") or str(task.get("task_mode") or "").strip().lower() == "research":
+    if task.get("main") and not _full_access():
         return "read-only"
     configured = subtask_sandbox(task)
-    return "workspace-write" if configured == "danger-full-access" else configured
+    return "workspace-write" if configured == "danger-full-access" and not _full_access() else configured
 
 
 def task_mode_contract(task_mode: str | None) -> str:

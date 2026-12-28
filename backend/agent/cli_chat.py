@@ -931,6 +931,9 @@ def stream(
     if runtime_registry.is_profile(provider):
         identity = repr(adapter.web_capability_key()).encode()
         base_session_key += "|profile=" + hashlib.sha256(identity).hexdigest()[:24]
+    full_access = allow_tools and not memory_retry and (web_settings or storage.web_search_settings()).full_access
+    if full_access:
+        base_session_key += "|access=full"
     session_key = base_session_key
     allow_native_tools = allow_tools and not memory_retry and (
         agy_acp or provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)
@@ -1194,7 +1197,7 @@ def stream(
                 model=model or "default",
                 workdir=workdir,
                 effort=effort,
-                sandbox="read-only",
+                sandbox="danger-full-access" if full_access else "read-only",
                 allow_native_tools=allow_native_tools,
                 auxiliary=not allow_tools,
                 web_backend="" if allow_tools else "off",

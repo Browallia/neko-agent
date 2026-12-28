@@ -2,6 +2,16 @@ import type keys from "../zh/settings.ts";
 
 export default {
   "模型与额度快捷入口": "Settings shortcuts",
+  "执行权限模式": "Execution permissions",
+  "标准模式": "Standard",
+  "完全访问": "Full access",
+  "主会话和代码任务可执行本机命令，减少操作确认。仅在可信环境启用。调研和评审仍为只读。": "Chat and coding tasks can run local commands with fewer confirmations. Use only in a trusted environment. Research and review remain read-only.",
+  "代码任务在隔离工作树中执行，敏感操作需确认。主会话与子任务默认可以联网。": "Coding tasks run in isolated worktrees. Sensitive actions require confirmation. Chat and workers have network access by default.",
+  "内置网页工具：内网与本机回环访问": "Built-in web tools: private network and loopback access",
+  "仅允许可信地址": "Trusted addresses only",
+  "允许所有内网与回环地址": "Allow private and loopback addresses",
+  "可信域名或 IP（逗号分隔，不含端口）": "Trusted names or IPs (comma-separated, without ports)",
+  "恢复自动轮转（窗口的 70%）": "Restore automatic rotation (70% of window)",
   "运行统计": "Usage",
   "主会话模型": "Chat model",
   "回复节奏": "Reply timing",

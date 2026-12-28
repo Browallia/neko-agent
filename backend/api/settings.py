@@ -175,6 +175,9 @@ class SettingsPatch(BaseModel):
     budget_dreaming_tokens: int | None = Field(None, ge=1, le=100_000_000)
     budget_dreaming_calls: int | None = Field(None, ge=1, le=10_000)
     budget_dreaming_cloud_fallback: bool | None = None
+    execution_permission_mode: Literal["standard", "full_access"] | None = None
+    intranet_access: Literal["off", "allowlist", "allow_all"] | None = None
+    intranet_allowlist: str | None = Field(None, max_length=4096)
     web_search_mode: web_search_config.SearchMode | None = None
     web_search_provider: web_search_config.SearchProvider | None = None
     web_search_searxng_base_url: str | None = Field(None, max_length=2048)
@@ -224,10 +227,11 @@ def resolved_model(provider: str, override: str, settings: dict, *, routes=None)
 @router.patch("/api/settings")
 @router.put("/api/settings")
 def update_settings(body: SettingsPatch, request: Request = None):
-    if (body.stt_base_url is not None or body.stt_model is not None) and (
+    if (body.stt_base_url is not None or body.stt_model is not None or
+        body.model_fields_set.intersection({"execution_permission_mode", "intranet_access", "intranet_allowlist"})) and (
         request is not None and not request.app.state.authorize_update(request)
     ):
-        raise HTTPException(403, "请在主机上修改语音服务设置")
+        raise HTTPException(403, "请在主机上修改受保护设置")
     with preferences.ROUTE_LOCK:
         with storage.preference_transaction() as db:
             updated, chosen, override, routes, auto_provider, handoff, changed = _update_settings(body, db)
@@ -300,6 +304,11 @@ def _update_settings(body, db):
         if value is None:
             continue
         value = value.strip()
+        if key == "intranet_allowlist":
+            try:
+                value = ", ".join(web_search_config.trusted_hosts(value))
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
         if value and key == "web_search_searxng_base_url":
             try:
                 value = web_search_config.searxng_url(value)

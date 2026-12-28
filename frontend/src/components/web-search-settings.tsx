@@ -2,6 +2,9 @@ import { tr } from "../i18n/index.ts";
 import { useState } from "react";
 
 export type WebSearchPreferences = {
+  execution_permission_mode?: string;
+  intranet_access?: string;
+  intranet_allowlist?: string;
   web_search_mode?: string;
   web_search_provider?: string;
   web_search_searxng_base_url?: string;
@@ -18,6 +21,11 @@ export function WebSearchSettings({
   busy: boolean;
   save: (patch: Record<string, string>) => Promise<boolean>;
 }) {
+  const initialAccess = settings?.execution_permission_mode || "standard";
+  const initialLocal = settings?.intranet_access || (initialAccess === "full_access" ? "allow_all" : "off");
+  const [access, setAccess] = useState(initialAccess);
+  const [local, setLocal] = useState(initialLocal);
+  const [hosts, setHosts] = useState(settings?.intranet_allowlist || "");
   const [mode, setMode] = useState(settings?.web_search_mode ?? "auto");
   const [provider, setProvider] = useState(settings?.web_search_provider ?? "duckduckgo");
   const [url, setUrl] = useState(settings?.web_search_searxng_base_url ?? "");
@@ -34,6 +42,11 @@ export function WebSearchSettings({
       web_search_mode: mode,
       web_search_provider: provider,
     };
+    if (!clearKey && (access !== initialAccess || local !== initialLocal || hosts !== (settings?.intranet_allowlist || ""))) {
+      patch.execution_permission_mode = access;
+      patch.intranet_access = local;
+      patch.intranet_allowlist = hosts;
+    }
     if (editable && provider === "searxng") patch.web_search_searxng_base_url = url.trim();
     if (editable && usesKey && (key.trim() || clearKey)) patch[keyField] = clearKey ? "" : key.trim();
     if (await save(patch)) setKey("");
@@ -44,6 +57,30 @@ export function WebSearchSettings({
       event.preventDefault();
       void submit();
     }}>
+      <label>
+        <span>{tr("执行权限模式")}</span>
+        <select value={access} onChange={event => {
+          const next = event.target.value;
+          setAccess(next);
+          setLocal(next === "full_access" ? "allow_all" : "off");
+        }}>
+          <option value="standard">{tr("标准模式")}</option>
+          <option value="full_access">{tr("完全访问")}</option>
+        </select>
+      </label>
+      <p>{access === "full_access" ? tr("主会话和代码任务可执行本机命令，减少操作确认。仅在可信环境启用。调研和评审仍为只读。") : tr("代码任务在隔离工作树中执行，敏感操作需确认。主会话与子任务默认可以联网。")}</p>
+      <label>
+        <span>{tr("内置网页工具：内网与本机回环访问")}</span>
+        <select value={local} onChange={event => setLocal(event.target.value)}>
+          <option value="off">{tr("关闭")}</option>
+          <option value="allowlist">{tr("仅允许可信地址")}</option>
+          <option value="allow_all">{tr("允许所有内网与回环地址")}</option>
+        </select>
+      </label>
+      {local === "allowlist" && <label>
+        <span>{tr("可信域名或 IP（逗号分隔，不含端口）")}</span>
+        <input value={hosts} maxLength={4096} onChange={event => setHosts(event.target.value)} />
+      </label>}
       <label>
         <span>{tr("联网模式")}</span>
         <select value={mode} onChange={(event) => setMode(event.target.value)}>

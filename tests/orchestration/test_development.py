@@ -134,7 +134,7 @@ def test_native_command_protocol(repo, monkeypatch):
     cli = repo.parent / "fake-codex"
     cli.write_text("""#!/usr/bin/env python3
 import json, os, sys
-assert 'sandbox_workspace_write.network_access=true' not in sys.argv
+assert 'sandbox_workspace_write.network_access=true' in sys.argv
 assert os.environ['NEKO_SUBTASK_ID'] == '7'
 assert 'GH_TOKEN' not in os.environ
 for line in sys.stdin:

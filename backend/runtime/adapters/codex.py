@@ -586,9 +586,9 @@ class CodexAppServerAdapter:
         if turn.web_backend and not allow_native_tools and not turn.auxiliary:
             search_mode = "live" if turn.web_backend in ("native", "hybrid") else "disabled"
             argv.extend(["-c", f'web_search="{search_mode}"'])
-        if turn.isolated_checkout and allow_native_tools and turn.sandbox == "workspace-write":
-            # Do not inherit a user's broader network or extra write grants.
-            argv.extend(["-c", "sandbox_workspace_write.network_access=false",
+        if allow_native_tools and turn.sandbox == "workspace-write":
+            # Enable networking without expanding filesystem grants.
+            argv.extend(["-c", "sandbox_workspace_write.network_access=true",
                          "-c", "sandbox_workspace_write.writable_roots=[]"])
         if turn.owner_tools:
             if allow_native_tools or turn.web_mcp or not turn.app_mcp_context:
@@ -834,6 +834,8 @@ class CodexAppServerAdapter:
                     }
                 ],
             }
+            if turn.sandbox == "read-only" and turn.allow_native_tools and not turn.auxiliary and not turn.owner_tools:
+                turn_params["sandboxPolicy"] = {"type": "readOnly", "networkAccess": True}
             if include_image:
                 turn_params["input"].extend(
                     {"type": "image", "url": f"data:{mime};base64,{data}"}

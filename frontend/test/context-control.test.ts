@@ -182,3 +182,13 @@ test("clearing the cap restores automatic rotation and permits idle-only changes
     { context_rotate_max_tokens: null, context_idle_rotate_hours: 6 },
   ]);
 });
+
+test("saved limits can be reset in one click", async (t) => {
+  const { render } = mount(t);
+  const writes: unknown[] = [];
+  render({ onSaveSettings: async patch => { writes.push(patch); } });
+  const reset = document.querySelector<HTMLButtonElement>(".cc-settings button")!;
+  assert.match(reset.textContent, /70%/);
+  await act(async () => reset.click());
+  assert.deepEqual(writes, [{ context_rotate_max_tokens: null, context_idle_rotate_hours: 4 }]);
+});

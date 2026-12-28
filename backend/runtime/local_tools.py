@@ -867,7 +867,7 @@ class LocalTools:
         profile = r"""
 (version 1)
 (deny default)
-(allow process-exec process-fork sysctl-read)
+(allow process-exec process-fork sysctl-read network-outbound)
 (allow file-read-metadata)
 (allow file-read* (literal "/") (subpath "/System") (subpath "/bin")
   (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/libexec")
