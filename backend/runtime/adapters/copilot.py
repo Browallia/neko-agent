@@ -1107,9 +1107,14 @@ async def shutdown() -> None:
 
 @asynccontextmanager
 async def _connection(
-    turn: RuntimeTurn, cancel: asyncio.Event | None
+    turn: RuntimeTurn, cancel: asyncio.Event | None, *, allow_pool: bool = True
 ) -> AsyncIterator[Connection]:
-    if turn.main_session and _main_connection is not None and asyncio.get_running_loop() is _main_loop:
+    if (
+        allow_pool
+        and turn.main_session
+        and _main_connection is not None
+        and asyncio.get_running_loop() is _main_loop
+    ):
         async with _main_connection.lease(turn, cancel) as current:
             yield current
         return
@@ -1542,6 +1547,8 @@ class CopilotAcpAdapter:
         self, turn: RuntimeTurn, cancel_event: asyncio.Event | None = None
     ) -> AsyncIterator[RuntimeEvent]:
         desktop_bridge = copilot_desktop_bridge.bridge()
+        if not turn.auxiliary and desktop_bridge.is_configured() and not desktop_bridge.is_main_online():
+            await desktop_bridge.try_wake_desktop()
         if desktop_bridge.can_handle(turn):
             emitted_output = False
             try:
@@ -1555,10 +1562,12 @@ class CopilotAcpAdapter:
                 if emitted_output:
                     raise
                 logger.warning(
-                    "Copilot Desktop 桥接不可用，自动回落到隔离 copilot --acp：%s", exc
+                    "Copilot Desktop 桥接不可用，自动回落到同 UUID 无头 copilot --acp：%s", exc
                 )
+        iso_home = config.resolve_copilot_home()
+        turn, mirrored_sid = desktop_bridge.prepare_headless_unified_session(turn, iso_home)
         try:
-            async with _connection(turn, cancel_event) as current:
+            async with _connection(turn, cancel_event, allow_pool=not mirrored_sid) as current:
                 resumed = False
                 try:
                     sid = await wait_or_cancel(
@@ -1758,3 +1767,6 @@ class CopilotAcpAdapter:
             if "auth" in msg.lower():
                 raise RuntimeFailure("GitHub Copilot 尚未登录，请先运行 `copilot login`") from None
             raise RuntimeFailure(f"Copilot ACP 会话失败：{msg}") from None
+        finally:
+            if mirrored_sid:
+                desktop_bridge.commit_headless_unified_session(mirrored_sid, iso_home)

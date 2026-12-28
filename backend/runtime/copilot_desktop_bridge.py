@@ -28,16 +28,20 @@ import hashlib
 import json
 import logging
 import mimetypes
+import os
+import re
 import secrets
+import subprocess
+import sys
 import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from backend.core import config, fs_security
+from backend.core import config, fs_security, process_control
 from backend.runtime import app_mcp, copilot_catalog
 from backend.runtime.adapters.base import (
     RuntimeEvent,
@@ -55,6 +59,67 @@ _SPAWN_TIMEOUT_SECONDS = 45.0
 _TURN_IDLE_TIMEOUT_SECONDS = 900.0
 _MAX_BUFFERED_EVENTS = 500
 _THINKING_PROGRESS_INTERVAL = 4.0
+_WAKE_COOLDOWN_SECONDS = 30.0
+_INUSE_LOCK_RE = re.compile(r"^inuse\.(\d+)\.(?:lock|hold)$", re.IGNORECASE)
+
+
+def _desktop_session_dir(session_id: str) -> Path:
+    return (Path.home() / ".copilot" / "session-state" / session_id).resolve()
+
+
+def _desktop_session_locked_by_live_process(session_dir: Path) -> bool:
+    if not session_dir.is_dir():
+        return False
+    try:
+        for entry in session_dir.iterdir():
+            m = _INUSE_LOCK_RE.match(entry.name)
+            if not m:
+                continue
+            pid = int(m.group(1))
+            if process_control.pid_exists(pid):
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _read_workspace_cwd(session_dir: Path) -> str:
+    wy = session_dir / "workspace.yaml"
+    if not wy.is_file() or fs_security.is_symlink_or_reparse(wy):
+        return ""
+    try:
+        for line in wy.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("cwd:"):
+                raw = line.split(":", 1)[1].strip().strip("'\"").removeprefix("\\\\?\\")
+                if raw and Path(raw).is_dir():
+                    return raw
+                break
+    except OSError:
+        pass
+    return ""
+
+
+def _sync_session_dir(src: Path, dst: Path) -> None:
+    """Mirror a single Copilot session directory excluding live process lock files."""
+    if not src.is_dir():
+        return
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in src.iterdir():
+        if item.name.startswith("inuse.") or item.name.endswith((".lock", ".hold")):
+            continue
+        if fs_security.is_symlink_or_reparse(item):
+            continue
+        target = dst / item.name
+        if item.is_dir():
+            _sync_session_dir(item, target)
+        elif item.is_file():
+            try:
+                data = item.read_bytes()
+                tmp = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
+                tmp.write_bytes(data)
+                os.replace(tmp, target)
+            except OSError:
+                logger.warning("同步 Copilot 会话文件失败: %s", item.name, exc_info=True)
 
 _DESKTOP_BUILTIN_TOOLS = frozenset(
     {
@@ -290,6 +355,9 @@ class CopilotDesktopBridge:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._enabled: bool = True
+        self._auto_wake_desktop: bool = True
+        self._strict_single_session: bool = True
+        self._last_wake_ts: float = 0.0
         self._main_session_id: str = ""
         self._subtask_sessions: dict[str, str] = {}
         self._session_to_subtask: dict[str, str] = {}
@@ -307,6 +375,8 @@ class CopilotDesktopBridge:
                 return
             self._loaded_root = root
             self._enabled = True
+            self._auto_wake_desktop = True
+            self._strict_single_session = True
             self._main_session_id = ""
             self._subtask_sessions = {}
             self._session_to_subtask = {}
@@ -321,6 +391,10 @@ class CopilotDesktopBridge:
                 return
             if isinstance(raw.get("enabled"), bool):
                 self._enabled = raw["enabled"]
+            if isinstance(raw.get("auto_wake_desktop"), bool):
+                self._auto_wake_desktop = raw["auto_wake_desktop"]
+            if isinstance(raw.get("strict_single_session"), bool):
+                self._strict_single_session = raw["strict_single_session"]
             if isinstance(raw.get("main_session_id"), str):
                 self._main_session_id = raw["main_session_id"].strip()
             subs = raw.get("subtask_sessions")
@@ -338,6 +412,8 @@ class CopilotDesktopBridge:
             path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "enabled": self._enabled,
+                "auto_wake_desktop": self._auto_wake_desktop,
+                "strict_single_session": self._strict_single_session,
                 "main_session_id": self._main_session_id,
                 "subtask_sessions": dict(self._subtask_sessions),
             }
@@ -352,6 +428,8 @@ class CopilotDesktopBridge:
         *,
         enabled: bool | None = None,
         main_session_id: str | None = None,
+        auto_wake_desktop: bool | None = None,
+        strict_single_session: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             self._ensure_loaded()
@@ -359,6 +437,10 @@ class CopilotDesktopBridge:
                 self._enabled = bool(enabled)
             if main_session_id is not None:
                 self._main_session_id = main_session_id.strip()
+            if auto_wake_desktop is not None:
+                self._auto_wake_desktop = bool(auto_wake_desktop)
+            if strict_single_session is not None:
+                self._strict_single_session = bool(strict_single_session)
             self._save_config()
             return self.status()
 
@@ -368,12 +450,121 @@ class CopilotDesktopBridge:
             connected = sorted(sid for sid, qs in self._streams.items() if qs)
             return {
                 "enabled": self._enabled,
+                "auto_wake_desktop": self._auto_wake_desktop,
+                "strict_single_session": self._strict_single_session,
                 "main_session_id": self._main_session_id,
                 "main_online": self.is_main_online(),
                 "connected_sessions": connected,
                 "subtask_sessions": dict(self._subtask_sessions),
                 "active_turns": sorted(self._active_turns.keys()),
             }
+
+    def is_configured(self) -> bool:
+        with self._lock:
+            self._ensure_loaded()
+            return self._enabled and bool(self._main_session_id)
+
+    async def try_wake_desktop(self, *, wait_seconds: float = 6.0) -> bool:
+        """Launch `ghapp://sessions/<main_session_id>` when Desktop is closed so it reconnects."""
+        if self.is_main_online():
+            return True
+        with self._lock:
+            self._ensure_loaded()
+            if not (self._enabled and self._main_session_id and self._auto_wake_desktop):
+                return False
+            now = time.monotonic()
+            if (now - self._last_wake_ts) < _WAKE_COOLDOWN_SECONDS:
+                return False
+            self._last_wake_ts = now
+            url = f"ghapp://sessions/{self._main_session_id}"
+
+        def _open_deep_link() -> bool:
+            try:
+                if sys.platform == "win32":
+                    os.startfile(url)  # type: ignore[attr-defined]
+                    return True
+                cmd = ["open", url] if sys.platform == "darwin" else ["xdg-open", url]
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+            except OSError:
+                return False
+
+        launched = await asyncio.to_thread(_open_deep_link)
+        if not launched:
+            return False
+        deadline = time.monotonic() + max(0.5, wait_seconds)
+        while time.monotonic() < deadline:
+            if self.is_main_online():
+                return True
+            await asyncio.sleep(0.3)
+        return self.is_main_online()
+
+    def prepare_headless_unified_session(
+        self, turn: RuntimeTurn, isolated_home: Path
+    ) -> tuple[RuntimeTurn, str]:
+        """Ensure headless CLI fallback resumes the EXACT same Desktop session UUID (no split-brain)."""
+        if turn.auxiliary:
+            return turn, ""
+        with self._lock:
+            self._ensure_loaded()
+            if not (self._enabled and self._main_session_id):
+                return turn, ""
+            if turn.main_session:
+                canonical_sid = self._main_session_id
+            else:
+                canonical_sid = ""
+                if turn.session_id and turn.session_id in self._session_to_subtask:
+                    canonical_sid = turn.session_id
+                elif turn.subtask_id is not None:
+                    canonical_sid = self._subtask_sessions.get(str(turn.subtask_id), "")
+            strict = self._strict_single_session
+
+        if not canonical_sid:
+            if strict:
+                raise RuntimeFailure(
+                    "Copilot 桌面端未在线且无法自动唤醒。为保证主/子会话全局唯一（防止产生分裂的孤立子会话），"
+                    "新建子任务需待桌面端上线；主会话与已有子任务仍可在同一 UUID 上无头继续执行。"
+                )
+            return turn, ""
+
+        desktop_dir = _desktop_session_dir(canonical_sid)
+        if not desktop_dir.is_dir():
+            if strict:
+                raise RuntimeFailure(
+                    f"未找到桌面端会话目录 {canonical_sid}，已阻止新建分裂会话。"
+                )
+            return turn, ""
+        if _desktop_session_locked_by_live_process(desktop_dir):
+            raise RuntimeFailure(
+                "Copilot 桌面端正在占用该会话文件锁但桥接未连接，请点开桌面端「Neko 主会话」恢复连接，避免双写冲突。"
+            )
+
+        iso_dir = isolated_home / "session-state" / canonical_sid
+        _sync_session_dir(desktop_dir, iso_dir)
+        ws_cwd = _read_workspace_cwd(desktop_dir)
+        updated = replace(
+            turn,
+            session_id=canonical_sid,
+            require_session=True,
+            workdir=ws_cwd or turn.workdir,
+        )
+        return updated, canonical_sid
+
+    def commit_headless_unified_session(
+        self, canonical_sid: str, isolated_home: Path
+    ) -> bool:
+        """Mirror headless CLI updates on the canonical UUID back into Desktop's session-state."""
+        if not canonical_sid:
+            return False
+        desktop_dir = _desktop_session_dir(canonical_sid)
+        iso_dir = isolated_home / "session-state" / canonical_sid
+        if not iso_dir.is_dir() or not desktop_dir.is_dir():
+            return False
+        if _desktop_session_locked_by_live_process(desktop_dir):
+            logger.warning("提交无头同步时检测到桌面端已重新占用会话 %s，已跳过回写以防冲突", canonical_sid)
+            return False
+        _sync_session_dir(iso_dir, desktop_dir)
+        return True
 
     def is_main_online(self) -> bool:
         with self._lock:

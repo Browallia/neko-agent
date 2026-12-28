@@ -32,6 +32,8 @@ def _require_loopback(request: Request) -> None:
 class BridgeConfigBody(BaseModel):
     enabled: bool | None = None
     main_session_id: str | None = Field(default=None, max_length=128)
+    auto_wake_desktop: bool | None = None
+    strict_single_session: bool | None = None
 
 
 class BridgeHelloBody(BaseModel):
@@ -81,6 +83,8 @@ def bridge_configure(body: BridgeConfigBody, request: Request):
     return copilot_desktop_bridge.bridge().configure(
         enabled=body.enabled,
         main_session_id=body.main_session_id,
+        auto_wake_desktop=body.auto_wake_desktop,
+        strict_single_session=body.strict_single_session,
     )
 
 

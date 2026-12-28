@@ -381,3 +381,67 @@ async def test_full_cli_parity_tools_context_attachments_usage_and_permissions(t
         assert idle_perm["handled"] is False
     finally:
         br.unregister_stream("main-parity", q)
+
+
+def test_unified_single_session_headless_mirror_and_strict_subtask_guard(tmp_path, monkeypatch):
+    import os
+
+    from backend.runtime.adapters.base import RuntimeFailure
+
+    home = tmp_path / "agent_home"
+    br = _fresh_bridge(home, monkeypatch)
+    br.configure(
+        enabled=True,
+        main_session_id="canonical-main-uuid",
+        strict_single_session=True,
+    )
+
+    desktop_root = tmp_path / "fake_desktop_ss"
+    canon_dir = desktop_root / "canonical-main-uuid"
+    canon_dir.mkdir(parents=True)
+    ws_dir = tmp_path / "chat_ws"
+    ws_dir.mkdir()
+    (canon_dir / "events.jsonl").write_text('{"type":"session.start"}\n', encoding="utf-8")
+    (canon_dir / "workspace.yaml").write_text(f"cwd: {ws_dir}\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        copilot_desktop_bridge,
+        "_desktop_session_dir",
+        lambda sid: desktop_root / sid,
+    )
+
+    iso_home = home / "native" / "copilot"
+    main_turn = RuntimeTurn(
+        messages=[{"role": "user", "content": "Offline phone message"}],
+        workdir=str(tmp_path),
+        main_session=True,
+    )
+    updated, mirrored_sid = br.prepare_headless_unified_session(main_turn, iso_home)
+    assert mirrored_sid == "canonical-main-uuid"
+    assert updated.session_id == "canonical-main-uuid"
+    assert updated.require_session is True
+    assert updated.workdir == str(ws_dir)
+
+    # Simulate headless CLI appending a new event on the exact same UUID and committing back.
+    iso_events = iso_home / "session-state" / "canonical-main-uuid" / "events.jsonl"
+    iso_events.write_text(
+        iso_events.read_text(encoding="utf-8") + '{"type":"assistant.message"}\n',
+        encoding="utf-8",
+    )
+    assert br.commit_headless_unified_session("canonical-main-uuid", iso_home) is True
+    assert "assistant.message" in (canon_dir / "events.jsonl").read_text(encoding="utf-8")
+
+    # Strict single-session mode refuses to create a split-brain brand-new subtask while Desktop is closed.
+    new_subtask = RuntimeTurn(
+        messages=[{"role": "user", "content": "Brand new task"}],
+        workdir=str(tmp_path),
+        main_session=False,
+        subtask_id=99,
+    )
+    with pytest.raises(RuntimeFailure, match="全局唯一"):
+        br.prepare_headless_unified_session(new_subtask, iso_home)
+
+    # Active Desktop lock on canonical session refuses concurrent headless write.
+    (canon_dir / f"inuse.{os.getpid()}.lock").write_text("", encoding="utf-8")
+    with pytest.raises(RuntimeFailure, match="文件锁"):
+        br.prepare_headless_unified_session(main_turn, iso_home)
