@@ -112,5 +112,5 @@ test("progress counts paused budget, done, failed and cancelled separately for t
     counts: { running: 0, queued: 0, waiting_approval: 0, paused_budget: 1, done: 2, failed: 1, cancelled: 1 },
     completedFraction: 2 / 5,
   });
-  assert.equal(boardStatusLabels[active.rows[0].task.status], "达到上限，已暂停");
+  assert.equal(boardStatusLabels[active.rows[0].task.status], "已达到 Token 消耗保护上限");
 });
