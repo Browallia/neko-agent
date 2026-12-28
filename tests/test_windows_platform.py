@@ -161,7 +161,7 @@ def test_windows_interface_addresses_and_pairing(monkeypatch):
         lambda: [
             ("vEthernet (WSL)", ipaddress.ip_address("172.24.0.1")),
             ("FlClash", ipaddress.ip_address("198.18.0.1")),
-            ("WLAN", ipaddress.ip_address("192.168.1.13")),
+            ("WLAN", ipaddress.ip_address("192.168.1.25")),
         ],
     )
     endpoints = network_addresses.pairing_addresses(
@@ -169,7 +169,7 @@ def test_windows_interface_addresses_and_pairing(monkeypatch):
     )
     assert endpoints["lan_reachable"] is True
     assert endpoints["endpoints"] == [
-        {"url": "http://192.168.1.13:8000/", "label": "192.168.1.13:8000", "scope": "lan"}
+        {"url": "http://192.168.1.25:8000/", "label": "192.168.1.25:8000", "scope": "lan"}
     ]
 
 
