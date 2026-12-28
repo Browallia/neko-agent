@@ -742,3 +742,109 @@ def test_git_failure_after_restore_leaves_recoverable_revision(env_home, client,
         assert wiki.reconcile_mirror(db)
         assert wiki.page(db, page["id"])["conclusions"] == page["conclusions"]
     assert not wiki.path(obsolete).exists()
+
+
+def test_guardian_requires_action_and_relevant_page_and_reserves_once(env_home):  # noqa: F811
+    from backend.knowledge.guardian import evaluate_guardian
+
+    with storage.database() as db:
+        page = wiki.compile_to_wiki(db, "原则：不要追高", "stock", "星河科技")
+        pid = page["id"]
+        db.execute("UPDATE wiki_pages SET conflict_note=?,entities_json=? WHERE id=?",
+                   ("仓位上限从两成调整到三成", '["北辰基金"]', pid))
+        for text in ("星河科技今天有消息", "星河科技追高是什么意思？", "星河科技仓位上限发布记录", "请总结星河科技仓位上限",
+                     "星河科技我决定改用蓝色封面", "星河科技我不会追高", "另一家公司我要追高"):
+            assert evaluate_guardian(db, text, "stock") is None
+        first = evaluate_guardian(db, "我决定调整星河科技仓位上限", None)
+        assert first["kind"] == "conflict" and "两成" in first["message"]
+        assert evaluate_guardian(db, "北辰基金我要追高", "stock") is None
+    with storage.database() as db:
+        db.execute("UPDATE wiki_guardian_state SET shown_at=unixepoch()-86400")
+        warning = evaluate_guardian(db, "北辰基金我要追高", "work")
+        assert warning["kind"] == "rule" and "不要追高" in warning["message"]
+        assert warning["fingerprint"] == first["fingerprint"]
+        db.execute("UPDATE wiki_pages SET discipline_rule='不要满仓' WHERE id=?", (pid,))
+        changed = evaluate_guardian(db, "星河科技我要满仓", "stock")
+        assert changed["fingerprint"] != warning["fingerprint"]
+
+
+@pytest.mark.parametrize("lock", ["none", "manual_body"])
+def test_ack_conflict_is_guarded_idempotent_and_preserves_lock(client, lock):  # noqa: F811
+    from backend.knowledge.guardian import evaluate_guardian
+
+    with storage.database() as db:
+        pid = wiki.compile_to_wiki(db, "原则：不要追高", "stock", "星河科技")["id"]
+        db.execute("UPDATE wiki_pages SET conflict_note='仓位上限变化',edit_lock=? WHERE id=?", (lock, pid))
+        before = wiki.page(db, pid)
+        guard = evaluate_guardian(db, "星河科技我决定修改仓位上限", "stock")
+        mid = db.execute("""INSERT INTO messages(content,reply,created_at,guardian,archived) VALUES('test','',?,?,0)""",
+                         (wiki.now(), wiki.dump(guard))).lastrowid
+    path = f"/api/wiki/{pid}/resolve-conflict"
+    assert client.post(path, json={"fingerprint": "0" * 16}).status_code == 409
+    assert wiki.read_page(pid)["conflict_note"]
+    for _ in range(2):
+        response = client.post(path, json={"fingerprint": guard["fingerprint"]})
+        assert response.status_code == 200, response.text
+        saved = response.json()
+        assert saved["conflict_note"] == ""
+        for field in ("edit_lock", "conclusions", "content_hash", "discipline_rule", "source", "timeline"):
+            assert saved[field] == before[field]
+    with storage.database() as db:
+        assert db.execute("SELECT guardian FROM messages WHERE id=?", (mid,)).fetchone()[0] is None
+        assert not wiki.active_conflict(db, pid, saved["discipline_rule"], before["conflict_note"])
+        assert wiki.active_conflict(db, pid, saved["discipline_rule"], "新的冲突")
+        assert not any(x["code"] == "conflict" for x in client.get("/api/wiki/lint").json()["issues"])
+
+
+def test_guardian_rule_only_ack_and_english(client):  # noqa: F811
+    from backend.knowledge.guardian import evaluate_guardian
+
+    storage.set_settings({"ui_locale": "en"})
+    with storage.database() as db:
+        pid = wiki.compile_to_wiki(db, "rule: Never deploy directly", "work", "Atlas")["id"]
+        assert evaluate_guardian(db, "Explain how to deploy directly on Atlas", None) is None
+        guard = evaluate_guardian(db, "I will deploy directly on Atlas", None)
+        assert "Principle" in guard["message"]
+    result = client.post(f"/api/wiki/{pid}/resolve-conflict", json={"fingerprint": guard["fingerprint"]})
+    assert result.json()["edit_lock"] == "none"
+    storage.init()
+    with storage.database() as db:
+        db.execute("UPDATE wiki_guardian_state SET shown_at=unixepoch()-90000")
+        assert evaluate_guardian(db, "I will deploy directly on Atlas", None) is None
+
+
+def test_incremental_and_structured_merge_drop_old_conflict(env_home):  # noqa: F811
+    with storage.database() as db:
+        pid = wiki.compile_to_wiki(db, "原则：不要追高", "stock", "星河科技")["id"]
+    with storage.database() as db:
+        db.execute("UPDATE wiki_pages SET conflict_note='旧冲突' WHERE id=?", (pid,))
+        merged = wiki.compile_to_wiki(db, "新资料无反转", "stock", "星河科技", wiki_page_id=pid,
+                                      conclusions="新的结论")
+        assert merged["conflict_note"] == ""
+        changed = wiki.compile_to_wiki(db, "我决定追高", "stock", "星河科技", wiki_page_id=pid)
+        assert changed["conflict_note"] and "旧冲突" not in changed["conflict_note"]
+        source = wiki.compile_to_wiki(db, "补充资料", "stock", "补充")
+        result = wiki.merge_wiki_pages(db, source["id"], pid, merged={**merged, "evolution_delta": "新资料"})
+        assert not result["conflict_note"]
+
+
+def test_guardian_concurrent_chat_reservation_and_rule_opt_out(client):  # noqa: F811
+    from concurrent.futures import ThreadPoolExecutor
+
+    from backend import app as web
+
+    with storage.database() as db:
+        pid = wiki.compile_to_wiki(db, "原则：不要追高", "stock", "星河科技")["id"]
+        db.execute("UPDATE wiki_pages SET conflict_note='仓位上限变化' WHERE id=?", (pid,))
+
+    def send(_):
+        return web.save("我决定买入星河科技", "test", [], None, None)[0]["guardian"]
+
+    with ThreadPoolExecutor(2) as pool:
+        guards = [g for g in pool.map(send, range(2)) if g]
+    assert len(guards) == 1 and guards[0]["kind"] == "rule"
+    result = client.post(f"/api/wiki/{pid}/resolve-conflict", json={
+        "fingerprint": guards[0]["fingerprint"], "mute_rule": True,
+    })
+    assert result.json()["conflict_note"] == ""
+    assert send(None) is None

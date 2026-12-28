@@ -352,6 +352,7 @@ def page(db, pid):
     graph = wiki_engine.neighbors(db, pid)
     item["links"] = graph["outgoing"]
     item["backlinks"] = graph["incoming"]
+    item["guardian_fingerprint"] = guardian_fingerprint(item["discipline_rule"], item["conflict_note"])
     return item
 
 
@@ -779,6 +780,21 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
+def guardian_fingerprint(rule, note):
+    return digest(dump([" ".join((v or "").split()) for v in (rule, note)]))
+
+
+def active_conflict(db, pid, rule, note):
+    """Only newly detected, unconfirmed conflicts belong on the live page."""
+    note = (note or "").strip()
+    if note and pid and db.execute(
+        """SELECT 1 FROM wiki_guardian_state WHERE page_id=? AND fingerprint=?
+           AND confirmed_at IS NOT NULL""", (pid, guardian_fingerprint(rule, note)),
+    ).fetchone():
+        return ""
+    return note
+
+
 def heading(text):
     symbol = market_symbol(text)
     if symbol:
@@ -841,6 +857,48 @@ class Edit(Body):
         if self.review_after:
             self.review_after = date.fromisoformat(self.review_after).isoformat()
         return self
+
+
+class ResolveConflict(Body):
+    mute_rule: bool = False
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{16}$")
+
+
+@api.post("/wiki/{page_id}/resolve-conflict")
+def resolve_conflict(page_id: int, body: ResolveConflict):
+    from backend.core import i18n
+
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        current = page(db, page_id)
+        if current["guardian_fingerprint"] != body.fingerprint:
+            if db.execute("""SELECT 1 FROM wiki_guardian_state WHERE page_id=? AND fingerprint=?
+                             AND confirmed_at IS NOT NULL""", (page_id, body.fingerprint)).fetchone():
+                return current
+            raise HTTPException(409, "The page changed. Review the latest version." if i18n.ui_locale(db) == "en"
+                                else "专页已更新，请核对最新内容。")
+        fingerprints = {body.fingerprint}
+        if body.mute_rule and current["discipline_rule"]:
+            # Clearing the note changes the composite fingerprint. Keep the explicit
+            # rule opt-out, but never mute a rule just because its note was reviewed.
+            fingerprints.add(guardian_fingerprint(current["discipline_rule"], ""))
+        db.executemany(
+            """INSERT INTO wiki_guardian_state(page_id,fingerprint,confirmed_at)
+               VALUES(?,?,unixepoch()) ON CONFLICT(page_id,fingerprint) DO UPDATE SET
+               confirmed_at=coalesce(confirmed_at,excluded.confirmed_at)""",
+            [(page_id, value) for value in fingerprints],
+        )
+        if current["conflict_note"]:
+            # Acknowledgement is not a body edit, including for already protected pages.
+            update(db, "wiki_pages", "id", page_id, {"conflict_note": "", "updated_at": now()})
+            export(db, f"核对 #{page_id}")
+        for row in db.execute("""UPDATE messages SET guardian=NULL WHERE guardian IS NOT NULL
+                AND CASE WHEN json_valid(guardian) THEN json_extract(guardian,'$.wiki_page_id')=? END
+                RETURNING id""", (page_id,)):
+            db.notify("message", row[0])
+        db.notify("wiki", page_id)
+        db.notify("briefing")
+        return page(db, page_id)
 
 
 @api.put("/wiki/{page_id}")
@@ -928,7 +986,7 @@ def merge_wiki_pages(
         "raw_refs_json": dump(legacy_refs(sources)),
         "source": "manual" if "manual" in (dst["source"], src["source"]) else dst["source"],
         "pinned": int(bool(dst["pinned"] or src["pinned"])), "updated_at": stamp,
-        "conflict_note": merged["conflict_note"] or dst["conflict_note"],
+        "conflict_note": active_conflict(db, target_id, merged["discipline_rule"], merged.get("conflict_note")),
     })
 
     # Re-point decision echoes before the source page is removed.

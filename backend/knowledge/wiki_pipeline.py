@@ -539,9 +539,13 @@ def _persist(db, event, existing, space, slug, title, stamp, content, raw, path,
     protected = old.get("edit_lock") == "manual_body"
     source_only = bool(protected or (existing and not body and event.kind != "echo_review"))
     delta = _text(distillation, "evolution_delta")
-    conflict = _text(distillation, "conflict_note") or old.get("conflict_note", "")
-    if existing and wiki.contrary(old["discipline_rule"] + " " + old["summary"], content):
-        previous = old["discipline_rule"] or old["summary"]
+    conflict = _text(distillation, "conflict_note")
+    previous = old.get("discipline_rule") or ""
+    if not previous and existing and any(
+        prior in (old["summary"] or "") and reversal in content for prior, reversal in (("看多", "看空"), ("看空", "看多"))
+    ):
+        previous = old["summary"]
+    if previous and wiki.contrary(previous, content):
         conflict = conflict or (f"Check for a conflict with the previous entry: “{previous}”." if en
                                 else f"此前「{previous}」与本次资料可能冲突，请核对。")
     if source_only or (existing and event.kind == "echo_review"):
@@ -590,7 +594,7 @@ def _persist(db, event, existing, space, slug, title, stamp, content, raw, path,
         "entities_json": wiki.dump(list(dict.fromkeys([*old.get("entities", []), *entities]))),
         "sources_json": wiki.dump(sources), "raw_refs_json": wiki.dump(wiki.legacy_refs(sources)),
         "timeline_json": wiki.dump([*old.get("timeline", []), entry]),
-        "conflict_note": conflict, "updated_at": stamp,
+        "updated_at": stamp,
     }
     if not source_only:
         body = wiki_engine._demote_headings(body)
@@ -610,6 +614,7 @@ def _persist(db, event, existing, space, slug, title, stamp, content, raw, path,
             "INSERT INTO wiki_pages(space_slug,slug,title,source) VALUES(?,?,?,?)",
             (space, slug, title, event.kind),
         ).lastrowid
+    patch["conflict_note"] = wiki.active_conflict(db, pid, patch.get("discipline_rule", rule), conflict)
     wiki.update(db, "wiki_pages", "id", pid, patch)
     if path.startswith("memory/raw/"):
         _save_raw(db, PurePosixPath(path).name, f"# {title}\n\n{stamp}\n\n{raw}\n")

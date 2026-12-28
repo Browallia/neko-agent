@@ -843,6 +843,10 @@ def init():
           source TEXT NOT NULL DEFAULT 'manual',
           pinned INTEGER NOT NULL DEFAULT 0,
           UNIQUE(space_slug,slug));
+        CREATE TABLE IF NOT EXISTS wiki_guardian_state(
+          page_id INTEGER NOT NULL REFERENCES wiki_pages(id) ON DELETE CASCADE,
+          fingerprint TEXT NOT NULL, shown_at INTEGER, confirmed_at INTEGER,
+          PRIMARY KEY(page_id,fingerprint));
         CREATE TABLE IF NOT EXISTS decision_echoes(
           id INTEGER PRIMARY KEY AUTOINCREMENT,message_id INTEGER REFERENCES messages(id),
           space_slug TEXT DEFAULT 'daily' REFERENCES spaces(slug),

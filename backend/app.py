@@ -947,8 +947,8 @@ def save(text, provider, attachments, reply_to, quoted_role, *, decision_reply=N
             active_ids = {s["slug"] for s in active_spaces}
             # Keep the explicit reminder hint, but leave other routing to the organizer.
             domain = "daily" if "daily" in active_ids and REMINDER.search(routing_text) else None
-            guard = evaluate_guardian(db, text, domain)
             db.execute("BEGIN IMMEDIATE")
+            guard = evaluate_guardian(db, text, domain)
             mid = db.execute(
                 """INSERT INTO messages(domain,content,reply,created_at,archived,
                 reply_to,quoted_role,quoted_text,guardian,mentions_json,steer_status) VALUES (?,?,'',?,0,?,?,?,?,?,'queued')""",
