@@ -49,3 +49,20 @@ test("voice settings send an explicit, minimal patch and surface host permission
   expect(el.textContent).toContain("请在主机上修改语音设置");
   expect(el.textContent).not.toContain("private diagnostic");
 });
+
+test("web settings follow a remote snapshot without resetting drafts on unrelated renders", async () => {
+  const { WebSearchSettings } = await import("../../src/components/web-search-settings");
+  const save = vi.fn();
+  const { el, render } = mount(<WebSearchSettings busy={false} save={save} />);
+  const settings = { execution_permission_mode: "full_access", intranet_access: "allowlist",
+    intranet_allowlist: "[::1]", web_search_mode: "builtin", web_search_provider: "searxng",
+    web_search_searxng_base_url: "https://search.example" };
+  render(<WebSearchSettings busy={false} settings={settings} save={save} />);
+  expect([...el.querySelectorAll("select")].map(s => s.value)).toEqual(["full_access", "allowlist", "builtin", "searxng"]);
+  const hosts = el.querySelector("input")!;
+  expect(hosts.value).toBe("[::1]");
+  expect(el.querySelector<HTMLInputElement>("input[type=url]")!.value).toBe("https://search.example");
+  edit(hosts, "trusted.example");
+  render(<WebSearchSettings busy={false} settings={{ ...settings }} save={save} />);
+  expect(hosts.value).toBe("trusted.example");
+});

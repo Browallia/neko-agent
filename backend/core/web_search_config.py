@@ -30,7 +30,8 @@ def trusted_hosts(value: str) -> tuple[str, ...]:
         if not item:
             continue
         try:
-            host = str(ipaddress.ip_address(item))
+            host = (str(ipaddress.IPv6Address(item[1:-1])) if item.startswith("[") and item.endswith("]")
+                    else str(ipaddress.ip_address(item)))
             if "%" in host:
                 raise ValueError
         except ValueError:

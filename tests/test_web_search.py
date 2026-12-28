@@ -14,6 +14,13 @@ from backend.runtime.web_routing import backend_for, prepare_turn, stream_with_w
 from backend.runtime.web_tools import WebToolError, WebTools
 
 
+@pytest.fixture(autouse=True)
+def isolated_web_limits(monkeypatch):
+    from backend.runtime import web_tools
+
+    monkeypatch.setattr(web_tools, "_limits", web_tools.WebLimits())
+
+
 def test_search_settings_precedence_and_secrets(monkeypatch, tmp_path):
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(
@@ -365,3 +372,57 @@ def test_execution_mode_persists_across_roles(memory_trust_home):
     assert subtask_sandbox({'task_mode':'execute','_isolated_checkout':True})=='danger-full-access'
     update_settings(SettingsPatch(execution_permission_mode='standard'))
     assert subtask_sandbox({'task_mode':'execute','_isolated_checkout':True})!='danger-full-access'
+
+
+@pytest.mark.parametrize("external", ["198.18.0.4", "1.1.1.1"])
+def test_intranet_grants_do_not_follow_public_redirects(monkeypatch, external):
+    async def resolve(loop, host, port, **kwargs):
+        ip = external if host == "outside.example" else "10.0.0.4"
+        return [(None, None, None, None, (ip, port))]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", resolve)
+    visited = []
+
+    def respond(req):
+        visited.append(req.url.host)
+        host = "outside" if len(visited) == 1 else "inside"
+        return httpx.Response(302, headers={"location": f"https://{host}.example/"})
+
+    tools = WebTools(WebSearchConfig(intranet_access="allow_all"), transport=httpx.MockTransport(respond))
+    with pytest.raises(WebToolError):
+        asyncio.run(tools.fetch("https://inside.example/"))
+    assert visited == ["10.0.0.4", external]
+
+
+def test_loopback_self_and_bracketed_ipv6(memory_trust_home):
+    from backend.core import config
+
+    assert web_search_config.trusted_hosts("[::1],::1") == ("::1",)
+    with pytest.raises(ValueError):
+        web_search_config.trusted_hosts("[::1]:9000")
+    runtime = config.ROOT / "runtime"
+    runtime.mkdir(exist_ok=True)
+    (runtime / "server.json").write_text(json.dumps({"port": 32109}))
+    tools = WebTools(WebSearchConfig(intranet_access="allow_all"), transport=httpx.MockTransport(lambda _: pytest.fail()))
+    for host in ("127.0.0.1", "[::1]", "[::ffff:127.0.0.1]"):
+        with pytest.raises(WebToolError, match="Neko"):
+            asyncio.run(tools.fetch(f"http://{host}:32109/"))
+
+
+@pytest.mark.parametrize("ip", ["127.0.0.1", "192.168.1.2", "1.1.1.1", "fd00:ec2::254", "169.254.2.1", "224.0.0.1", "::"])
+def test_configured_searxng_only_pins_configured_endpoint(monkeypatch, ip):
+    async def resolve(*args, **kwargs):
+        return [(None, None, None, None, (ip, 31234))]
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", resolve)
+    def respond(request):
+        assert request.url.host == ip and request.url.port == 31234
+        assert request.headers["host"] == "search.example:31234"
+        return httpx.Response(200, json={"results": []})
+    config = WebSearchConfig(provider="searxng", searxng_base_url="http://search.example:31234")
+    tools = WebTools(config, transport=httpx.MockTransport(respond))
+    if ip in ("127.0.0.1", "192.168.1.2", "1.1.1.1"):
+        assert asyncio.run(tools.search("query"))["results"] == []
+    else:
+        with pytest.raises(WebToolError):
+            asyncio.run(tools.search("query"))
+    with pytest.raises(WebToolError):
+        asyncio.run(tools.fetch(config.searxng_base_url))

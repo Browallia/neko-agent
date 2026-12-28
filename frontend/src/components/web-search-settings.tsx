@@ -1,5 +1,5 @@
 import { tr } from "../i18n/index.ts";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 export type WebSearchPreferences = {
   execution_permission_mode?: string;
@@ -30,6 +30,18 @@ export function WebSearchSettings({
   const [provider, setProvider] = useState(settings?.web_search_provider ?? "duckduckgo");
   const [url, setUrl] = useState(settings?.web_search_searxng_base_url ?? "");
   const [key, setKey] = useState("");
+  // Reconcile changed server values, not each new snapshot object or unrelated setting.
+  useEffect(() => {
+    setAccess(initialAccess);
+    setLocal(initialLocal);
+    setHosts(settings?.intranet_allowlist || "");
+  }, [initialAccess, initialLocal, settings?.intranet_allowlist]);
+  useEffect(() => {
+    setMode(settings?.web_search_mode ?? "auto");
+    setProvider(settings?.web_search_provider ?? "duckduckgo");
+    setUrl(settings?.web_search_searxng_base_url ?? "");
+    setKey("");
+  }, [settings?.web_search_mode, settings?.web_search_provider, settings?.web_search_searxng_base_url]);
   const keyField = provider === "tavily" ? "web_search_tavily_api_key" : "web_search_brave_api_key";
   const hasKey = provider === "tavily"
     ? settings?.web_search_tavily_api_key_configured

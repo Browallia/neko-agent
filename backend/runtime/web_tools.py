@@ -3,6 +3,7 @@
 import asyncio
 import ipaddress
 import json
+import os
 import socket
 import threading
 import time
@@ -12,8 +13,10 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
+from backend.core import config
 from backend.core.public_network import is_public_address
 from backend.core.web_search_config import WebSearchConfig, searxng_url
+from backend.ops import server_runtime
 from backend.runtime.local_tools import ToolRegistry, ToolSpec
 
 TIMEOUT = 12
@@ -86,38 +89,59 @@ _PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.
 _METADATA = {"169.254.169.254", "fd00:ec2::254", "100.100.100.200", "168.63.129.16", "192.0.0.192"}
 
 
-def _permitted(address, host, port, settings):
+def _ip(address):
     ip = ipaddress.ip_address(address)
-    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
+def _server_port():
+    try:
+        record = server_runtime.read_json(config.ROOT / "runtime" / "server.json")
+        return int(record["port"])
+    except (OSError, ValueError, KeyError, TypeError):
+        try:
+            return int(os.getenv("PORT") or server_runtime.DEFAULT_PORT)
+        except ValueError:
+            return server_runtime.DEFAULT_PORT
+
+
+def _permitted(address, host, port, settings, *, search_endpoint=False):
+    ip = _ip(address)
     if str(ip) in _METADATA or ip.is_link_local or ip.is_unspecified or ip.is_multicast or "%" in address:
         return False
     if is_public_address(str(ip)) or ip in _FAKE_IP:
-        return port in (None, 80, 443)
+        return search_endpoint or port in (None, 80, 443)
     if not (ip.is_loopback or any(ip in subnet for subnet in _PRIVATE)):
         return False
-    return settings.intranet_access == "allow_all" or (
+    return search_endpoint or settings.intranet_access == "allow_all" or (
         settings.intranet_access == "allowlist" and
         (host in settings.intranet_allowlist or str(ip) in settings.intranet_allowlist)
     )
 
 
-async def _pinned_url(url: httpx.URL, settings: WebSearchConfig | None = None) -> tuple[httpx.URL, dict, dict]:
+async def _pinned_url(url: httpx.URL, settings: WebSearchConfig | None = None, *, search_endpoint=False) -> tuple[httpx.URL, dict, dict]:
     settings = settings or WebSearchConfig()
+    if search_endpoint and (settings.provider != "searxng" or
+                            url != httpx.URL(searxng_url(settings.searxng_base_url) + "/search")):
+        raise WebToolError("SearXNG 地址与配置不符")
     hostname = url.raw_host.decode("ascii")
     canonical = hostname.rstrip(".").lower()
-    if (canonical == "localhost" and settings.intranet_access == "off") or canonical in (
+    if (canonical == "localhost" and settings.intranet_access == "off" and not search_endpoint) or canonical in (
         "metadata",
         "metadata.google.internal",
         "instance-data",
     ):
         raise WebToolError("禁止访问内网、回环或元数据地址")
+    port = url.port or (443 if url.scheme == "https" else 80)
     addresses = await asyncio.get_running_loop().getaddrinfo(
-        hostname,
-        url.port or (443 if url.scheme == "https" else 80),
+        hostname, port,
         type=socket.SOCK_STREAM,
     )
     ips = list(dict.fromkeys(address[4][0] for address in addresses))
-    if not ips or not all(_permitted(address, canonical, url.port, settings) for address in ips):
+    if any(_ip(address).is_loopback for address in ips) and port == await asyncio.to_thread(_server_port):
+        raise WebToolError("禁止访问本机 Neko 服务")
+    if not ips or not all(_permitted(address, canonical, port, settings, search_endpoint=search_endpoint)
+                          for address in ips):
         raise WebToolError("禁止访问内网、回环或元数据地址")
     # Connect to the verified address instead of resolving the hostname a second time.
     address = next((ip for ip in ips if ":" not in ip), ips[0])
@@ -233,7 +257,7 @@ class WebTools:
 
     async def _download(self, client, method, url, **kwargs):
         if self.settings.provider == "searxng":
-            url, headers, extensions = await _pinned_url(httpx.URL(url), self.settings)
+            url, headers, extensions = await _pinned_url(httpx.URL(url), self.settings, search_endpoint=True)
             kwargs.update(headers=headers, extensions=extensions)
         async with client.stream(method, url, **kwargs) as response:
             if response.status_code == 429:
@@ -374,6 +398,11 @@ class WebTools:
             async with asyncio.timeout(TIMEOUT), self._client() as client:
                 for hop in range(5):
                     pinned, headers, extensions = await (_pinned_url(target) if watch else _pinned_url(target, access))
+                    if not watch and access.intranet_access != "off":
+                        ip = _ip(pinned.host)
+                        if is_public_address(str(ip)) or ip in _FAKE_IP:
+                            # Once outside, no redirect may use the caller's private grants.
+                            access = WebSearchConfig()
                     if hop == 0:
                         headers.update(conditional)
                     async with client.stream(
