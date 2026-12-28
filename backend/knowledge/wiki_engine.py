@@ -1432,6 +1432,8 @@ def redirect_wikilinks(
     db: sqlite3.Connection,
     source_page: dict[str, Any],
     target_page: dict[str, Any],
+    *,
+    qualified_only: bool = False,
 ) -> int:
     """Rewrite explicit [[wikilink]] references pointing to source_page so they point to target_page."""
     from backend.knowledge import wiki
@@ -1446,7 +1448,7 @@ def redirect_wikilinks(
         raw_target = match.group(1).strip()
         alias = match.group(2)
         norm = raw_target.removesuffix(".md").casefold()
-        if norm in {src_ref, src_slug, src_title}:
+        if norm == src_ref or (not qualified_only and norm in {src_slug, src_title}):
             label = alias.strip() if alias and alias.strip() else dst_title
             return f"[[{dst_ref}|{label}]]"
         return match.group(0)

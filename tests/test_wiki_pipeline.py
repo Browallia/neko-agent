@@ -13,7 +13,7 @@ from backend.knowledge import (
     wiki_engine,
     wiki_pipeline,
 )
-from backend.runtime import aux_llm
+from backend.runtime import aux_llm, subtasks
 
 
 def test_wiki_schema_migrates_existing_rows(env_home):  # noqa: F811
@@ -382,6 +382,62 @@ def _routing_task(db, mid, *, title="长期观测方法", deps=(), report_path=N
            VALUES (?,?,'执行调研','mock','default','done',?,?,?,?)""",
         (mid, title, _STAMP, json.dumps(deps), report_path, f"<closeout>\nstatus: done\nanswer: {answer}\n</closeout>"),
     ).lastrowid
+
+
+def test_finished_task_wiki_organizes_anchor_before_queued_classifier(env_home, monkeypatch):  # noqa: F811
+    with storage.database() as db:
+        _routing_spaces(db)
+        mid = _routing_turn(db)
+        tid = _routing_task(db, mid)
+        db.execute("UPDATE subtasks SET status='running' WHERE id=?", (tid,))
+
+    queued = []
+    monkeypatch.setattr(organizer, "submit", lambda turn: queued.append(turn["id"]))
+    submit = organizer.submit_subtask_wiki
+    monkeypatch.setattr(organizer, "submit_subtask_wiki", lambda tid: submit(tid, force=True))
+    monkeypatch.setattr(organizer, "_submit_wiki", lambda fn, *args: fn(*args))
+    monkeypatch.setattr(aux_llm, "routes", lambda: [("mock", "default")])
+    calls = []
+
+    def complete(messages, *, structured, timeout, **kwargs):
+        calls.append(timeout)
+        if timeout == 30:
+            return {"domain": "energy", "archived": True, "domain_confidence": "high"}
+        assert timeout in (20, 75), "Wiki must not guess a space before anchor organization"
+        assert json.loads(messages[1]["content"])["space"] == "energy"
+        return {"should_save": True} if structured else {"body": "保留观测基线。"}
+
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    subtasks.finish(tid, 1, "done", result="<closeout>\nstatus: done\nanswer: 保留观测基线。\n</closeout>")
+    assert queued == [mid]
+    assert calls == [30, 20, 75]
+    with storage.database() as db:
+        assert db.execute("SELECT domain FROM messages WHERE id=?", (mid,)).fetchone()[0] == "energy"
+        saved = db.execute("SELECT id,space_slug FROM wiki_pages").fetchone()
+        assert saved["space_slug"] == "energy"
+    assert organizer.compile_subtask_closeout_to_wiki(tid)["id"] == saved["id"]
+    assert calls == [30, 20, 75]
+
+
+def test_move_page_updates_markdown_indexes_and_explicit_links(env_home):  # noqa: F811
+    with storage.database() as db:
+        source = wiki.compile_to_wiki(db, space_slug="work", title="Tide baseline", content="Stable benchmark.")
+        backlink = wiki.compile_to_wiki(
+            db, space_slug="work", title="Tide overview",
+            content=f"See [[work/{source['slug']}|benchmark]].", source="subtask",
+        )
+    moved = wiki.move_page(source["id"], "daily", expected_space="work")
+    ref = f"daily/{source['slug']}"
+    assert moved["space_slug"] == "daily" and moved["conclusions"] == source["conclusions"]
+    assert not wiki.path(source).exists()
+    assert wiki.path(moved).is_file()
+    assert ref in (storage.MEM / "wiki" / "index.md").read_text()
+    assert f"../wiki/{ref}.md" in (storage.MEM / "notes" / "index.md").read_text()
+    with storage.database() as db:
+        assert db.execute("SELECT rowid FROM wiki_fts_v2 WHERE rowid=?", (source["id"],)).fetchone()
+        assert db.execute("SELECT 1 FROM wiki_links WHERE source_id=? AND target_id=? AND kind='explicit'",
+                          (backlink["id"], source["id"])).fetchone()
+    assert wiki.move_page(source["id"], "daily", expected_space="work") == moved
 
 
 @pytest.mark.parametrize("signal", [

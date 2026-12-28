@@ -23,6 +23,7 @@ _capacity = BoundedSemaphore(32)
 _summary_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="summary-prewrite")
 _summary_capacity = BoundedSemaphore(4)
 _pending_lock = Lock()
+_organize_lock = Lock()
 _pending = 0
 _wiki_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wiki-ingest")
 _wiki_capacity = BoundedSemaphore(32)
@@ -102,6 +103,11 @@ def _submit(pool, capacity, work, *args):
 
 
 def organize(mid):
+    with _organize_lock:
+        _organize_safely(mid)
+
+
+def _organize_safely(mid):
     try:
         _organize(mid)
     except Exception as exc:
@@ -281,9 +287,19 @@ def compile_subtask_closeout_to_wiki(tid: int) -> dict | None:
     ):
         return None
 
+    mid = row["anchor_message_id"] or row["message_id"]
+    if mid:
+        # Also cover direct maintenance calls and a Wiki worker that beats the
+        # queued organizer to this anchor. Check again after any in-flight pass.
+        with _organize_lock:
+            with storage.database() as db:
+                anchor = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+            if semantic_router.is_unassigned_row(anchor, include_unarchived=True) and aux_llm.internal_routes():
+                _organize_safely(mid)
+
     with storage.database() as db:
         return wiki_pipeline.ingest_to_wiki(db, wiki_pipeline.WikiIngestRequest(
             kind="subtask", title=row["title"], content=content,
-            message_id=row["anchor_message_id"] or row["message_id"],
+            message_id=mid,
             subtask_id=tid, report_path=row["report_path"], closeout=co or {},
         ))

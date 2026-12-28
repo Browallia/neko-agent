@@ -2933,6 +2933,8 @@ def finish(
     if should_classify:
         _classify_terminal(tid)
     if status == "done" and not has_pending:
+        # The Wiki worker coordinates anchor classification with the organizer;
+        # submitting _classify_terminal first is not an ordering guarantee.
         try:
             from backend.knowledge import organizer
 

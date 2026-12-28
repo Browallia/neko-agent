@@ -937,6 +937,31 @@ def edit_page(page_id: int, body: Edit):
         return page(db, page_id)
 
 
+def move_page(page_id: int, space_slug: str, *, expected_space: str | None = None):
+    """Move one stable page ID through the standard Wiki index/mirror transaction."""
+    from backend.knowledge import wiki_engine
+
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        old = page(db, page_id)
+        require_space(db, space_slug, active=True)
+        if old["space_slug"] == space_slug:
+            return old
+        if expected_space is not None and old["space_slug"] != expected_space:
+            raise HTTPException(409, "专页已移动，请重新核对当前空间")
+        if db.execute("SELECT 1 FROM wiki_pages WHERE space_slug=? AND slug=?", (space_slug, old["slug"])).fetchone():
+            raise HTTPException(409, "目标空间已有同名路径")
+        update(db, "wiki_pages", "id", page_id, {"space_slug": space_slug, "updated_at": now()})
+        moved = dict(old, space_slug=space_slug)
+        wiki_engine.redirect_wikilinks(db, old, moved, qualified_only=True)
+        db.execute("UPDATE decision_echoes SET space_slug=? WHERE wiki_page_id=?", (space_slug, page_id))
+        db.execute("INSERT OR IGNORE INTO wiki_mirror_deletes VALUES(?,?)", (old["space_slug"], old["slug"]))
+        export(db, f"移动 Wiki #{page_id} → {space_slug}")
+        db.notify("wiki", page_id)
+        db.notify("briefing")
+        return page(db, page_id)
+
+
 def delete_wiki_page(db, page_id: int, *, event: str | None = None, reexport: bool = True):
     """Delete a wiki page cleanly while preserving immutable memory/raw/ originals."""
     from backend.knowledge import wiki_engine
