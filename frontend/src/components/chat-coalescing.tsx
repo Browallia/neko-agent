@@ -1,10 +1,10 @@
 import { tr, getLocale } from "../i18n/index.ts";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Info } from "lucide-react";
 import type { CoalesceWindow } from "../lib/batch-d";
 import "./chat-coalescing.css";
 
-const choices = () => [[0, getLocale() === "en" ? tr("关闭合并") : tr("关闭"), tr("发完立刻回")], [2500, tr("2.5 秒"), tr("推荐")], [4000, tr("4 秒"), tr("从容补充")]] as const;
+const choices = () => [[0, getLocale() === "en" ? tr("关闭合并") : tr("关闭"), tr("发完立刻回") + " · " + tr("推荐")], [2500, tr("2.5 秒"), ""], [4000, tr("4 秒"), tr("从容补充")]] as const;
 
 export function ChatCoalescingSettings({ value, busy, save }: {
   value: CoalesceWindow; busy: boolean; save: (value: CoalesceWindow) => Promise<boolean>;
@@ -42,4 +42,19 @@ export function ChatCoalescingSettings({ value, busy, save }: {
     {error && <p role="alert">{tr("没能保存，请再试一次")}</p>}
     {saving && <span className="chat-wait-sr" role="status">{tr("正在保存")}</span>}
   </section>;
+}
+
+export function ChatWait({ until, flush }: { until: number; flush: () => void }) {
+  const [now, setNow] = useState(Date.now);
+  const deadline = useRef(Math.min(until, now + 8000)).current;
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNow(Date.now());
+      if (Date.now() >= deadline) clearInterval(timer);
+    }, 100);
+    return () => clearInterval(timer);
+  }, [deadline]);
+  if (now >= deadline) return null;
+  return <div className="chat-wait" role="status">{tr("等待补充")} · <span aria-hidden="true">{((deadline - now) / 1000).toFixed(1)}s</span>
+    <button type="button" onClick={flush}>{tr("立即发送")}</button></div>;
 }

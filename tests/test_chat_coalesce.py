@@ -336,3 +336,27 @@ def test_drain_controller_clears_wait_without_consuming_durable_messages(agent_h
             assert db.execute("SELECT steer_status FROM messages WHERE id=?", (mid,)).fetchone()[0] == "queued"
 
     asyncio.run(verify())
+
+
+def test_lost_sliding_timer_still_flushes(agent_home, monkeypatch):  # noqa: F811
+    monkeypatch.setattr("backend.api.chat.CHAT_WAIT_TTL", 0.05)
+    storage.set_settings({"chat_coalesce_window_ms": 4000})
+    app = SimpleNamespace(state=SimpleNamespace())
+    seen = []
+    called = Event()
+
+    def reply(turn, execution, inputs):
+        seen.append(turn["id"])
+        called.set()
+        yield {"delta": "OK"}
+
+    async def verify():
+        scheduler = app.state.chat_scheduler = ChatScheduler(app, reply, None, None)
+        mid = _put(scheduler, "短消息")
+        scheduler.kick(mid)
+        scheduler.timer.cancel()
+        assert await asyncio.to_thread(called.wait, 2)
+        await _idle(scheduler)
+        assert seen == [mid] and scheduler.wait_expiry is None
+
+    asyncio.run(verify())

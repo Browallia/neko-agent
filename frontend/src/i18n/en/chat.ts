@@ -83,6 +83,8 @@ export default {
   "正在整理确认选项…": "Preparing options…",
   "查看 #{0} 执行轨迹": "View progress for #{0}",
   "插件看板": "Plugin dashboard",
+  "等待补充": "Waiting for more",
+  "立即发送": "Send now",
   "完整回复报告": "Full report",
   "已在新回复中继续 · 点击跳转": "Continued in a new reply · Jump there",
   "搜索空间记录": "Search this space",

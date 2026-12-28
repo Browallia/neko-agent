@@ -55,6 +55,10 @@ async function setup(t) {
           for await (const chunk of req) data.push(chunk);
           const body = Buffer.concat(data).toString();
           state.writes.push({ path, method: req.method, body });
+          if (path === "/api/chat/flush") {
+            publish({ type: "chat_coalescing", ids: [], flush_at_ms: null });
+            return send({ flushed: true });
+          }
           if (path === "/api/settings") {
             state.window = String(JSON.parse(body).chat_coalesce_window_ms);
             return send(stats().settings);
@@ -114,7 +118,7 @@ async function setup(t) {
     await page.locator(".morning-loose").waitFor();
     return page;
   };
-  return { state, errors, open };
+  return { state, errors, open, publish };
 }
 
 const input = page => page.getByRole("textbox", { name: "消息", exact: true });
@@ -234,5 +238,24 @@ test("morning follow-ups do not replace references or active dictation without c
   assert.ok(await page.evaluate(() => window.didAbortSpeech));
   assert.match(await input(page).inputValue(), /买替换滤芯/);
   assert.ok(state.writes.every(write => !["/api/chat/send", "/api/chat/upload"].includes(write.path)));
+  assert.deepEqual(errors, []);
+});
+
+test("optional wait can flush", async t => {
+  const { state, open, publish, errors } = await setup(t);
+  state.window = "4000";
+  for (const phone of [true, false]) for (const theme of ["light", "dark"]) {
+    const page = await open(phone, theme);
+    publish({ type: "chat_coalescing", ids: [40], flush_at_ms: Date.now() + 4000 });
+    const button = page.getByRole("button", { name: "立即发送" });
+    await button.waitFor();
+    await fits(page.locator(".chat-wait"));
+    await touches(button);
+    await shot(page, `waiting-${phone ? "390" : "1440"}-${theme}`);
+    await button.click();
+    await button.waitFor({ state: "hidden" });
+    assert.equal(state.writes.at(-1).path, "/api/chat/flush");
+    await page.close();
+  }
   assert.deepEqual(errors, []);
 });

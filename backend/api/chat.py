@@ -24,6 +24,7 @@ from backend.safety.policy import SafetyContext, safety_context
 
 logger = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL_SEC = 12.0
+CHAT_WAIT_TTL = 8.0
 MAX_ATTACHMENTS = 5
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 
@@ -257,11 +258,15 @@ class ChatScheduler:
         self.stopping = False
 
         self.timer = None
+        self.wait_expiry = None
         self.waiting_ids = []
         self.flush_at_ms = None
         self.first_queued_at = self.last_queued_at = 0.0
 
     def _clear_wait(self):
+        if self.wait_expiry is not None:
+            self.wait_expiry.cancel()
+            self.wait_expiry = None
         if self.timer is not None:
             self.timer.cancel()
             self.timer = None
@@ -287,7 +292,10 @@ class ChatScheduler:
     def _arm(self, ids, window_ms):
         loop = asyncio.get_running_loop()
         window = window_ms / 1000
-        deadline = min(self.last_queued_at + window, self.first_queued_at + min(2.5 * window, 8))
+        deadline = min(self.last_queued_at + window, self.first_queued_at + min(2.5 * window, CHAT_WAIT_TTL))
+        # Independent hard stop: rearming or losing the sliding timer cannot strand a batch.
+        if self.wait_expiry is None:
+            self.wait_expiry = loop.call_at(self.first_queued_at + CHAT_WAIT_TTL, self.flush)
         if self.timer is not None:
             self.timer.cancel()
 

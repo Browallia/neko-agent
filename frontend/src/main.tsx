@@ -58,7 +58,7 @@ import { PluginWorkbench } from "./plugin-views/registry";
 import { CHAT_TEXT_LIMIT, offerPluginCompose, ownWorkbenchHash, resolvePluginCompose, withPluginQuote,
   type ComposeChoice, type PluginDraft } from "./plugin-views/workbench-context";
 import type { WorkbenchActions } from "./plugin-views/host-bridge";
-import { ChatCoalescingSettings } from "./components/chat-coalescing";
+import { ChatCoalescingSettings, ChatWait } from "./components/chat-coalescing";
 import { coalesceWindow, type ActOnLooseEnd, type CoalesceWindow, type LooseEndResult } from "./lib/batch-d";
 import { ChatComposer } from "./components/chat-composer";
 import { QuickSearchDialog } from "./components/quick-search-dialog";
@@ -751,6 +751,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [eventsOffline, setEventsOffline] = useState(false);
   const chatJournal = useRef<AppEvent[] | null>(null);
   const chatRevision = useRef(0);
+  const [flushAt, setFlushAt] = useState<number | null>(null);
+  const waitRevision = useRef(0);
   const coalesceSettingsRevision = useRef(0);
   const settledChatIds = useRef(new Set<number>());
   const liveStatus = liveChat.status;
@@ -1576,12 +1578,14 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     chatRefresh.current?.abort();
     const request = new AbortController();
     chatRefresh.current = request;
+    const waitingRevision = waitRevision.current;
     const settingsRevision = coalesceSettingsRevision.current;
     const journal: AppEvent[] = [];
     chatJournal.current = journal;
     try {
-      const page: ChatPage & { settings?: Settings } = await (await api("messages?view=history", { signal: request.signal })).json();
+      const page: ChatPage & { settings?: Settings; chat_coalescing?: { flush_at_ms: number } } = await (await api("messages?view=history", { signal: request.signal })).json();
       if (request.signal.aborted) return;
+      if (waitingRevision === waitRevision.current) setFlushAt(page.chat_coalescing?.flush_at_ms ?? null);
       let cursor = snapshotCursor(page);
       if (page.settings) setStats(current => current?.settings && settingsRevision === coalesceSettingsRevision.current ? {
         ...current, settings: { ...current.settings, chat_coalesce_window_ms: page.settings!.chat_coalesce_window_ms },
@@ -1738,7 +1742,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     };
     const unsubscribe = subscribeEvents((event) => {
       const { type, id, turn } = event;
-      if (type === "chat_coalescing") return;
+      if (type === "chat_coalescing") { waitRevision.current++; setFlushAt(event.flush_at_ms ?? null); return; }
       if (type.startsWith("chat_")) {
         const target = event.to_id ?? id;
         if ((type === "chat_started" || type === "chat_steered") &&
@@ -4075,6 +4079,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 </button>
               </div>
             )}
+            {flushAt && <ChatWait key={flushAt} until={flushAt} flush={() => void api("chat/flush", { method: "POST" }).catch(() => setToast({ message: tr("请求失败，请检查服务并重试") }))} />}
             <ChatComposer
               api={api} mentions={mentions} onMentions={setMentions}
               voiceConfigured={stats?.settings?.stt_configured === true} onVoiceConnection={() => setDevicesOpen(true)}

@@ -60,6 +60,7 @@ export type PluginNavEvent = {
 };
 
 export type AppEvent = (GatewayEvent | PluginEvent | PluginNavEvent) & Partial<DecisionUpdate> & {
+  flush_at_ms?: number | null;
   build_id?: string;
   online_count?: number;
   pair_changed?: boolean;
