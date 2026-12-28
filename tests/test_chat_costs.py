@@ -53,3 +53,39 @@ def test_non_cli_delta_precedes_provider_completion(memory_trust_home, monkeypat
     assert second == {"delta": " second", "live": True}
     assert end["round_end"]["content"] == "First second"
     assert end["round_end"]["streamed"]
+
+
+def test_light_path_preserves_provider_model_and_effort(memory_trust_home, monkeypatch):
+    from backend.agent import agent, tool_schemas
+    from backend.runtime import app_mcp
+
+    seen = []
+
+    def fake(provider, model, messages, tools, effort, **kwargs):
+        seen.append((provider, model, effort, {t["function"]["name"] for t in tools}))
+        yield {"round_end": {"content": "OK", "tool_calls": []}}
+
+    monkeypatch.setattr(agent.runtime_chat, "stream_round", fake)
+    monkeypatch.setattr(
+        agent.plugins,
+        "schemas",
+        lambda: (_ for _ in ()).throw(AssertionError("eager plugin discovery")),
+    )
+    monkeypatch.setattr(agent.codex_catalog, "resolve_main_effort", lambda *_: "high")
+    for enabled in ("0", "1"):
+        monkeypatch.setenv("NEKO_LIGHT_CHAT", enabled)
+        list(
+            agent.run_turn(
+                {"id": 1, "content": "Hello", "domain": "work"},
+                "Hello",
+                "deepseek",
+                "test-model",
+            )
+        )
+    normal, light = seen
+    assert normal[:3] == light[:3] == ("deepseek", "test-model", "high")
+    assert tool_schemas.LIGHT_TOOLS <= light[3] < normal[3]
+    assert "dispatch_subtask" not in light[3]
+    assert "dispatch_subtask" in {
+        t["name"] for t in app_mcp._search_secondary_tools("dispatch_subtask", set())
+    }

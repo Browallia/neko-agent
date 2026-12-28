@@ -157,11 +157,18 @@ def tool(started, ok, name="unknown", duration_ms=None):
 
 def prompt(messages, tools):
     if trace := _trace.get():
-        trace.costs.append(dict(
-            kind="prompt", name="followup" if trace.costs else "initial",
-            message_chars=len(json.dumps(messages, ensure_ascii=False, default=str)),
-            schema_chars=len(json.dumps(tools, ensure_ascii=False)) if tools else 0,
-        ))
+        trace.costs.append(
+            dict(
+                kind="prompt",
+                name="followup" if trace.costs else "initial",
+                message_chars=sum(
+                    len(m["content"])
+                    for m in messages
+                    if isinstance(m.get("content"), str)
+                ),
+                schema_chars=len(json.dumps(tools, ensure_ascii=False)) if tools else 0,
+            )
+        )
 
 
 def cost_summary(db):
@@ -171,17 +178,30 @@ def cost_summary(db):
     for row in db.execute("""SELECT provider, model, input_tokens, ttft_ms, total_ms, costs_json
             FROM runtime_traces WHERE subtask_id IS NULL AND created_at >= datetime('now','-30 days')
             ORDER BY id DESC LIMIT 5000"""):
-        turn = dict(kind="turn", name="main", **{k:row[k] for k in ("input_tokens","ttft_ms","total_ms")})
+        turn = dict(
+            kind="turn",
+            name="main",
+            **{k: row[k] for k in ("input_tokens", "ttft_ms", "total_ms")},
+        )
         for item in [turn, *json.loads(row["costs_json"] or "[]")]:
             key = row["provider"], row["model"], item.pop("kind"), item.pop("name")
             group = groups.setdefault(key, {})
             for metric, value in item.items():
                 if value is not None:
                     group.setdefault(metric, []).append(value)
-    return [dict(provider=p, model=m, kind=k, name=n, metrics={
-        metric:dict(samples=len(values), total=sum(values), p50=median(values))
-        for metric,values in group.items()
-    }) for (p,m,k,n),group in groups.items()]
+    return [
+        dict(
+            provider=p,
+            model=m,
+            kind=k,
+            name=n,
+            metrics={
+                metric: dict(samples=len(values), total=sum(values), p50=median(values))
+                for metric, values in group.items()
+            },
+        )
+        for (p, m, k, n), group in groups.items()
+    ]
 
 
 def record_harness(

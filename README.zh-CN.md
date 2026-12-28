@@ -210,6 +210,8 @@ Neko 默认监听 `0.0.0.0:8000` 并自动生成主令牌（本机回环免密�
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | 监听地址与端口；设为 `HOST=127.0.0.1` 仅限本机访问 |
 | `AGENT_HOME` | `~/.myagent` | 数据目录（SQLite、Living Wiki、插件数据、技能与密钥；Release 安装默认为 `<安装目录>/data`） |
 | `AGENT_TOKEN` | 自动生成 | 留空时首次启动自动生成主令牌（本机免密、外部鉴权）；显式设置后全来源强制鉴权 |
+| `NEKO_LIGHT_CHAT` | `0` | 设为 `1` 使用日常问答轻量工具集；其余工具通过 `search_tools` 发现，不改变模型和推理强度。 |
+| `NEKO_CONTEXT_ROTATE_MAX_TOKENS` | `96000` | 可覆盖设置中的轮转上限；实际阈值还受模型窗口与原生压缩上限约束。 |
 | `NEKO_PUBLIC_URL` | 空 | 可选，自定义 HTTPS 反代基址（用于移动端扫码出码） |
 | `FAST_PROVIDER` | `local` | 默认模型服务，可选 `deepseek` 或 `local` |
 | `DEEPSEEK_API_KEY` | — | DeepSeek / OpenAI 兼容密钥（推荐在「模型与额度」中绑定） |
