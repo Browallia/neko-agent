@@ -155,7 +155,7 @@ class OwnerAccess:
             with safety_context(lead.context):
                 result = await executor(clean, messages, progress, cancel, *args, **kwargs)
             if tier == "cli_subscription" or lead.steps:
-                await asyncio.to_thread(lead.record_usage, provider, tier, result.tokens)
+                await asyncio.to_thread(lead.record_usage, provider, tier, result.tokens, usage=result.meta)
             return result
 
         worker = asyncio.create_task(execute())
@@ -215,11 +215,12 @@ class LeadTurn:
                                 execution=self.execution, runs=1)
         return tier
 
-    def record_usage(self, provider, tier, tokens):
+    def record_usage(self, provider, tier, tokens, usage: dict | None = None):
         with storage.database() as db:
             budget_guard.record(db, "lead", provider, tier, pipeline=self.execution,
                                 execution=self.execution, steps=self.steps,
-                                reported=tokens if tier == "cli_subscription" else None)
+                                reported=tokens if tier == "cli_subscription" else None,
+                                usage=usage if tier == "cli_subscription" else None)
 
     def _owner_binding(self, name):
         binding = self.access.host.binding(f"plugin__{self.plugin_id}__{name}")

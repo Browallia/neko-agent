@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 
 from backend import app as web
+from backend.agent import runtime_chat
 from backend.api import messages
 from backend.core import config, storage
 from backend.knowledge import routines
@@ -429,6 +430,33 @@ def test_native_search_retry_respects_api_call_ceiling(source, monkeypatch):
         asyncio.run(runners.run_api_model(task, [{"role": "user", "content": "检查"}], progress,
                                           asyncio.Event(), endpoint=endpoint))
     assert attempted == ["native"] and pause.value.hit.reason == "calls"
+
+
+@pytest.mark.parametrize(("usage_count", "expected"), [(1, (1000, 235, 850)), (2, (1420, 340, 1200))])
+def test_metered_continuation_discounts_accumulated_usage(source, monkeypatch, usage_count, expected):
+    class Adapter:
+        async def stream(self, _turn, _cancel):
+            yield RuntimeEvent("delta", "完成")
+            usage = [(900, 850, 100), (400, 350, 20)]
+            for incoming, cached, outgoing in usage[:usage_count]:
+                yield RuntimeEvent("usage", incoming + outgoing, {
+                    "input_tokens": incoming, "cached_input_tokens": cached, "output_tokens": outgoing,
+                })
+            yield RuntimeEvent("done", meta={"finish_reason": "stop"})
+
+    monkeypatch.setattr(runtime_chat, "get_adapter", lambda _: Adapter())
+    monkeypatch.setattr(config, "DEEPSEEK_BASE_URL", "https://api.example.test/v1")
+    events = list(runtime_chat.stream_round(
+        "deepseek", "test", [{"role": "user", "content": "继续检查"}], None,
+        budget_pipeline="p", budget_execution="continuation:test",
+    ))
+    assert events[-1]["round_end"]["content"] == "完成"
+    with storage.database() as db:
+        (row,) = db.execute(
+            """SELECT tier,calls,tokens,effective_tokens,cached_tokens FROM budget_ledger
+               WHERE scope='continuation' AND pipeline_key='p'"""
+        ).fetchall()
+    assert tuple(row) == ("metered_api", 1, *expected)
 
 
 def test_codex_deepseek_bridge_counts_paid_requests_at_upstream_boundary(source, monkeypatch):
