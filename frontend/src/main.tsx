@@ -98,7 +98,9 @@ import { PwaInstallButton } from "./components/pwa-install-button";
 import { SpaceIcon, SpaceIconPicker } from "./components/space-icon-picker";
 import { useEvents, type AppEvent } from "./hooks/use-events";
 import type { ChatSubmission, MessageAttachment, Quote, Turn , BriefingPluginSection, PluginViewCardData} from "./lib/chat-types";
-import { applyChatEvent, chatCursorAfter, mergeHistoryTurns, showsReply, snapshotCursor, snapshotTurns, upsertChatTurn, type ChatCursor, type ChatPage } from "./lib/chat-timeline";
+import { useChatEvents } from "./chat/useChatEvents";
+import { guardFor, guardKey } from "./lib/proposal-ui";
+import { reconcile, applyChatEvent, chatCursorAfter, mergeHistoryTurns, showsReply, snapshotCursor, snapshotTurns, upsertChatTurn, type ChatCursor, type ChatPage } from "./lib/chat-timeline";
 import { appendAttachments, postChat } from "./lib/chat-input";
 import { RuntimeUsage } from "./components/runtime-usage";
 import { useConnections } from "./components/connections";
@@ -737,8 +739,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const useCloud = explicitRoute ? explicitCloud : cloud;
   const exhausted = useCloud && remaining === 0;
   const canFallback = fallback && !explicitCloud;
-  const [liveChat, setLiveChat] = useState<ChatCursor>({ seq: 0, status: "" });
-  const liveChatRef = useRef(liveChat);
+  const { liveChat, setLiveChat, liveChatRef, chatRefresh, chatJournal, settledChatIds } = useChatEvents();
   const generatingId = liveChat.id;
   const busy = generatingId !== undefined;
   const blocked = busy || changing;
@@ -747,14 +748,11 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const visible = active.slice(-limit);
   const [indexing, setIndexing] = useState(false);
   const [stoppingId, setStoppingId] = useState<number>();
-  const chatRefresh = useRef<AbortController | null>(null);
   const [eventsOffline, setEventsOffline] = useState(false);
-  const chatJournal = useRef<AppEvent[] | null>(null);
   const chatRevision = useRef(0);
   const [flushAt, setFlushAt] = useState<number | null>(null);
   const waitRevision = useRef(0);
   const coalesceSettingsRevision = useRef(0);
-  const settledChatIds = useRef(new Set<number>());
   const liveStatus = liveChat.status;
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [inboxOpen, setInboxOpen] = useState(false);
@@ -830,7 +828,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }, [locked]);
 
   function decisionGuard(item: { item_uid: string; state_version: number }, payload: unknown): DecisionGuard {
-    const key = JSON.stringify([item.item_uid, item.state_version, payload]);
+    const key = guardKey(item, payload);
     const previous = decisionRequests.current.get(key);
     const id = previous ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
       byte => byte.toString(16).padStart(2, "0")).join("");
@@ -841,7 +839,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       }
       decisionRequests.current.set(key, id);
     }
-    return { item_uid: item.item_uid, expected_version: item.state_version, idempotency_key: id };
+    return guardFor(item, id);
   }
 
   function acceptDecisionConflict(error: unknown, item?: PendingItem) {
@@ -1590,27 +1588,15 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       if (page.settings) setStats(current => current?.settings && settingsRevision === coalesceSettingsRevision.current ? {
         ...current, settings: { ...current.settings, chat_coalesce_window_ms: page.settings!.chat_coalesce_window_ms },
       } : current);
-      const saved = new Map(page.messages.map((turn) => [turn.id, turn]));
       for (const turn of page.messages) {
         if (turn.steer_status === "done" || turn.steer_status === "merged") settledChatIds.current.add(turn.id);
       }
-      const replay: { event: AppEvent; before: ChatCursor }[] = [];
-      for (const event of journal) {
-        const id = event.to_id ?? event.id;
-        const status = typeof id === "number" ? saved.get(id)?.steer_status : undefined;
-        if ((event.type === "chat_started" || event.type === "chat_steered") &&
-            (status === "done" || status === "merged" || (cursor.id !== undefined && typeof id === "number" && cursor.id > id))) continue;
-        if (event.type === "chat_meta" && status === "done" && !event.decision_resolved) continue;
-        replay.push({ event, before: cursor });
-        cursor = chatCursorAfter(cursor, event);
-      }
+      const reconciliation = reconcile(page, journal);
+      cursor = reconciliation.cursor;
       liveChatRef.current = cursor;
       setLiveChat(cursor);
       setStoppingId((current) => current === cursor.id ? current : undefined);
-      setTurns((current) => replay.reduce(
-        (turns, { event, before }) => applyChatEvent(turns, before, event),
-        snapshotTurns(current, page),
-      ));
+      setTurns(reconciliation.apply);
     } catch {
       // Global event reconnect and foreground refresh also reconcile the saved state.
     } finally {

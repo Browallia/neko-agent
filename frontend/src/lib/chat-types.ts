@@ -375,6 +375,7 @@ export type AttentionCard = {
 };
 
 export type Turn = {
+  turn_outcome?: "answered" | "blocked" | "needs_decision" | "dispatched";
   mentions?: MentionRef[];
   memory_refs?: MemoryRef[] | null;
   resolved_decision_turn?: Turn;
