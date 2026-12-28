@@ -85,6 +85,7 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean; 
     if (path === "system/restart") return restart();
     if (path === "system/restart/cancel") {
       restartBody = JSON.parse(String(options?.body));
+      if ((restartBody as {id:string}).id !== info.restart_status?.id) throw Object.assign(new Error("stale"), {status:409});
       info.restart_status = { id: info.restart_status!.id, status: "cancelled" };
       return Response.json(info.restart_status);
     }
@@ -117,7 +118,7 @@ function mount(t: TestContext, settings: { latest?: string; canApply?: boolean; 
     setCheck: (handler: typeof check) => { check = handler; },
     setRestart: (handler: typeof restart) => { restart = handler; },
     restartBody: () => restartBody,
-    publish: (type: "sync" | "update_status" | "server_restarting" = "update_status") => act(async () => listener?.({ type })),
+    publish: (type: "sync" | "update_status" | "server_restarting" | "restart_suggested" = "update_status") => act(async () => listener?.({ type })),
     render: (build = "", settingsOpen = false, enabled = true) => act(async () => {
       root.render(createElement(App, { observed: build, settingsOpen, enabled }));
     }),
@@ -568,4 +569,26 @@ test("non-admin clients see restart progress without write buttons", async (t) =
   app.info.restart_status.status = "deferred_busy";
   await app.publish();
   assert.deepEqual([...notice()!.querySelectorAll("button")].map(button => button.textContent), ["忽略"]);
+});
+
+test("pending restart cancellation refreshes a stale id once", async t => {
+  const app = mount(t);
+  app.info.can_cancel_restart = true;
+  app.info.restart_status = { id: "old", status: "restart_pending" };
+  await app.render();
+  app.info.restart_status = { id: "current", status: "restart_pending" };
+  await app.click("取消重启", ".restart-notice");
+  assert.deepEqual(app.restartBody(), { id: "current" });
+  assert.equal(app.requests.filter(v => v === "POST system/restart/cancel").length, 2);
+});
+
+
+test("worker restart suggestion only offers an authorized user action", async t => {
+  const app = mount(t);
+  await app.render();
+  await app.publish("restart_suggested");
+  assert.match(app.container.querySelector(".restart-notice")!.textContent, /子任务建议重启/);
+  assert.ok(!app.requests.includes("POST system/restart"));
+  await app.click("忽略", ".restart-notice");
+  assert.equal(app.container.querySelector(".restart-notice"), null);
 });

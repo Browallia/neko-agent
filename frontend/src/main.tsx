@@ -1742,6 +1742,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     };
     const unsubscribe = subscribeEvents((event) => {
       const { type, id, turn } = event;
+      if (type === "restart_deferred") setToast({ message: tr("已推迟重启，继续聊天") });
       if (type === "chat_coalescing") { waitRevision.current++; setFlushAt(event.flush_at_ms ?? null); return; }
       if (type.startsWith("chat_")) {
         const target = event.to_id ?? id;

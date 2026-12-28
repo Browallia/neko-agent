@@ -667,7 +667,7 @@ def test_paired_restart_cooldown_audit_and_cancel(paired_restart_api, monkeypatc
     caplog.set_level("INFO", logger="uvicorn.error")
     wakes = []
     scheduler = type("Scheduler", (), {
-        "kick": lambda self: wakes.append(True), "clear_wait": lambda self: None,
+        "kick": lambda self, *, flush: wakes.append(flush), "clear_wait": lambda self: None,
     })()
     monkeypatch.setitem(web.app.state._state, "chat_scheduler", scheduler)
 

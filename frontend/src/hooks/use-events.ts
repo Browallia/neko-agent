@@ -17,6 +17,8 @@ type GatewayEvent = {
     | "update_status"
     | "offline"
     | "server_restarting"
+    | "restart_deferred"
+    | "restart_suggested"
     | "subtasks"
     | "subtask_progress"
     | "subtask_delta"

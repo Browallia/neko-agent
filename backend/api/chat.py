@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 from collections.abc import Callable
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import closing
@@ -769,3 +770,20 @@ class LegacyChatStream:
                     return
 
         return ChatResponse(body(), self.detached)
+
+
+def defer_restart(app):
+    """Called from the synchronous send handler, before admission."""
+    from backend.ops import server_ctl
+
+    path = config.ROOT / "runtime"
+    try:
+        state = server_ctl.restart_status(path)
+        if state.get("status") not in server_ctl.CANCELLABLE:
+            return False
+        server_ctl.cancel_restart(path, {"pid": os.getpid(), "started_at": app.state.started_at},
+                                  state["id"], "new_chat")
+    except (server_ctl.RestartError, OSError, ValueError, KeyError):
+        return False
+    events.publish("restart_deferred")
+    return True

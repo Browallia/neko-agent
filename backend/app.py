@@ -2039,6 +2039,10 @@ def respond(
         with storage.readonly_database() as db:
             db.execute("BEGIN")
             mentions_json = mentions.snapshot(db, mention_inputs)
+    from backend.api.chat import defer_restart
+
+    if defer_restart(request.app) and (scheduler := getattr(request.app.state, "chat_scheduler", None)):
+        from_thread.run_sync(lambda: scheduler.kick(flush=True))
     will_use_cloud_agent = not offline(provider)
     # Explicit /dispatch always fast-tracks; regex DEEP fallback is used when cloud tool-calling agent is off.
     dispatch = (

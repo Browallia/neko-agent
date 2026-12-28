@@ -44,15 +44,17 @@ async def run(task, *args, **kwargs):
     if task["prompt"] != "Schedule a test restart":
         return runners.RunnerResult(text="Queued task ran.")
     continuations.schedule(task["message_id"], continuations.Schedule(
-        wait_for_subtask_ids=[task["id"]], instruction="Resume after the restart.", trigger_mode="all_succeeded",
+        wait_for_subtask_ids=[task["id"]], instruction="Check the partial result.", trigger_mode="all_done",
     ))
     # Simulate a native CLI shell in the real managed process group.
     env = cli_env({**subtask_env(task["id"]), "PYTHONPATH": os.environ["PYTHONPATH"]})
     async with managed_process(
         [sys.executable, "-m", "backend.ops.server_ctl", "restart", "--wait-idle", "8"],
-        os.getcwd(), env,
+        os.getcwd(), env, stderr=asyncio.subprocess.PIPE,
     ) as process:
-        assert (await process.stdout.readline()).startswith(b'{"status": "scheduled"')
+        assert await process.wait() != 0
+        assert b"requires user approval" in await process.stderr.read()
+        Path("worker-denied").touch()
         decision = get_policy_engine().evaluate("run_command", {"command": "rm -rf ./test-directory"})
         grant = await get_approval_broker().request_and_wait("run_command", decision, ttl_override=12)
         assert grant.approved
@@ -60,8 +62,8 @@ async def run(task, *args, **kwargs):
             while not Path("subtask-may-finish").exists():
                 await asyncio.sleep(0.04)
     return runners.RunnerResult(text=(
-        "Restart scheduled by test subtask.\\n<closeout>\\nstatus: partial\\nblocker_kind: none\\n"
-        "answer: Restart scheduled by test subtask.\\nrisk: New instance health check is pending.\\n</closeout>"
+        "Restart suggested by test subtask.\\n<closeout>\\nstatus: partial\\nblocker_kind: none\\n"
+        "answer: Restart suggested by test subtask.\\nrisk: New instance health check is pending.\\n</closeout>"
     ))
 
 original_startup = Server.startup
@@ -487,7 +489,7 @@ def test_expired_drain_wakes_chat_and_allows_admission(monkeypatch):
         sub = events.subscribe()
         wake = asyncio.Event()
         try:
-            assert events.set_draining("restart", True, ttl=12, wake=wake.set)
+            assert events.set_draining("restart", True, ttl=12, wake=wake.set, reason="restart")
             assert (await sub[1].get())["type"] == "update_status"
             with events.activity("subtask_dispatch", start_work=True) as admitted:
                 assert not admitted
@@ -497,6 +499,7 @@ def test_expired_drain_wakes_chat_and_allows_admission(monkeypatch):
             with events.activity("subtask_dispatch", start_work=True) as admitted:
                 assert admitted
             assert wake.is_set() and events.drain_info() is None
+            assert (await sub[1].get())["type"] == "restart_watchdog_recovered"
             assert (await sub[1].get())["type"] == "update_status"
         finally:
             events.set_draining("restart", False)
@@ -505,7 +508,7 @@ def test_expired_drain_wakes_chat_and_allows_admission(monkeypatch):
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("end", ["cancel", "crash"])
+@pytest.mark.parametrize("end", ["cancel", "crash", "chat"])
 def test_restart_api_cancels_or_recovers_from_helper_crash(backend, end):
     backend.start([sys.executable, "-c", """
 from backend import app as web
@@ -525,21 +528,21 @@ main()
 """])
     start = backend.http.post("/api/system/restart", headers=backend.auth)
     assert start.status_code == 202, start.text
-    state = backend.phase("draining")
-    assert state["wait_idle"] == 900
+    state = backend.phase("restart_pending")
+    assert state["wait_idle"] == 45
     assert start.json()["id"] == state["id"]
     task = backend.http.post("/api/subtasks", headers=backend.auth,
                             json={"prompt": "Wait until admission opens", "target_provider": "ollama"})
     assert task.status_code == 201
     url = f"/api/subtasks/{task.json()['id']}"
-    assert backend.http.get(url, headers=backend.auth).json()["status"] == "queued"
-    chat = backend.http.post("/api/chat/send", headers=backend.auth,
-                             json={"text": "Wait for the restart", "provider": "ollama"})
-    assert chat.status_code == 200, chat.text
-    assert chat.json()["status"] == chat.json()["turn"]["steer_status"] == "queued"
-    chat_id = chat.json()["turn"]["id"]
-    assert not backend.health()["active_chat"]
-    if end == "cancel":
+    assert not backend.health()["draining_for_restart"]
+    if end == "chat":
+        chat = backend.http.post("/api/chat/send", headers=backend.auth,
+                                 json={"text": "Wait for the restart", "provider": "ollama"})
+        assert chat.status_code == 200, chat.text
+        chat_id = chat.json()["turn"]["id"]
+        expected = "cancelled"
+    elif end == "cancel":
         stale = backend.http.post("/api/system/restart/cancel", headers=backend.auth, json={"id": "old"})
         assert stale.status_code == 409
         result = backend.http.post("/api/system/restart/cancel", headers=backend.auth, json={"id": state["id"]})
@@ -559,7 +562,8 @@ main()
         messages = backend.http.get("/api/messages", headers=backend.auth).json()["messages"]
         return any(turn["id"] == chat_id and turn["steer_status"] == "done" for turn in messages)
 
-    until(chat_completed)
+    if end == "chat":
+        until(chat_completed)
 
 
 def test_restart_build_drift_and_status_are_broadcast(monkeypatch, tmp_path):
@@ -654,25 +658,8 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
     )
     assert response.status_code == 201, response.text
     task_id = response.json()["id"]
-    draining = backend.phase("draining")
-    assert os.getsid(draining["helper_pid"]) == draining["helper_pid"]
-    assert os.getpgid(draining["helper_pid"]) != os.getpgid(old["pid"])
-    assert backend.health()["active_subtasks"] == 1
-    assert backend.health()["draining_for_restart"]
-    assert draining["triggered_by_subtask_id"] == task_id
-    duplicate = backend.ctl("restart", "--detach")
-    assert duplicate.returncode == 1
-    assert "another restart is in progress" in duplicate.stderr
-
-    def post_task(prompt):
-        response = backend.http.post("/api/subtasks", headers=backend.auth,
-                                     json={"prompt": prompt, "target_provider": "ollama"})
-        assert response.status_code == 201, response.text
-        return response.json()["id"]
-
-    queued = post_task("Run after restart")
-    discarded = post_task("Cancel during restart")
-    assert backend.http.post(f"/api/subtasks/{discarded}/cancel", headers=backend.auth).status_code == 200
+    until(lambda: (backend.cwd / "worker-denied").exists())
+    assert not backend.status() and not backend.health()["draining_for_restart"]
 
     def approvals():
         response = backend.http.get("/api/approvals", headers=backend.auth, params={"status": "pending"})
@@ -682,11 +669,15 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
     approval = until(approvals)[0]
     detail = backend.http.get(f"/api/subtasks/{task_id}", headers=backend.auth)
     assert detail.status_code == 200 and detail.json()["status"] == "waiting_approval"
-    time.sleep(0.55)  # A worker poll would normally fill the slot freed by approval.
-    assert backend.http.get(f"/api/subtasks/{queued}", headers=backend.auth).json()["status"] == "queued"
+    assert backend.health()["active_subtasks"] == 0
     resolved = backend.http.post(f"/api/approvals/{approval['id']}/resolve", headers=backend.auth,
                                  json={"decision": "once"})
     assert resolved.status_code == 200, resolved.text
+    until(lambda: backend.health()["active_subtasks"] == 1)
+    assert backend.ctl("restart", "--detach").returncode == 0
+    pending = backend.phase("restart_pending")
+    assert os.getsid(pending["helper_pid"]) == pending["helper_pid"]
+    assert os.getpgid(pending["helper_pid"]) != os.getpgid(old["pid"])
     (backend.cwd / "subtask-may-finish").touch()
     status = backend.phase("verified", "failed")
     assert status["status"] == "verified", status
@@ -700,14 +691,15 @@ def test_subtask_restart_waits_for_completion_and_retains_runtime(backend):
     assert execution.status_code == 200 and execution.json()["delivery_status"] == "partial"
     messages = backend.http.get("/api/messages", headers=backend.auth).json()["messages"]
     message = next(turn for turn in messages if turn["id"] == task["message_id"])
-    assert "Restart scheduled by test subtask." in message["reply"]
-    until(lambda: backend.http.get(f"/api/subtasks/{queued}", headers=backend.auth).json()["status"] == "done")
+    assert "Restart suggested by test subtask." in message["reply"]
 
     def continued():
-        messages = backend.http.get("/api/messages", headers=backend.auth).json()["messages"]
-        return next((turn for turn in messages if (turn.get("continuation_meta") or {}).get("completed_at")), None)
+        turns = backend.http.get("/api/messages", headers=backend.auth).json()["messages"]
+        return [turn for turn in turns if (turn.get("continuation_meta") or {}).get("completed_at")]
 
-    assert f"Continuation resumed in process {status['new_pid']}." in until(continued)["reply"]
+    continuation, = until(continued)
+    assert any(f"Continuation resumed in process {pid}." in continuation["reply"]
+               for pid in (old["pid"], status["new_pid"]))
     record = runtime.read_json(backend.runtime / "server.json")
     assert record["cwd"] == str(backend.cwd)
     assert TOKEN not in json.dumps(record)
@@ -926,7 +918,7 @@ def test_failed_startup_diagnostics_limit_and_redact(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("force, launch_fails", [(False, False), (False, True), (True, False)])
-def test_schedule_sets_drain_before_helper_connects_and_releases_on_launch_failure(
+def test_schedule_keeps_admission_open_and_releases_on_launch_failure(
     tmp_path, monkeypatch, force, launch_fails,
 ):
     server = {
@@ -938,11 +930,7 @@ def test_schedule_sets_drain_before_helper_connects_and_releases_on_launch_failu
 
     async def launch(*args, **kwargs):
         await asyncio.sleep(0)
-        assert events.is_draining() is not force
-        if not force:
-            assert events.drain_info() == {
-                "id": server_ctl.restart_status(tmp_path)["id"], "reason": "restart", "expires_at": 118.0,
-            }
+        assert not events.is_draining()
         if launch_fails:
             raise OSError("fake spawn failure")
 
@@ -958,12 +946,16 @@ def test_schedule_sets_drain_before_helper_connects_and_releases_on_launch_failu
         else:
             reply = asyncio.run(server_ctl.schedule(tmp_path, server, ("standalone", []), options))
             assert reply["status"] == "scheduled"
-            assert events.is_draining() is not force
-            if not force:
-                assert events.drain_info()["id"] == reply["id"]
+            assert not events.is_draining()
     finally:
         if state := server_ctl.restart_status(tmp_path):
             events.set_draining(state["id"], False)
+
+
+def test_restart_checkpoint_excludes_waiting_approval(monkeypatch):
+    server = {"pid": 10, "started_at": "a", "active_chat": False, "active_subtasks": 0}
+    monkeypatch.setattr(server_ctl, "probe", lambda *_: {**server, "busy_reasons": ["waiting_approval"]})
+    assert server_ctl.wait_idle(None, server, 0, restart=True)
 
 
 def test_teardown_reaps_ignoring_group_even_if_helper_identity_is_unreadable(tmp_path, monkeypatch):

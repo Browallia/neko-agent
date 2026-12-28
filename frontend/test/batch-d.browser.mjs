@@ -241,7 +241,7 @@ test("morning follow-ups do not replace references or active dictation without c
   assert.deepEqual(errors, []);
 });
 
-test("optional wait can flush", async t => {
+test("optional wait can flush and chat defers pending restart", async t => {
   const { state, open, publish, errors } = await setup(t);
   state.window = "4000";
   for (const phone of [true, false]) for (const theme of ["light", "dark"]) {
@@ -255,6 +255,8 @@ test("optional wait can flush", async t => {
     await button.click();
     await button.waitFor({ state: "hidden" });
     assert.equal(state.writes.at(-1).path, "/api/chat/flush");
+    publish({ type: "restart_deferred" });
+    await page.getByText("已推迟重启，继续聊天").waitFor();
     await page.close();
   }
   assert.deepEqual(errors, []);

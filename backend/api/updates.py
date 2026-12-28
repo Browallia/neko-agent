@@ -139,7 +139,7 @@ def restart_info(request):
     pending = build_drift or schema_drift or restart_required or restart.get("status") in {"deferred_busy", "failed"}
     waiting = restart.get("status") in server_ctl.CANCELLABLE
     device_id = getattr(request.state, "device_id", None)
-    paired_restart = waiting and device_id and restart.get("triggered_by") == f"device:{device_id}"
+    paired_restart = waiting and device_id
     authorize_restart = request.app.state.authorize_restart
     current = getattr(request.app.state, "server_launch", None) or {}
     policy_block = None
@@ -315,6 +315,8 @@ async def cancel_restart(request: Request):
         result = server_ctl.cancel_restart(path, {
             "pid": os.getpid(), "started_at": request.app.state.started_at,
         }, data["id"])
+        if scheduler := getattr(request.app.state, "chat_scheduler", None):
+            scheduler.kick(flush=True)
     except updater.ERRORS:
         raise HTTPException(409, "这次重启已结束或正在进行，无法取消") from None
     device_id = getattr(request.state, "device_id", None)

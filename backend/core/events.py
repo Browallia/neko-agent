@@ -177,6 +177,8 @@ def _clear_drain():
 
 def _draining():
     if _drain_id is not None and monotonic() >= _drain_expires_at:
+        if _drain_reason == "restart":
+            publish("restart_watchdog_recovered")
         _clear_drain()
     return _drain_id is not None
 

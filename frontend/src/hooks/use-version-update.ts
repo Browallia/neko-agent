@@ -86,6 +86,7 @@ export function useVersionUpdate(
   const [dismissed, setDismissed] = useState(() => {
     try { return window.localStorage.getItem(dismissedKey); } catch { return null; }
   });
+  const [restartSuggested, setRestartSuggested] = useState(false);
   const [dismissedRestart, setDismissedRestart] = useState("");
   const [reconnecting, setReconnecting] = useState(false);
   const run = useRef<(kind: Action) => Promise<void>>(async () => {});
@@ -100,6 +101,7 @@ export function useVersionUpdate(
       setActionError(undefined);
       setLoadError("");
       setDismissedRestart("");
+      setRestartSuggested(false);
       setReconnecting(false);
       onManualUpdate(false);
       return;
@@ -161,16 +163,24 @@ export function useVersionUpdate(
       try {
         const path = kind === "restart" ? "system/restart"
           : kind === "cancelRestart" ? "system/restart/cancel" : "system/update/" + kind;
-        const response = await api(path, {
+        const send = (id?: string) => api(path, {
           method: "POST",
           signal: lifecycle.signal,
           ...(kind === "cancelRestart" && {
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: previousRestartId }),
+            body: JSON.stringify({ id }),
           }),
+        });
+        const response = await send(previousRestartId).catch(async error => {
+          if (kind !== "cancelRestart" || error?.status !== 409) throw error;
+          const fresh: VersionInfo = await (await api("version", { signal: lifecycle.signal })).json();
+          const current = fresh.restart_status?.id;
+          if (!fresh.can_cancel_restart || !current || current === previousRestartId) throw error;
+          return send(current);
         });
         const data = await response.json();
         if (lifecycle.signal.aborted) return;
+        if (kind === "restart") setRestartSuggested(false);
         if (kind === "check") {
           accept(data);
           setChecked(true);
@@ -200,6 +210,10 @@ export function useVersionUpdate(
     };
 
     const unsubscribe = subscribe(({ type }) => {
+      if (type === "restart_suggested") {
+        setRestartSuggested(true);
+        setDismissedRestart("");
+      }
       if (type === "server_restarting") setReconnecting(true);
       if (type === "sync" || type === "offline") setReconnecting(false);
       if (type === "sync" || type === "update_status") void load();
@@ -219,24 +233,25 @@ export function useVersionUpdate(
     ? transaction?.target_version || latest : latest;
 
   const restart = info?.restart_status;
-  const waiting = restart?.status === "scheduled" || restart?.status === "draining";
+  const waiting = restart?.status === "restart_pending" || restart?.status === "scheduled" || restart?.status === "draining";
   const switching = (reconnecting && !updating) || restart?.status === "stopping" || restart?.status === "starting"
     || restart?.status === "verifying" || restart?.status === "rolling_back";
   const restartFailed = restart?.status === "failed" || restart?.status === "rolled_back";
   const timedOut = restart?.status === "deferred_busy";
-  const restartNeeded = Boolean(info?.restart_required || info?.build_drift || info?.schema_drift || timedOut || restartFailed);
+  const restartNeeded = Boolean(restartSuggested || info?.restart_required || info?.build_drift || info?.schema_drift || timedOut || restartFailed);
   const prepareUpdate = canPrepareUpdate(info, latest);
   const restartKey = JSON.stringify([restart?.id, restart?.status, info?.disk_build_id, info?.disk_version, info?.disk_schema_version]);
   const restartNotice = busy === "restart" ? tr("正在安排重启…")
     : switching ? tr("正在重启，连接恢复后会自动继续。")
     : waiting ? tr("正在等待当前工作完成后重启")
       + (restart.active_subtasks ? tr("（还有 {0} 项任务进行中）", restart.active_subtasks) : "")
-      + tr("。新任务会在重启后自动开始。")
+      + (restart.status === "draining" ? tr("。新任务会在重启后自动开始。") : tr("。发消息可推迟重启。"))
     : restartKey === dismissedRestart ? ""
     : timedOut ? tr("等了太久，服务暂未重启。你可以稍后再试。")
     : restartFailed ? tr("服务重启未成功，可以再试一次。")
     : updating ? ""
     : prepareUpdate ? ""
+    : restartSuggested ? tr("子任务建议重启，尚未安排。")
     : info?.restart_required || info?.schema_drift ? tr("更新已就绪，重启后生效。")
     : info?.build_drift ? tr("界面已有新改动，重启后生效。") : "";
   const restartError = actionError?.kind === "restart" || actionError?.kind === "cancelRestart"
@@ -250,7 +265,7 @@ export function useVersionUpdate(
     restartLabel: restartNeeded && info?.can_restart && !waiting && !switching && !updating && !prepareUpdate
       ? timedOut ? tr("重新平滑重启") : restartFailed ? tr("重试重启") : tr("平滑重启") : "",
     canDismissRestart: !waiting && !switching && busy !== "restart",
-    dismissRestart: () => setDismissedRestart(restartKey),
+    dismissRestart: () => { setRestartSuggested(false); setDismissedRestart(restartKey); },
     pending,
     canCancel: Boolean(info?.can_apply && cancellable.has(status)),
     stage: stages[status],

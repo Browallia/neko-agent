@@ -193,8 +193,8 @@ def is_waiting_approval(tid: int) -> bool:
 
 
 def active_count() -> int:
-    """Include paused subtasks and tasks still finalizing their delivery."""
-    return sum(not task.done() for task in _running_tasks.values())
+    """Only computing tasks hold up a restart checkpoint."""
+    return _active_compute_count()
 
 
 def _active_compute_count() -> int:
