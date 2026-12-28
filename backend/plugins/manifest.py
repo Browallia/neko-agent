@@ -793,6 +793,18 @@ def validate_webhooks(webhooks, capabilities, permissions, fields):
         endpoints.add(endpoint)
 
 
+AUX_HINTS = {"aux_priority", "aux_timeout_sec", "cost_class", "latency_class"}
+
+
+def valid_auxiliary(spec):
+    timeout = spec.get("aux_timeout_sec", 10)
+    return (type(spec.get("supports_auxiliary", False)) is bool
+            and type(spec.get("aux_priority", 0)) is int
+            and type(timeout) in (float, int) and 0 < timeout <= 120
+            and all(isinstance(spec.get(k, ""), str) and len(spec.get(k, "")) <= 32
+                    for k in ("cost_class", "latency_class")))
+
+
 def load_manifest(package: Path):
     path = package / "plugin.json"
     require(
@@ -948,7 +960,8 @@ def load_manifest(package: Path):
         require("runtime_provider" in capabilities and "runtime:provider" in permissions
                 and version_key(manifest["min_pa_version"]) >= version_key("1.1.0"),
                 "runtime_provider requires runtime:provider and host 1.1.0")
-        require(isinstance(spec, dict) and spec.keys() <= {"mode", "max_instances", "supports_codex_profile"}
+        require(isinstance(spec, dict) and valid_auxiliary(spec)
+                and spec.keys() <= AUX_HINTS | {"mode", "max_instances", "supports_codex_profile", "supports_auxiliary"}
                 and spec.get("mode", "dynamic") in ("static", "dynamic")
                 and type(spec.get("max_instances", 16)) is int and 1 <= spec.get("max_instances", 16) <= 32
                 and type(spec.get("supports_codex_profile", False)) is bool

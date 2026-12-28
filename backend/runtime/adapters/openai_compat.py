@@ -64,6 +64,7 @@ class OpenAICompatAdapter:
     """Streaming Chat Completions adapter for DeepSeek and OpenAI-compatible APIs."""
 
     name = "deepseek"
+    supports_auxiliary = True
 
     def __init__(
         self, url: str | None = None, headers: dict[str, str] | None = None,
@@ -72,6 +73,10 @@ class OpenAICompatAdapter:
         self.url = url
         self.headers = headers
         self._native_web_search = native_web_search
+
+    @property
+    def auxiliary_model(self):
+        return config.DEEPSEEK_MODEL if self.url is None else ""
 
     @property
     def native_web_search(self):
@@ -213,9 +218,14 @@ class OllamaAdapter:
     """Local Ollama /api/chat NDJSON streaming adapter."""
 
     name = "ollama"
+    supports_auxiliary = True
 
     def __init__(self, base_url: str | None = None):
         self._configured_url = base_url
+
+    @property
+    def auxiliary_model(self):
+        return os.getenv("OLLAMA_FAST_MODEL", "").strip()
 
     def _base_url(self) -> str:
         base = self._configured_url or os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/")

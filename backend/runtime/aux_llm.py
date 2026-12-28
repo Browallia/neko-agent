@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import sqlite3
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -36,7 +35,7 @@ def routes(*, available=None, selection=None, settings=None, allow_cli=False,
         available = {
             name: models for name, models in available.items()
             if models and (name in plugins or name in _ADAPTERS and (
-                allow_cli or isinstance(_ADAPTERS[name], (OllamaAdapter, OpenAICompatAdapter))
+                allow_cli or getattr(_ADAPTERS[name], "supports_auxiliary", False) is True
             ))
         }
     if not available:
@@ -48,26 +47,19 @@ def routes(*, available=None, selection=None, settings=None, allow_cli=False,
         return []
     if provider == "auto" and allow_cli:
         provider = adapters.resolve_auto_provider()
-    defaults = {
-        "deepseek": config.DEEPSEEK_MODEL,
-        "ollama": os.getenv("OLLAMA_FAST_MODEL", "").strip(),
-    }
-    if provider == "codex" and allow_cli:
-        selected = override or settings.get("codex_model") or config.CODEX_DEFAULT_MODEL
-        if selected.lower().startswith("deepseek"):
-            return (
-                [(provider, selected)]
-                if selected in available.get(provider, [])
-                else []
-            )
     ordered = []
     for name, models in available.items():
-        model = settings.get(name + "_model") or defaults.get(name) or models[0]
+        builtin = None if name in plugins else adapters.get_adapter(name)
+        model = settings.get(name + "_model") or getattr(builtin, "auxiliary_model", "") or models[0]
         if name == provider:
             ordered.insert(0, (name, override or model))
         else:
             ordered.append((name, model))
-    return ordered
+    # Keep builtin positions and explicit selection, rank the remaining plugin slots.
+    positions = {name: i for i, name in enumerate(plugins)}
+    ranked = iter(sorted((pair for pair in ordered if pair[0] in plugins and pair[0] != provider),
+                         key=lambda pair: positions[pair[0]]))
+    return [next(ranked) if name in plugins and name != provider else (name, model) for name, model in ordered]
 
 
 def _loopback(url: str) -> bool:
@@ -249,6 +241,14 @@ def complete(
 
     budget = budget_guard.dreaming_budget.get()
     for provider, mod, injected in candidates[:max_attempts]:
+        from backend.runtime.provider_registry import registry
+
+        deadline = timeout
+        entry = registry.get(provider) if injected is None else None
+        if entry:
+            if provider not in registry.auxiliary_routes(allow_cli=True):
+                continue
+            deadline = min(timeout, entry.descriptor.capabilities.aux_timeout_sec)
         reservation = None
         text, tokens, meta = "", None, {}
         if budget is not None:
@@ -279,7 +279,7 @@ def complete(
                     mod,
                     messages,
                     structured,
-                    deadline=timeout,
+                    deadline=deadline,
                     adapter=injected,
                     effort=effort,
                     require_local=require_local or (budget is not None and tier == "local_free"),

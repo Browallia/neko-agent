@@ -28,3 +28,14 @@ def test_profile_needs_both_permissions(monkeypatch):
     args = dict(available={k: ["m"] for k in entries}, selection=("off", ""), settings={})
     assert aux_llm.routes(**args) == [("api", "m")]
     assert aux_llm.routes(**args, allow_cli=True) == [("api", "m"), ("native", "m")]
+
+
+def test_new_transport_is_selected_by_capability(monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.runtime.adapters.registry import _ADAPTERS
+
+    monkeypatch.setitem(_ADAPTERS, 'example-transport', SimpleNamespace(supports_auxiliary=True))
+    assert aux_llm.routes(available={'example-transport': ['sample']}, selection=('auto', ''), settings={}) == [
+        ('example-transport', 'sample')
+    ]

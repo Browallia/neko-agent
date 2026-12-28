@@ -251,6 +251,10 @@ class ProviderCapabilities:
     supports_session_resume: bool = False
     supports_web_search: bool = False
     supports_auxiliary: bool = False
+    aux_priority: int = 0
+    aux_timeout_sec: float = 10
+    cost_class: str = "normal"
+    latency_class: str = "normal"
 
 
 @dataclass(frozen=True)

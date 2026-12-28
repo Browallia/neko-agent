@@ -1611,7 +1611,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                 answer = cleaned or i18n.t("chat.choice", language)
                 extracted = None
             if extracted is None and expects_card:
-                route = ("ollama" if local_model else effective_provider, model)
+                route = (effective_provider, model)
                 extracted = (agent.recover_decision(answer, explicit=True, route=route)
                              or proposals.from_closeout(answer) or delivery.card_from_choice_text(answer))
             if extracted is not None:
