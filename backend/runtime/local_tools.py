@@ -1083,13 +1083,17 @@ class LocalTools:
         if self._git_common is not None:
             argv.extend(["-D", f"GIT_ORIGINAL={self._git_common}", "-D", f"GIT_ENTRY={self.base / '.git'}"])
             profile += '(deny file-write* (subpath (param "GIT_ORIGINAL")) (subpath (param "GIT_ENTRY")))\n'
-            if self._git_admin != self._git_common:
-                # Allow only the bound metadata, even if a broader allow above
-                # happens to cover the source checkout's Git directory.
-                profile += '(deny file-read-data (subpath (param "GIT_ORIGINAL")))\n'
+            metadata_filters = []
             for n, (path, is_dir) in enumerate(self._git_proxy_entries()):
                 argv.extend(["-D", f"GIT{n}={path}"])
-                profile += f'(allow file-read* ({"subpath" if is_dir else "literal"} (param "GIT{n}")))\n'
+                selector = f'({"subpath" if is_dir else "literal"} (param "GIT{n}"))'
+                profile += f'(allow file-read* {selector})\n'
+                metadata_filters.append(f'(require-not {selector})')
+            if self._git_admin != self._git_common:
+                # Exclude allowed metadata from the data-read deny itself: a
+                # file-read* allow does not override the more specific deny.
+                blocked_metadata = ' '.join(['(subpath (param "GIT_ORIGINAL"))', *metadata_filters])
+                profile += f'(deny file-read-data (require-all {blocked_metadata}))\n'
         else:
             profile += r'(deny file-write* (regex #"/\.git(/|$)"))' + '\n'
         if proxy is not None:

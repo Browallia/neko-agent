@@ -459,7 +459,12 @@ def test_mac_git_metadata_normalizes_relative_admin_and_validates_common(repo):
     assert tools.git_dir == admin.resolve()
     argv = tools._mac_sandbox(repo.parent.resolve() / "scratch", base)
     assert f"GIT_ORIGINAL={(repo / '.git').resolve()}" in argv
-    assert any(arg.startswith("GIT") and arg.endswith(f"={admin / 'index'}") for arg in argv)
+    index_param = next(arg.split("=", 1)[0] for arg in argv
+                       if arg.startswith("GIT") and arg.endswith(f"={admin / 'index'}"))
+    profile = argv[argv.index("-p") + 1]
+    deny_metadata = next(line for line in profile.splitlines() if line.startswith("(deny file-read-data"))
+    assert '(subpath (param "GIT_ORIGINAL"))' in deny_metadata
+    assert f'(require-not (literal (param "{index_param}")))' in deny_metadata
     (admin / "commondir").write_text(str(repo.parent.resolve()) + "\n")
     with pytest.raises(ValueError, match="无效的 Git"):
         LocalTools(base, development=True, git_dir=supplied)
