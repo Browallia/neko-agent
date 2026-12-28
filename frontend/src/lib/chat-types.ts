@@ -428,6 +428,7 @@ export type Turn = {
   callback_meta?: CallbackMeta;
   subtask_report_path?: string | null;
   subtask_report_chars?: number | null;
+  reply_preview?: string;
   report_path?: string | null;
   report_chars?: number | null;
   attachments?: MessageAttachment[];

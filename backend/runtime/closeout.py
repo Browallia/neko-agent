@@ -24,8 +24,8 @@ CLOSEOUT_PROMPT_CONTRACT = (
     "<closeout>\n"
     "status: done | partial | blocked\n"
     "blocker_kind: none | code | human_gate | env_sandbox\n"
-    "answer: 以 Neko 的自然口吻直接向用户汇报，第一句给核心结论，空一行后用 2–4 条短要点"
-    "（- **小标题**：具体数字或结果）展开。禁止 300 字以上不换行，不复述 risk，不写空壳过程套话。\n"
+    "answer: 以 Neko 的口吻写一屏回执，约 150–250 字，简单任务更短。先给结论，再给关键数字或变化、必要下一步。"
+    "完整分析和清单留在结项块之前的 Markdown 报告。不复述 risk，不写过程套话。\n"
     "did: 内部工程记账，一句话概括已完成事项\n"
     "artifacts: 关键产物、修改文件路径或报告要点（无则写 无）\n"
     "images: 需展示的本机 PNG/JPEG/WebP/GIF 路径（可用 path | 图注，多图用分号或换行；无则省略）\n"
@@ -146,6 +146,7 @@ _MATERIAL_GAP_RE = re.compile(
 _RISK_NOTE_RE = re.compile(r"^> \*\*(?:部分完成|待收尾|受阻|失败|交付风险)\*\*(?:：.+)?$")
 _GENERIC_REPORT_FALLBACK = "子任务已结项，详细结果见完整报告。"
 _SUMMARY_LIMIT = 550
+_REPORT_RECEIPT_LIMIT = 250
 
 _CODE_FENCE_RE = re.compile(
     r"(?m)^[ \t]*(?P<fence>(?P<marker>`|~)(?P=marker){2,})[^\n]*(?:\n|$)"
@@ -714,15 +715,16 @@ def format_closeout_receipt(
 ) -> str:
     """Format a user-facing chat receipt or full structured fallback for metadata-only results."""
     raw_answer = _clean_value(closeout.get("answer") or "", multiline=True)
+    limit = _REPORT_RECEIPT_LIMIT if has_report and not full else _SUMMARY_LIMIT
     answer = ""
     if raw_answer and "[已隐藏" not in raw_answer and not is_process_only(raw_answer):
-        answer = _space_long_answer(raw_answer if len(raw_answer) <= _SUMMARY_LIMIT else _excerpt(raw_answer))
+        answer = _space_long_answer(raw_answer if len(raw_answer) <= limit else _excerpt(raw_answer, limit=limit))
     did = _clean_value(closeout.get("did") or "")
     if did == "[已隐藏]":
         did = ""
     if not answer and has_report:
-        answer = summarize_report(clean_result)
-    if not answer and did and (full or (not is_process_only(did) and len(did) <= _SUMMARY_LIMIT)):
+        answer = summarize_report(clean_result, limit=limit)
+    if not answer and did and (full or (not is_process_only(did) and len(did) <= limit)):
         answer = f"**结论**：{did}"
     if not answer:
         answer = _GENERIC_REPORT_FALLBACK if has_report else (clean_result or did)

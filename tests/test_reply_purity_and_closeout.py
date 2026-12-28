@@ -421,7 +421,8 @@ def test_harness_prompt_enforces_router_worker_layering_and_purity(monkeypatch, 
     _init_env(monkeypatch, tmp_path)
     static = harness.build_static_prefix()
     routing = static.split("## Routing\n", 1)[1].split("\n## ", 1)[0]
-    assert "150–500 chars for routine replies" in routing
+    assert "150–250 chars for routine replies" in routing
+    assert "linked Markdown report" in static
     assert "Native tools are read-only by default" in routing
     assert "immediately call `dispatch_subtask` for any code edit, repo write, build, test suite" in routing
     assert "assigned isolated worktree" in routing
@@ -497,6 +498,7 @@ def test_main_chat_long_reply_archives_to_memory_reports_and_preserves_markdown(
     assert report_file.read_text(encoding="utf8") == long_clean
 
     assert turn["reply"] == long_clean
+    assert 0 < len(turn["reply_preview"]) <= 250
     frames = [json.loads(line[6:]) for line in res.text.splitlines() if line.startswith("data: ")]
     assert [frame["delta"] for frame in frames if "delta" in frame] == [turn["reply"]]
     assert turn["decision"] == card
@@ -861,9 +863,9 @@ def test_repaired_closeout_resets_risk_without_losing_chronological_evidence():
     assert closeout.verification_failed(closeout.merge_closeouts([failure, repair, failure]))
 
 
-def test_main_report_thresholds_keep_ordinary_markdown():
-    for size in (1500, 2500):
-        text = ("## A\n## B\n## C\n" + "正文" * size)[:size]
-        assert not reply_sanitizer.should_archive_main_reply(text)
-    assert not reply_sanitizer.should_archive_main_reply("文" * 4000)
-    assert reply_sanitizer.should_archive_main_reply("文" * 4001)
+def test_main_report_thresholds_keep_short_markdown_but_archive_details():
+    headings = "## A\n## B\n## C\n"
+    assert not reply_sanitizer.should_archive_main_reply((headings + "正文" * 150)[:250])
+    assert reply_sanitizer.should_archive_main_reply((headings + "正文" * 200)[:375])
+    assert not reply_sanitizer.should_archive_main_reply("文" * 400)
+    assert reply_sanitizer.should_archive_main_reply("文" * 500)

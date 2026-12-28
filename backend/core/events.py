@@ -74,7 +74,7 @@ def unsubscribe(entry):
 
 
 def _deliver(queue, event):
-    if queue.qsize() >= 200 and (event.get("droppable") is True or event["type"] in ("chat_delta", "chat_status")):
+    if queue.qsize() >= 200 and (event.get("droppable") is True or event["type"] == "chat_status"):
         return
     if event is RESTARTING:
         while not queue.empty():

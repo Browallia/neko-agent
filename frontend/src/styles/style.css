@@ -3788,25 +3788,6 @@ svg.lucide.mp-acc-chevron {
    Interactive Decision / Option Cards
    ========================================================================== */
 
-.dc-streaming-hint {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  margin: 10px 0 4px;
-  padding: 6px 12px;
-  border-radius: 999px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
-  font-size: 12.5px;
-  white-space: normal;
-}
-.dc-streaming-hint svg.lucide {
-  width: 14px;
-  height: 14px;
-  color: var(--accent-primary);
-}
-
 .dc-closed svg.lucide {
   width: 16px;
   height: 16px;

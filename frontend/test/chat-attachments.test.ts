@@ -214,7 +214,7 @@ test("busy composer clears immediately and renders the acknowledged queued messa
 test("steer, delta and completion render the same bubbles as a saved snapshot", (t) => {
   const { root, container } = mount(t);
   let turns = [];
-  let cursor = { seq: 0, status: "" };
+  let cursor = { status: "" };
   const first = chatTurn(10, "queued");
   const second = chatTurn(11, "queued");
   const done = chatTurn(11, "done", "最终回复");
@@ -239,16 +239,16 @@ test("steer, delta and completion render the same bubbles as a saved snapshot", 
   assert.equal(container.innerHTML, live);
 });
 
-test("snapshot sequence deduplicates old delta frames", () => {
+test("old snapshot drafts and delta frames never hydrate reply text", () => {
   const page = {
     messages: [chatTurn(11, "running")], generating_message_id: 11,
     generating_reply: "你好", generating_delta_seq: 3,
   };
   const cursor = snapshotCursor(page);
   const turns = snapshotTurns([], page);
+  assert.equal(turns[0].reply, "");
   assert.equal(applyChatEvent(turns, cursor, { type: "chat_delta", id: 11, seq: 2, delta: "重播" }), turns);
-  assert.equal(applyChatEvent(turns, cursor, { type: "chat_delta", id: 11, seq: 4, delta: "世界" })[0].reply, "你好世界");
-  assert.equal(applyChatEvent(turns, cursor, { type: "chat_delta", id: 11, seq: 4, delta: "", replace: true })[0].reply, "");
+  assert.equal(applyChatEvent(turns, cursor, { type: "chat_delta", id: 11, seq: 4, delta: "世界", replace: true }), turns);
 });
 
 test("a second tab builds its timeline from global SSE alone", async (t) => {
@@ -258,7 +258,7 @@ test("a second tab builds its timeline from global SSE alone", async (t) => {
   const frames = [
     { type: "chat_user_message", id: 11, turn: queued },
     { type: "chat_started", id: 11 },
-    { type: "chat_delta", id: 11, seq: 1, delta: "收到" },
+    { type: "chat_status", id: 11, status: "正在核对" },
     { type: "chat_done", id: 11, turn: done },
   ];
   const tabA = t.mock.fn(async () => Response.json({ turn: queued, status: "started" }));
@@ -267,11 +267,14 @@ test("a second tab builds its timeline from global SSE alone", async (t) => {
 `).join("")));
   await postChat(tabA, { text: queued.content, attachments: [], selected: "auto" });
   let turns = [];
-  let cursor = { seq: 0, status: "" };
+  let cursor = { status: "" };
   for await (const event of readEvents(await tabB("events"))) {
     turns = applyChatEvent(turns, cursor, event);
     cursor = chatCursorAfter(cursor, event);
-    if (event.type === "chat_delta") assert.equal(turns[0].reply, "收到");
+    if (event.type === "chat_status") {
+      assert.equal(cursor.status, "正在核对");
+      assert.equal(turns[0].reply, "");
+    }
   }
   act(() => root.render(renderTurns(turns)));
   assert.equal(container.querySelector(".mine-row")?.textContent, queued.content);
@@ -280,7 +283,7 @@ test("a second tab builds its timeline from global SSE alone", async (t) => {
 });
 
 test("streaming tool events update only the matching turn and call", () => {
-  const cursor = { id: 11, seq: 0, status: "" };
+  const cursor = { id: 11, status: "" };
   const other = chatTurn(10, "done");
   const call = { id: "a", name: "dispatch_subtask", arguments: { title: "test" } };
   const start = { type: "chat_meta", id: 11, tool_call: call };

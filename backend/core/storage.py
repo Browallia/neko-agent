@@ -1921,6 +1921,13 @@ def hydrate_turns(db, rows):
         t.update(attachment=first.get("name"), mime=first.get("mime"), attachments=attachments)
         if t.get("callback_subtask_id") and t.get("report_path") == "":
             t["report_path"] = None
+        elif not t.get("callback_subtask_id") and t.get("report_path") and t.get("reply"):
+            from backend.agent.reply_sanitizer import (
+                CHAT_REPORT_PREVIEW_LIMIT,
+                summarize_main_reply,
+            )
+
+            t["reply_preview"] = summarize_main_reply(t["reply"], limit=CHAT_REPORT_PREVIEW_LIMIT)
         if t.get("guardian"):
             t["guardian"] = json.loads(t["guardian"])
         if t.get("topic"):

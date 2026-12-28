@@ -782,10 +782,8 @@ def messages(
     with scheduler.admission, database() as db:
         db.execute("BEGIN")
         execution = getattr(request.app.state, "chat_execution", None)
-        live = execution.live_buffer.snapshot() if execution else {
+        live = execution.progress.snapshot() if execution else {
             "generating_message_id": None,
-            "generating_reply": "",
-            "generating_delta_seq": 0,
             "generating_status": "",
         }
         where = {"active": "m.filed=0", "history": "1", "archive": "m.filed=1"}[view]

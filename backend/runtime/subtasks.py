@@ -102,7 +102,7 @@ _ENV_EXPLICIT = re.compile(
 )
 FAILURE_QUESTION = "后台任务未完成，接下来希望怎么处理？"
 FAILURE_CHOICES = "可用当前模型重试（也可指定其他模型），或暂不处理。"
-REPORT_LIMIT = 900
+REPORT_LIMIT = 400
 DEPENDENCY_DIGEST_LIMIT = 8000
 _UNSET = object()
 
@@ -998,7 +998,7 @@ def _read_report(tid: int, file: str | None, *, limit: int | None = None):
 
 def _long_report(text: str) -> bool:
     return len(text) > REPORT_LIMIT or (
-        len(text) > 600 and len(re.findall(r"(?m)^#{2,3} ", text)) >= 3
+        len(text) > 350 and len(re.findall(r"(?m)^#{2,3} ", text)) >= 3
     )
 
 

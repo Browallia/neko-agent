@@ -167,7 +167,6 @@ import {
 } from "./lib/approval-types";
 import {
   DecisionCard,
-  cleanStreamingDecisionText,
   type DecisionReplyPayload,
 } from "./components/decision-card";
 import {
@@ -1729,6 +1728,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     };
     const unsubscribe = subscribeEvents((event) => {
       const { type, id, turn } = event;
+      // Ignore draft frames from older servers during rolling upgrades.
+      if (type === "chat_delta") return;
       if (type === "restart_deferred") setToast({ message: tr("已推迟重启，继续聊天") });
       if (type.startsWith("chat_")) {
         const target = event.to_id ?? id;
@@ -3632,10 +3633,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                         tc.ok !== false
                       ),
                   );
-                  const streamedReply =
-                    isStreaming && !t.decision
-                      ? cleanStreamingDecisionText(t.reply)
-                      : { display: t.reply, hasPendingBlock: false };
+                  const reply = t.reply_preview || t.reply;
 
                   return (
                     <article
@@ -3684,20 +3682,15 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                           ) : (
                             <>
                               {isStreaming ? (
-                                <>
-                                  {streamedReply.display && (
-                                    <Markdown text={streamedReply.display} />
-                                  )}
-                                  <CatThinking liveStatus={liveStatus} since={t.created_at} theme={pluginAppearance.current?.thinking}
-                                    stop={() => void stopChat(t.id)} stopping={stoppingId === t.id}>
-                                    {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
-                                  </CatThinking>
-                                </>
-                              ) : streamedReply.display.length > 4000 && t.report_path ? (
-                                <details className="long-reply"><summary>{excerpt(streamedReply.display, 160)} · {tr("展开全文")}</summary>
-                                  <Markdown text={streamedReply.display} /></details>
-                              ) : streamedReply.display ? (
-                                <Markdown text={streamedReply.display} />
+                                <CatThinking liveStatus={liveStatus} since={t.created_at} theme={pluginAppearance.current?.thinking}
+                                  stop={() => void stopChat(t.id)} stopping={stoppingId === t.id}>
+                                  {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
+                                </CatThinking>
+                              ) : !t.reply_preview && reply.length > 4000 && t.report_path ? (
+                                <details className="long-reply"><summary>{excerpt(reply, 160)} · {tr("展开全文")}</summary>
+                                  <Markdown text={reply} /></details>
+                              ) : reply ? (
+                                <Markdown text={reply} />
                               ) : t.decision || t.reply_media?.length ? null : (
                                 tr("回复已中断")
                               )}
@@ -3710,12 +3703,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                     onResolve={resolveApproval}
                                   />
                                 ))}
-                              {!isStreaming && streamedReply.hasPendingBlock && !t.decision && (
-                                <div className="dc-streaming-hint">
-                                  <Loader2 className="spin" />
-                                  <span>{tr("正在整理确认选项…")}</span>
-                                </div>
-                              )}
                             </>
                           )}
                           <ReplyMediaGallery items={t.reply_media} api={api} open={openImagePreview} />

@@ -11,9 +11,9 @@ from backend.core import config, storage
 from backend.runtime.step_summary import redact_sensitive
 
 MAX_MAIN_REPORT_BYTES = 512 * 1024
-MAIN_CHAT_REPORT_LIMIT = 4000
-MAIN_CHAT_HEADING_REPORT_LIMIT = 2500
-MAIN_CHAT_SUMMARY_EXPLICIT_LIMIT = 900
+MAIN_CHAT_REPORT_LIMIT = 400
+MAIN_CHAT_HEADING_REPORT_LIMIT = 350
+CHAT_REPORT_PREVIEW_LIMIT = 250
 MAIN_CHAT_SUMMARY_LIMIT = 560
 
 _CODE_FENCE_RE = re.compile(
@@ -362,7 +362,7 @@ def _trim_units(body: str, limit: int) -> str:
                 out = parts[0].strip()
         return out
     first = _trim_sentence_boundary(units[0][1], limit)
-    return first or "完整回复已保存为 Markdown 报告，点击下方卡片查看全文。"
+    return first if first and len(first) <= limit else "完整回复已保存为 Markdown 报告，点击下方卡片查看全文。"
 
 
 def _clean_heading_title(raw: str) -> str:
@@ -455,7 +455,7 @@ def summarize_main_reply(text: str, limit: int = MAIN_CHAT_SUMMARY_LIMIT) -> str
     if explicit:
         sec = explicit.group(1).strip()
         if sec:
-            return _trim_units(sec, MAIN_CHAT_SUMMARY_EXPLICIT_LIMIT)
+            return _trim_units(sec, limit)
 
     # 2. Structured Markdown with ## / ### sections (or standalone **1. ...** section titles)
     heading_matches = list(re.finditer(r"(?m)^#{2,3}\s+(.+)$", body))

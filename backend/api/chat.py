@@ -8,7 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import closing
 from dataclasses import dataclass, field
-from threading import Event, Lock, RLock, Timer
+from threading import Event, Lock, RLock
 
 from fastapi.responses import StreamingResponse
 
@@ -68,60 +68,15 @@ def chat_lock(app):
     return lock
 
 
-class ChatLiveBuffer:
+class ChatProgress:
     def __init__(self, mid):
         self.lock = Lock()
-        self.timer = None
         self.reset(mid)
 
     def reset(self, mid):
         with self.lock:
-            if self.timer is not None:
-                self.timer.cancel()
-                self.timer = None
             self.mid = mid
-            self.pending = []
-            self.text = ""
-            self.seq = 0
             self.status = ""
-
-    def replace(self, text):
-        with self.lock:
-            self.pending.clear()
-            self.seq += 1
-            self.text = text
-            events.publish("chat_delta", self.mid, {"seq": self.seq, "delta": text, "replace": True})
-
-    def append(self, delta):
-        with self.lock:
-            self.pending.append(delta)
-            if self.seq == 0:
-                self._flush()
-            elif self.timer is None:
-                timer = Timer(0.04, lambda: self._flush_timer(timer))
-                timer.daemon = True
-                self.timer = timer
-                timer.start()
-
-    def _flush(self):
-        if self.timer is not None:
-            self.timer.cancel()
-            self.timer = None
-        if self.pending:
-            delta = "".join(self.pending)
-            self.pending.clear()
-            self.seq += 1
-            self.text = (self.text + delta)[:200_000]
-            events.publish("chat_delta", self.mid, {"seq": self.seq, "delta": delta})
-
-    def _flush_timer(self, timer):
-        with self.lock:
-            if self.timer is timer:
-                self._flush()
-
-    def flush(self):
-        with self.lock:
-            self._flush()
 
     def set_status(self, status):
         with self.lock:
@@ -131,11 +86,8 @@ class ChatLiveBuffer:
 
     def snapshot(self):
         with self.lock:
-            # Snapshot the same text prefix as the published sequence.
             return {
                 "generating_message_id": self.mid,
-                "generating_reply": self.text,
-                "generating_delta_seq": self.seq,
                 "generating_status": self.status,
             }
 
@@ -172,7 +124,7 @@ class ChatExecution:
     pending_steer: tuple[list[int], list[str], mentions.Budget] | None = None
 
     def __post_init__(self):
-        self.live_buffer = ChatLiveBuffer(self.reply_message_id)
+        self.progress = ChatProgress(self.reply_message_id)
 
     @property
     def message_id(self):
@@ -387,7 +339,7 @@ class ChatScheduler:
             execution.safety.message_id = target
             execution.safety.user_message_id = session_input.main_input(turn)
             execution.reply_message_id = target
-            execution.live_buffer.reset(target)
+            execution.progress.reset(target)
             events.publish("chat_steered", target, {
                 "from_id": previous, "to_id": target, "claimed_ids": ids,
                 "merged_ids": merged_ids, "turn": turn,
@@ -462,10 +414,6 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
     def emit(payload):
         with execution.association_lock:
             mid = execution.reply_message_id
-            if payload.get("replace"):
-                execution.live_buffer.replace(payload["delta"])
-            elif "delta" in payload and payload["delta"]:
-                execution.live_buffer.append(payload["delta"])
             status = payload.get("status")
             if payload.get("approval_required") or payload.get("approval_resolved"):
                 # Approval callbacks can also arrive from outside the producer thread.
@@ -476,7 +424,7 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
                         approved = payload["approval_resolved"]["status"] == "approved"
                         status = i18n.ui_text(db, "chat.approved" if approved else "chat.resolved")
             if status:
-                execution.live_buffer.set_status(status)
+                execution.progress.set_status(status)
             subtask = (payload.get("tool_result") or {}).get("subtask")
             meta = {key: payload[key] for key in (
                 "decision", "decision_resolved", "ui_card", "reply_media", "compacted", "approval_required", "approval_resolved",
@@ -494,6 +442,8 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
                 meta["subtask"] = subtask
             if meta:
                 events.publish("chat_meta", mid, meta)
+        # Global events carry only progress until the persisted chat_done turn.
+        # Keep the opt-in legacy POST stream compatible with existing clients.
         if legacy is not None and payload:
             legacy.emit(payload)
 
@@ -526,14 +476,13 @@ def start_chat(app, lock, turn, reply_events, *, execution=None, merged_ids=(), 
                 error = i18n.ui_text(db, "chat.error")
         finally:
             set_current_cancel_token(None)
-            execution.live_buffer.flush()
         stopped = cancel_token.is_cancelled
         mid = execution.reply_message_id
         if complete:
             final_turn = complete(error or turn.get("_continuation_error"), stopped=stopped)
         else:
             with database() as db:
-                fallback = i18n.ui_text(db, "chat.stopped") if stopped else error
+                fallback = i18n.ui_text(db, "chat.stopped") if stopped else (error or turn.get("_continuation_error"))
                 if fallback:
                     changed = db.execute(
                         """UPDATE messages SET reply=?,context_kind='interrupted'

@@ -3,12 +3,10 @@ import { tr } from "../i18n/index.ts";
 import type { AppEvent } from "../hooks/use-events";
 import type { ReplyMedia, Turn } from "../lib/chat-types";
 
-export type ChatCursor = { id?: number; seq: number; status: string };
+export type ChatCursor = { id?: number; status: string };
 export type ChatPage = {
   messages: Turn[];
   generating_message_id?: number | null;
-  generating_reply?: string;
-  generating_delta_seq?: number;
   generating_status?: string;
 };
 
@@ -27,7 +25,6 @@ export function upsertChatTurn(turns: Turn[], incoming: Turn) {
 export function snapshotCursor(page: ChatPage): ChatCursor {
   return {
     id: page.generating_message_id ?? undefined,
-    seq: page.generating_delta_seq ?? 0,
     status: page.generating_status ?? "",
   };
 }
@@ -35,9 +32,7 @@ export function snapshotCursor(page: ChatPage): ChatCursor {
 export function snapshotTurns(turns: Turn[], page: ChatPage) {
   const byId = new Map(turns.map((turn) => [turn.id, turn]));
   for (const turn of page.messages) {
-    byId.set(turn.id, mergeTurn(byId.get(turn.id), turn.id === page.generating_message_id && turn.steer_status !== "done"
-      ? { ...turn, reply: page.generating_reply ?? turn.reply }
-      : turn));
+    byId.set(turn.id, mergeTurn(byId.get(turn.id), turn));
   }
   return [...byId.values()].sort((a, b) => a.id - b.id);
 }
@@ -48,13 +43,12 @@ export function mergeHistoryTurns(current: Turn[], earlier: Turn[]) {
 }
 
 export function chatCursorAfter(cursor: ChatCursor, event: AppEvent): ChatCursor {
-  const { type, id, seq, status, to_id } = event;
+  const { type, id, status, to_id } = event;
   if (type === "chat_started" || type === "chat_steered") {
     const nextId = to_id ?? id;
-    if (typeof nextId === "number" && cursor.id !== nextId) return { id: nextId, seq: 0, status: "" };
+    if (typeof nextId === "number" && cursor.id !== nextId) return { id: nextId, status: "" };
   } else if (id === cursor.id) {
-    if (type === "chat_done") return { seq: 0, status: "" };
-    if (type === "chat_delta" && seq !== undefined && seq > cursor.seq) return { ...cursor, seq };
+    if (type === "chat_done") return { status: "" };
     if (type === "chat_status" && status !== undefined) return { ...cursor, status };
     if (event.approval_required) return { ...cursor, status: tr("等待安全确认：{0}", event.approval_required.action_summary) };
     if (event.approval_resolved) return {
@@ -73,7 +67,7 @@ function mergeReplyMedia(items?: ReplyMedia[], incoming?: ReplyMedia[]) {
 }
 
 export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEvent): Turn[] {
-  const { type, id, turn, seq, delta } = event;
+  const { type, id, turn } = event;
   if (type === "chat_user_message" || type === "chat_done") {
     return turn ? upsertChatTurn(turns, turn) : turns;
   }
@@ -103,9 +97,6 @@ export function applyChatEvent(turns: Turn[], cursor: ChatCursor, event: AppEven
     });
     return turn && cursor.id !== target ? upsertChatTurn(updated,
       type === "chat_steered" ? { ...turn, reply_media: replyMedia } : turn) : updated;
-  }
-  if (type === "chat_delta" && id === cursor.id && seq !== undefined && seq > cursor.seq) {
-    return turns.map((item) => item.id === id && showsReply(item) ? { ...item, reply: (event.replace ? "" : item.reply) + (delta ?? "") } : item);
   }
   if (type === "chat_meta") {
     const { decision, decision_resolved, ui_card, reply_media, subtask, tool_call, tool_result } = event;
