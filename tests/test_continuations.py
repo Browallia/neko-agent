@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 
 from backend import app as web
+from backend.agent import harness, tool_schemas, tools
 from backend.api import events as event_api
 from backend.api import messages
 from backend.core import config, events, storage
@@ -1535,6 +1536,44 @@ def test_relay_boundaries_and_cold_fallback(source, change):
     else:
         assert node["native_session_id"] is None
     assert node["resume_from_subtask_id"] is None
+
+
+def test_dispatch_prompt_explains_same_role_continuation():
+    schema = next(item["function"] for item in tool_schemas.TOOLS if item["function"]["name"] == "dispatch_subtask")
+    fields = schema["parameters"]["properties"]
+    assert "full_access" in harness.CORE_RULES and "temporary files" in harness.CORE_RULES
+    assert "depends_on" in harness.CORE_RULES and "Omit `fresh_session`" in harness.CORE_RULES
+    assert "browser use" in fields["task_mode"]["description"]
+    assert "omit if it was omitted" in fields["workdir"]["description"]
+    assert "Omit for same-role continuations" in fields["fresh_session"]["description"]
+
+
+@pytest.mark.parametrize("change", [None, "mode", "fresh", "explicit-default"])
+def test_dispatch_research_continuation_preserves_native_session(source, tmp_path, monkeypatch, change):
+    monkeypatch.setattr(config, "SUBTASK_WORKDIR", str(tmp_path))
+    monkeypatch.setattr(subtasks, "resolve_route", lambda *a, **k: ("codex", "test", None))
+    monkeypatch.setattr(subtasks, "is_runner_quota_exhausted", lambda _: False)
+    parent = task(source)
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET task_mode='research' WHERE id=?", (parent,))
+    subtasks.save_native_session(parent, 1, "research-session")
+    finish(parent)
+    args = {"prompt": "Continue the interface research.", "target_provider": "codex",
+            "target_model": "test", "task_mode": "research", "depends_on": [parent]}
+    if change == "mode":
+        args["task_mode"] = "execute"
+    elif change == "fresh":
+        args["fresh_session"] = True
+    elif change == "explicit-default":
+        args["workdir"] = str(tmp_path)
+    ok, payload, _, _ = tools.execute_tool("dispatch_subtask", args, {"id": new_source()})
+    assert ok, payload
+    node = subtasks.claim()
+    assert node["id"] == payload["subtask_id"]
+    assert node["task_mode"] == args["task_mode"]
+    assert node["workdir"] == args.get("workdir")
+    assert node["resume_from_subtask_id"] == (parent if change is None else None)
+    assert node["native_session_id"] == ("research-session" if change is None else None)
 
 
 def test_relay_through_continuation_wake(source, monkeypatch):

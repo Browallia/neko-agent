@@ -195,6 +195,9 @@ def resume(db, task, history):
     if task["fresh_session"] or task["native_session_id"] or not task["target_model"]:
         return
     model = effective_model(task["target_provider"], task["target_model"])
+    # NULL records a request to use the default, not the cwd used by that run.
+    # Do not resolve historical NULL against today's configuration to match an
+    # explicit path; default-to-default is the existing continuation contract.
     workdir = _canonical(task["workdir"])
     if not model or workdir is False:
         return

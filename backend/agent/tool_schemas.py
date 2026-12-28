@@ -77,7 +77,9 @@ TOOLS = [
                         "type": "string",
                         "enum": ["execute", "design", "review", "research"],
                         "description": (
-                            "Default execute; design, review and research must not change the repository."
+                            "Default execute. Keep the previous mode for a same-role continuation. "
+                            "Under full_access, design, review and research already allow temporary files "
+                            "and browser use (subject to web settings), but not repository changes."
                         ),
                     },
                     "task_kind": {
@@ -99,7 +101,11 @@ TOOLS = [
                     },
                     "workdir": {
                         "type": "string",
-                        "description": "CLI cwd; absolute repo root for isolated Git worktree.",
+                        "description": (
+                            "CLI cwd; absolute repo root for isolated Git worktree. For continuation, "
+                            "keep the previous directory or omit if it was omitted; do not set /tmp just for temporary files. "
+                            "If the default cwd changed since an omitted-workdir task, set fresh_session=true."
+                        ),
                     },
                     "base_ref": {
                         "type": "string",
@@ -107,12 +113,19 @@ TOOLS = [
                     },
                     "fresh_session": {
                         "type": "boolean",
-                        "description": "Skip automatic same-role/model resume; keep the checkout and handoff.",
+                        "description": (
+                            "Omit for same-role continuations. Set true only to deliberately start "
+                            "a new native session while keeping the checkout and handoff."
+                        ),
                     },
                     "depends_on": {
                         "type": "array",
                         "items": {"type": "integer"},
-                        "description": "Wait for these IDs; inherit a unique compatible checkout and inject closeouts. Same provider/model/role resumes by default.",
+                        "description": (
+                            "Include the completed task ID when continuing it. Wait for these IDs, inherit a "
+                            "unique compatible checkout and inject closeouts. Native resume requires matching "
+                            "provider, model, task_mode and directory."
+                        ),
                     },
                     "dependency_mode": {
                         "type": "string",
