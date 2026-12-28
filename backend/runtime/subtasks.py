@@ -30,7 +30,7 @@ from backend.core.storage import (
 )
 from backend.knowledge import semantic_router, topics
 from backend.knowledge.router import SECRET, classify, keyword_match
-from backend.ops import server_ctl
+from backend.ops import server_ctl, update_gate
 from backend.plugins.secrets import redact as redact_plugin_secret
 from backend.runtime import (
     agy_catalog,
@@ -3270,6 +3270,8 @@ def dependency_digest(rows, *, include_error=False):
 
 def claim(exclude_ids: tuple[int, ...] = ()):
     settled = []
+    if update_gate.paused(config.ROOT / "runtime"):
+        return None
     claimed = _claim(exclude_ids, settled)
     for tid in settled:
         _classify_terminal(tid)

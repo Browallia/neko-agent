@@ -25,7 +25,7 @@ type VersionInfo = {
   can_restart?: boolean;
   can_cancel_restart?: boolean;
   restart_block_reason?: "auth" | "readonly" | "requires_policy" | null;
-  restart_status?: { id: string; status: string; active_subtasks?: number } | null;
+  restart_status?: { id: string; status: string; phase?: string; busy_reasons?: string[]; active_subtasks?: number } | null;
   update_available: boolean;
   can_check: boolean;
   can_apply: boolean;
@@ -39,7 +39,7 @@ type VersionInfo = {
   };
 };
 
-type Action = "check" | "apply" | "cancel" | "restart" | "cancelRestart";
+type Action = "check" | "apply" | "cancel" | "restart" | "cancelRestart" | "deferRestart" | "checkpoint";
 type Api = (path: string, options?: RequestInit) => Promise<Response>;
 
 const stages: Record<string, string> = {
@@ -162,13 +162,14 @@ export function useVersionUpdate(
       }
       try {
         const path = kind === "restart" ? "system/restart"
-          : kind === "cancelRestart" ? "system/restart/cancel" : "system/update/" + kind;
+          : kind === "checkpoint" ? "system/restart/checkpoint"
+          : kind === "cancelRestart" || kind === "deferRestart" ? "system/restart/cancel" : "system/update/" + kind;
         const send = (id?: string) => api(path, {
           method: "POST",
           signal: lifecycle.signal,
-          ...(kind === "cancelRestart" && {
+          ...((kind === "cancelRestart" || kind === "checkpoint" || kind === "deferRestart") && {
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id }),
+            body: JSON.stringify({ id, ...(kind === "checkpoint" && { confirmed: true }), ...(kind === "deferRestart" && { defer: true }) }),
           }),
         });
         const response = await send(previousRestartId).catch(async error => {
@@ -245,7 +246,9 @@ export function useVersionUpdate(
     : switching ? tr("正在重启，连接恢复后会自动继续。")
     : waiting ? tr("正在等待当前工作完成后重启")
       + (restart.active_subtasks ? tr("（还有 {0} 项任务进行中）", restart.active_subtasks) : "")
-      + (restart.status === "draining" ? tr("。新任务会在重启后自动开始。") : tr("。发消息可推迟重启。"))
+      + (restart.phase ? ` · ${restart.phase}` : "")
+      + (restart.busy_reasons?.length ? ` · ${restart.busy_reasons.join("、")}` : "")
+      + tr("。发消息可推迟重启。")
     : restartKey === dismissedRestart ? ""
     : timedOut ? tr("等了太久，服务暂未重启。你可以稍后再试。")
     : restartFailed ? tr("服务重启未成功，可以再试一次。")
@@ -254,7 +257,7 @@ export function useVersionUpdate(
     : restartSuggested ? tr("子任务建议重启，尚未安排。")
     : info?.restart_required || info?.schema_drift ? tr("更新已就绪，重启后生效。")
     : info?.build_drift ? tr("界面已有新改动，重启后生效。") : "";
-  const restartError = actionError?.kind === "restart" || actionError?.kind === "cancelRestart"
+  const restartError = actionError?.kind === "restart" || actionError?.kind === "cancelRestart" || actionError?.kind === "deferRestart" || actionError?.kind === "checkpoint"
     ? actionError.message : undefined;
 
   return {

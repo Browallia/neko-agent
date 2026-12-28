@@ -149,8 +149,11 @@ def cancel_restart(path, server, restart_id, reason=None):
 
 
 def update(path, state, status, **changes):
-    state.update(changes, status=status, timestamp=runtime.timestamp())
+    state.update(changes, status=status, timestamp=runtime.timestamp(),
+                 phase=update_gate.PHASES.get(status, "FAILED"))
     runtime.write_json(path / "restart_status.json", state)
+    if status in runtime.TERMINAL and state.get("change_lock"):
+        update_gate.change_lock(path, state["id"])
 
 
 def request(server, payload):
@@ -168,8 +171,12 @@ def request(server, payload):
 def validated_options(raw):
     options = {}
     triggered_by = raw.get("triggered_by_subtask_id")
-    if triggered_by is not None:
+    if triggered_by is not None and (type(triggered_by) is not int or not 0 < triggered_by < 2**63
+                                     or not isinstance(raw.get("proposal_id"), str) or not raw.get("proposal_id")
+                                     or raw.get("force") or raw.get("force_kill")):
         raise RestartError("restart requires user approval; suggest a restart in the main chat")
+    if triggered_by is not None:
+        options.update(triggered_by_subtask_id=triggered_by, proposal_id=raw["proposal_id"])
     for key, maximum in (("wait_idle", 86400), ("delay", 86400), ("timeout", 3600)):
         value = raw[key]
         if type(value) is not int or not (int(key == "timeout") <= value <= maximum):
@@ -247,6 +254,8 @@ async def handle_control(path, policy, reader, writer, app=None):
             )
             if not stop:
                 raise RestartError("no matching stop in progress")
+            events.publish("server_restarting")
+            await asyncio.sleep(0.05)
             response = {"status": "stopping"}
         elif payload.get("action") == "pair":
             from backend.core import network_addresses
@@ -302,7 +311,7 @@ async def handle_control(path, policy, reader, writer, app=None):
 
 
 async def schedule(path, server, policy, options, *, app=None):
-    if options.get("triggered_by_subtask_id") is not None:
+    if options.get("triggered_by_subtask_id") is not None and not options.get("proposal_id"):
         raise RestartError("worker restart requires user approval")
     if update_gate.withheld(path):
         raise RestartError("an update cutover requires recovery")
@@ -322,6 +331,10 @@ async def schedule(path, server, policy, options, *, app=None):
     if "triggered_by" in options:
         state["triggered_by"] = options["triggered_by"]
     try:
+        update_gate.change_lock(path, state["id"], repo=server.get("cwd"),
+                                seconds=options["wait_idle"] + options["delay"] + 4 * options.get("timeout", 30) + 30,
+                                worker=options.get("triggered_by_subtask_id"), proposal=options.get("proposal_id"))
+        state["change_lock"] = True
         update(path, state, "scheduled")
         if policy[0] == "requires_policy":
             raise RestartError("set NEKO_RESTART_CMD or explicitly configure NEKO_RESTART_MODE=supervised")
@@ -847,6 +860,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     restart = commands.add_parser("restart")
+    restart.add_argument("--proposal-id")
     restart.add_argument("--detach", action="store_true")
     restart.add_argument("--wait-idle", type=int, default=WAIT_IDLE)
     restart.add_argument("--delay", type=int, default=0)
@@ -956,6 +970,7 @@ def main():
                 if not re.fullmatch(r"[0-9]{1,19}", subtask_id):
                     raise RestartError("invalid worker identity")
                 options["triggered_by_subtask_id"] = int(subtask_id)
+                options["proposal_id"] = args.proposal_id
             server = runtime.read_json(path / "server.json")
             if not runtime.has_identity(server):
                 raise RestartError("server registration is missing a valid process identity")

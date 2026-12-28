@@ -368,6 +368,8 @@ def perform(path, root, tx, command, expected_version):
         stack.enter_context(lock(path, "restart.lock"))
         old = active_server(path)
         try:
+            update_gate.change_lock(path, tx["id"], repo=root, seconds=WAIT_IDLE + 600)
+            stack.callback(update_gate.change_lock, path, tx["id"])
             installation = Path(tx["root"]) if command == "rollback" else root
             if tx.get("deploy_mode") == "release_slot" or update_deploy.deployment(installation) == "release_slot":
                 stack.enter_context(lock(installation.parent.parent, "update.lock"))

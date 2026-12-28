@@ -577,6 +577,14 @@ def _init_dag(db):
         emitted_at TEXT)""")
     db.execute("""CREATE TABLE IF NOT EXISTS resource_locks(
         resource_key TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at INTEGER)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS approved_changes(
+        proposal_id TEXT PRIMARY KEY, task_id INTEGER NOT NULL, expires_at INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS message_revisions(
+        revision INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL)""")
+    for kind in ("INSERT", "UPDATE"):
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS revision_{kind} AFTER {kind} ON messages
+            BEGIN INSERT INTO message_revisions(message_id) VALUES (NEW.id);
+            DELETE FROM message_revisions WHERE revision<=last_insert_rowid()-2048; END""")
     for table, prefix, condition in (
         ("messages", "chat", "NEW.steer_status='done'"),
         ("subtasks", "task", "NEW.status NOT IN ('running','waiting_approval')"),

@@ -107,6 +107,7 @@ export function useEvents(enabled: boolean, api: (path: string, options?: Reques
     let restartTimer: number | undefined;
     let backoff = 1000;
     let restarting = false;
+    let lastEventId: number | undefined;
     function publish(event: AppEvent) {
       for (const listener of listeners.current) listener(event);
     }
@@ -116,6 +117,7 @@ export function useEvents(enabled: boolean, api: (path: string, options?: Reques
         const response = await api("events", {
           headers: {
             Accept: "text/event-stream",
+            ...(lastEventId === undefined ? {} : { "Last-Event-ID": String(lastEventId) }),
             "X-Neko-Client-Id": nekoClientId(),
             "X-Neko-Client-Name": browserDevice().name,
           },
@@ -124,6 +126,10 @@ export function useEvents(enabled: boolean, api: (path: string, options?: Reques
         onBuild?.(response.headers.get("X-Neko-Build"));
         for await (const event of readEvents(response)) {
           if (abort.signal.aborted) return;
+          if (event.type === "sync" && Number.isSafeInteger(event.last_event_id)) {
+            lastEventId = event.last_event_id;
+            for (const id of event.changed_ids ?? []) publish({ type: "message", id });
+          }
           if (event.type === "device_revoked") {
             // Revalidate the current credential immediately through the normal 401 path.
             backoff = 0;

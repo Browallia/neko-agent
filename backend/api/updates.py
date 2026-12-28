@@ -157,9 +157,10 @@ def restart_info(request):
         "disk_version": disk_version,
         "disk_schema_version": disk_schema,
         "schema_drift": schema_drift,
+        "restart_phase": restart.get("phase", "IDLE"),
         "restart_required": restart_required,
         "restart_status": {key: restart[key] for key in (
-            "id", "status", "active_subtasks", "busy_reasons", "deadline_at", "error",
+            "id", "status", "phase", "active_subtasks", "busy_reasons", "deadline_at", "error",
         ) if key in restart} if restart else None,
         "can_restart": reason is None,
         "can_cancel_restart": waiting and cancel_reason is None,
@@ -314,7 +315,7 @@ async def cancel_restart(request: Request):
             raise ValueError("missing restart id")
         result = server_ctl.cancel_restart(path, {
             "pid": os.getpid(), "started_at": request.app.state.started_at,
-        }, data["id"])
+        }, data["id"], "new_chat" if data.get("defer") else None)
         if scheduler := getattr(request.app.state, "chat_scheduler", None):
             scheduler.kick(flush=True)
     except updater.ERRORS:
@@ -322,3 +323,43 @@ async def cancel_restart(request: Request):
     device_id = getattr(request.state, "device_id", None)
     logger.info("Web restart cancelled id=%s triggered_by=%s", data["id"], f"device:{device_id}" if device_id else "host")
     return result
+
+
+@router.post('/api/system/restart/checkpoint',status_code=202)
+async def checkpoint_restart(request: Request):
+    require_restart(request, cancelling=True)
+    try:
+        data = await request.json()
+        if not isinstance(data,dict) or data.get('confirmed') is not True:
+            raise ValueError('confirmation required')
+        update_gate.pause_at_checkpoint(config.ROOT/'runtime', data.get('id'))
+    except (ValueError,OSError,KeyError):
+        raise HTTPException(409,'请重新确认当前重启窗口') from None
+    events.publish('update_status')
+    return {'status':'checkpoint_wait'}
+
+
+@router.post('/api/system/restart/grant', status_code=201)
+def grant_worker_restart(request: Request, task_id: int, proposal_id: str):
+    """Exchange an explicit option receipt for one short-lived worker restart."""
+    from backend.core import storage
+
+    require_restart(request)
+    if not request.app.state.authorize_update(request):
+        raise HTTPException(403, '仅主机可授权子任务重启')
+    with storage.database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('''SELECT m.id FROM messages m JOIN subtasks t ON t.message_id=m.id
+          WHERE t.id=? AND t.owner='main' AND json_valid(m.decision)
+          AND json_extract(m.decision,'$.proposal_id')=?
+          AND json_extract(m.decision,'$.intent')='restart'
+          AND json_extract(m.decision,'$.resource_key')='deploy:neko-agent'
+          AND json_extract(m.decision,'$.status')='resolved'
+          AND json_extract(m.decision,'$.resolution.mode')='option'
+          AND EXISTS (SELECT 1 FROM json_each(m.decision,'$.questions[0].options') opt
+            WHERE json_extract(opt.value,'$.id')=json_extract(m.decision,'$.resolution.answers[0].option_id')
+              AND json_extract(opt.value,'$.action_id')='confirm')''',(task_id,proposal_id)).fetchone()
+        if not row or not db.execute('''INSERT OR IGNORE INTO approved_changes VALUES(?,?,unixepoch()+120)
+                RETURNING proposal_id''',(proposal_id,task_id)).fetchone():
+            raise HTTPException(409,'需要尚未使用的重启确认提案')
+    return {'proposal_id':proposal_id,'expires_in':120}
