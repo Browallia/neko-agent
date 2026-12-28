@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from backend.core import config, telemetry
 from backend.runtime import app_mcp
@@ -127,6 +128,75 @@ def test_eligibility_rejects_non_main_and_off_loop(fake):
             assert not resident.eligible(turn, use_bridge=True)
             await asyncio.to_thread(asyncio.run, other_loop())
             assert resident.host().current is None
+
+    asyncio.run(scenario())
+
+
+def test_consecutive_lifespans_reap_and_rebind(batch_a_home, fake):
+    from backend import app as web
+
+    adapter, turn, _ = fake
+    previous = None
+    for _ in range(2):
+        with TestClient(web.app) as client:
+            pool = resident.host()
+            assert pool.loop is client.portal.call(asyncio.get_running_loop)
+            assert pool is not previous
+            if previous is not None:
+                assert previous.loop.is_closed()
+            client.portal.call(run, adapter, turn)
+            conn = pool.current
+            assert conn.alive
+        assert conn.rpc.proc.returncode is not None
+        assert not conn.directory.exists()
+        assert pool.watcher is None and not pool.retire_tasks
+        assert resident.host() is None
+        previous = pool
+
+
+def test_replaces_empty_binding_from_closed_loop(monkeypatch):
+    monkeypatch.setattr(resident, "_host", None)
+
+    async def leave_binding():
+        return resident.bind_main_loop()
+
+    previous = asyncio.run(leave_binding())
+    assert previous.loop.is_closed()
+    assert resident.main_loop() is None
+
+    async def scenario():
+        async with resident.resident_scope():
+            pool = resident.host()
+            assert pool.loop is asyncio.get_running_loop()
+            assert pool is not previous and pool.lock is not previous.lock
+            assert pool.cold_changed is not previous.cold_changed
+        assert resident.host() is None
+
+    asyncio.run(scenario())
+
+
+def test_overlapping_loop_borrows_without_taking_or_closing_slot(fake):
+    adapter, turn, _ = fake
+
+    async def scenario():
+        async with resident.resident_scope(), asyncio.timeout(5):
+            pool = resident.host()
+            sid = (await run(adapter, turn))[0].value
+            conn = pool.current
+
+            async def other_loop():
+                async with resident.resident_scope():
+                    assert resident.host() is pool
+                    assert resident.eligible_host(turn) is None
+                    async with resident.cold_writer(replace(turn, session_id=sid)):
+                        assert conn.rpc.proc.returncode is not None
+                        assert pool.current is None
+
+            await asyncio.to_thread(asyncio.run, other_loop())
+            assert resident.host() is pool
+            assert resident.eligible_host(turn) is pool
+            assert (await run(adapter, turn))[-1].kind == "done"
+        assert resident.host() is None
 
     asyncio.run(scenario())
 
@@ -603,7 +673,10 @@ def test_shutdown_wakes_waiting_cold_writer_without_busy_loop():
                 await resident.shutdown()
                 await waiter
                 assert len(pool.cold_writers) == 1
-            assert not pool.cold_writers
+                assert resident.host() is pool and resident.main_loop() is None
+                async with resident.resident_scope():
+                    assert resident.host() is pool
+            assert not pool.cold_writers and resident.host() is None
 
     asyncio.run(scenario())
 

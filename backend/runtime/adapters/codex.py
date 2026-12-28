@@ -606,7 +606,7 @@ class CodexAppServerAdapter:
             and not (turn.owner_tools or turn.auxiliary or turn.subtask_id is not None)
             and os.getenv("NEKO_CODEX_LIST_SUBTASKS_C1") != "0"
         )
-        pool = codex_resident.host() if codex_resident.eligible(turn, use_bridge=use_bridge) else None
+        pool = codex_resident.eligible_host(turn, use_bridge=use_bridge)
         context = codex_resident.load_context(turn) if pool else None
         if context is not None and context.get("memory_delivery_retry"):
             pool = None

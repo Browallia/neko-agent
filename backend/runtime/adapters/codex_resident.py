@@ -17,7 +17,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import Context
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 
 from backend.core import telemetry
 from backend.runtime import app_mcp
@@ -69,12 +69,19 @@ def main_turn(turn: RuntimeTurn):
     return turn.main_session and not (turn.auxiliary or turn.owner_tools or turn.subtask_id is not None)
 
 
-def eligible(turn: RuntimeTurn, *, use_bridge=False):
-    return (
+def eligible_host(turn: RuntimeTurn, *, use_bridge=False):
+    pool = _host
+    if (
         enabled() and main_turn(turn) and turn.allow_native_tools and not use_bridge
         and turn.control is None and not (turn.web_mcp and not turn.app_mcp_web)
-        and asyncio.get_running_loop() is main_loop()
-    )
+        and pool is not None and not pool.stopping and asyncio.get_running_loop() is pool.loop
+    ):
+        return pool
+    return None
+
+
+def eligible(turn: RuntimeTurn, *, use_bridge=False):
+    return eligible_host(turn, use_bridge=use_bridge) is not None
 
 
 def with_loopback_no_proxy(env):
@@ -270,6 +277,7 @@ class CodexMainHost:
         self.generation = 0
         self.watcher = None
         self.stopping = False
+        self.shutdown_task = None
         self.cold_writers: dict[str, Event] = {}
         self.cold_changed = asyncio.Event()
         self.retire_tasks = set()
@@ -452,6 +460,8 @@ class CodexMainHost:
             for sid in keys:
                 del self.cold_writers[sid]
             self.notify_cold_changed()
+            if self.shutdown_task is not None and self.shutdown_task.done():
+                _unbind_if_drained(self)
 
     def notify_cold_changed(self):
         changed, self.cold_changed = self.cold_changed, asyncio.Event()
@@ -459,18 +469,29 @@ class CodexMainHost:
 
 
 _host: CodexMainHost | None = None
+_binding_lock = Lock()  # Protect publication/ownership; never held across an await.
 
 
 def bind_main_loop():
+    """Return the newly owned slot, or None when borrowing the existing binding."""
     global _host
-    if _host is None:
+    with _binding_lock:
+        if (previous := _host) is not None:
+            # An overlapping lifespan must not take over a live loop or open a
+            # second slot. Its cold requests still fence against this host.
+            if not previous.loop.is_closed():
+                return None
+            if (previous.current is not None or previous.lock.locked() or previous.watcher
+                    or previous.cold_writers or previous.retire_tasks):
+                raise RuntimeError("Closed Codex resident loop still owns resources")
+            # Never reuse the old loop's asyncio primitives on the new loop.
         _host = CodexMainHost()
-    elif _host.loop is not asyncio.get_running_loop():
-        raise RuntimeError("Codex resident host already bound to another loop")
+        return _host
 
 
 def main_loop():
-    return _host.loop if _host is not None and not _host.stopping else None
+    pool = _host
+    return pool.loop if pool is not None and not pool.stopping and not pool.loop.is_closed() else None
 
 
 def host():
@@ -519,34 +540,64 @@ async def cold_writer(turn):
                 pool.loop.call_soon_threadsafe(pool.release_cold, claim)
 
 
-async def shutdown():
+def _unbind_if_drained(pool):
     global _host
-    if (pool := _host) is not None:
-        pool.stopping = True
-        pool.notify_cold_changed()
+    # A cold writer from an overlapping loop may still hold a rollout fence.
+    # Do not publish a replacement slot until that writer has released it.
+    if pool.current is None and not pool.cold_writers:
+        with _binding_lock:
+            if _host is pool:
+                _host = None
+
+
+async def _close_host(pool):
+    try:
         async with pool.lock:
             await pool.close()
+    finally:
         await asyncio.gather(*pool.retire_tasks, return_exceptions=True)
-        _host = None
+        _unbind_if_drained(pool)
+
+
+async def shutdown(pool=None):
+    if pool is None:
+        pool = _host
+    if pool is None or _host is not pool:
+        return
+    if asyncio.get_running_loop() is not pool.loop:
+        raise RuntimeError("Codex resident shutdown must run on its owner loop")
+    if pool.shutdown_task is None:
+        pool.stopping = True
+        pool.notify_cold_changed()
+        pool.shutdown_task = asyncio.create_task(_close_host(pool))
+    try:
+        await asyncio.shield(pool.shutdown_task)
+    finally:
+        await pool.shutdown_task
 
 
 @asynccontextmanager
 async def resident_scope():
-    owns_host = _host is None
-    bind_main_loop()
+    owned = bind_main_loop()
     try:
         yield
     finally:
-        if owns_host:
-            await shutdown()
+        if owned is not None:
+            await shutdown(owned)
+            # Leave the owner loop available for any cross-loop writer releases
+            # before exiting this lifespan and letting the loop close.
+            while owned.cold_writers:
+                await owned.cold_changed.wait()
 
 
 def has_slot():
-    return _host is not None and _host.current is not None
+    pool = _host
+    return pool is not None and pool.current is not None
 
 
 def diagnostic():
-    conn = _host.current if _host else None
+    pool = _host
+    conn = pool.current if pool else None
     return {"enabled": enabled(), "state": ("absent" if conn is None else
             "idle" if conn.idle_since is not None else "active" if conn.alive else "starting"),
             "pid": conn.rpc.proc.pid if conn and conn.rpc else None,

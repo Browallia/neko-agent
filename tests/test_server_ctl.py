@@ -155,8 +155,13 @@ def test_health_is_read_only_and_redacted(monkeypatch):
                     assert health.json().keys() == {
                         "status", "pid", "version", "started_at", "active_chat", "active_subtasks",
                         "build_id", "db_schema_version", "busy_reasons", "draining_for_restart",
+                        "codex_resident",
                     }
                     assert health.json()["pid"] == os.getpid()
+                    assert health.json()["codex_resident"].keys() == {
+                        "enabled", "state", "pid", "thread_id_prefix", "turns_served",
+                        "threads_created", "idle_seconds", "rss_mb",
+                    }
                 else:
                     assert health.json() == {"status": "ok"}
                 if not full:
@@ -167,7 +172,7 @@ def test_health_is_read_only_and_redacted(monkeypatch):
         ) as http:
             health = await http.get("/api/health")
             assert health.status_code == 503
-            assert health.json()["status"] == "draining"
+            assert health.json() == {"status": "draining"}
 
     asyncio.run(check())
 
