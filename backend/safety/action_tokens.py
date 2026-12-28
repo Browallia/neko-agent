@@ -14,7 +14,7 @@ def digest(payload):
 
 def pending(db, row, decision):
     scope = "worker" if row["scope_type"] == "subtask" else "main"
-    if row["tool_name"].startswith("plugin__"):
+    if row["session_key"].startswith("lead:") or row["tool_name"].startswith("plugin__"):
         scope = "plugin"
     db.execute(
         """INSERT INTO action_tokens(token_id,action,canonical_resource,scope,attempt,payload_sha256,expiry)

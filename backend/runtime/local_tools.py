@@ -272,6 +272,7 @@ class ToolRegistry:
                     broker.record_audit(
                         ctx=SafetyContext(
                             scope_type=ctx.scope_type,
+                            task_mode=ctx.task_mode,
                             message_id=ctx.message_id,
                             subtask_id=ctx.subtask_id,
                             subtask_attempt=ctx.subtask_attempt,
@@ -290,6 +291,7 @@ class ToolRegistry:
                     broker = get_approval_broker()
                     eff_ctx = SafetyContext(
                         scope_type=ctx.scope_type,
+                        task_mode=ctx.task_mode,
                         message_id=ctx.message_id,
                         subtask_id=ctx.subtask_id,
                         subtask_attempt=ctx.subtask_attempt,
@@ -311,11 +313,11 @@ class ToolRegistry:
                         return self.sanitize(
                             f"用户拒绝执行该操作：{grant.reason or '未获批准'}"
                         )
-                    if not broker.verify_and_consume_token(
-                        grant.token, decision.fingerprint, action=name, payload=args, attempt=ctx.subtask_attempt,
-                        resource=policy.evaluate(name, args, cwd=eff_cwd, session_key=ctx.session_key,
-                                                 adapter=eff_adapter, source=spec.source,
-                                                 risk_hint=spec.risk_hint).canonical_resource,
+                    current = policy.evaluate(name, args, cwd=eff_cwd, session_key=ctx.session_key,
+                                              adapter=eff_adapter, source=spec.source, risk_hint=spec.risk_hint)
+                    if current.level == "L3" or not broker.verify_and_consume_token(
+                        grant.token, current.fingerprint, action=name, payload=args, attempt=ctx.subtask_attempt,
+                        resource=current.canonical_resource,
                     ):
                         return self.sanitize(f"{TOOL_ERROR_PREFIX}：审批一次性令牌无效或已过期")
 

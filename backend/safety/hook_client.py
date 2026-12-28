@@ -2,7 +2,7 @@
 
 Reads hook JSON payload from stdin, posts to local loopback PA safety endpoint
 with process-scoped `PA_SAFETY_SECRET`, and outputs Codex/Claude compatible hook response.
-Fail-closed on L3/deny; zero overhead on L0/L1.
+Fail-closed on L3/deny; only L0 is automatic in standard mode.
 """
 
 from __future__ import annotations
@@ -40,6 +40,8 @@ def main() -> int:
             "cwd": payload.get("cwd") or os.getcwd(),
             "adapter": os.getenv("PA_SAFETY_ADAPTER", "codex"),
             "scope_type": os.getenv("PA_SAFETY_SCOPE", "main_chat"),
+            "subtask_id": os.getenv("NEKO_SUBTASK_ID") or None,
+            "subtask_attempt": os.getenv("NEKO_SUBTASK_ATTEMPT") or None,
             "session_key": os.getenv("PA_SAFETY_SESSION_KEY", "main"),
             "turn_key": os.getenv("PA_SAFETY_TURN_KEY", "main"),
         },

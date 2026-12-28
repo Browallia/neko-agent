@@ -304,12 +304,17 @@ class LeadTurn:
             return {"ok": False, "error": "会话已达到本轮工具调用上限"}
         self.steps += 1
         tool = f"plugin__{self.plugin_id}__{name}" if binding else name
-        decision = get_policy_engine().evaluate(
-            tool, args, adapter="project", session_key=self.context.session_key,
-            source="mcp" if binding else "app_tool",
-            risk_hint=plugin_tool_risk(binding) if binding else None,
-        )
-        if decision.level in ("L1", "L2", "L3"):
+        with safety_context(self.context):
+            decision = get_policy_engine().evaluate(
+                tool, args, adapter="project", session_key=self.context.session_key,
+                source="mcp" if binding else "app_tool",
+                risk_hint=plugin_tool_risk(binding) if binding else None,
+            )
+        if decision.level == "L3":
+            get_approval_broker().record_audit(ctx=self.context, tool_name=tool, decision=decision,
+                                               outcome="hard_denied", reason=decision.summary)
+            return {"ok": False, "error": decision.summary, "safety_denied": True}
+        if decision.level in ("L1", "L2"):
             broker = get_approval_broker()
             decision = replace(decision, summary=f"会话 {self.subject}：{decision.summary}",
                                suggested_rule=None)

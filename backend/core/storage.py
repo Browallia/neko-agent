@@ -584,6 +584,27 @@ def _backfill_context_kinds(db):
     ))
 
 
+def _migrate_approval_levels(db):
+    sql = db.execute("SELECT sql FROM sqlite_master WHERE name='approvals'").fetchone()[0]
+    if "'L1'" in sql:
+        return
+    indexes = db.execute("""SELECT sql FROM sqlite_master WHERE tbl_name='approvals'
+                            AND type IN ('index','trigger') AND sql IS NOT NULL""").fetchall()
+    # Keep FK enforcement on: DROP cascades to tokens, so restore them in this transaction.
+    db.execute("CREATE TEMP TABLE saved_actions AS SELECT * FROM action_tokens")
+    definition = re.sub(r"(?i)risk_level\s+IN\s*\(", "risk_level IN ('L1',", sql.partition("(")[2], count=1)
+    db.execute("CREATE TABLE approvals_new(" + definition)
+    db.execute("INSERT INTO approvals_new SELECT * FROM approvals")
+    db.execute("""UPDATE approvals_new SET risk_level='L1' WHERE risk_level='L2'
+                  AND CASE WHEN json_valid(impact_scope) THEN json_extract(impact_scope,'$.confirmation')='L1' END""")
+    db.execute("DROP TABLE approvals")
+    db.execute("ALTER TABLE approvals_new RENAME TO approvals")
+    db.execute("INSERT INTO action_tokens SELECT * FROM saved_actions")
+    db.execute("DROP TABLE saved_actions")
+    for (statement,) in indexes:
+        db.execute(statement)
+
+
 def _init_dag(db):
     # Keep legacy rows unbound; no rewriting of message history or task prompts.
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS continuation_chain ON continuation_plans(chain_key)")
@@ -881,7 +902,7 @@ def init():
           subtask_id INTEGER REFERENCES subtasks(id) ON DELETE SET NULL,
           subtask_attempt INTEGER,
           adapter TEXT NOT NULL,
-          risk_level TEXT NOT NULL CHECK(risk_level IN ('L2','L3')),
+          risk_level TEXT NOT NULL CHECK(risk_level IN ('L1','L2','L3')),
           category TEXT NOT NULL,
           tool_name TEXT NOT NULL,
           action_summary TEXT NOT NULL,
@@ -1075,6 +1096,7 @@ def init():
             " WHERE wait_for_event IS NOT NULL"
         )
 
+        _migrate_approval_levels(db)
         approval_cols = {r["name"] for r in db.execute("PRAGMA table_info(approvals)")}
         for name, definition in {
             "version": "INTEGER NOT NULL DEFAULT 1",

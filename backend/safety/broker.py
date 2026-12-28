@@ -93,9 +93,6 @@ def _row_to_dict(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
                 item[key] = None
         elif not isinstance(raw, dict):
             item[key] = None
-    # Schema v5 stores queued approvals as L2/L3. Preserve L1 on the public wire.
-    if (item.get("impact_scope") or {}).get("confirmation") == "L1":
-        item["risk_level"] = "L1"
     return item
 
 
@@ -263,6 +260,8 @@ class ApprovalBroker:
         *,
         approval_id: str | None = None,
     ) -> dict[str, Any]:
+        if decision.level not in ("L1", "L2"):
+            raise ValueError("仅 L1/L2 操作可发起审批")
         approval_id = approval_id or str(uuid.uuid4())
         created = _now_iso()
         expires = _expires_iso(ttl_sec)
@@ -298,7 +297,7 @@ class ApprovalBroker:
                     ctx.subtask_id,
                     ctx.subtask_attempt,
                     ctx.adapter,
-                    "L3" if decision.level == "L3" else "L2",
+                    decision.level,
                     decision.category,
                     tool_name,
                     decision.summary,
@@ -387,6 +386,8 @@ class ApprovalBroker:
             if not row:
                 raise KeyError("审批请求不存在")
             existing = _row_to_dict(row)
+            if existing["risk_level"] == "L3" and decision_scope != "deny":
+                raise ValueError("禁止批准 L3 操作")
             if existing["tool_name"] == "native_command" and decision_scope not in ("once", "deny"):
                 raise ValueError("此命令只能批准一次或拒绝")
             if existing["session_key"].startswith("lead:") and decision_scope == "rule":

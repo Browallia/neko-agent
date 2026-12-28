@@ -74,8 +74,13 @@ def subtask_env(subtask_id: int | None) -> dict[str, str]:
     if subtask_id is None:
         return {}
     from backend.core.config import ROOT
+    from backend.safety.policy import bound_safety_context
 
-    return {"NEKO_SUBTASK_ID": str(subtask_id), "PERSONAL_AGENT_HOME": str(ROOT)}
+    ctx = bound_safety_context()
+    env = {"NEKO_SUBTASK_ID": str(subtask_id), "PERSONAL_AGENT_HOME": str(ROOT)}
+    if ctx and ctx.subtask_id == subtask_id and ctx.subtask_attempt is not None:
+        env.update(NEKO_SUBTASK_ATTEMPT=str(ctx.subtask_attempt), PA_SAFETY_SCOPE="subtask")
+    return env
 
 
 T = TypeVar("T")

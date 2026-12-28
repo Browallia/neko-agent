@@ -112,21 +112,23 @@ async def internal_pre_tool(request: Request, body: PreToolHookBody):
         adapter=body.adapter,
     )
 
-    if ctx.scope_type == "subtask" and ctx.subtask_id is not None:
+    if ctx.scope_type == "subtask":
         from backend.core.storage import database
 
         with database() as db:
-            row = db.execute("SELECT workdir,task_mode,attempt FROM subtasks WHERE id=?", (ctx.subtask_id,)).fetchone()
-        if row:
-            if ctx.subtask_attempt != row["attempt"]:
-                return {"decision": "deny", "risk_level": "L3", "reason": "任务已失效"}
-            ctx.workdir, ctx.task_mode = row["workdir"], row["task_mode"]
+            row = db.execute("""SELECT workdir,task_mode FROM subtasks WHERE id=? AND attempt=?
+                                 AND status IN ('running','waiting_approval')""",
+                             (ctx.subtask_id, ctx.subtask_attempt)).fetchone()
+        if not row:
+            return {"decision": "deny", "risk_level": "L3", "reason": "任务已失效"}
+        ctx.workdir, ctx.task_mode = row["workdir"], row["task_mode"]
+        ctx.session_key = f"subtask:{ctx.subtask_id}"
     with safety_context(ctx):
         decision = policy.evaluate(
             tool_name,
             body.tool_input,
             cwd=body.cwd,
-            session_key=body.session_key,
+            session_key=ctx.session_key,
             adapter=body.adapter,
             source=source,
         )

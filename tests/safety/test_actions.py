@@ -122,3 +122,130 @@ def test_waiting_for_approval_is_not_computing(batch_a_client, monkeypatch):
             assert not {"chat", "waiting_approval"} & set(body["busy_reasons"])
 
     asyncio.run(check())
+
+
+def test_worker_path_boundaries(tmp_path):
+    policy = get_policy_engine()
+    with safety_context(SafetyContext(scope_type="subtask", workdir=str(tmp_path))):
+        for command in (
+            "cat /etc/passwd # '",
+            "cat </etc/passwd",
+            "cat ${HOME}/data",
+            "git -C/etc status",
+            "bash -c 'cat /etc/passwd'",
+            'cat $"/etc/passwd"',
+        ):
+            assert policy.evaluate("bash", {"command": command}).level == "L3"
+    with safety_context(SafetyContext()):
+        for command in ("cd . && pytest", "echo x > file"):
+            assert policy.evaluate("bash", {"command": command}).level == "L3"
+
+
+def test_light_confirmation_roundtrip(memory_trust_home):
+    policy = get_policy_engine()
+    broker = ApprovalBroker(policy)
+    ctx = SafetyContext(session_key="light")
+
+    def evaluate(x):
+        return policy.evaluate(
+            "plugin__fixture__local",
+            {"x": x},
+            source="mcp",
+            risk_hint="L1",
+            session_key="light",
+        )
+
+    with safety_context(ctx):
+        for i, choice in enumerate(("session", "rule")):
+            card = broker._create_pending_record(
+                ctx, "plugin__fixture__local", evaluate(i), 60
+            )
+            with storage.database() as db:
+                assert (
+                    db.execute(
+                        "SELECT risk_level FROM approvals WHERE id=?", (card["id"],)
+                    ).fetchone()[0]
+                    == "L1"
+                )
+            broker.resolve(card["id"], choice)
+            assert evaluate(i).level == "L0"
+            policy.clear_session()
+            assert evaluate(i).level == ("L1" if choice == "session" else "L0")
+            assert evaluate(i + 1).level == "L1"
+
+
+def test_legacy_levels_migration_keeps_tokens(memory_trust_home):
+    broker = ApprovalBroker()
+    decision = get_policy_engine().evaluate(
+        "manage_space", {"action": "delete", "slug": "test"}
+    )
+    card = broker._create_pending_record(SafetyContext(), "manage_space", decision, 60)
+    with storage.database() as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        sql = db.execute(
+            "SELECT sql FROM sqlite_master WHERE name='approvals'"
+        ).fetchone()[0]
+        db.execute(
+            sql.replace("TABLE approvals", "TABLE legacy", 1).replace("'L1',", "")
+        )
+        db.execute("INSERT INTO legacy SELECT * FROM approvals")
+        db.execute("DROP TABLE approvals")
+        db.execute("ALTER TABLE legacy RENAME TO approvals")
+    storage.init()
+    storage.init()
+    broker.resolve(card["id"], "deny")
+    with storage.database() as db:
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        assert db.execute("SELECT state FROM action_tokens").fetchone()[0] == "revoked"
+
+
+def test_lead_builtin_and_no_hard_grant(memory_trust_home):
+    from dataclasses import replace
+
+    import pytest
+
+    ctx = SafetyContext(scope_type="subtask", session_key="lead:example")
+    broker = ApprovalBroker()
+    decision = get_policy_engine().evaluate(
+        "test_builtin", {}, source="mcp", risk_hint="L1"
+    )
+    assert decision.level == "L1"
+    with pytest.raises(ValueError):
+        broker._create_pending_record(
+            ctx, "test_builtin", replace(decision, level="L3"), 60
+        )
+    card = broker._create_pending_record(ctx, "test_builtin", decision, 60)
+    grants = []
+    broker._release_waiter = lambda _, grant: grants.append(grant)
+    broker.resolve(card["id"], "once")
+    assert broker.verify_and_consume_token(
+        grants[0].token, decision.fingerprint, scope="plugin"
+    )
+
+
+def test_pretool_rejects_missing_or_terminal_worker(batch_a_client):
+    import asyncio
+
+    from backend.safety.broker import get_approval_broker
+
+    with storage.database() as db:
+        db.execute("""INSERT INTO subtasks(id,title,prompt,target_provider,target_model,status,attempt,created_at)
+                      VALUES(31,'a','b','test','sample','done',1,CURRENT_TIMESTAMP)""")
+
+    async def run():
+        async with batch_a_client() as client:
+            for tid in (None, 31, 32):
+                response = await client.post(
+                    "/internal/safety/pre-tool",
+                    headers={"X-PA-Safety-Secret": get_approval_broker().hook_secret},
+                    json=dict(
+                        scope_type="subtask",
+                        subtask_id=tid,
+                        subtask_attempt=1,
+                        tool_name="read_file",
+                        tool_input={"path": "x"},
+                    ),
+                )
+                assert response.json()["decision"] == "deny"
+
+    asyncio.run(run())
