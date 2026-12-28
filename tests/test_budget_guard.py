@@ -522,9 +522,8 @@ def test_upgrade_preserves_existing_tasks_messages_and_plans(source):
             definition = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()[0]
             definition = definition.replace(f"CREATE TABLE {name}", f"CREATE TABLE {name}_old", 1)
             definition = definition.replace(",'paused_budget'", "")
-            definition = re.sub(rf"(?m),?\n\s+{new_column} TEXT,?", "", definition)
-            if name == "continuation_plans":
-                definition = definition.replace("halt_reason TEXT\n", "halt_reason TEXT,\n")
+            # SQLite may append additional v5 columns after the removed field.
+            definition = re.sub(rf",\s*{new_column} TEXT\b", "", definition)
             columns = ", ".join(r["name"] for r in db.execute(f"PRAGMA table_info({name})")
                                 if r["name"] != new_column)
             db.execute(definition)

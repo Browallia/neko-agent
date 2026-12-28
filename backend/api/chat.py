@@ -178,6 +178,7 @@ class ChatExecution:
 
 def recover_chat_state():
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         attention.settle_pending_followups(db)
         rows = db.execute(
             """UPDATE messages SET steer_status='done', turn_outcome=coalesce(turn_outcome,'blocked'),

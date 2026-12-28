@@ -102,6 +102,10 @@ Thumbs.db
 tests/*
 !tests/test_phase_b.py
 !tests/orchestration/
+!tests/safety/
+!tests/safety/*.py
+!tests/plugins/
+!tests/plugins/*.py
 !tests/orchestration/*.py
 !tests/conftest.py
 !tests/test_r1_r7.py

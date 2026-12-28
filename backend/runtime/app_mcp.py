@@ -649,6 +649,16 @@ def advertises_list_subtasks(ctx):
                 and "list_subtasks" in _exposed_tools(ctx))
 
 
+def _wire_parameters(schema):
+    """Keep the native catalog small; retain types, required fields and constraints."""
+    if isinstance(schema, dict):
+        return {k: _wire_parameters(v) for k, v in schema.items()
+                if k != "description" or not isinstance(v, str)}
+    if isinstance(schema, list):
+        return [_wire_parameters(item) for item in schema]
+    return schema
+
+
 def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
     from backend.agent import tool_schemas
     if ctx.get("unavailable"):
@@ -669,7 +679,7 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
                 types.Tool(
                     name=name,
                     description=fn["description"],
-                    inputSchema=fn["parameters"],
+                    inputSchema=_wire_parameters(fn["parameters"]) if name == "present_options" else fn["parameters"],
                 )
             )
     tools.append(_INVOKE_APP_TOOL)

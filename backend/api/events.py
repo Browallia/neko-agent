@@ -69,7 +69,9 @@ async def stream_events(request: Request = None):
                         return
                 sync = sync_event()
                 if request is not None:
-                    raw = request.headers.get("last-event-id", "") or request.query_params.get("last_event_id", "")
+                    raw = request.headers.get("last-event-id", "") or (
+                        request.query_params.get("last_event_id", "") if request.scope.get("query_string") else ""
+                    )
                     cursor = int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 19 else None
                     revision, changed = await asyncio.to_thread(replay, cursor)
                     sync.update(last_event_id=revision, changed_ids=changed)
