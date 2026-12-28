@@ -17,12 +17,38 @@ export function aggregatePlans(turns: Turn[]) {
   const visible = turns.filter(t => !t.callback_subtask_id || t.content || t.decision?.status === "pending" ||
     t.reply_media?.length || t.attachment || t.id >= (covered.get(t.callback_subtask_id) ?? 0));
   // Keep historical receipts intact. Only the newest receipt shows the combined timeline.
-  const groups = new Map<string, { last: number; nodes: Map<number, Node> }>();
+  // A callback and a plan can share any ancestor, not necessarily the first one.
+  // Resolve all links before rendering so a later fan-in also joins earlier receipts.
+  const parents = new Map<string, string>();
+  function root(key: string) {
+    let current = key;
+    while (parents.has(current)) current = parents.get(current)!;
+    if (key !== current) parents.set(key, current);
+    return current;
+  }
+  const receipts = [];
   for (const turn of visible) {
     const plan = turn.continuation_meta;
     const upstream = Object.values(turn.pipeline_nodes ?? {});
     if (!plan?.subtasks.length && !upstream.length) continue;
-    const key = plan ? `plan:${plan.root_plan_id ?? plan.plan_id}` : `task:${upstream[0].id}`;
+    const keys = new Set<string>();
+    if (plan) keys.add(`plan:${plan.root_plan_id ?? plan.plan_id}`);
+    if (turn.callback_subtask_id) keys.add(`task:${turn.callback_subtask_id}`);
+    for (const node of [...upstream, ...(plan?.subtasks ?? [])]) {
+      keys.add(`task:${node.id}`);
+      if (node.resume_from_subtask_id) keys.add(`task:${node.resume_from_subtask_id}`);
+    }
+    const key = root([...keys][0]);
+    for (const alias of keys) {
+      const other = root(alias);
+      if (other !== key) parents.set(other, key);
+    }
+    receipts.push({ key, turn, plan, upstream });
+  }
+  const groups = new Map<string, { last: number; nodes: Map<number, Node> }>();
+  for (const receipt of receipts) {
+    const { turn, plan, upstream } = receipt;
+    const key = root(receipt.key);
     const group = groups.get(key) ?? { last: turn.id, nodes: new Map<number, Node>() };
     group.last = turn.id;
     for (const node of upstream) if (!group.nodes.has(node.id)) group.nodes.set(node.id, node);
@@ -34,6 +60,10 @@ export function aggregatePlans(turns: Turn[]) {
     timelines.set(last, [...nodes.values()].sort((a, b) => a.id - b.id));
   }
   return { visible, covered, timelines };
+}
+
+export function drawerDeliveries(turn: Turn, nodes?: Node[]) {
+  return (nodes ?? turn.continuation_meta?.subtasks ?? []).filter(node => node.id !== turn.callback_subtask_id);
 }
 
 function role(mode?: string) {
@@ -62,7 +92,7 @@ function Timeline({ nodes, onDraft }: { nodes: Node[]; onDraft?: (text: string) 
         "请依赖 #{0}，用 #{1} 的原执行器、模型和角色续接施工，结合最新交接结果返工。", last.id, writer.id,
       ))}>{tr("追发给原施工模型")}</button>}
       <button type="button" onClick={() => onDraft(tr(
-        "请依赖 #{0}，在同一工作树发起只读评审（task_mode=review，fresh_session=true）。", last.id,
+        "请基于 #{0} 的交付结果，新开独立会话进行只读评审。", last.id,
       ))}>{tr("发起独立评审")}</button>
     </div>}
   </>;

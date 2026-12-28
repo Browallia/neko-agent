@@ -312,7 +312,7 @@ export default {
   "协作时间线": "Collaboration timeline",
   "追发给原施工模型": "Continue with original implementer",
   "发起独立评审": "Request independent review",
-  "请依赖 #{0}，在同一工作树发起只读评审（task_mode=review，fresh_session=true）。": "Depend on #{0} and start an independent read-only review in the same worktree (task_mode=review, fresh_session=true).",
+  "请基于 #{0} 的交付结果，新开独立会话进行只读评审。": "Start a fresh, independent session to review the results of #{0} without making changes.",
   "请依赖 #{0}，用 #{1} 的原执行器、模型和角色续接施工，结合最新交接结果返工。": "Depend on #{0} and resume the provider, model and role of #{1} to rework the implementation using the latest handoff.",
   "计划 #{0} · {1} · 查看 {2} 项执行详情": "Plan #{0} · {1} · View {2} tasks",
   "正在处理": "Processing",

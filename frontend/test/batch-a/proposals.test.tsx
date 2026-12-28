@@ -2,7 +2,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, test } from "vitest";
 import { DecisionList, useDecisionList } from "../../src/chat/DecisionList";
-import { PlanChain, aggregatePlans } from "../../src/chat/PlanChain";
+import { PlanChain, aggregatePlans, drawerDeliveries } from "../../src/chat/PlanChain";
 import type { Turn } from "../../src/lib/chat-types";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -71,6 +71,20 @@ test("relay groups plan hops once, keeps role sessions separate and drafts actio
   act(() => container.querySelectorAll("button").forEach(button => button.click()));
   expect(drafts[0]).toContain("#3");
   expect(drafts[1]).toContain("#4");
-  expect(drafts[1]).toContain("fresh_session=true");
+  expect(drafts[1]).toContain("新开独立会话");
+  expect(drafts[1]).not.toMatch(/fresh_session|task_mode|工作树/);
   act(() => root.unmount());
+});
+
+
+test("fan-in joins plan and callback timelines without duplicating the outer delivery", () => {
+  const first = { id: 1, continuation_meta: { plan_id: 9, subtasks: [{ id: 3 }] } } as Turn;
+  const second = { id: 2, callback_subtask_id: 4, pipeline_nodes: { 1: { id: 1 }, 4: { id: 4 } } } as Turn;
+  const last = { id: 3, callback_subtask_id: 5, pipeline_nodes: {
+    3: { id: 3 }, 4: { id: 4 }, 5: { id: 5 },
+  } } as Turn;
+  const { timelines } = aggregatePlans([first, second, last]);
+  expect([...timelines.keys()]).toEqual([3]);
+  expect(timelines.get(3)!.map(node => node.id)).toEqual([1, 3, 4, 5]);
+  expect(drawerDeliveries(last, timelines.get(3)).map(node => node.id)).toEqual([1, 3, 4]);
 });

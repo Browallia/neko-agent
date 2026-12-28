@@ -1,5 +1,5 @@
 import { DecisionList, useDecisionList } from "./chat/DecisionList";
-import { aggregatePlans, PlanChain } from "./chat/PlanChain";
+import { aggregatePlans, drawerDeliveries, PlanChain } from "./chat/PlanChain";
 import { spaceLabel } from "./i18n/format.ts";
 import { LanguagePicker } from "./components/language-picker";
 import { tr, getLocale, getLanguages, listenLanguages, setLanguages, subscribeLanguage, type LanguageSettings } from "./i18n/index.ts";
@@ -3762,7 +3762,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             input.current?.focus();
                           }}>
                             <ContinuationBanner turn={t} />
-                          {(timelines.get(t.id) ?? t.continuation_meta?.subtasks)?.map(task => (
+                          {drawerDeliveries(t, timelines.get(t.id)).map(task => (
                             <CallbackDelivery key={task.id} id={task.id} meta={task.callback_meta}
                               executionLabel={tr("查看 #{0} 执行轨迹", task.id)}
                               reportPath={task.report_path} reportChars={task.report_chars}
