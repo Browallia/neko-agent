@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import hmac
 import json
 import os
 import secrets
+import socket
 import stat
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 import uuid
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -68,6 +76,7 @@ def app_mcp_server(
     safety_hook_url: str = "",
     safety_secret_file: str = "",
     web_tools: bool = False,
+    reload_context: bool = False,
 ) -> dict[str, Any]:
     """Build stdio MCP server definition for Claude/Codex CLI processes."""
     env: dict[str, str] = {
@@ -81,6 +90,8 @@ def app_mcp_server(
         env["PA_SAFETY_SECRET_FILE"] = safety_secret_file
     if os.getenv("NEKO_MCP_COMPACT_RESULT") == "0":
         env["NEKO_MCP_COMPACT_RESULT"] = "0"
+    if reload_context:
+        env["NEKO_APP_RELOAD_CONTEXT"] = "1"
     if web_tools:
         env["NEKO_APP_WEB_TOOLS"] = "1"
     return {
@@ -96,6 +107,7 @@ def codex_app_mcp_args(
     safety_hook_url: str = "",
     safety_secret_file: str = "",
     web_tools: bool = False,
+    reload_context: bool = False,
 ) -> list[str]:
     """Build Codex CLI -c mcp_servers.neko_app.* override flags."""
     server = app_mcp_server(
@@ -103,6 +115,7 @@ def codex_app_mcp_args(
         safety_hook_url=safety_hook_url,
         safety_secret_file=safety_secret_file,
         web_tools=web_tools,
+        reload_context=reload_context,
     )
     env_items = ", ".join(
         f"{key} = {json.dumps(value)}" for key, value in server["env"].items()
@@ -133,26 +146,36 @@ def write_safety_secret_file(path: Path, secret: str) -> None:
         raise
 
 
+def _read_secure_file(path: str | Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise PermissionError("Invalid private MCP file")
+        return handle.read()
+
+
+def write_private_atomic(path: Path, data: bytes) -> None:
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def _safety_secret() -> str:
     path = os.getenv("PA_SAFETY_SECRET_FILE", "")
     if not path:
         return os.getenv("PA_SAFETY_SECRET", "").strip()
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            info = os.fstat(fd)
-            if (
-                stat.S_ISREG(info.st_mode)
-                and info.st_uid == os.geteuid()
-                and stat.S_IMODE(info.st_mode) == 0o600
-            ):
-                with os.fdopen(fd, encoding="utf-8", closefd=False) as f:
-                    return f.read().strip()
-        finally:
-            os.close(fd)
+        return _read_secure_file(path).decode().strip()
     except (OSError, UnicodeError):
-        pass
-    return ""
+        return ""
 
 
 def _load_context() -> dict[str, Any]:
@@ -647,29 +670,151 @@ def list_mcp_tools(ctx: dict[str, Any]) -> list[types.Tool]:
     return tools
 
 
-async def main() -> None:
-    reload_path = (
-        os.getenv("NEKO_APP_CONTEXT_FILE", "")
-        if os.getenv("NEKO_APP_RELOAD_CONTEXT") == "1"
-        else ""
-    )
-    ctx = _load_context()
-    cached_context = None
+@dataclass
+class TurnRuntimeState:
+    nonce: str
+    steer_seq: int
+    ctx: dict[str, Any]
+    known_tasks: set = field(default_factory=set)
+    lock: Any = field(default_factory=Lock)
 
-    def active_context():
-        nonlocal ctx, cached_context
-        if not reload_path:
-            return ctx
+
+class ReloadingContext:
+    """Unlink is revocation; never fall back to a cached grant."""
+
+    def __init__(self, path):
+        self.path = path
+        self.state = None
+        self.raw = None
+        self.lock = Lock()
+
+    def active(self):
+        with self.lock:
+            try:
+                raw = _read_secure_file(self.path)
+                secret_file = os.getenv("PA_SAFETY_SECRET_FILE")
+                key = _safety_secret()
+                if (os.getenv("NEKO_SUBTASK_ID") or (secret_file and not key)
+                        or key.startswith(("worker:", "owner:"))):
+                    raise ValueError
+                if raw == self.raw:
+                    return self.state
+                ctx = json.loads(raw)
+                if (not isinstance(ctx, dict) or ctx.get("active") is not True
+                        or ctx.get("plugin_only") or "owner_tools" in ctx or ctx.get("unavailable")):
+                    raise ValueError
+                turn, nonce, seq = ctx["turn"], ctx["turn_nonce"], ctx["steer_seq"]
+                if (not isinstance(turn, dict) or turn.get("subtask_id") or not isinstance(nonce, str)
+                        or not nonce or type(seq) is not int or seq < 0):
+                    raise ValueError
+                if self.state is None or self.state.nonce != nonce:
+                    self.state = TurnRuntimeState(nonce, seq, ctx, set(turn.get("_known_tasks") or ()))
+                elif seq > self.state.steer_seq:
+                    # Preserve routing/audit for the nonce and never mutate a
+                    # snapshot already borrowed by an in-flight call.
+                    previous = self.state.ctx
+                    self.state.ctx = {**previous, "turn": {**previous["turn"],
+                                      "id": turn.get("id"), "content": turn.get("content")}}
+                    self.state.steer_seq = seq
+                else:
+                    raise ValueError
+                self.raw = raw
+                return self.state
+            except (OSError, ValueError, KeyError, TypeError):
+                self.state = self.raw = None
+                return None
+
+    @contextmanager
+    def borrow(self):
+        """Fence admitted requests (including to_thread calls after cancellation)."""
+        lock_path = os.getenv("NEKO_APP_REQUEST_LOCK")
+        if not lock_path:
+            yield
+            return
+        with open(lock_path, "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            yield
+
+    def call(self, state, name, arguments, *, request_id):
+        with self.borrow():
+            return self._call(state, name, arguments, request_id=request_id)
+
+    def _call(self, state, name, arguments, *, request_id):
+        # An approval can take minutes. Lock only the shared visibility set,
+        # not tool execution, so independent same-turn calls can proceed.
+        with state.lock:
+            if self.active() is not state:
+                return _INACTIVE_TURN.copy()
+            ctx = deepcopy(state.ctx)
+            ctx["turn"]["_known_tasks"] = set(state.known_tasks)
+        result = execute_mcp_call(name, arguments, ctx, request_id=request_id)
+        with state.lock:
+            state.known_tasks.update(ctx["turn"]["_known_tasks"])
+        return result
+
+
+_http_turn = ContextVar("resident_mcp_http_turn", default=None)
+
+_INACTIVE_TURN = {"ok": False, "error": "当前没有运行中的主会话轮次"}
+
+
+async def _serve_resident_http(server, reloader, fd):
+    """Serve only the current native thread on a private inherited loopback listener."""
+    import uvicorn
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+    from starlette.responses import Response
+
+    with socket.socket(fileno=fd) as listener:
+        host = f"127.0.0.1:{listener.getsockname()[1]}".encode()
+        manager = StreamableHTTPSessionManager(server, stateless=True, json_response=True)
+
+        async def app(scope, receive, send):
+            with reloader.borrow():
+                headers = dict(scope.get("headers", ()))
+                active = reloader.active() if reloader else None
+                token = active.ctx.get("transport_token", "") if active else ""
+                if (scope.get("path") != "/mcp" or headers.get(b"host") != host
+                        or b"origin" in headers or not token or not hmac.compare_digest(
+                            headers.get(b"authorization", b""), b"Bearer " + token.encode())):
+                    await Response(status_code=403)(scope, receive, send)
+                    return
+                # Freeze authority at HTTP entry. A delayed MCP request admitted
+                # just before unlink must not borrow the next turn's context.
+                grant = _http_turn.set(active)
+                try:
+                    await manager.handle_request(scope, receive, send)
+                finally:
+                    _http_turn.reset(grant)
+
+        server = uvicorn.Server(uvicorn.Config(
+            app, lifespan="off", ws="none", log_level="warning", access_log=False,
+        ))
+        loop = asyncio.get_running_loop()
+        # The parent never writes: EOF means it exited, even on SIGKILL.
+        stdin_fd = sys.stdin.fileno()
+
+        def parent_exited():
+            loop.remove_reader(stdin_fd)
+            server.should_exit = True
+
+        loop.add_reader(stdin_fd, parent_exited)
         try:
-            raw = Path(reload_path).read_bytes()
-            if raw != cached_context:
-                value = json.loads(raw)
-                if not isinstance(value, dict) or not isinstance(value.get("turn"), dict):
-                    return None
-                ctx, cached_context = value, raw
-            return ctx
-        except (OSError, ValueError):
-            return None
+            async with manager.run():
+                await server.serve(sockets=[listener])
+        finally:
+            loop.remove_reader(stdin_fd)
+
+
+async def main() -> None:
+    reload_path = os.getenv("NEKO_APP_CONTEXT_FILE", "")
+    reloader = ReloadingContext(reload_path) if os.getenv("NEKO_APP_RELOAD_CONTEXT") == "1" else None
+    ctx = _load_context() if reloader is None else {}
+    listener_fd = os.getenv("NEKO_APP_LISTENER_FD")
+
+    def active_state():
+        state = reloader.active() if reloader else None
+        grant = _http_turn.get()
+        return state if listener_fd is None or state is grant else None
 
     server = Server(APP_MCP_NAME)
     web = None
@@ -684,9 +829,10 @@ async def main() -> None:
 
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
-        active = active_context()
-        if active is None:
+        state = active_state()
+        if reloader and state is None:
             return []
+        active = state.ctx if state else ctx
         tools = list_mcp_tools(active)
         if web is not None and not active.get("memory_delivery_retry"):
             allowed = web_names.difference(active.get("blocked_tools") or ())
@@ -697,9 +843,10 @@ async def main() -> None:
     async def call_tool(name: str, arguments: dict):
         from backend.agent.tool_schemas import BUILTIN_TOOL_NAMES, tool_output_policy
 
-        active = active_context()
-        if active is None:
-            return _mcp_result(name, {"ok": False, "error": "当前没有运行中的主会话轮次"})
+        state = active_state()
+        if reloader and state is None:
+            return _mcp_result(name, _INACTIVE_TURN)
+        active = state.ctx if state else ctx
         window = active.get("context_window", 128_000)
         if (web is not None and not active.get("memory_delivery_retry")
                 and name in web_names and name not in (active.get("blocked_tools") or ())):
@@ -708,9 +855,11 @@ async def main() -> None:
                                              turn_id=turn.get("_trust_turn_id") or turn.get("id"))
             return _mcp_result(name, result)
 
-        result = await asyncio.to_thread(
-            execute_mcp_call, name, arguments, active, request_id=server.request_context.request_id
-        )
+        request_id = server.request_context.request_id
+        if reloader:
+            result = await asyncio.to_thread(reloader.call, state, name, arguments, request_id=request_id)
+        else:
+            result = await asyncio.to_thread(execute_mcp_call, name, arguments, active, request_id=request_id)
         target = arguments.get("name") if name == "invoke_app_tool" else name
         args = arguments.get("arguments") if name == "invoke_app_tool" else arguments
         target = target if isinstance(target, str) else name
@@ -721,8 +870,11 @@ async def main() -> None:
         result = format_tool_output(result, policy, context_window=window)
         return _mcp_result(target, result, policy=policy)
 
-    async with stdio_server() as (read, write):
-        await server.run(read, write, server.create_initialization_options())
+    if listener_fd is not None and reloader is not None:
+        await _serve_resident_http(server, reloader, int(listener_fd))
+    else:
+        async with stdio_server() as (read, write):
+            await server.run(read, write, server.create_initialization_options())
 
 
 if __name__ == "__main__":

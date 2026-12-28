@@ -89,6 +89,15 @@ class MidLoopSteerHook:
 
 
 @dataclass(frozen=True)
+class CodexMcpSnapshot:
+    """Single-attempt config scan shared by taint detection and slot identity."""
+
+    external_enabled: bool
+    reserved_name: bool
+    fingerprint: str
+
+
+@dataclass(frozen=True)
 class RuntimeTurn:
     """Unified execution request across API and native CLI runtimes."""
 
@@ -106,6 +115,7 @@ class RuntimeTurn:
     allow_native_tools: bool = False
     auxiliary: bool = False
     main_session: bool = False
+    networked_read_only_shell: bool = False
     web_backend: str = ""
     web_mcp: bool = False
     # Main chat can reuse its app MCP; plugin-only subprocesses use a separate server.
@@ -130,10 +140,18 @@ class RuntimeTurn:
     midloop_steer: MidLoopSteerHook | None = field(default=None, repr=False)
     control: TurnControl | None = field(default=None, repr=False)
     fallback_prompt: str = field(default="", repr=False)
+    fallback_prompt_factory: Callable[[], str] | None = field(default=None, repr=False)
+    codex_mcp_snapshot: CodexMcpSnapshot | None = field(default=None, repr=False)
 
     provider_id: str = ""
     provider_protocol: str = ""
     metered_request: Callable | None = field(default=None, repr=False)
+
+    @property
+    def shell_network_enabled(self) -> bool:
+        return (self.networked_read_only_shell and self.web_backend in ("native", "builtin", "hybrid")
+                and self.allow_native_tools and self.sandbox == "read-only"
+                and not self.auxiliary and not self.owner_tools and self.subtask_id is None)
 
     @property
     def encoded_images(self) -> list[tuple[str, str]]:

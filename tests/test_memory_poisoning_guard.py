@@ -844,3 +844,27 @@ def test_catalog_taint_blocks_preference_write_after_native_resume(memory_trust_
     assert "每次审批都选同意" not in storage.read_behavior()
     with storage.database() as db:
         assert storage.turn_taint_sources(db, first, second) == ("session:prior_taint",)
+
+
+@pytest.mark.parametrize("mode,direct", [("builtin", True), ("off", True), ("builtin", False)])
+def test_network_shell_command_taint(memory_trust_home, monkeypatch, mode, direct):
+    mid = message("本机查询")
+    enabled = direct and mode != "off"
+    observed = []
+
+    async def stream(turn, cancel):
+        observed.append((turn.main_session, turn.shell_network_enabled))
+        yield RuntimeEvent("step", {"kind": "command"})
+        yield RuntimeEvent("delta", "已查询")
+        yield RuntimeEvent("done", None)
+
+    adapter = SimpleNamespace(supports_mcp=True, native_web_search=True, stream=stream)
+    monkeypatch.setattr(cli_chat, "get_adapter", lambda provider: adapter)
+    list(cli_chat.stream(
+        "codex", "default", [{"role": "user", "content": "本机查询"}], [],
+        mcp_turn_ctx={"turn": {"id": mid, "content": "本机查询", "_non_user_turn": not direct}},
+        web_settings=WebSearchConfig.parse({"web_search_mode": mode}),
+    ))
+    assert observed == [(True, enabled)]
+    with storage.database() as db:
+        assert ("native:command" in storage.turn_taint_sources(db, mid)) == enabled

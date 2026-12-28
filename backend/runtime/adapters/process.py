@@ -10,6 +10,7 @@ import signal
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import aclosing, asynccontextmanager, suppress
+from contextvars import Context
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -18,6 +19,10 @@ from backend.runtime.adapters.base import RuntimeFailure, RuntimeIdleTimeout
 # Image inputs can be echoed as Base64 in a single JSONL event. Leave room
 # for five 10 MiB attachments plus JSON framing without unbounded buffering.
 STDOUT_LINE_LIMIT = 80 * 1024 * 1024
+
+
+class RuntimeTransportClosed(RuntimeFailure):
+    """The stdio peer has exited or closed its pipe."""
 
 
 class RuntimeOutputTooLarge(RuntimeFailure):
@@ -135,9 +140,11 @@ async def managed_process(
     cwd: str,
     env: dict[str, str] | None = None,
     *,
+    stdout: int = asyncio.subprocess.PIPE,
     stderr: int = asyncio.subprocess.DEVNULL,
     capture_stderr: bool = False,
     limit: int = STDOUT_LINE_LIMIT,
+    pass_fds: tuple[int, ...] = (),
 ) -> AsyncIterator[asyncio.subprocess.Process]:
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv,
@@ -145,9 +152,10 @@ async def managed_process(
         env=env,
         start_new_session=True,
         stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
+        stdout=stdout,
         stderr=asyncio.subprocess.PIPE if capture_stderr else stderr,
         limit=limit,
+        pass_fds=pass_fds,
     ))
     try:
         proc = await asyncio.shield(spawn)
@@ -164,7 +172,7 @@ async def managed_process(
                 proc.stderr_tail.extend(chunk)
                 del proc.stderr_tail[:-2048]
 
-        stderr_task = asyncio.create_task(drain_stderr())
+        stderr_task = asyncio.create_task(drain_stderr(), context=Context())
     try:
         yield proc
     finally:
@@ -260,7 +268,7 @@ async def read_stdout_line(
                 (exit_task is not None and exit_task in done)
                 or getattr(proc, "returncode", None) is not None
             ):
-                raise RuntimeFailure(
+                raise RuntimeTransportClosed(
                     f"模型进程意外退出（退出码 {proc.returncode}）" + _stderr_suffix(proc)
                 )
             paused_now = bool(is_idle_paused()) if is_idle_paused is not None else False
@@ -280,7 +288,7 @@ async def read_stdout_line(
     if not line and not allow_eof:
         if exit_task is not None:
             await proc.wait()
-        raise RuntimeFailure(
+        raise RuntimeTransportClosed(
             f"模型进程已结束（退出码 {getattr(proc, 'returncode', '?')}）" + _stderr_suffix(proc)
         )
     return line
@@ -350,6 +358,7 @@ class JsonRpcChannel:
         self.idle_timeout = idle_timeout
         self.on_idle = on_idle
         self.is_idle_paused = is_idle_paused
+        self.recycle_after_turn = False
         self._seq = 0
         self._queued_packets: list[dict[str, Any]] = []
         self._pending_read: asyncio.Task | None = None
@@ -446,6 +455,24 @@ class JsonRpcChannel:
         if self._queued_packets:
             return self._queued_packets.pop(0)
         return await self._read(cancel_event)
+
+    def set_turn_hooks(self, idle_timeout, on_idle, is_idle_paused):
+        self.idle_timeout, self.on_idle, self.is_idle_paused = idle_timeout, on_idle, is_idle_paused
+
+    async def reset_turn_hooks(self) -> bool:
+        clean = self._pending_read is None and not self.recycle_after_turn
+        await self.close()
+        self.set_turn_hooks(None, None, None)
+        self.defer_server_requests = False
+        for packet in self.drain_notifications():
+            if "method" in packet and "id" in packet:
+                clean = False
+                try:
+                    async with asyncio.timeout(.4):
+                        await self.reject(packet)
+                except (OSError, RuntimeError, TimeoutError):
+                    pass
+        return clean
 
     async def close(self) -> None:
         if self._pending_read is not None:

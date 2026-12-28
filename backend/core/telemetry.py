@@ -27,6 +27,8 @@ def ensure_schema(db):
     cols = {r["name"] for r in db.execute("PRAGMA table_info(runtime_traces)")}
     for name, definition in {
         "context_tokens": "INTEGER",
+        "local_ready_ms": "INTEGER",
+        "resident_reused": "INTEGER NOT NULL DEFAULT 0",
         "session_epoch": "INTEGER",
         "first_step_cache_ratio": "REAL",
         "app_tool_rounds": "INTEGER NOT NULL DEFAULT 0",
@@ -52,6 +54,8 @@ class Trace:
         self.app_tool_rounds = 0
         self.sanitizer_hit = 0
         self.native_session_resumed = 0
+        self.local_ready_ms = None
+        self.resident_reused = 0
 
     def delta(self):
         if self.ttft is None:
@@ -102,8 +106,9 @@ class Trace:
         db.execute("""INSERT INTO runtime_traces(
             turn_id,subtask_id,provider,model,total_ms,ttft_ms,input_tokens,
             output_tokens,cached_input_tokens,tool_calls,tool_errors,tool_ms,outcome,
-            first_step_cache_ratio,app_tool_rounds,sanitizer_hit,native_session_resumed,context_tokens,session_epoch)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            first_step_cache_ratio,app_tool_rounds,sanitizer_hit,native_session_resumed,context_tokens,session_epoch,
+            local_ready_ms,resident_reused)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
                 turn_id, subtask_id, provider, model or "default",
                 int((time.monotonic() - self.started) * 1000), self.ttft,
                 self.usage.get("input_tokens"), self.usage.get("output_tokens"),
@@ -111,6 +116,7 @@ class Trace:
                 self.tool_errors, self.tool_ms, outcome,
                 self.first_step_cache_ratio, self.app_tool_rounds,
                 self.sanitizer_hit, self.native_session_resumed, self.usage.get("context_tokens"), session_epoch,
+                self.local_ready_ms, self.resident_reused,
         ))
 
 
@@ -145,6 +151,12 @@ def record_harness(
             sanitizer_hit=sanitizer_hit,
             native_session_resumed=native_session_resumed,
         )
+
+
+def record_codex_ready(milliseconds, mode):
+    if trace := _trace.get():
+        trace.local_ready_ms = milliseconds
+        trace.resident_reused = mode
 
 
 def record_event(event, db=None):

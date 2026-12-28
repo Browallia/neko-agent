@@ -4155,7 +4155,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         build={newBuild} onRefresh={refreshBuild} update={versionUpdate} />
       <ModalDialog
         ref={drawer}
-        className={panel === "子任务" ? "app-drawer subtask-board-drawer" : "app-drawer"}
+        className={panel === "子任务" ? "app-drawer subtask-board-drawer"
+          : panel === "模型与额度" ? "app-drawer settings-drawer" : "app-drawer"}
         open={Boolean(panel)}
         sheet
         aria-label={panel && tr(panel)}
@@ -4355,6 +4356,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 <button type="button" onClick={() => document.getElementById("routing")?.scrollIntoView()}>{tr("模型分配偏好")}</button>
                 {stats.settings?.delivery_gate_enabled != null && <button type="button"
                   onClick={() => document.getElementById("delivery-settings")?.scrollIntoView()}>{tr("推送防刷屏")}</button>}
+                {stats.settings && <button type="button"
+                  onClick={() => document.getElementById("web-search")?.scrollIntoView()}>{tr("联网搜索")}</button>}
               </nav>
               <div className="row section-head-row" id="limits">
                 <h3>{tr("账号与额度")}</h3>
@@ -4504,7 +4507,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               />}
               {stats.settings?.delivery_gate_enabled != null && <DeliveryGateSettings settings={stats.settings}
                 morningEnabled={hasMorningSchedule} busy={changing} save={saveDeliverySettings} />}
-              <h3>{tr("联网搜索")}</h3>
+              <h3 id="web-search">{tr("联网搜索")}</h3>
               {stats.settings && <WebSearchSettings
                 settings={stats.settings}
                 busy={changing}
@@ -4515,7 +4518,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                 <p>
                   {tr("AGY、Codex 和 DeepSeek 会接收最近多轮对话、核心记忆摘要及最近子任务状态，并通过工具调用执行你的指令。")}
                 </p>
-                <label className="row">
+                <label className="row privacy-check-row">
                   <input
                     type="checkbox"
                     checked={

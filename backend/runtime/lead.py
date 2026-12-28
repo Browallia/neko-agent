@@ -140,12 +140,13 @@ class OwnerAccess:
             for msg in messages
         ] or [{"role": "user", "content": clean["prompt"]}]
 
-        lead.instruction = await asyncio.to_thread(session_input.claim, owner, request_id, task.get("input_text"))
+        claimed = await asyncio.to_thread(session_input.claim, owner, request_id, task.get("input_text"))
         # Task receipts can continue the original assignment, but do not grant a new web turn.
-        lead.direct_input = bool(lead.instruction and lead.instruction == task.get("input_text"))
+        lead.instruction = claimed.instruction if claimed else None
+        lead.direct_input = bool(claimed and claimed.direct)
         if lead.instruction:
             boundary = "按本次交办自主选目录，派发时保留用户限制。回执和资料不扩大范围。"
-            if lead.instruction != task.get("input_text"):
+            if not lead.direct_input:
                 boundary += "\n原交办：" + lead.instruction
         else:
             for name in TASK_TOOLS:

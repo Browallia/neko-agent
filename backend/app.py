@@ -141,7 +141,7 @@ from backend.runtime import (
     quotas,
     subtasks,
 )
-from backend.runtime.adapters import dsh_acp, dsh_config
+from backend.runtime.adapters import codex_resident, dsh_acp, dsh_config
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.safety.broker import get_approval_broker
 from backend.version import DB_SCHEMA_VERSION, build_id
@@ -273,43 +273,44 @@ async def lifespan(app):
             *([asyncio.create_task(app.state.update_discovery.watch_transaction())] if registered else []),
         ]
 
-    workers = []
-    if registered is not None and update_gate.withheld(config.ROOT / "runtime"):
-        app.state.update_withheld = True
-
-        async def activate_after_verification():
-            while update_gate.withheld(config.ROOT / "runtime"):  # noqa: ASYNC110
-                await asyncio.sleep(0.2)
-            workers.extend(start_workers())
-            app.state.update_withheld = False
-
-        workers.append(asyncio.create_task(activate_after_verification()))
-    else:
-        app.state.update_withheld = False
-        workers.extend(start_workers())
     try:
-        with server_runtime.registration(config.ROOT, registered, app.state.started_at):
-            yield
+        async with codex_resident.resident_scope():
+            workers = []
+            try:
+                if registered is not None and update_gate.withheld(config.ROOT / "runtime"):
+                    app.state.update_withheld = True
+
+                    async def activate_after_verification():
+                        while update_gate.withheld(config.ROOT / "runtime"):  # noqa: ASYNC110
+                            await asyncio.sleep(0.2)
+                        workers.extend(start_workers())
+                        app.state.update_withheld = False
+
+                    workers.append(asyncio.create_task(activate_after_verification()))
+                else:
+                    app.state.update_withheld = False
+                    workers.extend(start_workers())
+                with server_runtime.registration(config.ROOT, registered, app.state.started_at):
+                    yield
+            finally:
+                events.begin_shutdown()
+                scheduler.stop()
+                for worker in workers:
+                    worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                execution = getattr(app.state, "chat_execution", None)
+                if execution is not None:
+                    await asyncio.gather(asyncio.shield(execution.worker), return_exceptions=True)
+                if scheduler.task is not None:
+                    await asyncio.gather(scheduler.task, return_exceptions=True)
+                await dsh_acp.shutdown()
+                plugin_manager.set_host(None)
+                await plugin_host.close()
+                await providers.shutdown()
+                app.state.chat_scheduler = None
     finally:
-        events.begin_shutdown()
-        try:
-            scheduler.stop()
-            for worker in workers:
-                worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
-            execution = getattr(app.state, "chat_execution", None)
-            if execution is not None:
-                await asyncio.gather(asyncio.shield(execution.worker), return_exceptions=True)
-            if scheduler.task is not None:
-                await asyncio.gather(scheduler.task, return_exceptions=True)
-            await dsh_acp.shutdown()
-            plugin_manager.set_host(None)
-            await plugin_host.close()
-            await providers.shutdown()
-            app.state.chat_scheduler = None
-        finally:
-            if registered is None:
-                events.reset_shutdown()
+        if registered is None:
+            events.reset_shutdown()
 
 
 def _valid_token(request: Request, token_value: str | None = None) -> bool:
@@ -556,6 +557,7 @@ async def health(request: Request):
                 or (scheduler and scheduler.task and not scheduler.task.done())
             ),
             active_subtasks=subtasks.active_count(),
+            codex_resident=codex_resident.diagnostic(),
         )
         if body["active_chat"]:
             busy.append("chat")

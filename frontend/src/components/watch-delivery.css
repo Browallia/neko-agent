@@ -77,6 +77,18 @@
 .watch-choices legend { padding: 0 0 6px; font-weight: 600; }
 .watch-choices > :not(:last-child) { margin-bottom: 7px; }
 .watch-time-pair, .delivery-presets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+@media (min-width: 1024px) {
+  @container settings (min-width: 540px) {
+    .settings-drawer .delivery-presets { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .settings-drawer .delivery-settings .watch-time-pair { max-width: 380px; }
+  }
+}
+@media (max-width: 767px) {
+  .settings-drawer .delivery-settings :is(.watch-choice, .watch-actions button, .watch-time-pair input) {
+    min-height: var(--touch);
+  }
+  .settings-drawer .delivery-settings .watch-time-pair input { font-size: 16px; }
+}
 .watch-frequency-picks, .watch-day-picks { display: flex; flex-wrap: wrap; gap: 6px; }
 .watch-policy-picks { display: grid; gap: 6px; }
 .watch-choice, .watch-check {

@@ -2,8 +2,8 @@
 
 import asyncio
 import json
-import shutil
 import tempfile
+import uuid
 from base64 import b64encode
 from collections import deque
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
@@ -61,28 +61,26 @@ class Connection:
             )
 
     def activate(self, turn):
+        from backend.runtime.app_mcp import write_private_atomic
+
         if self.context is None:
             return
-        for source, target in (
-            (turn.app_mcp_context, self.context),
-            (turn.safety_secret_file, self.secret),
-        ):
-            if source:
-                temp = target.with_suffix(".new")
-                shutil.copyfile(source, temp)
-                temp.chmod(0o600)
-                temp.replace(target)
-            else:
-                target.unlink(missing_ok=True)
+        ctx = json.loads(Path(turn.app_mcp_context).read_bytes())
+        ctx.update(active=True, turn_nonce=uuid.uuid4().hex, steer_seq=0)
+        if turn.safety_secret_file:
+            write_private_atomic(self.secret, Path(turn.safety_secret_file).read_bytes())
+        else:
+            self.secret.unlink(missing_ok=True)
+        write_private_atomic(self.context, json.dumps(ctx, ensure_ascii=False).encode())
 
     def set_steered_context(self, turn_id, text):
+        from backend.runtime.app_mcp import write_private_atomic
+
         if self.context is not None:
-            data = json.loads(self.context.read_text())
-            data["turn"]["id"] = turn_id
-            data["turn"]["content"] = text
-            path = self.context.with_suffix(".new")
-            path.write_text(json.dumps(data, ensure_ascii=False))
-            path.replace(self.context)
+            data = json.loads(self.context.read_bytes())
+            data["turn"].update(id=turn_id, content=text)
+            data["steer_seq"] += 1
+            write_private_atomic(self.context, json.dumps(data, ensure_ascii=False).encode())
 
     def deactivate(self):
         for path in (self.context, self.secret):

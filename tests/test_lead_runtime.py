@@ -325,7 +325,7 @@ def user_turn(access, owner, request, cancel, workdir):
     rid = str(request)
     with session_input.incoming(access.generation.package, {"request_id": rid, "text": text}, [turn.subject]):
         assert RuntimeExecutionPort(_owners=access).bind_session_input(turn.subject, rid, text)
-    turn.instruction = session_input.claim(owner, rid, text)
+    turn.instruction = session_input.claim(owner, rid, text).instruction
     assert turn.instruction == text
     return turn
 
@@ -651,7 +651,7 @@ def test_input_is_one_shot_bound_to_owner_and_message(memory_trust_home):
             assert not port.bind_session_input("note", rid, text)
         assert session_input.claim(access.owner("other"), rid, text) is None
         assert session_input.claim(owner, rid, "改为推送") is None
-        assert session_input.claim(owner, rid, text) == text
+        assert session_input.claim(owner, rid, text) == session_input.ClaimedInput(text, True)
         assert session_input.claim(owner, rid, text) is None
         for extra in ({"system_record": 1}, {"callback_subtask_id": 1}, {"_continuation_context": {}}):
             assert session_input.main_input({"id": 3, **extra}) is None
@@ -736,7 +736,8 @@ def test_only_answered_results_skip_plain_receipts(memory_trust_home, monkeypatc
 
 
 @pytest.mark.parametrize("owner,direct", [(False, True), (True, True), (True, False), (False, False)])
-def test_codex_chat_shell_uses_shared_read_only_policy(monkeypatch, owner, direct):
+@pytest.mark.parametrize("backend", ["builtin", "off"])
+def test_codex_chat_shell_policy(monkeypatch, owner, direct, backend):
     from contextlib import asynccontextmanager
 
     from backend.core import config
@@ -746,7 +747,7 @@ def test_codex_chat_shell_uses_shared_read_only_policy(monkeypatch, owner, direc
 
     @asynccontextmanager
     async def process(argv, *args, **kwargs):
-        assert ("shell_tool" not in argv) == (direct or not owner)
+        assert ("shell_tool" not in argv) == (not owner)
         assert "multi_agent" in argv
         yield object()
 
@@ -756,7 +757,7 @@ def test_codex_chat_shell_uses_shared_read_only_policy(monkeypatch, owner, direc
                 assert params["sandbox"] == "read-only"
                 return {"thread": {"id": sid}}
             assert method == "turn/start"
-            if direct:
+            if direct and not owner and backend != "off":
                 assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": True}
             else:
                 assert "sandboxPolicy" not in params
@@ -777,15 +778,15 @@ def test_codex_chat_shell_uses_shared_read_only_policy(monkeypatch, owner, direc
     monkeypatch.setattr(codex, "codex_app_mcp_args", lambda *a, **kw: [])
 
     async def run():
-        turn = RuntimeTurn(messages=[{"role": "user", "content": "查询"}], main_session=direct,
+        turn = RuntimeTurn(messages=[{"role": "user", "content": "查询"}], networked_read_only_shell=direct,
                            owner_tools=owner, owner_web=owner and direct, app_mcp_context="ctx",
-                           session_id=sid, web_backend="off", allow_native_tools=direct or not owner)
+                           session_id=sid, web_backend=backend if not owner or direct else "off", allow_native_tools=not owner)
         assert "done" in [event.kind async for event in adapter.stream(turn)]
         if owner:
             from dataclasses import replace
 
             with pytest.raises(RuntimeFailure):
-                await anext(adapter.stream(replace(turn, allow_native_tools=True, sandbox="danger-full-access")))
+                await anext(adapter.stream(replace(turn, allow_native_tools=True)))
 
     asyncio.run(run())
 

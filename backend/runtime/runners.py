@@ -492,7 +492,7 @@ async def run_agy(
     adapter = adapters.get_adapter("agy")
     assert adapter is not None
 
-    search_settings = storage.web_search_settings()
+    search_settings = _search_settings(task.get("_lead"))
     history: list[dict[str, Any]] = list(task.get("_history_messages") or [])
     followup_text = task.get("_followup_prompt")
     if followup_text:
@@ -732,7 +732,6 @@ async def run_codex(
         messages=[{"role": "user", "content": prompt}],
         owner_tools=bool(lead),
         owner_web=direct_chat,
-        main_session=direct_chat,
         system_static=language_rule,
         provider_id=pid,
         metered_request=metered_request if pid == "codex" and model in codex_deepseek.MODELS
@@ -743,7 +742,7 @@ async def run_codex(
         effort=effort,
         isolated_checkout=bool(task.get("_isolated_checkout")),
         sandbox=sandbox,
-        allow_native_tools=direct_chat or not task.get("main"),
+        allow_native_tools=not lead and not task.get("main"),
         subtask_id=None if task.get("main") else task.get("id"),
         development=bool(_code_worker(task) and sandbox == "workspace-write"),
         require_session=bool(task.get("require_session")),
@@ -947,7 +946,7 @@ async def run_claude(
     await on_progress(f"正在启动 {label} 执行环境…")
     try:
         async for evt in stream_with_web(
-            adapter, turn, storage.web_search_settings(), cancel_event
+            adapter, turn, _search_settings(task.get("_lead")), cancel_event
         ):
             if on_activity is not None:
                 await on_activity()

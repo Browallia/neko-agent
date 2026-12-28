@@ -12,13 +12,15 @@ import time
 import uuid
 from base64 import b64encode
 from collections.abc import AsyncIterator
-from contextlib import nullcontext, suppress
+from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
-from backend.core import config
+from backend.core import config, telemetry
 from backend.runtime import codex_catalog, codex_deepseek
+from backend.runtime.adapters import codex_resident
 from backend.runtime.adapters.base import (
+    CodexMcpSnapshot,
     RuntimeEvent,
     RuntimeFailure,
     RuntimeHealth,
@@ -28,6 +30,7 @@ from backend.runtime.adapters.process import (
     JsonRpcChannel,
     JsonRpcError,
     RuntimeOutputTooLarge,
+    RuntimeTransportClosed,
     cli_env,
     managed_process,
     subtask_env,
@@ -132,7 +135,9 @@ async def _forward_list_subtasks(rpc, packet, thread_id, turn_id, cancel_event):
         structured = result.get("structuredContent")
         success = bool(content and not result.get("isError") and isinstance(structured, dict)
                        and structured.get("ok") is True)
-    except (JsonRpcError, TimeoutError):
+    except (JsonRpcError, TimeoutError) as exc:
+        if isinstance(exc, TimeoutError):
+            rpc.recycle_after_turn = True
         # No local fallback or alternate authority. The original MCP tool is
         # still advertised and can be selected through normal discovery.
         content, success = [], False
@@ -313,16 +318,28 @@ class CodexAppServerAdapter:
         # User and workspace config can expose server tools that call app_mcp
         # before the CLI streams a notification. Be conservative about merges.
         workspace = Path(workdir).resolve()
-        for home in (Path("/etc/codex"), self._codex_home(), *(p / ".codex" for p in (workspace, *workspace.parents))):
+        homes = (Path("/etc/codex"), self._codex_home(), *(p / ".codex" for p in (workspace, *workspace.parents)))
+        for home in dict.fromkeys(homes):
             settings = codex_catalog._read_codex_toml(home)
             servers = settings.get("mcp_servers", {})
             if isinstance(servers, dict):
                 yield from servers.items()
 
-    def external_mcp_configured(self, workdir):
+    @staticmethod
+    def _has_external_mcp(configs):
         return any(
             name not in (APP_MCP_NAME, MCP_NAME) and isinstance(value, dict) and value.get("enabled", True)
-            for name, value in self._mcp_configs(workdir)
+            for name, value in configs
+        )
+
+    def external_mcp_configured(self, workdir):
+        return self._has_external_mcp(self._mcp_configs(workdir))
+
+    def mcp_snapshot(self, workdir):
+        configs = list(self._mcp_configs(workdir))
+        return CodexMcpSnapshot(
+            self._has_external_mcp(configs), any(name == APP_MCP_NAME for name, _ in configs),
+            codex_resident.digest(configs),
         )
 
     def _project_overrides(self, workdir):
@@ -468,6 +485,7 @@ class CodexAppServerAdapter:
             experimental = False
             params.pop("capabilities")
             await rpc.request("initialize", params, cancel_event=cancel_event)
+        rpc.defer_server_requests = experimental
         await rpc.notify("initialized")
         return rpc, experimental
 
@@ -546,6 +564,7 @@ class CodexAppServerAdapter:
     async def stream(
         self, turn: RuntimeTurn, cancel_event: asyncio.Event | None = None
     ) -> AsyncIterator[RuntimeEvent]:
+        started = time.monotonic()
         if not self.is_configured():
             raise RuntimeFailure("未检测到本地 codex CLI")
 
@@ -578,12 +597,8 @@ class CodexAppServerAdapter:
             # Do not inherit a user's broader network or extra write grants.
             argv.extend(["-c", "sandbox_workspace_write.network_access=false",
                          "-c", "sandbox_workspace_write.writable_roots=[]"])
-        # Direct chats share a read-only shell with network access. Do not
-        # widen workers, unattended events or auxiliary model calls.
-        chat_shell = (turn.main_session and allow_native_tools and turn.sandbox == "read-only"
-                      and turn.subtask_id is None)
         if turn.owner_tools:
-            if allow_native_tools and not (chat_shell and turn.owner_web):
+            if allow_native_tools:
                 raise RuntimeFailure("项目工具配置不可用")
             if not turn.app_mcp_context or turn.app_mcp_web:
                 raise RuntimeFailure("项目工具配置不可用")
@@ -593,15 +608,6 @@ class CodexAppServerAdapter:
         app_web = bool(turn.web_mcp and turn.app_mcp_context and turn.app_mcp_web)
         if turn.web_mcp and not app_web:
             argv.extend(codex_mcp_args(turn.trust_turn_id))
-        if turn.app_mcp_context:
-            argv.extend(
-                codex_app_mcp_args(
-                    turn.app_mcp_context,
-                    safety_hook_url=turn.safety_hook_url,
-                    safety_secret_file=turn.safety_secret_file,
-                    web_tools=app_web,
-                )
-            )
         development = bool(turn.development and turn.subtask_id and allow_native_tools
                            and turn.sandbox == "workspace-write")
         base_env = environment({**self._env(), **subtask_env(turn.subtask_id)}, development)
@@ -611,503 +617,646 @@ class CodexAppServerAdapter:
             and not (turn.owner_tools or turn.auxiliary or turn.subtask_id is not None)
             and os.getenv("NEKO_CODEX_LIST_SUBTASKS_C1") != "0"
         )
+        pool = codex_resident.eligible_host(turn, use_bridge=use_bridge)
+        context = codex_resident.load_context(turn) if pool else None
+        if context is not None and context.get("memory_delivery_retry"):
+            pool = None
+        pid = None
+        mcp_snapshot = turn.codex_mcp_snapshot
+        if pool and mcp_snapshot is None:
+            mcp_snapshot = await asyncio.to_thread(self.mcp_snapshot, workdir)
+        # A user-supplied transport for the reserved server name can merge with
+        # our per-thread transport. Let the established cold overrides handle it.
+        if mcp_snapshot and mcp_snapshot.reserved_name:
+            pool = None
+        dev_instructions = (turn.system_static or "").strip() or (turn.system_prompt or "").strip()
+        if pool:
+            digest = codex_resident.digest
+            pid = codex_resident.ProcessIdentity(
+                await asyncio.to_thread(os.path.realpath, argv[0]), self.name, str(self._codex_home()), workdir,
+                digest(base_env), digest(argv), turn.web_backend, app_web, c1,
+                digest((bool(turn.app_mcp_context), bool(turn.safety_secret_file),
+                        (context or {}).get("core_tools"), (context or {}).get("blocked_tools"))),
+                turn.safety_hook_url, os.getenv("NEKO_MCP_COMPACT_RESULT", "1"),
+                mcp_snapshot.fingerprint, shell_network=turn.shell_network_enabled,
+            )
+        tid = (codex_resident.ThreadIdentity(
+            codex_resident.rollout_key(turn.session_id), codex_resident.digest(dev_instructions), model, turn.sandbox,
+        ) if pool else None)
+
+        def app_args(ctx_path, secret_path):
+            return codex_app_mcp_args(
+                ctx_path, safety_hook_url=turn.safety_hook_url,
+                safety_secret_file=secret_path, web_tools=app_web,
+            ) if turn.app_mcp_context else []
+
+        @asynccontextmanager
+        async def connection():
+            if pool:
+                async with pool.lease(pid, tid) as conn:
+                    conn.activate(turn, context, rotate=not conn.matches(tid))
+                    if conn.rpc is None:
+                        if context is not None:
+                            await conn.open_mcp(turn, workdir, web_tools=app_web)
+                        resident_env = codex_resident.with_loopback_no_proxy(base_env) if context is not None else base_env
+                        proc = await conn.stack.enter_async_context(managed_process(
+                            argv, workdir, resident_env, capture_stderr=not self.profile,
+                        ))
+                        conn.rpc, conn.experimental = await self._initialize(
+                            proc, cancel_event, turn.idle_timeout, turn.on_idle, turn.is_idle_paused, c1,
+                        )
+                        conn.stack.push_async_callback(conn.rpc.close)
+                    yield conn, conn.rpc, conn.experimental
+                return
+            cold_argv = argv + app_args(turn.app_mcp_context, turn.safety_secret_file)
+            bridge = (codex_deepseek.bridge(
+                model, cold_argv, base_env, allow_tools=allow_native_tools or turn.owner_tools,
+                metered_request=turn.metered_request,
+            ) if use_bridge else nullcontext(base_env))
+            async with codex_resident.cold_writer(turn), bridge as child_env:
+                async with managed_process(cold_argv, workdir, child_env, capture_stderr=not self.profile) as proc:
+                    rpc, experimental = await self._initialize(
+                        proc, cancel_event, turn.idle_timeout, turn.on_idle, turn.is_idle_paused, c1,
+                    )
+                    try:
+                        yield None, rpc, experimental
+                    finally:
+                        if isinstance(rpc, JsonRpcChannel):
+                            await rpc.close()
+
+        async with turn.timeout_context():
+            for attempt in range(2 if pool else 1):
+                submitted = False
+                rejected_missing = False
+                try:
+                    async with connection() as (conn, rpc, experimental):
+                        mode = 0
+                        if conn:
+                            rpc.set_turn_hooks(turn.idle_timeout, turn.on_idle, turn.is_idle_paused)
+                        if conn and conn.matches(tid):
+                            thread_id, resumed, active_c1 = conn.thread_id, True, conn.thread_c1
+                            mode = 1
+                        else:
+                            rotate_existing = bool(conn and tid.requested_id in conn.held_ids)
+                            if conn and conn.thread_id:
+                                mode = 2
+                                await rpc.request("thread/unsubscribe", {"threadId": conn.thread_id}, cancel_event=cancel_event)
+                            if conn and tid.requested_id:
+                                conn.held_ids.add(tid.requested_id)
+                            thread_id, resumed, active_c1 = await self._prepare_thread(
+                                rpc, turn, workdir, development, allow_native_tools,
+                                dev_instructions, model, use_bridge, experimental, cancel_event, rotate_existing,
+                                conn.thread_config() if conn else {},
+                            )
+                            if conn:
+                                conn.thread_id, conn.thread_identity, conn.thread_c1 = thread_id, tid, active_c1
+                                conn.threads += 1
+                                conn.held_ids.add(codex_resident.rollout_key(thread_id))
+                        if isinstance(rpc, JsonRpcChannel):
+                            rpc.defer_server_requests = bool(experimental and active_c1 and c1)
+                        meta = {"resumed": resumed}
+                        if conn:
+                            meta["resident_reused"] = mode
+                        yield RuntimeEvent("session", thread_id, meta)
+                        yield RuntimeEvent("progress", "已就绪，正在分析任务…")
+
+                        async def start_turn(params, *, mode=mode, attempt=attempt):
+                            nonlocal submitted, rejected_missing
+                            if conn:
+                                if not conn.alive or rpc.proc.stdin.is_closing():
+                                    raise RuntimeTransportClosed("Codex 主聊进程在提交轮次前退出")
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise asyncio.CancelledError
+                            ready_ms = int((time.monotonic() - started) * 1000)
+                            submitted = True
+                            try:
+                                result = await rpc.request("turn/start", params, cancel_event=cancel_event)
+                            except JsonRpcError as exc:
+                                detail = str(exc).lower()
+                                rejected_missing = bool(conn and exc.code in (-32600, -32602, -32000) and
+                                    any(x in detail for x in ("thread not found", "no thread with id", "thread is not loaded")))
+                                raise
+                            ident = (result.get("turn") or {}).get("id")
+                            if conn and not ident:
+                                raise RuntimeFailure("Codex 未确认本轮编号，已停止以避免重复执行")
+                            if conn:
+                                await asyncio.to_thread(telemetry.record_event, (
+                                    "codex_resident_cold_start", "codex_resident_hit", "codex_resident_thread_rotated",
+                                )[mode])
+                                if attempt:
+                                    await asyncio.to_thread(telemetry.record_event, "codex_resident_crash_recovered")
+                            return ident, (ready_ms, mode) if conn else None
+
+                        async with aclosing(self._stream_turn(
+                            turn, rpc, thread_id, resumed, active_c1, model, effort, use_bridge,
+                            workdir, development, cancel_event, conn, start_turn,
+                        )) as events:
+                            async for event in events:
+                                yield event
+                    return
+                except (RuntimeTransportClosed, ConnectionError, JsonRpcError) as exc:
+                    # Losing a response is not proof that Codex did not run the
+                    # turn. Only replay before submission or a negative ack
+                    # proving that the thread was never found.
+                    if pool and not attempt and (rejected_missing or (
+                        not submitted and not isinstance(exc, JsonRpcError)
+                    )):
+                        continue
+                    if pool and submitted and not isinstance(exc, JsonRpcError):
+                        raise RuntimeFailure("Codex 已提交本轮后断开，未自动重放") from exc
+                    raise
+
+    async def _prepare_thread(self, rpc, turn, workdir, development, allow_native_tools,
+                              dev_instructions, model, use_bridge, c1, cancel_event, rotate_existing, config_overrides):
+        thread_opts: dict[str, Any] = {
+            **config_overrides,
+            "cwd": workdir,
+            "approvalPolicy": "on-request" if development else "never",
+            "sandbox": turn.sandbox if allow_native_tools else "read-only",
+        }
+        if self.profile:
+            thread_opts["modelProvider"] = "custom"
+        if dev_instructions:
+            thread_opts["developerInstructions"] = dev_instructions
+        if model and model != "default" and not use_bridge:
+            thread_opts["model"] = model
+
+        resumed = False
+        thread_result: dict[str, Any] | None = None
+        if turn.session_id and not rotate_existing:
+            try:
+                valid_uuid = str(uuid.UUID(turn.session_id))
+                thread_result = await rpc.request(
+                    "thread/resume",
+                    {**thread_opts, "threadId": valid_uuid, "excludeTurns": True},
+                    cancel_event=cancel_event,
+                )
+                resumed = True
+            except (RuntimeOutputTooLarge, RuntimeTransportClosed):
+                raise
+            except (ValueError, RuntimeFailure):
+                if turn.require_session or turn.owner_tools:
+                    raise RuntimeFailure("无法安全续接已绑定的原生会话，已阻止新建独立会话") from None
+                thread_result = None
+
+        if thread_result is None:
+            if turn.require_session or (turn.owner_tools and turn.session_id):
+                raise RuntimeFailure("缺少已绑定的 Codex 会话，已停止执行")
+            if c1:
+                thread_opts["dynamicTools"] = _list_subtasks_dynamic_tools()
+            try:
+                thread_result = await rpc.request("thread/start", thread_opts, cancel_event=cancel_event)
+            except JsonRpcError as exc:
+                if not c1 or exc.code not in _UNSUPPORTED_PARAMS:
+                    raise
+                # Older app-servers may reject dynamicTools. Retry only
+                # registration, before any model turn or tool execution.
+                thread_opts.pop("dynamicTools")
+                c1 = False
+                rpc.defer_server_requests = False
+                thread_result = await rpc.request("thread/start", thread_opts, cancel_event=cancel_event)
+
+        return _thread_id(thread_result, turn), resumed, c1
+
+    async def _stream_turn(self, turn, rpc, thread_id, resumed, c1, model, effort, use_bridge,
+                           workdir, development, cancel_event, conn, start_turn):
         control = turn.control
         midloop = turn.midloop_steer if not control and not use_bridge else None
+        current_text = turn.user_text
+        if not resumed:
+            fallback = turn.fallback_prompt_factory() if turn.fallback_prompt_factory else turn.fallback_prompt
+            current_text = fallback or current_text
+        current_msg_id = control.initial_message_id if control else None
+        include_image = bool(turn.images)
+        turns_completed = 0
+        total_tokens = 0
+        usage_totals: dict[str, int] = {}
 
-        async with (
-            codex_deepseek.bridge(model, argv, base_env, allow_tools=allow_native_tools or turn.owner_tools,
-                                  metered_request=turn.metered_request)
-            if use_bridge
-            else nullcontext(base_env)
-        ) as child_env:
-            async with (
-                turn.timeout_context(),
-                managed_process(argv, workdir, child_env, capture_stderr=not self.profile) as proc,
-            ):
-                rpc, c1 = await self._initialize(
-                    proc, cancel_event, turn.idle_timeout, turn.on_idle, turn.is_idle_paused,
-                    c1,
-                )
-                thread_opts: dict[str, Any] = {
-                    "cwd": workdir,
-                    "approvalPolicy": "on-request" if development else "never",
-                    "sandbox": turn.sandbox if allow_native_tools else "read-only",
-                }
-                if self.profile:
-                    thread_opts["modelProvider"] = "custom"
-                # KV Cache protection: keep developerInstructions strictly static when system_static is set.
-                dev_instructions = (turn.system_static or "").strip() or (turn.system_prompt or "").strip()
-                if dev_instructions:
-                    thread_opts["developerInstructions"] = dev_instructions
-                if model and model != "default" and not use_bridge:
-                    thread_opts["model"] = model
-
-                resumed = False
-                thread_result: dict[str, Any] | None = None
-                if turn.session_id:
-                    try:
-                        valid_uuid = str(uuid.UUID(turn.session_id))
-                        thread_result = await rpc.request(
-                            "thread/resume",
-                            {**thread_opts, "threadId": valid_uuid, "excludeTurns": True},
-                            cancel_event=cancel_event,
-                        )
-                        resumed = True
-                    except RuntimeOutputTooLarge:
-                        raise
-                    except (ValueError, RuntimeFailure):
-                        if turn.require_session or turn.owner_tools:
-                            raise RuntimeFailure("无法安全续接已绑定的原生会话，已阻止新建独立会话") from None
-                        thread_result = None
-
-                if thread_result is None:
-                    if turn.require_session or (turn.owner_tools and turn.session_id):
-                        raise RuntimeFailure("缺少已绑定的 Codex 会话，已停止执行")
-                    if c1:
-                        thread_opts["dynamicTools"] = _list_subtasks_dynamic_tools()
-                    try:
-                        thread_result = await rpc.request("thread/start", thread_opts, cancel_event=cancel_event)
-                    except JsonRpcError as exc:
-                        if not c1 or exc.code not in _UNSUPPORTED_PARAMS:
-                            raise
-                        # Older app-servers may reject dynamicTools. Retry only
-                        # registration, before any model turn or tool execution.
-                        thread_opts.pop("dynamicTools")
-                        c1 = False
-                        thread_result = await rpc.request("thread/start", thread_opts, cancel_event=cancel_event)
-
-                thread_id = _thread_id(thread_result, turn)
-                yield RuntimeEvent("session", thread_id, {"resumed": resumed})
-                yield RuntimeEvent("progress", "已就绪，正在分析任务…")
-
-                current_text = (
-                    turn.fallback_prompt
-                    if (not resumed and turn.fallback_prompt)
-                    else turn.user_text
-                )
-                current_msg_id = control.initial_message_id if control else None
-                include_image = bool(turn.images)
-                turns_completed = 0
-                total_tokens = 0
-                usage_totals: dict[str, int] = {}
-
-                while True:
-                    turn_params: dict[str, Any] = {
-                        "threadId": thread_id,
-                        "input": [
-                            {
-                                "type": "text",
-                                "text": current_text,
-                                "text_elements": [],
-                            }
-                        ],
+        while True:
+            turn_params: dict[str, Any] = {
+                "threadId": thread_id,
+                "input": [
+                    {
+                        "type": "text",
+                        "text": current_text,
+                        "text_elements": [],
                     }
-                    if chat_shell:
-                        turn_params["sandboxPolicy"] = {"type": "readOnly", "networkAccess": True}
-                    if include_image:
-                        turn_params["input"].extend(
-                            {"type": "image", "url": f"data:{mime};base64,{data}"}
-                            for mime, data in turn.encoded_images
-                        )
-                        include_image = False
-                    if effort:
-                        turn_params["effort"] = effort
-                    if model and model != "default" and not use_bridge:
-                        turn_params["model"] = model
+                ],
+            }
+            if include_image:
+                turn_params["input"].extend(
+                    {"type": "image", "url": f"data:{mime};base64,{data}"}
+                    for mime, data in turn.encoded_images
+                )
+                include_image = False
+            if effort:
+                turn_params["effort"] = effort
+            if model and model != "default" and not use_bridge:
+                turn_params["model"] = model
 
-                    start_res = await rpc.request(
-                        "turn/start", turn_params, cancel_event=cancel_event
+            if turn.shell_network_enabled:
+                turn_params["sandboxPolicy"] = {"type": "readOnly", "networkAccess": True}
+            turn_id, ready = await start_turn(turn_params)
+            if ready is not None:
+                yield RuntimeEvent("meta", meta={"codex_ready": ready})
+            streamed_items: set[str] = set()
+            item_phases: dict[str, str] = {}
+            turn_chunks: list[str] = []
+            turn_segments: list[dict[str, Any]] = []
+            turn_current_seg: dict[str, Any] | None = None
+            turn_by_id: dict[str, dict[str, Any]] = {}
+            turn_action_boundary = 0
+            item_started: dict[str, float] = {}
+            cmd_outputs: dict[str, list[str]] = {}
+            reasoning_bufs: dict[str, list[str]] = {}
+            reported_tokens: int | None = None
+            usage: dict[str, int] = {}
+            context_tokens = None
+            first_step_usage: dict[str, int] | None = None
+            steer_sent = False
+            final_output = False
+            steer_wake = midloop.wake_event() if midloop and turn_id else None
+
+            try:
+                while True:
+                    packet, steered_now = await _next_notification_or_steer(
+                        rpc,
+                        cancel_event,
+                        (
+                            control.steer_event if control and not steer_sent
+                            else steer_wake if not final_output else None
+                        ),
+                        prioritize_notification=midloop is not None,
                     )
-                    turn_id = (start_res.get("turn") or {}).get("id")
-                    streamed_items: set[str] = set()
-                    item_phases: dict[str, str] = {}
-                    turn_chunks: list[str] = []
-                    turn_segments: list[dict[str, Any]] = []
-                    turn_current_seg: dict[str, Any] | None = None
-                    turn_by_id: dict[str, dict[str, Any]] = {}
-                    turn_action_boundary = 0
-                    item_started: dict[str, float] = {}
-                    cmd_outputs: dict[str, list[str]] = {}
-                    reasoning_bufs: dict[str, list[str]] = {}
-                    reported_tokens: int | None = None
-                    usage: dict[str, int] = {}
-                    context_tokens = None
-                    first_step_usage: dict[str, int] | None = None
-                    steer_sent = False
-                    final_output = False
-                    steer_wake = midloop.wake_event() if midloop and turn_id else None
-
-                    try:
-                        while True:
-                            packet, steered_now = await _next_notification_or_steer(
-                                rpc,
-                                cancel_event,
-                                (
-                                    control.steer_event if control and not steer_sent
-                                    else steer_wake if not final_output else None
-                                ),
-                                prioritize_notification=midloop is not None,
-                            )
-                            if steered_now and midloop is not None:
-                                steer_wake.clear()
-                                pending = midloop.peek_pending()
-                                if not pending:
-                                    continue
-                                inputs = [{
-                                    "type": "text",
-                                    "text": "\n\n".join(message.text for message in pending if message.text),
-                                    "text_elements": [],
-                                }]
-                                inputs.extend(
-                                    {"type": "image", "url": f"data:{mime};base64,{b64encode(data).decode('ascii')}"}
-                                    for message in pending for mime, data in message.images
-                                )
-                                ids = [message.id for message in pending]
-                                try:
-                                    async with asyncio.timeout(2.0):
-                                        result = await rpc.request(
-                                            "turn/steer",
-                                            {
-                                                "threadId": thread_id,
-                                                "expectedTurnId": turn_id,
-                                                "input": inputs,
-                                            },
-                                            cancel_event=cancel_event,
-                                        )
-                                except RuntimeOutputTooLarge:
-                                    raise
-                                except (RuntimeFailure, OSError, TimeoutError):
-                                    steer_wake = None
-                                    continue
-                                if result.get("turnId") != turn_id:
-                                    steer_wake = None
-                                    continue
-                                midloop.commit_claimed(ids)
-                                turn_segments.clear()
-                                turn_by_id.clear()
-                                turn_action_boundary = 0
-                                turn_current_seg = None
-                                turn_chunks.clear()
-                                # Recheck for messages accepted during the RPC.
-                                steer_wake.set()
-                                yield RuntimeEvent("steered", ids)
-                                continue
-                            if steered_now:
-                                steer_sent = True
-                                if turn_id:
-                                    with suppress(OSError, ValueError, RuntimeError, TimeoutError, RuntimeFailure):
-                                        async with asyncio.timeout(2.0):
-                                            await rpc.request(
-                                                "turn/interrupt",
-                                                {"threadId": thread_id, "turnId": turn_id},
-                                                cancel_event=cancel_event,
-                                            )
-                                continue
-                            assert packet is not None
-                            if "method" in packet and "id" in packet:
-                                if development and packet["method"] == "item/commandExecution/requestApproval":
-                                    approved = await _approve_command(
-                                        packet.get("params"), turn, thread_id, turn_id, cancel_event,
-                                    )
-                                    await rpc.respond(packet, {"decision": "accept" if approved else "decline"})
-                                    continue
-                                if c1 and await _forward_list_subtasks(rpc, packet, thread_id, turn_id, cancel_event):
-                                    turn_action_boundary = len(turn_segments)
-                                    turn_current_seg = None
-                                    continue
-                                logger.warning("Codex 收到未桥接服务端请求：%s", packet.get("method"))
-                                await rpc.reject(packet)
-                                continue
-                            method = packet.get("method")
-                            if not method:
-                                continue  # A timed-out RPC can still receive a late reply.
-                            params = packet.get("params") or {}
-                            pkt_thread = params.get("threadId")
-                            if pkt_thread and pkt_thread != thread_id:
-                                continue
-                            pkt_turn = params.get("turnId")
-                            if pkt_turn and turn_id and pkt_turn != turn_id:
-                                continue
-
-                            if method == "turn/started":
-                                yield RuntimeEvent("progress", "正在深度思考与分析…")
-                            elif method == "item/agentMessage/delta":
-                                item_id = params.get("itemId")
-                                delta = params.get("delta")
-                                phase = (
-                                    _message_phase(params)
-                                    or (item_phases.get(item_id) if isinstance(item_id, str) else None)
-                                )
-                                if isinstance(delta, str) and delta:
-                                    final_output |= phase == "final_answer"
-                                    if isinstance(item_id, str):
-                                        streamed_items.add(item_id)
-                                        if phase:
-                                            item_phases[item_id] = phase
-                                    turn_chunks.append(delta)
-                                    seg = turn_by_id.get(item_id) if isinstance(item_id, str) else turn_current_seg
-                                    if seg is None or (phase and seg["phase"] and phase != seg["phase"]):
-                                        seg = {"phase": phase, "chunks": []}
-                                        turn_segments.append(seg)
-                                        if isinstance(item_id, str):
-                                            turn_by_id[item_id] = seg
-                                    turn_current_seg = seg if not isinstance(item_id, str) else None
-                                    if phase:
-                                        seg["phase"] = phase
-                                    seg["chunks"].append(delta)
-                                    meta_d: dict[str, Any] = {"message_id": item_id}
-                                    if isinstance(phase, str) and phase:
-                                        meta_d["phase"] = phase
-                                    yield RuntimeEvent("delta", delta, meta_d)
-                            elif method in (
-                                "item/commandExecution/outputDelta",
-                                "item/command_execution/outputDelta",
-                            ):
-                                item_id = params.get("itemId")
-                                delta = params.get("delta")
-                                if isinstance(item_id, str) and isinstance(delta, str) and delta:
-                                    buf = cmd_outputs.setdefault(item_id, [])
-                                    if sum(len(x) for x in buf) < 16384:
-                                        buf.append(delta)
-                            elif method in (
-                                "item/reasoning/summaryTextDelta",
-                                "item/reasoning/textDelta",
-                            ):
-                                item_id = params.get("itemId")
-                                delta = params.get("delta")
-                                if isinstance(item_id, str) and isinstance(delta, str) and delta:
-                                    buf = reasoning_bufs.setdefault(item_id, [])
-                                    if sum(len(x) for x in buf) < 2048:
-                                        buf.append(delta)
-                            elif method == "item/started":
-                                item = params.get("item") or {}
-                                itype = item.get("type", "")
-                                if itype in ("agentMessage", "agent_message"):
-                                    aid = item.get("id")
-                                    aphase = _message_phase(item)
-                                    final_output |= aphase == "final_answer"
-                                    if isinstance(aid, str) and isinstance(aphase, str) and aphase:
-                                        item_phases[aid] = aphase
-                                builtin_web = _builtin_web_item(item)
-                                kind = "web" if builtin_web else _codex_step_kind(itype)
-                                if kind:
-                                    item_id = item.get("id")
-                                    if item_id is not None:
-                                        item_started[str(item_id)] = time.monotonic()
-                                    if kind not in ("thinking", "reasoning", "plan"):
-                                        turn_action_boundary = len(turn_segments)
-                                        turn_current_seg = None
-                                    step = summarize_step(
-                                        kind, item, workdir=workdir, status="running"
-                                    )
-                                    yield RuntimeEvent("step", step, {
-                                        "builtin_web": builtin_web,
-                                        "mcp_server": item.get("server") or item.get("namespace"),
-                                    })
-                            elif method == "item/completed":
-                                item = params.get("item") or {}
-                                itype = item.get("type", "")
-                                item_id = item.get("id")
-                                if itype in ("agentMessage", "agent_message"):
-                                    prev_phase = (
-                                        item_phases.get(str(item_id))
-                                        if item_id is not None
-                                        else None
-                                    )
-                                    aphase = _message_phase(item) or prev_phase
-                                    final_output |= aphase == "final_answer"
-                                    if isinstance(item_id, str) and isinstance(aphase, str) and aphase:
-                                        item_phases[item_id] = aphase
-                                    if (
-                                        isinstance(item.get("text"), str)
-                                        and item.get("text")
-                                        and item_id not in streamed_items
-                                    ):
-                                        streamed_items.add(str(item_id))
-                                        turn_chunks.append(item["text"])
-                                        seg = {"phase": aphase, "chunks": [item["text"]]}
-                                        turn_segments.append(seg)
-                                        if isinstance(item_id, str):
-                                            turn_by_id[item_id] = seg
-                                        turn_current_seg = seg if not isinstance(item_id, str) else None
-                                        meta_c: dict[str, Any] = {"message_id": item_id}
-                                        if isinstance(aphase, str) and aphase:
-                                            meta_c["phase"] = aphase
-                                        yield RuntimeEvent("delta", item["text"], meta_c)
-                                    elif (
-                                        item_id in streamed_items
-                                        and isinstance(aphase, str)
-                                        and aphase
-                                        and aphase != prev_phase
-                                    ):
-                                        if isinstance(item_id, str) and item_id in turn_by_id:
-                                            turn_by_id[item_id]["phase"] = aphase
-                                        yield RuntimeEvent(
-                                            "message_phase",
-                                            aphase,
-                                            {"message_id": item_id},
-                                        )
-                                else:
-                                    builtin_web = _builtin_web_item(item)
-                                    kind = "web" if builtin_web else _codex_step_kind(itype)
-                                    if kind:
-                                        enriched = dict(item)
-                                        key = str(item_id) if item_id is not None else ""
-                                        dur_ms = None
-                                        if key and key in item_started:
-                                            dur_ms = int((time.monotonic() - item_started.pop(key)) * 1000)
-                                        if key in cmd_outputs and not (
-                                            enriched.get("stdout")
-                                            or enriched.get("aggregatedOutput")
-                                            or enriched.get("output")
-                                        ):
-                                            enriched["output"] = "".join(cmd_outputs.pop(key))
-                                        if key in reasoning_bufs and not enriched.get("summary"):
-                                            enriched["summary"] = "".join(reasoning_bufs.pop(key))
-                                        raw_status = item.get("status")
-                                        code = item.get("exitCode", item.get("exit_code"))
-                                        st = (
-                                            "failed"
-                                            if raw_status == "failed" or (isinstance(code, int) and code != 0)
-                                            else "done"
-                                        )
-                                        if kind not in ("thinking", "reasoning", "plan"):
-                                            turn_action_boundary = len(turn_segments)
-                                            turn_current_seg = None
-                                        step = summarize_step(
-                                            kind,
-                                            enriched,
-                                            workdir=workdir,
-                                            status=st,
-                                            duration_ms=dur_ms,
-                                        )
-                                        yield RuntimeEvent("step", step, {
-                                            "builtin_web": builtin_web,
-                                            "mcp_server": item.get("server") or item.get("namespace"),
-                                        })
-                                        # Hybrid can switch to built-in tools in the same turn
-                                        # after an item fails. Turn-level rejection is handled separately.
-                                        if (
-                                            kind == "web" and not builtin_web and st == "failed"
-                                            and turn.web_backend == "native"
-                                        ):
-                                            raise NativeSearchFailure("Codex 原生搜索失败")
-                            elif method == "thread/tokenUsage/updated":
-                                last = (params.get("tokenUsage") or {}).get("last") or {}
-                                total = last.get("totalTokens")
-                                if isinstance(total, int) and total > 0:
-                                    reported_tokens = (reported_tokens or 0) + total
-                                for field, key in (
-                                    ("inputTokens", "input_tokens"),
-                                    ("outputTokens", "output_tokens"),
-                                    ("cachedInputTokens", "cached_input_tokens"),
-                                ):
-                                    if type(last.get(field)) is int:
-                                        usage[key] = usage.get(key, 0) + last[field]
-                                depth = last.get("inputTokens")
-                                if type(depth) is not int and type(total) is int and type(last.get("outputTokens")) is int:
-                                    depth = total - last["outputTokens"]
-                                if type(depth) is int and depth >= 0:
-                                    context_tokens = depth
-                                if first_step_usage is None and type(depth) is int and depth > 0:
-                                    first_step_usage = {
-                                        "first_step_input_tokens": depth,
-                                        "first_step_cached_input_tokens": last.get("cachedInputTokens", 0),
-                                    }
-                            elif method == "error":
-                                if params.get("willRetry"):
-                                    continue
-                                err = params.get("error") or {}
-                                msg = params.get("message") or err.get("message") or str(params)
-                                raise RuntimeFailure(f"Codex 流式错误：{msg[:240]}")
-                            elif method == "turn/completed":
-                                turn_obj = params.get("turn") or {}
-                                status = turn_obj.get("status")
-                                if status == "failed":
-                                    err = turn_obj.get("error") or {}
-                                    msg = (
-                                        err.get("message")
-                                        if isinstance(err, dict)
-                                        else str(err)
-                                    )
-                                    raise RuntimeFailure(
-                                        f"Codex 执行失败：{msg or '未知错误'}"[:280]
-                                    )
-                                if reported_tokens is not None or usage or context_tokens is not None:
-                                    reported_tokens = reported_tokens or sum(usage.get(k, 0) for k in ("input_tokens", "output_tokens"))
-                                    total_tokens += reported_tokens
-                                    for k, v in usage.items():
-                                        usage_totals[k] = usage_totals.get(k, 0) + v
-                                    usage_meta = dict(usage, context_tokens=context_tokens)
-                                    if first_step_usage:
-                                        usage_meta.update(first_step_usage)
-                                    yield RuntimeEvent(
-                                        "usage",
-                                        total_tokens,
-                                        usage_meta,
-                                    )
-                                if status == "interrupted":
-                                    if steer_sent and control is not None:
-                                        await control.complete_turn(
-                                            current_msg_id,
-                                            _extract_turn_reply(turn_segments, turn_action_boundary, turn_chunks),
-                                            "done",
-                                        )
-                                        next_msg = await control.pop_next()
-                                        if next_msg is not None:
-                                            current_text = next_msg.content
-                                            current_msg_id = next_msg.id
-                                            if control.on_message_started:
-                                                await control.on_message_started(next_msg)
-                                            yield RuntimeEvent(
-                                                "turn_boundary",
-                                                next_msg.id,
-                                                {"mode": next_msg.mode},
-                                            )
-                                            break
-                                    if cancel_event is not None and cancel_event.is_set():
-                                        raise asyncio.CancelledError("codex turn interrupted")
-                                    raise RuntimeFailure("Codex 本轮执行被中断，未返回最终答复")
-
-                                turns_completed += 1
-                                if control is not None:
-                                    await control.complete_turn(
-                                        current_msg_id,
-                                        _extract_turn_reply(turn_segments, turn_action_boundary, turn_chunks),
-                                        "done",
-                                    )
-                                    next_msg = await control.pop_next()
-                                    if next_msg is not None:
-                                        current_text = next_msg.content
-                                        current_msg_id = next_msg.id
-                                        if control.on_message_started:
-                                            await control.on_message_started(next_msg)
-                                        yield RuntimeEvent(
-                                            "turn_boundary",
-                                            next_msg.id,
-                                            {"mode": next_msg.mode},
-                                        )
-                                        break
-                                yield RuntimeEvent(
-                                    "done",
-                                    None,
+                    if steered_now and midloop is not None:
+                        steer_wake.clear()
+                        pending = midloop.peek_pending()
+                        if not pending:
+                            continue
+                        inputs = [{
+                            "type": "text",
+                            "text": "\n\n".join(message.text for message in pending if message.text),
+                            "text_elements": [],
+                        }]
+                        inputs.extend(
+                            {"type": "image", "url": f"data:{mime};base64,{b64encode(data).decode('ascii')}"}
+                            for message in pending for mime, data in message.images
+                        )
+                        ids = [message.id for message in pending]
+                        try:
+                            async with asyncio.timeout(2.0):
+                                result = await rpc.request(
+                                    "turn/steer",
                                     {
-                                        "thread_id": thread_id,
-                                        "turn_id": turn_id,
-                                        "num_turns": turns_completed,
-                                        "cached_input_tokens": usage_totals.get("cached_input_tokens", 0),
+                                        "threadId": thread_id,
+                                        "expectedTurnId": turn_id,
+                                        "input": inputs,
                                     },
+                                    cancel_event=cancel_event,
                                 )
-                                return
-                    except asyncio.CancelledError:
-                        with suppress(OSError, ValueError, RuntimeError, TimeoutError):
-                            async with asyncio.timeout(0.4):
-                                if turn_id:
+                        except RuntimeOutputTooLarge:
+                            raise
+                        except (RuntimeFailure, OSError, TimeoutError):
+                            steer_wake = None
+                            continue
+                        if result.get("turnId") != turn_id:
+                            steer_wake = None
+                            continue
+                        midloop.commit_claimed(ids)
+                        if conn:
+                            conn.steer(midloop.reply_id(), inputs[0]["text"])
+                        turn_segments.clear()
+                        turn_by_id.clear()
+                        turn_action_boundary = 0
+                        turn_current_seg = None
+                        turn_chunks.clear()
+                        # Recheck for messages accepted during the RPC.
+                        steer_wake.set()
+                        yield RuntimeEvent("steered", ids)
+                        continue
+                    if steered_now:
+                        steer_sent = True
+                        if turn_id:
+                            with suppress(OSError, ValueError, RuntimeError, TimeoutError, RuntimeFailure):
+                                async with asyncio.timeout(2.0):
                                     await rpc.request(
                                         "turn/interrupt",
                                         {"threadId": thread_id, "turnId": turn_id},
+                                        cancel_event=cancel_event,
                                     )
-                        raise
+                        continue
+                    assert packet is not None
+                    if "method" in packet and "id" in packet:
+                        if development and packet["method"] == "item/commandExecution/requestApproval":
+                            approved = await _approve_command(
+                                packet.get("params"), turn, thread_id, turn_id, cancel_event,
+                            )
+                            await rpc.respond(packet, {"decision": "accept" if approved else "decline"})
+                            continue
+                        if c1 and await _forward_list_subtasks(rpc, packet, thread_id, turn_id, cancel_event):
+                            turn_action_boundary = len(turn_segments)
+                            turn_current_seg = None
+                            continue
+                        logger.warning("Codex 收到未桥接服务端请求：%s", packet.get("method"))
+                        await rpc.reject(packet)
+                        continue
+                    method = packet.get("method")
+                    if not method:
+                        continue  # A timed-out RPC can still receive a late reply.
+                    params = packet.get("params") or {}
+                    pkt_thread = params.get("threadId")
+                    if pkt_thread and pkt_thread != thread_id:
+                        continue
+                    pkt_turn = params.get("turnId")
+                    if pkt_turn and turn_id and pkt_turn != turn_id:
+                        continue
+
+                    if method == "turn/started":
+                        yield RuntimeEvent("progress", "正在深度思考与分析…")
+                    elif method == "item/agentMessage/delta":
+                        item_id = params.get("itemId")
+                        delta = params.get("delta")
+                        phase = (
+                            _message_phase(params)
+                            or (item_phases.get(item_id) if isinstance(item_id, str) else None)
+                        )
+                        if isinstance(delta, str) and delta:
+                            final_output |= phase == "final_answer"
+                            if isinstance(item_id, str):
+                                streamed_items.add(item_id)
+                                if phase:
+                                    item_phases[item_id] = phase
+                            turn_chunks.append(delta)
+                            seg = turn_by_id.get(item_id) if isinstance(item_id, str) else turn_current_seg
+                            if seg is None or (phase and seg["phase"] and phase != seg["phase"]):
+                                seg = {"phase": phase, "chunks": []}
+                                turn_segments.append(seg)
+                                if isinstance(item_id, str):
+                                    turn_by_id[item_id] = seg
+                            turn_current_seg = seg if not isinstance(item_id, str) else None
+                            if phase:
+                                seg["phase"] = phase
+                            seg["chunks"].append(delta)
+                            meta_d: dict[str, Any] = {"message_id": item_id}
+                            if isinstance(phase, str) and phase:
+                                meta_d["phase"] = phase
+                            yield RuntimeEvent("delta", delta, meta_d)
+                    elif method in (
+                        "item/commandExecution/outputDelta",
+                        "item/command_execution/outputDelta",
+                    ):
+                        item_id = params.get("itemId")
+                        delta = params.get("delta")
+                        if isinstance(item_id, str) and isinstance(delta, str) and delta:
+                            buf = cmd_outputs.setdefault(item_id, [])
+                            if sum(len(x) for x in buf) < 16384:
+                                buf.append(delta)
+                    elif method in (
+                        "item/reasoning/summaryTextDelta",
+                        "item/reasoning/textDelta",
+                    ):
+                        item_id = params.get("itemId")
+                        delta = params.get("delta")
+                        if isinstance(item_id, str) and isinstance(delta, str) and delta:
+                            buf = reasoning_bufs.setdefault(item_id, [])
+                            if sum(len(x) for x in buf) < 2048:
+                                buf.append(delta)
+                    elif method == "item/started":
+                        item = params.get("item") or {}
+                        itype = item.get("type", "")
+                        if itype in ("agentMessage", "agent_message"):
+                            aid = item.get("id")
+                            aphase = _message_phase(item)
+                            final_output |= aphase == "final_answer"
+                            if isinstance(aid, str) and isinstance(aphase, str) and aphase:
+                                item_phases[aid] = aphase
+                        builtin_web = _builtin_web_item(item)
+                        kind = "web" if builtin_web else _codex_step_kind(itype)
+                        if kind:
+                            item_id = item.get("id")
+                            if item_id is not None:
+                                item_started[str(item_id)] = time.monotonic()
+                            if kind not in ("thinking", "reasoning", "plan"):
+                                turn_action_boundary = len(turn_segments)
+                                turn_current_seg = None
+                            step = summarize_step(
+                                kind, item, workdir=workdir, status="running"
+                            )
+                            yield RuntimeEvent("step", step, {
+                                "builtin_web": builtin_web,
+                                "mcp_server": item.get("server") or item.get("namespace"),
+                            })
+                    elif method == "item/completed":
+                        item = params.get("item") or {}
+                        itype = item.get("type", "")
+                        item_id = item.get("id")
+                        if itype in ("agentMessage", "agent_message"):
+                            prev_phase = (
+                                item_phases.get(str(item_id))
+                                if item_id is not None
+                                else None
+                            )
+                            aphase = _message_phase(item) or prev_phase
+                            final_output |= aphase == "final_answer"
+                            if isinstance(item_id, str) and isinstance(aphase, str) and aphase:
+                                item_phases[item_id] = aphase
+                            if (
+                                isinstance(item.get("text"), str)
+                                and item.get("text")
+                                and item_id not in streamed_items
+                            ):
+                                streamed_items.add(str(item_id))
+                                turn_chunks.append(item["text"])
+                                seg = {"phase": aphase, "chunks": [item["text"]]}
+                                turn_segments.append(seg)
+                                if isinstance(item_id, str):
+                                    turn_by_id[item_id] = seg
+                                turn_current_seg = seg if not isinstance(item_id, str) else None
+                                meta_c: dict[str, Any] = {"message_id": item_id}
+                                if isinstance(aphase, str) and aphase:
+                                    meta_c["phase"] = aphase
+                                yield RuntimeEvent("delta", item["text"], meta_c)
+                            elif (
+                                item_id in streamed_items
+                                and isinstance(aphase, str)
+                                and aphase
+                                and aphase != prev_phase
+                            ):
+                                if isinstance(item_id, str) and item_id in turn_by_id:
+                                    turn_by_id[item_id]["phase"] = aphase
+                                yield RuntimeEvent(
+                                    "message_phase",
+                                    aphase,
+                                    {"message_id": item_id},
+                                )
+                        else:
+                            builtin_web = _builtin_web_item(item)
+                            kind = "web" if builtin_web else _codex_step_kind(itype)
+                            if kind:
+                                enriched = dict(item)
+                                key = str(item_id) if item_id is not None else ""
+                                dur_ms = None
+                                if key and key in item_started:
+                                    dur_ms = int((time.monotonic() - item_started.pop(key)) * 1000)
+                                if key in cmd_outputs and not (
+                                    enriched.get("stdout")
+                                    or enriched.get("aggregatedOutput")
+                                    or enriched.get("output")
+                                ):
+                                    enriched["output"] = "".join(cmd_outputs.pop(key))
+                                if key in reasoning_bufs and not enriched.get("summary"):
+                                    enriched["summary"] = "".join(reasoning_bufs.pop(key))
+                                raw_status = item.get("status")
+                                code = item.get("exitCode", item.get("exit_code"))
+                                st = (
+                                    "failed"
+                                    if raw_status == "failed" or item.get("success") is False
+                                    or (isinstance(code, int) and code != 0)
+                                    else "done"
+                                )
+                                if kind not in ("thinking", "reasoning", "plan"):
+                                    turn_action_boundary = len(turn_segments)
+                                    turn_current_seg = None
+                                step = summarize_step(
+                                    kind,
+                                    enriched,
+                                    workdir=workdir,
+                                    status=st,
+                                    duration_ms=dur_ms,
+                                )
+                                yield RuntimeEvent("step", step, {
+                                    "builtin_web": builtin_web,
+                                    "mcp_server": item.get("server") or item.get("namespace"),
+                                })
+                                # Hybrid can switch to built-in tools in the same turn
+                                # after an item fails. Turn-level rejection is handled separately.
+                                if (
+                                    kind == "web" and not builtin_web and st == "failed"
+                                    and turn.web_backend == "native"
+                                ):
+                                    raise NativeSearchFailure("Codex 原生搜索失败")
+                    elif method == "thread/tokenUsage/updated":
+                        last = (params.get("tokenUsage") or {}).get("last") or {}
+                        total = last.get("totalTokens")
+                        if isinstance(total, int) and total > 0:
+                            reported_tokens = (reported_tokens or 0) + total
+                        for field, key in (
+                            ("inputTokens", "input_tokens"),
+                            ("outputTokens", "output_tokens"),
+                            ("cachedInputTokens", "cached_input_tokens"),
+                        ):
+                            if type(last.get(field)) is int:
+                                usage[key] = usage.get(key, 0) + last[field]
+                        depth = last.get("inputTokens")
+                        if type(depth) is not int and type(total) is int and type(last.get("outputTokens")) is int:
+                            depth = total - last["outputTokens"]
+                        if type(depth) is int and depth >= 0:
+                            context_tokens = depth
+                        if first_step_usage is None and type(depth) is int and depth > 0:
+                            first_step_usage = {
+                                "first_step_input_tokens": depth,
+                                "first_step_cached_input_tokens": last.get("cachedInputTokens", 0),
+                            }
+                    elif method == "error":
+                        if params.get("willRetry"):
+                            continue
+                        err = params.get("error") or {}
+                        msg = params.get("message") or err.get("message") or str(params)
+                        raise RuntimeFailure(f"Codex 流式错误：{msg[:240]}")
+                    elif method == "turn/completed":
+                        turn_obj = params.get("turn") or {}
+                        if conn and turn_obj.get("id") != turn_id:
+                            continue
+                        status = turn_obj.get("status")
+                        if status == "failed":
+                            err = turn_obj.get("error") or {}
+                            msg = (
+                                err.get("message")
+                                if isinstance(err, dict)
+                                else str(err)
+                            )
+                            raise RuntimeFailure(
+                                f"Codex 执行失败：{msg or '未知错误'}"[:280]
+                            )
+                        if reported_tokens is not None or usage or context_tokens is not None:
+                            reported_tokens = reported_tokens or sum(usage.get(k, 0) for k in ("input_tokens", "output_tokens"))
+                            total_tokens += reported_tokens
+                            for k, v in usage.items():
+                                usage_totals[k] = usage_totals.get(k, 0) + v
+                            usage_meta = dict(usage, context_tokens=context_tokens)
+                            if first_step_usage:
+                                usage_meta.update(first_step_usage)
+                            yield RuntimeEvent(
+                                "usage",
+                                total_tokens,
+                                usage_meta,
+                            )
+                        if status == "interrupted":
+                            if steer_sent and control is not None:
+                                await control.complete_turn(
+                                    current_msg_id,
+                                    _extract_turn_reply(turn_segments, turn_action_boundary, turn_chunks),
+                                    "done",
+                                )
+                                next_msg = await control.pop_next()
+                                if next_msg is not None:
+                                    current_text = next_msg.content
+                                    current_msg_id = next_msg.id
+                                    if control.on_message_started:
+                                        await control.on_message_started(next_msg)
+                                    yield RuntimeEvent(
+                                        "turn_boundary",
+                                        next_msg.id,
+                                        {"mode": next_msg.mode},
+                                    )
+                                    break
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise asyncio.CancelledError("codex turn interrupted")
+                            raise RuntimeFailure("Codex 本轮执行被中断，未返回最终答复")
+
+                        turns_completed += 1
+                        if control is not None:
+                            await control.complete_turn(
+                                current_msg_id,
+                                _extract_turn_reply(turn_segments, turn_action_boundary, turn_chunks),
+                                "done",
+                            )
+                            next_msg = await control.pop_next()
+                            if next_msg is not None:
+                                current_text = next_msg.content
+                                current_msg_id = next_msg.id
+                                if control.on_message_started:
+                                    await control.on_message_started(next_msg)
+                                yield RuntimeEvent(
+                                    "turn_boundary",
+                                    next_msg.id,
+                                    {"mode": next_msg.mode},
+                                )
+                                break
+                        if conn:
+                            conn.deactivate()
+                            conn.turns += 1
+                            conn.keep = True
+                        yield RuntimeEvent(
+                            "done",
+                            None,
+                            {
+                                "thread_id": thread_id,
+                                "turn_id": turn_id,
+                                "num_turns": turns_completed,
+                                "cached_input_tokens": usage_totals.get("cached_input_tokens", 0),
+                            },
+                        )
+                        return
+            except asyncio.CancelledError:
+                with suppress(OSError, ValueError, RuntimeError, TimeoutError):
+                    async with asyncio.timeout(0.4):
+                        if turn_id:
+                            await rpc.request(
+                                "turn/interrupt",
+                                {"threadId": thread_id, "turnId": turn_id},
+                            )
+                raise
 
 
 def _command_directory(workdir, turn_dir, cwd):

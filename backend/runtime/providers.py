@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 
 from backend.core import config
 from backend.runtime import quotas, runners
-from backend.runtime.adapters import dsh_acp, dsh_config
+from backend.runtime.adapters import codex_resident, dsh_acp, dsh_config
 
 api = APIRouter(prefix="/api/providers")
 
@@ -94,6 +94,7 @@ def persist(value: str):
         config.activate_deepseek(value)
         quotas.invalidate()
         dsh_acp.retire_main_session()
+        codex_resident.retire_main_session()
         return key_status()
 
 
