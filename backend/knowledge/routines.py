@@ -423,8 +423,11 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
     plugin_sections = []
     late = []
     started = time.monotonic()
+    run_state = job_runs.current()
     tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
     try:
+        if not is_dream:
+            run_state.log("digest", "running", started)
         if is_dream:
             report, summary, briefing_day, conflicts, skills = _dream(
                 now, probe["at"], manual
@@ -461,12 +464,11 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                 base_date=day,
             )
         if not is_dream:
-            run_state = job_runs.current()
             if late:
                 run_state.failures += 1
                 run_state.error = "TimeoutError"
             run_state.log("digest", "timeout" if late else "success", started)
-        with database() as db:
+        with run_state.publication(), database() as db:
             db.execute("BEGIN IMMEDIATE")
             job = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
             if not job:
@@ -579,6 +581,22 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                 error=job_runs.error_class(exc),
             )
         raise
+
+
+@api.get("/routine-runs")
+def recent_runs():
+    """Recent stage health without the schedule result or report text."""
+    with database() as db:
+        db.execute("BEGIN")
+        runs = {r["id"]: dict(r, stages=[]) for r in db.execute(
+            "SELECT * FROM job_runs ORDER BY id DESC LIMIT 50"
+        )}
+        for stage in db.execute(
+            "SELECT * FROM job_stage_runs WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+            (json.dumps(list(runs)),),
+        ):
+            runs[stage["run_id"]]["stages"].append(dict(stage))
+        return list(runs.values())
 
 
 @api.get("/schedules/{sid}/runs")

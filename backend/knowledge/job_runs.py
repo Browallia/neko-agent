@@ -56,17 +56,27 @@ def record(kind, sid):
     status = "failed"
     try:
         yield run
-        status = "partial" if run.failures else "success"
+        status = "partial" if run.failures or run.skipped else "success"
     except BaseException as exc:
         run.error = error_class(exc)
         raise
     finally:
         _current.reset(token)
         with storage.database() as db:
+            if status == "failed":
+                db.execute(
+                    "UPDATE job_stage_runs SET status='failed' WHERE run_id=? AND status='running'",
+                    (rid,),
+                )
             db.execute(
                 """UPDATE job_runs SET status=?,finished_at=CURRENT_TIMESTAMP,
                 summary=?,error_class=?,lease_until=NULL WHERE id=? AND status='running' """,
-                (status, f"failed_stages={run.failures}", run.error, rid),
+                (
+                    status,
+                    f"failed_stages={run.failures};skipped={run.skipped}",
+                    run.error,
+                    rid,
+                ),
             )
 
 
@@ -74,6 +84,7 @@ class Run:
     def __init__(self, rid=None):
         self.id = rid
         self.failures = 0
+        self.skipped = 0
         self.error = None
 
     def log(self, name, status, started, reason=None):
@@ -95,6 +106,23 @@ class Run:
                 ),
             )
 
+    @contextmanager
+    def publication(self):
+        """Cooperative deadline: never abandon a writer or retry after a commit."""
+        started = time.monotonic()
+        self.log("publish", "running", started)
+        token = storage.stage_deadline.set(started + STAGE_TIMEOUT)
+        status = "success"
+        try:
+            yield
+        except BaseException as exc:
+            self.failures += 1
+            status = "timeout" if isinstance(exc, TimeoutError) else "failed"
+            raise
+        finally:
+            storage.stage_deadline.reset(token)
+            self.log("publish", status, started)
+
     def stage(
         self, name, fn, default=None, *, budget=None, timeout=None, required=False
     ):
@@ -113,6 +141,7 @@ class Run:
             if not reason:
                 _active.add(key)
         if reason:
+            self.skipped += 1
             self.log(name, "skipped", started, reason)
             if required:
                 raise TimeoutError
@@ -133,10 +162,15 @@ class Run:
                 with _lock:
                     _active.discard(key)
 
-        self.log(name, "running", started)
-        Thread(
-            target=context.run, args=(work,), daemon=True, name="routine-" + name
-        ).start()
+        try:
+            self.log(name, "running", started)
+            Thread(
+                target=context.run, args=(work,), daemon=True, name="routine-" + name
+            ).start()
+        except BaseException:
+            with _lock:
+                _active.discard(key)
+            raise
         try:
             result = future.result(timeout=seconds)
         except Exception as exc:

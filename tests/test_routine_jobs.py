@@ -142,3 +142,17 @@ def test_digest_deadline_and_late_update_same_message(memory_trust_home, monkeyp
 
     ready = asyncio.Event()
     asyncio.run(scenario())
+
+
+def test_failure_circuit_and_redacted_stage_history(memory_trust_home):
+    def fail():
+        raise ValueError("private message")
+
+    with job_runs.record("dreaming", 20) as run:
+        for i in range(3):
+            assert run.stage(f"check-{i}", fail) is None
+        run.stage("optional", lambda: pytest.fail("circuit must skip"))
+    (report,) = routines.recent_runs()
+    assert report["status"] == "partial" and report["error_class"] == "ValueError"
+    assert "private" not in str(report)
+    assert report["stages"][-1]["skipped_reason"] == "circuit"
