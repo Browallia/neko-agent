@@ -194,14 +194,14 @@ def cancel(plan_id: int):
                    AND message_id IS NULL AND status IN ('triggered','paused_budget'))) RETURNING *""",
             (_now(), plan_id),
         ).fetchone()
-        if row:
-            subtasks.release_deferred_callbacks(db, plan_task_ids(row))
-            return _public(row)
-        if db.execute(
-            "SELECT 1 FROM continuation_plans WHERE id=?", (plan_id,)
-        ).fetchone():
-            raise HTTPException(409, "只有待触发的延续计划可以取消")
-        raise HTTPException(404, "延续计划不存在")
+        if row is None:
+            if db.execute(
+                "SELECT 1 FROM continuation_plans WHERE id=?", (plan_id,)
+            ).fetchone():
+                raise HTTPException(409, "只有待触发的延续计划可以取消")
+            raise HTTPException(404, "延续计划不存在")
+        subtasks.release_deferred_callbacks(db, plan_task_ids(row))
+    return _public(row)
 
 
 def listing():

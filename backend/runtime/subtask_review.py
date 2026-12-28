@@ -29,11 +29,27 @@ _REVIEW_SYSTEM = (
     '只输出 JSON：{"reply":"...","options_prompt":"","options":'
     '[{"label":"具体短动作","description":"一句话说明收益或影响","recommended":true}]}'
 )
-_DESIGN_REVIEW_ADDENDUM = (
-    "\n当前子任务为只读架构/方案设计模式（task_mode=design）："
-    "汇报必须重点突出「根因 + 推荐方案 + 关键权衡」（简洁清晰，避免泛泛过程描述）；"
-    "若设计已给出明确推荐方案且需要用户拍板下一步，优先生成清晰可执行的下一步选项（如「按推荐方案派发实现」「调整方案范围」「暂不改动」）。"
-)
+_MODE_REVIEW_ADDENDA = {
+    "design": (
+        "\n当前子任务为只读架构/方案设计模式（task_mode=design）："
+        "汇报必须重点突出「根因 + 推荐方案 + 关键权衡」（简洁清晰，避免泛泛过程描述）；"
+        "若设计已给出明确推荐方案且需要用户拍板下一步，优先生成清晰可执行的下一步选项（如「按推荐方案派发实现」「调整方案范围」「暂不改动」）。"
+    ),
+    "execute": (
+        "\n当前为执行模式（task_mode=execute）：若阶段性验证/冒烟/PoC/试跑已通过，"
+        "且交付明确指向可立即启动的下一阶段，须从交付提炼 1–3 个具体可执行短动作填入 options。"
+        "若任务已闭环（单次查询、PR 已合入、评论已发出、无明确下一阶段），options 必须留空 []。"
+    ),
+    "research": (
+        "\n当前为只读调研模式（task_mode=research）：若结论给出明确推荐方案、选型建议或可落地的改造动作，"
+        "须提炼 1–3 个具体可执行短动作填入 options；纯知识检索或已完成问答则留空 []。"
+    ),
+    "review": (
+        "\n当前为代码评审模式（task_mode=review）：若发现明确的 P0/P1/P2 待修项或结论为可合入目标分支，"
+        "须提炼 1–3 个直接可执行短动作（如“修复 2 项 P1 后复审”“合入目标分支”），"
+        "严禁生成“确认是否合入”类元问题；无后续动作时留空 []。"
+    ),
+}
 
 _GENERIC_FALLBACKS = {
     "子任务已结项，详细结果见完整报告。",
@@ -292,7 +308,7 @@ def _default_options(
     if actions:
         opts = [
             {"label": label, "recommended": idx == 0}
-            for idx, label in enumerate(actions[:2])
+            for idx, label in enumerate(actions[:3])
         ]
         return ("子任务已交付，是否继续推进下一步？", opts)
     if str(task.get("task_mode") or "").strip().lower() == "design":
@@ -413,11 +429,14 @@ def _review_payload(tid, message, delivery, data, body):
         return (subtasks.safe_detail(value, workdir) or "")[:limit]
 
     status = delivery.get("status")
+    task_mode = delivery.get("task_mode") or "execute"
+    verification_summary = subtasks.verification_summary(
+        data, sandbox=subtasks.task_sandbox(delivery), task_mode=task_mode,
+        has_records=bool(subtasks.callback_verification_records(data, workdir)),
+    )
     failed_steps = []
     if (status != "done" or data.get("status") in ("partial", "blocked", "failed")
-            or closeout.verification_failed(
-                data, sandbox=subtasks.task_sandbox(delivery), task_mode=delivery.get("task_mode"),
-            )):
+            or verification_summary == "验证未通过"):
         if "steps" in delivery:
             failed_steps = _recent_failed_steps(delivery)
         else:
@@ -429,7 +448,9 @@ def _review_payload(tid, message, delivery, data, body):
                 )][::-1]
     return {
         "title": delivery.get("title"),
-        "task_mode": delivery.get("task_mode") or "execute",
+        "task_mode": task_mode,
+        "verification_summary": verification_summary,
+        "has_explicit_next": bool(_extract_actions(data)),
         "status": "waiting_auth" if delivery.get("waiting_auth") else status,
         "delivery_status": delivery.get("delivery_status") or subtasks.delivery_status(delivery, data=data),
         "blocker_kind": (
@@ -470,31 +491,41 @@ def review_subtask(
         message = db.execute(
             """SELECT cb.reply, cb.decision, cb.callback_revision,
                       parent.content AS user_question, parent.reply AS dispatch_reply,
-                      task.workdir, task.result_message_id, task.task_mode, task.runner_meta
+                      task.workdir, task.result_message_id, task.task_mode, task.runner_meta,
+                      task.status, task.attempt
                FROM messages cb LEFT JOIN messages parent ON parent.id=cb.reply_to
                JOIN subtasks task ON task.id=cb.callback_subtask_id
                WHERE cb.id=? AND task.id=?""",
             (cb_message_id, tid),
         ).fetchone()
-    if not message:
+    if (not message or message["status"] not in continuations.TERMINAL
+            or message["result_message_id"] != cb_message_id):
         return None
+    attempt = message["attempt"]
+    revision = message["callback_revision"]
     meta = None
     if delivery is None:
-        if message["result_message_id"] != cb_message_id:
+        meta = subtasks._json_object(message["runner_meta"])
+        published = (meta.get("callback_deliveries") or {}).get(str(cb_message_id), {})
+        if published.get("attempt", attempt) != attempt:
             return None
         try:
             delivery = subtasks.execution(tid)
-            meta = subtasks._json_object(message["runner_meta"])
         except subtasks.HTTPException:
             return None
+    # Loading execution details may have raced a follow-up as well. For queued
+    # reviews, also discard snapshots superseded before the worker even started.
+    if (delivery.get("status") != message["status"] or delivery.get("attempt", attempt) != attempt
+            or delivery.get("callback_revision", revision) != revision):
+        return None
 
-    if "task_mode" not in delivery and "task_mode" in message.keys():
+    if "task_mode" not in delivery:
         delivery = {**delivery, "task_mode": message["task_mode"]}
     raw_closeout = delivery.get("closeout")
     data = raw_closeout if isinstance(raw_closeout, dict) else {}
     if "blocker_kind" not in delivery:
         delivery = {**delivery, "blocker_kind": subtasks.blocker_kind(delivery, data=data)}
-    status = delivery.get("status") or "done"
+    status = message["status"]
     waiting_auth = delivery.get("waiting_auth")
     allow_options = _allow_options(delivery, data, meta=meta, waiting_auth=waiting_auth) and not message["decision"]
     options = _default_options(delivery, data) if allow_options else None
@@ -519,11 +550,7 @@ def review_subtask(
         if not SECRET.search(serialized):
             try:
                 task_mode = str(delivery.get("task_mode") or message["task_mode"] or "execute").strip().lower()
-                review_sys = (
-                    _REVIEW_SYSTEM + _DESIGN_REVIEW_ADDENDUM
-                    if task_mode == "design"
-                    else _REVIEW_SYSTEM
-                )
+                review_sys = _REVIEW_SYSTEM + _MODE_REVIEW_ADDENDA.get(task_mode, "")
                 review_sys += "\n" + i18n.output_instruction(i18n.resolve_reply_language(settings))
                 response = aux_llm.complete(
                     [
@@ -542,10 +569,7 @@ def review_subtask(
 
     can_polish = not waiting_auth and _should_replace_reply(body, review_reply)
     if can_polish and allow_options:
-        if model_data.get("options") == []:
-            options = None
-        else:
-            options = _model_options(model_data) or options
+        options = _model_options(model_data) or options
 
     decision_card = None
     if options:
@@ -570,10 +594,13 @@ def review_subtask(
         if subtasks.is_delivery_claimed(db, tid) or continuations.has_claimed_callback(db, tid, cb_message_id):
             return None
         row = db.execute(
-            "SELECT decision, callback_revision FROM messages WHERE id=? AND callback_subtask_id=?",
+            """SELECT cb.decision, cb.callback_revision, task.status, task.attempt, task.result_message_id
+               FROM messages cb JOIN subtasks task ON task.id=cb.callback_subtask_id
+               WHERE cb.id=? AND task.id=?""",
             (cb_message_id, tid),
         ).fetchone()
-        if not row or row["callback_revision"] != message["callback_revision"]:
+        if (not row or row["callback_revision"] != revision or row["attempt"] != attempt
+                or row["result_message_id"] != cb_message_id or row["status"] != status):
             return None
         new_decision = row["decision"]
         if decision_card and not new_decision:

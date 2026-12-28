@@ -33,8 +33,8 @@ CLOSEOUT_PROMPT_CONTRACT = (
     "pitfalls: 跨任务经验沉淀、踩坑记录或常规备注（无则写 无）\n"
     "risk: 仅记录影响本任务交付正确性的当前阻塞或未通过的必要验证；"
     "被评审对象的缺陷或合入风险写入 answer / pitfalls / next（无则省略）\n"
-    "next: 确需用户直接执行的单一具体短动作（祈使句，多条用分号或换行拆开；"
-    "严禁写成“确认是否…”“决定…”“A 或 B”这类元问题或混合分支；无则省略）\n"
+    "next: 需用户拍板推进的单一具体可执行短动作（点击即触发，如“开发 AGY 常驻适配器”；多条用分号或换行拆开；"
+    "严禁写成“确认是否…”“决定…”“A 或 B”这类元问题或混合分支；无后续动作或任务已完全闭环则省略）\n"
     "</closeout>"
 )
 
@@ -98,6 +98,7 @@ _KEY_ALIASES: dict[str, str] = {
     "next_step": "next",
     "next_steps": "next",
     "next_reply": "next",
+    **dict.fromkeys(("actions", "next_actions", "action", "后续动作", "可执行动作"), "next"),
     "下一步": "next",
     "可选下一步": "next",
     "建议": "next",

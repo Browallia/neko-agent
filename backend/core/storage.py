@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import tempfile
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from datetime import date
 from pathlib import Path
@@ -120,6 +121,12 @@ class Connection(sqlite3.Connection):
     wiki_exports: list[tuple[str, str]]
     preference_paths: dict[Path, str | None]
 
+    _after_commit: list[Callable[[], None]]
+
+    def after_commit(self, callback: Callable[[], None]):
+        """Queue best-effort work for successful exit from database()."""
+        self._after_commit.append(callback)
+
     def notify(self, kind: str, subject: int | None = None):
         self.notifications.add((kind, subject))
 
@@ -157,6 +164,7 @@ def database():
         db.wiki_raw_paths = []
         db.wiki_exports = []
         db.preference_paths = {}
+        db._after_commit = []
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         try:
@@ -212,6 +220,11 @@ def database():
             events.publish(*briefing)
         for event, data in db.domain_notifications:
             events.emit_domain_event(event, data)
+        for callback in db._after_commit:
+            try:
+                callback()
+            except Exception:
+                logger.exception("Post-commit callback failed")
 
 @contextmanager
 def readonly_database(root=None, *, timeout=0.05, immutable=False):
