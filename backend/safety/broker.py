@@ -532,6 +532,8 @@ class ApprovalBroker:
 
     def revoke_message(self, db, message_id):
         reason = "提案已被替代"
+        db.execute("""UPDATE approvals SET status='cancelled', decision_reason=?,version=version+1
+                      WHERE message_id=? AND status='approved' AND consumed_at IS NULL""", (reason, message_id))
         rows = db.execute("SELECT id FROM approvals WHERE message_id=? AND status='pending'",
                           (message_id,)).fetchall()
         for (aid,) in rows:

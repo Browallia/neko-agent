@@ -640,6 +640,8 @@ def _evaluate(db, plan_id, *, terminal_task_id=None):
     rows = _dependencies(db, plan["wait_for_subtask_ids"])
     if len(rows) != len(ids):
         return _fail_pending(db, plan, "部分前置子任务已不存在。")
+    if any(row["recovery_mode"] == "unknown" for row in rows):
+        return _fail_pending(db, plan, "前置执行结果未知，待人工核验。")
     if any(row["status"] not in TERMINAL for row in rows):
         return "pending"
     snapshot = build_progress_snapshot(db, rows)
@@ -723,6 +725,8 @@ def recover():
                 _settle_missing_turn(db, plan, mid)
             elif turn["reply"] or turn["decision"]:
                 settle_delivery(db, plan["id"], mid)
+            elif plan["resource_key"] and not plan["budget_checkpoint"]:
+                settle_delivery(db, plan["id"], mid, "变更结果未知，请核验后再继续。")
             elif plan["wait_for_event"] and not plan["budget_checkpoint"]:
                 settle_delivery(db, plan["id"], mid, "事件处理被中断，请核对已完成的操作。")
         for plan in db.execute(

@@ -8,7 +8,15 @@ from fastapi import HTTPException
 
 def repo_key(repo, branch):
     identity = sha256(str(repo).encode()).hexdigest()[:20]
-    return f"repo:{identity}:{branch.removeprefix('refs/heads/')}"
+    branch = branch.removeprefix("refs/heads/")
+    if (
+        not branch[:1].isalnum()
+        or not branch.isascii()
+        or not branch.replace("-", "").replace("_", "").isalnum()
+        or len(branch) > 64
+    ):
+        branch = sha256(branch.encode()).hexdigest()
+    return f"repo:{identity}:{branch}"
 
 
 def acquire(db, owner, *keys, expires_at=None):

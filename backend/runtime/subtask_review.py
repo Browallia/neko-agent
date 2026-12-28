@@ -492,7 +492,7 @@ def review_subtask(
             """SELECT cb.reply, cb.decision, cb.callback_revision,
                       parent.content AS user_question, parent.reply AS dispatch_reply,
                       task.workdir, task.result_message_id, task.task_mode, task.runner_meta,
-                      task.status, task.attempt
+                      task.status, task.attempt, task.plan_id, task.resource_key
                FROM messages cb LEFT JOIN messages parent ON parent.id=cb.reply_to
                JOIN subtasks task ON task.id=cb.callback_subtask_id
                WHERE cb.id=? AND task.id=?""",
@@ -577,6 +577,9 @@ def review_subtask(
         try:
             decision_card, _ = decisions.normalize_decision({
                 "title": f"任务 #{tid} 下一步",
+                "proposal_id": f"review:{tid}:{attempt}:{revision}", "intent": "choose",
+                **({"plan_id": message["plan_id"]} if (message["plan_id"] or 0) > 0 else {}),
+                **({"resource_key": message["resource_key"]} if message["resource_key"] else {}),
                 "question": question,
                 "allow_delegate": delivery["blocker_kind"] != "human_gate",
                 "options": choices,

@@ -3276,7 +3276,7 @@ def claim(exclude_ids: tuple[int, ...] = ()):
     for tid in settled:
         _classify_terminal(tid)
     # Git probes never run under the scheduler write transaction.
-    if claimed and not dag.current_base(claimed):
+    if claimed and dag.current_base(claimed) is False:
         finish(claimed["id"], claimed["attempt"], "failed", error=dag.BASE_CHANGED, auto_fallback=False)
         return None
     return claimed
@@ -3367,7 +3367,7 @@ def _claim(exclude_ids, settled):
                     continue
                 row = db.execute(
                     """UPDATE subtasks SET status='running', pipeline_key=?, started_at=?, last_activity_at=?,
-                       progress='正在准备开始…'
+                       progress='正在准备开始…', recovery_mode='claimed'
                        WHERE id=? AND status='queued' RETURNING *""",
                     (pipeline, now(), now(), candidate["id"]),
                 ).fetchone()
@@ -3436,16 +3436,15 @@ def recover():
                 delivery_deferred=tripped or deferred or waiting,
             )
         for interrupted in db.execute("SELECT * FROM subtasks WHERE status='running'").fetchall():
-            mode = ("resume" if interrupted["native_session_id"] else
-                    "safe_replay" if interrupted["task_mode"] in runners.READ_ONLY_TASK_MODES
-                    or interrupted["local_analysis"] or not interrupted["node_key"]
-                    or _json_object(interrupted["retry_context"]).get("handoff_prompt") else "unknown")
+            mode = dag.recovery_mode(interrupted)
             db.execute("UPDATE subtasks SET recovery_mode=? WHERE id=?", (mode, interrupted["id"]))
             if mode == "unknown":
                 row = db.execute("""UPDATE subtasks SET status='failed',progress=NULL,finished_at=?,
                     error='执行结果未知，请先核验外部操作再决定是否重试' WHERE id=? RETURNING *""",
                     (now(), interrupted["id"])).fetchone()
                 _settle_without_callback(db, row, reply=row["error"])
+                if row["owner"] == "main" and row["delivery_mode"] == "callback":
+                    _write_callback(db, row, _json_object(row["runner_meta"]), "failed", row["error"])
         rows = db.execute("""UPDATE subtasks SET status='queued',started_at=NULL,progress=NULL,
            last_activity_at=NULL,attempt=attempt+1
            WHERE status='running' RETURNING *""").fetchall()
@@ -3987,6 +3986,11 @@ async def execute(task: dict):
             adapter=task["target_provider"],
             cancel_event=cancel_event,
         )
+        # Fence a crash before runner admission separately from an interrupted write.
+        with database() as db:
+            if not db.execute("""UPDATE subtasks SET recovery_mode='executing'
+                    WHERE id=? AND attempt=? AND status='running'""", (tid, attempt)).rowcount:
+                return
         with safety_context(sctx):
             res = await runners.run_subtask(
                 task,

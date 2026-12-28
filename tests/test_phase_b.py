@@ -1,0 +1,260 @@
+"""Transactional admission, restart race and recovery contract tests."""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from fastapi import HTTPException
+
+from backend import app as web
+from backend.agent import decisions, delivery, proposals
+from backend.api.events import replay
+from backend.core import storage, telemetry
+from backend.ops import server_ctl, update_gate
+from backend.runtime import continuations, subtasks
+
+
+def message(db, card=None, steer=None):
+    return db.execute(
+        """INSERT INTO messages(content,reply,created_at,archived,decision,steer_status)
+        VALUES ('请发选项卡','',?,0,?,?)""",
+        (subtasks.now(), json.dumps(card) if card else None, steer),
+    ).lastrowid
+
+
+def proposal(**fields):
+    return decisions.normalize_decision(
+        dict(question="请选择", options=[{"label": "A", "id": "a"}, "B"], **fields)
+    )[0]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"intent": "shell"},
+        {"payload": {}},
+        {"url": "file:///x"},
+        {"resource_key": "repo:../x:main"},
+        {"base_ref": "a..b"},
+        {"base_ref": "-x"},
+        {
+            "questions": [
+                {
+                    "prompt": "ok",
+                    "options": [{"label": "go", "action_id": "exec"}, "no"],
+                }
+            ]
+        },
+    ],
+)
+def test_host_contract(batch_a_home, bad):
+    with pytest.raises(ValueError):
+        proposal(**bad)
+
+
+def test_outcome_and_repair(batch_a_home, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        web.agent.aux_llm, "routes", lambda **kw: [("codex", "default")]
+    )
+
+    def repair(*args, **kw):
+        calls.append(kw["route"])
+        return {"questions": [{"prompt": "哪个？", "options": ["甲", "乙"]}]}
+
+    monkeypatch.setattr(web.agent.aux_llm, "complete", repair)
+    monkeypatch.setattr(
+        web.agent,
+        "run_turn",
+        lambda *a, **k: iter(
+            [{"finish": {"reply": "请你选择：甲或乙", "tool_calls": []}}]
+        ),
+    )
+    with storage.database() as db:
+        mid = message(db)
+        turn = storage.fetch_turn(db, mid)
+    list(web.generate_events(turn, False, "codex"))
+    with storage.database() as db:
+        turn = storage.fetch_turn(db, mid)
+        assert (
+            turn["turn_outcome"] == "needs_decision"
+            and turn["decision"]["questions"][0]["prompt"] == "哪个？"
+        )
+        assert "proposal_missing" not in telemetry.event_summary(db)
+    assert len(calls) == 1 and calls[0][0] == "codex"
+    assert proposals.outcome(False, [], False) == "answered"
+    assert proposals.from_closeout(
+        "<closeout>\nnext_actions: 继续验证；暂停处理\n</closeout>"
+    )
+
+
+@pytest.mark.parametrize(("second", "count"), [("repo:a:main", 1), ("repo:b:main", 2)])
+def test_two_concurrent_card_commits(batch_a_home, second, count):
+    with storage.database() as db:
+        mids = [
+            message(db, proposal(resource_key=key)) for key in ("repo:a:main", second)
+        ]
+
+    def accept(mid):
+        try:
+            with storage.database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                reply = web.DecisionReply(
+                    message_id=mid,
+                    expected_version=1,
+                    mode="option",
+                    answers=[{"option_id": "a"}],
+                )
+                web._commit_decision_reply(
+                    db, reply, message(db, steer="queued"), "client"
+                )
+                return 1
+        except HTTPException as e:
+            assert (
+                e.status_code == 409
+                and e.detail["code"] == "RESOURCE_BUSY"
+                and e.detail["node"].startswith("chat:")
+            )
+            return 0
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sum(pool.map(accept, mids)) == count
+    with storage.database() as db:
+        assert (
+            db.execute(
+                "SELECT count(*) FROM messages WHERE steer_status='queued'"
+            ).fetchone()[0]
+            == count
+        )
+        db.execute(
+            "UPDATE messages SET steer_status='done' WHERE steer_status='queued'"
+        )
+        assert not db.execute("SELECT * FROM resource_locks").fetchall()
+
+
+def test_supersede_and_replay(batch_a_home):
+    with storage.database() as db:
+        old = message(db, proposal(proposal_id="p", plan_id=1))
+        new = message(db)
+        for state in ("pending", "approved"):
+            db.execute(
+                """INSERT INTO approvals(id,scope_type,message_id,adapter,risk_level,category,tool_name,
+                action_summary,rule_id,fingerprint,session_key,created_at,expires_at,status)
+                VALUES(?,'main_chat',?,'local','L2','x','x','x','x','x','x','now','later',?)""",
+                (state, old, state),
+            )
+    cursor, _ = replay(None)
+    assert delivery.deliver(
+        new, proposal(proposal_id="q", plan_id=1, supersedes="p"), ""
+    )["ok"]
+    with storage.database() as db:
+        assert storage.fetch_turn(db, old)["decision"]["status"] == "superseded"
+        assert (
+            db.execute(
+                "SELECT count(*) FROM approvals WHERE status='cancelled'"
+            ).fetchone()[0]
+            == 2
+        )
+    assert set(replay(cursor)[1]) == {old, new}
+
+
+def task(db, mid, mode="execute", session=None):
+    return db.execute(
+        """INSERT INTO subtasks(message_id,title,prompt,target_provider,target_model,created_at,
+        status,delivery_mode,task_mode,native_session_id) VALUES(?,'a','b','codex','default',?,'running','callback',?,?)""",
+        (mid, subtasks.now(), mode, session),
+    ).lastrowid
+
+
+def test_semantic_dedup_and_edges(batch_a_home):
+    with storage.database() as db:
+        mid = message(db)
+        tid = task(db, mid)
+
+    def create(text):
+        return continuations.schedule(
+            mid,
+            continuations.Schedule(
+                instruction=text,
+                normalized_action="report",
+                resource_key="repo:a:main",
+                wait_for_subtask_ids=[tid],
+            ),
+        )["id"]
+
+    with ThreadPoolExecutor(3) as pool:
+        ids = set(pool.map(create, ["汇报", "写总结", "汇总一下"]))
+    assert len(ids) == 1
+    with storage.database() as db:
+        assert db.execute("SELECT count(*) FROM plan_edges").fetchone()[0] == 1
+    assert continuations.cancel(ids.pop())["cancelled_at"]
+
+
+def test_outbox_atomic_replay_and_recovery(batch_a_home):
+    with storage.database() as db:
+        mid = message(db)
+        tid = task(db, mid)
+        row = db.execute(
+            "UPDATE subtasks SET status='done',result='ok' WHERE id=? RETURNING *",
+            (tid,),
+        ).fetchone()
+        cb, _ = subtasks._write_callback(db, row, {}, "done", "ok")
+        for mode, session in [
+            ("review", None),
+            ("execute", None),
+            ("execute", "native"),
+        ]:
+            task(db, mid, mode, session)
+    subtasks.recover()
+    with storage.database() as db:
+        assert subtasks._write_callback(db, row, {}, "done", "again")[0] == cb
+        assert (
+            db.execute(
+                "SELECT count(*) FROM delivery_outbox WHERE task_id=?", (tid,)
+            ).fetchone()[0]
+            == 1
+        )
+        assert list(
+            map(
+                tuple,
+                db.execute(
+                    "SELECT recovery_mode,status FROM subtasks WHERE id>? ORDER BY id",
+                    (tid,),
+                ),
+            )
+        ) == [("safe_replay", "queued"), ("unknown", "failed"), ("resume", "queued")]
+
+
+def test_one_shot_worker_deploy_and_duplicate_window(batch_a_home):
+    path = batch_a_home / "runtime"
+    with pytest.raises(ValueError):
+        update_gate.change_lock(path, "bad", seconds=30, worker=1, proposal="p")
+    with storage.database() as db:
+        db.execute("INSERT INTO approved_changes VALUES('p',1,unixepoch()+120)")
+    update_gate.change_lock(path, "a", seconds=30, worker=1, proposal="p")
+    with pytest.raises(ValueError):
+        update_gate.change_lock(path, "b", seconds=30)
+    update_gate.change_lock(path, "a")
+    with pytest.raises(ValueError):
+        update_gate.change_lock(path, "c", seconds=30, worker=1, proposal="p")
+
+
+@pytest.mark.parametrize(
+    ("reason", "idle"),
+    [("waiting_approval", True), ("dreaming", False), ("chat", False)],
+)
+def test_checkpoint_faults(batch_a_home, reason, idle):
+    path = batch_a_home / "runtime"
+    path.mkdir(exist_ok=True)
+    state = {"id": "r", "old_pid": 1, "old_started_at": "s"}
+    server_ctl.update(path, state, "restart_pending", busy_reasons=[reason])
+    assert state["phase"] == "CHANGE_PENDING"
+    assert server_ctl.is_idle({"busy_reasons": [reason], "active_subtasks": 0, "active_chat": False}) == idle
+    update_gate.pause_at_checkpoint(path, "r")
+    assert update_gate.paused(path)
+    server_ctl.cancel_restart(path, {"pid": 1, "started_at": "s"}, "r", "new_chat")
+    assert not update_gate.paused(path)
+    with pytest.raises(server_ctl.RestartCancelled):
+        server_ctl.leave_cancellable_phase(path, state, "stopping")
+    server_ctl.reconcile_status(path)
+    assert server_ctl.restart_status(path)["phase"] == "IDLE"

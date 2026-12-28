@@ -82,6 +82,8 @@ def test_pin_parallel_tasks_and_report_workspace(project):
     )
     assert ok, result
     ids = [first["id"], result["subtask_id"]]
+    # An unrelated branch may advance; the requested main must remain pinned.
+    git(repo, "switch", "-c", "unrelated")
     (repo / "app").write_text("later")
     git(repo, "commit", "-am", "later")
     (repo / "app").write_text("user")
@@ -181,3 +183,30 @@ def test_isolated_sandbox_never_widens(monkeypatch, configured, expected):
     monkeypatch.setattr(config, "CODEX_SANDBOX", configured)
     assert subtasks.runners.subtask_sandbox({"_isolated_checkout": True}) == expected
     assert subtasks.runners.subtask_sandbox({}) == configured
+
+
+def test_changed_requested_branch_blocks_runner_and_delivers_replan(project):
+    repo, calls = project
+    task = subtasks.enqueue(subtasks.Dispatch(prompt="A", workdir=str(repo), task_kind="code"))
+    (repo / "app").write_text("advanced")
+    git(repo, "commit", "-am", "advanced")
+    assert subtasks.claim() is None
+    assert not calls
+    with storage.database() as db:
+        mid = db.execute("SELECT result_message_id FROM subtasks WHERE id=?", (task['id'],)).fetchone()[0]
+        card = storage.fetch_turn(db, mid)['decision']
+        assert card['intent'] == 'replan' and '基线变化' in card['questions'][0]['prompt']
+
+
+def test_same_main_serializes_while_different_repositories_run(project):
+    repo, _ = project
+    other = repo.parent / 'other'
+    git(repo, 'clone', str(repo), str(other))
+    a,b,c = [subtasks.enqueue(subtasks.Dispatch(prompt='test',workdir=str(path),task_kind='code'))
+             for path in (repo,repo,other)]
+    first = subtasks.claim()
+    assert first['id'] == a['id']
+    assert subtasks.claim()['id'] == c['id']
+    assert subtasks.claim() is None
+    asyncio.run(subtasks.execute(first))
+    assert subtasks.claim()['id'] == b['id']

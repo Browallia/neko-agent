@@ -67,6 +67,21 @@ def bind_task(db, row, workspace, ids=()):
     )
 
 
+def recovery_mode(row):
+    from backend.runtime.adapters.base import READ_ONLY_TASK_MODES
+
+    if row["native_session_id"]:
+        return "resume"
+    if (
+        row["recovery_mode"] == "claimed"
+        or row["local_analysis"]
+        or row["task_mode"] in READ_ONLY_TASK_MODES
+        or row["task_mode"] == "research"
+    ):
+        return "safe_replay"
+    return "unknown"
+
+
 def current_base(task):
     from backend.core import storage
 
@@ -77,10 +92,12 @@ def current_base(task):
             "SELECT repo,base_ref,base_sha FROM subtask_workspaces WHERE subtask_id=?",
             (task["id"],),
         ).fetchone()
+    if spec is None:
+        # activate() owns the missing-binding error, before any runner starts.
+        return None
     try:
         return bool(
-            spec
-            and spec["base_sha"] == task["base_sha"]
+            spec["base_sha"] == task["base_sha"]
             and task_workspace.resolve_base(Path(spec["repo"]), spec["base_ref"])
             == tuple(spec)
         )
