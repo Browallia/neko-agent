@@ -35,6 +35,7 @@ from backend.agent import (
     deepseek,
     delivery,
     preferences,
+    proposals,
     reply_sanitizer,
 )
 from backend.api import approvals as approvals_api
@@ -1598,15 +1599,17 @@ def generate_events(turn, cloud, provider, *, images=()):
         expects_card = not choice and (delivery.expects_card(request_text, answer) or any(
             call.get("name") == "present_options" for call in tool_calls_trace
         ))
+        expects_card = bool(decision_card or expects_card or (not choice and re.search(
+            r"请你?选择|需要你确认|你选哪|请确认是否|please (?:choose|confirm whether)", answer, re.IGNORECASE)))
         if decision_card is None and answer:
             cleaned, extracted = decisions.extract_from_text(answer)
             if choice and extracted:
                 answer = cleaned or i18n.t("chat.choice", language)
                 extracted = None
-            if extracted is None and not choice:
-                extracted = delivery.card_from_choice_text(answer)
-                if extracted is None and not local_model:
-                    extracted = agent.recover_decision(answer, explicit=expects_card)
+            if extracted is None and expects_card:
+                route = ("ollama" if local_model else effective_provider, model)
+                extracted = (agent.recover_decision(answer, explicit=True, route=route)
+                             or proposals.from_closeout(answer) or delivery.card_from_choice_text(answer))
             if extracted is not None:
                 expects_card = True
                 if delivery.deliver(reply_id(), extracted, cleaned, recovered=True)["ok"]:
@@ -1614,6 +1617,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                     decision_card = extracted
                     yield {"decision": decision_card}
         if expects_card and not decision_card:
+            telemetry.record_event("proposal_missing")
             telemetry.record_event("card_missing")
             suffix = i18n.t("chat.card_missing", language)
             answer += suffix
@@ -1675,7 +1679,7 @@ def generate_events(turn, cloud, provider, *, images=()):
             db.execute("BEGIN IMMEDIATE")
             db.execute(
                 """UPDATE messages SET reply=?, tool_calls=?, report_path=?, report_chars=?, memory_refs=?,
-                   context_kind=? WHERE id=?""",
+                   context_kind=?, turn_outcome=? WHERE id=?""",
                 (
                     answer,
                     json.dumps(tool_calls_trace, ensure_ascii=False)
@@ -1687,6 +1691,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                                           "\n".join((request, *(execution.steered_requests if execution else ()))),
                                           answer, tool_calls_trace, choice=choice),
                     context_kind,
+                    proposals.outcome(expects_card, tool_calls_trace, not completed),
                     reply_id(),
                 ),
             )

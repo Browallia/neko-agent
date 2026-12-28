@@ -1,6 +1,6 @@
 """Function schemas for the main agent."""
 
-from backend.agent import checks, preferences
+from backend.agent import checks, preferences, proposals
 from backend.knowledge import echoes, wiki
 
 _DECISION_DETAIL_DISPLAY = {"type": "string", "enum": ["collapsed", "inline"]}
@@ -20,6 +20,7 @@ _DECISION_QUESTION_FIELDS = {
     "detail_display": _DECISION_DETAIL_DISPLAY,
 }
 _DECISION_OPTION_FIELDS = {
+    "action_id": {"type": "string", "enum": list(proposals.ACTIONS)},
     "id": {"type": "string"},
     "label": {"type": "string", "description": "Short title (ideally ≤12 chars)"},
     "description": {"type": "string"},
@@ -379,6 +380,7 @@ TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    **proposals.SCHEMA,
                     "preference_conflict": {
                         "type": "string",
                         "description": "Brief difference; no private details",

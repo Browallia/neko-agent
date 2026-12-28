@@ -88,12 +88,12 @@ _EXTRACT_DECISION = (
 )
 
 
-def recover_decision(answer: str, *, explicit=False) -> dict | None:
+def recover_decision(answer: str, *, explicit=False, route=None) -> dict | None:
     """Best-effort recovery for replies missing a tool call."""
     text = re.sub(r"```.*?(?:```|$)", "", answer[-3000:], flags=re.DOTALL)
     if SECRET.search(text) or not (
         _CONFIRM_REQUEST.search(text)
-        or (explicit and _CONFIRM_LIST.search(text))
+        or explicit
     ):
         return None
     try:
@@ -103,12 +103,12 @@ def recover_decision(answer: str, *, explicit=False) -> dict | None:
                 {"role": "user", "content": text},
             ],
             structured=True,
-            timeout=4,
+            timeout=4, route=route,
         )
         if not isinstance(data, dict) or not data.get("questions"):
             return None
         card, _ = decisions.normalize_decision(
-            {"title": data.get("title"), "questions": data["questions"]}
+            data
         )
         return card
     except Exception:
