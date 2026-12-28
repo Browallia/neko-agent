@@ -22,17 +22,15 @@ const { createRoot } = await import("react-dom/client");
 
 const loader = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === "../lib/decision-ui" || specifier === "../lib/pending-inbox") {
+    if (specifier === "../lib/decision-ui" || specifier === "../lib/pending-inbox" ||
+        specifier === "../lib/markdown-artifacts" || specifier === "../lib/markdown-links") {
       return nextResolve(specifier + ".ts", context);
     }
-    if (specifier === "./decision-checklist") return nextResolve(specifier + ".tsx", context);
+    if (["./decision-checklist", "./markdown", "./artifact-links"].includes(specifier)) return nextResolve(specifier + ".tsx", context);
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
-    if (!url.endsWith("/attention-cards.tsx") && !url.endsWith("/decision-card.tsx") &&
-        !url.endsWith("/decision-checklist.tsx") && !url.endsWith("/pending-inbox-trigger.tsx")) {
-      return nextLoad(url, context);
-    }
+    if (!url.endsWith(".tsx")) return nextLoad(url, context);
     const source = readFileSync(new URL(url), "utf8");
     return {
       format: "module",
@@ -61,6 +59,19 @@ test("project reminders render links and collapsed, escaped receipts", () => {
   assert.match(html, /<details><summary>查看回执/);
   assert.match(html, /&lt;script&gt;/);
   assert.doesNotMatch(html, /<script>/);
+});
+
+test("compact reminders keep labels inert and expose only safe web links", () => {
+  const html = renderToStaticMarkup(createElement(AttentionCards, {
+    timestamp: "12:44",
+    cards: [{ source_label: "产品上线", status_label: "等待验收", title: "[访谈完成](https://example.org/title)",
+      summary: "[纪要](https://example.org/report) `v2` [本地](file.md) [私有](https://u:p@example.org/) <img src=x>",
+      receipts: [] }],
+  }));
+  assert.match(html, /产品上线.*12:44.*访谈完成.*纪要.*<code[^>]*>v2<\/code>.*等待验收/s);
+  assert.equal(html.match(/<a /g)?.length, 1);
+  assert.match(html, /href="https:\/\/example.org\/report".*rel="noopener noreferrer"/);
+  assert.doesNotMatch(html, /<img|#artifact|u:p@/);
 });
 
 const scope: DecisionQuestion = {

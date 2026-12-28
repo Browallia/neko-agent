@@ -2,7 +2,7 @@ import { tr } from "../i18n/index.ts";
 import type { DigestSensitivity } from "../lib/dream-types";
 import { Bell, ShieldCheck, TriangleAlert, BookOpen, Cloud, FolderGit2, CodeXml, LayoutDashboard, Puzzle, Search, Send, Sunrise, Palette as PaletteIcon, RotateCcw } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react";
-import { isPluginHash } from "../hooks/use-plugin-history";
+import { isPluginHash, isPluginImportHash, pluginImportRoute } from "../hooks/use-plugin-history";
 import type { PluginNavEvent, SubscribeEvents } from "../hooks/use-events";
 import { workspaceSlots, type WorkspaceNavSlot } from "../plugin-views/registry";
 import type { StatusPanel } from "./plugin-status-panel";
@@ -110,6 +110,7 @@ export type Plugin = {
     version: string;
     description: string;
     permissions: string[];
+    event_labels?: Record<string, string>;
     capabilities?: string[];
     briefing?: {
       daily?: { enabled_by_default?: boolean; title?: string; target_offset_days?: number; supports_history?: boolean };
@@ -258,7 +259,7 @@ export function usePluginCatalog(enabled: boolean, api: Api, subscribeEvents: Su
   }, [api, enabled, subscribeEvents]);
 
   const workspaceNav = useMemo(() => enabled && catalog ? workspaceSlots(catalog.items) : undefined, [enabled, catalog]);
-  return { catalog, setCatalog, loadError, refresh, workspaceNav, workbenchRevisions };
+  return { enabled, catalog, setCatalog, loadError, refresh, workspaceNav, workbenchRevisions };
 }
 
 export function WorkspaceNav({ slots, active, go, mobile = false }: {
@@ -350,7 +351,7 @@ function PluginTrustDialog({ item, confirm, dismiss }: { item: Plugin; confirm()
         : <p>{tr("插件的后台程序会在 Neko 中运行，不受页面隔离限制。")}</p>}
       <div><strong>{tr("插件申请的权限")}</strong>
         {item.manifest.permissions?.length ? <ul>{item.manifest.permissions.map(permission =>
-          <li key={permission}>{permissionLabel(permission)}</li>)}</ul> : <p>{tr("无")}</p>}
+          <li key={permission}>{permissionLabel(permission, item.manifest.event_labels)}</li>)}</ul> : <p>{tr("无")}</p>}
       </div>
       <div className="plugin-trust-fingerprint">
         <span>{tr("来源：")}{item.update_source ? sourceLabels[item.update_source] : item.trust_level === "official" ? tr("内置") : tr("本地")}</span>
@@ -510,10 +511,8 @@ function ExternalInstaller({ api, busy, defaultRegistry, installedIds, installEx
   );
 }
 
-const importPrefix = "#plugins/import?";
-
 function importId(hash: string) {
-  const query = hash.slice(importPrefix.length);
+  const query = hash.slice(pluginImportRoute.length + 1);
   if (query.startsWith("?") || query.split("&").length !== 2) return;
   const params = new URLSearchParams(query);
   const id = params.get("id");
@@ -582,7 +581,7 @@ function PluginImportDialog({ hash, api, busy, installedIds, install, dismiss }:
 }
 
 function pluginFromHash(hash: string) {
-  if (hash.startsWith(importPrefix)) return "";
+  if (isPluginImportHash(hash)) return "";
   if (!hash.startsWith("#plugins/")) return "";
   try {
     return decodeURIComponent(hash.slice("#plugins/".length));
@@ -809,12 +808,12 @@ export function PluginsView({ api, themeApi = api, themeUploadsApi = api, baseli
   selectTheme?: (key: string) => void;
   hubNavigation?: PluginHubNavigation;
 }) {
-  const { catalog, setCatalog, loadError, refresh } = directory;
+  const { enabled, catalog, setCatalog, loadError, refresh } = directory;
   const [filters, setFilters] = useState(() => hubFilters(hubNavigation));
   // Apply each navigation once, even if the catalog or a detail page currently hides the hub.
   useLayoutEffect(() => setFilters(hubFilters(hubNavigation)), [hubNavigation]);
   const [selected, setSelected] = useState(() => pluginFromHash(window.location.hash));
-  const [importHash, setImportHash] = useState(() => window.location.hash.startsWith(importPrefix) ? window.location.hash : "");
+  const [importHash, setImportHash] = useState(() => isPluginImportHash(window.location.hash) ? window.location.hash : "");
   const [trustCandidate, setTrustCandidate] = useState<Plugin>();
   const [activateAfterTrust, setActivateAfterTrust] = useState<string>();
   const [themeDirty, setThemeDirty] = useState(false);
@@ -884,7 +883,7 @@ export function PluginsView({ api, themeApi = api, themeUploadsApi = api, baseli
   useLayoutEffect(() => {
     navigationGuard.current = (hash) => {
       const next = pluginFromHash(hash);
-      const nextImport = hash.startsWith(importPrefix) ? hash : "";
+      const nextImport = isPluginImportHash(hash) ? hash : "";
       if (isPluginHash(hash) && next === selected && nextImport === importHash) return true;
       if (request.current || !confirmLeave()) return false;
       select(next);
@@ -1078,8 +1077,8 @@ export function PluginsView({ api, themeApi = api, themeUploadsApi = api, baseli
 
   return (
     <section className="plugins-view" aria-label={tr("插件工作台")}>
-      {importHash && catalog && <PluginImportDialog key={importHash} hash={importHash} api={api} busy={busy}
-        installedIds={new Set(catalog.items.map(item => item.manifest.id))}
+      {importHash && enabled && <PluginImportDialog key={importHash} hash={importHash} api={api} busy={busy}
+        installedIds={new Set(catalog?.items.map(item => item.manifest.id))}
         dismiss={returnToHub} install={entry => {
           if (request.current || window.location.hash !== importHash) return Promise.resolve();
           writeHash(pluginHash(""), true);

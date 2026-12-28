@@ -165,7 +165,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
         prefix_hash = "" if local_model else envelope.prefix_hash
         recent_tasks = db.execute(
             """SELECT id, status, result, error, report_path FROM subtasks
-               WHERE message_id < ? OR status IN ('queued', 'running')
+               WHERE owner='main' AND local_analysis=0 AND (message_id < ? OR status IN ('queued', 'running'))
                ORDER BY CASE WHEN status IN ('queued', 'running') THEN 0 ELSE 1 END, id DESC
                LIMIT 8""",
             (turn["id"],),

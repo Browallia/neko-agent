@@ -252,7 +252,7 @@ def compile_subtask_closeout_to_wiki(tid: int) -> dict | None:
                       m.domain AS domain
                FROM subtasks s
                LEFT JOIN messages m ON m.id = coalesce(s.anchor_message_id, s.message_id)
-               WHERE s.id=?""",
+               WHERE s.owner='main' AND s.local_analysis=0 AND s.id=?""",
             (tid,),
         ).fetchone()
         if not row or row["status"] != "done":

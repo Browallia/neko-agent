@@ -307,6 +307,8 @@ class ApprovalBroker:
         )
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
+            if ctx.subtask_id is not None and self._attempt_ended(db, ctx.subtask_id, ctx.subtask_attempt):
+                raise ValueError("本次任务已结束")
             if ctx.scope_type == "main_chat" and ctx.message_id is not None:
                 ctx.message_id = reply_anchor(db, ctx.message_id)
                 with self._lock:
@@ -388,6 +390,14 @@ class ApprovalBroker:
             with suppress(Exception):
                 waiter.emit_event({"approval_resolved": record})
 
+    @staticmethod
+    def _attempt_ended(db, tid, attempt):
+        return db.execute(
+            """SELECT 1 FROM subtasks WHERE id=? AND
+               (status NOT IN ('running','waiting_approval') OR attempt != ?)""",
+            (tid, attempt),
+        ).fetchone() is not None
+
     def resolve(
         self,
         approval_id: str,
@@ -408,6 +418,8 @@ class ApprovalBroker:
             if not row:
                 raise KeyError("审批请求不存在")
             existing = _row_to_dict(row)
+            if existing["session_key"].startswith("lead:") and decision_scope == "rule":
+                raise ValueError("项目审批不能设为全局规则")
             if decision_state.check(
                 guard, decision_state.approval_state(existing), existing, row["idempotency_key"],
                 compatible_replay=decision_scope == row["decision_scope"],
@@ -418,7 +430,12 @@ class ApprovalBroker:
             if expires_at.tzinfo is None:
                 expires_at = expires_at.replace(tzinfo=UTC)
             expired = expires_at <= datetime.now(UTC)
-            if expired:
+            stale = existing["subtask_id"] is not None and self._attempt_ended(
+                db, existing["subtask_id"], existing["subtask_attempt"],
+            )
+            if stale:
+                record = self._write_terminal(db, approval_id, "cancelled", "本次任务已结束", resolved_at)
+            elif expired:
                 record = self._write_terminal(db, approval_id, "expired", "审批已超时", resolved_at)
             else:
                 updated = db.execute(
@@ -436,9 +453,9 @@ class ApprovalBroker:
                 if decision_scope == "rule":
                     self._policy.add_persistent_rule(existing.get("suggested_rule"))
 
-        if expired:
+        if expired or stale:
             self._release_waiter(record, ApprovalGrant(
-                approved=False, status="expired", approval_id=approval_id, reason=record["decision_reason"],
+                approved=False, status=record["status"], approval_id=approval_id, reason=record["decision_reason"],
             ))
             raise decision_state.conflict(decision_state.approval_state(record), record)
 
@@ -498,11 +515,12 @@ class ApprovalBroker:
         ))
         return record
 
-    def cancel_for_subtask(self, subtask_id: int, reason: str = "子任务已取消") -> int:
+    def cancel_for_subtask(self, subtask_id: int, reason: str = "子任务已取消", *, attempt: int | None = None) -> int:
         with database() as db:
             rows = db.execute(
-                "SELECT id FROM approvals WHERE subtask_id=? AND status='pending'",
-                (subtask_id,),
+                "SELECT id FROM approvals WHERE subtask_id=? AND status='pending' "
+                "AND (? IS NULL OR subtask_attempt=? OR subtask_attempt IS NULL)",
+                (subtask_id, attempt, attempt),
             ).fetchall()
         count = 0
         for row in rows:

@@ -530,6 +530,12 @@ def test_restart_build_drift_and_status_are_broadcast(monkeypatch, tmp_path):
                     return response.json()
 
                 assert (await version())["build_drift"]
+                version_source = tmp_path / "backend/version.py"
+                version_source.parent.mkdir()
+                schema = (await version())["db_schema_version"]
+                version_source.write_text(f"DB_SCHEMA_VERSION = {schema + 1}\n")
+                assert (await asyncio.wait_for(sub[1].get(), 2))["type"] == "update_status"
+                assert (await version())["schema_drift"]
                 server_ctl.update(path, {"id": "restart", "old_pid": os.getpid(),
                                          "old_started_at": started_at}, "deferred_busy")
                 assert (await asyncio.wait_for(sub[1].get(), 2))["type"] == "update_status"

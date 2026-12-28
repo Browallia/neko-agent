@@ -267,6 +267,7 @@ def test_p1_01_cli_readonly_argument_mapping(monkeypatch, tmp_path):
     requests.clear()
     asyncio.run(_consume_codex_resume(codex_adapter, resume_turn, requests))
     assert [method for method, _ in requests[:2]] == ["thread/resume", "thread/start"]
+    assert requests[0][1]["excludeTurns"] is True
     assert all(payload["sandbox"] == "read-only" for _, payload in requests[:2])
 
     captured = []

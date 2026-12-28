@@ -309,7 +309,7 @@ def _cold_stats_header(provider: str, model: str, turn_mid: int | None) -> str:
         with storage.database() as db:
             state = _compaction.turn_waterline(db, provider, model, before_id=turn_mid)
             active_subs = db.execute(
-                "SELECT count(*) FROM subtasks WHERE status IN ('queued','running','waiting_approval')"
+                "SELECT count(*) FROM subtasks WHERE owner='main' AND local_analysis=0 AND status IN ('queued','running','waiting_approval')"
             ).fetchone()[0]
         depth, limit = state["context_tokens"], state["rotate_limit_tokens"]
         ctx_str = f"{depth / 1000:g}k/{limit / 1000:g}k ({state['usage_pct']}%)"

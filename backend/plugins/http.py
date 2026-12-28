@@ -19,7 +19,7 @@ from backend.plugins.secrets import redact_data
 from backend.safety.secret_detector import redact_secret_fields, redact_secrets
 
 
-async def dispatch(router, request, path):
+async def dispatch(router, request, path, package=None):
     scope = dict(request.scope, path=path, root_path="", path_params={})
     partial = False
     for route in router.routes:
@@ -29,7 +29,20 @@ async def dispatch(router, request, path):
         if match == Match.FULL and isinstance(route, APIRoute):
             scope.update(child)
             try:
-                return await route.get_route_handler()(Request(scope, request.receive))
+                incoming = Request(scope, request.receive)
+                handler = route.get_route_handler()
+                if (package and request.method == "POST" and "runtime:owner" in package.manifest["permissions"]
+                        and _is_json_media(_media_type(request.headers))):
+                    from backend.runtime import session_input
+
+                    try:
+                        fields = await incoming.json()
+                    except (ValueError, UnicodeError):
+                        fields = None
+                    if isinstance(fields, dict) and "request_id" in fields:
+                        with session_input.incoming(package, fields, incoming.path_params.values()):
+                            return await handler(incoming)
+                return await handler(incoming)
             except RequestValidationError:
                 raise HTTPException(422, "插件请求参数无效") from None
     raise HTTPException(405 if partial else 404, "插件接口不存在或方法不匹配")
@@ -193,7 +206,7 @@ async def invoke(service, package, request, subpath):
 
     try:
         response = await service.perform(
-            package, instance, dispatch, package.router, request, "/" + subpath
+            package, instance, dispatch, package.router, request, "/" + subpath, package
         )
     except StarletteHTTPException as exc:
         raise HTTPException(exc.status_code, sanitize(exc.detail)) from None

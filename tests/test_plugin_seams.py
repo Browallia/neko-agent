@@ -713,6 +713,7 @@ def test_history_attention_is_display_only_and_does_not_reclassify_user_quotes(r
     items = [
         dict(title="#279", summary="web", deep_link="#inbox/abc-123", facts=dict(receipts=["one", 42, "two"])),
         dict(title="other", deep_link="javascript:alert(1)", facts=dict(receipts=False)),
+        dict(title="访谈", facts=dict(source_label=" 产品\n 上线 ", status_label="好" * 50, private="secret")),
     ]
     raw = 'internal\n<plugin_attention plugin="demo">' + json.dumps(items) + "</plugin_attention>"
     with storage.database() as db:
@@ -728,6 +729,7 @@ def test_history_attention_is_display_only_and_does_not_reclassify_user_quotes(r
         assert turn["attention_cards"] == [
             dict(title="#279", summary="web", deep_link="#inbox/abc-123", receipts=["one", "two"]),
             dict(title="other", summary="", receipts=[]),
+            dict(title="访谈", summary="", receipts=[], source_label="产品 上线", status_label="好" * 40),
         ]
         assert storage.fetch_turn(db, insert(0, raw))["content"] == raw
         broken = storage.fetch_turn(db, insert(1, raw.replace("[{", "!")))

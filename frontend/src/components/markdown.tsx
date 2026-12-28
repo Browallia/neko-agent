@@ -104,7 +104,7 @@ type WikiMarkdownOptions = {
   link: (target: string, label: string) => ReactNode;
 };
 
-function renderTokens(tokens: Token[], options: { wiki?: WikiMarkdownOptions; tutorial?: TutorialMarkdown; threshold?: number } = {},
+function renderTokens(tokens: Token[], options: { compact?: "links" | "label"; wiki?: WikiMarkdownOptions; tutorial?: TutorialMarkdown; threshold?: number } = {},
   linkArtifacts = !options.tutorial): ReactNode[] {
   const { wiki, tutorial, threshold = tutorial?.collapsibleCodeThreshold } = options;
   let index = 0;
@@ -121,6 +121,17 @@ function renderTokens(tokens: Token[], options: { wiki?: WikiMarkdownOptions; tu
           nodes.push(<Fragment key={key}>{children}</Fragment>);
         } else if (tag === "a") {
           const href = String(token.attrGet("href") || "");
+          if (options.compact) {
+            // Summaries never open local files or navigate inside the host. Labels
+            // can live in a button, so they must not contain interactive elements.
+            const url = isWebLink(href) ? new URL(href) : undefined;
+            const bare = token.markup === "linkify" || token.markup === "autolink";
+            const label = bare && url && href.length > 42 ? url.host : children;
+            nodes.push(options.compact === "links" && url && !url.username && !url.password
+              ? <a key={key} href={href} title={href} target="_blank" rel="noopener noreferrer">{label}</a>
+              : <Fragment key={key}>{label}</Fragment>);
+            continue;
+          }
           const path = linkArtifacts && markdownLinkPath(href);
           const navigate = tutorial?.onRelativeLink(href);
           nodes.push(
@@ -233,12 +244,16 @@ function renderTokens(tokens: Token[], options: { wiki?: WikiMarkdownOptions; tu
   return read(linkArtifacts);
 }
 
-export const Markdown = memo(function Markdown({ text, inline = false, tutorial, collapsibleCodeThreshold }: {
+export const Markdown = memo(function Markdown({ text, compact, inline = false, tutorial, collapsibleCodeThreshold }: {
   text: string;
   inline?: boolean;
+  compact?: "links" | "label";
   tutorial?: TutorialMarkdown;
   collapsibleCodeThreshold?: number;
 }) {
+  if (compact) return text ? <span className="md-compact">
+    {renderTokens(parser.parseInline(text, {}), { compact }, false)}
+  </span> : null;
   if (tutorial) return text ? <div className="md" data-neko-part="md-root">
     {renderTokens(tutorialParser.parse(text, {}), { tutorial })}
   </div> : null;

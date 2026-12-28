@@ -130,6 +130,26 @@ export function buildCardStatsText(task: {
   return parts.join(" · ");
 }
 
+export type SubtaskWorkspace = {
+  repo: string;
+  path: string;
+  branch: string;
+  base_ref?: string | null;
+  base_sha: string;
+  head_sha?: string;
+  changed_file_count?: number;
+  changed_files?: string[];
+  dirty?: boolean;
+};
+
+export function workspaceSummary({ changed_file_count, changed_files, dirty, head_sha }: SubtaskWorkspace): string {
+  const count = changed_file_count ?? changed_files?.length;
+  if (count) return tr("变更 {0} 个文件", count);
+  if (dirty) return tr("有未提交修改");
+  if (changed_files) return tr("无文件变更");
+  return head_sha || dirty === false ? tr("暂无文件清单") : tr("暂无快照");
+}
+
 export type SubtaskModelFallback = {
   from_model: string;
   to_model: string;

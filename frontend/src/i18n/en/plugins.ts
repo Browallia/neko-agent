@@ -31,6 +31,9 @@ export default {
   "可向局域网或私有 VPN 发起 HTTPS 请求": "Connect securely to a local network or private VPN",
   "可读取和管理此插件自己的密钥与令牌": "Read and manage its own keys",
   "可向主会话发布提醒和待确认事项": "Post alerts and requests in chat",
+  "可在独立会话中派发任务、查看进度并接收结果": "Dispatch tasks, check progress and receive results in independent sessions",
+  "可查看本机 Git 仓库的分支、提交和修改状态": "Read local Git branches, revisions and change status",
+  "可查阅本机 Codex 会话历史和工作目录": "Read local Codex conversation history and working directories",
   "可使用已配置的 AI 模型执行任务": "Use your configured AI models",
   "可注册模型执行器": "Add model providers",
   "可使用隔离的 Codex 配置": "Use separate Codex settings",
@@ -173,6 +176,7 @@ export default {
   "看板数据加载失败，请点击刷新重试。": "Couldn’t load dashboard. Select Refresh to retry.",
   "暂无可视化内容": "No visual content",
   "暂无可展示的数据": "No data to show",
+  "暂时无法更新，显示上次进展": "Could not refresh. Showing the last update.",
   "数据时间：": "Data as of: ",
   "插件请求失败": "Plugin request failed",
   "已安装 {0} · 启用 {1}": "Installed: {0} · Enabled: {1}",
@@ -328,4 +332,5 @@ export default {
   "工作台已关闭": "The workspace is closed",
   "无效的工作台握手参数": "Invalid workspace handshake parameters",
   "待填写：{0}": "Still needed: {0}",
+  "当关注的条件满足时，可通知 Neko 继续你事先安排的操作": "Can notify Neko to continue actions you already requested when a condition is met",
 } satisfies Record<typeof keys[number], string>;
