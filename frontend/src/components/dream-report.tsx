@@ -71,10 +71,18 @@ export function DreamReportView({
   const report = entry.report?.version === 2 ? filterDreamReport(entry.report, space) : null;
   const pending = report?.proposals.filter((item) => item.status === "pending") ?? [];
   const showAll = expandedDay === entry.day;
-  const visiblePending = showAll ? pending : pending.slice(0, 5);
-  const todoLimit = showAll ? undefined : 5 - visiblePending.length;
-  const hidden = pending.length + (report?.todos.length ?? 0) - 5;
-  const review = report?.proposals.filter((item) => item.status === "review") ?? [];
+  // One allowance across both columns. Always leave conflicts visible.
+  let actionCount = report?.conflicts_text ? 1 : 0;
+  function visible<T>(items: T[]) {
+    const remaining = Math.max(0, 5 - actionCount);
+    actionCount += items.length;
+    return showAll ? items : items.slice(0, remaining);
+  }
+  const visiblePending = visible(pending);
+  const visibleTodos = visible(report?.todos ?? []);
+  const followups = new Map(report?.topics.map(topic => [topic.topic_id, visible(topicFollowupTexts(topic))]));
+  const review = visible(report?.proposals.filter((item) => item.status === "review") ?? []);
+  const hidden = actionCount - 5;
   const history = report?.proposals.filter((item) => item.status !== "pending" && item.status !== "review") ?? [];
   const hasDetails = report ? dreamDetailsAvailable(report) : !space && Boolean(entry.memory.trim());
   const emptySpace = Boolean(space) && !hasDetails;
@@ -124,9 +132,9 @@ export function DreamReportView({
                 onClick={() => setExpandedDay(showAll ? "" : entry.day)}>
                 {showAll ? tr("收起") : tr("展开其余 {0} 条", hidden)} <ChevronDown aria-hidden="true" />
               </button>}
-              {todoLimit !== 0 && report.todos.length > 0 && <section className="dream-section">
+              {visibleTodos.length > 0 && <section className="dream-section">
                 <h3><ListTodo aria-hidden="true" />{tr("待办与提醒")}</h3>
-                {report.todos.slice(0, todoLimit).map((item) => <TopicTodoRow key={item.message_id} item={item}
+                {visibleTodos.map((item) => <TopicTodoRow key={item.message_id} item={item}
                   done={item.archived || (todoStates.get(item.message_id) ?? (item.status === "done"))} toggle={toggle}
                   context={[item.space_name, item.topic_title].filter(Boolean).join(" · ")} />)}
               </section>}
@@ -140,7 +148,7 @@ export function DreamReportView({
                   {topic.summary && !topic.key_conclusions.includes(topic.summary) && <p>{topic.summary}</p>}
                   {topic.key_conclusions.length > 0 && <ul>{topic.key_conclusions.map((text) => <li key={text}>{text}</li>)}</ul>}
                   <TopicWait wait_state={topic.wait_state} wait_note={topic.wait_note} />
-                  <TopicFollowups id={topic.topic_id} status={topic.status} actions={topicFollowupTexts(topic)}
+                  <TopicFollowups id={topic.topic_id} status={topic.status} actions={followups.get(topic.topic_id) ?? []}
                     update={updateTopic} dismiss={dismissTopicAction} />
                   <div className="topic-actions">
                     {topic.latest_message_id != null && <button type="button" onClick={() => locate(topic.latest_message_id!)}>{tr("定位原文")} <ArrowUpRight /></button>}
