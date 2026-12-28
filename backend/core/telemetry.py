@@ -1,10 +1,12 @@
 """Structured local runtime traces. Store identifiers and numeric metrics only."""
 
+import json
 import logging
 import sqlite3
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from statistics import median
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,7 @@ def ensure_schema(db):
     cols = {r["name"] for r in db.execute("PRAGMA table_info(runtime_traces)")}
     for name, definition in {
         "context_tokens": "INTEGER",
+        "costs_json": "TEXT",
         "local_ready_ms": "INTEGER",
         "resident_reused": "INTEGER NOT NULL DEFAULT 0",
         "session_epoch": "INTEGER",
@@ -50,6 +53,7 @@ class Trace:
         self.tool_errors = 0
         self.tool_ms = 0
         self.usage = {}
+        self.costs = []
         self.first_step_cache_ratio = None
         self.app_tool_rounds = 0
         self.sanitizer_hit = 0
@@ -68,6 +72,13 @@ class Trace:
             value = meta.get(key)
             if type(value) is int and value >= 0:
                 self.usage[key] = self.usage.get(key, 0) + value
+        for cost in reversed(self.costs):
+            if cost["kind"] == "prompt":
+                for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
+                    value = meta.get(key)
+                    if type(value) is int and value >= 0:
+                        cost[key] = cost.get(key, 0) + value
+                break
         depth = meta.get("context_tokens")
         if type(depth) is int and depth >= 0:
             self.usage["context_tokens"] = depth
@@ -96,10 +107,15 @@ class Trace:
         if native_session_resumed:
             self.native_session_resumed = 1
 
-    def tool(self, started, ok):
+    def tool(self, started, ok, name="unknown", duration_ms=None):
         self.tool_calls += 1
         self.tool_errors += int(not ok)
-        self.tool_ms += int((time.monotonic() - started) * 1000)
+        ms = duration_ms if type(duration_ms) is int and duration_ms >= 0 else int((time.monotonic() - started) * 1000)
+        self.tool_ms += ms
+        from backend.agent.tool_schemas import BUILTIN_TOOL_NAMES
+
+        self.costs.append(dict(kind="tool", name=name if name in BUILTIN_TOOL_NAMES else "external",
+                               duration_ms=ms, error=int(not ok)))
 
     def save(self, db, provider, model, outcome, *, turn_id=None, subtask_id=None, session_epoch=None):
         ensure_schema(db)
@@ -107,8 +123,8 @@ class Trace:
             turn_id,subtask_id,provider,model,total_ms,ttft_ms,input_tokens,
             output_tokens,cached_input_tokens,tool_calls,tool_errors,tool_ms,outcome,
             first_step_cache_ratio,app_tool_rounds,sanitizer_hit,native_session_resumed,context_tokens,session_epoch,
-            local_ready_ms,resident_reused)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            local_ready_ms,resident_reused,costs_json)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
                 turn_id, subtask_id, provider, model or "default",
                 int((time.monotonic() - self.started) * 1000), self.ttft,
                 self.usage.get("input_tokens"), self.usage.get("output_tokens"),
@@ -116,7 +132,7 @@ class Trace:
                 self.tool_errors, self.tool_ms, outcome,
                 self.first_step_cache_ratio, self.app_tool_rounds,
                 self.sanitizer_hit, self.native_session_resumed, self.usage.get("context_tokens"), session_epoch,
-                self.local_ready_ms, self.resident_reused,
+                self.local_ready_ms, self.resident_reused, json.dumps(self.costs),
         ))
 
 
@@ -134,9 +150,58 @@ def usage(meta):
         trace.add_usage(meta)
 
 
-def tool(started, ok):
+def tool(started, ok, name="unknown", duration_ms=None):
     if trace := _trace.get():
-        trace.tool(started, ok)
+        trace.tool(started, ok, name, duration_ms)
+
+
+def prompt(messages, tools):
+    if trace := _trace.get():
+        trace.costs.append(
+            dict(
+                kind="prompt",
+                name="followup" if trace.costs else "initial",
+                message_chars=sum(
+                    len(m["content"])
+                    for m in messages
+                    if isinstance(m.get("content"), str)
+                ),
+                schema_chars=len(json.dumps(tools, ensure_ascii=False)) if tools else 0,
+            )
+        )
+
+
+def cost_summary(db):
+    """Main-chat cost distributions; missing provider usage is not zero usage."""
+    ensure_schema(db)
+    groups = {}
+    for row in db.execute("""SELECT provider, model, input_tokens, ttft_ms, total_ms, costs_json
+            FROM runtime_traces WHERE subtask_id IS NULL AND created_at >= datetime('now','-30 days')
+            ORDER BY id DESC LIMIT 5000"""):
+        turn = dict(
+            kind="turn",
+            name="main",
+            **{k: row[k] for k in ("input_tokens", "ttft_ms", "total_ms")},
+        )
+        for item in [turn, *json.loads(row["costs_json"] or "[]")]:
+            key = row["provider"], row["model"], item.pop("kind"), item.pop("name")
+            group = groups.setdefault(key, {})
+            for metric, value in item.items():
+                if value is not None:
+                    group.setdefault(metric, []).append(value)
+    return [
+        dict(
+            provider=p,
+            model=m,
+            kind=k,
+            name=n,
+            metrics={
+                metric: dict(samples=len(values), total=sum(values), p50=median(values))
+                for metric, values in group.items()
+            },
+        )
+        for (p, m, k, n), group in groups.items()
+    ]
 
 
 def record_harness(

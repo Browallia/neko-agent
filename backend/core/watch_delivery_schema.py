@@ -1,5 +1,7 @@
 """SQLite schema for host notification decisions and declarative watches."""
 
+DEFAULT_WATCH_DAILY_CALLS = 18
+
 
 def ensure_schema(db):
     # Run under init's writer transaction, before creating any watch FKs. The
@@ -28,7 +30,7 @@ def ensure_schema(db):
     for sql in (
         """CREATE UNIQUE INDEX IF NOT EXISTS uq_schedules_system_kind_at
            ON schedules(kind,at) WHERE kind IN ('morning','dreaming','weekly_briefing')""",
-        """CREATE TABLE IF NOT EXISTS watch_specs (
+        f"""CREATE TABLE IF NOT EXISTS watch_specs (
             schedule_id INTEGER PRIMARY KEY REFERENCES schedules(id) ON DELETE CASCADE,
             name TEXT NOT NULL, instruction TEXT NOT NULL,
             schedule_mode TEXT NOT NULL DEFAULT 'daily' CHECK(schedule_mode IN ('daily','weekly','interval')),
@@ -37,7 +39,7 @@ def ensure_schema(db):
             active_window_start TEXT, active_window_end TEXT,
             gate_type TEXT NOT NULL DEFAULT 'web_hash' CHECK(gate_type IN
                 ('web_hash','web_selector','json_field','approved_probe','llm_only')),
-            gate_config_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(gate_config_json)),
+            gate_config_json TEXT NOT NULL DEFAULT '{{}}' CHECK(json_valid(gate_config_json)),
             execution_mode TEXT NOT NULL DEFAULT 'aux_llm' CHECK(execution_mode='aux_llm'),
             notify_policy TEXT NOT NULL DEFAULT 'auto' CHECK(notify_policy IN
                 ('auto','push_now','feed_only','morning_only','silent_log')),
@@ -46,7 +48,7 @@ def ensure_schema(db):
             target_topic_id INTEGER REFERENCES space_topics(id) ON DELETE SET NULL,
             last_gate_hash TEXT, last_gate_etag TEXT, last_gate_last_modified TEXT,
             last_gate_snippet TEXT NOT NULL DEFAULT '', last_gate_checked_at TEXT, last_changed_at TEXT,
-            max_llm_runs_per_day INTEGER NOT NULL DEFAULT 6 CHECK(max_llm_runs_per_day BETWEEN 1 AND 24),
+            max_llm_runs_per_day INTEGER NOT NULL DEFAULT {DEFAULT_WATCH_DAILY_CALLS} CHECK(max_llm_runs_per_day BETWEEN 1 AND 24),
             llm_runs_day TEXT, llm_runs_today INTEGER NOT NULL DEFAULT 0,
             consecutive_errors INTEGER NOT NULL DEFAULT 0, cooldown_until TEXT,
             next_run_at TEXT, lease_until TEXT, running_run_id INTEGER,

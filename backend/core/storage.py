@@ -8,6 +8,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from datetime import date
 from pathlib import Path
 
@@ -98,7 +99,7 @@ DEFAULT_SETTINGS = {
     "codex_effort": "",
     "codex_effort_model": "",
     "post_subtask_review": "auto",
-    "context_rotate_max_tokens": "160000",
+    "context_rotate_max_tokens": "96000",
     "main_context_trace_floor": "0",
     "main_context_epoch": "0",
     "context_idle_rotate_hours": "4",
@@ -178,8 +179,18 @@ def begin_scheduler_write(db):
         db.execute(f"PRAGMA busy_timeout={previous}")
 
 
+stage_deadline = ContextVar("stage_deadline", default=None)
+
+
+def check_stage_deadline():
+    deadline = stage_deadline.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError
+
+
 @contextmanager
 def database():
+    check_stage_deadline()
     with closing(sqlite3.connect(ROOT / "agent.sqlite3", timeout=15, factory=Connection)) as db:
         db.notifications = set()
         db.decision_notifications = {}
@@ -194,6 +205,7 @@ def database():
         db.execute("PRAGMA foreign_keys=ON")
         try:
             yield db
+            check_stage_deadline()
             db.commit()
         except BaseException:
             # Keep the SQLite writer lock while removing originals created by this transaction.
@@ -1281,6 +1293,9 @@ def init():
         wiki_engine.ensure_schema(db)
         _ensure_message_search(db)
         embeddings.ensure_schema(db)
+        from backend.knowledge import job_runs
+
+        job_runs.ensure_schema(db)
         telemetry.ensure_schema(db)
         memory_review.ensure_schema(db)
         if "source_message_id" not in {r[1] for r in db.execute("PRAGMA table_info(friction_signals)")}:
@@ -2159,6 +2174,7 @@ def context_messages(
     messages = [{"role": "system", "content": system}]
     # Native bootstrap budgets whole turns instead of pre-slicing each message.
     turn_limit = max_turn_chars if cold_background is None else None
+    full_callbacks = {row["id"] for row in recent[:4] if row["callback_subtask_id"]}
     for row in reversed(recent):
         raw_content = (row["content"] or "").strip()
         raw_reply = (row["reply"] or "").strip()
@@ -2192,8 +2208,10 @@ def context_messages(
             # Subtask delivery callback turn
             if raw_reply or image_hint:
                 callback_limit = min(900, max_turn_chars) if cold_background is not None else max_turn_chars
-                pointer = f"报告：{redact_secrets(row['report_path'])}" if cold_background is not None and row["report_path"] else ""
-                body = "\n".join(filter(None, (raw_reply[:callback_limit], pointer, image_hint)))
+                if row["id"] not in full_callbacks and not dec_hint:
+                    callback_limit = min(callback_limit, 160)
+                pointer = f"报告：{redact_secrets(row['report_path'])}" if row["report_path"] else ""
+                body = "\n".join(filter(None, (raw_reply[:callback_limit], pointer, dec_hint, image_hint)))
                 header = quoted or f"子任务 #{row['callback_subtask_id']}"
                 messages.append(
                     {

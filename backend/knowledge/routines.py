@@ -2,6 +2,8 @@ import asyncio
 import json
 import logging
 import sqlite3
+import threading
+import time
 from datetime import date as Date
 from datetime import datetime, timedelta
 from typing import Annotated, Literal
@@ -13,6 +15,7 @@ from backend.core import delivery_gate, events, i18n, storage, todos
 from backend.core.storage import database, propose_memory
 from backend.knowledge import (
     dreaming,
+    job_runs,
     loose_ends,
     organizer,
     topic_backfill,
@@ -246,58 +249,57 @@ def _dream(now, at, manual):
 
 
 def _dream_with_budget(now, at, manual, budget):
-    result = topics.backfill_topics(now, status_window=dreaming.TOPIC_ACTIVITY_WINDOW)
-    reclassified = result["reclassified"]
-    if not (budget and budget.paused):
-        topics.reconcile_open_topics(now=now)
+    run = job_runs.current()
+
+    def stage(name, fn, default=None):
+        return run.stage(name, fn, default, budget=budget)
+
+    result = stage("topics", lambda: topics.backfill_topics(
+        now, status_window=dreaming.TOPIC_ACTIVITY_WINDOW), {})
+    reclassified = result.get("reclassified", [])
+    stage("reconcile", lambda: topics.reconcile_open_topics(now=now))
     with database() as db:
         briefing_day = (
             now.date().isoformat() if manual else dreaming.briefing_day_for(now, at, db)
         )
-    dreaming.discover_spaces(briefing_day, now=now)
-    conflicts, conflict_data, skills = "", [], []
-    try:
-        conflicts, conflict_data = dreaming.review_shared_memory()
-    except Exception:
-        logger.exception("Dreaming 共享记忆审阅跳过")
-    try:
-        _, _, skills = dreaming.discover_skills(briefing_day, now=now) or ("", [], [])
-    except Exception:
-        logger.exception("Dreaming Skill 发现跳过")
-    verified = [] if budget and budget.paused else dreaming.verify_lint()
-    try:
-        if not (budget and budget.paused):
-            with database() as db:
-                dreaming.curate_wiki(db, today=now, scope="recent")
-    except Exception:
-        logger.exception("Dreaming Wiki 夜间整理跳过")
-    if not (budget and budget.paused):
-        try:
-            with database() as db:
-                dreaming.extract_wiki_relations(db)
-        except Exception:
-            logger.exception("Dreaming Wiki 语义关系抽取跳过")
-    with database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        topics.close_finished_topics(db, now.isoformat(timespec="seconds"))
-        review_data = dreaming.collect_review_delta(db, now.date())
+    stage("spaces", lambda: dreaming.discover_spaces(briefing_day, now=now))
+    conflicts, conflict_data = stage("memory", dreaming.review_shared_memory) or ("", [])
+    _, _, skills = stage("skills", lambda: dreaming.discover_skills(briefing_day, now=now)) or ("", [], [])
+    verified = stage("lint", dreaming.verify_lint, [])
+
+    def curate():
+        dreaming.unattended_curation.set(True)  # isolated stage context
+        with database() as db:
+            dreaming.curate_wiki(db, today=now, scope="recent")
+
+    def relations():
+        with database() as db:
+            dreaming.extract_wiki_relations(db)
+
+    stage("wiki", curate)
+    stage("relations", relations)
+
+    def review():
+        with database() as db:
+            topics.close_finished_topics(db, now.isoformat(timespec="seconds"))
+        with database() as db:
+            return dreaming.collect_review_delta(db, now.date())
+
+    review_data = run.stage("review", review, required=True)
     tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
-    plugin_facts = dreaming._collect_plugin_dreaming_facts_sync(now, tz_name, briefing_day)
-    with database() as db:
-        report = dreaming.build_dream_report(
-            db,
-            now,
-            review_data=review_data,
-            reclassified=reclassified,
-            verified_lint=verified,
-            conflicts_text=conflicts,
-            plugin_facts=plugin_facts,
-        )
-    if not (budget and budget.paused):
-        try:
-            loose_ends.scan(now, report)
-        except Exception:
-            logger.exception("Dreaming 未收尾事项扫描跳过")
+    plugin_facts = stage("facts", lambda: dreaming._collect_plugin_dreaming_facts_sync(
+        now, tz_name, briefing_day), ())
+
+    def build():
+        with database() as db:
+            return dreaming.build_dream_report(
+                db, now, review_data=review_data, reclassified=reclassified,
+                verified_lint=verified, conflicts_text=conflicts, plugin_facts=plugin_facts,
+                local_only=bool((budget and budget.paused) or run.failures >= 3),
+            )
+
+    report = run.stage("report", build, required=True)
+    stage("loose_ends", lambda: loose_ends.scan(now, report))
     lang = report.get("language", i18n.DEFAULT_LANGUAGE)
     if budget and (budget.paused or budget.cloud_limit_hit):
         report["brief_note"] = " ".join(filter(None, (report.get("brief_note"), "Nightly limit reached; some analysis was skipped." if lang == "en" else budget_guard.PAUSE_NOTICE)))
@@ -381,7 +383,29 @@ def run(sid, manual=False, now=None):
             if manual:
                 raise HTTPException(503, "服务正在更新")
             return
-        return _run(sid, manual, now, probe, is_dream, is_weekly)
+        with job_runs.record(probe["kind"], sid):
+            return _run(sid, manual, now, probe, is_dream, is_weekly)
+
+
+def _refresh_card(mid, future):
+    sections = future.result()
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT morning_briefing FROM messages WHERE id=?", (mid,)).fetchone()
+        if not row or not row[0]:
+            return
+        card = json.loads(row[0])
+        card["sections"] = [s for s in card["sections"] if s["kind"] != "plugin_sections"]
+        if sections:
+            card["sections"].append({"kind": "plugin_sections", "items": sections})
+        db.execute("UPDATE messages SET morning_briefing=? WHERE id=?", (json.dumps(card, ensure_ascii=False), mid))
+        db.notify("message", mid)
+        db.notify("briefing")
+
+
+def _attach_refresh(mid, late):
+    if mid and late:
+        late[0].add_done_callback(lambda future: _dispatch(f"digest-{mid}", _refresh_card, mid, future))
 
 
 def _run(sid, manual, now, probe, is_dream, is_weekly):
@@ -397,8 +421,13 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
     domain_events = []
     message_id = None
     plugin_sections = []
+    late = []
+    started = time.monotonic()
+    run_state = job_runs.current()
     tz_name = getattr(now.tzinfo, "key", None) or now.tzname() or "UTC"
     try:
+        if not is_dream:
+            run_state.log("digest", "running", started)
         if is_dream:
             report, summary, briefing_day, conflicts, skills = _dream(
                 now, probe["at"], manual
@@ -413,6 +442,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
             week_key = dreaming.previous_completed_week_key(now.date())
             week_key, start_date, end_date = dreaming._iso_week_bounds(week_key)
             plugin_sections = dreaming._collect_plugin_sections_sync(
+                late=late,
                 now=now,
                 period_type="weekly",
                 period_key=week_key,
@@ -424,6 +454,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
             day = now.date().isoformat()
             yesterday = (now.date() - timedelta(days=1)).isoformat()
             plugin_sections = dreaming._collect_plugin_sections_sync(
+                late=late,
                 now=now,
                 period_type="daily",
                 period_key=day,
@@ -432,7 +463,12 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                 timezone_name=tz_name,
                 base_date=day,
             )
-        with database() as db:
+        if not is_dream:
+            if late:
+                run_state.failures += 1
+                run_state.error = "TimeoutError"
+            run_state.log("digest", "timeout" if late else "success", started)
+        with run_state.publication(), database() as db:
             db.execute("BEGIN IMMEDIATE")
             job = db.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
             if not job:
@@ -517,6 +553,7 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
                     sid,
                 ),
             ).fetchone()
+        _attach_refresh(message_id, late)
         data = dict(row)
         if message_id is not None:
             data["message_id"] = message_id
@@ -538,13 +575,28 @@ def _run(sid, manual, now, probe, is_dream, is_weekly):
         return data
     except Exception as exc:
         if is_dream:
-            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
             dreaming.fail_run(
                 sid,
                 finished_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-                error=str(detail),
+                error=job_runs.error_class(exc),
             )
         raise
+
+
+@api.get("/routine-runs")
+def recent_runs():
+    """Recent stage health without the schedule result or report text."""
+    with database() as db:
+        db.execute("BEGIN")
+        runs = {r["id"]: dict(r, stages=[]) for r in db.execute(
+            "SELECT * FROM job_runs ORDER BY id DESC LIMIT 50"
+        )}
+        for stage in db.execute(
+            "SELECT * FROM job_stage_runs WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+            (json.dumps(list(runs)),),
+        ):
+            runs[stage["run_id"]]["stages"].append(dict(stage))
+        return list(runs.values())
 
 
 @api.get("/schedules/{sid}/runs")
@@ -576,7 +628,9 @@ def run_now(sid: int, feed_only: bool = False):
     day = now_local.date().isoformat()
     yesterday = (now_local.date() - timedelta(days=1)).isoformat()
     tz_name = getattr(now_local.tzinfo, "key", None) or now_local.tzname() or "UTC"
+    late = []
     feed_plugins = dreaming._collect_plugin_sections_sync(
+        late=late,
         now=now_local,
         persist=False,
         period_type="daily",
@@ -592,6 +646,7 @@ def run_now(sid: int, feed_only: bool = False):
         message_id = _publish_morning_message(
             db, now_local, plugin_sections=feed_plugins,
         )
+    _attach_refresh(message_id, late)
     return {"message_id": message_id}
 
 
@@ -642,19 +697,36 @@ def _incremental_topics(now):
                 topics._backfill_merged_turns(now=now, days=1, batch_size=25, max_batches=1, lane=lane)
 
 
+_workers = set()
+_worker_lock = threading.Lock()
+
+
+def _dispatch(key, fn, *args, **kwargs):
+    # One outstanding invocation per schedule, including during catch-up ticks.
+    with _worker_lock:
+        if key in _workers:
+            return
+        _workers.add(key)
+
+    def work():
+        try:
+            fn(*args, **kwargs)
+        except Exception as exc:
+            logger.warning("Scheduled job failed: %s", job_runs.error_class(exc))
+        finally:
+            with _worker_lock:
+                _workers.discard(key)
+
+    threading.Thread(target=work, name=f"schedule-{key}", daemon=True).start()
+
+
 def tick(now):
     with database() as db:
         jobs = db.execute("SELECT * FROM schedules WHERE kind!='custom_watch' ORDER BY at,id").fetchall()
     for job in jobs:
         if _due(job, now):
-            try:
-                run(job["id"], now=now)
-            except Exception:
-                logger.exception("定时任务执行失败")
-    try:
-        _incremental_topics(now)
-    except Exception:
-        logger.exception("日间主题增量回填失败")
+            _dispatch(job["id"], run, job["id"], now=now)
+    _dispatch("topics", _incremental_topics, now)
 
 
 def publish_minute(now, previous):
@@ -669,6 +741,7 @@ def publish_minute(now, previous):
 
 
 async def scheduler():
+    await asyncio.to_thread(job_runs.recover)
     previous = None
     while True:
         now = datetime.now().astimezone()

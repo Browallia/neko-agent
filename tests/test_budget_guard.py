@@ -73,8 +73,8 @@ def resolve(card, option):
     ("preset", "expected"),
     [
         ("strict", (2_000_000, 20, 200, 10_000_000, 100, 500_000, 15)),
-        ("balanced", (8_000_000, 50, 500, 40_000_000, 300, 1_500_000, 30)),
-        ("relaxed", (25_000_000, 150, 1_000, 120_000_000, 800, 5_000_000, 60)),
+        ("balanced", (8_000_000, 50, 500, 120_000_000, 900, 4_500_000, 90)),
+        ("relaxed", (25_000_000, 150, 1_000, 360_000_000, 2_400, 15_000_000, 180)),
     ],
 )
 def test_budget_preset_limits(preset, expected):
@@ -592,10 +592,10 @@ def test_custom_legacy_preset_token_migration_preserves_manual_values(source):
         db.execute("DELETE FROM settings WHERE key='budget_limits_version'")
         budget.ensure_schema(db)
         saved = storage.get_settings(db)
-        assert saved["budget_limits_version"] == "2"
-        assert saved["budget_daily_tokens"] == "40000000"
+        assert saved["budget_limits_version"] == "3"
+        assert saved["budget_daily_tokens"] == "1500000"
         assert saved["budget_pipeline_tokens"] == "250000"
-        assert saved["budget_dreaming_tokens"] == "5000000"
+        assert saved["budget_dreaming_tokens"] == "300000"
         assert saved["budget_daily_runs"] == "120"
         storage.write_settings(db, {"budget_daily_tokens": 1_500_000})
         budget.ensure_schema(db)
@@ -607,9 +607,9 @@ def test_pause_card_copy_distinguishes_daily_vs_pipeline_and_settings_accepts_re
         async with batch_a_client() as client:
             endpoint = "/api/settings"
             response = await client.put(endpoint, json={"budget_preset": "relaxed"})
-            assert response.status_code == 200 and response.json()["budget_daily_tokens"] == "120000000"
+            assert response.status_code == 200 and response.json()["budget_daily_tokens"] == "360000000"
             response = await client.put(endpoint, json={"budget_preset": "custom"})
-            assert response.status_code == 200 and response.json()["budget_daily_tokens"] == "120000000"
+            assert response.status_code == 200 and response.json()["budget_daily_tokens"] == "360000000"
             response = await client.put(endpoint, json={"budget_daily_tokens": 125_000_000,
                                                          "budget_pipeline_tokens": 500_000_000})
             assert response.status_code == 200 and response.json()["budget_daily_tokens"] == "125000000"
@@ -664,6 +664,36 @@ def test_legacy_preset_migration_refreshes_stored_limits(source):
         db.execute("DELETE FROM settings WHERE key='budget_limits_version'")
         budget.ensure_schema(db)
         saved = storage.get_settings(db)
-        assert saved["budget_limits_version"] == "2"
-        assert saved["budget_daily_tokens"] == "120000000"
+        assert saved["budget_limits_version"] == "3"
+        assert saved["budget_daily_tokens"] == "360000000"
         assert saved["budget_pipeline_runs"] == "150"
+
+
+@pytest.mark.parametrize("preset", ["balanced", "custom"])
+def test_v2_daily_upgrade_preserves_explicit_old_defaults(source, preset):
+    old = dict(
+        daily_tokens=40_000_000,
+        daily_runs=300,
+        dreaming_tokens=1_500_000,
+        dreaming_calls=30,
+    )
+    limits(**old)
+    storage.set_settings({"budget_preset": preset})
+    with storage.database() as db:
+        db.execute("UPDATE settings SET value='2' WHERE key='budget_limits_version'")
+        budget.ensure_schema(db)
+        budget.ensure_schema(db)
+        saved = storage.get_settings(db)
+        assert saved["budget_limits_version"] == "3"
+        expected = (
+            old
+            if preset == "custom"
+            else dict(
+                daily_tokens=120_000_000,
+                daily_runs=900,
+                dreaming_tokens=4_500_000,
+                dreaming_calls=90,
+            )
+        )
+        for key, value in expected.items():
+            assert budget.settings(db)[key] == value == int(saved[f"budget_{key}"])

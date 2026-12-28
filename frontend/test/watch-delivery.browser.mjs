@@ -51,7 +51,8 @@ async function open(t, { width, height, colorScheme, existingWatch = false, brie
     delivery_event: { source_kind: "custom_watch", title: "新书到馆", summary: "新增两本书" } }];
   const routines = [{ id: 1, kind: "morning", at: "09:00", enabled: 1, last_run: null, result: "" }];
   const settings = { ui_locale: locale, delivery_gate_enabled: "true", delivery_quiet_enabled: "true", delivery_quiet_start: "23:00", delivery_quiet_end: "08:00",
-    delivery_daily_preset: "balanced", delivery_daily_limit: "10", delivery_dedup_hours: "24", delivery_urgent_reserve: "3",
+    budget_preset: "balanced", budget_daily_tokens: "120000000", budget_daily_runs: "900", budget_dreaming_tokens: "4500000", budget_dreaming_calls: "90",
+    delivery_daily_preset: "balanced", delivery_daily_limit: "30", delivery_dedup_hours: "24", delivery_urgent_reserve: "9",
     delivery_suppress_when_web_active: "true" };
   const calls = { create: [], patch: [], delete: [], run: 0, history: 0, settings: [], messages: [] };
   const liveMessages = new Map();
@@ -202,7 +203,7 @@ test("models and limits fits search, budget and delivery controls across drawer 
             stacked: fieldRect.top >= labelRect.bottom && fieldRect.left === labelRect.left };
         });
       });
-      assert.deepEqual(fields.map(field => field.text), ["省心默认（推荐）", "优先用模型自带搜索", "DuckDuckGo · 无需密钥"]);
+      assert.deepEqual(fields.map(field => field.text), ["日常默认（推荐）", "优先用模型自带搜索", "DuckDuckGo · 无需密钥"]);
       for (const field of fields) {
         assert.equal(field.margin, "0px");
         assert.ok(field.usableWidth >= field.textWidth, JSON.stringify(field));
@@ -346,7 +347,7 @@ for (const [width, height, colorScheme] of [[1440, 1000, "light"], [390, 844, "d
     const save = form.getByRole("button", { name: "保存推送设置" });
     await form.getByRole("radio", { name: /宽松/ }).check();
     await form.getByRole("radio", { name: "自定义上限" }).check();
-    assert.equal(await form.getByLabel("每天最多推送（条）").inputValue(), "20");
+    assert.equal(await form.getByLabel("每天最多推送（条）").inputValue(), "60");
     await form.getByRole("radio", { name: /省心/ }).check();
     assert.equal(await save.isDisabled(), true);
     assert.equal(await form.getByRole("button", { name: "撤销改动" }).count(), 0);

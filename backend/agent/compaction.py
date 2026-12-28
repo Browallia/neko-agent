@@ -141,8 +141,8 @@ def is_native(provider):
 
 def effective_rotate_tokens(provider: str, model: str, settings: dict) -> int:
     window = context_window(provider, model)
-    maximum = os.getenv("NEKO_CONTEXT_ROTATE_MAX_TOKENS", settings.get("context_rotate_max_tokens", "160000"))
-    limits = [window * 70 // 100, int(maximum) if maximum.isdecimal() and int(maximum) > 0 else 160_000]
+    maximum = os.getenv("NEKO_CONTEXT_ROTATE_MAX_TOKENS", settings.get("context_rotate_max_tokens", "96000"))
+    limits = [window * 70 // 100, int(maximum) if maximum.isdecimal() and int(maximum) > 0 else 96_000]
     if is_native(provider):
         cli = "codex" if runtime_registry.is_profile(provider) else provider
         cli_limit = os.getenv(f"{cli.upper()}_CODE_AUTO_COMPACT_WINDOW", "")

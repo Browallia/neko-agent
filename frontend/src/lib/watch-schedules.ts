@@ -118,7 +118,7 @@ export function watchDraft(job?: WatchJob): WatchDraft {
     windowEnabled: Boolean(spec?.active_window_start), start: spec?.active_window_start ?? "09:00",
     end: spec?.active_window_end ?? "22:00", gate: spec?.gate_type ?? "web_hash",
     selector: spec?.gate_config.selector ?? "", path: spec?.gate_config.json_path ?? "",
-    aiLimit: String(spec?.max_llm_runs_per_day ?? 6), notifyOnInit: Boolean(spec?.notify_on_init),
+    aiLimit: String(spec?.max_llm_runs_per_day ?? 18), notifyOnInit: Boolean(spec?.notify_on_init),
   };
 }
 

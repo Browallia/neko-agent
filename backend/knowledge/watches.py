@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.agent import checks
 from backend.core import delivery_gate, events, i18n, storage
+from backend.core.watch_delivery_schema import DEFAULT_WATCH_DAILY_CALLS
 from backend.plugins import manager
 from backend.runtime import aux_llm, budget_guard
 from backend.runtime.web_tools import WebTools, _public_url
@@ -126,7 +127,7 @@ class WatchSpec(BaseModel):
     notify_on_init: bool = Field(False, strict=True)
     target_space: str | None = Field(None, min_length=1, max_length=80)
     target_topic_id: int | None = Field(None, gt=0, le=2**63 - 1, strict=True)
-    max_llm_runs_per_day: int = Field(6, ge=1, le=24, strict=True)
+    max_llm_runs_per_day: int = Field(DEFAULT_WATCH_DAILY_CALLS, ge=1, le=24, strict=True)
 
     @model_validator(mode="after")
     def validate_spec(self):
@@ -306,6 +307,9 @@ def update(db, job, *, at=None, enabled=None, spec=None):
     now = now_local()
     try:
         values = _spec_values(db, spec) if spec is not None else {}
+        # Older clients can omit this field on edit; the new default is for creation only.
+        if spec is not None and "max_llm_runs_per_day" not in spec.model_fields_set:
+            values.pop("max_llm_runs_per_day", None)
         proposed = spec.model_dump() if spec is not None else _from_row(old, audit=True)
         if spec is not None or at != job["at"] or enabled != job["enabled"]:
             values["next_run_at"] = next_run(proposed, at, now) if enabled else None

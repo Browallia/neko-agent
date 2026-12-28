@@ -12,6 +12,7 @@ import socket
 import stat
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -395,7 +396,8 @@ def _search_secondary_tools(
             matches.append((score, fn))
     matches.sort(key=lambda item: (-item[0], item[1]["name"]))
     found = []
-    for _, fn in matches[:10]:
+    limit = 10 if plugin_only else 5
+    for _, fn in matches[:limit]:
         summary = _compact_tool(fn)
         if _json_size([*found, summary]) > _SEARCH_RESULT_BYTES:
             break
@@ -432,6 +434,7 @@ def execute_mcp_call(
     from backend.plugins import manager as plugins
     from backend.runtime.provider_registry import registry
 
+    started = time.monotonic()
     args = arguments if isinstance(arguments, dict) else {}
     if ctx.get("unavailable"):
         return {"ok": False, "error": "当前工具授权不可用"}
@@ -509,6 +512,7 @@ def execute_mcp_call(
                 "id": call_id,
                 "kind": "tool",
                 "name": "search_tools",
+                "duration_ms": int((time.monotonic() - started) * 1000),
                 "arguments": args,
                 "ok": True,
                 "summary": f"找到 {len(found)} 项工具",
@@ -598,6 +602,7 @@ def execute_mcp_call(
         "id": call_id,
         "kind": "tool",
         "name": name,
+        "duration_ms": int((time.monotonic() - started) * 1000),
         "arguments": {} if name == "attach_reply_image" else args,
         "ok": ok,
         "summary": summary,

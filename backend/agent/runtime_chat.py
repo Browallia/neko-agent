@@ -16,6 +16,8 @@ from backend.runtime.web_tools import WEB_TOOLS
 
 
 def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True, native_prompt=None, budget_pipeline=None, budget_execution=None, memory_retry=False, trust_turn_id=None, ref_context=None):
+    telemetry.prompt(messages, tools)
+
     async def reserve(prepared_messages, checkpoint):
         if budget_pipeline:
             return await asyncio.to_thread(
@@ -95,6 +97,8 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
         return stream_with_web(adapter, turn, web_settings, cancel, prepare=prepare, run=run)
 
     chunks = []
+    streamed = False
+    held = False
     calls = []
     reported = None
     reason = None
@@ -102,7 +106,23 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
         with closing(run_async_stream(stream)) as events:
             for event in events:
                 if event.kind == "delta":
-                    chunks.append(event.value)
+                    if event.meta.get("phase") in ("analysis", "commentary", "reasoning"):
+                        continue
+                    chunk = event.value
+                    if not chunk:
+                        continue
+                    chunks.append(chunk)
+                    # Native tool/usage events are separate from text. Keep the
+                    # authoritative final reply for cleanup and accounting, but
+                    # deliver normal text before requesting the next event.
+                    if not streamed and not held:
+                        held = reply_sanitizer.sanitize_reply(chunk) != chunk.strip()
+                    if not held and not calls:
+                        streamed = True
+                        yield {"delta": chunk, "live": True}
+                elif event.kind == "replace_text":
+                    chunks[:] = [event.value]
+                    held = True
                 elif event.kind == "tool_calls":
                     calls = event.value
                 elif event.kind == "usage":
@@ -150,11 +170,12 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
     content = "".join(chunks)
     if not calls and not tool_errors:
         content = reply_sanitizer.sanitize_reply(content)
-        if content:
+        if content and not streamed:
             yield {"delta": content}
     yield {
         "round_end": {
             "content": content,
+            "streamed": streamed,
             "tool_calls": calls,
             "tool_errors": tool_errors,
             "finish_reason": reason,

@@ -453,7 +453,11 @@ export function MorningBriefingCard({
         return (
           <section className="morning-section morning-plugin-section" key={section.kind}>
             <BriefingPluginSections
-              items={section.items}
+              items={section.items.map(item => {
+                const freshness = "freshness" in item ? item.freshness : null;
+                const label = freshness === "fresh" ? tr("最近更新") : freshness === "cached" ? tr("缓存命中") : freshness === "unavailable" ? tr("离线") : "";
+                return label ? { ...item, subtitle: [label, item.subtitle].filter(Boolean).join(" · ") } : item;
+              })}
               endDate={briefing.end_date ?? date}
               onAsk={askPrompt}
               onOpenDetail={openPluginDetail}

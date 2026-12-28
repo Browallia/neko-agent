@@ -10,15 +10,10 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-_LEGACY_PRESETS = {
-    "strict": (100_000, 10, 150, 500_000, 40, 60_000, 10),
-    "balanced": (300_000, 30, 500, 1_500_000, 120, 150_000, 20),
-    "relaxed": (800_000, 60, 1_000, 5_000_000, 300, 300_000, 40),
-}
 PRESETS = {
     "strict": (2_000_000, 20, 200, 10_000_000, 100, 500_000, 15),
-    "balanced": (8_000_000, 50, 500, 40_000_000, 300, 1_500_000, 30),
-    "relaxed": (25_000_000, 150, 1_000, 120_000_000, 800, 5_000_000, 60),
+    "balanced": (8_000_000, 50, 500, 120_000_000, 900, 4_500_000, 90),
+    "relaxed": (25_000_000, 150, 1_000, 360_000_000, 2_400, 15_000_000, 180),
 }
 LIMIT_KEYS = (
     "pipeline_tokens", "pipeline_runs", "task_steps", "daily_tokens", "daily_runs",
@@ -81,19 +76,12 @@ def ensure_schema(db):
 
 def _migrate_limits(db):
     saved = dict(db.execute("SELECT key,value FROM settings WHERE key GLOB 'budget_*'"))
-    if saved.get("budget_limits_version") == "2":
+    if saved.get("budget_limits_version") == "3":
         return
-    patch = {"budget_limits_version": "2"}
-    if saved.get("budget_preset") == "custom":
-        for index, key in enumerate(LIMIT_KEYS):
-            if not key.endswith("_tokens"):
-                continue
-            setting = f"budget_{key}"
-            for name, old_limits in _LEGACY_PRESETS.items():
-                if saved.get(setting) == str(old_limits[index]):
-                    patch[setting] = str(PRESETS[name][index])
-                    break
-    else:
+    patch = {"budget_limits_version": "3"}
+    # A custom cap equal to a historical preset can still be an explicit
+    # spending decision. Refresh only preset-backed settings, never infer intent.
+    if saved.get("budget_preset") != "custom":
         patch.update({f"budget_{key}": str(value) for key, value in configured_limits(saved).items()})
     db.executemany(
         "INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",

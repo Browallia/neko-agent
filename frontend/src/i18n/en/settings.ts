@@ -47,6 +47,8 @@ export default {
   "重度开发": "Heavy use",
   "自定义": "Custom",
   "以 Token 消耗为主保护，运行次数和步数用于防卡死。同一任务的自动续跑合并计算，每日额度午夜重置，主聊天随时可用。": "Protected mainly by token usage, with run and step caps to prevent loops. Follow-up runs on the same task count together. Daily limits reset at midnight, and chat stays available.",
+  "每日后台：{0} Token，最多运行 {1} 次。": "Daily background work: {0} tokens, up to {1} runs.",
+  "每次夜间整理：{0} Token，最多调用 {1} 次。": "Per Dreaming run: {0} tokens, up to {1} calls.",
   "保存自定义上限": "Save custom limits",
   "本机模型不可用时，允许夜间整理改用云端模型": "Use a cloud model overnight if the local model is unavailable",
   "夜间整理达到上限后，早报照常生成。云端与订阅模型均计入 Token 保护（缓存上下文按 1 折折算），本机模型只在运行太久时暂停。": "Briefings still run if overnight work reaches its limit. Cloud and subscription models count toward token limits (cached context counts at 10%). Local models only pause if they run too long.",

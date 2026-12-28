@@ -250,11 +250,23 @@ max_bytes = 1073741824
 
 ---
 
+## 后台每日额度与夜间整理预算
+
+在「模型与额度」中选择保护档位，或用 `/api/settings` 设置 `budget_preset: "custom"`。后台每日额度按本地午夜重置，主聊天不计入。Dreaming 的单次限额覆盖 Wiki 整理等阶段，计费 Token 同时受后台每日总额保护，调用次数单独计算。
+
+| 档位 | 每日后台 Token / 运行次数 | 每次 Dreaming Token / 调用次数 |
+| --- | ---: | ---: |
+| 轻量省用 | 10,000,000 / 100 | 500,000 / 15 |
+| 日常默认 | 120,000,000 / 900 | 4,500,000 / 90 |
+| 重度开发 | 360,000,000 / 2,400 | 15,000,000 / 180 |
+
+自定义项依次为 `budget_daily_tokens`、`budget_daily_runs`、`budget_dreaming_tokens`、`budget_dreaming_calls`。升级保留自定义数值。提高上限可能增加按量付费，第三方服务配额不变；`budget_dreaming_cloud_fallback` 默认仍关闭。单任务链与单次执行防循环限制不变。
+
 ## 声明式盯梢与本机事件
 
 - 通过 `POST /api/schedules` 或 `manage_schedule` 新建 `kind: "custom_watch"`。在 `watch` 中提供 `name`、`instruction`、`gate_type` 和 `gate_config`，例如 `gate_type: "json_field"` 配合 `gate_config: {"url":"https://example.org/status.json","json_path":"/status"}`。`daily` / `weekly` 使用 `at`，`weekly` 还需指定 `watch.weekdays`（周一为 0）；`interval` 提供 `watch.interval_minutes`（15–1440）。`POST /api/schedules/{id}/run` 手动检查，`GET /api/schedules/{id}/runs` 查看回执。
-- 网页盯梢只访问公开地址；支持简单 CSS 选择器或 JSON Pointer。默认首轮只建基线，304、同哈希及条件未命中不调用模型。只有宿主管理员通过 `HUB_CLI_CHECKS` 批准的固定探针可以运行；不能在盯梢参数中填写命令或任意参数。语义判定和触发分析使用已配置的无工具 HTTP 模型（内置 Ollama 或 DeepSeek 兼容接口），不会退回到可继承本机工具的 CLI。
-- `/api/settings` 的 `delivery_*` 项统一配置免打扰（默认本地时间 `23:00`–`08:00`）、24 小时去重和每日额度（默认 10 条，`custom` 可自定义）。`push_now` 仍受宿主门禁约束；安全审批不受免打扰和配额限制。延后项由已启用的定时晨报消费，手动预览不消费。
+- 网页盯梢只访问公开地址；支持简单 CSS 选择器或 JSON Pointer。新建盯梢每项每天默认最多调用 AI 18 次（`max_llm_runs_per_day` 可设 1–24，已有盯梢不变）。默认首轮只建基线，304、同哈希及条件未命中不调用模型。只有宿主管理员通过 `HUB_CLI_CHECKS` 批准的固定探针可以运行；不能在盯梢参数中填写命令或任意参数。语义判定和触发分析使用已配置的无工具 HTTP 模型（内置 Ollama 或 DeepSeek 兼容接口），不会退回到可继承本机工具的 CLI。
+- `/api/settings` 的 `delivery_*` 项统一配置免打扰（默认本地时间 `23:00`–`08:00`）、24 小时去重和每日推送额度（`delivery_daily_preset` 克制 5 条、日常默认 30 条、宽松 60 条，`custom` 可用 `delivery_daily_limit` 自定义），普通名额用完后另有 `delivery_urgent_reserve` 紧急名额（默认 9 条）。`push_now` 仍受宿主门禁约束；安全审批不受免打扰和配额限制。延后项由已启用的定时晨报消费，手动预览不消费。
 
 本机定时脚本可自行运行，再把已产生的结果传给 Neko，默认 `notify` 不调用模型：
 

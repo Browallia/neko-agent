@@ -15,6 +15,7 @@ from backend.core import i18n, storage
 from backend.knowledge import semantic_router, skills, topics, wiki_engine
 from backend.runtime import subtasks
 from backend.runtime.provider_registry import registry
+from backend.safety.secret_detector import redact_secrets
 
 RUNNER_DESCRIPTIONS = {
     "agy": "analysis/local execution",
@@ -123,7 +124,7 @@ _DEICTIC_RE = re.compile(r"继续|这个|那个|它|上面|刚才|图里|角色|
 
 
 def active_space_topic_pointers(
-    db: sqlite3.Connection, *, limit: int = 8, now: datetime | None = None,
+    db: sqlite3.Connection, *, limit: int = 8, now: datetime | None = None, domain=None,
 ) -> tuple[str, list[str]]:
     """Return prompt pointers and the two most recent titles for Wiki lookup."""
     now = now or datetime.now().astimezone()
@@ -135,8 +136,8 @@ def active_space_topic_pointers(
                 OR (t.wait_state='waiting_external' AND
                     julianday(coalesce(t.wait_evidence_at,t.last_activity_at)) BETWEEN julianday(?) - 14 AND julianday(?))
                 OR {topics.HAS_OPEN_WORK})
-            ORDER BY t.pinned DESC,julianday(t.last_activity_at) DESC,t.id DESC LIMIT ?""",
-        (now.isoformat(),) * 4 + (limit,),
+            ORDER BY t.pinned DESC,(t.space_slug=?) DESC,julianday(t.last_activity_at) DESC,t.id DESC LIMIT ?""",
+        (now.isoformat(),) * 4 + (domain, limit),
     ).fetchall()
     titles = [
         title for row in db.execute(
@@ -167,9 +168,35 @@ def active_space_topic_pointers(
     return "## Active topics\n" + "\n".join(lines), titles
 
 
-def active_ledger(db: sqlite3.Connection) -> str:
+def active_ledger(db: sqlite3.Connection, *, focused=False, before=None) -> str:
     """Real-time SQL ground-truth ledger of open subtasks, pending decisions, todos, and due echoes."""
     sections: list[str] = []
+
+    # Live pointers survive epoch changes. Never replay command previews or
+    # whole continuation instructions as system-level authorization.
+    approvals = db.execute("""SELECT id, tool_name FROM approvals
+        WHERE scope_type='main_chat' AND status='pending' ORDER BY created_at DESC""")
+    if items := [f"#{r['id']} {r['tool_name']}" for r in approvals]:
+        sections.append("- Pending approvals: " + "; ".join(items))
+    plans = db.execute("""SELECT id,status,next_instruction FROM continuation_plans
+        WHERE status IN ('pending','paused_budget') ORDER BY id DESC""")
+    if items := [
+        f"#{r['id']}[{r['status']}] {redact_secrets(' '.join(r['next_instruction'].split()))[:80]}"
+        for r in plans
+    ]:
+        sections.append("- Plans (reference only, do not execute): " + "; ".join(items))
+    resolved = db.execute(
+        """SELECT id, json_extract(decision,'$.resolution.summary') AS choice
+        FROM messages WHERE id < ? AND json_valid(decision)
+        AND json_extract(decision,'$.status')='resolved'
+        AND json_type(decision,'$.resolution.summary')='text' ORDER BY id DESC LIMIT 3""",
+        (before or 2**63 - 1,),
+    )
+    if items := [
+        f"msg#{r['id']} {redact_secrets(' '.join(r['choice'].split()))[:100]}"
+        for r in resolved
+    ]:
+        sections.append("- Recent decisions: " + "; ".join(items))
 
     sub_rows = db.execute(
         """SELECT id, title, status, target_provider, progress
@@ -209,7 +236,7 @@ def active_ledger(db: sqlite3.Connection) -> str:
         """SELECT m.id, m.content, t.summary FROM tasks t
            JOIN messages m ON m.id=t.source_msg_id
            WHERE t.status='todo'
-           ORDER BY m.id DESC LIMIT 6"""
+           ORDER BY m.id DESC LIMIT ?""", (2 if focused else 6,)
     ).fetchall()
     if todo_rows:
         todos = [
@@ -300,6 +327,8 @@ def assemble_prompt(
     user_turn: bool = True,
 ) -> PromptEnvelope:
     """Assemble cache-friendly static prefix + volatile per-turn dynamic suffix."""
+    from backend.agent.tool_schemas import light_chat
+
     behavior = storage.read_behavior()
     static_prefix = build_static_prefix(db, behavior=behavior, local_stream=local_stream)
     prefix_hash = hashlib.sha256(static_prefix.encode("utf-8")).hexdigest()[:16]
@@ -329,20 +358,23 @@ def assemble_prompt(
             + str(turn["guardian"].get("message", ""))
         )
 
-    if not local_stream:
+    if local_stream:
+        ledger = active_ledger(db, focused=True, before=turn["id"])
+    else:
         active = semantic_router.active_spaces(db)
         if active:
             directory.append(
                 "## Active spaces\n" + semantic_router.format_spaces_for_prompt(active)
             )
-        topic_block, topic_titles = active_space_topic_pointers(db, limit=8, now=now)
+        broad = _DEICTIC_RE.search(text_for_model) or re.search(
+            r"待办|任务|进度|状态|话题|提醒|todo|status|tasks?|topics?", text_for_model, re.IGNORECASE
+        )
+        topic_block, topic_titles = active_space_topic_pointers(
+            db, limit=8 if broad else 3, now=now, domain=domain,
+        )
         if topic_block:
             directory.append(topic_block)
-        ledger = active_ledger(db)
-        # Pointer-only Wiki index to avoid duplicating discipline_rule expanded in _relevant_wiki_context.
-        wiki_index = wiki_engine.compact_index(db)
-        if wiki_index:
-            wiki_index = "## Wiki index (up to 12, pinned then recent; search for more)\n" + wiki_index
+        ledger = active_ledger(db, focused=not broad, before=turn["id"])
         prev_row = db.execute(
             f"""SELECT content FROM messages
                WHERE id < ? AND callback_subtask_id IS NULL AND {storage.CONTEXT_TURN_FILTER}
@@ -358,6 +390,11 @@ def assemble_prompt(
             prev_user_text=prev_text,
             active_topic_titles=topic_titles,
         )
+        # Preserve pinned pointers even when direct hits cover the query.
+        limit = 3 if light_chat() or (wiki_hits and not broad) else 12
+        wiki_index = wiki_engine.compact_index(db, limit=limit)
+        if wiki_index:
+            wiki_index = f"## Wiki index (up to {limit}, pinned then recent; search for more)\n" + wiki_index
     wiki = _format_wiki_context(wiki_hits)
 
     return PromptEnvelope(

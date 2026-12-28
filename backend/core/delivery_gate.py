@@ -19,15 +19,15 @@ Severity = Literal["info", "normal", "warning", "urgent"]
 NotifyPolicy = Literal["auto", "push_now", "feed_only", "morning_only", "silent_log"]
 RANK = {"info": 0, "normal": 1, "warning": 2, "urgent": 3}
 MAX_LOG_ROWS = 10_000
-PRESETS = {"strict": 5, "balanced": 10, "relaxed": 20}
+PRESETS = {"strict": 5, "balanced": 30, "relaxed": 60}
 DEFAULT_SETTINGS = {
     "delivery_gate_enabled": "true",
     "delivery_quiet_enabled": "true",
     "delivery_quiet_start": "23:00",
     "delivery_quiet_end": "08:00",
     "delivery_daily_preset": "balanced",
-    "delivery_daily_limit": "10",
-    "delivery_urgent_reserve": "3",
+    "delivery_daily_limit": str(PRESETS["balanced"]),
+    "delivery_urgent_reserve": "9",
     "delivery_dedup_hours": "24",
     "delivery_suppress_when_web_active": "true",
 }
@@ -369,9 +369,9 @@ def _defer(db, c, did, reason, now):
 def daily_limit(settings):
     preset = settings.get("delivery_daily_preset", "balanced")
     return (
-        int(settings.get("delivery_daily_limit", 10))
+        int(settings.get("delivery_daily_limit", PRESETS["balanced"]))
         if preset == "custom"
-        else PRESETS.get(preset, 10)
+        else PRESETS.get(preset, PRESETS["balanced"])
     )
 
 
