@@ -15,6 +15,20 @@ from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.web_routing import prepare_turn, stream_with_web
 from backend.runtime.web_tools import WEB_TOOLS
 
+_PROTOCOL = re.compile(r"<think|<closeout|```\s*(?:decision|options)", re.IGNORECASE)
+_MARKERS = ("<think", "<closeout", "```decision", "```options")
+
+
+def _split_marker_tail(text):
+    # Only hold the short suffix that can still become an internal protocol marker.
+    for size in range(min(16, len(text)), 0, -1):
+        if text[-size] not in "<`":
+            continue
+        tail = re.sub(r"^```\s*", "```", text[-size:].lower())
+        if any(marker.startswith(tail) for marker in _MARKERS):
+            return text[:-size], text[-size:]
+    return text, ""
+
 
 def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True, native_prompt=None, budget_pipeline=None, budget_execution=None, memory_retry=False, trust_turn_id=None, ref_context=None):
     telemetry.prompt(messages, tools)
@@ -100,6 +114,7 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
     chunks = []
     buffered = []
     prefix_size = 0
+    tail = ""
     streamed = False
     held = False
     calls = []
@@ -118,20 +133,24 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
                     if held or calls:
                         continue
                     # Do not commit to live output based on whitespace or a partial marker.
-                    if "<" in chunk or "`" in chunk:
-                        held = True
-                        continue
                     if not streamed:
                         buffered.append(chunk)
                         prefix_size += len(chunk.strip())
                         if prefix_size < 40:
                             continue
                         chunk = "".join(buffered)
+                        buffered.clear()
                         if reply_sanitizer.sanitize_reply(chunk) != chunk.strip():
                             held = True
                             continue
-                    streamed = True
-                    yield {"delta": chunk, "live": True}
+                    chunk = tail + chunk
+                    if _PROTOCOL.search(chunk):
+                        held = True
+                        continue
+                    chunk, tail = _split_marker_tail(chunk)
+                    if chunk:
+                        streamed = True
+                        yield {"delta": chunk, "live": True}
                 elif event.kind == "replace_text":
                     chunks[:] = [event.value]
                     held = True
@@ -180,6 +199,8 @@ def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="",
                 )
         calls = valid_calls
     content = "".join(chunks)
+    if streamed and tail and not held and not calls:
+        yield {"delta": tail, "live": True}
     if streamed and held:
         yield {"round_reset": True}
         streamed = False
