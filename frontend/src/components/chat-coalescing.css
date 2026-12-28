@@ -38,3 +38,4 @@
   color: var(--text-secondary); font-size: 14px; font-variant-numeric: tabular-nums;
 }
 .chat-wait button { min-height: 44px; padding: 0 10px; color: var(--accent-primary); font-weight: 600; }
+.long-reply > summary { cursor: pointer; overflow-wrap: anywhere; }

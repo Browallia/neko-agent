@@ -434,12 +434,12 @@ def test_harness_prompt_enforces_router_worker_layering_and_purity(monkeypatch, 
 
 
 @pytest.mark.parametrize("with_decision", [False, True])
-def test_main_chat_long_reply_archives_to_memory_reports_and_returns_structured_summary(
+def test_main_chat_long_reply_archives_to_memory_reports_and_preserves_markdown(
     monkeypatch, tmp_path, with_decision
 ):
     root = _init_env(monkeypatch, tmp_path, token="main-report-token")
 
-    long_clean = (_RESEARCH_ANSWER + "\n### 安装体验\n\n" + "安装入口随后可从菜单访问。" * 100).strip()
+    long_clean = (_RESEARCH_ANSWER + "\n### 安装体验\n\n" + "安装入口随后可从菜单访问。" * 400 + "\n\n|项目|结果|\n|---|---|\n|验证|通过|\n\n```txt\n完整代码\n```\n尾声").strip()
     leaked_long = _RESEARCH_DRAFT + long_clean
     assert len(long_clean) > reply_sanitizer.MAIN_CHAT_REPORT_LIMIT
     args = {
@@ -496,14 +496,7 @@ def test_main_chat_long_reply_archives_to_memory_reports_and_returns_structured_
     assert report_file.exists()
     assert report_file.read_text(encoding="utf8") == long_clean
 
-    # Reply stored in DB & returned on done is a concise structured summary without self-talk or ellipsis
-    assert "非常清晰完整了" not in turn["reply"]
-    assert "不需要调用其他应用工具" not in turn["reply"]
-    assert "…" not in turn["reply"]
-    assert len(turn["reply"]) <= reply_sanitizer.MAIN_CHAT_SUMMARY_LIMIT + 40
-    assert "- **`/manifest.webmanifest` 核心配置**：安装后以独立窗口打开。" in turn["reply"]
-    assert "{" not in turn["reply"]
-    assert "HTML 示例" in turn["reply"]
+    assert turn["reply"] == long_clean
     frames = [json.loads(line[6:]) for line in res.text.splitlines() if line.startswith("data: ")]
     assert [frame["delta"] for frame in frames if "delta" in frame] == [turn["reply"]]
     assert turn["decision"] == card
@@ -866,3 +859,11 @@ def test_repaired_closeout_resets_risk_without_losing_chronological_evidence():
     assert subtasks.delivery_status({"status": "done", "task_mode": "execute"}, data=merged) == "done"
     assert not closeout.verification_failed(merged)
     assert closeout.verification_failed(closeout.merge_closeouts([failure, repair, failure]))
+
+
+def test_main_report_thresholds_keep_ordinary_markdown():
+    for size in (1500, 2500):
+        text = ("## A\n## B\n## C\n" + "正文" * size)[:size]
+        assert not reply_sanitizer.should_archive_main_reply(text)
+    assert not reply_sanitizer.should_archive_main_reply("文" * 4000)
+    assert reply_sanitizer.should_archive_main_reply("文" * 4001)

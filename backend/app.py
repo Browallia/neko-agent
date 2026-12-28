@@ -1647,7 +1647,6 @@ def generate_events(turn, cloud, provider, *, images=()):
             try:
                 report_path = reply_sanitizer.save_main_report(reply_id(), answer)
                 report_chars = len(answer)
-                answer = reply_sanitizer.summarize_main_reply(answer)
                 # The report owns the full prose. Avoid storing it again in the
                 # tool history, where it also counts towards context rotation.
                 for call in tool_calls_trace:

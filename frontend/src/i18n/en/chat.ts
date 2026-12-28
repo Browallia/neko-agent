@@ -85,6 +85,7 @@ export default {
   "插件看板": "Plugin dashboard",
   "等待补充": "Waiting for more",
   "立即发送": "Send now",
+  "展开全文": "Show full reply",
   "完整回复报告": "Full report",
   "已在新回复中继续 · 点击跳转": "Continued in a new reply · Jump there",
   "搜索空间记录": "Search this space",

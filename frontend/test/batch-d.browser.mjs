@@ -73,7 +73,7 @@ async function setup(t) {
               draft: `继续聊聊之前提到的这件事：${item.title}` } : { item });
           }
         }
-        if (path === "/api/messages") return send({ ...stats(), messages: [...sources, turn(40, "别忘了周日出发", { steer_status: "done" }), brief()] });
+        if (path === "/api/messages") return send({ ...stats(), messages: [...sources, turn(40, "别忘了周日出发", { steer_status: "done", ...state.archive }), brief()] });
         if (path === "/api/messages/41") return send(brief());
         const source = sources.find(item => path === `/api/messages/${item.id}`);
         if (source) return send(source);
@@ -257,5 +257,22 @@ test("optional wait can flush", async t => {
     assert.equal(state.writes.at(-1).path, "/api/chat/flush");
     await page.close();
   }
+  assert.deepEqual(errors, []);
+});
+
+test("archived chat replies expand in place with intact Markdown and ending", async t => {
+  const { state, open, errors } = await setup(t);
+  const reply = "分段报告。\n\n" + "详细说明。".repeat(900) +
+    "\n\n|项目|结果|\n|---|---|\n|校验|通过|\n\n```txt\ncode-tail\n```\n\n已到正文末尾。";
+  state.archive = { reply, report_path: "message-40-report.md", report_chars: reply.length };
+  const page = await open(true, "dark");
+  const report = page.locator("#turn40 details.long-reply");
+  await report.waitFor();
+  assert.equal(await report.getAttribute("open"), null);
+  await report.getByText(/展开全文/).click();
+  assert.match(await report.locator("table").innerText(), /通过/);
+  assert.match(await report.locator("pre").innerText(), /code-tail/);
+  await report.getByText("已到正文末尾。").waitFor();
+  assert.equal(state.writes.length, 0);
   assert.deepEqual(errors, []);
 });

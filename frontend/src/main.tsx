@@ -3712,6 +3712,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                                     {toolsToShow.length > 0 && <ToolSteps items={toolsToShow} />}
                                   </CatThinking>
                                 </>
+                              ) : streamedReply.display.length > 4000 && t.report_path ? (
+                                <details className="long-reply"><summary>{excerpt(streamedReply.display, 160)} · {tr("展开全文")}</summary>
+                                  <Markdown text={streamedReply.display} /></details>
                               ) : streamedReply.display ? (
                                 <Markdown text={streamedReply.display} />
                               ) : t.decision || t.reply_media?.length ? null : (
