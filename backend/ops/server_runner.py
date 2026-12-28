@@ -215,7 +215,7 @@ class Server(uvicorn.Server):
             writer,
             app=self.app_obj,
             control_secret=self.control_secret,
-            on_stop=self.request_graceful_stop,
+            on_stop=self.request_graceful_stop if fs_security.IS_WINDOWS else None,
         )
 
 
