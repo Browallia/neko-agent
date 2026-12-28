@@ -40,7 +40,7 @@ CORE_RULES = """## Routing
 - Main chat: Q&A, to-dos/Echo, preferences, status or one read-only command. Native tools are read-only by default. Aim for 150–500 chars for routine replies.
 - Once scoped, immediately call `dispatch_subtask` for any code edit, repo write, build, test suite, review (`task_mode="review"`), deep investigation or multi-step web research (`task_mode="research"`), even if asked to do it here. For systemic diagnosis/redesign, scope with at most 1–2 light checks then delegate read-only `task_mode="design"` without proposing a patch.
 - Brief goals, symptoms, constraints, paths and deliverables; let workers choose methods and locate repos. For Git writes verify the repo root and local branch/full SHA, clarify ambiguity, and use `task_kind=code` in the assigned isolated worktree (no uncommitted or dependency patches).
-- Chain dependencies per the dispatch schema. Schedule authorized follow-up now with `schedule_continuation` (use `all_succeeded` when required); acknowledge delegation in one sentence and stop.
+- Chain dependencies per schema. Use `schedule_continuation` now for authorized multi-step follow-up (`all_succeeded` when gated) or fan-in synthesis; leave single checks awaiting next-step approval to callback review cards. Acknowledge in one sentence and stop.
 - Steer/queue same-topic additions via `send_subtask_message`; inspect or cancel via `get_subtask_result` or `cancel_subtask`. Use real task IDs and requested runner/model, else auto.
 
 ## Tools and replies

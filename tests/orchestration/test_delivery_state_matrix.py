@@ -486,3 +486,20 @@ def test_dependency_gate_explains_actual_verification_downgrade(harness, declara
     assert "partial / code" in row["error"]
     assert "pytest 4 failed" in row["error"]
     assert "缓存键已经更新" not in row["error"]
+
+
+@P0
+def test_execute_stage_gate_with_continuation_has_no_callback_review(harness, monkeypatch):
+    reviews = []
+    monkeypatch.setattr(subtask_review, "submit", lambda *args, **kwargs: reviews.append(args))
+    tid = harness.dispatch(task_mode="execute")
+    plan = harness.plan(tid, mode="all_succeeded")
+    harness.finish(tid, subtasks.claim()["attempt"], "done", (
+        "<closeout>\nstatus: done\nanswer: 冒烟验证通过。\nverified: pytest 12 passed\n"
+        "next: 开发常驻适配器\n</closeout>"
+    ))
+    assert harness.plan_row(plan)["status"] == "triggered"
+    assert not harness.callbacks(tid) and not reviews
+    assert asyncio.run(harness.step_continuation())[0] == plan
+    assert harness.plan_row(plan)["completed_at"]
+    assert not harness.callbacks(tid) and not reviews

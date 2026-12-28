@@ -274,3 +274,108 @@ def test_async_restart_does_not_surface_review_options(task, tmp_path, monkeypat
     result = subtask_review.review_subtask(task, initial["id"], delivery=delivery if use_snapshot else None)
     assert result and result["summary"] == POLISHED and result["decision"] is None
     assert _fetch(task)["decision"] is None
+
+
+def _finish_in_mode(tid, mode, answer=P0, fields="", *, closeout_status="done"):
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET task_mode=? WHERE id=?", (mode, tid))
+    subtasks.finish(tid, 1, "done", result=(
+        f"<closeout>\nstatus: {closeout_status}\nanswer: {answer}\n{fields}\n</closeout>"
+    ))
+    return _fetch(tid)
+
+
+def _stub_review(monkeypatch, reply, *labels):
+    calls = []
+
+    def complete(messages, **kwargs):
+        calls.append((messages[0]["content"], json.loads(messages[1]["content"])))
+        return {
+            "reply": reply, "options_prompt": "接下来如何处理？" if labels else "",
+            "options": [{"label": label} for label in labels],
+        }
+
+    monkeypatch.setattr(aux_llm, "routes", lambda: [("configured", "fast")])
+    monkeypatch.setattr(aux_llm, "complete", complete)
+    return calls
+
+
+def _card_labels(turn):
+    card = turn["decision"]
+    return [option["label"] for option in card["questions"][0]["options"]] if card else []
+
+
+@pytest.mark.parametrize(("mode", "status", "fields", "first_label", "summary", "has_next"), [
+    ("design", "done", "", "按推荐方案派发实现", "", False),
+    ("execute", "done", "next: 扩大跨租户压测", "扩大跨租户压测", "", True),
+    ("execute", "done", "verified: pytest 2 failed", "核查验证失败并修复", "验证未通过", False),
+    ("execute", "blocked", "blocker_kind: human_gate", "补充授权后继续", "", False),
+])
+def test_empty_model_options_preserves_deterministic_default_card(
+    task, monkeypatch, mode, status, fields, first_label, summary, has_next,
+):
+    initial = _finish_in_mode(task, mode, fields=fields, closeout_status=status)
+    calls = _stub_review(monkeypatch, POLISHED)
+    subtask_review.review_subtask(task, initial["id"])
+    final = _fetch(task)
+    assert final["reply"].startswith(POLISHED)
+    assert _card_labels(final)[0] == first_label
+    [(_, payload)] = calls
+    assert payload["verification_summary"] == initial["callback_meta"]["verification_summary"] == summary
+    assert payload["has_explicit_next"] is has_next
+
+
+def test_execute_stage_gate_smoke_test_surfaces_executable_options(task, monkeypatch):
+    initial = _finish_in_mode(task, "execute", "冒烟测试已通过，可以开始开发 AGY 常驻适配器。", "verified: pytest 12 passed")
+    calls = _stub_review(
+        monkeypatch, "AGY 冒烟测试全部通过，已验证适配器所需的会话建立与工具调用。可以开始开发常驻适配器。",
+        "开发 AGY 常驻适配器", "确认是否启动开发", "合入目标分支或先补测",
+    )
+    subtask_review.review_subtask(task, initial["id"])
+    [(system, payload)] = calls
+    assert "task_mode=execute" in system and "阶段性验证/冒烟/PoC/试跑" in system
+    assert payload["verification_summary"] == initial["callback_meta"]["verification_summary"] == "验证通过"
+    assert payload["has_explicit_next"] is False
+    assert _card_labels(_fetch(task)) == ["开发 AGY 常驻适配器"]
+
+
+@pytest.mark.parametrize("answer", [
+    "CI 检查全绿，PR 已合入 main，目标分支已包含这次修复。",
+    "评审意见已发到目标 PR，包含两项需要修复的问题及对应证据。",
+])
+def test_terminal_closed_execute_task_stays_quiet(task, monkeypatch, answer):
+    initial = _finish_in_mode(task, "execute", answer)
+    calls = _stub_review(monkeypatch, answer)
+    subtask_review.review_subtask(task, initial["id"])
+    [(system, _)] = calls
+    assert "PR 已合入、评论已发出" in system
+    assert _fetch(task)["decision"] is None
+    with storage.database() as db:
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (task,)).fetchone()
+        data = json.loads(row["runner_meta"])["closeout"]
+        assert subtask_review.callback_attention_reason(db, row, data, review_callback=True) == ""
+
+
+@pytest.mark.parametrize(("mode", "answer", "guidance", "options", "expected"), [
+    ("research", "缓存默认会保留三十分钟，读取不会延长有效期。", "纯知识检索", [], []),
+    ("review", "评审发现两项 P1：租户键冲突，且缓存清理会遗漏旧键。", "P0/P1/P2 待修项",
+     ["修复 2 项 P1 后复审", "确认是否合入"], ["修复 2 项 P1 后复审"]),
+])
+def test_research_and_review_mode_addenda_and_fyi_silence(
+    task, monkeypatch, mode, answer, guidance, options, expected,
+):
+    initial = _finish_in_mode(task, mode, answer, "verified: 静态通读缓存实现")
+    calls = _stub_review(monkeypatch, answer, *options)
+    subtask_review.review_subtask(task, initial["id"])
+    [(system, payload)] = calls
+    assert f"task_mode={mode}" in system and guidance in system
+    assert payload["verification_summary"] == initial["callback_meta"]["verification_summary"] == "有验证记录"
+    assert _card_labels(_fetch(task)) == expected
+
+
+def test_done_with_three_explicit_next_actions_emits_up_to_three_while_partial_caps_two():
+    actions = ["扩大跨租户压测", "补测缓存过期路径", "测量缓存命中率", "验证旧缓存键淘汰"]
+    task = {"status": "done", "task_mode": "execute"}
+    for status, cap in [("done", 3), ("partial", 2)]:
+        _, options = subtask_review._default_options(task, {"status": status, "next": "；".join(actions)})
+        assert [option["label"] for option in options] == actions[:cap]

@@ -674,15 +674,36 @@ def test_single_dependency_has_one_owner_and_no_review(source, monkeypatch):
     assert len(callbacks(standalone)) == 1 and reviews == [standalone]
 
 
-def test_pending_cancel_releases_only_after_last_plan(source):
+def _record_released_reviews(monkeypatch):
+    reviews = []
+
+    def submit(tid, mid):
+        # Independent connection: the callback and its task link must already be committed.
+        assert [item["id"] for item in callbacks(tid)] == [mid]
+        assert subtasks.detail(tid)["result_message_id"] == mid
+        reviews.append((tid, mid))
+        subtask_review.review_subtask(tid, mid, use_llm=False)
+
+    monkeypatch.setattr(subtask_review, "submit", submit)
+    return reviews
+
+
+def test_cancel_continuation_releases_deferred_callback_and_submits_review(source, monkeypatch):
+    reviews = _record_released_reviews(monkeypatch)
     first, second = task(source), task(source)
     plans = [schedule(source, first, second, instruction=label) for label in ("汇报", "核查")]
+    with storage.database() as db:
+        db.execute("UPDATE subtasks SET task_mode='design' WHERE id=?", (first,))
     finish(first, result="独立前置交付")
     continuations.cancel(plans[0]["id"])
-    assert callbacks(first) == []
+    assert not callbacks(first) and not reviews
     continuations.cancel(plans[1]["id"])
+    [callback] = callbacks(first)
+    assert callback["reply"] == "独立前置交付"
+    assert reviews == [(first, callback["id"])]
+    assert "按推荐方案派发实现" in callback["decision"]
     continuations.recover()
-    assert [callback["reply"] for callback in callbacks(first)] == ["独立前置交付"]
+    assert callbacks(first) == [callback] and reviews == [(first, callback["id"])]
 
 
 def test_waiting_auth_is_visible_even_when_the_plan_triggers(source, monkeypatch):
@@ -814,15 +835,42 @@ def test_depends_on_chain_releases_or_delivers_upstream(source, outcome):
         assert [item["reply"] for item in callbacks(middle)] == ["第二阶段结论"]
 
 
-def test_restart_releases_an_orphaned_persisted_claim(source):
+@pytest.mark.parametrize("orphan", ["persisted_claim", "missing_turn"])
+def test_restart_releases_an_orphaned_persisted_claim(source, monkeypatch, orphan):
+    reviews = _record_released_reviews(monkeypatch)
+    first = task(source)
+    deps = (first, task(source)) if orphan == "persisted_claim" else (first,)
+    plan = schedule(source, *deps)
+    finish(first, result=(
+        "<closeout>\nstatus: done\nanswer: 冒烟验证通过。\nnext: 开发常驻适配器\n</closeout>"
+    ))
+    assert not callbacks(first) and not reviews
+    if orphan == "persisted_claim":
+        with storage.database() as db:
+            db.execute("UPDATE continuation_plans SET status='failed' WHERE id=?", (plan["id"],))
+    else:
+        _, turn = continuations.next_turn()
+        with storage.database() as db:
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("DELETE FROM messages WHERE id=?", (turn["id"],))
+    for _ in range(2):
+        continuations.recover()
+    [callback] = callbacks(first)
+    assert reviews == [(first, callback["id"])]
+    assert "开发常驻适配器" in callback["decision"]
+
+
+def test_followup_flushes_deferred_callback_without_review(source, monkeypatch):
+    reviews = _record_released_reviews(monkeypatch)
     first, second = task(source), task(source)
     plan = schedule(source, first, second)
     finish(first)
-    with storage.database() as db:
-        db.execute("UPDATE continuation_plans SET status='failed' WHERE id=?", (plan["id"],))
-    for _ in range(2):
-        continuations.recover()
-    assert len(callbacks(first)) == 1
+    assert not callbacks(first)
+    subtasks.send_message(first, "追加核查")
+    continuations.cancel(plan["id"])
+    [callback] = callbacks(first)
+    assert callback["decision"] is None
+    assert not reviews
 
 
 @pytest.mark.parametrize("outcome", ["success", "cancel", "orphan"])

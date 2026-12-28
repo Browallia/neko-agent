@@ -1,6 +1,7 @@
 """Durable scheduling and delivery state for main-chat continuations."""
 
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ from backend.agent import decisions
 from backend.core import i18n, media, storage
 from backend.knowledge.router import SECRET
 from backend.runtime import budget_guard, closeout
+
+logger = logging.getLogger(__name__)
 
 TERMINAL = {"done", "failed", "cancelled"}
 DEFAULT_MAX_HOPS = 5
@@ -183,6 +186,17 @@ def schedule(source_message_id: int, body: Schedule | EventSchedule):
         )
 
 
+def _submit_released_reviews(reviews):
+    from backend.runtime import subtask_review
+
+    for tid, mid in reviews:
+        try:
+            subtask_review.submit(tid, mid)
+        except Exception as exc:
+            # Optional polish must not fail cancellation/recovery after the receipt commits.
+            logger.debug("子任务 #%s Router 补审调度跳过 (%s)", tid, type(exc).__name__)
+
+
 def cancel(plan_id: int):
     from backend.runtime import subtasks
 
@@ -194,14 +208,15 @@ def cancel(plan_id: int):
                    AND message_id IS NULL AND status IN ('triggered','paused_budget'))) RETURNING *""",
             (_now(), plan_id),
         ).fetchone()
-        if row:
-            subtasks.release_deferred_callbacks(db, plan_task_ids(row))
-            return _public(row)
-        if db.execute(
-            "SELECT 1 FROM continuation_plans WHERE id=?", (plan_id,)
-        ).fetchone():
-            raise HTTPException(409, "只有待触发的延续计划可以取消")
-        raise HTTPException(404, "延续计划不存在")
+        if row is None:
+            if db.execute(
+                "SELECT 1 FROM continuation_plans WHERE id=?", (plan_id,)
+            ).fetchone():
+                raise HTTPException(409, "只有待触发的延续计划可以取消")
+            raise HTTPException(404, "延续计划不存在")
+        reviews = subtasks.release_deferred_callbacks(db, plan_task_ids(row))
+    _submit_released_reviews(reviews)
+    return _public(row)
 
 
 def listing():
@@ -691,6 +706,7 @@ def on_terminal(db, subtask_id):
 def recover():
     from backend.runtime import subtasks
 
+    reviews = []
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
         for plan in db.execute(
@@ -701,7 +717,7 @@ def recover():
             mid = plan["message_id"]
             turn = storage.fetch_turn(db, mid)
             if turn is None:
-                _settle_missing_turn(db, plan, mid)
+                reviews.extend(_settle_missing_turn(db, plan, mid))
             elif turn["reply"] or turn["decision"]:
                 settle_delivery(db, plan["id"], mid)
             elif plan["wait_for_event"] and not plan["budget_checkpoint"]:
@@ -721,7 +737,8 @@ def recover():
                ORDER BY plan.message_id"""
         ).fetchall():
             _close_callback_decisions(db, plan_task_ids(plan), plan["message_id"])
-        subtasks.recover_deferred_callbacks(db)
+        reviews.extend(subtasks.recover_deferred_callbacks(db))
+    _submit_released_reviews(reviews)
 
 
 _READY = "WHERE status='triggered' AND completed_at IS NULL"
@@ -818,7 +835,7 @@ def _settle_missing_turn(db, plan, mid, *, stopped=False):
     db.execute("DELETE FROM search WHERE rowid=?", (mid,))
     db.execute("UPDATE continuation_plans SET message_id=NULL WHERE id=?", (plan["id"],))
     _settle(db, plan["id"], MISSING_TURN_ERROR, stopped=stopped)
-    subtasks.release_deferred_callbacks(db, plan_task_ids(plan))
+    return subtasks.release_deferred_callbacks(db, plan_task_ids(plan))
 
 
 def settle_delivery(db, plan_id, mid, error=None, *, stopped=False, attempts=None):

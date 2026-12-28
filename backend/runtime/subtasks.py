@@ -1419,29 +1419,39 @@ def callback_status(row, data: dict[str, Any], *, report_path: str | None | obje
     return delivery_status(row, data=data, report_path=report_path)
 
 
+def _callback_items(raw, workdir, *, separator):
+    if isinstance(raw, str):
+        raw = re.split(separator, raw)
+    if not isinstance(raw, list):
+        return []
+    return [
+        safe for item in raw if isinstance(item, str)
+        and (safe := safe_detail(item.strip(), workdir))
+        and "[已隐藏" not in safe and not SECRET.search(safe)
+    ]
+
+
+def callback_verification_records(data, workdir):
+    return _callback_items(data.get("verified"), workdir, separator=r"[；\n]+")
+
+
+def verification_summary(data, *, sandbox, task_mode, has_records):
+    if closeout.verification_failed(data, sandbox=sandbox, task_mode=task_mode):
+        return "验证未通过"
+    if closeout.verification_passed(data, sandbox=sandbox, task_mode=task_mode):
+        return "验证通过"
+    return "有验证记录" if has_records else ""
+
+
 def callback_metadata(row, meta: dict[str, Any], status: str) -> dict[str, Any]:
     data = meta.get("closeout")
     data = data if isinstance(data, dict) else {}
     workdir = row["workdir"]
 
-    def items(key: str) -> list[str]:
-        raw = data.get(key)
-        if isinstance(raw, str):
-            separator = r"[；;\n]+|、|,(?=\s)" if key == "artifacts" else r"[；\n]+"
-            raw = re.split(separator, raw)
-        if not isinstance(raw, list):
-            return []
-        return [
-            safe for item in raw if isinstance(item, str)
-            and (safe := safe_detail(item.strip(), workdir))
-            and "[已隐藏" not in safe and not SECRET.search(safe)
-        ]
-
-    artifacts = items("artifacts")
-    verified = items("verified")
+    artifacts = _callback_items(data.get("artifacts"), workdir, separator=r"[；;\n]+|、|,(?=\s)")
+    verified = callback_verification_records(data, workdir)
     sandbox = task_sandbox(row, meta=meta)
     task_mode = (row["task_mode"] if "task_mode" in row.keys() else None) or "execute"
-    failed = closeout.verification_failed(data, sandbox=sandbox, task_mode=task_mode)
     return {
         "subtask_id": row["id"],
         "delivery_status": status,
@@ -1455,10 +1465,8 @@ def callback_metadata(row, meta: dict[str, Any], status: str) -> dict[str, Any]:
         "artifact_count": len(artifacts),
         "artifacts": artifacts,
         "verified": verified,
-        "verification_summary": (
-            "验证未通过" if failed
-            else "验证通过" if closeout.verification_passed(data, sandbox=sandbox, task_mode=task_mode)
-            else "有验证记录" if verified else ""
+        "verification_summary": verification_summary(
+            data, sandbox=sandbox, task_mode=task_mode, has_records=bool(verified),
         ),
         "pending_wrapup": is_async_wrapup_delivery(row, data=data, meta=meta),
     }
@@ -2144,21 +2152,23 @@ def _write_deferred_callback(db, row, meta):
     mid, _, _ = _write_callback(
         db, row, meta, status, reply, row["report_path"], row["report_chars"], decision,
     )
-    return mid
+    return mid, row["status"] == "done" and status != "waiting_auth" and decision is None
 
 
 def emit_deferred_callback(db, tid):
     """Flush the previous attempt before resuming or retrying the task."""
     row, meta = _deferred_row(db, tid)
     if row is not None:
-        mid = _write_deferred_callback(db, row, meta)
+        mid, _ = _write_deferred_callback(db, row, meta)
         _settle_upstream_delivery(db, row, delivered=False)
         return mid
 
 
 def release_deferred_callbacks(db, ids, *, inline=False):
+    """Return inline receipts or (task, callback) pairs to review after commit."""
     if inline:
         return _collect_deferred_delivery(db, ids, unclaimed_only=True)
+    reviews = []
     pending = list(reversed(ids))
     visited = set()
     while pending:
@@ -2169,8 +2179,11 @@ def release_deferred_callbacks(db, ids, *, inline=False):
         if row is not None and not _has_live_delivery_owner(db, row, meta):
             # A task with a live owner may be revisited once that owner is released.
             visited.add(tid)
-            _write_deferred_callback(db, row, meta)
+            mid, review = _write_deferred_callback(db, row, meta)
+            if review:
+                reviews.append((tid, mid))
             pending.extend(_deferred_upstream_ids(db, row))
+    return reviews
 
 
 def continuation_delivery_attempts(db, ids):
@@ -2218,7 +2231,7 @@ def recover_deferred_callbacks(db):
                OR instr(runner_meta, '"delivery_deferred_by_downstream"') > 0
              ) ORDER BY id DESC"""
     ).fetchall()
-    release_deferred_callbacks(db, [row["id"] for row in rows])
+    return release_deferred_callbacks(db, [row["id"] for row in rows])
 
 
 def continuation_task_item(row):
