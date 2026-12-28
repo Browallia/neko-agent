@@ -141,7 +141,7 @@ from backend.runtime import (
     quotas,
     subtasks,
 )
-from backend.runtime.adapters import dsh_acp, dsh_config
+from backend.runtime.adapters import codex_resident, dsh_acp, dsh_config
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.safety.broker import get_approval_broker
 from backend.version import DB_SCHEMA_VERSION, build_id
@@ -274,6 +274,7 @@ async def lifespan(app):
         ]
 
     workers = []
+    codex_resident.bind_main_loop()
     if registered is not None and update_gate.withheld(config.ROOT / "runtime"):
         app.state.update_withheld = True
 
@@ -308,8 +309,11 @@ async def lifespan(app):
             await providers.shutdown()
             app.state.chat_scheduler = None
         finally:
-            if registered is None:
-                events.reset_shutdown()
+            try:
+                await codex_resident.shutdown()
+            finally:
+                if registered is None:
+                    events.reset_shutdown()
 
 
 def _valid_token(request: Request, token_value: str | None = None) -> bool:
@@ -556,6 +560,7 @@ async def health(request: Request):
                 or (scheduler and scheduler.task and not scheduler.task.done())
             ),
             active_subtasks=subtasks.active_count(),
+            codex_resident=codex_resident.diagnostic(),
         )
         if body["active_chat"]:
             busy.append("chat")

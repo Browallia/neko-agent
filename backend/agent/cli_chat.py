@@ -35,7 +35,13 @@ from backend.knowledge import memory_review
 from backend.knowledge.router import SECRET
 from backend.knowledge.skills import SKILLS_HEADING
 from backend.runtime import app_mcp, runners
-from backend.runtime.adapters import RuntimeFailure, RuntimeTurn, dsh_acp, get_adapter
+from backend.runtime.adapters import (
+    RuntimeFailure,
+    RuntimeTurn,
+    codex_resident,
+    dsh_acp,
+    get_adapter,
+)
 from backend.runtime.adapters.process import get_current_cancel_token, run_async_stream
 from backend.runtime.provider_registry import registry as runtime_registry
 from backend.runtime.web_routing import prepare_turn, stream_with_web
@@ -108,6 +114,8 @@ def clear_native_session(provider: str = "codex") -> None:
         return
     if provider == "dsh":
         dsh_acp.retire_main_session()
+    elif provider == "codex" or runtime_registry.is_profile(provider):
+        codex_resident.retire_main_session()
     try:
         storage.set_settings({_thread_key(provider, field): "" for field in storage.NATIVE_SESSION_FIELDS})
     except (OSError, sqlite3.Error):
@@ -738,11 +746,11 @@ def _write_mcp_context(mcp_turn_ctx: dict[str, Any]) -> tuple[Path, Path]:
     ctx_path = ctx_dir / f"ctx-{token}.json"
     events_path = ctx_dir / f"events-{token}.jsonl"
 
-    fd_ev = os.open(str(events_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd_ev = os.open(str(events_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd_ev)
 
     payload = {**mcp_turn_ctx, "events_file": str(events_path)}
-    fd_ctx = os.open(str(ctx_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd_ctx = os.open(str(ctx_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd_ctx, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False)
     return ctx_path, events_path
@@ -813,6 +821,7 @@ def stream(
         web_settings = None
         steer_hook = None
         prefix_hash = ""
+    is_codex = provider == "codex" or runtime_registry.is_profile(provider)
     supports_mcp = getattr(adapter, "supports_mcp", False)
     use_app_mcp = bool(supports_mcp and mcp_turn_ctx is not None)
     in_turn_session = (session_state or {}).get("session_id", "")
@@ -1078,7 +1087,7 @@ def stream(
                 timeout=(config.SUBTASK_TIMEOUT if provider == "agy" else 360.0),
                 idle_timeout=180.0 if (provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider)) else None,
                 is_idle_paused=is_idle_paused,
-                main_session=allow_tools and provider == "dsh",
+                main_session=allow_tools and (provider == "dsh" or is_codex),
                 trust_turn_id=trust_turn_id,
                 midloop_steer=steer_hook if provider == "dsh" or runtime_registry.is_profile(provider) or (provider == "codex" and not model.lower().startswith("deepseek")) else None,
             )
@@ -1154,10 +1163,12 @@ def stream(
             except Exception:
                 safety_hook_url = ""
 
-        runtime_events = (
-            run_async_stream(factory, event_loop=dsh_acp.main_loop())
-            if provider == "dsh" else run_async_stream(factory)
-        )
+        loop = None
+        if provider == "dsh":
+            loop = dsh_acp.main_loop()
+        elif is_codex and allow_tools and (codex_resident.enabled() or codex_resident.has_slot()):
+            loop = codex_resident.main_loop()
+        runtime_events = run_async_stream(factory, event_loop=loop) if loop else run_async_stream(factory)
         for evt, event_session_key, event_cb_revs, snapshots in runtime_events:
             if cancel_token is not None and cancel_token.is_cancelled:
                 return
@@ -1240,6 +1251,10 @@ def stream(
                     telemetry.record_event(f"thread_rebuilt_{reason}")
             elif evt.kind == "done":
                 native_done = True
+            elif evt.kind == "meta" and (ready := evt.meta.get("codex_ready")):
+                # The async bridge runs on a different thread/loop; record
+                # here, where the current chat Trace is in scope.
+                telemetry.record_codex_ready(*ready)
             elif evt.kind == "usage":
                 if isinstance(evt.value, int):
                     reported_tokens = evt.value
@@ -1307,6 +1322,16 @@ def stream(
                 mcp_tool_count += 1
                 explicit_reply_body = _mcp_reply_body(item) or explicit_reply_body
                 yield {"mcp_tool_event": item}
+    except Exception:
+        # Reap an unhealthy adapter before draining: a completed tool effect
+        # still belongs to this turn even if the model failed afterwards.
+        if close := getattr(runtime_events, "close", None):
+            close()
+        if use_app_mcp and events_path is not None:
+            mcp_evts, events_offset = _drain_mcp_events(events_path, events_offset)
+            for item in mcp_evts:
+                yield {"mcp_tool_event": item}
+        raise
     finally:
         if close := getattr(runtime_events, "close", None):
             close()
