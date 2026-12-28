@@ -2475,7 +2475,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       ? { ...draftReply, ...decisionGuard(decisionIdentity(draftReply.message_id, decision), draftReply) }
       : draftReply;
     const immediateDecision = decision && (decision.attention_source || decision.budget_pause);
-    if ((!text && !attachments.length) || (!override && Array.from(text).length > CHAT_TEXT_LIMIT) || changing ||
+    if ((!text && !attachments.length) || (!override && Array.from(text).length > CHAT_TEXT_LIMIT) || changing || versionUpdate.switchingNow ||
         (!immediateDecision && (!model || (exhausted && !canFallback)))) return;
     if (decisionReply && !decisions.start(decisionReply.message_id)) return;
     const reference = override ? undefined : quote;
@@ -3653,7 +3653,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       }
                     >
                       {show && !t.attention_cards?.length && <time>{timestamp}</time>}
-                      {isContinuation && !t.continuation_meta?.subtasks.length && <ContinuationBanner turn={t} />}
+                      {!t.continuation_meta?.subtasks.length && isContinuation && <ContinuationBanner turn={t} />}
                       {t.attention_cards && <AttentionCards cards={t.attention_cards} timestamp={timestamp} />}
                       {!isContinuation && !isCallback && !isUiCardOnly && (
                         <div className="mine-row">
@@ -3740,6 +3740,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             />
                           )}
                           <PlanChain turn={t}>
+                            <ContinuationBanner turn={t} />
                           {t.continuation_meta?.subtasks.map(task => (
                             <CallbackDelivery key={task.id} id={task.id} meta={task.callback_meta}
                               executionLabel={tr("查看 #{0} 执行轨迹", task.id)}
@@ -4087,7 +4088,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               onReturnWorkbench={pluginDraft.reference && workbenchLink(pluginDraft.reference.pluginId, pluginDraft.reference.returnHash) ?
                 () => openWorkbenchLink(pluginDraft.reference!.pluginId, pluginDraft.reference!.returnHash) : undefined}
               pluginTextTooLong={!!pluginDraft.reference && Array.from(withPluginQuote(draft.trim(), pluginDraft.reference, dispatchPrefix)).length > CHAT_TEXT_LIMIT}
-              disabled={changing || !model || Boolean(exhausted && !canFallback)}
+              disabled={changing || versionUpdate.switchingNow || !model || Boolean(exhausted && !canFallback)}
               input={input} failedChat={failedChat}
               onQuote={setQuote} onFiles={setFiles} onDraft={setDraft}
               chooseAttachments={chooseAttachments}
