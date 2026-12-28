@@ -28,7 +28,7 @@ MAX_OBJECT = 64 << 20
 MAX_OBJECTS = 100_000
 
 
-def _import_pack(source, store, algorithm, remaining):
+def _import_pack(source, store, algorithm, remaining, objects_left):
     """Reindex in a clean, disposable Git directory; never trust worker indexes."""
     if _regular(source).stat().st_size > remaining:
         raise PermissionError("Pack exceeds import quota")
@@ -61,10 +61,9 @@ def _import_pack(source, store, algorithm, remaining):
         run("init", "--bare", "--template=", f"--object-format={algorithm}")
         env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(store)
         with source.open("rb", buffering=0) as pack:
-            if (
-                pack.read(4) != b"PACK"
-                or int.from_bytes(pack.read(8)[4:], "big") > MAX_OBJECTS
-            ):
+            header = pack.read(12)
+            count = int.from_bytes(header[8:], "big")
+            if len(header) != 12 or header[:4] != b"PACK" or count > objects_left:
                 raise PermissionError("Invalid pack object count")
             pack.seek(0)
             run("index-pack", "--strict", "--threads=1", "--stdin", stdin=pack)
@@ -102,7 +101,7 @@ def _import_pack(source, store, algorithm, remaining):
                         os.link(tmpfile.name, folder / file.name)
                     except FileExistsError:
                         pass
-        return max(total, source.stat().st_size)
+        return max(total, source.stat().st_size), count
 
 
 def _import_object(source, store, algorithm, remaining):
@@ -189,15 +188,16 @@ class GitView:
         if ref.exists():
             new = _regular(ref).read_text().strip()
         else:
-            with _regular(self.root / "packed-refs").open() as refs:
-                new = next(
-                    (
-                        line.partition(" ")[0]
-                        for line in refs
-                        if line.rstrip().endswith(" " + self.ref)
-                    ),
-                    "",
-                )
+            new = ""
+            try:
+                with _regular(self.root / "packed-refs").open() as refs:
+                    for line in refs:
+                        oid, _, name = line.rstrip("\r\n").partition(" ")
+                        if name == self.ref:
+                            new = oid
+                            break
+            except FileNotFoundError as exc:
+                raise PermissionError("Missing packed refs") from exc
         if (
             not ws._OID.fullmatch(new)
             or len(new) != len(self.head)
@@ -226,17 +226,23 @@ class GitView:
                 ):
                     raise PermissionError("Git index or HEAD changed concurrently")
                 remaining = MAX_IMPORT
+                objects_left = MAX_OBJECTS
                 for source in (self.root / "objects").glob("??/*"):
                     if re.fullmatch("[0-9a-f]{2}", source.parent.name) and re.fullmatch(
                         "[0-9a-f]+", source.name
                     ):
+                        if not objects_left:
+                            raise PermissionError("Git object count exceeds import quota")
+                        objects_left -= 1
                         remaining -= _import_object(
                             source, self.objects, algorithm, remaining
                         )
                 for source in (self.root / "objects/pack").glob("*.pack"):
-                    remaining -= _import_pack(
-                        source, self.objects, algorithm, remaining
+                    used, count = _import_pack(
+                        source, self.objects, algorithm, remaining, objects_left
                     )
+                    remaining -= used
+                    objects_left -= count
                 output.write(staged)
                 output.flush()
                 if new != self.head:

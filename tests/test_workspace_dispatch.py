@@ -228,6 +228,29 @@ def test_git_view_imports_verified_repack(project, tmp_path, monkeypatch):
         restricted.setattr(worktree_git, 'MAX_IMPORT', 2)
         with pytest.raises(PermissionError):
             view.publish()
+    pack = next((view.root / "objects/pack").glob("*.pack"))
+    count = int.from_bytes(pack.read_bytes()[8:12], "big")
+    duplicate = pack.with_name("duplicate.pack")
+    duplicate.write_bytes(pack.read_bytes())
+    with monkeypatch.context() as restricted:
+        restricted.setattr(worktree_git, "MAX_OBJECTS", count)
+        with pytest.raises(PermissionError, match="object count"):
+            view.publish()
+        duplicate.unlink()
+        subprocess.run(["git", "hash-object", "-w", "--stdin"], input=b"extra loose blob", cwd=path,
+                       env=os.environ | view.env, capture_output=True, check=True)
+        with pytest.raises(PermissionError, match="object count"):
+            view.publish()
+    ref = view.root / view.ref
+    new = ref.read_text().strip()
+    ref.unlink()
+    with pytest.raises(PermissionError):
+        view.publish()
+    packed = view.root / "packed-refs"
+    packed.write_text(f"{new} unrelated {view.ref}\n")
+    with pytest.raises(PermissionError):
+        view.publish()
+    packed.write_text(f"{new} {view.ref}\n")
     view.publish()
     assert git(path, 'show', 'HEAD:added') == 'packed'
     assert git(repo, 'log','-1','--format=%s') == 'initial'
