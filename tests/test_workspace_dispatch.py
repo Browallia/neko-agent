@@ -210,3 +210,24 @@ def test_same_main_serializes_while_different_repositories_run(project):
     assert subtasks.claim() is None
     asyncio.run(subtasks.execute(first))
     assert subtasks.claim()['id'] == b['id']
+
+
+def test_git_view_imports_verified_repack(project, tmp_path, monkeypatch):
+    import os
+
+    from backend.runtime import task_workspace, worktree_git
+
+    repo, _ = project
+    binding = task_workspace.prepare(str(repo), 79)
+    path = Path(binding['path'])
+    view = worktree_git.GitView(path, Path(binding['git_dir']), tmp_path)
+    (path/'added').write_text('packed')
+    for args in [('add', 'added'), ('commit', '-m', 'sample'), ('repack', '-ald')]:
+        subprocess.run(['git', *args], cwd=path, env=os.environ | view.env, check=True)
+    with monkeypatch.context() as restricted:
+        restricted.setattr(worktree_git, 'MAX_IMPORT', 2)
+        with pytest.raises(PermissionError):
+            view.publish()
+    view.publish()
+    assert git(path, 'show', 'HEAD:added') == 'packed'
+    assert git(repo, 'log','-1','--format=%s') == 'initial'

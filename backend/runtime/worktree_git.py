@@ -1,7 +1,7 @@
 """Per-command Git view. Never bind a writable common ref or admin directory.
 
 Git needs directory writes for lockfile renames. Give it a disposable admin
-view, then import only loose objects, the index and a fast-forward of the
+view, then import only verified objects, the index and a fast-forward of the
 registered task branch. No worker-written config is used by the host.
 """
 
@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
 import zlib
 from pathlib import Path
@@ -22,15 +23,100 @@ def _regular(path):
     return path
 
 
-def _import_object(source, store, algorithm):
+MAX_IMPORT = 256 << 20
+MAX_OBJECT = 64 << 20
+MAX_OBJECTS = 100_000
+
+
+def _import_pack(source, store, algorithm, remaining):
+    """Reindex in a clean, disposable Git directory; never trust worker indexes."""
+    if _regular(source).stat().st_size > remaining:
+        raise PermissionError("Pack exceeds import quota")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_ALLOW_PROTOCOL="",
+            GIT_NO_LAZY_FETCH="1",
+            GIT_ALLOC_LIMIT=str(MAX_OBJECT),
+        )
+
+        def run(*args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL):
+            try:
+                subprocess.run(
+                    ["git", "-c", "core.deltaBaseCacheLimit=16m", *args],
+                    cwd=root,
+                    env=env,
+                    stdin=stdin,
+                    stdout=stdout,
+                    stderr=subprocess.DEVNULL,
+                    timeout=60,
+                    check=True,
+                )
+            except (subprocess.SubprocessError, OSError) as exc:
+                raise PermissionError("Invalid task Git pack") from exc
+
+        run("init", "--bare", "--template=", f"--object-format={algorithm}")
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(store)
+        with source.open("rb", buffering=0) as pack:
+            if (
+                pack.read(4) != b"PACK"
+                or int.from_bytes(pack.read(8)[4:], "big") > MAX_OBJECTS
+            ):
+                raise PermissionError("Invalid pack object count")
+            pack.seek(0)
+            run("index-pack", "--strict", "--threads=1", "--stdin", stdin=pack)
+        del env["GIT_ALTERNATE_OBJECT_DIRECTORIES"]
+        total = 0
+        with tempfile.TemporaryFile() as sizes:
+            run(
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objectsize)",
+                stdout=sizes,
+            )
+            sizes.seek(0)
+            for line in sizes:
+                size = int(line)
+                total += size
+                if size > MAX_OBJECT or total > remaining:
+                    raise PermissionError("Expanded pack exceeds import quota")
+        folder = store / "pack"
+        if folder.resolve() != folder:
+            raise PermissionError("Invalid Git pack store")
+        folder.mkdir(exist_ok=True)
+        for ext in ("pack", "idx"):
+            for file in (root / "objects/pack").glob(f"*.{ext}"):
+                with (
+                    tempfile.NamedTemporaryFile(dir=folder) as tmpfile,
+                    file.open("rb") as content,
+                ):
+                    import shutil
+
+                    shutil.copyfileobj(content, tmpfile)
+                    tmpfile.flush()
+                    os.fchmod(tmpfile.fileno(), 0o444)
+                    try:
+                        os.link(tmpfile.name, folder / file.name)
+                    except FileExistsError:
+                        pass
+        return max(total, source.stat().st_size)
+
+
+def _import_object(source, store, algorithm, remaining):
     # Verify the object name and content before installing it, create-only.
     name = source.parent.name + source.name
-    data = _regular(source).read_bytes()
+    if _regular(source).stat().st_size > min(remaining, MAX_OBJECT):
+        raise PermissionError("Git object exceeds import quota")
+    data = source.read_bytes()
     decoder = zlib.decompressobj()
-    raw = decoder.decompress(data, 128 * 1024 * 1024)
+    raw = decoder.decompress(data, min(remaining, MAX_OBJECT) + 1)
     header, sep, body = raw.partition(b"\0")
     if (
-        not decoder.eof
+        len(raw) > min(remaining, MAX_OBJECT)
+        or not decoder.eof
         or decoder.unused_data
         or not sep
         or header.split(b" ")[0] not in (b"blob", b"tree", b"commit", b"tag")
@@ -50,6 +136,8 @@ def _import_object(source, store, algorithm):
             os.link(tmp.name, folder / name[2:])
         except FileExistsError:
             pass
+
+    return max(len(raw), len(data))
 
 
 class GitView:
@@ -83,6 +171,10 @@ class GitView:
         self.index = _regular(admin / "index").read_bytes()
         (self.root / "index").write_bytes(self.index)
         self.env = dict(
+            GIT_AUTHOR_NAME="Neko Worker",
+            GIT_AUTHOR_EMAIL="worker@example.invalid",
+            GIT_COMMITTER_NAME="Neko Worker",
+            GIT_COMMITTER_EMAIL="worker@example.invalid",
             GIT_DIR=str(self.root),
             GIT_WORK_TREE=str(base),
             GIT_CONFIG_GLOBAL=os.devnull,
@@ -93,7 +185,19 @@ class GitView:
         )
 
     def publish(self):
-        new = _regular(self.root / self.ref).read_text().strip()
+        ref = self.root / self.ref
+        if ref.exists():
+            new = _regular(ref).read_text().strip()
+        else:
+            with _regular(self.root / "packed-refs").open() as refs:
+                new = next(
+                    (
+                        line.partition(" ")[0]
+                        for line in refs
+                        if line.rstrip().endswith(" " + self.ref)
+                    ),
+                    "",
+                )
         if (
             not ws._OID.fullmatch(new)
             or len(new) != len(self.head)
@@ -121,11 +225,18 @@ class GitView:
                     or ws._git(self.base, "rev-parse", "HEAD") != self.head
                 ):
                     raise PermissionError("Git index or HEAD changed concurrently")
+                remaining = MAX_IMPORT
                 for source in (self.root / "objects").glob("??/*"):
                     if re.fullmatch("[0-9a-f]{2}", source.parent.name) and re.fullmatch(
                         "[0-9a-f]+", source.name
                     ):
-                        _import_object(source, self.objects, algorithm)
+                        remaining -= _import_object(
+                            source, self.objects, algorithm, remaining
+                        )
+                for source in (self.root / "objects/pack").glob("*.pack"):
+                    remaining -= _import_pack(
+                        source, self.objects, algorithm, remaining
+                    )
                 output.write(staged)
                 output.flush()
                 if new != self.head:
