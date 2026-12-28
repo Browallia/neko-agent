@@ -671,10 +671,10 @@ def test_paired_restart_cooldown_audit_and_cancel(paired_restart_api, monkeypatc
     })()
     monkeypatch.setitem(web.app.state._state, "chat_scheduler", scheduler)
 
-    async def spawn(*args, **kwargs):
+    def spawn(*args, **kwargs):
         return None
 
-    monkeypatch.setattr(server_ctl.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(server_ctl.subprocess, "Popen", spawn)
     monkeypatch.setenv("NEKO_UPDATE_READONLY", "1")
     assert client.get("/api/version").json()["restart_block_reason"] == "readonly"
     assert client.post("/api/system/restart").status_code == 403

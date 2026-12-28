@@ -140,8 +140,6 @@ async def terminate_process_group(
                 await asyncio.wait_for(proc.wait(), timeout=grace)
             except TimeoutError:
                 process_control.terminate_process_tree(proc.pid, job=job, force=True)
-                with suppress(OSError):
-                    await proc.wait()
         else:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -160,8 +158,6 @@ async def terminate_process_group(
                 except PermissionError:
                     with suppress(ProcessLookupError):
                         proc.kill()
-                with suppress(OSError):
-                    await proc.wait()
     # The leader may exit on TERM while a descendant ignores it.
     if process_control.IS_WINDOWS:
         if job is not None:
