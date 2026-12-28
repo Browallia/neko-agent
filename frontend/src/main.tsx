@@ -1,3 +1,5 @@
+import { DecisionList, useDecisionList } from "./chat/DecisionList";
+import { aggregatePlans, PlanChain } from "./chat/PlanChain";
 import { spaceLabel } from "./i18n/format.ts";
 import { LanguagePicker } from "./components/language-picker";
 import { tr, getLocale, getLanguages, listenLanguages, setLanguages, subscribeLanguage, type LanguageSettings } from "./i18n/index.ts";
@@ -654,9 +656,6 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const [newTaskPrompt, setNewTaskPrompt] = useState("");
   const [newJobKind, setNewJobKind] = useState<JobKind>("morning");
   const [newJobWeekday, setNewJobWeekday] = useState<number>(0);
-  const [submittingDecisionId, setSubmittingDecisionId] = useState<number>();
-  const [dismissingDecisionId, setDismissingDecisionId] = useState<number>();
-  const dismissingDecision = useRef<number | undefined>(undefined);
   const [quotasLoading, setQuotasLoading] = useState(false);
   const [compactOpen, setCompactOpen] = useState(false);
   const [compacting, setCompacting] = useState(false);
@@ -745,7 +744,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   const blocked = busy || changing;
   const active = useMemo(() => turns.filter((t) => !t.filed), [turns]);
   const takeovers = useMemo(() => continuationTakeovers(turns), [turns]);
-  const visible = active.slice(-limit);
+  const decisions = useDecisionList();
+  const { visible: chainTurns, covered } = useMemo(() => aggregatePlans(active), [active]);
+  const visible = chainTurns.slice(-limit);
   const [indexing, setIndexing] = useState(false);
   const [stoppingId, setStoppingId] = useState<number>();
   const [eventsOffline, setEventsOffline] = useState(false);
@@ -2439,13 +2440,10 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     }
   }
 
-  const pendingDecisionIds = useRef<Set<number>>(new Set());
   const [failedChat, setFailedChat] = useState<ChatSubmission[]>([]);
 
   async function closeDecision(id: number, mode: DismissMode) {
-    if (dismissingDecision.current !== undefined || pendingDecisionIds.current.has(id)) return;
-    dismissingDecision.current = id;
-    setDismissingDecisionId(id);
+    if (!decisions.start(id)) return;
     try {
       const decision = turns.find(turn => turn.id === id)?.decision;
       const guard = decision ? {
@@ -2458,8 +2456,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
         setToast({ message: error instanceof Error ? error.message : tr("关闭确认卡失败") });
       }
     } finally {
-      dismissingDecision.current = undefined;
-      setDismissingDecisionId(undefined);
+      decisions.finish(id);
     }
   }
 
@@ -2480,12 +2477,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
     const immediateDecision = decision && (decision.attention_source || decision.budget_pause);
     if ((!text && !attachments.length) || (!override && Array.from(text).length > CHAT_TEXT_LIMIT) || changing ||
         (!immediateDecision && (!model || (exhausted && !canFallback)))) return;
-    if (decisionReply) {
-      if (pendingDecisionIds.current.has(decisionReply.message_id) ||
-          dismissingDecision.current === decisionReply.message_id) return;
-      pendingDecisionIds.current.add(decisionReply.message_id);
-      setSubmittingDecisionId(decisionReply.message_id);
-    }
+    if (decisionReply && !decisions.start(decisionReply.message_id)) return;
     const reference = override ? undefined : quote;
     const selectedMentions = override || !mentions.length ? undefined : mentions;
     if (!override) {
@@ -2504,6 +2496,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   async function runChat({ text, selected, attachments, reference, decisionReply, mentions }: ChatSubmission) {
     setError("");
     const generation = authGeneration.current;
+    let failure: unknown;
     try {
       const turn = await postChat(api, { text, selected, attachments, reference, decisionReply, mentions });
       if (generation !== authGeneration.current) return;
@@ -2514,16 +2507,17 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       if (!decisionReply) {
         setFailedChat((current) => [...current, { text, selected, attachments, reference, mentions }]);
       }
-      if (!decisionReply || !acceptDecisionConflict(error)) setError(requestError(error));
+      if (!decisionReply) setError(requestError(error));
+      else if (!acceptDecisionConflict(error)) failure = error;
     } finally {
       if (decisionReply) {
-        pendingDecisionIds.current.delete(decisionReply.message_id);
-        setSubmittingDecisionId(pendingDecisionIds.current.values().next().value);
+        decisions.finish(decisionReply.message_id, failure);
       }
     }
   }
 
   async function submitInboxDecision(item: PendingItem, text: string, reply: DecisionReplyPayload) {
+    if (item.kind !== "decision" || !decisions.start(item.message_id)) return;
     try {
       const turn = await postChat(api, {
         text, selected: exhausted ? local : provider, attachments: [],
@@ -2535,6 +2529,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       inbox.refresh();
     } catch (error) {
       if (!acceptDecisionConflict(error, item)) throw error;
+    } finally {
+      decisions.finish(item.message_id);
     }
   }
 
@@ -2546,7 +2542,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   }
 
   async function dismissInboxDecision(item: PendingItem, mode: DismissMode) {
-    if (item.kind !== "decision") return;
+    if (item.kind !== "decision" || !decisions.start(item.message_id)) return;
     try {
       const updated = await dismissDecision(api, item.message_id, mode, {
         ...decisionGuard(item, mode), revision: item.decision.budget_pause?.revision,
@@ -2555,6 +2551,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       inbox.refresh();
     } catch (error) {
       if (!acceptDecisionConflict(error, item)) throw error;
+    } finally {
+      decisions.finish(item.message_id);
     }
   }
 
@@ -3308,7 +3306,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                   onClick={() => open("子任务")}
                 >
                   <Loader2 className="spin" />
-                  {pendingCount}<span>{tr("项后台处理中")}</span>
+                  <span>{tr("正在处理")}</span>{pendingCount}<span>{tr("项任务")}</span>
                 </button>
               )}
               {themePage && plugins && <span className="theme-static theme-header-status">{tr("纯外观主题")}</span>}
@@ -3496,7 +3494,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
               </>
             ) : (
               <section ref={thread} className="thread" data-neko-part="chat-thread" aria-live="polite">
-                {active.length > limit && (
+                {chainTurns.length > limit && (
                   <button
                     className="pill older"
                     onClick={() => setLimit(limit + 100)}
@@ -3591,28 +3589,29 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                     !t.attachment;
                   const isContinuation = isContinuationTurn(t);
                   const turnDecision = decisionForTurn(t, takeovers);
-                  const turnSubtasks: Subtask[] = [];
+                  const anchored: Subtask[] = [];
                   const seenSub = new Set<number>();
                   for (const s of t.subtasks || []) {
                     const live = queue.tasks[s.id] || s;
                     if ((live.anchor_message_id || live.message_id) === t.id) {
-                      turnSubtasks.push(live);
+                      anchored.push(live);
                       seenSub.add(live.id);
                     }
                   }
                   for (const s of Object.values(queue.tasks)) {
                     if (s.anchor_message_id === t.id && !seenSub.has(s.id)) {
-                      turnSubtasks.push(s);
+                      anchored.push(s);
                       seenSub.add(s.id);
                     }
                   }
                   if (t.subtask_id && !seenSub.has(t.subtask_id)) {
                     const live = queue.tasks[t.subtask_id];
                     if (live && (live.anchor_message_id || live.message_id) === t.id) {
-                      turnSubtasks.push(live);
+                      anchored.push(live);
                       seenSub.add(live.id);
                     }
                   }
+                  const turnSubtasks = anchored.filter(s => !covered.has(s.id));
                   const subtaskRefs = new Map(
                     (t.subtask_refs || [])
                       .filter(ref => (queue.tasks[ref.id]?.anchor_message_id || ref.anchor_message_id) !== t.id)
@@ -3654,7 +3653,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                       }
                     >
                       {show && !t.attention_cards?.length && <time>{timestamp}</time>}
-                      {isContinuation && <ContinuationBanner turn={t} />}
+                      {isContinuation && !t.continuation_meta?.subtasks.length && <ContinuationBanner turn={t} />}
                       {t.attention_cards && <AttentionCards cards={t.attention_cards} timestamp={timestamp} />}
                       {!isContinuation && !isCallback && !isUiCardOnly && (
                         <div className="mine-row">
@@ -3740,7 +3739,8 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               act={(action, body) => mutate(`subtasks/${t.callback_subtask_id}/${action}`, body ?? {}, "POST")}
                             />
                           )}
-                          {t.continuation_meta?.subtasks.filter(task => !task.has_callback).map(task => (
+                          <PlanChain turn={t}>
+                          {t.continuation_meta?.subtasks.map(task => (
                             <CallbackDelivery key={task.id} id={task.id} meta={task.callback_meta}
                               executionLabel={tr("查看 #{0} 执行轨迹", task.id)}
                               reportPath={task.report_path} reportChars={task.report_chars}
@@ -3751,20 +3751,23 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                               act={(action, body) => mutate(`subtasks/${task.id}/${action}`, body ?? {}, "POST")}
                             />
                           ))}
+                          </PlanChain>
                           {turnDecision && (
-                            <DecisionCard
+                            <DecisionList card={turnDecision} id={t.id} turns={turns} states={decisions.states}>
+                            {submitting => <DecisionCard
                               turnId={t.id}
                               decision={turnDecision}
                               disabled={
                                 changing || isStreaming ||
                                 (!(turnDecision.attention_source || turnDecision.budget_pause) && (!model || (exhausted && !canFallback)))
                               }
-                              submitting={submittingDecisionId === t.id || dismissingDecisionId === t.id}
+                              submitting={submitting}
                               onSubmit={(text, decision_reply) =>
                                 send({ text, decision_reply })
                               }
                               onDismiss={(mode) => void closeDecision(t.id, mode)}
-                            />
+                            />}
+                            </DecisionList>
                           )}
                           {!!t.ui_cards?.length && (
                             <div className="pvc-ui-cards" aria-label={tr("插件看板")}>
@@ -4914,7 +4917,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           )}
         </section>
       </ModalDialog>
-      {ready && inboxOpen && <PendingInboxDrawer
+      {ready && inboxOpen && <PendingInboxDrawer submitting={decisions.states}
         items={inbox.items} receipts={inbox.receipts} proposalCount={inbox.proposal_count}
         clientId={nekoClientId()}
         pluginNames={Object.fromEntries((pluginDirectory.catalog?.items ?? []).map(({ manifest }) => [manifest.id, manifest.name]))}
