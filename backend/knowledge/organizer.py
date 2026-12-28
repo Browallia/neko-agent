@@ -247,18 +247,14 @@ def compile_subtask_closeout_to_wiki(tid: int) -> dict | None:
     """Distill a completed subtask's <closeout> into wiki_pages + memory/wiki + notes/index.md via aux_llm."""
     with storage.database() as db:
         row = db.execute(
-            """SELECT s.id, s.message_id, s.anchor_message_id, s.title, s.status,
-                      s.result, s.report_path, s.runner_meta,
-                      m.domain AS domain
+            """SELECT s.message_id, s.anchor_message_id, s.title, s.status,
+                      s.result, s.report_path, s.runner_meta
                FROM subtasks s
-               LEFT JOIN messages m ON m.id = coalesce(s.anchor_message_id, s.message_id)
                WHERE s.owner='main' AND s.local_analysis=0 AND s.id=?""",
             (tid,),
         ).fetchone()
         if not row or row["status"] != "done":
             return None
-        active_slugs = [s["slug"] for s in semantic_router.active_spaces(db)]
-        domain = row["domain"] if row["domain"] in active_slugs else next(iter(active_slugs), None)
 
     from backend.runtime import closeout
 
@@ -278,7 +274,7 @@ def compile_subtask_closeout_to_wiki(tid: int) -> dict | None:
 
     with storage.database() as db:
         return wiki_pipeline.ingest_to_wiki(db, wiki_pipeline.WikiIngestRequest(
-            kind="subtask", space_slug=domain, title=row["title"], content=content,
+            kind="subtask", title=row["title"], content=content,
             message_id=row["anchor_message_id"] or row["message_id"],
             subtask_id=tid, report_path=row["report_path"], closeout=co or {},
         ))
