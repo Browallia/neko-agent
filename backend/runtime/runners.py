@@ -132,11 +132,15 @@ _DEFAULT_EXECUTE_BOUNDARY = (
     "\n若本任务属于阶段性验证/冒烟/PoC/试跑且已达成预期、存在明确下一阶段，"
     "请在 <closeout> 的 next 字段列出 1–2 个具体可执行短动作；一次性终态交付则省略 next。"
 )
+_ANALYSIS_MODES = READ_ONLY_TASK_MODES | {"research"}
 _ANALYSIS_CLOSEOUT_NOTE = (
     "status / blocker_kind 描述本任务报告是否交付完整，不描述评审对象能否合入。"
     "目标分支的 P0/P1 缺陷和合入风险写入 answer / pitfalls / next；报告完整时填 done / none。"
     "只有关键输入不可访问或要求的制品无法产出等实际交付残缺时，才填 partial / blocked 并注明阻塞类型。"
-    "物理 read-only 沙箱禁止写盘（含 /tmp），无需强跑依赖临时文件的 pytest；"
+    "仓库只读：禁止修改业务仓库、改库、git commit、git push 或重启服务。"
+    "完全访问（danger-full-access）下可读取 HTML/CSS、调用本机 Playwright/Chromium 渲染，"
+    "仅在 /tmp 写入临时脚本、截图和报告；遵守联网设置。"
+    "若处于物理 read-only 沙箱则禁止写盘（含 /tmp），无需强跑依赖临时文件的 pytest；"
     "可改用 ruff --no-cache、确实不写盘的 tsc --noEmit 或内存断言。"
     "预期的 pytest 未运行如实记入 verified，不等同于验证失败；必要验证无法完成且影响交付时仍须标记阻塞。"
 )
@@ -152,7 +156,7 @@ _DESIGN_CONTRACT = (
 )
 _REVIEW_CONTRACT = (
     "## 只读代码评审契约（task_mode=review）\n"
-    "1. 严禁修改任何文件，仅输出基于真实文件路径与行号的实证问题。\n"
+    "1. 严禁修改仓库文件，仅输出基于真实文件路径与行号的实证问题。\n"
     "2. 按严重度（P0/P1/P2）聚焦正确性、并发与竞态、边界异常、安全权限、性能/缓存退化与测试缺口。"
     "\n3. 物理 read-only 沙箱可能限制系统调用、守护进程 IPC 和端口监听；例如 macOS Seatbelt 可拦截 IPC，"
     "Linux 受限沙箱可能无法绑定端口或访问外部受限服务。验证受此限制时，如实标注环境受限及证据，不得误报为代码 Bug。"
@@ -163,7 +167,7 @@ _REVIEW_CONTRACT = (
     "（如“修复 2 项 P1 后复审”或“合入目标分支”）；无后续动作则省略 next。"
 )
 _RESEARCH_CONTRACT = (
-    "研究边界：仅做只读检索、核验与归纳，未明确要求时勿改动仓库代码、禁止外发或擅自落盘独立总结文件。"
+    "研究边界：仅做只读检索、核验与归纳，禁止外发或擅自在仓库中落盘独立总结文件。"
     f"\n{_ANALYSIS_CLOSEOUT_NOTE}"
     "\n若调研已产出明确推荐方向或待拍板方案，请在 <closeout> 的 next 字段列出 1–3 个具体可执行短动作；"
     "纯知识检索或已完成问答则省略 next。"
@@ -199,23 +203,22 @@ def _full_access():
     return settings is not None and settings.full_access
 
 
-def subtask_sandbox(task: dict) -> str:
-    """Apply the worker policy first. Keep stricter legacy settings as a ceiling."""
-    mode = str(task.get("task_mode") or "execute").strip().lower()
-    if mode in READ_ONLY_TASK_MODES or mode == "research":
+def subtask_sandbox(task: dict, *, dsh=False) -> str:
+    """Resolve physical permissions independently of the repository edit contract."""
+    if task.get("_lead") or task.get("auxiliary") or task.get("local_analysis"):
         return "read-only"
-    if _full_access() and not task.get("_lead"):
+    if _full_access():
         return "danger-full-access"
-    if task.get("_isolated_checkout") and config.CODEX_SANDBOX == "danger-full-access":
+    mode = str(task.get("task_mode") or "execute").strip().lower()
+    if task.get("main") or mode in _ANALYSIS_MODES:
+        return "read-only"
+    if (dsh or task.get("_isolated_checkout")) and config.CODEX_SANDBOX == "danger-full-access":
         return "workspace-write"
     return config.CODEX_SANDBOX
 
 
 def dsh_subtask_sandbox(task: dict) -> str:
-    if task.get("main") and not _full_access():
-        return "read-only"
-    configured = subtask_sandbox(task)
-    return "workspace-write" if configured == "danger-full-access" and not _full_access() else configured
+    return subtask_sandbox(task, dsh=True)
 
 
 def task_mode_contract(task_mode: str | None) -> str:
@@ -281,6 +284,9 @@ def build_followup_prompt(
         f"你正在继续处理后台子任务「{task['title']}」。请基于已有上下文直接执行用户的最新追加要求，输出清晰结论。\n\n"
         + closeout.CLOSEOUT_PROMPT_CONTRACT
     ]
+    mode = str(task.get("task_mode") or "execute").strip().lower()
+    if mode in _ANALYSIS_MODES:
+        parts.append(task_mode_contract(mode))
     dependency_digest = (task.get("_dependency_digest") or "").strip()
     if dependency_digest:
         parts.append(dependency_digest)
@@ -1103,12 +1109,17 @@ async def run_api_model(
     custom_tools = bool(entry and entry.descriptor.capabilities.supports_tools)
     if lead and entry and not custom_tools:
         return RunnerResult(text=None, error="所选模型不支持项目工具")
-    use_local_tools = (compat is not None or custom_tools and task.get('task_mode', 'execute') == 'execute') and not auxiliary and not lead
+    mode = str(task.get("task_mode") or "execute").strip().lower()
+    analysis = mode in _ANALYSIS_MODES
+    local_capable = compat is not None or custom_tools and (
+        mode == "execute" or (analysis and search_settings.full_access)
+    )
+    use_local_tools = local_capable and not auxiliary and not lead
     use_web_tools = search_settings.mode in ("auto", "builtin") and (not entry or custom_tools)
     use_plugin_tools = not auxiliary and not task.get("main") and (not entry or custom_tools) and bool(plugins.schemas())
     calls_tools = bool(lead) or use_local_tools or use_web_tools or use_plugin_tools
     attach_mcp = use_local_tools and registry is None
-    read_only = not task.get("main") and meta["sandbox"] == "read-only"
+    read_only = meta["sandbox"] == "read-only"
     if attach_mcp:
         development = not read_only and _code_worker(task)
         registry = create_local_tool_registry(
@@ -1117,8 +1128,10 @@ async def run_api_model(
             git_dir=task.get("_checkout_git_dir") if development else None,
         )
         if read_only:
-            for name in ("run_command", "write_file", "edit_file"):
-                registry.unregister(name)
+            registry.unregister("run_command")
+        if read_only or analysis:
+            registry.unregister("write_file")
+            registry.unregister("edit_file")
     if use_plugin_tools:
         registry = registry or ToolRegistry(workdir=workdir)
     from backend.agent.compaction import context_window
@@ -1141,6 +1154,7 @@ async def run_api_model(
     turn = RuntimeTurn(
         messages=messages,
         model=task["target_model"],
+        sandbox=meta["sandbox"],
         workdir=workdir,
         json_mode=bool(task.get("json_mode")),
         auxiliary=bool(task.get("auxiliary")),
@@ -1156,6 +1170,9 @@ async def run_api_model(
 
     def prepare_api(request, backend):
         nonlocal active_schemas
+        # Direct plugin calls and old snapshots may not include the worker contract.
+        if analysis and not lead and task_mode_contract(mode) not in request.system_prompt:
+            request = replace(request, system_static="\n\n".join([request.system_prompt, task_mode_contract(mode)]))
         prepared = prepare_turn(request, backend)
         schemas = request.tools if backend == "builtin" else [
             schema for schema in request.tools or []
@@ -1177,7 +1194,7 @@ async def run_api_model(
 
     async def complete():
         nonlocal reported
-        if attach_mcp and not read_only:
+        if attach_mcp and not read_only and not analysis:
             await mcp_tools.mount(registry)
         if use_plugin_tools:
             mount_plugin_tools(registry)
@@ -1496,9 +1513,7 @@ async def run_subtask(
     if provider in ("codex", "claude", "dsh") or runtime_registry.is_profile(provider):
         runner = run_codex if provider == "codex" or runtime_registry.is_profile(provider) else run_claude
         options = dict(on_step=on_step, on_delta=on_delta, control=control)
-        dsh_readonly = provider == "dsh" and str(task.get("task_mode") or "").strip().lower() in (
-            *READ_ONLY_TASK_MODES, "research"
-        )
+        dsh_readonly = provider == "dsh" and dsh_subtask_sandbox(task) == "read-only"
         if lead or (not task.get("main") and not dsh_readonly and plugins.schemas()):
             scope = {
                 "id": task.get("anchor_message_id") or task.get("message_id"),

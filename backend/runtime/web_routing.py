@@ -79,7 +79,7 @@ def backend_for(
     if mode == "off":
         return "off"
     if mode == "native":
-        return "off" if capability in ("no", False) else "native"
+        return "unavailable" if capability in ("no", False) else "native"
     if mode == "auto" and not rejected:
         if capability in ("yes", True):
             return "native"
@@ -98,7 +98,8 @@ def prepare_turn(turn: RuntimeTurn, backend: str) -> RuntimeTurn:
         dynamic_part = ""
     return replace(
         turn,
-        web_backend=backend,
+        # No provider web channel is not the same policy as disabling all web access.
+        web_backend="off" if backend == "unavailable" else backend,
         web_mcp=backend in ("builtin", "hybrid"),
         system_static=static_part,
         system_dynamic=dynamic_part,

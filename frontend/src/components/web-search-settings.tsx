@@ -80,7 +80,7 @@ export function WebSearchSettings({
           <option value="full_access">{tr("完全访问")}</option>
         </select>
       </label>
-      <p>{access === "full_access" ? tr("主会话和代码任务可执行本机命令，减少操作确认。仅在可信环境启用。调研和评审仍为只读。") : tr("代码任务在隔离工作树中执行，敏感操作需确认。主会话与子任务默认可以联网。")}</p>
+      <p>{access === "full_access" ? tr("仅在可信环境启用。主会话和子任务可执行本机命令，减少操作确认。调研、设计和评审也可用 Playwright 并写入 /tmp；不改仓库靠任务约定，而非只读沙箱。") : tr("代码任务在隔离工作树中执行，敏感操作需确认。主会话与子任务默认可以联网。")}</p>
       <label>
         <span>{tr("内置网页工具：内网与本机回环访问")}</span>
         <select value={local} onChange={event => setLocal(event.target.value)}>

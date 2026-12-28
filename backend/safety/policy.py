@@ -1075,11 +1075,29 @@ class PolicyEngine:
                            suggested_rule=None, summary="无法可靠判定命令的访问边界")
         if (not ctx and result.level != "L1") or decision.level == "L3":
             return result
+        # LocalTools runs commands with a private /tmp. Do not extend this exception
+        # to file tools, project leads, plugin/MCP calls or the working directory.
+        analysis_shell = False
+        online = False
+        if actor == "review" and name == "run_command" and source == "local" and adapter != "project":
+            from backend.core.storage import web_search_settings
+
+            settings = web_search_settings()
+            analysis_shell = settings.full_access
+            online = settings.mode != "off"
         operation = None
         if worker and (read or write or shell):
             root = _normalize_path(ctx.workdir or config.SUBTASK_WORKDIR)
-            if not root or any(not p or not _is_under(p, root) for p in [base, *targets]) or ((read or write) and not targets):
+            if not root or not base or not _is_under(base, root) or ((read or write) and not targets):
                 operation = "escape"
+            else:
+                for raw, target in zip(paths, targets, strict=True):
+                    if target and _is_under(target, root):
+                        continue
+                    if analysis_shell and target and raw.startswith("/tmp/") and _is_under(target, Path("/tmp").resolve()):
+                        continue
+                    operation = "escape"
+                    break
         if any(p and _is_credential_config_path(p) for p in targets):
             operation = "credential"
         if operation in ("escape", "credential"):
@@ -1089,7 +1107,7 @@ class PolicyEngine:
             operation = "write"
         if not operation and shell:
             cmd = str(args.get("command") or args.get("cmd") or "").strip()
-            if actor == "review" and (not re.fullmatch(r"(?:git (?:status|diff|log|show)|ls|pwd)(?: [\w./-]+)*", cmd)
+            if actor == "review" and not analysis_shell and (not re.fullmatch(r"(?:git (?:status|diff|log|show)|ls|pwd)(?: [\w./-]+)*", cmd)
                                       or ".." in cmd or " /" in cmd):
                 operation = "write"
             elif re.search(r"\b(?:systemctl|launchctl|deploy|reboot)\b", cmd):
@@ -1111,6 +1129,8 @@ class PolicyEngine:
             operation = "deploy"
         if worker and decision.category == "outbound" and operation != "push":
             operation = "outbound"
+        if analysis_shell and operation == "new_domain" and online and result.level == "L0":
+            return result
         # Never relax intrinsic L3, worker containment, read-only roles or plugin grants.
         if (ctx and actor != "review" and adapter != "project" and source != "mcp"
                 and operation not in ("escape", "credential") and (operation or result.level != "L0")

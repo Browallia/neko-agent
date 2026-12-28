@@ -30,6 +30,32 @@ def test_matrix_and_canonical_boundary(tmp_path):
         assert policy.evaluate("write_file", {"path": "x"}, cwd=str(repo)).level == "L3"
 
 
+def test_analysis_commands_follow_host_permissions(memory_trust_home, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    policy = get_policy_engine()
+    ctx = SafetyContext(scope_type="subtask", workdir=str(repo), task_mode="research")
+
+    def command(text, **kwargs):
+        return policy.evaluate("run_command", {"command": text}, **kwargs).level
+
+    with safety_context(ctx):
+        assert command("node /tmp/render.js") == "L3"
+        storage.set_settings({"execution_permission_mode": "full_access", "web_search_mode": "builtin"})
+        for role in ("design", "review", "research"):
+            ctx.task_mode = role
+            assert command("node /tmp/render.js") == "L0"
+            assert command("python render.py") == "L0"
+            assert command("curl https://example.org/") == "L0"
+            for text in ("git commit", "git push", "systemctl restart demo", "cat ../other", "cat /etc/passwd"):
+                assert command(text) == "L3"
+            assert command("node /tmp/render.js", source="mcp") == "L3"
+            assert command("node /tmp/render.js", adapter="project") == "L3"
+            assert policy.evaluate("write_file", {"path": "x"}).level == "L3"
+        storage.set_settings({"web_search_mode": "off"})
+        assert command("curl https://example.org/") == "L3"
+
+
 def test_action_binding_and_revoke(memory_trust_home):
     broker = ApprovalBroker()
     args = {"action": "delete", "slug": "abc"}

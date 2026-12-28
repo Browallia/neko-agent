@@ -8,6 +8,7 @@ import pytest
 
 from backend.agent import tools
 from backend.core import storage
+from backend.core.web_search_config import WebSearchConfig
 from backend.runtime import closeout, runners, subtask_review, subtasks
 from backend.runtime.adapters import agy, codex, dsh_config
 from backend.runtime.adapters.base import RuntimeTurn
@@ -123,19 +124,32 @@ def test_p0_04_followup_and_resume_fallback_keep_digest(harness):
 
 @P0
 @pytest.mark.parametrize("provider", PROVIDERS)
-def test_p0_05_task_mode_sandbox_persisted(harness, provider):
+@pytest.mark.parametrize("access", ["standard", "full_access"])
+def test_p0_05_task_mode_sandbox_persisted(harness, provider, access, monkeypatch):
+    settings = WebSearchConfig(mode="off", execution_permission_mode=access)
+    monkeypatch.setattr(storage, "web_search_settings", lambda: settings)
     for mode, expected in [
         ("execute", "danger-full-access"), ("design", "read-only"),
         ("review", "read-only"), ("research", "read-only"),
     ]:
         tid = harness.dispatch(target_provider=provider, task_mode=mode)
         asyncio.run(harness.step_subtask())
-        if provider == "dsh":
-            expected = "read-only" if mode == "research" else (
-                "workspace-write" if mode == "execute" else expected
-            )
-        if provider != "deepseek":
-            assert harness.adapters[provider].turns[-1].sandbox == expected
+        if settings.full_access:
+            expected = "danger-full-access"
+        elif provider == "dsh" and mode == "execute":
+            expected = "workspace-write"
+        turn = harness.adapters[provider].turns[-1]
+        assert turn.sandbox == expected
+        if provider == "deepseek":
+            names = {tool["function"]["name"] for tool in turn.tools or []}
+            if mode != "execute":
+                assert ("run_command" in names) == settings.full_access
+                assert not names.intersection({"edit_file", "write_file"})
+        else:
+            assert turn.allow_native_tools
+            if mode != "execute":
+                assert "Playwright/Chromium" in turn.user_text and "/tmp" in turn.user_text
+                assert "禁止修改业务仓库" in turn.user_text
         # API runtimes do not expose a physical CLI sandbox but persist the policy.
         assert metadata(harness.row(tid))["sandbox"] == expected
 

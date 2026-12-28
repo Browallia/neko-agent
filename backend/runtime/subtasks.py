@@ -4021,7 +4021,7 @@ async def execute(task: dict):
                 "只做本地交付，不推送或发布。若提交受限，保留修改并说明。"
             )
             if task.get("task_mode") != "execute":
-                note = "本轮只读核验交接工作树，不修改文件、分支或共享 Git 配置。"
+                note = "本轮只读核验交接工作树，不修改仓库文件、分支或共享 Git 配置。"
             task["prompt"] = note + "\n" + task["prompt"]
             if msgs and msgs[0]["role"] == "system":
                 msgs[0] = {**msgs[0], "content": msgs[0]["content"] + "\n" + note}

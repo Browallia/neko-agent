@@ -84,7 +84,7 @@ To keep main-chat latency low while preserving continuity across weeks and topic
 
 ### Execution, network access and limits
 
-- **Permissions**: In `standard` mode (default), the host runs L0 actions automatically, asks for light confirmation at L1, requires explicit approval at L2 and blocks L3. Each L2 action token is valid once for the approved resource and arguments. Enable `full_access` only on trusted devices. Host L3 blocks and read-only research and review still apply.
+- **Permissions**: In `standard` mode (default), the host runs L0 actions automatically, asks for light confirmation at L1, requires explicit approval at L2 and blocks L3. Each L2 action token is valid once for the approved resource and arguments. Enable `full_access` only on trusted devices. Host L3 blocks still apply. Research, design and review can use local tools and write to `/tmp`; task instructions, not a read-only sandbox, prohibit repository changes.
 - **Network**: Main chat and workers have network access by default. Built-in `web_tools` support proxy Fake-IP addresses (`198.18.0.0/15`). For private networks and loopback, choose `off`, `allowlist` or `allow_all`. Cloud metadata stays blocked.
 - **Attachments and usage**: Each attachment can be up to 30 MiB. The browser tries to compress JPEG/PNG images over 4 MiB. Context rotates at 70% of the model window by default; reset a saved cap to automatic in Settings. Default daily background, watch and notification limits and per-run Dreaming budgets have tripled. Saved custom limits are preserved.
 

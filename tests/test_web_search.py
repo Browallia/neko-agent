@@ -68,7 +68,7 @@ def test_search_settings_precedence_and_secrets(monkeypatch, tmp_path):
         ("auto", True, "native"),
         ("auto", False, "builtin"),
         ("native", True, "native"),
-        ("native", False, "off"),
+        ("native", False, "unavailable"),
         ("builtin", True, "builtin"),
         ("builtin", False, "builtin"),
         ("off", True, "off"),
@@ -364,14 +364,20 @@ def test_private_network_policy_and_redirect(monkeypatch):
 
 def test_execution_mode_persists_across_roles(memory_trust_home):
     from backend.api.settings import update_settings
-    from backend.runtime.runners import subtask_sandbox
-    update_settings(SettingsPatch(execution_permission_mode='full_access'))
-    assert storage.web_search_settings().full_access
-    for role in ('design','review','research'):
-        assert subtask_sandbox({'task_mode':role})=='read-only'
-    assert subtask_sandbox({'task_mode':'execute','_isolated_checkout':True})=='danger-full-access'
-    update_settings(SettingsPatch(execution_permission_mode='standard'))
-    assert subtask_sandbox({'task_mode':'execute','_isolated_checkout':True})!='danger-full-access'
+    from backend.runtime.runners import dsh_subtask_sandbox, subtask_sandbox
+
+    for permission, expected in (("full_access", "danger-full-access"), ("standard", "read-only")):
+        update_settings(SettingsPatch(execution_permission_mode=permission))
+        assert storage.web_search_settings().execution_permission_mode == permission
+        for resolve in (subtask_sandbox, dsh_subtask_sandbox):
+            for role in ("design", "review", "research", " Research "):
+                assert resolve({"task_mode": role}) == expected
+                assert resolve({"task_mode": role, "_isolated_checkout": True}) == expected
+            assert resolve({"main": True}) == expected
+            for flag in ("_lead", "auxiliary", "local_analysis"):
+                assert resolve({flag: True, "task_mode": "review"}) == "read-only"
+            isolated = resolve({"task_mode": "execute", "_isolated_checkout": True})
+            assert (isolated == "danger-full-access") == (permission == "full_access")
 
 
 @pytest.mark.parametrize("external", ["198.18.0.4", "1.1.1.1"])

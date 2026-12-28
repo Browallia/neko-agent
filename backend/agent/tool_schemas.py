@@ -77,7 +77,7 @@ TOOLS = [
                         "type": "string",
                         "enum": ["execute", "design", "review", "research"],
                         "description": (
-                            "Default execute; design and review are read-only."
+                            "Default execute; design, review and research must not change the repository."
                         ),
                     },
                     "task_kind": {
