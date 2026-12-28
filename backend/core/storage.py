@@ -646,6 +646,8 @@ def init():
         CREATE TABLE IF NOT EXISTS plugins(
             id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0,
             approved_digest TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS plugin_grants(
+            id TEXT PRIMARY KEY REFERENCES plugins(id) ON DELETE CASCADE, surface TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS plugin_delivery_log(
             plugin_id TEXT NOT NULL, channel_id TEXT NOT NULL, dedup_key TEXT NOT NULL,
             state TEXT NOT NULL, stamp REAL NOT NULL,

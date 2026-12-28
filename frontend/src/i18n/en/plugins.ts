@@ -199,6 +199,7 @@ export default {
   "插件页面独立运行，无法直接读取主界面或登录信息，也不能直接联网，但仍可使用 Neko 提供的本插件功能。": "This page can’t directly access Neko’s interface, sign-in information or the internet. It can still use features provided through Neko.",
   "仅改变界面外观，不运行后台程序，也不能联网。": "Only changes appearance. No background or network access.",
   "插件的后台程序会在 Neko 中运行，不受页面隔离限制。": "Background services run in Neko without the page’s isolation limits.",
+  "新增授权": "New grants",
   "插件申请的权限": "Requested permissions",
   "无": "None",
   "来源：": "Source: ",

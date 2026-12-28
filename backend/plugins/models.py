@@ -66,6 +66,8 @@ class Package:
     config: dict
     secrets: dict = field(repr=False)
     approved: bool = False
+    added_grants: list[str] = field(default_factory=list)
+    escalation: bool = False
     instance: PluginBase | None = None
     modules: PackageModules | None = None
     services: ServiceSupervisor | None = None

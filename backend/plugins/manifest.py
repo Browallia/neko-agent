@@ -1245,3 +1245,20 @@ def load_manifest(package: Path):
                 require(action["id"] not in action_ids, "插件动作 ID 重复")
                 action_ids.add(action["id"])
     return manifest
+
+
+def permission_surface(manifest):
+    """Use only the verified snapshot, never registry preview labels."""
+    grants = set(manifest.get("permissions", ()))
+    grants.update(f"capability:{name}" for name in manifest.get("capabilities", ()))
+    for tool in manifest.get("tools", ()):
+        grants.add(f"tool:{tool['name']}:{tool.get('risk_level', '')}:{tool.get('side_effect', '')}")
+    grants.update(f"hook:{hook['event']}" for hook in manifest.get("hooks", ()))
+    grants.update(f"webhook:{hook['endpoint']}" for hook in manifest.get("webhooks", ()))
+    if runtime := manifest.get("runtime"):
+        grants.add(f"runtime:{runtime['type']}")
+    return sorted(grants)
+
+
+def permission_diff(approved, manifest):
+    return sorted(set(permission_surface(manifest)) - set(approved))
