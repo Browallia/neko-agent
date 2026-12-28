@@ -131,11 +131,16 @@ def restart_info(request):
         restart = server_ctl.restart_status(config.ROOT / "runtime")
     except (OSError, ValueError):
         restart = {}
+    # A replacement may show verification progress, but must not expose the
+    # previous server's cancellable handle or revive a completed notice.
+    replacement_phase = restart.get("phase") if restart.get("new_pid") == os.getpid() else None
     if not runtime.same_instance(
         {"pid": restart.get("old_pid"), "started_at": restart.get("old_started_at")},
         {"pid": os.getpid(), "started_at": getattr(request.app.state, "started_at", None)},
     ):
         restart = {}
+    if restart and update_gate.paused(config.ROOT / "runtime"):
+        restart["phase"] = "CHECKPOINT_WAIT"
     pending = build_drift or schema_drift or restart_required or restart.get("status") in {"deferred_busy", "failed"}
     waiting = restart.get("status") in server_ctl.CANCELLABLE
     device_id = getattr(request.state, "device_id", None)
@@ -157,7 +162,7 @@ def restart_info(request):
         "disk_version": disk_version,
         "disk_schema_version": disk_schema,
         "schema_drift": schema_drift,
-        "restart_phase": restart.get("phase", "IDLE"),
+        "restart_phase": replacement_phase or restart.get("phase", "IDLE"),
         "restart_required": restart_required,
         "restart_status": {key: restart[key] for key in (
             "id", "status", "phase", "active_subtasks", "busy_reasons", "deadline_at", "error",
@@ -325,31 +330,32 @@ async def cancel_restart(request: Request):
     return result
 
 
-@router.post('/api/system/restart/checkpoint',status_code=202)
+@router.post("/api/system/restart/checkpoint", status_code=202)
 async def checkpoint_restart(request: Request):
     require_restart(request, cancelling=True)
     try:
         data = await request.json()
-        if not isinstance(data,dict) or data.get('confirmed') is not True:
-            raise ValueError('confirmation required')
-        update_gate.pause_at_checkpoint(config.ROOT/'runtime', data.get('id'))
-    except (ValueError,OSError,KeyError):
-        raise HTTPException(409,'请重新确认当前重启窗口') from None
-    events.publish('update_status')
-    return {'status':'checkpoint_wait'}
+        if not isinstance(data, dict) or data.get("confirmed") is not True:
+            raise ValueError("confirmation required")
+        update_gate.pause_at_checkpoint(config.ROOT / "runtime", data.get("id"))
+    except (ValueError, OSError, KeyError):
+        raise HTTPException(409, "请重新确认当前重启窗口") from None
+    events.publish("update_status")
+    return {"status": "checkpoint_wait"}
 
 
-@router.post('/api/system/restart/grant', status_code=201)
+@router.post("/api/system/restart/grant", status_code=201)
 def grant_worker_restart(request: Request, task_id: int, proposal_id: str):
     """Exchange an explicit option receipt for one short-lived worker restart."""
     from backend.core import storage
 
     require_restart(request)
     if not request.app.state.authorize_update(request):
-        raise HTTPException(403, '仅主机可授权子任务重启')
+        raise HTTPException(403, "仅主机可授权子任务重启")
     with storage.database() as db:
-        db.execute('BEGIN IMMEDIATE')
-        row = db.execute('''SELECT m.id FROM messages m JOIN subtasks t ON t.message_id=m.id
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            """SELECT m.id FROM messages m JOIN subtasks t ON t.message_id=m.id
           WHERE t.id=? AND t.owner='main' AND json_valid(m.decision)
           AND json_extract(m.decision,'$.proposal_id')=?
           AND json_extract(m.decision,'$.intent')='restart'
@@ -358,8 +364,16 @@ def grant_worker_restart(request: Request, task_id: int, proposal_id: str):
           AND json_extract(m.decision,'$.resolution.mode')='option'
           AND EXISTS (SELECT 1 FROM json_each(m.decision,'$.questions[0].options') opt
             WHERE json_extract(opt.value,'$.id')=json_extract(m.decision,'$.resolution.answers[0].option_id')
-              AND json_extract(opt.value,'$.action_id')='confirm')''',(task_id,proposal_id)).fetchone()
-        if not row or not db.execute('''INSERT OR IGNORE INTO approved_changes VALUES(?,?,unixepoch()+120)
-                RETURNING proposal_id''',(proposal_id,task_id)).fetchone():
-            raise HTTPException(409,'需要尚未使用的重启确认提案')
-    return {'proposal_id':proposal_id,'expires_in':120}
+              AND json_extract(opt.value,'$.action_id')='confirm')""",
+            (task_id, proposal_id),
+        ).fetchone()
+        if (
+            not row
+            or not db.execute(
+                """INSERT OR IGNORE INTO approved_changes VALUES(?,?,unixepoch()+120)
+                RETURNING proposal_id""",
+                (proposal_id, task_id),
+            ).fetchone()
+        ):
+            raise HTTPException(409, "需要尚未使用的重启确认提案")
+    return {"proposal_id": proposal_id, "expires_in": 120}

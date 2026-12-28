@@ -331,3 +331,54 @@ def test_idle_chitchat_does_not_request_proposal(batch_a_home, monkeypatch):
     with storage.database() as db:
         turn = storage.fetch_turn(db, mid)
         assert turn["turn_outcome"] == "answered" and not turn.get("decision")
+
+
+@pytest.mark.parametrize("failure", ["helper_lost", "lease_expired", "new_chat"])
+def test_restart_window_always_reopens_chat(batch_a_home, monkeypatch, failure):
+    from backend.core import events
+
+    path = batch_a_home / "runtime"
+    path.mkdir(exist_ok=True)
+    state = {
+        "id": "test-window",
+        "old_pid": 1,
+        "old_started_at": "s",
+        "change_lock": True,
+    }
+    server_ctl.update(path, state, "draining")
+    update_gate.change_lock(path, state["id"], seconds=15)
+    clock = [100.0]
+    monkeypatch.setattr(events, "monotonic", lambda: clock[0])
+    try:
+        assert events.set_draining(state["id"], True, ttl=15, reason="restart")
+        if failure == "helper_lost":
+            server_ctl.reconcile_status(path)
+            assert server_ctl.restart_status(path)["phase"] == "FAILED"
+        elif failure == "lease_expired":
+            clock[0] += 16
+        else:
+            server_ctl.cancel_restart(
+                path, {"pid": 1, "started_at": "s"}, state["id"], "new_chat"
+            )
+        assert not events.is_draining()
+        with events.activity("chat", start_work=True) as admitted:
+            assert admitted
+    finally:
+        events.set_draining(state["id"], False)
+        update_gate.change_lock(path, state["id"])
+
+
+def test_restart_checkpoint_phase_sequence(batch_a_home):
+    path = batch_a_home / "runtime"
+    path.mkdir(exist_ok=True)
+    state = {"id": "test-change"}
+    for status, phase in [
+        ("scheduled", "CHANGE_PENDING"),
+        ("draining", "CHECKPOINT_WAIT"),
+        ("stopping", "SWITCHING"),
+        ("verifying", "VERIFYING"),
+        ("rolling_back", "ROLLING_BACK"),
+        ("rolled_back", "FAILED"),
+    ]:
+        server_ctl.update(path, state, status)
+        assert server_ctl.restart_status(path)["phase"] == phase

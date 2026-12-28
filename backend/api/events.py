@@ -20,8 +20,10 @@ def replay(cursor):
             low, high = db.execute("SELECT min(revision),max(revision) FROM message_revisions").fetchone()
             if not high or cursor is None or not low - 1 <= cursor <= high:
                 return high or 0, []
-            return high, [row[0] for row in db.execute(
-                "SELECT DISTINCT message_id FROM message_revisions WHERE revision>?", (cursor,))]
+            # A large gap is handled by the normal history sync, not thousands of GETs.
+            changed = db.execute("SELECT DISTINCT message_id FROM message_revisions WHERE revision>? LIMIT 65",
+                                 (cursor,)).fetchall()
+            return high, [row[0] for row in changed] if len(changed) <= 64 else []
     except (OSError, sqlite3.Error):
         return 0, []
 
@@ -67,7 +69,7 @@ async def stream_events(request: Request = None):
                         return
                 sync = sync_event()
                 if request is not None:
-                    raw = request.headers.get("last-event-id", "")
+                    raw = request.headers.get("last-event-id", "") or request.query_params.get("last_event_id", "")
                     cursor = int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 19 else None
                     revision, changed = await asyncio.to_thread(replay, cursor)
                     sync.update(last_event_id=revision, changed_ids=changed)

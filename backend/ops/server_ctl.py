@@ -9,6 +9,7 @@ import re
 import select
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -153,7 +154,10 @@ def update(path, state, status, **changes):
                  phase=update_gate.PHASES.get(status, "FAILED"))
     runtime.write_json(path / "restart_status.json", state)
     if status in runtime.TERMINAL and state.get("change_lock"):
-        update_gate.change_lock(path, state["id"])
+        # A busy database cannot turn a verified switch into a failed one.
+        # The lease expires even if this cleanup or the helper itself dies.
+        with suppress(sqlite3.Error, OSError):
+            update_gate.change_lock(path, state["id"])
 
 
 def request(server, payload):
@@ -176,6 +180,8 @@ def validated_options(raw):
                                      or raw.get("force") or raw.get("force_kill")):
         raise RestartError("restart requires user approval; suggest a restart in the main chat")
     if triggered_by is not None:
+        if raw.get("delay") or raw.get("expected_version") or len(raw["proposal_id"]) > 128:
+            raise RestartError("worker approval covers only an immediate graceful restart")
         options.update(triggered_by_subtask_id=triggered_by, proposal_id=raw["proposal_id"])
     for key, maximum in (("wait_idle", 86400), ("delay", 86400), ("timeout", 3600)):
         value = raw[key]
@@ -219,7 +225,14 @@ async def handle_control(path, policy, reader, writer, app=None):
             or payload.get("started_at") != server["started_at"]
         ):
             raise RestartError("the server instance changed")
-        if payload.get("action") == "restart":
+        if payload.get("action") == "announce_switch":
+            state = restart_status(path)
+            if state.get("status") != "stopping" or state.get("id") != payload.get("id"):
+                raise RestartError("no matching switch in progress")
+            events.publish("server_restarting")
+            await asyncio.sleep(0.05)
+            response = {"status": "switching"}
+        elif payload.get("action") == "restart":
             tid = payload.get("triggered_by_subtask_id")
             if type(tid) is int and 0 < tid < 2**63:
                 # Untrusted worker input is a suggestion only. Only a fresh,
@@ -331,7 +344,7 @@ async def schedule(path, server, policy, options, *, app=None):
     if "triggered_by" in options:
         state["triggered_by"] = options["triggered_by"]
     try:
-        update_gate.change_lock(path, state["id"], repo=server.get("cwd"),
+        await asyncio.to_thread(update_gate.change_lock, path, state["id"], repo=server.get("cwd"),
                                 seconds=options["wait_idle"] + options["delay"] + 4 * options.get("timeout", 30) + 30,
                                 worker=options.get("triggered_by_subtask_id"), proposal=options.get("proposal_id"))
         state["change_lock"] = True
@@ -347,7 +360,9 @@ async def schedule(path, server, policy, options, *, app=None):
                 start_new_session=True, close_fds=True, pass_fds=(fd,),
                 env={**os.environ, "_NEKO_RESTART_POLICY": json.dumps(policy)},
             )
-    except (OSError, ValueError, RestartError) as exc:
+    except (OSError, ValueError, RestartError, sqlite3.Error) as exc:
+        if not state.get("change_lock"):
+            raise RestartError("change unavailable or worker approval missing") from exc
         error = str(exc) if isinstance(exc, RestartError) else "could not launch restart helper"
         update(path, state, "failed", error=error)
         raise RestartError(error) from exc
@@ -686,6 +701,9 @@ def restart_with_lease(client, path, old, state, options, policy, rollback, expe
             expected_version=version, rollback_verification=rolled_back,
         )
         if policy[0] == "hook":
+            if runtime.has_identity(reference):
+                with suppress(OSError, ValueError, RestartError):
+                    request(reference, {"action": "announce_switch", "id": state["id"]})
             run_hook(policy[1], old, timeout)
         elif runtime.has_identity(reference):
             request(reference, {"action": "stop", "id": state["id"]})

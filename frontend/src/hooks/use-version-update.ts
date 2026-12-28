@@ -243,7 +243,7 @@ export function useVersionUpdate(
   const prepareUpdate = canPrepareUpdate(info, latest);
   const restartKey = JSON.stringify([restart?.id, restart?.status, info?.disk_build_id, info?.disk_version, info?.disk_schema_version]);
   const restartNotice = busy === "restart" ? tr("正在安排重启…")
-    : switching ? tr("正在重启，连接恢复后会自动继续。")
+    : switching ? tr("正在重启，连接恢复后会自动继续。") + (restart?.phase ? ` · ${restart.phase}` : "")
     : waiting ? tr("正在等待当前工作完成后重启")
       + (restart.active_subtasks ? tr("（还有 {0} 项任务进行中）", restart.active_subtasks) : "")
       + (restart.phase ? ` · ${restart.phase}` : "")
@@ -262,7 +262,7 @@ export function useVersionUpdate(
 
   return {
     info, latest, busy, checked,
-    restartNotice, restartNeeded,
+    restartNotice, restartNeeded, switchingNow: reconnecting,
     restartError,
     canCancelRestart: Boolean((info?.can_cancel_restart ?? info?.can_restart) && waiting && !switching),
     restartLabel: restartNeeded && info?.can_restart && !waiting && !switching && !updating && !prepareUpdate
