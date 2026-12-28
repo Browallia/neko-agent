@@ -3266,9 +3266,11 @@ def claim(exclude_ids: tuple[int, ...] = ()):
 
 def _claim(exclude_ids, settled):
     with database() as db:
-        db.execute("BEGIN IMMEDIATE")
         excluded = ",".join("?" for _ in exclude_ids)
         skip = f"AND candidate.id NOT IN ({excluded})" if exclude_ids else ""
+        if not db.execute(f"SELECT 1 FROM subtasks candidate WHERE status='queued' {skip} LIMIT 1",
+                          exclude_ids).fetchone() or not storage.begin_scheduler_write(db):
+            return None
         last_id = 0
         while True:
             queued_rows = db.execute(

@@ -1,7 +1,7 @@
 import re
 from datetime import date, datetime, timedelta
 
-from backend.core import events
+from backend.core import events, storage
 from backend.core.storage import database, propose_memory
 
 POLL_SECONDS = 30
@@ -219,7 +219,8 @@ def dispatch_due(now: datetime):
     timestamp = now.isoformat(timespec="seconds")
     since = (now - CATCH_UP).isoformat(timespec="seconds")
     with database() as db:
-        db.execute("BEGIN IMMEDIATE")
+        if not storage.begin_scheduler_write(db):
+            return
         candidates = db.execute(
             """SELECT t.source_msg_id AS task_id, t.due_at, t.summary, m.content, m.domain
                FROM tasks t JOIN messages m ON m.id=t.source_msg_id

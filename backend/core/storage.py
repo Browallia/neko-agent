@@ -1,9 +1,11 @@
 import json
 import logging
 import os
+import random
 import re
 import sqlite3
 import tempfile
+import time
 from collections.abc import Callable
 from contextlib import closing, contextmanager
 from datetime import date
@@ -152,6 +154,28 @@ class Connection(sqlite3.Connection):
 
     def notify_domain(self, event, data):
         self.domain_notifications.append((event, data))
+
+
+def begin_scheduler_write(db):
+    """Retry only lock acquisition, never replay side effects or a partial claim."""
+    previous = db.execute("PRAGMA busy_timeout").fetchone()[0]
+    db.execute("PRAGMA busy_timeout=400")
+    try:
+        for attempt in range(5):
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                if attempt:
+                    telemetry.record_event("sqlite_scheduler_busy", db)
+                return True
+            except sqlite3.OperationalError as error:
+                if getattr(error, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                logger.warning("sqlite_scheduler_busy attempt=%d", attempt + 1)
+                if attempt < 4:
+                    time.sleep(random.uniform(0.04, 0.08) * 2**attempt)
+        return False
+    finally:
+        db.execute(f"PRAGMA busy_timeout={previous}")
 
 
 @contextmanager
