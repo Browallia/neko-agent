@@ -10,6 +10,7 @@ export default {
   "剩余": "Time left:",
   "收起命令预览": "Collapse preview",
   "展开完整预览": "Show full preview",
+  "沙箱外执行命令": "Run a command outside the sandbox",
   "可撤销：": "Can be undone: ",
   "否": "No",
   "是": "Yes",

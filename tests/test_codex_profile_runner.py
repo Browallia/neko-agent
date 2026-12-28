@@ -246,6 +246,8 @@ def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch
                         "prompt": "test",
                         "workdir": str(tmp_path),
                         "task_mode": mode,
+                        # The host binds every code/execute attempt to an isolated checkout.
+                        "_isolated_checkout": development,
                         "id": 33 if development else None,
                         "task_kind": "code",
                         "attempt": 1,

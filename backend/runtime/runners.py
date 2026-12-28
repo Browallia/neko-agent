@@ -39,6 +39,7 @@ from backend.runtime.adapters.base import READ_ONLY_TASK_MODES as READ_ONLY_TASK
 from backend.runtime.adapters.base import RunnerResult as RunnerResult
 from backend.runtime.adapters.openai_compat import OpenAICompatAdapter
 from backend.runtime.adapters.process import subtask_env, wait_or_cancel
+from backend.runtime.development import effective_workdir as _safe_workdir
 from backend.runtime.lead import GUIDANCE, LeadTurn
 from backend.runtime.local_tools import (
     TOOL_ERROR_PREFIX,
@@ -112,31 +113,6 @@ def _builtin_routes() -> dict[str, list[str]]:
     return models
 
 
-def _safe_workdir(requested: str | None) -> str:
-    """Only an omitted workdir may select the configured default or project root."""
-    if requested is None:
-        default = Path(config.SUBTASK_WORKDIR).expanduser()
-        return str(default.resolve() if default.is_dir() else config.PROJECT_ROOT)
-
-    # This is an environment failure, not a model failure eligible for failover.
-    failure = "执行环境无法使用指定的工作目录（workdir），已停止执行"
-    if not isinstance(requested, str) or not requested.strip():
-        raise RuntimeFailure(f"{failure}：路径必须是非空字符串")
-    try:
-        # Whitespace can be part of a filename; stripping it could select a different repo.
-        candidate = Path(requested).expanduser()
-        if not candidate.is_dir():
-            raise NotADirectoryError
-        resolved = candidate.resolve(strict=True)
-        if not os.access(resolved, os.R_OK | os.X_OK):
-            raise PermissionError
-    except (FileNotFoundError, NotADirectoryError) as exc:
-        raise RuntimeFailure(f"{failure}：路径不存在或不是目录") from exc
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise RuntimeFailure(f"{failure}：请检查路径及访问权限") from exc
-    return str(resolved)
-
-
 def _runner_workdir(task: dict) -> str | RunnerResult:
     try:
         return _safe_workdir(task.get("workdir"))
@@ -197,7 +173,7 @@ def _code_worker(task: dict) -> bool:
     return bool(
         ctx.scope_type == "subtask" and ctx.subtask_id and ctx.subtask_id == task.get("id")
         and ctx.subtask_attempt and ctx.subtask_attempt == task.get("attempt")
-        and ctx.workdir and os.path.isabs(ctx.workdir) and ctx.workdir == task.get("workdir")
+        and _safe_workdir(ctx.workdir) == _safe_workdir(task.get("workdir"))
         and task.get("task_kind") == "code" and task.get("task_mode") == "execute"
         and not task.get("main")
     )
@@ -206,8 +182,6 @@ def _code_worker(task: dict) -> bool:
 def subtask_sandbox(task: dict) -> str:
     """Apply the worker policy first. Keep stricter legacy settings as a ceiling."""
     mode = str(task.get("task_mode") or "execute").strip().lower()
-    if _code_worker(task) and mode == "execute" and config.CODEX_SANDBOX == "danger-full-access":
-        return "workspace-write"
     if mode in READ_ONLY_TASK_MODES or mode == "research":
         return "read-only"
     if task.get("_isolated_checkout") and config.CODEX_SANDBOX == "danger-full-access":
@@ -1114,9 +1088,11 @@ async def run_api_model(
     attach_mcp = use_local_tools and registry is None
     read_only = not task.get("main") and meta["sandbox"] == "read-only"
     if attach_mcp:
+        development = not read_only and _code_worker(task)
         registry = create_local_tool_registry(
             workdir, {**_cli_env(), **subtask_env(None if task.get("main") else task.get("id"))},
-            development=bool(_code_worker(task) and not read_only),
+            development=development,
+            git_dir=task.get("_checkout_git_dir") if development else None,
         )
         if read_only:
             for name in ("run_command", "write_file", "edit_file"):
