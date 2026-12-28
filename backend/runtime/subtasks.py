@@ -1149,8 +1149,8 @@ def send_message(
             raise HTTPException(409, '本机触发分析不接受追加指令')
         if row["status"] == "paused_budget":
             if row["owner"] != "main":
-                raise HTTPException(409, "任务已达到运行上限，额度恢复后请重试。")
-            raise HTTPException(409, "任务已达到运行上限，请先在主聊天的确认卡中选择继续或停下。")
+                raise HTTPException(409, f"任务{budget_guard.LIMIT_NOTICE}，额度恢复后请重试。")
+            raise HTTPException(409, f"任务{budget_guard.LIMIT_NOTICE}，请先在主聊天的确认卡中选择继续或停下。")
         if row["owner"] != "main" and row["status"] == "waiting_approval":
             raise HTTPException(409, "任务正在等待安全确认。")
         if emit_deferred_callback(db, tid):
@@ -2625,6 +2625,7 @@ def finish(
             db, "subtask", row["target_provider"], tier,
             pipeline=budget_guard.pipeline_for_task(db, row), execution=execution, steps=steps,
             reported=0 if api_calls else reported, estimated=0 if api_calls else estimated,
+            usage=None if api_calls else meta,
         )
         # A resumed attempt can finish without a closeout of its own.
         merged_meta.pop("closeout", None)
@@ -4010,6 +4011,7 @@ async def execute(task: dict):
                     db, "subtask", row["target_provider"], tier, pipeline=row["pipeline_key"],
                     execution=f"subtask:{tid}:{attempt}", steps=budget_guard.task_steps(db, row),
                     reported=reported if tier == "cli_subscription" else None,
+                    usage=meta if tier == "cli_subscription" else None,
                 )
                 retry_context = _json_object(row["retry_context"])
                 if checkpoint:
@@ -4019,7 +4021,7 @@ async def execute(task: dict):
                 if row["native_session_id"]:
                     retry_context["budget_resume_session"] = True
                 retry_context["handoff_prompt"] = _handoff_prompt(
-                    db, row, "已达到后台运行上限", result, live_output,
+                    db, row, budget_guard.LIMIT_NOTICE, result, live_output,
                 )
                 budget_guard.pause_task(db, row, pause_hit, retry_context=retry_context)
         return

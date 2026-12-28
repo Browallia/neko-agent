@@ -24,6 +24,7 @@ from backend.plugins.modules import PluginGeneration
 from backend.plugins.sdk import PluginBase, RuntimeExecutionPort
 from backend.runtime import app_mcp, budget_guard, session_input, subtasks
 from backend.runtime.adapters import RuntimeFailure, RuntimeTurn
+from backend.runtime.adapters.base import RunnerResult
 from backend.runtime.adapters.codex import CodexAppServerAdapter, _thread_id
 from backend.runtime.lead import (
     TASK_TOOLS,
@@ -385,6 +386,29 @@ def test_lead_task_calls_and_scoped_mcp(memory_trust_home, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("provider", "reported"), [("codex", 1000), ("claude", 50)])
+def test_lead_subscription_turn_discounts_cached_input(memory_trust_home, provider, reported):
+    async def execute(*_):
+        return RunnerResult(text="完成", tokens=reported, meta={
+            "input_tokens": 960, "cached_input_tokens": 950, "output_tokens": 40,
+        })
+
+    async def run():
+        access = access_for(manager.PluginManager(memory_trust_home))
+        port = RuntimeExecutionPort(executor=execute, _owners=access)
+        task = dict(owner_id="p", request_id=str(uuid4()), target_provider=provider, prompt="检查")
+        result = await port.run_turn(task, [], None, asyncio.Event())
+        assert result.text == "完成"
+
+    asyncio.run(run())
+    with storage.database() as db:
+        (row,) = db.execute(
+            """SELECT provider,tier,tokens,effective_tokens,cached_tokens FROM budget_ledger
+               WHERE scope='lead' AND runs=0"""
+        ).fetchall()
+    assert tuple(row) == (provider, "cli_subscription", reported, 145, 950)
+
+
 def test_lead_budget_and_approval_do_not_use_main(memory_trust_home, monkeypatch):
     monkeypatch.delenv("NEKO_BUDGET_GUARD_DISABLED", raising=False)
 
@@ -394,8 +418,10 @@ def test_lead_budget_and_approval_do_not_use_main(memory_trust_home, monkeypatch
         task = dict(owner_id="p", request_id=str(uuid4()), target_provider="codex", prompt="检查")
         with storage.database() as db:
             budget_guard.record(db, "subtask", "codex", "cli_subscription", runs=10000)
+            hit = budget_guard.check(db, "cli_subscription")
+            assert hit and hit.reason == "runs"
         result = await port.run_turn(task, [], None, asyncio.Event())
-        assert "运行上限" in result.error
+        assert result.error == budget_guard.LIMIT_NOTICE
         turn = LeadTurn(access, access.owner("p"), uuid4(), asyncio.Event(), memory_trust_home)
         policy, broker = get_policy_engine(), get_approval_broker()
         decision = policy.evaluate("mcp_example_write", {}, source="mcp", risk_hint="L2")

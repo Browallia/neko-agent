@@ -137,7 +137,6 @@ export default {
   "没能读到内容": "Couldn’t read content",
   "这次没能判断有没有变化": "Couldn’t tell if anything changed",
   "已达到这项盯梢的每日 AI 上限": "Daily AI limit reached for this watch",
-  "已达到后台用量上限": "Background limit reached",
   "检查已中断": "Check interrupted",
   "检查已结束": "Check complete",
   "还没检查过": "Not checked yet",

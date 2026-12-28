@@ -144,6 +144,9 @@ async def _collect_adapter(
                 elif ev.kind == "replace_text" and isinstance(ev.value, str):
                     chunks = [ev.value]
                 elif ev.kind == "usage":
+                    for key in ("input_tokens", "output_tokens", "cached_input_tokens"):
+                        if type(value := ev.meta.get(key)) is int:
+                            meta[key] = value
                     if isinstance(ev.value, int):
                         reported = ev.value
                     elif isinstance(ev.meta, dict) and isinstance(ev.meta.get("total_tokens"), int):
@@ -233,7 +236,7 @@ def complete(
     budget = budget_guard.dreaming_budget.get()
     for provider, mod, injected in candidates[:max_attempts]:
         reservation = None
-        text, tokens = "", None
+        text, tokens, meta = "", None, {}
         if budget is not None:
             tier = budget_guard.classify_billing_tier(provider, mod, adapter=injected)
             if budget.paused:
@@ -246,7 +249,7 @@ def complete(
                 hit = budget_guard.check(db, tier, dreaming=budget.key, action="call")
                 if hit is not None:
                     budget.hit = hit
-                    if hit.reason == "tokens" and tier == "metered_api":
+                    if hit.reason == "tokens" and tier != "local_free":
                         # A later local route can still run within the call limit.
                         budget.cloud_limit_hit = True
                         continue
@@ -284,7 +287,7 @@ def complete(
             logger.warning("辅助调用失败 (%s, %s)", provider, type(exc).__name__)
         finally:
             if reservation is not None:
-                budget_guard.settle_call(reservation, tokens, text)
+                budget_guard.settle_call(reservation, tokens, text, usage=meta)
     return {} if structured else ""
 
 

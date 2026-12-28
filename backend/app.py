@@ -1556,6 +1556,7 @@ def generate_events(turn, cloud, provider, *, images=()):
                         budget_guard.record(
                             db, "main", effective_provider, budget_guard.classify_billing_tier(effective_provider, model),
                             reported=telemetry.tokens_from_usage(runtime_trace.usage),
+                            usage=runtime_trace.usage,
                             estimated=budget_guard.estimate(prompt, answer or "".join(live_chunks)),
                         )
             except sqlite3.Error:
