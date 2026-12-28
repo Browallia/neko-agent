@@ -1489,8 +1489,8 @@ def test_pipeline_role_relay_with_shared_checkout(source, tmp_path, monkeypatch)
             with storage.database() as db:
                 subtasks.task_messages(db, node)
             assert f"report-{index-1}" in node["_dependency_digest"]
-        if index < 2:
-            subtasks.save_native_session(tid, 1, sid)
+        subtasks.save_native_session(tid, 1, sid)
+        assert subtasks.detail(tid)["resumed_from_subtask_id"] == (ids[index-2] if index >= 2 else None)
         with storage.database() as db:
             db.execute("UPDATE subtask_messages SET status='done' WHERE subtask_id=?", (tid,))
         finish(tid, result=f"report-{index}")
@@ -1499,7 +1499,15 @@ def test_pipeline_role_relay_with_shared_checkout(source, tmp_path, monkeypatch)
         turn = {"callback_subtask_id": ids[-1]}
         subtasks.relay.hydrate(db, [turn])
     assert list(turn["pipeline_nodes"]) == ids
-    assert turn["pipeline_nodes"][ids[-1]]["resume_from_subtask_id"] == ids[1]
+    last = turn["pipeline_nodes"][ids[-1]]
+    assert last["resume_from_subtask_id"] is None
+    assert last["resumed_from_subtask_id"] == ids[1]
+    assert last["pipeline_key"] == turn["pipeline_nodes"][ids[0]]["pipeline_key"]
+    for item in (subtasks.detail(ids[-1]), subtasks.execution(ids[-1])):
+        assert item["resumed_from_subtask_id"] == ids[1]
+        assert item["resumed_from_summary"]["summary"] == "report-1"
+        assert item["resumed_from_summary"]["status"] == "done"
+    assert subtasks.listing(before=None, limit=50)["items"][0]["resumed_from_subtask_id"] == ids[1]
     assert "session-1" not in json.dumps(turn)
 
 
@@ -1523,6 +1531,7 @@ def test_relay_boundaries_and_cold_fallback(source, change):
         with storage.database() as db:
             node = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
         assert node["native_session_id"] == "replacement"
+        assert subtasks.detail(tid)["resumed_from_subtask_id"] is None
     else:
         assert node["native_session_id"] is None
     assert node["resume_from_subtask_id"] is None
@@ -1560,7 +1569,8 @@ def test_relay_fanout_never_borrows_active_session(source):
     assert subtasks.claim()["native_session_id"] is None
 
 
-def test_relay_adapter_replaces_expired_session_before_execution(source, monkeypatch):
+@pytest.mark.parametrize("resumed", [True, False])
+def test_relay_adapter_confirms_or_replaces_session(source, monkeypatch, resumed):
     from backend.runtime.adapters import RuntimeEvent
 
     monkeypatch.setattr(subtasks, "resolve_route", lambda *_a, **_kw: ("codex", "test", None))
@@ -1572,7 +1582,7 @@ def test_relay_adapter_replaces_expired_session_before_execution(source, monkeyp
             sessions.append(turn.session_id)
             assert not turn.require_session
             assert "prior review" in turn.user_text
-            yield RuntimeEvent("session", "replacement", {"resumed": False})
+            yield RuntimeEvent("session", turn.session_id if resumed else "replacement", {"resumed": resumed})
             yield RuntimeEvent("delta", "done")
             yield RuntimeEvent("done")
 
@@ -1585,7 +1595,8 @@ def test_relay_adapter_replaces_expired_session_before_execution(source, monkeyp
     assert sessions == ["expired"], subtasks.detail(tid)["error"]
     result = subtasks.detail(tid)
     assert result["status"] == "done"
-    assert result["native_session_id"] == "replacement"
+    assert result["native_session_id"] == ("expired" if resumed else "replacement")
+    assert result["resumed_from_subtask_id"] == (parent if resumed else None)
     assert result["resume_from_subtask_id"] is None
 
 

@@ -1,5 +1,5 @@
 import { DecisionList, useDecisionList } from "./chat/DecisionList";
-import { aggregatePlans, drawerDeliveries, PlanChain } from "./chat/PlanChain";
+import { aggregatePlans, drawerDeliveries, livePipelines, PlanChain } from "./chat/PlanChain";
 import { spaceLabel } from "./i18n/format.ts";
 import { LanguagePicker } from "./components/language-picker";
 import { tr, getLocale, getLanguages, listenLanguages, setLanguages, subscribeLanguage, type LanguageSettings } from "./i18n/index.ts";
@@ -188,6 +188,7 @@ import { useVersionUpdate } from "./hooks/use-version-update";
 import { buildDrift, refreshProtected, requestBuildRefresh } from "./lib/update-client";
 import { BudgetSettings, type BudgetPreferences } from "./components/budget-settings";
 import { WebSearchSettings, type WebSearchPreferences } from "./components/web-search-settings";
+import { OpenTask } from "./components/task-lineage";
 import { SubtaskBoard } from "./components/subtask-board";
 import { groupBoardTasks, type BoardFilter } from "./lib/subtask-board";
 import {
@@ -1144,6 +1145,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
   });
 
   const tasks = useMemo(() => Object.values(queue.tasks), [queue.tasks]);
+  const runningPipelines = useMemo(() => livePipelines(tasks), [tasks]);
   const pendingCount = tasks.filter(pending).length;
   const pendingTaskTurnIds = useMemo(() => {
     const ids = new Set<number>();
@@ -3237,6 +3239,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
       data-neko-part="shell"
     >
       {wallpaperScope === "window" && <div className="neko-wallpaper" aria-hidden="true" />}
+      <OpenTask.Provider value={setInboxTask}>
       <OpenMarkdownArtifact.Provider value={openMarkdownArtifact}>
       {!locked && (
         <>
@@ -3746,6 +3749,9 @@ function App({ pairingError = "" }: { pairingError?: string }) {
                             />
                           ))}
                           </PlanChain>
+                          {runningPipelines.get(t.id)?.map(group => (
+                            <PlanChain key={group[0].pipeline_key} turn={t} nodes={group} />
+                          ))}
                           {turnDecision && (
                             <DecisionList card={turnDecision} id={t.id} turns={turns} states={decisions.states}>
                             {submitting => <DecisionCard
@@ -4921,7 +4927,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           open("Dreaming 记忆");
           setProposalJump(true);
         }} />}
-      {ready && inboxTask && <ExecutionDrawer id={inboxTask} source={queue.tasks[inboxTask]}
+      {ready && inboxTask && <ExecutionDrawer key={inboxTask} id={inboxTask} source={queue.tasks[inboxTask]}
         json={json} api={api} subscribe={subscribeEvents} blocked={changing}
         close={() => setInboxTask(undefined)} routes={allSubtaskRoutes}
         approvals={approvals.filter(item => item.subtask_id === inboxTask)} onResolveApproval={resolveApproval}
@@ -4935,6 +4941,7 @@ function App({ pairingError = "" }: { pairingError?: string }) {
           read={readMarkdownArtifact} close={() => openMarkdownArtifact("")} />
       )}
       </OpenMarkdownArtifact.Provider>
+      </OpenTask.Provider>
     </div>
   );
 }

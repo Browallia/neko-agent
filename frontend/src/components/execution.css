@@ -913,3 +913,21 @@ dialog.subtask-report-viewer[open] {
   background: color-mix(in srgb, var(--status-warn) 9%, var(--bg-surface));
 }
 .subtask-indicator.waiting_approval .subtask-pulse-dot, .exec-life-dot.waiting_approval { background: var(--status-warn); }
+
+.execution-heading { display: grid; min-width: 0; justify-items: start; }
+.execution-heading .execution-title { max-width: 100%; }
+.resume-link, .previous-conclusion button {
+  background: var(--accent-soft); color: var(--accent-primary); border-radius: var(--radius-sm);
+  font-size: 12px; font-weight: 600; padding: 4px 8px; line-height: 1.4; min-height: 30px;
+  max-width: 100%; overflow-wrap: anywhere;
+}
+.subtask-capsule > .resume-link { grid-column: 1 / -1; justify-self: start; margin: 0 8px 6px 30px; }
+.previous-conclusion { min-width: 0; border-block: var(--hairline); color: var(--text-secondary); font-size: 13px; }
+.previous-conclusion summary { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; }
+.previous-conclusion summary::-webkit-details-marker { display: none; }
+.previous-conclusion summary::after { content: '›'; font-size: 18px; }
+.previous-conclusion[open] summary::after { transform: rotate(90deg); }
+.previous-conclusion b { color: var(--accent-primary); }
+.previous-conclusion summary span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.previous-conclusion p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; margin: 0 0 8px; }
+.previous-conclusion button { margin-bottom: 8px; }

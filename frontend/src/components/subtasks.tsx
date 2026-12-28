@@ -2,6 +2,7 @@ import { readingSize } from "../i18n/format.ts";
 import { tr, getLocale } from "../i18n/index.ts";
 import { createPortal } from "react-dom";
 import "./execution.css";
+import { PreviousConclusion, ResumeLink, type TaskLineage } from "./task-lineage";
 import { DialogClose, ModalDialog, SheetHandle } from "./modal-dialog";
 import { effortLabel, type ProviderEfforts } from "./codex-effort";
 import type { SubscribeEvents } from "../hooks/use-events";
@@ -106,7 +107,7 @@ export function humanizeProgress(progress?: string | null): string {
   return raw;
 }
 
-export type Subtask = {
+export type Subtask = TaskLineage & {
   quota_fallback_from?: string;
   model_fallback?: SubtaskModelFallback;
   id: number;
@@ -747,6 +748,7 @@ export function TaskCard({
       </button>
       {board ? (isActive || status === "failed" || status === "cancelled" || task.report_path) &&
         <div className="board-actions">{actions}</div> : actions}
+      {task.resumed_from_subtask_id && <ResumeLink id={task.resumed_from_subtask_id} />}
       {task.model_fallback && <p className="subtask-note">{formatModelFallback(task.model_fallback)}</p>}
 
       {onResolveApproval && pendingApprovals.length > 0 && !expanded && (
@@ -1034,7 +1036,10 @@ export function ExecutionDrawer({
       <header className="execution-header" data-sheet-header>
         <SheetHandle />
         <div className="execution-title-wrap">
-          <strong className="execution-title">#{task.id} {task.title}</strong>
+          <div className="execution-heading">
+            <strong className="execution-title">#{task.id} {task.title}</strong>
+            {task.resumed_from_subtask_id && <ResumeLink id={task.resumed_from_subtask_id} />}
+          </div>
           <span className={"execution-status-pill " + task.status}>
             {task.waiting_auth ? tr("等待授权") : deliveryWarning(task) ?? statusLabels[task.status]}
           </span>
@@ -1131,6 +1136,7 @@ export function ExecutionDrawer({
               )}
             </section>
 
+            <PreviousConclusion task={task} />
             {task.workspace && <TaskWorkspace workspace={task.workspace} defaultOpen />}
             {task.quota_fallback_from && (
               <p className="subtask-note">

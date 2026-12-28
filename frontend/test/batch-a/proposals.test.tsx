@@ -2,7 +2,9 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, test } from "vitest";
 import { DecisionList, useDecisionList } from "../../src/chat/DecisionList";
-import { PlanChain, aggregatePlans, drawerDeliveries } from "../../src/chat/PlanChain";
+import { PlanChain, aggregatePlans, drawerDeliveries, livePipelines } from "../../src/chat/PlanChain";
+import { OpenTask, PreviousConclusion } from "../../src/components/task-lineage";
+import type { Subtask } from "../../src/components/subtasks";
 import type { Turn } from "../../src/lib/chat-types";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -46,7 +48,7 @@ test("one chain summary retains pending gates and hides historical callbacks", (
 test("relay groups plan hops once, keeps role sessions separate and drafts actions", () => {
   const tasks = [1, 2, 3, 4].map(id => ({
     id, status: "done", task_mode: id % 2 ? "execute" : "review", target_provider: "provider",
-    target_model: id % 2 ? "model-a" : "model-b", resume_from_subtask_id: id > 2 ? id - 2 : null,
+    target_model: id % 2 ? "model-a" : "model-b", resumed_from_subtask_id: id > 2 ? id - 2 : null,
     handoff: `delivery-${id}`,
   }));
   const turns = [0, 1].map(i => ({ id: i + 5, continuation_meta: {
@@ -65,8 +67,8 @@ test("relay groups plan hops once, keeps role sessions separate and drafts actio
   expect(items[0]).toContain("model-a");
   expect(items[1]).toContain("评审");
   expect(items[1]).toContain("独立会话");
-  expect(items[2]).toContain("续接 #1");
-  expect(items[3]).toContain("续接 #2");
+  expect(items[2]).toContain("续接自 #1");
+  expect(items[3]).toContain("续接自 #2");
   expect(items[3]).toContain("delivery-4");
   act(() => container.querySelectorAll("button").forEach(button => button.click()));
   expect(drafts[0]).toContain("#3");
@@ -87,4 +89,34 @@ test("fan-in joins plan and callback timelines without duplicating the outer del
   expect([...timelines.keys()]).toEqual([3]);
   expect(timelines.get(3)!.map(node => node.id)).toEqual([1, 3, 4, 5]);
   expect(drawerDeliveries(last, timelines.get(3)).map(node => node.id)).toEqual([1, 3, 4]);
+});
+
+
+test("live stages distinguish requested and confirmed sessions and open the previous task", () => {
+  const tasks = [3, 1, 2].map(id => ({ id, message_id: 42, pipeline_key: "chain:42", dependency_mode: "pipeline",
+    title: `stage ${id}`, task_mode: "execute", status: id === 1 ? "done" : id === 2 ? "running" : "queued",
+    resumed_from_subtask_id: id === 2 ? 1 : null, resume_from_subtask_id: id === 3 ? 2 : null,
+  } as Subtask));
+  const [group] = livePipelines(tasks).get(42)!;
+  expect(group.map(t => t.id)).toEqual([1, 2, 3]);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const opened: number[] = [];
+  act(() => root.render(<OpenTask.Provider value={id => opened.push(id)}>
+    <PlanChain turn={{ id: 42 } as Turn} nodes={group} />
+    <PreviousConclusion task={{ ...group[1], resumed_from_summary: {
+      id: 1, title: "初版结论", summary: "细节", status: "done", finished_at: null,
+    } }} />
+  </OpenTask.Provider>));
+  expect(host.querySelectorAll(".resume-link")).toHaveLength(1);
+  expect(host.querySelector(".relay-flow")!.textContent).toMatch(/阶段 2\/3.*进行中.*续接自 #1.*排队中/);
+  const previous = host.querySelector<HTMLDetailsElement>(".previous-conclusion")!;
+  expect(previous.open).toBe(false);
+  expect(previous.querySelector("summary")!.textContent).toContain("初版结论");
+  act(() => { host.querySelector<HTMLButtonElement>(".resume-link")!.click(); previous.querySelector("summary")!.click(); });
+  expect(previous.open).toBe(true);
+  expect(previous.querySelector("p")!.textContent).toBe("细节");
+  act(() => previous.querySelector("button")!.click());
+  expect(opened).toEqual([1, 1]);
+  act(() => root.unmount());
 });

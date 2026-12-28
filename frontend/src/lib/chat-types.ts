@@ -260,6 +260,8 @@ export type ContinuationMeta = {
     closeout?: { status?: string | null; risk?: string | null };
     target_provider?: string;
     target_model?: string;
+    pipeline_key?: string | null;
+    resumed_from_subtask_id?: number | null;
     resume_from_subtask_id?: number | null;
     handoff?: string;
     task_mode?: string;

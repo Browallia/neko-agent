@@ -1,9 +1,36 @@
 import type { ReactNode } from "react";
 import { tr } from "../i18n/index.ts";
 import type { ContinuationMeta, Turn } from "../lib/chat-types";
+import { ResumeLink, taskRole } from "../components/task-lineage";
+import type { Subtask } from "../components/subtasks";
+import { boardStatusLabels, matchesBoardFilter } from "../lib/subtask-board";
 import "./chat.css";
 
 type Node = ContinuationMeta["subtasks"][number];
+
+type Stage = Omit<Node, "callback_status" | "delivery_status" | "blocker_kind">;
+
+// While intermediate callbacks are silent, anchor the live track to the dispatch turn.
+export function livePipelines(tasks: Subtask[]) {
+  const groups = new Map<string, Subtask[]>();
+  for (const task of tasks) {
+    if (!task.pipeline_key || (task.owner && task.owner !== "main")) continue;
+    if (!groups.has(task.pipeline_key)) groups.set(task.pipeline_key, []);
+    groups.get(task.pipeline_key)!.push(task);
+  }
+  const anchors = new Map<number, Subtask[][]>();
+  for (const group of groups.values()) {
+    if (group.length < 2 || !group.some(t => t.dependency_mode === "pipeline") ||
+        !group.some(t => matchesBoardFilter(t.status, "active"))) continue;
+    group.sort((a, b) => a.id - b.id);
+    const last = group.at(-1)!;
+    const anchor = last.anchor_message_id ?? last.message_id;
+    if (!anchor) continue;
+    if (!anchors.has(anchor)) anchors.set(anchor, []);
+    anchors.get(anchor)!.push(group);
+  }
+  return anchors;
+}
 
 // Suppress only callbacks covered by a later receipt. A pending user gate or
 // attached media must remain accessible even when the chain has moved on.
@@ -36,7 +63,8 @@ export function aggregatePlans(turns: Turn[]) {
     if (turn.callback_subtask_id) keys.add(`task:${turn.callback_subtask_id}`);
     for (const node of [...upstream, ...(plan?.subtasks ?? [])]) {
       keys.add(`task:${node.id}`);
-      if (node.resume_from_subtask_id) keys.add(`task:${node.resume_from_subtask_id}`);
+      if (node.pipeline_key) keys.add(`pipeline:${node.pipeline_key}`);
+      if (node.resumed_from_subtask_id) keys.add(`task:${node.resumed_from_subtask_id}`);
     }
     const key = root([...keys][0]);
     for (const alias of keys) {
@@ -66,23 +94,17 @@ export function drawerDeliveries(turn: Turn, nodes?: Node[]) {
   return (nodes ?? turn.continuation_meta?.subtasks ?? []).filter(node => node.id !== turn.callback_subtask_id);
 }
 
-function role(mode?: string) {
-  if (mode === "review") return tr("评审");
-  if (mode === "research") return tr("调研");
-  if (mode === "design") return tr("设计");
-  return tr("执行");
-}
-
-function Timeline({ nodes, onDraft }: { nodes: Node[]; onDraft?: (text: string) => void }) {
+function Timeline({ nodes, onDraft }: { nodes: Stage[]; onDraft?: (text: string) => void }) {
   const writer = nodes.filter(n => n.task_mode === "execute" && n.status === "done").at(-1);
   const last = nodes.at(-1)!;
   return <>
     <ol className="relay-flow" aria-label={tr("协作时间线")}>
-      {nodes.map(node => <li key={node.id}>
-        <strong>#{node.id} · {role(node.task_mode)}</strong>{" "}
+      {nodes.map((node, index) => <li key={node.id} data-status={node.status}>
+        <div className="relay-stage"><strong>{tr("阶段 {0}/{1}", index + 1, nodes.length)} · #{node.id} · {taskRole(node.task_mode)}</strong>
+          <span>{boardStatusLabels[node.status]}</span></div>
         <span>{[node.target_provider ?? node.callback_meta?.executor, node.target_model].filter(Boolean).join(" / ")}</span>
-        {node.resume_from_subtask_id ? <small>{tr("续接 #{0}", node.resume_from_subtask_id)}</small>
-          : node.target_model && <small>{tr("独立会话")}</small>}
+        {node.resumed_from_subtask_id ? <ResumeLink id={node.resumed_from_subtask_id} />
+          : !node.resume_from_subtask_id && node.target_model && node.status !== "queued" && <small>{tr("独立会话")}</small>}
         <div>{node.title}</div>
         {node.handoff && <p>{node.handoff}</p>}
       </li>)}
@@ -99,15 +121,16 @@ function Timeline({ nodes, onDraft }: { nodes: Node[]; onDraft?: (text: string) 
 }
 
 export function PlanChain({ turn, children, nodes, onDraft }: {
-  turn: Turn; children: ReactNode; nodes?: Node[]; onDraft?: (text: string) => void;
+  turn: Turn; children?: ReactNode; nodes?: Stage[]; onDraft?: (text: string) => void;
 }) {
   const plan = turn.continuation_meta;
   if (!plan?.subtasks.length && !nodes?.length) return null;
+  const current = nodes?.find(node => matchesBoardFilter(node.status, "active"));
   const phase = plan?.status === "failed" ? tr("未完成") : plan?.status === "cancelled" ? tr("已停止")
     : plan?.completed_at ? tr("计划已完成") : tr("计划执行中");
   return <details className="plan-chain" data-plan={plan?.plan_id}>
     <summary>{plan ? tr("计划 #{0} · {1} · 查看 {2} 项执行详情", plan.plan_id, phase, nodes?.length ?? plan.subtasks.length)
-      : tr("协作时间线")}</summary>
+      : [tr("协作时间线"), current && `#${current.id} ${taskRole(current.task_mode)} · ${boardStatusLabels[current.status]}`].filter(Boolean).join(" · ")}</summary>
     <div className="plan-drawer">
       {!!nodes?.length && <Timeline nodes={nodes} onDraft={onDraft} />}
       {children}

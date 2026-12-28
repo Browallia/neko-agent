@@ -114,3 +114,13 @@ test("progress counts paused budget, done, failed and cancelled separately for t
   });
   assert.equal(boardStatusLabels[active.rows[0].task.status], "已达到 Token 消耗保护上限");
 });
+
+
+test("pipeline groups keep stage order without fabricating dependencies or crossing owners", () => {
+  const shared = [3, 1, 2].map(id => ({ ...task(id), pipeline_key: "chain:4" }));
+  const groups = groupBoardTasks([...shared, { ...task(4), owner: "plugin", pipeline_key: "chain:4" }]);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[1].kind, "pipeline");
+  assert.deepEqual(ids(groups[1].tasks), [1, 2, 3]);
+  assert.ok(groups[1].tasks.every(row => !row.dependencies.length));
+});

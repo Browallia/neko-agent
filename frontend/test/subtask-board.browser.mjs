@@ -25,7 +25,7 @@ const tasks = [
   task(377, 801, "done", "构建并验证发布产物"),
   task(375, 790, "done", "确认方案 B", { target_provider: "agent-plan" }),
   task(376, 791, "cancelled", "只读复审", { depends_on_json: "[375,378]" }),
-  task(374, 789, "done", "修复全站控件尺寸与触控热区".repeat(3), { report_path: filename, report_chars: 1200 }),
+  task(374, 789, "done", "修复全站控件尺寸与触控热区".repeat(3), { report_path: filename, report_chars: 1200, resumed_from_subtask_id: 371 }),
   task(373, 788, "running", "深度排查会话主题归类和跨会话检索的相关性"),
   task(371, 787, "done", "方案 A / B 视觉对照", { target_provider: "agent-plan" }),
   task(372, 787, "failed", "渲染日夜预览", { error: "截图校验失败" }),
@@ -64,7 +64,8 @@ for (const [layout, width, height, mobile] of [["mobile", 390, 844, true], ["des
           const [, id, kind] = action;
           if (kind === "execution") {
             opened.push(Number(id));
-            return route.fulfill({ json: { ...liveTasks.find(task => task.id === Number(id)), steps: [], messages: [] } });
+            return route.fulfill({ json: { ...liveTasks.find(task => task.id === Number(id)), steps: [], messages: [],
+              resumed_from_summary: Number(id) === 374 ? { id: 371, title: "原任务标题".repeat(30), status: "done", summary: "原任务的结论" } : undefined } });
           }
           if (kind === "report") {
             assert.equal(searchParams.get("file"), filename);
@@ -108,7 +109,7 @@ for (const [layout, width, height, mobile] of [["mobile", 390, 844, true], ["des
       };
       assert.equal(await board.locator(".board-counts").innerText(), "2 组关联流程 · 6 项独立任务");
       assert.match(await heading(pipeline).innerText(), /4 项连续流程/);
-      assert.equal(await heading(pipeline).locator('[data-status="paused_budget"]').innerText(), "1 达到上限，已暂停");
+      assert.equal(await heading(pipeline).locator('[data-status="paused_budget"]').innerText(), "1 已达到 Token 消耗保护上限");
       assert.equal(await heading(historical).getAttribute("aria-expanded"), "false");
       assert.equal(await heading(historical).locator("strong").innerText(), "只读复审");
       assert.deepEqual(await heading(historical).locator("[data-status]").allTextContents(), ["2 已完成", "1 已停止"]);
@@ -134,7 +135,7 @@ for (const [layout, width, height, mobile] of [["mobile", 390, 844, true], ["des
       assert.deepEqual(await visibleIds(board), [381, 382, 383, 373]);
       assert.equal(await row(pipeline, 381).getAttribute("data-match"), "yes");
       assert.equal(await row(pipeline, 383).getAttribute("data-match"), "yes");
-      assert.equal(await row(pipeline, 383).locator(".subtask-state").innerText(), "达到上限，已暂停");
+      assert.equal(await row(pipeline, 383).locator(".subtask-state").innerText(), "已达到 Token 消耗保护上限");
       const context = pipeline.getByRole("button", { name: /查看完整流程|收起其他任务/ });
       assert.match(await context.innerText(), /#380 已完成 · 不符合当前筛选/);
       await context.focus();
@@ -180,18 +181,30 @@ for (const [layout, width, height, mobile] of [["mobile", 390, 844, true], ["des
       await page.locator("dialog.subtask-report-viewer").waitFor({ state: "hidden" });
       assert.deepEqual(opened, [], "group/context/stop/retry/report must not open execution");
       const request = page.waitForRequest("**/api/subtasks/374/execution");
+      assert.match(await row(board, 374).locator(".resume-link").innerText(), /续接自 #371/);
       await row(board, 374).locator(".subtask-bar").click();
       await request;
       await page.locator("dialog.execution[open]").waitFor();
       // A sync event may refresh the open drawer. Every request must target the clicked row.
+      const previous = page.locator(".previous-conclusion");
+      await previous.waitFor();
+      assert.equal(await previous.evaluate(e => e.open), false);
+      assert.ok(await previous.evaluate(e => e.scrollWidth <= e.clientWidth + 1));
+      await previous.locator("summary").click();
+      await previous.getByText("原任务的结论").waitFor();
       assert.deepEqual([...new Set(opened)], [374]);
+      await previous.getByRole("button", { name: "查看原任务 #371" }).click();
+      const original = page.locator("dialog.execution").filter({ has: page.locator(".execution-title", { hasText: "#371" }) });
+      await original.waitFor();
+      await original.getByRole("button", { name: mobile ? "关闭抽屉" : "关闭执行记录" }).click();
+      await original.waitFor({ state: "hidden" });
       await page.locator("dialog.execution").getByRole("button", { name: mobile ? "关闭抽屉" : "关闭执行记录" }).click();
       await page.locator("dialog.execution").waitFor({ state: "hidden" });
       await board.getByRole("button", { name: "进行中 4", exact: true }).click();
       await row(pipeline, 383).locator(".subtask-bar").click();
       const pausedDrawer = page.locator("dialog.execution[open]");
-      await pausedDrawer.getByText("任务已达到运行上限，请先在主聊天的确认卡中选择继续或停下。", { exact: true }).waitFor();
-      assert.equal(await pausedDrawer.locator(".execution-status-pill").innerText(), "达到上限，已暂停");
+      await pausedDrawer.getByText("任务已达到 Token 消耗保护上限，请先在主聊天的确认卡中选择继续或停下。", { exact: true }).waitFor();
+      assert.equal(await pausedDrawer.locator(".execution-status-pill").innerText(), "已达到 Token 消耗保护上限");
       assert.equal(await pausedDrawer.locator(".execution-composer form").count(), 0);
       await pausedDrawer.getByRole("button", { name: mobile ? "关闭抽屉" : "关闭执行记录" }).click();
       await pausedDrawer.waitFor({ state: "hidden" });
