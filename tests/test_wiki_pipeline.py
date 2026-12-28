@@ -232,6 +232,7 @@ def test_rollback_keeps_edited_sections_and_restores_legacy_sources_and_links(en
     assert response.json()["head"] == repo.snapshots()[0]["sha"]
     page = wiki.read_page(legacy["id"])
     assert page["conclusions"] == "外部编辑后的正文"
+    assert page["content_hash"] == wiki.digest(page["conclusions"])
     assert page["sources"][0]["path"] == legacy["sources"][0]["path"]
     assert [(link["id"], link["relation"]) for link in page["links"]] == [(target["id"], "depends_on")]
     assert wiki.read_page(target["id"])["conflict_note"] == "新增待核对内容"
@@ -247,7 +248,7 @@ def test_failed_rollback_recovers_previous_mirror_and_database(env_home, client,
     assert client.put(f"/api/wiki/{page['id']}", json={"summary": "新摘要"}).status_code == 200
     previous = wiki.path(page).read_bytes()
 
-    def fail(db):
+    def fail(db, restored=None):
         db.execute("DELETE FROM wiki_pages")
         raise sqlite3.IntegrityError("simulated restore failure")
 
@@ -720,3 +721,24 @@ def test_subtask_wiki_stops_after_one_reroute(env_home, monkeypatch):  # noqa: F
     assert calls == [(20, "general-notes"), (75, "general-notes"), (20, "ocean"), (75, "ocean")]
     with storage.database() as db:
         assert db.execute("SELECT count(*) FROM wiki_pages").fetchone()[0] == 0
+
+
+def test_git_failure_after_restore_leaves_recoverable_revision(env_home, client, monkeypatch):  # noqa: F811
+    with storage.database() as db:
+        page = wiki.compile_to_wiki(db, "保留内容", "work", "保留")
+    target = wiki_engine.WikiGitRepo().snapshots()[0]["sha"]
+    with storage.database() as db:
+        obsolete = wiki.compile_to_wiki(db, "新内容", "work", "回滚时移除")
+
+    def fail(*_args):
+        raise OSError("test checkout unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wiki_engine.WikiGitRepo, "rollback", fail)
+        response = client.post("/api/wiki/rollback", json={"sha": target})
+        assert response.status_code == 500 and "待对账" in response.json()["detail"]
+    with storage.database() as db:
+        assert db.execute("SELECT state FROM wiki_mirror_revisions ORDER BY revision DESC LIMIT 1").fetchone()[0] == "pending"
+        assert wiki.reconcile_mirror(db)
+        assert wiki.page(db, page["id"])["conclusions"] == page["conclusions"]
+    assert not wiki.path(obsolete).exists()

@@ -677,6 +677,10 @@ def _recent_wiki_page(page: dict, cutoff_utc: datetime) -> bool:
 
 def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
     """Dreaming phase: prune low-value auto wiki pages and merge duplicates with strict safety guardrails."""
+    if db.in_transaction:
+        if db.total_changes:
+            raise ValueError("Wiki curation requires a dedicated connection")
+        db.rollback()  # legacy callers may have opened an empty BEGIN IMMEDIATE
     if today is None:
         today = datetime.now().astimezone().date()
     day_str = today.date().isoformat() if isinstance(today, datetime) else today.isoformat()
@@ -851,9 +855,15 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
         result["kept_count"] = len(editable_batch)
         return result
 
-    # Recheck inference inputs under the write lock before snapshotting and mutating.
-    if not db.in_transaction:
-        db.execute("BEGIN IMMEDIATE")
+    expected = wiki.revision(db)
+    result["rollback_sha"] = wiki.reconcile_mirror(db, [("", "dreaming: pre-wiki-curation")])
+    if not result["rollback_sha"]:
+        result["kept_count"] = len(editable_batch)
+        return result
+    db.execute("BEGIN IMMEDIATE")
+    if expected != wiki.revision(db):
+        result["kept_count"] = len(editable_batch)
+        return result
     current = {
         page["id"]: page for page in map(wiki.unpack, db.execute("SELECT * FROM wiki_pages"))
     }
@@ -865,13 +875,6 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
     proposals = [(m, merged) for m, merged in proposals if m["target_id"] not in stale_targets]
     valid_prunes = [pr for pr in valid_prunes if current.get(pr["page_id"]) == all_by_id[pr["page_id"]]]
     if not proposals and not valid_prunes:
-        result["kept_count"] = len(editable_batch)
-        return result
-
-    wiki.export(db)
-    rollback_sha = wiki_engine.WikiGitRepo().snapshot("dreaming: pre-wiki-curation")
-    result["rollback_sha"] = rollback_sha
-    if not rollback_sha:
         result["kept_count"] = len(editable_batch)
         return result
 
@@ -909,9 +912,12 @@ def curate_wiki(db, today=None, *, scope: str = "recent") -> dict:
             db,
             f"dreaming: curated wiki (merged={len(merged_records)}, pruned={len(pruned_records)})",
         )
-        state = meta()
-        state["last_wiki_curation"] = result
-        save(state)
+        def remember():
+            state = meta()
+            state["last_wiki_curation"] = result
+            save(state)
+
+        db.after_commit(remember)
     return result
 
 

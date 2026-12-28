@@ -435,6 +435,19 @@ def test_curate_wiki_merge_prune_guardrails_and_rollback(env_home, client, monke
         }
 
     monkeypatch.setattr(aux_llm, "complete", fake_curate)
+    from backend.knowledge import wiki_engine
+
+    snapshot = wiki_engine.WikiGitRepo.snapshot
+    checked = []
+
+    def unlocked(repo, message):
+        with storage.database() as other:
+            other.execute("PRAGMA busy_timeout=0")
+            other.execute("BEGIN IMMEDIATE")
+        checked.append(message)
+        return snapshot(repo, message)
+
+    monkeypatch.setattr(wiki_engine.WikiGitRepo, "snapshot", unlocked)
 
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -471,6 +484,8 @@ def test_curate_wiki_merge_prune_guardrails_and_rollback(env_home, client, monke
     assert rb.status_code == 200
     assert rb.json()["rolled_back_to"] == summary["rollback_sha"]
     with storage.database() as db:
+        assert len(checked) >= 4
+        assert db.execute("SELECT git_sha FROM wiki_mirror_revisions ORDER BY revision DESC LIMIT 1").fetchone()[0] == rb.json()["head"]
         restored_ids = {r["id"] for r in db.execute("SELECT id FROM wiki_pages")}
         assert {p_dup["id"], p_noise1["id"], p_noise2["id"], p_manual["id"]}.issubset(restored_ids)
         assert wiki.page(db, p_dup["id"])["conclusions"] == source_body
@@ -679,3 +694,18 @@ def test_dreaming_curation_keeps_clean_pages_in_a_mixed_batch(env_home, monkeypa
         assert pages[clean["id"]]["title"] == "应用密码管理"
         assert pages[dirty["id"]]["entities"] == ["密码是 [已脱敏]"]
     assert credential not in str(payloads)
+
+
+def test_pending_mirror_reconciles_after_git_failure(env_home, monkeypatch):  # noqa: F811
+    from backend.knowledge import wiki_engine
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wiki_engine.WikiGitRepo, "snapshot", lambda *_: None)
+        with storage.database() as db:
+            wiki.compile_to_wiki(db, "可重建的正文", "work", "对账")
+    with storage.database() as db:
+        rev = wiki.revision(db)
+        query = "SELECT state,git_sha FROM wiki_mirror_revisions WHERE revision=?"
+        assert tuple(db.execute(query, (rev,)).fetchone()) == ("pending", None)
+        sha = wiki.reconcile_mirror(db)
+        assert sha and tuple(db.execute(query, (rev,)).fetchone()) == ("published", sha)

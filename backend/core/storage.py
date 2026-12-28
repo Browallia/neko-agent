@@ -228,8 +228,7 @@ def database():
             from backend.knowledge import wiki
 
             try:
-                db.execute("BEGIN IMMEDIATE")
-                wiki.publish_mirror(db, db.wiki_exports)
+                wiki.reconcile_mirror(db, db.wiki_exports)
             except Exception:
                 logger.exception("Wiki 数据已提交，Markdown 镜像发布失败，下次导出将重建镜像")
             finally:
@@ -749,6 +748,11 @@ def init():
           keywords TEXT DEFAULT '',sort_order INTEGER DEFAULT 0,archived INTEGER DEFAULT 0,
           builtin INTEGER DEFAULT 0,created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS space_redirects(source TEXT PRIMARY KEY,target TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wiki_mirror_revisions(
+          revision INTEGER PRIMARY KEY, git_sha TEXT, state TEXT NOT NULL DEFAULT 'pending',
+          created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS wiki_mirror_deletes(
+          space_slug TEXT NOT NULL, slug TEXT NOT NULL, PRIMARY KEY(space_slug,slug));
         CREATE TABLE IF NOT EXISTS wiki_pages(
           id INTEGER PRIMARY KEY AUTOINCREMENT,space_slug TEXT REFERENCES spaces(slug),slug TEXT,
           title TEXT,summary TEXT,conclusions TEXT,discipline_rule TEXT DEFAULT '',
