@@ -306,7 +306,7 @@ class Backend:
             port.bind(("127.0.0.1", 0))
             self.port = port.getsockname()[1]
         self.env = {
-            "HOME": str(tmp_path), "PATH": os.environ["PATH"], "PYTHONPATH": str(REPO),
+            "NEKO_TEST_INSTANCE": "1", "HOME": str(tmp_path), "PATH": os.environ["PATH"], "PYTHONPATH": str(REPO),
             "PERSONAL_AGENT_HOME": str(self.home), "PERSONAL_AGENT_TOKEN": TOKEN,
             "NEKO_RESTART_MODE": "standalone", "PORT": str(self.port), "AGY_BIN": "",
             "CODEX_BIN": "", "CLAUDE_BIN": "", "OLLAMA_FAST_MODEL": "test-model",
@@ -354,26 +354,48 @@ class Backend:
     def phase(self, *statuses):
         return until(lambda: self.status() if self.status().get("status") in statuses else None)
 
-    def close(self):
-        record = self.runtime / "server.json"
-        if record.exists() and (health := self.health()):
-            with suppress(ProcessLookupError):
-                os.kill(health["pid"], signal.SIGTERM)
-            deadline = time.monotonic() + 3
-            while record.exists() and time.monotonic() < deadline:
-                time.sleep(0.04)
-            if record.exists() and self.health() is None:
-                with suppress(ProcessLookupError):
-                    os.kill(health["pid"], signal.SIGKILL)
-        if self.old is not None:
-            if self.old.poll() is None:
-                self.old.terminate()
+    def detached_groups(self):
+        # Do not rely on the HTTP endpoint still being up. Both records live
+        # under this test's private HOME and replacements start new sessions.
+        for filename, fields in (("restart_status.json", ("helper_pid", "new_pid")), ("server.json", ("pid",))):
             try:
+                record = runtime.read_json(self.runtime / filename)
+            except (OSError, ValueError):
+                continue
+            for field in fields:
+                pid = record.get(field)
+                if type(pid) is not int or pid <= 1:
+                    continue
+                # /proc can disappear or become unreadable during process exit.
+                with suppress(OSError):
+                    if sys.platform == "linux":
+                        env = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
+                        if f"PERSONAL_AGENT_HOME={self.home}".encode() not in env or b"NEKO_TEST_INSTANCE=1" not in env:
+                            continue
+                    if os.getpgid(pid) == pid:
+                        yield pid
+
+    def close(self):
+        groups = {self.old.pid} if self.old else set()
+        try:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                # Always reap known groups, even if a helper disappears while
+                # inspecting it. Recheck after TERM for a late replacement.
+                try:
+                    groups.update(self.detached_groups())
+                finally:
+                    for group in groups:
+                        with suppress(ProcessLookupError):
+                            os.killpg(group, sig)
+                if sig == signal.SIGTERM:
+                    time.sleep(0.35)
+        finally:
+            self.http.close()
+            if self.old:
+                if self.old.poll() is None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(self.old.pid, signal.SIGKILL)
                 self.old.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.old.kill()
-                self.old.wait(timeout=3)
-        self.http.close()
 
 
 @pytest.fixture
@@ -942,3 +964,29 @@ def test_schedule_sets_drain_before_helper_connects_and_releases_on_launch_failu
     finally:
         if state := server_ctl.restart_status(tmp_path):
             events.set_draining(state["id"], False)
+
+
+def test_teardown_reaps_ignoring_group_even_if_helper_identity_is_unreadable(tmp_path, monkeypatch):
+    service = Backend(tmp_path)
+    service.runtime.mkdir()
+    service.old = subprocess.Popen(
+        [sys.executable, "-c", "import signal, time; from pathlib import Path; "
+         "signal.signal(signal.SIGTERM, signal.SIG_IGN); Path('ready').touch(); time.sleep(12)"],
+        env=service.env, cwd=tmp_path, start_new_session=True,
+    )
+    try:
+        until(lambda: (tmp_path / "ready").exists())
+        runtime.write_json(service.runtime / "restart_status.json", {"helper_pid": service.old.pid})
+        read_bytes = Path.read_bytes
+
+        def disappearing(path):
+            if path.name == "environ":
+                raise PermissionError("test helper exiting")
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", disappearing)
+    finally:
+        service.close()
+    assert service.old.returncode == -signal.SIGKILL
+    with pytest.raises(ProcessLookupError):
+        os.killpg(service.old.pid, 0)
