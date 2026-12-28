@@ -382,3 +382,58 @@ def test_restart_checkpoint_phase_sequence(batch_a_home):
     ]:
         server_ctl.update(path, state, status)
         assert server_ctl.restart_status(path)["phase"] == phase
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_process_loss_around_callback_commit(batch_a_home, committed):
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    if not hasattr(signal, "SIGKILL"):
+        pytest.skip("requires POSIX abrupt exit")
+    with storage.database() as db:
+        tid = task(db, message(db))
+        db.execute("UPDATE subtasks SET status='done',result='ok' WHERE id=?", (tid,))
+    # Only the private child terminates. Crash either before SQLite commit or
+    # after commit but before the caller can acknowledge delivery.
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os, signal, sys
+from backend.core import storage
+from backend.runtime import subtasks
+with storage.database() as db:
+    row = db.execute('SELECT * FROM subtasks WHERE id=?', (int(sys.argv[1]),)).fetchone()
+    subtasks._write_callback(db, row, {}, 'done', 'ok')
+    if sys.argv[2] == 'True':
+        db.commit()
+    os.kill(os.getpid(), signal.SIGKILL)
+""",
+            str(tid),
+            str(committed),
+        ],
+        env={**os.environ, "PERSONAL_AGENT_HOME": str(batch_a_home)},
+        timeout=30,
+        check=False,
+    )
+    assert child.returncode == -signal.SIGKILL
+    with storage.database() as db:
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        assert bool(row["result_message_id"]) == committed
+        mid, _ = subtasks._write_callback(db, row, {}, "done", "ok")
+        assert [
+            tuple(r)
+            for r in db.execute(
+                "SELECT id FROM messages WHERE callback_subtask_id=?", (tid,)
+            )
+        ] == [(mid,)]
+        assert [
+            tuple(r)
+            for r in db.execute(
+                "SELECT status,message_id FROM delivery_outbox WHERE task_id=?", (tid,)
+            )
+        ] == [("emitted", mid)]
