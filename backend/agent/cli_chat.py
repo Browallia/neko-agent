@@ -11,6 +11,7 @@ import sqlite3
 import tempfile
 import time
 import uuid
+from base64 import b64decode, b64encode
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
@@ -126,13 +127,40 @@ def clear_native_session(provider: str = "codex") -> None:
 # A legacy integer revision is a valid checkpoint. New checkpoints include
 # compact signatures of the components actually delivered to the native thread.
 CallbackSeen = dict[int, int | dict[str, Any]]
+_CALLBACK_SIGNATURES = ("body", "status", "card", "media", "report", "header")
+_NOTICE_SIGNATURES = ("body", "card", "media", "header")
+
+
+def _checkpoint_signatures(state):
+    return _NOTICE_SIGNATURES if state.get("kind") == "notice" else _CALLBACK_SIGNATURES
+
+
+def _pack_cb_state(state):
+    if not isinstance(state, dict):
+        return state
+    fields = _checkpoint_signatures(state)
+    if not all(isinstance(state.get(k), str) and len(state[k]) == 16 for k in fields):
+        return state  # A deferred entry may not have been delivered yet.
+    return {**{k: v for k, v in state.items() if k not in fields},
+            "sig": b64encode(bytes.fromhex("".join(state[k] for k in fields))).decode("ascii")}
+
+
+def _unpack_cb_state(state):
+    if not isinstance(state, dict) or "sig" not in state:
+        return state
+    fields = _checkpoint_signatures(state)
+    signatures = b64decode(state["sig"], validate=True).hex()
+    if len(signatures) != 16 * len(fields):
+        raise ValueError("Invalid callback signatures")
+    return {**{k: v for k, v in state.items() if k != "sig"},
+            **{k: signatures[i * 16:(i + 1) * 16] for i, k in enumerate(fields)}}
 
 
 def _parse_cb_revs(raw: str) -> CallbackSeen:
     if raw:
         try:
             obj = json.loads(raw)
-            return {int(k): v for k, v in obj.items() if type(v) is int or isinstance(v, dict)}
+            return {int(k): _unpack_cb_state(v) for k, v in obj.items() if type(v) is int or isinstance(v, dict)}
         except (ValueError, TypeError, AttributeError):
             pass
     return {}
@@ -177,9 +205,15 @@ def _save_native_session(
         if last_mid is not None:
             patch[_thread_key(provider, "last_mid")] = str(int(last_mid))
         if cb_revs is not None:
-            # Retain only the latest 32 tracked callback revisions to keep settings compact.
-            trimmed = dict(sorted(cb_revs.items())[-32:])
-            patch[_thread_key(provider, "cb_revs")] = json.dumps(trimmed, separators=(",", ":"))
+            # Do not evict unresolved notices just because ordinary callbacks are busy.
+            revisions = sorted(cb_revs.items())
+            trimmed = dict(revisions[-32:])
+            pending = [(mid, state) for mid, state in revisions[:-32]
+                       if isinstance(state, dict) and state.get("kind") == "notice" and state.get("pending")]
+            trimmed.update(pending[-4:])
+            patch[_thread_key(provider, "cb_revs")] = json.dumps(
+                {mid: _pack_cb_state(state) for mid, state in trimmed.items()}, separators=(",", ":"),
+            )
         if context is not None:
             patch.update({_thread_key(provider, field): value for field, value in context.items()})
             patch[_thread_key(provider, "last_active_at")] = datetime.now().astimezone().isoformat()
@@ -215,11 +249,22 @@ def _collect_pending_callbacks(
     try:
         with storage.database() as db:
             rows = [dict(row) for row in db.execute(
-                """SELECT m.id, m.reply, m.quoted_text, m.callback_subtask_id, m.callback_revision,
+                f"""SELECT m.id, m.reply, m.quoted_text, m.callback_subtask_id, m.callback_revision,
                           m.decision, m.created_at, s.report_path
                    FROM messages m LEFT JOIN subtasks s ON s.id=m.callback_subtask_id
-                   WHERE m.callback_subtask_id IS NOT NULL AND m.id < ?
+                   WHERE m.id < ?
                      AND (m.id > ? OR m.id IN (SELECT value FROM json_each(?)))
+                     AND coalesce(m.system_record,0)=0 AND m.morning_briefing IS NULL
+                     AND (m.callback_subtask_id IS NOT NULL OR (
+                         trim(coalesce(m.content,''), char(9,10,11,12,13,32))=''
+                         AND coalesce(m.capture_source,'')!='drop'
+                         AND coalesce(m.steer_status,'done') NOT IN ('queued','running')
+                         AND m.context_kind NOT IN {storage.EXCLUDED_CONTEXT_KINDS}
+                         AND NOT (m.filed=1 AND m.context_kind='filing_receipt')
+                         AND (m.context_kind='system_notice' OR CASE WHEN json_valid(m.decision) THEN
+                             json_type(m.decision,'$.budget_pause')='object'
+                             OR json_type(m.decision,'$.circuit_break')='object' END)
+                     ))
                    ORDER BY m.id DESC LIMIT ?""",
                 (current_mid, last_mid, json.dumps(list(seen_cb_revs)), 32 if baseline_only else -1),
             )]
@@ -238,9 +283,31 @@ def _collect_pending_callbacks(
         old = seen_cb_revs.get(mid, -1)
         is_new = mid > last_mid or (isinstance(old, dict) and old.get("deferred"))
         tid = row["callback_subtask_id"]
-        header = _subtasks.safe_detail(row["quoted_text"]) or f"子任务 #{tid}"
-        raw_reply = _subtasks.safe_detail((row["reply"] or "").replace("\r\n", "\n").strip())
+        raw_reply = _subtasks.safe_detail((row["reply"] or "").replace("\r\n", "\n").strip()) or ""
         image_hint = media.context_lines(callback_media.get(mid, ()))
+        body = raw_reply[:900 if compact else 1200]
+        try:
+            card = json.loads(row["decision"]) if row["decision"] else None
+            card = card if isinstance(card, dict) else None
+        except (ValueError, TypeError):
+            card = None
+        if tid is None:
+            title, hint = storage.system_notice_parts(card)
+            parts = {"body": raw_reply, "card": hint, "media": image_hint, "header": title}
+            state = {"kind": "notice", "pending": int(bool(card and card.get("status") == "pending")),
+                     **{k: signature(v) for k, v in parts.items()}}
+            # A merge can change which work is paused without changing the visible counts.
+            if card and isinstance(card.get("budget_pause"), dict):
+                state["card"] = signature(hint + json.dumps(card["budget_pause"], sort_keys=True))
+            updated_revs[mid] = state
+            prior = old if isinstance(old, dict) and not is_new else {}
+            if not baseline_only and any(state[k] != prior.get(k) for k in state):
+                label = "更新" if prior else ""
+                text = "\n".join(filter(None, (f"{storage.SYSTEM_NOTICE_PREFIX}{label} · {title}】",
+                                               body, hint, image_hint)))
+                candidates.append((True, mid, tid, text, old))
+            continue
+        header = _subtasks.safe_detail(row["quoted_text"]) or f"子任务 #{tid}"
         report = _subtasks.safe_detail(row["report_path"]) or ""
         meta = row["callback_meta"]
         risk = (meta.get("closeout") or {}).get("risk") or ""
@@ -253,7 +320,6 @@ def _collect_pending_callbacks(
         if risk:
             status_note += f"；风险：{risk}"
         try:
-            card = json.loads(row["decision"]) if row["decision"] else None
             card_hint = _subtasks.safe_detail(format_context_hint(card)) or ""
         except (ValueError, TypeError, KeyError, AttributeError):
             card, card_hint = None, ""
@@ -261,7 +327,6 @@ def _collect_pending_callbacks(
         if (card_hint and card.get("status") == "resolved" and resolution.get("summary")
                 and resolution.get("mode") not in DECISION_CLOSE_MODES):
             card_hint = "用户已确认：" + _subtasks.safe_detail(resolution["summary"])
-        body = raw_reply[:900 if compact else 1200]
         parts = {"body": raw_reply, "status": status_note, "card": card_hint,
                  "media": image_hint, "report": report, "header": header}
         state = {"rev": rev, **{k: signature(v) for k, v in parts.items()}}
@@ -648,7 +713,9 @@ def _build_mcp_payload(
             # Fallback heuristic when DB watermark is unavailable: trailing callbacks before latest turn.
             inc_tail = [dialogue[-1]]
             for msg in reversed(dialogue[:-1]):
-                if msg.get("role") == "assistant" and str(msg.get("content") or "").startswith(storage.CALLBACK_PREFIX):
+                if msg.get("role") == "assistant" and str(msg.get("content") or "").startswith(
+                    (storage.CALLBACK_PREFIX, storage.SYSTEM_NOTICE_PREFIX)
+                ):
                     inc_tail.append(msg)
                 else:
                     break
@@ -1241,8 +1308,11 @@ def stream(
                     _, crossed = _collect_pending_callbacks(
                         last_mid=native_last_mid or 0, current_mid=latest, seen_cb_revs={},
                     )
-                    for callback_id in crossed:
-                        next_cb_revs.setdefault(callback_id, -1)
+                    for callback_id, state in crossed.items():
+                        if isinstance(state, dict) and state.get("kind") == "notice":
+                            next_cb_revs.setdefault(callback_id, {**state, "deferred": True})
+                        else:
+                            next_cb_revs.setdefault(callback_id, -1)
                     native_last_mid = latest
                     if native_prompt is None:
                         _save_native_session(

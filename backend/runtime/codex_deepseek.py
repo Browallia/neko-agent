@@ -10,6 +10,7 @@ import httpx
 
 from backend.core import config
 from backend.runtime import budget_guard
+from backend.runtime.adapters.openai_compat import _usage_event
 
 MODELS = ("deepseek-chat", "deepseek-reasoner")
 
@@ -185,8 +186,10 @@ async def respond(reader, model, token, key, allow_tools, *, metered_request=Non
             usage = result.get("usage") or {}
             choices = result.get("choices") or []
             output = choices[0].get("message") if choices else None
-            await asyncio.to_thread(budget_guard.settle_call, reservation, usage.get("total_tokens"),
-                                    json.dumps(output, ensure_ascii=False) if output else "")
+            event = _usage_event(usage)
+            await asyncio.to_thread(budget_guard.settle_call, reservation, event.value if event else None,
+                                    json.dumps(output, ensure_ascii=False) if output else "",
+                                    usage=event.meta if event else None)
     if not allow_tools and result["choices"][0]["message"].get("tool_calls"):
         raise ValueError()
     if key in json.dumps(result, ensure_ascii=False):

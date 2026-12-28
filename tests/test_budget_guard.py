@@ -71,9 +71,9 @@ def resolve(card, option):
 @pytest.mark.parametrize(
     ("preset", "expected"),
     [
-        ("strict", (100_000, 10, 150, 500_000, 40, 60_000, 10)),
-        ("balanced", (300_000, 30, 500, 1_500_000, 120, 150_000, 20)),
-        ("relaxed", (800_000, 60, 1_000, 5_000_000, 300, 300_000, 40)),
+        ("strict", (2_000_000, 20, 200, 10_000_000, 100, 500_000, 15)),
+        ("balanced", (8_000_000, 50, 500, 40_000_000, 300, 1_500_000, 30)),
+        ("relaxed", (25_000_000, 150, 1_000, 120_000_000, 800, 5_000_000, 60)),
     ],
 )
 def test_budget_preset_limits(preset, expected):
@@ -91,7 +91,7 @@ def test_fresh_settings_use_balanced_budget(source):
     assert {key: int(saved[f"budget_{key}"]) for key in budget.LIMIT_KEYS} == effective
 
 
-def test_billing_tiers_use_only_metered_tokens_and_allow_estimate_buffer(source):
+def test_billing_tiers_and_estimate_buffer(source):
     assert budget.classify_billing_tier("codex", "test") == "cli_subscription"
     assert budget.classify_billing_tier("ollama", "test") == "local_free"
     assert budget.classify_billing_tier("ollama", "test:cloud") == "metered_api"
@@ -102,16 +102,15 @@ def test_billing_tiers_use_only_metered_tokens_and_allow_estimate_buffer(source)
     with storage.database() as db:
         budget.record(db, "subtask", "ollama", "local_free", pipeline="p", reported=5_000_000)
         budget.record(db, "subtask", "codex", "cli_subscription", pipeline="p", estimated=5_000_000)
-        budget.record(db, "subtask", "codex", "cli_subscription", pipeline="p", reported=9_000_000)
         budget.record(db, "subtask", "deepseek", "metered_api", pipeline="p", estimated=124)
         assert budget.check(db, "metered_api", pipeline="p") is None
         budget.record(db, "subtask", "deepseek", "metered_api", pipeline="p", estimated=1)
         assert budget.check(db, "metered_api", pipeline="p").limit == 125
         budget.record(db, "subtask", "deepseek", "metered_api", pipeline="other", reported=100)
         assert budget.check(db, "metered_api", pipeline="other").limit == 100
-        assert budget.check(db, "cli_subscription", pipeline="p") is None
+        assert budget.check(db, "cli_subscription", pipeline="p").reason == "tokens"
         assert budget.check(db, "local_free", pipeline="p") is None
-        assert [row[0] for row in db.execute("SELECT tokens FROM budget_ledger WHERE tier='cli_subscription'")] == [0, 9_000_000]
+        assert [row[0] for row in db.execute("SELECT tokens FROM budget_ledger WHERE tier='cli_subscription'")] == [0]
 
 
 def test_pipeline_continuation_pause_keeps_context_and_grant_is_cas(source, monkeypatch):
@@ -329,7 +328,7 @@ def test_api_tool_round_budget_pauses_at_checkpoint_before_next_call(source, mon
     async def stream(_self, turn, _cancel):
         called.append(turn)
         yield RuntimeEvent("tool_calls", [{"id": "c1", "function": {"name": "fixture", "arguments": "{}"}}])
-        yield RuntimeEvent("usage", 80)
+        yield RuntimeEvent("usage", 80, {"input_tokens": 75, "cached_input_tokens": 61, "output_tokens": 5})
         yield RuntimeEvent("done", None, {"finish_reason": "tool_calls"})
 
     async def progress(_):
@@ -349,8 +348,9 @@ def test_api_tool_round_budget_pauses_at_checkpoint_before_next_call(source, mon
     assert len(called) == 1 and pause.value.hit.reason == "calls"
     assert pause.value.checkpoint[-1]["content"] == "precise result"
     with storage.database() as db:
-        assert db.execute("SELECT sum(tokens) FROM budget_ledger WHERE execution_key=?",
-                          (f"subtask:{tid}:1",)).fetchone()[0] == 80
+        row = db.execute("SELECT sum(tokens),sum(effective_tokens),sum(cached_tokens) FROM budget_ledger WHERE execution_key=?",
+                         (f"subtask:{tid}:1",)).fetchone()
+        assert tuple(row) == (80, 26, 61)
 
 
 def test_cli_emergency_pause_retains_session_and_resumes_on_user_grant(source, monkeypatch):
@@ -369,7 +369,8 @@ def test_cli_emergency_pause_retains_session_and_resumes_on_user_grant(source, m
         assert task["native_session_id"] == "preserved-native-session"
         assert "步骤" in task["_handoff_prompt"]
         completed.append(task["id"])
-        return runners.RunnerResult("已接着完成。", tokens=120)
+        return runners.RunnerResult("已接着完成。", tokens=120,
+                                    meta={"input_tokens": 110, "cached_input_tokens": 105, "output_tokens": 10})
 
     monkeypatch.setattr(runners, "run_subtask", runner)
     with storage.database() as db:
@@ -381,7 +382,8 @@ def test_cli_emergency_pause_retains_session_and_resumes_on_user_grant(source, m
     asyncio.run(subtasks.execute(subtasks._claim((), [])))
     assert completed == [tid]
     with storage.database() as db:
-        assert db.execute("SELECT sum(steps) FROM budget_ledger WHERE scope='subtask'").fetchone()[0] == 5
+        row = db.execute("SELECT sum(steps),sum(effective_tokens) FROM budget_ledger WHERE scope='subtask'")
+        assert tuple(row.fetchone()) == (5, 26)
 
 
 def test_dreaming_cloud_token_ceiling_is_independent_of_run_limit(source, monkeypatch):
@@ -440,7 +442,7 @@ def test_codex_deepseek_bridge_counts_paid_requests_at_upstream_boundary(source,
         requests.append(data)
         return {
             "choices": [{"finish_reason": "stop", "message": {"content": "完成"}}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+            "usage": {"prompt_tokens": 10, "prompt_cache_hit_tokens": 9, "completion_tokens": 2, "total_tokens": 12},
         }
 
     async def metered(messages):
@@ -467,7 +469,8 @@ def test_codex_deepseek_bridge_counts_paid_requests_at_upstream_boundary(source,
     asyncio.run(run())
     assert len(requests) == 1
     with storage.database() as db:
-        assert tuple(db.execute("SELECT tier,tokens,calls FROM budget_ledger").fetchone()) == ("metered_api", 12, 1)
+        row = db.execute("SELECT tier,tokens,calls,effective_tokens,cached_tokens FROM budget_ledger").fetchone()
+        assert tuple(row) == ("metered_api", 12, 1, 4, 9)
 
 
 def test_upgrade_preserves_existing_tasks_messages_and_plans(source):
@@ -508,3 +511,131 @@ def test_upgrade_preserves_existing_tasks_messages_and_plans(source):
         assert db.execute("SELECT next_instruction FROM continuation_plans WHERE id=?", (plan["id"],)).fetchone()[0] == "保留计划"
         db.execute("UPDATE subtasks SET status='paused_budget' WHERE id=?", (first,))
         db.execute("UPDATE continuation_plans SET status='paused_budget' WHERE id=?", (plan["id"],))
+
+
+@pytest.mark.parametrize("scope", ["pipeline", "daily", "dreaming"])
+def test_effective_tokens_discounts_cached_input_and_enforces_cli_subscription(source, scope):
+    limits(pipeline_tokens=101 if scope == "pipeline" else 1_000,
+           daily_tokens=101 if scope == "daily" else 1_000,
+           dreaming_tokens=101 if scope == "dreaming" else 1_000)
+    dreaming = "d" if scope == "dreaming" else None
+    pipeline = None if dreaming else "p"
+    ledger_scope = "dreaming" if dreaming else "subtask"
+    usage = {"input_tokens": 960, "cached_input_tokens": 951, "output_tokens": 6}
+    assert budget.effective_tokens(usage, reported=15) == 111
+    assert budget.effective_tokens({"input_tokens": 80, "output_tokens": 10}, reported=75) == 75
+    with storage.database() as db:
+        for provider, tier in (("agy", "cli_subscription"), ("ollama", "local_free")):
+            budget.record(db, ledger_scope, provider, tier, pipeline=pipeline, execution=dreaming,
+                          estimated=2_000_000)
+        assert budget.check(db, "cli_subscription", pipeline=pipeline, dreaming=dreaming) is None
+        entry = budget.record(db, ledger_scope, "claude", "cli_subscription", pipeline=pipeline, execution=dreaming,
+                              reported=15, usage=usage)
+        row = db.execute("SELECT tokens,effective_tokens,cached_tokens,estimated FROM budget_ledger WHERE id=?",
+                         (entry,)).fetchone()
+        assert tuple(row) == (15, 111, 951, 0)
+        hit = budget.check(db, "cli_subscription", pipeline=pipeline, dreaming=dreaming)
+        assert (hit.scope, hit.reason, hit.used, hit.limit) == (scope, "tokens", 111, 101)
+        assert budget.check(db, "local_free", pipeline=pipeline, dreaming=dreaming) is None
+
+
+def test_legacy_gross_cli_ledger_rows_do_not_trigger_pause_on_upgrade(source):
+    with storage.database() as db:
+        for column in ("effective_tokens", "cached_tokens"):
+            db.execute(f"ALTER TABLE budget_ledger DROP COLUMN {column}")
+        db.executemany(
+            """INSERT INTO budget_ledger(day,scope,pipeline_key,provider,tier,tokens)
+               VALUES(?,'subtask','p',?,?,?)""",
+            [(budget.local_day(), "codex", "cli_subscription", 197_000_000),
+             (budget.local_day(), "deepseek", "metered_api", 250)],
+        )
+        budget.ensure_schema(db)
+        budget.ensure_schema(db)
+        assert budget.check(db, "cli_subscription", pipeline="p") is None
+        assert tuple(db.execute("SELECT effective_tokens,cached_tokens FROM budget_ledger LIMIT 1").fetchone()) == (None, 0)
+        storage.write_settings(db, {"budget_preset": "custom", "budget_pipeline_tokens": 250})
+        hit = budget.check(db, "cli_subscription", pipeline="p")
+        assert (hit.reason, hit.used) == ("tokens", 250)
+
+
+def test_custom_legacy_preset_token_migration_preserves_manual_values(source):
+    limits(daily_tokens=1_500_000, pipeline_tokens=250_000, dreaming_tokens=300_000, daily_runs=120)
+    with storage.database() as db:
+        db.execute("DELETE FROM settings WHERE key='budget_limits_version'")
+        budget.ensure_schema(db)
+        saved = storage.get_settings(db)
+        assert saved["budget_limits_version"] == "2"
+        assert saved["budget_daily_tokens"] == "40000000"
+        assert saved["budget_pipeline_tokens"] == "250000"
+        assert saved["budget_dreaming_tokens"] == "5000000"
+        assert saved["budget_daily_runs"] == "120"
+        storage.write_settings(db, {"budget_daily_tokens": 1_500_000})
+        budget.ensure_schema(db)
+        assert storage.get_settings(db)["budget_daily_tokens"] == "1500000"
+
+
+def test_pause_card_copy_distinguishes_daily_vs_pipeline_and_settings_accepts_relaxed_custom(batch_a_client):
+    async def verify():
+        async with batch_a_client() as client:
+            endpoint = "/api/settings"
+            response = await client.put(endpoint, json={"budget_preset": "relaxed"})
+            assert response.status_code == 200 and response.json()["budget_daily_tokens"] == "120000000"
+            response = await client.put(endpoint, json={"budget_preset": "custom"})
+            assert response.status_code == 200 and response.json()["budget_daily_tokens"] == "120000000"
+            response = await client.put(endpoint, json={"budget_daily_tokens": 125_000_000,
+                                                         "budget_pipeline_tokens": 500_000_000})
+            assert response.status_code == 200 and response.json()["budget_daily_tokens"] == "125000000"
+            for name, cap in (("daily", 1_000_000_000), ("pipeline", 500_000_000), ("dreaming", 100_000_000)):
+                assert (await client.put(endpoint, json={f"budget_{name}_tokens": cap + 1})).status_code == 422
+
+    asyncio.run(verify())
+    with storage.database() as db:
+        for wid, (scope, subject, title, amount, shown, label) in enumerate((
+            ("daily", "今日全部后台任务", "今日后台任务已暂停", 120_000_000, "1.2 亿", "今日追加"),
+            ("pipeline", "当前任务链", "当前任务链已暂停", 40_000_000, "4,000 万", "为本条任务追加"),
+        ), start=1):
+            hit = budget.LimitHit(scope, str(wid), "tokens", amount, amount)
+            mid = budget._publish_pause(db, hit, "subtask", wid)
+            turn = storage.fetch_turn(db, mid)
+            assert f"约 {shown} Token" in turn["reply"] and subject in turn["reply"]
+            assert turn["decision"]["title"] == title
+            assert turn["decision"]["questions"][0]["options"][0]["label"].startswith(label)
+            assert turn["decision"]["budget_pause"]["used"] == amount
+            assert db.execute("SELECT context_kind FROM messages WHERE id=?", (mid,)).fetchone()[0] == "system_notice"
+
+
+def test_dreaming_subscription_usage_is_settled_and_can_fall_back_to_local(source, monkeypatch):
+    limits(dreaming_tokens=100, daily_tokens=1000)
+    monkeypatch.setattr(aux_llm, "routes", lambda: [("codex", "test"), ("ollama", "test")])
+    attempted = []
+
+    async def stream(turn, cancel):
+        yield RuntimeEvent("delta", "夜间整理")
+        yield RuntimeEvent("usage", 966, {"input_tokens": 960, "cached_input_tokens": 951, "output_tokens": 6})
+
+    async def invoke(provider, *args, **kwargs):
+        attempted.append(provider)
+        if provider == "codex":
+            return await aux_llm._collect_adapter(SimpleNamespace(stream=stream), None, deadline=2)
+        return "本机整理", None, {}
+
+    monkeypatch.setattr(aux_llm, "_invoke", invoke)
+    with budget.dreaming_run() as session:
+        assert aux_llm.complete([]) == "夜间整理"
+        assert aux_llm.complete([]) == "本机整理"
+        assert session.cloud_limit_hit and (session.hit.scope, session.hit.used) == ("dreaming", 111)
+    assert attempted == ["codex", "ollama"]
+    with storage.database() as db:
+        row = db.execute("SELECT tokens,effective_tokens,cached_tokens FROM budget_ledger WHERE provider='codex'")
+        assert tuple(row.fetchone()) == (966, 111, 951)
+
+
+def test_legacy_preset_migration_refreshes_stored_limits(source):
+    storage.set_settings({"budget_preset": "relaxed", "budget_daily_tokens": 5_000_000, "budget_pipeline_runs": 60})
+    with storage.database() as db:
+        db.execute("DELETE FROM settings WHERE key='budget_limits_version'")
+        budget.ensure_schema(db)
+        saved = storage.get_settings(db)
+        assert saved["budget_limits_version"] == "2"
+        assert saved["budget_daily_tokens"] == "120000000"
+        assert saved["budget_pipeline_runs"] == "150"

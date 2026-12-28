@@ -1365,7 +1365,7 @@ export function ExecutionDrawer({
       {/* Fixed Bottom Bar: Direct Drawer Chat Composer */}
       {isBudgetPaused ? (
         <footer className="execution-composer">
-          <p role="status">{tr("任务已达到运行上限，请先在主聊天的确认卡中选择继续或停下。")}</p>
+          <p role="status">{tr("任务已达到 Token 消耗保护上限，请先在主聊天的确认卡中选择继续或停下。")}</p>
         </footer>
       ) : <footer className="execution-composer">
         {isActive && (

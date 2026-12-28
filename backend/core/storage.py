@@ -55,6 +55,7 @@ PROFILE_HEADING = "# 个人画像"
 BEHAVIOR_HEADING = "# 交互行为规则"
 LEGACY_CHAT_DOMAIN = "仅聊天"
 CALLBACK_PREFIX = "【后台子任务回传"
+SYSTEM_NOTICE_PREFIX = "【系统通知"
 SUMMARY_HEADING = "## Conversation summary"
 
 NATIVE_PROVIDERS = ("codex", "claude", "dsh")
@@ -1920,6 +1921,30 @@ def _relevant_profile(text: str, budget: int) -> str:
     return "\n".join(part for _, part in sorted(selected))
 
 
+def system_notice_parts(card):
+    """Return a redacted title and compact decision state for both context paths."""
+    from backend.agent.decisions import DECISION_CLOSE_MODES, format_context_hint
+
+    card = card if isinstance(card, dict) else {}
+    title = card.get("title")
+    title = redact_secrets(title.strip()) if isinstance(title, str) else ""
+    try:
+        hint = format_context_hint(card)
+        resolution = card.get("resolution") or {}
+        if (card.get("status") == "resolved" and resolution.get("summary")
+                and resolution.get("mode") not in DECISION_CLOSE_MODES):
+            hint = "用户已确认：" + resolution["summary"]
+        pause = card.get("budget_pause")
+        if card.get("status") == "pending" and isinstance(pause, dict):
+            tasks = len(pause.get("paused_subtask_ids") or [])
+            plans = len(pause.get("paused_plan_ids") or [])
+            if tasks or plans:
+                hint += f"\n等待确认：{tasks} 项子任务、{plans} 条自动续跑。"
+    except (ValueError, TypeError, KeyError, AttributeError):
+        hint = ""
+    return title or "系统通知", redact_secrets(hint)
+
+
 def context_messages(
     db,
     system,
@@ -1952,7 +1977,7 @@ def context_messages(
     ).fetchone()
 
     history_sql = f"""SELECT id, content, reply, quoted_role, quoted_text,
-                             callback_subtask_id, decision, mentions_json,
+                             callback_subtask_id, decision, mentions_json, context_kind,
                              (SELECT report_path FROM subtasks WHERE id=callback_subtask_id) AS report_path
                       FROM messages
                       WHERE id > ? AND id < ? AND merged_into_id IS NOT ?
@@ -2048,25 +2073,30 @@ def context_messages(
         raw_content = (row["content"] or "").strip()
         raw_reply = (row["reply"] or "").strip()
         raw_dec_str = row["decision"]
-        is_circuit_break = False
+        decision = None
         dec_hint = ""
         if raw_dec_str:
             try:
                 decision = json.loads(raw_dec_str)
                 dec_hint = format_context_hint(decision)
-                is_circuit_break = isinstance(decision, dict) and bool(decision.get("circuit_break"))
-            except (json.JSONDecodeError, TypeError):
+            except (ValueError, TypeError, KeyError, AttributeError):
                 dec_hint = ""
         raw_content = redact_secrets(raw_content)
         raw_reply = redact_secrets(raw_reply)
         dec_hint = redact_secrets(dec_hint)
         image_hint = media.context_lines(recent_media.get(row["id"], ()))
         quoted = redact_secrets(row["quoted_text"] or "")
-        if not raw_content and is_circuit_break:
+        is_system_notice = row["context_kind"] == "system_notice" or (
+            isinstance(decision, dict) and any(isinstance(decision.get(key), dict)
+                                               for key in ("budget_pause", "circuit_break"))
+        )
+        if not raw_content and row["callback_subtask_id"] is None and is_system_notice:
             # Keep the user's resolution even when a long delivery digest is clipped.
-            hint = dec_hint[:max_turn_chars]
+            title, hint = system_notice_parts(decision)
+            header = f"{SYSTEM_NOTICE_PREFIX} · {title}】"
+            hint = hint[:max_turn_chars]
             body = raw_reply[:max(0, max_turn_chars - len(hint) - 1)]
-            messages.append({"role": "assistant", "content": "\n".join(filter(None, (body, hint, image_hint)))})
+            messages.append({"role": "assistant", "content": "\n".join(filter(None, (header, body, hint, image_hint)))})
             continue
         if not raw_content and row["callback_subtask_id"]:
             # Subtask delivery callback turn

@@ -541,8 +541,8 @@ def _trip_circuit_breaker(db, plan, rows, snapshot, progress, *, terminal_task_i
     card["circuit_break"] = {"plan_id": plan["id"], "root_message_id": root, "blocker_kind": kind, "streak": streak}
     domain = storage.redirect(db, plan["space_id"]) if plan["space_id"] else None
     mid = db.execute(
-        """INSERT INTO messages(domain,content,reply,decision,created_at,archived,system_record)
-           VALUES(?,'',?,?,?,0,0)""",
+        """INSERT INTO messages(domain,content,reply,decision,created_at,archived,system_record,context_kind)
+           VALUES(?,'',?,?,?,0,0,'system_notice')""",
         (domain, reply, json.dumps(card, ensure_ascii=False), stamp),
     ).lastrowid
     storage.sync_message_fts(db, mid, "", reply)

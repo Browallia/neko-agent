@@ -1203,19 +1203,23 @@ async def run_api_model(
                         checkpoint=messages,
                     )
                 round_tokens = None
+                round_usage = {}
                 round_text = []
                 try:
                     async with aclosing(adapter.stream(prepared, cancel)) as source:
                         async for event in source:
                             if event.kind == "usage":
                                 round_tokens = (round_tokens or 0) + event.value
+                                for key in ("input_tokens", "output_tokens", "cached_input_tokens"):
+                                    if type(value := event.meta.get(key)) is int:
+                                        round_usage[key] = round_usage.get(key, 0) + value
                             if event.kind == "delta":
                                 round_text.append(event.value)
                             yield event
                 finally:
                     if reservation is not None:
                         await asyncio.to_thread(budget_guard.settle_call, reservation, round_tokens,
-                                                "".join(round_text))
+                                                "".join(round_text), usage=round_usage)
 
             try:
                 stream = (
