@@ -49,7 +49,7 @@ PHASES = {
 }
 
 
-def change_lock(path, identity, *, seconds=0, repo=None, worker=None, proposal=None):
+def change_lock(path, identity, *, seconds=0, repo=None, worker=None, proposal=None, pending=False):
     """Shared with the DAG. restart.lock remains authoritative across DB restores."""
     import sqlite3
     from contextlib import closing
@@ -86,6 +86,11 @@ def change_lock(path, identity, *, seconds=0, repo=None, worker=None, proposal=N
                 (proposal, worker),
             ).fetchone():
                 raise ValueError("worker restart requires user approval")
+        # restart.lock serializes helpers while the confirming chat finishes.
+        # Never take its lock away: the final checkpoint must acquire both keys.
+        if pending and db.execute("""SELECT 1 FROM resource_locks WHERE resource_key='deploy:neko-agent'
+                                    AND owner GLOB 'chat:*'""").fetchone():
+            return
         keys = ["deploy:neko-agent"]
         if repo:
             keys.append(resource_locks.repo_key(Path(repo).resolve(), "main"))

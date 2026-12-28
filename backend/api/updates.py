@@ -355,15 +355,21 @@ def grant_worker_restart(request: Request, task_id: int, proposal_id: str):
     with storage.database() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
-            """SELECT m.id FROM messages m JOIN subtasks t ON t.message_id=m.id
+            """SELECT m.id FROM messages m JOIN subtasks t ON (
+              m.id IN (t.message_id,t.anchor_message_id) OR m.callback_subtask_id=t.id OR
+              CASE WHEN json_valid(m.decision) THEN json_extract(m.decision,'$.resolution.reply_message_id')
+                   IN (t.message_id,t.anchor_message_id) END)
           WHERE t.id=? AND t.owner='main' AND json_valid(m.decision)
           AND json_extract(m.decision,'$.proposal_id')=?
           AND json_extract(m.decision,'$.intent')='restart'
           AND json_extract(m.decision,'$.resource_key')='deploy:neko-agent'
           AND json_extract(m.decision,'$.status')='resolved'
           AND json_extract(m.decision,'$.resolution.mode')='option'
-          AND EXISTS (SELECT 1 FROM json_each(m.decision,'$.questions[0].options') opt
-            WHERE json_extract(opt.value,'$.id')=json_extract(m.decision,'$.resolution.answers[0].option_id')
+          AND EXISTS (SELECT 1 FROM json_each(m.decision,'$.questions') q,
+               json_each(q.value,'$.options') opt, json_each(m.decision,'$.resolution.answers') a
+            WHERE json_extract(a.value,'$.question_id')=json_extract(q.value,'$.id')
+              AND json_extract(a.value,'$.mode')='option'
+              AND json_extract(opt.value,'$.id')=json_extract(a.value,'$.option_id')
               AND json_extract(opt.value,'$.action_id')='confirm')""",
             (task_id, proposal_id),
         ).fetchone()

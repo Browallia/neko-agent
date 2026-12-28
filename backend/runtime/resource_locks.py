@@ -89,4 +89,5 @@ def supersede(db, card):
         "UPDATE messages SET decision=? WHERE id=?",
         (json.dumps(old, ensure_ascii=False), mid),
     )
+    db.notify("message", mid)
     db.notify_decision(mid)

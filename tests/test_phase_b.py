@@ -437,3 +437,101 @@ with storage.database() as db:
                 "SELECT status,message_id FROM delivery_outbox WHERE task_id=?", (tid,)
             )
         ] == [("emitted", mid)]
+
+
+def test_restart_grant_http_and_checkpoint(batch_a_client, batch_a_home, monkeypatch):
+    import asyncio
+
+    from backend.api import updates
+    from backend.runtime import resource_locks
+
+    monkeypatch.setattr(updates, "readonly", lambda: False)
+    monkeypatch.setitem(
+        web.app.state._state, "server_launch", {"policy": ("standalone",)}
+    )
+    monkeypatch.setitem(web.app.state._state, "authorize_update", lambda request: True)
+    monkeypatch.setitem(
+        web.app.state._state, "authorize_restart", lambda request, **kw: True
+    )
+    card = decisions.normalize_decision(
+        dict(
+            question="Restart?",
+            proposal_id="restart-one",
+            intent="restart",
+            resource_key="deploy:neko-agent",
+            options=[dict(id="ok", label="Yes", action_id="confirm"), "No"],
+        )
+    )[0]
+    with storage.database() as db:
+        mid = message(db, card)
+        reply = message(db, steer="queued")
+        web._commit_decision_reply(
+            db,
+            web.DecisionReply(
+                message_id=mid,
+                expected_version=1,
+                mode="option",
+                answers=[{"option_id": "ok"}],
+            ),
+            reply,
+            "client",
+        )
+        tid = task(db, reply)
+        repo = resource_locks.repo_key(batch_a_home, "main")
+        assert not resource_locks.acquire(db, f"task:{tid}", repo)
+
+    async def verify():
+        async with batch_a_client() as client:
+            url = f"/api/system/restart/grant?task_id={tid}&proposal_id=restart-one"
+            assert (await client.post(url)).status_code == 201
+            assert (await client.post(url)).status_code == 409
+
+    asyncio.run(verify())
+    path = batch_a_home / "runtime"
+    path.mkdir(exist_ok=True)
+    update_gate.change_lock(
+        path, "check", pending=True, seconds=60, worker=tid, proposal="restart-one"
+    )
+    with storage.database() as db:
+        db.execute("UPDATE messages SET steer_status='merged' WHERE id=?", (reply,))
+        db.execute("UPDATE subtasks SET status='done' WHERE id=?", (tid,))
+    update_gate.change_lock(path, "check", repo=batch_a_home, seconds=60)
+    state = dict(id="check", old_pid=1, old_started_at="a", change_lock=True)
+    server_ctl.update(path, state, "draining")
+    server_ctl.cancel_restart(path, dict(pid=1, started_at="a"), "check")
+    with storage.database() as db:
+        assert not db.execute("SELECT * FROM resource_locks").fetchall()
+
+
+def test_unknown_settles_inbox_and_retry_clears_fence(batch_a_home, monkeypatch):
+    notified = []
+    monkeypatch.setattr(
+        subtasks,
+        "notify_terminal_plugin_hooks",
+        lambda db, row, *a, **kw: notified.append(row["id"]),
+    )
+    with storage.database() as db:
+        tid = task(db, message(db))
+        db.execute(
+            """INSERT INTO subtask_messages(subtask_id,turn_seq,role,source,mode,content,status,created_at)
+                      VALUES(?,1,'user','main_chat','queue','hello','processing',CURRENT_TIMESTAMP)""",
+            (tid,),
+        )
+    subtasks.recover()
+    assert notified == [tid]
+    with storage.database() as db:
+        assert (
+            db.execute(
+                "SELECT status FROM subtask_messages WHERE subtask_id=?", (tid,)
+            ).fetchone()[0]
+            == "failed"
+        )
+        row = db.execute("SELECT * FROM subtasks WHERE id=?", (tid,)).fetchone()
+        assert row["recovery_mode"] == "unknown"
+        subtasks._queue_retry(db, row, row["target_provider"], row["target_model"])
+        assert (
+            db.execute(
+                "SELECT recovery_mode FROM subtasks WHERE id=?", (tid,)
+            ).fetchone()[0]
+            is None
+        )

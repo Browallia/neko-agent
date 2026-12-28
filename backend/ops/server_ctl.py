@@ -142,6 +142,8 @@ def cancel_restart(path, server, restart_id, reason=None):
         marker = cancel_marker(path, state)
         if not marker.exists():
             runtime.write_json(marker, {"reason": reason})
+        if state.get("change_lock"):
+            update_gate.change_lock(path, restart_id)
         events.set_draining(restart_id, False)
     finally:
         os.close(fd)
@@ -344,7 +346,7 @@ async def schedule(path, server, policy, options, *, app=None):
     if "triggered_by" in options:
         state["triggered_by"] = options["triggered_by"]
     try:
-        await asyncio.to_thread(update_gate.change_lock, path, state["id"], repo=server.get("cwd"),
+        await asyncio.to_thread(update_gate.change_lock, path, state["id"], pending=True,
                                 seconds=options["wait_idle"] + options["delay"] + 4 * options.get("timeout", 30) + 30,
                                 worker=options.get("triggered_by_subtask_id"), proposal=options.get("proposal_id"))
         state["change_lock"] = True
@@ -689,6 +691,18 @@ def restart_with_lease(client, path, old, state, options, policy, rollback, expe
         health = probe(client, old, path.parent)
         if not runtime.same_instance(health, old) or not is_idle(health):
             leave_cancellable_phase(path, state, "deferred_busy", error="work arrived during cutover")
+            return
+    # Lock the repository only at cutover: the proposing worker may own it until idle.
+    if state.get("change_lock"):
+        try:
+            fd = runtime.lock_file(path / "restart-control.lock")
+            try:
+                check_cancel()
+                update_gate.change_lock(path, state["id"], repo=old.get("cwd"), seconds=4 * timeout + 30)
+            finally:
+                os.close(fd)
+        except (ValueError, sqlite3.Error, BlockingIOError):
+            leave_cancellable_phase(path, state, "deferred_busy", error="deployment resource still busy")
             return
     if policy[0] == "standalone":
         stop_standalone(path, old, state, options)

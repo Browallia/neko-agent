@@ -631,8 +631,9 @@ def _init_dag(db):
         db.execute(f"""CREATE TRIGGER IF NOT EXISTS revision_{kind} AFTER {kind} ON messages
             BEGIN INSERT INTO message_revisions(message_id) VALUES (NEW.id);
             DELETE FROM message_revisions WHERE revision<=last_insert_rowid()-2048; END""")
+    db.execute("DROP TRIGGER IF EXISTS unlock_chat")
     for table, prefix, condition in (
-        ("messages", "chat", "NEW.steer_status='done'"),
+        ("messages", "chat", "NEW.steer_status IN ('done','merged')"),
         ("subtasks", "task", "NEW.status NOT IN ('running','waiting_approval')"),
         ("continuation_plans", "wake", "NEW.status!='triggered' OR NEW.completed_at IS NOT NULL"),
     ):

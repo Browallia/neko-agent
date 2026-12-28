@@ -2430,7 +2430,7 @@ def _queue_retry(
         else (row["target_effort"] or "")
     )
     updated = db.execute(
-        """UPDATE subtasks SET status='queued', attempt=?, target_provider=?, target_model=?,
+        """UPDATE subtasks SET status='queued', recovery_mode=NULL, attempt=?, target_provider=?, target_model=?,
            target_effort=?,
            quota_fallback_from=CASE WHEN ? THEN NULL ELSE quota_fallback_from END,
            started_at=NULL, finished_at=NULL, result=NULL, error=NULL, progress=?, runner_meta=?,
@@ -3443,9 +3443,14 @@ def recover():
                 row = db.execute("""UPDATE subtasks SET status='failed',progress=NULL,finished_at=?,
                     error='执行结果未知，请先核验外部操作再决定是否重试' WHERE id=? RETURNING *""",
                     (now(), interrupted["id"])).fetchone()
-                _settle_without_callback(db, row, reply=row["error"])
-                if row["owner"] == "main" and row["delivery_mode"] == "callback":
-                    _write_callback(db, row, _json_object(row["runner_meta"]), "failed", row["error"])
+                db.execute("""UPDATE subtask_messages SET status='failed',completed_at=?
+                              WHERE subtask_id=? AND status='processing'""", (now(), row["id"]))
+                row = _settle_without_callback(db, row, reply=row["error"])
+                meta = _json_object(row["runner_meta"])
+                deferred = has_live_deferred_delivery(db, row)
+                if row["owner"] == "main" and row["delivery_mode"] == "callback" and not deferred:
+                    _, row = _write_callback(db, row, meta, "failed", row["error"])
+                notify_terminal_plugin_hooks(db, row, meta, row["error"], delivery_deferred=deferred)
         rows = db.execute("""UPDATE subtasks SET status='queued',started_at=NULL,progress=NULL,
            last_activity_at=NULL,attempt=attempt+1
            WHERE status='running' RETURNING *""").fetchall()
