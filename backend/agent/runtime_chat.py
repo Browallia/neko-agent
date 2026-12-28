@@ -16,6 +16,8 @@ from backend.runtime.web_tools import WEB_TOOLS
 
 
 def stream_round(provider, model, messages, tools, effort="", *, prefix_hash="", session_state=None, images=(), web_settings=None, mcp_turn_ctx=None, steer_hook=None, allow_tools=True, native_prompt=None, budget_pipeline=None, budget_execution=None, memory_retry=False, trust_turn_id=None, ref_context=None):
+    telemetry.prompt(messages, tools)
+
     async def reserve(prepared_messages, checkpoint):
         if budget_pipeline:
             return await asyncio.to_thread(

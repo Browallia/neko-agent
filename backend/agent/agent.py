@@ -449,7 +449,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                             **wiki_ref,
                         }
                         tool_trace.append(trace_entry)
-                        telemetry.tool(time.monotonic(), ok)
+                        telemetry.tool(time.monotonic(), ok, fn_name, item.get("duration_ms"))
                         yield {
                             "tool_result": {
                                 "id": tc_id,
@@ -716,7 +716,7 @@ def run_turn(turn, text_for_model, provider, model, *, images=(), steer_hook=Non
                     card_receipt = delivery.failure(str(result_obj.get("error") or summary))
             if fn_name == "attach_reply_image" and ok:
                 yield {"reply_media": result_obj["media"]}
-            telemetry.tool(started_tool, ok)
+            telemetry.tool(started_tool, ok, fn_name)
             if fn_name == "check_cli" and "state" not in result_obj:
                 result_obj.update(
                     state="无法执行获准检查", exit="未取得退出码", output=""
