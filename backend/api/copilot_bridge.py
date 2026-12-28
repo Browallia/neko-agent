@@ -14,13 +14,13 @@ from pydantic import BaseModel, Field
 from backend.core import events, storage
 from backend.runtime import copilot_desktop_bridge
 
-
-def _now_iso() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
-
 router = APIRouter(prefix="/api/internal/copilot-bridge", tags=["copilot-bridge"])
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def _require_loopback(request: Request) -> None:
@@ -49,6 +49,18 @@ class BridgeBindChildBody(BaseModel):
 class BridgeEventBody(BaseModel):
     session_id: str = Field(min_length=1, max_length=128)
     event: dict[str, Any] = Field(default_factory=dict)
+
+
+class BridgeToolCallBody(BaseModel):
+    session_id: str = Field(min_length=1, max_length=128)
+    tool_name: str = Field(min_length=1, max_length=128)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class BridgePermissionBody(BaseModel):
+    session_id: str = Field(min_length=1, max_length=128)
+    request_id: str = Field(min_length=1, max_length=128)
+    permission_request: dict[str, Any] = Field(default_factory=dict)
 
 
 class BridgeSyncTurnBody(BaseModel):
@@ -93,6 +105,29 @@ def bridge_bind_child(body: BridgeBindChildBody, request: Request):
 def bridge_post_event(body: BridgeEventBody, request: Request):
     _require_loopback(request)
     return copilot_desktop_bridge.bridge().post_event(body.session_id, body.event)
+
+
+@router.post("/tool-call")
+async def bridge_tool_call(body: BridgeToolCallBody, request: Request):
+    """Execute a Neko PA / plugin tool call from a bound Copilot Desktop session."""
+    _require_loopback(request)
+    return await asyncio.to_thread(
+        copilot_desktop_bridge.bridge().execute_tool_call,
+        body.session_id,
+        body.tool_name,
+        body.arguments,
+    )
+
+
+@router.post("/permission")
+async def bridge_permission(body: BridgePermissionBody, request: Request):
+    """Evaluate a Desktop permission request via Neko L0-L3 policy & phone ApprovalBroker."""
+    _require_loopback(request)
+    return await copilot_desktop_bridge.bridge().evaluate_permission(
+        body.session_id,
+        body.request_id,
+        body.permission_request,
+    )
 
 
 @router.post("/sync-turn")

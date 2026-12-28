@@ -288,3 +288,96 @@ async def test_autopilot_task_complete_summary_emitted_as_reply(tmp_path, monkey
         assert events[-1].kind == "done"
     finally:
         br.unregister_stream("main-ap", q)
+
+
+@pytest.mark.asyncio
+async def test_full_cli_parity_tools_context_attachments_usage_and_permissions(tmp_path, monkeypatch):
+    import json
+
+    home = tmp_path / "home"
+    br = _fresh_bridge(home, monkeypatch)
+    br.configure(enabled=True, main_session_id="main-parity")
+    q = br.register_stream("main-parity")
+
+    ctx_file = tmp_path / "ctx.json"
+    ctx_file.write_text(
+        json.dumps(
+            {
+                "turn": {"id": 99, "content": "check"},
+                "core_tools": ["present_options", "dispatch_subtask", "search_tools"],
+                "blocked_tools": [],
+                "context_window": 128000,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    try:
+        turn = RuntimeTurn(
+            messages=[{"role": "user", "content": "帮我弹个选项并查下图片"}],
+            system_static="你是用户的个人助理 Neko，请记住用户偏好。",
+            model="gpt-5.3-codex",
+            effort="high",
+            sandbox="read-only",
+            workdir=str(tmp_path),
+            main_session=True,
+            app_mcp_context=str(ctx_file),
+            images=[("image/png", b"\x89PNG\r\n\x1a\nfake")],
+        )
+        assert br.can_handle(turn) is True
+
+        seen_attachment_paths: list[str] = []
+
+        async def _sim():
+            cmd = await asyncio.wait_for(q.get(), timeout=3)
+            assert cmd["type"] == "send"
+            # User bubble stays clean while memories/instructions travel via additional_context.
+            assert cmd["prompt"] == "帮我弹个选项并查下图片"
+            assert "你是用户的个人助理 Neko" in cmd["additional_context"]
+            tool_names = {t["name"] for t in cmd["tools"]}
+            assert {"present_options", "dispatch_subtask", "search_tools", "invoke_app_tool"} <= tool_names
+            assert "web_search" not in tool_names
+            assert cmd["sandbox"] == "read-only"
+            assert len(cmd["attachments"]) == 1
+            att_path = cmd["attachments"][0]["path"]
+            seen_attachment_paths.append(att_path)
+            assert (tmp_path / "home" / "runtime" / "bridge_attachments").is_dir()
+            assert len((tmp_path / att_path).read_bytes()) > 0
+
+            # Permission check: read-only write denied fail-closed; L0 read allowed.
+            deny = await br.evaluate_permission(
+                "main-parity", "req-1", {"kind": "write", "toolName": "edit", "path": "a.py"}
+            )
+            assert deny["handled"] is True and deny["decision"] == "reject"
+
+            # Tool execution through app_mcp works in-process for active turn.
+            t_res = br.execute_tool_call("main-parity", "search_tools", {"query": "todo"})
+            assert isinstance(t_res["text"], str) and len(t_res["text"]) > 0
+
+            # Usage and thinking events stream cleanly.
+            br.post_event("main-parity", {"type": "assistant.reasoning_delta", "data": {"delta": "thinking"}})
+            br.post_event(
+                "main-parity",
+                {
+                    "type": "assistant.usage",
+                    "data": {"inputTokens": 120, "outputTokens": 45, "currentTokens": 2048},
+                },
+            )
+            br.post_event("main-parity", {"type": "assistant.message_delta", "data": {"deltaContent": "OK"}})
+            br.post_event("main-parity", {"type": "session.idle", "data": {}})
+
+        sim = asyncio.create_task(_sim())
+        events = [ev async for ev in br.stream_turn(turn)]
+        await sim
+
+        usage_evts = [ev for ev in events if ev.kind == "usage"]
+        assert len(usage_evts) == 1
+        assert usage_evts[0].value == 165
+        assert usage_evts[0].meta["context_tokens"] == 2048
+        # Temp attachments are cleaned up after turn completion.
+        assert seen_attachment_paths and not (tmp_path / seen_attachment_paths[0]).exists()
+        # Idle manual session permissions are left to Desktop UI (handled=False).
+        idle_perm = await br.evaluate_permission("main-parity", "req-idle", {"kind": "shell"})
+        assert idle_perm["handled"] is False
+    finally:
+        br.unregister_stream("main-parity", q)
