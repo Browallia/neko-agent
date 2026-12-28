@@ -43,7 +43,8 @@ export function ApprovalCard({
   const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState("");
   const ruleHintId = useId();
-  const ruleLabel = item.suggested_rule?.label;
+  const onceOnly = item.tool_name === "native_command";
+  const ruleLabel = onceOnly ? undefined : item.suggested_rule?.label;
 
   const isPending = item.status === "pending";
 
@@ -111,7 +112,7 @@ export function ApprovalCard({
             <ShieldAlert aria-hidden="true" />
             {inbox ? tr("高危操作确认") : item.risk_level === "L3" ? tr("高风险确认") : tr("需要确认")}
           </span>
-          <span className="ac-cat-badge">{tr("操作：")}{categoryLabel(item.category)}</span>
+          <span className="ac-cat-badge">{tr("操作：")}{onceOnly ? tr("沙箱外执行命令") : categoryLabel(item.category)}</span>
           {item.scope_type === "subtask" && item.subtask_id && (
             <span className="ac-cat-badge">{tr("子任务 #")}{item.subtask_id}</span>
           )}
@@ -141,16 +142,16 @@ export function ApprovalCard({
         </div>
       )}
 
-      <div className="ac-scope-row">
-        <span className={"ac-scope-chip" + (scope.reversible === false ? " warn" : "")}>
+      {(!onceOnly || paths.length > 0) && <div className="ac-scope-row">
+        {!onceOnly && <span className={"ac-scope-chip" + (scope.reversible === false ? " warn" : "")}>
           {tr("可撤销：")}{scope.reversible === false ? tr("否") : tr("是")}
-        </span>
+        </span>}
         {paths.slice(0, 2).map((p) => (
           <span key={p} className="ac-scope-chip" title={p}>
             {tr("路径：")}{p}
           </span>
         ))}
-      </div>
+      </div>}
 
       {ruleLabel && (
         <p className="ac-rule-hint" id={ruleHintId}>
@@ -168,16 +169,18 @@ export function ApprovalCard({
           <Check aria-hidden="true" />
           {submitting === "once" ? tr("提交中…") : tr("批准一次")}
         </button>
-        <button
-          type="button"
-          className="ac-btn"
-          disabled={Boolean(submitting) || secLeft <= 0}
-          onClick={() => void handleAction("session")}
-        >
-          <ShieldCheck aria-hidden="true" />
-          {submitting === "session" ? tr("提交中…") : tr("本会话放行")}
-        </button>
-        {item.suggested_rule && (
+        {!onceOnly && (
+          <button
+            type="button"
+            className="ac-btn"
+            disabled={Boolean(submitting) || secLeft <= 0}
+            onClick={() => void handleAction("session")}
+          >
+            <ShieldCheck aria-hidden="true" />
+            {submitting === "session" ? tr("提交中…") : tr("本会话放行")}
+          </button>
+        )}
+        {!onceOnly && item.suggested_rule && (
           <button
             type="button"
             className="ac-btn"

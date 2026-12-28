@@ -168,8 +168,8 @@ for line in sys.stdin:
     assert sentinel.stat().st_mtime_ns == stamp and sentinel.read_text() == "unchanged"
 
 
-@pytest.mark.parametrize("mode", ["design", "execute"])
-def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("mode,development", [("design", False), ("execute", False), ("execute", True)])
+def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch, mode, development):
     """Optional interoperability smoke; neither account login nor a cloud model is used."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -246,6 +246,11 @@ def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch
                         "prompt": "test",
                         "workdir": str(tmp_path),
                         "task_mode": mode,
+                        # The host binds every code/execute attempt to an isolated checkout.
+                        "_isolated_checkout": development,
+                        "id": 33 if development else None,
+                        "task_kind": "code",
+                        "attempt": 1,
                         "target_provider": adapter.name,
                         "target_model": "sample",
                     },
@@ -255,8 +260,17 @@ def test_installed_codex_against_loopback(root_cli, setup, tmp_path, monkeypatch
                     adapter=adapter,
                 )
                 assert result.text == "verified", result.error
+                if development:
+                    assert result.meta["sandbox"] == "workspace-write"
 
-            asyncio.run(asyncio.wait_for(run(), 30))
+            if development:
+                from backend.safety.policy import SafetyContext, safety_context
+
+                ctx = SafetyContext(scope_type="subtask", subtask_id=33, subtask_attempt=1, workdir=str(tmp_path))
+                with safety_context(ctx):
+                    asyncio.run(asyncio.wait_for(run(), 30))
+            else:
+                asyncio.run(asyncio.wait_for(run(), 30))
             assert (
                 "/v1/responses",
                 "sample",

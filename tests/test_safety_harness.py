@@ -231,6 +231,20 @@ def test_approval_token_one_time_anti_replay_and_deny_reason_and_short_circuit(s
         assert len(pending) == 1
         return pending[0]["id"]
 
+    async def native_once():
+        pending = asyncio.create_task(
+            broker.request_and_wait("native_command", decision, ctx=ctx, ttl_override=5.0)
+        )
+        aid = await wait_for_pending_id()
+        for scope in ("session", "rule"):
+            with pytest.raises(ValueError):
+                broker.resolve(aid, scope)
+        broker.resolve(aid, "once")
+        return await pending
+
+    native = asyncio.run(native_once())
+    assert native.approved and broker.verify_and_consume_token(native.token, decision.fingerprint)
+
     # 1. Approve once -> one-time HMAC token succeeds ONCE, replay & mutated fingerprint fail
     async def run_once():
         waiter_task = asyncio.create_task(

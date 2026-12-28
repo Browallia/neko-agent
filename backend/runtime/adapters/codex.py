@@ -33,6 +33,7 @@ from backend.runtime.adapters.process import (
     subtask_env,
 )
 from backend.runtime.app_mcp import APP_MCP_NAME, codex_app_mcp_args
+from backend.runtime.development import effective_workdir, environment
 from backend.runtime.step_summary import summarize_step
 from backend.runtime.web_cli import MCP_NAME, codex_mcp_args
 from backend.runtime.web_routing import NativeCapability, NativeSearchFailure
@@ -586,7 +587,9 @@ class CodexAppServerAdapter:
                     web_tools=app_web,
                 )
             )
-        base_env = {**self._env(), **subtask_env(turn.subtask_id)}
+        development = bool(turn.development and turn.subtask_id and allow_native_tools
+                           and turn.sandbox == "workspace-write")
+        base_env = environment({**self._env(), **subtask_env(turn.subtask_id)}, development)
         workdir = await asyncio.to_thread(os.path.abspath, turn.workdir or "/")
         c1 = bool(
             turn.app_mcp_list_subtasks and turn.app_mcp_context and not use_bridge
@@ -612,7 +615,7 @@ class CodexAppServerAdapter:
                 )
                 thread_opts: dict[str, Any] = {
                     "cwd": workdir,
-                    "approvalPolicy": "never",
+                    "approvalPolicy": "on-request" if development else "never",
                     "sandbox": turn.sandbox if allow_native_tools else "read-only",
                 }
                 if self.profile:
@@ -785,6 +788,12 @@ class CodexAppServerAdapter:
                                 continue
                             assert packet is not None
                             if "method" in packet and "id" in packet:
+                                if development and packet["method"] == "item/commandExecution/requestApproval":
+                                    approved = await _approve_command(
+                                        packet.get("params"), turn, thread_id, turn_id, cancel_event,
+                                    )
+                                    await rpc.respond(packet, {"decision": "accept" if approved else "decline"})
+                                    continue
                                 if c1 and await _forward_list_subtasks(rpc, packet, thread_id, turn_id, cancel_event):
                                     turn_action_boundary = len(turn_segments)
                                     turn_current_seg = None
@@ -1082,3 +1091,82 @@ class CodexAppServerAdapter:
                                         {"threadId": thread_id, "turnId": turn_id},
                                     )
                         raise
+
+
+def _command_directory(workdir, turn_dir, cwd):
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or not turn_dir:
+        return None
+    try:
+        root = Path(effective_workdir(workdir))
+        actual = Path(effective_workdir(cwd))
+        if (root == Path(effective_workdir(turn_dir)) and actual.is_relative_to(root)
+                and str(actual).isprintable()):
+            return str(actual)
+    except RuntimeFailure:
+        pass
+    return None
+
+
+def _command_summary():
+    from backend.core import i18n, storage
+
+    with storage.database() as db:
+        return i18n.ui_text(db, "subtask.command_permission")
+
+
+async def _approve_command(params, turn, thread_id, turn_id, cancel_event):
+    """Only the current worker may ask for one explicit sandbox exception."""
+    from backend.safety.broker import get_approval_broker
+    from backend.safety.policy import (
+        PolicyDecision,
+        compute_fingerprint,
+        get_policy_engine,
+        get_safety_context,
+        redact_preview,
+    )
+
+    ctx = get_safety_context()
+    if (not turn.development or not isinstance(params, dict) or not turn_id
+            or params.get("threadId") != thread_id or params.get("environmentId") not in (None, "local")
+            or params.get("turnId") != turn_id or not params.get("itemId")
+            or ctx.scope_type != "subtask" or not ctx.subtask_attempt or not ctx.subtask_id
+            or ctx.subtask_id != turn.subtask_id
+            or params.get("kind", "command") != "command"
+            or params.get("networkApprovalContext") or params.get("additionalPermissions")):
+        return False
+    command = params.get("command")
+    if not isinstance(command, str) or not command.strip() or command != redact_preview(command):
+        return False
+    if any(not c.isprintable() and c not in "\n\t" for c in command):
+        return False
+    cwd = await asyncio.to_thread(_command_directory, ctx.workdir, turn.workdir, params.get("cwd"))
+    if not cwd or redact_preview(cwd) != cwd:
+        return False
+    policy = get_policy_engine().evaluate("run_command", {"command": command}, cwd=cwd,
+                                          session_key=ctx.session_key, adapter=ctx.adapter)
+    broker = get_approval_broker()
+    if policy.level == "L3":
+        await asyncio.to_thread(
+            broker.record_audit, ctx=ctx, tool_name="native_command", decision=policy,
+            outcome="hard_denied", reason=policy.summary,
+        )
+        return False
+    preview = f"cd {shlex.quote(cwd)}\n{command}"
+    if redact_preview(preview) != preview:
+        return False
+    summary = await asyncio.to_thread(_command_summary)
+    decision = PolicyDecision(
+        level="L2", category=policy.category, rule_id="l2.native_command", summary=summary,
+        preview=preview,
+        fingerprint=compute_fingerprint("native_command", f"{cwd}\0{command}"),
+    )
+    grant = await broker.request_and_wait(
+        "native_command", decision, ctx=ctx, cancel_event=cancel_event,
+    )
+    if not grant.approved or (cancel_event and cancel_event.is_set()):
+        return False
+    # A symlink may have been retargeted while waiting for the user.
+    if cwd != await asyncio.to_thread(_command_directory, ctx.workdir, turn.workdir, params.get("cwd")):
+        return False
+    consumed = await asyncio.to_thread(broker.verify_and_consume_token, grant.token, decision.fingerprint)
+    return consumed and not (cancel_event and cancel_event.is_set())

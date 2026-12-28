@@ -418,6 +418,8 @@ class ApprovalBroker:
             if not row:
                 raise KeyError("审批请求不存在")
             existing = _row_to_dict(row)
+            if existing["tool_name"] == "native_command" and decision_scope not in ("once", "deny"):
+                raise ValueError("此命令只能批准一次或拒绝")
             if existing["session_key"].startswith("lead:") and decision_scope == "rule":
                 raise ValueError("项目审批不能设为全局规则")
             if decision_state.check(

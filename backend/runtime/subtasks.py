@@ -3887,6 +3887,7 @@ async def execute(task: dict):
             return
         if binding:
             task["_isolated_checkout"] = True
+            task["_checkout_git_dir"] = binding["git_dir"]
             note = (
                 "只在分配的工作树内修改和验证，不切换分支，不修改共享 Git 配置。"
                 "只做本地交付，不推送或发布。若提交受限，保留修改并说明。"

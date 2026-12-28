@@ -126,7 +126,7 @@ def test_p0_04_followup_and_resume_fallback_keep_digest(harness):
 def test_p0_05_task_mode_sandbox_persisted(harness, provider):
     for mode, expected in [
         ("execute", "danger-full-access"), ("design", "read-only"),
-        ("review", "read-only"), ("research", "danger-full-access"),
+        ("review", "read-only"), ("research", "read-only"),
     ]:
         tid = harness.dispatch(target_provider=provider, task_mode=mode)
         asyncio.run(harness.step_subtask())
