@@ -519,7 +519,7 @@ async def update_admission(request, call_next):
                 response = await call_next(request)
             else:
                 response = JSONResponse({"detail": "正在切换版本"}, status_code=503)
-    if verified and (path != "/api/health" or local_bypass_allowed(request) or _valid_token(request)):
+    if verified and path != "/api/health":
         response.headers["X-Neko-Build"] = app.state.build_id
     return response
 
@@ -538,7 +538,10 @@ async def local_theme_token(request: Request):
 async def health(request: Request):
     draining = events.is_shutting_down()
     body = {"status": "draining" if draining else "ok"}
-    if _valid_token(request):
+    headers = {"Cache-Control": "no-store"}
+    if local_bypass_allowed(request) or _valid_token(request):
+        if not getattr(request.app.state, "update_withheld", False):
+            headers["X-Neko-Build"] = request.app.state.build_id
         lock = getattr(request.app.state, "chat_lock", None)
         scheduler = getattr(request.app.state, "chat_scheduler", None)
         busy = list(events.activity_reasons())
@@ -567,7 +570,7 @@ async def health(request: Request):
             busy.append("chat")
         if body["active_subtasks"]:
             busy.append("subtasks")
-    return JSONResponse(body, status_code=503 if draining else 200, headers={"Cache-Control": "no-store"})
+    return JSONResponse(body, status_code=503 if draining else 200, headers=headers)
 
 
 app.include_router(approvals_api.router)

@@ -11,10 +11,16 @@ import httpx
 import pytest
 
 from backend.core import config, storage, telemetry
-from backend.runtime import app_mcp
+from backend.core.web_search_config import WebSearchConfig
+from backend.runtime import app_mcp, web_routing
 from backend.runtime.adapters import claude_resident as resident
 from backend.runtime.adapters import resident_common
-from backend.runtime.adapters.base import RuntimeIndeterminateTurn, RuntimeTurn
+from backend.runtime.adapters.base import (
+    RuntimeFailure,
+    RuntimeIdleTimeout,
+    RuntimeIndeterminateTurn,
+    RuntimeTurn,
+)
 from backend.runtime.adapters.claude import ClaudeBareAdapter
 
 
@@ -60,10 +66,18 @@ for raw in sys.stdin:
     record(kind='user', text=text, sid=sid, servers=servers)
     if text == 'lost-ack':
         os._exit(9)
+    if text == 'terminal-error':
+        send(type='result', subtype='error', session_id=sid, is_error=True, errors=['provider error'])
+        continue
+    native_web = '--disallowedTools' not in args
     if first:
-        send(type='system', subtype='init', session_id=sid, tools=['WebSearch'])
+        tools = [] if text == 'search-unavailable' and native_web else ['WebSearch']
+        send(type='system', subtype='init', session_id=sid, tools=tools)
     first = False
     if text == 'stall':
+        continue
+    if text == 'search-rejected' and native_web:
+        send(type='result', subtype='error', session_id=sid, is_error=True, errors=['WebSearch unsupported'])
         continue
     send(type='result', subtype='success', session_id=sid, result='ok')
 ''')
@@ -247,6 +261,72 @@ def test_post_submit_loss_is_not_replayed_and_next_turn_recovers(fake):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("endpoint", "prompt"), [
+    ("https://api.anthropic.com", "search-unavailable"),
+    ("https://claude.example.test", "search-rejected"),
+])
+def test_resident_native_search_failure_falls_back_to_builtin(fake, tmp_path, monkeypatch, endpoint, prompt):
+    adapter, turn, log = fake
+    monkeypatch.setattr(config, "ANTHROPIC_BASE_URL", endpoint)
+    monkeypatch.setattr(web_routing, "_rejected", {})
+    request = replace(turn, fallback_prompt=prompt, app_mcp_web=True, app_mcp_context=context(tmp_path, 1))
+
+    async def scenario():
+        attempts = []
+
+        async def run(request, cancel):
+            assert resident.host().current is None
+            attempts.append(request.web_backend)
+            async with aclosing(adapter.stream(request, cancel)) as events:
+                async for event in events:
+                    if event.kind == "session":
+                        assert event.meta["resident_reused"] == 0
+                    yield event
+
+        async with resident.resident_scope():
+            events = [e async for e in web_routing.stream_with_web(
+                adapter, request, WebSearchConfig(mode="auto"), run=run,
+            )]
+            initial_backend = "native" if endpoint == "https://api.anthropic.com" else "hybrid"
+            assert attempts == [initial_backend, "builtin"]
+            assert any(e.kind == "progress" and "切换到内置联网工具" in e.value for e in events)
+            assert events[-1].kind == "done"
+            attempts_log = records(log, "user")
+            assert [entry["text"] for entry in attempts_log] == [prompt, prompt]
+            assert attempts_log[0]["pid"] != attempts_log[1]["pid"]
+            assert "--disallowedTools" in records(log, "start")[1]["argv"]
+            assert "neko_app" in attempts_log[1]["servers"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("prompt", "options", "error", "message"), [
+    ("terminal-error", {}, RuntimeFailure, "Claude Code 执行失败"),
+    ("stall", {"idle_timeout": .05}, RuntimeIdleTimeout, "模型长时间无响应"),
+    ("stall", {"timeout": 1}, TimeoutError, None),
+])
+def test_resident_errors_keep_their_type_without_replay(fake, prompt, options, error, message):
+    adapter, turn, log = fake
+
+    async def scenario():
+        async with resident.resident_scope():
+            # Resume a fresh process: a terminal error can arrive before system.init.
+            sid = "be7266bb-2461-4633-9055-0811a5d2b16f"
+            request = replace(turn, session_id=sid, messages=[{"role": "user", "content": prompt}], **options)
+            async with aclosing(adapter.stream(request)) as events:
+                assert (await anext(events)).meta == {"resumed": True, "resident_reused": 0}
+                conn = resident.host().current
+                with pytest.raises(error, match=message) as caught:
+                    async for _ in events:
+                        pass
+                assert type(caught.value) is error
+            assert resident.host().current is None
+            assert_reaped(conn)
+            assert [entry["text"] for entry in records(log, "user")] == [prompt]
+
+    asyncio.run(scenario())
+
+
 def test_pre_submit_dead_slot_can_recover(fake):
     adapter, turn, log = fake
 
@@ -347,7 +427,6 @@ def test_fastapi_lifespan_owns_slot_and_sync_chat_uses_it(fake, monkeypatch):
 
     from backend import app as web
     from backend.agent import cli_chat
-    from backend.core.web_search_config import WebSearchConfig
 
     adapter, _, log = fake
     monkeypatch.setattr(cli_chat, "get_adapter", lambda _: adapter)

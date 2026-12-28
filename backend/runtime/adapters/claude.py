@@ -317,6 +317,7 @@ class ClaudeBareAdapter:
             sent_images = include_image
             steered_restart = False
             submitted_resident = False
+            received_resident_result = False
             try:
                 async with (
                     asyncio.timeout_at(deadline) if deadline is not None else turn.timeout_context(),
@@ -614,6 +615,7 @@ class ClaudeBareAdapter:
                                 conn.revoke()  # Before emitting any result/usage to the caller.
                                 if frame.get("session_id") != active_session_id:
                                     raise RuntimeFailure("Claude Code 结果缺少有效会话标识")
+                                received_resident_result = True
                             if frame.get("is_error") or frame.get("subtype") != "success":
                                 details = frame.get("errors") or frame.get("result") or ""
                                 if turn.web_backend in ("native", "hybrid") and search_rejected(
@@ -670,6 +672,7 @@ class ClaudeBareAdapter:
                                         next_msg.id,
                                         {"mode": next_msg.mode},
                                     )
+                                    received_resident_result = False
                                     await send_jsonl(
                                         proc,
                                         {
@@ -698,6 +701,13 @@ class ClaudeBareAdapter:
                 continue
             except (RuntimeFailure, OSError, TimeoutError) as exc:
                 if submitted_resident:
+                    # Do not fall through to the cold resume retry. Web routing
+                    # owns any retry for a native-search rejection or stall.
+                    if received_resident_result or isinstance(exc, (
+                        NativeSearchFailure, RuntimeIdleTimeout, RuntimeOutputTooLarge,
+                        RuntimeIndeterminateTurn, TimeoutError,
+                    )):
+                        raise
                     raise RuntimeIndeterminateTurn("Claude Code 已提交请求，未能确认结果；未自动重试") from exc
                 if not isinstance(exc, RuntimeFailure):
                     raise

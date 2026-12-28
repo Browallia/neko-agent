@@ -27,8 +27,8 @@
 - **正常状态**：返回 HTTP `200` 与 `{"status":"ok"}`。
 - **等待平滑重启**：健康探针继续返回 HTTP `200`，详细信息包含 `draining_for_restart: true`。正在执行的工作可以收尾，审批与取消操作仍可用，新工作留在队列。
 - **优雅关机中**：仍可接收的探针返回 HTTP `503` 与 `{"status":"draining"}`。
-- **详细信息**：仅携带有效主令牌的请求会返回版本、PID、主聊/子任务活动与 `codex_resident` / `claude_resident` 槽位状态。未认证请求（包括本机回环）仅返回 `status`。
-- **反向代理提示**：经由反代转发请求时请透传 `Host` 以及 `Forwarded` 或 `X-Forwarded-For`，便于其他需要区分代理请求与本机回环直连的接口正确鉴权。
+- **详细信息**：持有效主令牌的请求，或符合 `local_bypass_allowed` 的本机回环直连探针（例如无主令牌，或自动令牌模式下 `NEKO_LOCAL_NO_AUTH=0`），会返回版本、PID、主聊/子任务活动与 `codex_resident` / `claude_resident` 槽位状态；更新验证未放行时不发送 `X-Neko-Build`，其余时候详情与该响应头一起返回。不符合条件的请求只返回 `status`，不发送该响应头。
+- **反向代理提示**：经由反代转发请求时请透传 `Host` 以及 `Forwarded` 或 `X-Forwarded-For`，以免被误判为本机回环直连。
 
 ### Claude Code 主聊常驻
 
